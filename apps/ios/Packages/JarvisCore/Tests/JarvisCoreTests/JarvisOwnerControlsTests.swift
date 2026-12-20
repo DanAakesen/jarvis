@@ -391,7 +391,8 @@ final class JarvisOwnerControlsTests: XCTestCase {
         JarvisOutreachRecord(id: id, title: "Flight moved", createdAt: "2026-12-13T07:00:00Z")
     }
 
-    private func waitUntil(_ condition: () async -> Bool) async {
+    @MainActor
+    private func waitUntil(_ condition: @MainActor () async -> Bool) async {
         for _ in 0..<10_000 {
             if await condition() { return }
             await Task.yield()
