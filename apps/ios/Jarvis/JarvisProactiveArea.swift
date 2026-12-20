@@ -23,6 +23,8 @@ struct JarvisProactiveArea: View {
     /// Turns a finding into a task through the Notes client; the backend has no proactive route for it.
     let addTask: (JarvisProactiveItem) async throws -> Void
     var onOpenChat: () -> Void = {}
+    /// Opens a vault note in Notes by its path.
+    var onOpenNote: (String) -> Void = { _ in }
     @Binding var selectedTab: JarvisProactiveTab
     var liveUpdates = true
     /// A fixed clock for fixtures; `nil` follows the real time.
@@ -37,6 +39,13 @@ struct JarvisProactiveArea: View {
         case started
         case failed
         case limited
+    }
+
+    /// The Log tab holds three lists; one at a time keeps Outreach one tap away instead of under every finding.
+    private enum LogSection: String, Hashable {
+        case findings
+        case outreach
+        case inbox
     }
 
     @Environment(\.jarvisDesign) private var design
@@ -72,6 +81,9 @@ struct JarvisProactiveArea: View {
     @State private var wakesToken = 0
     @State private var inboxRefreshToken = 0
     @State private var showsXWatches = false
+    @State private var logSection: LogSection = .findings
+    @State private var inboxSearch = ""
+    @State private var isInboxSearchOpen = false
 
     private var now: Date { fixedNow ?? Date() }
 
@@ -232,7 +244,7 @@ struct JarvisProactiveArea: View {
 
     private var headerControls: some View {
         HStack(spacing: theme.spacing.small) {
-            if selectedTab == .log, client != nil {
+            if selectedTab == .log, logSection == .findings, client != nil {
                 JarvisMenuButton(
                     title: text(.statusFilterLabel),
                     systemImage: "line.3.horizontal.decrease",
@@ -259,20 +271,47 @@ struct JarvisProactiveArea: View {
         }
     }
 
+    /// Search in the bar belongs to the Inbox list; every other view keeps the bar's page-wide search.
+    private var inboxSearchAvailable: Bool {
+        selectedTab == .log && logSection == .inbox && client != nil && notesClient != nil
+    }
+
+    @ViewBuilder
     private var floatingBar: some View {
-        JarvisFloatingBar(isHug: true) {
-            JarvisFloatingBarTabs(
-                title: JarvisDestination.proactive.localizedTitle(language: language),
-                items: [
-                    JarvisTabItem(tag: JarvisProactiveTab.log, title: text(.proactiveTabLog), identifier: "proactive.tab.log"),
-                    JarvisTabItem(tag: JarvisProactiveTab.checks, title: text(.proactiveTabChecks), identifier: "proactive.tab.checks"),
-                    JarvisTabItem(tag: JarvisProactiveTab.settings, title: text(.proactiveSettings), identifier: "proactive.tab.settings"),
-                ],
-                selection: $selectedTab,
-                isHug: true
-            )
+        if isInboxSearchOpen && inboxSearchAvailable {
+            JarvisSearchBar(text: $inboxSearch, placeholder: "Search Inbox") {
+                inboxSearch = ""
+                isInboxSearchOpen = false
+            }
+            .jarvisPadding(.horizontal, .medium)
+            .jarvisPadding(.bottom, .small)
+            .environment(\.jarvisFloatingBarOpaque, true)
+        } else {
+            JarvisFloatingBar(isHug: true, showsSearch: !inboxSearchAvailable) {
+                JarvisFloatingBarTabs(
+                    title: JarvisDestination.proactive.localizedTitle(language: language),
+                    items: [
+                        JarvisTabItem(tag: JarvisProactiveTab.log, title: text(.proactiveTabLog), identifier: "proactive.tab.log"),
+                        JarvisTabItem(tag: JarvisProactiveTab.checks, title: text(.proactiveTabChecks), identifier: "proactive.tab.checks"),
+                        JarvisTabItem(tag: JarvisProactiveTab.settings, title: text(.proactiveSettings), identifier: "proactive.tab.settings"),
+                    ],
+                    selection: $selectedTab,
+                    isHug: true
+                )
+                if inboxSearchAvailable {
+                    JarvisFloatingBarSeparator()
+                    JarvisFloatingBarButton(
+                        title: "Search Inbox",
+                        systemImage: "magnifyingglass",
+                        isExpanded: !inboxSearch.isEmpty,
+                        identifier: "proactive.inbox.searchOpen"
+                    ) {
+                        isInboxSearchOpen = true
+                    }
+                }
+            }
+            .jarvisPadding(.bottom, .small)
         }
-        .jarvisPadding(.bottom, .small)
     }
 
     // MARK: Banners & loading
@@ -315,7 +354,7 @@ struct JarvisProactiveArea: View {
             case .limited:
                 JarvisStatusBanner(
                     systemImage: "hourglass",
-                    title: "Check limit reached. Try again later.",
+                    title: text(.proactiveCheckLimited),
                     isBad: true
                 )
             }
@@ -357,20 +396,43 @@ struct JarvisProactiveArea: View {
                     .jarvisTypeBoundary()
                     .jarvisStale(isStale)
             }
-            findingsSection
-                .jarvisTypeBoundary()
-                .jarvisStale(isStale)
-            JarvisProactiveOutreachSection(reloadToken: wakesToken, language: language)
-                .jarvisTypeBoundary()
-            JarvisProactiveInboxFollowupsSection(reloadToken: inboxRefreshToken, language: language)
-                .jarvisTypeBoundary()
-            if let notesClient {
-                JarvisProactiveInboxSection(
-                    notesClient: notesClient,
-                    language: language,
-                    refreshToken: inboxRefreshToken
-                )
-                .jarvisTypeBoundary()
+            JarvisSegmentedBar(
+                title: "Log section",
+                identifierPrefix: "proactive.log.section",
+                items: [
+                    JarvisTabItem(tag: LogSection.findings, title: "Findings"),
+                    JarvisTabItem(tag: LogSection.outreach, title: "Outreach"),
+                    JarvisTabItem(tag: LogSection.inbox, title: "Inbox"),
+                ],
+                selection: $logSection
+            )
+            switch logSection {
+            case .findings:
+                findingsSection
+                    .jarvisTypeBoundary()
+                    .jarvisStale(isStale)
+            case .outreach:
+                JarvisProactiveOutreachSection(reloadToken: wakesToken, language: language)
+                    .jarvisTypeBoundary()
+            case .inbox:
+                JarvisProactiveInboxFollowupsSection(reloadToken: inboxRefreshToken, language: language)
+                    .jarvisTypeBoundary()
+                if let notesClient {
+                    JarvisProactiveInboxSection(
+                        notesClient: notesClient,
+                        language: language,
+                        refreshToken: inboxRefreshToken,
+                        searchText: inboxSearch,
+                        onOpenNote: onOpenNote
+                    )
+                    .jarvisTypeBoundary()
+                }
+            }
+        }
+        .onChange(of: logSection) { _, section in
+            if section != .inbox {
+                inboxSearch = ""
+                isInboxSearchOpen = false
             }
         }
     }
@@ -1562,6 +1624,9 @@ private struct JarvisProactiveInboxSection: View {
     let notesClient: JarvisNotesClient
     let language: JarvisAppLanguage
     let refreshToken: Int
+    /// Typed into the floating bar by the page; filters the loaded notes.
+    let searchText: String
+    let onOpenNote: (String) -> Void
 
     @Environment(\.jarvisDesign) private var design
     @Environment(\.jarvisTheme) private var theme
@@ -1571,10 +1636,18 @@ private struct JarvisProactiveInboxSection: View {
     @State private var localReload = 0
     @State private var showsClosed = false
 
-    init(notesClient: JarvisNotesClient, language: JarvisAppLanguage, refreshToken: Int) {
+    init(
+        notesClient: JarvisNotesClient,
+        language: JarvisAppLanguage,
+        refreshToken: Int,
+        searchText: String,
+        onOpenNote: @escaping (String) -> Void
+    ) {
         self.notesClient = notesClient
         self.language = language
         self.refreshToken = refreshToken
+        self.searchText = searchText
+        self.onOpenNote = onOpenNote
         _model = State(initialValue: JarvisProactiveInboxModel(notesClient: notesClient))
     }
 
@@ -1592,13 +1665,6 @@ private struct JarvisProactiveInboxSection: View {
                 count: showsClosed
                     ? (model.closedLoaded ? shownClosedItems.count : nil)
                     : (model.loaded && !model.loadUnavailable ? shownOpenItems.count : nil)
-            )
-
-            JarvisSearchField(
-                placeholder: "Search notes",
-                text: Binding(get: { model.searchText }, set: { model.searchText = $0 }),
-                identifier: "proactive.inbox.search",
-                clearTitle: "Clear search"
             )
 
             HStack(spacing: theme.spacing.xSmall) {
@@ -1716,6 +1782,9 @@ private struct JarvisProactiveInboxSection: View {
         }
         .task(id: showsClosed) {
             if showsClosed { await model.loadClosedItems() }
+        }
+        .onChange(of: searchText, initial: true) { _, value in
+            if model.searchText != value { model.searchText = value }
         }
         .onDisappear {
             model.flushPendingCloseNow()
@@ -1930,6 +1999,18 @@ private struct JarvisProactiveInboxSection: View {
                         )
                     }
                     Spacer(minLength: theme.spacing.small)
+                    let notePath = (detail?.path ?? item.path).trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !notePath.isEmpty {
+                        JarvisLabelledButton(
+                            title: "Open in Notes",
+                            systemImage: "doc.text",
+                            identifier: "proactive.inbox.openInNotes.\(item.id)",
+                            isDisabled: busy,
+                            isCompact: true
+                        ) {
+                            onOpenNote(notePath)
+                        }
+                    }
                     JarvisLabelledButton(
                         title: "Close",
                         systemImage: "checkmark.circle",

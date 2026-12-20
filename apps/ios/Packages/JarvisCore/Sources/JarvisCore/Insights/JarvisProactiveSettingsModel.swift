@@ -74,6 +74,7 @@ public final class JarvisProactiveSettingsModel {
     public private(set) var wakeFailed = false
     public private(set) var checking = false
     public private(set) var checkFailed = false
+    public private(set) var checkLimited = false
     public private(set) var stagedBudgetText: String?
     public private(set) var stagedBudgetRevision: String?
 
@@ -244,6 +245,7 @@ public final class JarvisProactiveSettingsModel {
         wakeFailed = false
         checking = false
         checkFailed = false
+        checkLimited = false
         stagedBudgetText = nil
         stagedBudgetRevision = nil
         xCapField.reset()
@@ -788,6 +790,7 @@ public final class JarvisProactiveSettingsModel {
         guard let checkRunner, !readOnly, !checking else { return }
         checking = true
         checkFailed = false
+        checkLimited = false
         let session = sessionGeneration
         let localStatusLoader = statusLoader
         checkTask = Task { @MainActor [weak self] in
@@ -814,6 +817,10 @@ public final class JarvisProactiveSettingsModel {
                 await self.onSettingsChanged?()
             } catch {
                 guard !Task.isCancelled, session == self.sessionGeneration else { return }
+                if case JarvisClientError.rateLimited = error {
+                    self.checkLimited = true
+                    return
+                }
                 self.noteError(error)
                 self.checkFailed = true
             }

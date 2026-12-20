@@ -67,7 +67,8 @@ struct JarvisNotesArea: View {
     @Binding var selectedTab: JarvisNotesTab
     /// A quick action from Home (#2523): New note and New task open what this page's own + opens.
     var quickAction: Binding<JarvisQuickAction?> = .constant(nil)
-
+    /// A note another page asked to open (Proactive Inbox, "Open in Notes"): read and shown in the reader, then cleared.
+    var openNotePath: Binding<String?> = .constant(nil)
     @State var selectedFolder = ""
     @State var searchText = ""
     @State var searchScope: JarvisNotesSearchScope = .all
@@ -214,6 +215,11 @@ struct JarvisNotesArea: View {
             }
         }
         .task(id: quickAction.wrappedValue) { takeQuickAction() }
+        .task(id: openNotePath.wrappedValue) {
+            guard let path = openNotePath.wrappedValue, client != nil else { return }
+            await openNote(path: path)
+            openNotePath.wrappedValue = nil
+        }
         .onDisappear {
             if quickAction.wrappedValue == .newNote || quickAction.wrappedValue == .newTask { quickAction.wrappedValue = nil }
         }

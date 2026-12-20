@@ -193,6 +193,63 @@ final class JarvisProactiveWakesTests: XCTestCase {
         XCTAssertNil(editor.beginSave())
     }
 
+    func testRankedNewsFeedPrioritiesSaveAsNewsFeedItemsAndSurviveRebase() throws {
+        let rev1 = String(repeating: "1", count: 64)
+        let rev2 = String(repeating: "2", count: 64)
+        let a = "https://a.example.com/feed"
+        let b = "https://b.example.com/feed"
+        func ranked(_ revision: String, _ items: [JarvisNewsFeedItem]) -> JarvisProactiveConfig {
+            JarvisProactiveConfig(
+                paused: false, monthlyBudgetDkk: 50, backgroundTurnsPerDay: 12,
+                sources: [], newsFeeds: items.map(\.url), newsFeedItems: items,
+                brainInstructions: nil, revision: revision
+            )
+        }
+        var editor = JarvisProactiveSettingsEditor(settings: ranked(rev1, [.init(url: a, priority: .normal), .init(url: b, priority: .high)]))
+        XCTAssertTrue(editor.draft.ranksFeeds)
+        XCTAssertEqual(editor.draft.feedPriority(for: b), .high)
+        XCTAssertFalse(editor.isDirty)
+
+        editor.draft.setFeedPriority(.critical, for: a)
+        XCTAssertTrue(editor.isDirty)
+        let patch = try XCTUnwrap(editor.beginSave())
+        XCTAssertNil(patch.newsFeeds, "the server rejects newsFeeds together with newsFeedItems")
+        XCTAssertEqual(patch.newsFeedItems, [.init(url: a, priority: .critical), .init(url: b, priority: .high)])
+
+        editor.draft.setFeedPriority(.normal, for: b)
+        editor.saveSucceeded(ranked(rev2, [.init(url: a, priority: .critical), .init(url: b, priority: .high)]))
+        XCTAssertEqual(editor.draft.feedPriority(for: a), .critical)
+        XCTAssertEqual(editor.draft.feedPriority(for: b), .normal, "an edit made while saving is kept")
+
+        editor.draft.removeFeed(at: 1)
+        XCTAssertEqual(editor.draft.feedPriorities[b], nil)
+        XCTAssertEqual(editor.draft.feeds, [a])
+    }
+
+    func testNewsFeedPrioritiesAreIgnoredWhenTheServerListDoesNotMatch() throws {
+        let json = #"{"paused":false,"monthlyBudgetDkk":50,"backgroundTurnsPerDay":10,"sources":[],"categories":[],"suggestionScope":"personal","newsFeeds":["https://a.example.com/feed"],"newsFeedItems":[{"url":"https://other.example.com/feed","priority":"high"}],"preferences":[],"revision":"\#(String(repeating: "1", count: 64))"}"#
+        let config = try JSONDecoder().decode(JarvisProactiveConfig.self, from: Data(json.utf8))
+        XCTAssertNil(config.newsFeedItems)
+        var draft = JarvisProactiveSettingsDraft(config)
+        XCTAssertFalse(draft.ranksFeeds)
+        draft.setFeedPriority(.high, for: "https://a.example.com/feed")
+        XCTAssertEqual(draft.feedPriority(for: "https://a.example.com/feed"), .normal)
+        draft.addFeed("https://c.example.com/feed")
+        let patch = draft.patch(from: config)
+        XCTAssertEqual(patch?.newsFeeds, ["https://a.example.com/feed", "https://c.example.com/feed"])
+        XCTAssertNil(patch?.newsFeedItems)
+    }
+
+    @MainActor
+    func testRateLimitedManualCheckIsReportedAsLimitNotAsFailure() async {
+        let model = JarvisProactiveSettingsModel(checkNow: { throw JarvisClientError.rateLimited(retryAfter: nil) })
+        model.checkNow()
+        for _ in 0..<200 where model.checking { await Task.yield() }
+        XCTAssertFalse(model.checking)
+        XCTAssertTrue(model.checkLimited)
+        XCTAssertFalse(model.checkFailed)
+    }
+
     func testEditorSaveSucceededRebasesOnlyEditsAfterSentSnapshot() throws {
         let rev1 = String(repeating: "1", count: 64)
         let rev2 = String(repeating: "2", count: 64)

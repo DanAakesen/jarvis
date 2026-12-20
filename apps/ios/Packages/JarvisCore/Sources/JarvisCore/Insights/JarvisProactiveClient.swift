@@ -392,6 +392,17 @@ public enum JarvisXAllowanceWrite: Equatable, Sendable {
     case conflict(currentCap: Int?)
 }
 
+/// A news feed with its priority, as the server sends and accepts it (`newsFeedItems`).
+public struct JarvisNewsFeedItem: Codable, Equatable, Sendable {
+    public let url: String
+    public let priority: JarvisSourcePriority
+
+    public init(url: String, priority: JarvisSourcePriority) {
+        self.url = url
+        self.priority = priority
+    }
+}
+
 public struct JarvisProactiveConfig: Decodable, Equatable, Sendable {
     public let paused: Bool
     public let monthlyBudgetDkk: Int
@@ -401,6 +412,9 @@ public struct JarvisProactiveConfig: Decodable, Equatable, Sendable {
     public let categories: [JarvisProactiveToggle<JarvisProactiveCategory>]
     public let suggestionScope: JarvisProactiveScope
     public let newsFeeds: [String]
+    /// `nil` when the server does not rank feeds, or sent a list that does not match `newsFeeds`: feeds are then
+    /// plain addresses and no priority is shown or sent.
+    public let newsFeedItems: [JarvisNewsFeedItem]?
     public let brainInstructions: String?
     public let revision: String
     public let preferences: [String]
@@ -415,7 +429,7 @@ public struct JarvisProactiveConfig: Decodable, Equatable, Sendable {
 
     private enum CodingKeys: String, CodingKey {
         case paused, monthlyBudgetDkk, monthlyBudgetMaxDkk, backgroundTurnsPerDay
-        case sources, categories, suggestionScope, newsFeeds, brainInstructions, revision, preferences
+        case sources, categories, suggestionScope, newsFeeds, newsFeedItems, brainInstructions, revision, preferences
         case dailyOutreachLimit, dailyXWatchChecksLimit, repositoryEvents, schedule
         case xDailyPostCap, xDailyPosts
     }
@@ -429,6 +443,7 @@ public struct JarvisProactiveConfig: Decodable, Equatable, Sendable {
         categories: [JarvisProactiveToggle<JarvisProactiveCategory>]? = nil,
         suggestionScope: JarvisProactiveScope = .all,
         newsFeeds: [String] = [],
+        newsFeedItems: [JarvisNewsFeedItem]? = nil,
         brainInstructions: String? = nil,
         revision: String = String(repeating: "a", count: 64),
         preferences: [String] = [],
@@ -453,6 +468,7 @@ public struct JarvisProactiveConfig: Decodable, Equatable, Sendable {
         self.categories = categories ?? JarvisProactiveCategory.allCases.map { JarvisProactiveToggle(id: $0, enabled: true) }
         self.suggestionScope = suggestionScope
         self.newsFeeds = newsFeeds
+        self.newsFeedItems = newsFeedItems
         self.brainInstructions = brainInstructions
         self.revision = revision
         self.preferences = preferences
@@ -468,7 +484,10 @@ public struct JarvisProactiveConfig: Decodable, Equatable, Sendable {
         sources = try container.decode([JarvisProactiveToggle<JarvisProactiveSourceID>].self, forKey: .sources)
         categories = try container.decode([JarvisProactiveToggle<JarvisProactiveCategory>].self, forKey: .categories)
         suggestionScope = try container.decode(JarvisProactiveScope.self, forKey: .suggestionScope)
-        newsFeeds = try container.decode([String].self, forKey: .newsFeeds)
+        let feeds = try container.decode([String].self, forKey: .newsFeeds)
+        newsFeeds = feeds
+        let items = try? container.decodeIfPresent([JarvisNewsFeedItem].self, forKey: .newsFeedItems)
+        newsFeedItems = items.flatMap { $0.map(\.url) == feeds ? $0 : nil }
         brainInstructions = try container.decodeIfPresent(String.self, forKey: .brainInstructions)
         revision = try container.decode(String.self, forKey: .revision)
         preferences = try container.decode([String].self, forKey: .preferences)
@@ -528,6 +547,8 @@ public struct JarvisProactiveSettingsPatch: Encodable, Equatable, Sendable {
     public var categories: [JarvisProactiveToggle<JarvisProactiveCategory>]?
     public var suggestionScope: JarvisProactiveScope?
     public var newsFeeds: [String]?
+    /// Sent instead of `newsFeeds` when the server ranks feeds: the server rejects both in one write.
+    public var newsFeedItems: [JarvisNewsFeedItem]?
     public var brainInstructions: String?
     public var dailyOutreachLimit: Int?
     public var dailyXWatchChecksLimit: Int?
@@ -543,6 +564,7 @@ public struct JarvisProactiveSettingsPatch: Encodable, Equatable, Sendable {
         categories: [JarvisProactiveToggle<JarvisProactiveCategory>]? = nil,
         suggestionScope: JarvisProactiveScope? = nil,
         newsFeeds: [String]? = nil,
+        newsFeedItems: [JarvisNewsFeedItem]? = nil,
         brainInstructions: String? = nil,
         dailyOutreachLimit: Int? = nil,
         dailyXWatchChecksLimit: Int? = nil,
@@ -561,13 +583,15 @@ public struct JarvisProactiveSettingsPatch: Encodable, Equatable, Sendable {
         self.categories = categories
         self.suggestionScope = suggestionScope
         self.newsFeeds = newsFeeds
+        self.newsFeedItems = newsFeedItems
         self.brainInstructions = brainInstructions
         self.expectedRevision = expectedRevision
     }
 
     public var isEmpty: Bool {
         paused == nil && monthlyBudgetDkk == nil && sources == nil && categories == nil
-            && backgroundTurnsPerDay == nil && suggestionScope == nil && newsFeeds == nil && brainInstructions == nil
+            && backgroundTurnsPerDay == nil && suggestionScope == nil && newsFeeds == nil && newsFeedItems == nil
+            && brainInstructions == nil
             && dailyOutreachLimit == nil && dailyXWatchChecksLimit == nil && repositoryEvents == nil && schedule == nil
     }
 }
@@ -604,6 +628,9 @@ public struct JarvisProactiveSettingsDraft: Equatable, Sendable {
     public var categories: [JarvisProactiveToggle<JarvisProactiveCategory>]
     public var scope: JarvisProactiveScope
     public var feedsText: String
+    /// Priorities other than Normal, by feed address. Only used when the server ranks feeds.
+    public private(set) var feedPriorities: [String: JarvisSourcePriority]
+    public let ranksFeeds: Bool
     public var brainInstructions: String?
     public var preferences: [String]
     /// `nil` while the backend does not offer the control; a control is never invented.
@@ -630,6 +657,11 @@ public struct JarvisProactiveSettingsDraft: Equatable, Sendable {
         categories = settings.categories
         scope = settings.suggestionScope
         feedsText = settings.newsFeeds.joined(separator: "\n")
+        ranksFeeds = settings.newsFeedItems != nil
+        feedPriorities = Dictionary(
+            (settings.newsFeedItems ?? []).filter { $0.priority != .normal }.map { ($0.url, $0.priority) },
+            uniquingKeysWith: { first, _ in first }
+        )
         brainInstructions = settings.brainInstructions
         preferences = settings.preferences
     }
@@ -657,6 +689,36 @@ public struct JarvisProactiveSettingsDraft: Equatable, Sendable {
         feedsText.split(whereSeparator: \.isNewline)
             .map { $0.trimmingCharacters(in: .whitespaces) }
             .filter { !$0.isEmpty }
+    }
+
+    public func feedPriority(for feed: String) -> JarvisSourcePriority { feedPriorities[feed] ?? .normal }
+
+    public mutating func setFeedPriority(_ priority: JarvisSourcePriority, for feed: String) {
+        guard ranksFeeds else { return }
+        if priority == .normal { feedPriorities[feed] = nil } else { feedPriorities[feed] = priority }
+    }
+
+    public mutating func addFeed(_ feed: String) {
+        feedsText = (feeds + [feed]).joined(separator: "\n")
+    }
+
+    public mutating func removeFeed(at index: Int) {
+        var current = feeds
+        guard current.indices.contains(index) else { return }
+        let removed = current.remove(at: index)
+        feedsText = current.joined(separator: "\n")
+        if !current.contains(removed) { feedPriorities[removed] = nil }
+    }
+
+    /// Adopts another draft's feed list and priorities; priorities are kept only where this server ranks feeds.
+    fileprivate mutating func takeFeeds(from other: JarvisProactiveSettingsDraft) {
+        feedsText = other.feedsText
+        feedPriorities = ranksFeeds ? other.feedPriorities : [:]
+    }
+
+    /// Every feed with its priority, in order.
+    var feedItems: [JarvisNewsFeedItem] {
+        feeds.map { JarvisNewsFeedItem(url: $0, priority: feedPriority(for: $0)) }
     }
 
     static func isValidFeed(_ value: String) -> Bool {
@@ -709,7 +771,11 @@ public struct JarvisProactiveSettingsDraft: Equatable, Sendable {
         }
         if !changedCategories.isEmpty { patch.categories = changedCategories }
         if scope != settings.suggestionScope { patch.suggestionScope = scope }
-        if feeds != settings.newsFeeds { patch.newsFeeds = feeds }
+        if ranksFeeds {
+            if feedItems != (settings.newsFeedItems ?? []) { patch.newsFeedItems = feedItems }
+        } else if feeds != settings.newsFeeds {
+            patch.newsFeeds = feeds
+        }
         if brainInstructions != settings.brainInstructions { patch.brainInstructions = brainInstructions }
         if let limit = dailyOutreachLimit, limit != settings.dailyOutreachLimit { patch.dailyOutreachLimit = limit }
         if let limit = dailyXWatchChecksLimit, limit != settings.dailyXWatchChecksLimit {
@@ -841,7 +907,7 @@ public struct JarvisProactiveSettingsEditor: Equatable, Sendable {
         if lhs.budgetText != rhs.budgetText { result.append(.budget) }
         if lhs.backgroundTurnsPerDay != rhs.backgroundTurnsPerDay { result.append(.turns) }
         if lhs.scope != rhs.scope { result.append(.scope) }
-        if lhs.feedsText != rhs.feedsText { result.append(.feeds) }
+        if lhs.feedsText != rhs.feedsText || lhs.feedPriorities != rhs.feedPriorities { result.append(.feeds) }
         if lhs.brainInstructions != rhs.brainInstructions { result.append(.brainInstructions) }
         if lhs.dailyOutreachLimit != rhs.dailyOutreachLimit { result.append(.outreachLimit) }
         if lhs.dailyXWatchChecksLimit != rhs.dailyXWatchChecksLimit { result.append(.xChecksLimit) }
@@ -871,7 +937,7 @@ public struct JarvisProactiveSettingsEditor: Equatable, Sendable {
         if edited.contains(.budget) { merged.budgetText = draft.budgetText }
         if edited.contains(.turns) { merged.backgroundTurnsPerDay = draft.backgroundTurnsPerDay }
         if edited.contains(.scope) { merged.scope = draft.scope }
-        if edited.contains(.feeds) { merged.feedsText = draft.feedsText }
+        if edited.contains(.feeds) { merged.takeFeeds(from: draft) }
         if edited.contains(.brainInstructions) { merged.brainInstructions = draft.brainInstructions }
         if edited.contains(.outreachLimit) { merged.dailyOutreachLimit = draft.dailyOutreachLimit }
         if edited.contains(.xChecksLimit) { merged.dailyXWatchChecksLimit = draft.dailyXWatchChecksLimit }

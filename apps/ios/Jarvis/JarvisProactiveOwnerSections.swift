@@ -531,7 +531,7 @@ struct JarvisProactiveOutreachSection: View {
     var body: some View {
         if let owner {
             JarvisOwnerSlotSection(
-                title: "Messages sent", slot: owner.outreach,
+                title: "Outreach", slot: owner.outreach,
                 language: language, identifier: "proactive.outreach", retry: { Task { await owner.loadOutreach() } }
             ) { records in
                 let counts = JarvisOutreachFilter.counts(records)

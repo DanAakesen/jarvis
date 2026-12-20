@@ -48,6 +48,7 @@ struct ContentView: View {
     @State private var proactiveSelectedTab: JarvisProactiveTab = .log
     /// A quick action from Home waiting for its page; the page clears it.
     @State private var quickAction: JarvisQuickAction?
+    @State private var pendingNotePath: String?
     @State private var pendingSettingsPage: JarvisSettingsPageID?
     @State private var healthClient: JarvisHealthClient?
     @State private var usageClient: JarvisUsageClient?
@@ -623,7 +624,8 @@ struct ContentView: View {
                 language: language,
                 onRetryConfiguration: { notesClient = Self.makeNotesClient(fixtureMode: fixtureMode) },
                 selectedTab: $notesSelectedTab,
-                quickAction: $quickAction
+                quickAction: $quickAction,
+                openNotePath: $pendingNotePath
             )
         } else if destination == .health {
             JarvisHealthArea(
@@ -668,6 +670,11 @@ struct ContentView: View {
                 onRetryConfiguration: { remakeInsightsClients() },
                 addTask: { item in try await addProactiveTask(item) },
                 onOpenChat: { navigate(to: .chat) },
+                onOpenNote: { path in
+                    notesSelectedTab = .notes
+                    pendingNotePath = path
+                    navigate(to: .notes)
+                },
                 selectedTab: $proactiveSelectedTab,
                 liveUpdates: !navigationFixtureMode,
                 fixedNow: navigationFixtureMode ? JarvisInsightsFixtureTransport.now : nil
