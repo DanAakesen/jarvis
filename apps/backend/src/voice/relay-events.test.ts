@@ -6063,6 +6063,96 @@ describe('a verified read when the model wrote no final text', () => {
     expect(piTurnLogs(logs)).toMatchObject([{ outcome: 'timeout', answeredFromResult: true }]);
   });
 
+  it('records the turn the model failed to finish as a failure in the health record while the speaker is handed the result', async () => {
+    const words = 'The thing is at 42 percent and holding.';
+    const relay = await startRelay(storeFor('rd8'), gatewayThat(readOf('zz_unseen_tool_7', words)));
+    const evidence = vi.spyOn(relay.app.systemStatusReader, 'recordEvidence');
+    relay.browser.send(JSON.stringify({ type: 'jarvis.microphone.active' }));
+    await ask(relay, 'rd8');
+    await until(() => outputOf(relay, 'rd8') !== undefined && creates(relay).length === 1, 'readout handed over');
+
+    expect(outputOf(relay, 'rd8')).toEqual({ ok: true, outcome: 'ok', answer: words });
+    const recorded = evidence.mock.calls.filter(([id]) => id === 'foundry.voice').map(([, result]) => result);
+    expect(recorded[0]).toMatchObject({ status: 'down', details: { evidence: 'pi-tool-turn', outcome: 'failed' } });
+    expect(JSON.stringify(recorded)).not.toContain(words);
+  });
+
+  it('refuses a repeated call for a read already told from its result and never runs it or tells it twice', async () => {
+    holdCreates = true;
+    const ran: ConversationAgentInput[] = [];
+    const relay = await startRelay(storeFor('rd9'), piTurn(ran, { fail: readWithoutText(agenda) }));
+    relay.browser.send(JSON.stringify({ type: 'jarvis.microphone.active' }));
+    await ask(relay, 'rd9');
+    await until(() => outputOf(relay, 'rd9') !== undefined && creates(relay).length === 1, 'readout handed over');
+
+    // The resumed response is bound to the same spoken turn, so a new call ID in it must not run the read again.
+    relay.sendUpstream({ type: 'response.created', response: { id: 'resp_rd9_resume' } });
+    relay.sendUpstream(completedToolResponse('call_rd9_again', VOICE_TOOL_ASK_JARVIS, { request: 'What is on my agenda today?' }, 'resp_rd9_resume'));
+    await until(() => outputOf(relay, 'rd9_again') !== undefined, 'repeat refused');
+
+    expect(outputOf(relay, 'rd9_again')).toMatchObject({ ok: false, status: 'already_executed', doNotRetry: true });
+    expect(outputOf(relay, 'rd9_again')).not.toHaveProperty('answer');
+    expect(ran).toHaveLength(1);
+    expect(JSON.stringify(functionOutputs(relay.upstreamEvents)).split(agenda).length - 1).toBe(1);
+  });
+
+  // The turn did not finish, so a staged draft save may or may not have been stored: the read's words cannot hide that.
+  it('keeps a verified read a failure when it ends a draft save that may or may not be stored, and refuses a second save', async () => {
+    const ran: ConversationAgentInput[] = [];
+    const relay = await startRelay(storeFor('rd10'), piTurn(ran, { fail: readWithoutText(agenda) }));
+    relay.browser.send(JSON.stringify({ type: 'jarvis.microphone.active' }));
+    const frameOf = (type: string) => relay.received.find(frame => frame.type === type);
+    const commands = ['navigate', 'back', 'select_item', 'open_item', 'fill_draft', 'undo_draft'];
+    const deviceInstanceId = 'ios-rd10';
+    relay.browser.send(JSON.stringify({
+      type: 'jarvis.ui_navigation.capability',
+      capability: {
+        version: 1, platform: 'ios', deviceInstanceId, supportedRoutes: ['home', 'agenda', 'reminders'],
+        supportedCommands: commands, supportedEditableFields: ['priority_text'],
+      },
+    }));
+    await until(() => frameOf('jarvis.ui_navigation.ready') !== undefined, 'ui navigation ready');
+    const { sessionId } = frameOf('jarvis.ui_navigation.ready') as { sessionId: string };
+    relay.browser.send(JSON.stringify({
+      type: 'jarvis.ui_navigation.context',
+      context: {
+        version: 1, sessionId, deviceInstanceId, sequence: 1, activeRoute: 'reminders', allowedCommands: commands,
+        rowRefs: [{ ref: 'rem_101', ordinal: 1, hint: 'Morning review', kind: 'reminder' }], editableFields: ['priority_text'],
+        draftState: { field: 'priority_text', targetRef: 'rem_101', revision: 'draft_rev_0001', hasUnsavedEdits: true, canUndo: false, charCount: 12 },
+        capturedAt: new Date().toISOString(),
+      },
+    }));
+    await until(() => frameOf('jarvis.ui_navigation.context.ack') !== undefined, 'context ack');
+    const staged = relay.app.uiNavigation.dispatchCommand(relay.owner, {
+      sessionId, turnId: 'rd10-fill', action: 'fill_draft',
+      draft: {
+        field: 'priority_text', targetRef: 'rem_101', text: 'Prepare slides before noon', mode: 'stage_only',
+        preserveUnsavedEdits: true, undoable: true, expectedDraftRevision: 'draft_rev_0001',
+      },
+    });
+    await until(() => frameOf('jarvis.ui_navigation.command') !== undefined, 'fill command');
+    relay.browser.send(JSON.stringify({
+      type: 'jarvis.ui_navigation.receipt',
+      receipt: {
+        version: 1, commandId: (frameOf('jarvis.ui_navigation.command') as { command: { commandId: string } }).command.commandId,
+        sessionId, deviceInstanceId, outcome: 'applied', draftStatus: 'draft_filled', draftRevision: 'draft_rev_0002', canUndo: true,
+        receivedAt: new Date().toISOString(),
+      },
+    }));
+    await staged;
+
+    await ask(relay, 'rd10a', 'save that');
+    await until(() => outputOf(relay, 'rd10a') !== undefined && creates(relay).length === 1, 'save settled');
+    expect(outputOf(relay, 'rd10a')).toMatchObject({
+      ok: false, outcome: 'failed', answer: agenda, draftCommitOutcome: 'uncertain', uncertainEffect: true, doNotRetry: true,
+    });
+
+    await ask(relay, 'rd10b', 'save that');
+    await until(() => outputOf(relay, 'rd10b') !== undefined, 'second save refused');
+    expect(outputOf(relay, 'rd10b')).toMatchObject({ ok: false, outcome: 'duplicate_write_blocked', doNotRetry: true });
+    expect(ran).toHaveLength(1);
+  });
+
   it('says nothing of a read that was still running when Dan spoke again, and gives the next turn its own answer', async () => {
     let firstRead = false;
     const relay = await startRelay(storeFor('rd4'), gatewayThat(
