@@ -20,6 +20,23 @@ final class VoiceTypedInputTests: XCTestCase {
         return input
     }
 
+    // MARK: Layout
+
+    func testControlRowKeepsOnlyItsGapAboveTheComposerAndOtherwiseItsSafeAreaMargin() {
+        func margin(composer: Bool, inset: Double) -> Double {
+            VoiceFooterLayout.controlRowBottomMargin(
+                hasComposerBelow: composer, gapToComposer: 12, bottomMargin: 38, bottomInset: inset
+            )
+        }
+        // The composer supplies the page's bottom margin, with the home indicator or the keyboard up.
+        XCTAssertEqual(margin(composer: true, inset: 34), 12)
+        XCTAssertEqual(margin(composer: true, inset: 336), 12)
+        // Without typing the row is the bottom of the screen; a keyboard-sized inset never makes a negative margin.
+        XCTAssertEqual(margin(composer: false, inset: 34), 4)
+        XCTAssertEqual(margin(composer: false, inset: 0), 38)
+        XCTAssertEqual(margin(composer: false, inset: 336), 0)
+    }
+
     // MARK: Wire
 
     func testSendCarriesOnlyTheIdAndTheText() throws {
@@ -259,6 +276,50 @@ final class VoiceTypedInputTests: XCTestCase {
         XCTAssertNotEqual(other.clientMessageID, first.clientMessageID)
     }
 
+    /// The screen's timeout runs while a message is pending; it may end only when that message is answered.
+    func testALateReceiptForAnEarlierMessageLeavesTheNewPendingOneAlone() throws {
+        var input = typing()
+        let a = try XCTUnwrap(input.submit(draft: "A"))
+        input.outcomeUnknown(a.clientMessageID)
+        let b = try XCTUnwrap(input.submit(draft: "B"))
+        XCTAssertEqual(input.pendingMessageID, b.clientMessageID)
+
+        XCTAssertEqual(input.receive(receipt(a.clientMessageID, .accepted(messageID: "ma"))), .accepted(text: "A"))
+        XCTAssertEqual(input.pendingMessageID, b.clientMessageID, "A's receipt does not answer B")
+        XCTAssertTrue(input.isSending)
+        XCTAssertEqual(input.receive(receipt("unknown-id", .accepted(messageID: "mx"))), .ignored)
+        XCTAssertEqual(input.pendingMessageID, b.clientMessageID)
+
+        XCTAssertEqual(input.receive(receipt(b.clientMessageID, .accepted(messageID: "mb"))), .accepted(text: "B"))
+        XCTAssertNil(input.pendingMessageID)
+    }
+
+    func testALateRefusalOfAnEarlierMessageDoesNotSpeakForTheNewPendingOne() throws {
+        var input = typing()
+        let a = try XCTUnwrap(input.submit(draft: "A"))
+        input.outcomeUnknown(a.clientMessageID)
+        let b = try XCTUnwrap(input.submit(draft: "B"))
+
+        XCTAssertEqual(input.receive(receipt(a.clientMessageID, .rejected(.busy))), .rejected)
+        XCTAssertNil(input.notice, "B is still waiting; A's refusal is not B's status")
+        XCTAssertEqual(input.pendingMessageID, b.clientMessageID)
+
+        input.receive(receipt(b.clientMessageID, .rejected(.busy)))
+        XCTAssertEqual(input.notice, .rejected(.busy), "B's own refusal is shown, and the draft can be sent again")
+        XCTAssertNotNil(input.submit(draft: "B"))
+    }
+
+    func testALateAcceptanceDoesNotClearTheWaitingNoticeOfTheMessageStillPending() throws {
+        var input = typing()
+        let a = try XCTUnwrap(input.submit(draft: "A"))
+        input.outcomeUnknown(a.clientMessageID)
+        _ = try XCTUnwrap(input.submit(draft: "B"))
+        XCTAssertNil(input.submit(draft: "C"))
+        XCTAssertEqual(input.notice, .confirming)
+        input.receive(receipt(a.clientMessageID, .accepted(messageID: "ma")))
+        XCTAssertEqual(input.notice, .confirming)
+    }
+
     func testALateReceiptSettlesAnUnconfirmedMessage() throws {
         var input = typing()
         let first = try XCTUnwrap(input.submit(draft: "Hello"))
@@ -308,6 +369,40 @@ final class VoiceTypedInputTests: XCTestCase {
         input.dismissNotice()
         XCTAssertNil(input.submit(draft: "Hello"))
         XCTAssertNotNil(input.submit(draft: "Hello"))
+    }
+
+    func testADropTurnsInterruptionOffAndOnlyTheNextReadyAnnouncementDecidesItAgain() throws {
+        var input = typing(interrupts: true)
+        XCTAssertTrue(input.interruptsResponse)
+        input.connectionLost()
+        XCTAssertFalse(input.interruptsResponse, "Nothing may interrupt a reply on a connection that has not announced typing")
+        XCTAssertFalse(input.isAvailable)
+
+        input.receive(.inputTextReady(maxChars: 4_000, interruptResponse: false))
+        XCTAssertFalse(input.interruptsResponse)
+        input.receive(ready)
+        XCTAssertTrue(input.interruptsResponse)
+    }
+
+    func testAReconnectClearsAStaleRefusalButKeepsTheUnknownDeliveryWarning() throws {
+        for reason in [VoiceTypedInputRejection.busy, .notReady] {
+            var input = typing()
+            let sent = try XCTUnwrap(input.submit(draft: "Hello"))
+            input.receive(receipt(sent.clientMessageID, .rejected(reason)))
+            XCTAssertEqual(input.notice, .rejected(reason))
+            input.connectionLost()
+            XCTAssertNil(input.notice, "A refusal belongs to the connection that gave it")
+        }
+
+        var input = typing()
+        _ = try XCTUnwrap(input.submit(draft: "Hello"))
+        XCTAssertNil(input.submit(draft: "Hello"))
+        XCTAssertEqual(input.notice, .confirming)
+        input.connectionLost()
+        XCTAssertEqual(input.notice, .unconfirmed, "A message with an unknown outcome is still warned about")
+        input.receive(ready)
+        XCTAssertNil(input.submit(draft: "Hello"))
+        XCTAssertEqual(input.notice, .mayBeSent)
     }
 
     func testARetryOfAnUnconfirmedMessageKeepsTheRepliesFromTheFirstPress() throws {

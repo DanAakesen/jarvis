@@ -94,6 +94,8 @@ public struct VoiceTypedInput: Equatable, Sendable {
     /// Typing is offered only after the relay announced it on this connection, so an older relay never shows it.
     public var isAvailable: Bool { maxChars != nil }
     public var isSending: Bool { pending != nil }
+    /// The one message waiting for its receipt. A receipt for any other id is not an answer to it.
+    public var pendingMessageID: String? { pending?.submission.clientMessageID }
 
     /// Starts one Send. Returns nil, keeping the draft, when nothing may go out; the notice says why.
     /// The same text as an unconfirmed message on this connection reuses its id, and with it the replies that
@@ -170,7 +172,8 @@ public struct VoiceTypedInput: Equatable, Sendable {
             }
             if let index = unconfirmed.firstIndex(where: { $0.submission.clientMessageID == id }) {
                 let sent = unconfirmed.remove(at: index)
-                return settle(sent, status)
+                // A refusal of an earlier message must not speak for the one now waiting.
+                return settle(sent, status, showsRefusal: pending == nil)
             }
         case .replyUnavailable(let messageID, _):
             // Only the message this call accepted; anything else is another session's and stays silent.
@@ -183,18 +186,22 @@ public struct VoiceTypedInput: Equatable, Sendable {
         return .ignored
     }
 
-    private mutating func settle(_ sent: Sent, _ status: VoiceTypedInputReceiptStatus) -> ReceiptOutcome {
+    private mutating func settle(
+        _ sent: Sent,
+        _ status: VoiceTypedInputReceiptStatus,
+        showsRefusal: Bool = true
+    ) -> ReceiptOutcome {
         switch status {
         case .accepted(let messageID):
             acceptedMessageID = messageID
             // Only this text is settled; any other uncertain message keeps its warning.
             droppedTexts.removeAll { $0 == sent.submission.text }
             if warnedText == sent.submission.text { warnedText = nil }
-            if notice == .unconfirmed || notice == .confirming || notice == .mayBeSent { notice = nil }
+            if notice == .unconfirmed || notice == .mayBeSent || (notice == .confirming && pending == nil) { notice = nil }
             if interruptsResponse { silencedResponseIDs.formUnion(sent.earlierResponseIDs) }
             return .accepted(text: sent.submission.text)
         case .rejected(let reason):
-            notice = .rejected(reason)
+            if showsRefusal { notice = .rejected(reason) }
             return .rejected
         }
     }
@@ -240,7 +247,11 @@ public struct VoiceTypedInput: Equatable, Sendable {
         acceptedMessageID = nil
         seenResponseIDs = RecentIDs()
         silencedResponseIDs = RecentIDs()
-        if notice == .confirming || notice == .unanswered { notice = nil }
+        // Refusals and waits belong to the connection that gave them; an unknown delivery above stays.
+        switch notice {
+        case .confirming, .unanswered, .rejected(.busy), .rejected(.notReady): notice = nil
+        default: break
+        }
     }
 
     /// A new call starts clean; nothing from an earlier call carries over.

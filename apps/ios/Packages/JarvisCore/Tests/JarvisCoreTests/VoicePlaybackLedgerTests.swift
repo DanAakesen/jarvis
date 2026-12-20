@@ -112,6 +112,102 @@ final class VoicePlaybackLedgerTests: XCTestCase {
         XCTAssertEqual(machine.state, .listening)
     }
 
+    // MARK: Interrupting an answer the relay already finished (Dec 20 2026, build 254)
+
+    /// The relay sends a counting answer faster than it plays, so response.done arrives with seconds still queued.
+    /// Dan then speaks over it and the relay cancels that response. The screen no longer has it active, so the
+    /// cancel must retire its queued audio by id instead of being ignored.
+    func testCancellingAFinishedResponseStillSilencesItsQueuedAudio() {
+        var machine = VoiceSessionStateMachine()
+        var ledger = VoicePlaybackLedger()
+        for event in [VoiceSessionEvent.start, .connected, .sessionReady] { machine.apply(event) }
+
+        machine.apply(.responseCreated(id: "count"))
+        machine.apply(.audioDelta(responseID: "count"))
+        let first = ledger.bufferScheduled(responseID: "count")
+        let last = ledger.bufferScheduled(responseID: "count")
+        machine.apply(.responseFinished(responseID: "count"))
+        XCTAssertNil(ledger.responseFinished(responseID: "count"))
+        XCTAssertEqual(machine.state, .speaking)
+
+        // Nothing is active any more, yet the cancel for "count" must still act on the player.
+        let plan = VoiceCancelledPlayback.plan(cancelled: "count", active: nil)
+        XCTAssertEqual(plan.retiredResponseIDs, ["count"])
+        XCTAssertFalse(plan.clearsActiveResponse)
+        machine.apply(.responseCancelled(responseID: "count"))
+        let retirement = ledger.retire(responseIDs: plan.retiredResponseIDs)
+        XCTAssertTrue(retirement.removedAudio)
+        XCTAssertEqual(retirement.receipts, [.init(responseID: "count", audible: true)])
+        XCTAssertFalse(ledger.isPlayingSpeech)
+        for receipt in retirement.receipts { machine.apply(.playbackFinished(responseID: receipt.responseID)) }
+        machine.apply(.activity(.listening))
+        XCTAssertEqual(machine.state, .listening)
+
+        // Late packets for the cancelled response are refused, and old buffer callbacks report nothing.
+        machine.apply(.audioDelta(responseID: "count"))
+        XCTAssertEqual(machine.state, .listening)
+        XCTAssertEqual(ledger.bufferPlayed(first), [])
+        XCTAssertEqual(ledger.bufferPlayed(last), [])
+    }
+
+    /// The relay cancels the finished "count" when Dan speaks, after a new answer has already started. Only the
+    /// cancelled reply goes silent; the new one keeps its audio and its session state, and a cancel that arrives
+    /// again or after the audio played out changes nothing.
+    func testCancellingAFinishedResponseLeavesANewerAnswerPlaying() {
+        var machine = VoiceSessionStateMachine()
+        var ledger = VoicePlaybackLedger()
+        for event in [VoiceSessionEvent.start, .connected, .sessionReady] { machine.apply(event) }
+
+        machine.apply(.responseCreated(id: "count"))
+        machine.apply(.audioDelta(responseID: "count"))
+        ledger.bufferScheduled(responseID: "count")
+        machine.apply(.responseFinished(responseID: "count"))
+        XCTAssertNil(ledger.responseFinished(responseID: "count"))
+        machine.apply(.responseCreated(id: "answer"))
+        machine.apply(.audioDelta(responseID: "answer"))
+        let answer = ledger.bufferScheduled(responseID: "answer")
+        XCTAssertNil(ledger.responseFinished(responseID: "answer"))
+
+        XCTAssertEqual(VoiceCancelledPlayback.plan(cancelled: "count", active: "answer").retiredResponseIDs, ["count"])
+        machine.apply(.responseCancelled(responseID: "count"))
+        let retirement = ledger.retire(responseIDs: ["count"])
+        XCTAssertEqual(retirement.keptSequences, [answer])
+        for receipt in retirement.receipts { machine.apply(.playbackFinished(responseID: receipt.responseID)) }
+        XCTAssertEqual(machine.state, .speaking)
+
+        // The same cancel again, or one for audio that already played out, retires nothing.
+        XCTAssertFalse(ledger.retire(responseIDs: ["count"]).removedAudio)
+        XCTAssertEqual(ledger.bufferPlayed(answer), [.init(responseID: "answer", audible: true)])
+    }
+
+    /// The provider cancels only the active reply "b" while the finished reply "a" is still queued ahead of it. The
+    /// screen has no active reply afterwards, yet "a" keeps playing; a fresh interruption then cancels each reply
+    /// the relay still sees queued, by its own id.
+    func testCancellingOnlyTheActiveResponseKeepsAnEarlierQueuedReplyUntilItIsCancelledToo() {
+        var ledger = VoicePlaybackLedger()
+        let a = ledger.bufferScheduled(responseID: "a")
+        XCTAssertNil(ledger.responseFinished(responseID: "a"))
+        ledger.bufferScheduled(responseID: "b")
+
+        let plan = VoiceCancelledPlayback.plan(cancelled: "b", active: "b")
+        XCTAssertEqual(plan.retiredResponseIDs, ["b"])
+        XCTAssertTrue(plan.clearsActiveResponse)
+        let providerCancel = ledger.retire(responseIDs: plan.retiredResponseIDs)
+        XCTAssertEqual(providerCancel.receipts, [.init(responseID: "b", audible: true)])
+        XCTAssertEqual(providerCancel.keptSequences, [a])
+        XCTAssertTrue(ledger.isPlayingSpeech)
+
+        // A new interruption cancels both replies; each cancel takes out only its own audio.
+        let newer = ledger.bufferScheduled(responseID: "b")
+        let first = ledger.retire(responseIDs: VoiceCancelledPlayback.plan(cancelled: "a", active: nil).retiredResponseIDs)
+        XCTAssertEqual(first.receipts, [.init(responseID: "a", audible: true)])
+        XCTAssertEqual(first.keptSequences, [newer], "The newer b audio is still queued until its own cancel")
+        let second = ledger.retire(responseIDs: VoiceCancelledPlayback.plan(cancelled: "b", active: nil).retiredResponseIDs)
+        XCTAssertEqual(second.receipts, [.init(responseID: "b", audible: true)])
+        XCTAssertEqual(second.keptSequences, [])
+        XCTAssertFalse(ledger.isPlayingSpeech)
+    }
+
     // MARK: Retiring one response (#2498)
 
     func testRetiringAnOldResponseLeavesTheNewAnswerPlayingEvenWhenItAlreadyFinished() {

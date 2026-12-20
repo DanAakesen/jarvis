@@ -1,5 +1,22 @@
 import Foundation
 
+/// What the player does when the relay or the provider cancels a response.
+///
+/// The relay sends audio faster than it plays, so `response.done` usually arrives while seconds of the answer are
+/// still queued, and the screen no longer has an active response by then. A cancel names one response and takes
+/// only that response's queued audio out, whether or not it is the active one: another reply that is still queued
+/// keeps playing, and a fresh interruption cancels each queued reply by its own id.
+public struct VoiceCancelledPlayback: Equatable, Sendable {
+    /// The only response whose queued audio goes.
+    public let retiredResponseIDs: Set<String>
+    /// Whether the cancelled response was the one being generated, so the screen has no active response any more.
+    public let clearsActiveResponse: Bool
+
+    public static func plan(cancelled responseID: String, active activeResponseID: String?) -> VoiceCancelledPlayback {
+        VoiceCancelledPlayback(retiredResponseIDs: [responseID], clearsActiveResponse: activeResponseID == responseID)
+    }
+}
+
 /// What the audio engine still owes the voice session: one receipt per response, once its audio has stopped.
 ///
 /// The engine owns the player and its buffers; this owns the counting, so the rule is testable without audio.

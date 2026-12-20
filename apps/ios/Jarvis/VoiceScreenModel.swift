@@ -1015,7 +1015,6 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
     }
 
     private func typedMessageAccepted(_ text: String) {
-        typedReceiptTask?.cancel()
         if typedDraft.text.trimmingCharacters(in: .whitespacesAndNewlines) == text {
             _ = typedDraft.consume()
         }
@@ -1074,9 +1073,11 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
     private func receive(_ message: VoiceServerMessage) {
         switch typedInput.receive(message) {
         case .accepted(let text): typedMessageAccepted(text)
-        case .rejected: typedReceiptTask?.cancel()
-        case .ignored: break
+        case .rejected, .ignored: break
         }
+        // The timeout ends only when the message it waits for was answered. A late receipt for an earlier
+        // message leaves the pending one, and its timeout, alone.
+        if !typedInput.isSending { typedReceiptTask?.cancel() }
         if typedInput.isAvailable { typedOffered = true }
         switch message {
         case .inputTextReady, .inputTextReceipt, .replyUnavailable:
@@ -1138,10 +1139,10 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
             if activeResponseID == responseID { activeResponseID = nil }
         case .responseCancelled(let responseID):
             captions.receive(message)
-            if activeResponseID == responseID {
-                audio.stopPlayback()
-                activeResponseID = nil
-            }
+            // response.done usually arrives while the answer is still queued, so no active response matches here.
+            let cancellation = VoiceCancelledPlayback.plan(cancelled: responseID, active: activeResponseID)
+            audio.retirePlayback(responseIDs: cancellation.retiredResponseIDs)
+            if cancellation.clearsActiveResponse { activeResponseID = nil }
         case .visualContext:
             // The caption path is a working fallback, not a failure.
             break
