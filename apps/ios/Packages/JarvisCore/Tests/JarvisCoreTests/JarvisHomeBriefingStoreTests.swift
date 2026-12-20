@@ -424,10 +424,16 @@ final class JarvisHomeBriefingStoreTests: XCTestCase {
         XCTAssertEqual(store.phase, .ready, "the old message is still true and is shown with the issue line")
         XCTAssertEqual(store.failure, .error)
         await settle { sleeper.waits.count == 3 }
-        XCTAssertEqual(sleeper.waits[2], 20, accuracy: 0.001, "the expiry timer was re-armed for the message")
+        // The expiry and Retry timers run in separate tasks and can register in either order.
+        let waits = sleeper.waits
+        XCTAssertEqual(waits.count, 3)
+        guard let expiry = waits.indices.dropFirst().first(where: { abs(waits[$0] - 20) <= 0.001 }) else {
+            return XCTFail("Expected the message expiry timer after 20 seconds, got \(waits)")
+        }
+        XCTAssertTrue(waits.contains { abs($0 - 120.005) <= 0.001 }, "Retry stays held for the full wait")
 
         clock.advance(21)
-        sleeper.fire(2)
+        sleeper.fire(expiry)
         await settle { store.items.isEmpty }
         XCTAssertEqual(store.phase, .unconfirmed, "nothing is left that the earlier failure could be about")
         XCTAssertEqual(store.failure, .error, "the failure itself is kept")
