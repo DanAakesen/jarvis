@@ -4,6 +4,7 @@ import {
   type PiConversationRow, type PiProactiveMessageContext, type PiProactiveMessageFeedback, type PiStore, type PiStoredTurn, type PiTurnKind,
 } from '../pi/store.js';
 import { databaseReadRequest } from './wake-retry.js';
+import { messageVoteApplySql, writeMessageVoteSql } from './proactive-message-vote.js';
 
 async function query<T>(request: sql.Request, statement: string, signal: AbortSignal): Promise<sql.IResult<T>> {
   signal.throwIfAborted();
@@ -225,20 +226,30 @@ export function createPiStore(pool: sql.ConnectionPool): PiStore {
       const result = await query<{ changed: number }>(pool.request()
         .input('owner', sql.UniqueIdentifier, owner)
         .input('message', sql.BigInt, BigInt(messageId))
-        .input('feedback', sql.NVarChar(128), JSON.stringify({ rating, at: at.toISOString() }))
+        .input('messageRating', sql.NVarChar(8), rating)
         .input('outreachRating', sql.NVarChar(8), rating === 'useful' ? 'up' : 'down')
         .input('at', sql.DateTime2, at),
-      `UPDATE message SET metadata = JSON_MODIFY(COALESCE(message.metadata, N'{}'), '$.piFeedback', JSON_QUERY(@feedback))
-        FROM dbo.messages AS message
-        WHERE message.id = @message AND EXISTS (
-          SELECT 1 FROM dbo.pi_message AS receipt
-          WHERE receipt.owner_object_id = @owner AND receipt.message_id = message.id
-            AND receipt.session_id = message.jarvis_session_id AND receipt.message_text IS NOT NULL
+      // One transaction, Outreach row first (the order `rate` uses), so a concurrent vote from either device waits and
+      // both stores end on the same vote. The same rating keeps the Outreach note and time; a changed one drops the note.
+      `SET XACT_ABORT ON;
+        BEGIN TRANSACTION;
+        DECLARE @voteAt datetime2(7) = @at;
+        DECLARE @stamp TABLE (rated_at datetime2(7));
+        UPDATE outreach SET
+          rated_at = CASE WHEN outreach.rating = @outreachRating THEN COALESCE(outreach.rated_at, @at) ELSE @at END,
+          rating_note = CASE WHEN outreach.rating = @outreachRating THEN outreach.rating_note ELSE NULL END,
+          rating = @outreachRating
+        OUTPUT inserted.rated_at INTO @stamp
+        FROM dbo.proactive_outreach AS outreach
+        WHERE outreach.owner_object_id = @owner AND outreach.message_id = @message AND EXISTS (
+          SELECT 1 FROM dbo.messages AS message
+          INNER JOIN dbo.pi_message AS receipt ON receipt.message_id = message.id AND receipt.session_id = message.jarvis_session_id
+          WHERE message.id = @message AND receipt.owner_object_id = @owner AND receipt.message_text IS NOT NULL
         );
+        SET @voteAt = COALESCE((SELECT MAX(rated_at) FROM @stamp), @at);
+        ${writeMessageVoteSql}
         DECLARE @changed int = @@ROWCOUNT;
-        IF @changed = 1
-          UPDATE dbo.proactive_outreach SET rating = @outreachRating, rated_at = @at
-          WHERE owner_object_id = @owner AND message_id = @message;
+        COMMIT TRANSACTION;
         SELECT @changed AS changed;`, signal);
       return result.recordset[0]?.changed === 1;
     },
@@ -271,10 +282,7 @@ export function createPiStore(pool: sql.ConnectionPool): PiStore {
       `SELECT TOP (1) CONVERT(varchar(19), receipt.message_id) AS messageId, receipt.message_text AS text, feedback.rating
         FROM dbo.pi_message AS receipt
         INNER JOIN dbo.messages AS message ON message.id = receipt.message_id AND message.jarvis_session_id = receipt.session_id
-        CROSS APPLY (VALUES (
-          JSON_VALUE(message.metadata, '$.piFeedback.rating'),
-          TRY_CONVERT(datetime2(7), JSON_VALUE(message.metadata, '$.piFeedback.at'), 127)
-        )) AS feedback(rating, rated_at)
+        ${messageVoteApplySql}
         WHERE receipt.owner_object_id = @owner AND receipt.message_text IS NOT NULL
           AND feedback.rated_at IS NOT NULL AND feedback.rating IN (N'useful', N'wrong')
         ORDER BY feedback.rated_at DESC, receipt.id DESC;`, signal);

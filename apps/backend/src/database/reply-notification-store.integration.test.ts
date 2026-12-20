@@ -12,6 +12,7 @@ import { createPiActionReceiptStore } from './pi-action-receipts.js';
 import { sqlBriefingStore } from './home-briefing-store.js';
 import { sqlMailStore } from '../google/mail-store.js';
 import { createPiStore } from './pi-store.js';
+import { createProactiveOutreachStore } from './proactive-outreach-store.js';
 import { describePiActionReceiptContract, type PiActionReceiptConversations } from './pi-action-receipt-contract.testkit.js';
 
 const configuration = loadDatabaseConfig();
@@ -212,6 +213,136 @@ describe('durable reply notification store', () => {
       .query<{ body: string; message_id: string; rating: string }>(
         `SELECT body, CONVERT(varchar(19), message_id) AS message_id, rating FROM dbo.proactive_outreach WHERE id = @id;`)).recordset[0];
     expect(row).toEqual({ body: text, message_id: stored.message.id, rating: 'down' });
+  });
+
+  it('keeps one shared vote for a message-linked outreach row across the chat thumb and the outreach rating', async () => {
+    const owner = randomUUID();
+    const stranger = randomUUID();
+    const signal = new AbortController().signal;
+    const conversations = createConversationStore(pool);
+    const session = await conversations.createSession({ channel: 'chat', language: 'en', ownerObjectId: owner });
+    const at = new Date();
+    const store = (text: string, history: boolean) => conversations.addProactiveMessage!({
+      sessionId: session.id, text, model: 'pi', language: 'en', ownerObjectId: owner, runId: randomUUID(),
+      textHash: randomBytes(32).toString('hex'), evidence: [], followUpIds: [], at, dayStart: new Date(at.getTime() - 86_400_000), maxMessages: 100,
+      ...(history ? { outreachHistory: { tier: 'medium' as const, title: 'Synthetic', why: 'Sent by PI', category: 'status' as const, eventIds: [] } } : {}),
+    });
+    const linked = await store('Linked alert.', true);
+    const plain = await store('Alert without an outreach row.', false);
+    if (linked.status !== 'stored' || plain.status !== 'stored' || !linked.outreachId) throw new Error('messages were not stored');
+    const outreach = createProactiveOutreachStore(pool, owner);
+    const piStore = createPiStore(pool);
+    const state = async () => (await pool.request().input('id', sql.UniqueIdentifier, linked.outreachId)
+      .input('linked', sql.BigInt, BigInt(linked.message.id)).input('plain', sql.BigInt, BigInt(plain.message.id))
+      .query<{ rating: string | null; note: string | null; ratedAt: Date | null; voted: string | null; votedAt: string | null; plainVote: string | null }>(
+        `SELECT o.rating, o.rating_note AS note, o.rated_at AS ratedAt,
+          JSON_VALUE(m.metadata, '$.piFeedback.rating') AS voted, JSON_VALUE(m.metadata, '$.piFeedback.at') AS votedAt,
+          (SELECT JSON_VALUE(metadata, '$.piFeedback.rating') FROM dbo.messages WHERE id = @plain) AS plainVote
+        FROM dbo.proactive_outreach AS o INNER JOIN dbo.messages AS m ON m.id = o.message_id WHERE o.id = @id;`)).recordset[0]!;
+
+    // A rating saved on the Outreach row before the vote reached the message (17 live rows look like this).
+    const historical = new Date(Date.now() - 2 * 86_400_000);
+    await pool.request().input('id', sql.UniqueIdentifier, linked.outreachId).input('at', sql.DateTime2, historical)
+      .query(`UPDATE dbo.proactive_outreach SET rating = N'up', rating_note = N'kept', rated_at = @at WHERE id = @id;`);
+    expect(await piStore.latestProactiveMessageFeedback(owner, signal)).toMatchObject({ messageId: linked.message.id, rating: 'useful' });
+
+    // The same vote keeps the note and the time and gives the message the Outreach time.
+    expect(await piStore.recordProactiveMessageFeedback(owner, linked.message.id, 'useful', new Date(), signal)).toBe(true);
+    const same = await state();
+    expect(same).toMatchObject({ rating: 'up', note: 'kept', voted: 'useful' });
+    expect(same.ratedAt?.getTime()).toBe(historical.getTime());
+    const sameVotedAt = same.votedAt;
+    expect(await piStore.recordProactiveMessageFeedback(owner, linked.message.id, 'useful', new Date(), signal)).toBe(true);
+    expect(await state()).toEqual(same);
+
+    // An opposite vote drops the note on both sides and restamps once.
+    expect(await piStore.recordProactiveMessageFeedback(owner, linked.message.id, 'wrong', new Date(), signal)).toBe(true);
+    const flipped = await state();
+    expect(flipped).toMatchObject({ rating: 'down', note: null, voted: 'wrong', plainVote: null });
+    expect(flipped.ratedAt!.getTime()).toBeGreaterThan(historical.getTime());
+    expect(flipped.votedAt).not.toBe(sameVotedAt);
+
+    // The Outreach rating reaches the message: a flip, a note edit and a cleared note, with a retry changing nothing.
+    const rate = (rating: 'up' | 'down', note: string | null) => outreach.rate(linked.outreachId!, rating, note);
+    expect(await rate('up', 'again')).toMatchObject({ rating: 'up', ratingNote: 'again', messageId: linked.message.id });
+    const up = await state();
+    expect(up).toMatchObject({ rating: 'up', note: 'again', voted: 'useful' });
+    await rate('up', 'again');
+    expect(await state()).toEqual(up);
+    await rate('up', 'edited');
+    const edited = await state();
+    expect(edited).toMatchObject({ note: 'edited', voted: 'useful', votedAt: up.votedAt });
+    expect(edited.ratedAt!.getTime()).toBe(up.ratedAt!.getTime());
+    await rate('up', null);
+    expect(await state()).toMatchObject({ note: null, voted: 'useful', votedAt: up.votedAt, ratedAt: up.ratedAt });
+    await rate('down', 'no');
+    const switched = await state();
+    expect(switched).toMatchObject({ rating: 'down', note: 'no', voted: 'wrong' });
+    expect(switched.ratedAt!.getTime()).toBeGreaterThan(up.ratedAt!.getTime());
+    expect(await piStore.latestProactiveMessageFeedback(owner, signal)).toMatchObject({ messageId: linked.message.id, rating: 'wrong' });
+
+    // Another owner and a message without an outreach row stay out of it.
+    expect(await piStore.recordProactiveMessageFeedback(stranger, linked.message.id, 'useful', new Date(), signal)).toBe(false);
+    expect(await createProactiveOutreachStore(pool, stranger).rate(linked.outreachId!, 'up', null)).toBeUndefined();
+    expect(await piStore.recordProactiveMessageFeedback(owner, plain.message.id, 'useful', new Date(), signal)).toBe(true);
+    expect(await state()).toMatchObject({ rating: 'down', note: 'no', voted: 'wrong', plainVote: 'useful' });
+  });
+
+  it('orders the latest feedback by the vote time, so a note edit never promotes an older vote', async () => {
+    const owner = randomUUID();
+    const signal = new AbortController().signal;
+    const conversations = createConversationStore(pool);
+    const session = await conversations.createSession({ channel: 'chat', language: 'en', ownerObjectId: owner });
+    const at = new Date();
+    const store = (text: string) => conversations.addProactiveMessage!({
+      sessionId: session.id, text, model: 'pi', language: 'en', ownerObjectId: owner, runId: randomUUID(),
+      textHash: randomBytes(32).toString('hex'), evidence: [], followUpIds: [], at, dayStart: new Date(at.getTime() - 86_400_000), maxMessages: 100,
+      outreachHistory: { tier: 'medium', title: 'Synthetic', why: 'Sent by PI', category: 'status', eventIds: [] },
+    });
+    const older = await store('Older alert.');
+    const newer = await store('Newer alert.');
+    if (older.status !== 'stored' || newer.status !== 'stored' || !older.outreachId || !newer.outreachId) throw new Error('messages were not stored');
+    const outreach = createProactiveOutreachStore(pool, owner);
+    const piStore = createPiStore(pool);
+    const first = new Date(Date.now() - 3 * 86_400_000);
+    const second = new Date(Date.now() - 2 * 86_400_000);
+    const seed = (id: string | undefined, rating: string, when: Date) => pool.request()
+      .input('id', sql.UniqueIdentifier, id).input('rating', sql.NVarChar(8), rating).input('at', sql.DateTime2, when)
+      .query(`UPDATE dbo.proactive_outreach SET rating = @rating, rating_note = N'seed', rated_at = @at WHERE id = @id;`);
+    await seed(older.outreachId, 'up', first);
+    await seed(newer.outreachId, 'down', second);
+    const read = async (id: string) => (await pool.request().input('id', sql.UniqueIdentifier, id).query<{ rated: Date | null }>(
+      `SELECT rated_at AS rated FROM dbo.proactive_outreach WHERE id = @id;`)).recordset[0]!.rated?.getTime();
+    const chatVote = async (messageId: string) => (await pool.request().input('id', sql.BigInt, BigInt(messageId)).query<{ rating: string | null; at: string | null }>(
+      `SELECT JSON_VALUE(metadata, '$.piFeedback.rating') AS rating, JSON_VALUE(metadata, '$.piFeedback.at') AS at FROM dbo.messages WHERE id = @id;`)).recordset[0]!;
+    const latest = () => piStore.latestProactiveMessageFeedback(owner, signal);
+    expect(await latest()).toMatchObject({ messageId: newer.message.id, rating: 'wrong' });
+
+    // Adding, editing and clearing a note on the older vote keeps its exact time, on the row and on its chat message.
+    for (const note of ['added', 'edited', null]) {
+      expect(await outreach.rate(older.outreachId, 'up', note)).toMatchObject({ rating: 'up', ratingNote: note, ratedAt: first.toISOString() });
+      expect(await read(older.outreachId)).toBe(first.getTime());
+      expect(await latest()).toMatchObject({ messageId: newer.message.id, rating: 'wrong' });
+    }
+    const olderChat = await chatVote(older.message.id);
+    expect(olderChat.rating).toBe('useful');
+    expect(Date.parse(`${olderChat.at!.slice(0, 23)}Z`)).toBe(first.getTime());
+    expect(await piStore.recordProactiveMessageFeedback(owner, older.message.id, 'useful', new Date(), signal)).toBe(true);
+    expect(await read(older.outreachId)).toBe(first.getTime());
+    expect(await latest()).toMatchObject({ messageId: newer.message.id, rating: 'wrong' });
+
+    // A real switch is the newest vote, in both stores and in the learning read.
+    expect(await outreach.rate(older.outreachId, 'down', null)).toMatchObject({ rating: 'down', ratingNote: null });
+    expect(await read(older.outreachId)).toBeGreaterThan(second.getTime());
+    expect(await chatVote(older.message.id)).toMatchObject({ rating: 'wrong' });
+    expect(await latest()).toMatchObject({ messageId: older.message.id, rating: 'wrong' });
+    expect(await read(newer.outreachId)).toBe(second.getTime());
+
+    // A vote with no saved date gets one; a note on it later does not move it.
+    await pool.request().input('id', sql.UniqueIdentifier, newer.outreachId).query(`UPDATE dbo.proactive_outreach SET rated_at = NULL WHERE id = @id;`);
+    const repaired = await outreach.rate(newer.outreachId, 'down', 'dated');
+    expect(repaired?.ratedAt).toEqual(expect.any(String));
+    expect(await outreach.rate(newer.outreachId, 'down', 'dated again')).toMatchObject({ ratedAt: repaired!.ratedAt });
   });
 
   it('recovers a confirmed action receipt after service reconstruction and claims one stable run group', async () => {

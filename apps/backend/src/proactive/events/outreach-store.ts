@@ -7,8 +7,12 @@ export interface OutreachStore {
   get(id: string): Promise<OutreachRecord | undefined>;
   recent(limit: number, since: Date): Promise<OutreachRecord[]>;
   rate(id: string, rating: OutreachRating, note: string | null): Promise<OutreachRecord | undefined>;
-  /** The Proactive page rates the linked finding; keep the outreach rating in step. */
+  /**
+   * The Proactive page rates the linked finding; keep the outreach rating in step. The same rating keeps the note and
+   * `ratedAt`; a different one drops the note, which belonged to the opposite rating. True when an outreach is linked.
+   */
   rateByItem(itemId: string, rating: OutreachRating): Promise<boolean>;
+  getByItem(itemId: string): Promise<OutreachRecord | undefined>;
   pushesSince(since: Date): Promise<number>;
 }
 
@@ -45,19 +49,27 @@ export function createMemoryOutreachStore(nowClock: () => Date = () => new Date(
     async rate(id, rating, note) {
       const row = rows.get(id);
       if (!row) return undefined;
-      if (row.rating === rating && row.ratingNote === note) return view(row);
+      // The time belongs to the vote: a note added, edited or cleared on the same rating keeps it.
+      row.ratedAt = row.rating === rating ? row.ratedAt ?? nowClock().toISOString() : nowClock().toISOString();
       row.rating = rating;
       row.ratingNote = note;
-      row.ratedAt = nowClock().toISOString();
       return view(row);
     },
     async rateByItem(itemId, rating) {
       const row = [...rows.values()].find((candidate) => candidate.itemId === itemId);
       if (!row) return false;
-      if (row.rating === rating) return true;
+      if (row.rating === rating) {
+        row.ratedAt ??= nowClock().toISOString();
+        return true;
+      }
       row.rating = rating;
+      row.ratingNote = null;
       row.ratedAt = nowClock().toISOString();
       return true;
+    },
+    async getByItem(itemId) {
+      const row = [...rows.values()].find((candidate) => candidate.itemId === itemId);
+      return row ? view(row) : undefined;
     },
     async pushesSince(since) {
       return [...rows.values()].filter((row) => row.pushedAtDate !== null && row.pushedAtDate >= since).length;

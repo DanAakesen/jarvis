@@ -1,4 +1,5 @@
 import { proactiveSettingsFromRow } from '../../database/proactive-store.js';
+import { randomUUID } from 'node:crypto';
 import Fastify from 'fastify';
 import { describe, expect, it, vi } from 'vitest';
 import { createProactiveScheduler } from '../scheduler.js';
@@ -263,6 +264,149 @@ describe('outreach thumbs', () => {
     expect(response.statusCode).toBe(200);
     expect((await outreach.get(record.id))?.rating).toBe('up');
     await app.close();
+  });
+
+  describe('linked finding and outreach stay in step', () => {
+    const rateOutreach = (app: Awaited<ReturnType<typeof build>>['app'], id: string, payload: Record<string, unknown>) =>
+      app.inject({ method: 'POST', url: `/proactive/outreach/${id}/feedback`, payload });
+    const rateItem = (app: Awaited<ReturnType<typeof build>>['app'], id: string, action: string) =>
+      app.inject({ method: 'POST', url: `/proactive/items/${id}/feedback`, payload: { action } });
+
+    it('repairs a failed finding write on an identical outreach retry, and says the first attempt failed', async () => {
+      const { app, store, outreach, item, record } = await build();
+      vi.spyOn(store.items, 'applyFeedback').mockRejectedValueOnce(new Error('database unavailable'));
+      const failed = await rateOutreach(app, record.id, { rating: 'down', note: 'noisy' });
+      expect(failed.statusCode).toBe(503);
+      expect(failed.json()).toEqual({ error: 'linked_feedback_unavailable' });
+      expect(await outreach.get(record.id)).toMatchObject({ rating: 'down', ratingNote: 'noisy' });
+      expect((await store.items.get(item.id))?.feedback).toBeNull();
+      const savedAt = (await outreach.get(record.id))?.ratedAt;
+      const retry = await rateOutreach(app, record.id, { rating: 'down', note: 'noisy' });
+      expect(retry.statusCode).toBe(200);
+      expect(retry.json().ratedAt).toBe(savedAt);
+      expect((await store.items.get(item.id))?.feedback).toBe('wrong');
+      await app.close();
+    });
+
+    it('repairs a finding that disagreed with a rating saved earlier, and keeps its state', async () => {
+      const { app, store, outreach, item, record } = await build();
+      await store.items.applyFeedback(item.id, 'dismiss');
+      await outreach.rate(record.id, 'up', 'kept');
+      expect((await store.items.get(item.id))?.feedback).toBeNull();
+      expect((await rateOutreach(app, record.id, { rating: 'up', note: 'kept' })).statusCode).toBe(200);
+      expect(await store.items.get(item.id)).toMatchObject({ feedback: 'useful', state: 'dismissed' });
+      await app.close();
+    });
+
+    it('repairs the outreach on an identical finding retry after its first write failed', async () => {
+      const { app, outreach, item, record } = await build();
+      vi.spyOn(outreach, 'rateByItem').mockRejectedValueOnce(new Error('database unavailable'));
+      expect((await rateItem(app, item.id, 'useful')).statusCode).toBe(503);
+      expect((await outreach.get(record.id))?.rating).toBeNull();
+      expect((await rateItem(app, item.id, 'useful')).statusCode).toBe(200);
+      expect((await outreach.get(record.id))?.rating).toBe('up');
+      await app.close();
+    });
+
+    it('drops the opposite rating\'s note and stamps a changed finding vote, but leaves an identical one alone', async () => {
+      vi.useFakeTimers({ toFake: ['Date'] });
+      try {
+        vi.setSystemTime(new Date('2026-11-15T03:00:00.000Z'));
+        const { app, outreach, item, record } = await build();
+        await rateOutreach(app, record.id, { rating: 'down', note: 'too noisy' });
+        vi.setSystemTime(new Date('2026-11-15T04:00:00.000Z'));
+        expect((await rateItem(app, item.id, 'wrong')).statusCode).toBe(200);
+        expect(await outreach.get(record.id)).toMatchObject({ rating: 'down', ratingNote: 'too noisy', ratedAt: '2026-11-15T03:00:00.000Z' });
+        vi.setSystemTime(new Date('2026-11-15T05:00:00.000Z'));
+        expect((await rateItem(app, item.id, 'useful')).statusCode).toBe(200);
+        expect(await outreach.get(record.id)).toMatchObject({ rating: 'up', ratingNote: null, ratedAt: '2026-11-15T05:00:00.000Z' });
+        await app.close();
+      } finally { vi.useRealTimers(); }
+    });
+
+    it('applies explicit note edits and clears, and a new note on the same rating is a change', async () => {
+      const { app, outreach, record } = await build();
+      await rateOutreach(app, record.id, { rating: 'up', note: 'first' });
+      expect((await rateOutreach(app, record.id, { rating: 'up', note: 'second' })).json()).toMatchObject({ rating: 'up', ratingNote: 'second' });
+      expect((await rateOutreach(app, record.id, { rating: 'up' })).json()).toMatchObject({ rating: 'up', ratingNote: null });
+      expect((await outreach.get(record.id))?.ratingNote).toBeNull();
+      await app.close();
+    });
+
+    it('keeps the vote time through a note added, edited or cleared, and restamps only a real switch', async () => {
+      let clock = new Date('2026-11-15T03:00:00.000Z');
+      const store = createMemoryOutreachStore(() => clock);
+      const decision = { eventIds: ['e1'], tier: 'medium' as const, title: 'Deploy failed', body: 'Main is red.', why: 'blocks', category: 'status' as const };
+      const created = await store.create({ decision, batchId: randomUUID(), itemId: randomUUID() }, clock);
+      const at = (hour: number) => { clock = new Date(`2026-11-15T0${hour}:00:00.000Z`); };
+      expect(await store.rate(created.id, 'up', null)).toMatchObject({ rating: 'up', ratingNote: null, ratedAt: '2026-11-15T03:00:00.000Z' });
+      at(4);
+      expect(await store.rate(created.id, 'up', 'first')).toMatchObject({ ratingNote: 'first', ratedAt: '2026-11-15T03:00:00.000Z' });
+      at(5);
+      expect(await store.rate(created.id, 'up', 'second')).toMatchObject({ ratingNote: 'second', ratedAt: '2026-11-15T03:00:00.000Z' });
+      at(6);
+      expect(await store.rate(created.id, 'up', null)).toMatchObject({ ratingNote: null, ratedAt: '2026-11-15T03:00:00.000Z' });
+      at(7);
+      expect(await store.rate(created.id, 'down', 'noisy')).toMatchObject({ rating: 'down', ratingNote: 'noisy', ratedAt: '2026-11-15T07:00:00.000Z' });
+      at(8);
+      expect(await store.rate(created.id, 'down', 'noisier')).toMatchObject({ ratingNote: 'noisier', ratedAt: '2026-11-15T07:00:00.000Z' });
+      expect(await store.rateByItem(created.itemId!, 'down')).toBe(true);
+      expect(await store.get(created.id)).toMatchObject({ ratingNote: 'noisier', ratedAt: '2026-11-15T07:00:00.000Z' });
+      at(9);
+      expect(await store.rate(created.id, 'up', 'noisier')).toMatchObject({ rating: 'up', ratedAt: '2026-11-15T09:00:00.000Z' });
+    });
+
+    it('follows the rating that wins when the two clients vote at once', async () => {
+      const { app, store, outreach, item, record } = await build();
+      const real = store.items.applyFeedback.bind(store.items);
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => { release = resolve; });
+      let held = false;
+      vi.spyOn(store.items, 'applyFeedback').mockImplementation(async (...args) => {
+        if (args[1] === 'useful' && !held) { held = true; await gate; }
+        return real(...args);
+      });
+      const first = rateOutreach(app, record.id, { rating: 'up' });
+      await vi.waitFor(() => expect(held).toBe(true));
+      expect((await rateItem(app, item.id, 'wrong')).statusCode).toBe(200);
+      release();
+      expect((await first).statusCode).toBe(200);
+      expect((await outreach.get(record.id))?.rating).toBe('down');
+      expect((await store.items.get(item.id))?.feedback).toBe('wrong');
+      await app.close();
+    });
+
+    it('fails visibly instead of looping when the rating never settles', async () => {
+      const { app, outreach, record } = await build();
+      let reads = 0;
+      vi.spyOn(outreach, 'getByItem').mockImplementation(async () => ({ ...record, rating: reads++ % 2 === 0 ? 'up' : 'down' }));
+      expect((await rateOutreach(app, record.id, { rating: 'up' })).statusCode).toBe(503);
+      expect(reads).toBeLessThanOrEqual(8);
+      await app.close();
+    });
+
+    it('leaves unlinked outreach, a missing finding and the separate Inbox alone', async () => {
+      const { app, store, outreach, item, record } = await build();
+      const inbox = await store.items.upsertFinding({
+        dedupeKey: 'inbox:nudge:2026-11-15', title: 'Reply to Sam', body: 'Waiting', category: 'status', suggestionScope: 'unknown',
+        urgency: 'normal', dueAt: null, evidence: [], runId: null,
+      });
+      const unlinked = await outreach.create({
+        decision: { eventIds: ['u'], tier: 'low', title: 'Digest', body: 'b', why: 'w', category: 'status' }, batchId: 'u', itemId: null,
+      }, NOW);
+      const orphan = await outreach.create({
+        decision: { eventIds: ['o'], tier: 'low', title: 'Gone', body: 'b', why: 'w', category: 'status' }, batchId: 'o',
+        itemId: '33333333-3333-4333-8333-333333333333',
+      }, NOW);
+      expect((await rateOutreach(app, unlinked.id, { rating: 'up' })).statusCode).toBe(200);
+      expect((await rateOutreach(app, orphan.id, { rating: 'down' })).statusCode).toBe(200);
+      expect((await rateItem(app, inbox.id, 'wrong')).statusCode).toBe(200);
+      expect(await store.items.get(inbox.id)).toMatchObject({ feedback: 'wrong' });
+      expect((await outreach.get(record.id))?.rating).toBeNull();
+      expect((await outreach.get(unlinked.id))?.rating).toBe('up');
+      expect((await store.items.get(item.id))?.feedback).toBeNull();
+      await app.close();
+    });
   });
 
   it('lists recent outreach for the owner', async () => {

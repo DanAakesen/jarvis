@@ -21,7 +21,7 @@ import {
 } from './time.js';
 import { nextDigestAt } from './events/digest.js';
 import { classifyWakeQuietDiagnostic } from './quiet-diagnostics.js';
-import { itemFeedback, itemIdPattern as uuidPattern, outreachFeedback } from './feedback.js';
+import { itemFeedback, itemIdPattern as uuidPattern, mirrorOutreachRating, outreachFeedback } from './feedback.js';
 import type { OutreachStore } from './events/outreach-store.js';
 import type { OwnerReminderStore } from './owner-reminder-store.js';
 import { createOwnerReminderHandlers } from './owner-reminders-http.js';
@@ -722,10 +722,17 @@ function registerRoutes<Logger extends FastifyBaseLogger>(
       if (!feedback) return reply.code(400).send({ error: 'invalid_request' });
       const item = await options.store.items.applyFeedback(request.params.id, feedback.action, feedback.snoozeUntil);
       if (!item) return reply.code(404).send({ error: 'not_found' });
-      // The finding of an event outreach carries the thumbs; keep the outreach ledger in step.
+      // The finding of an event outreach carries the thumbs; keep the outreach ledger in step. A failure is reported so
+      // the client retries: the finding write is idempotent and the retry repairs the ledger.
       if (options.outreach && (feedback.action === 'useful' || feedback.action === 'wrong')) {
-        await options.outreach.rateByItem(item.id, feedback.action === 'useful' ? 'up' : 'down')
-          .catch(() => app.log.warn({ reason: 'outreach_rating_failed' }, 'proactive.failed'));
+        try {
+          await options.outreach.rateByItem(item.id, feedback.action === 'useful' ? 'up' : 'down');
+          await mirrorOutreachRating(options.outreach, options.store.items, item.id);
+        } catch {
+          app.log.warn({ reason: 'outreach_rating_failed' }, 'proactive.failed');
+          return reply.code(503).send({ error: 'linked_feedback_unavailable' });
+        }
+        return (await options.store.items.get(item.id)) ?? item;
       }
       return item;
     });
@@ -760,15 +767,16 @@ function registerRoutes<Logger extends FastifyBaseLogger>(
         if (!uuidPattern.test(request.params.id)) return reply.code(404).send({ error: 'not_found' });
         const feedback = outreachFeedback(request.body);
         if (!feedback) return reply.code(400).send({ error: 'invalid_request' });
-        const id = request.params.id.toLowerCase();
-        const existing = await outreach.get(id);
-        if (!existing) return reply.code(404).send({ error: 'not_found' });
-        if (existing.rating === feedback.rating && existing.ratingNote === feedback.note) return existing;
-        const record = await outreach.rate(id, feedback.rating, feedback.note);
+        // Saving is idempotent (same rating and note keep `ratedAt`), so a retry always runs the finding sync below.
+        const record = await outreach.rate(request.params.id.toLowerCase(), feedback.rating, feedback.note);
         if (!record) return reply.code(404).send({ error: 'not_found' });
         if (record.itemId) {
-          await options.store.items.applyFeedback(record.itemId, feedback.rating === 'up' ? 'useful' : 'wrong')
-            .catch(() => app.log.warn({ reason: 'item_rating_failed' }, 'proactive.failed'));
+          try {
+            await mirrorOutreachRating(outreach, options.store.items, record.itemId);
+          } catch {
+            app.log.warn({ reason: 'item_rating_failed' }, 'proactive.failed');
+            return reply.code(503).send({ error: 'linked_feedback_unavailable' });
+          }
         }
         return record;
       });
