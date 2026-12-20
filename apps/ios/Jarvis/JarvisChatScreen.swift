@@ -834,7 +834,7 @@ struct JarvisChatScreen: View {
                 .font(JarvisFont.font(.bodySmall))
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
-            if let feedback = model.actionError ?? model.turnNotice {
+            if let feedback = model.actionError ?? model.turnNotice ?? model.foreignTurnNotice {
                 JarvisThemeHStack(spacing: .small) {
                     Text(feedback)
                         .font(JarvisFont.font(size: JarvisChatThreadMetrics.metaSize))
@@ -844,17 +844,26 @@ struct JarvisChatScreen: View {
                     if model.failedTurn != nil {
                         JarvisLabelledButton(
                             title: "Retry",
-                            isDisabled: isTurnBusy && !model.canRetryFailedTurn,
+                            isDisabled: isTurnBusy,
                             accessibilityTitle: "Retry the message that failed"
                         ) { model.retryFailedTurn() }
                     }
-                    JarvisLabelledButton(
-                        title: "Dismiss",
-                        isDisabled: isTurnBusy,
-                        accessibilityTitle: "Dismiss chat notice"
-                    ) {
-                        if model.actionError != nil { model.dismissActionError() }
-                        else { model.dismissTurnNotice() }
+                    if model.foreignRunningTurnMessageID != nil {
+                        JarvisLabelledButton(
+                            title: copy(.steerForeignTurn),
+                            isDisabled: !model.composerDraft.hasMessage,
+                            accessibilityTitle: "Steer the reply another device is writing with this message"
+                        ) { model.steerForeignTurn() }
+                    }
+                    if model.actionError != nil || model.turnNotice != nil {
+                        JarvisLabelledButton(
+                            title: "Dismiss",
+                            isDisabled: isTurnBusy,
+                            accessibilityTitle: "Dismiss chat notice"
+                        ) {
+                            if model.actionError != nil { model.dismissActionError() }
+                            else { model.dismissTurnNotice() }
+                        }
                     }
                 }
                 .jarvisPadding(.horizontal, .large)
@@ -981,7 +990,8 @@ struct JarvisChatScreen: View {
             identifier: stops ? "chat.stop" : (model.canSend ? "chat.send" : "chat.mode"),
             hint: stops ? (stopDisabledByFixture ? "Cancellation is disabled with fixture data." : "")
                 : (model.canSend ? sendHint : ""),
-            isDisabled: stops && (stopDisabledByFixture || model.isCancelling || !model.canCancel || model.isAwaitingSharedSubmission),
+            isDisabled: (stops && (stopDisabledByFixture || model.isCancelling || !model.canCancel || model.isAwaitingSharedSubmission))
+                || (model.canSend && model.foreignRunningTurnMessageID != nil),
             isBusy: stops && (model.isCancelling || model.isAwaitingSharedSubmission),
             action: {
                 // Read the state at the tap, as the two buttons did before.
@@ -1131,6 +1141,7 @@ struct JarvisChatScreen: View {
 
     private var sendHint: String {
         if model.fixtureTurnUnavailable { return "The fixture supports one sample turn." }
+        if let held = model.foreignTurnNotice { return held }
         if !model.composerDraft.hasMessage, !model.pendingAttachments.isEmpty {
             return "Enter a message to send these attachments."
         }

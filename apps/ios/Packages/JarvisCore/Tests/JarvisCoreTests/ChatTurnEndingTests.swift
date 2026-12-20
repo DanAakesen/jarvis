@@ -381,7 +381,8 @@ final class ChatTurnObservationCoordinatorTests: XCTestCase {
         let token = coordinator.beginSubmission(sessionID: "12")
         coordinator.markSubmissionDispatched(sessionID: "12", token: token)
         let refusal = JarvisClientError.httpStatus(409)
-        // A 409 before acceptance is definite: nothing was saved or started, so queueing the text cannot duplicate it.
+        // A 409 before acceptance means nothing was started for this request, but not why: the status alone never
+        // queues or posts anything, so the refusal always keeps the request whole for the owner.
         XCTAssertEqual(
             coordinator.recordSubmissionFailure(error: refusal, taskCancelled: false, token: token),
             .failedBeforeAcceptance
@@ -443,15 +444,28 @@ final class ChatTurnObservationCoordinatorTests: XCTestCase {
 
         func outcome(
             current: String? = "12", turn: ActiveChatTurn? = windowsTurn, valid: Bool = true, refused: String? = "12",
-            attachments: Bool = false, frame: Bool = false, alreadyQueued: Bool = false
+            attachments: Bool = false, frame: Bool = false, alreadyQueued: Bool = false,
+            refusedSubmission: UUID? = submissionID,
+            confirmed: ChatSteeringContinuationPolicy.ConfirmedBusyCollision? = .init(sessionID: "12", submissionID: submissionID)
         ) -> ChatSteeringContinuationPolicy.RefusedTurnOutcome {
             ChatSteeringContinuationPolicy.refusedTurnOutcome(
-                refusedSessionID: refused, currentSessionID: current, runningTurn: turn, isSessionValid: valid,
+                refusedSessionID: refused, refusedSubmissionID: refusedSubmission, confirmedBusy: confirmed,
+                currentSessionID: current, runningTurn: turn, isSessionValid: valid,
                 hasAttachments: attachments, hasVisualFrame: frame, alreadyQueuedAfterRefusal: alreadyQueued
             )
         }
         XCTAssertEqual(coordinator.activeTurn, windowsTurn)
         XCTAssertEqual(outcome(turn: coordinator.activeTurn), .queueAsNextTurn)
+        // A bare 409 proves nothing: the same status also means the shared tab changed, the Windows workspace
+        // changed, or a visual frame was already received, so without typed confirmation nothing is ever queued,
+        // even with the running turn attached on screen.
+        XCTAssertEqual(outcome(confirmed: nil), .keepRecoverable)
+        XCTAssertEqual(outcome(turn: nil, confirmed: nil), .keepRecoverable)
+        // Confirmation for another session or another submission is not evidence about this request.
+        XCTAssertEqual(outcome(confirmed: .init(sessionID: "99", submissionID: submissionID)), .keepRecoverable)
+        XCTAssertEqual(outcome(confirmed: .init(sessionID: "12", submissionID: UUID())), .keepRecoverable)
+        // Without a shared submission identity the request cannot be matched, so it is never replayed.
+        XCTAssertEqual(outcome(refusedSubmission: nil), .keepRecoverable)
         // The conversation moved to another session while the lookup was awaiting the network.
         XCTAssertEqual(outcome(current: "99"), .keepRecoverable)
         XCTAssertEqual(outcome(current: nil), .keepRecoverable)
@@ -473,44 +487,81 @@ final class ChatTurnObservationCoordinatorTests: XCTestCase {
         XCTAssertEqual(ledger.undispatchedRetry, "refused text")
     }
 
-    func testBusySendKeepsTheRefusedRequestWholeAndLeavesDeliberateCorrectionsToSteering() {
-        // The refused request was restored to the composer after the second 409 kept it recoverable.
+    func testBusySendKeepsTheRefusedRequestWholeAndNeverStealsADeliberateSteer() {
+        // The refused request was restored to the composer after the 409 kept it recoverable.
         var composer = ComposerDraft(text: "Book the dentist for Monday")
         let refusedText = composer.consume()
         XCTAssertTrue(composer.restore(refusedText, revision: composer.revision))
         let restoredRevision: UUID? = composer.revision
 
-        func plan(
-            attachments: Bool, restored: UUID? = restoredRevision
-        ) -> ChatSteeringContinuationPolicy.BusySendPlan {
+        func carriesRefused(restored: UUID? = restoredRevision) -> Bool {
+            ChatSteeringContinuationPolicy.composerCarriesRefusedRequest(
+                composerText: composer.text, composerRevision: composer.revision,
+                requestText: refusedText, restoredRevision: restored
+            )
+        }
+        func plan(own: Bool, attachments: Bool, restored: UUID? = restoredRevision) -> ChatSteeringContinuationPolicy.BusySendPlan {
             ChatSteeringContinuationPolicy.busySendPlan(
-                composerCarriesRefusedRequest: ChatSteeringContinuationPolicy.composerCarriesRefusedRequest(
-                    composerText: composer.text, composerRevision: composer.revision,
-                    requestText: refusedText, restoredRevision: restored
-                ),
+                runningTurnIsOwn: own,
+                composerCarriesRefusedRequest: carriesRefused(restored: restored),
                 hasPendingAttachments: attachments
             )
         }
-        // Send on the untouched restored request sends all of it. Steering text alone would leave the attachments and
-        // the failed copy behind for Retry to send again.
-        XCTAssertEqual(plan(attachments: false), .queueWholeRequest)
-        XCTAssertEqual(plan(attachments: true), .queueWholeRequest)
-
-        // Text the owner typed over it is a deliberate correction, and the refused request stays beside it.
+        // Another device's reply is never steered by Send, whatever the composer holds: nothing is posted and the whole
+        // draft, attachments included, stays where it is.
+        XCTAssertEqual(plan(own: false, attachments: false), .holdForeignTurn)
+        XCTAssertEqual(plan(own: false, attachments: true), .holdForeignTurn)
         composer.replace(with: "Make it Tuesday")
-        XCTAssertEqual(plan(attachments: false), .steerRunningTurn)
-        // Pending attachments never travel in a steer: the composer is then its own whole request.
-        XCTAssertEqual(plan(attachments: true), .queueWholeRequest)
+        XCTAssertEqual(plan(own: false, attachments: false), .holdForeignTurn)
 
-        // The same words typed into a later composer are not the restored request.
+        // The reply this device started is the only one plain Send steers, and only with text alone.
+        XCTAssertEqual(plan(own: true, attachments: false), .steerRunningTurn)
+        // Attachments never travel in a steer, so Send holds the whole request instead of splitting it.
+        XCTAssertEqual(plan(own: true, attachments: true), .holdWholeRequest)
+        // The untouched restored request is held too: steering it would leave a failed copy for Retry to send again.
         _ = composer.consume()
         composer.replace(with: refusedText)
-        XCTAssertEqual(plan(attachments: false), .steerRunningTurn)
-        XCTAssertEqual(plan(attachments: false, restored: nil), .steerRunningTurn)
+        XCTAssertTrue(carriesRefused(restored: composer.revision))
+        XCTAssertEqual(plan(own: true, attachments: false, restored: composer.revision), .holdWholeRequest)
+        // The same words typed into a later composer are not the restored request.
+        XCTAssertEqual(plan(own: true, attachments: false, restored: nil), .steerRunningTurn)
+
+        // Explicit steering of another device's reply needs text of its own, never the refused request or pending
+        // attachments, and never a turn this device started.
+        func canSteer(own: Bool = false, text: Bool = true, refused: Bool = false, attachments: Bool = false) -> Bool {
+            ChatSteeringContinuationPolicy.canSteerForeignTurn(
+                runningTurnIsOwn: own, hasText: text, composerCarriesRefusedRequest: refused,
+                hasPendingAttachments: attachments
+            )
+        }
+        XCTAssertTrue(canSteer())
+        XCTAssertFalse(canSteer(own: true))
+        XCTAssertFalse(canSteer(text: false))
+        XCTAssertFalse(canSteer(refused: true))
+        XCTAssertFalse(canSteer(attachments: true))
 
         // A queued whole request lets go at acceptance. A correction keeps its place until its own turn ends.
         XCTAssertEqual(ChatSteeringContinuationPolicy.FollowUpIntent.newTurnAfterRunningTurn.queueKind, .queuedRequest)
         XCTAssertEqual(ChatSteeringContinuationPolicy.FollowUpIntent.steerRunningTurn.queueKind, .steer)
+    }
+
+    func testOnlyTheTurnThisDeviceSawAcceptedIsOwnAndTheRecordFollowsTheEpoch() {
+        var ledger = ChatTurnRecoveryLedger<String>(initialEpoch: 1)
+        XCTAssertFalse(ledger.isOwnedTurn(messageID: "windows-turn", epoch: 1))
+        ledger.recordOwnedTurn(messageID: "iphone-turn", epoch: 1)
+        XCTAssertTrue(ledger.isOwnedTurn(messageID: "iphone-turn", epoch: 1))
+        // A turn found by lookup, or any other id, is never own, and neither is a stale epoch's record.
+        XCTAssertFalse(ledger.isOwnedTurn(messageID: "windows-turn", epoch: 1))
+        XCTAssertFalse(ledger.isOwnedTurn(messageID: "iphone-turn", epoch: 2))
+        ledger.recordOwnedTurn(messageID: "late-turn", epoch: 2)
+        XCTAssertFalse(ledger.isOwnedTurn(messageID: "late-turn", epoch: 2))
+        // Sign-out, an account change or a new epoch forgets which turns were this device's.
+        ledger.invalidate()
+        XCTAssertFalse(ledger.isOwnedTurn(messageID: "iphone-turn", epoch: 1))
+        XCTAssertTrue(ledger.activate(epoch: 2))
+        ledger.recordOwnedTurn(messageID: "next-turn", epoch: 2)
+        XCTAssertTrue(ledger.activate(epoch: 3))
+        XCTAssertFalse(ledger.isOwnedTurn(messageID: "next-turn", epoch: 3))
     }
 
     @MainActor

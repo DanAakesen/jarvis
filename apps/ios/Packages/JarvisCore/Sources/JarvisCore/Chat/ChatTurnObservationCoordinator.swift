@@ -369,6 +369,10 @@ public struct ChatTurnRecoveryLedger<PendingPayload> {
     public private(set) var undispatchedRetry: PendingPayload?
     public private(set) var undispatchedRetrySubmissionID: UUID?
     public private(set) var preAckSubmissionID: UUID?
+    /// Root messages of the turns this device started. Any other running turn belongs to another device, so a model
+    /// recreated mid-turn still tells its own turn from one it only attached to.
+    public private(set) var ownedTurnMessageIDs: [String] = []
+    private static var ownedTurnLimit: Int { 32 }
 
     public init(initialEpoch: Int = 0) {
         self.activeEpoch = initialEpoch
@@ -396,6 +400,7 @@ public struct ChatTurnRecoveryLedger<PendingPayload> {
         undispatchedRetry = nil
         undispatchedRetrySubmissionID = nil
         preAckSubmissionID = nil
+        ownedTurnMessageIDs = []
     }
 
     /// Synchronously advances to `epoch`. Returns `true` when the epoch changed and prior epoch state was cleared.
@@ -410,6 +415,7 @@ public struct ChatTurnRecoveryLedger<PendingPayload> {
         undispatchedRetry = nil
         undispatchedRetrySubmissionID = nil
         preAckSubmissionID = nil
+        ownedTurnMessageIDs = []
         return true
     }
 
@@ -422,10 +428,25 @@ public struct ChatTurnRecoveryLedger<PendingPayload> {
         undispatchedRetry = nil
         undispatchedRetrySubmissionID = nil
         preAckSubmissionID = nil
+        ownedTurnMessageIDs = []
     }
 
     public func isCurrent(epoch: Int) -> Bool {
         !isInvalidated && epoch == activeEpoch
+    }
+
+    @discardableResult
+    public mutating func recordOwnedTurn(messageID: String, epoch: Int) -> Bool {
+        guard isCurrent(epoch: epoch) else { return false }
+        if !ownedTurnMessageIDs.contains(messageID) {
+            ownedTurnMessageIDs.append(messageID)
+            if ownedTurnMessageIDs.count > Self.ownedTurnLimit { ownedTurnMessageIDs.removeFirst() }
+        }
+        return true
+    }
+
+    public func isOwnedTurn(messageID: String, epoch: Int) -> Bool {
+        isCurrent(epoch: epoch) && ownedTurnMessageIDs.contains(messageID)
     }
 
     @discardableResult
@@ -717,6 +738,15 @@ public final class ChatTurnRecoveryStore<PendingPayload> {
         notifyObservers()
     }
 
+    /// Records that this device started the turn, so a recreated model never takes it for another device's reply.
+    public func recordOwnedTurn(messageID: String, epoch: Int) {
+        ledger.recordOwnedTurn(messageID: messageID, epoch: epoch)
+    }
+
+    public func isOwnedTurn(messageID: String, epoch: Int) -> Bool {
+        ledger.isOwnedTurn(messageID: messageID, epoch: epoch)
+    }
+
     public func clearRememberedTurn(matching turn: ActiveChatTurn? = nil, epoch: Int) {
         guard ledger.clearRememberedTurn(matching: turn, epoch: epoch) else { return }
         notifyObservers()
@@ -862,10 +892,10 @@ public enum ChatSteeringContinuationPolicy {
         !taskCancelled && isSessionValid
     }
 
-    /// `POST /turns` answers 409 before accepting anything while the conversation is still answering, including a
-    /// turn another device (for example Windows) started. The refusal must name the session it came from, so the
-    /// lookup that shows the running turn can never pick a turn of another conversation. The caller still confirms
-    /// that an active turn exists for that session, because 409 also covers a repeated visual frame.
+    /// `POST /turns` answers 409 for several reasons: the conversation is still answering, the shared tab or Windows
+    /// workspace changed, or a visual frame was already received. The status alone proves none of them, so a 409 never
+    /// queues or posts anything by itself. The caller may still look up the running turn of that session to show it,
+    /// because that lookup is the only proof a turn exists.
     public static func shouldAttachRunningTurn(after error: any Error, refusedSessionID: String?) -> Bool {
         guard refusedSessionID != nil,
               let clientError = error as? JarvisClientError,
@@ -873,7 +903,7 @@ public enum ChatSteeringContinuationPolicy {
         return true
     }
 
-    /// What happens to a new request the server refused because the conversation was busy.
+    /// What happens to a new request the server refused.
     public enum RefusedTurnOutcome: Equatable, Sendable {
         /// Send it as its own turn once the running one ends. It is never a correction of that turn.
         case queueAsNextTurn
@@ -881,13 +911,29 @@ public enum ChatSteeringContinuationPolicy {
         case keepRecoverable
     }
 
+    /// The server's own statement that it refused exactly this submission because the conversation was busy, and
+    /// saved nothing, so replaying it once cannot duplicate it. The wire carries no such marker or submission
+    /// identity yet, so the app has no way to build one: nothing may be inferred from the HTTP status.
+    public struct ConfirmedBusyCollision: Equatable, Sendable {
+        public let sessionID: String
+        public let submissionID: UUID
+
+        public init(sessionID: String, submissionID: UUID) {
+            self.sessionID = sessionID
+            self.submissionID = submissionID
+        }
+    }
+
     /// Decided synchronously after the active-turn lookup, which awaits the network: the account may have changed
-    /// or the conversation may follow another session by now. Whatever the running turn is about, the refused text
-    /// was typed as a new request, so it is only ever queued behind that turn, never steered into it. Only plain
-    /// text queues, because the next-turn path carries no attachments or live frame. A request that was already
-    /// queued once and met another running turn stays with the owner instead of queueing again.
+    /// or the conversation may follow another session by now. A request queues behind the running turn only when the
+    /// server confirmed a busy collision for this exact session and submission, the running turn belongs to that
+    /// session, and it was not queued before. Every other refusal, including a bare 409, leaves the whole request with
+    /// the owner. A queued request is never steered into the running turn. Only plain text queues, because the
+    /// next-turn path carries no attachments or live frame.
     public static func refusedTurnOutcome(
         refusedSessionID: String?,
+        refusedSubmissionID: UUID?,
+        confirmedBusy: ConfirmedBusyCollision?,
         currentSessionID: String?,
         runningTurn: ActiveChatTurn?,
         isSessionValid: Bool,
@@ -895,7 +941,10 @@ public enum ChatSteeringContinuationPolicy {
         hasVisualFrame: Bool,
         alreadyQueuedAfterRefusal: Bool
     ) -> RefusedTurnOutcome {
-        guard isSessionValid, let refusedSessionID,
+        guard isSessionValid, let refusedSessionID, let refusedSubmissionID,
+              let confirmedBusy,
+              confirmedBusy.sessionID == refusedSessionID,
+              confirmedBusy.submissionID == refusedSubmissionID,
               currentSessionID == refusedSessionID,
               runningTurn?.sessionId == refusedSessionID,
               !hasAttachments, !hasVisualFrame,
@@ -905,19 +954,22 @@ public enum ChatSteeringContinuationPolicy {
 
     /// Why text joins the composer's follow-up path while a turn runs.
     public enum FollowUpIntent: Equatable, Sendable {
-        /// The owner typed it while the running turn was on screen: it joins that turn as a correction.
+        /// The owner steers the exact running turn that was on screen when they chose to.
         case steerRunningTurn
         /// A new request that only waits for the running turn to end and then starts its own turn.
         case newTurnAfterRunningTurn
     }
 
-    /// What Send does while a turn runs.
+    /// What plain Send does while a turn runs.
     public enum BusySendPlan: Equatable, Sendable {
-        /// Plain text joins the running turn as a correction.
+        /// Plain text joins the turn this device started, as a correction typed to it.
         case steerRunningTurn
-        /// The composer request (text, attachments and any live frame) waits behind the running turn as its own turn.
-        /// Steering carries text only, so it would split the request and leave the rest to be sent again.
-        case queueWholeRequest
+        /// Another device is answering. Send never steers it and posts nothing: the draft stays whole, and steering
+        /// that reply is its own explicit action.
+        case holdForeignTurn
+        /// The composer holds a whole request, its attachments or the restored refused text. Steering carries text
+        /// only, so Send posts nothing and the request stays whole until the reply ends.
+        case holdWholeRequest
     }
 
     /// True while the composer still shows the request the server refused: the restored text, untouched since.
@@ -930,11 +982,28 @@ public enum ChatSteeringContinuationPolicy {
         restoredRevision == composerRevision && composerText == requestText
     }
 
-    /// A composer that still carries the refused request, or any pending attachment, is a request of its own and
-    /// never a correction. Edited text with no attachments is a deliberate follow-up to the running turn, and the
-    /// refused request stays recoverable beside it.
-    public static func busySendPlan(composerCarriesRefusedRequest: Bool, hasPendingAttachments: Bool) -> BusySendPlan {
-        composerCarriesRefusedRequest || hasPendingAttachments ? .queueWholeRequest : .steerRunningTurn
+    /// Plain Send steers only a turn this device started, and only text typed after it that carries nothing else. A
+    /// turn another device started is never steered by Send, and an independent request is never turned into a
+    /// correction.
+    public static func busySendPlan(
+        runningTurnIsOwn: Bool,
+        composerCarriesRefusedRequest: Bool,
+        hasPendingAttachments: Bool
+    ) -> BusySendPlan {
+        guard runningTurnIsOwn else { return .holdForeignTurn }
+        return composerCarriesRefusedRequest || hasPendingAttachments ? .holdWholeRequest : .steerRunningTurn
+    }
+
+    /// Explicit steering of a turn another device started: allowed only with text of its own, never with the refused
+    /// request still in the composer (Retry would then send the same words a second time) and never while attachments
+    /// are pending, because steering carries text only and would split the request from its files.
+    public static func canSteerForeignTurn(
+        runningTurnIsOwn: Bool,
+        hasText: Bool,
+        composerCarriesRefusedRequest: Bool,
+        hasPendingAttachments: Bool
+    ) -> Bool {
+        !runningTurnIsOwn && hasText && !composerCarriesRefusedRequest && !hasPendingAttachments
     }
 
     /// Only an explicit follow-up posts to the steering endpoint, and only into the turn the owner was looking at.
