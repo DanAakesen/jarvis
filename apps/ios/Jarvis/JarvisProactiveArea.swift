@@ -59,6 +59,8 @@ struct JarvisProactiveArea: View {
 
     @State private var expandedID: String?
     @State private var busyIDs: Set<String> = []
+    /// Findings whose thumb is saved but not yet mirrored onto the message they came from: id to "useful".
+    @State private var unconfirmedThumbs: [String: Bool] = [:]
     @State private var addedTaskIDs: Set<String> = []
     @State private var openingChatID: String?
     @State private var actionFailure: String?
@@ -1145,16 +1147,43 @@ struct JarvisProactiveArea: View {
 
     private func sendFeedback(_ action: JarvisProactiveItemAction, on item: JarvisProactiveItem) async {
         switch action {
+        case .useful where unconfirmedThumbs[item.id] == true, .wrong where unconfirmedThumbs[item.id] == false:
+            await repeatUnconfirmedThumb(action, on: item)
         case .useful where item.feedback == "useful": return
         case .wrong where item.feedback == "wrong": return
         default: await perform(action, on: item)
         }
     }
 
+    /// The finding holds the thumb but the message it came from does not yet. Read the findings first: the same
+    /// request is sent again only if the thumb is still the one that was given, never over a newer change elsewhere.
+    private func repeatUnconfirmedThumb(_ action: JarvisProactiveItemAction, on item: JarvisProactiveItem) async {
+        guard let client, !busyIDs.contains(item.id) else { return }
+        actionFailure = nil
+        guard let fresh = try? await client.items(all: true) else {
+            actionFailure = text(.proactiveActionFailed)
+            return
+        }
+        if JarvisProactiveLogic.shouldRepeatLinkedThumb(action, current: fresh.first { $0.id == item.id }) {
+            await perform(action, on: item)
+        } else {
+            unconfirmedThumbs[item.id] = nil
+            await refreshItems(client)
+        }
+    }
+
+    private func refreshItems(_ client: JarvisProactiveClient) async {
+        await JarvisAppCache.invalidate(.proactive, scope: "all-items")
+        await JarvisAppCache.invalidate(.proactive, scope: "items")
+        await loadAll(client, force: true)
+        await owner?.loadOutreach()
+    }
+
     private func perform(_ action: JarvisProactiveItemAction, on item: JarvisProactiveItem) async {
         guard let client, !busyIDs.contains(item.id) else { return }
         busyIDs.insert(item.id)
         actionFailure = nil
+        unconfirmedThumbs[item.id] = nil
         defer { busyIDs.remove(item.id) }
         do {
             let updated = try await client.apply(action, to: item.id)
@@ -1181,6 +1210,15 @@ struct JarvisProactiveArea: View {
             default:
                 break
             }
+        } catch JarvisInsightsError.linkedFeedbackUnavailable {
+            // The finding's own thumb is saved; only the mirror onto its message is missing. Show what the server holds.
+            switch action {
+            case .useful: unconfirmedThumbs[item.id] = true
+            case .wrong: unconfirmedThumbs[item.id] = false
+            default: break
+            }
+            actionFailure = text(.proactiveLinkedFeedbackPending)
+            await refreshItems(client)
         } catch {
             actionFailure = text(.proactiveActionFailed)
         }

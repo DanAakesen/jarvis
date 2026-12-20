@@ -488,6 +488,100 @@ final class JarvisOwnerControlsTests: XCTestCase {
     }
 
     @MainActor
+    func testAThumbSavedButNotMirroredIsRetryableKeepsNoteAndIntentAndIsNeverReplayedBlindly() async throws {
+        let server = OutreachServerDouble(rowsJSON: outreachRowsJSON)
+        let model = JarvisOwnerControlsModel(client: JarvisOwnerControlsClient(client: try makeClient(server, retries: 2)))
+        await model.loadOutreach()
+        let original = try XCTUnwrap(model.outreach.value?.first { $0.id == "m1" })
+
+        await server.setLinkedFailure(true)
+        let first = await model.rateOutreach(original, up: false, note: "  too late  ")
+        XCTAssertEqual(first, .partiallySaved)
+        XCTAssertNil(model.ratingFailure, "this is a partial save, not a failed one")
+        XCTAssertTrue(model.hasUnconfirmedRating(try XCTUnwrap(model.outreach.value?.first { $0.id == "m1" })))
+        let saved = try XCTUnwrap(model.outreach.value?.first { $0.id == "m1" })
+        XCTAssertEqual(saved.rating, "down", "the message's own side is saved and shown")
+        XCTAssertEqual(saved.ratingNote, "too late")
+        XCTAssertEqual(model.unconfirmedRatings["m1"], .init(up: false, note: "too late"))
+        var posts = await server.requests.filter { $0.method.rawValue.uppercased() == "POST" }
+        XCTAssertEqual(posts.count, 1, "the transport must not replay the thumb on its own")
+
+        // The retry sends the same rating and note, and clears the state once the server confirms.
+        await server.setLinkedFailure(false)
+        let retried = await model.retryUnconfirmedRating(id: "m1")
+        XCTAssertEqual(retried, .saved)
+        XCTAssertNil(model.unconfirmedRatings["m1"])
+        posts = await server.requests.filter { $0.method.rawValue.uppercased() == "POST" }
+        XCTAssertEqual(posts.count, 2)
+        XCTAssertEqual(posts[1].body, posts[0].body)
+        let findingRating = await server.findingRatings["i1"]
+        XCTAssertEqual(findingRating, "wrong")
+    }
+
+    @MainActor
+    func testARetryNeverOverwritesAChangeMadeOnAnotherDeviceInTheMeantime() async throws {
+        let server = OutreachServerDouble(rowsJSON: outreachRowsJSON)
+        let model = JarvisOwnerControlsModel(client: JarvisOwnerControlsClient(client: try makeClient(server)))
+        await model.loadOutreach()
+        await server.setLinkedFailure(true)
+        let first = await model.rateOutreach(try XCTUnwrap(model.outreach.value?.first { $0.id == "m1" }), up: false, note: "mine")
+        XCTAssertEqual(first, .partiallySaved)
+
+        await server.rateElsewhere("m1", rating: "up", note: "windows changed it")
+        await server.setLinkedFailure(false)
+        let retried = await model.retryUnconfirmedRating(id: "m1")
+        XCTAssertEqual(retried, .superseded)
+        XCTAssertTrue(model.unconfirmedRatings.isEmpty)
+        let posts = await server.requests.filter { $0.method.rawValue.uppercased() == "POST" }
+        XCTAssertEqual(posts.count, 1, "nothing was sent over the newer rating")
+        let shown = try XCTUnwrap(model.outreach.value?.first { $0.id == "m1" })
+        XCTAssertEqual(shown.rating, "up")
+        XCTAssertEqual(shown.ratingNote, "windows changed it")
+    }
+
+    @MainActor
+    func testAnEmptyNoteIsLeftOutOfTheRequestNeverSentAsNull() async throws {
+        let server = OutreachServerDouble(rowsJSON: outreachRowsJSON)
+        let model = JarvisOwnerControlsModel(client: JarvisOwnerControlsClient(client: try makeClient(server)))
+        let outcome = await model.rateOutreach(unrated("m2"), up: true, note: "   ")
+        XCTAssertEqual(outcome, .saved)
+        let posts = await server.requests.filter { $0.method.rawValue.uppercased() == "POST" }
+        let post = try XCTUnwrap(posts.first)
+        let object = try XCTUnwrap(JSONSerialization.jsonObject(with: try XCTUnwrap(post.body)) as? [String: Any])
+        XCTAssertEqual(object["rating"] as? String, "up")
+        XCTAssertNil(object["note"], "the backend refuses a null note")
+    }
+
+    func testAFindingThumbSaysWhenOnlyTheLinkedRatingFailedAndIsRepeatedOnlyWhileTheThumbStands() async throws {
+        let linked = OwnerFakeTransport([("POST", "/api/proactive/items/i1/feedback", 503, Data(#"{"error":"linked_feedback_unavailable"}"#.utf8))])
+        let client = JarvisProactiveClient(client: try makeClient(linked, retries: 2))
+        do {
+            _ = try await client.apply(.useful, to: "i1")
+            XCTFail("a 503 is not a save")
+        } catch let error as JarvisInsightsError {
+            XCTAssertEqual(error, .linkedFeedbackUnavailable)
+        }
+        let sent = await linked.requests.count
+        XCTAssertEqual(sent, 1, "the transport must not replay the thumb on its own")
+
+        let outage = OwnerFakeTransport([("POST", "/api/proactive/items/i1/feedback", 503, Data())])
+        do {
+            _ = try await JarvisProactiveClient(client: try makeClient(outage)).apply(.wrong, to: "i1")
+            XCTFail("a 503 is not a save")
+        } catch let error as JarvisClientError {
+            XCTAssertEqual(error, .serviceUnavailable)
+        }
+
+        func item(_ feedback: String) throws -> JarvisProactiveItem {
+            let json = #"{"id":"i1","kind":"finding","title":"T","body":"B","category":"todo","urgency":"normal","evidence":[],"state":"new","feedback":"\#(feedback)","createdAt":"2026-11-16T09:15:00Z"}"#
+            return try JSONDecoder().decode(JarvisProactiveItem.self, from: Data(json.utf8))
+        }
+        XCTAssertTrue(JarvisProactiveLogic.shouldRepeatLinkedThumb(.useful, current: try item("useful")))
+        XCTAssertFalse(JarvisProactiveLogic.shouldRepeatLinkedThumb(.useful, current: try item("wrong")), "changed on another device")
+        XCTAssertFalse(JarvisProactiveLogic.shouldRepeatLinkedThumb(.wrong, current: nil), "the finding is gone")
+    }
+
+    @MainActor
     func testASecondRatingForTheSameMessageWaitsAndAnAccountChangeDropsTheOldResult() async throws {
         let server = OutreachServerDouble(rowsJSON: outreachRowsJSON)
         let model = JarvisOwnerControlsModel(client: JarvisOwnerControlsClient(client: try makeClient(server)))
@@ -915,11 +1009,11 @@ final class JarvisOwnerControlsTests: XCTestCase {
         """
     }
 
-    private func makeClient(_ transport: any HTTPTransport) throws -> JarvisClient {
+    private func makeClient(_ transport: any HTTPTransport, retries: Int = 0) throws -> JarvisClient {
         try JarvisClient(
             configuration: JarvisClientConfiguration(
                 baseURL: URL(string: "https://api.example.invalid/api")!,
-                retryPolicy: RetryPolicy(maximumRetries: 0, delay: .zero, maximumDelay: .zero)
+                retryPolicy: RetryPolicy(maximumRetries: retries, delay: .zero, maximumDelay: .zero)
             ),
             transport: transport,
             tokenStore: OwnerTokenStore(),
@@ -987,6 +1081,7 @@ private actor OutreachServerDouble: HTTPTransport {
     private(set) var requests: [HTTPRequest] = []
     private(set) var findingRatings: [String: String] = [:]
     private var failRatings = false
+    private var linkedFailure = false
     private var echoRating: String?
     private var holdsList = false
     private var heldList: CheckedContinuation<Void, Never>?
@@ -1000,6 +1095,14 @@ private actor OutreachServerDouble: HTTPTransport {
     }
 
     func setFailRatings(_ value: Bool) { failRatings = value }
+    /// The backend saves the message's own rating, then fails to mirror it onto the finding.
+    func setLinkedFailure(_ value: Bool) { linkedFailure = value }
+    /// Another device rated the message in the meantime.
+    func rateElsewhere(_ id: String, rating: String, note: String?) {
+        guard let index = rows.firstIndex(where: { ($0["id"] as? String) == id }) else { return }
+        rows[index]["rating"] = rating
+        rows[index]["ratingNote"] = note ?? NSNull()
+    }
     func setEchoRating(_ value: String?) { echoRating = value }
     func holdNextList() { holdsList = true }
     func holdNextRate() { holdsRate = true }
@@ -1055,6 +1158,9 @@ private actor OutreachServerDouble: HTTPTransport {
             rows[index]["rating"] = rating
             rows[index]["ratingNote"] = object["note"] ?? NSNull()
             rows[index]["ratedAt"] = "2026-12-13T10:00:00Z"
+            if linkedFailure, rows[index]["itemId"] is String {
+                return HTTPResponse(statusCode: 503, body: Data(#"{"error":"linked_feedback_unavailable"}"#.utf8))
+            }
             if let item = rows[index]["itemId"] as? String { findingRatings[item] = rating == "up" ? "useful" : "wrong" }
             var echoed = rows[index]
             if let echoRating { echoed["rating"] = echoRating }

@@ -954,8 +954,10 @@ public final class JarvisOwnerControlsClient: Sendable {
             method: .post,
             path: ["proactive", "outreach", encoded, "feedback"],
             body: try JSONEncoder().encode(Body(rating: up ? "up" : "down", note: (trimmed?.isEmpty ?? true) ? nil : trimmed)),
-            idempotent: true
+            idempotent: true,
+            additionalSuccessStatuses: [503]
         )
+        try JarvisLinkedFeedback.check(response)
         let record: JarvisOutreachRecord = try decode(response)
         guard record.id.lowercased() == id.lowercased(), record.rating == (up ? "up" : "down") else {
             throw JarvisInsightsError.invalidResponse

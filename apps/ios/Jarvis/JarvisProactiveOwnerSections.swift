@@ -618,6 +618,19 @@ struct JarvisOutreachRow: View {
                     onUseful: { begin(up: true) }, onWrong: { begin(up: false) }
                 )
                 if noting { noteEditor }
+                if owner?.hasUnconfirmedRating(record) == true {
+                    HStack(alignment: .firstTextBaseline, spacing: theme.spacing.small) {
+                        Text("Saved here, but the linked finding is not updated yet. Your note is kept.")
+                            .font(JarvisFont.font(size: 12))
+                            .foregroundStyle(design.palette.inkMuted)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Button(saving ? "Sending" : "Try again") { Task { await retry() } }
+                            .buttonStyle(JarvisDesignButtonStyle(.ghost, isSmall: true))
+                            .disabled(saving || owner?.ratingInFlight.contains(record.id) == true)
+                            .accessibilityIdentifier("proactive.outreach.\(record.id).retryLink")
+                    }
+                    .accessibilityIdentifier("proactive.outreach.\(record.id).linkPending")
+                }
                 if owner?.ratingFailure == record.id {
                     Text("Could not confirm the rating. Your note is kept and the message stays where it is.")
                         .font(JarvisFont.font(size: 12))
@@ -697,7 +710,14 @@ struct JarvisOutreachRow: View {
         saving = true
         defer { saving = false }
         let result = await owner.rateOutreach(record, up: pendingUp, note: trimmedNote.isEmpty ? nil : trimmedNote)
-        if result == .saved { noting = false }
+        if result == .saved || result == .partiallySaved { noting = false }
+    }
+
+    private func retry() async {
+        guard let owner else { return }
+        saving = true
+        defer { saving = false }
+        await owner.retryUnconfirmedRating(id: record.id)
     }
 }
 

@@ -932,6 +932,16 @@ public enum JarvisProactiveLogic {
             && status.budget.state != .exhausted && status.lastRun?.status != .running
     }
 
+    /// A thumb whose linked rating was not confirmed (503 `linked_feedback_unavailable`) is sent again only while the
+    /// freshly read finding still carries that same thumb. If another device changed or removed it, nothing is replayed.
+    public static func shouldRepeatLinkedThumb(_ action: JarvisProactiveItemAction, current: JarvisProactiveItem?) -> Bool {
+        switch action {
+        case .useful: current?.feedback == "useful"
+        case .wrong: current?.feedback == "wrong"
+        default: false
+        }
+    }
+
     /// Tomorrow 07:00 Danish time.
     public static func tomorrowAtSeven(after now: Date) -> Date {
         let calendar = JarvisInsightsDates.calendar
@@ -1383,12 +1393,20 @@ public final class JarvisProactiveClient: Sendable {
         }
         guard let encodedID = itemID.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed),
               !itemID.contains("/") else { throw JarvisInsightsError.invalidRequest }
+        // A thumb also rates the message the finding was sent as; the backend answers 503 when that mirror fails.
+        let isThumb: Bool
+        switch action {
+        case .useful, .wrong: isThumb = true
+        default: isThumb = false
+        }
         let response = try await client.performAuthenticatedRequest(
             method: .post,
             path: ["proactive", "items", encodedID, "feedback"],
             body: try JSONEncoder().encode(body),
-            idempotent: true
+            idempotent: true,
+            additionalSuccessStatuses: isThumb ? [503] : []
         )
+        try JarvisLinkedFeedback.check(response)
         let item: JarvisProactiveItem = try decode(response)
         guard item.isValid else { throw JarvisInsightsError.invalidResponse }
         return item

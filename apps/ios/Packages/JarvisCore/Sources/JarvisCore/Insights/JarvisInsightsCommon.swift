@@ -3,6 +3,22 @@ import Foundation
 public enum JarvisInsightsError: Error, Equatable, Sendable {
     case invalidResponse
     case invalidRequest
+    /// HTTP 503 `linked_feedback_unavailable`: the thumb was saved on the side that was rated, but the backend could
+    /// not mirror it onto the linked finding or message. Sending the identical request again repairs the mirror.
+    case linkedFeedbackUnavailable
+}
+
+enum JarvisLinkedFeedback {
+    /// A thumb request is sent with 503 allowed through, so the transport never replays it on its own: the caller
+    /// first reads what the server holds now. Any other 503 stays the plain outage it always was.
+    static func check(_ response: HTTPResponse) throws {
+        guard response.statusCode == 503 else { return }
+        struct Reply: Decodable { let error: String? }
+        if (try? JSONDecoder().decode(Reply.self, from: response.body))?.error == "linked_feedback_unavailable" {
+            throw JarvisInsightsError.linkedFeedbackUnavailable
+        }
+        throw JarvisClientError.serviceUnavailable
+    }
 }
 
 /// Why a Usage, Status or Proactive read or write failed, reduced to what the screens can say.
