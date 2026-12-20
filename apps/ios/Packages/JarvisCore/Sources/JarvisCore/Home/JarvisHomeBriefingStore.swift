@@ -53,6 +53,13 @@ public enum JarvisHomeBriefingSelection {
         }
         return (runs(item.headline, accents: inHeadline), runs(item.body, accents: inBody))
     }
+
+    /// The highlights the headline does not already carry, for a glance that draws only the headline. Same rule as
+    /// `accents(for:)`: the first two, and a phrase found in the headline is already the emphasis there. Order and
+    /// wording are the backend's.
+    public static func highlightsOutsideHeadline(headline: String, highlights: [String]) -> [String] {
+        highlights.prefix(2).filter { !$0.isEmpty && !headline.contains($0) }
+    }
 }
 
 /// The one iPhone holder of the Home briefing. The Home card, the Lock Screen widget and the tap from the widget all

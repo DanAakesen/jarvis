@@ -40,16 +40,17 @@ struct JarvisLockUpNextWidgetView: View {
                     JarvisIcon(.docText)
                 }
             } else {
-                // Three lines at most: a headline of two lines and one line of highlights. At the largest text sizes the
-                // highlights give way to a longer headline.
-                let roomy = typeSize < .xxxLarge
+                // Three lines at most: a headline of two lines and, only when the headline leaves a highlight unsaid,
+                // one line of it. Without that line, or at the largest text sizes, the headline gets the third line.
+                let secondary = JarvisHomeBriefingGlance.highlightsLine(current)
+                let showsSecondary = typeSize < .xxxLarge && !secondary.isEmpty
                 VStack(alignment: .leading, spacing: 1) {
                     Text(current.headline)
                         .font(JarvisWidgetType.text(13.5, .semibold))
-                        .lineLimit(roomy ? 2 : 3)
+                        .lineLimit(showsSecondary ? 2 : 3)
                         .minimumScaleFactor(0.85)
-                    if roomy {
-                        Text(JarvisHomeBriefingGlance.highlightsLine(current))
+                    if showsSecondary {
+                        Text(secondary)
                             .font(JarvisWidgetType.text(12))
                             .lineLimit(1)
                     }

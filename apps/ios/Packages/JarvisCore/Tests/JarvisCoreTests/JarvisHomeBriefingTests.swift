@@ -196,8 +196,36 @@ final class JarvisHomeBriefingTests: XCTestCase {
             highlights: ["Leave at 14:10 to reach Sofie before the rain", "14:10", "rain"], expiresAt: now
         )
         XCTAssertEqual(JarvisHomeBriefingGlance.inline(long), "14:10")
-        XCTAssertEqual(JarvisHomeBriefingGlance.highlightsLine(long), "Leave at 14:10 to reach Sofie before the rain \u{00b7} 14:10 \u{00b7} rain")
         XCTAssertTrue(JarvisHomeBriefingGlance.accessibilityLabel(short, language: .en).contains("Leave at 14:10"))
+    }
+
+    func testRectangularLineSaysOnlyWhatTheHeadlineDoesNot() {
+        func entry(_ headline: String, _ highlights: [String]) -> JarvisHomeBriefingWidgetData.Entry {
+            .init(id: "a", revision: "r", headline: headline, highlights: highlights, expiresAt: now)
+        }
+        let headline = "Leave at 14:10 to reach Sofie before the rain starts"
+        // Some highlights are in the headline, some are not: only the others are drawn and read.
+        let mixed = entry(headline, ["14:10", "Design review"])
+        XCTAssertEqual(JarvisHomeBriefingGlance.highlightsLine(mixed), "Design review")
+        XCTAssertEqual(
+            JarvisHomeBriefingGlance.accessibilityLabel(mixed, language: .en),
+            "\(JarvisWidgetCopy.displayNameHomeBriefing.text(language: .en)). \(headline). Design review"
+        )
+        // The headline carries them all: no second line, and VoiceOver reads the headline once.
+        let all = entry(headline, ["14:10", "rain"])
+        XCTAssertEqual(JarvisHomeBriefingGlance.highlightsLine(all), "")
+        XCTAssertEqual(
+            JarvisHomeBriefingGlance.accessibilityLabel(all, language: .en),
+            "\(JarvisWidgetCopy.displayNameHomeBriefing.text(language: .en)). \(headline)"
+        )
+        // None is in the headline: both stay, in the backend's order.
+        let none = entry(headline, ["Design review", "Sofie's flat"])
+        XCTAssertEqual(JarvisHomeBriefingGlance.highlightsLine(none), "Design review \u{00b7} Sofie's flat")
+        // The matching is the Home card's: case-sensitive, and only the first two highlights count.
+        XCTAssertEqual(JarvisHomeBriefingGlance.highlightsLine(entry(headline, ["RAIN", "14:10", "Extra"])), "RAIN")
+        // The inline widget stands on its own and ignores what the rectangular line leaves out.
+        XCTAssertEqual(JarvisHomeBriefingGlance.inline(all), "14:10")
+        XCTAssertEqual(JarvisHomeBriefingGlance.inline(entry("Leave at 14:10", ["14:10"])), "Leave at 14:10")
     }
 
     func testTapLinkNamesTheMessageDrawnAndRoundTrips() throws {

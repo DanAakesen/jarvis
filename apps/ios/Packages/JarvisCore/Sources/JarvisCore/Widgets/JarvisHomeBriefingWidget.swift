@@ -99,12 +99,14 @@ public enum JarvisHomeBriefingGlance {
         return entry.highlights.first { $0.count <= inlineLimit } ?? entry.headline
     }
 
-    /// The short highlights line under the rectangular headline.
+    /// The short line under the rectangular headline: only the highlights the headline does not already contain, so
+    /// nothing is said twice. Empty when the headline carries them all; the widget then draws no second line.
     public static func highlightsLine(_ entry: JarvisHomeBriefingWidgetData.Entry) -> String {
-        entry.highlights.joined(separator: " \u{00b7} ")
+        JarvisHomeBriefingSelection.highlightsOutsideHeadline(headline: entry.headline, highlights: entry.highlights)
+            .joined(separator: " \u{00b7} ")
     }
 
-    /// What VoiceOver reads: the same current message, in full.
+    /// What VoiceOver reads: the headline once, then only the highlights it does not contain.
     public static func accessibilityLabel(
         _ entry: JarvisHomeBriefingWidgetData.Entry, language: JarvisAppLanguage
     ) -> String {
