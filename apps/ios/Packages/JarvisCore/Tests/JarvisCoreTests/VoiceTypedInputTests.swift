@@ -55,6 +55,24 @@ final class VoiceTypedInputTests: XCTestCase {
         XCTAssertEqual(VoiceServerMessage.decode(unknownReason), .unknown(type: "jarvis.voice.input_text.receipt", raw: unknownReason))
     }
 
+    func testThePhoneNamesItsScopeOnTheHandshakeWithoutTouchingTheURL() async throws {
+        let socket = TypedInputSocket()
+        let base = try XCTUnwrap(URL(string: "https://example.invalid/api"))
+        let client = VoiceSessionClient(baseURL: base, transport: socket)
+        try await client.start(accessToken: "a.b.c")
+        // A renamed phone is still an iPhone: the scope is declared, and a server that predates the header would
+        // close a query, so the URL carries none.
+        let handshakes = await socket.connectedHandshakes()
+        XCTAssertEqual(handshakes, [
+            .init(
+                url: try XCTUnwrap(URL(string: "wss://example.invalid/api/voice")),
+                subprotocols: ["jarvis.voice.v2", "jarvis.auth.a.b.c"],
+                headers: ["x-jarvis-voice-scope": "iphone"]
+            ),
+        ])
+        await socket.emit(#"{"type":"jarvis.session.ended"}"#)
+    }
+
     func testTheClientSendsOnlyAfterThisConnectionAnnouncedTyping() async throws {
         let socket = TypedInputSocket()
         let client = VoiceSessionClient(
@@ -278,8 +296,23 @@ private actor TypedInputSocket: WebSocketTransport {
     private var continuation: AsyncThrowingStream<String, any Error>.Continuation?
     private var pending: [String] = []
     private var sent: [String] = []
+    private var handshakes: [Handshake] = []
 
-    func connect(url: URL, subprotocols: [String]) async throws {}
+    struct Handshake: Equatable {
+        let url: URL
+        let subprotocols: [String]
+        let headers: [String: String]
+    }
+
+    func connect(url: URL, subprotocols: [String]) async throws {
+        handshakes.append(Handshake(url: url, subprotocols: subprotocols, headers: [:]))
+    }
+
+    func connect(url: URL, subprotocols: [String], headers: [String: String]) async throws {
+        handshakes.append(Handshake(url: url, subprotocols: subprotocols, headers: headers))
+    }
+
+    func connectedHandshakes() -> [Handshake] { handshakes }
 
     func send(text: String) async throws { sent.append(text) }
 

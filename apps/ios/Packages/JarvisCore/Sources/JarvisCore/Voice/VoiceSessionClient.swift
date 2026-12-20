@@ -240,9 +240,18 @@ public struct VoiceReconnectPolicy: Sendable {
 
 public protocol WebSocketTransport: Sendable {
     func connect(url: URL, subprotocols: [String]) async throws
+    /// Opens the socket with extra handshake headers. A transport that cannot set headers keeps the default, which
+    /// connects without them.
+    func connect(url: URL, subprotocols: [String], headers: [String: String]) async throws
     func send(text: String) async throws
     func receive() async -> AsyncThrowingStream<String, any Error>
     func close(code: UInt16) async
+}
+
+public extension WebSocketTransport {
+    func connect(url: URL, subprotocols: [String], headers: [String: String]) async throws {
+        try await connect(url: url, subprotocols: subprotocols)
+    }
 }
 
 public actor VoiceSessionClient {
@@ -306,7 +315,7 @@ public actor VoiceSessionClient {
         subprotocols = [VoiceEndpoint.subprotocol, "jarvis.auth.\(accessToken)"]
         apply(.start)
         do {
-            try await transport.connect(url: target, subprotocols: subprotocols)
+            try await transport.connect(url: target, subprotocols: subprotocols, headers: VoiceEndpoint.handshakeHeaders)
             isConnected = true
             guard !machine.endRequested, machine.state == .connecting else {
                 throw VoiceProtocolError.endFailed
@@ -587,7 +596,7 @@ public actor VoiceSessionClient {
                 return
             }
             do {
-                try await transport.connect(url: endpoint, subprotocols: subprotocols)
+                try await transport.connect(url: endpoint, subprotocols: subprotocols, headers: VoiceEndpoint.handshakeHeaders)
                 guard !machine.endRequested, isLive else {
                     apply(.failed)
                     finishEndWait(.failed)

@@ -3,6 +3,12 @@ import Foundation
 public enum VoiceEndpoint {
     public static let subprotocol = "jarvis.voice.v2"
 
+    /// The iPhone names its scope itself on every handshake, so the server never has to guess it from the phone's
+    /// name or user agent. A header, not a query: servers that predate it ignore a header but close a query with 1008.
+    public static let scopeHeader = "x-jarvis-voice-scope"
+    public static let scopeValue = "iphone"
+    public static let handshakeHeaders = [scopeHeader: scopeValue]
+
     /// Normal voice always connects to the PI route; isolated runtime tests use their separate endpoints.
     public static func url(baseURL: URL) throws -> URL {
         guard var components = URLComponents(url: baseURL, resolvingAgainstBaseURL: false),

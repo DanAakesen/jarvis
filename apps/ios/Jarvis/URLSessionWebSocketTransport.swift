@@ -14,8 +14,23 @@ actor URLSessionWebSocketTransport: WebSocketTransport {
     static let connectTimeout: Duration = .seconds(15)
 
     func connect(url: URL, subprotocols: [String]) async throws {
+        try await connect(url: url, subprotocols: subprotocols, headers: [:])
+    }
+
+    func connect(url: URL, subprotocols: [String], headers: [String: String]) async throws {
         socket?.cancel(with: .normalClosure, reason: nil)
-        let socket = session.webSocketTask(with: url, protocols: subprotocols)
+        let socket: URLSessionWebSocketTask
+        if headers.isEmpty {
+            socket = session.webSocketTask(with: url, protocols: subprotocols)
+        } else {
+            // The task API takes either protocols or a request; the subprotocols travel in the request header.
+            var request = URLRequest(url: url)
+            for (name, value) in headers { request.setValue(value, forHTTPHeaderField: name) }
+            if !subprotocols.isEmpty {
+                request.setValue(subprotocols.joined(separator: ", "), forHTTPHeaderField: "Sec-WebSocket-Protocol")
+            }
+            socket = session.webSocketTask(with: request)
+        }
         self.socket = socket
         socket.resume()
         // A pong is only handed over while a receive is outstanding, so reading starts with the handshake. The first
