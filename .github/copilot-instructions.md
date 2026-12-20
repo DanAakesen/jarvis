@@ -51,6 +51,16 @@ Start with `README.md` (what the repo is and how to run it) and `docs/README.md`
 
 ## Work and communication
 
+Dan authorizes the Orchestrator to publish approved changes to repository working instructions and role guides promptly in a focused PR and merge into `main` as soon as required checks and reviews pass. Do not wait for a feature release or ask for separate publication approval. Changes to Jarvis runtime instructions remain subject to the Product Constitution.
+
+### Shared features across sessions
+
+This applies to every Jarvis session, including independent Windows and iPhone work. Where Dan asks does not limit the scope. Follow the Product Constitution.
+
+- **Originating session.** Before implementing a shared change, trace Windows, iPhone and the backend. Automatically notify the designated Jarvis Orchestrator through the session channel, even when one client already supports it. Include Dan's request, current behaviour on each surface, shared state and identifiers, the gap, local owner and a realistic cross-device check. Send the revision, evidence and remaining gaps when ready. Use the existing handoff for work already coordinated. For genuinely platform-specific work, state why.
+- **Orchestrator.** Acknowledge the handoff, check existing work and coordinate the affected owners in the same round or linked rounds. Own the joined result. If the destination is unavailable, keep the handoff pending in the existing work record and report it. Never assume delivery or ask Dan to repeat the request in another session.
+- **Review and completion.** Include a parity assessment in every shared change, even when no separate reviewer is required. Reviewers verify the next action across devices against the same authoritative state, including existing data and changes in both directions. Record Windows, iPhone and backend evidence, justified differences and the owner of any gap. Keep shared completion open while required behaviour or verification is missing. Distinguish local, CI and live evidence.
+
 - Reply in the user's language. Lead with the outcome and keep responses concise. Use bullets, numbered steps, or tables for scanning and comparison; use a diagram, chart, or screenshot when it makes the subject clearer. Use an available visualization skill when a visual will materially clarify a workflow, comparison, or dataset.
 - Write new project documentation and UI copy in English by default unless the user or audience requires another language. Preserve meaning, voice, source data, quotations, domain terms, names, and identifiers. Use concrete words and active sentences; remove filler, repeated summaries, and unsupported claims. Review UI labels and recovery copy in their actual context.
 - Distinguish confirmed facts, assumptions, estimates, and open questions when they affect the answer. Verify time-sensitive external claims.

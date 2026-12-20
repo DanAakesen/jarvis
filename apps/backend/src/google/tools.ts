@@ -9,12 +9,14 @@ import { isDeepStrictEqual } from 'node:util';
 import type { FastifyRequest } from 'fastify';
 import type { NativeResultCalendarEvent } from '@jarvis/contracts';
 import {
-  calendarNoVisualNote, calendarPartialVisualNote, calendarVisualAttachedNote, presentInputSchema, readVerifiedCalendarIdentity,
+  calendarNoVisualNote, calendarPartialVisualNote, calendarVisualAttachedNote, calendarVoiceVisualNote, presentInputSchema,
+  readVerifiedCalendarIdentity,
   scheduleGapReason, stageDeletedCalendarEvent,
   stageVerifiedCalendarEvents, stageVerifiedCalendarSchedule, wantsVisualPresentation,
   type CalendarFallbackItem, type VerifiedScheduleEntry,
 } from '../core/native-results.js';
 import { ToolFailure, ToolRefusal, type JarvisTool } from '../core/tool-registry.js';
+import { voiceWindowTurn } from '../core/chat-blocks.js';
 import { about, isRecord, receiptName } from '../core/tool-receipt.js';
 import type { ConversationMessage } from '../core/conversation-store.js';
 import { isPiWake, piWakeSource } from '../core/pi-authority.js';
@@ -732,7 +734,7 @@ function stageCalendarVisual(
     complete: !options.unreadable && !options.cutOff, unreadable: options.unreadable, cutOff: options.cutOff, omitted: notInView.length,
   });
   if (!staged) return { presentation: calendarNoVisualNote };
-  if (staged.complete) return { presentation: calendarVisualAttachedNote };
+  if (staged.complete) return { presentation: voiceWindowTurn.getStore() ? calendarVoiceVisualNote : calendarVisualAttachedNote };
   return {
     presentation: calendarPartialVisualNote(staged.incompleteReason ?? scheduleGapReason({}), notInView.length > 0),
     ...(notInView.length > 0 ? { notInView } : {}),

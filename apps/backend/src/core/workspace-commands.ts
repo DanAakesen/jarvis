@@ -1,6 +1,7 @@
 import { DesktopPcChannel, registerDesktopPcRoutes } from './desktop-pc.js';
 import { WindowsBrowserChannel, registerWindowsBrowserReceipt, type SharedTabScrollState, type WindowsBrowserRequest } from './windows-browser.js';
 import { assertImplicitWindowsTargetAllowed, assertWindowsActionsAllowed, isWindowsClientId, isWindowsOriginInput, windowsTurn, type WindowsTurnOrigin } from './windows-origin.js';
+import { phoneTurn, type PhoneTurnOrigin } from './phone-origin.js';
 import { ambiguousViewIds, quotedTitle, windowFactsText, workspaceWindowFacts } from './workspace-context.js';
 import { createHash, randomUUID } from 'node:crypto';
 import type { FastifyInstance, FastifySchemaValidationError } from 'fastify';
@@ -22,6 +23,7 @@ import {
 } from '@jarvis/contracts';
 import type { BackendModule } from '../modules.js';
 import { archiveVoiceWindow, chatReplySession, deliverChatWindow, VoiceWindowArchiveFailure, voiceWindowTurn } from './chat-blocks.js';
+import { markTurnVisual } from './native-results.js';
 import { appleMapsGuidance, generatedViewValidationOptions, proseViewGuidance } from './generated-view-validation.js';
 import { explainedArgumentsMessage, toolArgumentRefusal } from './tool-arguments.js';
 import { isFastPathToolCall, isJarvisToolCall } from './tool-origin.js';
@@ -159,6 +161,8 @@ interface WorkspaceConnection {
   readonly send: WorkspaceEventSender;
   readonly browser: boolean;
   readonly windowsClientId?: string;
+  /** The owner session this stream authenticated with; the same session carries that device's Voice connection. */
+  readonly ownerSessionId?: string;
   readonly onStaleReconnect?: () => void;
   reconnectRequested?: boolean;
   snapshot?: WorkspaceSnapshot;
@@ -476,6 +480,36 @@ export class WorkspaceCommandBroker {
     return this.latestConnection(this.connections.get(ownerId)?.values() ?? [])?.snapshot;
   }
 
+  /**
+   * The phone origin of a Voice turn that came from an iPhone: the owner session its Voice connection authenticated with. A Voice
+   * connection that declared the iPhone scope always gets one, even with no owner session or with a session whose stream is
+   * another kind of device: that turn is refused on every device instead of being answered on whichever reported last. Without
+   * the iPhone scope, a session known to be a Windows or browser client takes none. A session whose stream has not reported yet
+   * still gets one, so the turn is refused rather than answered on another device.
+   */
+  phoneVoiceOrigin(ownerId: string, ownerSessionId: string | undefined, iphoneScope = false): PhoneTurnOrigin | undefined {
+    if (!ownerSessionId) return iphoneScope ? { ownerId } : undefined;
+    const own = [...(this.connections.get(ownerId)?.values() ?? [])].filter((connection) => connection.ownerSessionId === ownerSessionId);
+    const elsewhere = own.some((connection) => connection.browser || connection.windowsClientId !== undefined ||
+      (connection.snapshot?.device?.kind !== undefined && connection.snapshot.device.kind !== 'phone'));
+    if (elsewhere) return iphoneScope ? { ownerId } : undefined;
+    return { ownerId, ownerSessionId };
+  }
+
+  /** The live iPhone stream of the owner session a Voice turn came from; the newest one when a reconnect left two. */
+  private originatingPhoneConnection(origin: PhoneTurnOrigin): WorkspaceConnection | undefined {
+    if (!origin.ownerSessionId) return undefined;
+    return this.latestConnection([...(this.connections.get(origin.ownerId)?.values() ?? [])]
+      .filter((connection) => !connection.browser && connection.ownerSessionId === origin.ownerSessionId &&
+        connection.snapshot?.device?.kind === 'phone'));
+  }
+
+  /** The iPhone that asked, with its last snapshot; with it gone there is no device to answer on and nothing else is tried. */
+  originatingPhone(origin: PhoneTurnOrigin): { readonly snapshot: WorkspaceSnapshot | undefined } | undefined {
+    const connection = this.originatingPhoneConnection(origin);
+    return connection ? { snapshot: connection.snapshot } : undefined;
+  }
+
   deviceContext(ownerId: string): string | undefined {
     const connections = [...(this.connections.get(ownerId)?.values() ?? [])];
     if (!connections.length) return undefined;
@@ -532,6 +566,7 @@ export class WorkspaceCommandBroker {
     browser = false,
     windowsClientId?: string,
     onStaleReconnect?: () => void,
+    ownerSessionId?: string,
   ): { sessionId: string; close: () => void } {
     const sessionId = randomUUID();
     let ownerConnections = this.connections.get(ownerId);
@@ -544,6 +579,7 @@ export class WorkspaceCommandBroker {
       send,
       browser,
       ...(windowsClientId ? { windowsClientId } : {}),
+      ...(ownerSessionId ? { ownerSessionId } : {}),
       ...(onStaleReconnect && !browser && windowsClientId ? { onStaleReconnect } : {}),
     });
     return { sessionId, close: () => this.disconnect(ownerId, sessionId) };
@@ -660,7 +696,7 @@ export class WorkspaceCommandBroker {
     ownerId: string,
     command: WorkspaceCommand,
     signal: AbortSignal,
-    options?: { readonly visibleControlsOnly?: boolean; readonly archiveInVoiceHistory?: boolean },
+    options?: { readonly visibleControlsOnly?: boolean; readonly archiveInVoiceHistory?: boolean; readonly artifactVersion?: number },
   ): Promise<keyof typeof chatDeliveryReceipts | void> {
     if (command.operation === 'current-location') throw new ToolRefusal('Use the location tool to request a current fix.');
     if (command.target !== 'phone') assertWindowsActionsAllowed(ownerId);
@@ -672,9 +708,11 @@ export class WorkspaceCommandBroker {
     const window = 'view' in command && command.view && (command.operation === 'create' || command.operation === 'update' ||
       (command.operation === 'context-panel' && command.action === 'open'))
       ? { id: 'viewId' in command ? command.viewId : command.commandId, view: command.view } : undefined;
+    // The archive pins the version this command saved, so a later revision can never change what this one reopens as.
+    const pinnedVersion = options?.artifactVersion;
     if (turn?.carPlay && window && command.target !== 'desktop') {
       signal.throwIfAborted();
-      if (archiveInVoiceHistory) await archiveVoiceWindow(turn, window.id, window.view);
+      if (archiveInVoiceHistory) await archiveVoiceWindow(turn, window.id, window.view, undefined, pinnedVersion);
       if (command.target !== 'all') return archiveInVoiceHistory ? 'chat' : undefined;
       try {
         await this.dispatch(ownerId, command, signal, 'desktops', options);
@@ -686,7 +724,7 @@ export class WorkspaceCommandBroker {
     await this.dispatch(ownerId, command, signal, undefined, options);
     const record = this.records.get(ownerId)?.get(command.commandId);
     if (turn && record && window && archiveInVoiceHistory) {
-      record.archive ??= archiveVoiceWindow(turn, window.id, window.view)
+      record.archive ??= archiveVoiceWindow(turn, window.id, window.view, undefined, pinnedVersion)
         .catch(() => {
           delete record.archive;
           throw new VoiceWindowArchiveFailure();
@@ -702,6 +740,29 @@ export class WorkspaceCommandBroker {
     }, signal);
     if (!receipt) throw new ToolFailure('Apple Maps did not acknowledge the lookup.');
     return { lookupId, ...receipt };
+  }
+
+  /**
+   * Whether a window just shown reached the surface Dan is speaking on: a Windows turn's own app (the command is bound to it) or a
+   * phone. A window that landed on another device is not the answer to this turn, so the spoken reply must still say it.
+   */
+  reachedTurnSurface(ownerId: string, commandId: string, windowsTurnBound: boolean, target: WorkspaceCommand['target']): boolean {
+    if (windowsTurnBound && (target === undefined || target === 'active' || target === 'desktop')) return true;
+    const record = this.records.get(ownerId)?.get(commandId);
+    if (!record || record.state !== 'applied') return false;
+    return [...record.sessionIds].some((sessionId) => {
+      const kind = this.connections.get(ownerId)?.get(sessionId)?.snapshot?.device?.kind;
+      return kind === 'phone' || kind === 'tablet';
+    });
+  }
+
+  /** Marks a Voice turn visual when a window it just showed reached Dan's surface. CarPlay has no screen, so it never counts. */
+  markVoiceWindowShown(ownerId: string, commandId: string, target: WorkspaceCommand['target']): boolean {
+    const voiceTurn = voiceWindowTurn.getStore();
+    if (!voiceTurn || voiceTurn.carPlay ||
+        !this.reachedTurnSurface(ownerId, commandId, windowsTurn.getStore()?.ownerId === ownerId, target)) return false;
+    markTurnVisual();
+    return true;
   }
 
   /** Whether an iPhone that runs Apple Maps lookups is connected; the nearby and nearest capabilities are checked at dispatch. */
@@ -760,7 +821,14 @@ export class WorkspaceCommandBroker {
       this.records.set(ownerId, ownerRecords);
     }
     const origin = windowsTurn.getStore();
-    const digest = fingerprint(origin?.ownerId === ownerId ? { command, origin } : command);
+    // A Windows origin wins. Otherwise a Voice turn that came from an iPhone answers only on that iPhone, never on whichever
+    // phone or desktop reported last. Explicit desktop, browser and all-device targets and phone lookups are not narrowed.
+    const phoneOrigin = origin?.ownerId === ownerId ? undefined : phoneTurn.getStore();
+    const operation: string = command.operation;
+    const phoneBound = phoneOrigin?.ownerId === ownerId && (operation === 'voice-window' || command.target === 'phone' ||
+      ((command.target ?? 'active') === 'active' && operation !== 'current-location' && operation !== 'apple-maps'))
+      ? phoneOrigin : undefined;
+    const digest = fingerprint(origin?.ownerId === ownerId ? { command, origin } : phoneBound ? { command, phoneOrigin: phoneBound } : command);
     const existing = ownerRecords.get(command.commandId);
     if (existing) {
       if (existing.noReplay || existing.fingerprint !== digest) {
@@ -783,11 +851,16 @@ export class WorkspaceCommandBroker {
       command.operation !== 'current-location' && command.operation !== 'apple-maps' ? origin : undefined;
     const originating = bound ? this.originatingConnection(bound) : undefined;
     if (bound && !originating) throw new ToolRefusal('The originating Windows app is disconnected.');
+    const phoneConnection = phoneBound ? this.originatingPhoneConnection(phoneBound) : undefined;
+    if (phoneBound && !phoneConnection) {
+      throw new ToolRefusal('The iPhone that asked is not connected or could not be identified, so nothing was shown on any device.');
+    }
     // With no authenticated origin, "active" would be whichever device reported last, which can be another device than the one
     // Dan is using. An operation on one existing window goes only to a device that actually holds that window.
-    const viewScoped = !originating && target === 'active' ? existingWindowOperand(command) : undefined;
+    const viewScoped = !originating && !phoneConnection && target === 'active' ? existingWindowOperand(command) : undefined;
     const candidates = [...ownerConnections.values()].filter((connection) => {
       if (originating && connection !== originating) return false;
+      if (phoneConnection && connection !== phoneConnection) return false;
       if (command.operation === 'current-location') {
         return !connection.browser && connection.snapshot?.device?.kind === 'phone' && connection.snapshot.device.preciseLocation === true;
       }
@@ -1750,7 +1823,7 @@ export const workspaceCommandTool: BackendModule['tools'][number] = {
     'Target defaults to active: that Windows app, else the latest snapshot (or first connected tab). desktop or phone selects the latest of that kind; all broadcasts. ' +
     'iPhone Voice: voice-window previous, next or close acts on the selected result without ending the call. Set action, omit viewId. ' +
     'For window requests, act by intent rather than coordinates: resolve names and "that one" from snapshot titles and front, then use their viewIds. Place a window in a named region; arrange with auto ("tidy up"), side-by-side (left to right; "X right, Y left" uses viewIds [Y, X]), grid, or cascade ("stack"; viewIds are front-to-back, first frontmost—put the desired top window first). On phones, geometry requests focus the named window. Minimise, restore or close everything with minimise-all, restore-all or close-all. Pin or unpin on request; report it applied only when the result confirms storage succeeded, otherwise relay the result. ' +
-    'Show or hide Dan’s conversation transcript, navigate his visible shell page (home, factory board or task/issue, settings section, usage, notes, knowledge, Workspaces (legacy page key "folio"), status, or Health when both module and client are enabled; legacy page "daily" is an alias), create, update, show, close, minimise, restore, focus, move, resize, or arrange a temporary workspace view, or change its context panel. Use operation session to change the current session, not saved defaults: action voice with value end, or action camera with value front, rear or off. The page applies session changes; the backend never requests browser permissions. For video, applied confirms capture started, not frame delivery; only claim receiving sampled updates after delivery is confirmed. If the page refuses for missing camera or microphone permission, relay its reason and tell Dan to grant permission in the browser. A window is for a visual, never for prose: a sentence, paragraph or summary is spoken in Voice. A text view is refused with nothing shown, and that refusal is final for those words: never retry them as a detail, list, status, table or HTML view; say them instead. For a forecast, call weather with report false and hourly true and create a line chart of the hourly temperature, its series named with the unit (°C) and x the local times. To show a set of results such as bookings, emails or events, create a clean list view, one item per result with only what Dan needs, never raw JSON or full message bodies: {"commandId":"hotels-1","operation":"create","viewId":"hotels-found","view":{"version":1,"title":"Hotels found","renderer":"list","source":{"id":"now","status":"complete"},"data":{"items":[{"title":"Hotel Alpha","description":"Booked 12 Nov, 3 nights"}]}}}; create and update both need viewId and view, and view is a JSON object, never a string of JSON. A create command takes only those (plus commandId and target), so position a new view with a separate place, arrange, move or resize command. When a command for a real visual is refused, the reason names the field to fix: correct it and retry once, and say a view was or was not shown only as the result reports. For chart or timeline requests, create a view with renderer chart or timeline; chart data uses kind line, bar or area and 1–5 named series of x/y points, up to 1,000 points total. Timeline views use data.events in the given order; each event needs a title and at or label (or both), with optional description. Use label (1–40 characters) for seasons or periods such as "2009/10"; use at (RFC 3339 date-time or YYYY-MM-DD) for precise dates. Use an HTML view for richer visuals. Supply a unique commandId. Navigation section is settings-only; taskId and positive integer issueNumber are factory-only. Success requires a tab to acknowledge applying the command; relay its refusal reason.',
+    'Show or hide Dan’s conversation transcript, navigate his visible shell page (home, factory board or task/issue, settings section, usage, notes, knowledge, Workspaces (legacy page key "folio"), status, or Health when both module and client are enabled; legacy page "daily" is an alias), create, update, show, close, minimise, restore, focus, move, resize, or arrange a temporary workspace view, or change its context panel. Use operation session to change the current session, not saved defaults: action voice with value end, or action camera with value front, rear or off. The page applies session changes; the backend never requests browser permissions. For video, applied confirms capture started, not frame delivery; only claim receiving sampled updates after delivery is confirmed. If the page refuses for missing camera or microphone permission, relay its reason and tell Dan to grant permission in the browser. A window is for a visual, never for prose; prose is spoken in Voice. A text view is refused with nothing shown, and that refusal is final for those words: never retry them as a detail, list, status, table or HTML view; say them instead. For a forecast, call weather with report false and hourly true and show its values in the view that suits Dan best. To show a set of results such as bookings, emails or events, create a clean list view, one item per result with only what Dan needs, never raw JSON or full message bodies: {"commandId":"hotels-1","operation":"create","viewId":"hotels-found","view":{"version":1,"title":"Hotels found","renderer":"list","source":{"id":"now","status":"complete"},"data":{"items":[{"title":"Hotel Alpha, booked 12 Nov, 3 nights"}]}}}; create and update both need viewId and view, and view is a JSON object, never a string of JSON. A create command takes only those (plus commandId and target), so position a new view with a separate place, arrange, move or resize command. When a command for a real visual is refused, the reason names the field to fix: correct it and retry once, and say a view was or was not shown only as the result reports. For chart or timeline requests, create a view with renderer chart or timeline; chart data uses kind line, bar or area and 1–5 named series of x/y points, up to 1,000 points total. Timeline views use data.events in the given order; each event needs a title and at or label (or both), with optional description. Use label (1–40 characters) for seasons or periods such as "2009/10"; use at (RFC 3339 date-time or YYYY-MM-DD) for precise dates. Use create_html_view for bespoke interactive apps. Navigation section is settings-only; taskId and positive integer issueNumber are factory-only. A tab must acknowledge a command; relay its refusal reason.',
   inputSchema: workspaceCommandSchema,
   sensitive: true,
   explainInvalidInput: explainWorkspaceCommand,
@@ -1836,14 +1909,23 @@ export const workspaceCommandTool: BackendModule['tools'][number] = {
         return { type: 'generated-view', view, ...await deliverChatWindow(request.server, sessionId, input, signal, version) };
       }
     }
+    // A Voice window of a saved app archives at the version that exists as it is shown, not whatever is latest when the save lands.
+    const htmlVersion = (input.operation === 'create' || input.operation === 'update') && input.view.renderer === 'html-app' && voiceWindowTurn.getStore()
+      ? (await request.server.workspaceHtmlArtifacts?.readVersion?.(input.view.data.artifactId, request.server.ownerObjectId, signal).catch(() => undefined))?.version
+      : undefined;
     const delivery = await request.server.workspaceCommands.execute(
       request.server.ownerObjectId,
       input,
       signal,
-      isJarvisToolCall(request) ? { visibleControlsOnly: true } : undefined,
+      { ...(isJarvisToolCall(request) ? { visibleControlsOnly: true } : {}),
+        ...(htmlVersion !== undefined ? { artifactVersion: htmlVersion } : {}) },
     );
     if (input.operation === 'create' || input.operation === 'update' ||
         (input.operation === 'context-panel' && input.action === 'open' && input.view !== undefined)) {
+      // A window that a client confirmed on the surface Dan is speaking on is the spoken turn's answer; CarPlay has no screen, so it never counts.
+      if (input.operation !== 'context-panel') {
+        request.server.workspaceCommands.markVoiceWindowShown(request.server.ownerObjectId, input.commandId, input.target);
+      }
       return { type: 'generated-view', view: input.view, ...(delivery ? { confirmation: chatDeliveryReceipts[delivery] } : {}) };
     }
     // Names the page that was opened, so the answer reports that page and never another screen Dan asked for (#2553).

@@ -1,5 +1,6 @@
 import { mailNote, type MailSnapshot } from '../google/mail-selection.js';
 import { bindWindowsTurn, blockWindowsActionsForTurn, markWindowsScopeUnbound, releaseWindowsTurn, windowsTurnRequest, type WindowsTurnOrigin } from '../core/windows-origin.js';
+import { bindPhoneTurn, releasePhoneTurn, type PhoneTurnOrigin } from '../core/phone-origin.js';
 import type { FastifyRequest } from 'fastify';
 import { randomUUID } from 'node:crypto';
 import { failureCopy } from '@jarvis/contracts';
@@ -43,6 +44,8 @@ export interface PiVoiceTurn {
    * so implicit workspace commands are refused for this message; explicit devices still work.
    */
   readonly windowsScopeUnbound?: { readonly ownerId: string };
+  /** The iPhone this Voice turn came from; its tools answer on that phone only, bound for this message and released when the turn ends. */
+  readonly phoneOrigin?: PhoneTurnOrigin;
   /** The originating Windows screen and its visible controls when the turn started (see WorkspaceCommandBroker.windowsScreen). */
   readonly windowsScreen?: string;
   /** Foreground Jarvis UI screen context or a verified reviewed local draft save request for PI. */
@@ -103,6 +106,8 @@ export interface PiVoiceTurnResult {
   readonly acknowledged: boolean;
   /** True when PI executed at least one tool call during this turn. */
   readonly hadToolActivity?: boolean;
+  /** True when the turn ended with no words because a visual on Dan's screen is the whole answer; nothing is spoken. */
+  readonly visualShown?: boolean;
   /** Server-observed write tool receipts recorded by PI during this turn (never inferred from reply text or read tools). */
   readonly writeReceipts?: readonly PiTurnWriteOutcome[];
 }
@@ -169,6 +174,7 @@ export function createPiVoiceTurns(options: PiVoiceTurnsOptions): PiVoiceTurns {
     let acknowledged = false;
     let timeoutSpoken = false;
     let reply: string | undefined;
+    let visualShown = false;
     const engine = turn.fastPath?.reply ? 'fast_path' : 'pi';
     try {
       signal.throwIfAborted();
@@ -200,6 +206,7 @@ export function createPiVoiceTurns(options: PiVoiceTurnsOptions): PiVoiceTurns {
                 },
               }
             : {}),
+          onVisualAnswer() { visualShown = true; },
           onTurnDeadline(text) {
             if (timeoutSpoken || options.signal.aborted || controller.signal.aborted) return;
             timeoutSpoken = true;
@@ -238,7 +245,9 @@ export function createPiVoiceTurns(options: PiVoiceTurnsOptions): PiVoiceTurns {
       signal.removeEventListener('abort', finishTools);
       finishTools();
     }
-    if (outcome === 'ok' && !reply) { outcome = 'failed'; reply = failureCopy.no_reply.voice; }
+    // A visual on Dan's screen can be the whole answer; the gateway says so only when nothing else still needs words.
+    const visualOnly = outcome === 'ok' && !reply && visualShown;
+    if (outcome === 'ok' && !reply && !visualOnly) { outcome = 'failed'; reply = failureCopy.no_reply.voice; }
     // A cancelled or superseded turn says nothing: the session ended, or Dan has already moved on.
     if (speakResult && reply && !timeoutSpoken && !options.signal.aborted && !controller.signal.aborted) {
       options.speak(reply, turn.delegationId);
@@ -258,6 +267,7 @@ export function createPiVoiceTurns(options: PiVoiceTurnsOptions): PiVoiceTurns {
       ...(reply !== undefined ? { reply } : {}),
       acknowledged,
       hadToolActivity,
+      ...(visualOnly ? { visualShown: true } : {}),
       writeReceipts,
     };
   }
@@ -279,9 +289,12 @@ export function createPiVoiceTurns(options: PiVoiceTurnsOptions): PiVoiceTurns {
       );
     } else if (turn.windowsScopeUnbound) {
       markWindowsScopeUnbound(turn.messageId, turn.windowsScopeUnbound.ownerId);
+    } else if (turn.phoneOrigin) {
+      bindPhoneTurn(turn.messageId, turn.phoneOrigin);
     }
     return execute(turn, controller, speakResult).finally(() => {
       if (turn.windowsActionsBlocked || turn.windowsOrigin || turn.windowsScopeUnbound) releaseWindowsTurn(turn.messageId);
+      if (turn.phoneOrigin) releasePhoneTurn(turn.messageId);
       running -= 1;
       if (current === controller) current = undefined;
       if (running === 0) options.busy(false);

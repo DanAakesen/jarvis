@@ -2,7 +2,9 @@ import type { FastifyRequest } from 'fastify';
 import { describe, expect, it, vi } from 'vitest';
 import type { WorkspaceCommand } from '@jarvis/contracts';
 import { startWorkPresentation } from './work-presentation.js';
-import { windowsTurn } from './windows-origin.js';
+import { calendarPhoneRefusedNote, calendarPhoneShownNote, calendarPhoneUncertainNote } from './native-results.js';
+import { phoneTurn } from './phone-origin.js';
+import { markWindowsScopeUnbound, windowsTurn } from './windows-origin.js';
 import { WorkspaceCommandBroker } from './workspace-commands.js';
 
 /** The phone Voice window a calendar tool opens by itself, as the workspace receives it. */
@@ -14,6 +16,7 @@ async function shown(tool: string, result: Record<string, unknown>) {
     workspaceCommands: {
       isConnected: () => true,
       snapshot: () => undefined,
+      originatingPhone: () => undefined,
       execute: async (_owner: string, command: WorkspaceCommand) => { commands.push(command); },
     },
   };
@@ -35,6 +38,7 @@ describe('work presentation in phone Voice', () => {
       workspaceCommands: {
         isConnected: () => true,
         snapshot: () => undefined,
+        originatingPhone: () => undefined,
         execute: async (_owner: string, command: WorkspaceCommand) => { opened.push(command); },
       },
     };
@@ -82,6 +86,7 @@ describe('calendar visual of an explicit show request in Voice', () => {
       workspaceCommands: {
         isConnected: () => connected,
         snapshot: () => undefined,
+        originatingPhone: () => undefined,
         execute: async (_owner: string, command: WorkspaceCommand) => { commands.push(command); },
       },
     };
@@ -163,29 +168,37 @@ describe('the live calendar visual is routed only to the Windows app that asked'
   };
   const originOf = (clientId: string, ownerId = owner) => ({ clientId, ownerId, surface: 'desktop' as const });
 
-  /** Two Windows desktops and a phone on one real broker; the phone reported last. Every frame is acknowledged. */
-  function devices() {
+  /** Two Windows desktops and a phone on one real broker; the phone reported last. Every frame is acknowledged unless the phone is set to refuse or to disconnect. */
+  function devices(options: { phone?: 'ack' | 'refuse' | 'drop' | 'none'; secondPhone?: boolean } = {}) {
+    const phoneReply = options.phone ?? 'ack';
     const broker = new WorkspaceCommandBroker();
-    const received: Record<'a' | 'b' | 'phone', WorkspaceCommand[]> = { a: [], b: [], phone: [] };
-    const sessions = {} as Record<'a' | 'b' | 'phone', string>;
-    const connect = (name: 'a' | 'b' | 'phone', clientId?: string) => {
+    const received: Record<'a' | 'b' | 'phone' | 'phone2', WorkspaceCommand[]> = { a: [], b: [], phone: [], phone2: [] };
+    const sessions = {} as Record<'a' | 'b' | 'phone' | 'phone2', string>;
+    const connections = {} as Record<'a' | 'b' | 'phone' | 'phone2', { close(): void }>;
+    const connect = (name: 'a' | 'b' | 'phone' | 'phone2', clientId?: string) => {
       const connection = broker.connect(owner, (event, data) => {
         if (event === 'workspace-command') {
           const { command } = data as { command: WorkspaceCommand };
           received[name].push(command);
-          queueMicrotask(() => broker.acknowledge(owner, sessions[name], command.commandId, true));
+          const reply = name === 'phone' ? phoneReply : 'ack';
+          if (reply === 'ack') queueMicrotask(() => broker.acknowledge(owner, sessions[name], command.commandId, true));
+          else if (reply === 'refuse') queueMicrotask(() => broker.acknowledge(owner, sessions[name], command.commandId, false, 'The view cannot be drawn'));
+          else queueMicrotask(() => connections[name].close());
         }
         return true;
       }, false, clientId);
       sessions[name] = connection.sessionId;
+      connections[name] = connection;
       return connection;
     };
-    const report = (name: 'a' | 'b' | 'phone', windows: { viewId: string }[] = [], clientId?: string) => broker.updateSnapshot(owner, sessions[name], {
+    const report = (name: 'a' | 'b' | 'phone' | 'phone2', windows: { viewId: string }[] = [], clientId?: string) => broker.updateSnapshot(owner, sessions[name], {
       windows: windows.map((window) => ({ ...window, title: 'Window', renderer: 'list', state: 'normal' })),
-      contextPanelOpen: false, device: { kind: name === 'phone' ? 'phone' : 'desktop' },
+      contextPanelOpen: false, device: { kind: name.startsWith('phone') ? 'phone' : 'desktop' },
     } as never, clientId);
-    const a = connect('a', idA); const b = connect('b', idB); connect('phone');
-    report('a', [], idA); report('b', [], idB); report('phone');
+    const a = connect('a', idA); const b = connect('b', idB);
+    report('a', [], idA); report('b', [], idB);
+    if (phoneReply !== 'none') { connect('phone'); report('phone'); }
+    if (options.secondPhone) { connect('phone2'); report('phone2'); }
     const saved: unknown[][] = [];
     const app = {
       ownerObjectId: owner,
@@ -193,13 +206,13 @@ describe('the live calendar visual is routed only to the Windows app that asked'
       conversationStore: { saveVoiceWindow: async (...args: unknown[]) => { saved.push(args); return true; } },
       workspaceCommands: broker,
     };
-    const read = (turn: string, origin: ReturnType<typeof originOf> | undefined, value = payload(true)) => {
+    const read = (turn: string, origin: ReturnType<typeof originOf> | undefined, value = payload(true), surface: 'voice' | 'carplay' = 'voice') => {
       const presentation = windowsTurn.run(origin, () => startWorkPresentation(
-        'calendar_list_events', {}, { server: app } as unknown as FastifyRequest, 'activity', turn, new AbortController().signal, 'voice',
+        'calendar_list_events', {}, { server: app } as unknown as FastifyRequest, 'activity', turn, new AbortController().signal, surface,
       ));
-      presentation.finish({ status: 'completed' }, true, { payload: value, exactIndexAlignment: false, fallbackView } as never);
+      return presentation.finish({ status: 'completed' }, true, { payload: value, exactIndexAlignment: false, fallbackView } as never);
     };
-    return { broker, received, saved, read, a, b, report };
+    return { broker, received, saved, read, a, b, report, app };
   }
   const operations = (commands: WorkspaceCommand[]) => commands.map((command) => command.operation);
 
@@ -236,13 +249,13 @@ describe('the live calendar visual is routed only to the Windows app that asked'
     expect(saved[1]![4]).toMatchObject({ viewId: 'google-turn-2', complete: false });
   });
 
-  it('opens nothing live without an authenticated Windows requester (phone Voice) or for another owner, but still archives', async () => {
-    const { received, saved, read } = devices();
+  it('opens nothing live for another owner’s origin, and nothing on a phone when none of the asking owner session is connected, but still archives', async () => {
+    const { received, saved, read } = devices({ phone: 'none' });
     read('turn-3', undefined);
     read('turn-4', originOf(idA, 'someone-else'));
     await vi.waitFor(() => expect(saved).toHaveLength(2));
     await new Promise((resolve) => setTimeout(resolve, 100));
-    expect(received).toEqual({ a: [], b: [], phone: [] });
+    expect(received).toEqual({ a: [], b: [], phone: [], phone2: [] });
   });
 
   it('sends nothing to another desktop when the requesting desktop has disconnected, and keeps the archive', async () => {
@@ -251,6 +264,145 @@ describe('the live calendar visual is routed only to the Windows app that asked'
     read('turn-5', originOf(idA));
     await vi.waitFor(() => expect(saved).toHaveLength(1));
     await new Promise((resolve) => setTimeout(resolve, 100));
-    expect(received).toEqual({ a: [], b: [], phone: [] });
+    expect(received).toEqual({ a: [], b: [], phone: [], phone2: [] });
+  });
+});
+
+describe('the calendar visual of phone Voice opens as a list on the phone that asked', () => {
+  const owner = 'owner';
+  const idA = '11111111-1111-4111-8111-111111111111';
+  const events = [
+    { eventId: 'e1', calendarId: 'primary', readOnly: false, title: 'Planning', allDay: false, start: '2026-10-19T08:00:00.000Z', end: '2026-10-19T09:00:00.000Z' },
+  ];
+  const payload = {
+    kind: 'calendar-schedule' as const, timeZone: 'Europe/Copenhagen',
+    range: { start: '2026-10-18T22:00:00.000Z', end: '2026-10-25T23:00:00.000Z' }, complete: true, events,
+  };
+  const fallbackView = {
+    version: 1 as const, title: 'Next week', renderer: 'list' as const,
+    source: { id: 'now', status: 'complete' as const, updatedAt: '2026-10-19T08:00:00.000Z' },
+    data: { items: [{ title: 'Planning' }] },
+  };
+
+  /** A Windows app and a phone on one real broker. The phone either applies the view, refuses it, or goes away without answering. */
+  function setup(phone: 'ack' | 'refuse' | 'drop' | 'none' = 'ack', secondPhone = false) {
+    const broker = new WorkspaceCommandBroker();
+    const received = { windows: [] as WorkspaceCommand[], phone: [] as WorkspaceCommand[], phone2: [] as WorkspaceCommand[] };
+    const sessions = {} as Record<'windows' | 'phone' | 'phone2', string>;
+    const connections = {} as Record<'windows' | 'phone' | 'phone2', { close(): void }>;
+    const connect = (name: 'windows' | 'phone' | 'phone2', clientId?: string) => {
+      const connection = broker.connect(owner, (event, data) => {
+        if (event !== 'workspace-command') return true;
+        const { command } = data as { command: WorkspaceCommand };
+        received[name].push(command);
+        const reply = name === 'phone' ? phone : 'ack';
+        if (reply === 'ack') queueMicrotask(() => broker.acknowledge(owner, sessions[name], command.commandId, true));
+        else if (reply === 'refuse') queueMicrotask(() => broker.acknowledge(owner, sessions[name], command.commandId, false, 'The view cannot be drawn'));
+        else queueMicrotask(() => connections[name].close());
+        return true;
+      }, false, clientId, undefined, `session-${name}`);
+      sessions[name] = connection.sessionId;
+      connections[name] = connection;
+      broker.updateSnapshot(owner, connection.sessionId, {
+        windows: [], contextPanelOpen: false, device: { kind: name === 'windows' ? 'desktop' : 'phone' },
+      } as never, clientId);
+    };
+    connect('windows', idA);
+    if (phone !== 'none') connect('phone');
+    if (secondPhone) connect('phone2');
+    const saved: unknown[][] = [];
+    const app = {
+      ownerObjectId: owner,
+      jarvisActivityHub: { publish: () => {} },
+      conversationStore: { saveVoiceWindow: async (...args: unknown[]) => { saved.push(args); return true; } },
+      workspaceCommands: broker,
+    };
+    // The relay binds the asking phone's owner session to a Voice turn; CarPlay and Windows requests are never bound to one.
+    const begin = (tool: string, turn: string, surface: 'voice' | 'carplay' = 'voice', origin?: { clientId: string; ownerId: string; surface: 'desktop' }, asking = 'session-phone') =>
+      windowsTurn.run(origin, () => phoneTurn.run(surface === 'voice' ? { ownerId: owner, ownerSessionId: asking } : undefined, () => startWorkPresentation(
+        tool, {}, { server: app } as unknown as FastifyRequest, 'activity', turn, new AbortController().signal, surface,
+      )));
+    const read = (turn: string, surface: 'voice' | 'carplay' = 'voice', origin?: { clientId: string; ownerId: string; surface: 'desktop' }, asking?: string) =>
+      begin('calendar_list_events', turn, surface, origin, asking)
+        .finish({ status: 'completed' }, true, { payload, exactIndexAlignment: false, fallbackView } as never);
+    return { received, saved, read, begin };
+  }
+  const operations = (commands: WorkspaceCommand[]) => commands.map((command) => command.operation);
+
+  it('opens the list on the asking phone only, archives once and tells the model it is shown', async () => {
+    const { received, saved, read } = setup();
+    const outcome = await read('turn-p1');
+    expect(outcome).toMatchObject({ shown: true, note: calendarPhoneShownNote });
+    expect(received.windows).toEqual([]);
+    expect(operations(received.phone)).toEqual(['create']);
+    const create = received.phone[0]!;
+    if (create.operation !== 'create') throw new Error('expected a create');
+    expect(create).toMatchObject({ target: 'phone', viewId: 'google-turn-p1', view: { renderer: 'list' } });
+    // The phone never receives the schedule renderer it cannot draw.
+    expect(JSON.stringify(create.view)).not.toContain('calendar-schedule');
+    // The single archive is the replay record and still carries the schedule payload under the same id.
+    await vi.waitFor(() => expect(saved).toHaveLength(1));
+    expect(saved[0]![4]).toMatchObject({ kind: 'calendar-schedule', viewId: 'google-turn-p1', events });
+  });
+
+  it('tells the model a definite refusal in words and never resends', async () => {
+    const { received, saved, read } = setup('refuse');
+    const outcome = await read('turn-p2');
+    expect(outcome).toEqual({ note: calendarPhoneRefusedNote });
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(operations(received.phone)).toEqual(['create']);
+    expect(received.windows).toEqual([]);
+    expect(saved).toHaveLength(1);
+  });
+
+  it('neither claims nor retries a result it cannot confirm', async () => {
+    const { received, saved, read } = setup('drop');
+    const outcome = await read('turn-p3');
+    expect(outcome).toEqual({ note: calendarPhoneUncertainNote });
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(operations(received.phone)).toEqual(['create']);
+    expect(saved).toHaveLength(1);
+  });
+
+  it('stays archive-only with no phone, with only another phone, on CarPlay and for an unbound Windows scope', async () => {
+    const none = setup('none');
+    expect(await none.read('turn-none')).toBeUndefined();
+    await vi.waitFor(() => expect(none.saved).toHaveLength(1));
+    expect(none.received).toEqual({ windows: [], phone: [], phone2: [] });
+    const other = setup('ack', true);
+    expect(await other.read('turn-other', 'voice', undefined, 'session-unknown')).toBeUndefined();
+    await vi.waitFor(() => expect(other.saved).toHaveLength(1));
+    expect(other.received).toEqual({ windows: [], phone: [], phone2: [] });
+    const car = setup();
+    expect(await car.read('turn-car', 'carplay')).toBeUndefined();
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(car.received.phone).toEqual([]);
+    const windows = setup();
+    // A request from the authenticated Windows app is its own origin, so the phone is never addressed for it.
+    expect(await windows.read('turn-win', 'voice', { clientId: idA, ownerId: owner, surface: 'desktop' })).toBeUndefined();
+    await vi.waitFor(() => expect(operations(windows.received.windows)).toEqual(['create', 'focus']));
+    expect(windows.received.phone).toEqual([]);
+    const unbound = setup();
+    markWindowsScopeUnbound('turn-unbound', owner);
+    expect(await unbound.read('turn-unbound')).toBeUndefined();
+    await vi.waitFor(() => expect(unbound.saved).toHaveLength(1));
+    expect(unbound.received).toEqual({ windows: [], phone: [], phone2: [] });
+  });
+
+  it('with two phones connected opens the list only on the one that asked', async () => {
+    const { received, saved, read } = setup('ack', true);
+    expect(await read('turn-two', 'voice', undefined, 'session-phone2')).toMatchObject({ shown: true, note: calendarPhoneShownNote });
+    expect(operations(received.phone2)).toEqual(['create']);
+    expect(received.phone).toEqual([]);
+    expect(received.windows).toEqual([]);
+    await vi.waitFor(() => expect(saved).toHaveLength(1));
+  });
+
+  it('opens a general visual on the phone that asked when a Windows app is connected too', async () => {
+    const { received, begin } = setup();
+    begin('calendar_create_event', 'turn-v1').finish({ status: 'completed', summary: 'Dentist added on Monday at 09:00.' }, true);
+    await vi.waitFor(() => expect(operations(received.phone)).toEqual(['create', 'focus']));
+    expect(received.phone.every((command) => 'target' in command && command.target === 'phone')).toBe(true);
+    expect(received.windows).toEqual([]);
   });
 });

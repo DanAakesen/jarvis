@@ -323,7 +323,7 @@ export function registerNowRoutes(app: FastifyInstance) {
       const frame = formatSseEvent(workspaceEvent);
       if (response.writableLength + Buffer.byteLength(frame) > 1024 * 1024) return false;
       return writeSseEvent(response, workspaceEvent);
-    }, browser, windows ? windowsClientId : undefined, windows ? end : undefined);
+    }, browser, windows ? windowsClientId : undefined, windows ? end : undefined, request.ownerSession?.id);
     if (windows) windowsSessionId = workspaceConnection.sessionId;
     const detachBrowser = windows && request.headers['x-jarvis-panel-browser'] === '1' ?
       app.workspaceCommands.windowsBrowser.connect(principal.objectId, workspaceConnection.sessionId, frame => {

@@ -390,8 +390,12 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
         USING (SELECT s.id, s.language FROM dbo.jarvis_sessions s JOIN dbo.messages m ON m.jarvis_session_id = s.id
                WHERE m.id = @turnId AND m.role = N'dan' AND s.channel = @channel) AS source
         ON target.jarvis_session_id = source.id AND target.source_item_id = @sourceItemId AND target.role = N'jarvis'
-        WHEN MATCHED THEN UPDATE SET text = @title,
+        WHEN MATCHED THEN UPDATE SET
+          text = CASE WHEN @artifactId IS NOT NULL AND @version < COALESCE(TRY_CONVERT(int, JSON_VALUE(target.metadata, '$.blocks[0].artifactVersion')), 0)
+            THEN target.text ELSE @title END,
           metadata = CASE
+            WHEN @artifactId IS NOT NULL AND @version < COALESCE(TRY_CONVERT(int, JSON_VALUE(target.metadata, '$.blocks[0].artifactVersion')), 0)
+              THEN target.metadata
             WHEN JSON_QUERY(@metadata, '$.nativeResults') IS NOT NULL
               THEN JSON_MODIFY(
                 JSON_MODIFY(@metadata, '$.blocks[0].id', JSON_VALUE(target.metadata, '$.blocks[0].id')),

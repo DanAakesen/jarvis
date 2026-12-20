@@ -8,6 +8,7 @@ import { loadConfig } from '../config.js';
 import { OWNER_CONTEXT_ALOUD } from '../core/owner-context-aloud.js';
 import { createBrowserAgent, createBrowserAgentModule } from '../core/browser-agent.js';
 import { coreModule } from '../core/index.js';
+import { createHtmlViewModule } from '../core/html-view.js';
 import { createPiAuth } from '../auth/pi-credential.js';
 import type { ConversationAgentInput } from '../core/chat-agent.js';
 import { createDecisionResolver } from '../core/decision-provider.js';
@@ -580,6 +581,27 @@ describe('GPT-Realtime 2.1 authoritative Voice relay', () => {
     });
     expect(relay.received.some(e => e.type === 'jarvis.voice.tool.finished' && e.toolCallId === startedToolCallId)).toBe(true);
     expect(relay.upstreamEvents.some(e => e.type === 'response.create')).toBe(true);
+  });
+
+  it.each([
+    ['a visual alone', true, '', false],
+    ['a visual with extra context', true, 'You have a clash at three.', true],
+    ['an ordinary answer', false, 'You have Design Review at 14:00.', true],
+  ])('resumes speech only when there is something to say: %s', async (_name, visual, reply, resumes) => {
+    const relay = await startRelay(storeFor('3050'), {
+      async *stream(input) { if (visual) input.onVisualAnswer?.(); yield reply; },
+    });
+    relay.browser.send(JSON.stringify({ type: 'jarvis.microphone.active' }));
+    relay.sendUpstream({ type: 'input_audio_buffer.speech_started', item_id: 'item_visual' });
+    await relay.commitTurn('item_visual');
+    relay.sendMai({ type: 'conversation.item.input_audio_transcription.completed', transcript: 'Show my agenda' });
+    relay.sendUpstream(completedToolResponse('call_visual', VOICE_TOOL_ASK_JARVIS, { request: 'Show my agenda' }, 'resp_visual'));
+    await until(() => functionOutputs(relay.upstreamEvents).length === 1, 'function output');
+    await settle(liveSockets);
+    const payload = functionOutputs(relay.upstreamEvents)[0]!.payload as Record<string, unknown>;
+    if (visual && !reply) expect(payload).toEqual({ ok: true, outcome: 'ok', visual: 'shown' });
+    else expect(payload).toMatchObject({ ok: true, outcome: 'ok', answer: reply });
+    expect(relay.upstreamEvents.some(e => e.type === 'response.create')).toBe(resumes);
   });
 
   it('supersedes an in-flight ask_jarvis call with once-only settlement, aborts on barge-in and session end, and handles PI failure without switching engines or calling Decision', async () => {
@@ -2973,6 +2995,107 @@ describe('GPT-Realtime 2.1 authoritative Voice relay', () => {
         expect(results.map(r => r.outcome)).toEqual(['refused', 'refused']);
         expect(results[0]!.result.refused ?? results[0]!.confirmation ?? JSON.stringify(results[0])).toMatch(/could not be identified/u);
       }
+    });
+  });
+});
+
+// An iPhone Voice turn whose phone cannot be matched has no display to use. It never falls back to another device.
+describe('iPhone-scoped Voice turn without a matchable phone session', () => {
+  const artifactId = '3b6f0a52-8c1d-4e5a-9f0b-2a6d9e4b1c07';
+  const page = '<!doctype html><html><head><title>Report</title></head><body><p>Hi</p></body></html>';
+  const artifacts = {
+    create: async () => ({ id: artifactId, kind: 'html', title: 'Report', html: page, sources: [], createdAt: '2026-11-18T09:30:00.000Z', pinned: false, version: 1 }),
+    update: async () => ({ id: artifactId, kind: 'html', title: 'Report', html: page, sources: [], createdAt: '2026-11-18T09:30:00.000Z', pinned: false, version: 2 }),
+  };
+  const tools = [
+    { name: 'create_html_view', payload: { title: 'Report', html: page, sources: [] } },
+    { name: 'update_html_view', payload: { artifactId, html: page } },
+  ] as const;
+
+  async function run(options: { scope: 'iphone' | 'shared'; tool: typeof tools[number]; connect: Array<'phone' | 'desktop' | 'windows'>; typed?: boolean }) {
+    const piAuth = createPiAuth(config.auth.tenantId, 'D'.repeat(43));
+    holdCreates = options.typed === true;
+    const frames: Array<{ device: string; operation: string }> = [];
+    let result: Record<string, unknown> | undefined;
+    let seq = 0;
+    const store = {
+      ...storeFor('782'),
+      saveVoiceWindow: async () => true,
+      addMessage: async (input: { sessionId: string; role: string; text: string; model: string | null }) => {
+        seq += 1;
+        return { id: String(7_820_000 + seq), sessionId: input.sessionId, role: input.role, text: input.text, model: input.model, at: new Date() } as ConversationMessage;
+      },
+    } as unknown as ConversationStore;
+    const relay = await startRelay(store, {
+      async *stream(input) {
+        const res = await relay.app.inject({
+          method: 'POST',
+          url: `/tools/${options.tool.name}`,
+          headers: { authorization: `Bearer ${piAuth.dispatch.token}`, 'x-jarvis-pi': 'turn', 'x-jarvis-pi-channel': 'voice', 'x-jarvis-message-id': input.messageId },
+          payload: options.tool.payload,
+        });
+        result = res.json() as Record<string, unknown>;
+        yield 'Done.';
+      },
+    }, undefined, {
+      piAuth,
+      modules: [coreModule, createHtmlViewModule(artifacts as never)],
+      headers: { 'x-jarvis-voice-scope': options.scope },
+      toolCallStore: { record: async () => undefined } as unknown as ToolCallStore,
+      reflexClassifier: { classify: async () => null },
+    });
+    for (const kind of options.connect) {
+      const connection = relay.broker.connect(relay.owner, (event, data) => {
+        if (event === 'workspace-command' && 'command' in data) {
+          frames.push({ device: kind, operation: (data.command as WorkspaceCommand).operation });
+          setImmediate(() => relay.broker.acknowledge(relay.owner, connection.sessionId, (data.command as WorkspaceCommand).commandId, true));
+        }
+        return true;
+      }, false, kind === 'windows' ? crypto.randomUUID() : undefined);
+      relay.broker.updateSnapshot(relay.owner, connection.sessionId, {
+        device: { kind: kind === 'phone' ? 'phone' : 'desktop' }, windows: [], contextPanelOpen: false,
+      } as WorkspaceSnapshot);
+    }
+    if (options.typed) {
+      relay.browser.send(JSON.stringify({ type: 'jarvis.voice.input_text', clientMessageId: crypto.randomUUID(), text: 'Show me a report' }));
+      await until(() => relay.received.some(e => e.type === 'jarvis.voice.input_text.receipt'), 'typed receipt');
+      relay.sendUpstream({ type: 'response.created', response: { id: 'resp_tool' } });
+    } else {
+      relay.browser.send(JSON.stringify({ type: 'jarvis.microphone.active' }));
+      relay.browser.send(JSON.stringify({ type: 'jarvis.voice.input_audio.append', audio: 'AAE=' }));
+      await until(() => relay.upstreamEvents.some(e => e.type === 'input_audio_buffer.append'), 'first audio');
+      relay.sendUpstream({ type: 'input_audio_buffer.speech_started', item_id: 'item_phone' });
+      await relay.commitTurn('item_phone');
+      relay.sendMai({ type: 'conversation.item.input_audio_transcription.completed', transcript: 'Show me a report' });
+    }
+    relay.sendUpstream(completedToolResponse('phone1', VOICE_TOOL_ASK_JARVIS, { request: 'Show me a report' }, options.typed ? 'resp_tool' : undefined));
+    await until(() => functionOutputs(relay.upstreamEvents).some(o => o.callId === 'phone1'), 'PI turn output');
+    return { frames, result: result! };
+  }
+
+  describe.each(tools)('$name', (tool) => {
+    it.each([
+      { connect: ['phone'], label: 'only another phone' },
+      { connect: ['desktop'], label: 'only a desktop' },
+      { connect: ['windows', 'phone'], label: 'a Windows app and another phone' },
+    ] as const)('shows nothing anywhere and claims no delivery with $label connected', async ({ connect }) => {
+      const { frames, result } = await run({ scope: 'iphone', tool, connect: [...connect] });
+      expect(frames).toEqual([]);
+      expect(result.outcome).not.toBe('ok');
+      expect(JSON.stringify(result)).toMatch(/iPhone that asked|saved, but the (active workspace could not display it|existing workspace window could not be updated)/u);
+      expect(JSON.stringify(result)).not.toMatch(/opened in the (sandboxed )?workspace|updated in the existing workspace window/u);
+    });
+
+    it('does the same for a typed turn', async () => {
+      const { frames, result } = await run({ scope: 'iphone', tool, connect: ['phone', 'desktop'], typed: true });
+      expect(frames).toEqual([]);
+      expect(result.outcome).not.toBe('ok');
+    });
+
+    it('leaves a shared (browser) Voice turn on the active workspace', async () => {
+      const { frames, result } = await run({ scope: 'shared', tool, connect: ['phone'] });
+      expect(result.outcome).toBe('ok');
+      expect(frames.length).toBeGreaterThan(0);
     });
   });
 });

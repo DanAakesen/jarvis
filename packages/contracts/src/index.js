@@ -1451,7 +1451,8 @@ export const isFolioItem = isWorkspaceItem;
 
 export function isHtmlArtifact(value) {
   if (!isObject(value) || Object.keys(value).some((key) =>
-    !['id', 'kind', 'title', 'html', 'sources', 'createdAt', 'pinned'].includes(key)) ||
+    !['id', 'kind', 'title', 'html', 'sources', 'createdAt', 'pinned', 'version'].includes(key)) ||
+    value.version !== undefined && (!Number.isSafeInteger(value.version) || value.version < 1 || value.version > 2_147_483_647) ||
     !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(value.id) ||
     value.kind !== 'html' || !boundedString(value.title, 200, 1) ||
     value.title !== value.title.trim() || !validHtml(value.html) ||
