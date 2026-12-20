@@ -1,23 +1,73 @@
 import { randomUUID } from 'node:crypto';
+import type { ProactiveItemsStore } from '../store.js';
 import type { ChannelOutcome, OutreachDecision, OutreachRating, OutreachRecord } from './types.js';
+
+/** The vote a client last saw. `rate` writes only while the stored rating and note still equal it. */
+export interface OutreachVoteState {
+  rating: OutreachRating | null;
+  note: string | null;
+}
+
+export class OutreachRatingConflictError extends Error {
+  constructor() { super('outreach_rating_changed'); }
+}
 
 export interface OutreachStore {
   create(input: { decision: OutreachDecision; batchId: string; itemId: string | null }, now: Date): Promise<OutreachRecord>;
   recordDelivery(id: string, delivery: readonly ChannelOutcome[], pushedAt: Date | null): Promise<void>;
   get(id: string): Promise<OutreachRecord | undefined>;
   recent(limit: number, since: Date): Promise<OutreachRecord[]>;
-  rate(id: string, rating: OutreachRating, note: string | null): Promise<OutreachRecord | undefined>;
   /**
-   * The Proactive page rates the linked finding; keep the outreach rating in step. The same rating keeps the note and
-   * `ratedAt`; a different one drops the note, which belonged to the opposite rating. True when an outreach is linked.
+   * The outreach row orders the vote. The linked finding's `feedback` (and, for a PI message, the vote on its chat
+   * message) is written in the same atomic step, so a failure saves nothing and two clients voting at once end on the
+   * same value in every store. With `expected`, a vote that changed since the client read it throws
+   * `OutreachRatingConflictError` instead of being overwritten.
+   */
+  rate(id: string, rating: OutreachRating, note: string | null, expected?: OutreachVoteState): Promise<OutreachRecord | undefined>;
+  /**
+   * The Proactive page rates a finding; the linked outreach and the finding are written together. The same rating keeps
+   * the note and `ratedAt`; a different one drops the note, which belonged to the opposite rating. False, with nothing
+   * written, when no outreach is linked: the caller then rates the finding alone.
    */
   rateByItem(itemId: string, rating: OutreachRating): Promise<boolean>;
   getByItem(itemId: string): Promise<OutreachRecord | undefined>;
   pushesSince(since: Date): Promise<number>;
 }
 
-export function createMemoryOutreachStore(nowClock: () => Date = () => new Date()): OutreachStore {
+/** Without a database the linked finding is written through `findings`, undone if that write fails. */
+export function createMemoryOutreachStore(
+  nowClock: () => Date = () => new Date(),
+  findings?: Pick<ProactiveItemsStore, 'applyFeedback'>,
+): OutreachStore {
   const rows = new Map<string, OutreachRecord & { pushedAtDate: Date | null; createdAtDate: Date }>();
+  let queue: Promise<unknown> = Promise.resolve();
+  const serialized = <T>(work: () => Promise<T>): Promise<T> => {
+    const run = queue.then(work, work);
+    queue = run.catch(() => undefined);
+    return run;
+  };
+  const vote = (row: OutreachRecord, rating: OutreachRating, note: string | null | undefined) => {
+    // The time belongs to the vote: a note added, edited or cleared on the same rating keeps it.
+    row.ratedAt = row.rating === rating ? row.ratedAt ?? nowClock().toISOString() : nowClock().toISOString();
+    if (note !== undefined) row.ratingNote = note;
+    else if (row.rating !== rating) row.ratingNote = null;
+    row.rating = rating;
+  };
+  const writeBoth = async (targets: (OutreachRecord & { pushedAtDate: Date | null })[], rating: OutreachRating,
+    note: string | null | undefined) => {
+    const before = targets.map(({ rating: was, ratingNote, ratedAt }) => ({ was, ratingNote, ratedAt }));
+    for (const row of targets) vote(row, rating, note);
+    try {
+      for (const row of targets) if (row.itemId) await findings?.applyFeedback(row.itemId, rating === 'up' ? 'useful' : 'wrong');
+    } catch (error) {
+      targets.forEach((row, index) => {
+        row.rating = before[index]!.was;
+        row.ratingNote = before[index]!.ratingNote;
+        row.ratedAt = before[index]!.ratedAt ?? null;
+      });
+      throw error;
+    }
+  };
   const view = (row: OutreachRecord): OutreachRecord => structuredClone({
     id: row.id, eventIds: row.eventIds, tier: row.tier, title: row.title, body: row.body, why: row.why,
     category: row.category, batchId: row.batchId, itemId: row.itemId, delivery: row.delivery,
@@ -46,27 +96,19 @@ export function createMemoryOutreachStore(nowClock: () => Date = () => new Date(
         .sort((left, right) => right.createdAtDate.getTime() - left.createdAtDate.getTime())
         .slice(0, limit).map(view);
     },
-    async rate(id, rating, note) {
+    rate: (id, rating, note, expected) => serialized(async () => {
       const row = rows.get(id);
       if (!row) return undefined;
-      // The time belongs to the vote: a note added, edited or cleared on the same rating keeps it.
-      row.ratedAt = row.rating === rating ? row.ratedAt ?? nowClock().toISOString() : nowClock().toISOString();
-      row.rating = rating;
-      row.ratingNote = note;
+      if (expected && (row.rating !== expected.rating || row.ratingNote !== expected.note)) throw new OutreachRatingConflictError();
+      await writeBoth([row], rating, note);
       return view(row);
-    },
-    async rateByItem(itemId, rating) {
-      const row = [...rows.values()].find((candidate) => candidate.itemId === itemId);
-      if (!row) return false;
-      if (row.rating === rating) {
-        row.ratedAt ??= nowClock().toISOString();
-        return true;
-      }
-      row.rating = rating;
-      row.ratingNote = null;
-      row.ratedAt = nowClock().toISOString();
+    }),
+    rateByItem: (itemId, rating) => serialized(async () => {
+      const linked = [...rows.values()].filter((candidate) => candidate.itemId === itemId);
+      if (linked.length === 0) return false;
+      await writeBoth(linked, rating, undefined);
       return true;
-    },
+    }),
     async getByItem(itemId) {
       const row = [...rows.values()].find((candidate) => candidate.itemId === itemId);
       return row ? view(row) : undefined;

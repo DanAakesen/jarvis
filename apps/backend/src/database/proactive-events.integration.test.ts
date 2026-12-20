@@ -7,6 +7,7 @@ import { createDailyWeatherStore } from './pi-daily-weather.js';
 import { createProactiveEventStore } from './proactive-event-store.js';
 import { createGoogleChangeStore } from './google-change-store.js';
 import { createProactiveOutreachStore } from './proactive-outreach-store.js';
+import { createProactiveStore } from './proactive-store.js';
 import { createNowCardChannel, createPushChannel } from '../proactive/events/channels.js';
 import { createSourceInputs } from '../proactive/source-inputs.js';
 import { watchRevision } from '../proactive/x-watch-rules.js';
@@ -504,6 +505,27 @@ describe('proactive outreach ledger on SQL Server', () => {
     expect(await createProactiveOutreachStore(pool, randomUUID()).getByItem(linked)).toBeUndefined();
     expect(await createProactiveOutreachStore(pool, randomUUID()).rateByItem(linked, 'down')).toBe(false);
     expect(await outreach.getByItem(linked)).toMatchObject({ rating: 'up' });
+  });
+
+  it('writes the linked finding with the vote in one transaction, and a stale conditional vote changes nothing', async () => {
+    await pool.request().query('DELETE dbo.proactive_outreach');
+    const items = createProactiveStore(pool, owner).items;
+    const finding = await items.upsertFinding({
+      dedupeKey: `outreach:atomic:${randomUUID()}`, title: 'Deploy failed', body: 'Main is red', category: 'status',
+      suggestionScope: 'unknown', urgency: 'normal', dueAt: null, evidence: [], runId: null,
+    });
+    await items.applyFeedback(finding.id, 'dismiss');
+    const created = await outreach.create({ decision, batchId: randomUUID(), itemId: finding.id }, now);
+    const first = await outreach.rate(created.id, 'down', 'noisy', { rating: null, note: null });
+    expect(first).toMatchObject({ rating: 'down', ratingNote: 'noisy' });
+    expect(await items.get(finding.id, false)).toMatchObject({ feedback: 'wrong', state: 'dismissed' });
+    await expect(outreach.rate(created.id, 'up', 'stale', { rating: null, note: null })).rejects.toThrow('outreach_rating_changed');
+    expect(await outreach.get(created.id)).toMatchObject({ rating: 'down', ratingNote: 'noisy', ratedAt: first?.ratedAt });
+    expect((await items.get(finding.id, false))?.feedback).toBe('wrong');
+    expect(await outreach.rate(created.id, 'down', 'noisy', { rating: 'down', note: 'noisy' })).toMatchObject({ ratedAt: first?.ratedAt });
+    expect(await outreach.rateByItem(finding.id, 'up')).toBe(true);
+    expect(await items.get(finding.id, false)).toMatchObject({ feedback: 'useful', state: 'dismissed' });
+    expect(await outreach.rate(randomUUID(), 'up', null, { rating: null, note: null })).toBeUndefined();
   });
 
   it('rejects a tier outside low, medium and high', async () => {

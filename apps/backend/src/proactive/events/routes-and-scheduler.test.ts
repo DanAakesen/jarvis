@@ -22,7 +22,7 @@ async function build(caller: string | null = OWNER, xStatus?: ProactiveRouteOpti
     (request as unknown as { principal: unknown }).principal = caller ? { objectId: caller } : null;
   });
   const store = createMemoryProactiveStore(OWNER);
-  const outreach = createMemoryOutreachStore();
+  const outreach = createMemoryOutreachStore(undefined, store.items);
   registerProactiveRoutes(app as never, {
     store, ownerObjectId: OWNER, todoWritesEnabled: false, alertsEnabled: true, pushEnabled: true,
     databaseAvailable: false, registerItemDetail: true, now: () => NOW, outreach,
@@ -272,39 +272,55 @@ describe('outreach thumbs', () => {
     const rateItem = (app: Awaited<ReturnType<typeof build>>['app'], id: string, action: string) =>
       app.inject({ method: 'POST', url: `/proactive/items/${id}/feedback`, payload: { action } });
 
-    it('repairs a failed finding write on an identical outreach retry, and says the first attempt failed', async () => {
+    it('saves neither side when the finding write fails, and an identical retry then succeeds', async () => {
       const { app, store, outreach, item, record } = await build();
       vi.spyOn(store.items, 'applyFeedback').mockRejectedValueOnce(new Error('database unavailable'));
       const failed = await rateOutreach(app, record.id, { rating: 'down', note: 'noisy' });
       expect(failed.statusCode).toBe(503);
       expect(failed.json()).toEqual({ error: 'linked_feedback_unavailable' });
-      expect(await outreach.get(record.id)).toMatchObject({ rating: 'down', ratingNote: 'noisy' });
+      expect(await outreach.get(record.id)).toMatchObject({ rating: null, ratingNote: null, ratedAt: null });
       expect((await store.items.get(item.id))?.feedback).toBeNull();
-      const savedAt = (await outreach.get(record.id))?.ratedAt;
       const retry = await rateOutreach(app, record.id, { rating: 'down', note: 'noisy' });
       expect(retry.statusCode).toBe(200);
-      expect(retry.json().ratedAt).toBe(savedAt);
+      expect(await outreach.get(record.id)).toMatchObject({ rating: 'down', ratingNote: 'noisy' });
       expect((await store.items.get(item.id))?.feedback).toBe('wrong');
       await app.close();
     });
 
-    it('repairs a finding that disagreed with a rating saved earlier, and keeps its state', async () => {
+    it('repairs a legacy finding that disagrees with the rating, toward the outreach, and keeps its state', async () => {
       const { app, store, outreach, item, record } = await build();
       await store.items.applyFeedback(item.id, 'dismiss');
-      await outreach.rate(record.id, 'up', 'kept');
-      expect((await store.items.get(item.id))?.feedback).toBeNull();
+      await rateOutreach(app, record.id, { rating: 'up', note: 'kept' });
+      await store.items.applyFeedback(item.id, 'wrong');
+      expect((await store.items.get(item.id))?.feedback).toBe('wrong');
       expect((await rateOutreach(app, record.id, { rating: 'up', note: 'kept' })).statusCode).toBe(200);
       expect(await store.items.get(item.id)).toMatchObject({ feedback: 'useful', state: 'dismissed' });
+      expect(await outreach.get(record.id)).toMatchObject({ rating: 'up', ratingNote: 'kept' });
       await app.close();
     });
 
-    it('repairs the outreach on an identical finding retry after its first write failed', async () => {
-      const { app, outreach, item, record } = await build();
-      vi.spyOn(outreach, 'rateByItem').mockRejectedValueOnce(new Error('database unavailable'));
-      expect((await rateItem(app, item.id, 'useful')).statusCode).toBe(503);
+    it('saves neither side when the finding-first write fails, and an identical retry then succeeds', async () => {
+      const { app, store, outreach, item, record } = await build();
+      vi.spyOn(store.items, 'applyFeedback').mockRejectedValueOnce(new Error('database unavailable'));
+      const failed = await rateItem(app, item.id, 'useful');
+      expect(failed.statusCode).toBe(503);
+      expect(failed.json()).toEqual({ error: 'linked_feedback_unavailable' });
       expect((await outreach.get(record.id))?.rating).toBeNull();
+      expect((await store.items.get(item.id))?.feedback).toBeNull();
       expect((await rateItem(app, item.id, 'useful')).statusCode).toBe(200);
       expect((await outreach.get(record.id))?.rating).toBe('up');
+      expect((await store.items.get(item.id))?.feedback).toBe('useful');
+      await app.close();
+    });
+
+    it('keeps a same-rating note and the finding\'s unrelated state when the finding is rated again', async () => {
+      const { app, store, outreach, item, record } = await build();
+      await rateOutreach(app, record.id, { rating: 'up', note: 'keep me' });
+      await store.items.applyFeedback(item.id, 'fewer');
+      await store.items.applyFeedback(item.id, 'dismiss');
+      expect((await rateItem(app, item.id, 'useful')).statusCode).toBe(200);
+      expect(await outreach.get(record.id)).toMatchObject({ rating: 'up', ratingNote: 'keep me' });
+      expect(await store.items.get(item.id)).toMatchObject({ feedback: 'useful', state: 'dismissed', fewerLikeThis: true });
       await app.close();
     });
 
@@ -356,33 +372,94 @@ describe('outreach thumbs', () => {
       expect(await store.rate(created.id, 'up', 'noisier')).toMatchObject({ rating: 'up', ratedAt: '2026-11-15T09:00:00.000Z' });
     });
 
-    it('follows the rating that wins when the two clients vote at once', async () => {
-      const { app, store, outreach, item, record } = await build();
+    const heldApply = (store: Awaited<ReturnType<typeof build>>['store'], action: string) => {
       const real = store.items.applyFeedback.bind(store.items);
       let release!: () => void;
       const gate = new Promise<void>((resolve) => { release = resolve; });
       let held = false;
       vi.spyOn(store.items, 'applyFeedback').mockImplementation(async (...args) => {
-        if (args[1] === 'useful' && !held) { held = true; await gate; }
+        if (args[1] === action && !held) { held = true; await gate; }
         return real(...args);
       });
+      return { release, isHeld: () => held };
+    };
+
+    it('ends on one value when the Outreach thumb is in flight and the finding is rated from the other device', async () => {
+      const { app, store, outreach, item, record } = await build();
+      const hold = heldApply(store, 'useful');
       const first = rateOutreach(app, record.id, { rating: 'up' });
-      await vi.waitFor(() => expect(held).toBe(true));
-      expect((await rateItem(app, item.id, 'wrong')).statusCode).toBe(200);
-      release();
-      expect((await first).statusCode).toBe(200);
+      await vi.waitFor(() => expect(hold.isHeld()).toBe(true));
+      const second = rateItem(app, item.id, 'wrong');
+      hold.release();
+      expect([(await first).statusCode, (await second).statusCode]).toEqual([200, 200]);
       expect((await outreach.get(record.id))?.rating).toBe('down');
       expect((await store.items.get(item.id))?.feedback).toBe('wrong');
       await app.close();
     });
 
-    it('fails visibly instead of looping when the rating never settles', async () => {
-      const { app, outreach, record } = await build();
-      let reads = 0;
-      vi.spyOn(outreach, 'getByItem').mockImplementation(async () => ({ ...record, rating: reads++ % 2 === 0 ? 'up' : 'down' }));
-      expect((await rateOutreach(app, record.id, { rating: 'up' })).statusCode).toBe(503);
-      expect(reads).toBeLessThanOrEqual(8);
+    it('ends on one value when the finding thumb is in flight and the Outreach thumb arrives from the other device', async () => {
+      const { app, store, outreach, item, record } = await build();
+      const hold = heldApply(store, 'wrong');
+      const first = rateItem(app, item.id, 'wrong');
+      await vi.waitFor(() => expect(hold.isHeld()).toBe(true));
+      const second = rateOutreach(app, record.id, { rating: 'up', note: 'actually fine' });
+      hold.release();
+      expect([(await first).statusCode, (await second).statusCode]).toEqual([200, 200]);
+      expect(await outreach.get(record.id)).toMatchObject({ rating: 'up', ratingNote: 'actually fine' });
+      expect((await store.items.get(item.id))?.feedback).toBe('useful');
       await app.close();
+    });
+
+    describe('conditional writes with a revision', () => {
+      it('shows a revision, rejects a stale one with the current vote and keeps the other device\'s note', async () => {
+        const { app, store, outreach, item, record } = await build();
+        const listed = (await app.inject({ method: 'GET', url: '/proactive/outreach?limit=5' })).json().outreach[0];
+        expect(listed.revision).toMatch(/^[0-9a-f]{64}$/u);
+        const phone = await rateOutreach(app, record.id, { rating: 'up', note: 'phone note', expectedRevision: listed.revision });
+        expect(phone.statusCode).toBe(200);
+        const stale = await rateOutreach(app, record.id, { rating: 'down', note: 'desktop note', expectedRevision: listed.revision });
+        expect(stale.statusCode).toBe(409);
+        expect(stale.json()).toMatchObject({ error: 'outreach_rating_changed', current: { rating: 'up', ratingNote: 'phone note', revision: phone.json().revision } });
+        expect(await outreach.get(record.id)).toMatchObject({ rating: 'up', ratingNote: 'phone note' });
+        expect((await store.items.get(item.id))?.feedback).toBe('useful');
+        const fresh = await rateOutreach(app, record.id, { rating: 'down', note: 'desktop note', expectedRevision: phone.json().revision });
+        expect(fresh.statusCode).toBe(200);
+        expect((await store.items.get(item.id))?.feedback).toBe('wrong');
+        await app.close();
+      });
+
+      it('accepts a retry of a vote that already landed, even with the old revision', async () => {
+        const { app, record } = await build();
+        const { revision } = (await app.inject({ method: 'GET', url: '/proactive/outreach?limit=5' })).json().outreach[0];
+        const first = await rateOutreach(app, record.id, { rating: 'down', note: 'noisy', expectedRevision: revision });
+        const retry = await rateOutreach(app, record.id, { rating: 'down', note: 'noisy', expectedRevision: revision });
+        expect(retry.statusCode).toBe(200);
+        expect(retry.json().ratedAt).toBe(first.json().ratedAt);
+        await app.close();
+      });
+
+      it('rejects a vote that changed while the conditional write was waiting', async () => {
+        const { app, store, outreach, item, record } = await build();
+        const { revision } = (await app.inject({ method: 'GET', url: '/proactive/outreach?limit=5' })).json().outreach[0];
+        const hold = heldApply(store, 'wrong');
+        const winner = rateItem(app, item.id, 'wrong');
+        await vi.waitFor(() => expect(hold.isHeld()).toBe(true));
+        const loser = rateOutreach(app, record.id, { rating: 'up', note: 'stale', expectedRevision: revision });
+        hold.release();
+        expect((await winner).statusCode).toBe(200);
+        const rejected = await loser;
+        expect(rejected.statusCode).toBe(409);
+        expect(await outreach.get(record.id)).toMatchObject({ rating: 'down', ratingNote: null });
+        expect((await store.items.get(item.id))?.feedback).toBe('wrong');
+        await app.close();
+      });
+
+      it('rejects a malformed revision and answers 404 for an unknown outreach', async () => {
+        const { app, record } = await build();
+        expect((await rateOutreach(app, record.id, { rating: 'up', expectedRevision: 'nope' })).statusCode).toBe(400);
+        expect((await rateOutreach(app, randomUUID(), { rating: 'up', expectedRevision: 'a'.repeat(64) })).statusCode).toBe(404);
+        await app.close();
+      });
     });
 
     it('leaves unlinked outreach, a missing finding and the separate Inbox alone', async () => {

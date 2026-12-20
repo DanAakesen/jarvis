@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import sql from 'mssql';
 import { databaseReadRequest } from './wake-retry.js';
 import { writeMessageVoteSql } from './proactive-message-vote.js';
-import type { OutreachStore } from '../proactive/events/outreach-store.js';
+import { OutreachRatingConflictError, type OutreachStore } from '../proactive/events/outreach-store.js';
 import type { ChannelOutcome, OutreachRecord } from '../proactive/events/types.js';
 
 interface OutreachRow {
@@ -28,6 +28,12 @@ const columnNames = ['id', 'tier', 'title', 'body', 'why', 'category', 'event_id
   'pushed_at', 'rating', 'rating_note', 'rated_at', 'created_at'];
 const columns = `${columnNames.join(', ')}, CONVERT(varchar(19), message_id) AS message_id`;
 const outputColumns = `${columnNames.map((column) => `inserted.${column}`).join(', ')}, CONVERT(varchar(19), inserted.message_id) AS message_id`;
+// Raised inside the rating transaction when the vote changed since the client read it; the transaction is rolled back.
+const ratingConflictNumber = 51409;
+// The linked finding mirrors the outreach vote in its `feedback` column and nothing else. The caller declares @owner, @item
+// and @messageRating ('useful' | 'wrong'). A source-hidden finding is written too, so it never reappears with another vote.
+const writeFindingVoteSql = `UPDATE dbo.proactive_items SET feedback = @messageRating
+  WHERE owner_object_id = @owner AND id = @item AND (feedback IS NULL OR feedback <> @messageRating);`;
 
 function iso(value: Date | string): string {
   return (value instanceof Date ? value : new Date(value)).toISOString();
@@ -99,14 +105,19 @@ export function createProactiveOutreachStore(pool: sql.ConnectionPool, ownerObje
       return recordset.map(mapRow);
     },
 
-    async rate(id, rating, note) {
-      // The rating and the vote on the linked chat message are written in one transaction, so a retry repairs either side.
-      const { recordset } = await pool.request()
+    async rate(id, rating, note, expected) {
+      // One transaction, outreach row first: it locks the row that orders the vote, then the linked finding and the vote
+      // on the linked chat message follow it, so a failure saves nothing and a concurrent vote from the other client waits.
+      const request = pool.request()
         .input('owner', sql.UniqueIdentifier, owner)
         .input('id', sql.UniqueIdentifier, id)
         .input('rating', sql.NVarChar(8), rating)
         .input('note', sql.NVarChar(400), note)
-        .query<OutreachRow>(`SET XACT_ABORT ON;
+        .input('guarded', sql.Bit, expected !== undefined)
+        .input('expectedRating', sql.NVarChar(8), expected?.rating ?? null)
+        .input('expectedNote', sql.NVarChar(400), expected?.note ?? null);
+      try {
+        const { recordset } = await request.query<OutreachRow>(`SET XACT_ABORT ON;
           BEGIN TRANSACTION;
           UPDATE dbo.proactive_outreach
           SET
@@ -114,12 +125,21 @@ export function createProactiveOutreachStore(pool: sql.ConnectionPool, ownerObje
             rating = @rating,
             rating_note = @note
           OUTPUT ${outputColumns}
-          WHERE owner_object_id = @owner AND id = @id;
-          DECLARE @message bigint, @voteAt datetime2(7), @messageRating nvarchar(8) = CASE @rating WHEN N'up' THEN N'useful' ELSE N'wrong' END;
-          SELECT @message = message_id, @voteAt = rated_at FROM dbo.proactive_outreach WHERE owner_object_id = @owner AND id = @id;
+          WHERE owner_object_id = @owner AND id = @id AND (@guarded = 0 OR (
+            (rating = @expectedRating OR (rating IS NULL AND @expectedRating IS NULL))
+            AND (rating_note COLLATE Latin1_General_100_BIN2 = @expectedNote OR (rating_note IS NULL AND @expectedNote IS NULL))));
+          IF @@ROWCOUNT = 0 AND EXISTS (SELECT 1 FROM dbo.proactive_outreach WHERE owner_object_id = @owner AND id = @id)
+            THROW ${ratingConflictNumber}, N'outreach_rating_changed', 1;
+          DECLARE @message bigint, @item uniqueidentifier, @voteAt datetime2(7), @messageRating nvarchar(8) = CASE @rating WHEN N'up' THEN N'useful' ELSE N'wrong' END;
+          SELECT @message = message_id, @item = item_id, @voteAt = rated_at FROM dbo.proactive_outreach WHERE owner_object_id = @owner AND id = @id;
+          IF @item IS NOT NULL ${writeFindingVoteSql}
           IF @message IS NOT NULL ${writeMessageVoteSql}
           COMMIT TRANSACTION;`);
-      return recordset[0] ? mapRow(recordset[0]) : undefined;
+        return recordset[0] ? mapRow(recordset[0]) : undefined;
+      } catch (error) {
+        if ((error as { number?: number }).number === ratingConflictNumber) throw new OutreachRatingConflictError();
+        throw error;
+      }
     },
 
     async rateByItem(itemId, rating) {
@@ -127,13 +147,18 @@ export function createProactiveOutreachStore(pool: sql.ConnectionPool, ownerObje
         .input('owner', sql.UniqueIdentifier, owner)
         .input('item', sql.UniqueIdentifier, itemId)
         .input('rating', sql.NVarChar(8), rating)
-        .query<{ linked: number }>(`UPDATE dbo.proactive_outreach
+        .query<{ linked: number }>(`SET XACT_ABORT ON;
+          BEGIN TRANSACTION;
+          UPDATE dbo.proactive_outreach
           SET
             rated_at = CASE WHEN rating = @rating THEN COALESCE(rated_at, SYSUTCDATETIME()) ELSE SYSUTCDATETIME() END,
             rating_note = CASE WHEN rating = @rating THEN rating_note ELSE NULL END,
             rating = @rating
           WHERE owner_object_id = @owner AND item_id = @item;
-          SELECT @@ROWCOUNT AS linked;`);
+          DECLARE @linked int = @@ROWCOUNT, @messageRating nvarchar(8) = CASE @rating WHEN N'up' THEN N'useful' ELSE N'wrong' END;
+          IF @linked > 0 ${writeFindingVoteSql}
+          COMMIT TRANSACTION;
+          SELECT @linked AS linked;`);
       return (recordset[0]?.linked ?? 0) > 0;
     },
 

@@ -1,24 +1,18 @@
-import type { OutreachStore } from './events/outreach-store.js';
-import type { FeedbackAction, ProactiveItemsStore } from './store.js';
+import { createHash } from 'node:crypto';
+import type { OutreachRecord } from './events/types.js';
+import type { FeedbackAction } from './store.js';
 import { tomorrowMorningInstant } from './time.js';
 
 /**
- * The outreach row is the one place a thumb is ordered (a single-row write), and its linked finding mirrors it. After
- * each mirror write the outreach is read again, so a thumb that landed meanwhile from the other client is followed
- * instead of overwritten. A finding that is gone or hidden by source policy is skipped; a failed write throws.
+ * The version of an outreach vote (its rating and note) that a client read. The ordering time is left out on purpose:
+ * a retry that finds the vote already in the state it asked for is not a conflict.
  */
-export async function mirrorOutreachRating(
-  outreach: Pick<OutreachStore, 'getByItem'>,
-  items: Pick<ProactiveItemsStore, 'applyFeedback'>,
-  itemId: string,
-): Promise<void> {
-  for (let attempt = 0; attempt < 4; attempt += 1) {
-    const rating = (await outreach.getByItem(itemId))?.rating;
-    if (!rating) return;
-    await items.applyFeedback(itemId, rating === 'up' ? 'useful' : 'wrong');
-    if ((await outreach.getByItem(itemId))?.rating === rating) return;
-  }
-  throw new Error('linked_rating_unstable');
+export function outreachRevision(record: Pick<OutreachRecord, 'rating' | 'ratingNote'>): string {
+  return createHash('sha256').update(JSON.stringify([record.rating, record.ratingNote])).digest('hex');
+}
+
+export function outreachView(record: OutreachRecord): OutreachRecord & { revision: string } {
+  return { ...record, revision: outreachRevision(record) };
 }
 
 export const itemIdPattern = /^[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$/u;
@@ -50,12 +44,16 @@ export function itemFeedback(value: unknown, now: Date): { action: FeedbackActio
   return { action: 'snooze', snoozeUntil: until.toISOString() };
 }
 
-export function outreachFeedback(value: unknown): { rating: 'up' | 'down'; note: string | null } | undefined {
+export function outreachFeedback(value: unknown):
+  { rating: 'up' | 'down'; note: string | null; expectedRevision?: string } | undefined {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined;
   const body = value as Record<string, unknown>;
-  if (Object.keys(body).some((key) => !['rating', 'note'].includes(key)) ||
+  if (Object.keys(body).some((key) => !['rating', 'note', 'expectedRevision'].includes(key)) ||
       (body.rating !== 'up' && body.rating !== 'down')) return undefined;
-  if (body.note === undefined) return { rating: body.rating, note: null };
+  if (body.expectedRevision !== undefined &&
+      (typeof body.expectedRevision !== 'string' || !/^[0-9a-f]{64}$/u.test(body.expectedRevision))) return undefined;
+  const expected = body.expectedRevision === undefined ? {} : { expectedRevision: body.expectedRevision as string };
+  if (body.note === undefined) return { rating: body.rating, note: null, ...expected };
   if (typeof body.note !== 'string' || Array.from(body.note).length > 400 || /[\p{Cc}\p{Cf}]/u.test(body.note)) return undefined;
-  return { rating: body.rating, note: body.note.trim() || null };
+  return { rating: body.rating, note: body.note.trim() || null, ...expected };
 }
