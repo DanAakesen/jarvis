@@ -11,7 +11,6 @@ public enum GeneratedHTMLAppDocument {
         "img-src data: blob:",
         "font-src data:",
         "connect-src 'none'",
-        "media-src 'none'",
         "form-action 'none'",
         "base-uri 'none'",
         "frame-src 'none'",
@@ -47,26 +46,6 @@ public enum GeneratedHTMLAppDocument {
         addEventListener('load', schedule);
         addEventListener('resize', schedule);
         schedule();
-    })();
-    """
-
-    /// Runs in the page's own world before anything the app wrote. The policy above does not cover WebRTC, whose
-    /// connection set-up (ICE and STUN) reaches the network on its own and could carry what Dan typed out of the page,
-    /// nor the camera and microphone. The app has no use for either, so these names are removed and cannot be
-    /// defined again. Injected into every frame, so a frame the page makes gets no unguarded copy.
-    public static let isolationScript = """
-    (() => {
-        const lock = (target, name) => {
-            try { Object.defineProperty(target, name, { value: undefined, writable: false, configurable: false }); } catch (error) {}
-        };
-        for (const name of [
-            'RTCPeerConnection', 'webkitRTCPeerConnection', 'RTCDataChannel', 'RTCSessionDescription', 'RTCIceCandidate',
-            'RTCRtpSender', 'RTCRtpReceiver', 'RTCRtpTransceiver', 'RTCDtlsTransport', 'RTCIceTransport', 'RTCSctpTransport',
-            'MediaRecorder', 'MediaStreamTrack', 'MediaStream',
-        ]) lock(window, name);
-        if (typeof Navigator === 'function') {
-            for (const name of ['mediaDevices', 'getUserMedia', 'webkitGetUserMedia', 'mozGetUserMedia']) lock(Navigator.prototype, name);
-        }
     })();
     """
 

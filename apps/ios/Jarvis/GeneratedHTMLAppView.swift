@@ -254,7 +254,7 @@ private final class LayoutMessageHandler: NSObject, WKScriptMessageHandler {
 }
 
 @MainActor
-final class HTMLAppSession: NSObject, ObservableObject, WKNavigationDelegate, WKUIDelegate {
+final class HTMLAppSession: NSObject, ObservableObject, WKNavigationDelegate {
     let key: String
     let webView: WKWebView
     var onHidden: ((HTMLAppSession) -> Void)?
@@ -288,7 +288,6 @@ final class HTMLAppSession: NSObject, ObservableObject, WKNavigationDelegate, WK
         configuration.websiteDataStore = .nonPersistent()
         configuration.preferences.javaScriptCanOpenWindowsAutomatically = false
         configuration.defaultWebpagePreferences.allowsContentJavaScript = true
-        configuration.mediaTypesRequiringUserActionForPlayback = .all
         // The layout script runs in its own world: the page can neither read it nor send heights of its own.
         let world = WKContentWorld.world(name: GeneratedHTMLMetrics.layoutWorldName)
         configuration.userContentController.add(
@@ -298,17 +297,11 @@ final class HTMLAppSession: NSObject, ObservableObject, WKNavigationDelegate, WK
             source: GeneratedHTMLAppDocument.layoutScript,
             injectionTime: .atDocumentEnd, forMainFrameOnly: true, in: world
         ))
-        // WebRTC is outside the page's content policy, so it is removed from the page, and from any frame it makes.
-        configuration.userContentController.addUserScript(WKUserScript(
-            source: GeneratedHTMLAppDocument.isolationScript,
-            injectionTime: .atDocumentStart, forMainFrameOnly: false, in: .page
-        ))
 
         webView = WKWebView(frame: .zero, configuration: configuration)
         super.init()
         layoutHandler.session = self
         webView.navigationDelegate = self
-        webView.uiDelegate = self
         webView.isOpaque = false
         webView.backgroundColor = .clear
         webView.scrollView.backgroundColor = .clear
@@ -462,26 +455,6 @@ final class HTMLAppSession: NSObject, ObservableObject, WKNavigationDelegate, WK
             return
         }
         decisionHandler(.allow)
-    }
-
-    /// A generated page never gets the camera or microphone, whatever it asks for.
-    func webView(
-        _ webView: WKWebView,
-        requestMediaCapturePermissionFor origin: WKSecurityOrigin,
-        initiatedByFrame frame: WKFrameInfo,
-        type: WKMediaCaptureType,
-        decisionHandler: @escaping (WKPermissionDecision) -> Void
-    ) {
-        decisionHandler(.deny)
-    }
-
-    func webView(
-        _ webView: WKWebView,
-        requestDeviceOrientationAndMotionPermissionFor origin: WKSecurityOrigin,
-        initiatedByFrame frame: WKFrameInfo,
-        decisionHandler: @escaping (WKPermissionDecision) -> Void
-    ) {
-        decisionHandler(.deny)
     }
 }
 

@@ -164,13 +164,6 @@ final class GeneratedHTMLAppDocumentTests: XCTestCase {
         XCTAssertEqual(registry.count, 0)
     }
 
-    func testTheIsolationScriptLocksPeerConnectionsAndMediaCapture() {
-        let script = GeneratedHTMLAppDocument.isolationScript
-        for name in ["RTCPeerConnection", "webkitRTCPeerConnection", "MediaRecorder", "getUserMedia", "mediaDevices"] {
-            XCTAssertTrue(script.contains(name), name)
-        }
-    }
-
     func testAnArtifactAnswerReportsItsVersionOnlyWhenItHasOne() throws {
         func artifact(_ extra: String) throws -> HtmlArtifact {
             let json = """
