@@ -1057,6 +1057,7 @@ export function createPiMcpRoutes(options: {
               ...(outcome !== 'ok' || toolReportsNotDone(parsed.result) ? { failed: true } : {}),
               // Set by the route only for a visual the owner can see; see core/index.ts.
               ...(outcome === 'ok' && parsed.visual === true ? { visual: true } : {}),
+              ...(tool.presentationOnly ? { presentationOnly: true } : {}),
             });
           }
           // The capability catalogue has no page or range selector, so keep every tool and feature visible.

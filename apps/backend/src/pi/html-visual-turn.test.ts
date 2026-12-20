@@ -5,6 +5,7 @@ import { loadConfig } from '../config.js';
 import { WorkspaceCommandBroker } from '../core/workspace-commands.js';
 import type { ConversationStore } from '../core/conversation-store.js';
 import { createHtmlViewModule } from '../core/html-view.js';
+import { markTurnVisual } from '../core/native-results.js';
 import { coreModule } from '../core/index.js';
 import { createPiGateway } from './gateway.js';
 import { createPiRoutes } from './routes.js';
@@ -28,7 +29,7 @@ afterEach(async () => { await Promise.all(apps.splice(0).map((app) => app.close(
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Json = Record<string, any>;
 type Channel = 'chat' | 'voice';
-type Step = { tool: string; arguments: Record<string, unknown> };
+type Step = { tool: string; arguments: Record<string, unknown>; callId?: string };
 
 const frame = (event: Record<string, unknown>) => `event: ${String(event.type)}\ndata: ${JSON.stringify(event)}\n\n`;
 const sse = (...frames: string[]) => new Response(new ReadableStream({
@@ -59,13 +60,19 @@ function setup(channel: Channel, options: { applies?: boolean; device?: 'phone' 
   const conversationStore = {
     saveVoiceWindow, getMessageSessionId: async () => '7', getSession: async () => ({ channel }),
   } as unknown as ConversationStore;
-  // The door answers a tool that declares its own effect, so a second action in one turn needs no production tool.
+  // The door answers a tool that declares its own effect, so a second action in one turn needs no production tool. A booking
+  // attaches a visual to its own receipt through the same hook a calendar or Chat block uses, and counts its runs.
+  const bookings = vi.fn();
   const noteModule = {
     id: 'note', registerRoutes: async () => {},
     tools: [{
       name: 'test_note_action', description: 'Test action.', inputSchema: { type: 'object', properties: {}, additionalProperties: false },
       execution: { defaultEffect: 'action' as const },
       execute: async () => ({ confirmation: 'Noted the thing.' }),
+    }, {
+      name: 'test_booking_with_visual', description: 'Test action that also attaches a visual.', inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+      execution: { defaultEffect: 'action' as const },
+      execute: async () => { bookings(); markTurnVisual(); return { confirmation: 'Booked the meeting.' }; },
     }],
   };
   const app = buildApp(config, undefined, {
@@ -81,12 +88,12 @@ function setup(channel: Channel, options: { applies?: boolean; device?: 'phone' 
   apps.push(app);
 
   let id = 0;
-  const door = async (name: string, args: Record<string, unknown>) => {
+  const door = async (name: string, args: Record<string, unknown>, callId?: string) => {
     id += 1;
     const response = await app.inject({
       method: 'POST', url: '/pi/mcp', remoteAddress: '10.0.0.9',
       headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream', 'mcp-protocol-version': '2025-06-18', authorization: `Bearer jp.${secret}` },
-      payload: { jsonrpc: '2.0', id, method: 'tools/call', params: { name, arguments: args } },
+      payload: { jsonrpc: '2.0', id, method: 'tools/call', params: { name, arguments: args, ...(callId ? { _meta: { tool_call_id: callId } } : {}) } },
     });
     const body = response.body.includes('data:') ? response.body.split('\n').find((line) => line.startsWith('data:'))!.slice(5) : response.body;
     const json = JSON.parse(body) as Json;
@@ -122,7 +129,7 @@ function setup(channel: Channel, options: { applies?: boolean; device?: 'phone' 
     const turn = /\[Turn (jt-[A-Za-z0-9_-]{22})/u.exec(body.input[0]!.content)![1]!;
     for (const step of steps) {
       await door('find_tools', { turn, query: step.tool });
-      answers.push(await door('call_tool', { turn, name: step.tool, arguments: step.arguments }));
+      answers.push(await door('call_tool', { turn, name: step.tool, arguments: step.arguments }, step.callId));
     }
     const item = { type: 'mcp_call', id: 'mcp_1', name: 'call_tool', server_label: 'jarvis' };
     return sse(frame({ type: 'response.output_text.delta', delta: 'Showing it.' }), frame({ type: 'response.output_item.added', item }),
@@ -148,12 +155,13 @@ function setup(channel: Channel, options: { applies?: boolean; device?: 'phone' 
     })();
     return { error: finished, visual, answers: [...answers], store };
   };
-  return { turn };
+  return { turn, bookings };
 }
 
 const created: Step = { tool: 'create_html_view', arguments: { title: 'Report', html: page('first'), sources: [] } };
 const updated: Step = { tool: 'update_html_view', arguments: { artifactId, html: page('second') } };
 const noted: Step = { tool: 'test_note_action', arguments: {} };
+const booked: Step = { tool: 'test_booking_with_visual', arguments: {} };
 
 describe.each<Channel>(['chat', 'voice'])('a delivered HTML visual in a %s turn', (channel) => {
   it.each([['create_html_view', created], ['update_html_view', updated]])('stands alone after %s with no words from the model', async (_name, step) => {
@@ -197,5 +205,47 @@ describe.each<Channel>(['chat', 'voice'])('a delivered HTML visual in a %s turn'
     expect(run.answers[1]).toMatchObject({ result: { artifactId } });
     expect(run.error).toBeUndefined();
     expect(run.visual).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([['create_html_view', created], ['update_html_view', updated]])('stands alone when the harness replays %s under one call id', async (_name, step) => {
+    const { turn } = setup(channel);
+    const run = await turn([{ ...step, callId: 'call-1' }, { ...step, callId: 'call-1' }]);
+    expect(run.answers[0]).toMatchObject({ outcome: 'ok', result: { artifactId } });
+    expect(run.answers[1]).toMatchObject({ duplicate: true });
+    expect(run.error).toBeUndefined();
+    expect(run.visual).toHaveBeenCalledTimes(1);
+  });
+
+  it('still needs words for an external action whose own receipt carries a visual', async () => {
+    const { turn, bookings } = setup(channel);
+    const run = await turn([booked]);
+    expect(run.answers[0]).toMatchObject({ outcome: 'ok', visual: true });
+    expect(bookings).toHaveBeenCalledTimes(1);
+    expect(run.error).toMatchObject({ detail: 'no_final_reply' });
+    expect(run.visual).not.toHaveBeenCalled();
+  });
+
+  it.each([['create_html_view', created], ['update_html_view', updated]])('still needs words when %s is mixed with an external action that carries a visual, in either order', async (_name, step) => {
+    for (const run of [[step, booked], [booked, step]]) {
+      const { turn } = setup(channel);
+      const result = await turn(run);
+      expect(result.error).toMatchObject({ detail: 'no_final_reply' });
+      expect(result.visual).not.toHaveBeenCalled();
+    }
+  });
+
+  it('still needs words when the external action with a visual is replayed under one call id', async () => {
+    const { turn, bookings } = setup(channel);
+    const run = await turn([{ ...booked, callId: 'call-2' }, { ...booked, callId: 'call-2' }]);
+    expect(run.answers[1]).toMatchObject({ duplicate: true });
+    expect(bookings).toHaveBeenCalledTimes(1);
+    expect(run.error).toMatchObject({ detail: 'no_final_reply' });
+  });
+
+  it('still needs words when a replayed visual is followed by an external action', async () => {
+    const { turn } = setup(channel);
+    const run = await turn([{ ...created, callId: 'call-3' }, { ...created, callId: 'call-3' }, booked]);
+    expect(run.answers[1]).toMatchObject({ duplicate: true });
+    expect(run.error).toMatchObject({ detail: 'no_final_reply' });
   });
 });

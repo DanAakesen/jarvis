@@ -119,6 +119,7 @@ function createHtmlViewTool(
     inputSchema: createHtmlViewSchema,
     bodyLimit: maxToolBodyBytes,
     sensitive: true,
+    presentationOnly: true,
     async execute(input, request, signal) {
       if (!isJarvisToolCall(request)) throw new ToolRefusal('Only Jarvis can create HTML workspace apps.');
       if (!isObject(input) || Object.keys(input).length !== 3 ||
@@ -208,6 +209,7 @@ function updateHtmlViewTool(artifacts: WorkspaceHtmlArtifactStore): BackendModul
     inputSchema: updateHtmlViewSchema,
     bodyLimit: maxToolBodyBytes,
     sensitive: true,
+    presentationOnly: true,
     async execute(input, request, signal) {
       if (!isJarvisToolCall(request)) throw new ToolRefusal('Only Jarvis can update HTML workspace apps.');
       if (!isObject(input) || Object.keys(input).some((key) => !['artifactId', 'title', 'html', 'sources'].includes(key)) ||

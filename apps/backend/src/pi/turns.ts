@@ -180,7 +180,7 @@ export interface PiTurnGrant {
   /** Structured server-observed tool call outcomes for verified write-receipt reconciliation. */
   readonly writeOutcomes: PiTurnWriteOutcome[];
   /** Owner-facing confirmations from the dispatcher, once per actual call, for a reply the model could not finish. */
-  readonly receipts: { readonly confirmation: string; readonly action: boolean; readonly failed?: boolean; readonly visual?: boolean }[];
+  readonly receipts: { readonly confirmation: string; readonly action: boolean; readonly failed?: boolean; readonly visual?: boolean; readonly presentationOnly?: boolean }[];
   /** Bridge calls still in flight or with an unknown outcome (not cleanly answered by the remote service). */
   readonly remote: { unverified: number };
   /** Content-free diagnostics from the latest completed discovery and from authenticated Azure call attempts. */
