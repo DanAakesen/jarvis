@@ -125,6 +125,9 @@
 "today.briefing.panel" = "Home briefing";
 "today.briefing.empty" = "Nothing for Home right now.";
 "today.briefing.empty.message" = "A message appears here when there is one.";
+"today.briefing.unconfirmed" = "No current message is confirmed.";
+"today.briefing.unconfirmed.message" = "The last message has ended. Jarvis checks once for a new one.";
+"today.briefing.wait" = "The server asked the app to wait. Jarvis checks again when it may, and Retry returns then.";
 "today.briefing.unavailable" = "Home is unavailable right now.";
 "today.briefing.unavailable.message" = "It returns when its sources can be read.";
 "today.briefing.oldServer" = "This server does not offer Home yet.";

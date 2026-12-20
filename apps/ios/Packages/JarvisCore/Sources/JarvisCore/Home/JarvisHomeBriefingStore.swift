@@ -83,7 +83,13 @@ public final class JarvisHomeBriefingStore {
 
     /// What the card draws.
     public enum Phase: Equatable, Sendable {
-        case loading, ready, empty, unavailable
+        case loading, ready
+        /// The server itself said, in a read that is not overdue, that it has nothing for Home.
+        case empty
+        /// No message is live and the server has not confirmed that none is coming: the last one expired here, or the
+        /// last confirmation is overdue. Never drawn as "empty"; the one read that follows settles it.
+        case unconfirmed
+        case unavailable
         case failed(Failure)
     }
 
@@ -112,6 +118,8 @@ public final class JarvisHomeBriefingStore {
     @ObservationIgnored public var onChange: (() -> Void)?
     @ObservationIgnored private var reader: (any JarvisHomeBriefingReading)?
     @ObservationIgnored private let now: @Sendable () -> Date
+    /// Waits for the expiry, the read after it and the end of a named wait; tests drive these without real time.
+    @ObservationIgnored private let sleep: @Sendable (TimeInterval) async throws -> Void
     @ObservationIgnored private var session = UUID()
     @ObservationIgnored private var checkedAt: Date?
     @ObservationIgnored private var gone: [String] = []
@@ -120,8 +128,10 @@ public final class JarvisHomeBriefingStore {
     @ObservationIgnored private var expiry: Task<Void, Never>?
     /// The one read after the last message expired. It waits for the freshness window and for any wait the server named.
     @ObservationIgnored private var recovery: Task<Void, Never>?
-    /// No read is sent before this instant: the server named a wait (Retry-After) on a read or a vote.
-    @ObservationIgnored private var holdUntil: Date?
+    /// No read is sent before this instant: the server named a wait (Retry-After) on a read or a vote. Observed so the
+    /// card can say it and enable Retry again when the wait is over (`holdRelease` clears it).
+    public private(set) var holdUntil: Date?
+    @ObservationIgnored private var holdRelease: Task<Void, Never>?
     /// Counts the answers of the server that reached the store, so a tap can tell that one arrived after it began.
     @ObservationIgnored private var confirmations = 0
     @ObservationIgnored private var voteWaiters: [CheckedContinuation<Void, Never>] = []
@@ -136,8 +146,12 @@ public final class JarvisHomeBriefingStore {
 
     static let deferredFocusWindow: TimeInterval = 30
 
-    public init(now: @escaping @Sendable () -> Date = { Date() }) {
+    public init(
+        now: @escaping @Sendable () -> Date = { Date() },
+        sleep: @escaping @Sendable (TimeInterval) async throws -> Void = { try await Task.sleep(for: .seconds($0)) }
+    ) {
         self.now = now
+        self.sleep = sleep
     }
 
     // MARK: Derived
@@ -147,7 +161,13 @@ public final class JarvisHomeBriefingStore {
         if let failure { return .failed(failure) }
         if server == .unavailable { return .unavailable }
         if server == nil { return .loading }
-        return .empty
+        return isConfirmedEmpty && !isConfirmationOverdue ? .empty : .unconfirmed
+    }
+
+    /// The same limit after which the Lock Screen widget stops trusting a read.
+    private var isConfirmationOverdue: Bool {
+        guard let readAt else { return true }
+        return now().timeIntervalSince(readAt) >= JarvisWidgetPolicy.staleAfter(.briefing)
     }
 
     public var selectedIndex: Int {
@@ -187,9 +207,11 @@ public final class JarvisHomeBriefingStore {
         inflight?.cancel()
         expiry?.cancel()
         recovery?.cancel()
+        holdRelease?.cancel()
         inflight = nil
         expiry = nil
         recovery = nil
+        holdRelease = nil
         holdUntil = nil
         deferredFocus = nil
         isConfirmedEmpty = false
@@ -284,7 +306,26 @@ public final class JarvisHomeBriefingStore {
         guard case JarvisClientError.rateLimited(let retryAfter) = error, let retryAfter else { return }
         let seconds = min(Double(retryAfter.components.seconds), 3_600)
         guard seconds > 0 else { return }
-        holdUntil = max(holdUntil ?? .distantPast, now().addingTimeInterval(seconds))
+        let until = max(holdUntil ?? .distantPast, now().addingTimeInterval(seconds))
+        holdUntil = until
+        scheduleHoldRelease(until: until)
+        // With nothing to show, the wait ends in one read rather than in a card that waits for a tap.
+        if items.isEmpty { scheduleReadAfterLastExpiry() }
+    }
+
+    var isHoldReleaseScheduled: Bool { holdRelease != nil }
+
+    private func scheduleHoldRelease(until: Date) {
+        holdRelease?.cancel()
+        let current = session
+        let wait = min(max(until.timeIntervalSince(now()), 0) + 0.005, 3_600)
+        let sleep = sleep
+        holdRelease = Task { [weak self] in
+            try? await sleep(wait)
+            guard !Task.isCancelled, let self, self.session == current else { return }
+            self.holdRelease = nil
+            if self.holdUntil == until { self.holdUntil = nil }
+        }
     }
 
     // MARK: Selection
@@ -412,11 +453,22 @@ public final class JarvisHomeBriefingStore {
         recovery?.cancel()
         let current = session
         let wait = readAfterLastExpiryDelay()
+        let sleep = sleep
         recovery = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(wait))
-            guard !Task.isCancelled, let self, self.session == current else { return }
-            self.recovery = nil
-            await self.ensure()
+            var wait = wait
+            while true {
+                try? await sleep(wait)
+                guard !Task.isCancelled, let self, self.session == current else { return }
+                // A wait the server named after this was scheduled moves the read; it is never sent early.
+                let remaining = self.readAfterLastExpiryDelay()
+                if remaining > 0.01 {
+                    wait = remaining
+                    continue
+                }
+                self.recovery = nil
+                await self.ensure()
+                return
+            }
         }
     }
 
@@ -459,7 +511,9 @@ public final class JarvisHomeBriefingStore {
             failure = nil
             generatedAt = briefing.generatedAt ?? generatedAt
         }
-        isConfirmedEmpty = failure == nil && briefing.state == .empty && items.isEmpty
+        // An answer of the server that leaves nothing to show (empty, or all dismissed) is a confirmation; messages
+        // that merely ran out here are not, and `expire()` leaves this false.
+        isConfirmedEmpty = failure == nil && briefing.state != .unavailable && items.isEmpty
         selectedID = JarvisHomeBriefingSelection.reselect(items, id: selectedID, index: index)
         changed()
     }
@@ -475,8 +529,9 @@ public final class JarvisHomeBriefingStore {
         let current = now()
         guard isConnected, let next = items.map(\.expiresAt).filter({ $0 > current }).min() else { return }
         let wait = min(max(next.timeIntervalSince(current), 0.05), 3_600)
+        let sleep = sleep
         expiry = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(wait))
+            try? await sleep(wait)
             guard !Task.isCancelled else { return }
             self?.expire()
         }

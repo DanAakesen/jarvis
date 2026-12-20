@@ -48,6 +48,12 @@ struct JarvisHomeBriefingPanel: View {
         case .empty:
             JarvisEmptyState(title: copy(.briefingEmpty), message: copy(.briefingEmptyMessage))
                 .accessibilityIdentifier("today.briefing.empty")
+        case .unconfirmed:
+            JarvisEmptyState(
+                title: copy(.briefingUnconfirmed), message: copy(store.isHeld ? .briefingWait : .briefingUnconfirmedMessage),
+                actionTitle: copy(.retry), action: onRetry, isActionDisabled: store.isHeld || store.isLoading
+            )
+            .accessibilityIdentifier("today.briefing.unconfirmed")
         case .unavailable:
             JarvisEmptyState(title: copy(.briefingUnavailable), message: copy(.briefingUnavailableMessage))
                 .accessibilityIdentifier("today.briefing.unavailable")
@@ -58,8 +64,8 @@ struct JarvisHomeBriefingPanel: View {
             let offline = failure == .offline
             JarvisFailureNotice(
                 title: copy(offline ? .briefingOffline : .briefingReadFailed),
-                message: copy(offline ? .briefingOfflineMessage : .briefingReadFailedMessage),
-                actionTitle: copy(.retry), action: onRetry
+                message: store.isHeld ? copy(.briefingWait) : copy(offline ? .briefingOfflineMessage : .briefingReadFailedMessage),
+                actionTitle: copy(.retry), action: onRetry, isActionDisabled: store.isHeld || store.isLoading
             )
             .accessibilityIdentifier("today.briefing.failed")
         }
