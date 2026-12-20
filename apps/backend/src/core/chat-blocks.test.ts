@@ -209,6 +209,50 @@ describe('chat turn with blocks', () => {
     expect(dispatch).not.toHaveBeenCalled();
   });
 
+  it('keeps a model-composed interactive app as the whole reply, then revises it in place in a later turn', async () => {
+    const id = randomUUID();
+    const saved = new Map<string, { title: string; version: number }>();
+    const artifacts = {
+      create: async (_owner: string, title: string) => { saved.set(id, { title, version: 1 }); return { id, title }; },
+      update: async (artifactId: string, _owner: string, _html: string, _signal: AbortSignal, title?: string) => {
+        const current = saved.get(artifactId)!;
+        const next = { title: title ?? current.title, version: current.version + 1 };
+        saved.set(artifactId, next);
+        return { id: artifactId, ...next };
+      },
+    };
+    const tools = createHtmlViewModule(artifacts as never).tools;
+    const create = tools.find(tool => tool.name === 'create_html_view')!;
+    const update = tools.find(tool => tool.name === 'update_html_view')!;
+    // Synthetic input no prompt or fixture knows: a dial that rescales a bar, then a revised layout with a second control.
+    const dial = '<!doctype html><html><head><title>Dial</title></head><body><label>Gain <input id="g" type="range" min="1" max="9" value="3"></label>' +
+      '<svg width="120" height="20"><rect id="b" height="20" width="30"/></svg><script>g.oninput=()=>b.setAttribute("width",g.value*10)</script></body></html>';
+    const revised = dial.replace('</label>', '</label><label>Offset <input id="o" type="number" value="0"></label>');
+    let turns = 0;
+    const { app, turn, messages } = setup(async function* (server) {
+      const request = Object.assign(toolRequest(server, { 'x-jarvis-message-id': String(turns * 2 + 1) }), { agentPrincipal: { kind: 'jarvis-agent' } });
+      const signal = new AbortController().signal;
+      turns += 1;
+      if (turns === 1) await create.execute({ title: 'Dial', html: dial, sources: [] }, request, signal);
+      else await update.execute({ artifactId: id, html: revised }, request, signal);
+      // The window is the answer: the model adds no words, and the turn still completes.
+      yield* [];
+    });
+    const first = (await turn()).at(-1)!;
+    expect(first.name).toBe('done');
+    expect(first.data.blocks).toMatchObject([{ type: 'view', title: 'Dial', artifactVersion: 1, data: { view: { renderer: 'html-app', data: { artifactId: id } } } }]);
+    const second = (await turn()).at(-1)!;
+    expect(second.name).toBe('done');
+    expect(second.data.blocks).toMatchObject([{ type: 'view', artifactVersion: 2, data: { view: { renderer: 'html-app', data: { artifactId: id } } } }]);
+    const [original, revision] = [(first.data.blocks as { windowId: string }[])[0]!, (second.data.blocks as { windowId: string }[])[0]!];
+    expect(revision.windowId).toBe(original.windowId);
+    // History reopens each reply at the version it showed.
+    const history = await app.inject({ method: 'GET', url: '/conversation/history?sessionId=7', headers: { authorization: 'Bearer a.b.c' } });
+    const stored = history.json().messages.filter((message: { role: string }) => message.role === 'jarvis') as { blocks: { artifactVersion: number }[] }[];
+    expect(stored.map((message) => message.blocks[0]!.artifactVersion)).toEqual([1, 2]);
+    expect(messages.filter((message) => message.role === 'jarvis')).toHaveLength(2);
+  });
+
   it('saves two generated apps inline with their revisions and retains them after another turn', async () => {
     const artifacts = { create: async (_owner: string, title: string) => ({ id: randomUUID(), title }),
       update: async (id: string) => ({ id, title: 'First, edited', version: 2 }) };

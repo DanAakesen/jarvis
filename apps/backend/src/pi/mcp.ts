@@ -1009,7 +1009,7 @@ export function createPiMcpRoutes(options: {
             return failed(mayHaveRun, ahead?.id);
           }
           const serialized = response.body;
-          const parsed = JSON.parse(serialized) as { outcome?: unknown; result?: unknown; confirmation: string };
+          const parsed = JSON.parse(serialized) as { outcome?: unknown; result?: unknown; confirmation: string; visual?: unknown };
           const outcome = parsed.outcome === 'ok' || parsed.outcome === 'refused' ? parsed.outcome : 'error';
           const outcomeUnknown = outcome === 'error' && typeof parsed.result === 'object' && parsed.result !== null &&
             (parsed.result as { outcomeUnknown?: unknown }).outcomeUnknown === true;
@@ -1055,6 +1055,9 @@ export function createPiMcpRoutes(options: {
               confirmation: parsed.confirmation,
               action: effect === 'action',
               ...(outcome !== 'ok' || toolReportsNotDone(parsed.result) ? { failed: true } : {}),
+              // Set by the route only for a visual the owner can see; see core/index.ts.
+              ...(outcome === 'ok' && parsed.visual === true ? { visual: true } : {}),
+              ...(tool.presentationOnly ? { presentationOnly: true } : {}),
             });
           }
           // The capability catalogue has no page or range selector, so keep every tool and feature visible.

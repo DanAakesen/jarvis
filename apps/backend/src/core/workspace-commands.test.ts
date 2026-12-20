@@ -5,6 +5,7 @@ import { ToolFailure } from './tool-registry.js';
 import type { FastifyRequest } from 'fastify';
 import { isWorkspaceFastPathOperation, isWorkspaceReflexOperation, registerWorkspaceCommandRoutes, workspaceCommandTool, WorkspaceCommandBroker } from './workspace-commands.js';
 import { windowsTurn } from './windows-origin.js';
+import { phoneTurn } from './phone-origin.js';
 import { runFastPathToolCall } from './tool-origin.js';
 
 describe('a workspace command that may already have been applied', () => {
@@ -132,6 +133,39 @@ describe('a workspace command that may already have been applied', () => {
       expect(await t.pending).toMatchObject({ name: 'ToolRefusal', dispatchState: 'sent_refused', dispatchReason: 'client_refused' });
       t.broker.dispose();
     });
+  });
+});
+
+describe('a window shown in a spoken turn counts as its answer only on the surface Dan speaks on', () => {
+  const owner = 'e0a1a77c-5d0e-4d2b-9c47-6b0c5f4b2a10';
+  const create = () => ({
+    commandId: randomUUID(), operation: 'create', viewId: 'tasks_1',
+    view: { version: 1, title: 'Tasks', renderer: 'list', source: { id: 'now', status: 'complete' }, data: { items: [{ title: 'Pay bill' }] } },
+  }) as const;
+
+  async function show(kind: 'phone' | 'desktop', windowsTurnBound: boolean) {
+    const broker = new WorkspaceCommandBroker();
+    let session = '';
+    const client = broker.connect(owner, (event, data) => {
+      if (event === 'workspace-command') queueMicrotask(() => broker.acknowledge(owner, session, data.command.commandId, true));
+      return true;
+    });
+    session = client.sessionId;
+    broker.updateSnapshot(owner, session, { windows: [], contextPanelOpen: false, device: { kind } });
+    const command = create();
+    await broker.execute(owner, command, new AbortController().signal);
+    const reached = broker.reachedTurnSurface(owner, command.commandId, windowsTurnBound, undefined);
+    broker.dispose();
+    return reached;
+  }
+
+  it('counts a phone that applied it on a phone turn', async () => { expect(await show('phone', false)).toBe(true); });
+  it('does not count a desktop that applied it when the turn has no Windows origin', async () => { expect(await show('desktop', false)).toBe(false); });
+  it('counts the originating Windows app on a Windows turn', async () => { expect(await show('desktop', true)).toBe(true); });
+  it('does not count a command that was never dispatched', () => {
+    const broker = new WorkspaceCommandBroker();
+    expect(broker.reachedTurnSurface(owner, randomUUID(), false, undefined)).toBe(false);
+    broker.dispose();
   });
 });
 
@@ -1071,5 +1105,166 @@ describe('the PI fallback of a Windows turn sees the originating screen and may 
         reply: refused,
       });
     }
+  });
+});
+
+describe('a Voice turn from an iPhone answers only on that iPhone', () => {
+  const owner = 'owner';
+  const signal = () => new AbortController().signal;
+  const view = { version: 1, title: 'Tasks', renderer: 'list', source: { id: 'now', status: 'complete' }, data: { items: [{ title: 'Pay bill' }] } } as const;
+  const create = (viewId = 'tasks_1') => ({ commandId: randomUUID(), operation: 'create', viewId, view }) as never;
+  const afterEachBroker: WorkspaceCommandBroker[] = [];
+  afterEach(() => { for (const broker of afterEachBroker.splice(0)) broker.dispose(); });
+
+  function setup() {
+    const broker = new WorkspaceCommandBroker();
+    afterEachBroker.push(broker);
+    const received = new Map<string, string[]>();
+    const join = (name: string, kind: 'phone' | 'desktop', ownerSessionId?: string, windowsClientId?: string, browser = false) => {
+      received.set(name, []);
+      const connection = broker.connect(owner, (event, data) => {
+        if (event === 'workspace-command' && 'command' in data) {
+          received.get(name)!.push(`${data.command.operation}:${data.command.commandId}`);
+          queueMicrotask(() => broker.acknowledge(owner, connection.sessionId, data.command.commandId, true));
+        }
+        return true;
+      }, browser, windowsClientId, undefined, ownerSessionId);
+      broker.updateSnapshot(owner, connection.sessionId, { windows: [], contextPanelOpen: false, device: { kind } }, windowsClientId);
+      return connection;
+    };
+    const asPhone = <T>(ownerSessionId: string, run: () => Promise<T>, ownerId = owner) => phoneTurn.run({ ownerId, ownerSessionId }, run);
+    return { broker, received, join, asPhone };
+  }
+
+  it('shows on phone A, not on phone B, even when B connected last or alone', async () => {
+    const { broker, received, join, asPhone } = setup();
+    join('a', 'phone', 'session-a');
+    join('b', 'phone', 'session-b');
+    await asPhone('session-a', () => broker.execute(owner, create(), signal()));
+    expect(received.get('a')).toHaveLength(1);
+    expect(received.get('b')).toEqual([]);
+    await asPhone('session-a', () => broker.execute(owner, { ...create('t2'), target: 'phone' } as never, signal()));
+    expect(received.get('a')).toHaveLength(2);
+    expect(received.get('b')).toEqual([]);
+  });
+
+  it('refuses, and shows nothing anywhere, when only another phone or a desktop is connected', async () => {
+    const { broker, received, join, asPhone } = setup();
+    join('b', 'phone', 'session-b');
+    join('desk', 'desktop', 'session-d', randomUUID());
+    await expect(asPhone('session-a', () => broker.execute(owner, create(), signal()))).rejects.toThrow('iPhone that asked is not connected');
+    await expect(asPhone('session-a', () => broker.execute(owner, { ...create('t2'), target: 'phone' } as never, signal()))).rejects.toThrow('not connected');
+    expect(received.get('b')).toEqual([]);
+    expect(received.get('desk')).toEqual([]);
+  });
+
+  it('follows the owner session across a reconnect and ignores the stale stream', async () => {
+    const { broker, received, join, asPhone } = setup();
+    const first = join('first', 'phone', 'session-a');
+    first.close();
+    join('second', 'phone', 'session-a');
+    await asPhone('session-a', () => broker.execute(owner, create(), signal()));
+    expect(received.get('first')).toEqual([]);
+    expect(received.get('second')).toHaveLength(1);
+  });
+
+  it('never applies an origin that belongs to another owner', async () => {
+    const { broker, received, join, asPhone } = setup();
+    join('a', 'phone', 'session-a');
+    join('b', 'phone', 'session-b');
+    await asPhone('session-a', () => broker.execute(owner, create(), signal()), 'someone-else');
+    expect(received.get('b')).toHaveLength(1);
+    expect(received.get('a')).toEqual([]);
+  });
+
+  it('keeps an explicit desktop target, and reuses no command ID for a different origin', async () => {
+    const { broker, received, join, asPhone } = setup();
+    join('a', 'phone', 'session-a');
+    join('desk', 'desktop', 'session-d', randomUUID());
+    const toDesktop = { ...create('t2'), target: 'desktop' } as never;
+    await asPhone('session-a', () => broker.execute(owner, toDesktop, signal()));
+    expect(received.get('desk')).toHaveLength(1);
+    const command = create('t3');
+    await asPhone('session-a', () => broker.execute(owner, command, signal()));
+    await expect(broker.execute(owner, command, signal())).rejects.toThrow('already used');
+  });
+
+  it('never reaches a Windows app, and a Windows origin keeps its own routing', async () => {
+    const { broker, received, join, asPhone } = setup();
+    const clientId = randomUUID();
+    join('a', 'phone', 'session-a');
+    join('win', 'desktop', 'session-w', clientId);
+    await asPhone('session-a', () => broker.execute(owner, create(), signal()));
+    expect(received.get('win')).toEqual([]);
+    const origin = { clientId, ownerId: owner, surface: 'desktop' } as const;
+    await windowsTurn.run(origin, () => phoneTurn.run({ ownerId: owner, ownerSessionId: 'session-a' }, () => broker.execute(owner, create('t2'), signal())));
+    expect(received.get('win')).toHaveLength(1);
+    expect(received.get('a')).toHaveLength(1);
+  });
+
+  it('gives no phone origin to a Windows or browser owner session, or when nothing identifies the session', () => {
+    const { broker, join } = setup();
+    join('win', 'desktop', 'session-w', randomUUID());
+    join('web', 'desktop', 'session-web', undefined, true);
+    join('a', 'phone', 'session-a');
+    expect(broker.phoneVoiceOrigin(owner, 'session-w')).toBeUndefined();
+    expect(broker.phoneVoiceOrigin(owner, 'session-web')).toBeUndefined();
+    expect(broker.phoneVoiceOrigin(owner, undefined)).toBeUndefined();
+    expect(broker.phoneVoiceOrigin(owner, 'session-a')).toEqual({ ownerId: owner, ownerSessionId: 'session-a' });
+    expect(broker.phoneVoiceOrigin(owner, 'not-yet-streaming')).toEqual({ ownerId: owner, ownerSessionId: 'not-yet-streaming' });
+  });
+
+  it('keeps an iPhone Voice turn bound when its session is missing or its stream is not a phone', () => {
+    const { broker, join } = setup();
+    join('win', 'desktop', 'session-w', randomUUID());
+    join('web', 'desktop', 'session-web', undefined, true);
+    join('desk', 'desktop', 'session-d');
+    join('b', 'phone', 'session-b');
+    for (const session of [undefined, 'session-w', 'session-web', 'session-d']) {
+      expect(broker.phoneVoiceOrigin(owner, session, true)).toEqual({ ownerId: owner });
+      expect(broker.phoneVoiceOrigin(owner, session)).toBeUndefined();
+    }
+    expect(broker.phoneVoiceOrigin(owner, 'session-b', true)).toEqual({ ownerId: owner, ownerSessionId: 'session-b' });
+    expect(broker.originatingPhone({ ownerId: owner })).toBeUndefined();
+  });
+
+  it('shows nothing on any device for an unidentified iPhone Voice turn, whatever else is connected', async () => {
+    const { broker, received, join } = setup();
+    join('b', 'phone', 'session-b');
+    join('desk', 'desktop', 'session-d', randomUUID());
+    const unbound = <T>(run: () => Promise<T>) => phoneTurn.run({ ownerId: owner }, run);
+    await expect(unbound(() => broker.execute(owner, create(), signal()))).rejects.toThrow('could not be identified');
+    await expect(unbound(() => broker.execute(owner, { ...create('t2'), target: 'phone' } as never, signal()))).rejects.toThrow('could not be identified');
+    await expect(unbound(() => broker.execute(owner, { ...create('t3'), operation: 'update' } as never, signal()))).rejects.toThrow('could not be identified');
+    expect(received.get('b')).toEqual([]);
+    expect(received.get('desk')).toEqual([]);
+  });
+
+  it('lets an unidentified iPhone Voice turn keep an explicit desktop target, and leaves Chat with no origin on the active device', async () => {
+    const { broker, received, join } = setup();
+    join('b', 'phone', 'session-b');
+    join('desk', 'desktop', 'session-d', randomUUID());
+    await phoneTurn.run({ ownerId: owner }, () => broker.execute(owner, { ...create('t2'), target: 'desktop' } as never, signal()));
+    expect(received.get('desk')).toHaveLength(1);
+    expect(received.get('b')).toEqual([]);
+    await broker.execute(owner, create('t3'), signal());
+    expect(received.get('desk')).toHaveLength(2);
+  });
+
+  it('resolves the asking phone for the calendar flow only while it is connected', () => {
+    const { broker, join } = setup();
+    const a = join('a', 'phone', 'session-a');
+    join('b', 'phone', 'session-b');
+    expect(broker.originatingPhone({ ownerId: owner, ownerSessionId: 'session-a' })?.snapshot?.device?.kind).toBe('phone');
+    a.close();
+    expect(broker.originatingPhone({ ownerId: owner, ownerSessionId: 'session-a' })).toBeUndefined();
+  });
+
+  it('leaves turns with no phone origin on the existing active-device routing', async () => {
+    const { broker, received, join } = setup();
+    join('a', 'phone', 'session-a');
+    join('b', 'phone', 'session-b');
+    await broker.execute(owner, create(), signal());
+    expect(received.get('b')).toHaveLength(1);
   });
 });

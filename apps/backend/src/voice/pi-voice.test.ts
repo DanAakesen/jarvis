@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import type { FastifyRequest } from 'fastify';
 import { isWindowsActionsBlockedForMessage, sharedVoiceTab, windowsOriginForMessage, windowsOwnerRequestForMessage, withVoiceTab } from '../core/windows-origin.js';
 import { failureCopy } from '@jarvis/contracts';
+import { phoneOriginForMessage } from '../core/phone-origin.js';
 import { describe, expect, it } from 'vitest';
 import type { ConversationAgentChunk, ConversationAgentInput } from '../core/chat-agent.js';
 import { PiGatewayError } from '../pi/errors.js';
@@ -95,6 +96,22 @@ describe('PI voice turns', () => {
     expect(originOnly).toEqual([undefined]);
     expect(second.logs[0]).toMatchObject({ windowsBinding: 'origin_only' });
   });
+  it('binds the asking phone to the PI turn for its owner and message only, and releases it after the turn', async () => {
+    const seen: Array<{ owner?: unknown; other?: unknown; wrongMessage?: unknown }> = [];
+    const phoneOrigin = { ownerId: 'owner', ownerSessionId: 'session-a' };
+    const { turns, settled } = setup({ async *stream(input) {
+      seen.push({
+        owner: phoneOriginForMessage('owner', input.messageId),
+        other: phoneOriginForMessage('other', input.messageId),
+        wrongMessage: phoneOriginForMessage('owner', 'another-message'),
+      });
+      yield 'Shown.';
+    } });
+    turns.start({ ...turn, messageId: '45', phoneOrigin });
+    await settled();
+    expect(seen).toEqual([{ owner: phoneOrigin, other: undefined, wrongMessage: undefined }]);
+    expect(phoneOriginForMessage('owner', '45')).toBeUndefined();
+  });
   it('speaks the Windows fast path answer without starting PI, and otherwise tells PI what was already done', async () => {
     const inputs: ConversationAgentInput[] = [];
     const { turns, spoken, logs, busy, settled } = setup({ async *stream(input) { inputs.push(input); yield 'PI answered.'; } });
@@ -121,7 +138,7 @@ describe('PI voice turns', () => {
     await settled();
     expect(inputs).toEqual([{
       messageId: '42', requestId: expect.stringMatching(/^[a-f0-9-]{36}$/u), sessionId: '7', text: 'what is next', channel: 'voice',
-      proactiveContext: 'Jarvis told Dan about a build.', onTurnDeadline: expect.any(Function), deadlineAt: expect.any(Number),
+      proactiveContext: 'Jarvis told Dan about a build.', onTurnDeadline: expect.any(Function), onVisualAnswer: expect.any(Function), deadlineAt: expect.any(Number),
     }]);
     expect(inputs[0]!.deadlineAt).toBeGreaterThanOrEqual(before + PI_VOICE_TURN_DEADLINE_MS);
     expect(inputs[0]!.deadlineAt).toBeLessThanOrEqual(after + PI_VOICE_TURN_DEADLINE_MS);
@@ -199,6 +216,27 @@ describe('PI voice turns', () => {
     await settled();
     expect(spoken).toEqual([failureCopy.no_reply.voice]);
     expect(logs[0]).toMatchObject({ outcome: 'failed' });
+  });
+
+  it('says nothing and reports the visual when a window Dan can see is the whole answer', async () => {
+    const agent: PiVoiceAgent = {
+      async *stream(input) { input.onVisualAnswer?.(); yield ' '; },
+    };
+    const { turns, spoken, logs, settled } = setup(agent);
+    turns.start(turn);
+    await settled();
+    expect(spoken).toEqual([]);
+    expect(logs[0]).toMatchObject({ outcome: 'ok' });
+  });
+
+  it('still speaks the reply when a visual came with extra context', async () => {
+    const agent: PiVoiceAgent = {
+      async *stream(input) { input.onVisualAnswer?.(); yield 'You have a clash at three.'; },
+    };
+    const { turns, spoken, settled } = setup(agent);
+    turns.start(turn);
+    await settled();
+    expect(spoken).toEqual(['You have a clash at three.']);
   });
 
   it('stops a turn at the deadline and says so in one sentence', async () => {

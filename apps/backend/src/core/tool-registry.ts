@@ -32,6 +32,11 @@ export interface JarvisTool {
   readonly execution?: ToolExecutionMetadata;
   /** Persist only outcome metadata for tools whose arguments or results contain private data. */
   readonly sensitive?: boolean;
+  /**
+   * The tool's only effect is showing Dan a visual (it is still classified as an action). A turn whose receipts are all
+   * successful presentations of a visual Dan can see needs no words; any other action still does.
+   */
+  readonly presentationOnly?: true;
   /** The reflex may execute this tool directly after a high-confidence, no-confirmation decision. */
   readonly reflexSafe?: boolean;
   /** Phone sessions may execute this tool without a P7-03 Teams approval. */

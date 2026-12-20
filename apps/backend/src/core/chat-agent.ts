@@ -79,6 +79,8 @@ export interface ConversationAgentInput {
   readonly onAgentToolCalls?: (calls: readonly ConversationAgentToolCall[]) => void;
   readonly onToolActivity?: (activity: { readonly state: 'started' | 'finished'; readonly id: string }) => void;
   readonly onWriteReceipts?: (receipts: readonly import('../pi/turns.js').PiTurnWriteOutcome[]) => void;
+  /** Told when the turn ends with no text because an attached visual Dan can see is the whole answer. */
+  readonly onVisualAnswer?: () => void;
 }
 
 export interface ConversationAgentToolCall {

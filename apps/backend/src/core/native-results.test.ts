@@ -29,6 +29,7 @@ import { createConversationModule } from './conversation.js';
 import type { ConversationMessage, ConversationStore } from './conversation-store.js';
 import {
   attachVerifiedCalendarIdentity,
+  calendarPhoneShownNote,
   NativeResultBuffer,
   nativeResultTurn,
   readVerifiedCalendarIdentity,
@@ -36,6 +37,7 @@ import {
 } from './native-results.js';
 import { startWorkPresentation } from './work-presentation.js';
 import { bindWindowsTurn, releaseWindowsTurn } from './windows-origin.js';
+import { bindPhoneTurn, phoneTurn, releasePhoneTurn } from './phone-origin.js';
 import { createConversationStore } from '../database/conversation-store.js';
 import type sql from 'mssql';
 import { ToolFailure } from './tool-registry.js';
@@ -601,6 +603,7 @@ describe('server-derived nativeResults (#2588)', () => {
       workspaceCommands: {
         isConnected: () => true,
         snapshot: () => undefined,
+        originatingPhone: () => undefined,
         execute: async (_owner: string, command: WorkspaceCommand) => {
           commands.push(command);
           if (command.operation === 'create') throw new Error('phone disconnected mid-delivery');
@@ -1098,6 +1101,78 @@ describe('server-derived nativeResults (#2588)', () => {
       const replacedDone = replacedFrames.find((f) => f.name === 'done')!;
       expect(replacedDone.data.nativeResults).toBeUndefined();
     }
+  });
+
+  describe('one visual per result, whoever produced it', () => {
+    const taskCardFor = (id: string): ChatBlock => ({
+      version: 1, id: randomUUID(), type: 'view', title: 'Task', source: { label: 'Vault tasks', issuedAt: '2026-12-15T08:00:00Z' }, summary: 'A task',
+      data: { view: { version: 1, title: 'Task', renderer: 'task-card', data: { id, title: 'Task A', state: 'Open' },
+        source: { id: 'now', status: 'complete', updatedAt: '2026-12-15T08:00:00Z' } } },
+    });
+    const modelChart: ChatBlock = {
+      version: 1, id: randomUUID(), type: 'chart', title: 'Usage by day', source: { label: 'Jarvis usage', status: 'complete' }, summary: 'Usage rose.',
+      data: { xLabel: 'Day', panels: [{ title: 'DKK', unit: 'DKK', kind: 'bar', series: [{ name: 'Cost', points: [{ x: 'Mon', y: 1 }, { x: 'Tue', y: 2 }] }] }] },
+    };
+    const taskModule: BackendModule = {
+      id: 'test-visual-dedupe', registerRoutes: async () => {},
+      tools: [{ name: 'vault_task_create', description: 'Create fake task A', inputSchema: { type: 'object', properties: {}, additionalProperties: true },
+        execute: async () => ({ id: taskIdA, version: taskVersion1, done: false, text: 'Task A' }) }],
+    };
+    const createTaskAndUsageWith = (calls: (server: ReturnType<typeof buildApp>, turnId: string) => Promise<void>) => setupChatApp(async function* (server, turnId) {
+      await calls(server, turnId);
+      yield 'Done.';
+    }, [taskModule]);
+    const createTaskAndUsage = (blocks: ChatBlock[]) => createTaskAndUsageWith(async (server, turnId) => {
+      for (const block of blocks) server.chatBlocks.add('7', block);
+      await server.inject({ method: 'POST', url: '/tools/vault_task_create', payload: {}, headers: authHeaders(turnId) });
+      await server.inject({ method: 'POST', url: '/tools/get_usage', payload: { period: '7d' }, headers: authHeaders(turnId) });
+    });
+
+    it('drops a model task card for a task Jarvis already staged, and keeps one for another task', async () => {
+      const own = taskCardFor(taskIdA);
+      const other = taskCardFor('b'.repeat(64));
+      const frames = await createTaskAndUsage([own, other]).runTurn('Create task A and show usage');
+      const blocks = frames.find((f) => f.name === 'done')!.data.blocks as ChatBlock[];
+      expect(blocks.map((block) => block.id)).toContain(other.id);
+      expect(blocks.map((block) => block.id)).not.toContain(own.id);
+      const results = frames.find((f) => f.name === 'done')!.data.nativeResults as NativeResult[];
+      expect(results.filter((result) => result.kind === 'task')).toHaveLength(1);
+    });
+
+    it('tells the turn a read\'s own visual is the answer, but never a task card that comes from a write', async () => {
+      let usage: Record<string, unknown> = {};
+      let created: Record<string, unknown> = {};
+      await createTaskAndUsageWith(async (server, turnId) => {
+        created = (await server.inject({ method: 'POST', url: '/tools/vault_task_create', payload: {}, headers: authHeaders(turnId) })).json();
+        usage = (await server.inject({ method: 'POST', url: '/tools/get_usage', payload: { period: '7d' }, headers: authHeaders(turnId) })).json();
+      }).runTurn('Create task A and show usage');
+      expect(usage).toMatchObject({ outcome: 'ok', visual: true, confirmation: expect.stringContaining('already shows the result') });
+      expect(created.visual).toBeUndefined();
+      expect(String(created.confirmation)).not.toContain('already shows the result');
+    });
+
+    it('shows the chart the model drew instead of a second usage card, and the staged usage card alone when there is no chart', async () => {
+      const withChart = await createTaskAndUsage([modelChart]).runTurn('Show my usage as a chart');
+      const chartDone = withChart.find((f) => f.name === 'done')!.data;
+      expect((chartDone.nativeResults as NativeResult[]).map((result) => result.kind)).not.toContain('cost');
+      expect((chartDone.blocks as ChatBlock[]).filter((block) => block.type === 'chart')).toHaveLength(1);
+
+      const without = await createTaskAndUsage([]).runTurn('Show my usage');
+      expect((without.find((f) => f.name === 'done')!.data.nativeResults as NativeResult[]).map((result) => result.kind)).toContain('cost');
+    });
+    it('keeps a bespoke app next to a verified result\'s own visual, since an app is no repeat of it', async () => {
+      const artifactId = randomUUID();
+      const app: ChatBlock = {
+        version: 1, id: randomUUID(), type: 'view', windowId: `html-${artifactId.replaceAll('-', '')}`, title: 'Cost explorer', summary: 'Cost explorer',
+        source: { label: 'Jarvis', issuedAt: '2026-12-15T08:00:00Z' }, artifactVersion: 1,
+        data: { view: { version: 1, title: 'Cost explorer', renderer: 'html-app', data: { artifactId },
+          source: { id: 'html_generation', status: 'complete', updatedAt: '2026-12-15T08:00:00Z' } } },
+      };
+      const frames = await createTaskAndUsage([app]).runTurn('Show my usage as something I can explore');
+      const done = frames.find((f) => f.name === 'done')!.data;
+      expect((done.blocks as ChatBlock[]).map((block) => block.id)).toContain(app.id);
+      expect((done.nativeResults as NativeResult[]).map((result) => result.kind)).toContain('cost');
+    });
   });
 
   it('Calendar exact membership: separates A then B in Chat & Voice, never downgrades readOnly, and stays static on >50', async () => {
@@ -1674,6 +1749,7 @@ describe('server-derived nativeResults (#2588)', () => {
     const saved: Array<{ turnId: string; sourceItemId: string; block: ChatBlock; nativeResult?: NativeResult }> = [];
     const workspaceDelivered: WorkspaceCommand[] = [];
     let workspaceConnected = false;
+    let phoneConnected = false;
 
     const googleClient: GoogleApiClient = {
       isConnected: () => true,
@@ -1773,6 +1849,7 @@ describe('server-derived nativeResults (#2588)', () => {
       ...app.workspaceCommands,
       isConnected: () => workspaceConnected,
       snapshot: () => undefined,
+      originatingPhone: () => (phoneConnected ? { snapshot: undefined } : undefined),
       execute: async (_owner, command) => {
         workspaceDelivered.push(command);
         return { commandId: command.commandId, status: 'applied' as const };
@@ -1877,6 +1954,38 @@ describe('server-derived nativeResults (#2588)', () => {
     expect(workspaceDelivered).toHaveLength(deliveredBeforePhone);
     expect(saved[savedBeforePhone]!.nativeResult).toMatchObject({ kind: 'calendar-schedule', viewId: 'google-404' });
     saved.pop(); // keeps the later absolute counts in this test unchanged
+
+    // 1c3. Phone Voice from a bound iPhone: the list version opens on that phone only, the archive is written once,
+    // and the tool result tells the model the phone shows it (a confirmed window, so the turn counts as visual).
+    // The same read with a phone connected but no bound origin (another phone is the one connected) opens nothing anywhere.
+    phoneConnected = true;
+    const unboundPhoneTurn = await app.inject({
+      method: 'POST',
+      url: '/tools/calendar_list_events',
+      payload: listPayload,
+      headers: piVoiceHeaders('410'),
+    });
+    expect(unboundPhoneTurn.statusCode).toBe(200);
+    await vi.waitFor(() => expect(saved.filter((entry) => entry.turnId === '410')).toHaveLength(1));
+    saved.pop();
+    expect(workspaceDelivered).toHaveLength(deliveredBeforePhone);
+    bindPhoneTurn('409', { ownerId: app.ownerObjectId, ownerSessionId: 'session-a' });
+    const voiceSolePhone = await app.inject({
+      method: 'POST',
+      url: '/tools/calendar_list_events',
+      payload: listPayload,
+      headers: piVoiceHeaders('409'),
+    });
+    releasePhoneTurn('409');
+    phoneConnected = false;
+    expect(voiceSolePhone.statusCode).toBe(200);
+    expect(voiceSolePhone.json()).toMatchObject({ visual: true, confirmation: expect.stringContaining(calendarPhoneShownNote) });
+    expect(workspaceDelivered.slice(deliveredBeforePhone)).toEqual([
+      expect.objectContaining({ operation: 'create', viewId: 'google-409', target: 'phone', view: expect.objectContaining({ renderer: 'list' }) }),
+    ]);
+    await vi.waitFor(() => expect(saved.filter((entry) => entry.turnId === '409')).toHaveLength(1));
+    saved.pop();
+    workspaceDelivered.pop();
 
     // 1d. Chat turn (x-jarvis-pi: turn without voice channel): no Voice archive or live work presentation; Chat buffer gets link.
     const chatRes = await app.inject({
@@ -2006,8 +2115,9 @@ describe('server-derived nativeResults (#2588)', () => {
         });
       }
       return true;
-    });
+    }, false, undefined, undefined, 'session-phone');
     sessionId = tab.sessionId;
+    broker.updateSnapshot(ownerId, sessionId, { windows: [], contextPanelOpen: false, device: { kind: 'phone' } });
 
     const saved: Array<{ turnId: string; sourceItemId: string; title: string; nativeResult?: unknown }> = [];
     const nativeResults = new NativeResultBuffer();
@@ -2069,9 +2179,9 @@ describe('server-derived nativeResults (#2588)', () => {
     };
 
     await voiceWindowTurn.run({ app: appStub as never, turnId }, async () => {
-      // 1. Server-owned Voice calendar presentation: delivers to desktop without broker re-archiving,
-      //    so exactly one archive row is written and its native event links are never clobbered.
-      const pres = startWorkPresentation(
+      // 1. Server-owned Voice calendar presentation: the asking phone gets the text list version live, and the
+      //    archive is still written exactly once, so its native event links are never clobbered.
+      const pres = phoneTurn.run({ ownerId, ownerSessionId: 'session-phone' }, () => startWorkPresentation(
         'calendar_list_events',
         { from: '2026-04-20T00:00:00Z', to: '2026-04-20T23:59:59Z' },
         reqStub,
@@ -2079,13 +2189,13 @@ describe('server-derived nativeResults (#2588)', () => {
         turnId,
         new AbortController().signal,
         'voice',
-      );
-      pres.finish(calendarResult, true, nativeCalendar);
+      ));
+      await expect(pres.finish(calendarResult, true, nativeCalendar)).resolves.toMatchObject({ shown: true });
       await vi.waitFor(() => expect(saved).toHaveLength(1));
-      // Allow any microtasks to settle and verify no second/clobbered archive and no live text list occurred.
+      // Allow any microtasks to settle and verify no second/clobbered archive happened.
       await new Promise((resolve) => setTimeout(resolve, 25));
       expect(saved).toHaveLength(1);
-      expect(dispatched).toHaveLength(0);
+      expect(dispatched).toEqual([{ operation: 'create', viewId: `google-${turnId}` }]);
       expect(saved[0]!.title).toBe('Calendar');
       expect(saved[0]!.nativeResult).toMatchObject({ kind: 'calendar-schedule', events: nativeCalendar.payload.events });
 
@@ -2163,7 +2273,9 @@ describe('server-derived nativeResults (#2588)', () => {
       expect(dispatched.filter((d) => d.viewId === `google-${turnId}`)).toHaveLength(beforeOverwriteCount);
 
       // 3. Distinct views in the same turn (different day's events or unrelated list) are NOT collapsed.
-      const distinctResult = await workspaceCommandTool.execute(
+      //    A live window in Voice is a visual Dan can see, so it is the answer; a reused calendar view is not counted again.
+      const distinctTurn = { ownerId, turnId, staged: [], deletedCalendarEvents: [] } as { visual?: boolean } & Record<string, unknown>;
+      const distinctResult = await nativeResultTurn.run(distinctTurn as never, () => workspaceCommandTool.execute(
         {
           commandId: '2ed79a11-b638-5283-84d6-a362ee8fc511',
           operation: 'create',
@@ -2183,8 +2295,9 @@ describe('server-derived nativeResults (#2588)', () => {
         },
         reqStub,
         new AbortController().signal,
-      );
+      ));
       expect(distinctResult).toMatchObject({ type: 'generated-view', view: { title: 'Open tasks' } });
+      expect(distinctTurn.visual).toBe(true);
       await vi.waitFor(() => expect(saved).toHaveLength(2));
       expect(saved[1]!.title).toBe('Open tasks');
       expect(saved[1]!.sourceItemId).not.toBe(saved[0]!.sourceItemId);

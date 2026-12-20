@@ -42,15 +42,17 @@ import {
   windowsTurn,
   windowsUnboundTurn,
 } from './windows-origin.js';
+import { phoneOriginForMessage, phoneTurn } from './phone-origin.js';
 import { sharedScreenForMessage } from './shared-screen.js';
 import { executePhoneTool } from '../phone/approval.js';
 import { systemSmokeHttpResponse, systemSmokeResponseSchema, systemStatusResponseSchema } from '../system-status.js';
 import { toolArgumentRefusal, unexpectedToolArgument } from './tool-arguments.js';
-import { startWorkPresentation } from './work-presentation.js';
+import { startWorkPresentation, type PresentationOutcome } from './work-presentation.js';
 import { archiveVoiceWindow, voiceWindowTurn } from './chat-blocks.js';
 import {
   extractCalendarResultTitles,
   nativeResultTurn,
+  visualAttachedNote,
   type NativeResultTurnContext,
   type VoiceCalendarArchiveInput,
 } from './native-results.js';
@@ -298,6 +300,9 @@ export const coreModule: BackendModule = {
         const windowsOrigin = windowsActionsBlocked === undefined && request.jarvisPi === 'turn' && validMessageId
           ? windowsOriginForMessage(app.ownerObjectId, messageId!)
           : undefined;
+        const phoneOrigin = !windowsOrigin && windowsActionsBlocked === undefined && request.jarvisPi === 'turn' && validMessageId
+          ? phoneOriginForMessage(app.ownerObjectId, messageId!)
+          : undefined;
         const sharedScreen = windowsActionsBlocked === undefined
           ? (sharedVoiceTab(windowsOrigin) ??
             (request.jarvisPi === 'turn' && validMessageId ? sharedScreenForMessage(messageId!) : undefined))
@@ -355,15 +360,19 @@ export const coreModule: BackendModule = {
             : 'chat';
         const presentation = smoke || brain || windowsActionsBlocked !== undefined
           ? undefined
-          : windowsTurn.run(windowsOrigin, () => startWorkPresentation(tool.name, request.body, request, activityId,
+          : windowsTurn.run(windowsOrigin, () => phoneTurn.run(phoneOrigin, () => startWorkPresentation(tool.name, request.body, request, activityId,
             messageId ?? (typeof voiceItemHeader === 'string' ? voiceItemHeader : activityId), controller.signal,
-            presentationSurface));
+            presentationSurface)));
         const archiveVoiceResult = (isVoiceTurn || (voiceItemHeader !== undefined && validMessageId)) && phoneSessionId === undefined;
         const nativeTurnContext: NativeResultTurnContext | undefined = validMessageId && !smoke && !brain
           ? { ownerId: app.ownerObjectId, turnId: messageId!, staged: [], deletedCalendarEvents: [] }
           : undefined;
         let outcome: ToolCallOutcome = 'ok';
         let result: unknown;
+        // `automaticVisual`: Jarvis derived a visual from this result (a task card, a usage summary). `attachedVisual`: any visual for Dan.
+        let automaticVisual = false;
+        let attachedVisual = false;
+        let phoneVisual: PresentationOutcome | undefined;
         try {
           const blockedRefusal = windowsActionsBlocked !== undefined
             ? windowsActionsBlockedToolRefusal(tool, request.body)
@@ -397,7 +406,7 @@ export const coreModule: BackendModule = {
             : undefined;
           const run = () => windowsActionsBlockedTurn.run(blockedContext, () => windowsUnboundTurn.run(unboundContext, withVoiceTurn));
           result = validMessageId
-            ? await windowsTurn.run(windowsOrigin, () => withConfirmationTurn(messageId!, run))
+            ? await windowsTurn.run(windowsOrigin, () => phoneTurn.run(phoneOrigin, () => withConfirmationTurn(messageId!, run)))
             : await run();
           if (smoke && tool.name === 'github_read') {
             const issue = isObject(result) ? result : {};
@@ -443,6 +452,9 @@ export const coreModule: BackendModule = {
               deletedCalendarEvents: nativeTurnContext.deletedCalendarEvents,
             });
             committedCalendarResult = committed?.calendarResult;
+            // A task card derives from a write, which always needs its receipt in words, so only a read's summary counts as the answer.
+            if (committed?.voiceArchive?.payload?.kind === 'cost') automaticVisual = true;
+            if (committedCalendarResult?.payload.kind === 'calendar-schedule') attachedVisual = true;
             // Only a staged calendar visual can be repeated by a model-authored list; a plain read leaves no view.
             if (archiveVoiceResult && committedCalendarResult?.payload.kind === 'calendar-schedule') {
               const titles = extractCalendarResultTitles(result, committedCalendarResult?.fallbackView);
@@ -464,7 +476,8 @@ export const coreModule: BackendModule = {
               ).catch(() => {});
             }
           }
-          presentation?.finish(result, outcome === 'ok', archiveVoiceResult ? committedCalendarResult : undefined);
+          // Only the phone calendar visual returns a result here: the model is told whether the asking phone showed it.
+          phoneVisual = await presentation?.finish(result, outcome === 'ok', archiveVoiceResult ? committedCalendarResult : undefined) ?? undefined;
           request.raw.removeListener('aborted', abortOnRequest);
           reply.raw.removeListener('close', abortOnClose);
         }
@@ -496,7 +509,15 @@ export const coreModule: BackendModule = {
           ...(tool.receipt ? { receipt: tool.receipt } : {}),
           input: request.body,
         });
-        return { tool: tool.name, outcome, result, confirmation };
+        // Voice counts only a window a client confirmed: a staged card or schedule may exist only in the archive there, and CarPlay
+        // has no screen. In Chat every attached visual counts.
+        const visual = outcome === 'ok' && !carPlay &&
+          (nativeTurnContext?.visual === true || phoneVisual?.shown === true || (presentationSurface === 'chat' && (automaticVisual || attachedVisual)));
+        const derivedNote = outcome === 'ok' && !carPlay && automaticVisual && presentationSurface === 'chat' && nativeTurnContext?.visual !== true
+          ? ` ${visualAttachedNote}`
+          : '';
+        const phoneNote = outcome === 'ok' && phoneVisual?.note ? ` ${phoneVisual.note}` : '';
+        return { tool: tool.name, outcome, result, confirmation: `${confirmation}${derivedNote}${phoneNote}`, ...(visual ? { visual: true } : {}) };
       });
     }
   },

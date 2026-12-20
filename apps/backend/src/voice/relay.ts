@@ -2120,6 +2120,7 @@ function registerVoiceRoute(
       const boundOrigin = ownerGroup.windowsOrigin ?? windowsOrigin;
       const dispatchOrigin = resolveDispatchWindowsOrigin(boundOrigin);
       const owner = request.principal!.objectId;
+      let silentVisualAnswer = false;
 
       for (const slot of batch.slots) {
         if (signal.aborted || controller.signal.aborted || !termination.isActive || batch.epoch !== bargeInEpoch) {
@@ -2413,6 +2414,9 @@ function registerVoiceRoute(
           const earlierAnswer = takeFastPathAnswer(owner, 'voice', message.sessionId);
           const screenNote = dispatchOrigin ? app.workspaceCommands.windowsScreen(dispatchOrigin) : undefined;
           const voiceConversationContext = formatVoiceConversationContext(ownerGroup.id);
+          // The owner session of this connection is the same one its iPhone's workspace stream uses, so it names the phone that asked.
+          const phoneOrigin = !dispatchOrigin && voiceScope !== 'windows' && !ownerGroup.carPlay
+            ? app.workspaceCommands.phoneVoiceOrigin(owner, ownerSessionId, voiceScope === 'iphone') : undefined;
           slot.dispatched = true;
           slot.effectSent = true;
           maiCounters.dispatches += 1;
@@ -2428,6 +2432,7 @@ function registerVoiceRoute(
             ...(homeBriefing ? { homeBriefing } : {}),
             ...(ownerGroup.mail ? {mail:ownerGroup.mail} : {}),
             ...(!dispatchOrigin && voiceScope === 'windows' ? { windowsScopeUnbound: { ownerId: owner } } : {}),
+            ...(phoneOrigin ? { phoneOrigin } : {}),
             ...(screenNote ? { windowsScreen: screenNote } : {}),
             ...(uiNavigationContext ? { uiNavigationContext } : {}),
             ...(earlierAnswer ? { fastPath: { note: earlierAnswer } } : {}),
@@ -2450,10 +2455,11 @@ function registerVoiceRoute(
           sendFunctionCallOutputOnce(slot, {
             ok: result.outcome === 'ok',
             outcome: result.outcome,
-            answer: result.reply,
+            ...(result.visualShown ? { visual: 'shown' } : { answer: result.reply }),
             ...(draftCommitOutcome ? { draftCommitOutcome } : {}),
             ...(draftCommitOutcome === 'uncertain' ? { uncertainEffect: true, doNotRetry: true } : {}),
           });
+          if (result.visualShown && result.outcome === 'ok' && batch.slots.length === 1) silentVisualAnswer = true;
         } finally {
           if (draftCommitToken && !draftCommitSettled) {
             // Once PI has started, a write may have been dispatched, so an interrupted turn stays uncertain and is never retried blindly.
@@ -2463,7 +2469,8 @@ function registerVoiceRoute(
         }
       }
 
-      scheduleSingleToolResume(batch, primaryCallId);
+      // A visual on Dan's screen was the whole answer: Realtime gets the result but is not asked to speak.
+      if (!silentVisualAnswer) scheduleSingleToolResume(batch, primaryCallId);
     };
 
     const dispatchCompletedResponseToolCalls = (event: Record<string, unknown>): void => {

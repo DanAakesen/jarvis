@@ -40,8 +40,8 @@ and when this file no longer matches the registry.
 
 | # | Tool | Schema tokens | Sent by find_tools | Definition tokens |
 | ---: | --- | ---: | ---: | ---: |
-| 1 | `show_in_chat` | 13075 | 3735 | 13389 |
-| 2 | `workspace_command` | 12642 | 3466 | 13671 |
+| 1 | `show_in_chat` | 13075 | 3735 | 13399 |
+| 2 | `workspace_command` | 12642 | 3466 | 13635 |
 | 3 | `owner_reminders` | 1305 | 1305 | 1500 |
 | 4 | `set_theme` | 941 | 941 | 1020 |
 | 5 | `health_food_review` | 891 | 891 | 1218 |
@@ -219,7 +219,7 @@ Schemas above the ceiling, each with a ratchet (they may not grow):
 | `start_issue` | factory | chat and voice | action | ok | "start work on issue 12" (en, #1) | ok (3 calls) | 179 |  |
 | `steer_task` | factory | chat and voice | action | ok | "tell the worker to use the other approach" (en, #1) | ok | 61 |  |
 | `stop_watching_for` | pc | chat and voice | action | ok | "stop looking through the camera" (en, #1) | ok (2 calls) | 29 |  |
-| `update_html_view` | workspace | chat and voice | action | ok | "Edit a saved HTML visual after reading it with read_html_view" (derived, #2) | ok | 149 |  |
+| `update_html_view` | workspace | chat and voice | action | ok | "Revise a saved HTML visual in place after reading it with read_html_v…" (derived, #2) | ok | 149 |  |
 | `update_profile` | core | chat and voice | action | ok | "Update Jarvis Soul and/or Dan About me during an interactive Dan turn" (derived, #1) | ok (2 calls) | 67 |  |
 | `update_project` | factory | chat and voice | action | ok | "Update the name, description, or defaults of an active Software Facto…" (derived, #1) | ok (2 calls) | 265 |  |
 | `update_settings` | core | chat and voice | action | ok | "change my settings" (en, #2) | ok (4 calls) | 33 |  |
