@@ -258,9 +258,16 @@ public actor VoiceSessionClient {
     private var receiveTask: Task<Void, Never>?
     private var reconnectAttempts = 0
     private var isConnected = false {
-        didSet { if !isConnected { microphoneReady = false } }
+        didSet {
+            if !isConnected {
+                microphoneReady = false
+                typedInputReady = false
+            }
+        }
     }
     private var microphoneReady = false
+    /// Set only by this connection's `input_text.ready`; a dropped socket clears it, so an old server never allows typing.
+    private var typedInputReady = false
     private var isMuted = false
     private var cameraState: Bool?
     private var endTask: Task<Void, Error>?
@@ -356,6 +363,13 @@ public actor VoiceSessionClient {
         try await send(.playbackCompleted(responseID: responseID, audible: audible))
     }
 
+    /// Sends one typed message once. It throws `invalidState` without writing when this connection has not
+    /// announced typed input. A thrown transport error leaves the outcome unknown: the caller must not resend.
+    public func sendInputText(clientMessageID: String, text: String) async throws {
+        guard typedInputReady, isLive, !isReconnecting else { throw VoiceProtocolError.invalidState }
+        try await send(.inputText(clientMessageID: clientMessageID, text: text))
+    }
+
     public func end() async throws {
         if let endTask {
             try await endTask.value
@@ -449,6 +463,7 @@ public actor VoiceSessionClient {
         if let eventID = message.eventID, !remember(eventID) { return }
         if isReconnecting, isResponseEvent(message) { return }
         if case .audioDelta(_, _, let id, _) = message, !machine.acceptsAudio(for: id) { return }
+        if case .inputTextReady = message, isConnected, !isReconnecting { typedInputReady = true }
         if case .sessionEnded = message {
             apply(.sessionEnded)
             guard machine.state == .ended else { return }
@@ -495,7 +510,8 @@ public actor VoiceSessionClient {
         case .responseCancelled(let responseID):
             apply(.responseCancelled(responseID: responseID))
         case .sessionEnded, .transcriptionCompleted, .transcriptionDelta, .assistantTranscriptDelta,
-            .visualContext, .screenContextUnavailable, .toolStarted, .toolFinished, .unknown:
+            .visualContext, .screenContextUnavailable, .toolStarted, .toolFinished, .inputTextReady,
+            .inputTextReceipt, .replyUnavailable, .unknown:
             break
         }
     }

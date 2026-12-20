@@ -1,9 +1,10 @@
 import JarvisCore
 import SwiftUI
 
-/// The one composer of Home and Chat: the editor and its controls fold into one row between edits, and two lights
-/// run on its edge (`JarvisComposerLights`). While a voice call is minimised its bar takes the composer's place; the
-/// two are never shown together and there is no typing during a call. The composer comes back when the call ends.
+/// The one composer of Home and Chat, and of a live call once the relay offers typing: the editor and its controls
+/// fold into one row between edits, and two lights run on its edge (`JarvisComposerLights`). While a voice call is
+/// minimised its bar takes the composer's place on Home and Chat; the two are never shown together and a minimised
+/// call takes no typing. The composer comes back when the call ends.
 /// Rows above it (`notices`, the stopped-voice notice) end where the composer field ends while the folded composer
 /// shows its accessory, so whatever floats above that accessory (Home's +) never covers them.
 struct JarvisComposerBar<Header: View, Leading: View, Actions: View, CompactAccessory: View, Notices: View>: View {
@@ -112,7 +113,7 @@ struct JarvisComposerBar<Header: View, Leading: View, Actions: View, CompactAcce
         .jarvisPadding(.horizontal, .large)
         .jarvisPadding(.bottom, .medium)
         .onChange(of: inCall) { _, calling in
-            // No typing during a call: the keyboard goes with the composer.
+            // A minimised call takes no typing: the keyboard goes with the composer.
             if calling { isFocused.wrappedValue = false }
         }
     }

@@ -121,6 +121,14 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
     private var screenshotState: VoiceSessionState?
     private var sessionReportsSpeech = false
     private var relayThinking = false
+    /// What the owner has typed into the call. It lives here so it survives minimising and a dropped connection;
+    /// it clears only when the relay confirms the message is saved and the text has not changed since.
+    var typedDraft = ComposerDraft()
+    private(set) var typedInput = VoiceTypedInput()
+    private(set) var typedOffered = false
+    private var typedReceiptTask: Task<Void, Never>?
+    /// How long a sent message waits for the relay's receipt before the outcome is called unknown.
+    private static let typedReceiptWait: Duration = .seconds(12)
 
     init(screenshotConnectionLost: Bool = false) {
         self.screenshotConnectionLost = screenshotConnectionLost
@@ -485,6 +493,7 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
             markRetryFailedIfNeeded()
             let failedClient = sessionClient
             sessionClient = nil
+            resetTypedInput()
             liveActivitySessionID = nil
             self.httpClient = nil
             stopAudio()
@@ -511,6 +520,7 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
         let interruptedClient = sessionClient
         sessionClient = nil
         liveActivitySessionID = nil
+        typedConnectionLost()
         stopAudio()
         await liveActivity.end()
         if let interruptedClient { try? await interruptedClient.end() }
@@ -663,6 +673,7 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
         isStarting = false
         let endingClient = sessionClient
         isMinimized = false
+        resetTypedInput()
         stoppedWhileMinimized = false
         sessionStartedAt = nil
         screenShareBridge.requestStop()
@@ -721,6 +732,7 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
         voiceState = .failed
         httpClient = nil
         isMuted = false
+        resetTypedInput()
         await liveActivity.end()
     }
 
@@ -947,8 +959,86 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
         screenShareBridge.requestStop()
     }
 
+    /// Typing is offered once the relay announced it on this call. It stays through a dropped connection so the
+    /// draft and the notice are not lost, and never appears in CarPlay, while minimised or in a preview.
+    var offersTyping: Bool {
+        typedOffered && canUseControls && !startedFromCarPlay && !carPlayConnected && !isMinimized
+    }
+
+    var canSendTyped: Bool {
+        offersTyping && typedInput.isAvailable && !typedInput.isSending
+            && !typedDraft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    /// Sends the draft into the live call once. It leaves the draft, the microphone, mute and screen context alone;
+    /// the draft clears only when the relay confirms the message is saved. Nothing is ever sent a second time here.
+    func sendTypedMessage() {
+        guard offersTyping, let client = sessionClient,
+              let submission = typedInput.submit(draft: typedDraft.text) else { return }
+        let generation = sessionGeneration
+        let id = submission.clientMessageID
+        typedReceiptTask?.cancel()
+        typedReceiptTask = Task { [weak self] in
+            try? await Task.sleep(for: Self.typedReceiptWait)
+            guard !Task.isCancelled, let self, self.sessionGeneration == generation else { return }
+            self.typedInput.outcomeUnknown(id)
+        }
+        Task { [weak self] in
+            do {
+                try await client.sendInputText(clientMessageID: id, text: submission.text)
+            } catch {
+                guard let self, self.sessionGeneration == generation else { return }
+                self.typedReceiptTask?.cancel()
+                if let failure = error as? VoiceProtocolError, failure == .invalidState {
+                    self.typedInput.sendRefused(id)
+                } else {
+                    self.typedInput.outcomeUnknown(id)
+                }
+            }
+        }
+    }
+
+    func dismissTypedNotice() {
+        typedInput.dismissNotice()
+    }
+
+    private func typedMessageAccepted(_ text: String) {
+        typedReceiptTask?.cancel()
+        if typedDraft.text.trimmingCharacters(in: .whitespacesAndNewlines) == text {
+            _ = typedDraft.consume()
+        }
+        // Earlier speech falls silent only when interruption is on. A reply that already started after the
+        // send keeps playing, so the owner hears the answer to what they typed.
+        guard typedInput.interruptsResponse else { return }
+        if let activeResponseID, !typedInput.isSilenced(responseID: activeResponseID) { return }
+        activeResponseID = nil
+        audio.stopPlayback()
+    }
+
+    private func typedConnectionLost() {
+        typedReceiptTask?.cancel()
+        typedInput.connectionLost()
+    }
+
+    private func resetTypedInput() {
+        typedReceiptTask?.cancel()
+        typedReceiptTask = nil
+        typedInput.reset()
+        typedDraft = ComposerDraft()
+        typedOffered = false
+    }
+
     private func receive(_ message: VoiceServerMessage) {
+        switch typedInput.receive(message) {
+        case .accepted(let text): typedMessageAccepted(text)
+        case .rejected: typedReceiptTask?.cancel()
+        case .ignored: break
+        }
+        if typedInput.isAvailable { typedOffered = true }
         switch message {
+        case .inputTextReady, .inputTextReceipt, .replyUnavailable:
+            // The typed-input state already took these; they carry no audio, caption or session change.
+            break
         case .transcriptionDelta, .assistantTranscriptDelta:
             captions.receive(message)
         case .responseCreated(let responseID, _):
@@ -987,6 +1077,8 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
             if isCameraEnabled { inspectCameraTurn(transcript, itemID: itemID) }
             else if isScreenSharing { inspectScreenTurn() }
         case .audioDelta(_, let base64, let responseID, _):
+            // A reply an accepted message interrupted stays silent; one that starts after the send plays.
+            guard !typedInput.isSilenced(responseID: responseID) else { break }
             mapSpeech.stop()
             do {
                 try audio.enqueuePlayback(base64, responseID: responseID)
@@ -1234,6 +1326,7 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
 
     private func receiveSessionState(_ state: VoiceSessionState) {
         sessionReportsSpeech = state == .speaking
+        if case .reconnecting = state { typedConnectionLost() }
         if isAudioInterrupted {
             if state == .failed || state == .ended {
                 interruptionTimeoutTask?.cancel()
@@ -1318,6 +1411,7 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
         voiceSessionID = nil
         activeResponseID = nil
         isMuted = false
+        resetTypedInput()
         closePhoto()
         if errorMessage == nil { errorMessage = JarvisVoiceLocalization.string(.unavailable) }
         stopAudio()
