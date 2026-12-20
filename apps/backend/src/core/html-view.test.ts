@@ -271,36 +271,79 @@ describe('GET /factory/workspace-artifacts/html/:artifactId', () => {
   beforeAll(async () => { await routes.ready(); });
   afterAll(async () => { await routes.close(); });
 
-  it.each([['', 3], ['?version=1', 1], ['?version=2', 2]])('returns the revision it read as a positive integer version (%s)', async (query, expected) => {
+  // The field list the installed strict validator (7b80a8253) accepts: it has no version.
+  const legacyKeys = ['id', 'kind', 'title', 'html', 'sources', 'createdAt', 'pinned'];
+  const documented = [...legacyKeys, 'version'].sort();
+
+  it.each([['', 3], ['?version=1', 1], ['?version=2', 2]])('keeps the legacy body, without a version, for a reader that did not opt in (%s)', async (query, expected) => {
     const response = await get(query);
     expect(response.statusCode).toBe(200);
     const body = response.json() as Record<string, unknown>;
-    expect(body.version).toBe(expected);
     expect(body.html).toBe(page(`revision ${expected}`));
-    // Only the documented fields leave the backend, and the shared strict validator accepts them.
-    expect(Object.keys(body).sort()).toEqual(['createdAt', 'html', 'id', 'kind', 'pinned', 'sources', 'title', 'version']);
+    expect(Object.keys(body).sort()).toEqual([...legacyKeys].sort());
+    expect(Object.keys(body).every((key) => legacyKeys.includes(key))).toBe(true);
     expect(isHtmlArtifact(body)).toBe(true);
     expect(response.headers['cache-control']).toBe('private, no-store');
     expect(read).not.toHaveBeenCalled();
   });
 
+  it.each([['?includeVersion=1', 3], ['?version=1&includeVersion=1', 1], ['?includeVersion=1&version=2', 2]])('returns the actual integer version only on opt-in (%s)', async (query, expected) => {
+    const response = await get(query);
+    expect(response.statusCode).toBe(200);
+    const body = response.json() as Record<string, unknown>;
+    expect(body.version).toBe(expected);
+    expect(body.html).toBe(page(`revision ${expected}`));
+    // Only the documented fields leave the backend: no owner, size or other store fields.
+    expect(Object.keys(body).sort()).toEqual(documented);
+    expect(isHtmlArtifact(body)).toBe(true);
+  });
+
+  it('fails the installed strict validator on the opt-in body, which is why it is opt-in', async () => {
+    const body = (await get('?includeVersion=1')).json() as Record<string, unknown>;
+    expect(Object.keys(body).every((key) => legacyKeys.includes(key))).toBe(false);
+  });
   it('keeps an older revision from standing in for the latest, so a delayed v1 never replaces v2', async () => {
-    const latest = (await get()).json() as { version: number };
-    const archived = (await get('?version=1')).json() as { version: number };
+    const latest = (await get('?includeVersion=1')).json() as { version: number };
+    const archived = (await get('?version=1&includeVersion=1')).json() as { version: number };
     expect([latest.version, archived.version]).toEqual([3, 1]);
     expect(readVersion).toHaveBeenLastCalledWith(artifactId, owner, expect.any(AbortSignal), 1);
   });
 
-  it.each(['?version=0', '?version=-1', '?version=1.5', '?version=abc', '?version=2147483648'])('rejects %s without reading', async (query) => {
+  it.each(['?version=0', '?version=-1', '?version=1.5', '?version=abc', '?version=2147483648', '?version=0&includeVersion=1', '?version=2147483648&includeVersion=1',
+    '?includeVersion=0', '?includeVersion=2', '?includeVersion=true', '?includeVersion=', '?includeVersion=1.5', '?includeVersion=1&includeVersion=1'])('rejects %s without reading', async (query) => {
     readVersion.mockClear();
     expect((await get(query)).statusCode).toBe(400);
     expect(readVersion).not.toHaveBeenCalled();
   });
 
-  it('answers 404 for an unknown revision', async () => {
-    expect((await get('?version=9')).statusCode).toBe(404);
+  it('treats an unrecognised parameter as no opt-in, so the legacy body is unchanged', async () => {
+    for (const query of ['?includeversion=1', '?other=1']) {
+      const body = (await get(query)).json() as Record<string, unknown>;
+      expect(Object.keys(body).sort()).toEqual([...legacyKeys].sort());
+    }
   });
 
+  it('answers 404 for an unknown revision', async () => {
+    expect((await get('?version=9')).statusCode).toBe(404);
+    expect((await get('?version=9&includeVersion=1')).statusCode).toBe(404);
+    expect((await get('?version=3&includeVersion=1')).statusCode).toBe(200);
+  });
+
+  it('answers 404 to another principal, with or without the opt-in, without reading', async () => {
+    const other = vi.fn();
+    const stranger = buildApp(config, undefined, {
+      modules: [createHtmlViewModule({ readVersion: other, read: other } as never)],
+      auth: async () => ({ objectId: 'b331004a-777a-4e53-b7b0-40bf9ab3b9ef', tenantId: config.auth.tenantId, displayName: 'Other' }),
+    });
+    await stranger.ready();
+    for (const query of ['', '?includeVersion=1', '?version=1&includeVersion=1']) {
+      const response = await stranger.inject({ method: 'GET', url: `/factory/workspace-artifacts/html/${artifactId}${query}`, headers: { authorization: 'Bearer a.b.c' } });
+      expect(response.statusCode).toBe(404);
+      expect(response.body).not.toContain('version');
+    }
+    expect(other).not.toHaveBeenCalled();
+    await stranger.close();
+  });
   it('keeps the shared strict validator tolerant of a missing version but not a bad one', () => {
     const { id, kind, title, html, sources, createdAt, pinned, version } = stored(1);
     const fields = { id, kind, title, html, sources, createdAt, pinned };

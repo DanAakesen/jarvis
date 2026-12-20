@@ -271,9 +271,9 @@ export function createHtmlViewModule(artifacts: WorkspaceHtmlArtifactStore, work
     id: 'html-view',
     tools: [createHtmlViewTool(artifacts, workspaceItems), readHtmlViewTool(artifacts), updateHtmlViewTool(artifacts)],
     registerRoutes: async (app: FastifyInstance) => {
-      app.get<{ Params: { artifactId: string }; Querystring: { version?: number } }>('/factory/workspace-artifacts/html/:artifactId', {
+      app.get<{ Params: { artifactId: string }; Querystring: { version?: number; includeVersion?: 1 } }>('/factory/workspace-artifacts/html/:artifactId', {
         schema: {
-          querystring: { type: 'object', properties: { version: { type: 'integer', minimum: 1, maximum: 2147483647 } }, additionalProperties: false },
+          querystring: { type: 'object', properties: { version: { type: 'integer', minimum: 1, maximum: 2147483647 }, includeVersion: { type: 'integer', enum: [1] } }, additionalProperties: false },
           params: {
             type: 'object', properties: { artifactId: idSchema },
             required: ['artifactId'], additionalProperties: false,
@@ -289,9 +289,11 @@ export function createHtmlViewModule(artifacts: WorkspaceHtmlArtifactStore, work
           reply.header('Cache-Control', 'private, no-store')
             .header('Referrer-Policy', 'no-referrer')
             .header('X-Content-Type-Options', 'nosniff');
+          // Installed clients validate this body strictly and reject unknown keys, so the revision is returned only on opt-in.
           return {
             id: artifact.id, kind: artifact.kind, title: artifact.title, html: artifact.html,
-            sources: artifact.sources, createdAt: artifact.createdAt, pinned: artifact.pinned, version: artifact.version,
+            sources: artifact.sources, createdAt: artifact.createdAt, pinned: artifact.pinned,
+            ...(request.query.includeVersion === 1 ? { version: artifact.version } : {}),
           };
         } catch (error) {
           if (error instanceof WorkspaceHtmlArtifactNotFound) {
