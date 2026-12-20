@@ -679,15 +679,16 @@ function withRecordedOutcome(error: PiGatewayError, turn: ResponseTurn | undefin
   const { grant } = turn;
   const readsOnly = ledgerShowsReadsOnly(grant);
   const unverified = actionUnverified(turn, readsOnly);
-  const recovery = recoveryWords({
-    receipts: grant.receipts, language, unverified, effects: effectsPossible(turn, readsOnly),
-  });
+  const effects = effectsPossible(turn, readsOnly);
+  const recovery = recoveryWords({ receipts: grant.receipts, language, unverified, effects });
   const hasSuccessfulReceipt = grant.receipts.some(receipt => !receipt.failed);
   const uncertain = unverified || grant.receipts.some(receipt => receipt.unresolved) ||
     (error.kind === 'took_too_long' && !hasSuccessfulReceipt);
   const kind = uncertain
     ? error.code === 'pi_timeout' ? 'took_too_long' : 'cut_off'
     : recovery.told ? 'reply_not_written'
+    // The deadline found a call item still open, but the door's own ledger shows nothing but finished reads.
+    : error.kind === 'took_too_long' && !effects ? 'took_too_long_clean'
     : error.kind === 'cut_off' && grant.results.length > 0 ? 'cut_off_clean'
     : error.kind;
   if (!recovery.told && !recoveryKinds.has(kind)) return kind === error.kind ? error : new PiGatewayError(error.code, kind, { cause: error, detail: error.detail });

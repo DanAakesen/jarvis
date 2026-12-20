@@ -1654,6 +1654,52 @@ describe('PI gateway', () => {
         });
       });
 
+      describe('when the turn then runs out of time with the call item still open', () => {
+        const maps = confirmToolCall('apple_maps', 'ok', { matches: 1, nearest: true, cardDisplay: 'attached' });
+        const spoken = async (registry: ReturnType<typeof setup>['registry'], gateway: ReturnType<typeof setup>['gateway']) => {
+          const notices: string[] = [];
+          const failure = await (async () => {
+            for await (const chunk of gateway.stream({
+              messageId: '42', sessionId: '7', text: 'find a shop near me', channel: 'voice', onTurnDeadline: text => { notices.push(text); },
+            }, 'Bearer x', new AbortController().signal)) void chunk;
+          })().catch((error: unknown) => error as PiGatewayError);
+          expect(registry.size).toBe(0);
+          return { failure, notices };
+        };
+        const stallAfter = (registry: ReturnType<typeof setup>['registry'], used: string, receipt: { confirmation: string; action: boolean; answer?: string },
+          seen: { grant?: Grant } = {}) => (call: Call) => {
+          const grant = seen.grant = registry.resolve(turnOf(call))!;
+          grant.results.push({ tool: used, outcome: 'ok' });
+          grant.receipts.push(receipt);
+          const item = { type: 'mcp_call', id: 'mcp_1', name: 'call_tool', server_label: 'jarvis' };
+          return new Response(new ReadableStream({
+            start(stream) { stream.enqueue(new TextEncoder().encode(frame({ type: 'response.output_item.added', item }))); },
+          }), { headers: { 'content-type': 'text/event-stream' } });
+        };
+
+        it('says one plain sentence, with no warning, when the tool has no words of its own', async () => {
+          const seen: { grant?: Grant } = {};
+          const { gateway, registry, calls } = setup([call => stallAfter(registry, 'synthetic_unseen_tool', lookup, seen)(call)], { turnTimeoutMs: 30 });
+          const { failure, notices } = await spoken(registry, gateway);
+          expect(failure).toMatchObject({
+            code: 'pi_timeout', kind: 'took_too_long_clean', userMessage: recoveryCopy.generic.en, spokenMessage: recoveryCopy.generic.en, receipt: undefined,
+          });
+          expect(notices).toEqual([recoveryCopy.generic.en]);
+          expect(`${(failure as PiGatewayError).userMessage} ${notices.join(' ')}`).not.toMatch(/may already be done|Looked it up/u);
+          expect(responsesOf(calls)).toHaveLength(1);
+          expect(seen.grant!.results).toHaveLength(1);
+          expect(seen.grant!.actions.count).toBe(0);
+        });
+
+        it('tells the verified result of any tool that has words, and asks for nothing more', async () => {
+          const { gateway, registry, calls } = setup([call => stallAfter(registry, 'apple_maps', { confirmation: maps, action: false, answer: maps })(call)], { turnTimeoutMs: 30 });
+          const { failure, notices } = await spoken(registry, gateway);
+          expect(failure).toMatchObject({ code: 'pi_timeout', receipt: maps, answered: true, spokenMessage: maps });
+          expect(notices).toEqual([maps]);
+          expect(responsesOf(calls)).toHaveLength(1);
+        });
+      });
+
       describe('whose final text only the closed message item carries', () => {
         const unseen = 'synthetic_unseen_tool';
         const reply = 'You have nothing booked today, so you are free.';
@@ -1662,13 +1708,16 @@ describe('PI gateway', () => {
           item: { type: 'message', id: 'msg_2', role: 'assistant', status: 'completed', phase: 'final_answer', content: [{ type: 'output_text', text: reply, annotations: [] }] },
         });
         // A read through the door, its progress note, and then whatever final events the response has.
-        const readThen = (registry: ReturnType<typeof setup>['registry'], final: string[] = [], terminal = completed(100, 0, 5)) => (call: Call) => {
+        const readThen = (registry: ReturnType<typeof setup>['registry'], final: string[] = [], terminal = completed(100, 0, 5),
+          shape: { used: string; receipt: typeof lookup & { answer?: string }; note?: boolean; seen?: { grant?: Grant } } = { used: unseen, receipt: lookup }) => (call: Call) => {
           const grant = registry.resolve(turnOf(call))!;
-          grant.results.push({ tool: unseen, outcome: 'ok' });
-          grant.receipts.push(lookup);
+          if (shape.seen) shape.seen.grant = grant;
+          grant.results.push({ tool: shape.used, outcome: 'ok' });
+          if (shape.receipt.action) grant.actions.count += 1;
+          grant.receipts.push(shape.receipt);
           const item = { type: 'mcp_call', id: 'mcp_1', name: 'call_tool', server_label: 'jarvis' };
           const note = frame({ type: 'response.output_text.delta', item_id: 'msg_1', output_index: 0, content_index: 0, delta: 'Checking.' });
-          return sse(note, frame({ type: 'response.output_item.added', item }),
+          return sse(...(shape.note === false ? [] : [note]), frame({ type: 'response.output_item.added', item }),
             frame({ type: 'response.output_item.done', item: { ...item, status: 'completed' } }), ...final, terminal);
         };
         const logged = () => {
@@ -1685,6 +1734,24 @@ describe('PI gateway', () => {
           expect(seen.turn()).toMatchObject({ outcome: 'ok', finalStatus: 'completed', finalMessagePhases: ['final_answer'], finalTextFrom: ['stream', 'item_done'] });
           expect(seen.turn()).not.toHaveProperty('failureKind');
           expect(JSON.stringify(seen.logs)).not.toContain('nothing booked');
+        });
+
+        const maps = confirmToolCall('apple_maps', 'ok', { matches: 1, nearest: true, cardDisplay: 'attached' });
+        it.each([
+          ['a tool nothing special was registered for', unseen, lookup],
+          ['Apple Maps', 'apple_maps', { confirmation: maps, action: false, answer: maps }],
+          ['a write', 'vault_task_complete', { confirmation: 'Completed task: Pay rent.', action: true, answer: 'Completed task: Pay rent.' }],
+        ])('answers with the closed message after %s, with or without a note before it, and neither asks nor acts again', async (_name, used, receipt) => {
+          for (const note of [true, false]) {
+            const seen: { grant?: Grant } = {};
+            const { gateway, registry, calls, store } = setup([call => readThen(registry, [closed], undefined, { used, receipt, note, seen })(call)]);
+            expect(await ask(gateway, 'chat')).toEqual(note ? ['Checking.', { type: 'acknowledgment', text: 'Checking.' }, reply] : [reply]);
+            expect(responsesOf(calls)).toHaveLength(1);
+            expect(store.turns[0]).toMatchObject({ outcome: 'ok' });
+            expect(seen.grant!.results).toHaveLength(1);
+            expect(seen.grant!.receipts).toHaveLength(1);
+            expect(seen.grant!.actions.count).toBe(receipt.action ? 1 : 0);
+          }
         });
 
         it('still ends the turn without text when no event carries the answer, and logs which events the response had', async () => {
