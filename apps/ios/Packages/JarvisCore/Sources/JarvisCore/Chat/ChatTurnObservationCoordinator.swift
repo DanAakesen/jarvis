@@ -864,16 +864,33 @@ public enum ChatSteeringContinuationPolicy {
 
     /// `POST /turns` answers 409 before accepting anything while the conversation is still answering, including a
     /// turn another device (for example Windows) started. The owner's text may then join that turn instead of
-    /// failing, but only text can: steering carries no attachments or live frames. The caller still confirms that
-    /// an active turn exists for the session, because 409 also covers a repeated visual frame.
+    /// failing, but only text can: steering carries no attachments or live frames. The refusal must name the session
+    /// it came from, so a lookup can never pick a turn of another conversation. The caller still confirms that an
+    /// active turn exists for that session, because 409 also covers a repeated visual frame.
     public static func shouldJoinRunningTurn(
         after error: any Error,
+        refusedSessionID: String?,
         hasAttachments: Bool,
         hasVisualFrame: Bool
     ) -> Bool {
-        guard !hasAttachments, !hasVisualFrame,
+        guard refusedSessionID != nil, !hasAttachments, !hasVisualFrame,
               let clientError = error as? JarvisClientError,
               case .httpStatus(409) = clientError else { return false }
+        return true
+    }
+
+    /// Checked synchronously right before the refused text is steered. The lookup awaits the network, so the
+    /// account may have changed or the conversation may now follow another session; the text only ever joins a
+    /// turn of the session that refused it, and only while that account session is still current.
+    public static func canSteerIntoRunningTurn(
+        refusedSessionID: String?,
+        currentSessionID: String?,
+        activeTurn: ActiveChatTurn?,
+        isSessionValid: Bool
+    ) -> Bool {
+        guard isSessionValid, let refusedSessionID,
+              currentSessionID == refusedSessionID,
+              activeTurn?.sessionId == refusedSessionID else { return false }
         return true
     }
 

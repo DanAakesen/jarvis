@@ -388,18 +388,71 @@ final class ChatTurnObservationCoordinatorTests: XCTestCase {
         )
         XCTAssertFalse(coordinator.pendingSubmissionRecovery)
 
-        func joins(_ error: any Error, attachments: Bool = false, frame: Bool = false) -> Bool {
+        func joins(_ error: any Error, session: String? = "12", attachments: Bool = false, frame: Bool = false) -> Bool {
             ChatSteeringContinuationPolicy.shouldJoinRunningTurn(
-                after: error, hasAttachments: attachments, hasVisualFrame: frame
+                after: error, refusedSessionID: session, hasAttachments: attachments, hasVisualFrame: frame
             )
         }
         XCTAssertTrue(joins(refusal))
+        // Without the refusing session a lookup could pick any conversation's turn.
+        XCTAssertFalse(joins(refusal, session: nil))
         // Steering carries text only, so attachments and live frames keep the restore-and-retry path.
         XCTAssertFalse(joins(refusal, attachments: true))
         XCTAssertFalse(joins(refusal, frame: true))
         XCTAssertFalse(joins(JarvisClientError.httpStatus(400)))
         XCTAssertFalse(joins(JarvisClientError.networkFailure))
         XCTAssertFalse(joins(CancellationError()))
+    }
+
+    func testRefusedTextSteersOnlyIntoThePinnedSessionAndNeverAfterAnAccountOrSessionChange() {
+        let windowsTurn = ActiveChatTurn(sessionId: "12", messageId: "windows-turn")
+        let otherSessionTurn = ActiveChatTurn(sessionId: "99", messageId: "other-turn")
+
+        // The lookup only ever offers the refused session's turn, even when another conversation is also answering.
+        XCTAssertEqual(
+            ActiveChatTurnSelection.select(turns: [otherSessionTurn, windowsTurn], forSessionID: "12"),
+            windowsTurn
+        )
+        XCTAssertNil(ActiveChatTurnSelection.select(turns: [otherSessionTurn], forSessionID: "12"))
+
+        var coordinator = ChatTurnObservationCoordinator()
+        let token = coordinator.beginSubmission(sessionID: "12")
+        coordinator.markSubmissionDispatched(sessionID: "12", token: token)
+        XCTAssertEqual(
+            coordinator.recordSubmissionFailure(error: JarvisClientError.httpStatus(409), taskCancelled: false, token: token),
+            .failedBeforeAcceptance
+        )
+        XCTAssertTrue(coordinator.finishObservation(token: token))
+        // The refused submission stays registered during the lookup so it can still hand its retry over.
+        var ledger = ChatTurnRecoveryLedger<String>(initialEpoch: 1)
+        let submissionID = UUID()
+        XCTAssertTrue(ledger.beginPreAckSubmission(id: submissionID, epoch: 1))
+        guard case .discoverActive = coordinator.beginActiveTurnLookup() else { return XCTFail("expected a lookup") }
+        XCTAssertNotNil(coordinator.beginReattach(turn: windowsTurn))
+
+        func canSteer(
+            current: String? = "12", turn: ActiveChatTurn? = windowsTurn, valid: Bool = true, refused: String? = "12"
+        ) -> Bool {
+            ChatSteeringContinuationPolicy.canSteerIntoRunningTurn(
+                refusedSessionID: refused, currentSessionID: current, activeTurn: turn, isSessionValid: valid
+            )
+        }
+        XCTAssertEqual(coordinator.activeTurn, windowsTurn)
+        XCTAssertTrue(canSteer(turn: coordinator.activeTurn))
+        // The conversation moved to another session while the lookup was awaiting the network.
+        XCTAssertFalse(canSteer(current: "99"))
+        XCTAssertFalse(canSteer(current: nil))
+        // A turn of another session, or this model's own unacknowledged send (no active turn yet), never takes the text.
+        XCTAssertFalse(canSteer(turn: otherSessionTurn))
+        XCTAssertFalse(canSteer(turn: nil))
+        // Account change or sign-out invalidates the model before the text is restored or steered.
+        XCTAssertFalse(canSteer(valid: false))
+        XCTAssertFalse(canSteer(refused: nil))
+
+        // If the app suspends during the lookup, the refused submission is still owned and can hand its retry over.
+        XCTAssertTrue(ledger.publishUndispatchedRetry("refused text", submissionID: submissionID, epoch: 1))
+        XCTAssertFalse(ledger.hasPreAckSubmission)
+        XCTAssertEqual(ledger.undispatchedRetry, "refused text")
     }
 
     func testRecoveryLedgerIsolatesSessionEpochsAndRejectsStaleCallbacks() {

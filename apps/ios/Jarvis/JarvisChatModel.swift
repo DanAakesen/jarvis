@@ -2209,6 +2209,13 @@ final class JarvisChatModel: ObservableObject {
                 priorServerMessageIDs: [],
                 failureMessage: failureMessage
             )
+            // The submission stays registered while this awaits the network, so the composer cannot send and a
+            // recreated model keeps waiting instead of recovering the same refusal a second time.
+            let runningTurnAttached = await attachRunningTurnAfterRefusal(error, undispatched: undispatched)
+            guard isSessionValid else {
+                _ = turnRecovery?.finishPreAckSubmission(id: submissionRegistrationID, epoch: sessionEpoch)
+                return
+            }
             if lifecycle.isObservationSuspended {
                 // Single-owner handoff: rejected automatically if lease expiry already published or a newer
                 // retry/send/dismiss superseded this submission in the same epoch.
@@ -2221,7 +2228,12 @@ final class JarvisChatModel: ObservableObject {
             }
             let ownsFailure = turnRecovery?.finishPreAckSubmission(id: submissionRegistrationID, epoch: sessionEpoch) ?? true
             guard ownsFailure else { return }
-            if await joinTurnRunningElsewhere(after: error, undispatched: undispatched) { return }
+            // Restoring is only allowed while the composer is untouched, so a newer draft is never consumed or replaced.
+            if runningTurnAttached, restoreDraftIfUntouched(undispatched) != nil {
+                actionError = nil
+                steer()
+                return
+            }
             var failed = retry
             failed.restoredDraftRevision = restoreDraftIfUntouched(undispatched)
             dismissTurnNotice()
@@ -2271,18 +2283,22 @@ final class JarvisChatModel: ObservableObject {
     }
 
     /// A 409 on a new turn means this conversation is still answering something another device (Windows) started.
-    /// Show that turn and add the owner's words to it, as a follow-up typed here would, instead of a generic failure.
-    /// Returns false, leaving the ordinary restore-and-retry path, when no active turn exists or the draft changed.
-    private func joinTurnRunningElsewhere(after error: any Error, undispatched: PendingDispatchedSubmission) async -> Bool {
+    /// Shows that turn so the owner's words can join it, as a follow-up typed here would, instead of a generic failure.
+    /// True only when the running turn belongs to the session that refused the send; the caller then restores the
+    /// untouched draft and steers it, after rechecking the account session because this awaits the network.
+    private func attachRunningTurnAfterRefusal(_ error: any Error, undispatched: PendingDispatchedSubmission) async -> Bool {
         guard ChatSteeringContinuationPolicy.shouldJoinRunningTurn(
             after: error,
+            refusedSessionID: undispatched.sessionID,
             hasAttachments: !undispatched.attachments.isEmpty,
             hasVisualFrame: undispatched.visualFrame != nil
-        ), await reattachActiveTurnIfNeeded(preferredSessionID: undispatched.sessionID) == .attached,
-           restoreDraftIfUntouched(undispatched) != nil else { return false }
-        actionError = nil
-        steer()
-        return true
+        ), await reattachActiveTurnIfNeeded(preferredSessionID: undispatched.sessionID) == .attached else { return false }
+        return ChatSteeringContinuationPolicy.canSteerIntoRunningTurn(
+            refusedSessionID: undispatched.sessionID,
+            currentSessionID: sessionID,
+            activeTurn: lifecycle.activeTurn,
+            isSessionValid: isSessionValid
+        )
     }
 
     /// Reconciles an ambiguous transport drop after `POST /turns` was dispatched by checking active turns and paged
