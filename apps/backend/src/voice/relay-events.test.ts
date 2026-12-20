@@ -17,7 +17,7 @@ import {
   type ReflexClassifier,
 } from '../core/reflex.js';
 import type { ToolCallStore } from '../core/tool-calls.js';
-import type { RegisteredTool } from '../core/tool-registry.js';
+import { ToolFailure, type JarvisTool, type RegisteredTool } from '../core/tool-registry.js';
 import type { SettingsStore } from '../core/settings.js';
 import type { UsageStore } from '../core/usage.js';
 import type { WindowsBrowserFrame } from '../core/windows-browser.js';
@@ -34,6 +34,7 @@ import { calendarReadout, type CalendarReadScope } from '../google/calendar-read
 import { PiGatewayError } from '../pi/errors.js';
 import type { PiActivationService } from '../pi/activation.js';
 import { createPiGateway } from '../pi/gateway.js';
+import { createPiRoutes } from '../pi/routes.js';
 import { createMemoryPiStore } from '../pi/store.js';
 import { createPiTurnRegistry, type PiTurnGrant } from '../pi/turns.js';
 import type { ConversationMessage, ConversationStore } from '../core/conversation-store.js';
@@ -5941,8 +5942,11 @@ describe('a verified read when the model wrote no final text', () => {
    * PI's real gateway on a scripted provider. `recorded` leaves on the turn's grant what the tool door records for the calls the model
    * made, and the provider then ends the response with a progress note and no answer, or never ends it for a request `hang` names.
    */
-  const gatewayThat = (recorded: (grant: PiTurnGrant, request: number) => void, options: { hang?: (request: number) => boolean; timeoutMs?: number } = {}): PiVoiceAgent => {
-    const registry = createPiTurnRegistry();
+  const gatewayThat = (
+    recorded: (grant: PiTurnGrant, request: number) => void | Promise<void>,
+    options: { hang?: (request: number) => boolean; timeoutMs?: number; registry?: ReturnType<typeof createPiTurnRegistry> } = {},
+  ): PiVoiceAgent => {
+    const registry = options.registry ?? createPiTurnRegistry();
     const activations = {
       situation: { context: async () => ({ text: '', view: {} }) },
       async begin(input: Parameters<PiActivationService['begin']>[0]) {
@@ -5973,7 +5977,7 @@ describe('a verified read when the model wrote no final text', () => {
       if (url.includes('/cancel')) return Response.json({ status: 'cancelled', output: [] });
       requests += 1;
       const body = JSON.parse(init.body as string) as { input: Array<{ content: string }> };
-      recorded(registry.resolve(/\[Turn (jt-[A-Za-z0-9_-]{22})/u.exec(body.input[0]!.content)![1]!)!, requests);
+      await recorded(registry.resolve(/\[Turn (jt-[A-Za-z0-9_-]{22})/u.exec(body.input[0]!.content)![1]!)!, requests);
       if (options.hang?.(requests)) return new Response(new ReadableStream({ start() {} }), streamHeaders);
       const item = { type: 'mcp_call', id: 'mcp_1', name: 'call_tool', server_label: 'jarvis' };
       return new Response(new ReadableStream({
@@ -6248,5 +6252,168 @@ describe('a verified read when the model wrote no final text', () => {
     await until(() => outputOf(relay, 'rd4b') !== undefined && creates(relay).length === 1, 'second answer');
     expect(outputOf(relay, 'rd4b')).toEqual({ ok: true, outcome: 'ok', answer: 'The thing is done.' });
     expect(JSON.stringify(relay.upstreamEvents)).not.toContain('42 percent');
+  });
+
+  /**
+   * Nothing is injected here. The tool door records the receipts for a real call to a tool no relay or gateway code knows, the real
+   * gateway turns them into the turn's words, and the relay hands the speaker the result. The door is mounted on the relay's own app.
+   */
+  describe('from real tool calls through the tool door', () => {
+    const doorSecret = 'B'.repeat(43);
+    let opened = 2;
+    beforeEach(() => { opened = 2; });
+    const readTool = (name: string, result: () => unknown, readout?: JarvisTool['readout']): JarvisTool => ({
+      name, description: `Read probe ${name}.`, inputSchema: { type: 'object' }, execution: { defaultEffect: 'read' },
+      execute: async () => result(), ...(readout ? { readout } : {}),
+    });
+    const tools: Record<string, JarvisTool> = {
+      notes_open_count: readTool('notes_open_count', () => ({ open: (opened += 1) }), (result, _input, language) => {
+        const { open } = result as { open: number };
+        return language === 'da' ? `Du har ${open} åbne noter.` : `You have ${open} open notes.`;
+      }),
+      notes_partial_count: readTool('notes_partial_count', () => ({ open: 2, partial: true }),
+        () => 'You have 2 open notes, but one notebook could not be read, so there may be more.'),
+      todo_overdue_count: readTool('todo_overdue_count', () => ({ overdue: 4 }), result => `${(result as { overdue: number }).overdue} tasks are overdue.`),
+      notes_plain_read: readTool('notes_plain_read', () => ({ items: [1, 2] })),
+      notes_down: { ...readTool('notes_down', () => ({})), execute: async () => { throw new ToolFailure('The notes service is unavailable.'); } },
+      notes_save: {
+        name: 'notes_save', description: 'Write probe.', inputSchema: { type: 'object' }, execution: { defaultEffect: 'action' },
+        execute: async () => { throw new ToolFailure('The save may have gone through.', { outcomeUnknown: true }); },
+      },
+    };
+
+    /** The real door on the relay's own app and the real gateway on a scripted provider; `run` makes the calls the model would make. */
+    const start = async (
+      run: (call: (name: string) => Promise<void>, request: number) => Promise<void>,
+      options: { hang?: (request: number) => boolean; timeoutMs?: number } = {}, logs?: string[],
+    ) => {
+      const registry = createPiTurnRegistry();
+      const auth = createPiAuth(config.auth.tenantId, doorSecret);
+      const texts: string[] = [];
+      const hosted: { app?: Awaited<ReturnType<typeof startRelay>>['app'] } = {};
+      let sent = 0;
+      const callFor = (grant: PiTurnGrant) => async (name: string) => {
+        grant.discovered.add(name);
+        sent += 1;
+        const response = await hosted.app!.inject({
+          method: 'POST', url: '/pi/mcp', remoteAddress: '10.0.0.9',
+          headers: {
+            'content-type': 'application/json', accept: 'application/json, text/event-stream', 'mcp-protocol-version': '2025-06-18',
+            authorization: `${['Bear', 'er'].join('')} jp.${doorSecret}`,
+          },
+          payload: {
+            jsonrpc: '2.0', id: sent, method: 'tools/call',
+            params: { name: 'call_tool', arguments: { turn: grant.turn, name, arguments: {} }, _meta: { tool_call_id: `door-${sent}` } },
+          },
+        });
+        texts.push(response.body);
+      };
+      // The door only accepts a numeric stored message id for the turn.
+      let seq = 0;
+      const store = {
+        ...storeFor('791'),
+        addMessage: async (input: { sessionId: string; role: string; text: string; model: string | null }) => {
+          seq += 1;
+          return { id: String(7_910_000 + seq), sessionId: input.sessionId, role: input.role, text: input.text, model: input.model, at: new Date() } as ConversationMessage;
+        },
+      } as unknown as ConversationStore;
+      const relay = await startRelay(store, gatewayThat((grant, request) => run(callFor(grant), request), { ...options, registry }), logs, {
+        piAuth: auth,
+        toolCallStore: { record: async () => {} } as unknown as ToolCallStore,
+        modules: [
+          coreModule,
+          { id: 'door-probes', tools: Object.values(tools), registerRoutes: async () => {} },
+          {
+            id: 'pi', tools: [],
+            registerRoutes: createPiRoutes({ gateway: { stream: async function* () {}, status: async () => ({ enabled: true }) } as never, registry, auth, monthlyCapDkk: 250 }),
+          },
+        ],
+      });
+      hosted.app = relay.app;
+      relay.browser.send(JSON.stringify({ type: 'jarvis.microphone.active' }));
+      return { relay, texts };
+    };
+
+    it.each([
+      ['a notes count', ['notes_open_count'], 'You have 3 open notes.'],
+      ['a read that says it could not read everything', ['notes_partial_count'], 'You have 2 open notes, but one notebook could not be read, so there may be more.'],
+      ['two reads from two tools', ['notes_open_count', 'todo_overdue_count'], 'You have 3 open notes. 4 tasks are overdue.'],
+    ])('hands %s to the speaker as a result, once, and keeps the words out of the log and the model\'s tool result', async (_name, calls, words) => {
+      const logs: string[] = [];
+      const { relay, texts } = await start(async call => { for (const name of calls) await call(name); }, {}, logs);
+      await ask(relay, 'dr1', 'How many notes are open?');
+      await until(() => outputOf(relay, 'dr1') !== undefined && creates(relay).length === 1, 'result handed over');
+
+      expect(outputOf(relay, 'dr1')).toEqual({ ok: true, outcome: 'ok', answer: words });
+      expect(functionOutputs(relay.upstreamEvents).filter(o => o.callId === 'call_dr1')).toHaveLength(1);
+      expect(piTurnLogs(logs)).toMatchObject([{ outcome: 'failed', answeredFromResult: true }]);
+      expect(logs.join('') + texts.join('')).not.toMatch(/open notes|tasks are overdue/u);
+    });
+
+    it('tells a verified read in the language Dan asked in', async () => {
+      const { relay } = await start(async call => call('notes_open_count'));
+      await ask(relay, 'dr2', 'Hvor mange åbne noter har jeg?');
+      await until(() => outputOf(relay, 'dr2') !== undefined, 'result handed over');
+
+      expect(outputOf(relay, 'dr2')).toEqual({ ok: true, outcome: 'ok', answer: 'Du har 3 åbne noter.' });
+    });
+
+    // The defaults of the shared recovery: no tool declares anything for these, and none of them may sound like a finished answer.
+    // A successful read whose tool declares no readout is told as a failure today (about 150 reads); widening readouts changes that row.
+    it.each([
+      ['a read that failed', ['notes_down'], /^That didn't work\.$/u],
+      ['a read whose tool has no words of its own', ['notes_plain_read'], /^That didn't work\.$/u],
+      ['a write that may or may not have gone through', ['notes_save'], /couldn't confirm whether that went through/u],
+      ['a verified read beside a write that may not have gone through', ['notes_open_count', 'notes_save'], /You have 3 open notes\..*couldn't confirm whether that went through/u],
+      ['a verified read beside a read that failed', ['notes_open_count', 'notes_down'], /You have 3 open notes\..*That didn't work\./u],
+      ['a verified read beside a read with no words', ['notes_open_count', 'notes_plain_read'], /You have 3 open notes\..*finish writing the reply/u],
+    ])('keeps %s a failure for the speaker, with every outcome in its words', async (_name, calls, words) => {
+      const logs: string[] = [];
+      const { relay } = await start(async call => { for (const name of calls) await call(name); }, {}, logs);
+      await ask(relay, 'dr3', 'How many notes are open?');
+      await until(() => outputOf(relay, 'dr3') !== undefined, 'failure handed over');
+
+      const output = outputOf(relay, 'dr3') as { ok: boolean; outcome: string; answer: string };
+      expect(output).toMatchObject({ ok: false, outcome: 'failed' });
+      expect(output.answer).toMatch(words);
+      expect(Object.keys(output).sort()).toEqual(['answer', 'ok', 'outcome']);
+      expect(piTurnLogs(logs)).toMatchObject([{ outcome: 'failed' }]);
+      expect(piTurnLogs(logs)[0]).not.toHaveProperty('answeredFromResult', true);
+    });
+
+    it('delivers the verified words when the turn timed out after the read, and says it may not have worked when a write was uncertain', async () => {
+      const logs: string[] = [];
+      const told = await start(async call => call('notes_open_count'), { hang: () => true, timeoutMs: 20 }, logs);
+      await ask(told.relay, 'dr4', 'How many notes are open?');
+      await until(() => outputOf(told.relay, 'dr4') !== undefined, 'timeout handed over');
+      expect(outputOf(told.relay, 'dr4')).toEqual({ ok: true, outcome: 'ok', answer: 'You have 3 open notes.' });
+      expect(piTurnLogs(logs)).toMatchObject([{ outcome: 'timeout', answeredFromResult: true }]);
+
+      const unsure = await start(async call => call('notes_save'), { hang: () => true, timeoutMs: 20 });
+      await ask(unsure.relay, 'dr5', 'Save the note.');
+      await until(() => outputOf(unsure.relay, 'dr5') !== undefined, 'timeout handed over');
+      expect(outputOf(unsure.relay, 'dr5')).toMatchObject({ ok: false, outcome: 'timeout', answer: expect.stringMatching(/couldn't confirm whether that went through/u) });
+    });
+
+    it('gives Dan\'s next question its own answer when he spoke while an earlier read was still running', async () => {
+      let firstRead = false;
+      const { relay } = await start(async (call, request) => {
+        if (request === 1) firstRead = true;
+        await call('notes_open_count');
+      }, { hang: request => request === 1 });
+      await ask(relay, 'dr6a', 'How many notes are open?');
+      await until(() => firstRead, 'first read running');
+      relay.sendUpstream({ type: 'input_audio_buffer.speech_started', item_id: 'item_dr6b' });
+      await until(() => outputOf(relay, 'dr6a') !== undefined, 'first read settled');
+      expect(outputOf(relay, 'dr6a')).toMatchObject({ ok: false, status: 'interrupted_after_dispatch' });
+      expect(outputOf(relay, 'dr6a')).not.toHaveProperty('answer');
+
+      await relay.commitTurn('item_dr6b');
+      relay.sendMai({ type: 'conversation.item.input_audio_transcription.completed', transcript: 'And now?' });
+      relay.sendUpstream(completedToolResponse('call_dr6b', VOICE_TOOL_ASK_JARVIS, { request: 'And now?' }));
+      await until(() => outputOf(relay, 'dr6b') !== undefined && creates(relay).length === 1, 'second answer');
+      expect(outputOf(relay, 'dr6b')).toEqual({ ok: true, outcome: 'ok', answer: 'You have 4 open notes.' });
+      expect(JSON.stringify(relay.upstreamEvents)).not.toContain('3 open notes');
+    });
   });
 });
