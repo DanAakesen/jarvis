@@ -43,6 +43,7 @@ struct VoiceScreenView: View {
     @State private var windowContentHeight: CGFloat?
     /// The state line as laid out, taller at large text, so the window under it never overlaps it.
     @State private var stateLineHeight: CGFloat?
+    @State private var typedFocused = false
     @ScaledMetric(relativeTo: .body) private var scaledCaptionOlderSize = JarvisFont.readable(VoiceDesign.captionOlderSize)
     @ScaledMetric(relativeTo: .body) private var scaledCaptionCurrentSize = JarvisFont.readable(VoiceDesign.captionCurrentSize)
 
@@ -60,8 +61,11 @@ struct VoiceScreenView: View {
                     videoWindowLayer(layout: layout)
                 }
                 .jarvisPageFooter {
-                    controlsLayer(insets: insets)
-                        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { controlsBlock = $0 }
+                    VStack(spacing: 0) {
+                        typedComposer
+                        controlsLayer(insets: insets)
+                    }
+                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { controlsBlock = $0 }
                 }
                 if showsPlus {
                     plusLayer
@@ -122,6 +126,9 @@ struct VoiceScreenView: View {
         }
         .onChange(of: model.isCameraEnabled) { _, enabled in
             if !enabled { videoExpanded = false }
+        }
+        .onChange(of: model.offersTyping) { _, offered in
+            if !offered { typedFocused = false }
         }
         .fullScreenCover(isPresented: $showsCameraScreen, onDismiss: { model.refreshCameraPosition() }) {
             JarvisCameraScreen(
@@ -485,6 +492,57 @@ struct VoiceScreenView: View {
 #else
         return false
 #endif
+    }
+
+    /// The shared composer, above the control row, once the relay offers typing on this call. It is the Home and
+    /// Chat composer, so a typed message and Send look and behave as they do there. Nothing here touches the
+    /// microphone, mute or screen context; the model sends the draft into the live call.
+    @ViewBuilder
+    private var typedComposer: some View {
+        if model.offersTyping {
+            let draft = Binding(get: { model.typedDraft }, set: { model.typedDraft = $0 })
+            let hasText = !model.typedDraft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            JarvisComposerBar(
+                placeholder: voice(.typedPlaceholder),
+                draft: draft,
+                isFocused: $typedFocused,
+                inputIdentifier: "voice.input",
+                rimState: model.typedInput.isSending ? .thinking : (hasText ? .typing : .idle),
+                isRimAnimated: !fixtureMode,
+                onSubmit: { model.sendTypedMessage() },
+                header: { EmptyView() },
+                leading: { EmptyView() },
+                actions: {
+                    JarvisComposerTrailingButton(
+                        slot: .send,
+                        title: voice(.typedSend),
+                        identifier: "voice.send",
+                        isDisabled: !model.canSendTyped,
+                        isBusy: model.typedInput.isSending,
+                        action: { model.sendTypedMessage() }
+                    )
+                },
+                notices: { typedNotice }
+            )
+        }
+    }
+
+    @ViewBuilder
+    private var typedNotice: some View {
+        if let notice = model.typedInput.notice {
+            JarvisFailureNotice(
+                title: voice(notice.localizationKey),
+                actionTitle: JarvisChatLocalization.string(.dismiss, language: language),
+                action: { model.dismissTypedNotice() }
+            )
+            .accessibilityIdentifier("voice.typedNotice")
+            .accessibilityAddTraits(.updatesFrequently)
+        }
+        if model.typedReconnecting {
+            // Send is off while the call reconnects; say so instead of leaving a dead button.
+            JarvisNote(title: voice(.typedReconnecting))
+                .accessibilityIdentifier("voice.typedReconnecting")
+        }
     }
 
     private func controlsLayer(insets: EdgeInsets) -> some View {

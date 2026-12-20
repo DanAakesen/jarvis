@@ -3,7 +3,9 @@ import Foundation
 public enum VoiceEndpoint {
     public static let subprotocol = "jarvis.voice.v2"
 
-    /// Normal voice always connects to the PI route; isolated runtime tests use their separate endpoints.
+    /// Normal voice always connects to the PI route; isolated runtime tests use their separate endpoints. The phone
+    /// names its own scope with `?scope=iphone`, so the relay never has to guess it from the phone's name or user
+    /// agent; the server accepts only that one query key, and a base URL that already carries a query is refused.
     public static func url(baseURL: URL) throws -> URL {
         guard var components = URLComponents(url: baseURL, resolvingAgainstBaseURL: false),
               ["http", "https"].contains(components.scheme?.lowercased() ?? ""),
@@ -22,6 +24,7 @@ public enum VoiceEndpoint {
             options: .regularExpression
         )
         components.path = "\(basePath)/voice"
+        components.queryItems = [URLQueryItem(name: "scope", value: "iphone")]
         guard let url = components.url else { throw JarvisClientError.invalidBaseURL }
         return url
     }
@@ -45,6 +48,8 @@ public enum VoiceClientMessage: Equatable, Sendable {
     case playbackCompleted(responseID: String, audible: Bool)
     case screenContext(VoiceScreenContext)
     case screenContextUnavailable(itemID: String?, reason: VoiceScreenUnavailableReason?)
+    /// One typed message in the live call. Only the id and text are sent; the server owns every other field.
+    case inputText(clientMessageID: String, text: String)
 
     public func jsonString() throws -> String {
         let encoder = JSONEncoder()
@@ -73,6 +78,8 @@ extension VoiceClientMessage: Encodable {
         case itemId
         case sharedWindowTitle
         case reason
+        case clientMessageId
+        case text
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -108,8 +115,32 @@ extension VoiceClientMessage: Encodable {
             try container.encode("jarvis.screen.context.unavailable", forKey: .type)
             try container.encodeIfPresent(itemID, forKey: .itemId)
             try container.encodeIfPresent(reason, forKey: .reason)
+        case .inputText(let clientMessageID, let text):
+            try container.encode("jarvis.voice.input_text", forKey: .type)
+            try container.encode(clientMessageID, forKey: .clientMessageId)
+            try container.encode(text, forKey: .text)
         }
     }
+}
+
+/// Why the server refused a typed message. A refusal changes nothing on the server.
+public enum VoiceTypedInputRejection: String, Equatable, Sendable {
+    case invalid
+    case notReady = "not_ready"
+    case busy
+    case unavailable
+    case conflict
+}
+
+public enum VoiceTypedInputReceiptStatus: Equatable, Sendable {
+    case accepted(messageID: String)
+    case rejected(VoiceTypedInputRejection)
+}
+
+/// Why an accepted typed message will get no spoken reply. It is saved either way.
+public enum VoiceReplyUnavailableReason: String, Equatable, Sendable {
+    case timeout
+    case ambiguous
 }
 
 public enum VoiceServerMessage: Equatable, Sendable {
@@ -129,6 +160,10 @@ public enum VoiceServerMessage: Equatable, Sendable {
     /// A tool started or finished on a delegated turn (#2323): an opaque id and how many tools still run after it.
     case toolStarted(toolCallID: String, running: Int)
     case toolFinished(toolCallID: String, running: Int)
+    /// The call can take typed messages (#2498). Old servers never send it, so typing stays off for them.
+    case inputTextReady(maxChars: Int, interruptResponse: Bool)
+    case inputTextReceipt(clientMessageID: String, status: VoiceTypedInputReceiptStatus)
+    case replyUnavailable(messageID: String, reason: VoiceReplyUnavailableReason)
     case unknown(type: String?, raw: String)
 
     public static func decode(_ raw: String) -> Self {
@@ -220,6 +255,31 @@ public enum VoiceServerMessage: Equatable, Sendable {
             return type == "jarvis.voice.tool.started"
                 ? .toolStarted(toolCallID: payload.toolCallId, running: payload.running)
                 : .toolFinished(toolCallID: payload.toolCallId, running: payload.running)
+        case "jarvis.voice.input_text.ready":
+            guard let payload = try? JSONDecoder().decode(InputTextReadyPayload.self, from: data),
+                  payload.maxChars > 0 else {
+                return .unknown(type: type, raw: raw)
+            }
+            return .inputTextReady(maxChars: payload.maxChars, interruptResponse: payload.interruptResponse == true)
+        case "jarvis.voice.input_text.receipt":
+            guard let payload = try? JSONDecoder().decode(InputTextReceiptPayload.self, from: data),
+                  !payload.clientMessageId.isEmpty else {
+                return .unknown(type: type, raw: raw)
+            }
+            if payload.status == "accepted", let messageID = payload.messageId, !messageID.isEmpty {
+                return .inputTextReceipt(clientMessageID: payload.clientMessageId, status: .accepted(messageID: messageID))
+            }
+            if payload.status == "rejected", let reason = payload.reason.flatMap(VoiceTypedInputRejection.init(rawValue:)) {
+                return .inputTextReceipt(clientMessageID: payload.clientMessageId, status: .rejected(reason))
+            }
+            return .unknown(type: type, raw: raw)
+        case "jarvis.voice.reply.unavailable":
+            guard let payload = try? JSONDecoder().decode(ReplyUnavailablePayload.self, from: data),
+                  !payload.messageId.isEmpty,
+                  let reason = VoiceReplyUnavailableReason(rawValue: payload.reason) else {
+                return .unknown(type: type, raw: raw)
+            }
+            return .replyUnavailable(messageID: payload.messageId, reason: reason)
         default:
             return .unknown(type: type, raw: raw)
         }
@@ -370,4 +430,21 @@ private struct ScreenContextUnavailablePayload: Decodable {
 private struct ToolActivityPayload: Decodable {
     let toolCallId: String
     let running: Int
+}
+
+private struct InputTextReadyPayload: Decodable {
+    let maxChars: Int
+    let interruptResponse: Bool?
+}
+
+private struct InputTextReceiptPayload: Decodable {
+    let clientMessageId: String
+    let status: String
+    let messageId: String?
+    let reason: String?
+}
+
+private struct ReplyUnavailablePayload: Decodable {
+    let messageId: String
+    let reason: String
 }

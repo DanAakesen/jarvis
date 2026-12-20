@@ -208,9 +208,12 @@ final class PiRuntimeTests: XCTestCase {
         XCTAssertEqual(retry.backgroundTurnsPerDay, 15)
     }
 
-    func testVoiceEndpointAlwaysUsesTheSinglePiRoute() throws {
+    func testVoiceEndpointAlwaysUsesTheSinglePiRouteAndNamesTheIphoneScope() throws {
         let base = try XCTUnwrap(URL(string: "https://example.invalid/api"))
-        XCTAssertEqual(try VoiceEndpoint.url(baseURL: base).absoluteString, "wss://example.invalid/api/voice")
+        // The scope is declared so a renamed phone is still the iPhone; it is the only query the server accepts.
+        XCTAssertEqual(try VoiceEndpoint.url(baseURL: base).absoluteString, "wss://example.invalid/api/voice?scope=iphone")
+        let withQuery = try XCTUnwrap(URL(string: "https://example.invalid/api?scope=windows"))
+        XCTAssertThrowsError(try VoiceEndpoint.url(baseURL: withQuery))
     }
 
     func testVoiceSessionConnectsOnlyToThePiRoute() async throws {
@@ -218,7 +221,7 @@ final class PiRuntimeTests: XCTestCase {
         let socket = VoiceRecordingSocket()
         try await VoiceSessionClient(baseURL: base, transport: socket).start(accessToken: "a.b.c")
         let urls = await socket.connectedURLs()
-        XCTAssertEqual(urls.map(\.absoluteString), ["wss://example.invalid/api/voice"])
+        XCTAssertEqual(urls.map(\.absoluteString), ["wss://example.invalid/api/voice?scope=iphone"])
     }
 
     func testVoiceTerminalStateTableNeverResurrectsAFailedSession() {

@@ -121,6 +121,22 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
     private var screenshotState: VoiceSessionState?
     private var sessionReportsSpeech = false
     private var relayThinking = false
+    /// What the owner has typed into the call. It lives here so it survives minimising and a dropped connection;
+    /// it clears only when the relay confirms the message is saved and the text has not changed since.
+    var typedDraft = ComposerDraft()
+    private(set) var typedInput = VoiceTypedInput()
+    private(set) var typedOffered = false
+    private var typedReceiptTask: Task<Void, Never>?
+    /// Names the latest Send, so a timer or a failure from an earlier one cannot cancel or settle a newer one.
+    private var typedSendSerial = 0
+    /// The words and the uncertainty a call that ended or failed leaves for Chat. Held in memory only, taken once by
+    /// a Chat of the same signed-in session (content epoch), and dropped synchronously when that session is replaced.
+    private var typedHandoffInbox = VoiceTypedHandoffInbox()
+    /// The epoch the running call belongs to. A call that outlives its session finds the inbox refusing it.
+    private var sessionHandoffEpoch: Int?
+    var typedHandoffRevision: Int { typedHandoffInbox.revision }
+    /// How long a sent message waits for the relay's receipt before the outcome is called unknown.
+    private static let typedReceiptWait: Duration = .seconds(12)
 
     init(screenshotConnectionLost: Bool = false) {
         self.screenshotConnectionLost = screenshotConnectionLost
@@ -394,6 +410,7 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
         }
         guard !isStarting, !isEnding, !returnToChatRequested, sessionClient == nil else { return }
         startedFromCarPlay = fromCarPlay
+        sessionHandoffEpoch = typedHandoffInbox.currentEpoch
         JarvisWatchBridge.shared.stopDictation()
         sessionGeneration += 1
         let generation = sessionGeneration
@@ -485,6 +502,7 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
             markRetryFailedIfNeeded()
             let failedClient = sessionClient
             sessionClient = nil
+            resetTypedInput()
             liveActivitySessionID = nil
             self.httpClient = nil
             stopAudio()
@@ -511,6 +529,7 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
         let interruptedClient = sessionClient
         sessionClient = nil
         liveActivitySessionID = nil
+        typedConnectionLost()
         stopAudio()
         await liveActivity.end()
         if let interruptedClient { try? await interruptedClient.end() }
@@ -663,6 +682,7 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
         isStarting = false
         let endingClient = sessionClient
         isMinimized = false
+        resetTypedInput()
         stoppedWhileMinimized = false
         sessionStartedAt = nil
         screenShareBridge.requestStop()
@@ -721,6 +741,7 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
         voiceState = .failed
         httpClient = nil
         isMuted = false
+        resetTypedInput()
         await liveActivity.end()
     }
 
@@ -947,8 +968,120 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
         screenShareBridge.requestStop()
     }
 
+    /// Typing is offered once the relay announced it on this call. It stays through a dropped connection so the
+    /// draft and the notice are not lost, and never appears in CarPlay, while minimised or in a preview.
+    var offersTyping: Bool {
+        typedOffered && canUseControls && !startedFromCarPlay && !carPlayConnected && !isMinimized
+    }
+
+    var canSendTyped: Bool {
+        offersTyping && typedInput.isAvailable && !typedInput.isSending
+            && !typedDraft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    /// Sends the draft into the live call once. It leaves the draft, the microphone, mute and screen context alone;
+    /// the draft clears only when the relay confirms the message is saved. Nothing is ever sent a second time here.
+    func sendTypedMessage() {
+        guard offersTyping, let client = sessionClient,
+              let submission = typedInput.submit(draft: typedDraft.text) else { return }
+        let generation = sessionGeneration
+        let id = submission.clientMessageID
+        typedSendSerial += 1
+        let serial = typedSendSerial
+        typedReceiptTask?.cancel()
+        typedReceiptTask = Task { [weak self] in
+            try? await Task.sleep(for: Self.typedReceiptWait)
+            guard !Task.isCancelled, let self, self.sessionGeneration == generation,
+                  self.typedSendSerial == serial else { return }
+            self.typedInput.outcomeUnknown(id)
+        }
+        Task { [weak self] in
+            do {
+                try await client.sendInputText(clientMessageID: id, text: submission.text)
+            } catch {
+                guard let self, self.sessionGeneration == generation, self.typedSendSerial == serial else { return }
+                self.typedReceiptTask?.cancel()
+                if let failure = error as? VoiceProtocolError, failure == .invalidState {
+                    self.typedInput.sendRefused(id)
+                } else {
+                    self.typedInput.outcomeUnknown(id)
+                }
+            }
+        }
+    }
+
+    func dismissTypedNotice() {
+        typedInput.dismissNotice()
+    }
+
+    private func typedMessageAccepted(_ text: String) {
+        typedReceiptTask?.cancel()
+        if typedDraft.text.trimmingCharacters(in: .whitespacesAndNewlines) == text {
+            _ = typedDraft.consume()
+        }
+        // Earlier speech falls silent only when interruption is on, and only the replies that existed when Send
+        // was pressed. The receipt can come after the new reply started or finished, so playback removes exactly
+        // those responses and never the answer to what the owner typed.
+        guard typedInput.interruptsResponse else { return }
+        if let activeResponseID, typedInput.isSilenced(responseID: activeResponseID) {
+            self.activeResponseID = nil
+        }
+        audio.retirePlayback(responseIDs: typedInput.silencedResponses)
+    }
+
+    private func typedConnectionLost() {
+        typedReceiptTask?.cancel()
+        typedInput.connectionLost()
+    }
+
+    /// True while typing was offered on this call but the connection is gone, so Send is off and the screen says why.
+    var typedReconnecting: Bool {
+        offersTyping && !typedInput.isAvailable
+    }
+
+    /// Ends the call's typed input. The draft and any unresolved uncertainty move to the handoff inbox for Chat when
+    /// the call ends or fails, stamped with the epoch the call started in; a replaced session refuses it.
+    private func resetTypedInput() {
+        typedReceiptTask?.cancel()
+        typedReceiptTask = nil
+        typedSendSerial += 1
+        if let epoch = sessionHandoffEpoch,
+           let handoff = VoiceTypedHandoff(draft: typedDraft.text, notice: typedInput.uncertaintyNotice) {
+            typedHandoffInbox.deposit(handoff, epoch: epoch)
+        }
+        typedInput.reset()
+        typedDraft = ComposerDraft()
+        typedOffered = false
+    }
+
+    /// Chat adopts the handoff once. A Chat of another session epoch takes nothing.
+    func takeTypedHandoff(epoch: Int) -> VoiceTypedHandoff? {
+        typedHandoffInbox.take(epoch: epoch)
+    }
+
+    /// Sign-out, revocation or an expired session: nothing waiting or still running may reach the next account.
+    /// Called synchronously, before the shell is replaced, so no end or failure path can slip a handoff in later.
+    func invalidateTypedHandoff() {
+        typedHandoffInbox.invalidate()
+        sessionHandoffEpoch = nil
+    }
+
+    /// The shell moved to a new session epoch (sign-in or sign-out finished). Calls started earlier stay refused.
+    func activateTypedHandoff(epoch: Int) {
+        typedHandoffInbox.activate(epoch: epoch)
+    }
+
     private func receive(_ message: VoiceServerMessage) {
+        switch typedInput.receive(message) {
+        case .accepted(let text): typedMessageAccepted(text)
+        case .rejected: typedReceiptTask?.cancel()
+        case .ignored: break
+        }
+        if typedInput.isAvailable { typedOffered = true }
         switch message {
+        case .inputTextReady, .inputTextReceipt, .replyUnavailable:
+            // The typed-input state already took these; they carry no audio, caption or session change.
+            break
         case .transcriptionDelta, .assistantTranscriptDelta:
             captions.receive(message)
         case .responseCreated(let responseID, _):
@@ -987,6 +1120,8 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
             if isCameraEnabled { inspectCameraTurn(transcript, itemID: itemID) }
             else if isScreenSharing { inspectScreenTurn() }
         case .audioDelta(_, let base64, let responseID, _):
+            // A reply an accepted message interrupted stays silent; one that starts after the send plays.
+            guard !typedInput.isSilenced(responseID: responseID) else { break }
             mapSpeech.stop()
             do {
                 try audio.enqueuePlayback(base64, responseID: responseID)
@@ -1234,6 +1369,7 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
 
     private func receiveSessionState(_ state: VoiceSessionState) {
         sessionReportsSpeech = state == .speaking
+        if case .reconnecting = state { typedConnectionLost() }
         if isAudioInterrupted {
             if state == .failed || state == .ended {
                 interruptionTimeoutTask?.cancel()
@@ -1318,6 +1454,7 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
         voiceSessionID = nil
         activeResponseID = nil
         isMuted = false
+        resetTypedInput()
         closePhoto()
         if errorMessage == nil { errorMessage = JarvisVoiceLocalization.string(.unavailable) }
         stopAudio()

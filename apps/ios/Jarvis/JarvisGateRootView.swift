@@ -533,6 +533,7 @@ private final class JarvisGateModel: ObservableObject {
             JarvisComposition.setAccountAccessSuspended(false)
             contentEpoch += 1
             chatTurnRecovery.reset(toEpoch: contentEpoch)
+            VoiceScreenModel.shared.activateTypedHandoff(epoch: contentEpoch)
             presentation = .lock(.waiting)
             await authenticate()
         } catch {
@@ -551,6 +552,7 @@ private final class JarvisGateModel: ObservableObject {
         linkAccessMayHaveChanged()
         JarvisComposition.setAccountAccessSuspended(true)
         chatTurnRecovery.invalidate()
+        VoiceScreenModel.shared.invalidateTypedHandoff()
         defer { isSigningOut = false }
         presentation = .loading
         refreshOverlay()
@@ -569,6 +571,7 @@ private final class JarvisGateModel: ObservableObject {
             await JarvisAppCache.clear()
             contentEpoch += 1
             chatTurnRecovery.reset(toEpoch: contentEpoch)
+            VoiceScreenModel.shared.activateTypedHandoff(epoch: contentEpoch)
             signOutGeneration += 1
             watchRevocationNotice = watchRevoked ? nil :
                 "Signed out on this iPhone. Watch revocation could not be confirmed; existing credentials expire within 24 hours. Sign in when online, then sign out again to retry."
@@ -580,6 +583,7 @@ private final class JarvisGateModel: ObservableObject {
 
     func sessionRevoked() {
         chatTurnRecovery.invalidate()
+        VoiceScreenModel.shared.invalidateTypedHandoff()
         Task { await signOut() }
     }
 
@@ -627,6 +631,7 @@ private final class JarvisGateModel: ObservableObject {
         if decision == .signIn {
             JarvisComposition.setAccountAccessSuspended(true)
             chatTurnRecovery.invalidate()
+            VoiceScreenModel.shared.invalidateTypedHandoff()
             presentation = .lock(.signedOut)
             Task { await JarvisWatchBridge.shared.disconnect() }
         }

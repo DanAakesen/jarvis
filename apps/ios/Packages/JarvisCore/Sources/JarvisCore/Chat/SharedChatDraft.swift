@@ -58,10 +58,50 @@ public struct SharedChatDraftState: Codable, Equatable, Sendable {
         pending = nil
     }
 
+    /// Adds words from another surface (a Voice call) after whatever draft this state already holds, local or
+    /// restored. The result is a normal pending edit against the revision the owner saw, so sync uploads the
+    /// whole draft and a newer remote draft surfaces as the usual conflict instead of being overwritten.
+    public mutating func adopt(_ words: String) {
+        edit(VoiceTypedHandoff.merge(words, into: text))
+    }
+
     public mutating func acceptedSubmission(revision: Int) {
         guard base.revision == revision else { return }
         // Acceptance alone does not say whether another client won the draft CAS.
         // Confirm the new base before publishing anything typed during the send.
         awaitingClear = true
+    }
+}
+
+/// Words another surface wants in the Chat draft, held until the shared draft has been restored. A first Chat visit
+/// reads the saved draft and asks the server for the newest one before anything is added; adding earlier would
+/// replace the saved draft with the words alone and upload only those. If the restore fails (offline, suspended),
+/// the words are added to the local saved draft once the attempt has settled, so nothing is lost either way.
+public struct SharedChatDraftAdoption: Equatable, Sendable {
+    private var waiting: [String] = []
+    public private(set) var isRestoreSettled = false
+
+    public init() {}
+
+    public var hasWaiting: Bool { !waiting.isEmpty }
+
+    public mutating func enqueue(_ words: String) {
+        waiting.append(words)
+    }
+
+    /// The first sync finished, whether or not the server answered.
+    public mutating func restoreSettled() {
+        isRestoreSettled = true
+    }
+
+    /// Adds every waiting set of words once, in order, after the draft's current text. Holds them while the restore
+    /// is unsettled or a send is in flight. Returns whether the draft changed.
+    @discardableResult
+    public mutating func drain(into state: inout SharedChatDraftState, isSubmitting: Bool) -> Bool {
+        guard isRestoreSettled, !isSubmitting, !waiting.isEmpty else { return false }
+        let before = state
+        for words in waiting { state.adopt(words) }
+        waiting.removeAll()
+        return state != before
     }
 }
