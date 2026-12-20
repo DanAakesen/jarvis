@@ -1381,6 +1381,161 @@ final class JarvisClientTransportTests: XCTestCase {
         XCTAssertNil(delivery, "An older backend never announced delivery, so its commands carry no identity")
     }
 
+    // Resources/html-delivery.json is a byte-for-byte copy of packages/contracts/src/html-delivery.fixtures.json at backend
+    // commit 8bbeaf7a3 (blob 11b9623), the fixture the backend generates and its own tests pin. Every payload below goes
+    // through the real SSE decoder, command interpreter, ChatBlock decoding and delivery tracker; nothing is re-derived.
+    func testSharedBackendFixtureDrivesExactReplayThroughTheRealDecoderAndTracker() async throws {
+        let fixture = try Self.htmlDeliveryFixture()
+        let ready = try XCTUnwrap(fixture["ready"] as? [String: Any])
+        let deliveries = try XCTUnwrap(fixture["deliveries"] as? [[String: Any]])
+        XCTAssertEqual(deliveries.count, 4)
+
+        func sse(_ event: String, _ payload: Any) throws -> String {
+            let data = try JSONSerialization.data(withJSONObject: payload)
+            return "event: \(event)\ndata: \(String(decoding: data, as: UTF8.self))\n\n"
+        }
+        func block(_ raw: Any) throws -> ChatBlock {
+            try JSONDecoder().decode(ChatBlock.self, from: JSONSerialization.data(withJSONObject: raw))
+        }
+        func frames(_ ready: Any, _ commands: [Any]) throws -> [String] {
+            [try sse("workspace-ready", ready)] + (try commands.map { try sse("workspace-command", $0) })
+        }
+        func present(
+            _ event: WorkspaceEvent?
+        ) throws -> (viewId: String, view: GeneratedView, delivery: HTMLDeliveryIdentity?) {
+            guard case .workspaceCommand(let command, _, let host, _, let delivery)? = event,
+                  case .supported(.present(let viewId, let view)) = WorkspaceCommandInterpreter.interpret(
+                      command, trustedBlobHost: host
+                  ) else {
+                XCTFail("Expected a presentable workspace command")
+                throw CancellationError()
+            }
+            return (viewId, view, delivery)
+        }
+
+        // Negotiated stream: each live frame carries the identity of the saved block that replays it.
+        let negotiated = HTMLDeliveryStreamTransport(
+            frames: try frames(try XCTUnwrap(ready["negotiated"]), deliveries.map { $0["negotiatedFrame"]! })
+        )
+        var stream = try workspaceClient(negotiated).events().makeAsyncIterator()
+        guard case .workspaceReady(let sessionId, _)? = try await stream.next() else {
+            return XCTFail("Expected workspaceReady")
+        }
+        var live: [(viewId: String, view: GeneratedView, delivery: HTMLDeliveryIdentity)] = []
+        var history: [ChatBlock] = []
+        for expected in deliveries {
+            let frame = try present(try await stream.next())
+            let identity = try XCTUnwrap(frame.delivery, expected["name"] as? String ?? "")
+            let saved = try block(try XCTUnwrap(expected["historyBlock"]))
+            XCTAssertEqual(identity.id, expected["deliveryId"] as? String)
+            XCTAssertEqual(identity.artifactVersion, expected["artifactVersion"] as? Int)
+            XCTAssertEqual(saved.id, identity.id, "negotiatedFrame.delivery.id == historyBlock.id")
+            XCTAssertEqual(saved.artifactVersion, identity.artifactVersion, "The saved block carries its version at top level")
+            guard case .htmlApp(let envelope) = frame.view else { return XCTFail("Expected an html-app view") }
+            XCTAssertEqual(saved.htmlAppIdentity, "\(envelope.data.artifactId.lowercased())#\(identity.artifactVersion)")
+            live.append((frame.viewId, frame.view, identity))
+            history.append(saved)
+        }
+        let archived = history + [try block(try XCTUnwrap(fixture["legacyHistoryBlock"]))]
+        XCTAssertNil(archived[4].artifactVersion)
+        XCTAssertNil(archived[4].htmlAppIdentity, "An older saved row has no identity of its own")
+        XCTAssertEqual(Set(history.map(\.id)).count, 4)
+
+        func apply(_ index: Int, to tracker: inout HTMLDeliveryTracker) {
+            tracker.record(viewId: live[index].viewId, view: live[index].view, delivery: live[index].delivery, sessionId: sessionId)
+        }
+        func artifactId(_ index: Int) -> String {
+            guard case .htmlApp(let envelope) = live[index].view else { return "" }
+            return envelope.data.artifactId
+        }
+        func remaining(_ tracker: HTMLDeliveryTracker) -> [String] {
+            archived.excluding(tracker.hidden(presentedViewId: live[0].viewId)).map(\.id)
+        }
+        let ids = archived.map(\.id)
+        let viewId = live[0].viewId
+
+        var tracker = HTMLDeliveryTracker()
+        tracker.setActiveSession(sessionId)
+
+        // First turn: pinned at once, replayed only once the page answered exactly that version.
+        apply(0, to: &tracker)
+        XCTAssertEqual(tracker.pinnedVersion(viewId: viewId), 1)
+        XCTAssertEqual(remaining(tracker), ids)
+        tracker.shown(viewId: viewId, artifactId: artifactId(0), version: 1)
+        XCTAssertEqual(remaining(tracker), Array(ids[1...]))
+
+        // Same turn, revised: the older version returns to Chat until the new one is verified, then only it goes.
+        apply(1, to: &tracker)
+        XCTAssertEqual(remaining(tracker), ids)
+        tracker.shown(viewId: viewId, artifactId: artifactId(1), version: 2)
+        XCTAssertEqual(remaining(tracker), [ids[0]] + ids[2...])
+
+        // Later turn, same artifact and version: the verified page stays and only its own replay moves.
+        apply(2, to: &tracker)
+        XCTAssertEqual(remaining(tracker), [ids[0], ids[1], ids[3], ids[4]])
+
+        // Same window, other artifact: nothing is hidden until that artifact's page reports; a late report is ignored.
+        apply(3, to: &tracker)
+        XCTAssertEqual(remaining(tracker), ids)
+        tracker.shown(viewId: viewId, artifactId: artifactId(2), version: 2)
+        XCTAssertEqual(remaining(tracker), ids)
+        tracker.shown(viewId: viewId, artifactId: artifactId(3), version: 1)
+        XCTAssertEqual(remaining(tracker), [ids[0], ids[1], ids[2], ids[4]])
+
+        // Close: a dismiss command carrying an identity is no delivery, and closing restores every replay.
+        let expiresAt = try XCTUnwrap((deliveries[0]["negotiatedFrame"] as? [String: Any])?["expiresAt"])
+        let closeFrame: [String: Any] = [
+            "command": ["commandId": "close-1", "operation": "close", "viewId": viewId],
+            "expiresAt": expiresAt,
+            "delivery": ["id": live[3].delivery.id, "artifactVersion": live[3].delivery.artifactVersion],
+        ]
+        let closing = HTMLDeliveryStreamTransport(frames: try frames(try XCTUnwrap(ready["negotiated"]), [closeFrame]))
+        var closeStream = try workspaceClient(closing).events().makeAsyncIterator()
+        _ = try await closeStream.next()
+        guard case .workspaceCommand(let close, _, _, _, let closeDelivery)? = try await closeStream.next() else {
+            return XCTFail("Expected the close command")
+        }
+        XCTAssertNil(closeDelivery)
+        guard case .supported(.dismiss(let closedView)) = WorkspaceCommandInterpreter.interpret(close) else {
+            return XCTFail("Expected a dismiss")
+        }
+        tracker.close(viewId: closedView)
+        XCTAssertNil(tracker.pinnedVersion(viewId: viewId))
+        XCTAssertEqual(remaining(tracker), ids)
+
+        // Reopen: replay stays in Chat until the reopened page is verified again.
+        apply(0, to: &tracker)
+        XCTAssertEqual(remaining(tracker), ids)
+        tracker.shown(viewId: viewId, artifactId: artifactId(0), version: 1)
+        XCTAssertEqual(remaining(tracker), Array(ids[1...]))
+
+        // Legacy: without the negotiation, or from a frame without an identity, nothing is pinned or hidden.
+        for (readyKey, key) in [("legacy", "legacyFrame"), ("legacy", "negotiatedFrame"), ("negotiated", "legacyFrame")] {
+            let transport = HTMLDeliveryStreamTransport(
+                frames: try frames(try XCTUnwrap(ready[readyKey]), [try XCTUnwrap(deliveries[0][key])])
+            )
+            var legacyStream = try workspaceClient(transport).events().makeAsyncIterator()
+            guard case .workspaceReady(let legacySession, _)? = try await legacyStream.next() else {
+                return XCTFail("Expected workspaceReady")
+            }
+            let frame = try present(try await legacyStream.next())
+            XCTAssertNil(frame.delivery, "\(readyKey) ready with \(key)")
+            var legacyTracker = HTMLDeliveryTracker()
+            legacyTracker.setActiveSession(legacySession)
+            legacyTracker.record(viewId: frame.viewId, view: frame.view, delivery: frame.delivery, sessionId: legacySession)
+            legacyTracker.shown(viewId: frame.viewId, artifactId: artifactId(0), version: 1)
+            XCTAssertNil(legacyTracker.pinnedVersion(viewId: frame.viewId))
+            XCTAssertEqual(archived.excluding(legacyTracker.hidden(presentedViewId: frame.viewId)).map(\.id), ids)
+        }
+    }
+
+    private static func htmlDeliveryFixture() throws -> [String: Any] {
+        let url = try XCTUnwrap(Bundle.module.url(
+            forResource: "html-delivery", withExtension: "json", subdirectory: "Resources"
+        ))
+        return try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+    }
+
     private func workspaceClient(_ transport: any HTTPTransport) throws -> JarvisWorkspaceClient {
         JarvisWorkspaceClient(
             client: try JarvisClient(
