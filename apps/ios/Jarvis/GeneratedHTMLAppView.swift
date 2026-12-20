@@ -297,6 +297,11 @@ final class HTMLAppHostView: UIView {
         super.didMoveToWindow()
         if window != nil { session.attach(self) } else { session.detach(self) }
     }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        session.hostLaidOut(self)
+    }
 }
 
 private struct WeakHost {
@@ -438,6 +443,16 @@ final class HTMLAppSession: NSObject, ObservableObject, WKNavigationDelegate {
             self.settleTask = nil
             if self.inlineSizer.settle(at: ProcessInfo.processInfo.systemUptime) { self.publishInlineHeight() }
         }
+    }
+
+    /// A real change of the Chat row's width releases a page that was held at its height, which gets its latest report
+    /// applied at once; the page only reports when its own height changes, so nothing else would tell it.
+    func hostLaidOut(_ host: HTMLAppHostView) {
+        guard host.mode.compactPreview, webView.superview === host else { return }
+        guard inlineSizer.viewportWidthChanged(Double(host.bounds.width)) else { return }
+        settleTask?.cancel()
+        settleTask = nil
+        if let contentHeight { followInline(Double(contentHeight)) }
     }
 
     private func publishInlineHeight() {

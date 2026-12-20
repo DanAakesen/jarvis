@@ -223,7 +223,7 @@ final class ChatFollowStateTests: XCTestCase {
 
         // Notification arrives while scene is inactive: pause follow and defer the older target.
         XCTAssertEqual(
-            state.requestFocus(olderTarget, latestMessageID: "120", isSceneActive: false, followsCarPlayVoice: false),
+            state.requestFocus(olderTarget, isSceneActive: false, followsCarPlayVoice: false),
             .none
         )
         XCTAssertFalse(state.isFollowing)
@@ -253,7 +253,7 @@ final class ChatFollowStateTests: XCTestCase {
 
         // Scheduled while active, then deactivated during Task.yield before pass 0 executes.
         XCTAssertEqual(
-            state.requestFocus(olderTarget, latestMessageID: "120", isSceneActive: true, followsCarPlayVoice: false),
+            state.requestFocus(olderTarget, isSceneActive: true, followsCarPlayVoice: false),
             .scrollToOlder(olderTarget)
         )
         XCTAssertEqual(state.scenePhaseChanged(isActive: false, followsCarPlayVoice: false), .none)
@@ -285,7 +285,7 @@ final class ChatFollowStateTests: XCTestCase {
         let ignoredTarget = ChatFollowState.FocusTarget(revision: 2, messageID: "20")
 
         XCTAssertEqual(
-            state.requestFocus(olderTarget, latestMessageID: "120", isSceneActive: true, followsCarPlayVoice: false),
+            state.requestFocus(olderTarget, isSceneActive: true, followsCarPlayVoice: false),
             .scrollToOlder(olderTarget)
         )
         XCTAssertEqual(
@@ -297,7 +297,7 @@ final class ChatFollowStateTests: XCTestCase {
 
         // Scene changes and new focus requests while disabled never schedule or defer older focus.
         XCTAssertEqual(
-            state.requestFocus(ignoredTarget, latestMessageID: "120", isSceneActive: false, isEnabled: false, followsCarPlayVoice: false),
+            state.requestFocus(ignoredTarget, isSceneActive: false, isEnabled: false, followsCarPlayVoice: false),
             .none
         )
         XCTAssertNil(state.pendingOlderFocus)
@@ -324,11 +324,11 @@ final class ChatFollowStateTests: XCTestCase {
 
         // Active supersession: stale task for firstOlder cannot scroll or clear secondOlder.
         XCTAssertEqual(
-            state.requestFocus(firstOlder, latestMessageID: "120", isSceneActive: true, followsCarPlayVoice: false),
+            state.requestFocus(firstOlder, isSceneActive: true, followsCarPlayVoice: false),
             .scrollToOlder(firstOlder)
         )
         XCTAssertEqual(
-            state.requestFocus(secondOlder, latestMessageID: "120", isSceneActive: true, followsCarPlayVoice: false),
+            state.requestFocus(secondOlder, isSceneActive: true, followsCarPlayVoice: false),
             .scrollToOlder(secondOlder)
         )
         XCTAssertFalse(state.beginOlderFocusPass(for: firstOlder))
@@ -339,31 +339,37 @@ final class ChatFollowStateTests: XCTestCase {
 
         // Inactive supersession: newer older target replaces queued older target.
         XCTAssertEqual(
-            state.requestFocus(firstOlder, latestMessageID: "120", isSceneActive: false, followsCarPlayVoice: false),
+            state.requestFocus(firstOlder, isSceneActive: false, followsCarPlayVoice: false),
             .none
         )
         XCTAssertEqual(
-            state.requestFocus(secondOlder, latestMessageID: "120", isSceneActive: false, followsCarPlayVoice: false),
+            state.requestFocus(secondOlder, isSceneActive: false, followsCarPlayVoice: false),
             .none
         )
         XCTAssertEqual(state.pendingOlderFocus, secondOlder)
 
-        // A newer focus targeting the latest row clears the pending older row and resumes following on activation.
+        // A newer focus on the newest row replaces the queued older row; it is read from its start, not followed.
         XCTAssertEqual(
-            state.requestFocus(latestTarget, latestMessageID: "120", isSceneActive: false, followsCarPlayVoice: false),
+            state.requestFocus(latestTarget, isSceneActive: false, followsCarPlayVoice: false),
             .none
         )
-        XCTAssertNil(state.pendingOlderFocus)
-        XCTAssertTrue(state.isFollowing)
-        XCTAssertEqual(state.scenePhaseChanged(isActive: true, followsCarPlayVoice: false), .followLatest)
+        XCTAssertEqual(state.pendingOlderFocus, latestTarget)
+        XCTAssertFalse(state.isFollowing)
+        XCTAssertEqual(
+            state.scenePhaseChanged(isActive: true, followsCarPlayVoice: false),
+            .scrollToOlder(latestTarget)
+        )
+        XCTAssertTrue(state.beginOlderFocusPass(for: latestTarget))
+        state.finishOlderFocus(for: latestTarget)
+        XCTAssertFalse(state.isFollowing)
 
         // Clearing focus (nil, e.g. proactive refresh) also drops any queued older target.
         XCTAssertEqual(
-            state.requestFocus(secondOlder, latestMessageID: "120", isSceneActive: false, followsCarPlayVoice: false),
+            state.requestFocus(secondOlder, isSceneActive: false, followsCarPlayVoice: false),
             .none
         )
         XCTAssertEqual(
-            state.requestFocus(nil, latestMessageID: "120", isSceneActive: false, followsCarPlayVoice: false),
+            state.requestFocus(nil, isSceneActive: false, followsCarPlayVoice: false),
             .none
         )
         XCTAssertNil(state.pendingOlderFocus)
@@ -376,7 +382,7 @@ final class ChatFollowStateTests: XCTestCase {
         // Manual touch/drag cancels in-flight older focus, blocks its stale task, and never replays after backgrounding.
         var manualState = ChatFollowState()
         XCTAssertEqual(
-            manualState.requestFocus(olderTarget, latestMessageID: "120", isSceneActive: true, followsCarPlayVoice: false),
+            manualState.requestFocus(olderTarget, isSceneActive: true, followsCarPlayVoice: false),
             .scrollToOlder(olderTarget)
         )
         manualState.scrollPhaseChanged(.tracking)
@@ -388,7 +394,7 @@ final class ChatFollowStateTests: XCTestCase {
 
         // Prepending earlier history cancels pending/in-flight older focus.
         var prependState = ChatFollowState()
-        _ = prependState.requestFocus(olderTarget, latestMessageID: "120", isSceneActive: true, followsCarPlayVoice: false)
+        _ = prependState.requestFocus(olderTarget, isSceneActive: true, followsCarPlayVoice: false)
         prependState.olderMessagesPrepended()
         XCTAssertNil(prependState.pendingOlderFocus)
         XCTAssertFalse(prependState.beginOlderFocusPass(for: olderTarget))
@@ -397,7 +403,7 @@ final class ChatFollowStateTests: XCTestCase {
 
         // CarPlay voice ownership cancels scheduled/deferred older focus and never replays after CarPlay ends.
         var carPlayState = ChatFollowState()
-        _ = carPlayState.requestFocus(olderTarget, latestMessageID: "120", isSceneActive: true, followsCarPlayVoice: false)
+        _ = carPlayState.requestFocus(olderTarget, isSceneActive: true, followsCarPlayVoice: false)
         XCTAssertEqual(
             carPlayState.carPlayVoiceChanged(isActive: true, isSceneActive: true, isEnabled: true),
             .followLatest
@@ -405,7 +411,7 @@ final class ChatFollowStateTests: XCTestCase {
         XCTAssertNil(carPlayState.pendingOlderFocus)
         XCTAssertFalse(carPlayState.beginOlderFocusPass(for: olderTarget))
         XCTAssertEqual(
-            carPlayState.requestFocus(olderTarget, latestMessageID: "120", isSceneActive: true, followsCarPlayVoice: true),
+            carPlayState.requestFocus(olderTarget, isSceneActive: true, followsCarPlayVoice: true),
             .none
         )
         XCTAssertEqual(
@@ -416,12 +422,63 @@ final class ChatFollowStateTests: XCTestCase {
         XCTAssertEqual(carPlayState.scenePhaseChanged(isActive: true, followsCarPlayVoice: false), .followLatest)
     }
 
+    func testTargetedNewestReplyIsReadFromItsStartAndOnlyBottomActionsResumeFollowing() {
+        var state = ChatFollowState()
+        let target = ChatFollowState.FocusTarget(revision: 1, messageID: "120")
+        let pinned = ChatFollowState.Viewport(offset: 300, top: 0, bottom: 300)
+        XCTAssertTrue(state.isFollowing)
+
+        // The newest reply is a tall page: it is targeted like any other row, never followed to the bottom.
+        XCTAssertEqual(
+            state.requestFocus(target, isSceneActive: true, followsCarPlayVoice: false),
+            .scrollToOlder(target)
+        )
+        XCTAssertTrue(state.beginOlderFocusPass(for: target))
+        let grown = ChatFollowState.Viewport(offset: 300, top: 0, bottom: 2300)
+        let atStart = ChatFollowState.Viewport(offset: 120, top: 0, bottom: 2300)
+        XCTAssertFalse(state.viewportChanged(from: pinned, to: grown))
+        XCTAssertFalse(state.viewportChanged(from: grown, to: atStart))
+        XCTAssertTrue(state.beginOlderFocusPass(for: target))
+        state.finishOlderFocus(for: target)
+
+        // The page keeps changing and a reply streams in below: the reader's place does not move.
+        let growing = ChatFollowState.Viewport(offset: 120, top: 0, bottom: 2900)
+        XCTAssertFalse(state.viewportChanged(from: atStart, to: growing))
+        XCTAssertFalse(state.messageArrived())
+        XCTAssertFalse(state.isFollowing)
+        XCTAssertTrue(state.shouldShowJumpToLatest)
+
+        // Jump to latest still goes to the bottom, and so does scrolling there by hand.
+        var jumped = state
+        jumped.jumpedToLatest()
+        XCTAssertTrue(jumped.isFollowing)
+
+        var scrolled = state
+        scrolled.scrollPhaseChanged(.dragging)
+        let end = ChatFollowState.Viewport(offset: 2900, top: 0, bottom: 2900)
+        _ = scrolled.viewportChanged(from: growing, to: end)
+        XCTAssertTrue(scrolled.isFollowing)
+        XCTAssertFalse(scrolled.shouldShowJumpToLatest)
+    }
+
+    func testTargetedShortNewestReplyAtTheBottomShowsNoJumpArrow() {
+        var state = ChatFollowState()
+        let target = ChatFollowState.FocusTarget(revision: 1, messageID: "120")
+        XCTAssertEqual(
+            state.requestFocus(target, isSceneActive: true, followsCarPlayVoice: false),
+            .scrollToOlder(target)
+        )
+        // Scrolling the row's top to the top edge clamps at the bottom, because nothing follows the reply.
+        _ = state.viewportChanged(from: latest, to: latest)
+        XCTAssertFalse(state.shouldShowJumpToLatest)
+    }
+
     func testManualNavigationBetweenFocusPassesIsNeverScrolledAwayAndTheTargetIsNotReArmed() {
         var state = ChatFollowState()
         let target = ChatFollowState.FocusTarget(revision: 1, messageID: "10")
 
         XCTAssertEqual(
-            state.requestFocus(target, latestMessageID: "120", isSceneActive: true, followsCarPlayVoice: false),
+            state.requestFocus(target, isSceneActive: true, followsCarPlayVoice: false),
             .scrollToOlder(target)
         )
         // Pass 0 lands on the start of the (tall) target, then Dan scrolls on before the settling pass.
@@ -445,7 +502,7 @@ final class ChatFollowStateTests: XCTestCase {
 
         // The reply is on an older page that has just been loaded: focus is requested for the new transcript.
         XCTAssertEqual(
-            state.requestFocus(target, latestMessageID: "120", isSceneActive: true, followsCarPlayVoice: false),
+            state.requestFocus(target, isSceneActive: true, followsCarPlayVoice: false),
             .scrollToOlder(target)
         )
         XCTAssertTrue(state.beginOlderFocusPass(for: target))

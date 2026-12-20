@@ -100,12 +100,17 @@ public enum GeneratedHTMLAppDocument {
 /// The web view's frame is also the page's viewport, so a page sized by `100vh` answers every resize with a taller
 /// report. Reports that keep arriving right after a resize are therefore followed only for a few steps; the rest wait
 /// until the page is quiet (a transition that is still animating ends with its true height). A page that grows again
-/// in answer to that settled resize depends on its viewport, so it keeps its current height from then on and the
-/// part below it stays reachable through Expand instead of growing for ever.
+/// in answer to a settled resize, twice in a row, depends on its viewport, so it keeps its current height and the
+/// part below it stays reachable through Expand instead of growing for ever. One growth after a quiet moment (a late
+/// image, a chart, an animation) is ordinary content and never counts, and a real change of width lets a held page
+/// follow its content again.
 public struct GeneratedHTMLInlineSizer: Equatable, Sendable {
     /// A report this soon after the last applied change counts as the page reacting to it.
     public static let settleInterval = 0.3
     public static let maximumChainedSteps = 4
+    /// Settled resizes that must each be answered with more growth before a page is held at its height.
+    public static let loopCyclesBeforeHolding = 2
+    private static let widthTolerance = 0.5
 
     public private(set) var height: Double?
     public private(set) var isViewportDependent = false
@@ -113,6 +118,8 @@ public struct GeneratedHTMLInlineSizer: Equatable, Sendable {
     private var chainedSteps = 0
     private var pending: Double?
     private var appliedFromPending = false
+    private var loopCycles = 0
+    private var width: Double?
 
     public init() {}
 
@@ -138,13 +145,25 @@ public struct GeneratedHTMLInlineSizer: Equatable, Sendable {
         guard let appliedAt, time - appliedAt < Self.settleInterval else {
             appliedFromPending = false
             chainedSteps = 0
+            loopCycles = 0
             return apply(target, at: time)
         }
         if appliedFromPending {
-            // The page answered a resize made after it had gone quiet, so its height follows its viewport.
-            isViewportDependent = true
-            pending = nil
-            return false
+            appliedFromPending = false
+            chainedSteps = 0
+            // Only more growth in answer to a resize made after the page had gone quiet is evidence that its height
+            // follows its viewport; a shrink, or a settled burst of late content, starts over.
+            if target > (height ?? 0) {
+                loopCycles += 1
+                if loopCycles >= Self.loopCyclesBeforeHolding {
+                    isViewportDependent = true
+                    pending = nil
+                    return false
+                }
+            } else {
+                loopCycles = 0
+            }
+            return apply(target, at: time)
         }
         chainedSteps += 1
         if chainedSteps <= Self.maximumChainedSteps { return apply(target, at: time) }
@@ -165,10 +184,33 @@ public struct GeneratedHTMLInlineSizer: Equatable, Sendable {
     /// A different page (or a reload) is not the page that was found to depend on its viewport; the last height is
     /// kept until the new page reports, so the row does not jump.
     public mutating func newPage() {
+        clearLoopState()
+    }
+
+    /// The width of the frame the page is shown in. A real change (a rotation, a split view) is a new layout, so a
+    /// page held at its height gets another chance and its next report is applied at once. The first width and
+    /// sub-point differences change nothing. Returns whether a held or waiting page was released; the caller then applies\n    /// the page's latest report, since a page only reports when its height changes.
+    @discardableResult
+    public mutating func viewportWidthChanged(_ newWidth: Double) -> Bool {
+        guard newWidth.isFinite, newWidth > 0 else { return false }
+        guard let width else {
+            self.width = newWidth
+            return false
+        }
+        guard abs(newWidth - width) >= Self.widthTolerance else { return false }
+        self.width = newWidth
+        let released = isViewportDependent || pending != nil
+        clearLoopState()
+        return released
+    }
+
+    private mutating func clearLoopState() {
         isViewportDependent = false
         chainedSteps = 0
+        loopCycles = 0
         pending = nil
         appliedFromPending = false
+        appliedAt = nil
     }
 
     private mutating func apply(_ target: Double, at time: Double) -> Bool {

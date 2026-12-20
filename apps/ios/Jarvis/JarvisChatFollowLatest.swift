@@ -78,7 +78,6 @@ struct JarvisChatFollowLatest: ViewModifier {
     var isEnabled = true
     var windowIsExpanded = false
     var focusRequest: JarvisChatFocusRequest?
-    var latestMessageID: String?
     var prependAnchor: JarvisChatPrependAnchor?
     var followsCarPlayVoice = false
     /// Type-erased page header attached directly to the transcript `ScrollView` so iOS 26's
@@ -105,10 +104,7 @@ struct JarvisChatFollowLatest: ViewModifier {
                 }
             }
             .scrollPosition($position)
-            .defaultScrollAnchor(
-                isEnabled && (focusRequest == nil || focusRequest?.messageID == latestMessageID) ? .bottom : nil,
-                for: .initialOffset
-            )
+            .defaultScrollAnchor(isEnabled && focusRequest == nil ? .bottom : nil, for: .initialOffset)
             .onScrollPhaseChange { _, new in
                 let phase = ChatFollowState.Phase(new)
                 if phase == .tracking || phase == .dragging {
@@ -259,7 +255,6 @@ struct JarvisChatFollowLatest: ViewModifier {
         let target = request.map { ChatFollowState.FocusTarget(revision: $0.revision, messageID: $0.messageID) }
         switch follow.requestFocus(
             target,
-            latestMessageID: latestMessageID,
             isSceneActive: scenePhase == .active,
             isEnabled: isEnabled,
             followsCarPlayVoice: followsCarPlayVoice
