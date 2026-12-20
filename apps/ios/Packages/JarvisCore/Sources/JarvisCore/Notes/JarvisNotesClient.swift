@@ -602,7 +602,9 @@ public final class JarvisNotesClient: Sendable {
             throw JarvisNotesClientError.invalidResponse
         }
         // One note that does not fit the app's checks is left out; it does not hide the rest of the Inbox.
-        return JarvisInboxPage(items: Array(envelope.items.elements.filter(\.isValid).prefix(200)), truncated: envelope.truncated)
+        let valid = envelope.items.elements.filter(\.isValid)
+        // Items beyond the limit are cut here, and that is said the same way as a cut the server made.
+        return JarvisInboxPage(items: Array(valid.prefix(200)), truncated: envelope.truncated || valid.count > 200)
     }
 
     public func inboxItem(id: String) async throws -> JarvisInboxItemDetail {

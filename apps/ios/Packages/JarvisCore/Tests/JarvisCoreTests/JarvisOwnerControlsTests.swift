@@ -775,7 +775,7 @@ final class JarvisOwnerControlsTests: XCTestCase {
     }
 
     @MainActor
-    func testAPartialSaveKeepsTheRetryAndDraftWhenTheRereadFailsAndDropsTheRetryAfterADifferentRead() async throws {
+    func testAPartialSaveShowsReviewedWithoutATimeKeepsTheRetryAndDropsTheMatchingDraft() async throws {
         let server = OutreachServerDouble(rowsJSON: outreachRowsJSON)
         let model = JarvisOwnerControlsModel(client: JarvisOwnerControlsClient(client: try makeClient(server)))
         await model.loadOutreach()
@@ -788,13 +788,64 @@ final class JarvisOwnerControlsTests: XCTestCase {
         XCTAssertEqual(outcome, .partiallySaved)
         let shown = try XCTUnwrap(model.outreach.value?.first { $0.id == "m1" })
         XCTAssertTrue(model.hasUnconfirmedRating(shown), "the failed re-read must not hide the retry")
-        XCTAssertTrue(model.hasOutreachDraft("m1"), "the draft stays until the server confirms the rating")
+        XCTAssertEqual(shown.rating, "down")
+        XCTAssertEqual(shown.ratingNote, "too late")
+        XCTAssertNil(shown.ratedAt, "no time is made up while the server has not confirmed one")
+        XCTAssertFalse(model.hasOutreachDraft("m1"), "the saved note is on the message now, so the draft is not kept twice")
+        let posts = await server.requests.filter { $0.method.rawValue.uppercased() == "POST" }
+        XCTAssertEqual(posts.count, 1, "nothing is replayed")
 
         await server.setFailList(false)
         await server.rateElsewhere("m1", rating: "up", note: "windows")
         await model.loadOutreach()
         let later = try XCTUnwrap(model.outreach.value?.first { $0.id == "m1" })
         XCTAssertFalse(model.hasUnconfirmedRating(later), "a later read that differs says the saved state changed")
+        XCTAssertEqual(later.rating, "up")
+        XCTAssertTrue(model.unconfirmedRatings.isEmpty, "the pending marker does not come back")
+    }
+
+    @MainActor
+    func testADraftTypedWhileASaveRunsSurvivesAndADraftEqualToTheServersNoteGoesOnRead() async throws {
+        let server = OutreachServerDouble(rowsJSON: outreachRowsJSON)
+        let model = JarvisOwnerControlsModel(client: JarvisOwnerControlsClient(client: try makeClient(server)))
+        await model.loadOutreach()
+        model.setOutreachNote("first", for: "m2")
+        await server.holdNextRate()
+        let saving = Task { @MainActor in await model.rateOutreachWithDraft(self.unrated("m2"), up: true) }
+        await waitUntil { await server.rateIsHeld }
+        model.setOutreachNote("first, and more", for: "m2")
+        await server.releaseRate()
+        let outcome = await saving.value
+        XCTAssertEqual(outcome, .saved)
+        XCTAssertEqual(model.outreachNote(for: unrated("m2")), "first, and more", "an edit made during the save is kept")
+
+        model.setOutreachNote("from windows", for: "m1")
+        XCTAssertTrue(model.hasOutreachDraft("m1"))
+        await model.loadOutreach()
+        XCTAssertFalse(model.hasOutreachDraft("m1"), "the draft matches the server's note, so it is dropped")
+    }
+
+    @MainActor
+    func testAFailedNextTapKeepsTheRetryAndADiscardNeedsNoRating() async throws {
+        let server = OutreachServerDouble(rowsJSON: outreachRowsJSON)
+        let model = JarvisOwnerControlsModel(client: JarvisOwnerControlsClient(client: try makeClient(server)))
+        await model.loadOutreach()
+        let original = try XCTUnwrap(model.outreach.value?.first { $0.id == "m1" })
+        await server.setLinkedFailure(true)
+        let first = await model.rateOutreach(original, up: false, note: "mine")
+        XCTAssertEqual(first, .partiallySaved)
+
+        await server.setLinkedFailure(false)
+        await server.setFailRatings(true)
+        let shown = try XCTUnwrap(model.outreach.value?.first { $0.id == "m1" })
+        let second = await model.rateOutreach(shown, up: true, note: nil)
+        guard case .failed = second else { return XCTFail("expected a failure, got \(second)") }
+        XCTAssertEqual(model.unconfirmedRatings["m1"], .init(up: false, note: "mine"), "the first save is still waiting for its retry")
+
+        model.setOutreachNote("never rated", for: "m2")
+        XCTAssertTrue(model.hasOutreachDraft("m2"))
+        model.discardOutreachNote(for: "m2")
+        XCTAssertFalse(model.hasOutreachDraft("m2"), "a discard works on a message that was never rated")
     }
 
     func testAnIdenticalFindingThumbIsSkippedOnlyWhenTheLastSaveDidNotFail() {

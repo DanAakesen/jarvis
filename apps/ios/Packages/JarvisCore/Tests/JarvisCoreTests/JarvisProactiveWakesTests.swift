@@ -262,6 +262,53 @@ final class JarvisProactiveWakesTests: XCTestCase {
         XCTAssertNil(patch?.newsFeedItems)
     }
 
+    func testFeedSpellingsOfOneAddressShareAPriorityAndRepeatsCollapseInTheRankedPatch() throws {
+        let plain = "https://a.example.com/feed"
+        let spelled = "HTTPS://A.Example.com/feed#top"
+        let root = "https://b.example.com"
+        let rootSlash = "https://b.example.com/"
+        func ranked(_ feeds: [JarvisNewsFeedItem]) -> JarvisProactiveConfig {
+            JarvisProactiveConfig(
+                paused: false, monthlyBudgetDkk: 50, backgroundTurnsPerDay: 12,
+                sources: [], newsFeeds: feeds.map(\.url), newsFeedItems: feeds,
+                brainInstructions: nil, revision: String(repeating: "1", count: 64)
+            )
+        }
+        XCTAssertEqual(JarvisProactiveSettingsDraft.feedKey(spelled), JarvisProactiveSettingsDraft.feedKey(plain))
+        XCTAssertEqual(JarvisProactiveSettingsDraft.feedKey(root), JarvisProactiveSettingsDraft.feedKey(rootSlash))
+
+        let server = ranked([.init(url: plain, priority: .high), .init(url: root, priority: .critical)])
+        var draft = JarvisProactiveSettingsDraft(server)
+        XCTAssertEqual(draft.feedPriority(for: spelled), .high, "another spelling reads the same priority")
+        XCTAssertEqual(draft.feedPriority(for: rootSlash), .critical)
+        XCTAssertEqual(draft.patch(from: server)?.isEmpty, true, "nothing was edited")
+
+        draft.addFeed(spelled)
+        draft.setFeedPriority(.critical, for: spelled)
+        let patch = try XCTUnwrap(draft.patch(from: server))
+        XCTAssertEqual(
+            patch.newsFeedItems?.map(\.url), [plain, root],
+            "the repeat is left out, the first spelling is kept, and the others keep their rank"
+        )
+        XCTAssertEqual(patch.newsFeedItems?.map(\.priority), [.critical, .critical])
+
+        draft.removeFeed(at: 2)
+        XCTAssertEqual(draft.feedPriority(for: plain), .critical, "the address is still listed, so its priority stays")
+        draft.removeFeed(at: 0)
+        XCTAssertEqual(draft.feedPriority(for: plain), .normal, "the last spelling went, so the priority went with it")
+    }
+
+    func testAServerListThatRepeatsAnAddressIsNotReadAsAnEdit() throws {
+        let a = "https://a.example.com/feed"
+        let server = JarvisProactiveConfig(
+            paused: false, monthlyBudgetDkk: 50, backgroundTurnsPerDay: 12,
+            sources: [], newsFeeds: [a, a], newsFeedItems: [.init(url: a, priority: .high), .init(url: a, priority: .high)],
+            brainInstructions: nil, revision: String(repeating: "1", count: 64)
+        )
+        let draft = JarvisProactiveSettingsDraft(server)
+        XCTAssertEqual(draft.patch(from: server)?.isEmpty, true)
+    }
+
     @MainActor
     func testRateLimitedManualCheckIsReportedAsLimitNotAsFailure() async {
         let model = JarvisProactiveSettingsModel(checkNow: { throw JarvisClientError.rateLimited(retryAfter: nil) })

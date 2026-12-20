@@ -697,15 +697,17 @@ struct JarvisOutreachRow: View {
                 .font(JarvisFont.font(size: 12))
                 .foregroundStyle(problem != nil ? design.palette.critical : design.palette.inkMuted)
                 .monospacedDigit()
-            if canSaveNote {
+            if owner?.hasOutreachDraft(record.id) == true {
                 HStack(spacing: theme.spacing.small) {
-                    Button(saving ? "Saving" : "Save note") { rate(up: record.rating == "up") }
-                        .buttonStyle(JarvisDesignButtonStyle(.primary, isSmall: true))
-                        .disabled(saving || problem != nil)
-                        .accessibilityIdentifier("proactive.outreach.\(record.id).send")
+                    if canSaveNote {
+                        Button(saving ? "Saving" : "Save note") { rate(up: record.rating == "up") }
+                            .buttonStyle(JarvisDesignButtonStyle(.primary, isSmall: true))
+                            .disabled(saving || problem != nil)
+                            .accessibilityIdentifier("proactive.outreach.\(record.id).send")
+                    }
                     Button("Discard") { owner?.discardOutreachNote(for: record.id) }
                         .buttonStyle(JarvisDesignButtonStyle(.ghost, isSmall: true))
-                        .disabled(saving)
+                        .accessibilityIdentifier("proactive.outreach.\(record.id).discard")
                     Spacer(minLength: 0)
                 }
             }

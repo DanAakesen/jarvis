@@ -171,6 +171,25 @@ final class JarvisClientTransportTests: XCTestCase {
         XCTAssertFalse(requests.contains { $0.url.query?.contains("includeClosed") == true }, "closed notes are asked for only when wanted")
     }
 
+    func testInboxPageKeepsTheServersCutFlagAndSaysItsOwnCut() async throws {
+        let valid: [String: Any] = ["id": "11111111", "path": "Inbox/Ok.md", "title": "Ok", "excerpt": "", "closed": false]
+        let bad: [String: Any] = ["id": "not-hex", "path": "Inbox/Bad.md", "title": "Bad", "excerpt": "", "closed": false]
+        let many: [[String: Any]] = (0..<201).map { (index: Int) -> [String: Any] in
+            ["id": String(format: "%08x", index), "path": "Inbox/N\(index).md", "title": "N\(index)", "excerpt": "", "closed": false]
+        }
+        let transport = FakeHTTPTransport([
+            .response(jsonResponse(status: 200, body: ["items": [valid, bad], "truncated": true])),
+            .response(jsonResponse(status: 200, body: ["items": many, "truncated": false])),
+        ])
+        let notes = JarvisNotesClient(client: try makeClient(transport: transport))
+        let cut = try await notes.inboxPage()
+        XCTAssertEqual(cut.items.map(\.id), ["11111111"], "the malformed note is left out")
+        XCTAssertTrue(cut.truncated, "a malformed note does not hide the server's cut")
+        let over = try await notes.inboxPage()
+        XCTAssertEqual(over.items.count, 200)
+        XCTAssertTrue(over.truncated, "notes dropped by the app's own limit are said as a cut")
+    }
+
     func testInboxClosedReadAsksForClosedNotesAndKeepsTheirClosedFlag() async throws {
         let body: [String: Any] = [
             "items": [

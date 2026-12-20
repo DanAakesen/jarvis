@@ -366,6 +366,7 @@ struct ContentView: View {
                         workspaceRuntime.resetSession()
                         proactiveSettingsModel.resetSession()
                         ownerControls.resetSession()
+                        pendingNotePath = nil
                         await voiceModel.end(returnToChat: false)
                         guard !Task.isCancelled else { return }
                         appliedSessionEpoch = sessionEpoch
@@ -857,7 +858,10 @@ struct ContentView: View {
     }
 
     private func prepareNavigation(to destination: JarvisDestination, from previous: JarvisDestination) {
-        if previous == .notes && destination != .notes { notesSelectedTab = .notes }
+        if previous == .notes && destination != .notes {
+            notesSelectedTab = .notes
+            pendingNotePath = nil
+        }
         if previous == .proactive && destination != .proactive { proactiveSelectedTab = .log }
         if destination == .voice {
             // Content Jarvis presented while a session was minimised carries over into the panel; a new session

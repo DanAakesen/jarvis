@@ -659,7 +659,7 @@ public struct JarvisProactiveSettingsDraft: Equatable, Sendable {
         feedsText = settings.newsFeeds.joined(separator: "\n")
         ranksFeeds = settings.newsFeedItems != nil
         feedPriorities = Dictionary(
-            (settings.newsFeedItems ?? []).filter { $0.priority != .normal }.map { ($0.url, $0.priority) },
+            (settings.newsFeedItems ?? []).filter { $0.priority != .normal }.map { (Self.feedKey($0.url), $0.priority) },
             uniquingKeysWith: { first, _ in first }
         )
         brainInstructions = settings.brainInstructions
@@ -691,11 +691,24 @@ public struct JarvisProactiveSettingsDraft: Equatable, Sendable {
             .filter { !$0.isEmpty }
     }
 
-    public func feedPriority(for feed: String) -> JarvisSourcePriority { feedPriorities[feed] ?? .normal }
+    /// The address the backend treats as the feed's identity: lower-case scheme and host, no fragment, an empty path as
+    /// `/`. Two spellings of one address share one priority, as they do on the server.
+    public static func feedKey(_ value: String) -> String {
+        guard var components = URLComponents(string: value) else { return value }
+        components.scheme = components.scheme?.lowercased()
+        components.host = components.host?.lowercased()
+        components.fragment = nil
+        if components.path.isEmpty { components.path = "/" }
+        return components.string ?? value
+    }
+
+    /// Priorities are stored by `feedKey`, so look them up and change them through these two functions.
+    public func feedPriority(for feed: String) -> JarvisSourcePriority { feedPriorities[Self.feedKey(feed)] ?? .normal }
 
     public mutating func setFeedPriority(_ priority: JarvisSourcePriority, for feed: String) {
         guard ranksFeeds else { return }
-        if priority == .normal { feedPriorities[feed] = nil } else { feedPriorities[feed] = priority }
+        let key = Self.feedKey(feed)
+        if priority == .normal { feedPriorities[key] = nil } else { feedPriorities[key] = priority }
     }
 
     public mutating func addFeed(_ feed: String) {
@@ -707,7 +720,8 @@ public struct JarvisProactiveSettingsDraft: Equatable, Sendable {
         guard current.indices.contains(index) else { return }
         let removed = current.remove(at: index)
         feedsText = current.joined(separator: "\n")
-        if !current.contains(removed) { feedPriorities[removed] = nil }
+        let key = Self.feedKey(removed)
+        if !current.contains(where: { Self.feedKey($0) == key }) { feedPriorities[key] = nil }
     }
 
     /// Adopts another draft's feed list and priorities; priorities are kept only where this server ranks feeds.
@@ -716,9 +730,21 @@ public struct JarvisProactiveSettingsDraft: Equatable, Sendable {
         feedPriorities = ranksFeeds ? other.feedPriorities : [:]
     }
 
-    /// Every feed with its priority, in order.
+    /// Every feed with its priority, in order, each address once: the server refuses a ranked list that names one
+    /// address twice, and a repeated address has one priority.
     var feedItems: [JarvisNewsFeedItem] {
-        feeds.map { JarvisNewsFeedItem(url: $0, priority: feedPriority(for: $0)) }
+        var seen = Set<String>()
+        return feeds.filter { seen.insert(Self.feedKey($0)).inserted }
+            .map { JarvisNewsFeedItem(url: $0, priority: feedPriority(for: $0)) }
+    }
+
+    /// Whether the feed list as typed differs from the server's, comparing addresses the way the server does so a
+    /// repeated or differently spelled address on the server does not read as an edit.
+    private func feedsDiffer(from settings: JarvisProactiveConfig) -> Bool {
+        let mine = feeds.map { ($0, feedPriority(for: $0)) }
+        let theirs = (settings.newsFeedItems ?? []).map { ($0.url, $0.priority) }
+        guard mine.count == theirs.count else { return true }
+        return zip(mine, theirs).contains { Self.feedKey($0.0) != Self.feedKey($1.0) || $0.1 != $1.1 }
     }
 
     static func isValidFeed(_ value: String) -> Bool {
@@ -772,7 +798,7 @@ public struct JarvisProactiveSettingsDraft: Equatable, Sendable {
         if !changedCategories.isEmpty { patch.categories = changedCategories }
         if scope != settings.suggestionScope { patch.suggestionScope = scope }
         if ranksFeeds {
-            if feedItems != (settings.newsFeedItems ?? []) { patch.newsFeedItems = feedItems }
+            if feedsDiffer(from: settings) { patch.newsFeedItems = feedItems }
         } else if feeds != settings.newsFeeds {
             patch.newsFeeds = feeds
         }

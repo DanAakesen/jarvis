@@ -498,6 +498,16 @@ public struct JarvisOutreachRecord: Decodable, Equatable, Sendable, Identifiable
 
     public var isRated: Bool { rating == "up" || rating == "down" }
 
+    /// This message as the backend holds it after a save whose linked mirror failed. The rated time is not known, so it
+    /// is left empty instead of invented.
+    public func rated(up: Bool, note: String?) -> JarvisOutreachRecord {
+        JarvisOutreachRecord(
+            id: id, title: title, body: body, why: why, category: category, tier: tier, pushedAt: pushedAt,
+            createdAt: createdAt, rating: up ? "up" : "down", ratingNote: note, ratedAt: nil, itemId: itemId,
+            delivery: delivery
+        )
+    }
+
     /// A note the server accepts: at most 400 characters (counted as code points, as the server does) and no control or
     /// format characters, which are invisible. Pass the note as it will be sent.
     public static func noteProblem(_ note: String) -> NoteProblem? {
