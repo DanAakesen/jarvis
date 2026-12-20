@@ -15,6 +15,7 @@ final class JarvisWidgetSnapshotPublisher {
     private var healthClient: JarvisHealthClient?
     private var notesClient: JarvisNotesClient?
     private var calendarSource: JarvisBackendCalendarSource?
+    private var briefingClient: JarvisHomeBriefingClient?
     private var generation = UUID()
     private var refreshingGeneration: UUID?
 
@@ -27,6 +28,7 @@ final class JarvisWidgetSnapshotPublisher {
         healthClient = nil
         notesClient = nil
         calendarSource = nil
+        briefingClient = nil
         JarvisFactoryWidgetActions.handler = nil
         _ = JarvisFactoryWidgetActions.queue?.drain()
         JarvisFactoryWidgetActions.queue = nil
@@ -41,6 +43,7 @@ final class JarvisWidgetSnapshotPublisher {
         healthClient = JarvisHealthClient(client: client)
         notesClient = JarvisNotesClient(client: client)
         calendarSource = JarvisBackendCalendarSource(client: client)
+        briefingClient = JarvisHomeBriefingClient(client: client)
         JarvisFactoryWidgetActions.queue = store.map { JarvisFactoryWidgetActionQueue(directory: $0.directory) }
         JarvisFactoryWidgetActions.handler = { [weak self] action, id in
             guard let self else { throw JarvisFactoryWidgetActions.Failure.unavailable }
@@ -72,9 +75,12 @@ final class JarvisWidgetSnapshotPublisher {
         async let factory = loadFactory(now: now, language: .default)
         async let notes = loadNotes(now: now)
         async let agenda = loadAgenda(now: now)
+        let previousBriefing = snapshot.homeBriefing.value
+        async let briefing = loadHomeBriefing(now: now, previous: previousBriefing)
         let (gymResult, factoryResult, notesResult) = await (gym, factory, notes)
         apply(await composition, to: &snapshot.composition)
         apply(await agenda, to: &snapshot.agenda)
+        apply(await briefing, to: &snapshot.homeBriefing)
         apply(gymResult, to: &snapshot.gym)
         apply(factoryResult, to: &snapshot.factory)
         apply(notesResult, to: &snapshot.notes)
@@ -199,6 +205,18 @@ final class JarvisWidgetSnapshotPublisher {
             // The calendars only give the entries their colour; a failure leaves them uncoloured.
             let calendars = (try? await calendarSource.calendars())?.calendars ?? []
             return .success(JarvisWidgetBuilder.agenda(now: now, calendar: calendar, entries: entries, calendars: calendars))
+        } catch {
+            return .failure(error)
+        }
+    }
+
+    /// The one authoritative `GET /home/briefing` read, kept as the Lock Screen glance. It never asks for a new briefing.
+    private func loadHomeBriefing(
+        now: Date, previous: JarvisHomeBriefingWidgetData?
+    ) async -> Result<JarvisHomeBriefingWidgetData, Error> {
+        guard let briefingClient else { return .failure(JarvisTodayDataError.unavailable) }
+        do {
+            return .success(JarvisHomeBriefingWidgetData.adopting(try await briefingClient.read(), previous: previous, now: now))
         } catch {
             return .failure(error)
         }

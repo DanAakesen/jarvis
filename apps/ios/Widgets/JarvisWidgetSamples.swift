@@ -94,12 +94,26 @@ enum JarvisWidgetSamples {
         ])
     }
 
+    /// The Home briefing as the widget keeps it: two messages in server order, the second expiring later.
+    static var homeBriefing: JarvisHomeBriefingWidgetData {
+        JarvisHomeBriefingWidgetData(
+            generatedAt: now, state: .ready, serverGeneratedAt: now,
+            entries: [
+                .init(id: "b1", revision: "r1", headline: "Your afternoon moves: board prep is at 16:30",
+                      highlights: ["Board prep at 16:30", "Leave by 14:20"], expiresAt: now.addingTimeInterval(2 * 3_600)),
+                .init(id: "b2", revision: "r1", headline: "Two approvals wait for you",
+                      highlights: ["Merge release PR", "Dependency update"], expiresAt: now.addingTimeInterval(6 * 3_600)),
+            ]
+        )
+    }
+
     static func entry(
         gym: JarvisWidgetViewState<JarvisGymWidgetData>? = nil,
         factory: JarvisWidgetViewState<JarvisFactoryWidgetData>? = nil,
         notes: JarvisWidgetViewState<JarvisNotesWidgetData>? = nil,
         home: JarvisWidgetViewState<JarvisHomeWidgetData>? = nil,
         agenda: JarvisWidgetViewState<JarvisAgendaWidgetData>? = nil,
+        briefing: JarvisWidgetViewState<JarvisHomeBriefingWidgetData>? = nil,
         language: JarvisAppLanguage = .en
     ) -> JarvisWidgetEntry {
         var entry = JarvisWidgetEntry(
@@ -110,6 +124,7 @@ enum JarvisWidgetSamples {
             home: home ?? .content(Self.home, isStale: false)
         )
         entry.agenda = agenda ?? .content(Self.agenda, isStale: false)
+        entry.briefing = briefing ?? .content(Self.homeBriefing, isStale: false)
         // A populated gallery illustration; missing readings in real snapshots stay missing.
         switch entry.gym {
         case .loading: entry.composition = .loading

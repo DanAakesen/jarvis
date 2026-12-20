@@ -147,3 +147,7 @@ Start dictation and Voice on the first press, recover the route when it drops, a
 ## Windows app
 
 The Windows desktop and floating widget share one ongoing conversation with iPhone. The widget offers quick Chat, Notes and Tasks. The desktop exposes the wider owner experience, including Settings, Activity, inline results and an isolated tabbed browser. Proactive activity belongs in Chat and Settings.
+
+## iPhone Lock Screen
+
+The Up next Lock Screen widget (rectangular and inline) is the Home briefing in a few words: the same current message the Windows Home briefing shows first, taken from the one server briefing (`GET /home/briefing`) in the server's order. A glance never shows a dismissed, expired or other account's message, and when the app cannot confirm it is current the widget says to open Jarvis. A tap opens the full matching message on iPhone, says so when it was updated since, and says plainly when it is no longer current. The widget never asks for a new briefing.
