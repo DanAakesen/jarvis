@@ -31,3 +31,11 @@ export const voiceInputTextReceiptSchema = z.discriminatedUnion('status', [
     reason: z.enum(voiceInputTextRejectionReasons),
   }),
 ]);
+
+export const voiceReplyUnavailableReasons = Object.freeze(['timeout', 'ambiguous']);
+// Session-local terminal state of an accepted typed turn: saved, but no reply will come for it.
+export const voiceReplyUnavailableSchema = z.strictObject({
+  type: z.literal('jarvis.voice.reply.unavailable'),
+  messageId: z.string().min(1),
+  reason: z.enum(voiceReplyUnavailableReasons),
+});

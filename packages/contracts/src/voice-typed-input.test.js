@@ -36,4 +36,12 @@ test('Voice typed input wire examples', () => {
   assert.equal(contracts.voiceInputTextReceiptSchema.safeParse({
     type: 'jarvis.voice.input_text.receipt', clientMessageId, status: 'accepted',
   }).success, false);
+  for (const reason of contracts.voiceReplyUnavailableReasons) {
+    contracts.voiceReplyUnavailableSchema.parse({ type: 'jarvis.voice.reply.unavailable', messageId: '12', reason });
+  }
+  for (const change of [{ reason: 'busy' }, { messageId: '' }, { clientMessageId }, { messageId: undefined }]) {
+    assert.equal(contracts.voiceReplyUnavailableSchema.safeParse({
+      type: 'jarvis.voice.reply.unavailable', messageId: '12', reason: 'timeout', ...change,
+    }).success, false);
+  }
 });

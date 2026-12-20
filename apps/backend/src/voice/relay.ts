@@ -115,6 +115,10 @@ interface InputGroup {
   locked: boolean;
   /** Typed in a Windows Voice session: finalized and persisted at acceptance, never sent to transcription. */
   readonly typed?: boolean;
+  /** Canonical stored id once the accepted receipt has gone out; the unavailable signal needs it. */
+  receiptMessageId?: string;
+  /** Final abandonment of this typed turn: set once, sent once, and only after the accepted receipt. */
+  replyUnavailable?: { reason: 'timeout' | 'ambiguous'; sent: boolean };
   persisted?: ConversationMessage;
   persistence?: Promise<ConversationMessage>;
   answered?: boolean;
@@ -902,8 +906,20 @@ function registerVoiceRoute(
       return true;
     };
 
+    /** Tells the client, once and after the accepted receipt, that a saved typed turn will get no reply. */
+    const flushReplyUnavailable = (group: InputGroup): void => {
+      const pending = group.replyUnavailable;
+      if (!pending || pending.sent || group.receiptMessageId === undefined) return;
+      pending.sent = true;
+      sendClient({
+        type: 'jarvis.voice.reply.unavailable',
+        messageId: group.receiptMessageId,
+        reason: pending.reason,
+      });
+    };
+
     /** The create that answers this turn is gone for good: the turn stops blocking Send and no reply is invented for it. */
-    const releaseFlightOwner = (flight: CreateFlight): void => {
+    const releaseFlightOwner = (flight: CreateFlight, reason: 'timeout' | 'ambiguous' = 'timeout'): void => {
       const owner = flight.owner;
       if (!owner) return;
       owner.claimed = false;
@@ -911,6 +927,11 @@ function registerVoiceRoute(
       const index = unansweredInputQueue.indexOf(owner);
       if (index >= 0) unansweredInputQueue.splice(index, 1);
       log.warn({ channel: 'voice', language }, 'voice.response_create_released');
+      // A create Dan's own input superseded is not an abandonment, and a turn already answered never is.
+      if (owner.typed && !flight.stale && !owner.answered && !owner.replyUnavailable) {
+        owner.replyUnavailable = { reason, sent: false };
+        flushReplyUnavailable(owner);
+      }
     };
 
     // At most one response.create is outstanding: the provider rejects a second one, and a response created for an
@@ -1965,6 +1986,8 @@ function registerVoiceRoute(
           status: 'accepted',
           messageId: message.id,
         });
+        group.receiptMessageId = message.id;
+        flushReplyUnavailable(group);
       }, () => {
         closeSession(1011, 'Voice turn could not be saved');
       });
@@ -2703,7 +2726,7 @@ function registerVoiceRoute(
                 if (typedFlight.timer) clock.clearTimeout(typedFlight.timer);
                 rememberToken(abandonedCreateTokens, typedFlight.token);
                 typedFlight.onAbandon?.();
-                if (!typedFlight.stale) releaseFlightOwner(typedFlight);
+                if (!typedFlight.stale) releaseFlightOwner(typedFlight, 'ambiguous');
               }
               if (spoken) {
                 spoken.boundToResponse = true;
