@@ -238,7 +238,8 @@ public struct JarvisHomeBriefingClient: JarvisHomeBriefingReading {
         case olderServer
     }
 
-    private let client: JarvisClient
+    /// Visible inside the module so a Swift extension (Proactive status and settings) can send its own requests.
+    let client: JarvisClient
 
     public init(client: JarvisClient) { self.client = client }
 
