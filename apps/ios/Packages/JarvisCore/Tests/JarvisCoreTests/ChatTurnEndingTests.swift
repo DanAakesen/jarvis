@@ -863,7 +863,7 @@ final class ChatTurnObservationCoordinatorTests: XCTestCase {
         }
     }
 
-    func testALostSteerAnswerIsSettledOnlyByExactEvidenceInTheStoredConversation() throws {
+    func testALostSteerAnswerIsNeverSettledAsDeliveredByMatchingWordsAlone() throws {
         let text = "Make it Friday"
         func row(_ id: String, role: String, sessionID: String = "7", text: String, attachmentCount: Int = 0) -> [String: Any] {
             [
@@ -887,19 +887,26 @@ final class ChatTurnObservationCoordinatorTests: XCTestCase {
         }
         let running = row("10", role: "dan", text: "Book the table")
 
-        // It got through: only the answer was lost. Nothing is sent again.
-        XCTAssertEqual(try outcome([running, row("12", role: "dan", text: text)]), .stored(messageID: "12"))
-        XCTAssertEqual(try outcome([running, row("12", role: "dan", text: " Make it Friday \n")]), .stored(messageID: "12"))
-        // Nothing newer than the reply, in a history that reaches it: it was never stored.
-        XCTAssertEqual(try outcome([running]), .notStored)
-        // The same words from before are not evidence, whether this phone had loaded them or not.
-        XCTAssertEqual(try outcome([row("8", role: "dan", text: text), running], prior: []), .notStored)
-        XCTAssertEqual(try outcome([running, row("11", role: "dan", text: text)], prior: ["10", "11"]), .notStored)
-        // An intentional repeat is its own message: only the one that is new counts.
+        // The history has no identity of the Steer that was posted, so the same words are a possible delivery and never
+        // proof, whatever the phone sent: the text stays recoverable.
+        XCTAssertEqual(try outcome([running, row("12", role: "dan", text: text)]), .sameWordsFound)
+        XCTAssertEqual(try outcome([running, row("12", role: "dan", text: " Make it Friday \n")]), .sameWordsFound)
+        // The same words from another device while this phone's Steer was never stored look exactly like the case above,
+        // and so do two identical messages, one from each device.
+        XCTAssertEqual(
+            try outcome([running, row("12", role: "dan", text: text), row("13", role: "dan", text: text)]),
+            .sameWordsFound
+        )
+        // An intentional repeat after an earlier identical message that this phone already had: the new one is possible.
         XCTAssertEqual(
             try outcome([running, row("11", role: "dan", text: text), row("13", role: "dan", text: text)], prior: ["10", "11"]),
-            .stored(messageID: "13")
+            .sameWordsFound
         )
+        // Nothing newer than the reply, in a history that reaches it: it was never stored.
+        XCTAssertEqual(try outcome([running]), .notStored)
+        // The same words from before are not evidence at all, whether this phone had loaded them or not.
+        XCTAssertEqual(try outcome([row("8", role: "dan", text: text), running], prior: []), .notStored)
+        XCTAssertEqual(try outcome([running, row("11", role: "dan", text: text)], prior: ["10", "11"]), .notStored)
         // Other words, another conversation, Jarvis's own words or the same words with a file are someone else's.
         XCTAssertEqual(try outcome([running, row("12", role: "dan", text: "Make it Saturday")]), .notStored)
         XCTAssertEqual(try outcome([running, row("12", role: "dan", sessionID: "9", text: text)]), .notStored)
@@ -909,7 +916,7 @@ final class ChatTurnObservationCoordinatorTests: XCTestCase {
         XCTAssertEqual(try outcome([row("30", role: "dan", text: "Later")], prior: [], truncated: true), .unconfirmed)
         XCTAssertEqual(
             try outcome([row("30", role: "dan", text: "Later"), row("12", role: "dan", text: text)], prior: [], truncated: true),
-            .stored(messageID: "12")
+            .sameWordsFound
         )
         XCTAssertEqual(
             ChatSteerEvidencePolicy.outcome(
@@ -917,6 +924,21 @@ final class ChatTurnObservationCoordinatorTests: XCTestCase {
             ),
             .unconfirmed
         )
+    }
+
+    func testAPossibleOrUnconfirmedSteerNeverDiscardsTheTextAndAlwaysSaysWhereItWent() {
+        typealias Outcome = ChatSteerEvidencePolicy.Outcome
+        // Nothing stored: the failure itself is the notice.
+        XCTAssertNil(Outcome.notStored.copyKey(placement: .backInComposer))
+        XCTAssertNil(Outcome.notStored.copyKey(placement: .keptApart))
+        // Same words or no proof: a notice for both places, and neither says the text was sent.
+        XCTAssertEqual(Outcome.sameWordsFound.copyKey(placement: .backInComposer), .steerSameWords)
+        XCTAssertEqual(Outcome.sameWordsFound.copyKey(placement: .keptApart), .steerSameWordsApart)
+        XCTAssertEqual(Outcome.unconfirmed.copyKey(placement: .backInComposer), .steerUnconfirmed)
+        XCTAssertEqual(Outcome.unconfirmed.copyKey(placement: .keptApart), .steerUnconfirmedApart)
+        // The place follows the owner's composer, so a newer draft or file keeps the Steer apart.
+        let placement = ChatSteeringContinuationPolicy.failedFollowUpPlacement(composerText: "", hasPendingAttachments: true)
+        XCTAssertEqual(Outcome.sameWordsFound.copyKey(placement: placement), .steerSameWordsApart)
     }
 
     func testBothDelayedReplaysNeedTheSameTypedBusyConfirmationAndRetryOtherwiseWaitsForTheReplyToEnd() {

@@ -62,21 +62,37 @@ public enum ChatDraftAlreadySentPolicy {
     }
 }
 
-/// What the stored history says about a Steer whose answer never arrived. A steered message has an id but no turn, so
-/// the response is the only thing that names it, and once that is lost only the stored message itself can prove the
-/// Steer got through. The evidence is exact: Dan's own Chat message in this session, with exactly this trimmed text, that
-/// is newer than the reply that was running and was not in the transcript before the Steer was posted. A message with
-/// the same words from before, an intentional repeat that was stored earlier or another session never counts. This
-/// never sends, queues or retries anything.
+/// What the stored history says about a Steer whose answer never arrived. A steered message has an id but no turn, and
+/// neither the message nor the history carries the identity of the Steer that was posted, so once the response is lost
+/// the history can only show that something was stored, never whose it is. Matching words and timing prove nothing
+/// about the device: Dan's other device, or Dan himself repeating a correction on purpose, writes the same words. So a
+/// message with exactly this trimmed text, in this session, newer than the reply that was running and not in the
+/// transcript before the Steer was posted, is only a possible delivery. It never settles the Steer as delivered and
+/// never discards the text. Absence is still exact: a history that reaches back past the reply and holds no such message
+/// means nothing was stored. A message with the same words from before, an earlier intentional repeat or another session
+/// never counts. This never sends, queues or retries anything.
 public enum ChatSteerEvidencePolicy {
     public enum Outcome: Equatable, Sendable {
-        /// The Steer is stored, so only its answer was lost. Nothing is sent again.
-        case stored(messageID: String)
+        /// A message with these words is stored after the reply began. It may be this Steer, whose answer was lost, or the
+        /// same words from another device or a deliberate repeat; nothing in the history tells them apart. The text stays
+        /// recoverable with the owner, with a notice that says so, and is never sent again by itself.
+        case sameWordsFound
         /// The history reaches back past the running reply and holds no such message, so nothing was stored.
         case notStored
         /// The history could not be read, or does not reach far enough to prove either: the text stays with the owner and
         /// is never sent again by itself.
         case unconfirmed
+
+        /// The notice for text that went back to its owner. Nil when the failure itself is the notice.
+        public func copyKey(placement: ChatFailedRequestPlacement) -> JarvisChatLocalizationKey? {
+            switch (self, placement) {
+            case (.notStored, _): nil
+            case (.sameWordsFound, .backInComposer): .steerSameWords
+            case (.sameWordsFound, .keptApart): .steerSameWordsApart
+            case (.unconfirmed, .backInComposer): .steerUnconfirmed
+            case (.unconfirmed, .keptApart): .steerUnconfirmedApart
+            }
+        }
     }
 
     public static func outcome(
@@ -97,7 +113,7 @@ public enum ChatSteerEvidencePolicy {
         switch history.dispatchedSubmissionStatus(
             sessionID: sessionID, submittedText: text, priorMessageIDs: prior
         ) {
-        case .confirmedComplete(let id), .acceptedWithoutReply(let id): return .stored(messageID: id)
+        case .confirmedComplete, .acceptedWithoutReply: return .sameWordsFound
         case .absent: return .notStored
         case .unknown: return .unconfirmed
         }
