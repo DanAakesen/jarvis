@@ -2816,3 +2816,4 @@ export * from './mail.js';
 import { mailSendEventSchema } from './mail.js';
 export * from './home-briefing.js';
 export * from './voice-typed-input.js';
+export * from './windows-device-receipt.js';

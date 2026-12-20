@@ -1,0 +1,159 @@
+{
+  "version": 1,
+  "about": "Synthetic. Look up, steer, draft: Dan stops motion M1 on document D (load R1) at passage P120 while motion M2 keeps going and lookup L answers. Lookup revision 2 returns organizer B before the obsolete revision 1 returns organizer A. The draft stays unsent and references B and P120. Three identities stay apart: device (session and motion), source (page, load, anchor) and task (chain and revision). Nothing here is real data.",
+  "device": {
+    "workspaceSessionId": "b2a0330f-aa26-4da0-a0dd-489ab7314e80",
+    "staleWorkspaceSessionId": "610f9d2a-658e-40ea-a236-d4f947833793",
+    "motions": {
+      "M1": {
+        "tabId": "web-7f76cdbd-3a46-4b2c-a1b0-1a3ee233be15",
+        "motionId": "9d63f0c4-e8f0-4124-a1da-4a330077175c",
+        "stopId": "805ea2c7-7aa9-46a5-b126-0e07fc1dd7f0"
+      },
+      "M2": {
+        "tabId": "web-2448bbbd-b115-446e-b2f9-f67914a7a588",
+        "motionId": "66be3d4f-3567-4317-bf92-c887963fd9a2"
+      }
+    }
+  },
+  "source": {
+    "D": { "url": "https://minutes.example.test/q2-planning", "load": "1735689600000.5" },
+    "M2Page": { "url": "https://calendar.example.test/week" },
+    "P120": {
+      "anchor": { "id": "P120" },
+      "digest": "ad77693d3a67e61ea517ed9ff829e76b",
+      "localOnlyText": "Agenda item 120: approve the Q2 budget."
+    }
+  },
+  "task": {
+    "chainId": "1",
+    "organizers": { "A": "Ada Aagaard", "B": "Bo Bruun" },
+    "lookup": {
+      "question": "Who organized yesterday's meeting?",
+      "arrivals": [
+        { "order": 1, "revision": "2", "organizer": "B", "state": "current" },
+        { "order": 2, "revision": "1", "organizer": "A", "state": "late" }
+      ]
+    }
+  },
+  "receipts": {
+    "start": {
+      "M1": {
+        "frameId": "9d63f0c4-e8f0-4124-a1da-4a330077175c",
+        "body": {
+          "sessionId": "b2a0330f-aa26-4da0-a0dd-489ab7314e80",
+          "tabId": "web-7f76cdbd-3a46-4b2c-a1b0-1a3ee233be15",
+          "success": true,
+          "result": { "acted": true, "action": "scroll", "scrollState": "running" }
+        }
+      },
+      "M2": {
+        "frameId": "66be3d4f-3567-4317-bf92-c887963fd9a2",
+        "body": {
+          "sessionId": "b2a0330f-aa26-4da0-a0dd-489ab7314e80",
+          "tabId": "web-2448bbbd-b115-446e-b2f9-f67914a7a588",
+          "success": true,
+          "result": { "acted": true, "action": "scroll", "scrollState": "running" }
+        }
+      }
+    },
+    "stopM1": [
+      {
+        "name": "with_passage",
+        "wire": "valid",
+        "result": {
+          "acted": true, "action": "scroll", "scrollState": "stopped",
+          "stopped": {
+            "url": "https://minutes.example.test/q2-planning", "load": "1735689600000.5",
+            "passage": { "anchor": { "id": "P120" }, "digest": "ad77693d3a67e61ea517ed9ff829e76b" }
+          }
+        },
+        "evidence": {
+          "url": "https://minutes.example.test/q2-planning", "load": "1735689600000.5",
+          "passage": { "anchorId": "P120", "digest": "ad77693d3a67e61ea517ed9ff829e76b" }
+        }
+      },
+      {
+        "name": "no_anchor",
+        "about": "The page has no element id at the top edge: the app sends passage null. The stop is confirmed and claims no passage.",
+        "wire": "valid",
+        "result": {
+          "acted": true, "action": "scroll", "scrollState": "stopped",
+          "stopped": { "url": "https://minutes.example.test/q2-planning", "load": "1735689600000.5", "passage": null }
+        },
+        "evidence": { "url": "https://minutes.example.test/q2-planning", "load": "1735689600000.5" }
+      },
+      {
+        "name": "no_witness",
+        "about": "An app that says nothing about where it stopped (the receipt before this contract): still a confirmed stop.",
+        "wire": "valid",
+        "result": { "acted": true, "action": "scroll", "scrollState": "stopped" },
+        "evidence": null
+      },
+      {
+        "name": "other_page",
+        "about": "Well-formed, but about a page the server did not stop: dropped whole, never attached to this motion.",
+        "wire": "valid",
+        "result": {
+          "acted": true, "action": "scroll", "scrollState": "stopped",
+          "stopped": {
+            "url": "https://calendar.example.test/week", "load": "1735689600000.5",
+            "passage": { "anchor": { "id": "P120" }, "digest": "ad77693d3a67e61ea517ed9ff829e76b" }
+          }
+        },
+        "evidence": null
+      },
+      {
+        "name": "malformed_digest",
+        "wire": "invalid",
+        "result": {
+          "acted": true, "action": "scroll", "scrollState": "stopped",
+          "stopped": {
+            "url": "https://minutes.example.test/q2-planning", "load": "1735689600000.5",
+            "passage": { "anchor": { "id": "P120" }, "digest": "not-a-digest" }
+          }
+        },
+        "evidence": { "url": "https://minutes.example.test/q2-planning", "load": "1735689600000.5" }
+      },
+      {
+        "name": "empty_load",
+        "wire": "invalid",
+        "result": {
+          "acted": true, "action": "scroll", "scrollState": "stopped",
+          "stopped": {
+            "url": "https://minutes.example.test/q2-planning", "load": "",
+            "passage": { "anchor": { "id": "P120" }, "digest": "ad77693d3a67e61ea517ed9ff829e76b" }
+          }
+        },
+        "evidence": null
+      },
+      {
+        "name": "passage_text_on_the_wire",
+        "about": "The text of a passage is never identity and never sent. A sender that adds it fails the wire schema; a server that receives it keeps only the anchor and digest.",
+        "wire": "invalid",
+        "result": {
+          "acted": true, "action": "scroll", "scrollState": "stopped",
+          "stopped": {
+            "url": "https://minutes.example.test/q2-planning", "load": "1735689600000.5",
+            "passage": { "anchor": { "id": "P120" }, "digest": "ad77693d3a67e61ea517ed9ff829e76b", "text": "Agenda item 120: approve the Q2 budget." }
+          }
+        },
+        "evidence": {
+          "url": "https://minutes.example.test/q2-planning", "load": "1735689600000.5",
+          "passage": { "anchorId": "P120", "digest": "ad77693d3a67e61ea517ed9ff829e76b" }
+        }
+      }
+    ]
+  },
+  "expected": {
+    "stop": { "confirmedFor": "M1", "stillRunning": ["M2"] },
+    "draft": {
+      "state": "unsent",
+      "organizer": "B",
+      "passage": { "anchorId": "P120", "digest": "ad77693d3a67e61ea517ed9ff829e76b" },
+      "source": { "url": "https://minutes.example.test/q2-planning", "load": "1735689600000.5" },
+      "mustNotReference": ["A"],
+      "withoutAnchor": { "claimsPassage": false }
+    }
+  }
+}
