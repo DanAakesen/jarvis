@@ -282,13 +282,15 @@ public struct ChatFollowState: Equatable, Sendable {
         selectedMessages.removeAll()
     }
 
-    /// Resolves a notification focus target against live scene activity, enabled state, and CarPlay ownership.
-    /// Older targets requested while inactive are deferred once; targets requested while active enter the
-    /// scheduled-unapplied state until pass 0 executes.
+    /// Resolves an explicit reply target (notification or shortcut) against live scene activity, enabled state, and
+    /// CarPlay ownership. Every target, the newest row included, is scrolled to the start of its own row and leaves
+    /// ordinary following off, so an answer is read from its first line; Jump to latest and a manual return to the
+    /// bottom resume following. Targets requested while inactive are deferred once; targets requested while active
+    /// enter the scheduled-unapplied state until pass 0 executes. (The "older focus" names below cover every
+    /// explicit target.)
     @discardableResult
     public mutating func requestFocus(
         _ target: FocusTarget?,
-        latestMessageID: String?,
         isSceneActive: Bool,
         isEnabled: Bool = true,
         followsCarPlayVoice: Bool
@@ -303,11 +305,6 @@ public struct ChatFollowState: Equatable, Sendable {
         guard let target else {
             olderFocus = .none
             return .none
-        }
-        if target.messageID == latestMessageID {
-            olderFocus = .none
-            jumpedToLatest()
-            return isSceneActive ? .followLatest : .none
         }
         notificationMessageOpened()
         if isSceneActive {
@@ -409,7 +406,8 @@ public struct ChatFollowState: Equatable, Sendable {
         return true
     }
 
-    /// Clears a completed older focus task without disturbing a newer superseding target.
+    /// Clears a completed focus task without disturbing a newer superseding target. Following stays off: the reader
+    /// resumes it by scrolling to the bottom or with Jump to latest.
     public mutating func finishOlderFocus(for target: FocusTarget) {
         if case .scheduled(let current, _) = olderFocus, current == target {
             olderFocus = .none

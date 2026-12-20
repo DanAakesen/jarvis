@@ -217,15 +217,16 @@ private struct HTMLAppSessionView: View {
             }
         }
         if isInlineChat {
+            // The page's own height, so a long answer reads with ordinary Chat scrolling; until it has reported, the
+            // probe viewport. Expand stays as an optional full-screen view.
             host.containerRelativeFrame(.vertical) { height, _ in
-                CGFloat(GeneratedHTMLAppDocument.inlineHeight(
-                    containerHeight: Double(height),
-                    contentHeight: session.contentHeight.map(Double.init)
-                ))
+                session.inlineHeight ?? CGFloat(GeneratedHTMLAppDocument.inlineProbeHeight(containerHeight: Double(height)))
             }
             .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { renderedHeight = $0 }
             .mask {
-                // Only a page taller than its preview fades out; a page that fits stays whole and fully touchable.
+                // Only a page that cannot be shown whole (held because it is sized by its own viewport, or taller
+                // than the tallest frame) fades out; a page that follows its content, also while it grows, stays
+                // whole and fully touchable. Expand, in the block header, opens any page in full.
                 VStack(spacing: 0) {
                     Color.black
                     if clipsContent {
@@ -243,7 +244,7 @@ private struct HTMLAppSessionView: View {
     }
 
     private var clipsContent: Bool {
-        guard let contentHeight = session.contentHeight, renderedHeight > 0 else { return false }
+        guard session.isInlineLimited, let contentHeight = session.contentHeight, renderedHeight > 0 else { return false }
         return contentHeight > renderedHeight + 1
     }
 
@@ -297,6 +298,11 @@ final class HTMLAppHostView: UIView {
         super.didMoveToWindow()
         if window != nil { session.attach(self) } else { session.detach(self) }
     }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        session.hostLaidOut(self)
+    }
 }
 
 private struct WeakHost {
@@ -309,7 +315,7 @@ private final class LayoutMessageHandler: NSObject, WKScriptMessageHandler {
     weak var session: HTMLAppSession?
 
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
-        session?.receive(height: (message.body as? NSNumber)?.doubleValue)
+        session?.receive(GeneratedHTMLLayoutReport(message: message.body))
     }
 }
 
@@ -320,6 +326,10 @@ final class HTMLAppSession: NSObject, ObservableObject, WKNavigationDelegate {
     var onHidden: ((HTMLAppSession) -> Void)?
 
     @Published private(set) var contentHeight: CGFloat?
+    /// The height of the page's row in Chat; nil until the page has reported, then see `GeneratedHTMLInlineSizer`.
+    @Published private(set) var inlineHeight: CGFloat?
+    /// The row cannot show the whole page (it is held, or taller than the tallest frame), so it fades out where it is cut.
+    @Published private(set) var isInlineLimited = false
     @Published private(set) var hasArtifact = false
     @Published private(set) var loadFailed = false
     @Published private(set) var isReady = false
@@ -334,6 +344,11 @@ final class HTMLAppSession: NSObject, ObservableObject, WKNavigationDelegate {
     private var artifact: HtmlArtifact?
     private var themeCSS: String?
     private var terminations = 0
+    private var inlineSizer = GeneratedHTMLInlineSizer()
+    /// The row height at which a check was interrupted. Reports made in that frame are for the check, not for the
+    /// frame the page was given back, until the row has been laid out again.
+    private var interruptedFrameHeight: CGFloat?
+    private var layoutWorld: WKContentWorld { .world(name: GeneratedHTMLMetrics.layoutWorldName) }
     private var hosts: [WeakHost] = []
     private var appliedMode: HTMLAppHostMode?
     private let layoutHandler: LayoutMessageHandler
@@ -353,17 +368,14 @@ final class HTMLAppSession: NSObject, ObservableObject, WKNavigationDelegate {
         configuration.preferences.javaScriptCanOpenWindowsAutomatically = false
         configuration.defaultWebpagePreferences.allowsContentJavaScript = true
         // The layout script runs in its own world: the page can neither read it nor send heights of its own.
-        let world = WKContentWorld.world(name: GeneratedHTMLMetrics.layoutWorldName)
         configuration.userContentController.add(
-            layoutHandler, contentWorld: world, name: GeneratedHTMLAppDocument.layoutMessageName
+            layoutHandler, contentWorld: .world(name: GeneratedHTMLMetrics.layoutWorldName),
+            name: GeneratedHTMLAppDocument.layoutMessageName
         )
-        configuration.userContentController.addUserScript(WKUserScript(
-            source: GeneratedHTMLAppDocument.layoutScript,
-            injectionTime: .atDocumentEnd, forMainFrameOnly: true, in: world
-        ))
 
         webView = WKWebView(frame: .zero, configuration: configuration)
         super.init()
+        installLayoutScript(page: inlineSizer.page)
         layoutHandler.session = self
         webView.navigationDelegate = self
         webView.isOpaque = false
@@ -389,6 +401,7 @@ final class HTMLAppSession: NSObject, ObservableObject, WKNavigationDelegate {
         hasArtifact = true
         loadFailed = false
         terminations = 0
+        resetInlineSizing()
         load()
     }
 
@@ -409,13 +422,73 @@ final class HTMLAppSession: NSObject, ObservableObject, WKNavigationDelegate {
         loadFailed = false
         isReady = false
         webView.alpha = 0
+        resetInlineSizing()
         load()
     }
 
-    func receive(height: Double?) {
-        guard let reported = GeneratedHTMLAppDocument.reportedHeight(height) else { return }
-        let value = CGFloat(reported)
-        if contentHeight != value { contentHeight = value }
+    /// A measurement from the page's layout script. Chat's row follows it; the full-screen window has its own size
+    /// and must not move the row. Whether it is for the current load, viewport and width is the sizer's to decide.
+    func receive(_ report: GeneratedHTMLLayoutReport?) {
+        guard let report, !isStopped,
+              (webView.superview as? HTMLAppHostView)?.mode.compactPreview == true else { return }
+        let bounds = webView.bounds
+        if let interrupted = interruptedFrameHeight, abs(bounds.height - interrupted) < 1 { return }
+        let host = bounds.height > 0 && bounds.width > 0
+            ? GeneratedHTMLInlineSizer.HostSize(height: Double(bounds.height), width: Double(bounds.width)) : nil
+        inlineSizer.receive(report, host: host)
+        publishInlineState()
+    }
+
+    /// A real change of the Chat row's width (a rotation, a split view) is measured again for the new layout, also
+    /// for a page that was held, instead of handing it a report made for the old one.
+    func hostLaidOut(_ host: HTMLAppHostView) {
+        guard host.mode.compactPreview, webView.superview === host else { return }
+        if let interrupted = interruptedFrameHeight, abs(host.bounds.height - interrupted) >= 1 {
+            interruptedFrameHeight = nil
+        }
+        if inlineSizer.viewportWidthChanged(Double(host.bounds.width)) { remeasure() }
+        publishInlineState()
+    }
+
+    private func publishInlineState() {
+        let value = inlineSizer.height.map { CGFloat($0) }
+        if inlineHeight != value { inlineHeight = value }
+        let content = inlineSizer.contentHeight.map { CGFloat($0) }
+        if contentHeight != content { contentHeight = content }
+        let limited = inlineSizer.isFrameLimited
+        if isInlineLimited != limited { isInlineLimited = limited }
+    }
+
+    /// A different load of the page starts over at the probe frame and its own script, so nothing about the last one
+    /// (its frame, its held state, its late reports) reaches the new one.
+    private func resetInlineSizing() {
+        interruptedFrameHeight = nil
+        let page = inlineSizer.newPage()
+        installLayoutScript(page: page)
+        publishInlineState()
+    }
+
+    private func installLayoutScript(page: Int) {
+        guard !isStopped else { return }
+        let controller = webView.configuration.userContentController
+        controller.removeAllUserScripts()
+        controller.addUserScript(WKUserScript(
+            source: GeneratedHTMLAppDocument.layoutScript(page: page),
+            injectionTime: .atDocumentEnd, forMainFrameOnly: true, in: layoutWorld
+        ))
+    }
+
+    /// Asks the page for its geometry again, for a page that was detached or expanded while it was being measured.
+    private func remeasure() {
+        webView.evaluateJavaScript(GeneratedHTMLAppDocument.remeasureCall, in: nil, in: layoutWorld, completionHandler: nil)
+    }
+
+    /// The page is no longer in Chat's row (scrolled away, expanded): a check in flight is dropped and made again
+    /// when it returns.
+    private func interruptSizing() {
+        guard inlineSizer.interrupt() else { return }
+        interruptedFrameHeight = webView.bounds.height
+        publishInlineState()
     }
 
     func stop() {
@@ -443,6 +516,7 @@ final class HTMLAppSession: NSObject, ObservableObject, WKNavigationDelegate {
     func detach(_ host: HTMLAppHostView) {
         hosts.removeAll { $0.view == nil || $0.view === host }
         if webView.superview === host {
+            if host.mode.compactPreview { interruptSizing() }
             if let next = hosts.last?.view { adopt(next) } else { webView.removeFromSuperview() }
         }
         isOnScreen = !hosts.isEmpty
@@ -450,7 +524,9 @@ final class HTMLAppSession: NSObject, ObservableObject, WKNavigationDelegate {
     }
 
     func hostModeChanged(_ host: HTMLAppHostView) {
-        if webView.superview === host { configureScrolling(for: host.mode) }
+        guard webView.superview === host else { return }
+        configureScrolling(for: host.mode)
+        if host.mode.compactPreview { remeasure() } else { interruptSizing() }
     }
 
     private func adopt(_ host: HTMLAppHostView) {
@@ -458,6 +534,8 @@ final class HTMLAppSession: NSObject, ObservableObject, WKNavigationDelegate {
         webView.frame = host.bounds
         webView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         configureScrolling(for: host.mode)
+        // A page that was measured while no Chat row held it reports its geometry again for this one.
+        if host.mode.compactPreview { remeasure() } else { interruptSizing() }
     }
 
     private func configureScrolling(for mode: HTMLAppHostMode) {
@@ -509,6 +587,7 @@ final class HTMLAppSession: NSObject, ObservableObject, WKNavigationDelegate {
         terminations += 1
         isReady = false
         webView.alpha = 0
+        resetInlineSizing()
         if terminations > GeneratedHTMLMetrics.processRecoveryLimit {
             loadFailed = true
         } else {

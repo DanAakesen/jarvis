@@ -78,7 +78,6 @@ struct JarvisChatFollowLatest: ViewModifier {
     var isEnabled = true
     var windowIsExpanded = false
     var focusRequest: JarvisChatFocusRequest?
-    var latestMessageID: String?
     var prependAnchor: JarvisChatPrependAnchor?
     var followsCarPlayVoice = false
     /// Type-erased page header attached directly to the transcript `ScrollView` so iOS 26's
@@ -105,10 +104,7 @@ struct JarvisChatFollowLatest: ViewModifier {
                 }
             }
             .scrollPosition($position)
-            .defaultScrollAnchor(
-                isEnabled && (focusRequest == nil || focusRequest?.messageID == latestMessageID) ? .bottom : nil,
-                for: .initialOffset
-            )
+            .defaultScrollAnchor(isEnabled && focusRequest == nil ? .bottom : nil, for: .initialOffset)
             .onScrollPhaseChange { _, new in
                 let phase = ChatFollowState.Phase(new)
                 if phase == .tracking || phase == .dragging {
@@ -259,7 +255,6 @@ struct JarvisChatFollowLatest: ViewModifier {
         let target = request.map { ChatFollowState.FocusTarget(revision: $0.revision, messageID: $0.messageID) }
         switch follow.requestFocus(
             target,
-            latestMessageID: latestMessageID,
             isSceneActive: scenePhase == .active,
             isEnabled: isEnabled,
             followsCarPlayVoice: followsCarPlayVoice
@@ -279,9 +274,10 @@ struct JarvisChatFollowLatest: ViewModifier {
         prependTask?.cancel()
         focusTask?.cancel()
         // Run two layout passes so LazyVStack finishes measuring target row heights after cold mount
-        // or cross-page loads instead of settling at an estimated offset. Check live @State `follow`
-        // on every pass instead of captured modifier values so deactivation, disabling, supersession,
-        // manual scrolling, or CarPlay always stop a stale task immediately.
+        // or cross-page loads instead of settling at an estimated offset. The target row's top is pinned
+        // to the top edge, so a tall answer opens at its start and short ones sit where they always did.
+        // Check live @State `follow` on every pass instead of captured modifier values so deactivation,
+        // disabling, supersession, manual scrolling, or CarPlay always stop a stale task immediately.
         focusTask = Task { @MainActor in
             for _ in 0..<2 {
                 await Task.yield()
@@ -289,7 +285,7 @@ struct JarvisChatFollowLatest: ViewModifier {
                 var transaction = Transaction(animation: nil)
                 transaction.disablesAnimations = true
                 withTransaction(transaction) {
-                    proxy.scrollTo(target.messageID, anchor: .center)
+                    proxy.scrollTo(target.messageID, anchor: .top)
                 }
             }
             if !Task.isCancelled {

@@ -762,7 +762,6 @@ struct JarvisChatScreen: View {
                     jumpToLatestTitle: JarvisChatLocalization.string(.jumpToLatest, language: appLanguage),
                     windowIsExpanded: expandedChatBlock != nil,
                     focusRequest: model.replyFocusRequest,
-                    latestMessageID: model.renderedRows.last?.id,
                     prependAnchor: model.prependAnchor,
                     followsCarPlayVoice: voiceModel?.carPlayConnected == true && voiceModel?.isSessionActive == true,
                     header: chatHeader.jarvisTypeBoundary()
