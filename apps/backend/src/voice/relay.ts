@@ -2054,9 +2054,10 @@ function registerVoiceRoute(
       const busyReason = ownerInputBusyReason(captureSuspended) ??
         (assistantWork && !canInterruptActiveResponse() ? 'assistant_work' : undefined);
       if (busyReason) return receipt('busy', busyReason);
-      // Speech still open past the busy gate is speech no audio is arriving for: the provider cannot hear it end.
-      const stalledSpeech = currentInput?.speechOpen === true;
+      // Speech still open past the busy gate is speech no audio is arriving for: the provider cannot hear it end. Speech
+      // released because the client said its capture is paused (and a frame was still arriving) is reported as that alone.
       const suspendedSpeech = captureSuspended && speechIsLive();
+      const stalledSpeech = currentInput?.speechOpen === true && !suspendedSpeech;
       if (typedTurns.size >= MAX_TRANSCRIPTS_PER_SESSION) return receipt('unavailable');
       if (event.windowsTabGrant !== undefined && (
         receivedAudio || event.windowsOrigin === undefined || windowsOrigin !== undefined
