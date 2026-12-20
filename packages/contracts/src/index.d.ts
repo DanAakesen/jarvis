@@ -2199,12 +2199,19 @@ export interface WindowsPassageReference {
   source?: WindowsDocumentSource;
 }
 export type WindowsPassageResolution = { status: 'resolved'; text: string } | { status: 'unavailable' };
+export type WindowsSourcePassage = {
+  status: 'resolved';
+  source: WindowsDocumentSource;
+  anchor: { id: string };
+  text: string;
+};
 export declare const WINDOWS_PASSAGE_TEXT_LIMIT: 4000;
 export declare const windowsStoppedPassageSchema: ZodType<WindowsStoppedPassage>;
 export declare const windowsScrollStartReceiptSchema: ZodType<WindowsScrollStartReceipt>;
 export declare const windowsScrollStopReceiptSchema: ZodType<WindowsScrollStopReceipt>;
 export declare const windowsPassageReferenceSchema: ZodType<WindowsPassageReference>;
 export declare const windowsPassageResolutionSchema: ZodType<WindowsPassageResolution>;
+export declare const windowsSourcePassageSchema: ZodType<WindowsSourcePassage>;
 export declare function readWindowsStoppedPassage(
   value: unknown,
   expected: { sessionId: string; stopId: string; tabId: string; motionId?: string; source?: WindowsDocumentSource },

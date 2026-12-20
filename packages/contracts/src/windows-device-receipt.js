@@ -96,6 +96,18 @@ export const windowsPassageResolutionSchema = z.discriminatedUnion('status', [
   z.strictObject({ status: z.literal('unavailable') }),
 ]);
 
+/**
+ * A passage a document source returned on its own authority once the share it was read under has ended. The old share is never
+ * used for it. It names the document, revision and anchor it answers for, and counts only when all three are the reference's
+ * authoritative `source` and anchor; a page address, digest, load token or pixel offset never stands in for any of them.
+ */
+export const windowsSourcePassageSchema = z.strictObject({
+  status: z.literal('resolved'),
+  source: documentSource,
+  anchor: z.strictObject({ id: anchorId }),
+  text: z.string().min(1).max(WINDOWS_PASSAGE_TEXT_LIMIT),
+});
+
 const readablePassage = z.object({ motionId: z.uuid(), tabId, load: loadToken, anchor: z.object({ id: anchorId }), digest: passageDigest });
 
 /**

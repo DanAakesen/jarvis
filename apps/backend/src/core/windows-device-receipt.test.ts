@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { readWindowsStoppedPassage, windowsScrollStopReceiptSchema, type WindowsPassageReference } from '@jarvis/contracts';
 import { ToolFailure, ToolRefusal } from './tool-registry.js';
-import { acceptResolvedPassage } from './windows-passage.js';
+import { acceptResolvedPassage, acceptSourcePassage } from './windows-passage.js';
 import { WindowsBrowserChannel, type WindowsBrowserFrame } from './windows-browser.js';
 
 // The channel names each command with randomUUID(), so the test hands it the fixture's ids and the clients' ids are the proof.
@@ -26,6 +26,15 @@ interface Fixture {
   source: { D: { authoritative: Source } };
   receipts: { stopM1: StopCase[] };
   resolve: { reference: 'page' | 'document'; cases: Array<{ name: string; resolution: unknown; accepted: boolean }> };
+  handoff: {
+    cases: Array<{ name: string; windowsAnswer: unknown; delivered: boolean; laterWindowsAnswer?: unknown }>;
+    afterRevocation: {
+      source: {
+        cases: Array<{ name: string; answer: unknown; accepted: boolean }>;
+        withoutAuthoritativeSource: { reference: 'page' | 'document'; answer: unknown; accepted: boolean };
+      };
+    };
+  };
   expected: { stop: { confirmedFor: 'M1'; stillRunning: Array<'M1' | 'M2'> }; references: { page: WindowsPassageReference; document: WindowsPassageReference } };
 }
 // The same fixture the contracts package, and the Windows and iPhone clients, are tested against.
@@ -209,5 +218,28 @@ describe('reading a stopped passage again', () => {
     }
     // The same text for a reference that names another digest is another passage.
     expect(acceptResolvedPassage({ digest: 'f'.repeat(32) }, good)).toEqual({ status: 'unavailable' });
+  });
+
+  it('delivers only while the share is good: a revocation before, during or right after the read yields no text, and none can be read later', () => {
+    const resolved = { status: 'resolved', text: device.local.P120.text };
+    const unavailable = { status: 'unavailable' };
+    for (const { name, windowsAnswer, delivered, laterWindowsAnswer } of fixture.handoff.cases) {
+      expect(acceptResolvedPassage(reference(), windowsAnswer), name).toEqual(delivered ? resolved : unavailable);
+      if (laterWindowsAnswer) expect(acceptResolvedPassage(reference(), laterWindowsAnswer), name).toEqual(unavailable);
+    }
+  });
+
+  it('takes text from a source after revocation only for the exact document, revision and anchor of the stopped passage', () => {
+    const { cases, withoutAuthoritativeSource } = fixture.handoff.afterRevocation.source;
+    for (const { name, answer, accepted } of cases) {
+      expect(acceptSourcePassage(expected.references.document, answer), name)
+        .toEqual(accepted ? { status: 'resolved', text: device.local.P120.text } : { status: 'unavailable' });
+    }
+    // A page reference has no document or revision to match: no source answers for it, and the page address, digest or offset do not either.
+    expect(acceptSourcePassage(expected.references[withoutAuthoritativeSource.reference], withoutAuthoritativeSource.answer)).toEqual({ status: 'unavailable' });
+    // The two answers never stand in for each other: a source cannot pass the Windows session's check, nor the app's text the source's.
+    const sourceAnswer = cases[0]!.answer;
+    expect(acceptResolvedPassage(reference(), sourceAnswer)).toEqual({ status: 'unavailable' });
+    expect(acceptSourcePassage(expected.references.document, fixture.resolve.cases[0]!.resolution)).toEqual({ status: 'unavailable' });
   });
 });

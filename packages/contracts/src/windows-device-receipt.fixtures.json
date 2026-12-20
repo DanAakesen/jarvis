@@ -322,6 +322,116 @@
       }
     ]
   },
+  "handoff": {
+    "about": "The owner asks to carry the stopped passage into the conversation or draft that is open and authorized. A stop copies nothing. The Windows app checks the share before it reads, reads once, checks the share again, and only then delivers, once or not at all. A share that ends after delivery does not take back what was handed over. Once a share has ended, the old share is never read again: a revoked share gives no text, however the request arrived.",
+    "reference": "document",
+    "cases": [
+      {
+        "name": "authorized_throughout",
+        "revokedAt": null,
+        "windowsAnswer": { "status": "resolved", "text": "Agenda item 120: approve the Q2 budget." },
+        "delivered": true,
+        "passage": "verified",
+        "offerReshare": false
+      },
+      {
+        "name": "revoked_before_the_request",
+        "about": "The share is gone before the owner asks: nothing is read.",
+        "revokedAt": "before_request",
+        "windowsAnswer": { "status": "unavailable" },
+        "delivered": false,
+        "passage": "unavailable",
+        "offerReshare": true
+      },
+      {
+        "name": "revoked_during_the_read",
+        "about": "Revocation is never delayed by a read in flight. Whatever the read returns is thrown away.",
+        "revokedAt": "during_read",
+        "windowsAnswer": { "status": "unavailable" },
+        "delivered": false,
+        "passage": "unavailable",
+        "offerReshare": true
+      },
+      {
+        "name": "revoked_after_the_read_before_the_transfer",
+        "about": "The text was read while authorized, but the share is checked again after the read and before anything is handed over: nothing is delivered.",
+        "revokedAt": "after_read_before_transfer",
+        "windowsAnswer": { "status": "unavailable" },
+        "delivered": false,
+        "passage": "unavailable",
+        "offerReshare": true
+      },
+      {
+        "name": "revoked_after_the_transfer",
+        "about": "Text already delivered while authorized stays in that conversation or draft. Reading it again through the old share is unavailable.",
+        "revokedAt": "after_transfer",
+        "windowsAnswer": { "status": "resolved", "text": "Agenda item 120: approve the Q2 budget." },
+        "delivered": true,
+        "passage": "verified",
+        "offerReshare": false,
+        "laterWindowsAnswer": { "status": "unavailable" }
+      }
+    ],
+    "afterRevocation": {
+      "about": "Order of what a client may use once the share is gone: text already delivered to the authorized conversation or draft; else a document source authorized on its own, answering for the exact document, revision and anchor; else the passage is marked unavailable, the draft and its organizer are kept, and re-sharing is offered.",
+      "order": ["conversation", "source", "unavailable"],
+      "source": {
+        "reference": "document",
+        "cases": [
+          {
+            "name": "same_document_revision_and_anchor",
+            "wire": "valid",
+            "answer": { "status": "resolved", "source": { "documentId": "doc-q2-planning", "revision": "R1" }, "anchor": { "id": "P120" }, "text": "Agenda item 120: approve the Q2 budget." },
+            "accepted": true
+          },
+          {
+            "name": "newer_revision",
+            "about": "R2 is another document state. Its text, even if identical, is not the passage Dan stopped on.",
+            "wire": "valid",
+            "answer": { "status": "resolved", "source": { "documentId": "doc-q2-planning", "revision": "R2" }, "anchor": { "id": "P120" }, "text": "Agenda item 120: approve the revised Q2 budget." },
+            "accepted": false
+          },
+          {
+            "name": "other_document",
+            "wire": "valid",
+            "answer": { "status": "resolved", "source": { "documentId": "doc-q3-planning", "revision": "R1" }, "anchor": { "id": "P120" }, "text": "Agenda item 120: approve the Q3 budget." },
+            "accepted": false
+          },
+          {
+            "name": "other_anchor",
+            "wire": "valid",
+            "answer": { "status": "resolved", "source": { "documentId": "doc-q2-planning", "revision": "R1" }, "anchor": { "id": "P121" }, "text": "Agenda item 121: appoint the auditor." },
+            "accepted": false
+          },
+          {
+            "name": "digest_as_revision",
+            "about": "A digest of the text is not a revision: it does not match the authoritative R1.",
+            "wire": "valid",
+            "answer": { "status": "resolved", "source": { "documentId": "doc-q2-planning", "revision": "ad77693d3a67e61ea517ed9ff829e76b" }, "anchor": { "id": "P120" }, "text": "Agenda item 120: approve the Q2 budget." },
+            "accepted": false
+          },
+          {
+            "name": "no_revision",
+            "wire": "invalid",
+            "answer": { "status": "resolved", "source": { "documentId": "doc-q2-planning" }, "anchor": { "id": "P120" }, "text": "Agenda item 120: approve the Q2 budget." },
+            "accepted": false
+          },
+          {
+            "name": "no_anchor",
+            "wire": "invalid",
+            "answer": { "status": "resolved", "source": { "documentId": "doc-q2-planning", "revision": "R1" }, "text": "Agenda item 120: approve the Q2 budget." },
+            "accepted": false
+          }
+        ],
+        "withoutAuthoritativeSource": {
+          "about": "A page reference has no document or revision. A source cannot answer for it, whatever the address, digest or offset says.",
+          "reference": "page",
+          "answer": { "status": "resolved", "source": { "documentId": "doc-q2-planning", "revision": "R1" }, "anchor": { "id": "P120" }, "text": "Agenda item 120: approve the Q2 budget." },
+          "accepted": false
+        }
+      }
+    }
+  },
   "expected": {
     "stop": { "confirmedFor": "M1", "stillRunning": ["M2"] },
     "references": {
@@ -351,7 +461,9 @@
       "passage": "document",
       "withoutSource": { "passage": "page" },
       "mustNotReference": ["A"],
-      "withoutAnchor": { "claimsPassage": false }
+      "withoutAnchor": { "claimsPassage": false },
+      "revoked": { "state": "unsent", "organizer": "B", "passage": "unavailable", "offerReshare": true, "readsOldShare": false },
+      "revokedWithSource": { "state": "unsent", "organizer": "B", "passage": "document", "offerReshare": false, "readsOldShare": false }
     }
   }
 }

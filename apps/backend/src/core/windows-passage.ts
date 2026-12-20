@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { windowsPassageResolutionSchema, type WindowsPassageReference } from '@jarvis/contracts';
+import { windowsPassageResolutionSchema, windowsSourcePassageSchema, type WindowsPassageReference } from '@jarvis/contracts';
 
 export type StoppedPassageText = { status: 'resolved'; text: string } | { status: 'unavailable' };
 
@@ -16,4 +16,18 @@ export function acceptResolvedPassage(reference: Pick<WindowsPassageReference, '
   if (!parsed.success || parsed.data.status !== 'resolved') return unavailable;
   const digest = createHash('sha256').update(parsed.data.text).digest('hex').slice(0, 32);
   return digest === reference.digest ? { status: 'resolved', text: parsed.data.text } : unavailable;
+}
+
+/**
+ * The text a document source returned after the share ended, or `unavailable`. It counts only when the reference carries an
+ * authoritative source and the answer names that exact document, revision and anchor. A reference without a source has no
+ * revision to match, so the page address, the digest, the load token and any offset can never answer for one.
+ */
+export function acceptSourcePassage(reference: Pick<WindowsPassageReference, 'anchor' | 'source'>, answer: unknown): StoppedPassageText {
+  const parsed = windowsSourcePassageSchema.safeParse(answer);
+  const { source } = reference;
+  if (!source || !parsed.success) return unavailable;
+  const { data } = parsed;
+  const exact = data.source.documentId === source.documentId && data.source.revision === source.revision && data.anchor.id === reference.anchor.id;
+  return exact ? { status: 'resolved', text: data.text } : unavailable;
 }

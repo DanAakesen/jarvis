@@ -5,7 +5,7 @@ import { readFileSync } from 'node:fs';
 import * as contracts from './index.js';
 
 const fixture = JSON.parse(readFileSync(new URL('./windows-device-receipt.fixtures.json', import.meta.url), 'utf8'));
-const { device, source, task, receipts, resolve, expected } = fixture;
+const { device, source, task, receipts, resolve, handoff, expected } = fixture;
 const { M1 } = device.motions;
 const sha = text => createHash('sha256').update(text).digest('hex').slice(0, 32);
 const bodyOf = result => ({ sessionId: device.workspaceSessionId, tabId: M1.tabId, success: true, result });
@@ -38,6 +38,7 @@ test('the page address and the passage text stay local: only rejected sender cas
   for (const { name, wire } of receipts.stopM1.filter(onTheWire)) assert.equal(wire, 'invalid', name);
   // Text appears only in the answers of the Windows session itself.
   assert.deepEqual(resolve.cases.filter(({ resolution }) => 'text' in resolution).map(({ name }) => name), ['resolved', 'text_of_another_passage', 'resolved_without_text']);
+  assert.equal(JSON.stringify(expected).includes(device.local.P120.text), false);
 });
 
 test('start and stop receipts of the shared scenario match the wire schemas', () => {
@@ -87,6 +88,38 @@ test('a resolution is the verified text or unavailable with no reason, and its a
   const { document } = expected.references;
   assert.equal(contracts.windowsPassageReferenceSchema.safeParse({ ...document, url: device.local.D.url }).success, false);
   assert.equal(contracts.windowsPassageReferenceSchema.safeParse({ ...document, source: { ...document.source, revision: document.load } }).success, false);
+});
+
+test('a handoff delivers once or not at all, a revoked share gives no text, and the draft survives it', () => {
+  const { cases, afterRevocation } = handoff;
+  const { digest } = expected.references[handoff.reference];
+  assert.deepEqual(cases.map(({ revokedAt }) => revokedAt), [null, 'before_request', 'during_read', 'after_read_before_transfer', 'after_transfer']);
+  for (const { name, windowsAnswer, delivered, passage, offerReshare, laterWindowsAnswer } of cases) {
+    assert.equal(contracts.windowsPassageResolutionSchema.safeParse(windowsAnswer).success, true, name);
+    // Delivered only when the app handed back the text of the passage that was stopped on.
+    assert.equal(delivered, windowsAnswer.status === 'resolved' && sha(windowsAnswer.text) === digest, name);
+    assert.equal(passage, delivered ? 'verified' : 'unavailable', name);
+    assert.equal(offerReshare, !delivered, name);
+    // Whatever happens to the share afterwards, the old share is never read again.
+    if (laterWindowsAnswer) assert.deepEqual(laterWindowsAnswer, { status: 'unavailable' }, name);
+  }
+  // Only a revocation after the transfer leaves text behind; every earlier one delivers nothing.
+  assert.deepEqual(cases.filter(({ delivered }) => delivered).map(({ revokedAt }) => revokedAt), [null, 'after_transfer']);
+  const { revoked, revokedWithSource } = expected.draft;
+  for (const state of [revoked, revokedWithSource]) {
+    assert.deepEqual([state.state, state.organizer, state.readsOldShare], [expected.draft.state, expected.draft.organizer, false]);
+  }
+  assert.equal(revoked.passage, 'unavailable');
+  assert.equal(revoked.offerReshare, true);
+  // A source can stand in only for a reference that already carries an authoritative document and revision.
+  assert.deepEqual(afterRevocation.order, ['conversation', 'source', 'unavailable']);
+  assert.ok(expected.references[revokedWithSource.passage].source);
+  assert.equal(revokedWithSource.offerReshare, false);
+  assert.equal('source' in expected.references[afterRevocation.source.withoutAuthoritativeSource.reference], false);
+  for (const { name, wire, answer } of afterRevocation.source.cases) {
+    assert.equal(contracts.windowsSourcePassageSchema.safeParse(answer).success, wire === 'valid', name);
+  }
+  assert.deepEqual(afterRevocation.source.cases.filter(({ accepted }) => accepted).map(({ name }) => name), ['same_document_revision_and_anchor']);
 });
 
 test('the lookup arrives newest first, the obsolete answer last, and the draft names the corrected organizer and the passage', () => {
