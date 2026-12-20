@@ -911,6 +911,32 @@ public enum ChatSteeringContinuationPolicy {
         case newTurnAfterRunningTurn
     }
 
+    /// What Send does while a turn runs.
+    public enum BusySendPlan: Equatable, Sendable {
+        /// Plain text joins the running turn as a correction.
+        case steerRunningTurn
+        /// The composer request (text, attachments and any live frame) waits behind the running turn as its own turn.
+        /// Steering carries text only, so it would split the request and leave the rest to be sent again.
+        case queueWholeRequest
+    }
+
+    /// True while the composer still shows the request the server refused: the restored text, untouched since.
+    public static func composerCarriesRefusedRequest(
+        composerText: String,
+        composerRevision: UUID,
+        requestText: String,
+        restoredRevision: UUID?
+    ) -> Bool {
+        restoredRevision == composerRevision && composerText == requestText
+    }
+
+    /// A composer that still carries the refused request, or any pending attachment, is a request of its own and
+    /// never a correction. Edited text with no attachments is a deliberate follow-up to the running turn, and the
+    /// refused request stays recoverable beside it.
+    public static func busySendPlan(composerCarriesRefusedRequest: Bool, hasPendingAttachments: Bool) -> BusySendPlan {
+        composerCarriesRefusedRequest || hasPendingAttachments ? .queueWholeRequest : .steerRunningTurn
+    }
+
     /// Only an explicit follow-up posts to the steering endpoint, and only into the turn the owner was looking at.
     public static func shouldPostSteer(
         intent: FollowUpIntent,
@@ -950,14 +976,33 @@ public enum ChatSteeringContinuationPolicy {
     }
 }
 
+extension ChatSteeringContinuationPolicy.FollowUpIntent {
+    /// A correction keeps its place in line until the turn it restarts ends. A new request that waits behind the
+    /// running turn lets go once its own turn is accepted, so a later correction can reach that turn.
+    public var queueKind: ChatSteeringQueueCoordinator.Kind {
+        switch self {
+        case .steerRunningTurn: .steer
+        case .newTurnAfterRunningTurn: .queuedRequest
+        }
+    }
+}
+
 /// Tracks every queued steering task in a FIFO chain so sign-out, 401 session invalidation, or an
 /// original-turn auth failure synchronously cancels the entire chain (not only the latest task) and
 /// records the actual auth outcome before any waiter resumes.
 @MainActor
 public final class ChatSteeringQueueCoordinator {
+    public enum Kind: Equatable, Sendable {
+        /// Waits only for earlier corrections.
+        case steer
+        /// Waits for everything queued before it, but corrections never wait for it: it only starts a turn after the
+        /// running one ends, so a correction typed meanwhile still reaches the turn it was typed for.
+        case queuedRequest
+    }
+
     private var activeTasks: [UUID: Task<Void, Never>] = [:]
-    private var latestTask: Task<Void, Never>?
-    private var latestTaskID: UUID?
+    private var latestSteer: (id: UUID, task: Task<Void, Never>)?
+    private var latestQueuedRequest: (id: UUID, task: Task<Void, Never>)?
     public private(set) var isInvalidated = false
     public private(set) var originalTurnFailedWithAuthInvalidation = false
 
@@ -967,27 +1012,46 @@ public final class ChatSteeringQueueCoordinator {
 
     @discardableResult
     public func enqueue(
+        kind: Kind = .steer,
         _ operation: @escaping @MainActor (_ previous: Task<Void, Never>?) async -> Void
     ) -> Task<Void, Never>? {
         guard !isInvalidated else { return nil }
         let id = UUID()
-        let previous = latestTask
+        let previous: Task<Void, Never>?
+        switch kind {
+        case .steer:
+            previous = latestSteer?.task
+        case .queuedRequest:
+            previous = Self.joined(latestSteer?.task, latestQueuedRequest?.task)
+        }
         let task = Task { @MainActor [weak self] in
             defer {
                 if let self {
                     self.activeTasks.removeValue(forKey: id)
-                    if self.latestTaskID == id {
-                        self.latestTaskID = nil
-                        self.latestTask = nil
-                    }
+                    if self.latestSteer?.id == id { self.latestSteer = nil }
+                    if self.latestQueuedRequest?.id == id { self.latestQueuedRequest = nil }
                 }
             }
             await operation(previous)
         }
         activeTasks[id] = task
-        latestTask = task
-        latestTaskID = id
+        switch kind {
+        case .steer: latestSteer = (id, task)
+        case .queuedRequest: latestQueuedRequest = (id, task)
+        }
         return task
+    }
+
+    private static func joined(_ first: Task<Void, Never>?, _ second: Task<Void, Never>?) -> Task<Void, Never>? {
+        switch (first, second) {
+        case (nil, nil): return nil
+        case (let only?, nil), (nil, let only?): return only
+        case (let first?, let second?):
+            return Task { @MainActor in
+                await first.value
+                await second.value
+            }
+        }
     }
 
     public func recordAuthInvalidation() {
@@ -999,8 +1063,8 @@ public final class ChatSteeringQueueCoordinator {
         isInvalidated = true
         let tasks = Array(activeTasks.values)
         activeTasks.removeAll()
-        latestTask = nil
-        latestTaskID = nil
+        latestSteer = nil
+        latestQueuedRequest = nil
         for task in tasks {
             task.cancel()
         }

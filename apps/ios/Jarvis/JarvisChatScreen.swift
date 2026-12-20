@@ -844,7 +844,7 @@ struct JarvisChatScreen: View {
                     if model.failedTurn != nil {
                         JarvisLabelledButton(
                             title: "Retry",
-                            isDisabled: isTurnBusy,
+                            isDisabled: isTurnBusy && !model.canRetryFailedTurn,
                             accessibilityTitle: "Retry the message that failed"
                         ) { model.retryFailedTurn() }
                     }
@@ -942,7 +942,7 @@ struct JarvisChatScreen: View {
             title: "\(copy(.photoRemove)) \(attachment.name)",
             systemImage: attachment.contentType.hasPrefix("image/") ? "xmark" : "xmark.circle.fill",
             identifier: "chat.attachment.remove",
-            isDisabled: isTurnBusy,
+            isDisabled: isTurnBusy && model.failedTurn == nil,
             isCompact: attachment.contentType.hasPrefix("image/")
         ) { model.removeAttachment(attachment) }
     }

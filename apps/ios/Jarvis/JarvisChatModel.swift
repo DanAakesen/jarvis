@@ -283,8 +283,6 @@ final class JarvisChatModel: ObservableObject {
     private var inFlightUndispatchedSubmission: PendingDispatchedSubmission?
     private var activePreAckSubmissionID: UUID?
     private var sendTask: Task<Void, Never>?
-    /// True while a new request that was refused once is being sent again behind the running turn.
-    private var isQueuedAfterRefusal = false
     private var resumeTask: Task<Void, Never>?
     private var sendHandoffLease: JarvisBackgroundTaskLease?
     private var sendHandoffLeaseID: UUID?
@@ -1057,7 +1055,12 @@ final class JarvisChatModel: ObservableObject {
     func send(visualFrame: PendingVisualFrame? = nil) {
         guard canSend else { return }
         if isSending {
-            steer()
+            switch busySendPlan {
+            case .steerRunningTurn:
+                steer()
+            case .queueWholeRequest:
+                queueComposerRequestBehindRunningTurn()
+            }
             return
         }
         let submission = sharedDraft?.beginSubmission()
@@ -1066,18 +1069,87 @@ final class JarvisChatModel: ObservableObject {
                   draftRevision: composerDraft.value.revision, submission: submission)
     }
 
+    /// Steering carries text only. A composer that still holds the refused request, or any attachment, is sent whole.
+    private var busySendPlan: ChatSteeringContinuationPolicy.BusySendPlan {
+        ChatSteeringContinuationPolicy.busySendPlan(
+            composerCarriesRefusedRequest: composerCarriesRefusedRequest,
+            hasPendingAttachments: !pendingAttachments.isEmpty
+        )
+    }
+
+    private var composerCarriesRefusedRequest: Bool {
+        guard let turn = failedTurn else { return false }
+        return ChatSteeringContinuationPolicy.composerCarriesRefusedRequest(
+            composerText: composerDraft.value.text,
+            composerRevision: composerDraft.value.revision,
+            requestText: turn.text,
+            restoredRevision: turn.restoredDraftRevision
+        )
+    }
+
+    /// While a turn runs, Retry queues the whole failed request behind it instead of waiting for the end.
+    var canRetryFailedTurn: Bool {
+        guard isSessionValid, failedTurn != nil, !hasActiveSharedPreAckSubmission else { return false }
+        return !isSending || client != nil
+    }
+
     /// Retry consumes the restored text, but leaves a different draft alone.
     func retryFailedTurn() {
-        guard isSessionValid, let turn = failedTurn, !isSending, !hasActiveSharedPreAckSubmission else { return }
+        guard canRetryFailedTurn, let turn = failedTurn else { return }
         var draftRevision: UUID?
         var submission: JarvisSharedChatDraft.Submission?
-        if let restoredDraftRevision = turn.restoredDraftRevision,
-           composerDraft.value.revision == restoredDraftRevision, composerDraft.value.text == turn.text {
+        if composerCarriesRefusedRequest {
             submission = sharedDraft?.beginSubmission()
             _ = composerDraft.value.consume()
             draftRevision = composerDraft.value.revision
         }
+        if isSending {
+            queueRequestBehindRunningTurn(
+                text: turn.text, attachments: turn.attachments, visualFrame: turn.visualFrame,
+                draftRevision: draftRevision, submission: submission
+            )
+            return
+        }
         startTurn(text: turn.text, attachments: turn.attachments, visualFrame: turn.visualFrame, draftRevision: draftRevision, submission: submission)
+    }
+
+    /// Send while the composer holds a request that needs the whole composer: its text, its attachments and the live
+    /// frame the refused copy kept.
+    private func queueComposerRequestBehindRunningTurn() {
+        guard isSessionValid else { return }
+        guard client != nil else {
+            actionError = JarvisChatLocalization.string(.followUpUnavailable, language: appLanguage)
+            return
+        }
+        // The frame belongs to the refused request, so it travels only while the composer still is that request.
+        let frame = composerCarriesRefusedRequest ? failedTurn?.visualFrame : nil
+        let attachments = pendingAttachments
+        let submission = sharedDraft?.beginSubmission()
+        let text = composerDraft.value.consume()
+        queueRequestBehindRunningTurn(
+            text: text, attachments: attachments, visualFrame: frame,
+            draftRevision: composerDraft.value.revision, submission: submission
+        )
+    }
+
+    /// A whole request waits for the running turn to end and then starts its own turn. It is never steered into the
+    /// running turn. The refused copy is released here, in the same step, so Retry and Send cannot send it a second time.
+    private func queueRequestBehindRunningTurn(
+        text: String,
+        attachments: [PendingChatAttachment],
+        visualFrame: PendingVisualFrame?,
+        draftRevision: UUID?,
+        submission: JarvisSharedChatDraft.Submission?
+    ) {
+        let queuedIDs = Set(attachments.map(\.id))
+        pendingAttachments.removeAll { queuedIDs.contains($0.id) }
+        failedTurn = nil
+        actionError = nil
+        turnRecovery?.clearUndispatchedRetry(epoch: sessionEpoch)
+        enqueueFollowUp(
+            text: text, attachments: attachments, visualFrame: visualFrame,
+            draftRevision: draftRevision, submission: submission, intent: .newTurnAfterRunningTurn
+        )
     }
 
     private func startTurn(
@@ -1085,7 +1157,8 @@ final class JarvisChatModel: ObservableObject {
         attachments: [PendingChatAttachment],
         visualFrame: PendingVisualFrame?,
         draftRevision: UUID?,
-        submission: JarvisSharedChatDraft.Submission? = nil
+        submission: JarvisSharedChatDraft.Submission? = nil,
+        queuedAfterRefusal: Bool = false
     ) {
         guard isSessionValid, !lifecycle.isSending, !hasActiveSharedPreAckSubmission else {
             sharedDraft?.finish(submission, acceptedRevision: nil)
@@ -1154,7 +1227,8 @@ final class JarvisChatModel: ObservableObject {
                 attachments: attachments,
                 visualFrame: visualFrame,
                 draftRevision: draftRevision,
-                submission: submission
+                submission: submission,
+                queuedAfterRefusal: queuedAfterRefusal
             )
         }
         recovery?.beginPreAckSubmission(id: submissionRegistrationID, epoch: epoch, task: task)
@@ -1166,21 +1240,49 @@ final class JarvisChatModel: ObservableObject {
     /// posts to the steering endpoint and starts its own turn after the running one, so it is never a correction.
     private func steer(intent: ChatSteeringContinuationPolicy.FollowUpIntent = .steerRunningTurn) {
         guard isSessionValid else { return }
-        guard let client else {
+        guard client != nil else {
             actionError = JarvisChatLocalization.string(.followUpUnavailable, language: appLanguage)
             return
         }
         let submission = sharedDraft?.beginSubmission()
         let text = composerDraft.value.consume()
+        enqueueFollowUp(
+            text: text, attachments: [], visualFrame: nil,
+            draftRevision: intent == .steerRunningTurn ? nil : composerDraft.value.revision,
+            submission: submission, intent: intent
+        )
+    }
+
+    /// Puts a follow-up in line. A steer waits only for earlier steers and joins the running turn, so a correction typed
+    /// later is never held back by a queued request. A queued whole request waits for the running turn, starts its own
+    /// turn once, and frees the line when that turn is accepted, not when it ends.
+    private func enqueueFollowUp(
+        text: String,
+        attachments: [PendingChatAttachment],
+        visualFrame: PendingVisualFrame?,
+        draftRevision: UUID?,
+        submission: JarvisSharedChatDraft.Submission?,
+        intent: ChatSteeringContinuationPolicy.FollowUpIntent
+    ) {
         let followUpID = "local-\(UUID().uuidString)"
+        guard let client else {
+            sharedDraft?.finish(submission, acceptedRevision: nil)
+            actionError = JarvisChatLocalization.string(.followUpUnavailable, language: appLanguage)
+            restoreUnsentFollowUp(
+                text: text, attachments: attachments, visualFrame: visualFrame,
+                draftRevision: draftRevision, sessionID: sessionID, intent: intent
+            )
+            return
+        }
         addOrReplace(JarvisChatRow(
-            id: followUpID, role: .dan, text: text, at: ISO8601DateFormatter().string(from: Date())
+            id: followUpID, role: .dan, text: text, at: ISO8601DateFormatter().string(from: Date()),
+            pending: attachments
         ))
         let originalTurn = sendTask
         let accepted = acceptedTurnID
         let knownRoot = activeMessageID
         let pinnedSessionID = sessionID
-        let enqueued = steeringQueue.enqueue { [weak self] previous in
+        let enqueued = steeringQueue.enqueue(kind: intent.queueKind) { [weak self] previous in
             guard let self else { return }
             var transferred = false
             defer {
@@ -1261,10 +1363,18 @@ final class JarvisChatModel: ObservableObject {
                     transferred = true
                     // A refused new request gets one automatic place in line; meeting another running turn leaves it
                     // with the owner instead of queueing again.
-                    self.isQueuedAfterRefusal = intent == .newTurnAfterRunningTurn
-                    self.startTurn(text: text, attachments: [], visualFrame: nil, draftRevision: nil, submission: submission)
-                    await self.sendTask?.value
-                    self.isQueuedAfterRefusal = false
+                    self.startTurn(
+                        text: text, attachments: attachments, visualFrame: visualFrame,
+                        draftRevision: draftRevision, submission: submission,
+                        queuedAfterRefusal: intent == .newTurnAfterRunningTurn
+                    )
+                    if intent == .newTurnAfterRunningTurn {
+                        // Acceptance frees the line: a correction typed to this turn must not wait for its whole answer.
+                        let acceptance = self.acceptedTurnID
+                        _ = await acceptance?.value
+                    } else {
+                        await self.sendTask?.value
+                    }
                     return
                 }
                 self.actionError = JarvisChatLocalization.string(.followUpUnavailable, language: self.appLanguage)
@@ -1283,8 +1393,10 @@ final class JarvisChatModel: ObservableObject {
                     return
                 }
                 self.actionError = self.message(for: error)
-                let draft = self.composerDraft.value.text
-                self.composerDraft.value.replace(with: draft.isEmpty ? text : text + "\n" + draft)
+                self.restoreUnsentFollowUp(
+                    text: text, attachments: attachments, visualFrame: visualFrame,
+                    draftRevision: draftRevision, sessionID: pinnedSessionID, intent: intent
+                )
                 return
             }
             self.removeMessages(ids: [followUpID])
@@ -1295,13 +1407,51 @@ final class JarvisChatModel: ObservableObject {
             ) else {
                 return
             }
-            let draft = self.composerDraft.value.text
-            self.composerDraft.value.replace(with: draft.isEmpty ? text : text + "\n" + draft)
+            self.restoreUnsentFollowUp(
+                text: text, attachments: attachments, visualFrame: visualFrame,
+                draftRevision: draftRevision, sessionID: pinnedSessionID, intent: intent
+            )
         }
         if enqueued == nil {
             sharedDraft?.finish(submission, acceptedRevision: nil)
             removeMessages(ids: [followUpID])
         }
+    }
+
+    /// A follow-up that never reached the server goes back to the owner whole. A correction returns to the composer. A
+    /// whole request returns as the failed request, so Retry sends its text, attachments and frame together once, and
+    /// its text returns to the composer only while the composer is still the one it was taken from.
+    private func restoreUnsentFollowUp(
+        text: String,
+        attachments: [PendingChatAttachment],
+        visualFrame: PendingVisualFrame?,
+        draftRevision: UUID?,
+        sessionID: String?,
+        intent: ChatSteeringContinuationPolicy.FollowUpIntent
+    ) {
+        guard intent == .newTurnAfterRunningTurn else {
+            let draft = composerDraft.value.text
+            composerDraft.value.replace(with: draft.isEmpty ? text : text + "\n" + draft)
+            return
+        }
+        guard failedTurn == nil else {
+            // Another failed request already owns Retry: keep both, so nothing typed or attached is lost.
+            let draft = composerDraft.value.text
+            composerDraft.value.replace(with: draft.isEmpty ? text : text + "\n" + draft)
+            let present = Set(pendingAttachments.map(\.id))
+            pendingAttachments.append(contentsOf: attachments.filter { !present.contains($0.id) })
+            return
+        }
+        var failed = FailedTurn(text: text, attachments: attachments, visualFrame: visualFrame)
+        failed.restoredDraftRevision = restoreDraftIfUntouched(PendingDispatchedSubmission(
+            sessionID: sessionID,
+            text: text,
+            attachments: attachments,
+            visualFrame: visualFrame,
+            draftRevision: draftRevision,
+            priorServerMessageIDs: []
+        ))
+        failedTurn = failed
     }
 
     func cancel() async {
@@ -1964,7 +2114,8 @@ final class JarvisChatModel: ObservableObject {
         attachments: [PendingChatAttachment],
         visualFrame: PendingVisualFrame?,
         draftRevision: UUID?,
-        submission: JarvisSharedChatDraft.Submission?
+        submission: JarvisSharedChatDraft.Submission?,
+        queuedAfterRefusal: Bool
     ) async {
         inFlightUndispatchedSubmission = PendingDispatchedSubmission(
             sessionID: sessionID,
@@ -1991,7 +2142,8 @@ final class JarvisChatModel: ObservableObject {
                 token: token,
                 submissionRegistrationID: submissionRegistrationID,
                 retry: retry,
-                draftRevision: draftRevision
+                draftRevision: draftRevision,
+                queuedAfterRefusal: queuedAfterRefusal
             )
             actionError = startupError ?? "Chat is unavailable."
             return
@@ -2074,7 +2226,8 @@ final class JarvisChatModel: ObservableObject {
                 retry: retry,
                 draftRevision: draftRevision,
                 uploadedAttachmentIDs: attachmentIDs,
-                priorServerMessageIDs: priorServerMessageIDs
+                priorServerMessageIDs: priorServerMessageIDs,
+                queuedAfterRefusal: queuedAfterRefusal
             )
         }
     }
@@ -2117,7 +2270,8 @@ final class JarvisChatModel: ObservableObject {
         retry: FailedTurn,
         draftRevision: UUID?,
         uploadedAttachmentIDs: [String] = [],
-        priorServerMessageIDs: Set<String> = []
+        priorServerMessageIDs: Set<String> = [],
+        queuedAfterRefusal: Bool = false
     ) async {
         if ChatSteeringContinuationPolicy.isAuthInvalidationError(error) {
             finishActivePreAckSubmission(id: submissionRegistrationID)
@@ -2251,7 +2405,7 @@ final class JarvisChatModel: ObservableObject {
                 isSessionValid: isSessionValid,
                 hasAttachments: !undispatched.attachments.isEmpty,
                 hasVisualFrame: undispatched.visualFrame != nil,
-                alreadyQueuedAfterRefusal: isQueuedAfterRefusal
+                alreadyQueuedAfterRefusal: queuedAfterRefusal
             )
             if outcome == .queueAsNextTurn, restoreDraftIfUntouched(undispatched) != nil {
                 actionError = nil

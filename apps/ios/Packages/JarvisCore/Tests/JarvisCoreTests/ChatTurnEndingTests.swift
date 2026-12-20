@@ -473,6 +473,218 @@ final class ChatTurnObservationCoordinatorTests: XCTestCase {
         XCTAssertEqual(ledger.undispatchedRetry, "refused text")
     }
 
+    func testBusySendKeepsTheRefusedRequestWholeAndLeavesDeliberateCorrectionsToSteering() {
+        // The refused request was restored to the composer after the second 409 kept it recoverable.
+        var composer = ComposerDraft(text: "Book the dentist for Monday")
+        let refusedText = composer.consume()
+        XCTAssertTrue(composer.restore(refusedText, revision: composer.revision))
+        let restoredRevision: UUID? = composer.revision
+
+        func plan(
+            attachments: Bool, restored: UUID? = restoredRevision
+        ) -> ChatSteeringContinuationPolicy.BusySendPlan {
+            ChatSteeringContinuationPolicy.busySendPlan(
+                composerCarriesRefusedRequest: ChatSteeringContinuationPolicy.composerCarriesRefusedRequest(
+                    composerText: composer.text, composerRevision: composer.revision,
+                    requestText: refusedText, restoredRevision: restored
+                ),
+                hasPendingAttachments: attachments
+            )
+        }
+        // Send on the untouched restored request sends all of it. Steering text alone would leave the attachments and
+        // the failed copy behind for Retry to send again.
+        XCTAssertEqual(plan(attachments: false), .queueWholeRequest)
+        XCTAssertEqual(plan(attachments: true), .queueWholeRequest)
+
+        // Text the owner typed over it is a deliberate correction, and the refused request stays beside it.
+        composer.replace(with: "Make it Tuesday")
+        XCTAssertEqual(plan(attachments: false), .steerRunningTurn)
+        // Pending attachments never travel in a steer: the composer is then its own whole request.
+        XCTAssertEqual(plan(attachments: true), .queueWholeRequest)
+
+        // The same words typed into a later composer are not the restored request.
+        _ = composer.consume()
+        composer.replace(with: refusedText)
+        XCTAssertEqual(plan(attachments: false), .steerRunningTurn)
+        XCTAssertEqual(plan(attachments: false, restored: nil), .steerRunningTurn)
+
+        // A queued whole request lets go at acceptance. A correction keeps its place until its own turn ends.
+        XCTAssertEqual(ChatSteeringContinuationPolicy.FollowUpIntent.newTurnAfterRunningTurn.queueKind, .queuedRequest)
+        XCTAssertEqual(ChatSteeringContinuationPolicy.FollowUpIntent.steerRunningTurn.queueKind, .steer)
+    }
+
+    @MainActor
+    func testQueuedWholeRequestStartsOnceAndNeverBlocksALaterCorrection() async throws {
+        let fixture = BusyConversationFixture()
+        let windowsTurn = fixture.beginTurn("windows-turn")
+        let request = try XCTUnwrap(fixture.enqueue("request", intent: .newTurnAfterRunningTurn))
+
+        // A correction typed while the request waits reaches the running turn at once.
+        let firstCorrection = try XCTUnwrap(fixture.enqueue("correction 1", intent: .steerRunningTurn))
+        await firstCorrection.value
+        XCTAssertEqual(fixture.posted, ["correction 1"])
+        XCTAssertTrue(fixture.started.isEmpty)
+
+        // The request starts its own turn only after the running one ends, and it is never posted as a steer.
+        windowsTurn.ends.release()
+        await fixture.acceptance["request"]?.waitUntilEntered()
+        XCTAssertEqual(fixture.started, ["request"])
+        XCTAssertEqual(fixture.posted, ["correction 1"])
+
+        // Not accepted yet: a correction still reaches the request's turn instead of waiting for the whole answer.
+        let secondCorrection = try XCTUnwrap(fixture.enqueue("correction 2", intent: .steerRunningTurn))
+        await secondCorrection.value
+        XCTAssertEqual(fixture.posted, ["correction 1", "correction 2"])
+
+        // Acceptance frees the line while the answer is still running.
+        fixture.acceptance["request"]?.release()
+        await request.value
+        XCTAssertEqual(fixture.queue.activeTaskCount, 0)
+        let requestTurn = try XCTUnwrap(fixture.current)
+        XCTAssertEqual(requestTurn.id, "request")
+
+        // A second whole request waits for that turn and then starts exactly once.
+        let nextRequest = try XCTUnwrap(fixture.enqueue("request 2", intent: .newTurnAfterRunningTurn))
+        requestTurn.ends.release()
+        await fixture.acceptance["request 2"]?.waitUntilEntered()
+        XCTAssertEqual(fixture.started, ["request", "request 2"])
+        fixture.acceptance["request 2"]?.release()
+        await nextRequest.value
+        XCTAssertEqual(fixture.posted, ["correction 1", "correction 2"])
+        XCTAssertTrue(fixture.restored.isEmpty)
+
+        let lastTurn = try XCTUnwrap(fixture.current)
+        lastTurn.ends.release()
+        await lastTurn.task?.value
+    }
+
+    @MainActor
+    func testQueuedRequestsWaitForEarlierWorkAndSignOutCancelsBothKinds() async throws {
+        final class Log { var items: [String] = [] }
+        let queue = ChatSteeringQueueCoordinator()
+        let log = Log()
+        let hold = WarmOpenGate()
+        let steerA = try XCTUnwrap(queue.enqueue(kind: .steer) { previous in
+            await previous?.value
+            await hold.enterAndWaitForRelease()
+            log.items.append("correction A")
+        })
+        let request1 = try XCTUnwrap(queue.enqueue(kind: .queuedRequest) { previous in
+            await previous?.value
+            log.items.append("request 1")
+        })
+        let steerB = try XCTUnwrap(queue.enqueue(kind: .steer) { previous in
+            await previous?.value
+            log.items.append("correction B")
+        })
+        let request2 = try XCTUnwrap(queue.enqueue(kind: .queuedRequest) { previous in
+            await previous?.value
+            log.items.append("request 2")
+        })
+        await hold.waitUntilEntered()
+        XCTAssertTrue(log.items.isEmpty)
+        hold.release()
+        for task in [steerA, request1, steerB, request2] { await task.value }
+        // Both kinds wait for earlier corrections. A request also waits for earlier requests. Corrections wait for
+        // corrections only.
+        XCTAssertEqual(log.items.first, "correction A")
+        XCTAssertEqual(log.items.last, "request 2")
+        XCTAssertEqual(Set(log.items), ["correction A", "request 1", "correction B", "request 2"])
+        XCTAssertEqual(queue.activeTaskCount, 0)
+
+        // Sign-out or an account change cancels a waiting request and a waiting correction, and queues nothing more.
+        let cancelled = Log()
+        let requestGate = WarmOpenGate()
+        let steerGate = WarmOpenGate()
+        let waitingRequest = try XCTUnwrap(queue.enqueue(kind: .queuedRequest) { _ in
+            await requestGate.enterAndWaitForRelease()
+            cancelled.items.append("request cancelled: \(Task.isCancelled)")
+        })
+        let waitingSteer = try XCTUnwrap(queue.enqueue(kind: .steer) { _ in
+            await steerGate.enterAndWaitForRelease()
+            cancelled.items.append("correction cancelled: \(Task.isCancelled)")
+        })
+        await requestGate.waitUntilEntered()
+        await steerGate.waitUntilEntered()
+        queue.invalidate()
+        requestGate.release()
+        steerGate.release()
+        await waitingRequest.value
+        await waitingSteer.value
+        XCTAssertEqual(
+            Set(cancelled.items), ["request cancelled: true", "correction cancelled: true"]
+        )
+        XCTAssertNil(queue.enqueue(kind: .queuedRequest) { _ in XCTFail("Must not run after invalidation") })
+        XCTAssertNil(queue.enqueue(kind: .steer) { _ in XCTFail("Must not run after invalidation") })
+    }
+
+    /// The model's follow-up chain with the real policy and queue: a running turn, corrections typed to it, and whole
+    /// requests that wait for it. Turns end and are accepted only when the test releases them.
+    @MainActor
+    private final class BusyConversationFixture {
+        final class Turn {
+            let id: String
+            let ends = WarmOpenGate()
+            var task: Task<Void, Never>?
+            init(id: String) { self.id = id }
+        }
+
+        let queue = ChatSteeringQueueCoordinator()
+        var current: Turn?
+        var posted: [String] = []
+        var started: [String] = []
+        var restored: [String] = []
+        var acceptance: [String: WarmOpenGate] = [:]
+
+        @discardableResult
+        func beginTurn(_ id: String) -> Turn {
+            let turn = Turn(id: id)
+            turn.task = Task { @MainActor [weak self, turn] in
+                await turn.ends.enterAndWaitForRelease()
+                if self?.current === turn { self?.current = nil }
+            }
+            current = turn
+            return turn
+        }
+
+        func enqueue(_ name: String, intent: ChatSteeringContinuationPolicy.FollowUpIntent) -> Task<Void, Never>? {
+            let observed = current
+            let accepted = WarmOpenGate()
+            acceptance[name] = accepted
+            return queue.enqueue(kind: intent.queueKind) { [self] previous in
+                await previous?.value
+                guard ChatSteeringContinuationPolicy.canContinue(taskCancelled: Task.isCancelled, isSessionValid: true) else {
+                    return
+                }
+                if ChatSteeringContinuationPolicy.shouldPostSteer(
+                    intent: intent, visibleTurnMessageID: observed?.id, activeTurnMessageID: current?.id
+                ) {
+                    posted.append(name)
+                    return
+                }
+                await observed?.task?.value
+                if ChatSteeringContinuationPolicy.shouldRestartAsNextTurn(
+                    taskCancelled: Task.isCancelled,
+                    isSessionValid: true,
+                    currentSessionID: "12",
+                    expectedSessionID: "12",
+                    isSending: current != nil,
+                    hasActiveSharedPreAckSubmission: false
+                ) {
+                    started.append(name)
+                    let turn = beginTurn(name)
+                    if intent == .newTurnAfterRunningTurn {
+                        await accepted.enterAndWaitForRelease()
+                    } else {
+                        await turn.task?.value
+                    }
+                    return
+                }
+                restored.append(name)
+            }
+        }
+    }
+
     func testRecoveryLedgerIsolatesSessionEpochsAndRejectsStaleCallbacks() {
         var ledger = ChatTurnRecoveryLedger<String>(initialEpoch: 1)
         let epoch1Turn = ActiveChatTurn(sessionId: "12", messageId: "42")
