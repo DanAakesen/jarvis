@@ -342,7 +342,16 @@ function logChatLatency(
   }, 'chat.latency');
 }
 
-export function createConversationModule(frameStore?: FrameStore): BackendModule {
+export interface ConversationModuleOptions {
+  /**
+   * Offline trial, off by default. A Chat turn also receives a facts-only note of what the owner's other conversation sessions
+   * recently established (where scrolling stopped, what Jarvis answered, in message order). That changes what PI sees and departs
+   * from the session-scoped fast-path memory, so it needs Dan's approval before it is switched on.
+   */
+  readonly crossSessionWorkContext?: boolean;
+}
+
+export function createConversationModule(frameStore?: FrameStore, moduleOptions: ConversationModuleOptions = {}): BackendModule {
 return {
   id: 'conversation',
   tools: [conversationSearchTool, attachmentListTool, attachmentReadTool, showInChatTool],
@@ -795,9 +804,12 @@ return {
           // authenticated Windows turns when a Windows app or shared-browser control action is needed.
           // A turn a targeted fast path (such as active continuous-scroll stop on /steer) answered without PI is reported once now.
           const earlierAnswer = piRequested ? takeFastPathAnswer(request.principal!.objectId, 'chat', sessionId) : undefined;
+          // Offline trial: facts other conversation sessions established, for the first round only.
+          const otherSessionWork = piRequested && moduleOptions.crossSessionWorkContext === true
+            ? app.workContext?.noteFor(request.principal!.objectId, sessionId) : undefined;
           let turnMessageId = userMessage.id;
           let turnText = text;
-          let turnFastPathNote: string | undefined = earlierAnswer;
+          let turnFastPathNote: string | undefined = [earlierAnswer, otherSessionWork].filter(Boolean).join('\n') || undefined;
           let turnFastPathReply: string | undefined;
           let turnFastPathAnswer: string | undefined;
           let isSteering = false;
@@ -1119,7 +1131,9 @@ return {
             }
             if (nextFollowUp) {
               activeTurn.phase = 'model';
-              const rawPartialBlocks = app.chatBlocks.take(sessionId);
+              const partialTaken = app.chatBlocks.takeFor(sessionId, turnMessageId);
+              if (partialTaken.late > 0) request.log.warn({ late: partialTaken.late }, 'conversation.late_block_rejected');
+              const rawPartialBlocks = partialTaken.blocks;
               const finalizedPartial = app.nativeResults?.finalizeChatReply({
                 app,
                 ownerId: app.ownerObjectId,
@@ -1140,6 +1154,11 @@ return {
                 })
                 : null;
               if (partialMessage) yield streamEvent(interrupted ? 'interrupted' : 'continued', partialMessage);
+              if (partialMessage && !interrupted && piRequested && turnFastPathReply === undefined) {
+                app.workContext?.recordReply(request.principal!.objectId, {
+                  sessionId, channel: 'chat', revision: turnMessageId, chainId: userMessage.id, text: partial,
+                });
+              }
               activeTurn.consumedThrough = nextFollowUp.message.id;
               turnMessageId = nextFollowUp.message.id;
               turnText = nextFollowUp.message.text;
@@ -1154,7 +1173,9 @@ return {
             if (interrupted) {
               throw new Error('Chat turn was interrupted without a steering message');
             }
-            const rawReplyBlocks = app.chatBlocks.take(sessionId);
+            const replyTaken = app.chatBlocks.takeFor(sessionId, turnMessageId);
+            if (replyTaken.late > 0) request.log.warn({ late: replyTaken.late }, 'conversation.late_block_rejected');
+            const rawReplyBlocks = replyTaken.blocks;
             const finalizedReply = app.nativeResults?.finalizeChatReply({
               app,
               ownerId: app.ownerObjectId,
@@ -1183,6 +1204,11 @@ return {
               } : {}),
             });
             if (!assistantMessage) throw new Error('Chat session ended');
+            if (piRequested && !receiptFailure && turnFastPathReply === undefined) {
+              app.workContext?.recordReply(request.principal!.objectId, {
+                sessionId, channel: 'chat', revision: turnMessageId, chainId: userMessage.id, text: partial,
+              });
+            }
             if (receiptFailure) request.log.warn({ failure: receiptFailure.message }, 'conversation.reply_failed');
             publishActivity(receiptFailure ? 'failed' : 'ended');
             try {
@@ -1332,6 +1358,14 @@ return {
               )
               : null;
             if (stopOutcome) {
+              if (stopOutcome.stopped && request.principal) {
+                // Evidence for later turns: where scrolling stopped and which message stopped it.
+                app.workContext?.recordScrollStop(request.principal.objectId, {
+                  sessionId, channel: 'chat', revision: saved.id, chainId: activeTurn.rootMessageId,
+                  ...(stopOutcome.tabId ? { tabId: stopOutcome.tabId } : {}),
+                  ...(stopOutcome.position ? { position: stopOutcome.position } : {}),
+                });
+              }
               activeTurn.pendingFollowUps.push({
                 message: saved,
                 ...(stopOutcome.wholeRequest ? { fastPathReply: stopOutcome.reply } : {}),

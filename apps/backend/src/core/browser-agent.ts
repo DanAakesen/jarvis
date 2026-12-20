@@ -13,6 +13,7 @@ import type { RoleModelSettings } from './settings.js';
 import { ToolFailure, ToolRefusal } from './tool-registry.js';
 import { internalBrowserActionUnavailableMessage } from './windows-browser.js';
 import { isFastPathToolCall } from './tool-origin.js';
+import { readScrollPosition, type ScrollPosition } from './work-context.js';
 import {
   isJevFailure,
   jevChoiceConfidenceThreshold,
@@ -290,6 +291,8 @@ export interface BrowserClauseResult {
   readonly actionOutcome?: BrowserActionOutcome;
   readonly interstitial?: BrowserInterstitialKind;
   readonly verification?: 'verified' | 'not_complete' | 'unavailable';
+  /** Where a stopped scroll came to rest, when the client reported it. */
+  readonly position?: ScrollPosition;
   readonly observed?: BrowserObservedPage;
   readonly detail: string;
 }
@@ -1753,6 +1756,8 @@ export async function stopSharedBrowserContinuousScroll(
     );
   }
   broker.recordWindowsBrowserScrollAct?.(origin, origin.tabId, { mode: 'stop', scrollState: 'stopped' });
+  // Where it came to rest, when the client reported it against the snapshot the stop was sent for. Never guessed or defaulted.
+  const position = readScrollPosition(result.position, known.snapshotId);
   return {
     tabId: origin.tabId,
     step: 1,
@@ -1761,6 +1766,7 @@ export async function stopSharedBrowserContinuousScroll(
     outcome: 'completed',
     actionOutcome: 'continuous_scroll_stopped',
     verification: 'verified',
+    ...(position ? { position } : {}),
     detail: 'Stopped continuous scrolling in the shared internal browser tab.',
   };
 }

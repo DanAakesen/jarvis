@@ -34,7 +34,7 @@ async function present(data: AppleMapsViewData, receipt: AppleMapsReceipt, voice
     source: { label: 'Apple Maps', status, ...(status === 'partial' ? { reason: 'The iPhone returned a partial result.' } : {}) },
     summary: appleMapsMatchSummary(receipt),
   });
-  return app.chatBlocks.add(sessionId, block)
+  return app.chatBlocks.add(sessionId, block, Date.now(), typeof messageId === 'string' ? messageId : undefined)
     ? { presentation: 'Map attached to the reply. Display on the iPhone is unconfirmed.', cardDisplay: 'attached' }
     : { presentation: 'This reply already has its maximum number of cards.' };
 }

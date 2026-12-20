@@ -9,7 +9,7 @@ import { loadConfig } from '../config.js';
 import { createLogger } from '../logging.js';
 import { coreModule } from './index.js';
 import type { ConversationAgent, ConversationAgentInput } from './chat-agent.js';
-import { createConversationModule } from './conversation.js';
+import { createConversationModule, type ConversationModuleOptions } from './conversation.js';
 import type { ConversationStore } from './conversation-store.js';
 import type { ToolCallStore } from './tool-calls.js';
 import {
@@ -2934,6 +2934,13 @@ describe('the real Windows Chat turn for a web destination', () => {
     workspaceAck?: boolean;
     openFailure?: 'refused' | 'unverified' | 'failed';
     callControlWindows?: boolean | ((input: ConversationAgentInput) => boolean);
+    /** Hold PI's first round until `releaseRound`, so a test can steer while a lookup is still working. */
+    holdFirstRound?: boolean;
+    /** What PI answers in each round (1-based); the default is "PI answered.". */
+    piReply?: (input: ConversationAgentInput, round: number) => string;
+    /** What the Windows app adds to its confirmed scroll-stop receipt, such as where the page came to rest. */
+    stopReceipt?: Record<string, unknown>;
+    conversation?: ConversationModuleOptions;
   } = {}) {
     const owner = config.auth.ownerObjectId;
     const piAuth = createPiAuth(config.auth.tenantId, 'B'.repeat(43));
@@ -2955,10 +2962,18 @@ describe('the real Windows Chat turn for a web destination', () => {
       readRecentUserMessages: async () => [],
     } as unknown as ConversationStore;
     const piInputs: ConversationAgentInput[] = [];
+    let releaseRound = () => {};
+    const roundGate = new Promise<void>((resolve) => { releaseRound = resolve; });
+    let roundStarted = () => {};
+    const firstRoundStarted = new Promise<void>((resolve) => { roundStarted = resolve; });
     const piAgent: ConversationAgent = {
       async *stream(input) {
         order.push('pi');
         piInputs.push(input);
+        if (piInputs.length === 1) {
+          roundStarted();
+          if (options.holdFirstRound) await roundGate;
+        }
         const shouldControl = typeof options.callControlWindows === 'function'
           ? options.callControlWindows(input)
           : options.callControlWindows === true;
@@ -2985,7 +3000,7 @@ describe('the real Windows Chat turn for a web destination', () => {
           yield reply;
           return;
         }
-        yield 'PI answered.';
+        yield options.piReply?.(input, piInputs.length) ?? 'PI answered.';
       },
     };
     const reflexClassifier: ReflexClassifier = {
@@ -3008,7 +3023,7 @@ describe('the real Windows Chat turn for a web destination', () => {
     const app = buildApp(config, logger, {
       modules: [
         coreModule,
-        createConversationModule(),
+        createConversationModule(undefined, options.conversation),
         createBrowserAgentModule(browserAgent),
       ],
       auth: async () => ({ objectId: owner, tenantId: config.auth.tenantId, displayName: 'Owner' }),
@@ -3048,8 +3063,11 @@ describe('the real Windows Chat turn for a web destination', () => {
           return;
         }
         broker.windowsBrowser.receipt(owner, connection.sessionId, frame.id, frame.tabId, true,
-          frame.kind === 'open' ? { tabId: frame.tabId } : { tabId: frame.tabId, snapshotId: randomUUID(), title: 'YouTube',
-            url: 'https://www.youtube.com/', elements: [{ index: 0, role: 'link', name: 'Home', value: '' }] });
+          frame.kind === 'open' ? { tabId: frame.tabId }
+            : frame.kind === 'act' && frame.input.mode === 'stop' && options.stopReceipt
+              ? { acted: true, action: 'scroll', scrollState: 'stopped', ...options.stopReceipt }
+              : { tabId: frame.tabId, snapshotId: randomUUID(), title: 'YouTube',
+                url: 'https://www.youtube.com/', elements: [{ index: 0, role: 'link', name: 'Home', value: '' }] });
       }));
       return true;
     });
@@ -3075,7 +3093,7 @@ describe('the real Windows Chat turn for a web destination', () => {
       }));
     };
     const steer = (text: string) => app.inject({ method: 'POST', url: `/conversation/sessions/${session}/steer`, headers, payload: { text } });
-    return { turn, steer, releaseOpen: () => releaseOpen(), messages, order, frames, piInputs, controlResults, rows, logs, decide, tabId, grant, workspaceCommandsSent, broker, connection, lease, owner };
+    return { turn, steer, releaseOpen: () => releaseOpen(), releaseRound, firstRoundStarted, messages, order, frames, piInputs, controlResults, rows, logs, decide, tabId, grant, workspaceCommandsSent, broker, connection, lease, owner, app, session };
   }
 
   async function windowsChat(text: string, options: { shared: boolean; wholeRequest: boolean; callControlWindows?: boolean }) {
@@ -3309,6 +3327,95 @@ describe('the real Windows Chat turn for a web destination', () => {
     expect(chat.piInputs[0]?.fastPathNote).toBeUndefined();
     expect(chat.piInputs[1]?.fastPathNote).toContain('Stopped scrolling.');
     expect(chat.piInputs[2]?.fastPathNote).toBeUndefined();
+  });
+
+  describe('stopping a scroll with /steer while a calendar lookup keeps running', () => {
+    const lookupAnswer = 'Yesterday\'s meeting was organized by Maja Hansen.';
+    const stoppedAt = { snapshotId: 'snap-stop', line: 42, passage: 'Budget risk is rising' };
+
+    async function scrollingLookupChat(options: { stopReceipt?: Record<string, unknown>; conversation?: ConversationModuleOptions } = {}) {
+      const chat = await windowsChatApp({
+        callControlWindows: false, holdFirstRound: true,
+        stopReceipt: options.stopReceipt ?? {}, ...(options.conversation ? { conversation: options.conversation } : {}),
+        classify: async (_text, targets) => ({
+          addressed: true, intent: 'action', confidence: 0.96, needsConfirmation: false, wholeRequest: true,
+          target: targets.find(({ choice }) => choice === 'browser_shared_scroll_stop') ?? null,
+        }),
+        piReply: (_input, round) => round === 1 ? lookupAnswer : 'Noted.',
+      });
+      const origin: WindowsTurnOrigin = { ownerId: chat.owner, clientId: chat.lease, surface: 'browser', tabId: chat.tabId, grant: chat.grant };
+      chat.broker.recordWindowsBrowserSnapshot(origin, chat.tabId, { supportsContinuousScroll: true, snapshotId: 'snap-stop', url: 'https://www.dr.dk/' });
+      chat.broker.recordWindowsBrowserScrollAct(origin, chat.tabId, { mode: 'continuous', direction: 'down', scrollState: 'running' });
+      return chat;
+    }
+
+    /** Dan asks a calendar question on Windows, stops the scrolling by typing while the lookup works, and the lookup then finishes. */
+    async function stopWhileLookupRuns(chat: Awaited<ReturnType<typeof scrollingLookupChat>>) {
+      const pending = chat.turn('Who organized yesterday\'s meeting?', { shared: true });
+      try {
+        await chat.firstRoundStarted;
+        expect((await chat.steer('Stop scrolling')).statusCode).toBe(202);
+        // The stop reached the page while PI was still working, and PI was not asked again.
+        expect(chat.frames.filter(({ kind }) => kind === 'act')).toHaveLength(1);
+        expect(chat.piInputs).toHaveLength(1);
+        chat.releaseRound();
+        return await pending;
+      } finally {
+        chat.releaseRound();
+        await pending.then(() => undefined, () => undefined);
+      }
+    }
+
+    it('lets the lookup finish, stores its answer, and records where scrolling came to rest for the next turn', async () => {
+      const chat = await scrollingLookupChat({ stopReceipt: { position: stoppedAt } });
+      const events = await stopWhileLookupRuns(chat);
+      expect(events.map(({ name }) => name)).toContain('continued');
+      expect(events.find(({ name }) => name === 'continued')!.data).toMatchObject({ text: lookupAnswer });
+      expect(events.at(-1)).toMatchObject({ name: 'done', data: { text: 'Stopped scrolling.' } });
+      expect(chat.messages.filter(({ role }) => role === 'jarvis').map(({ text }) => text)).toEqual([lookupAnswer, 'Stopped scrolling.']);
+      expect(chat.piInputs).toHaveLength(1);
+
+      const [stop, reply] = chat.app.workContext.entries(chat.owner);
+      expect(stop).toMatchObject({ kind: 'scroll_stop', channel: 'chat', position: { line: 42, passage: 'Budget risk is rising' } });
+      expect(reply).toMatchObject({ kind: 'reply', channel: 'chat', text: lookupAnswer, late: false });
+      // The stop is its own, later message of the same request; the lookup answer stays tied to the message it answered.
+      expect(stop!.chainId).toBe(reply!.revision);
+      expect(BigInt(stop!.revision)).toBeGreaterThan(BigInt(reply!.revision));
+
+      await chat.turn('Draft a note to the organizer about that line');
+      expect(chat.piInputs[1]?.fastPathNote).toContain('Fast path already stopped continuous scrolling');
+      expect(chat.piInputs[1]?.fastPathNote).toContain('at line 42, the page text "Budget risk is rising"');
+    });
+
+    it('reports no position, and the note stays as before, when the app did not send one or measured another page', async () => {
+      for (const stopReceipt of [{}, { position: { ...stoppedAt, snapshotId: 'snap-other' } }]) {
+        const chat = await scrollingLookupChat({ stopReceipt });
+        await stopWhileLookupRuns(chat);
+        expect(chat.app.workContext.entries(chat.owner).find(({ kind }) => kind === 'scroll_stop')).toMatchObject({ kind: 'scroll_stop' });
+        expect(chat.app.workContext.entries(chat.owner).find(({ kind }) => kind === 'scroll_stop')).not.toHaveProperty('position');
+        await chat.turn('Draft a note to the organizer');
+        expect(chat.piInputs[1]?.fastPathNote).toBe('Fast path already stopped continuous scrolling on the shared internal browser tab (confirmed). Do not repeat browser_do to stop scrolling.');
+      }
+    });
+
+    it('tells a Chat session on another device, once, where scrolling stopped and what the lookup found, only when the trial is on', async () => {
+      const trialOn = await scrollingLookupChat({ stopReceipt: { position: stoppedAt }, conversation: { crossSessionWorkContext: true } });
+      await stopWhileLookupRuns(trialOn);
+      await trialOn.turn('Draft an email to the organizer about that line', { sessionId: '4242' });
+      const note = trialOn.piInputs[1]?.fastPathNote ?? '';
+      expect(note).toContain('Recent work from Dan\'s other conversations');
+      expect(note).toContain('scrolling stopped at line 42, the page text "Budget risk is rising"');
+      expect(note).toContain(`Jarvis answered ${JSON.stringify(lookupAnswer)}`);
+      expect(note.indexOf('scrolling stopped')).toBeLessThan(note.indexOf('Jarvis answered'));
+      // PI keeps the conversation it was told, so the next turn of that session is not told again.
+      await trialOn.turn('Make it shorter', { sessionId: '4242' });
+      expect(trialOn.piInputs[2]?.fastPathNote).toBeUndefined();
+
+      const trialOff = await scrollingLookupChat({ stopReceipt: { position: stoppedAt } });
+      await stopWhileLookupRuns(trialOff);
+      await trialOff.turn('Draft an email to the organizer about that line', { sessionId: '4242' });
+      expect(trialOff.piInputs[1]?.fastPathNote).toBeUndefined();
+    });
   });
 
   it('handles model-driven browser completion, PI new-tab navigation state, single-action receipts, anti-duplicate click, and confirmed scroll-area contract (#2553)', async () => {
