@@ -1214,6 +1214,43 @@ describe('a Voice turn from an iPhone answers only on that iPhone', () => {
     expect(broker.phoneVoiceOrigin(owner, 'not-yet-streaming')).toEqual({ ownerId: owner, ownerSessionId: 'not-yet-streaming' });
   });
 
+  it('keeps an iPhone Voice turn bound when its session is missing or its stream is not a phone', () => {
+    const { broker, join } = setup();
+    join('win', 'desktop', 'session-w', randomUUID());
+    join('web', 'desktop', 'session-web', undefined, true);
+    join('desk', 'desktop', 'session-d');
+    join('b', 'phone', 'session-b');
+    for (const session of [undefined, 'session-w', 'session-web', 'session-d']) {
+      expect(broker.phoneVoiceOrigin(owner, session, true)).toEqual({ ownerId: owner });
+      expect(broker.phoneVoiceOrigin(owner, session)).toBeUndefined();
+    }
+    expect(broker.phoneVoiceOrigin(owner, 'session-b', true)).toEqual({ ownerId: owner, ownerSessionId: 'session-b' });
+    expect(broker.originatingPhone({ ownerId: owner })).toBeUndefined();
+  });
+
+  it('shows nothing on any device for an unidentified iPhone Voice turn, whatever else is connected', async () => {
+    const { broker, received, join } = setup();
+    join('b', 'phone', 'session-b');
+    join('desk', 'desktop', 'session-d', randomUUID());
+    const unbound = <T>(run: () => Promise<T>) => phoneTurn.run({ ownerId: owner }, run);
+    await expect(unbound(() => broker.execute(owner, create(), signal()))).rejects.toThrow('could not be identified');
+    await expect(unbound(() => broker.execute(owner, { ...create('t2'), target: 'phone' } as never, signal()))).rejects.toThrow('could not be identified');
+    await expect(unbound(() => broker.execute(owner, { ...create('t3'), operation: 'update' } as never, signal()))).rejects.toThrow('could not be identified');
+    expect(received.get('b')).toEqual([]);
+    expect(received.get('desk')).toEqual([]);
+  });
+
+  it('lets an unidentified iPhone Voice turn keep an explicit desktop target, and leaves Chat with no origin on the active device', async () => {
+    const { broker, received, join } = setup();
+    join('b', 'phone', 'session-b');
+    join('desk', 'desktop', 'session-d', randomUUID());
+    await phoneTurn.run({ ownerId: owner }, () => broker.execute(owner, { ...create('t2'), target: 'desktop' } as never, signal()));
+    expect(received.get('desk')).toHaveLength(1);
+    expect(received.get('b')).toEqual([]);
+    await broker.execute(owner, create('t3'), signal());
+    expect(received.get('desk')).toHaveLength(2);
+  });
+
   it('resolves the asking phone for the calendar flow only while it is connected', () => {
     const { broker, join } = setup();
     const a = join('a', 'phone', 'session-a');

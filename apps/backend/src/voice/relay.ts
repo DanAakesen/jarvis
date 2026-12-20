@@ -2416,7 +2416,7 @@ function registerVoiceRoute(
           const voiceConversationContext = formatVoiceConversationContext(ownerGroup.id);
           // The owner session of this connection is the same one its iPhone's workspace stream uses, so it names the phone that asked.
           const phoneOrigin = !dispatchOrigin && voiceScope !== 'windows' && !ownerGroup.carPlay
-            ? app.workspaceCommands.phoneVoiceOrigin(owner, ownerSessionId) : undefined;
+            ? app.workspaceCommands.phoneVoiceOrigin(owner, ownerSessionId, voiceScope === 'iphone') : undefined;
           slot.dispatched = true;
           slot.effectSent = true;
           maiCounters.dispatches += 1;
