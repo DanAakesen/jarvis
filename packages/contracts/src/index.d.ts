@@ -2166,8 +2166,15 @@ export interface VoiceReplyUnavailable {
 export declare const voiceReplyUnavailableSchema: ZodType<VoiceReplyUnavailable>;
 
 /** Device receipt evidence for a Windows scroll motion. Field meanings are in `windows-device-receipt.js`. */
-export interface WindowsStoppedPassage { anchor: { id: string }; digest: string }
-export interface WindowsStopWitness { url: string; load: string; passage?: WindowsStoppedPassage | null }
+export interface WindowsDocumentSource { documentId: string; revision: string }
+export interface WindowsStoppedPassage {
+  motionId: string;
+  tabId: string;
+  load: string;
+  anchor: { id: string };
+  digest: string;
+  source?: WindowsDocumentSource;
+}
 export interface WindowsScrollStartReceipt {
   sessionId: string;
   tabId: string;
@@ -2178,12 +2185,27 @@ export interface WindowsScrollStopReceipt {
   sessionId: string;
   tabId: string;
   success: true;
-  result: { acted: true; action: 'scroll'; scrollState: 'stopped'; stopped?: WindowsStopWitness };
+  result: { acted: true; action: 'scroll'; scrollState: 'stopped'; stoppedPassage?: WindowsStoppedPassage };
 }
-/** What the server keeps of a stop witness: flat, bounded, and never the passage text. */
-export interface WindowsStopEvidence { url: string; load: string; passage?: { anchorId: string; digest: string } }
+/** What the server hands the original Windows session to read a stopped passage again. No address, no text. */
+export interface WindowsPassageReference {
+  sessionId: string;
+  stopId: string;
+  motionId: string;
+  tabId: string;
+  load: string;
+  anchor: { id: string };
+  digest: string;
+  source?: WindowsDocumentSource;
+}
+export type WindowsPassageResolution = { status: 'resolved'; text: string } | { status: 'unavailable' };
+export declare const WINDOWS_PASSAGE_TEXT_LIMIT: 4000;
 export declare const windowsStoppedPassageSchema: ZodType<WindowsStoppedPassage>;
-export declare const windowsStopWitnessSchema: ZodType<WindowsStopWitness>;
 export declare const windowsScrollStartReceiptSchema: ZodType<WindowsScrollStartReceipt>;
 export declare const windowsScrollStopReceiptSchema: ZodType<WindowsScrollStopReceipt>;
-export declare function readWindowsStopWitness(value: unknown, expectedUrl: string): WindowsStopEvidence | undefined;
+export declare const windowsPassageReferenceSchema: ZodType<WindowsPassageReference>;
+export declare const windowsPassageResolutionSchema: ZodType<WindowsPassageResolution>;
+export declare function readWindowsStoppedPassage(
+  value: unknown,
+  expected: { sessionId: string; stopId: string; tabId: string; motionId?: string; source?: WindowsDocumentSource },
+): WindowsPassageReference | undefined;

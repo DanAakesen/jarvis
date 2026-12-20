@@ -8,13 +8,19 @@ import { z } from 'zod';
  * receipt names the session and tab it answers for, and the server accepts it once, for the call still waiting on it.
  *
  * Three identities stay apart, and none is derived from another:
- * - session and motion: `sessionId` and `tabId` in the body, and the frame id in the URL. A continuous scroll is named by the
- *   frame id of the command that started it. The server knows these; the app is never asked to restate them.
- * - source, revision and anchor: `stopped.url`, `stopped.load` and `stopped.passage` (the id of the page's own element at the top
- *   edge, plus a digest of its text). `load` says how the page was loaded: no web page states a document revision, so a reload
- *   is the only revision the app can honestly report. Pixels, scroll offsets, the focused element and the passage text are never
- *   identity and never on the wire.
+ * - session, motion and stop: the receipt's `sessionId`, the frame id of the command that started the scroll (the motion) and
+ *   the frame id of the stop command (the id in the URL). The server issued all three; a stop restates only the motion.
+ * - source, revision and anchor: `result.stoppedPassage` names the page and the element the stop came to rest on by `tabId`, the
+ *   load token, the element's own id and a digest of its text. `load` says how the page was loaded, not which revision of a
+ *   document it shows: no web page states one. `source` (`documentId` and `revision`) is kept only when the server already holds
+ *   the same authoritative pair, and a URL, load token, digest or scroll offset is never accepted as either half. The page address
+ *   and the text stay on the device; pixels, offsets and the focused element are never identity.
  * - task and revision: the owner message a lookup answered. Not part of a device receipt.
+ *
+ * `stoppedPassage` is optional and never decides the stop: `success` and `acted` do, so a page without an anchor, an old app and
+ * evidence the server drops all leave a confirmed stop that claims no passage. To read the passage later the server names it to the
+ * original Windows session (`windowsPassageReferenceSchema`); the session answers with the text or `unavailable`
+ * (`windowsPassageResolutionSchema`), rechecking share, tab, load, anchor and digest itself and never saying why it cannot.
  *
  * Fixture: `windows-device-receipt.fixtures.json`, read by this package's test and by the backend's.
  */
@@ -23,22 +29,33 @@ const loadToken = z.string().regex(/^[\u0021-\u007e]{1,64}$/u);
 // eslint-disable-next-line no-control-regex
 const anchorId = z.string().regex(/^[^\s\u0000-\u001f\u007f]{1,128}$/u);
 const passageDigest = z.string().regex(/^[0-9a-f]{32}$/u);
-const pageAddress = z.string().min(1).max(2048);
+const tabId = z.string().regex(/^web-[a-fA-F0-9-]{36}$/u);
+const urlLike = /^[a-z][a-z0-9+.-]*:\/\//iu;
 
-/** The passage a stop came to rest on. The app sends `passage: null` when the page has no element id at the top edge. */
+/** The most text of a passage the app reads, hashes and returns: it normalises whitespace and cuts here. */
+export const WINDOWS_PASSAGE_TEXT_LIMIT = 4000;
+
+/** The document and revision an authoritative source named, never a page address, load token, digest or offset. */
+const documentSource = z.strictObject({
+  // eslint-disable-next-line no-control-regex
+  documentId: z.string().regex(/^[^\s\u0000-\u001f\u007f]{1,256}$/u).refine(value => !urlLike.test(value), 'a page address is not a document id'),
+  revision: z.string().regex(/^[\u0021-\u007e]{1,64}$/u),
+});
+const noRevisionFromPage = ({ source, load, digest }) => source === undefined || (source.revision !== load && source.revision !== digest);
+
+/** The passage a stop came to rest on, as the app states it. Absent when the page has no element id at the top edge. */
 export const windowsStoppedPassageSchema = z.strictObject({
+  motionId: z.uuid(),
+  tabId,
+  load: loadToken,
   anchor: z.strictObject({ id: anchorId }),
   digest: passageDigest,
-});
-export const windowsStopWitnessSchema = z.strictObject({
-  url: pageAddress,
-  load: loadToken,
-  passage: windowsStoppedPassageSchema.nullable().optional(),
-});
+  source: documentSource.optional(),
+}).refine(noRevisionFromPage, 'a load token or digest is not a revision');
 
 const receiptIds = {
   sessionId: z.uuid(),
-  tabId: z.string().regex(/^web-[a-fA-F0-9-]{36}$/u),
+  tabId,
 };
 const scrollResult = {
   acted: z.literal(true),
@@ -50,40 +67,59 @@ export const windowsScrollStartReceiptSchema = z.strictObject({
   success: z.literal(true),
   result: z.strictObject({ ...scrollResult, scrollState: z.literal('running') }),
 });
-/** The motion stopped. `stopped` is optional: an app that cannot say where it stopped still confirms the stop. */
+/** The motion stopped. `stoppedPassage` is optional: an app that cannot say where it stopped still confirms the stop. */
 export const windowsScrollStopReceiptSchema = z.strictObject({
   ...receiptIds,
   success: z.literal(true),
-  result: z.strictObject({ ...scrollResult, scrollState: z.literal('stopped'), stopped: windowsStopWitnessSchema.optional() }),
+  result: z.strictObject({ ...scrollResult, scrollState: z.literal('stopped'), stoppedPassage: windowsStoppedPassageSchema.optional() }),
 });
 
-const readablePassage = z.object({ anchor: z.object({ id: anchorId }), digest: passageDigest });
-const readableHead = z.object({ url: pageAddress, load: loadToken });
+/**
+ * What the server hands the original Windows session to read a stopped passage again. The session, stop and motion are the ones
+ * the server issued; tab, load, anchor and digest are what the stop receipt said. The app rechecks all of them, and the share
+ * grant, against its own record and the live page.
+ */
+export const windowsPassageReferenceSchema = z.strictObject({
+  sessionId: z.uuid(),
+  stopId: z.uuid(),
+  motionId: z.uuid(),
+  tabId,
+  load: loadToken,
+  anchor: z.strictObject({ id: anchorId }),
+  digest: passageDigest,
+  source: documentSource.optional(),
+}).refine(noRevisionFromPage, 'a load token or digest is not a revision');
 
-function sameAddress(left, right) {
-  try {
-    return new URL(left).href === new URL(right).href;
-  } catch {
-    return false;
-  }
-}
+/** The app's answer: the verified text, or `unavailable` for any mismatch or lost access, without saying which. */
+export const windowsPassageResolutionSchema = z.discriminatedUnion('status', [
+  z.strictObject({ status: z.literal('resolved'), text: z.string().min(1).max(WINDOWS_PASSAGE_TEXT_LIMIT) }),
+  z.strictObject({ status: z.literal('unavailable') }),
+]);
+
+const readablePassage = z.object({ motionId: z.uuid(), tabId, load: loadToken, anchor: z.object({ id: anchorId }), digest: passageDigest });
 
 /**
- * The server's reading of `result.stopped`, checked against the page it believes was stopped (`expectedUrl`). Unknown keys are
- * ignored and never kept. Evidence about another address, or without a load token, is dropped whole. A missing or malformed
- * passage is dropped without repair, so the stop stays confirmed and claims no passage. Never throws.
+ * The server's reading of `result.stoppedPassage` of an accepted stop receipt, as a reference it can later hand back to the app.
+ * `expected` is what the server itself holds: the session, the stop command (the receipt's URL id), the tab it stopped, the
+ * motion it started (the id of the start command, from the scroll state it recorded) and, only when authoritative, the document
+ * source. Unknown keys are ignored and never kept. Evidence for another tab or motion, or for a server that does not know its
+ * motion, is dropped whole. A `source` is kept only when it is exactly the authoritative one. A missing or malformed passage is
+ * dropped without repair, so the stop stays confirmed and claims no passage. Never throws.
  *
  * @param {unknown} value
- * @param {string} expectedUrl
+ * @param {{ sessionId: string; stopId: string; tabId: string; motionId?: string; source?: { documentId: string; revision: string } }} expected
  */
-export function readWindowsStopWitness(value, expectedUrl) {
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined;
-  const head = readableHead.safeParse(value);
-  if (!head.success || !sameAddress(head.data.url, expectedUrl)) return undefined;
-  const passage = readablePassage.safeParse(value.passage);
-  return {
-    url: new URL(head.data.url).href,
-    load: head.data.load,
-    ...(passage.success ? { passage: { anchorId: passage.data.anchor.id, digest: passage.data.digest } } : {}),
-  };
+export function readWindowsStoppedPassage(value, expected) {
+  const passage = readablePassage.safeParse(value);
+  if (!passage.success || passage.data.tabId !== expected.tabId || passage.data.motionId !== expected.motionId) return undefined;
+  const { motionId, tabId: stoppedTab, load, anchor, digest } = passage.data;
+  const base = { sessionId: expected.sessionId, stopId: expected.stopId, motionId, tabId: stoppedTab, load, anchor: { id: anchor.id }, digest };
+  const claimed = documentSource.safeParse(value.source);
+  const authoritative = documentSource.safeParse(expected.source);
+  const sourceMatches = claimed.success && authoritative.success
+    && claimed.data.documentId === authoritative.data.documentId && claimed.data.revision === authoritative.data.revision;
+  // A source whose revision is the load token or digest is not a revision: the passage stays, the source goes.
+  const withSource = sourceMatches ? windowsPassageReferenceSchema.safeParse({ ...base, source: authoritative.data }) : undefined;
+  const reference = withSource?.success ? withSource : windowsPassageReferenceSchema.safeParse(base);
+  return reference.success ? reference.data : undefined;
 }

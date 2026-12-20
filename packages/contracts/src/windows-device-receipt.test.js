@@ -5,24 +5,39 @@ import { readFileSync } from 'node:fs';
 import * as contracts from './index.js';
 
 const fixture = JSON.parse(readFileSync(new URL('./windows-device-receipt.fixtures.json', import.meta.url), 'utf8'));
-const { device, source, task, receipts, expected } = fixture;
+const { device, source, task, receipts, resolve, expected } = fixture;
+const { M1 } = device.motions;
+const sha = text => createHash('sha256').update(text).digest('hex').slice(0, 32);
+const bodyOf = result => ({ sessionId: device.workspaceSessionId, tabId: M1.tabId, success: true, result });
+// What the server itself holds when a stop receipt arrives for M1: it issued the session, the stop and the motion.
+const known = { sessionId: device.workspaceSessionId, stopId: M1.stopId, tabId: M1.tabId, motionId: M1.motionId };
+const readerFor = ({ authoritativeSource }) => ({ ...known, ...(authoritativeSource ? { source: source.D.authoritative } : {}) });
 
-test('the fixture keeps session and motion, source and anchor, and task and revision apart', () => {
-  const { M1, M2 } = device.motions;
+test('the fixture keeps session, motion and stop, source and anchor, and task and revision apart', () => {
+  const { M2 } = device.motions;
   assert.notEqual(M1.motionId, M2.motionId);
   assert.notEqual(M1.tabId, M2.tabId);
   assert.notEqual(M1.motionId, M1.stopId, 'a motion is the start command, not its stop');
   assert.notEqual(device.workspaceSessionId, device.staleWorkspaceSessionId);
-  // Session and motion ids never carry the page, and the page never carries them.
+  // The page side never carries the device ids, and none of them is a load token, digest or revision.
   const pageSide = JSON.stringify(source);
   for (const id of [device.workspaceSessionId, M1.motionId, M1.stopId, M1.tabId]) assert.equal(pageSide.includes(id), false);
-  // The only text is the local-only passage text; its digest is the one the Windows app computes.
-  assert.equal(createHash('sha256').update(source.P120.localOnlyText).digest('hex').slice(0, 32), source.P120.digest);
-  assert.equal(JSON.stringify(receipts).includes(source.P120.localOnlyText), true, 'the one wire case that carries it is the rejected one');
-  assert.equal(
-    receipts.stopM1.filter(({ result }) => JSON.stringify(result).includes(source.P120.localOnlyText)).map(({ name }) => name).join(),
-    'passage_text_on_the_wire',
-  );
+  // A document revision, a load token and a digest are three different things, and none is a task revision.
+  const revisions = [source.D.authoritative.revision, source.D.load, source.P120.digest, ...task.lookup.arrivals.map(({ revision }) => revision)];
+  assert.equal(new Set(revisions).size, revisions.length);
+  // The digest is the one the Windows app computes over the normalised text, which stays in `device.local`.
+  assert.equal(sha(device.local.P120.text), source.P120.digest);
+});
+
+test('the page address and the passage text stay local: only rejected sender cases carry them', () => {
+  const secrets = [device.local.D.url, device.local.M2Page.url, device.local.P120.text];
+  const onTheWire = ({ result }) => secrets.some(secret => JSON.stringify(result).includes(secret));
+  assert.deepEqual(receipts.stopM1.filter(onTheWire).map(({ name }) => name), ['document_id_is_the_page_address', 'page_address_and_text_on_the_wire']);
+  assert.equal(JSON.stringify(receipts.start).includes('example.test'), false);
+  assert.equal(JSON.stringify(expected).includes('example.test'), false);
+  for (const { name, wire } of receipts.stopM1.filter(onTheWire)) assert.equal(wire, 'invalid', name);
+  // Text appears only in the answers of the Windows session itself.
+  assert.deepEqual(resolve.cases.filter(({ resolution }) => 'text' in resolution).map(({ name }) => name), ['resolved', 'text_of_another_passage', 'resolved_without_text']);
 });
 
 test('start and stop receipts of the shared scenario match the wire schemas', () => {
@@ -31,30 +46,47 @@ test('start and stop receipts of the shared scenario match the wire schemas', ()
     assert.ok(Object.values(device.motions).some(({ motionId }) => motionId === frameId), 'a start receipt answers the command that began the motion');
   }
   for (const { name, wire, result } of receipts.stopM1) {
-    const body = { sessionId: device.workspaceSessionId, tabId: device.motions.M1.tabId, success: true, result };
-    assert.equal(contracts.windowsScrollStopReceiptSchema.safeParse(body).success, wire === 'valid', name);
+    assert.equal(contracts.windowsScrollStopReceiptSchema.safeParse(bodyOf(result)).success, wire === 'valid', name);
   }
-  // The wire body of a stop is the same four keys it always was.
+  // The wire body of a stop is the same four keys it always was, and the evidence is inside `result`.
   assert.deepEqual(Object.keys(receipts.start.M1.body).sort(), ['result', 'sessionId', 'success', 'tabId']);
 });
 
-test('the server keeps a stop witness only for the page it stopped, and never a passage it cannot trust or its text', () => {
-  for (const { name, result, evidence } of receipts.stopM1) {
-    assert.deepEqual(contracts.readWindowsStopWitness(result.stopped, source.D.url), evidence ?? undefined, name);
+test('the server keeps a passage only for the tab and motion it stopped, and never an address, text or revision it cannot trust', () => {
+  for (const entry of receipts.stopM1) {
+    const reference = contracts.readWindowsStoppedPassage(entry.result.stoppedPassage, readerFor(entry));
+    assert.deepEqual(reference, entry.reads === null ? undefined : expected.references[entry.reads], entry.name);
+    // Whatever was read, neither the address nor the text is in it.
+    for (const secret of [device.local.D.url, device.local.P120.text]) assert.equal(JSON.stringify(reference ?? {}).includes(secret), false, entry.name);
   }
-  // Another page's address, a spoofed look-alike and a non-address are dropped whole.
-  for (const url of [source.D.url, 'https://minutes.example.test/q2-planning/', 'https://minutes.example.test.evil.test/q2-planning', 'not a url', '']) {
-    const witness = { url, load: source.D.load, passage: { anchor: { id: 'P120' }, digest: source.P120.digest } };
-    assert.equal(contracts.readWindowsStopWitness(witness, source.D.url)?.url === new URL(source.D.url).href, url === source.D.url, url);
-  }
-  // A malformed value of any kind is a stop without a witness, never an exception.
-  for (const value of [undefined, null, 'x', 7, [], {}, { url: source.D.url }, { url: source.D.url, load: 'a b' }, { url: source.D.url, load: 'x'.repeat(65) }]) {
-    assert.equal(contracts.readWindowsStopWitness(value, source.D.url), undefined);
+  // A server that does not know its motion cannot tie the passage to the stop: the passage is dropped, not the stop.
+  const withPassage = receipts.stopM1.find(({ name }) => name === 'with_passage');
+  assert.equal(contracts.readWindowsStoppedPassage(withPassage.result.stoppedPassage, { ...known, motionId: undefined }), undefined);
+  assert.equal(contracts.readWindowsStoppedPassage(withPassage.result.stoppedPassage, { ...known, tabId: device.motions.M2.tabId }), undefined);
+  // A malformed value of any kind is a stop without a passage, never an exception.
+  const good = withPassage.result.stoppedPassage;
+  for (const value of [undefined, null, 'x', 7, [], {}, { ...good, load: 'a b' }, { ...good, load: 'x'.repeat(65) }, { ...good, motionId: 'not-a-uuid' }, { ...good, tabId: 'tab-1' }]) {
+    assert.equal(contracts.readWindowsStoppedPassage(value, known), undefined, JSON.stringify(value));
   }
   for (const id of ['', 'a b', 'x'.repeat(129), 'line\n1']) {
-    const witness = { url: source.D.url, load: source.D.load, passage: { anchor: { id }, digest: source.P120.digest } };
-    assert.equal(contracts.readWindowsStopWitness(witness, source.D.url)?.passage, undefined, JSON.stringify(id));
+    assert.equal(contracts.readWindowsStoppedPassage({ ...good, anchor: { id } }, known), undefined, JSON.stringify(id));
   }
+  // The server's own authority is checked too: a stop for another session or stop id cannot become a reference.
+  assert.equal(contracts.readWindowsStoppedPassage(good, { ...known, sessionId: 'not-a-uuid' }), undefined);
+});
+
+test('a resolution is the verified text or unavailable with no reason, and its answers match the wire schema', () => {
+  assert.deepEqual(expected.references[resolve.reference].digest, source.P120.digest);
+  contracts.windowsPassageReferenceSchema.parse(expected.references.page);
+  contracts.windowsPassageReferenceSchema.parse(expected.references.document);
+  for (const { name, wire, resolution } of resolve.cases) {
+    assert.equal(contracts.windowsPassageResolutionSchema.safeParse(resolution).success, wire === 'valid', name);
+  }
+  assert.equal(contracts.windowsPassageResolutionSchema.safeParse({ status: 'resolved', text: 'x'.repeat(contracts.WINDOWS_PASSAGE_TEXT_LIMIT + 1) }).success, false);
+  // A reference carries no address and no text, and a load token or digest is no revision.
+  const { document } = expected.references;
+  assert.equal(contracts.windowsPassageReferenceSchema.safeParse({ ...document, url: device.local.D.url }).success, false);
+  assert.equal(contracts.windowsPassageReferenceSchema.safeParse({ ...document, source: { ...document.source, revision: document.load } }).success, false);
 });
 
 test('the lookup arrives newest first, the obsolete answer last, and the draft names the corrected organizer and the passage', () => {
@@ -64,10 +96,18 @@ test('the lookup arrives newest first, the obsolete answer last, and the draft n
   const [first, second] = arrivals;
   assert.ok(BigInt(first.revision) > BigInt(second.revision), 'the obsolete revision settles last');
   assert.deepEqual([first.state, second.state], ['current', 'late']);
-  assert.equal(expected.draft.organizer, first.organizer);
-  assert.deepEqual(expected.draft.mustNotReference, [second.organizer]);
-  assert.equal(expected.draft.state, 'unsent');
-  assert.deepEqual(expected.draft.passage, receipts.stopM1.find(({ name }) => name === 'with_passage').evidence.passage);
-  assert.equal(expected.draft.withoutAnchor.claimsPassage, false);
-  assert.equal(contracts.readWindowsStopWitness(receipts.stopM1.find(({ name }) => name === 'no_anchor').result.stopped, source.D.url)?.passage, undefined);
+  const { draft } = expected;
+  assert.equal(draft.organizer, first.organizer);
+  assert.deepEqual(draft.mustNotReference, [second.organizer]);
+  assert.equal(draft.state, 'unsent');
+  // The draft names the passage by the reference the stop receipt produced, with D at R1 when the source is authoritative.
+  assert.deepEqual(expected.references[draft.passage], contracts.readWindowsStoppedPassage(
+    receipts.stopM1.find(({ name }) => name === 'with_passage_and_source').result.stoppedPassage, readerFor({ authoritativeSource: true }),
+  ));
+  assert.deepEqual(expected.references[draft.withoutSource.passage], contracts.readWindowsStoppedPassage(
+    receipts.stopM1.find(({ name }) => name === 'with_passage').result.stoppedPassage, readerFor({}),
+  ));
+  assert.equal(draft.withoutAnchor.claimsPassage, false);
+  assert.equal(contracts.readWindowsStoppedPassage(receipts.stopM1.find(({ name }) => name === 'no_anchor').result.stoppedPassage, known), undefined);
 });
+
