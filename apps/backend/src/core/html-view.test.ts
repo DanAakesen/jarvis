@@ -242,8 +242,8 @@ describe('guidance for images in a model-composed app', () => {
     expect(tools).toHaveLength(2);
     for (const tool of tools) {
       expect(tool.description).toMatch(/data: URIs or inline SVG/u);
-      expect(tool.description).toMatch(/never point to an image by URL/u);
-      expect(tool.description).toMatch(/HTTPS pages you used only in the sources list/u);
+      expect(tool.description).toMatch(/embedded that way/u);
+      expect(tool.description).toMatch(/cited only in the sources list/u);
       expect(tool.description).not.toMatch(/img-src data: https:/u);
     }
   });
