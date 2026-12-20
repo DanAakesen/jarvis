@@ -166,6 +166,7 @@ final class VoicePlaybackLedgerTests: XCTestCase {
         machine.apply(.responseCreated(id: "answer"))
         machine.apply(.audioDelta(responseID: "answer"))
         let answer = ledger.bufferScheduled(responseID: "answer")
+        XCTAssertNil(ledger.responseFinished(responseID: "answer"))
 
         XCTAssertEqual(VoiceCancelledPlayback.action(cancelled: "count", active: "answer"), .retire(["count"]))
         machine.apply(.responseCancelled(responseID: "count"))
