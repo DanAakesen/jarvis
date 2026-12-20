@@ -15,6 +15,7 @@ import {
   type WorkspaceCommand,
 } from '@jarvis/contracts';
 import { appleMapsGuidance, generatedViewValidationOptions, proseViewGuidance } from './generated-view-validation.js';
+import { htmlDeliveryId, voiceWindowSourceItemId } from './html-delivery.js';
 import { markTurnVisual, nativeResultTurn, visualAnswerRule } from './native-results.js';
 import { ToolFailure, ToolRefusal, type JarvisTool } from './tool-registry.js';
 
@@ -166,12 +167,15 @@ export async function archiveVoiceWindow(
   artifactVersion?: number,
 ): Promise<void> {
   const title = view.title.trim().slice(0, 200) || 'Voice window';
-  const sourceItemId = 'voice-window:' + createHash('sha256').update(viewId).digest('hex');
+  const sourceItemId = voiceWindowSourceItemId(turnId, viewId, view, artifactVersion);
   const data = savedWindowData(viewId, view);
+  const pinned = artifactVersion !== undefined && 'view' in data && data.view.renderer === 'html-app';
   const block: ChatBlock = {
-    version: 1, type: 'voice-window', id: randomUUID(), title, summary: title,
+    version: 1, type: 'voice-window',
+    id: pinned ? htmlDeliveryId(app.ownerObjectId, turnId, viewId, artifactVersion) : randomUUID(),
+    title, summary: title,
     source: { label: 'Voice', issuedAt: new Date().toISOString() }, data,
-    ...(artifactVersion !== undefined && 'view' in data && data.view.renderer === 'html-app' ? { artifactVersion } : {}),
+    ...(pinned ? { artifactVersion } : {}),
   };
   if (explicitPayload === null) {
     app.nativeResults?.clearWindow(app.ownerObjectId, turnId, viewId);

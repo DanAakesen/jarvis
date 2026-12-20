@@ -1,10 +1,12 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
-import { isHtmlArtifact } from '@jarvis/contracts';
+import { createHash } from 'node:crypto';
+import { isHtmlArtifact, isNowSseEvent } from '@jarvis/contracts';
 import { buildApp } from '../app.js';
 import { loadConfig } from '../config.js';
 import { WorkspaceHtmlArtifactNotFound } from '../database/workspace-html-artifact-store.js';
 import type { ConversationStore } from './conversation-store.js';
 import { voiceWindowTurn } from './chat-blocks.js';
+import { htmlDeliveryId, voiceWindowSourceItemId } from './html-delivery.js';
 import { createHtmlViewModule } from './html-view.js';
 import { coreModule } from './index.js';
 import { WorkspaceCommandBroker } from './workspace-commands.js';
@@ -31,10 +33,12 @@ const store = {
 let applies: (operation: string) => boolean = () => true;
 const sent: { operation: string; viewId?: string }[] = [];
 const liveViews: unknown[] = [];
+const legacyFrames: Record<string, unknown>[] = [];
 const broker = new WorkspaceCommandBroker();
 const tab = broker.connect(owner, (...[event, data]) => {
   if (event === 'workspace-command') {
     const { command } = data;
+    legacyFrames.push(data);
     sent.push({ operation: command.operation, ...('viewId' in command ? { viewId: command.viewId } : {}) });
     if ('view' in command) liveViews.push(command.view);
     const applied = applies(command.operation);
@@ -62,6 +66,7 @@ beforeEach(() => {
   applies = () => true;
   sent.length = 0;
   liveViews.length = 0;
+  legacyFrames.length = 0;
   saveVoiceWindow.mockClear();
 });
 
@@ -74,7 +79,7 @@ async function callTool(name: string, payload: Record<string, unknown>) {
   return response.json() as { outcome: string; result: Record<string, unknown>; confirmation: string; visual?: true };
 }
 
-it('stores CarPlay HTML creation and edits on the same expandable transcript row without a connected workspace', async () => {
+it('stores CarPlay HTML creation and edits as one expandable transcript row per version without a connected workspace', async () => {
   const connected = vi.spyOn(broker, 'isConnected').mockReturnValue(false);
   try {
     await voiceWindowTurn.run({ app, turnId: '101', carPlay: true }, async () => {
@@ -88,8 +93,9 @@ it('stores CarPlay HTML creation and edits on the same expandable transcript row
     expect(create).toMatchObject([owner, '101', expect.any(String), {
       type: 'voice-window', data: { view: { renderer: 'html-app', data: { artifactId } } },
     }]);
-    expect(update![2]).toBe(create![2]);
+    expect(update![2]).not.toBe(create![2]);
     expect([create![3], update![3]].map((block) => (block as { artifactVersion?: number }).artifactVersion)).toEqual([1, 2]);
+    expect([create![3], update![3]].map((block) => block.id)).toEqual([1, 2].map((v) => htmlDeliveryId(app.ownerObjectId, '101', `html-${compactId}`, v)));
     expect(sent).toEqual([]);
   } finally { connected.mockRestore(); }
 });
@@ -178,9 +184,9 @@ describe('a model-composed app in a voice conversation', () => {
       expect(revised).toMatchObject({ outcome: 'ok', visual: true, result: { artifactId, version: 2 } });
     });
     expect(sent.map((command) => command.operation)).toEqual(['create', 'update']);
-    // One transcript row holds the app, so history reopens a single window that was revised.
+    // Each revision keeps its own transcript row, so history reopens every version exactly as it was shown.
     expect(saveVoiceWindow).toHaveBeenCalledTimes(2);
-    expect(saveVoiceWindow.mock.calls[1]![2]).toBe(saveVoiceWindow.mock.calls[0]![2]);
+    expect(saveVoiceWindow.mock.calls[1]![2]).not.toBe(saveVoiceWindow.mock.calls[0]![2]);
     // Each archive pins the version its own command saved, not whatever is latest when the save lands.
     expect(saveVoiceWindow.mock.calls.map((call) => (call[3] as { artifactVersion?: number }).artifactVersion)).toEqual([1, 2]);
   });
@@ -211,6 +217,8 @@ describe('a model-composed app in a voice conversation', () => {
       });
       const pinned = saveVoiceWindow.mock.calls.map((call) => (call[3] as { artifactVersion: number }).artifactVersion).sort();
       expect(pinned).toEqual([2, 3, 4]);
+      // Three revisions in one turn leave three rows, so none overwrites another however the saves interleave.
+      expect(new Set(saveVoiceWindow.mock.calls.map((call) => call[2])).size).toBe(3);
     } finally { saveVoiceWindow.mockResolvedValue(true); }
   });
 
@@ -232,6 +240,134 @@ describe('a model-composed app in a voice conversation', () => {
       expect(created.outcome).toBe('ok');
       expect(created.visual).toBeUndefined();
     });
+  });
+});
+
+describe('exact history and live identity for an app shown in Voice', () => {
+  const viewId = `html-${compactId}`;
+  const htmlWindow = (extra: Record<string, unknown> = {}) => ({
+    version: 1 as const, title: 'Report', renderer: 'html-app' as const,
+    source: { id: 'html_generation' as const, status: 'complete' as const, updatedAt: '2026-11-18T09:30:00.000Z' },
+    data: { artifactId }, actions: [], ...extra,
+  });
+  const create = (commandId: string) => ({ commandId, operation: 'create' as const, target: 'all' as const, viewId, view: htmlWindow() });
+  const keys = () => saveVoiceWindow.mock.calls.map((call) => call[2]);
+  const blocks = () => saveVoiceWindow.mock.calls.map((call) => call[3] as { id: string; artifactVersion?: number });
+
+  /** An iPhone or Windows stream that sent x-jarvis-html-delivery: 1. It acknowledges every command like a real client. */
+  const negotiated: Record<string, unknown>[] = [];
+  let stream: ReturnType<typeof broker.connect>;
+  beforeAll(() => {
+    stream = broker.connect(owner, (...[event, data]) => {
+      if (event === 'workspace-command') {
+        negotiated.push(data);
+        queueMicrotask(() => broker.acknowledge(owner, stream.sessionId, data.command.commandId, true));
+      }
+      return true;
+    }, false, undefined, undefined, undefined, true);
+  });
+  afterAll(() => stream.close());
+  beforeEach(() => { negotiated.length = 0; });
+
+  it('keeps separate turns of the same app and version on separate rows, and replays of one turn on one row', async () => {
+    await voiceWindowTurn.run({ app, turnId: '201', carPlay: false }, async () => {
+      await callTool('create_html_view', { title: 'Report', html: page('first'), sources: [] });
+      // A repeat of the same save in the same turn is the same delivery.
+      await callTool('create_html_view', { title: 'Report', html: page('first'), sources: [] });
+    });
+    await voiceWindowTurn.run({ app, turnId: '202', carPlay: false }, async () => {
+      await callTool('create_html_view', { title: 'Report', html: page('first'), sources: [] });
+    });
+    expect(blocks().map((block) => block.artifactVersion)).toEqual([1, 1, 1]);
+    expect(keys()[1]).toBe(keys()[0]);
+    expect(blocks()[1]!.id).toBe(blocks()[0]!.id);
+    expect(keys()[2]).not.toBe(keys()[0]);
+    expect(blocks()[2]!.id).not.toBe(blocks()[0]!.id);
+    expect(blocks()[0]!.id).toBe(htmlDeliveryId(app.ownerObjectId, '201', viewId, 1));
+  });
+
+  it('retrying one command id archives it once and does not send a second frame', async () => {
+    const command = create('9d2f1b7c-4a60-4e3b-8c15-0f7a6d3e2b41');
+    await voiceWindowTurn.run({ app, turnId: '301', carPlay: false }, async () => {
+      await broker.execute(owner, command, AbortSignal.timeout(5_000), { artifactVersion: 1 });
+      await broker.execute(owner, command, AbortSignal.timeout(5_000), { artifactVersion: 1 });
+    });
+    expect(saveVoiceWindow).toHaveBeenCalledTimes(1);
+    expect(negotiated).toHaveLength(1);
+  });
+
+  it('sends the saved block identity only to a stream that asked for it, and never inside the command or view', async () => {
+    const view = htmlWindow();
+    await voiceWindowTurn.run({ app, turnId: '401', carPlay: false }, async () => {
+      await broker.execute(owner, { ...create('5e8a3c9d-1b24-4f60-9a7e-6c0d2b4f8a13'), view }, AbortSignal.timeout(5_000), { artifactVersion: 2 });
+    });
+    const [frame] = negotiated;
+    const [legacy] = legacyFrames;
+    expect(Object.keys(legacy!).sort()).toEqual(['command', 'expiresAt']);
+    expect(Object.keys(frame!).sort()).toEqual(['command', 'delivery', 'expiresAt']);
+    expect(frame!.delivery).toEqual({ id: blocks()[0]!.id, artifactVersion: 2 });
+    expect(frame!.delivery).toEqual({ id: htmlDeliveryId(app.ownerObjectId, '401', viewId, 2), artifactVersion: 2 });
+    expect(frame!.command).toEqual(legacy!.command);
+    expect(JSON.stringify(frame!.command)).not.toContain(blocks()[0]!.id);
+    expect(isNowSseEvent({ event: 'workspace-command', data: frame })).toBe(true);
+    expect(isNowSseEvent({ event: 'workspace-command', data: legacy })).toBe(true);
+    // The id carries no raw owner identifier.
+    expect(blocks()[0]!.id.replaceAll('-', '')).not.toContain(app.ownerObjectId.replaceAll('-', '').slice(0, 12));
+  });
+
+  it('gives a later turn showing the same app and version a different identity, so it cannot be mistaken for the earlier one', async () => {
+    const ids: string[] = [];
+    for (const [index, turnId] of ['501', '502'].entries()) {
+      await voiceWindowTurn.run({ app, turnId, carPlay: false }, async () => {
+        await broker.execute(owner, create(`6a1d4e7b-2c93-4b58-8e0f-${index}d5c3a9b7e21`), AbortSignal.timeout(5_000), { artifactVersion: 1 });
+      });
+      ids.push((negotiated.at(-1)!.delivery as { id: string }).id);
+    }
+    expect(ids[0]).not.toBe(ids[1]);
+    expect(blocks().map((block) => block.id)).toEqual(ids);
+  });
+
+  it('adds no identity to a window that is not a saved Voice html-app version', async () => {
+    // No pinned version: the frame is the legacy frame on every stream.
+    await voiceWindowTurn.run({ app, turnId: '601', carPlay: false }, async () => {
+      await broker.execute(owner, create('7b2e5f8c-3d04-4c69-9f1a-8e6d0c4a2b35'), AbortSignal.timeout(5_000));
+    });
+    // Not shown in Voice history: a Chat window, an unarchived result.
+    await voiceWindowTurn.run({ app, turnId: '602', carPlay: false }, async () => {
+      await broker.execute(owner, create('8c3f6a9d-4e15-4d7a-8a2b-9f7e1d5b3c46'), AbortSignal.timeout(5_000), { artifactVersion: 1, archiveInVoiceHistory: false });
+    });
+    // Outside a Voice turn, such as typed Chat.
+    await broker.execute(owner, create('9d4a7b0e-5f26-4e8b-9b3c-0a8f2e6c4d57'), AbortSignal.timeout(5_000), { artifactVersion: 1 });
+    expect(negotiated).toHaveLength(3);
+    for (const frame of [...negotiated, ...legacyFrames]) expect(Object.keys(frame).sort()).toEqual(['command', 'expiresAt']);
+  });
+
+  it('keys history by turn and version only for an html-app, so other windows and older rows keep their one key per window', () => {
+    const status = { ...htmlWindow(), renderer: 'status' as const, data: {} } as never;
+    const legacyKey = (id: string) => 'voice-window:' + createHash('sha256').update(id).digest('hex');
+    expect(voiceWindowSourceItemId('201', 'weather-1', status)).toBe(legacyKey('weather-1'));
+    expect(voiceWindowSourceItemId('202', 'weather-1', status, 3)).toBe(legacyKey('weather-1'));
+    const view = htmlWindow() as never;
+    const distinct = new Set([
+      voiceWindowSourceItemId('201', viewId, view, 1), voiceWindowSourceItemId('201', viewId, view, 2),
+      voiceWindowSourceItemId('202', viewId, view, 1), voiceWindowSourceItemId('201', viewId, view),
+      voiceWindowSourceItemId('201', 'html-other', view, 1),
+    ]);
+    expect(distinct.size).toBe(5);
+    expect(voiceWindowSourceItemId('201', viewId, view, 1)).toBe(voiceWindowSourceItemId('201', viewId, view, 1));
+    expect(voiceWindowSourceItemId('201', viewId, view, 1)).not.toBe(legacyKey(viewId));
+    // The column holds 128 characters.
+    expect(voiceWindowSourceItemId('201', viewId, view, 1).length).toBeLessThanOrEqual(128);
+  });
+
+  it('derives a valid block id that depends on the owner, turn, window and version', () => {
+    const id = htmlDeliveryId(owner, '201', viewId, 1);
+    expect(id).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u);
+    expect(htmlDeliveryId(owner, '201', viewId, 1)).toBe(id);
+    for (const other of [htmlDeliveryId('another-owner', '201', viewId, 1), htmlDeliveryId(owner, '202', viewId, 1),
+      htmlDeliveryId(owner, '201', 'html-other', 1), htmlDeliveryId(owner, '201', viewId, 2)]) expect(other).not.toBe(id);
+    // Fields cannot be shifted into each other.
+    expect(htmlDeliveryId(owner, '20', `1${viewId}`, 1)).not.toBe(id);
   });
 });
 

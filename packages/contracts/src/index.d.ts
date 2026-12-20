@@ -1431,9 +1431,18 @@ export type NowSseEvent =
       windowsTurnOrigin?: true;
       windowsVoiceTab?: boolean;
       pcHost?: true;
+      htmlDelivery?: true;
     };
   }
-  | { event: 'workspace-command'; data: { command: WorkspaceCommand; expiresAt: number } }
+  | {
+    event: 'workspace-command';
+    data: {
+      command: WorkspaceCommand;
+      expiresAt: number;
+      /** Sent only to a stream that asked with `x-jarvis-html-delivery: 1`: the saved Chat block id and exact version of this html-app window. */
+      delivery?: { id: string; artifactVersion: number };
+    };
+  }
   | { event: 'workspace-cancel'; data: { commandId: string } };
 export type WorkspaceSseEvent = Extract<NowSseEvent, { event: 'workspace-command' | 'workspace-cancel' }>;
 export type TaskEventStreamEvent =

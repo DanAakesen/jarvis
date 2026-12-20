@@ -146,6 +146,22 @@ describe('GET /now/events workspace-ready handshake (#2563)', () => {
     expect((await browser.nextEvent()).event).toBe('settings_changed');
   });
 
+  it('echoes htmlDelivery on workspace-ready only to a stream that asked for it', async () => {
+    const { address } = await startApp();
+    const asking = await openSse(address, '/now/events', { 'x-jarvis-html-delivery': '1' });
+    const askingWindows = await openSse(address, '/now/events', { 'x-jarvis-windows-client': randomUUID(), 'x-jarvis-html-delivery': '1' });
+    const legacy = await openSse(address, '/now/events', { 'x-jarvis-windows-client': randomUUID() });
+    const wrongValue = await openSse(address, '/now/events', { 'x-jarvis-html-delivery': 'true' });
+    openStreams.push(asking, askingWindows, legacy, wrongValue);
+    const [askingReady, askingWindowsReady, legacyReady, wrongReady] =
+      await Promise.all([asking, askingWindows, legacy, wrongValue].map((stream) => stream.nextEvent()));
+    for (const ready of [askingReady, askingWindowsReady, legacyReady, wrongReady]) expect(isNowSseEvent(ready)).toBe(true);
+    expect(askingReady!.data).toMatchObject({ htmlDelivery: true });
+    expect(askingWindowsReady!.data).toMatchObject({ htmlDelivery: true, windowsControlVersion: 2 });
+    expect(legacyReady!.data).not.toHaveProperty('htmlDelivery');
+    expect(wrongReady!.data).not.toHaveProperty('htmlDelivery');
+  });
+
   it('advertises windowsControlVersion: 2 on workspace-ready only for authenticated Windows clients and passes isNowSseEvent', async () => {
     const { address } = await startApp();
     const clientId = randomUUID();

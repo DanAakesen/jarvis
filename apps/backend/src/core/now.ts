@@ -312,6 +312,7 @@ export function registerNowRoutes(app: FastifyInstance) {
       hasBrowserFetchMetadata;
     const windows = isWindowsClientId(windowsClientId) && !browserClient;
     const browser = !windows && (browserClient || typeof fetchMode === 'string');
+    const htmlDelivery = request.headers['x-jarvis-html-delivery'] === '1';
     const workspaceConnection = app.workspaceCommands.connect(principal.objectId, (event, data) => {
       if(event==='windows-map'){
         if(!windows||closed||response.destroyed||response.writableEnded||response.writableLength>512*1024)return false;
@@ -323,7 +324,7 @@ export function registerNowRoutes(app: FastifyInstance) {
       const frame = formatSseEvent(workspaceEvent);
       if (response.writableLength + Buffer.byteLength(frame) > 1024 * 1024) return false;
       return writeSseEvent(response, workspaceEvent);
-    }, browser, windows ? windowsClientId : undefined, windows ? end : undefined, request.ownerSession?.id);
+    }, browser, windows ? windowsClientId : undefined, windows ? end : undefined, request.ownerSession?.id, htmlDelivery);
     if (windows) windowsSessionId = workspaceConnection.sessionId;
     const detachBrowser = windows && request.headers['x-jarvis-panel-browser'] === '1' ?
       app.workspaceCommands.windowsBrowser.connect(principal.objectId, workspaceConnection.sessionId, frame => {
@@ -374,6 +375,7 @@ data: ${JSON.stringify(frame.data)}
         ...(detachPc ? { pcHost: true as const } : {}),
       } : {}),
       ...(trustedBlobHost ? { trustedBlobHost } : {}),
+      ...(htmlDelivery ? { htmlDelivery: true as const } : {}),
     };
     if (!writeSseEvent(response, { event: 'workspace-ready', data: ready })) {
       end();
