@@ -21,9 +21,14 @@ public struct VoicePlaybackLedger: Sendable {
     private var lastScheduled = 0
     private var playedThrough = 0
     private var audibleBuffers = Set<Int>()
+    /// Queued buffers not yet played, by sequence. Retiring a response leaves gaps in the sequence.
+    private var queued: [Int: String] = [:]
 
     /// The next buffer at the speaker, independently of whether the relay has finished the response.
-    public var isPlayingSpeech: Bool { audibleBuffers.contains(playedThrough + 1) }
+    public var isPlayingSpeech: Bool {
+        guard let next = queued.keys.min() else { return false }
+        return audibleBuffers.contains(next)
+    }
 
     public init() {}
 
@@ -33,6 +38,7 @@ public struct VoicePlaybackLedger: Sendable {
         lastScheduled += 1
         if containsSpeech { audibleBuffers.insert(lastScheduled) }
         responses[responseID, default: Progress()].lastBuffer = lastScheduled
+        queued[lastScheduled] = responseID
         return lastScheduled
     }
 
@@ -40,7 +46,10 @@ public struct VoicePlaybackLedger: Sendable {
     public mutating func bufferPlayed(_ sequence: Int) -> [Receipt] {
         // Buffers play in schedule order on this player. A later callback also confirms earlier buffers.
         guard sequence > playedThrough, sequence <= lastScheduled else { return [] }
-        for index in (playedThrough + 1)...sequence { audibleBuffers.remove(index) }
+        for index in (playedThrough + 1)...sequence {
+            audibleBuffers.remove(index)
+            queued.removeValue(forKey: index)
+        }
         playedThrough = sequence
         let finished = responses.filter { $0.value.finished && $0.value.lastBuffer <= playedThrough }
         return finished.sorted { $0.value.lastBuffer < $1.value.lastBuffer }.map { id, _ in
@@ -68,7 +77,35 @@ public struct VoicePlaybackLedger: Sendable {
             .sorted { $0.responseID < $1.responseID }
         responses.removeAll()
         audibleBuffers.removeAll()
+        queued.removeAll()
         playedThrough = lastScheduled
         return receipts
+    }
+
+    /// What removing some responses from the queue leaves behind.
+    public struct Retirement: Equatable, Sendable {
+        /// Responses that were retired, reported as over like a stopped player does.
+        public let receipts: [Receipt]
+        /// Buffers of other responses that must keep playing, in play order.
+        public let keptSequences: [Int]
+        /// Whether any queued buffer was removed, so the player has to be rebuilt.
+        public let removedAudio: Bool
+    }
+
+    /// Takes only these responses out of the queue; every other response keeps its place. A response with
+    /// nothing queued or unfinished (already played out, or never heard) is left alone.
+    public mutating func retire(responseIDs: Set<String>) -> Retirement {
+        let retired = responses.keys.filter { responseIDs.contains($0) }
+        let removed = queued.filter { responseIDs.contains($0.value) }.map(\.key)
+        let receipts = retired
+            .sorted()
+            .map { Receipt(responseID: $0, audible: responses[$0]?.lastBuffer != 0) }
+        for id in retired { responses.removeValue(forKey: id) }
+        for sequence in removed {
+            queued.removeValue(forKey: sequence)
+            audibleBuffers.remove(sequence)
+        }
+        if queued.isEmpty { playedThrough = lastScheduled }
+        return Retirement(receipts: receipts, keptSequences: queued.keys.sorted(), removedAudio: !removed.isEmpty)
     }
 }

@@ -1,0 +1,503 @@
+import Foundation
+import XCTest
+@testable import JarvisCore
+
+/// Typing into a live call (#2498): what goes on the wire, and what the phone owes the owner after each answer.
+final class VoiceTypedInputTests: XCTestCase {
+    private let ready = VoiceServerMessage.inputTextReady(maxChars: 4_000, interruptResponse: true)
+
+    private func receipt(_ id: String, _ status: VoiceTypedInputReceiptStatus) -> VoiceServerMessage {
+        .inputTextReceipt(clientMessageID: id, status: status)
+    }
+
+    private func created(_ id: String) -> VoiceServerMessage {
+        .responseCreated(responseID: id, delegationID: nil)
+    }
+
+    private func typing(interrupts: Bool = true) -> VoiceTypedInput {
+        var input = VoiceTypedInput()
+        input.receive(.inputTextReady(maxChars: 4_000, interruptResponse: interrupts))
+        return input
+    }
+
+    // MARK: Wire
+
+    func testSendCarriesOnlyTheIdAndTheText() throws {
+        let json = try VoiceClientMessage.inputText(clientMessageID: "id-1", text: "Hello").jsonString()
+        let object = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: String])
+        XCTAssertEqual(object, ["type": "jarvis.voice.input_text", "clientMessageId": "id-1", "text": "Hello"])
+    }
+
+    func testServerMessagesDecodeAndMalformedOnesAreIgnored() {
+        XCTAssertEqual(
+            VoiceServerMessage.decode(#"{"type":"jarvis.voice.input_text.ready","maxChars":4000,"interruptResponse":true}"#),
+            .inputTextReady(maxChars: 4_000, interruptResponse: true)
+        )
+        XCTAssertEqual(
+            VoiceServerMessage.decode(#"{"type":"jarvis.voice.input_text.ready","maxChars":4000}"#),
+            .inputTextReady(maxChars: 4_000, interruptResponse: false)
+        )
+        XCTAssertEqual(
+            VoiceServerMessage.decode(#"{"type":"jarvis.voice.input_text.receipt","clientMessageId":"a","status":"accepted","messageId":"m1"}"#),
+            .inputTextReceipt(clientMessageID: "a", status: .accepted(messageID: "m1"))
+        )
+        XCTAssertEqual(
+            VoiceServerMessage.decode(#"{"type":"jarvis.voice.input_text.receipt","clientMessageId":"a","status":"rejected","reason":"busy"}"#),
+            .inputTextReceipt(clientMessageID: "a", status: .rejected(.busy))
+        )
+        XCTAssertEqual(
+            VoiceServerMessage.decode(#"{"type":"jarvis.voice.reply.unavailable","messageId":"m1","reason":"timeout"}"#),
+            .replyUnavailable(messageID: "m1", reason: .timeout)
+        )
+        let accepted = #"{"type":"jarvis.voice.input_text.receipt","clientMessageId":"a","status":"accepted"}"#
+        XCTAssertEqual(VoiceServerMessage.decode(accepted), .unknown(type: "jarvis.voice.input_text.receipt", raw: accepted))
+        let unknownReason = #"{"type":"jarvis.voice.input_text.receipt","clientMessageId":"a","status":"rejected","reason":"x"}"#
+        XCTAssertEqual(VoiceServerMessage.decode(unknownReason), .unknown(type: "jarvis.voice.input_text.receipt", raw: unknownReason))
+    }
+
+    func testTheClientSendsOnlyAfterThisConnectionAnnouncedTyping() async throws {
+        let socket = TypedInputSocket()
+        let client = VoiceSessionClient(
+            baseURL: try XCTUnwrap(URL(string: "https://example.invalid/api")),
+            transport: socket
+        )
+        try await client.start(accessToken: "a.b.c")
+        await socket.emit(#"{"type":"jarvis.session.ready","sessionId":"42"}"#)
+        let deadline = ContinuousClock.now.advanced(by: .seconds(2))
+        while await client.state() == .connecting, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(1))
+        }
+
+        // An older server never announces typing: nothing is written.
+        do {
+            try await client.sendInputText(clientMessageID: "id-1", text: "Hello")
+            XCTFail("A call that did not announce typing must refuse the send")
+        } catch {
+            XCTAssertEqual(error as? VoiceProtocolError, .invalidState)
+        }
+        let before = await socket.sentTexts()
+        XCTAssertFalse(before.contains { $0.contains("input_text") })
+
+        await socket.emit(#"{"type":"jarvis.voice.input_text.ready","maxChars":4000}"#)
+        var sent = false
+        while !sent, ContinuousClock.now < deadline {
+            do {
+                try await client.sendInputText(clientMessageID: "id-1", text: "Hello")
+                sent = true
+            } catch {
+                try await Task.sleep(for: .milliseconds(1))
+            }
+        }
+        XCTAssertTrue(sent)
+        let frames = await socket.sentTexts().filter { $0.contains("input_text") }
+        XCTAssertEqual(frames, [try VoiceClientMessage.inputText(clientMessageID: "id-1", text: "Hello").jsonString()])
+        await socket.emit(#"{"type":"jarvis.session.ended"}"#)
+    }
+
+    // MARK: Accepted, rejected, changed
+
+    func testAcceptedReportsTheSavedTextOnceSoACallerCanKeepAChangedDraft() throws {
+        var input = typing()
+        let submission = try XCTUnwrap(input.submit(draft: "  Hello  "))
+        XCTAssertEqual(submission.text, "Hello")
+        XCTAssertEqual(submission.clientMessageID, submission.clientMessageID.lowercased())
+        XCTAssertTrue(input.isSending)
+
+        let outcome = input.receive(receipt(submission.clientMessageID, .accepted(messageID: "m1")))
+        XCTAssertEqual(outcome, .accepted(text: "Hello"))
+        XCTAssertFalse(input.isSending)
+        // A repeat of the same receipt changes nothing.
+        XCTAssertEqual(input.receive(receipt(submission.clientMessageID, .accepted(messageID: "m1"))), .ignored)
+    }
+
+    func testAnEmptyDraftSendsNothingAndAnOverlongOneIsRefusedWithoutSending() {
+        var input = typing()
+        XCTAssertNil(input.submit(draft: "  \n "))
+        XCTAssertNil(input.notice)
+        input.receive(.inputTextReady(maxChars: 5, interruptResponse: true))
+        XCTAssertNil(input.submit(draft: "123456"))
+        XCTAssertEqual(input.notice, .tooLong)
+        XCTAssertFalse(input.isSending)
+        XCTAssertNotNil(input.submit(draft: "12345"))
+    }
+
+    func testARejectionKeepsTheDraftShowsWhyAndTheNextSendWorks() throws {
+        var input = typing()
+        let first = try XCTUnwrap(input.submit(draft: "One"))
+        XCTAssertEqual(input.receive(receipt(first.clientMessageID, .rejected(.busy))), .rejected)
+        XCTAssertEqual(input.notice, .rejected(.busy))
+        XCTAssertFalse(input.isSending)
+
+        let second = try XCTUnwrap(input.submit(draft: "One"))
+        XCTAssertNil(input.notice)
+        XCTAssertNotEqual(second.clientMessageID, first.clientMessageID)
+        XCTAssertEqual(input.receive(receipt(second.clientMessageID, .accepted(messageID: "m2"))), .accepted(text: "One"))
+    }
+
+    func testEveryRejectionHasItsOwnPlainNotice() {
+        let reasons: [VoiceTypedInputRejection] = [.invalid, .notReady, .busy, .unavailable, .conflict]
+        let keys = reasons.map { VoiceTypedInput.Notice.rejected($0).localizationKey }
+        XCTAssertEqual(Set(keys).count, reasons.count)
+        XCTAssertEqual(VoiceTypedInput.Notice.rejected(.notReady).localizationKey, VoiceTypedInput.Notice.notReady.localizationKey)
+    }
+
+    func testAnOldServerNeverOffersTyping() {
+        var input = VoiceTypedInput()
+        XCTAssertFalse(input.isAvailable)
+        XCTAssertNil(input.submit(draft: "Hello"))
+        XCTAssertEqual(input.notice, .notReady)
+        XCTAssertFalse(input.isSending)
+    }
+
+    // MARK: Duplicate Send
+
+    func testASecondSendWhileOneAwaitsItsReceiptIsRefusedNotDuplicated() throws {
+        var input = typing()
+        let first = try XCTUnwrap(input.submit(draft: "Hello"))
+        XCTAssertNil(input.submit(draft: "Hello"))
+        XCTAssertEqual(input.notice, .confirming)
+        XCTAssertNil(input.submit(draft: "Something else"))
+
+        XCTAssertEqual(
+            input.receive(receipt(first.clientMessageID, .accepted(messageID: "m1"))),
+            .accepted(text: "Hello")
+        )
+        XCTAssertNil(input.notice)
+    }
+
+    // MARK: Stale audio
+
+    func testOnlyRepliesThatExistedAtSendFallSilentAndOnlyOnceAcceptedWithInterruptionOn() throws {
+        var input = typing()
+        input.receive(created("old"))
+        let submission = try XCTUnwrap(input.submit(draft: "Stop"))
+        // Typing and sending do not silence anything by themselves.
+        XCTAssertFalse(input.isSilenced(responseID: "old"))
+        // The receipt can arrive after the new reply's first events.
+        input.receive(created("new"))
+        input.receive(receipt(submission.clientMessageID, .accepted(messageID: "m1")))
+        XCTAssertTrue(input.isSilenced(responseID: "old"))
+        XCTAssertFalse(input.isSilenced(responseID: "new"))
+    }
+
+    /// What the screen does on a receipt: take exactly the silenced responses out of playback, wherever the new
+    /// reply is by then (not started, started, or received in full).
+    func testTheReceiptRemovesOnlyTheEarlierRepliesWhateverStateTheNewReplyIsIn() throws {
+        for newReplyFinished in [false, true] {
+            var input = typing()
+            var ledger = VoicePlaybackLedger()
+            input.receive(created("old"))
+            ledger.bufferScheduled(responseID: "old")
+            let submission = try XCTUnwrap(input.submit(draft: "Stop"))
+            input.receive(created("answer"))
+            let answer = ledger.bufferScheduled(responseID: "answer")
+            if newReplyFinished { _ = ledger.responseFinished(responseID: "answer") }
+
+            input.receive(receipt(submission.clientMessageID, .accepted(messageID: "m1")))
+            let retirement = ledger.retire(responseIDs: input.silencedResponses)
+            XCTAssertEqual(retirement.keptSequences, [answer])
+            XCTAssertEqual(retirement.receipts.map(\.responseID), ["old"])
+        }
+    }
+
+    func testARejectionSilencesNothing() throws {
+        var input = typing()
+        input.receive(created("old"))
+        let submission = try XCTUnwrap(input.submit(draft: "Stop"))
+        input.receive(receipt(submission.clientMessageID, .rejected(.busy)))
+        XCTAssertFalse(input.isSilenced(responseID: "old"))
+    }
+
+    func testWithInterruptionDisabledTheCurrentReplyFinishesAndTheNextSendWorks() throws {
+        var input = typing(interrupts: false)
+        input.receive(created("old"))
+        let first = try XCTUnwrap(input.submit(draft: "Hello"))
+        input.receive(receipt(first.clientMessageID, .accepted(messageID: "m1")))
+        XCTAssertFalse(input.isSilenced(responseID: "old"))
+
+        input.receive(created("next"))
+        let second = try XCTUnwrap(input.submit(draft: "Again"))
+        XCTAssertEqual(
+            input.receive(receipt(second.clientMessageID, .accepted(messageID: "m2"))),
+            .accepted(text: "Again")
+        )
+        XCTAssertFalse(input.isSilenced(responseID: "next"))
+    }
+
+    // MARK: Unanswered
+
+    func testTheUnansweredNoticeFollowsOnlyTheMessageThisCallAccepted() throws {
+        var input = typing()
+        input.receive(.replyUnavailable(messageID: "m1", reason: .timeout))
+        XCTAssertNil(input.notice, "A notice for a message this call never accepted stays silent")
+
+        let submission = try XCTUnwrap(input.submit(draft: "Hello"))
+        input.receive(receipt(submission.clientMessageID, .accepted(messageID: "m1")))
+        input.receive(.replyUnavailable(messageID: "m1", reason: .ambiguous))
+        XCTAssertEqual(input.notice, .unanswered)
+
+        // The next Send is a new message and clears the notice.
+        XCTAssertNotNil(input.submit(draft: "Hello again"))
+        XCTAssertNil(input.notice)
+    }
+
+    // MARK: Disconnect uncertainty
+
+    func testASilentSocketLeavesTheOutcomeUnknownAndNeverResendsOnItsOwn() throws {
+        var input = typing()
+        let first = try XCTUnwrap(input.submit(draft: "Hello"))
+        input.outcomeUnknown(first.clientMessageID)
+        XCTAssertEqual(input.notice, .unconfirmed)
+        XCTAssertFalse(input.isSending)
+
+        // Pressing Send again with the same text on this connection reuses the id: the relay answers from its record.
+        let again = try XCTUnwrap(input.submit(draft: "Hello"))
+        XCTAssertEqual(again.clientMessageID, first.clientMessageID)
+        // Other text is a new message with its own id.
+        input.outcomeUnknown(again.clientMessageID)
+        let other = try XCTUnwrap(input.submit(draft: "Different"))
+        XCTAssertNotEqual(other.clientMessageID, first.clientMessageID)
+    }
+
+    func testALateReceiptSettlesAnUnconfirmedMessage() throws {
+        var input = typing()
+        let first = try XCTUnwrap(input.submit(draft: "Hello"))
+        input.outcomeUnknown(first.clientMessageID)
+        let outcome = input.receive(receipt(first.clientMessageID, .accepted(messageID: "m1")))
+        XCTAssertEqual(outcome, .accepted(text: "Hello"))
+        XCTAssertNil(input.notice)
+    }
+
+    func testADroppedConnectionNeedsAFreshAnnouncementAndANewIdBeforeTheNextSend() throws {
+        var input = typing()
+        input.receive(created("old"))
+        let first = try XCTUnwrap(input.submit(draft: "Hello"))
+        input.connectionLost()
+        XCTAssertEqual(input.notice, .unconfirmed)
+        XCTAssertFalse(input.isAvailable)
+        XCTAssertFalse(input.isSending)
+        XCTAssertNil(input.submit(draft: "Hello"), "Nothing goes out until the new connection announces typing")
+
+        input.receive(ready)
+        XCTAssertNil(input.submit(draft: "Hello"), "The first press after a drop only warns; the relay may already have it")
+        XCTAssertEqual(input.notice, .mayBeSent)
+        let second = try XCTUnwrap(input.submit(draft: "Hello"), "The second, deliberate press sends it")
+        XCTAssertNotEqual(second.clientMessageID, first.clientMessageID, "An id is never resent on another connection")
+        // Audio of the old connection is not carried over.
+        XCTAssertFalse(input.isSilenced(responseID: "old"))
+    }
+
+    func testADifferentTextAfterADropSendsAtOnceAndEditingBackStillWarns() throws {
+        var input = typing()
+        _ = try XCTUnwrap(input.submit(draft: "Hello"))
+        input.connectionLost()
+        input.receive(ready)
+        XCTAssertNil(input.submit(draft: "Hello"))
+        let other = try XCTUnwrap(input.submit(draft: "Something else"))
+        input.receive(receipt(other.clientMessageID, .rejected(.busy)))
+        XCTAssertNil(input.submit(draft: "Hello"), "Returning to the dropped text warns again")
+        XCTAssertEqual(input.notice, .mayBeSent)
+    }
+
+    func testDismissingTheWarningDoesNotLetTheNextPressThrough() throws {
+        var input = typing()
+        _ = try XCTUnwrap(input.submit(draft: "Hello"))
+        input.connectionLost()
+        input.receive(ready)
+        XCTAssertNil(input.submit(draft: "Hello"))
+        input.dismissNotice()
+        XCTAssertNil(input.submit(draft: "Hello"))
+        XCTAssertNotNil(input.submit(draft: "Hello"))
+    }
+
+    func testARetryOfAnUnconfirmedMessageKeepsTheRepliesFromTheFirstPress() throws {
+        var input = typing()
+        input.receive(created("old"))
+        let first = try XCTUnwrap(input.submit(draft: "Stop"))
+        input.outcomeUnknown(first.clientMessageID)
+        // A reply that started after the first press, then the retry of the same text under the same id.
+        input.receive(created("answer"))
+        let retry = try XCTUnwrap(input.submit(draft: "Stop"))
+        XCTAssertEqual(retry.clientMessageID, first.clientMessageID)
+        input.receive(receipt(retry.clientMessageID, .accepted(messageID: "m1")))
+        XCTAssertTrue(input.isSilenced(responseID: "old"))
+        XCTAssertFalse(input.isSilenced(responseID: "answer"), "The retry must not silence the answer to the message")
+    }
+
+    func testStoredResponseIDsAreBounded() throws {
+        var input = typing()
+        for index in 0..<500 { input.receive(created("r\(index)")) }
+        let submission = try XCTUnwrap(input.submit(draft: "Stop"))
+        input.receive(receipt(submission.clientMessageID, .accepted(messageID: "m1")))
+        XCTAssertLessThanOrEqual(input.silencedResponses.count, 64)
+        XCTAssertTrue(input.isSilenced(responseID: "r499"), "The newest replies are the ones still playing")
+        XCTAssertFalse(input.isSilenced(responseID: "r0"))
+        for round in 0..<40 {
+            for index in 0..<10 { input.receive(created("x\(round)-\(index)")) }
+            let next = try XCTUnwrap(input.submit(draft: "Again \(round)"))
+            input.receive(receipt(next.clientMessageID, .accepted(messageID: "m\(round)")))
+        }
+        XCTAssertLessThanOrEqual(input.silencedResponses.count, 64)
+    }
+
+    func testUnconfirmedMessagesAndDroppedTextsAreBounded() throws {
+        var input = typing()
+        for index in 0..<40 {
+            let submission = try XCTUnwrap(input.submit(draft: "Message \(index)"))
+            input.outcomeUnknown(submission.clientMessageID)
+        }
+        input.connectionLost()
+        input.receive(ready)
+        // The oldest were forgotten and send at once; the newest still warn.
+        XCTAssertNotNil(input.submit(draft: "Message 0"))
+        input.connectionLost()
+        input.receive(ready)
+        XCTAssertNil(input.submit(draft: "Message 39"))
+        XCTAssertNotNil(input.submit(draft: "Message 24"), "Message 24 was forgotten with the oldest")
+    }
+
+    func testTheNoticeAtTheEndOfACallNamesOnlyWhatIsUncertain() throws {
+        var input = typing()
+        XCTAssertNil(input.uncertaintyNotice)
+        let sent = try XCTUnwrap(input.submit(draft: "Hello"))
+        XCTAssertEqual(input.uncertaintyNotice, .unconfirmed, "A message still waiting for its receipt is uncertain")
+        input.receive(receipt(sent.clientMessageID, .accepted(messageID: "m1")))
+        XCTAssertNil(input.uncertaintyNotice)
+    }
+
+    func testTheDropWarningSurvivesDismissEndAndADifferentAcceptedSend() throws {
+        var input = typing()
+        let lost = try XCTUnwrap(input.submit(draft: "Hello"))
+        input.connectionLost()
+        XCTAssertEqual(input.uncertaintyNotice, .unconfirmed, "A drop with no confirmation is still uncertain")
+
+        input.receive(ready)
+        XCTAssertNil(input.submit(draft: "Hello"))
+        input.dismissNotice()
+        XCTAssertNotNil(input.uncertaintyNotice, "Dismissing the notice does not settle the message")
+
+        let other = try XCTUnwrap(input.submit(draft: "Something else"))
+        input.receive(receipt(other.clientMessageID, .accepted(messageID: "m1")))
+        XCTAssertNil(input.notice)
+        XCTAssertNotNil(input.uncertaintyNotice, "Another accepted message does not confirm the dropped one")
+
+        XCTAssertNil(input.submit(draft: "Hello"), "Dismissing cleared the warning, so the text warns once more")
+        let again = try XCTUnwrap(input.submit(draft: "Hello"))
+        XCTAssertNotEqual(again.clientMessageID, lost.clientMessageID)
+        input.receive(receipt(again.clientMessageID, .accepted(messageID: "m2")))
+        XCTAssertNil(input.uncertaintyNotice, "Only the message's own confirmation settles it")
+    }
+
+    // MARK: Handoff to Chat
+
+    func testTheHandoffCarriesTheWordsAndOnlyAnUncertaintyNotice() {
+        XCTAssertNil(VoiceTypedHandoff(draft: "  ", notice: .tooLong))
+        XCTAssertEqual(VoiceTypedHandoff(draft: " Hello ", notice: .rejected(.busy))?.notice, nil)
+        XCTAssertEqual(VoiceTypedHandoff(draft: "Hello", notice: .unconfirmed)?.notice, .unconfirmed)
+        XCTAssertEqual(VoiceTypedHandoff(draft: "", notice: .mayBeSent)?.text, "")
+    }
+
+    func testChatKeepsItsOwnDraftAndTheHandoffJoinsAfterIt() throws {
+        let handoff = try XCTUnwrap(VoiceTypedHandoff(draft: "From voice", notice: nil))
+        XCTAssertEqual(handoff.merged(into: ComposerDraft()).text, "From voice")
+
+        var existing = ComposerDraft()
+        existing.replace(with: "Already writing")
+        XCTAssertEqual(handoff.merged(into: existing).text, "Already writing\nFrom voice")
+
+        existing.replace(with: "From voice")
+        XCTAssertEqual(handoff.merged(into: existing).text, "From voice", "The same words are not added twice")
+
+        let noticeOnly = try XCTUnwrap(VoiceTypedHandoff(draft: "", notice: .unconfirmed))
+        existing.replace(with: "Mine")
+        XCTAssertEqual(noticeOnly.merged(into: existing).text, "Mine")
+    }
+
+    func testTheInboxDeliversOnceToTheEpochItWasMadeFor() throws {
+        var inbox = VoiceTypedHandoffInbox(epoch: 3)
+        let handoff = try XCTUnwrap(VoiceTypedHandoff(draft: "Words", notice: .unconfirmed))
+        let before = inbox.revision
+        XCTAssertTrue(inbox.deposit(handoff, epoch: 3))
+        XCTAssertGreaterThan(inbox.revision, before, "A Chat that is already visible can see a new handoff arrive")
+        XCTAssertNil(inbox.take(epoch: 2), "A Chat of another epoch takes nothing and leaves it")
+        XCTAssertEqual(inbox.take(epoch: 3), handoff)
+        XCTAssertNil(inbox.take(epoch: 3), "Delivered exactly once")
+    }
+
+    func testSuccessiveHandoffsBeforeChatLooksAreDeliveredOnceInOrderWithTheStrongerWarning() throws {
+        var inbox = VoiceTypedHandoffInbox(epoch: 1)
+        let first = try XCTUnwrap(VoiceTypedHandoff(draft: "First", notice: .unconfirmed))
+        let second = try XCTUnwrap(VoiceTypedHandoff(draft: "Second", notice: .mayBeSent))
+        let third = try XCTUnwrap(VoiceTypedHandoff(draft: "", notice: .unconfirmed))
+        inbox.deposit(first, epoch: 1)
+        inbox.deposit(second, epoch: 1)
+        inbox.deposit(third, epoch: 1)
+        let taken = try XCTUnwrap(inbox.take(epoch: 1))
+        XCTAssertEqual(taken.text, "First\nSecond")
+        XCTAssertEqual(taken.notice, .mayBeSent)
+        XCTAssertNil(inbox.take(epoch: 1))
+    }
+
+    func testASessionChangeDropsWhatWaitsAndRefusesLateHandoffs() throws {
+        var inbox = VoiceTypedHandoffInbox(epoch: 1)
+        let handoff = try XCTUnwrap(VoiceTypedHandoff(draft: "Old account", notice: .unconfirmed))
+        inbox.deposit(handoff, epoch: 1)
+
+        inbox.invalidate()
+        XCTAssertNil(inbox.currentEpoch)
+        XCTAssertNil(inbox.take(epoch: 1), "Sign-out drops it before anything can adopt it")
+        XCTAssertFalse(inbox.deposit(handoff, epoch: 1), "A late end or failure of the old call is refused")
+
+        inbox.activate(epoch: 2)
+        XCTAssertEqual(inbox.currentEpoch, 2)
+        XCTAssertFalse(inbox.deposit(handoff, epoch: 1), "A call that started in the old epoch stays refused")
+        XCTAssertNil(inbox.take(epoch: 2), "The new account's Chat finds nothing from the old one")
+        XCTAssertTrue(inbox.deposit(handoff, epoch: 2))
+    }
+
+    func testActivatingANewEpochDropsAWaitingHandoffEvenWithoutAnInvalidate() throws {
+        var inbox = VoiceTypedHandoffInbox(epoch: 1)
+        inbox.deposit(try XCTUnwrap(VoiceTypedHandoff(draft: "Old", notice: nil)), epoch: 1)
+        inbox.activate(epoch: 2)
+        XCTAssertNil(inbox.take(epoch: 2))
+        XCTAssertNil(inbox.take(epoch: 1))
+    }
+
+    func testANewCallStartsClean() throws {
+        var input = typing()
+        _ = input.submit(draft: "Hello")
+        input.connectionLost()
+        input.reset()
+        XCTAssertEqual(input, VoiceTypedInput())
+    }
+}
+
+private actor TypedInputSocket: WebSocketTransport {
+    private var continuation: AsyncThrowingStream<String, any Error>.Continuation?
+    private var pending: [String] = []
+    private var sent: [String] = []
+
+    func connect(url: URL, subprotocols: [String]) async throws {}
+
+    func send(text: String) async throws { sent.append(text) }
+
+    func receive() async -> AsyncThrowingStream<String, any Error> {
+        AsyncThrowingStream { continuation in
+            self.continuation = continuation
+            for text in self.pending { continuation.yield(text) }
+            self.pending.removeAll()
+        }
+    }
+
+    func close(code: UInt16) async {}
+
+    func emit(_ text: String) {
+        if let continuation {
+            continuation.yield(text)
+        } else {
+            pending.append(text)
+        }
+    }
+
+    func sentTexts() -> [String] { sent }
+}
