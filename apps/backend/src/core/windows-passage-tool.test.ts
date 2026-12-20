@@ -27,6 +27,28 @@ const load = '1735689600000.5';
 const url = 'https://example.org/article';
 type Tab = { readonly tabId: string; readonly grant: string };
 
+/** The part of the Windows app's own handler the last tests drive; its page and its share are stood in for. */
+interface WindowsFeed {
+  stoppedPassageWire?: unknown;
+  passageRequest?: unknown;
+  workspaceFeed(
+    request: (method: string, path: string, payload: unknown, headers: unknown, allow: unknown, raw: unknown, signal: AbortSignal) => Promise<Response>,
+    emit: (event: unknown) => void,
+    runBrowser: (frame: { id: string; input: { mode: string } }, signal: AbortSignal, end: () => void, place: (record: Record<string, unknown>) => void) => Promise<unknown>,
+    sharedTab: (tabId: string, grant?: string) => { windowsTab: { id: string; grant: string } } | undefined,
+    pc?: unknown,
+    readPassage?: (tabId: string, record: Record<string, unknown>) => Promise<unknown>,
+  ): { start(lease: string): void; stop(): void };
+}
+// The app's real handler, when this checkout has the build that puts the stopped passage on the stop receipt and answers the `passage` request
+// itself (Windows 5aa997d04). Without it the tests against that handler are skipped, by name; the joined check sets JARVIS_REQUIRE_WINDOWS_APP=1.
+const windowsFeed = await import(/* @vite-ignore */ new URL('../../../windows/electron/workspace-feed.mjs', import.meta.url).href)
+  .then((module: WindowsFeed) => (typeof module.stoppedPassageWire === 'function' && typeof module.passageRequest === 'function' ? module : undefined));
+const requireWindowsApp = process.env.JARVIS_REQUIRE_WINDOWS_APP === '1';
+it.runIf(requireWindowsApp)('ran against a Windows app that answers both the stop and the passage request, with none of its tests skipped', () => {
+  expect(windowsFeed, 'the Windows app from 5aa997d04 (stoppedPassageWire, passageRequest) is missing').toBeDefined();
+});
+
 const apps: Array<ReturnType<typeof buildApp>> = [];
 afterEach(async () => {
   await Promise.all(apps.splice(0).map((app) => app.close()));
@@ -449,3 +471,117 @@ describe('add_windows_passage_to_draft through the tool route', () => {
     });
   });
 });
+
+describe.skipIf(!windowsFeed)(
+  windowsFeed ? 'add_windows_passage_to_draft with the Windows app\'s own handler answering the stop and the passage request'
+    : 'SKIPPED, needs the Windows app from 5aa997d04 (passageRequest): add_windows_passage_to_draft against its own handler',
+  () => {
+    const closers: Array<() => void> = [];
+    afterEach(() => { closers.splice(0).forEach((close) => close()); });
+    const second = 'Headcount: hiring is paused until the Q4 review.';
+
+    /** The Windows app's real handler on the server's real channel and receipt route, with the page and the share stood in for, and the tool route in front. */
+    async function withWindowsApp(draft: { text: string; revision: number }) {
+      const h = await setup({ draft, stopped: false });
+      h.disconnect();
+      const session = randomUUID();
+      const tab = { tabId: `web-${randomUUID()}`, grant: randomUUID() };
+      const shares = new Map([[tab.tabId, tab.grant]]);
+      const hooks = { reads: 0, afterRead: undefined as undefined | (() => void) };
+      const texts = new Map<string, string>();
+      const encoder = new TextEncoder();
+      let events!: ReadableStreamDefaultController<Uint8Array>;
+      let started = '';
+      let next = passageText;
+      const push = (name: string, data: unknown) => events.enqueue(encoder.encode(`event: ${name}\ndata: ${JSON.stringify(data)}\n\n`));
+      const turns = async () => { for (let turn = 0; turn < 6; turn += 1) await new Promise((resolve) => setImmediate(resolve)); };
+      const feed = windowsFeed!.workspaceFeed(
+        async (_method, path, body, _headers, _allow, _raw, abort) => {
+          if (path === '/now/events') {
+            abort.addEventListener('abort', () => { try { events.close(); } catch { /* already closed */ } }, { once: true });
+            return new Response(new ReadableStream<Uint8Array>({ start: (controller) => { events = controller; } }));
+          }
+          if (!/^\/now\/windows\/browser\/[0-9a-f-]{36}\/receipt$/.test(path)) return new Response(null, { status: 204 });
+          const answer = await h.app.inject({ method: 'POST', url: path, headers: { authorization: 'Bearer a.b.c' }, payload: body as Record<string, unknown> });
+          return new Response(null, { status: answer.statusCode });
+        },
+        () => undefined,
+        async (frame, _abort, _end, place) => {
+          if (frame.input.mode === 'continuous') { started = frame.id; return h.running; }
+          texts.set(frame.id, next);
+          place({ tabId: tab.tabId, motionId: started, stopId: frame.id, grant: tab.grant, url, load, passage: { anchor: { id: 'p7' }, digest: digestOf(next) } });
+          return { acted: true, action: 'scroll', scrollState: 'stopped' };
+        },
+        (tabId, held) => (shares.get(tabId) && (!held || held === shares.get(tabId)) ? { windowsTab: { id: tabId, grant: shares.get(tabId)! } } : undefined),
+        undefined,
+        async (_tabId, record) => {
+          hooks.reads += 1;
+          hooks.afterRead?.();
+          return texts.get(record.stopId as string);
+        },
+      );
+      closers.push(() => feed.stop());
+      feed.start('11111111-1111-4111-8111-111111111111');
+      await turns();
+      push('workspace-ready', { sessionId: session, windowsTurnOrigin: true });
+      await turns();
+      const frames: WindowsBrowserFrame[] = [];
+      h.channel.connect(owner, session, (frame) => {
+        if (frame.kind !== 'cancel') frames.push(frame);
+        push(frame.kind === 'cancel' ? 'windows-browser-cancel' : 'windows-browser', frame);
+        return true;
+      });
+      const share = (grant: string) => {
+        shares.set(tab.tabId, grant);
+        h.channel.recordSnapshot(owner, session, tab.tabId, grant, { supportsContinuousScroll: true, snapshotId: 's1', url });
+      };
+      const act = (mode: 'continuous' | 'stop', grant: string) => h.channel.request(owner, session, {
+        kind: 'act', tabId: tab.tabId, input: { tabId: tab.tabId, action: 'scroll', snapshotId: 's1', mode, ...(mode === 'continuous' ? { direction: 'down' } : {}) },
+      } as WindowsBrowserRequest, new AbortController().signal, grant);
+      /** Dan scrolls the shared page and stops on the passage `text`: the app's own handler answers both commands. */
+      const stopOn = async (text: string) => {
+        next = text;
+        share(tab.grant);
+        await act('continuous', tab.grant);
+        return act('stop', tab.grant);
+      };
+      return { ...h, session, tab, hooks, shares, share, stopOn, passageFrames: () => frames.filter((frame) => frame.kind === 'passage') };
+    }
+
+    it('adds exactly the passage the app read for the newest stop, once, and keeps the recipient and the edits in the draft', async () => {
+      const w = await withWindowsApp({ text: 'To: Anna\n\nSee you at 5, and', revision: 4 });
+      expect(await w.stopOn(passageText)).toMatchObject({ scrollState: 'stopped' });
+      expect(await w.stopOn(second)).toMatchObject({ scrollState: 'stopped' });
+      expect(w.passageFrames()).toEqual([]);
+      expect(w.hooks.reads).toBe(0);
+
+      const answer = await w.call();
+      expect(answer.body).toMatchObject({ outcome: 'ok', result: { delivered: true, added: true, from: 'windows', characters: second.length } });
+      expect(w.draft).toEqual({ text: `To: Anna\n\nSee you at 5, and\n\n${second}`, revision: 5 });
+      expect(w.hooks.reads).toBe(1);
+      expect(w.sent).toEqual([]);
+      expect(JSON.stringify([answer.body, w.audit])).not.toContain(second);
+      // Asked again, the app reads again and the passage already in the draft is not added again.
+      expect((await w.call()).body.result).toMatchObject({ delivered: true, added: false });
+      expect(w.draft.revision).toBe(5);
+    });
+
+    it('stays refused once the share ended while the app read, even after the grant history rotated and the tab is shared again', async () => {
+      const w = await withWindowsApp({ text: 'To: Anna', revision: 2 });
+      await w.stopOn(passageText);
+      w.hooks.afterRead = () => { w.shares.delete(w.tab.tabId); w.channel.revokeGrant(w.tab.grant); };
+      const gone = { delivered: false, unavailable: true, offerReshare: true };
+      expect((await w.call()).body.result).toMatchObject(gone);
+      expect(w.hooks.reads).toBe(1);
+      expect(w.draft).toEqual({ text: 'To: Anna', revision: 2 });
+
+      for (let index = 0; index < 300; index += 1) w.channel.revokeGrant(`later-share-${index}`);
+      w.share(randomUUID());
+      w.phone.types('To: Anna\n\nSee you at 6');
+      expect((await w.call()).body.result).toMatchObject(gone);
+      expect(w.hooks.reads).toBe(1);
+      expect(w.passageFrames()).toHaveLength(1);
+      expect(w.draft).toEqual({ text: 'To: Anna\n\nSee you at 6', revision: 3 });
+    });
+  },
+);
