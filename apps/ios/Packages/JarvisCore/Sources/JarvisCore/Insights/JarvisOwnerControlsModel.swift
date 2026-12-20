@@ -40,6 +40,22 @@ public final class JarvisOwnerControlsModel {
         case failed(JarvisInsightsFailure)
     }
 
+    /// What preparing a finding thumb found, before anything is sent. Only `.ready` allows the write.
+    public enum FindingThumbPreparation: Equatable, Sendable {
+        /// Safe to send. `expectedRevision` is the vote of the linked message the owner saw, sent with the thumb. It is nil
+        /// only when nothing orders the write: the finding has no linked message (proven from a complete read) or the
+        /// server sends no revisions (an older server, which stays last-writer-wins).
+        case ready(expectedRevision: String?)
+        /// Nothing was sent: the linked message changed on another device since the owner saw it, or is gone. Both lists
+        /// read again; the next tap is a deliberate choice on what they show.
+        case changed
+        /// Nothing was sent: the linked message could not be verified (the read failed, did not cover the finding, was
+        /// ambiguous, or there is no owner session). Nothing changed, so tapping the thumb again tries again.
+        case unverified
+        /// Nothing was sent and nothing is to be shown: the account changed or the tap was cancelled.
+        case cancelled
+    }
+
     /// What a retry of a finding thumb did. Only `.saved` and `.partiallySaved` sent a request.
     public enum FindingThumbRetry: Equatable, Sendable {
         /// The finding and its message both hold the thumb now.
@@ -790,27 +806,111 @@ public final class JarvisOwnerControlsModel {
 
     // MARK: Finding thumbs (the finding's own thumb also rates the message it was sent as)
 
-    /// Records the thumb about to be sent, together with the state of its linked messages that a retry of a 503 will be
-    /// judged against. That state is read from the server here, before the write: a read after the failure could already
-    /// contain a vote made in between, and a retry would then write over it. A read that fails leaves the baseline
-    /// unknown (a retry may then only touch unrated messages). The phone's list is never used, it may be stale or missing.
-    /// Also forgets any earlier unconfirmed thumb for this finding: a new tap is a new decision. Call it before `apply`;
-    /// settle it with the two functions below.
-    public func beginFindingThumb(itemID: String, up: Bool) async {
+    /// Prepares the thumb about to be sent and says whether it may be. A thumb also writes the vote of the message the
+    /// finding was sent as, and the server orders that write by the newest linked message, so nothing is sent unless that
+    /// message is known:
+    /// - the linked messages are read from the server here (never only the phone's list), together with the state a retry
+    ///   of a 503 is judged against: a read after the failure could already contain a vote made in between;
+    /// - the revision the owner's list displayed for that message authorizes the write, so a vote made elsewhere since is
+    ///   refused (`.changed`, both lists read again) and a later revision never authorizes a different vote. When the list
+    ///   showed no such message, the revision just read is used;
+    /// - a finding with no linked message is `.ready(nil)` only when the read provably covers it (the newest 50 messages of
+    ///   90 days, judged by the finding's creation time); an older server that sends no revisions is `.ready(nil)` too;
+    /// - a failed or incomplete read, an ambiguous newest message or a missing owner session is `.unverified`; an account
+    ///   change or cancellation is `.cancelled`. None of them sends or changes anything.
+    /// The same thumb tapped again after a failed or rolled-back save keeps the revision it began with. Also forgets any
+    /// earlier unconfirmed thumb for this finding: a new tap is a new decision. Call it before `apply` and send only on
+    /// `.ready`; settle it with the functions below.
+    public func beginFindingThumb(
+        itemID: String, up: Bool, findingCreatedAt: String?, now at: Date? = nil
+    ) async -> FindingThumbPreparation {
         unconfirmedFindingThumbs[itemID] = nil
         if let failed = failedFindingThumbs.removeValue(forKey: itemID), failed.up == up, failed.guarded {
-            // The same thumb again after a failed save: it keeps the revision it began with and reads nothing new.
             findingThumbAttempts[itemID] = failed
-            return
+            return .ready(expectedRevision: failed.expectedRevision)
         }
-        let attempt = JarvisUnconfirmedFindingThumb(up: up, linked: nil)
-        findingThumbAttempts[itemID] = attempt
+        findingThumbAttempts[itemID] = nil
+        guard let client else { return .unverified }
         let started = generation
-        guard let client,
-              let linked = try? await client.outreach().filter({ $0.itemId?.lowercased() == itemID.lowercased() }) else { return }
-        // A new tap or an account change in the meantime owns the state now.
-        guard started == generation, findingThumbAttempts[itemID] == attempt else { return }
-        findingThumbAttempts[itemID] = attempt.settingLinked(linked)
+        let rows: [JarvisOutreachRecord]
+        do {
+            rows = try await client.outreach()
+        } catch JarvisClientError.httpStatus(404) {
+            // No outreach on this server, so no message is linked to the finding: the thumb is a plain finding write.
+            guard started == generation, !Task.isCancelled else { return .cancelled }
+            findingThumbAttempts[itemID] = JarvisUnconfirmedFindingThumb(up: up, linked: [])
+            return .ready(expectedRevision: nil)
+        } catch {
+            guard started == generation, !Task.isCancelled, !Self.isCancellation(error) else { return .cancelled }
+            onFailure?(error)
+            return .unverified
+        }
+        guard started == generation, !Task.isCancelled else { return .cancelled }
+        let key = itemID.lowercased()
+        let linked = rows.filter { $0.itemId?.lowercased() == key }
+        let displayed = (outreach.value ?? []).filter { $0.itemId?.lowercased() == key }
+        guard !linked.isEmpty else {
+            // A message the owner saw that this read no longer returns is a change, not an unlinked finding.
+            if !displayed.isEmpty { return await findingThumbChanged(itemID) }
+            guard Self.readCoversFinding(rows, findingCreatedAt: findingCreatedAt, now: at ?? now()) else { return .unverified }
+            findingThumbAttempts[itemID] = JarvisUnconfirmedFindingThumb(up: up, linked: [])
+            return .ready(expectedRevision: nil)
+        }
+        if linked.allSatisfy({ $0.revision == nil }) {
+            // An older server: last-writer-wins, so the only protection is comparing the vote the owner saw with the one
+            // now. A revision the list showed and the server has lost since is a change too.
+            if displayed.contains(where: { $0.revision != nil }) { return await findingThumbChanged(itemID) }
+            if let shownIndex = JarvisProactiveLogic.newestIndex(createdAt: displayed.map(\.createdAt)),
+               let freshIndex = JarvisProactiveLogic.newestIndex(createdAt: linked.map(\.createdAt)) {
+                let shown = displayed[shownIndex], current = linked[freshIndex]
+                if shown.id != current.id || shown.rating != current.rating
+                    || Self.trimmed(shown.ratingNote) != Self.trimmed(current.ratingNote) {
+                    return await findingThumbChanged(itemID)
+                }
+            }
+            findingThumbAttempts[itemID] = JarvisUnconfirmedFindingThumb(up: up, linked: linked)
+            return .ready(expectedRevision: nil)
+        }
+        guard let newestIndex = JarvisProactiveLogic.newestIndex(createdAt: linked.map(\.createdAt)),
+              let fresh = linked[newestIndex].revision else { return .unverified }
+        let newest = linked[newestIndex]
+        var authorized = fresh
+        if let shownIndex = JarvisProactiveLogic.newestIndex(createdAt: displayed.map(\.createdAt)) {
+            let shown = displayed[shownIndex]
+            if shown.id != newest.id { return await findingThumbChanged(itemID) }
+            if let shownRevision = shown.revision {
+                // A vote that already is the rating asked for is not overwritten, so the server accepts it.
+                if shownRevision != fresh, newest.rating != (up ? "up" : "down") { return await findingThumbChanged(itemID) }
+                authorized = shownRevision
+            } else if newest.rating != shown.rating || Self.trimmed(newest.ratingNote) != Self.trimmed(shown.ratingNote) {
+                return await findingThumbChanged(itemID)
+            }
+        }
+        findingThumbAttempts[itemID] = JarvisUnconfirmedFindingThumb(up: up, linked: linked, displayedRevision: authorized)
+        return .ready(expectedRevision: authorized)
+    }
+
+    private func findingThumbChanged(_ itemID: String) async -> FindingThumbPreparation {
+        let started = generation
+        await findingThumbRefused(itemID: itemID)
+        return started == generation ? .changed : .cancelled
+    }
+
+    private static func isCancellation(_ error: Error) -> Bool {
+        error is CancellationError || (error as? URLError)?.code == .cancelled
+    }
+
+    /// Whether the newest-50, 90-day outreach read must have returned every message linked to the finding. A message is
+    /// created after its finding, so a finding newer than the oldest message of a full read (or newer than the 90-day
+    /// window of a short one) cannot have an older linked message the read left out.
+    private static func readCoversFinding(_ rows: [JarvisOutreachRecord], findingCreatedAt: String?, now: Date) -> Bool {
+        guard let findingCreatedAt, let created = JarvisInsightsDates.parse(findingCreatedAt) else { return false }
+        if rows.count >= JarvisOutreachRecord.listLimit {
+            let dates = rows.compactMap { JarvisInsightsDates.parse($0.createdAt) }
+            guard dates.count == rows.count, let oldest = dates.min() else { return false }
+            return created > oldest
+        }
+        return created > now.addingTimeInterval(-89 * 86_400)
     }
 
     /// The thumb was saved on the finding and its message: nothing waits for a retry.

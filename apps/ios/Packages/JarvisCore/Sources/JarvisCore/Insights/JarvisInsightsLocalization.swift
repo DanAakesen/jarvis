@@ -285,6 +285,7 @@ public enum JarvisInsightsLocalizationKey: String, CaseIterable, Sendable {
     case proactiveLinkedFeedbackAlreadySynced = "insights.proactiveLinkedFeedbackAlreadySynced"
     case proactiveLinkedFeedbackSuperseded = "insights.proactiveLinkedFeedbackSuperseded"
     case proactiveLinkedFeedbackMissing = "insights.proactiveLinkedFeedbackMissing"
+    case proactiveLinkedFeedbackUnverified = "insights.proactiveLinkedFeedbackUnverified"
     case proactiveEmpty = "insights.proactiveEmpty"
     case proactiveEmptyEarlier = "insights.proactiveEmptyEarlier"
     case proactiveUnavailable = "insights.proactiveUnavailable"

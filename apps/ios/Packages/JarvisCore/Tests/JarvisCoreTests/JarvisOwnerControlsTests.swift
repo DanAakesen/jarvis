@@ -596,14 +596,17 @@ final class JarvisOwnerControlsTests: XCTestCase {
         """
     }
 
+    private static let findingCreated = "2026-12-12T07:00:00Z"
+    private static let testNow = ISO8601DateFormatter().date(from: "2026-12-14T09:00:00Z") ?? Date()
+
     /// A finding thumb whose mirror onto the message failed (503), held for its retry. Returns what the test needs.
-    /// `loadFirst: false` leaves the phone's list missing; `unreadBaseline` fails the read made before the thumb is sent;
-    /// `afterLoad` changes the server after the phone's list was read (a stale list); `beforePost` changes it after the
-    /// baseline was read and before the thumb is sent (an intervening vote).
+    /// `loadFirst: false` leaves the phone's list missing; `afterLoad` changes the server after the phone's list was read
+    /// (a stale list, which `beginFindingThumb` then refuses unless the vote is unchanged); `beforePost` changes it after
+    /// the preparation read and before the thumb is sent (an intervening vote).
     @MainActor
     private func pendingFindingThumb(
         rowsJSON: String? = nil, retries: Int = 0, loadFirst: Bool = true,
-        unreadBaseline: Bool = false, revisions: Bool = false, afterLoad: (@Sendable (OutreachServerDouble) async -> Void)? = nil,
+        revisions: Bool = false, afterLoad: (@Sendable (OutreachServerDouble) async -> Void)? = nil,
         beforePost: (@Sendable (OutreachServerDouble) async -> Void)? = nil
     ) async throws -> (OutreachServerDouble, JarvisOwnerControlsModel, JarvisProactiveClient) {
         let server = OutreachServerDouble(rowsJSON: rowsJSON ?? linkedRowsJSON)
@@ -614,9 +617,10 @@ final class JarvisOwnerControlsTests: XCTestCase {
         let proactive = JarvisProactiveClient(client: owner)
         if loadFirst { await model.loadOutreach() }
         await afterLoad?(server)
-        if unreadBaseline { await server.setFailList(true) }
-        await model.beginFindingThumb(itemID: Self.findingID, up: true)
-        if unreadBaseline { await server.setFailList(false) }
+        let prepared = await model.beginFindingThumb(
+            itemID: Self.findingID, up: true, findingCreatedAt: Self.findingCreated, now: Self.testNow
+        )
+        if case .ready = prepared {} else { XCTFail("expected a ready thumb, got \(prepared)") }
         await beforePost?(server)
         await server.setFindingMirrorFailure(true)
         do {
@@ -763,16 +767,6 @@ final class JarvisOwnerControlsTests: XCTestCase {
         var row = await server.outreachRow("m1")
         XCTAssertEqual(row?["rating"] as? String, "up")
 
-        // The phone's list says unrated, but Windows had already voted: that vote is the baseline, not the stale list.
-        (server, model, proactive) = try await pendingFindingThumb(afterLoad: { server in
-            await server.rateElsewhere("m1", rating: "down", note: "before the thumb")
-        })
-        await server.setFindingMirrorFailure(false)
-        result = await model.retryFindingThumb(itemID: Self.findingID, using: proactive)
-        guard case .saved = result else { return XCTFail("nothing changed after the failure, got \(result)") }
-        let finding = await server.postCount(containing: "/proactive/items/")
-        XCTAssertEqual(finding, 2)
-
         // A change after the failure is still caught, also after a retry whose mirror failed again.
         (server, model, proactive) = try await pendingFindingThumb()
         let again = await model.retryFindingThumb(itemID: Self.findingID, using: proactive)
@@ -788,29 +782,172 @@ final class JarvisOwnerControlsTests: XCTestCase {
     }
 
     @MainActor
-    func testAFindingThumbWhoseBaselineCouldNotBeReadReplaysOnlyOverAMessageNobodyRated() async throws {
-        var (server, model, proactive) = try await pendingFindingThumb(unreadBaseline: true)
-        await server.setFindingMirrorFailure(false)
-        var result = await model.retryFindingThumb(itemID: Self.findingID, using: proactive)
-        guard case .saved = result else { return XCTFail("an unrated message has nothing to lose, got \(result)") }
+    func testAFindingThumbIsGuardedByTheVoteTheOwnerSawSoAStaleTapAndANewerLaterVoteChangeNothing() async throws {
+        let server = OutreachServerDouble(rowsJSON: linkedRowsJSON)
+        await server.setEmitsRevisions(true)
+        await server.seedFinding(Self.findingID, feedback: nil)
+        let owner = try makeClient(server)
+        let model = JarvisOwnerControlsModel(client: JarvisOwnerControlsClient(client: owner))
+        let proactive = JarvisProactiveClient(client: owner)
+        await model.loadOutreach()
+        let shown = await server.revision(of: "m1")
+        XCTAssertNotNil(shown)
 
-        (server, model, proactive) = try await pendingFindingThumb(unreadBaseline: true, afterLoad: { server in
-            await server.rateElsewhere("m1", rating: "down", note: "Windows said no")
-        })
-        await server.setFindingMirrorFailure(false)
-        result = await model.retryFindingThumb(itemID: Self.findingID, using: proactive)
-        XCTAssertEqual(result, .superseded, "a vote of unknown age is never replayed over")
-        let sent = await server.postCount(containing: "/proactive/")
-        XCTAssertEqual(sent, 1)
-        let row = await server.outreachRow("m1")
-        XCTAssertEqual(row?["ratingNote"] as? String, "Windows said no")
+        // Normal flow: the displayed revision authorizes the write and goes out with it.
+        var prepared = await model.beginFindingThumb(
+            itemID: Self.findingID, up: true, findingCreatedAt: Self.findingCreated, now: Self.testNow
+        )
+        XCTAssertEqual(prepared, .ready(expectedRevision: shown))
+        _ = try await proactive.apply(.useful, to: Self.findingID, expectedRevision: shown)
+        model.endFindingThumb(itemID: Self.findingID)
+        var sent = await server.expectedRevisions(containing: "/proactive/items/")
+        XCTAssertEqual(sent, [shown ?? "-"])
 
-        // The same already-synced message needs no write either way.
-        (server, model, proactive) = try await pendingFindingThumb(unreadBaseline: true, afterLoad: { server in
-            await server.rateElsewhere("m1", rating: "up", note: "same on Windows")
-        })
-        result = await model.retryFindingThumb(itemID: Self.findingID, using: proactive)
-        XCTAssertEqual(result, .alreadySynced)
+        // Windows then votes the other way with no note on the message; the tap still shows the older vote.
+        await server.rateElsewhere("m1", rating: "down", note: nil)
+        let posts = await server.postCount(containing: "/proactive/")
+        prepared = await model.beginFindingThumb(
+            itemID: Self.findingID, up: true, findingCreatedAt: Self.findingCreated, now: Self.testNow
+        )
+        XCTAssertEqual(prepared, .changed)
+        let after = await server.postCount(containing: "/proactive/")
+        XCTAssertEqual(after, posts, "a stale tap writes nothing")
+        XCTAssertEqual(model.outreach.value?.first { $0.id == "m1" }?.rating, "down", "the list now shows the newer vote")
+        XCTAssertFalse(model.hasUnconfirmedFindingThumb(itemID: Self.findingID, up: true))
+
+        // After the refresh the same tap is a deliberate choice: it now carries the revision that is shown.
+        let current = await server.revision(of: "m1")
+        prepared = await model.beginFindingThumb(
+            itemID: Self.findingID, up: true, findingCreatedAt: Self.findingCreated, now: Self.testNow
+        )
+        XCTAssertEqual(prepared, .ready(expectedRevision: current))
+
+        // A vote made elsewhere that already is the rating asked for is accepted by the server, so it is not refused.
+        await server.rateElsewhere("m1", rating: "up", note: "same on Windows")
+        prepared = await model.beginFindingThumb(
+            itemID: Self.findingID, up: true, findingCreatedAt: Self.findingCreated, now: Self.testNow
+        )
+        XCTAssertEqual(prepared, .ready(expectedRevision: current), "authorized by what was shown, never by the later revision")
+    }
+
+    @MainActor
+    func testAFindingThumbOnALegacyServerIsRefusedWhenTheVoteChangedAndOtherwiseSentWithoutARevision() async throws {
+        let server = OutreachServerDouble(rowsJSON: linkedRowsJSON)
+        await server.seedFinding(Self.findingID, feedback: nil)
+        let model = JarvisOwnerControlsModel(client: JarvisOwnerControlsClient(client: try makeClient(server)))
+        await model.loadOutreach()
+        var prepared = await model.beginFindingThumb(
+            itemID: Self.findingID, up: true, findingCreatedAt: Self.findingCreated, now: Self.testNow
+        )
+        XCTAssertEqual(prepared, .ready(expectedRevision: nil))
+        await server.rateElsewhere("m1", rating: "down", note: "before the thumb")
+        prepared = await model.beginFindingThumb(
+            itemID: Self.findingID, up: true, findingCreatedAt: Self.findingCreated, now: Self.testNow
+        )
+        XCTAssertEqual(prepared, .changed, "a stale list is not a reason to overwrite the vote")
+        XCTAssertEqual(model.outreach.value?.first { $0.id == "m1" }?.ratingNote, "before the thumb")
+    }
+
+    @MainActor
+    func testAFindingThumbIsNeverSentOnAFailedAmbiguousOrIncompleteReadAndALaterTapWorks() async throws {
+        let linkedTwiceAtOnce = """
+            [{"id":"a1","title":"One","tier":"push","createdAt":"2026-12-12T08:00:00Z","itemId":"\(Self.findingID)","delivery":[]},
+             {"id":"a2","title":"Two","tier":"push","createdAt":"2026-12-12T08:00:00Z","itemId":"\(Self.findingID)","delivery":[]}]
+            """
+        let server = OutreachServerDouble(rowsJSON: linkedRowsJSON)
+        await server.setEmitsRevisions(true)
+        let owner = try makeClient(server)
+        let model = JarvisOwnerControlsModel()
+        var failures = 0
+        model.bind(client: JarvisOwnerControlsClient(client: owner), onFailure: { _ in failures += 1 })
+        await model.loadOutreach()
+
+        // A failed read: nothing is prepared and the tap can simply be repeated.
+        await server.setFailList(true)
+        var prepared = await model.beginFindingThumb(
+            itemID: Self.findingID, up: true, findingCreatedAt: Self.findingCreated, now: Self.testNow
+        )
+        XCTAssertEqual(prepared, .unverified)
+        XCTAssertEqual(failures, 1, "the failure is shown")
+        XCTAssertNil(model.expectedRevision(forFindingThumb: Self.findingID))
+        await server.setFailList(false)
+        let revision = await server.revision(of: "m1")
+        prepared = await model.beginFindingThumb(
+            itemID: Self.findingID, up: true, findingCreatedAt: Self.findingCreated, now: Self.testNow
+        )
+        XCTAssertEqual(prepared, .ready(expectedRevision: revision))
+
+        // Several messages and no clear newest one.
+        let ambiguous = OutreachServerDouble(rowsJSON: linkedTwiceAtOnce)
+        await ambiguous.setEmitsRevisions(true)
+        let ambiguousModel = JarvisOwnerControlsModel(
+            client: JarvisOwnerControlsClient(client: try makeClient(ambiguous))
+        )
+        prepared = await ambiguousModel.beginFindingThumb(
+            itemID: Self.findingID, up: true, findingCreatedAt: Self.findingCreated, now: Self.testNow
+        )
+        XCTAssertEqual(prepared, .unverified)
+
+        // Several messages with a clear newest one: its revision is the one that counts.
+        let newer = """
+            [{"id":"a1","title":"One","tier":"push","createdAt":"2026-12-12T08:00:00Z","itemId":"\(Self.findingID)","delivery":[]},
+             {"id":"a2","title":"Two","tier":"push","createdAt":"2026-12-13T08:00:00Z","itemId":"\(Self.findingID)","delivery":[]}]
+            """
+        let clear = OutreachServerDouble(rowsJSON: newer)
+        await clear.setEmitsRevisions(true)
+        let clearModel = JarvisOwnerControlsModel(client: JarvisOwnerControlsClient(client: try makeClient(clear)))
+        let newest = await clear.revision(of: "a2")
+        prepared = await clearModel.beginFindingThumb(
+            itemID: Self.findingID, up: true, findingCreatedAt: Self.findingCreated, now: Self.testNow
+        )
+        XCTAssertEqual(prepared, .ready(expectedRevision: newest))
+
+        // No linked message: sent plainly only when the read provably covers the finding.
+        let other = "11111111-2222-4333-8444-555555555555"
+        prepared = await model.beginFindingThumb(itemID: other, up: true, findingCreatedAt: Self.findingCreated, now: Self.testNow)
+        XCTAssertEqual(prepared, .ready(expectedRevision: nil), "a finding with no message, in a read that covers it")
+        prepared = await model.beginFindingThumb(itemID: other, up: true, findingCreatedAt: "2026-06-01T00:00:00Z", now: Self.testNow)
+        XCTAssertEqual(prepared, .unverified, "older than the 90 days the read covers")
+        prepared = await model.beginFindingThumb(itemID: other, up: true, findingCreatedAt: nil, now: Self.testNow)
+        XCTAssertEqual(prepared, .unverified, "no creation time, no proof")
+        let fullWindow = (0..<JarvisOutreachRecord.listLimit).map { index in
+            #"{"id":"w\#(index)","title":"T","tier":"push","createdAt":"2026-12-13T\#(String(format: "%02d", index % 24)):\#(String(format: "%02d", index / 24)):00Z","delivery":[]}"#
+        }.joined(separator: ",")
+        let full = OutreachServerDouble(rowsJSON: "[\(fullWindow)]")
+        let fullModel = JarvisOwnerControlsModel(client: JarvisOwnerControlsClient(client: try makeClient(full)))
+        prepared = await fullModel.beginFindingThumb(itemID: other, up: true, findingCreatedAt: "2026-12-10T00:00:00Z", now: Self.testNow)
+        XCTAssertEqual(prepared, .unverified, "a full list may have cut off an older message of this finding")
+        prepared = await fullModel.beginFindingThumb(itemID: other, up: true, findingCreatedAt: "2026-12-13T05:00:00Z", now: Self.testNow)
+        XCTAssertEqual(prepared, .ready(expectedRevision: nil), "newer than the oldest message in a full list")
+
+        // A server without outreach routes has no linked messages either.
+        let bare = OutreachServerDouble(rowsJSON: "[]")
+        await bare.setNoOutreachRoute(true)
+        let bareModel = JarvisOwnerControlsModel(client: JarvisOwnerControlsClient(client: try makeClient(bare)))
+        prepared = await bareModel.beginFindingThumb(itemID: other, up: true, findingCreatedAt: nil, now: Self.testNow)
+        XCTAssertEqual(prepared, .ready(expectedRevision: nil))
+    }
+
+    @MainActor
+    func testAFindingThumbPreparationThatLosesItsAccountIsCancelledAndSendsNothing() async throws {
+        let server = OutreachServerDouble(rowsJSON: linkedRowsJSON)
+        await server.setEmitsRevisions(true)
+        let model = JarvisOwnerControlsModel(client: JarvisOwnerControlsClient(client: try makeClient(server)))
+        await model.loadOutreach()
+        await server.holdNextList()
+        let preparing = Task { @MainActor in
+            await model.beginFindingThumb(
+                itemID: Self.findingID, up: true, findingCreatedAt: Self.findingCreated, now: Self.testNow
+            )
+        }
+        while await !server.listIsHeld { await Task.yield() }
+        model.resetSession()
+        await server.releaseList()
+        let prepared = await preparing.value
+        XCTAssertEqual(prepared, .cancelled)
+        XCTAssertNil(model.expectedRevision(forFindingThumb: Self.findingID))
+        let posts = await server.postCount(containing: "/proactive/")
+        XCTAssertEqual(posts, 0)
     }
 
     @MainActor
@@ -1066,7 +1203,7 @@ final class JarvisOwnerControlsTests: XCTestCase {
         let model = JarvisOwnerControlsModel(client: JarvisOwnerControlsClient(client: owner))
         let proactive = JarvisProactiveClient(client: owner)
         await model.loadOutreach()
-        await model.beginFindingThumb(itemID: Self.findingID, up: true)
+        _ = await model.beginFindingThumb(itemID: Self.findingID, up: true, findingCreatedAt: Self.findingCreated, now: Self.testNow)
         let expected = model.expectedRevision(forFindingThumb: Self.findingID)
         let read = await server.revision(of: "m1")
         XCTAssertEqual(expected, read)
@@ -1168,7 +1305,7 @@ final class JarvisOwnerControlsTests: XCTestCase {
         let model = JarvisOwnerControlsModel(client: JarvisOwnerControlsClient(client: owner))
         let proactive = JarvisProactiveClient(client: owner)
         await model.loadOutreach()
-        await model.beginFindingThumb(itemID: Self.findingID, up: true)
+        _ = await model.beginFindingThumb(itemID: Self.findingID, up: true, findingCreatedAt: Self.findingCreated, now: Self.testNow)
         let original = model.expectedRevision(forFindingThumb: Self.findingID)
         XCTAssertNotNil(original)
         await server.setFeedbackWriteFailure(true)
@@ -1183,7 +1320,7 @@ final class JarvisOwnerControlsTests: XCTestCase {
         // Windows votes the other way before the same tap is repeated.
         await server.setFeedbackWriteFailure(false)
         await server.rateElsewhere("m1", rating: "down", note: "from Windows")
-        await model.beginFindingThumb(itemID: Self.findingID, up: true)
+        _ = await model.beginFindingThumb(itemID: Self.findingID, up: true, findingCreatedAt: Self.findingCreated, now: Self.testNow)
         XCTAssertEqual(model.expectedRevision(forFindingThumb: Self.findingID), original, "the same decision, not a fresh baseline")
         do {
             _ = try await proactive.apply(
@@ -2364,6 +2501,8 @@ private actor OutreachServerDouble: HTTPTransport {
     private(set) var findingRatings: [String: String] = [:]
     private var failRatings = false
     private var failList = false
+    /// The server has no outreach routes at all (the backend registers them only with an outreach store).
+    private var noOutreachRoute = false
     /// The list reads fine this many more times, then fails.
     private var listsBeforeFailing: Int?
     private var linkedFailure = false
@@ -2393,6 +2532,7 @@ private actor OutreachServerDouble: HTTPTransport {
 
     func setFailRatings(_ value: Bool) { failRatings = value }
     func setFailList(_ value: Bool) { failList = value }
+    func setNoOutreachRoute(_ value: Bool) { noOutreachRoute = value }
     func setFailListAfter(_ reads: Int?) { listsBeforeFailing = reads }
     /// The backend saves the message's own rating, then fails to mirror it onto the finding.
     func setLinkedFailure(_ value: Bool) { linkedFailure = value }
@@ -2454,6 +2594,7 @@ private actor OutreachServerDouble: HTTPTransport {
         let path = request.url.path
         let base = "/api/proactive/outreach"
         if method == "GET", path == base {
+            if noOutreachRoute { return HTTPResponse(statusCode: 404, body: Data()) }
             if failList { return HTTPResponse(statusCode: 500, body: Data()) }
             if let left = listsBeforeFailing {
                 if left == 0 { return HTTPResponse(statusCode: 500, body: Data()) }
@@ -2522,11 +2663,13 @@ private actor OutreachServerDouble: HTTPTransport {
                 }
                 if feedbackWriteFailure { return Self.writeUnavailable }
                 let linked = rows.filter { ($0["itemId"] as? String) == id }
-                // As the backend: a vote that changed is refused unless it already holds the rating asked for.
+                // As the backend: the newest linked message decides, and a vote that changed is refused unless it already holds
+                // the rating asked for.
                 let asked = action == "useful" ? "up" : "down"
-                if let expected = object["expectedRevision"] as? String, linked.count == 1,
-                   expected != Self.revision(linked[0]), (linked[0]["rating"] as? String) != asked {
-                    return conflict(linked[0])
+                let newest = linked.max { ($0["createdAt"] as? String ?? "") < ($1["createdAt"] as? String ?? "") }
+                if let expected = object["expectedRevision"] as? String, let newest,
+                   expected != Self.revision(newest), (newest["rating"] as? String) != asked {
+                    return conflict(newest)
                 }
                 findingRatings[id] = action
                 if findingMirrorFailure {

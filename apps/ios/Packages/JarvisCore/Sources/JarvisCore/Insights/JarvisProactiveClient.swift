@@ -1014,12 +1014,15 @@ public struct JarvisUnconfirmedFindingThumb: Equatable, Sendable {
         public let ratedAt: String?
         /// The server's revision of the vote then, when it supplied one.
         public let revision: String?
+        /// When the message was created: the newest linked message is the one the server orders a finding thumb by.
+        public let createdAt: String
 
         init(_ record: JarvisOutreachRecord) {
             rating = record.rating
             note = record.ratingNote?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             ratedAt = record.ratedAt
             revision = record.revision
+            createdAt = record.createdAt
         }
 
         /// Whether `record` is this state still. A rated time the phone never knew (a partial save it laid over) cannot
@@ -1038,21 +1041,34 @@ public struct JarvisUnconfirmedFindingThumb: Equatable, Sendable {
     /// The first send carried a revision, so a retry must carry one too and is never sent without.
     public let guarded: Bool
 
-    public init(up: Bool, linked: [JarvisOutreachRecord]?, guarded: Bool = false) {
+    /// The revision the owner's list displayed for the newest linked message, when it showed one. It authorizes the write
+    /// instead of the revision read just before it, so a vote made elsewhere in between is never adopted.
+    public let displayedRevision: String?
+
+    public init(up: Bool, linked: [JarvisOutreachRecord]?, guarded: Bool = false, displayedRevision: String? = nil) {
         self.up = up
-        linkedBefore = linked.map { Dictionary($0.map { ($0.id, LinkedState($0)) }, uniquingKeysWith: { first, _ in first }) }
-        self.guarded = guarded || (linkedBefore?.count == 1 && linkedBefore?.values.first?.revision != nil)
+        self.displayedRevision = displayedRevision
+        let before = linked.map { Dictionary($0.map { ($0.id, LinkedState($0)) }, uniquingKeysWith: { first, _ in first }) }
+        linkedBefore = before
+        self.guarded = guarded || (displayedRevision ?? Self.newestRevision(before)) != nil
     }
 
+    /// The same thumb judged against a fresher read. The displayed revision is dropped: a retry has just been checked
+    /// against the baseline, so the revision just read stands for the vote it still is.
     func settingLinked(_ linked: [JarvisOutreachRecord]?) -> JarvisUnconfirmedFindingThumb {
         JarvisUnconfirmedFindingThumb(up: up, linked: linked, guarded: guarded)
     }
 
-    /// The revision to send with the finding's thumb: that of the one message it was sent as, when the server supplied one.
-    /// With several linked messages, or none known, no single vote orders the write, so none is sent.
-    var expectedRevision: String? {
-        guard let linkedBefore, linkedBefore.count == 1 else { return nil }
-        return linkedBefore.values.first?.revision
+    /// The revision to send with the finding's thumb: the displayed one, otherwise that of the newest linked message (the
+    /// one the server orders the write by) when the server supplied one. With none known, or several whose newest cannot
+    /// be told apart, no single vote orders the write, so none is sent.
+    var expectedRevision: String? { displayedRevision ?? Self.newestRevision(linkedBefore) }
+
+    private static func newestRevision(_ linked: [String: LinkedState]?) -> String? {
+        guard let linked, !linked.isEmpty else { return nil }
+        let states = Array(linked.values)
+        guard let index = JarvisProactiveLogic.newestIndex(createdAt: states.map(\.createdAt)) else { return nil }
+        return states[index].revision
     }
 
     var feedback: String { up ? "useful" : "wrong" }
@@ -1131,6 +1147,16 @@ public enum JarvisProactiveLogic {
             }
         }
         return .replay
+    }
+
+    /// Which of several linked messages is the newest, by creation time: the one the server orders a finding thumb by. Nil
+    /// when there are none, or when it cannot be told (a time that does not read, or two messages created at the same time).
+    public static func newestIndex(createdAt: [String]) -> Int? {
+        guard !createdAt.isEmpty else { return nil }
+        if createdAt.count == 1 { return 0 }
+        let dates = createdAt.compactMap(JarvisInsightsDates.parse)
+        guard dates.count == createdAt.count, let newest = dates.max(), dates.filter({ $0 == newest }).count == 1 else { return nil }
+        return dates.firstIndex(of: newest)
     }
 
     /// What the finding held when an Outreach thumb was saved on the message but not mirrored onto the finding.
