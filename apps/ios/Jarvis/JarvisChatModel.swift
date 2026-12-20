@@ -234,7 +234,13 @@ final class JarvisChatModel: ObservableObject {
         let attachments: [PendingChatAttachment]
         let visualFrame: PendingVisualFrame?
         var restoredDraftRevision: UUID?
+        /// Set only when the server answered 409 and the same conversation was found with a reply running. It is what
+        /// lets an explicit Retry wait behind that reply. Any other failure leaves Retry for when no reply runs.
+        var busyRefusal: ChatSteeringContinuationPolicy.BusyRefusal?
     }
+    /// A new frame of the screen being shared right now, or nil when nothing is shared. The screen sets it while a
+    /// share is live. A request that carried a frame takes its frame from here when it starts again, never from storage.
+    var liveFrame: (() -> PendingVisualFrame?)?
     @Published var statusLine: String?
     @Published var streamingText = ""
     @Published private(set) var acknowledgment: String?
@@ -1052,6 +1058,7 @@ final class JarvisChatModel: ObservableObject {
     func stopLiveStream() {
         liveStreamTask?.cancel()
         liveStreamTask = nil
+        liveFrame = nil
     }
 
     func send(visualFrame: PendingVisualFrame? = nil) {
@@ -1067,6 +1074,11 @@ final class JarvisChatModel: ObservableObject {
             case .holdWholeRequest:
                 if actionError == nil { turnNotice = chatCopy(.sendHeldUntilReplyEnds) }
             }
+            return
+        }
+        if composerCarriesRefusedRequest, failedTurn?.visualFrame != nil, visualFrame == nil {
+            // The refused request carried a live frame and the share is gone: Send would drop it without a word.
+            actionError = chatCopy(.retryFrameUnavailable)
             return
         }
         let submission = sharedDraft?.beginSubmission()
@@ -1134,14 +1146,60 @@ final class JarvisChatModel: ObservableObject {
         steer(intent: .steerRunningTurn, explicitTurnMessageID: target)
     }
 
-    /// Retry waits for the running turn to end, so a refused request is never replayed beside another reply.
+    /// Retry is available once no reply runs. While one runs, it waits behind that same reply, once, and only when the
+    /// server's 409 for this request found it running in this conversation. Any other failure waits for the reply to
+    /// end, so a request whose acceptance is unknown is never replayed beside another reply.
     var canRetryFailedTurn: Bool {
-        isSessionValid && failedTurn != nil && !isSending && !hasActiveSharedPreAckSubmission
+        guard isSessionValid, let turn = failedTurn, !hasActiveSharedPreAckSubmission else { return false }
+        return !isSending || canQueueRetryBehindRunningTurn(turn)
+    }
+
+    /// True when Retry would wait behind the running reply instead of sending now.
+    var retryWaitsForRunningTurn: Bool {
+        isSending && canRetryFailedTurn
+    }
+
+    private func canQueueRetryBehindRunningTurn(_ turn: FailedTurn) -> Bool {
+        client != nil && ChatSteeringContinuationPolicy.canQueueRetry(
+            refusal: turn.busyRefusal,
+            currentSessionID: sessionID,
+            runningTurn: lifecycle.activeTurn,
+            isSessionValid: isSessionValid
+        )
+    }
+
+    /// A request that carried a live frame never sends the stored picture again: it takes a new frame from the share
+    /// it came from, or stays whole with the owner when that share is gone.
+    private enum CarriedFrameResolution {
+        case none
+        case fresh(PendingVisualFrame)
+        case unavailable
+    }
+
+    private func resolveCarriedFrame(_ carried: PendingVisualFrame?) -> CarriedFrameResolution {
+        let fresh = carried == nil ? nil : liveFrame?()
+        switch ChatSteeringContinuationPolicy.carriedFrame(carried: carried?.source, fresh: fresh?.source) {
+        case .notCarried: return .none
+        case .refreshed: return fresh.map(CarriedFrameResolution.fresh) ?? .unavailable
+        case .unavailable: return .unavailable
+        }
     }
 
     /// Retry consumes the restored text, but leaves a different draft alone.
     func retryFailedTurn() {
         guard canRetryFailedTurn, let turn = failedTurn else { return }
+        if isSending {
+            queueRetryBehindRunningTurn(turn)
+            return
+        }
+        let frame: PendingVisualFrame?
+        switch resolveCarriedFrame(turn.visualFrame) {
+        case .none: frame = nil
+        case .fresh(let fresh): frame = fresh
+        case .unavailable:
+            actionError = chatCopy(.retryFrameUnavailable)
+            return
+        }
         var draftRevision: UUID?
         var submission: JarvisSharedChatDraft.Submission?
         if composerCarriesRefusedRequest {
@@ -1149,7 +1207,30 @@ final class JarvisChatModel: ObservableObject {
             _ = composerDraft.value.consume()
             draftRevision = composerDraft.value.revision
         }
-        startTurn(text: turn.text, attachments: turn.attachments, visualFrame: turn.visualFrame, draftRevision: draftRevision, submission: submission)
+        startTurn(text: turn.text, attachments: turn.attachments, visualFrame: frame, draftRevision: draftRevision, submission: submission)
+    }
+
+    /// The owner's Retry while the reply that refused this request still runs. The whole request (text, attachments
+    /// and live frame) waits for that reply and then starts its own turn once. It is never steered into the reply.
+    /// The failed copy is released in the same step, so Retry and Send cannot send it a second time, and it comes back
+    /// whole if the wait ends without the request starting.
+    private func queueRetryBehindRunningTurn(_ turn: FailedTurn) {
+        var draftRevision: UUID?
+        var submission: JarvisSharedChatDraft.Submission?
+        if composerCarriesRefusedRequest {
+            submission = sharedDraft?.beginSubmission()
+            _ = composerDraft.value.consume()
+            draftRevision = composerDraft.value.revision
+        }
+        let queuedIDs = Set(turn.attachments.map(\.id))
+        pendingAttachments.removeAll { queuedIDs.contains($0.id) }
+        failedTurn = nil
+        actionError = nil
+        turnRecovery?.clearUndispatchedRetry(epoch: sessionEpoch)
+        enqueueFollowUp(
+            text: turn.text, attachments: turn.attachments, visualFrame: turn.visualFrame,
+            draftRevision: draftRevision, submission: submission, intent: .newTurnAfterRunningTurn
+        )
     }
 
     private func startTurn(
@@ -1379,12 +1460,27 @@ final class JarvisChatModel: ObservableObject {
                     hasActiveSharedPreAckSubmission: self.hasActiveSharedPreAckSubmission,
                     originalTurnFailedWithAuthInvalidation: self.steeringQueue.originalTurnFailedWithAuthInvalidation
                 ) {
+                    // The frame the request carried was taken before the wait, so it is never sent as it was: it is
+                    // refreshed from the share it came from, or the whole request goes back to the owner.
+                    let frame: PendingVisualFrame?
+                    switch self.resolveCarriedFrame(visualFrame) {
+                    case .none: frame = nil
+                    case .fresh(let fresh): frame = fresh
+                    case .unavailable:
+                        self.removeMessages(ids: [followUpID])
+                        self.actionError = self.chatCopy(.retryFrameUnavailable)
+                        self.restoreUnsentFollowUp(
+                            text: text, attachments: attachments, visualFrame: visualFrame,
+                            draftRevision: draftRevision, sessionID: pinnedSessionID, intent: intent
+                        )
+                        return
+                    }
                     self.removeMessages(ids: [followUpID])
                     transferred = true
                     // A refused new request gets one automatic place in line; meeting another running turn leaves it
                     // with the owner instead of queueing again.
                     self.startTurn(
-                        text: text, attachments: attachments, visualFrame: visualFrame,
+                        text: text, attachments: attachments, visualFrame: frame,
                         draftRevision: draftRevision, submission: submission,
                         queuedAfterRefusal: intent == .newTurnAfterRunningTurn
                     )
@@ -2440,6 +2536,15 @@ final class JarvisChatModel: ObservableObject {
             }
             var failed = retry
             failed.restoredDraftRevision = restoreDraftIfUntouched(undispatched)
+            // Remembered only for this exact refusal, so Retry may wait behind this very reply, once.
+            failed.busyRefusal = runningTurnAttached
+                ? ChatSteeringContinuationPolicy.busyRefusal(
+                    after: error,
+                    refusedSessionID: undispatched.sessionID,
+                    runningTurn: lifecycle.activeTurn,
+                    alreadyQueuedAfterRefusal: queuedAfterRefusal
+                )
+                : nil
             dismissTurnNotice()
             actionError = failureMessage
             failedTurn = failed

@@ -163,6 +163,8 @@ public enum JarvisChatLocalizationKey: String, CaseIterable, Sendable {
     case steerNeedsOwnText = "chat.steerNeedsOwnText"
     case steerNeedsTextOnly = "chat.steerNeedsTextOnly"
     case steerForeignTurn = "chat.steerForeignTurn"
+    case retryAfterReply = "chat.retryAfterReply"
+    case retryFrameUnavailable = "chat.retryFrameUnavailable"
     case thinkingGeneric = "chat.thinking.generic"
     case thinkingWeather = "chat.thinking.weather"
     case thinkingCalendar = "chat.thinking.calendar"

@@ -2,6 +2,36 @@ import Foundation
 import XCTest
 @testable import JarvisCore
 
+/// Waits for `work` and fails the test, by name, when it has not finished within `seconds` instead of hanging the
+/// run. A gate or a queued task that never completes is the failure these tests exist to show. The work races a timer
+/// through a stream, so one that cannot be cancelled still cannot hold the test back, and it is cancelled afterwards.
+@MainActor
+private func finishes(
+    _ label: String,
+    within seconds: Double = 5,
+    file: StaticString = #filePath,
+    line: UInt = #line,
+    _ work: @escaping @MainActor @Sendable () async -> Void
+) async -> Bool {
+    let (outcomes, report) = AsyncStream<Bool>.makeStream()
+    let worker = Task { @MainActor in
+        await work()
+        report.yield(true)
+    }
+    let timer = Task {
+        do { try await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000)) } catch { return }
+        report.yield(false)
+    }
+    var iterator = outcomes.makeAsyncIterator()
+    let finished = await iterator.next() ?? false
+    timer.cancel()
+    if !finished {
+        worker.cancel()
+        XCTFail("\(label) did not finish within \(seconds)s", file: file, line: line)
+    }
+    return finished
+}
+
 final class ChatTurnEndingTests: XCTestCase {
     func testOnlyTheServerCanConfirmAStop() {
         let stopped = JarvisChatClientError.serverEvent(code: "stopped", message: "Reply stopped.")
@@ -545,6 +575,67 @@ final class ChatTurnObservationCoordinatorTests: XCTestCase {
         XCTAssertEqual(ChatSteeringContinuationPolicy.FollowUpIntent.steerRunningTurn.queueKind, .steer)
     }
 
+    func testRetryWaitsBehindTheRefusingReplyOnlyOnceAndNeverAfterAnUncertainFailure() {
+        let refusingTurn = ActiveChatTurn(sessionId: "12", messageId: "windows-turn")
+        let otherSessionTurn = ActiveChatTurn(sessionId: "99", messageId: "windows-turn")
+        let refused = JarvisClientError.httpStatus(409)
+
+        func refusal(
+            _ error: any Error = refused, session: String? = "12", turn: ActiveChatTurn? = refusingTurn, queued: Bool = false
+        ) -> ChatSteeringContinuationPolicy.BusyRefusal? {
+            ChatSteeringContinuationPolicy.busyRefusal(
+                after: error, refusedSessionID: session, runningTurn: turn, alreadyQueuedAfterRefusal: queued
+            )
+        }
+        func canQueue(
+            _ refusal: ChatSteeringContinuationPolicy.BusyRefusal?, current: String? = "12",
+            turn: ActiveChatTurn? = refusingTurn, valid: Bool = true
+        ) -> Bool {
+            ChatSteeringContinuationPolicy.canQueueRetry(
+                refusal: refusal, currentSessionID: current, runningTurn: turn, isSessionValid: valid
+            )
+        }
+
+        // A 409 with this conversation's reply found running is a busy refusal of this exact request.
+        let busy = refusal()
+        XCTAssertEqual(busy, .init(sessionID: "12", runningTurnMessageID: "windows-turn", alreadyQueued: false))
+        XCTAssertTrue(canQueue(busy))
+
+        // A bare 409, with no reply found or only another conversation's, says nothing about why it was refused.
+        XCTAssertNil(refusal(turn: nil))
+        XCTAssertNil(refusal(turn: otherSessionTurn))
+        XCTAssertNil(refusal(session: nil))
+        // Anything that is not a 409 leaves the request's acceptance unknown, so Retry never waits for it.
+        XCTAssertNil(refusal(JarvisClientError.httpStatus(400)))
+        XCTAssertNil(refusal(JarvisClientError.httpStatus(500)))
+        XCTAssertNil(refusal(JarvisClientError.networkFailure))
+        XCTAssertNil(refusal(CancellationError()))
+        XCTAssertFalse(canQueue(nil))
+
+        // Once only: a request that waited and was refused again goes back to the owner.
+        XCTAssertFalse(canQueue(refusal(queued: true)))
+        // Only the very reply the refusal was shown with, in the same conversation, for a valid account.
+        XCTAssertFalse(canQueue(busy, turn: ActiveChatTurn(sessionId: "12", messageId: "later-turn")))
+        XCTAssertFalse(canQueue(busy, turn: otherSessionTurn))
+        XCTAssertFalse(canQueue(busy, turn: nil))
+        XCTAssertFalse(canQueue(busy, current: "99"))
+        XCTAssertFalse(canQueue(busy, current: nil))
+        XCTAssertFalse(canQueue(busy, valid: false))
+    }
+
+    func testALiveFrameIsTakenAgainFromTheSameShareOrTheRequestStaysWhole() {
+        func carried(_ carried: VoiceScreenSource?, fresh: VoiceScreenSource?) -> ChatSteeringContinuationPolicy.CarriedFrame {
+            ChatSteeringContinuationPolicy.carriedFrame(carried: carried, fresh: fresh)
+        }
+        // A request without a frame never gains one from whatever is shared now.
+        XCTAssertEqual(carried(nil, fresh: nil), .notCarried)
+        XCTAssertEqual(carried(nil, fresh: .screen), .notCarried)
+        // The stored picture is never sent again: the same share gives a new frame, and no share keeps the request.
+        XCTAssertEqual(carried(.screen, fresh: .screen), .refreshed)
+        XCTAssertEqual(carried(.screen, fresh: nil), .unavailable)
+        XCTAssertEqual(carried(.screen, fresh: .camera), .unavailable)
+    }
+
     func testOnlyTheTurnThisDeviceSawAcceptedIsOwnAndTheRecordFollowsTheEpoch() {
         var ledger = ChatTurnRecoveryLedger<String>(initialEpoch: 1)
         XCTAssertFalse(ledger.isOwnedTurn(messageID: "windows-turn", epoch: 1))
@@ -572,24 +663,24 @@ final class ChatTurnObservationCoordinatorTests: XCTestCase {
 
         // A correction typed while the request waits reaches the running turn at once.
         let firstCorrection = try XCTUnwrap(fixture.enqueue("correction 1", intent: .steerRunningTurn))
-        await firstCorrection.value
+        guard await finishes("the first correction", { await firstCorrection.value }) else { return }
         XCTAssertEqual(fixture.posted, ["correction 1"])
         XCTAssertTrue(fixture.started.isEmpty)
 
         // The request starts its own turn only after the running one ends, and it is never posted as a steer.
         windowsTurn.ends.release()
-        await fixture.acceptance["request"]?.waitUntilEntered()
+        guard await finishes("the queued request starting", { await fixture.acceptance["request"]?.waitUntilEntered() }) else { return }
         XCTAssertEqual(fixture.started, ["request"])
         XCTAssertEqual(fixture.posted, ["correction 1"])
 
         // Not accepted yet: a correction still reaches the request's turn instead of waiting for the whole answer.
         let secondCorrection = try XCTUnwrap(fixture.enqueue("correction 2", intent: .steerRunningTurn))
-        await secondCorrection.value
+        guard await finishes("the second correction", { await secondCorrection.value }) else { return }
         XCTAssertEqual(fixture.posted, ["correction 1", "correction 2"])
 
         // Acceptance frees the line while the answer is still running.
         fixture.acceptance["request"]?.release()
-        await request.value
+        guard await finishes("the request being accepted", { await request.value }) else { return }
         XCTAssertEqual(fixture.queue.activeTaskCount, 0)
         let requestTurn = try XCTUnwrap(fixture.current)
         XCTAssertEqual(requestTurn.id, "request")
@@ -597,16 +688,49 @@ final class ChatTurnObservationCoordinatorTests: XCTestCase {
         // A second whole request waits for that turn and then starts exactly once.
         let nextRequest = try XCTUnwrap(fixture.enqueue("request 2", intent: .newTurnAfterRunningTurn))
         requestTurn.ends.release()
-        await fixture.acceptance["request 2"]?.waitUntilEntered()
+        guard await finishes("the second request starting", { await fixture.acceptance["request 2"]?.waitUntilEntered() }) else { return }
         XCTAssertEqual(fixture.started, ["request", "request 2"])
         fixture.acceptance["request 2"]?.release()
-        await nextRequest.value
+        guard await finishes("the second request being accepted", { await nextRequest.value }) else { return }
         XCTAssertEqual(fixture.posted, ["correction 1", "correction 2"])
         XCTAssertTrue(fixture.restored.isEmpty)
 
         let lastTurn = try XCTUnwrap(fixture.current)
         lastTurn.ends.release()
-        await lastTurn.task?.value
+        _ = await finishes("the last turn ending", { await lastTurn.task?.value })
+    }
+
+    /// A Retry that waits behind the reply that refused it. The line is the same one every queued request uses, so a
+    /// request that stayed whole with the owner never starts, and one that starts does so once with a new frame.
+    @MainActor
+    func testARetryWaitingBehindTheRefusingReplyStartsOnceWithAFreshFrameOrStaysWholeWhenTheShareEnded() async throws {
+        let fixture = BusyConversationFixture()
+        let windowsTurn = fixture.beginTurn("windows-turn")
+        fixture.liveFrameSource = .screen
+        let retry = try XCTUnwrap(fixture.enqueue("retry", intent: .newTurnAfterRunningTurn, carriedFrame: .screen))
+        // Waiting posts nothing: the request is never steered into the reply that refused it.
+        XCTAssertTrue(fixture.posted.isEmpty)
+        XCTAssertTrue(fixture.started.isEmpty)
+
+        windowsTurn.ends.release()
+        guard await finishes("the retry starting", { await fixture.acceptance["retry"]?.waitUntilEntered() }) else { return }
+        XCTAssertEqual(fixture.started, ["retry"])
+        XCTAssertEqual(fixture.startedWithNewFrame, ["retry"])
+        XCTAssertTrue(fixture.posted.isEmpty)
+        fixture.acceptance["retry"]?.release()
+        guard await finishes("the retry being accepted", { await retry.value }) else { return }
+
+        // The share ends while a second Retry waits: it neither sends the old picture nor drops it, and the whole
+        // request goes back to the owner instead of starting without it.
+        let runningTurn = try XCTUnwrap(fixture.current)
+        let lost = try XCTUnwrap(fixture.enqueue("retry 2", intent: .newTurnAfterRunningTurn, carriedFrame: .screen))
+        fixture.liveFrameSource = nil
+        runningTurn.ends.release()
+        guard await finishes("the retry giving the request back", { await lost.value }) else { return }
+        XCTAssertEqual(fixture.started, ["retry"])
+        XCTAssertEqual(fixture.startedWithNewFrame, ["retry"])
+        XCTAssertEqual(fixture.restored, ["retry 2"])
+        XCTAssertTrue(fixture.posted.isEmpty)
     }
 
     @MainActor
@@ -632,10 +756,12 @@ final class ChatTurnObservationCoordinatorTests: XCTestCase {
             await previous?.value
             log.items.append("request 2")
         })
-        await hold.waitUntilEntered()
+        guard await finishes("the first correction entering", { await hold.waitUntilEntered() }) else { return }
         XCTAssertTrue(log.items.isEmpty)
         hold.release()
-        for task in [steerA, request1, steerB, request2] { await task.value }
+        for (name, task) in [("correction A", steerA), ("request 1", request1), ("correction B", steerB), ("request 2", request2)] {
+            guard await finishes("\(name) in line", { await task.value }) else { return }
+        }
         // Both kinds wait for earlier corrections. A request also waits for earlier requests. Corrections wait for
         // corrections only.
         XCTAssertEqual(log.items.first, "correction A")
@@ -655,13 +781,13 @@ final class ChatTurnObservationCoordinatorTests: XCTestCase {
             await steerGate.enterAndWaitForRelease()
             cancelled.items.append("correction cancelled: \(Task.isCancelled)")
         })
-        await requestGate.waitUntilEntered()
-        await steerGate.waitUntilEntered()
+        guard await finishes("the waiting request entering", { await requestGate.waitUntilEntered() }) else { return }
+        guard await finishes("the waiting correction entering", { await steerGate.waitUntilEntered() }) else { return }
         queue.invalidate()
         requestGate.release()
         steerGate.release()
-        await waitingRequest.value
-        await waitingSteer.value
+        guard await finishes("the waiting request ending", { await waitingRequest.value }) else { return }
+        guard await finishes("the waiting correction ending", { await waitingSteer.value }) else { return }
         XCTAssertEqual(
             Set(cancelled.items), ["request cancelled: true", "correction cancelled: true"]
         )
@@ -684,8 +810,11 @@ final class ChatTurnObservationCoordinatorTests: XCTestCase {
         var current: Turn?
         var posted: [String] = []
         var started: [String] = []
+        var startedWithNewFrame: [String] = []
         var restored: [String] = []
         var acceptance: [String: WarmOpenGate] = [:]
+        /// The share a new frame can be taken from right now, or nil when nothing is shared.
+        var liveFrameSource: VoiceScreenSource?
 
         @discardableResult
         func beginTurn(_ id: String) -> Turn {
@@ -698,7 +827,11 @@ final class ChatTurnObservationCoordinatorTests: XCTestCase {
             return turn
         }
 
-        func enqueue(_ name: String, intent: ChatSteeringContinuationPolicy.FollowUpIntent) -> Task<Void, Never>? {
+        func enqueue(
+            _ name: String,
+            intent: ChatSteeringContinuationPolicy.FollowUpIntent,
+            carriedFrame: VoiceScreenSource? = nil
+        ) -> Task<Void, Never>? {
             let observed = current
             let accepted = WarmOpenGate()
             acceptance[name] = accepted
@@ -722,7 +855,13 @@ final class ChatTurnObservationCoordinatorTests: XCTestCase {
                     isSending: current != nil,
                     hasActiveSharedPreAckSubmission: false
                 ) {
+                    let frame = ChatSteeringContinuationPolicy.carriedFrame(carried: carriedFrame, fresh: liveFrameSource)
+                    if frame == .unavailable {
+                        restored.append(name)
+                        return
+                    }
                     started.append(name)
+                    if frame == .refreshed { startedWithNewFrame.append(name) }
                     let turn = beginTurn(name)
                     if intent == .newTurnAfterRunningTurn {
                         await accepted.enterAndWaitForRelease()

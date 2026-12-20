@@ -843,9 +843,11 @@ struct JarvisChatScreen: View {
                     Spacer(minLength: 0)
                     if model.failedTurn != nil {
                         JarvisLabelledButton(
-                            title: "Retry",
-                            isDisabled: isTurnBusy,
-                            accessibilityTitle: "Retry the message that failed"
+                            title: model.retryWaitsForRunningTurn ? copy(.retryAfterReply) : "Retry",
+                            isDisabled: !model.canRetryFailedTurn,
+                            accessibilityTitle: model.retryWaitsForRunningTurn
+                                ? "Send the message that was refused after the reply that is running"
+                                : "Retry the message that failed"
                         ) { model.retryFailedTurn() }
                     }
                     if model.foreignRunningTurnMessageID != nil {
@@ -1126,6 +1128,8 @@ struct JarvisChatScreen: View {
     private func updateLiveStream() {
         if liveSource == .screen {
             model.startLiveStream(source: .screen) { VoiceScreenShareBridge().latestFrame() }
+            // startLiveStream clears this, so it is set after it: a request that carried a frame takes a fresh one.
+            model.liveFrame = { VoiceScreenShareBridge().latestFrame().map { PendingVisualFrame(source: .screen, jpeg: $0) } }
         } else {
             model.stopLiveStream()
         }

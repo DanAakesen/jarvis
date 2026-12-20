@@ -928,8 +928,9 @@ public enum ChatSteeringContinuationPolicy {
     /// or the conversation may follow another session by now. A request queues behind the running turn only when the
     /// server confirmed a busy collision for this exact session and submission, the running turn belongs to that
     /// session, and it was not queued before. Every other refusal, including a bare 409, leaves the whole request with
-    /// the owner. A queued request is never steered into the running turn. Only plain text queues, because the
-    /// next-turn path carries no attachments or live frame.
+    /// the owner, who may still queue it with Retry (`canQueueRetry`). A queued request is never steered into the
+    /// running turn. Only plain text queues by itself: a request with attachments or a live frame always waits for
+    /// the owner's own Retry.
     public static func refusedTurnOutcome(
         refusedSessionID: String?,
         refusedSubmissionID: UUID?,
@@ -950,6 +951,73 @@ public enum ChatSteeringContinuationPolicy {
               !hasAttachments, !hasVisualFrame,
               !alreadyQueuedAfterRefusal else { return .keepRecoverable }
         return .queueAsNextTurn
+    }
+
+    /// What a refused request remembers about its refusal: the server answered 409 for it, so it saved nothing, and
+    /// the same conversation has this turn running. It is the only thing that lets an explicit Retry wait behind that
+    /// turn. It is never built for a transport failure, a stream that ended, or any submission whose acceptance is
+    /// unknown, because replaying those could duplicate the request.
+    public struct BusyRefusal: Equatable, Sendable {
+        public let sessionID: String
+        public let runningTurnMessageID: String
+        /// The request already waited behind a running turn once and was refused again.
+        public let alreadyQueued: Bool
+
+        public init(sessionID: String, runningTurnMessageID: String, alreadyQueued: Bool) {
+            self.sessionID = sessionID
+            self.runningTurnMessageID = runningTurnMessageID
+            self.alreadyQueued = alreadyQueued
+        }
+    }
+
+    /// Built after a 409 and the active-turn lookup of the refused session. A 409 without a running turn of that
+    /// session found by the lookup stays an ordinary failure: the status alone never says why the server refused.
+    public static func busyRefusal(
+        after error: any Error,
+        refusedSessionID: String?,
+        runningTurn: ActiveChatTurn?,
+        alreadyQueuedAfterRefusal: Bool
+    ) -> BusyRefusal? {
+        guard shouldAttachRunningTurn(after: error, refusedSessionID: refusedSessionID),
+              let refusedSessionID, let runningTurn, runningTurn.sessionId == refusedSessionID else { return nil }
+        return BusyRefusal(
+            sessionID: refusedSessionID,
+            runningTurnMessageID: runningTurn.messageId,
+            alreadyQueued: alreadyQueuedAfterRefusal
+        )
+    }
+
+    /// Retry while a reply is running waits behind that same reply, once. It needs the busy refusal of this request,
+    /// the same conversation, and the very turn the refusal was shown with still running. A refusal after one wait,
+    /// a different running turn, an account change or a missing refusal leaves Retry for when the reply has ended.
+    public static func canQueueRetry(
+        refusal: BusyRefusal?,
+        currentSessionID: String?,
+        runningTurn: ActiveChatTurn?,
+        isSessionValid: Bool
+    ) -> Bool {
+        guard isSessionValid, let refusal, !refusal.alreadyQueued,
+              currentSessionID == refusal.sessionID,
+              let runningTurn, runningTurn.sessionId == refusal.sessionID,
+              runningTurn.messageId == refusal.runningTurnMessageID else { return false }
+        return true
+    }
+
+    /// What happens to the live frame a request carried when it starts again, after a Retry or a wait in line. The
+    /// stored picture is old by then, and the model reads it as what is on screen now, so it is never sent again.
+    public enum CarriedFrame: Equatable, Sendable {
+        /// The request carried no frame.
+        case notCarried
+        /// Send a new frame from the same share instead of the stored one.
+        case refreshed
+        /// The share the frame came from is gone. The request stays whole with the owner: its frame is neither
+        /// dropped nor replaced by the old picture.
+        case unavailable
+    }
+
+    public static func carriedFrame(carried: VoiceScreenSource?, fresh: VoiceScreenSource?) -> CarriedFrame {
+        guard let carried else { return .notCarried }
+        return fresh == carried ? .refreshed : .unavailable
     }
 
     /// Why text joins the composer's follow-up path while a turn runs.

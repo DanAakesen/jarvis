@@ -72,6 +72,8 @@
 "chat.steerNeedsOwnText" = "This is the message that was not sent. Edit it to steer that reply, or Retry when the reply ends.";
 "chat.steerNeedsTextOnly" = "Steering sends text only. Remove the attachments, or Send them when the reply ends.";
 "chat.steerForeignTurn" = "Steer that reply";
+"chat.retryAfterReply" = "Retry after reply";
+"chat.retryFrameUnavailable" = "Your shared screen is no longer shared, so this message was not sent. Share your screen again and retry.";
 "chat.thinking.generic" = "Thinking it over…";
 "chat.thinking.weather" = "Checking the weather…";
 "chat.thinking.calendar" = "Looking at your calendar…";
