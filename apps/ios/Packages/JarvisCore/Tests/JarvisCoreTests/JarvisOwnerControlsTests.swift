@@ -597,11 +597,14 @@ final class JarvisOwnerControlsTests: XCTestCase {
     }
 
     /// A finding thumb whose mirror onto the message failed (503), held for its retry. Returns what the test needs.
-    /// `loadFirst: false` leaves the phone's list missing; `unreadBaseline` fails the read made right after the 503.
+    /// `loadFirst: false` leaves the phone's list missing; `unreadBaseline` fails the read made before the thumb is sent;
+    /// `afterLoad` changes the server after the phone's list was read (a stale list); `beforePost` changes it after the
+    /// baseline was read and before the thumb is sent (an intervening vote).
     @MainActor
     private func pendingFindingThumb(
         rowsJSON: String? = nil, retries: Int = 0, loadFirst: Bool = true, findingBefore: String? = nil,
-        unreadBaseline: Bool = false, afterLoad: (@Sendable (OutreachServerDouble) async -> Void)? = nil
+        unreadBaseline: Bool = false, afterLoad: (@Sendable (OutreachServerDouble) async -> Void)? = nil,
+        beforePost: (@Sendable (OutreachServerDouble) async -> Void)? = nil
     ) async throws -> (OutreachServerDouble, JarvisOwnerControlsModel, JarvisProactiveClient) {
         let server = OutreachServerDouble(rowsJSON: rowsJSON ?? linkedRowsJSON)
         await server.seedFinding(Self.findingID, feedback: nil)
@@ -610,15 +613,16 @@ final class JarvisOwnerControlsTests: XCTestCase {
         let proactive = JarvisProactiveClient(client: owner)
         if loadFirst { await model.loadOutreach() }
         await afterLoad?(server)
-        model.beginFindingThumb(itemID: Self.findingID, up: true, findingBefore: findingBefore)
+        if unreadBaseline { await server.setFailList(true) }
+        await model.beginFindingThumb(itemID: Self.findingID, up: true, findingBefore: findingBefore)
+        if unreadBaseline { await server.setFailList(false) }
+        await beforePost?(server)
         await server.setFindingMirrorFailure(true)
         do {
             _ = try await proactive.apply(.useful, to: Self.findingID)
             XCTFail("a 503 is not a save")
         } catch JarvisInsightsError.linkedFeedbackUnavailable {
-            if unreadBaseline { await server.setFailList(true) }
-            await model.holdUnconfirmedFindingThumb(itemID: Self.findingID)
-            if unreadBaseline { await server.setFailList(false) }
+            model.holdUnconfirmedFindingThumb(itemID: Self.findingID)
         }
         XCTAssertTrue(model.hasUnconfirmedFindingThumb(itemID: Self.findingID, up: true))
         XCTAssertFalse(model.hasUnconfirmedFindingThumb(itemID: Self.findingID, up: false))
@@ -728,7 +732,26 @@ final class JarvisOwnerControlsTests: XCTestCase {
     }
 
     @MainActor
-    func testAFindingThumbRetryJudgesTheMessageAsItWasAfterTheFailureNotAsAMissingOrStaleListShowedIt() async throws {
+    func testAFindingThumbRetryNeverWritesOverAVoteMadeBetweenTheBaselineReadAndTheFailedWrite() async throws {
+        // Windows votes on the message after the phone read it and before the phone's finding thumb failed to mirror: a read
+        // after the failure would take that vote as the starting point and the retry would write over it.
+        let (server, model, proactive) = try await pendingFindingThumb(beforePost: { server in
+            await server.rateElsewhere("m1", rating: "down", note: "voted in between")
+        })
+        await server.setFindingMirrorFailure(false)
+        let result = await model.retryFindingThumb(itemID: Self.findingID, using: proactive)
+        XCTAssertEqual(result, .superseded)
+        let sent = await server.postCount(containing: "/proactive/")
+        XCTAssertEqual(sent, 1, "only the first thumb was ever sent")
+        let row = await server.outreachRow("m1")
+        XCTAssertEqual(row?["rating"] as? String, "down")
+        XCTAssertEqual(row?["ratingNote"] as? String, "voted in between")
+        XCTAssertEqual(model.outreach.value?.first { $0.id == "m1" }?.ratingNote, "voted in between", "the list shows it")
+        XCTAssertFalse(model.hasUnconfirmedFindingThumb(itemID: Self.findingID, up: true))
+    }
+
+    @MainActor
+    func testAFindingThumbRetryJudgesTheMessageAsItWasBeforeTheThumbNotAsAMissingOrStaleListShowedIt() async throws {
         // Nothing was loaded on the phone: the baseline still comes from the server, and a legitimate retry sends once.
         var (server, model, proactive) = try await pendingFindingThumb(loadFirst: false)
         await server.setFindingMirrorFailure(false)
@@ -850,7 +873,8 @@ final class JarvisOwnerControlsTests: XCTestCase {
     /// A thumb on message m1 whose mirror onto its finding failed (503), with the finding holding `findingBefore`.
     @MainActor
     private func unconfirmedOutreachThumb(
-        findingBefore: String? = nil, up: Bool = true, note: String? = "mine", retries: Int = 0
+        findingBefore: String? = nil, up: Bool = true, note: String? = "mine", retries: Int = 0,
+        votedBeforeTheFailure: String? = nil
     ) async throws -> (OutreachServerDouble, JarvisOwnerControlsModel) {
         let server = OutreachServerDouble(rowsJSON: linkedRowsJSON)
         await server.seedFinding(Self.findingID, feedback: findingBefore)
@@ -860,10 +884,26 @@ final class JarvisOwnerControlsTests: XCTestCase {
         )
         await model.loadOutreach()
         await server.setLinkedFailure(true)
+        await server.setVoteAfterFindingRead(votedBeforeTheFailure)
         let first = await model.rateOutreach(try XCTUnwrap(model.outreach.value?.first { $0.id == "m1" }), up: up, note: note)
         XCTAssertEqual(first, .partiallySaved)
-        XCTAssertEqual(model.unconfirmedRatings["m1"]?.findingBase, .held(findingBefore))
+        XCTAssertEqual(model.unconfirmedRatings["m1"]?.findingBase, .held(findingBefore), "the finding as read before the write")
         return (server, model)
+    }
+
+    @MainActor
+    func testAnOutreachRetryNeverOverwritesAFindingThumbGivenOnAnotherDeviceBetweenTheReadAndTheFailedWrite() async throws {
+        // Windows thumbs the finding down after the phone read it and before the phone's write failed to mirror: a read
+        // after the failure would take that thumb as the starting point and the retry would write over it.
+        let (server, model) = try await unconfirmedOutreachThumb(votedBeforeTheFailure: "wrong")
+        await server.setLinkedFailure(false)
+        let result = await model.retryUnconfirmedRating(id: "m1")
+        XCTAssertEqual(result, .superseded)
+        let sent = await server.postCount(containing: "/proactive/")
+        XCTAssertEqual(sent, 1)
+        let finding = await server.findingRatings[Self.findingID]
+        XCTAssertEqual(finding, "wrong")
+        XCTAssertNil(model.unconfirmedRatings["m1"])
     }
 
     @MainActor
@@ -983,7 +1023,7 @@ final class JarvisOwnerControlsTests: XCTestCase {
     }
 
     @MainActor
-    func testSavingANoteOverAThumbWhoseMirrorFailedIsJudgedLikeItsRetryAndAnOrdinaryThumbReadsNoFinding() async throws {
+    func testSavingANoteOverAThumbWhoseMirrorFailedIsJudgedLikeItsRetryAndAnOrdinaryThumbReadsTheFindingOnlyBeforeTheWrite() async throws {
         // A note saved for the thumb the message already has writes the finding again, so a newer finding thumb stops it.
         var (server, model) = try await unconfirmedOutreachThumb()
         model.setOutreachNote("a better note", for: try XCTUnwrap(model.outreach.value?.first { $0.id == "m1" }))
@@ -1005,7 +1045,7 @@ final class JarvisOwnerControlsTests: XCTestCase {
         let savedNote = await server.outreachRow("m1")?.ratingNote
         XCTAssertEqual(savedNote, "a better note")
 
-        // One tap, no extra read: a first thumb never looks at the finding.
+        // One tap, one read of the finding taken before the write so a later failure has a trustworthy baseline.
         let fresh = OutreachServerDouble(rowsJSON: linkedRowsJSON)
         await fresh.seedFinding(Self.findingID, feedback: nil)
         let owner = try makeClient(fresh)
@@ -1018,7 +1058,7 @@ final class JarvisOwnerControlsTests: XCTestCase {
         sent = await fresh.postCount(containing: "/proactive/")
         XCTAssertEqual(sent, 1)
         let reads = await fresh.requests.filter { $0.url.path.contains("/proactive/items/") }.count
-        XCTAssertEqual(reads, 0)
+        XCTAssertEqual(reads, 1)
     }
 
     @MainActor
@@ -1949,6 +1989,8 @@ private actor OutreachServerDouble: HTTPTransport {
     private var findingMirrorFailure = false
     private var knownFindings: Set<String> = []
     private var failFindingReads = false
+    /// Another device thumbs the finding right after the next read of it.
+    private var voteAfterFindingRead: String?
     private var echoRating: String?
     private var holdsList = false
     private var heldList: CheckedContinuation<Void, Never>?
@@ -1974,6 +2016,7 @@ private actor OutreachServerDouble: HTTPTransport {
     }
     func removeFinding(_ id: String) { knownFindings.remove(id) }
     func setFailFindingReads(_ value: Bool) { failFindingReads = value }
+    func setVoteAfterFindingRead(_ feedback: String?) { voteAfterFindingRead = feedback }
     func removeOutreach(_ id: String) { rows.removeAll { ($0["id"] as? String) == id } }
     /// Another device rated the message in the meantime.
     func rateElsewhere(_ id: String, rating: String, note: String?) {
@@ -2053,7 +2096,11 @@ private actor OutreachServerDouble: HTTPTransport {
         if path.hasPrefix(itemBase) {
             let rest = String(path.dropFirst(itemBase.count))
             if method == "GET", failFindingReads { return HTTPResponse(statusCode: 500, body: Data()) }
-            if method == "GET", knownFindings.contains(rest) { return Self.json(itemJSON(rest)) }
+            if method == "GET", knownFindings.contains(rest) {
+                let answer = Self.json(itemJSON(rest))
+                if let vote = voteAfterFindingRead { voteAfterFindingRead = nil; findingRatings[rest] = vote }
+                return answer
+            }
             if method == "POST", rest.hasSuffix("/feedback") {
                 let id = String(rest.dropLast("/feedback".count))
                 guard knownFindings.contains(id), let body = request.body,

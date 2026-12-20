@@ -1030,8 +1030,8 @@ public struct JarvisUnconfirmedFindingThumb: Equatable, Sendable {
     public let up: Bool
     /// The finding's thumb before this one (`useful`, `wrong` or nil).
     public let findingBefore: String?
-    /// The linked messages as the server held them right after the mirror failed; nil while that read has not happened or
-    /// failed, so the baseline is unknown and a retry may only touch messages that carry no rating.
+    /// The linked messages as the server held them just before the thumb was first sent (a fresh read, never the phone's
+    /// list); nil when that read failed, so the baseline is unknown and a retry may only touch messages that carry no rating.
     public let linkedBefore: [String: LinkedState]?
 
     public init(up: Bool, findingBefore: String?, linked: [JarvisOutreachRecord]?) {
