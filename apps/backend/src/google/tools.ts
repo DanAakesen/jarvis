@@ -4,6 +4,7 @@ import { byStart, calendarFailure, calendarPattern, ICloudCalendar } from '../ic
 import { isCloud, isCloudEvent } from '../icloud/caldav.js';
 import { CalendarError } from '../icloud/credentials.js';
 import { calendarLocalTime, localDateTimeUtc, validDateParts } from '../calendar-time.js';
+import { calendarReadout } from './calendar-readout.js';
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import type { FastifyRequest } from 'fastify';
@@ -948,6 +949,20 @@ function dateOrdinal(value: string): number {
   return date.getTime() / 86_400_000;
 }
 
+/** The readout is best effort: a result or input that does not fit gives no words, never an error. */
+function safeReadout(words: () => string | undefined): string | undefined {
+  try { return words(); } catch { return undefined; }
+}
+
+function localDayRange(instant: Date, timeZone: string) {
+  const day = localDateParts(instant, timeZone);
+  const start = zonedMidnightUtc(day.year, day.month, day.day, timeZone);
+  const next = new Date(Date.UTC(day.year, day.month - 1, day.day + 1));
+  const end = zonedMidnightUtc(next.getUTCFullYear(), next.getUTCMonth() + 1, next.getUTCDate(), timeZone);
+  const date = `${String(day.year).padStart(4, '0')}-${String(day.month).padStart(2, '0')}-${String(day.day).padStart(2, '0')}`;
+  return { start, end, date };
+}
+
 function calendarRange(startValue: unknown, endValue: unknown, timeZone: string) {
   if (typeof startValue !== 'string' || typeof endValue !== 'string') {
     throw new ToolRefusal('start and end must be ISO dates or timezone-aware ISO date-times.');
@@ -1061,10 +1076,7 @@ export function createGoogleModule(
       sensitive: true,
       reflexSafe: true,
       execute: async (input, _request, signal) => {
-        const today = localDateParts(now(), timeZone);
-        const start = zonedMidnightUtc(today.year, today.month, today.day, timeZone);
-        const nextDate = new Date(Date.UTC(today.year, today.month - 1, today.day + 1));
-        const end = zonedMidnightUtc(nextDate.getUTCFullYear(), nextDate.getUTCMonth() + 1, nextDate.getUTCDate(), timeZone);
+        const { start, end, date } = localDayRange(now(), timeZone);
         try {
           const { events, complete } = await personalRange(google, await calendarsFor(_request, signal), { from: start, to: end });
           const shown = events.slice(0, 50).map(requiredEvent);
@@ -1076,12 +1088,17 @@ export function createGoogleModule(
             { title: 'Today’s calendar', timeZone, range: { start, end }, unreadable: complete === false, cutOff: events.length > 50 },
           );
           return {
-            timeZone, events: summaries, truncated: events.length > 50,
+            timeZone, date, events: summaries, truncated: events.length > 50,
             ...(complete === false ? { partial: true, warning: unreadableCalendarWarning } : {}),
             ...visual,
           };
         } catch (error) { googleFailure(error); }
       },
+      readout: (result) => safeReadout(() => {
+        const date = isRecord(result) ? result.date : undefined;
+        const covered = calendarRange(date, date, timeZone);
+        return calendarReadout(result, { ...covered, timeZone, today: date === localDayRange(now(), timeZone).date });
+      }),
     },
     {
       name: 'calendar_list_events',
@@ -1159,6 +1176,12 @@ export function createGoogleModule(
           };
         } catch (error) { googleFailure(error); }
       },
+      readout: (result, raw) => safeReadout(() => {
+        const input = object(raw);
+        if (input?.eventId !== undefined) return undefined;
+        const covered = calendarRange(input?.start, input?.end, timeZone);
+        return calendarReadout(result, { ...covered, timeZone, filtered: typeof input?.query === 'string' && input.query.length > 0 });
+      }),
     },
     {
       name: 'calendar_next_event',

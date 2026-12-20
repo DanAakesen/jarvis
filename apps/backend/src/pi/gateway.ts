@@ -612,25 +612,42 @@ function visualIsTheAnswer(grant: PiTurnGrant): boolean {
     !grant.receipts.some(receipt => receipt.failed || (receipt.action && !(receipt.visual && receipt.presentationOnly)));
 }
 
+/** What a successful read says, when its tool can put the result into words and the owner can still hear or read it. */
+function readoutOf(receipt: PiTurnGrant['receipts'][number]): string | undefined {
+  return receipt.answer !== undefined && !receipt.failed && !receipt.action && !receipt.visual ? receipt.answer : undefined;
+}
+
+/** The reads that say something on their own, and the reads that failed, once each in order. */
+function spokenReads(grant: PiTurnGrant): PiTurnGrant['receipts'] {
+  const wording = (receipt: PiTurnGrant['receipts'][number]) => readoutOf(receipt) ?? receipt.confirmation;
+  return grant.receipts.filter((receipt, at, all) => (readoutOf(receipt) !== undefined || receipt.failed) &&
+    all.findIndex(other => wording(other) === wording(receipt)) === at);
+}
+
 /** Keep the dispatcher's confirmations, not a partial model answer or a guess at what ran. */
 function withRecordedOutcome(error: PiGatewayError, turn: ResponseTurn | undefined): PiGatewayError {
   if (!turn) return error;
   const hasSuccessfulReceipt = turn.grant.receipts.some(receipt => !receipt.failed);
   const uncertain = actionUnverified(turn) || (error.kind === 'took_too_long' && !hasSuccessfulReceipt);
   const actions = turn.grant.receipts.filter(receipt => receipt.action);
+  // A read-only turn whose reads can speak for themselves delivers those results, with any failed read beside them.
+  const readouts = actions.length === 0 && turn.grant.receipts.some(receipt => readoutOf(receipt) !== undefined);
   // For a read-only turn, the final read is the useful receipt, not the searches that led to it.
-  const receipts = actions.length > 0 ? actions : turn.grant.receipts.slice(-1);
+  const receipts = actions.length > 0 ? actions : readouts ? spokenReads(turn.grant) : turn.grant.receipts.slice(-1);
   const kind = uncertain
     ? error.code === 'pi_timeout' ? 'took_too_long' : 'cut_off'
     : receipts.length > 0 ? 'reply_not_written'
     : error.kind === 'cut_off' && turn.grant.results.length > 0 ? 'cut_off_clean'
     : error.kind;
   if (receipts.length === 0 && kind === error.kind) return error;
-  const confirmations = receipts.filter(receipt => !receipt.visual).slice(0, 5).map(receipt => receipt.confirmation.trim()).filter(Boolean);
+  const confirmations = receipts.filter(receipt => !receipt.visual).slice(0, 5)
+    .map(receipt => (readoutOf(receipt) ?? receipt.confirmation).trim()).filter(Boolean);
   if (receipts.length > 5) confirmations.push(`${receipts.length - 5} more tool results were recorded.`);
   if (confirmations.length > 0) {
     const last = turn.grant.results.at(-1);
-    if (actions.length === 0 && last?.tool === 'apple_maps' && last.outcome === 'ok') {
+    // Every recorded read is in words, so the reply is complete and only an unverified part needs saying.
+    const told = readouts && turn.grant.receipts.every(receipt => receipt.visual || readoutOf(receipt) !== undefined);
+    if (told || (actions.length === 0 && last?.tool === 'apple_maps' && last.outcome === 'ok')) {
       // The Maps receipt already answers the lookup even if the model never wrote its closing text.
       if (uncertain) confirmations.push('I could not verify any other actions. Check before repeating them.');
     } else {

@@ -1573,6 +1573,76 @@ describe('PI gateway', () => {
         expect(responsesOf(calls)).toHaveLength(1);
         expect(store.turns[0]).toMatchObject({ outcome: 'failed' });
       });
+
+      describe('whose tool can put the result into words', () => {
+        const answer = 'There is nothing in your calendar today, Sunday 20 December.';
+        const answered = { ...lookup, answer };
+        const readThen = (registry: ReturnType<typeof setup>['registry'], also?: (grant: Grant) => void) =>
+          progressAfterRead(registry, { also: grant => { grant.receipts[0] = answered; also?.(grant); } });
+
+        it.each(['chat', 'voice'] as const)('ends %s with the verified result, no apology and one request', async channel => {
+          const logs: Array<[string, Record<string, unknown>]> = [];
+          const { gateway, registry, calls, store } = setup([call => readThen(registry)(call)], { log: (event, fields) => { logs.push([event, fields]); } });
+          const failure = await ask(gateway, channel).catch((error: unknown) => error);
+          expect(failure).toMatchObject({ kind: 'reply_not_written', detail: 'no_final_reply', receipt: answer, spokenMessage: answer });
+          expect(responsesOf(calls)).toHaveLength(1);
+          // Dan gets the words as the reply. They stay out of the log and the turn record.
+          expect(JSON.stringify(logs)).not.toContain('Sunday');
+          expect(JSON.stringify(store.turns)).not.toContain('Sunday');
+          expect(logs.find(([event]) => event === 'pi.turn')![1]).toMatchObject({ outcome: 'failed', failureKind: 'reply_not_written' });
+        });
+
+        it('keeps what could not be verified, beside the result', async () => {
+          const { gateway, registry } = setup([call => readThen(registry, grant => { grant.remote.unverified += 1; })(call)]);
+          await expect(ask(gateway, 'voice')).rejects.toMatchObject({
+            kind: 'cut_off', receipt: `${answer} I could not verify any other actions. Check before repeating them.`,
+          });
+        });
+
+        it('keeps the apology when a read failed beside it, and speaks for every read once', async () => {
+          const { gateway, registry } = setup([call => readThen(registry, grant => {
+            grant.receipts.push({ confirmation: 'Could not look that up.', action: false, failed: true }, answered);
+          })(call)]);
+          await expect(ask(gateway, 'chat')).rejects.toMatchObject({
+            kind: 'reply_not_written', receipt: `${answer} Could not look that up. ${failureCopy.reply_not_written.chat}`,
+          });
+        });
+
+        it('keeps to the actions when one ran beside the read', async () => {
+          const { gateway, registry } = setup([call => readThen(registry, grant => {
+            grant.actions.count += 1;
+            grant.receipts.push({ confirmation: 'Added event.', action: true });
+          })(call)]);
+          const failure = await ask(gateway, 'chat').catch((error: unknown) => error as { receipt: string });
+          expect(failure).toMatchObject({ receipt: expect.stringContaining('Added event.') });
+          expect((failure as { receipt: string }).receipt).not.toContain('nothing in your calendar');
+        });
+
+        it('delivers the result when the turn runs out of time after the read', async () => {
+          const { gateway, registry } = setup([call => {
+            registry.resolve(turnOf(call))!.receipts.push(answered);
+            return new Response(new ReadableStream({ start() {} }), { headers: { 'content-type': 'text/event-stream' } });
+          }], { turnTimeoutMs: 30 });
+          await expect(ask(gateway, 'voice')).rejects.toMatchObject({ code: 'pi_timeout', receipt: answer });
+        });
+
+        it('says nothing for a turn Dan cancelled', async () => {
+          const controller = new AbortController();
+          const { gateway, registry } = setup([call => {
+            registry.resolve(turnOf(call))!.receipts.push(answered);
+            return new Response(new ReadableStream({
+              start(stream) { stream.enqueue(new TextEncoder().encode(delta('Checking.'))); },
+            }), { headers: { 'content-type': 'text/event-stream' } });
+          }]);
+          const failure = await (async () => {
+            const stream = gateway.stream({ messageId: '42', sessionId: '7', text: 'what is on my calendar today', channel: 'voice' }, 'Bearer x', controller.signal);
+            for await (const chunk of stream) { void chunk; controller.abort(); }
+          })().catch((error: unknown) => error);
+          expect(failure).toBeDefined();
+          expect(failure).not.toMatchObject({ receipt: expect.anything() });
+          expect(JSON.stringify(failure, Object.getOwnPropertyNames(failure))).not.toContain('Sunday');
+        });
+      });
     });
 
     describe('a visual Dan can see as the whole answer', () => {
