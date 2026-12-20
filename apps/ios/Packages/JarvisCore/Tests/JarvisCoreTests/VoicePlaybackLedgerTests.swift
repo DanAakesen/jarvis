@@ -131,11 +131,11 @@ final class VoicePlaybackLedgerTests: XCTestCase {
         XCTAssertEqual(machine.state, .speaking)
 
         // Nothing is active any more, yet the cancel for "count" must still act on the player.
-        let action = VoiceCancelledPlayback.action(cancelled: "count", active: nil)
-        XCTAssertEqual(action, .retire(["count"]))
-        guard case .retire(let ids) = action else { return XCTFail("The queued audio must be retired") }
+        let plan = VoiceCancelledPlayback.plan(cancelled: "count", active: nil)
+        XCTAssertEqual(plan.retiredResponseIDs, ["count"])
+        XCTAssertFalse(plan.clearsActiveResponse)
         machine.apply(.responseCancelled(responseID: "count"))
-        let retirement = ledger.retire(responseIDs: ids)
+        let retirement = ledger.retire(responseIDs: plan.retiredResponseIDs)
         XCTAssertTrue(retirement.removedAudio)
         XCTAssertEqual(retirement.receipts, [.init(responseID: "count", audible: true)])
         XCTAssertFalse(ledger.isPlayingSpeech)
@@ -168,7 +168,7 @@ final class VoicePlaybackLedgerTests: XCTestCase {
         let answer = ledger.bufferScheduled(responseID: "answer")
         XCTAssertNil(ledger.responseFinished(responseID: "answer"))
 
-        XCTAssertEqual(VoiceCancelledPlayback.action(cancelled: "count", active: "answer"), .retire(["count"]))
+        XCTAssertEqual(VoiceCancelledPlayback.plan(cancelled: "count", active: "answer").retiredResponseIDs, ["count"])
         machine.apply(.responseCancelled(responseID: "count"))
         let retirement = ledger.retire(responseIDs: ["count"])
         XCTAssertEqual(retirement.keptSequences, [answer])
@@ -180,9 +180,32 @@ final class VoicePlaybackLedgerTests: XCTestCase {
         XCTAssertEqual(ledger.bufferPlayed(answer), [.init(responseID: "answer", audible: true)])
     }
 
-    func testCancellingTheActiveResponseStopsEverythingAndAnEarlierOneOnlyItself() {
-        XCTAssertEqual(VoiceCancelledPlayback.action(cancelled: "b", active: "b"), .stopAll)
-        XCTAssertEqual(VoiceCancelledPlayback.action(cancelled: "a", active: "b"), .retire(["a"]))
+    /// The provider cancels only the active reply "b" while the finished reply "a" is still queued ahead of it. The
+    /// screen has no active reply afterwards, yet "a" keeps playing; a fresh interruption then cancels each reply
+    /// the relay still sees queued, by its own id.
+    func testCancellingOnlyTheActiveResponseKeepsAnEarlierQueuedReplyUntilItIsCancelledToo() {
+        var ledger = VoicePlaybackLedger()
+        let a = ledger.bufferScheduled(responseID: "a")
+        XCTAssertNil(ledger.responseFinished(responseID: "a"))
+        ledger.bufferScheduled(responseID: "b")
+
+        let plan = VoiceCancelledPlayback.plan(cancelled: "b", active: "b")
+        XCTAssertEqual(plan.retiredResponseIDs, ["b"])
+        XCTAssertTrue(plan.clearsActiveResponse)
+        let providerCancel = ledger.retire(responseIDs: plan.retiredResponseIDs)
+        XCTAssertEqual(providerCancel.receipts, [.init(responseID: "b", audible: true)])
+        XCTAssertEqual(providerCancel.keptSequences, [a])
+        XCTAssertTrue(ledger.isPlayingSpeech)
+
+        // A new interruption cancels both replies; each cancel takes out only its own audio.
+        let newer = ledger.bufferScheduled(responseID: "b")
+        let first = ledger.retire(responseIDs: VoiceCancelledPlayback.plan(cancelled: "a", active: nil).retiredResponseIDs)
+        XCTAssertEqual(first.receipts, [.init(responseID: "a", audible: true)])
+        XCTAssertEqual(first.keptSequences, [newer], "The newer b audio is still queued until its own cancel")
+        let second = ledger.retire(responseIDs: VoiceCancelledPlayback.plan(cancelled: "b", active: nil).retiredResponseIDs)
+        XCTAssertEqual(second.receipts, [.init(responseID: "b", audible: true)])
+        XCTAssertEqual(second.keptSequences, [])
+        XCTAssertFalse(ledger.isPlayingSpeech)
     }
 
     // MARK: Retiring one response (#2498)

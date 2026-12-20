@@ -1140,13 +1140,9 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
         case .responseCancelled(let responseID):
             captions.receive(message)
             // response.done usually arrives while the answer is still queued, so no active response matches here.
-            switch VoiceCancelledPlayback.action(cancelled: responseID, active: activeResponseID) {
-            case .stopAll:
-                audio.stopPlayback()
-                activeResponseID = nil
-            case .retire(let responseIDs):
-                audio.retirePlayback(responseIDs: responseIDs)
-            }
+            let cancellation = VoiceCancelledPlayback.plan(cancelled: responseID, active: activeResponseID)
+            audio.retirePlayback(responseIDs: cancellation.retiredResponseIDs)
+            if cancellation.clearsActiveResponse { activeResponseID = nil }
         case .visualContext:
             // The caption path is a working fallback, not a failure.
             break
