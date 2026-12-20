@@ -20,6 +20,23 @@ final class VoiceTypedInputTests: XCTestCase {
         return input
     }
 
+    // MARK: Layout
+
+    func testControlRowKeepsOnlyItsGapAboveTheComposerAndOtherwiseItsSafeAreaMargin() {
+        func margin(composer: Bool, inset: Double) -> Double {
+            VoiceFooterLayout.controlRowBottomMargin(
+                hasComposerBelow: composer, gapToComposer: 12, bottomMargin: 38, bottomInset: inset
+            )
+        }
+        // The composer supplies the page's bottom margin, with the home indicator or the keyboard up.
+        XCTAssertEqual(margin(composer: true, inset: 34), 12)
+        XCTAssertEqual(margin(composer: true, inset: 336), 12)
+        // Without typing the row is the bottom of the screen; a keyboard-sized inset never makes a negative margin.
+        XCTAssertEqual(margin(composer: false, inset: 34), 4)
+        XCTAssertEqual(margin(composer: false, inset: 0), 38)
+        XCTAssertEqual(margin(composer: false, inset: 336), 0)
+    }
+
     // MARK: Wire
 
     func testSendCarriesOnlyTheIdAndTheText() throws {

@@ -1,7 +1,8 @@
 import JarvisCore
 import SwiftUI
 
-/// The Voice screen's floating footer: the typed composer (once the relay offers typing) above the control row.
+/// The Voice screen's floating footer: the control row, with the typed composer (once the relay offers typing) below
+/// it, as in Chat, folded to one row until it is focused so the orb keeps the room above.
 ///
 /// The footer, the composer and each control are views of their own, not builders inside `VoiceScreenView.body`, so
 /// each is evaluated on its own call stack instead of nested in the screen's body. This is a structural change to
@@ -21,9 +22,6 @@ struct VoiceFooter: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            VoiceTypedComposer(
-                model: model, language: language, fixtureMode: fixtureMode, isFocused: isTypedFocused
-            )
             VoiceControlRow(
                 model: model,
                 language: language,
@@ -35,13 +33,16 @@ struct VoiceFooter: View {
                 expandedWindow: $expandedWindow,
                 onEnd: onEnd
             )
+            VoiceTypedComposer(
+                model: model, language: language, fixtureMode: fixtureMode, isFocused: isTypedFocused
+            )
         }
     }
 }
 
-/// The shared composer, above the control row, once the relay offers typing on this call. It is the Home and Chat
-/// composer, so a typed message and Send look and behave as they do there. Nothing here touches the microphone, mute
-/// or screen context; the model sends the draft into the live call.
+/// The shared composer, under the control row, once the relay offers typing on this call. It is the Home and Chat
+/// composer and folds like Chat's, so a typed message and Send look and behave as they do there. Nothing here
+/// touches the microphone, mute or screen context; the model sends the draft into the live call.
 struct VoiceTypedComposer: View {
     let model: VoiceScreenModel
     let language: JarvisAppLanguage
@@ -61,6 +62,7 @@ struct VoiceTypedComposer: View {
                 draft: draft,
                 isFocused: isFocused,
                 inputIdentifier: "voice.input",
+                collapsesWhenUnfocused: true,
                 rimState: model.typedInput.isSending ? .thinking : (hasText ? .typing : .idle),
                 isRimAnimated: !fixtureMode,
                 onSubmit: { model.sendTypedMessage() },
@@ -100,8 +102,8 @@ struct VoiceTypedComposer: View {
     }
 }
 
-/// The row under the captions: CC, mute, add and End. `allowsCaptionsToggle` is the Simulator weather fixture's
-/// exception, where CC stays tappable while the other controls are not.
+/// The row under the captions, above the composer: CC, mute, add and End. `allowsCaptionsToggle` is the Simulator
+/// weather fixture's exception, where CC stays tappable while the other controls are not.
 struct VoiceControlRow: View {
     @Environment(\.jarvisTheme) private var theme
     let model: VoiceScreenModel
@@ -133,7 +135,15 @@ struct VoiceControlRow: View {
             .allowsHitTesting(!fixtureMode)
         }
         .padding(.top, VoiceDesign.controlGap)
-        .padding(.bottom, max(0, VoiceDesign.controlBottom - bottomInset))
+        .padding(
+            .bottom,
+            CGFloat(VoiceFooterLayout.controlRowBottomMargin(
+                hasComposerBelow: model.offersTyping,
+                gapToComposer: Double(VoiceDesign.controlGap),
+                bottomMargin: Double(VoiceDesign.controlBottom),
+                bottomInset: Double(bottomInset)
+            ))
+        )
         // The page margin at the sides, so CC and End never reach the screen edges at large text (#2449).
         .padding(.horizontal, theme.spacing.large)
         .frame(maxWidth: .infinity)
