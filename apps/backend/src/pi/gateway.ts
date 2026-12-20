@@ -1759,9 +1759,9 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
       // A completed HTTP response can contain just a tool call and its progress note. Its
       // recorded receipt still belongs to Dan even when the model never writes the answer.
       if (grant.receipts.length && !retainedReply && !segment.trim()) {
-        // A visual Dan can see is the whole answer, unless an action or a failure still has to be told in words.
+        // A visual Dan can see is the whole answer, even when its own tool is an action (an HTML view). Another action or a failure still has to be told in words.
         const visualOnly = grant.receipts.some(receipt => receipt.visual) &&
-          !grant.receipts.some(receipt => receipt.action || receipt.failed);
+          !grant.receipts.some(receipt => receipt.failed || (receipt.action && !receipt.visual));
         if (!visualOnly) throw new PiGatewayError('pi_failed', 'no_reply', { detail: 'no_final_reply' });
         try { input.onVisualAnswer?.(); } catch { /* Observing the turn never changes it. */ }
       }

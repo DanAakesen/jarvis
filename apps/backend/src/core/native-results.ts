@@ -324,12 +324,8 @@ export function wantsVisualPresentation(input: unknown): boolean {
   return isObject(input) && input.present === 'visual';
 }
 
-/**
- * What the model is told about any visual attached to a reply (a Chat block, a staged native result or a live window): it already
- * shows the result, and words alongside it are optional. Nothing is cut or required by the server.
- */
-export const visualAnswerRule =
-  'It already shows the result. Words alongside it are optional and can add whatever it cannot show.';
+/** What the model is told about any visual attached to a reply (a Chat block, a staged native result or a live window): a fact, not an instruction. */
+export const visualAnswerRule = 'It already shows the result.';
 
 /** Tool-result note for a visual attached automatically from a verified result (a task card or a usage summary). */
 export const visualAttachedNote = `A visual of this result is attached below your reply. ${visualAnswerRule}`;
@@ -337,8 +333,7 @@ export const visualAttachedNote = `A visual of this result is attached below you
 /** Tool-result note that steers the model so the attached visual is not repeated in the reply or a second block. */
 export const calendarVisualAttachedNote =
   'A calendar view of exactly these events is attached below your reply and Dan can act on each event there. ' +
-  'Do not list, tabulate or restate the events, times or locations, and do not call show_in_chat or workspace_command for them. ' +
-  'Words are optional and can add what the view cannot show, such as a conflict, a free day or a busy stretch.';
+  'Do not list, tabulate or restate the events, times or locations, and do not call show_in_chat or workspace_command for them.';
 
 /**
  * Voice variant: the schedule is saved in Chat and nothing is promised on a screen. A phone that opened the list version of it
