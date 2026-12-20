@@ -6,18 +6,43 @@ public enum JarvisInsightsError: Error, Equatable, Sendable {
     /// HTTP 503 `linked_feedback_unavailable`: the thumb was saved on the side that was rated, but the backend could
     /// not mirror it onto the linked finding or message. Sending the identical request again repairs the mirror.
     case linkedFeedbackUnavailable
+    /// HTTP 503 `feedback_write_unavailable`: the backend wrote nothing on either side. There is no partial save to repair;
+    /// the owner's draft stays and the same tap can be made again.
+    case feedbackNotSaved
+    /// HTTP 409 `outreach_rating_changed`: the vote changed on another device since it was read, so nothing was written.
+    /// `current` is the message as the server holds it now, when the answer carried one.
+    case outreachRatingChanged(current: JarvisOutreachRecord?)
 }
 
 enum JarvisLinkedFeedback {
-    /// A thumb request is sent with 503 allowed through, so the transport never replays it on its own: the caller
+    /// A thumb request is sent with 503 allowed through (and 409 when it carries an `expectedRevision`), so the transport
+    /// never replays it on its own: the caller
     /// first reads what the server holds now. Any other 503 stays the plain outage it always was.
     static func check(_ response: HTTPResponse) throws {
-        guard response.statusCode == 503 else { return }
-        struct Reply: Decodable { let error: String? }
-        if (try? JSONDecoder().decode(Reply.self, from: response.body))?.error == "linked_feedback_unavailable" {
-            throw JarvisInsightsError.linkedFeedbackUnavailable
+        struct Reply: Decodable {
+            let error: String?
+            let current: JarvisOutreachRecord?
+            private enum CodingKeys: String, CodingKey { case error, current }
+            init(from decoder: Decoder) throws {
+                let c = try decoder.container(keyedBy: CodingKeys.self)
+                error = (try? c.decodeIfPresent(String.self, forKey: .error)) ?? nil
+                current = (try? c.decodeIfPresent(JarvisOutreachRecord.self, forKey: .current)) ?? nil
+            }
         }
-        throw JarvisClientError.serviceUnavailable
+        switch response.statusCode {
+        case 503:
+            switch (try? JSONDecoder().decode(Reply.self, from: response.body))?.error {
+            case "linked_feedback_unavailable": throw JarvisInsightsError.linkedFeedbackUnavailable
+            case "feedback_write_unavailable": throw JarvisInsightsError.feedbackNotSaved
+            default: throw JarvisClientError.serviceUnavailable
+            }
+        case 409:
+            let reply = try? JSONDecoder().decode(Reply.self, from: response.body)
+            guard reply?.error == "outreach_rating_changed" else { throw JarvisClientError.httpStatus(409) }
+            throw JarvisInsightsError.outreachRatingChanged(current: reply?.current)
+        default:
+            return
+        }
     }
 }
 
@@ -44,8 +69,12 @@ public enum JarvisInsightsFailure: Equatable, Sendable {
             case .httpStatus(409): self = .conflict
             default: self = .failed
             }
-        } else if error is JarvisInsightsError {
-            self = .invalidResponse
+        } else if let error = error as? JarvisInsightsError {
+            switch error {
+            case .outreachRatingChanged: self = .conflict
+            case .feedbackNotSaved: self = .failed
+            default: self = .invalidResponse
+            }
         } else {
             self = .failed
         }

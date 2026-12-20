@@ -1,0 +1,998 @@
+{
+ "readBackFailed": {
+  "itemId": "63cc0299-7c4f-4f0d-b1b3-e74031d7fa62",
+  "steps": [
+   {
+    "method": "GET",
+    "path": "/proactive/outreach",
+    "request": null,
+    "status": 200,
+    "body": {
+     "outreach": [
+      {
+       "id": "58fca3be-22d6-458c-8d90-b364cd3e9c7b",
+       "eventIds": [
+        "e"
+       ],
+       "tier": "medium",
+       "title": "Deploy failed",
+       "body": "Main is red",
+       "why": "w",
+       "category": "status",
+       "batchId": "b",
+       "itemId": "63cc0299-7c4f-4f0d-b1b3-e74031d7fa62",
+       "delivery": [],
+       "pushedAt": null,
+       "rating": null,
+       "ratingNote": null,
+       "ratedAt": null,
+       "createdAt": "2026-11-15T02:00:00.000Z",
+       "revision": "95cb9b4f84ceff132cc7a875d8c192bf4997016a939ee64141c1fd628c0e8738"
+      }
+     ]
+    }
+   },
+   {
+    "method": "GET",
+    "path": "/proactive/items/63cc0299-7c4f-4f0d-b1b3-e74031d7fa62",
+    "request": null,
+    "status": 200,
+    "body": {
+     "id": "63cc0299-7c4f-4f0d-b1b3-e74031d7fa62",
+     "kind": "finding",
+     "title": "Deploy failed",
+     "body": "Main is red",
+     "category": "status",
+     "suggestionScope": "unknown",
+     "urgency": "normal",
+     "dueAt": null,
+     "evidence": [],
+     "state": "new",
+     "snoozedUntil": null,
+     "feedback": null,
+     "fewerLikeThis": false,
+     "runId": null,
+     "todoAdded": false,
+     "createdAt": "2026-12-20T18:22:20.202Z",
+     "outreachRevision": "95cb9b4f84ceff132cc7a875d8c192bf4997016a939ee64141c1fd628c0e8738"
+    }
+   },
+   {
+    "method": "POST",
+    "path": "/proactive/items/63cc0299-7c4f-4f0d-b1b3-e74031d7fa62/feedback",
+    "request": {
+     "action": "useful",
+     "expectedRevision": "95cb9b4f84ceff132cc7a875d8c192bf4997016a939ee64141c1fd628c0e8738"
+    },
+    "status": 200,
+    "body": {
+     "id": "63cc0299-7c4f-4f0d-b1b3-e74031d7fa62",
+     "kind": "finding",
+     "title": "Deploy failed",
+     "body": "Main is red",
+     "category": "status",
+     "suggestionScope": "unknown",
+     "urgency": "normal",
+     "dueAt": null,
+     "evidence": [],
+     "state": "new",
+     "snoozedUntil": null,
+     "feedback": "useful",
+     "fewerLikeThis": false,
+     "runId": null,
+     "todoAdded": false,
+     "createdAt": "2026-12-20T18:22:20.202Z"
+    }
+   },
+   {
+    "method": "GET",
+    "path": "/proactive/outreach",
+    "request": null,
+    "status": 200,
+    "body": {
+     "outreach": [
+      {
+       "id": "58fca3be-22d6-458c-8d90-b364cd3e9c7b",
+       "eventIds": [
+        "e"
+       ],
+       "tier": "medium",
+       "title": "Deploy failed",
+       "body": "Main is red",
+       "why": "w",
+       "category": "status",
+       "batchId": "b",
+       "itemId": "63cc0299-7c4f-4f0d-b1b3-e74031d7fa62",
+       "delivery": [],
+       "pushedAt": null,
+       "rating": "up",
+       "ratingNote": null,
+       "ratedAt": "2026-12-20T18:22:20.239Z",
+       "createdAt": "2026-11-15T02:00:00.000Z",
+       "revision": "9e61e77dba8fe44b1d7ce16fa681a2879d8692d5223d6f46d83d202984828d0f"
+      }
+     ]
+    }
+   },
+   {
+    "method": "GET",
+    "path": "/proactive/items/63cc0299-7c4f-4f0d-b1b3-e74031d7fa62",
+    "request": null,
+    "status": 200,
+    "body": {
+     "id": "63cc0299-7c4f-4f0d-b1b3-e74031d7fa62",
+     "kind": "finding",
+     "title": "Deploy failed",
+     "body": "Main is red",
+     "category": "status",
+     "suggestionScope": "unknown",
+     "urgency": "normal",
+     "dueAt": null,
+     "evidence": [],
+     "state": "new",
+     "snoozedUntil": null,
+     "feedback": "useful",
+     "fewerLikeThis": false,
+     "runId": null,
+     "todoAdded": false,
+     "createdAt": "2026-12-20T18:22:20.202Z",
+     "outreachRevision": "9e61e77dba8fe44b1d7ce16fa681a2879d8692d5223d6f46d83d202984828d0f"
+    }
+   },
+   {
+    "method": "POST",
+    "path": "/proactive/items/63cc0299-7c4f-4f0d-b1b3-e74031d7fa62/feedback",
+    "request": {
+     "action": "wrong",
+     "expectedRevision": "9e61e77dba8fe44b1d7ce16fa681a2879d8692d5223d6f46d83d202984828d0f"
+    },
+    "status": 200,
+    "body": {
+     "id": "63cc0299-7c4f-4f0d-b1b3-e74031d7fa62",
+     "kind": "finding",
+     "title": "Deploy failed",
+     "body": "Main is red",
+     "category": "status",
+     "suggestionScope": "unknown",
+     "urgency": "normal",
+     "dueAt": null,
+     "evidence": [],
+     "state": "new",
+     "snoozedUntil": null,
+     "feedback": "wrong",
+     "fewerLikeThis": false,
+     "runId": null,
+     "todoAdded": false,
+     "createdAt": "2026-12-20T18:22:20.202Z",
+     "outreachRevision": "04b01d3ed19e1863892f8c82dc2d71ea2050a0075690afe98319c3dae6dce574"
+    }
+   }
+  ]
+ },
+ "vanished": {
+  "itemId": "e0dae70b-e339-477a-9462-eade969d2a0e",
+  "steps": [
+   {
+    "method": "GET",
+    "path": "/proactive/outreach",
+    "request": null,
+    "status": 200,
+    "body": {
+     "outreach": [
+      {
+       "id": "e30fa4c8-561f-43c1-b7fe-60094cf06f40",
+       "eventIds": [
+        "e"
+       ],
+       "tier": "medium",
+       "title": "Deploy failed",
+       "body": "Main is red",
+       "why": "w",
+       "category": "status",
+       "batchId": "b",
+       "itemId": "e0dae70b-e339-477a-9462-eade969d2a0e",
+       "delivery": [],
+       "pushedAt": null,
+       "rating": null,
+       "ratingNote": null,
+       "ratedAt": null,
+       "createdAt": "2026-11-15T02:00:00.000Z",
+       "revision": "95cb9b4f84ceff132cc7a875d8c192bf4997016a939ee64141c1fd628c0e8738"
+      }
+     ]
+    }
+   },
+   {
+    "method": "GET",
+    "path": "/proactive/items/e0dae70b-e339-477a-9462-eade969d2a0e",
+    "request": null,
+    "status": 200,
+    "body": {
+     "id": "e0dae70b-e339-477a-9462-eade969d2a0e",
+     "kind": "finding",
+     "title": "Deploy failed",
+     "body": "Main is red",
+     "category": "status",
+     "suggestionScope": "unknown",
+     "urgency": "normal",
+     "dueAt": null,
+     "evidence": [],
+     "state": "new",
+     "snoozedUntil": null,
+     "feedback": null,
+     "fewerLikeThis": false,
+     "runId": null,
+     "todoAdded": false,
+     "createdAt": "2026-12-20T18:22:20.255Z",
+     "outreachRevision": "95cb9b4f84ceff132cc7a875d8c192bf4997016a939ee64141c1fd628c0e8738"
+    }
+   },
+   {
+    "method": "POST",
+    "path": "/proactive/items/e0dae70b-e339-477a-9462-eade969d2a0e/feedback",
+    "request": {
+     "action": "useful",
+     "expectedRevision": "95cb9b4f84ceff132cc7a875d8c192bf4997016a939ee64141c1fd628c0e8738"
+    },
+    "status": 409,
+    "body": {
+     "error": "outreach_rating_changed"
+    }
+   },
+   {
+    "method": "GET",
+    "path": "/proactive/outreach",
+    "request": null,
+    "status": 200,
+    "body": {
+     "outreach": [
+      {
+       "id": "e30fa4c8-561f-43c1-b7fe-60094cf06f40",
+       "eventIds": [
+        "e"
+       ],
+       "tier": "medium",
+       "title": "Deploy failed",
+       "body": "Main is red",
+       "why": "w",
+       "category": "status",
+       "batchId": "b",
+       "itemId": "e0dae70b-e339-477a-9462-eade969d2a0e",
+       "delivery": [],
+       "pushedAt": null,
+       "rating": null,
+       "ratingNote": null,
+       "ratedAt": null,
+       "createdAt": "2026-11-15T02:00:00.000Z",
+       "revision": "95cb9b4f84ceff132cc7a875d8c192bf4997016a939ee64141c1fd628c0e8738"
+      }
+     ]
+    }
+   }
+  ]
+ },
+ "unlinked": {
+  "itemId": "6f3f6481-9141-4026-8bda-4c9a6cc77ab1",
+  "steps": [
+   {
+    "method": "GET",
+    "path": "/proactive/outreach",
+    "request": null,
+    "status": 200,
+    "body": {
+     "outreach": []
+    }
+   },
+   {
+    "method": "GET",
+    "path": "/proactive/items/6f3f6481-9141-4026-8bda-4c9a6cc77ab1",
+    "request": null,
+    "status": 200,
+    "body": {
+     "id": "6f3f6481-9141-4026-8bda-4c9a6cc77ab1",
+     "kind": "finding",
+     "title": "Deploy failed",
+     "body": "Main is red",
+     "category": "status",
+     "suggestionScope": "unknown",
+     "urgency": "normal",
+     "dueAt": null,
+     "evidence": [],
+     "state": "new",
+     "snoozedUntil": null,
+     "feedback": null,
+     "fewerLikeThis": false,
+     "runId": null,
+     "todoAdded": false,
+     "createdAt": "2026-12-20T18:22:20.262Z",
+     "outreachRevision": null
+    }
+   },
+   {
+    "method": "POST",
+    "path": "/proactive/items/6f3f6481-9141-4026-8bda-4c9a6cc77ab1/feedback",
+    "request": {
+     "action": "useful",
+     "expectedRevision": null
+    },
+    "status": 200,
+    "body": {
+     "id": "6f3f6481-9141-4026-8bda-4c9a6cc77ab1",
+     "kind": "finding",
+     "title": "Deploy failed",
+     "body": "Main is red",
+     "category": "status",
+     "suggestionScope": "unknown",
+     "urgency": "normal",
+     "dueAt": null,
+     "evidence": [],
+     "state": "new",
+     "snoozedUntil": null,
+     "feedback": "useful",
+     "fewerLikeThis": false,
+     "runId": null,
+     "todoAdded": false,
+     "createdAt": "2026-12-20T18:22:20.262Z",
+     "outreachRevision": null
+    }
+   }
+  ]
+ },
+ "linkAppeared": {
+  "itemId": "ef8e4ecf-1e4a-4256-93ca-c0a0d17da1fb",
+  "steps": [
+   {
+    "method": "GET",
+    "path": "/proactive/outreach",
+    "request": null,
+    "status": 200,
+    "body": {
+     "outreach": []
+    }
+   },
+   {
+    "method": "GET",
+    "path": "/proactive/items/ef8e4ecf-1e4a-4256-93ca-c0a0d17da1fb",
+    "request": null,
+    "status": 200,
+    "body": {
+     "id": "ef8e4ecf-1e4a-4256-93ca-c0a0d17da1fb",
+     "kind": "finding",
+     "title": "Deploy failed",
+     "body": "Main is red",
+     "category": "status",
+     "suggestionScope": "unknown",
+     "urgency": "normal",
+     "dueAt": null,
+     "evidence": [],
+     "state": "new",
+     "snoozedUntil": null,
+     "feedback": null,
+     "fewerLikeThis": false,
+     "runId": null,
+     "todoAdded": false,
+     "createdAt": "2026-12-20T18:22:20.268Z",
+     "outreachRevision": null
+    }
+   },
+   {
+    "method": "POST",
+    "path": "/proactive/items/ef8e4ecf-1e4a-4256-93ca-c0a0d17da1fb/feedback",
+    "request": {
+     "action": "useful",
+     "expectedRevision": null
+    },
+    "status": 409,
+    "body": {
+     "error": "outreach_rating_changed",
+     "current": {
+      "id": "a21d952f-e940-4134-930e-56f429ffb424",
+      "eventIds": [
+       "e"
+      ],
+      "tier": "medium",
+      "title": "Deploy failed",
+      "body": "Main is red",
+      "why": "w",
+      "category": "status",
+      "batchId": "b",
+      "itemId": "ef8e4ecf-1e4a-4256-93ca-c0a0d17da1fb",
+      "delivery": [],
+      "pushedAt": null,
+      "rating": "down",
+      "ratingNote": "phone note",
+      "ratedAt": "2026-12-20T18:22:20.268Z",
+      "createdAt": "2026-11-15T02:00:00.000Z",
+      "revision": "07622e83e0d89369e26ae9720b488e6a28b4c5c712797061933a454e0913b51f"
+     }
+    }
+   },
+   {
+    "method": "GET",
+    "path": "/proactive/outreach",
+    "request": null,
+    "status": 200,
+    "body": {
+     "outreach": [
+      {
+       "id": "a21d952f-e940-4134-930e-56f429ffb424",
+       "eventIds": [
+        "e"
+       ],
+       "tier": "medium",
+       "title": "Deploy failed",
+       "body": "Main is red",
+       "why": "w",
+       "category": "status",
+       "batchId": "b",
+       "itemId": "ef8e4ecf-1e4a-4256-93ca-c0a0d17da1fb",
+       "delivery": [],
+       "pushedAt": null,
+       "rating": "down",
+       "ratingNote": "phone note",
+       "ratedAt": "2026-12-20T18:22:20.268Z",
+       "createdAt": "2026-11-15T02:00:00.000Z",
+       "revision": "07622e83e0d89369e26ae9720b488e6a28b4c5c712797061933a454e0913b51f"
+      }
+     ]
+    }
+   }
+  ]
+ },
+ "lookupFailed": {
+  "itemId": "ac4417b4-652d-42ce-b859-4c291453070c",
+  "steps": [
+   {
+    "method": "GET",
+    "path": "/proactive/outreach",
+    "request": null,
+    "status": 200,
+    "body": {
+     "outreach": [
+      {
+       "id": "26350416-103c-4a62-a5a6-41d3496b0b50",
+       "eventIds": [
+        "e"
+       ],
+       "tier": "medium",
+       "title": "Deploy failed",
+       "body": "Main is red",
+       "why": "w",
+       "category": "status",
+       "batchId": "b",
+       "itemId": "ac4417b4-652d-42ce-b859-4c291453070c",
+       "delivery": [],
+       "pushedAt": null,
+       "rating": null,
+       "ratingNote": null,
+       "ratedAt": null,
+       "createdAt": "2026-11-15T02:00:00.000Z",
+       "revision": "95cb9b4f84ceff132cc7a875d8c192bf4997016a939ee64141c1fd628c0e8738"
+      }
+     ]
+    }
+   },
+   {
+    "method": "GET",
+    "path": "/proactive/items/ac4417b4-652d-42ce-b859-4c291453070c",
+    "request": null,
+    "status": 200,
+    "body": {
+     "id": "ac4417b4-652d-42ce-b859-4c291453070c",
+     "kind": "finding",
+     "title": "Deploy failed",
+     "body": "Main is red",
+     "category": "status",
+     "suggestionScope": "unknown",
+     "urgency": "normal",
+     "dueAt": null,
+     "evidence": [],
+     "state": "new",
+     "snoozedUntil": null,
+     "feedback": null,
+     "fewerLikeThis": false,
+     "runId": null,
+     "todoAdded": false,
+     "createdAt": "2026-12-20T18:22:20.275Z",
+     "outreachRevisionUnavailable": true
+    }
+   }
+  ]
+ },
+ "messageSaved": {
+  "itemId": "a4541fc2-8da9-47d8-8c74-0e477ea04314",
+  "steps": [
+   {
+    "method": "GET",
+    "path": "/proactive/outreach",
+    "request": null,
+    "status": 200,
+    "body": {
+     "outreach": [
+      {
+       "id": "699fa13f-abf8-4dd0-8ccd-a2bc7a8d1105",
+       "eventIds": [
+        "e"
+       ],
+       "tier": "medium",
+       "title": "Deploy failed",
+       "body": "Main is red",
+       "why": "w",
+       "category": "status",
+       "batchId": "b",
+       "itemId": "a4541fc2-8da9-47d8-8c74-0e477ea04314",
+       "delivery": [],
+       "pushedAt": null,
+       "rating": null,
+       "ratingNote": null,
+       "ratedAt": null,
+       "createdAt": "2026-11-15T02:00:00.000Z",
+       "revision": "95cb9b4f84ceff132cc7a875d8c192bf4997016a939ee64141c1fd628c0e8738"
+      }
+     ]
+    }
+   },
+   {
+    "method": "GET",
+    "path": "/proactive/outreach",
+    "request": null,
+    "status": 200,
+    "body": {
+     "outreach": [
+      {
+       "id": "699fa13f-abf8-4dd0-8ccd-a2bc7a8d1105",
+       "eventIds": [
+        "e"
+       ],
+       "tier": "medium",
+       "title": "Deploy failed",
+       "body": "Main is red",
+       "why": "w",
+       "category": "status",
+       "batchId": "b",
+       "itemId": "a4541fc2-8da9-47d8-8c74-0e477ea04314",
+       "delivery": [],
+       "pushedAt": null,
+       "rating": null,
+       "ratingNote": null,
+       "ratedAt": null,
+       "createdAt": "2026-11-15T02:00:00.000Z",
+       "revision": "95cb9b4f84ceff132cc7a875d8c192bf4997016a939ee64141c1fd628c0e8738"
+      }
+     ]
+    }
+   },
+   {
+    "method": "POST",
+    "path": "/proactive/outreach/699fa13f-abf8-4dd0-8ccd-a2bc7a8d1105/feedback",
+    "request": {
+     "rating": "up",
+     "expectedRevision": "95cb9b4f84ceff132cc7a875d8c192bf4997016a939ee64141c1fd628c0e8738"
+    },
+    "status": 200,
+    "body": {
+     "id": "699fa13f-abf8-4dd0-8ccd-a2bc7a8d1105",
+     "eventIds": [
+      "e"
+     ],
+     "tier": "medium",
+     "title": "Deploy failed",
+     "body": "Main is red",
+     "why": "w",
+     "category": "status",
+     "batchId": "b",
+     "itemId": "a4541fc2-8da9-47d8-8c74-0e477ea04314",
+     "delivery": [],
+     "pushedAt": null,
+     "rating": "up",
+     "ratingNote": null,
+     "ratedAt": "2026-12-20T18:48:33.074Z",
+     "createdAt": "2026-11-15T02:00:00.000Z",
+     "revision": "9e61e77dba8fe44b1d7ce16fa681a2879d8692d5223d6f46d83d202984828d0f"
+    }
+   },
+   {
+    "method": "GET",
+    "path": "/proactive/outreach",
+    "request": null,
+    "status": 200,
+    "body": {
+     "outreach": [
+      {
+       "id": "699fa13f-abf8-4dd0-8ccd-a2bc7a8d1105",
+       "eventIds": [
+        "e"
+       ],
+       "tier": "medium",
+       "title": "Deploy failed",
+       "body": "Main is red",
+       "why": "w",
+       "category": "status",
+       "batchId": "b",
+       "itemId": "a4541fc2-8da9-47d8-8c74-0e477ea04314",
+       "delivery": [],
+       "pushedAt": null,
+       "rating": "up",
+       "ratingNote": null,
+       "ratedAt": "2026-12-20T18:48:33.074Z",
+       "createdAt": "2026-11-15T02:00:00.000Z",
+       "revision": "9e61e77dba8fe44b1d7ce16fa681a2879d8692d5223d6f46d83d202984828d0f"
+      }
+     ]
+    }
+   }
+  ]
+ },
+ "messageMovedBeforeTap": {
+  "itemId": "1e68dd7d-de9f-420b-88a9-00f1de3ed09b",
+  "steps": [
+   {
+    "method": "GET",
+    "path": "/proactive/outreach",
+    "request": null,
+    "status": 200,
+    "body": {
+     "outreach": [
+      {
+       "id": "2f44b6e0-c4ee-4abb-b26a-69149b6467d7",
+       "eventIds": [
+        "e"
+       ],
+       "tier": "medium",
+       "title": "Deploy failed",
+       "body": "Main is red",
+       "why": "w",
+       "category": "status",
+       "batchId": "b",
+       "itemId": "1e68dd7d-de9f-420b-88a9-00f1de3ed09b",
+       "delivery": [],
+       "pushedAt": null,
+       "rating": null,
+       "ratingNote": null,
+       "ratedAt": null,
+       "createdAt": "2026-11-15T02:00:00.000Z",
+       "revision": "95cb9b4f84ceff132cc7a875d8c192bf4997016a939ee64141c1fd628c0e8738"
+      }
+     ]
+    }
+   },
+   {
+    "method": "GET",
+    "path": "/proactive/outreach",
+    "request": null,
+    "status": 200,
+    "body": {
+     "outreach": [
+      {
+       "id": "2f44b6e0-c4ee-4abb-b26a-69149b6467d7",
+       "eventIds": [
+        "e"
+       ],
+       "tier": "medium",
+       "title": "Deploy failed",
+       "body": "Main is red",
+       "why": "w",
+       "category": "status",
+       "batchId": "b",
+       "itemId": "1e68dd7d-de9f-420b-88a9-00f1de3ed09b",
+       "delivery": [],
+       "pushedAt": null,
+       "rating": "down",
+       "ratingNote": "other device",
+       "ratedAt": "2026-12-20T18:48:33.083Z",
+       "createdAt": "2026-11-15T02:00:00.000Z",
+       "revision": "72f9484a8f28f0701fc591f48de09316d04ab7ae20cc7c3d122fd8efdf85fc39"
+      }
+     ]
+    }
+   },
+   {
+    "method": "GET",
+    "path": "/proactive/outreach",
+    "request": null,
+    "status": 200,
+    "body": {
+     "outreach": [
+      {
+       "id": "2f44b6e0-c4ee-4abb-b26a-69149b6467d7",
+       "eventIds": [
+        "e"
+       ],
+       "tier": "medium",
+       "title": "Deploy failed",
+       "body": "Main is red",
+       "why": "w",
+       "category": "status",
+       "batchId": "b",
+       "itemId": "1e68dd7d-de9f-420b-88a9-00f1de3ed09b",
+       "delivery": [],
+       "pushedAt": null,
+       "rating": "down",
+       "ratingNote": "other device",
+       "ratedAt": "2026-12-20T18:48:33.083Z",
+       "createdAt": "2026-11-15T02:00:00.000Z",
+       "revision": "72f9484a8f28f0701fc591f48de09316d04ab7ae20cc7c3d122fd8efdf85fc39"
+      }
+     ]
+    }
+   }
+  ]
+ },
+ "messageRaced": {
+  "itemId": "39b656a8-5c5c-42fd-9cad-46b65de029a1",
+  "steps": [
+   {
+    "method": "GET",
+    "path": "/proactive/outreach",
+    "request": null,
+    "status": 200,
+    "body": {
+     "outreach": [
+      {
+       "id": "91ecbce7-5ca3-47c7-a363-68d96e002c8f",
+       "eventIds": [
+        "e"
+       ],
+       "tier": "medium",
+       "title": "Deploy failed",
+       "body": "Main is red",
+       "why": "w",
+       "category": "status",
+       "batchId": "b",
+       "itemId": "39b656a8-5c5c-42fd-9cad-46b65de029a1",
+       "delivery": [],
+       "pushedAt": null,
+       "rating": null,
+       "ratingNote": null,
+       "ratedAt": null,
+       "createdAt": "2026-11-15T02:00:00.000Z",
+       "revision": "95cb9b4f84ceff132cc7a875d8c192bf4997016a939ee64141c1fd628c0e8738"
+      }
+     ]
+    }
+   },
+   {
+    "method": "GET",
+    "path": "/proactive/outreach",
+    "request": null,
+    "status": 200,
+    "body": {
+     "outreach": [
+      {
+       "id": "91ecbce7-5ca3-47c7-a363-68d96e002c8f",
+       "eventIds": [
+        "e"
+       ],
+       "tier": "medium",
+       "title": "Deploy failed",
+       "body": "Main is red",
+       "why": "w",
+       "category": "status",
+       "batchId": "b",
+       "itemId": "39b656a8-5c5c-42fd-9cad-46b65de029a1",
+       "delivery": [],
+       "pushedAt": null,
+       "rating": null,
+       "ratingNote": null,
+       "ratedAt": null,
+       "createdAt": "2026-11-15T02:00:00.000Z",
+       "revision": "95cb9b4f84ceff132cc7a875d8c192bf4997016a939ee64141c1fd628c0e8738"
+      }
+     ]
+    }
+   },
+   {
+    "method": "POST",
+    "path": "/proactive/outreach/91ecbce7-5ca3-47c7-a363-68d96e002c8f/feedback",
+    "request": {
+     "rating": "up",
+     "expectedRevision": "95cb9b4f84ceff132cc7a875d8c192bf4997016a939ee64141c1fd628c0e8738"
+    },
+    "status": 409,
+    "body": {
+     "error": "outreach_rating_changed",
+     "current": {
+      "id": "91ecbce7-5ca3-47c7-a363-68d96e002c8f",
+      "eventIds": [
+       "e"
+      ],
+      "tier": "medium",
+      "title": "Deploy failed",
+      "body": "Main is red",
+      "why": "w",
+      "category": "status",
+      "batchId": "b",
+      "itemId": "39b656a8-5c5c-42fd-9cad-46b65de029a1",
+      "delivery": [],
+      "pushedAt": null,
+      "rating": "down",
+      "ratingNote": "other device",
+      "ratedAt": "2026-12-20T18:48:33.089Z",
+      "createdAt": "2026-11-15T02:00:00.000Z",
+      "revision": "72f9484a8f28f0701fc591f48de09316d04ab7ae20cc7c3d122fd8efdf85fc39"
+     }
+    }
+   },
+   {
+    "method": "GET",
+    "path": "/proactive/outreach",
+    "request": null,
+    "status": 200,
+    "body": {
+     "outreach": [
+      {
+       "id": "91ecbce7-5ca3-47c7-a363-68d96e002c8f",
+       "eventIds": [
+        "e"
+       ],
+       "tier": "medium",
+       "title": "Deploy failed",
+       "body": "Main is red",
+       "why": "w",
+       "category": "status",
+       "batchId": "b",
+       "itemId": "39b656a8-5c5c-42fd-9cad-46b65de029a1",
+       "delivery": [],
+       "pushedAt": null,
+       "rating": "down",
+       "ratingNote": "other device",
+       "ratedAt": "2026-12-20T18:48:33.089Z",
+       "createdAt": "2026-11-15T02:00:00.000Z",
+       "revision": "72f9484a8f28f0701fc591f48de09316d04ab7ae20cc7c3d122fd8efdf85fc39"
+      }
+     ]
+    }
+   }
+  ]
+ },
+ "messageOlderServer": {
+  "itemId": "3f7cdb79-ae4b-4178-9117-f83991d3fd63",
+  "steps": [
+   {
+    "method": "GET",
+    "path": "/proactive/outreach",
+    "request": null,
+    "status": 200,
+    "body": {
+     "outreach": [
+      {
+       "id": "dbc900c8-326f-4cca-a9d7-e7acfc8aff22",
+       "eventIds": [
+        "e"
+       ],
+       "tier": "medium",
+       "title": "Deploy failed",
+       "body": "Main is red",
+       "why": "w",
+       "category": "status",
+       "batchId": "b",
+       "itemId": "3f7cdb79-ae4b-4178-9117-f83991d3fd63",
+       "delivery": [],
+       "pushedAt": null,
+       "rating": "down",
+       "ratingNote": "older note",
+       "ratedAt": "2026-12-20T18:47:50.124Z",
+       "createdAt": "2026-11-15T02:00:00.000Z"
+      }
+     ]
+    }
+   },
+   {
+    "method": "GET",
+    "path": "/proactive/outreach",
+    "request": null,
+    "status": 200,
+    "body": {
+     "outreach": [
+      {
+       "id": "dbc900c8-326f-4cca-a9d7-e7acfc8aff22",
+       "eventIds": [
+        "e"
+       ],
+       "tier": "medium",
+       "title": "Deploy failed",
+       "body": "Main is red",
+       "why": "w",
+       "category": "status",
+       "batchId": "b",
+       "itemId": "3f7cdb79-ae4b-4178-9117-f83991d3fd63",
+       "delivery": [],
+       "pushedAt": null,
+       "rating": "down",
+       "ratingNote": "older note",
+       "ratedAt": "2026-12-20T18:47:50.124Z",
+       "createdAt": "2026-11-15T02:00:00.000Z"
+      }
+     ]
+    }
+   },
+   {
+    "method": "GET",
+    "path": "/proactive/outreach",
+    "request": null,
+    "status": 200,
+    "body": {
+     "outreach": [
+      {
+       "id": "dbc900c8-326f-4cca-a9d7-e7acfc8aff22",
+       "eventIds": [
+        "e"
+       ],
+       "tier": "medium",
+       "title": "Deploy failed",
+       "body": "Main is red",
+       "why": "w",
+       "category": "status",
+       "batchId": "b",
+       "itemId": "3f7cdb79-ae4b-4178-9117-f83991d3fd63",
+       "delivery": [],
+       "pushedAt": null,
+       "rating": "down",
+       "ratingNote": "older note",
+       "ratedAt": "2026-12-20T18:47:50.124Z",
+       "createdAt": "2026-11-15T02:00:00.000Z"
+      }
+     ]
+    }
+   },
+   {
+    "method": "GET",
+    "path": "/proactive/outreach",
+    "request": null,
+    "status": 200,
+    "body": {
+     "outreach": [
+      {
+       "id": "dbc900c8-326f-4cca-a9d7-e7acfc8aff22",
+       "eventIds": [
+        "e"
+       ],
+       "tier": "medium",
+       "title": "Deploy failed",
+       "body": "Main is red",
+       "why": "w",
+       "category": "status",
+       "batchId": "b",
+       "itemId": "3f7cdb79-ae4b-4178-9117-f83991d3fd63",
+       "delivery": [],
+       "pushedAt": null,
+       "rating": "down",
+       "ratingNote": "older note",
+       "ratedAt": "2026-12-20T18:47:50.124Z",
+       "createdAt": "2026-11-15T02:00:00.000Z"
+      }
+     ]
+    }
+   },
+   {
+    "method": "GET",
+    "path": "/proactive/outreach",
+    "request": null,
+    "status": 200,
+    "body": {
+     "outreach": [
+      {
+       "id": "dbc900c8-326f-4cca-a9d7-e7acfc8aff22",
+       "eventIds": [
+        "e"
+       ],
+       "tier": "medium",
+       "title": "Deploy failed",
+       "body": "Main is red",
+       "why": "w",
+       "category": "status",
+       "batchId": "b",
+       "itemId": "3f7cdb79-ae4b-4178-9117-f83991d3fd63",
+       "delivery": [],
+       "pushedAt": null,
+       "rating": "down",
+       "ratingNote": "older note",
+       "ratedAt": "2026-12-20T18:47:50.124Z",
+       "createdAt": "2026-11-15T02:00:00.000Z"
+      }
+     ]
+    }
+   }
+  ]
+ }
+}

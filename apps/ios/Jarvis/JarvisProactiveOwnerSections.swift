@@ -602,6 +602,7 @@ struct JarvisOutreachRow: View {
 
     @State private var showsNote = false
     @State private var saving = false
+    @State private var retryNotice: String?
     @FocusState private var focus: Bool
 
     var body: some View {
@@ -636,6 +637,13 @@ struct JarvisOutreachRow: View {
                             .accessibilityIdentifier("proactive.outreach.\(record.id).retryLink")
                     }
                     .accessibilityIdentifier("proactive.outreach.\(record.id).linkPending")
+                }
+                if let retryNotice {
+                    Text(retryNotice)
+                        .font(JarvisFont.font(size: 12))
+                        .foregroundStyle(design.palette.inkMuted)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityIdentifier("proactive.outreach.\(record.id).retryNotice")
                 }
                 if owner?.ratingFailure == record.id {
                     Text("Could not confirm the rating. Your note is kept and the message stays where it is.")
@@ -679,16 +687,20 @@ struct JarvisOutreachRow: View {
     private var problem: JarvisOutreachRecord.NoteProblem? { JarvisOutreachRecord.noteProblem(trimmedNote) }
     /// The note box stays open while a typed note waits, so it is still there when the message moves between lists.
     private var noteIsOpen: Bool { showsNote || owner?.hasOutreachDraft(record.id) == true }
+    /// Another device changed this message's note after this note was begun: saving it, or a thumb tap that would carry
+    /// it, waits for a choice, so a typed note never replaces a newer one unnoticed.
+    private var noteChangedElsewhere: Bool { owner?.outreachNoteChangedElsewhere(record) == true }
     /// A rated message can save a changed note without changing its rating.
     private var canSaveNote: Bool {
         record.isRated && owner?.hasOutreachDraft(record.id) == true && trimmedNote != (record.ratingNote ?? "")
+            && !noteChangedElsewhere
     }
 
     private var noteEditor: some View {
         VStack(alignment: .leading, spacing: theme.spacing.xSmall) {
             JarvisSettingsTextEntry(
                 text: Binding(
-                    get: { noteText }, set: { owner?.setOutreachNote($0, for: record.id) }
+                    get: { noteText }, set: { owner?.setOutreachNote($0, for: record) }
                 ),
                 placeholder: record.isRated ? "Add a note (optional)" : "Add a note (optional, sent with your rating)",
                 hasError: problem != nil, identifier: "proactive.outreach.\(record.id).note", focus: $focus
@@ -697,6 +709,13 @@ struct JarvisOutreachRow: View {
                 .font(JarvisFont.font(size: 12))
                 .foregroundStyle(problem != nil ? design.palette.critical : design.palette.inkMuted)
                 .monospacedDigit()
+            if noteChangedElsewhere {
+                Text("This note changed on another device. Use the latest note, or replace it with yours.")
+                    .font(JarvisFont.font(size: 12))
+                    .foregroundStyle(design.palette.inkMuted)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("proactive.outreach.\(record.id).noteChanged")
+            }
             if owner?.hasOutreachDraft(record.id) == true {
                 HStack(spacing: theme.spacing.small) {
                     if canSaveNote {
@@ -705,9 +724,21 @@ struct JarvisOutreachRow: View {
                             .disabled(saving || problem != nil)
                             .accessibilityIdentifier("proactive.outreach.\(record.id).send")
                     }
-                    Button("Discard") { owner?.discardOutreachNote(for: record.id) }
-                        .buttonStyle(JarvisDesignButtonStyle(.ghost, isSmall: true))
-                        .accessibilityIdentifier("proactive.outreach.\(record.id).discard")
+                    if noteChangedElsewhere {
+                        Button("Use latest note") { owner?.discardOutreachNote(for: record.id) }
+                            .buttonStyle(JarvisDesignButtonStyle(.primary, isSmall: true))
+                            .accessibilityIdentifier("proactive.outreach.\(record.id).useLatest")
+                        if record.isRated {
+                            Button(saving ? "Saving" : "Replace with mine") { Task { await send(up: record.rating == "up", replacing: true) } }
+                                .buttonStyle(JarvisDesignButtonStyle(.ghost, isSmall: true))
+                                .disabled(saving || problem != nil)
+                                .accessibilityIdentifier("proactive.outreach.\(record.id).replace")
+                        }
+                    } else {
+                        Button("Discard") { owner?.discardOutreachNote(for: record.id) }
+                            .buttonStyle(JarvisDesignButtonStyle(.ghost, isSmall: true))
+                            .accessibilityIdentifier("proactive.outreach.\(record.id).discard")
+                    }
                     Spacer(minLength: 0)
                 }
             }
@@ -715,26 +746,45 @@ struct JarvisOutreachRow: View {
     }
 
     /// One tap saves the rating. Tapping the rating a message already has changes nothing; its note is saved with Save
-    /// note. A hidden-character or too-long note stops the save and says why in the note box.
+    /// note. A hidden-character or too-long note stops the save and says why in the note box. A note another device has
+    /// changed since it was begun stops the save until the owner picks the latest note or replaces it.
     private func rate(up: Bool) {
         guard owner != nil, !saving else { return }
+        if noteChangedElsewhere { showsNote = true; return }
         if record.isRated, (up ? "up" : "down") == record.rating, !canSaveNote { return }
         if problem != nil { showsNote = true; return }
         Task { await send(up: up) }
     }
 
-    private func send(up: Bool) async {
+    private func send(up: Bool, replacing: Bool = false) async {
         guard let owner else { return }
         saving = true
+        retryNotice = nil
         defer { saving = false }
-        await owner.rateOutreachWithDraft(record, up: up)
+        let outcome = await owner.rateOutreachWithDraft(record, up: up, replacingChangedNote: replacing)
+        retryNotice = outcome == .noteChanged
+            ? "Not sent. This message changed on another device. The latest rating and note are shown."
+            : Self.notice(for: outcome, failureShown: owner.ratingFailure == record.id)
     }
 
     private func retry() async {
         guard let owner else { return }
         saving = true
+        retryNotice = nil
         defer { saving = false }
-        await owner.retryUnconfirmedRating(id: record.id)
+        retryNotice = Self.notice(for: await owner.retryUnconfirmedRating(id: record.id), failureShown: owner.ratingFailure == record.id)
+    }
+
+    /// Says why nothing was sent when a save or retry left the newer state on the finding or message alone.
+    private static func notice(for outcome: JarvisOwnerControlsModel.WriteOutcome, failureShown: Bool = true) -> String? {
+        switch outcome {
+        case .alreadySynced: "Already up to date. The linked finding has this rating."
+        case .superseded: "Not sent. The message or its finding was changed on another device, so the newer rating was kept."
+        case .missing: "Not sent. The linked finding is no longer there."
+        case .unverified: "Not sent. The server did not confirm the latest rating, so nothing was changed. Your note is kept."
+        case .failed where !failureShown: "Not sent. The latest rating could not be read, so nothing was changed. Try again."
+        default: nil
+        }
     }
 }
 

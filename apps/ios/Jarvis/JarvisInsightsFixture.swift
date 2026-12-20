@@ -118,7 +118,9 @@ actor JarvisInsightsFixtureTransport: HTTPTransport {
             if request.method == .get, path.hasPrefix("/proactive/items/"),
                let id = path.split(separator: "/").last,
                let index = Self.itemIDs.firstIndex(of: String(id)) {
-                return Self.response(200, item(index))
+                var found = item(index)
+                found["outreachRevision"] = NSNull()
+                return Self.response(200, found)
             }
             if request.method == .post, path.hasPrefix("/proactive/items/"), path.hasSuffix("/feedback") {
                 return feedback(path: path, body: request.body)

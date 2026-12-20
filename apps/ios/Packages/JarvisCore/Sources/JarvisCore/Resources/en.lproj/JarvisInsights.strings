@@ -252,6 +252,10 @@
 "insights.proactiveSnoozedUntil" = "Snoozed until %@";
 "insights.proactiveActionFailed" = "The action failed";
 "insights.proactiveLinkedFeedbackPending" = "Saved on the finding, but the message it came from is not updated yet. Tap the same thumb again to finish.";
+"insights.proactiveLinkedFeedbackAlreadySynced" = "Already up to date. The message it came from has this rating.";
+"insights.proactiveLinkedFeedbackSuperseded" = "Not sent. The finding or its message was changed on another device, so the newer rating was kept.";
+"insights.proactiveLinkedFeedbackMissing" = "Not sent. The finding or the message it came from is no longer there.";
+"insights.proactiveLinkedFeedbackUnverified" = "Not sent. The message this finding came from could not be checked. Try again.";
 "insights.proactiveEmpty" = "No open suggestions";
 "insights.proactiveEmptyEarlier" = "No earlier suggestions";
 "insights.proactiveUnavailable" = "Proactive is not available";

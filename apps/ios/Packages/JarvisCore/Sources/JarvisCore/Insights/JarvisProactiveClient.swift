@@ -1004,6 +1004,121 @@ public enum JarvisProactiveStatusLine: Equatable, Sendable {
     case none
 }
 
+/// What a finding thumb says about the vote of the message the finding was sent as, and so what the write is protected by.
+public enum JarvisLinkedVoteGuard: Equatable, Sendable {
+    /// Nothing is sent: only for a server independently confirmed to keep no revisions.
+    case unguarded
+    /// The vote must still carry this revision.
+    case revision(String)
+    /// A literal JSON `null`: the lookup confirmed that no message is linked, so the write is refused if one has appeared.
+    case absent
+}
+
+/// What the exact single-item read says about the vote of the message a finding was sent as (`outreachRevision`).
+public enum JarvisFindingLink: Equatable, Sendable {
+    /// A message is linked and its vote carries this revision (64 hex).
+    case linked(String)
+    /// An explicit `null`: the server confirmed that no message is linked.
+    case unlinked
+    /// The server did not say: the field is missing, malformed or flagged unavailable. Never read as unlinked.
+    case unknown
+
+    init(body: Data) {
+        guard let object = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any] else { self = .unknown; return }
+        if (object["outreachRevisionUnavailable"] as? Bool) == true { self = .unknown; return }
+        guard let value = object["outreachRevision"] else { self = .unknown; return }
+        if value is NSNull { self = .unlinked; return }
+        if let revision = value as? String, Self.isRevision(revision) { self = .linked(revision) } else { self = .unknown }
+    }
+
+    private static func isRevision(_ value: String) -> Bool {
+        value.utf8.count == 64 && value.utf8.allSatisfy { ($0 >= 48 && $0 <= 57) || ($0 >= 97 && $0 <= 102) }
+    }
+}
+
+/// A finding thumb the backend saved on the finding but could not mirror onto the message it was sent as, with what the
+/// finding and that message held when the thumb was given. A retry is judged against this, never replayed blind.
+public struct JarvisUnconfirmedFindingThumb: Equatable, Sendable {
+    /// A linked message as the phone showed it when the thumb was given.
+    public struct LinkedState: Equatable, Sendable {
+        public let rating: String?
+        public let note: String
+        public let ratedAt: String?
+        /// The server's revision of the vote then, when it supplied one.
+        public let revision: String?
+        /// When the message was created: the newest linked message is the one the server orders a finding thumb by.
+        public let createdAt: String
+
+        init(_ record: JarvisOutreachRecord) {
+            rating = record.rating
+            note = record.ratingNote?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            ratedAt = record.ratedAt
+            revision = record.revision
+            createdAt = record.createdAt
+        }
+
+        /// Whether `record` is this state still. A rated time the phone never knew (a partial save it laid over) cannot
+        /// prove a change, so only a known one is compared.
+        func isStill(_ record: JarvisOutreachRecord) -> Bool {
+            let now = LinkedState(record)
+            return now.rating == rating && now.note == note && (ratedAt == nil || now.ratedAt == ratedAt)
+        }
+    }
+
+    public let up: Bool
+    /// The linked messages as the server held them just before the thumb was first sent (a fresh read, never the phone's
+    /// list); nil when that read failed, so the baseline is unknown and a retry may only touch messages that carry no rating.
+    public let linkedBefore: [String: LinkedState]?
+
+    /// The first send carried a revision, so a retry must carry one too and is never sent without.
+    public let guarded: Bool
+
+    /// The revision the owner's list displayed for the newest linked message, when it showed one. It authorizes the write
+    /// instead of the revision read just before it, so a vote made elsewhere in between is never adopted.
+    public let displayedRevision: String?
+
+    /// The first send carried `null`: the lookup confirmed that no message was linked, so a retry must carry `null` too.
+    public let absent: Bool
+
+    public init(
+        up: Bool, linked: [JarvisOutreachRecord]?, guarded: Bool = false, displayedRevision: String? = nil, absent: Bool = false
+    ) {
+        self.up = up
+        self.displayedRevision = displayedRevision
+        self.absent = absent
+        let before = linked.map { Dictionary($0.map { ($0.id, LinkedState($0)) }, uniquingKeysWith: { first, _ in first }) }
+        linkedBefore = before
+        self.guarded = guarded || absent || (displayedRevision ?? Self.newestRevision(before)) != nil
+    }
+
+    /// The same thumb judged against a fresher read. The displayed revision is dropped: a retry has just been checked
+    /// against the baseline, so the revision just read stands for the vote it still is.
+    func settingLinked(_ linked: [JarvisOutreachRecord]?) -> JarvisUnconfirmedFindingThumb {
+        JarvisUnconfirmedFindingThumb(up: up, linked: linked, guarded: guarded, absent: absent)
+    }
+
+    /// The protection a send of this thumb carries: `null` when it was first sent as unlinked, otherwise the revision.
+    var linkedVote: JarvisLinkedVoteGuard {
+        if absent { return .absent }
+        return expectedRevision.map { .revision($0) } ?? .unguarded
+    }
+
+    /// The revision to send with the finding's thumb: the displayed one, otherwise that of the newest linked message (the
+    /// one the server orders the write by) when the server supplied one. With none known, or several whose newest cannot
+    /// be told apart, no single vote orders the write, so none is sent.
+    var expectedRevision: String? { displayedRevision ?? Self.newestRevision(linkedBefore) }
+
+    private static func newestRevision(_ linked: [String: LinkedState]?) -> String? {
+        guard let linked, !linked.isEmpty else { return nil }
+        let states = Array(linked.values)
+        guard let index = JarvisProactiveLogic.newestIndex(createdAt: states.map(\.createdAt)) else { return nil }
+        return states[index].revision
+    }
+
+    var feedback: String { up ? "useful" : "wrong" }
+    var rating: String { up ? "up" : "down" }
+}
+
 public enum JarvisProactiveLogic {
     /// Status and open items refresh this often while the page is visible.
     public static let refreshInterval = Duration.seconds(10)
@@ -1033,13 +1148,79 @@ public enum JarvisProactiveLogic {
             && status.budget.state != .exhausted && status.lastRun?.status != .running
     }
 
-    /// A thumb whose linked rating was not confirmed (503 `linked_feedback_unavailable`) is sent again only while the
-    /// freshly read finding still carries that same thumb. If another device changed or removed it, nothing is replayed.
-    public static func shouldRepeatLinkedThumb(_ action: JarvisProactiveItemAction, current: JarvisProactiveItem?) -> Bool {
-        switch action {
-        case .useful: current?.feedback == "useful"
-        case .wrong: current?.feedback == "wrong"
-        default: false
+    /// What a finding thumb whose linked message was not confirmed (503 `linked_feedback_unavailable`) may do on an
+    /// explicit retry, judged from a fresh read of the finding and of the message(s) it was sent as. Only `.replay` sends
+    /// anything; every other answer leaves the newer state alone.
+    public enum LinkedThumbDecision: Equatable, Sendable {
+        /// Both records still hold what they held when the thumb was given: send the same request again.
+        case replay
+        /// Every linked message already carries the thumb: the mirror happened, so there is nothing to send.
+        case alreadySynced
+        /// The finding or a linked message was changed by another device since: the newer state wins.
+        case superseded
+        /// The finding, or the message it was sent as, is no longer there.
+        case missing
+    }
+
+    /// Decides a retry of a finding thumb whose linked message was not confirmed. The finding must still carry the thumb
+    /// that was given. Each linked message that does not carry it yet must still be exactly as the server held it right
+    /// after the mirror failed (rating, note and rated time, which tells a vote flipped and flipped back); a message not
+    /// seen then, or any message when that read failed, must hold no rating at all. A newer state anywhere means no
+    /// replay, so a remote vote or note on the message is never overwritten by a stale retry.
+    public static func linkedThumbDecision(
+        pending: JarvisUnconfirmedFindingThumb, finding: JarvisProactiveItem?, linked: [JarvisOutreachRecord]
+    ) -> LinkedThumbDecision {
+        guard let finding else { return .missing }
+        guard finding.feedback == pending.feedback else { return .superseded }
+        guard let before = pending.linkedBefore else {
+            // No baseline: only a message with no rating of its own is known to be safe to write to.
+            if linked.isEmpty { return .missing }
+            let behind = linked.filter { $0.rating != pending.rating }
+            if behind.isEmpty { return .alreadySynced }
+            return behind.contains { $0.rating != nil } ? .superseded : .replay
+        }
+        if linked.isEmpty { return before.isEmpty ? .replay : .missing }
+        if before.keys.contains(where: { id in !linked.contains { $0.id == id } }) { return .missing }
+        let behind = linked.filter { $0.rating != pending.rating }
+        if behind.isEmpty { return .alreadySynced }
+        for record in behind {
+            if let base = before[record.id] {
+                guard base.isStill(record) else { return .superseded }
+            } else if record.rating != nil {
+                return .superseded
+            }
+        }
+        return .replay
+    }
+
+    /// Which of several linked messages is the newest, by creation time: the one the server orders a finding thumb by. Nil
+    /// when there are none, or when it cannot be told (a time that does not read, or two messages created at the same time).
+    public static func newestIndex(createdAt: [String]) -> Int? {
+        guard !createdAt.isEmpty else { return nil }
+        if createdAt.count == 1 { return 0 }
+        let dates = createdAt.compactMap(JarvisInsightsDates.parse)
+        guard dates.count == createdAt.count, let newest = dates.max(), dates.filter({ $0 == newest }).count == 1 else { return nil }
+        return dates.firstIndex(of: newest)
+    }
+
+    /// What the finding held when an Outreach thumb was saved on the message but not mirrored onto the finding.
+    public enum FindingBase: Equatable, Sendable {
+        /// The finding could not be read then, so only a finding with no thumb of its own is known to be safe to write to.
+        case unread
+        /// The finding's thumb (`useful`, `wrong` or nil) read right after the mirror failed.
+        case held(String?)
+    }
+
+    /// The other direction of `linkedThumbDecision`: the message holds the thumb and its mirror onto the finding failed.
+    /// The mirror writes the finding without looking at it, so a retry is replayed only while the finding still holds what
+    /// it held when the mirror failed. A finding that already carries the thumb needs nothing; any other thumb on it was
+    /// given elsewhere and stays.
+    public static func linkedFindingDecision(up: Bool, base: FindingBase, finding: JarvisProactiveItem?) -> LinkedThumbDecision {
+        guard let finding else { return .missing }
+        if finding.feedback == (up ? "useful" : "wrong") { return .alreadySynced }
+        switch base {
+        case .held(let held): return finding.feedback == held ? .replay : .superseded
+        case .unread: return finding.feedback == nil ? .replay : .superseded
         }
     }
 
@@ -1503,8 +1684,20 @@ public final class JarvisProactiveClient: Sendable {
         return .saved(cap: value.xDailyPostCap, posts: value.xDailyPosts)
     }
 
-    public func apply(_ action: JarvisProactiveItemAction, to itemID: String) async throws -> JarvisProactiveItem {
-        let body: [String: String]
+    /// `expectedRevision` applies to a thumb only: the `revision` of the message the finding was sent as, as it was read before
+    /// the tap. The server then writes the pair only while that vote is unchanged and otherwise answers 409.
+    public func apply(
+        _ action: JarvisProactiveItemAction, to itemID: String, expectedRevision: String? = nil
+    ) async throws -> JarvisProactiveItem {
+        try await apply(action, to: itemID, linkedVote: expectedRevision.map { .revision($0) } ?? .unguarded)
+    }
+
+    /// A thumb with the protection of the linked vote it was prepared under: a revision, or `.absent` (JSON `null`) when
+    /// the lookup confirmed that no message is linked, so a link that appeared since refuses the write with 409.
+    public func apply(
+        _ action: JarvisProactiveItemAction, to itemID: String, linkedVote: JarvisLinkedVoteGuard
+    ) async throws -> JarvisProactiveItem {
+        var body: [String: String]
         switch action {
         case .seen: body = ["action": "seen"]
         case .fewer(let enabled): body = ["action": enabled ? "fewer" : "undo_fewer"]
@@ -1521,17 +1714,52 @@ public final class JarvisProactiveClient: Sendable {
         case .useful, .wrong: isThumb = true
         default: isThumb = false
         }
+        let guarded = isThumb && linkedVote != .unguarded
+        let encoded: Data
+        if guarded {
+            encoded = try JSONEncoder().encode(GuardedThumbBody(action: body["action"] ?? "", linkedVote: linkedVote))
+        } else {
+            encoded = try JSONEncoder().encode(body)
+        }
         let response = try await client.performAuthenticatedRequest(
             method: .post,
             path: ["proactive", "items", encodedID, "feedback"],
-            body: try JSONEncoder().encode(body),
+            body: encoded,
             idempotent: true,
-            additionalSuccessStatuses: isThumb ? [503] : []
+            additionalSuccessStatuses: isThumb ? (guarded ? [503, 409] : [503]) : []
         )
         try JarvisLinkedFeedback.check(response)
         let item: JarvisProactiveItem = try decode(response)
         guard item.isValid else { throw JarvisInsightsError.invalidResponse }
         return item
+    }
+
+    private struct GuardedThumbBody: Encodable {
+        let action: String
+        let linkedVote: JarvisLinkedVoteGuard
+        private enum Keys: String, CodingKey { case action, expectedRevision }
+        func encode(to encoder: Encoder) throws {
+            var c = encoder.container(keyedBy: Keys.self)
+            try c.encode(action, forKey: .action)
+            switch linkedVote {
+            case .revision(let revision): try c.encode(revision, forKey: .expectedRevision)
+            case .absent: try c.encodeNil(forKey: .expectedRevision)
+            case .unguarded: break
+            }
+        }
+    }
+
+    /// The finding with what the server says about the vote of the message it was sent as, read for one tap. The answer is
+    /// `.unknown` whenever the server did not say (a field that is missing, malformed or flagged unavailable): never read
+    /// that as "unlinked".
+    public func itemWithLink(id: String) async throws -> (item: JarvisProactiveItem, link: JarvisFindingLink) {
+        guard UUID(uuidString: id) != nil else { throw JarvisInsightsError.invalidRequest }
+        let response = try await client.performAuthenticatedRequest(
+            method: .get, path: ["proactive", "items", id], idempotent: true
+        )
+        let item: JarvisProactiveItem = try decode(response)
+        guard item.isValid, item.id.lowercased() == id.lowercased() else { throw JarvisInsightsError.invalidResponse }
+        return (item, JarvisFindingLink(body: response.body))
     }
 
     private struct ItemsEnvelope: Decodable { let items: JarvisLossyArray<JarvisProactiveItem> }

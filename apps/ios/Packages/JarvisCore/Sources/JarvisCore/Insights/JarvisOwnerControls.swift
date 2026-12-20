@@ -460,13 +460,16 @@ public struct JarvisOutreachRecord: Decodable, Equatable, Sendable, Identifiable
     /// The Proactive finding this message came from; the server keeps its rating and the finding's in step.
     public let itemId: String?
     public let delivery: [Delivery]
+    /// The server's version of this vote (its rating and note), when it supplies one. Sent back as `expectedRevision` so a
+    /// write never replaces a vote or note it has not seen; nil from an older server, which keeps last-writer-wins.
+    public let revision: String?
 
     public static let noteLimit = 400
     /// The server returns at most this many messages, from the last 90 days.
     public static let listLimit = 50
 
     private enum CodingKeys: String, CodingKey {
-        case id, title, body, why, category, tier, pushedAt, createdAt, rating, ratingNote, ratedAt, itemId, delivery
+        case id, title, body, why, category, tier, pushedAt, createdAt, rating, ratingNote, ratedAt, itemId, delivery, revision
     }
 
     public init(from decoder: Decoder) throws {
@@ -484,22 +487,23 @@ public struct JarvisOutreachRecord: Decodable, Equatable, Sendable, Identifiable
         ratedAt = (try? c.decodeIfPresent(String.self, forKey: .ratedAt)) ?? nil
         itemId = (try? c.decodeIfPresent(String.self, forKey: .itemId)) ?? nil
         delivery = (try? c.decodeIfPresent(JarvisLossyArray<Delivery>.self, forKey: .delivery))?.elements ?? []
+        revision = (try? c.decodeIfPresent(String.self, forKey: .revision)).flatMap { $0?.isEmpty == false ? $0 : nil }
     }
 
     public init(
         id: String, title: String, body: String? = nil, why: String? = nil, category: String? = nil, tier: String? = nil,
         pushedAt: String? = nil, createdAt: String, rating: String? = nil, ratingNote: String? = nil,
-        ratedAt: String? = nil, itemId: String? = nil, delivery: [Delivery] = []
+        ratedAt: String? = nil, itemId: String? = nil, delivery: [Delivery] = [], revision: String? = nil
     ) {
         self.id = id; self.title = title; self.body = body; self.why = why; self.category = category; self.tier = tier
         self.pushedAt = pushedAt; self.createdAt = createdAt; self.rating = rating; self.ratingNote = ratingNote
-        self.ratedAt = ratedAt; self.itemId = itemId; self.delivery = delivery
+        self.ratedAt = ratedAt; self.itemId = itemId; self.delivery = delivery; self.revision = revision
     }
 
     public var isRated: Bool { rating == "up" || rating == "down" }
 
-    /// This message as the backend holds it after a save whose linked mirror failed. The rated time is not known, so it
-    /// is left empty instead of invented.
+    /// This message as the backend holds it after a save whose linked mirror failed. The rated time and the revision are not
+    /// known, so they are left empty instead of invented.
     public func rated(up: Bool, note: String?) -> JarvisOutreachRecord {
         JarvisOutreachRecord(
             id: id, title: title, body: body, why: why, category: category, tier: tier, pushedAt: pushedAt,
@@ -1017,19 +1021,25 @@ public final class JarvisOwnerControlsClient: Sendable {
     /// Rates one outreach message and saves the note with it. Sending the same rating and note again is harmless on
     /// the backend. The answer counts only when the server returns the same message with the rating that was sent;
     /// anything else is `invalidResponse`, so a rating is never shown as saved on a guess.
-    public func rateOutreach(id: String, up: Bool, note: String?) async throws -> JarvisOutreachRecord {
+    /// The write is always guarded: it carries `expectedRevision` (the message's `revision` as it was read), and the server
+    /// writes only while the vote is still that, or already what is asked for, and otherwise answers 409:
+    /// `JarvisInsightsError/outreachRatingChanged`. There is no unguarded form, so a server that gives no revision can
+    /// never be written blind.
+    public func rateOutreach(id: String, up: Bool, note: String?, expectedRevision: String) async throws -> JarvisOutreachRecord {
         guard let encoded = id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed), !id.contains("/") else {
             throw JarvisInsightsError.invalidRequest
         }
         let trimmed = note?.trimmingCharacters(in: .whitespacesAndNewlines)
         if let trimmed, JarvisOutreachRecord.noteProblem(trimmed) != nil { throw JarvisInsightsError.invalidRequest }
-        struct Body: Encodable { let rating: String; let note: String? }
+        struct Body: Encodable { let rating: String; let note: String?; let expectedRevision: String }
         let response = try await client.performAuthenticatedRequest(
             method: .post,
             path: ["proactive", "outreach", encoded, "feedback"],
-            body: try JSONEncoder().encode(Body(rating: up ? "up" : "down", note: (trimmed?.isEmpty ?? true) ? nil : trimmed)),
+            body: try JSONEncoder().encode(Body(
+                rating: up ? "up" : "down", note: (trimmed?.isEmpty ?? true) ? nil : trimmed, expectedRevision: expectedRevision
+            )),
             idempotent: true,
-            additionalSuccessStatuses: [503]
+            additionalSuccessStatuses: [503, 409]
         )
         try JarvisLinkedFeedback.check(response)
         let record: JarvisOutreachRecord = try decode(response)
