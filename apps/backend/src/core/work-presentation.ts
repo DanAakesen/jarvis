@@ -5,9 +5,13 @@ import {
 } from '@jarvis/contracts';
 import { knowledgeGraphView } from '../vault/index.js';
 import { archiveVoiceWindow } from './chat-blocks.js';
-import { extractCalendarResultTitles, type VoiceCalendarArchiveInput } from './native-results.js';
+import {
+  calendarPhoneRefusedNote, calendarPhoneShownNote, calendarPhoneUncertainNote, extractCalendarResultTitles,
+  type VoiceCalendarArchiveInput,
+} from './native-results.js';
 import { readSettings } from './settings.js';
-import { windowsTurn } from './windows-origin.js';
+import { dispatchFieldsOf, ToolFailure } from './tool-registry.js';
+import { isWindowsScopeUnboundForMessage, windowsTurn } from './windows-origin.js';
 import type { WorkspaceCommandBroker } from './workspace-commands.js';
 
 const turns = new WeakMap<WorkspaceCommandBroker, Map<string, { at: number; views: Map<string, WorkspaceSnapshot | undefined> }>>();
@@ -283,8 +287,19 @@ function codeView(tool: string, input: Record<string, unknown>, result: Record<s
   };
 }
 
-/** Presentation has its own bounded lifetime and never delays a tool or its confirmation. */
+/** Presentation has its own bounded lifetime and never delays a tool, except the one live calendar list for the asking phone, which is awaited within the 10 s command limit so the model hears how it went. */
 export type PresentationSurface = 'chat' | 'voice' | 'carplay';
+
+/** What an awaited delivery to the asking phone tells the tool result: words for the model and whether a window was confirmed. */
+export interface PresentationOutcome {
+  readonly note?: string;
+  readonly shown?: boolean;
+}
+export type FinishPresentation = (
+  result: unknown,
+  successful: boolean,
+  nativeCalendar?: VoiceCalendarArchiveInput,
+) => Promise<PresentationOutcome> | void;
 
 /** Phone Voice opens work visuals live. CarPlay adds them to the shared transcript; typed Chat supplies its own blocks. */
 export function startWorkPresentation(
@@ -295,7 +310,7 @@ export function startWorkPresentation(
   turnId: string,
   signal: AbortSignal,
   surface: PresentationSurface,
-): { finish: (result: unknown, successful: boolean, nativeCalendar?: VoiceCalendarArchiveInput) => void } {
+): { finish: FinishPresentation } {
   if (surface === 'chat') return { finish: () => {} };
   try {
     return beginWorkPresentation(tool, rawInput, request, activityId, turnId, signal, surface);
@@ -343,6 +358,11 @@ function beginWorkPresentation(tool: string, rawInput: unknown, request: Fastify
   // Captured now: the tool route runs this inside the turn's authenticated Windows origin, and the result arrives later outside it.
   const requester = windowsTurn.getStore();
   const windowsRequester = requester?.ownerId === app.ownerObjectId ? requester : undefined;
+  // A Windows-scoped turn whose app was never identified stays off every device: the scope names a surface, not authority.
+  const unboundScope = isWindowsScopeUnboundForMessage(app.ownerObjectId, turnId);
+  // Phone Voice has no origin binding to a workspace connection, so the asking phone is the only connected one, never a guess.
+  const askingPhone = () => surface === 'voice' && !requester && !unboundScope
+    ? app.workspaceCommands.soleVoicePhone(app.ownerObjectId) : undefined;
   const input = object(rawInput);
   const google = tool.startsWith('calendar_') || tool.startsWith('mail_');
   const calendar = tool.startsWith('calendar_');
@@ -449,33 +469,37 @@ function beginWorkPresentation(tool: string, rawInput: unknown, request: Fastify
       return;
     }
     const { ownerTurns, state } = turnState();
+    const phone = desktopOnly ? undefined : askingPhone();
     const cached = state.views.has(viewId) ? state : viewId === 'knowledge-graph'
       ? [...ownerTurns.values()].find((turn) => turn.views.has(viewId)) : undefined;
-    const snapshot = app.workspaceCommands.snapshot(app.ownerObjectId);
+    const snapshot = phone ? phone.snapshot : app.workspaceCommands.snapshot(app.ownerObjectId);
     const existsInSnapshot = snapshot?.windows.some((window) => window.viewId === viewId);
     const existing = snapshot && snapshot !== cached?.views.get(viewId)
       ? existsInSnapshot : Boolean(cached) || existsInSnapshot;
     for (const turn of ownerTurns.values()) turn.views.delete(viewId);
     state.views.set(viewId, snapshot);
     const deliverOptions = surface === 'voice' && calendar ? { archiveInVoiceHistory: false } : undefined;
+    // The asking phone is addressed by kind, so a Windows app connected at the same time never receives its answer.
+    const target = desktopOnly ? { target: 'desktop' as const } : phone ? { target: 'phone' as const } : {};
     void deliver({
-      commandId: randomUUID(), operation: existing ? 'update' : 'create', viewId, view, ...(desktopOnly ? { target: 'desktop' as const } : {}),
+      commandId: randomUUID(), operation: existing ? 'update' : 'create', viewId, view, ...target,
     }, deliverOptions).then((applied) => {
-      if (applied) void deliver({ commandId: randomUUID(), operation: 'focus', viewId, ...(desktopOnly ? { target: 'desktop' as const } : {}) });
+      if (applied) void deliver({ commandId: randomUUID(), operation: 'focus', viewId, ...target });
       else state.views.delete(viewId);
     }).catch(() => {});
   };
   /**
    * The calendar visual of an explicit show request. The archived Chat block keeps the text fallback list and the verified
-   * payload, and the live window is the same payload for the desktop only; a phone without the renderer is never sent it.
+   * payload, and the live window is the same payload for the desktop only. A phone cannot draw it, so the phone that asked is
+   * sent the list version instead (`presentCalendarOnPhone`), never the schedule renderer.
    * It never depends on the work-activity setting, so a slow settings read cannot turn a visual into an archive-only record.
    */
-  const presentCalendarSchedule = (value: Record<string, unknown>, nativeCalendar: VoiceCalendarArchiveInput | undefined) => {
+  const presentCalendarSchedule = (value: Record<string, unknown>, nativeCalendar: VoiceCalendarArchiveInput | undefined): Promise<PresentationOutcome> | undefined => {
     archiveVoiceCalendar(value, nativeCalendar);
-    if (surface !== 'voice' || nativeCalendar?.payload.kind !== 'calendar-schedule' || !isGeneratedView(nativeCalendar.fallbackView)) return;
-    // Only the authenticated Windows app that asked gets the live window. A phone or other Voice turn has no such origin, and
-    // `target: "desktop"` alone would pick whichever desktop reported last, so it stays archived for replay.
-    if (!windowsRequester) return;
+    if (surface !== 'voice' || nativeCalendar?.payload.kind !== 'calendar-schedule' || !isGeneratedView(nativeCalendar.fallbackView)) return undefined;
+    // Only the authenticated Windows app that asked gets the live schedule. A turn without that origin never reaches a desktop:
+    // `target: "desktop"` alone would pick whichever desktop reported last.
+    if (!windowsRequester) return presentCalendarOnPhone(nativeCalendar);
     const viewId = `google-${turnId}`;
     const { timeZone, range, complete, events } = nativeCalendar.payload;
     const data = { viewId, timeZone, range, complete, events };
@@ -487,6 +511,37 @@ function beginWorkPresentation(tool: string, rawInput: unknown, request: Fastify
     windowsTurn.run(windowsRequester, () => showView(viewId, {
       version: 1, title: nativeCalendar.fallbackView.title, renderer: 'calendar-schedule', source, data,
     }, null, true));
+    return undefined;
+  };
+  /**
+   * Opens the list version of an explicit calendar request on the phone that asked and says how it went. The command is awaited
+   * once, with no retry: a client refusal tells the model to answer in words, and an unknown result is neither claimed nor resent.
+   * The archive was already written once by `archiveVoiceCalendar`, so this never archives.
+   */
+  const presentCalendarOnPhone = async (nativeCalendar: VoiceCalendarArchiveInput): Promise<PresentationOutcome> => {
+    // Never rejects: when the caller does not await it (a phone appeared after the tool ran) nothing is left unhandled.
+    try {
+      const phone = askingPhone();
+      if (!phone || signal.aborted || !isGeneratedView(nativeCalendar.fallbackView)) return {};
+      const viewId = `google-${turnId}`;
+      const { state } = turnState();
+      try {
+        await app.workspaceCommands.execute(app.ownerObjectId, {
+          commandId: randomUUID(), operation: state.views.has(viewId) ? 'update' : 'create', viewId,
+          view: nativeCalendar.fallbackView, target: 'phone',
+        }, AbortSignal.timeout(10_000), { archiveInVoiceHistory: false });
+        state.views.set(viewId, phone.snapshot);
+        return { shown: true, note: calendarPhoneShownNote };
+      } catch (error) {
+        const dispatchState = dispatchFieldsOf(error)?.dispatchState;
+        if (dispatchState === 'sent_refused') return { note: calendarPhoneRefusedNote };
+        // Nothing reached the phone: the Chat archive is all there is, and the model already knows that.
+        if (dispatchState === 'not_sent' || (dispatchState === undefined && !(error instanceof ToolFailure))) return {};
+        return { note: calendarPhoneUncertainNote };
+      }
+    } catch {
+      return {};
+    }
   };
   let timer: ReturnType<typeof setTimeout> | undefined;
   const enabled = Promise.race([
@@ -508,12 +563,13 @@ function beginWorkPresentation(tool: string, rawInput: unknown, request: Fastify
     return true;
   });
   return {
-    finish(result: unknown, successful: boolean, nativeCalendar?: VoiceCalendarArchiveInput) {
-      void started.then((show) => {
+    finish(result: unknown, successful: boolean, nativeCalendar?: VoiceCalendarArchiveInput): Promise<PresentationOutcome> | void {
+      let outcome: Promise<PresentationOutcome> | undefined;
+      const done = started.then((show) => {
         if (!show) {
           if (surface === 'voice' && successful && !signal.aborted) {
             try {
-              if (calendarReadTools.has(tool)) presentCalendarSchedule(object(result), nativeCalendar);
+              if (calendarReadTools.has(tool)) outcome = presentCalendarSchedule(object(result), nativeCalendar);
               else archiveVoiceCalendar(object(result), nativeCalendar);
             } catch { /* Best effort. */ }
           }
@@ -533,7 +589,7 @@ function beginWorkPresentation(tool: string, rawInput: unknown, request: Fastify
               void deliver({ commandId: randomUUID(), operation: 'navigate', page: 'factory', taskId });
             }
           } else if (calendarReadTools.has(tool)) {
-            presentCalendarSchedule(value, nativeCalendar);
+            outcome = presentCalendarSchedule(value, nativeCalendar);
           } else if (google) {
             const built = buildGoogleView(value);
             if (built) {
@@ -547,6 +603,12 @@ function beginWorkPresentation(tool: string, rawInput: unknown, request: Fastify
         } catch { /* Never change the tool outcome for a presentation failure. */ }
         finally { publish({ type: 'work-finished', activityId }); }
       }).catch(() => {});
+      // Only an explicit phone calendar visual is awaited; every other presentation stays fire-and-forget.
+      if (!(surface === 'voice' && successful && nativeCalendar?.payload.kind === 'calendar-schedule' && askingPhone())) {
+        void done;
+        return;
+      }
+      return done.then(() => outcome).then((value) => value ?? {}, () => ({}));
     },
   };
 }

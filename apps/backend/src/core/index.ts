@@ -46,7 +46,7 @@ import { sharedScreenForMessage } from './shared-screen.js';
 import { executePhoneTool } from '../phone/approval.js';
 import { systemSmokeHttpResponse, systemSmokeResponseSchema, systemStatusResponseSchema } from '../system-status.js';
 import { toolArgumentRefusal, unexpectedToolArgument } from './tool-arguments.js';
-import { startWorkPresentation } from './work-presentation.js';
+import { startWorkPresentation, type PresentationOutcome } from './work-presentation.js';
 import { archiveVoiceWindow, voiceWindowTurn } from './chat-blocks.js';
 import {
   extractCalendarResultTitles,
@@ -368,6 +368,7 @@ export const coreModule: BackendModule = {
         // `automaticVisual`: Jarvis derived a visual from this result (a task card, a usage summary). `attachedVisual`: any visual for Dan.
         let automaticVisual = false;
         let attachedVisual = false;
+        let phoneVisual: PresentationOutcome | undefined;
         try {
           const blockedRefusal = windowsActionsBlocked !== undefined
             ? windowsActionsBlockedToolRefusal(tool, request.body)
@@ -471,7 +472,8 @@ export const coreModule: BackendModule = {
               ).catch(() => {});
             }
           }
-          presentation?.finish(result, outcome === 'ok', archiveVoiceResult ? committedCalendarResult : undefined);
+          // Only the phone calendar visual returns a result here: the model is told whether the asking phone showed it.
+          phoneVisual = await presentation?.finish(result, outcome === 'ok', archiveVoiceResult ? committedCalendarResult : undefined) ?? undefined;
           request.raw.removeListener('aborted', abortOnRequest);
           reply.raw.removeListener('close', abortOnClose);
         }
@@ -506,11 +508,12 @@ export const coreModule: BackendModule = {
         // Voice counts only a window a client confirmed: a staged card or schedule may exist only in the archive there, and CarPlay
         // has no screen. In Chat every attached visual counts.
         const visual = outcome === 'ok' && !carPlay &&
-          (nativeTurnContext?.visual === true || (presentationSurface === 'chat' && (automaticVisual || attachedVisual)));
+          (nativeTurnContext?.visual === true || phoneVisual?.shown === true || (presentationSurface === 'chat' && (automaticVisual || attachedVisual)));
         const derivedNote = outcome === 'ok' && !carPlay && automaticVisual && presentationSurface === 'chat' && nativeTurnContext?.visual !== true
           ? ` ${visualAttachedNote}`
           : '';
-        return { tool: tool.name, outcome, result, confirmation: `${confirmation}${derivedNote}`, ...(visual ? { visual: true } : {}) };
+        const phoneNote = outcome === 'ok' && phoneVisual?.note ? ` ${phoneVisual.note}` : '';
+        return { tool: tool.name, outcome, result, confirmation: `${confirmation}${derivedNote}${phoneNote}`, ...(visual ? { visual: true } : {}) };
       });
     }
   },

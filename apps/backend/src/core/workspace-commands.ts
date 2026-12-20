@@ -477,6 +477,16 @@ export class WorkspaceCommandBroker {
     return this.latestConnection(this.connections.get(ownerId)?.values() ?? [])?.snapshot;
   }
 
+  /**
+   * The one iPhone a Voice turn without a Windows origin can be answered on, with its last snapshot. Phone Voice carries no
+   * binding to a workspace connection, so with no phone or with several there is no device to address safely: nothing is guessed.
+   */
+  soleVoicePhone(ownerId: string): { readonly snapshot: WorkspaceSnapshot | undefined } | undefined {
+    const phones = [...(this.connections.get(ownerId)?.values() ?? [])]
+      .filter((connection) => !connection.browser && connection.snapshot?.device?.kind === 'phone');
+    return phones.length === 1 ? { snapshot: phones[0]!.snapshot } : undefined;
+  }
+
   deviceContext(ownerId: string): string | undefined {
     const connections = [...(this.connections.get(ownerId)?.values() ?? [])];
     if (!connections.length) return undefined;

@@ -342,10 +342,27 @@ export const calendarVisualAttachedNote =
   'Do not list, tabulate or restate the events, times or locations, and do not call show_in_chat or workspace_command for them. ' +
   'Add words wherever they give Dan something the view cannot, such as a conflict, a free day, a busy stretch or an explanation he asked for.';
 
-/** Voice variant: the view is only saved in Chat (a phone or CarPlay shows no live schedule), so the spoken turn still answers. */
+/**
+ * Voice variant: the schedule is saved in Chat and nothing is promised on a screen, so the spoken turn still answers. A phone
+ * that opened the list version of it gets one of the three phone notes below, appended after the delivery is known.
+ */
 export const calendarVoiceVisualNote =
   'A calendar view of exactly these events is saved in Chat for Dan. Do not read out every event, time or location. ' +
   'Answer what Dan asked by voice, with what stands out such as a conflict, a free day or a busy stretch.';
+
+/** Appended once the iPhone that asked confirmed the list version of the schedule (a phone cannot draw the schedule itself). */
+export const calendarPhoneShownNote =
+  'The same events are open as a list on Dan\'s iPhone now. Do not send them to the screen again.';
+
+/** Appended when the iPhone app definitely declined the view, so the answer carries what the screen would have shown. */
+export const calendarPhoneRefusedNote =
+  'Dan\'s iPhone declined to show the view, so it is not on his screen; it is still saved in Chat. Do not send it again. ' +
+  'Tell him in a few words and give him the events that matter for his question by voice.';
+
+/** Appended when it is not known whether the view reached the iPhone, so it is neither retried nor claimed. */
+export const calendarPhoneUncertainNote =
+  'It is not known whether the list reached Dan\'s iPhone; it is saved in Chat. Do not send it again and do not say it is on his screen. ' +
+  'Answer his question by voice and say it is saved in Chat.';
 
 /** Plain words for why a schedule is partial. The wire carries only `complete` and this reason, never a second flag. */
 export function scheduleGapReason(gaps: { readonly unreadable?: boolean; readonly cutOff?: boolean; readonly omitted?: number }): string {

@@ -29,6 +29,7 @@ import { createConversationModule } from './conversation.js';
 import type { ConversationMessage, ConversationStore } from './conversation-store.js';
 import {
   attachVerifiedCalendarIdentity,
+  calendarPhoneShownNote,
   NativeResultBuffer,
   nativeResultTurn,
   readVerifiedCalendarIdentity,
@@ -601,6 +602,7 @@ describe('server-derived nativeResults (#2588)', () => {
       workspaceCommands: {
         isConnected: () => true,
         snapshot: () => undefined,
+        soleVoicePhone: () => undefined,
         execute: async (_owner: string, command: WorkspaceCommand) => {
           commands.push(command);
           if (command.operation === 'create') throw new Error('phone disconnected mid-delivery');
@@ -1746,6 +1748,7 @@ describe('server-derived nativeResults (#2588)', () => {
     const saved: Array<{ turnId: string; sourceItemId: string; block: ChatBlock; nativeResult?: NativeResult }> = [];
     const workspaceDelivered: WorkspaceCommand[] = [];
     let workspaceConnected = false;
+    let phoneConnected = false;
 
     const googleClient: GoogleApiClient = {
       isConnected: () => true,
@@ -1845,6 +1848,7 @@ describe('server-derived nativeResults (#2588)', () => {
       ...app.workspaceCommands,
       isConnected: () => workspaceConnected,
       snapshot: () => undefined,
+      soleVoicePhone: () => (phoneConnected ? { snapshot: undefined } : undefined),
       execute: async (_owner, command) => {
         workspaceDelivered.push(command);
         return { commandId: command.commandId, status: 'applied' as const };
@@ -1949,6 +1953,25 @@ describe('server-derived nativeResults (#2588)', () => {
     expect(workspaceDelivered).toHaveLength(deliveredBeforePhone);
     expect(saved[savedBeforePhone]!.nativeResult).toMatchObject({ kind: 'calendar-schedule', viewId: 'google-404' });
     saved.pop(); // keeps the later absolute counts in this test unchanged
+
+    // 1c3. Phone Voice with exactly one phone connected: the list version opens on that phone only, the archive is written once,
+    // and the tool result tells the model the phone shows it (a confirmed window, so the turn counts as visual).
+    phoneConnected = true;
+    const voiceSolePhone = await app.inject({
+      method: 'POST',
+      url: '/tools/calendar_list_events',
+      payload: listPayload,
+      headers: piVoiceHeaders('409'),
+    });
+    phoneConnected = false;
+    expect(voiceSolePhone.statusCode).toBe(200);
+    expect(voiceSolePhone.json()).toMatchObject({ visual: true, confirmation: expect.stringContaining(calendarPhoneShownNote) });
+    expect(workspaceDelivered.slice(deliveredBeforePhone)).toEqual([
+      expect.objectContaining({ operation: 'create', viewId: 'google-409', target: 'phone', view: expect.objectContaining({ renderer: 'list' }) }),
+    ]);
+    await vi.waitFor(() => expect(saved.filter((entry) => entry.turnId === '409')).toHaveLength(1));
+    saved.pop();
+    workspaceDelivered.pop();
 
     // 1d. Chat turn (x-jarvis-pi: turn without voice channel): no Voice archive or live work presentation; Chat buffer gets link.
     const chatRes = await app.inject({
@@ -2142,8 +2165,8 @@ describe('server-derived nativeResults (#2588)', () => {
     };
 
     await voiceWindowTurn.run({ app: appStub as never, turnId }, async () => {
-      // 1. Server-owned Voice calendar presentation: delivers to desktop without broker re-archiving,
-      //    so exactly one archive row is written and its native event links are never clobbered.
+      // 1. Server-owned Voice calendar presentation: the only connected phone gets the text list version live, and the
+      //    archive is still written exactly once, so its native event links are never clobbered.
       const pres = startWorkPresentation(
         'calendar_list_events',
         { from: '2026-04-20T00:00:00Z', to: '2026-04-20T23:59:59Z' },
@@ -2153,12 +2176,12 @@ describe('server-derived nativeResults (#2588)', () => {
         new AbortController().signal,
         'voice',
       );
-      pres.finish(calendarResult, true, nativeCalendar);
+      await expect(pres.finish(calendarResult, true, nativeCalendar)).resolves.toMatchObject({ shown: true });
       await vi.waitFor(() => expect(saved).toHaveLength(1));
-      // Allow any microtasks to settle and verify no second/clobbered archive and no live text list occurred.
+      // Allow any microtasks to settle and verify no second/clobbered archive happened.
       await new Promise((resolve) => setTimeout(resolve, 25));
       expect(saved).toHaveLength(1);
-      expect(dispatched).toHaveLength(0);
+      expect(dispatched).toEqual([{ operation: 'create', viewId: `google-${turnId}` }]);
       expect(saved[0]!.title).toBe('Calendar');
       expect(saved[0]!.nativeResult).toMatchObject({ kind: 'calendar-schedule', events: nativeCalendar.payload.events });
 
