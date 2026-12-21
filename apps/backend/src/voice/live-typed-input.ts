@@ -1,0 +1,913 @@
+import { createHash } from 'node:crypto';
+import { voiceInputTextMaxChars } from '@jarvis/contracts';
+import { lookupEnd, type LiveAnswerHold, type LiveContextOutcome, type LiveLifecycleEvent, type LiveTransport } from './live-webrtc.js';
+import { VOICE_TOOL_ASK_JARVIS, type VoiceToolRun, type VoiceToolSettlement } from './tool-contract.js';
+
+/*
+ * Typed text beside a Foundry GPT-Live call: the host side of `jarvis.voice.input_text`, offline and unwired. It is the existing
+ * authenticated Voice path's typed turn (relay.ts `receiveTypedInput`, the contract in docs/ios/integration-contract.md and the
+ * `@jarvis/contracts` schemas), kept frame for frame, with only the upstream hand-off replaced. It is separate from the transport
+ * broker: typed frames never reach `broker.fromClient` (stop/share/hangup) or the peer data channel, and they never stop, start or
+ * touch work. relay.ts is not edited; "what the relay would call" is `receive`, `lifecycle` and `closeSocket`.
+ *
+ * Aligned with 2941224f0 (typed Send after stalled speech) and 28fea0668 (its optional `microphoneSuspended` claim): the wire is
+ * unchanged (ready, input_text, receipt), the busy reason stays a host log line, never a frame, and the only optional key is the
+ * boolean `microphoneSuspended` that 28fea0668 added. See T2 and T8.
+ *
+ * CONFIRMED (Microsoft Learn, 2026-12; reread before building):
+ *  - Live has no documented typed user turn to the live voice model. The only text-in events are `session.instructions.append`
+ *    (trusted application text), `session.commentary.append` (spoken aloud, possibly paraphrased) and `session.thinking.append`
+ *    (quiet context, no reply, 500 tokens, `delegation_id` null for the whole session). Their `*.appended` acks mean "accepted for
+ *    injection", never "consumed" or "spoken". `response.item.create` and `response.create` are for Responses delegation only.
+ *    So a typed turn that Live reads AND answers aloud in the same session has no native path: this module never claims one.
+ *  - Nothing says an answer was heard: WebRTC audio is a media track, and there is no output-audio-done event. Four words are kept
+ *    apart everywhere: SAVED (the receipt: Dan's message is persisted, nothing more), STORED (the Jarvis answer is persisted in the
+ *    conversation, so Chat has it whatever Live does), INJECTED (Foundry acknowledged an append: accepted for injection, never
+ *    "spoken") and HEARD (no signal exists, so speech is `unknown` once an answer was handed on and is never reported as heard).
+ * ASSUMED, to be decided by a real session (Tn):
+ *  T1 Nothing in this worktree consumes `jarvis.voice.input_text` as a Live typed turn, so the fixture is aligned to the contract
+ *     text, its schemas and the iPhone (c41045da2, 00ff77641) and Windows (04b44a9ce) wire assumptions, not to a capture.
+ *  T2 The WebRTC session shows the host no speech-started or speech-stopped event, so the host cannot know that Dan is mid-sentence
+ *     (`busy` is an injected port, default "not busy") and cannot cut model speech, so `interruptResponse` is advertised as false.
+ *  T3 A typed turn that cancels nothing is safe beside running work, so assistant work never makes Send `busy` here. The relay
+ *     refuses it only because a typed turn there starts a reply, which Live cannot do.
+ *  T4 `ready` is sent again when a new media epoch is ready, and a client treats a repeat as idempotent. Between epochs there is no
+ *     media, so a typed frame is `not_ready` and the draft stays with the client (the relay's own rule when the provider is down).
+ *  T5 `jarvis.voice.reply.unavailable` keeps the meaning the relay gives it (relay.ts `flushReplyUnavailable`): an accepted turn that
+ *     has no reply, `timeout` (the create watchdog) or `ambiguous` (the ownership guard), once per accepted message. Both clients show
+ *     "Message saved. No reply received." for it (that the clients handle the two reasons alike is theirs to confirm). This module
+ *     sends it in two cases only, once, after the accepted receipt, stamped with the turn's binding, and never when the answer is
+ *     stored: `timeout` for an actual no-reply timeout of the existing Jarvis turn (`outcome: 'timeout'`), and `ambiguous` for an
+ *     answer whose store was rejected (T15), where nothing says whether the reply landed in History. A failed, stopped or silent turn,
+ *     an `existing` stored reply and a refused or undelivered audio handoff send no frame and are host-only outcomes in `snapshot()`.
+ *     There is no new reason and no production prompt rule. In a Live call the relay must not run its own create watchdog for a typed
+ *     turn (it has no Realtime response to wait for), or the clients would be told twice, or wrongly.
+ *  T6 History has no `clientMessageId`, so after a reconnect the host cannot say whether an id was saved. Its dedupe memory ends with
+ *     the connection (as the relay's does); the client reconciles from History and never resends blindly.
+ *  T7 There is no context-only path: a typed turn is never handed to Live as quiet context beside a reply of its own. Live starts a
+ *     session without the earlier one's context (W7) and nothing is replayed into a new epoch: a turn is bound to the epoch and the
+ *     grant it was accepted in, and an answer for a session that is gone is stored, reported `not_delivered` and never replayed.
+ *  T8 `microphoneSuspended` (boolean) is accepted on both scopes, as 28fea0668 does, and passed to `busy` as a hint. A client may
+ *     send it only after a `ready` that carried `acceptsMicrophoneSuspended: true`; this module advertises that only when the host
+ *     says its `busy` uses it (`acceptsMicrophoneSuspended`, default off), because Live shows no speech events (T2) and so
+ *     nothing here has a stream gap to waive. A non-boolean value is `invalid`. The claim is per frame and never stored.
+ *  T9 The binding is the host's, never a payload key: every frame handed to `send` carries `{jarvisSessionId, epoch, grantId}` as a
+ *     second argument (a receipt: the epoch its turn was accepted in; ready: the new epoch). The epoch alone is not enough: it counts
+ *     per transport, so two calls of one Jarvis session both have an epoch 1, and the grant tells them apart. A device host stamps what
+ *     it receives with the binding its socket was opened under and drops what another call's binding owns (iPhone c41045da2, 55194c686).
+ *  T10 `windowsOrigin`, `windowsTabGrant` and `mailSelection` are on the frame that binds the call only (Windows 04b44a9ce). This
+ *     module does not know which frame that is; `bindContext` is the host's and a refusal closes the socket.
+ *  T11 A typed turn answered through the existing Jarvis turn is `ask_jarvis` with `typed: true` on the transport's one ask lane (W14),
+ *     text only: the Windows origin and Mail selection are bound by the host's `bindContext` and are not forwarded here.
+ *  T12 A session-level `session.commentary.append` with no delegation open is assumed to be voiced by the live model. UNVERIFIED (W13).
+ *  T13 The store (`answered.store`) writes the Jarvis answer to the conversation once per turn, under an `answerKey` derived from the saved
+ *     message id of Dan's turn. This module calls it once per host instance; making the write idempotent by that key across a
+ *     reconnect (a new instance sees the same clientMessageId again, T6) is the store's job. Nothing in this worktree reads a store
+ *     that dedupes on it, so that is UNVERIFIED. The ask_jarvis executor does not persist an answer; the Realtime relay does.
+ *  T14 Persisting Dan's message, the receipt and Stop never wait for the Jarvis turn. The turn itself runs on the transport's one ask lane
+ *     (W14), so while an earlier lookup runs it is `asked`, not `running`: a typed correction is a QUEUED Jarvis turn, it does not steer
+ *     or cancel work that is already running. Stop is `jarvis.live.stop`, not a typed frame and not on that lane: the broker lists the
+ *     running typed lookup by its own call id and a `retained_work` stop reaches it (W14), so one typed lookup can be stopped alone, and
+ *     a stop of all work stops it with everything else this grant runs (a queued one as `never_started`, never claimed as dispatched).
+ *  T15 The store runs INSIDE the ask lane (W14 `hold`), after the answer and before the lane is released: a spoken follow-up queued
+ *     behind a typed turn starts only after the answer is in the conversation, and sees it once. It is neither a timer nor a limit:
+ *     the lane waits for the write to end, and stops waiting only when the turn's own signal aborts (the write still lands). A write
+ *     that is rejected, whatever the error, is `store_failed`, reported host-side with `onError`; it releases the lane and voices
+ *     nothing, and the client gets one `reply.unavailable` `ambiguous` (T5) only if the call is still the one the turn was accepted in
+ *     when it settles: the socket open, the receipt sent, and the live epoch and grant the same (the host's `send` checks the grant,
+ *     not the epoch). Otherwise the frame is `withheld`. The rejection says the write is unconfirmed, never that the reply is absent
+ *     or that a tool effect failed, and nothing is retried or resent. A store that resolves `existing: true` found the one reply
+ *     already in History: it is recorded as stored (`replySave: 'existing'`) and nothing is written, spoken or sent for it. A write
+ *     still pending sends nothing. No client frame exists for `failed`, `abandoned` or `silent`, so what the client shows then is the
+ *     host's and the client's to settle. A `run` that ignores its `hold` gets the store after the lane, as before. Stop, revocation
+ *     and the media path never wait for the write.
+ *  T16 `persist` receives the validated, lower-cased `clientMessageId`. A host that already holds it answers `existing: true` with the
+ *     owner's earlier message id: the receipt names that message and nothing runs, is stored or is spoken for it, on any socket. So
+ *     is a second save that returns an owner message id this input already ran a turn for. The host is the persistence boundary, not
+ *     this module and not the broker: the broker never sees a typed turn's save.
+ *  T17 `joins` is an INTERNAL capability, off and unadvertised. The shared contract has no correction field (16dc06243: no Voice or
+ *     Realtime consumer can steer a running turn yet, so a frame with `joins` is `invalid`), and so does this module by default: `joins`
+ *     is an allowed key only when the entry sets `acceptsJoins`, which stays unset in every wiring until a real running-turn consumer
+ *     accepts the exact scope and gives evidence. Nothing here is that consumer, and nothing here steers, stops or cuts running work.
+ *     Only then may `persist` resolve a joined press as saved, and only with that consumer's evidence that the running work took it:
+ *     `{ messageId }` is what the receipt `accepted` is built from. A store that merely saves the correction must resolve
+ *     `{ refused: 'unavailable' }` (T18), which leaves the words with Dan, so a correction that was only saved is never acknowledged.
+ *     The value is an optional string of 1 to 19 digits, the stored message id of the earlier press, set only by Dan's own action;
+ *     nothing here infers, fills in or redirects it, and a malformed one is `invalid` (or closes the socket while that id's save is
+ *     pending). A retry of a known id is the same press unless its text differs or it names a join the first send did not carry
+ *     (`conflict`, or a close while pending); one that names no join asserts nothing. A retry never saves or runs again. A joined press
+ *     has no typed answer of its own, so its reply is stored as an ordinary message (`LiveTypedStoredReply.joins`). Until a consumer
+ *     exists a typed correction is simply a new, independent QUEUED typed turn (T14), which is why the gate is off and not advertised.
+ *  T18 `persist` may refuse (`{ refused }`) a turn it did not store: a conflicting id, a correction the store will not join (an
+ *     answered, unknown or foreign press), or storage that cannot take it. The receipt is `rejected` (`conflict` or `unavailable`), the
+ *     id is forgotten so the same id without `joins` is an ordinary press, the call stays open and nothing runs. This is the relay's
+ *     own `pressFailed`. A `persist` that rejects is still an unknown outcome and closes the socket (1011).
+ *  T19 `onUndispatched` names a press ONLY when this input was its first writer (`persist` returned a new message), the save finished
+ *     after the call's socket had closed (hangup, End, revoke, lost socket: the host's `closeSocket`), and so no Jarvis turn was ever
+ *     handed to `run`. It is called at most once per message, synchronously from the save's continuation, and never awaited. Never
+ *     for: a message the host already held, a save that was refused or rejected (unknown), or a turn that reached `run` (asked,
+ *     dispatched, abandoned, stopped or finished). A turn handed to the ask lane and abandoned there is deliberately not named: this
+ *     module cannot prove what the lane did. A reconnect on a valid grant and a replaced epoch leave the socket open, so a save that
+ *     finishes after them is run and abandoned by the wired side, never named.
+ *  T20 The text hash alone does not identify a press (the relay at 16dc06243). A retry of a known id that names another Windows origin or
+ *     Mail selection than the first send (`mailSelection: null` against a stored selection, or a malformed one, included) is a
+ *     `conflict`, or a close while that id's save is pending; a retry that names neither asserts nothing and is the same press. The
+ *     pieces are compared as sent (object keys sorted), never rebound, rewritten or forwarded again. Only the first send is bound.
+ * Every bound is a PROPOSAL (`PROPOSED_LIVE_TYPED_BOUNDS`): proposed and not confirmed by the owner, yet it IS what a typed Send uses
+ * (`maxSpokenChars` and `maxTurns` below) unless a host passes `answered.bounds`; `index.ts` passes none.
+ *
+ * Two modes. Without `answered` this module is `unsupported` (its own default; the trial host passes `answered` unless told
+ * otherwise): no `ready` frame, so a client has no Send, and a frame that
+ * arrives anyway is `rejected unavailable` with nothing saved, nothing sent upstream, the id still unused and the draft kept.
+ * With `answered` an explicit Send is one saved turn, one existing Jarvis turn and one answer:
+ *  1. validate and de-duplicate by id and text (a duplicate never saves, asks or stores twice). The live epoch and the bound grant
+ *     are captured here, and a Send with no live session or grant is `not_ready`;
+ *  2. save it (`persist`), then send `accepted` with the id of the saved message: persisted, nothing more. The receipt can follow
+ *     the first reply events, as the relay's does. Nothing here says Live used it or will answer it. A save the host already held
+ *     (`existing`) is acknowledged the same way and ends here (T16);
+ *  3. run the existing Jarvis turn ONCE (`run`). Its progress is `reply`: asked (handed to the ask lane, maybe waiting behind a
+ *     lookup), running (dispatched), then stored, silent, abandoned, failed or no_reply (a real timeout);
+ *  4. STORE the answer text (`store`) before anything is voiced, inside the ask lane so a queued follow-up sees it (T15). A store
+ *     that is rejected voices nothing (Dan would hear an answer Chat does not have) and tells the client once, `ambiguous` (T5); one
+ *     that resolves `existing` found the reply already in History, and nothing more happens for it;
+ *  5. only then hand it to the SAME live session as spoken commentary (`speak`), and only if that session is still live or degraded
+ *     (`epoch()`), is still the epoch the turn was accepted in and is still under the grant it was accepted in. Otherwise it is
+ *     `not_delivered` with the reason, and it is never replayed. `handoff` is what happened to the append: queued, sent,
+ *     acknowledged (accepted for injection), refused (Foundry's error), or not_delivered (confirmed not written). `speech` is
+ *     `unknown` once an append may have reached Live, and nothing here ever reports it heard.
+ * No second Realtime conversation, no automatic retry and no context-only path. Dan's spoken follow-up reaches delegated work through
+ * the saved conversation, not through this hand-off, so that holds even when Live ignores what was injected.
+ */
+
+export const PROPOSED_LIVE_TYPED_BOUNDS = {
+  /** About 500 tokens at roughly 3 characters per token: Learn's cap for one append, in a language that needs more per word. */
+  maxSpokenChars: 1500,
+  /** The relay's `MAX_TRANSCRIPTS_PER_SESSION`. */
+  maxTurns: 1000,
+} as const;
+
+export type LiveTypedBounds = { -readonly [K in keyof typeof PROPOSED_LIVE_TYPED_BOUNDS]: number };
+
+export type LiveTypedScope = 'windows' | 'iphone';
+export type LiveTypedRejection = 'invalid' | 'not_ready' | 'busy' | 'unavailable' | 'conflict';
+
+/** The only context a Windows frame may carry (iPhone: none). The host interprets it; this module only passes it on. */
+export interface LiveTypedContext {
+  readonly windowsOrigin?: Readonly<Record<string, unknown>>;
+  readonly windowsTabGrant?: string;
+  readonly mailSelection?: unknown;
+}
+
+export interface LiveTypedTurn {
+  /**
+   * The client's id for this message, as validated and lower-cased by this module: the same on every socket and every attempt. A host
+   * that already saved it returns the owner's saved message and `existing: true` (see `persist`), so it never saves a second one.
+   */
+  readonly clientMessageId: string;
+  readonly text: string;
+  readonly context: LiveTypedContext;
+  readonly jarvisSessionId: string;
+  /** The media epoch when it was accepted: what the typed turn was scoped to, not a reason to drop its receipt. */
+  readonly epoch: number | undefined;
+  /**
+   * The stored message id of the earlier press this one corrects, exactly as Dan's client named it (T17): present only on an explicit
+   * correction, and only when the host declared `acceptsJoins`, which waits for a real running-turn consumer. The host passes it on
+   * unchanged and never infers it. A `persist` that cannot show that consumer took it resolves `{ refused: 'unavailable' }`.
+   */
+  readonly joins?: string;
+}
+
+/** What `persist` resolves to: the saved message, or a refusal that stored nothing (T18). */
+export type LiveTypedSave =
+  | { readonly messageId: string; readonly existing?: true }
+  | { readonly refused: 'conflict' | 'unavailable' };
+
+/**
+ * One press this input was the first writer of, whose save finished after the call had ended, so no Jarvis turn was ever handed over
+ * (T19). The binding is the one the press was accepted under, whatever the host's current call is. Evidence for the store's mark only:
+ * no retry, no dispatch.
+ */
+export interface LiveTypedUndispatched {
+  readonly clientMessageId: string;
+  /** Dan's saved message: the one the store may mark undispatched. */
+  readonly messageId: string;
+  /** Present for a correction: the root press it joined. The mark belongs to this message's own receipt, not to the root's. */
+  readonly joins?: string;
+  readonly jarvisSessionId: string;
+  readonly epoch: number;
+  readonly grantId: string;
+}
+
+export interface LiveTypedSavedTurn {
+  readonly clientMessageId: string;
+  readonly messageId: string;
+  readonly text: string;
+}
+
+/**
+ * Where the Jarvis turn for one saved message is, apart from whether Live was told. `asked`: handed to the transport's ask lane and not
+ * yet dispatched, so it may be waiting behind a running lookup. `running`: dispatched. `stored`: the answer text is in the conversation
+ * (`replyMessageId`). `store_failed`: there was an answer and its write was rejected, so nothing was voiced and nothing says whether it is in
+ * History; the client is told once, while the call is the same, with `reply.unavailable` `ambiguous` (T15). `no_reply`: a real timeout of
+ * the turn, with nothing to store. `silent`: a visual answer or nothing to say. `abandoned`: stopped, superseded or not current.
+ * `failed`: it threw or reported failure. Nothing here is retried.
+ */
+export type LiveTypedReplyState = 'none' | 'asked' | 'running' | 'stored' | 'store_failed' | 'no_reply' | 'silent' | 'abandoned' | 'failed';
+
+/**
+ * What happened to the spoken append of a STORED answer. `queued`: the sideband is down and the frame waits for it. `sent`: written to
+ * the sideband (or flushed after a recovery); Foundry has not answered, so whether it arrived is unknown. `acknowledged`: Foundry
+ * accepted it for injection. `refused`: Foundry's error. `not_delivered`: confirmed not written, see `why`. None of them is "spoken".
+ */
+export type LiveTypedHandoffState = 'none' | 'queued' | 'sent' | 'acknowledged' | 'refused' | 'not_delivered';
+export type LiveTypedNotDelivered = 'not_live' | 'session_changed' | 'grant_changed' | 'too_long' | 'unavailable' | 'session_ended';
+
+/** The host's own scoping of a frame: never a payload key (T9). */
+export interface LiveTypedBinding {
+  readonly jarvisSessionId: string;
+  readonly epoch: number | undefined;
+  /** The grant of the call that owns `epoch`. Undefined when no call is bound. */
+  readonly grantId: string | undefined;
+}
+
+export interface LiveTypedTurnView {
+  readonly clientMessageId: string;
+  readonly state: 'saving' | 'saved' | 'failed';
+  readonly messageId?: string;
+  /** `existing`: the host already held this `clientMessageId`, so this turn was acknowledged and nothing was run for it. Only when `saved`. */
+  readonly save?: 'new' | 'existing';
+  /** withheld: it was saved after the socket closed or the session ended, so no receipt could be sent. */
+  readonly receipt: 'pending' | 'sent' | 'withheld';
+  readonly epoch: number | undefined;
+  readonly grantId: string | undefined;
+  readonly reply: LiveTypedReplyState;
+  /** The message id of the stored answer. */
+  readonly replyMessageId?: string;
+  /** `existing`: the reply was already in History before this run (the host's store said so), so nothing was written and nothing is spoken. Only when `stored`. */
+  readonly replySave?: 'new' | 'existing';
+  readonly handoff: LiveTypedHandoffState;
+  readonly why?: LiveTypedNotDelivered;
+  /** `unknown` once an append may have reached Live: no provider signal says it was spoken, and none says it was heard. */
+  readonly speech: 'none' | 'unknown';
+  /**
+   * The `reply.unavailable` frame: only for a real no-reply timeout (`reply` `no_reply`) or for an answer whose store was rejected
+   * (`reply` `store_failed`), and never when `reply` is `stored`. `withheld`: its call, socket or receipt was gone when it was due.
+   */
+  readonly noReplyFrame: 'none' | 'sent' | 'withheld';
+  /** The reason the frame carried; present only when `noReplyFrame` is `sent`. */
+  readonly noReplyReason?: 'timeout' | 'ambiguous';
+}
+
+export interface LiveTypedSnapshot {
+  readonly mode: 'unsupported' | 'answered';
+  readonly readySent: number;
+  readonly turns: readonly LiveTypedTurnView[];
+  /** Turns saved with no receipt sent because the socket was gone: their client must read History (T6). */
+  readonly unreceipted: number;
+}
+
+/** What the existing Jarvis turn is asked: the saved typed message, once. */
+export interface LiveTypedAnswerRequest {
+  readonly clientMessageId: string;
+  readonly messageId: string;
+  readonly text: string;
+  readonly jarvisSessionId: string;
+  readonly epoch: number;
+  readonly grantId: string;
+}
+
+/**
+ * text: something to say aloud. timeout: the turn ran out of time, so there is no answer (a canned failure copy is not one).
+ * silent: a visual answer or nothing to say. abandoned: stopped, superseded or not current. failed: the turn did not succeed.
+ */
+export type LiveTypedAnswer =
+  | { readonly status: 'text'; readonly text: string }
+  | { readonly status: 'timeout' | 'silent' | 'abandoned' | 'failed' };
+
+/** Stores one answer's text and hands it to the live session. Never rejects: a failed store is recorded on the turn (`store_failed`). */
+export type LiveTypedAnswerHold = (text: string) => Promise<void>;
+
+/** The Jarvis answer to write to the conversation. `answerKey` is the same for the same turn on every attempt (T13). */
+export interface LiveTypedStoredReply {
+  readonly answerKey: string;
+  readonly clientMessageId: string;
+  /** The saved message of Dan's that this answers. */
+  readonly messageId: string;
+  /** Present when that message is a correction (T17): a joined press has no typed answer of its own, so the host stores this reply as an ordinary message. */
+  readonly joins?: string;
+  readonly text: string;
+  readonly jarvisSessionId: string;
+  readonly epoch: number;
+  readonly grantId: string;
+}
+
+/**
+ * What the host's store resolves once the answer is in the conversation: the message id of the one stored reply. `existing: true`: that
+ * reply was already in History for this same owner, session and press before this run, so this run's answer was not written and is
+ * never spoken. It is stored, not delivered, and not a failure. A rejection, whatever its name or text, means the write is unconfirmed.
+ */
+export interface LiveTypedStoreResult {
+  readonly messageId: string;
+  readonly existing?: true;
+}
+
+interface LiveTypedLiveSide {
+  /** The live media epoch, only while its phase is live or degraded; undefined for none, connecting, ended or revoked. */
+  readonly epoch: () => number | undefined;
+  /** The grant of the call that owns `epoch()`. */
+  readonly grantId: () => string | undefined;
+  readonly newEventId: () => string;
+  readonly bounds?: Partial<LiveTypedBounds>;
+}
+
+export interface LiveTypedInputOptions {
+  readonly scope: LiveTypedScope;
+  readonly jarvisSessionId: string;
+  /**
+   * Saves one turn to the host's conversation; the id it returns is the receipt's `messageId`. A rejection closes the socket (1011).
+   * `existing: true` says the host already holds this `clientMessageId` (saved on an earlier socket or attempt): the receipt then names
+   * the owner's earlier message and nothing is asked, stored or spoken for it here, so a repeated save can never run the Jarvis turn
+   * (or any tool) again. Without it the turn is new. A second turn that returns a message id this input already ran is treated as
+   * existing too.
+   *
+   * A host that stores nothing and wants the call kept resolves `{ refused }` instead of rejecting (T18): the receipt is `rejected` with
+   * that reason, the id is freed and nothing runs. A rejection still closes the socket, because what the host holds is then unknown.
+   */
+  readonly persist: (turn: LiveTypedTurn) => Promise<LiveTypedSave>;
+  /** One frame to the client on its authenticated Voice socket, with the host's binding for it (T9). */
+  readonly send: (frame: Readonly<Record<string, unknown>>, binding: LiveTypedBinding) => void;
+  readonly close: (code: 1008 | 1011, reason: string) => void;
+  /** False on an iPhone call that is on CarPlay or has a Windows origin bound: neither takes typed text. */
+  readonly surface?: () => boolean;
+  /**
+   * Dan's microphone is open (T2) or an earlier turn still awaits its answer. Default: not busy. `captureSuspended` is the frame's own
+   * `microphoneSuspended` claim, false when absent (T8).
+   */
+  readonly busy?: (hint: { readonly captureSuspended: boolean }) => boolean;
+  /** Whether this host's `busy` uses the `microphoneSuspended` claim. Only then does `ready` carry `acceptsMicrophoneSuspended: true`. Default off. */
+  readonly acceptsMicrophoneSuspended?: boolean;
+  /**
+   * Whether this host has a real running-turn consumer that accepts a correction for the exact scope it names, with evidence (T17).
+   * Only then is `joins` an allowed key; otherwise a frame that carries it is `invalid` and nothing is saved. Default off, and no
+   * wiring sets it yet. Nothing is advertised on the wire. With it on, `persist` resolves a joined press with `{ messageId }` only
+   * when that consumer took it, and `{ refused: 'unavailable' }` when it was at most saved.
+   */
+  readonly acceptsJoins?: boolean;
+  /**
+   * Called once for a press this input was the first writer of whose save finished after the call's socket had closed, so it was
+   * never handed to a Jarvis turn (T19). The host may record that on the stored press; it is evidence, not a retry or a dispatch, and
+   * is never awaited. A throw or a rejection goes to `onError`.
+   */
+  readonly onUndispatched?: (press: LiveTypedUndispatched) => void | Promise<void>;
+  /** Validates and binds `windowsOrigin`, `windowsTabGrant` and `mailSelection` for a turn that will be saved. A string closes the socket (1008). */
+  readonly bindContext?: (context: LiveTypedContext) => string | undefined;
+  /** Mode `answered`: the typed text becomes one Jarvis turn, whose answer is stored and then spoken into the same live session. */
+  readonly answered?: LiveTypedLiveSide & {
+    /**
+     * The existing Jarvis turn for one saved message (`createLiveTypedAnswer` over `broker.askJarvis`). Called once per saved turn;
+     * `onDispatched` is called when the turn leaves the ask lane and starts. `hold` stores the answer (T13) and hands it to the live
+     * session: a `run` that has an answer calls it INSIDE the ask lane, before the lane is released (T15). One that never calls it
+     * still gets the answer stored, after the lane.
+     */
+    readonly run: (request: LiveTypedAnswerRequest, onDispatched: () => void, hold: LiveTypedAnswerHold) => Promise<LiveTypedAnswer>;
+    /**
+     * Writes the answer to the conversation (T13). A rejection means it is not confirmed stored, and then it is not voiced either, and
+     * the call's client is told once that no reply can be confirmed (`ambiguous`, T15). `{ existing: true }` is the one stored reply
+     * already in History: recorded as stored, with nothing voiced and no frame.
+     */
+    readonly store: (reply: LiveTypedStoredReply) => Promise<LiveTypedStoreResult>;
+    /** `broker.appendSpoken`. Never "heard" (W13). */
+    readonly speak: (content: string, eventId: string) => LiveContextOutcome;
+  };
+  readonly onError?: (error: unknown) => void;
+}
+
+export interface LiveTypedInput {
+  /** One `jarvis.voice.input_text` frame from the authenticated Voice socket. Always answered with a receipt or a close, except a duplicate of a turn still being saved. */
+  receive(frame: Readonly<Record<string, unknown>>): void;
+  /** The broker's lifecycle: a ready epoch says `ready` again; Foundry's answers to a spoken append, a recovery and an end are recorded. */
+  lifecycle(event: LiveLifecycleEvent): void;
+  /** The Voice socket closed: no further frame is sent. Saves still in flight finish without a receipt. */
+  closeSocket(): void;
+  savedTurns(): readonly LiveTypedSavedTurn[];
+  snapshot(): LiveTypedSnapshot;
+}
+
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u;
+// The stored message id of the press being corrected: the relay's own rule for `joins`, digits only and no leading zero.
+const JOINS_PATTERN = /^[1-9]\d{0,18}$/u;
+// One context piece as sent, object keys sorted, so the same piece compares equal however its keys were ordered (T20).
+const piece = (value: unknown): string =>
+  JSON.stringify(value, (_key, inner: unknown) =>
+    inner !== null && typeof inner === 'object' && !Array.isArray(inner)
+      ? Object.fromEntries(Object.entries(inner).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)))
+      : inner);
+// A retry naming another Windows origin or Mail selection than the first send is not that press (T20); one naming neither is.
+const retryChangesContext = (frame: Readonly<Record<string, unknown>>, known: { readonly origin?: string; readonly mail?: string }): boolean => {
+  if (frame.windowsOrigin !== undefined && piece(frame.windowsOrigin) !== known.origin) return true;
+  if (frame.mailSelection === null) return known.mail !== undefined;
+  return frame.mailSelection !== undefined && piece(frame.mailSelection) !== known.mail;
+};
+const KEYS: Readonly<Record<LiveTypedScope, ReadonlySet<string>>> = {
+  windows: new Set(['type', 'clientMessageId', 'text', 'microphoneSuspended', 'windowsOrigin', 'windowsTabGrant', 'mailSelection']),
+  // The iPhone has no Windows origin, tab grant or Mail selection to bind, so any of them is an invalid frame.
+  iphone: new Set(['type', 'clientMessageId', 'text', 'microphoneSuspended']),
+};
+
+interface Turn {
+  readonly clientMessageId: string;
+  readonly rawId: string;
+  readonly hash: string;
+  readonly text: string;
+  /** The press this one corrects, as first sent (T17). A retry that names a different one is a conflict; one that names none is the same press. */
+  readonly joins?: string;
+  /** The Windows origin and Mail selection the first send named, canonical: a retry that names another is a conflict (T20). */
+  readonly origin?: string;
+  readonly mail?: string;
+  /** The live epoch and grant the turn was accepted under: a Send with neither is `not_ready`, so a turn always has both. */
+  readonly epoch: number;
+  readonly grantId: string;
+  state: 'saving' | 'saved' | 'failed';
+  messageId?: string;
+  save?: 'new' | 'existing';
+  /** Set once the answer's write has started, whether the ask lane's hold or the fallback after it began it (T15). */
+  storing?: true;
+  receipt: 'pending' | 'sent' | 'withheld';
+  reply: LiveTypedReplyState;
+  replyMessageId?: string;
+  replySave?: 'new' | 'existing';
+  handoff: LiveTypedHandoffState;
+  why?: LiveTypedNotDelivered;
+  noReplyFrame: 'none' | 'sent' | 'withheld';
+  noReplyReason?: 'timeout' | 'ambiguous';
+  eventId?: string;
+}
+
+export function createLiveTypedInput(options: LiveTypedInputOptions): LiveTypedInput {
+  const answered = options.answered;
+  const bounds: LiveTypedBounds = { ...PROPOSED_LIVE_TYPED_BOUNDS, ...answered?.bounds };
+  const turns = new Map<string, Turn>();
+  const byEvent = new Map<string, Turn>();
+  // The owner message ids a Jarvis turn has been started for: a second save that returns one of them never starts another.
+  const ran = new Set<string>();
+  // The owner message ids already named as never dispatched (T19): a second save that returns one never names it again.
+  const unrun = new Set<string>();
+  // `joins` is allowed only when the host's store takes it (T17).
+  const allowedKeys = new Set(KEYS[options.scope]);
+  if (options.acceptsJoins === true) allowedKeys.add('joins');
+  let socketOpen = true;
+  let readySent = 0;
+  let unreceipted = 0;
+  // The newest epoch and grant a `ready` named: a refusal with no live epoch is still scoped to the call it belongs to.
+  let lastEpoch: number | undefined;
+  let lastGrant: string | undefined;
+
+  const send = (frame: Record<string, unknown>, epoch: number | undefined, grantId: string | undefined) => {
+    if (!socketOpen) return;
+    try {
+      options.send(frame, { jarvisSessionId: options.jarvisSessionId, epoch, grantId });
+    } catch (error) {
+      options.onError?.(error);
+    }
+  };
+
+  const reject = (rawId: string, reason: LiveTypedRejection) =>
+    send(
+      { type: 'jarvis.voice.input_text.receipt', clientMessageId: rawId, status: 'rejected', reason },
+      answered?.epoch() ?? lastEpoch,
+      answered?.grantId() ?? lastGrant,
+    );
+
+  const closeSession = (code: 1008 | 1011, reason: string) => {
+    if (!socketOpen) return;
+    socketOpen = false;
+    options.close(code, reason);
+  };
+
+  const notDelivered = (turn: Turn, why: LiveTypedNotDelivered) => {
+    turn.handoff = 'not_delivered';
+    turn.why = why;
+  };
+
+  // Hands one STORED answer to the live session it was asked in, once, and only to that session: live or degraded, the epoch and the
+  // grant the turn was accepted under. Whatever the outcome, it is not retried and not replayed: the answer is in the conversation.
+  const deliver = (turn: Turn, text: string) => {
+    if (!answered) return;
+    const epoch = answered.epoch();
+    if (epoch === undefined) return notDelivered(turn, 'not_live');
+    if (answered.grantId() !== turn.grantId) return notDelivered(turn, 'grant_changed');
+    if (epoch !== turn.epoch) return notDelivered(turn, 'session_changed');
+    if (text.length > bounds.maxSpokenChars) return notDelivered(turn, 'too_long');
+    const eventId = answered.newEventId();
+    let outcome: LiveContextOutcome;
+    try {
+      outcome = answered.speak(text, eventId);
+    } catch (error) {
+      options.onError?.(error);
+      return notDelivered(turn, 'unavailable');
+    }
+    if (outcome !== 'sent' && outcome !== 'queued') return notDelivered(turn, 'unavailable');
+    turn.eventId = eventId;
+    byEvent.set(eventId, turn);
+    turn.handoff = outcome;
+  };
+
+  // The one frame a Live typed turn can owe for "no reply" (T5): after the accepted receipt, on an open socket. A turn reaches it once: a
+  // timeout has no answer to store, and a turn stores its answer once. `timeout` is a real timeout of the Jarvis turn. `ambiguous` is an
+  // answer whose write was rejected: it says no reply can be confirmed, not that the row is absent or that anything failed. A frame that
+  // cannot go (the socket gone, no receipt yet) is withheld, never sent late.
+  const unavailable = (turn: Turn, reason: 'timeout' | 'ambiguous') => {
+    if (!socketOpen || turn.receipt !== 'sent') {
+      turn.noReplyFrame = 'withheld';
+      return;
+    }
+    turn.noReplyFrame = 'sent';
+    turn.noReplyReason = reason;
+    send({ type: 'jarvis.voice.reply.unavailable', messageId: turn.messageId, reason }, turn.epoch, turn.grantId);
+  };
+
+  // The host's `send` checks the grant and not the epoch, so the call the turn was accepted in is checked here, against the live one.
+  const sameCall = (turn: Turn): boolean => !!answered && answered.epoch() === turn.epoch && answered.grantId() === turn.grantId;
+
+  // The answer goes into the conversation before it is voiced, so Chat has whatever Dan hears, and a failed store voices nothing. It
+  // never rejects: a failure is recorded on the turn, so it can sit inside the ask lane as the lane's hold without breaking it (T15).
+  const store = async (turn: Turn, text: string): Promise<void> => {
+    if (!answered) return;
+    turn.storing = true;
+    let pending: Promise<LiveTypedStoreResult>;
+    try {
+      pending = answered.store({
+        answerKey: `typed-answer:${turn.messageId as string}`,
+        clientMessageId: turn.clientMessageId,
+        messageId: turn.messageId as string,
+        ...(turn.joins !== undefined ? { joins: turn.joins } : {}),
+        text,
+        jarvisSessionId: options.jarvisSessionId,
+        epoch: turn.epoch,
+        grantId: turn.grantId,
+      });
+    } catch (error) {
+      pending = Promise.reject(error);
+    }
+    await pending.then(
+      result => {
+        turn.reply = 'stored';
+        turn.replyMessageId = result.messageId;
+        // The one reply this press already has: it is in History, so it is neither written nor spoken again, and it is not a failure.
+        turn.replySave = result.existing === true ? 'existing' : 'new';
+        if (result.existing !== true) deliver(turn, text);
+      },
+      (error: unknown) => {
+        turn.reply = 'store_failed';
+        // Only the call the turn was accepted in is told. Whatever the cause, the write is unconfirmed, so nothing is said about it.
+        if (sameCall(turn)) unavailable(turn, 'ambiguous');
+        else turn.noReplyFrame = 'withheld';
+        options.onError?.(error);
+      },
+    ).catch((error: unknown) => options.onError?.(error));
+  };
+
+  // The existing Jarvis turn for one saved message, started once: `persisted` runs once per accepted id, and a duplicate Send meets the
+  // known-id check in `receive` before it gets here. The answer is stored by the `hold` the turn is given, inside the ask lane.
+  const answer = (turn: Turn) => {
+    if (!answered) return;
+    turn.reply = 'asked';
+    ran.add(turn.messageId as string);
+    let pending: Promise<LiveTypedAnswer>;
+    try {
+      pending = answered.run({
+        clientMessageId: turn.clientMessageId,
+        messageId: turn.messageId as string,
+        text: turn.text,
+        jarvisSessionId: options.jarvisSessionId,
+        epoch: turn.epoch,
+        grantId: turn.grantId,
+      }, () => {
+        if (turn.reply === 'asked') turn.reply = 'running';
+      }, text => store(turn, text));
+    } catch (error) {
+      pending = Promise.reject(error);
+    }
+    pending.then(
+      result => {
+        // A `run` that did not call the hold still gets its answer stored, here and after the lane.
+        if (result.status === 'text' && result.text.trim()) return turn.storing ? undefined : store(turn, result.text);
+        if (result.status === 'timeout') {
+          turn.reply = 'no_reply';
+          return unavailable(turn, 'timeout');
+        }
+        turn.reply = result.status === 'text' ? 'silent' : result.status;
+      },
+      (error: unknown) => {
+        turn.reply = 'failed';
+        options.onError?.(error);
+      },
+    );
+  };
+
+  const saved = (): Turn[] => [...turns.values()].filter(turn => turn.state === 'saved');
+
+  // Names a press that was saved after the call ended and so was never handed to a Jarvis turn (T19). Synchronous and never awaited: the
+  // host's callback cannot delay the save's continuation, and a failure of it is reported and changes nothing here.
+  const reportUndispatched = (turn: Turn, messageId: string) => {
+    if (!options.onUndispatched || unrun.has(messageId)) return;
+    unrun.add(messageId);
+    try {
+      void Promise.resolve(options.onUndispatched({
+        clientMessageId: turn.clientMessageId,
+        messageId,
+        ...(turn.joins !== undefined ? { joins: turn.joins } : {}),
+        jarvisSessionId: options.jarvisSessionId,
+        epoch: turn.epoch,
+        grantId: turn.grantId,
+      })).catch((error: unknown) => options.onError?.(error));
+    } catch (error) {
+      options.onError?.(error);
+    }
+  };
+
+  // The host's store took nothing (T18): the receipt is the refusal, stamped with the call the turn was accepted in, and the id is
+  // forgotten, so the same id without a join is an ordinary press. Nothing is asked, stored, spoken or named undispatched.
+  const refused = (turn: Turn, reason: 'conflict' | 'unavailable') => {
+    turns.delete(turn.clientMessageId);
+    send({ type: 'jarvis.voice.input_text.receipt', clientMessageId: turn.rawId, status: 'rejected', reason }, turn.epoch, turn.grantId);
+  };
+
+  const persisted = (turn: Turn, messageId: string, owned: boolean) => {
+    turn.state = 'saved';
+    turn.messageId = messageId;
+    // A save the host already held, or an owner message this input has already run a turn for, is acknowledged and never run again.
+    const existing = owned || ran.has(messageId);
+    turn.save = existing ? 'existing' : 'new';
+    if (!socketOpen) {
+      turn.receipt = 'withheld';
+      unreceipted += 1;
+      // Only the press's first writer can say nothing was dispatched, and only because the call ended before the turn was handed over.
+      if (!existing) reportUndispatched(turn, messageId);
+      return;
+    }
+    turn.receipt = 'sent';
+    send({ type: 'jarvis.voice.input_text.receipt', clientMessageId: turn.rawId, status: 'accepted', messageId }, turn.epoch, turn.grantId);
+    if (!existing) answer(turn);
+  };
+
+  const accept = (turn: Turn, context: LiveTypedContext) => {
+    turns.set(turn.clientMessageId, turn);
+    let pending: Promise<LiveTypedSave>;
+    try {
+      pending = options.persist({
+        clientMessageId: turn.clientMessageId,
+        text: turn.text,
+        context,
+        jarvisSessionId: options.jarvisSessionId,
+        epoch: turn.epoch,
+        ...(turn.joins !== undefined ? { joins: turn.joins } : {}),
+      });
+    } catch (error) {
+      pending = Promise.reject(error);
+    }
+    pending.then(
+      result => ('refused' in result ? refused(turn, result.refused) : persisted(turn, result.messageId, result.existing === true)),
+      (error: unknown) => {
+        turn.state = 'failed';
+        options.onError?.(error);
+        closeSession(1011, 'Voice turn could not be saved');
+      },
+    );
+  };
+
+  return {
+    receive(frame) {
+      if (!socketOpen) return;
+      const rawId = frame.clientMessageId;
+      if (typeof rawId !== 'string' || !UUID_PATTERN.test(rawId.toLowerCase())) return closeSession(1008, 'Invalid voice event');
+      const id = rawId.toLowerCase();
+      if (!answered) return reject(rawId, 'unavailable');
+
+      const known = turns.get(id);
+      const awaiting = known !== undefined && known.messageId === undefined;
+      const text = frame.text;
+      const named = frame.joins;
+      if (
+        typeof text !== 'string' || text.length > voiceInputTextMaxChars || /\p{Surrogate}/u.test(text) ||
+        !text.trim() || !Object.keys(frame).every(key => allowedKeys.has(key)) ||
+        (frame.microphoneSuspended !== undefined && typeof frame.microphoneSuspended !== 'boolean') ||
+        (named !== undefined && (typeof named !== 'string' || !JOINS_PATTERN.test(named)))
+      ) {
+        if (awaiting) return closeSession(1008, 'Invalid voice event');
+        return reject(rawId, 'invalid');
+      }
+      const joins = named as string | undefined;
+      const trimmed = text.trim();
+      const hash = createHash('sha256').update(trimmed).digest('hex');
+      if (known) {
+        // The same id must be the same press: other words, other context, or a join the first send did not name is a conflict. A retry
+        // that names no join or context asserts nothing about one and is the same press (T17, T20).
+        if (known.hash !== hash || retryChangesContext(frame, known) || (joins !== undefined && known.joins !== joins)) {
+          // A rejection under an id whose save is still pending could be taken for that save's receipt: the outcome is left unknown.
+          if (awaiting) return closeSession(1008, 'Invalid voice event');
+          return reject(rawId, 'conflict');
+        }
+        // A duplicate of a turn still being saved is dropped: the original receipt follows. A saved one is acknowledged again,
+        // and never saves, answers or speaks a second time.
+        if (known.messageId !== undefined && known.receipt === 'sent') {
+          send(
+            { type: 'jarvis.voice.input_text.receipt', clientMessageId: rawId, status: 'accepted', messageId: known.messageId },
+            known.epoch,
+            known.grantId,
+          );
+        }
+        return;
+      }
+      if (options.scope === 'iphone' && options.surface?.() === false) return reject(rawId, 'unavailable');
+      // Live, degraded and bound to a grant: a Send with no call to answer into is `not_ready`, not a saved turn nobody can speak.
+      const epoch = answered.epoch();
+      const grantId = answered.grantId();
+      if (epoch === undefined || grantId === undefined) return reject(rawId, 'not_ready');
+      if (options.busy?.({ captureSuspended: frame.microphoneSuspended === true })) return reject(rawId, 'busy');
+      if (turns.size >= bounds.maxTurns) return reject(rawId, 'unavailable');
+      const context: LiveTypedContext = {
+        ...(frame.windowsOrigin !== undefined ? { windowsOrigin: frame.windowsOrigin as Readonly<Record<string, unknown>> } : {}),
+        ...(frame.windowsTabGrant !== undefined ? { windowsTabGrant: frame.windowsTabGrant as string } : {}),
+        ...(frame.mailSelection !== undefined ? { mailSelection: frame.mailSelection } : {}),
+      };
+      if (Object.keys(context).length > 0) {
+        const refusal = options.bindContext?.(context);
+        if (refusal !== undefined) return closeSession(1008, refusal);
+      }
+      accept({
+        clientMessageId: id,
+        rawId,
+        hash,
+        text: trimmed,
+        ...(joins !== undefined ? { joins } : {}),
+        ...(frame.windowsOrigin !== undefined ? { origin: piece(frame.windowsOrigin) } : {}),
+        ...(frame.mailSelection !== undefined && frame.mailSelection !== null ? { mail: piece(frame.mailSelection) } : {}),
+        epoch,
+        grantId,
+        state: 'saving',
+        receipt: 'pending',
+        reply: 'none',
+        handoff: 'none',
+        noReplyFrame: 'none',
+      }, context);
+    },
+
+    lifecycle(event) {
+      if (!answered) return;
+      if (event.kind === 'ready') {
+        lastEpoch = event.epoch;
+        lastGrant = answered.grantId();
+        if (!socketOpen) return;
+        readySent += 1;
+        send({
+          type: 'jarvis.voice.input_text.ready',
+          maxChars: voiceInputTextMaxChars,
+          interruptResponse: false,
+          ...(options.acceptsMicrophoneSuspended ? { acceptsMicrophoneSuspended: true } : {}),
+        }, event.epoch, lastGrant);
+        return;
+      }
+      if (event.kind === 'context') {
+        const turn = byEvent.get(event.eventId);
+        if (!turn || event.channel !== 'spoken' || turn.epoch !== event.epoch || turn.eventId !== event.eventId) return;
+        turn.handoff = event.status === 'acknowledged' ? 'acknowledged' : 'refused';
+        return;
+      }
+      if (event.kind !== 'recovered' && event.kind !== 'ended') return;
+      // One typed input is fed the lifecycle of the one transport its grant belongs to (T9): the epoch alone does not name a call.
+      for (const turn of turns.values()) {
+        if (turn.epoch !== event.epoch || turn.handoff !== 'queued') continue;
+        if (event.kind === 'recovered') {
+          // The broker flushes its wait queue right after this event; a flush that fails again is not told apart, so it stays `sent`.
+          turn.handoff = 'sent';
+        } else {
+          // The broker clears its wait queue at the end without writing it: this one is known not to have reached Live.
+          notDelivered(turn, 'session_ended');
+        }
+      }
+    },
+
+    closeSocket() {
+      socketOpen = false;
+    },
+
+    savedTurns() {
+      return saved().map(turn => ({ clientMessageId: turn.clientMessageId, messageId: turn.messageId as string, text: turn.text }));
+    },
+
+    snapshot() {
+      return {
+        mode: answered ? 'answered' : 'unsupported',
+        readySent,
+        turns: [...turns.values()].map(turn => ({
+          clientMessageId: turn.clientMessageId,
+          state: turn.state,
+          ...(turn.messageId !== undefined ? { messageId: turn.messageId } : {}),
+          ...(turn.save ? { save: turn.save } : {}),
+          receipt: turn.receipt,
+          epoch: turn.epoch,
+          grantId: turn.grantId,
+          reply: turn.reply,
+          ...(turn.replyMessageId !== undefined ? { replyMessageId: turn.replyMessageId } : {}),
+          ...(turn.replySave ? { replySave: turn.replySave } : {}),
+          handoff: turn.handoff,
+          ...(turn.why ? { why: turn.why } : {}),
+          speech: turn.handoff === 'queued' || turn.handoff === 'sent' || turn.handoff === 'acknowledged' ? 'unknown' as const : 'none' as const,
+          noReplyFrame: turn.noReplyFrame,
+          ...(turn.noReplyReason ? { noReplyReason: turn.noReplyReason } : {}),
+        })),
+        unreceipted,
+      };
+    },
+  };
+}
+
+/**
+ * The host's side of the existing Jarvis turn for one saved typed message (T11): `ask_jarvis` with `typed: true`, run on the
+ * transport's one ask lane (`broker.askJarvis`), so it queues behind running work and never aborts or replaces it. Text only: an
+ * answer that is a visual, or that did not succeed, is never spoken, and a canned failure copy is not an answer. `onDispatched` is
+ * the moment the turn leaves the lane's wait. `signal` and `isCurrent` are the host's own view of the identity the turn runs under
+ * (for example the grant's lifetime). Called once per saved turn by the module above.
+ */
+export function createLiveTypedAnswer(options: {
+  readonly askJarvis: (run: VoiceToolRun, hold?: LiveAnswerHold) => Promise<VoiceToolSettlement>;
+  readonly signal: AbortSignal;
+  readonly isCurrent: () => boolean;
+}): (request: LiveTypedAnswerRequest, onDispatched: () => void, keep?: LiveTypedAnswerHold) => Promise<LiveTypedAnswer> {
+  const answerOf = (settlement: VoiceToolSettlement): LiveTypedAnswer => {
+    // The same reading the broker reports to the device (`work.finished`), so the reply and the outcome cannot disagree. Only a real
+    // timeout is "no reply" (reply.unavailable): the answer text of a failed turn is the canned copy, never a reply.
+    const end = lookupEnd(settlement);
+    if (end !== 'answered') return { status: end };
+    if (settlement.kind !== 'output' || settlement.visualAnswer) return { status: 'silent' };
+    const { answer } = settlement.output;
+    return typeof answer === 'string' && answer.trim() ? { status: 'text', text: answer } : { status: 'silent' };
+  };
+  return async (request, onDispatched, keep) => {
+    const settlement = await options.askJarvis({
+      request: {
+        tool: VOICE_TOOL_ASK_JARVIS,
+        callId: `typed_${request.messageId}`,
+        turnId: request.clientMessageId,
+        text: request.text,
+        messageId: request.messageId,
+        sessionId: request.jarvisSessionId,
+        carPlay: false,
+        typed: true,
+      },
+      signal: options.signal,
+      isCurrent: options.isCurrent,
+      dispatched: onDispatched,
+    }, keep && (async held => {
+      // The lane runs this after the answer and before it frees the lane, so a spoken follow-up behind this turn sees the stored answer.
+      const answer = answerOf(held);
+      if (answer.status === 'text' && answer.text.trim()) await keep(answer.text);
+    }));
+    return answerOf(settlement);
+  };
+}
+
+/**
+ * The `answered` side of `createLiveTypedInput`, wired to one grant's `LiveTransport` and nothing else: the phase, the epoch and the
+ * grant are read from the transport's own snapshot at the time of each check, so a replaced or ended call never receives a turn that
+ * was accepted for another. The transport is read through `transport()` so the host can drop it on a replacing connect or a revoke.
+ */
+export function answeredFromTransport(options: {
+  readonly transport: () => LiveTransport | undefined;
+  readonly signal: AbortSignal;
+  readonly isCurrent: () => boolean;
+  readonly newEventId: () => string;
+  readonly store: (reply: LiveTypedStoredReply) => Promise<LiveTypedStoreResult>;
+  readonly bounds?: Partial<LiveTypedBounds>;
+}): NonNullable<LiveTypedInputOptions['answered']> {
+  const snapshot = () => {
+    const live = options.transport();
+    const view = live?.snapshot();
+    return live && view && !view.revoked && (view.phase === 'live' || view.phase === 'degraded') ? { live, view } : undefined;
+  };
+  const ask = createLiveTypedAnswer({
+    askJarvis: (run, hold) => {
+      const live = options.transport();
+      return live ? live.askJarvis(run, hold) : Promise.resolve({ kind: 'abandoned' as const });
+    },
+    signal: options.signal,
+    isCurrent: options.isCurrent,
+  });
+  return {
+    epoch: () => snapshot()?.view.epoch,
+    grantId: () => snapshot()?.view.grantId,
+    newEventId: options.newEventId,
+    ...(options.bounds ? { bounds: options.bounds } : {}),
+    run: (request, onDispatched, hold) => {
+      // The turn is asked in the call it was accepted for, and only there.
+      const current = snapshot();
+      if (!current || current.view.grantId !== request.grantId || current.view.epoch !== request.epoch) {
+        return Promise.resolve({ status: 'abandoned' as const });
+      }
+      return ask(request, onDispatched, hold);
+    },
+    store: options.store,
+    speak: (content, eventId) => options.transport()?.appendSpoken(content, eventId) ?? 'unavailable',
+  };
+}

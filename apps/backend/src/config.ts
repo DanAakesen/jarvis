@@ -18,6 +18,8 @@ export interface BackendConfig {
   foundryVoiceDeploymentName?: string;
   voiceTranscriptionModel?: string;
   microsoftDecisionDeploymentName?: string;
+  /** The opt-in GPT-Live trial (`JARVIS_LIVE_TRIAL_DEPLOYMENT` and `JARVIS_LIVE_TRIAL_BACKEND_DEPLOYMENT`, both or neither). Absent: no `/voice/live` route. */
+  liveTrial?: { deployment: string; backendDeployment: string };
   foundryEndpoints?: {
     admin: string;
     runtime: string;
@@ -175,6 +177,20 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): BackendConfig 
   if (microsoftDecisionDeploymentName !== undefined &&
       !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/u.test(microsoftDecisionDeploymentName)) {
     throw new ConfigurationError('JARVIS_DECISION_DEPLOYMENT_NAME must be a valid deployment name');
+  }
+  // The opt-in GPT-Live trial: both deployments or neither, never the production Realtime deployment, and only with a project to reach.
+  const liveTrialDeployment = env.JARVIS_LIVE_TRIAL_DEPLOYMENT?.trim() || undefined;
+  const liveTrialBackendDeployment = env.JARVIS_LIVE_TRIAL_BACKEND_DEPLOYMENT?.trim() || undefined;
+  if ((liveTrialDeployment === undefined) !== (liveTrialBackendDeployment === undefined)) {
+    throw new ConfigurationError('JARVIS_LIVE_TRIAL_DEPLOYMENT and JARVIS_LIVE_TRIAL_BACKEND_DEPLOYMENT must be configured together');
+  }
+  for (const [name, value] of [['JARVIS_LIVE_TRIAL_DEPLOYMENT', liveTrialDeployment], ['JARVIS_LIVE_TRIAL_BACKEND_DEPLOYMENT', liveTrialBackendDeployment]] as const) {
+    if (value !== undefined && (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/u.test(value) || value === GPT_REALTIME_DEPLOYMENT)) {
+      throw new ConfigurationError(`${name} must be a valid deployment name other than ${GPT_REALTIME_DEPLOYMENT}`);
+    }
+  }
+  if (liveTrialDeployment !== undefined && foundryProjectEndpoint === undefined) {
+    throw new ConfigurationError('FOUNDRY_PROJECT_ENDPOINT is required when the Live trial deployments are configured');
   }
   const copilotAgentName = env.FOUNDRY_COPILOT_AGENT_NAME || undefined;
   const copilotVersion = env.FOUNDRY_COPILOT_AGENT_VERSION || undefined;
@@ -376,6 +392,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): BackendConfig 
     ...(foundryVoiceDeploymentName === undefined ? {} : { foundryVoiceDeploymentName }),
     ...(voiceTranscriptionModel === undefined ? {} : { voiceTranscriptionModel }),
     ...(microsoftDecisionDeploymentName === undefined ? {} : { microsoftDecisionDeploymentName }),
+    ...(liveTrialDeployment === undefined || liveTrialBackendDeployment === undefined ? {} : {
+      liveTrial: { deployment: liveTrialDeployment, backendDeployment: liveTrialBackendDeployment },
+    }),
     ...(foundryAdminEndpoint === undefined || foundryRuntimeEndpoint === undefined ? {} : {
       foundryEndpoints: { admin: foundryAdminEndpoint, runtime: foundryRuntimeEndpoint },
     }),

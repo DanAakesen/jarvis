@@ -60,6 +60,7 @@ import {
   createVoiceRelayModule,
 } from './voice/relay.js';
 import { createVoiceFrameCaptioner } from './voice/iphone-vision.js';
+import { createLiveTrialModule, createLiveTrialPorts } from './voice/live-entry-trial.js';
 import {
   createFoundryMaiTranscriptionConnector,
   createFoundryRealtimeConnector,
@@ -1700,6 +1701,13 @@ try {
       }),
       ...(settingsStore ? { ownerContext: async () => buildMailReplyStyleContext(await readSettings(settingsStore)) } : {}),
     } : undefined));
+  // Trial only: the Live 1.2 call route exists only when the trial deployments are configured. Realtime's `/voice` is unaffected.
+  if (config.liveTrial && credential && config.foundryProjectEndpoint) {
+    modules.push(createLiveTrialModule({
+      trial: config.liveTrial,
+      ports: createLiveTrialPorts({ projectEndpoint: config.foundryProjectEndpoint, credential }),
+    }));
+  }
   const budgetAlertStore = alertActivityStore;
   const azureUsageStore = database ? createAzureUsageStore(database.pool, config.auth.ownerObjectId) : undefined;
   const onUsageStorageError = () => logger.warn({

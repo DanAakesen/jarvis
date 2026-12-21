@@ -9,6 +9,7 @@ import {
   buildRealtimeSessionUpdate,
   buildRealtimeTools,
   buildSpokenAnnouncementEvent,
+  completedFunctionCallEntry,
   endLateVoiceSession,
   extractCompletedFunctionCalls,
   extractCompletedResponseFunctionCalls,
@@ -488,6 +489,116 @@ describe('GA GPT-Realtime 2.1 protocol boundaries', () => {
         ],
       },
     }).calls).toEqual([]);
+  });
+
+  it('keeps a completed call by its id when its arguments are malformed, and answers nothing for events that are not a call', () => {
+    // An un-wrapped function_call item, as a GPT-Live adapter would hand over from inside a response.event envelope.
+    const item = { type: 'function_call', status: 'completed', id: 'item_1', call_id: 'call_live_1', name: VOICE_TOOL_ASK_JARVIS };
+    expect(completedFunctionCallEntry({ ...item, arguments: '{"request":"Agenda"}' }, 'resp_live_1')).toEqual({
+      callId: 'call_live_1',
+      name: VOICE_TOOL_ASK_JARVIS,
+      itemId: 'item_1',
+      responseId: 'resp_live_1',
+      requestText: 'Agenda',
+      rawArguments: '{"request":"Agenda"}',
+      valid: true,
+    });
+    expect(completedFunctionCallEntry({ ...item, arguments: '{"location":"Seattle"}' })).toEqual({
+      callId: 'call_live_1',
+      name: VOICE_TOOL_ASK_JARVIS,
+      itemId: 'item_1',
+      valid: false,
+    });
+    expect(completedFunctionCallEntry({ ...item, name: 'get_weather', arguments: '{"location":"Seattle"}' })).toMatchObject({
+      callId: 'call_live_1',
+      name: 'get_weather',
+      valid: false,
+    });
+
+    const notACall = [
+      { type: 'function_call', status: 'in_progress', call_id: 'call_live_2', name: VOICE_TOOL_ASK_JARVIS, arguments: '{"request":"Agenda"}' },
+      { type: 'function_call', status: 'completed', name: VOICE_TOOL_ASK_JARVIS, arguments: '{"request":"Agenda"}' },
+      { type: 'message', status: 'completed', role: 'assistant' },
+    ];
+    for (const event of notACall) expect(completedFunctionCallEntry(event)).toBeUndefined();
+  });
+
+  // The JSON examples Microsoft Learn published on 2026-12-16 for Azure GPT-Live delegation (how-to/gpt-live-delegation and
+  // gpt-live-reference). They are documentation, not captured sessions, so they prove nothing about order, timing or latency.
+  const liveEnvelope = (name: string, args: string): Record<string, unknown> => ({
+    type: 'response.event',
+    delegation_id: 'item_delegation_456',
+    event: {
+      type: 'response.output_item.done',
+      item: { type: 'function_call', call_id: 'call_123', name, arguments: args },
+    },
+  });
+
+  const clientDelegationCreated = {
+    type: 'session.delegation.created',
+    event_id: 'event_delegation',
+    offset_ms: 1000,
+    delegation: { id: 'item_delegation_123', type: 'delegation', target: 'client' },
+  };
+
+  it.each([
+    ['client delegation.created', clientDelegationCreated],
+    ['responses delegation.created', {
+      type: 'session.delegation.created',
+      event_id: 'event_delegation',
+      offset_ms: 1000,
+      delegation: { id: 'item_delegation_456', type: 'delegation', target: 'responses', response_id: 'resp_123' },
+    }],
+    ['input transcript fragment', { type: 'session.input_transcript.delta', delta: 'Hello', start_ms: 600, end_ms: 800 }],
+    ['response.event text delta', {
+      type: 'response.event',
+      event_id: 'event_response_1',
+      delegation_id: 'item_delegation_456',
+      event: { type: 'response.output_text.delta', item_id: 'msg_123', delta: 'The forecast is' },
+    }],
+    ['response.event function_call that is not unwrapped', liveEnvelope(VOICE_TOOL_ASK_JARVIS, '{"request":"x"}')],
+    ['unwrapped output_item.done that is not a completed response', (liveEnvelope(VOICE_TOOL_ASK_JARVIS, '{"request":"x"}').event) as Record<string, unknown>],
+  ])('never takes an action from the GPT-Live %s', (_label, event) => {
+    expect(extractCompletedResponseFunctionCalls(event).calls).toEqual([]);
+    expect(completedFunctionCallEntry(event)).toBeUndefined();
+  });
+
+  it('reads a bare client delegation as no call under any id it carries, so it can never dispatch or be answered with a function_call_output', () => {
+    const { delegation } = clientDelegationCreated;
+    expect(completedFunctionCallEntry(delegation, 'resp_123')).toBeUndefined();
+    // Even a delegation item that is given its own id as a call id is not a function call.
+    expect(completedFunctionCallEntry({ ...delegation, status: 'completed', call_id: delegation.id, name: VOICE_TOOL_ASK_JARVIS })).toBeUndefined();
+    expect(extractCompletedResponseFunctionCalls({
+      type: 'response.done',
+      response: { id: 'resp_123', status: 'completed', output: [delegation] },
+    }).calls).toEqual([]);
+    expect(extractCompletedFunctionCalls(clientDelegationCreated)).toEqual([]);
+    expect(extractCompletedFunctionCalls({ type: 'response.output_item.done', item: delegation })).toEqual([]);
+  });
+
+  it('reads the unwrapped GPT-Live function_call of every Jarvis tool through the production parser, with no field for the outer delegation id', () => {
+    const tools = buildRealtimeTools({ windowsControlAvailable: true, uiNavigationAvailable: true });
+    expect(tools).toHaveLength(3);
+    for (const tool of tools) {
+      const name = String(tool.name);
+      const item = (liveEnvelope(name, '{"request":"stop the scrolling"}').event as { item: unknown }).item;
+      const entry = completedFunctionCallEntry(item, 'resp_123');
+      expect(entry).toEqual({
+        callId: 'call_123',
+        name,
+        responseId: 'resp_123',
+        requestText: 'stop the scrolling',
+        rawArguments: '{"request":"stop the scrolling"}',
+        valid: true,
+      });
+      expect(JSON.stringify(entry)).not.toContain('item_delegation_456');
+    }
+  });
+
+  it('keeps a GPT-Live call with foreign arguments by its id for a correlated refusal, where the test-only reader drops it', () => {
+    const item = (liveEnvelope('get_weather', '{"location":"Seattle"}').event as { item: unknown }).item;
+    expect(completedFunctionCallEntry(item)).toEqual({ callId: 'call_123', name: 'get_weather', valid: false });
+    expect(extractCompletedFunctionCalls({ type: 'response.output_item.done', item })).toEqual([]);
   });
 
   it('tracks token usage with GA modality breakdown and deduplicates repeated response IDs', () => {

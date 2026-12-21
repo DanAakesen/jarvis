@@ -141,6 +141,24 @@ describe('classifyResultStatus for Voice results', () => {
   });
 });
 
+describe('classifyResultStatus for Live results', () => {
+  it('never counts a refused handshake, an idle stop or an unconfirmed close as done', () => {
+    // `jarvis.live.refused` and `jarvis.live.control.result` carry these on the wire.
+    expect(classifyResultStatus('denied')).toBe('not_done');
+    expect(classifyResultStatus('fallback')).toBe('not_done');
+    expect(classifyResultStatus('nothing_running')).toBe('unchanged');
+    expect(classifyResultStatus('closing')).toBe('requested_or_queued');
+    expect(classifyResultStatus('applied')).toBe('done_with_proof');
+    expect(classifyResultStatus('rejected')).toBe('not_done');
+  });
+
+  it('leaves the host-to-adapter owner-words tags unclassified, so they can never read as a tool status', () => {
+    // They are a `kind`, not a `status`; a tag that classified as success would let a transport state pass for an outcome.
+    expect(classifyResultStatus('final')).toBeUndefined();
+    expect(classifyResultStatus('uncorrelated')).toBeUndefined();
+  });
+});
+
 describe('boundedConfirmation', () => {
   it('never splits a surrogate pair or an emoji sequence when it shortens', () => {
     const family = '👨‍👩‍👧';

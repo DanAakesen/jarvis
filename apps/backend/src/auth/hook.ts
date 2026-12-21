@@ -54,7 +54,7 @@ declare module 'fastify' {
 }
 
 const VOICE_AUTH_PREFIX = 'jarvis.auth.';
-const VOICE_ROUTES = new Set(['/voice']);
+const VOICE_ROUTES = new Set(['/voice', '/voice/live']);
 
 function voiceWebsocketToken(request: FastifyRequest): string | undefined {
   if (request.method !== 'GET' || !VOICE_ROUTES.has(request.routeOptions.url ?? '') ||

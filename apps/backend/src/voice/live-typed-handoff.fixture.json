@@ -1,0 +1,934 @@
+{
+  "contract": "jarvis.voice.input_text handoff for a Foundry Live call, synthetic, offline, v2 (a proposal for the iPhone and Windows clients; nothing here is deployed, live or captured). v2 removes the context-only mode: an explicit Send is one saved message, one existing Jarvis turn and, when it has text, one stored answer that is also written to the SAME live session. Every frame is the existing contract (docs/ios/integration-contract.md, @jarvis/contracts) plus the one optional boolean microphoneSuspended and ready's acceptsMicrophoneSuspended of 28fea0668: no other payload key, and no new reply.unavailable reason. The scope (jarvisSessionId, epoch, grantId) of a frame is the host's stamp and is never on the wire: toClientEpochs and toClientGrants list what each frame is stamped with.",
+  "ids": {
+    "unknownMessageId": "5b0e7a11-3c2d-4f10-9a01-6d2c8b1e00ff",
+    "grantId": "grant-1"
+  },
+  "live": {
+    "confirmed": [
+      "Microsoft Learn documents no typed user turn to the live voice model. The text-in events are session.instructions.append, session.thinking.append (quiet context, no reply) and session.commentary.append (content to say aloud), each with plain-string content up to about 500 tokens and a delegation_id that is null or a client delegation.",
+      "A session.*.appended acknowledgement means accepted for injection. It does not say the model used it, spoke it, or that Dan heard it.",
+      "response.item.create and response.create belong to Responses delegation, not to a typed turn.",
+      "WebRTC audio is a media track and there is no output-audio-done event, so nothing says an answer was heard."
+    ],
+    "unknown": [
+      "Whether session.commentary.append with delegation_id null and no delegation open is voiced at once, queued, or ignored (T12).",
+      "Whether session.output_transcript.delta reaches the sideband and can show that the model spoke at all.",
+      "Whether a spoken commentary can be told apart from the model's own reply in the same session."
+    ],
+    "words": {
+      "saved": "The receipt: the host persisted Dan's message. Nothing more.",
+      "stored": "The Jarvis answer text is in the conversation, so Chat has it whatever Live does. It is written before it is voiced.",
+      "injected": "The host wrote the stored answer to the live session (queued while the sideband is down) and Foundry may have acknowledged it as accepted for injection. It is the handoff, never the speech.",
+      "heard": "No signal exists. The host reports speech as unknown once an append may have reached Live and as none otherwise. It never reports spoken or heard."
+    }
+  },
+  "vocabulary": {
+    "world": "One synthetic call per sequence: a host (the module under test) and a reference client, joined by a link that may drop. The steps run in order and every expect holds only for that step (a list is what the step added).",
+    "do": "A step's do is one op or a list of ops, run in order. host: ready {epoch, grantId?} | epoch_ended | receive {frame, invalid?}. client: type {text} | send {id, capture?} | receive {frames, synthetic: true} | reconcile {history: since_send, owner?} | confirm_not_saved. world: persist {result, stored?} | history {add} | busy {value} | link {state} | reconnect | lose_next_frame | answer {result} | ack {eventId, status}. persist stores the message the way the press API does (History names the press) unless stored is unbound, which is how a typed Voice message is stored today (no submission fields). history appends one literal History entry after the send; reconcile reads the entries since the send as the owner (owner-1 unless owner says otherwise) and the conversation conversation-1.",
+    "expect": "result (the last client op), clientSent (frames the client wrote), persisted (texts the host saved), toClient, toClientEpochs and toClientGrants (frames the host sent and the epoch and grant each is stamped with, null for none; a step that lists toClient and not toClientGrants says every frame is stamped with ids.grantId), delivered (what the client did with them), stored (answers written to the conversation), spoken (answers written to the live session), asked (Jarvis turns started), savedTurns, host (the module's snapshot, partial: reply, handoff, why, speech, receipt, noReplyFrame), draft (the client's view, partial). A step that saves a message lists the receipt frame in toClient, or says in host.turns that the receipt was withheld: a missing receipt is always explicit. A client frame handed in with client.receive is synthetic: the host never sent it, it is never in toClient, and the step says so.",
+    "speech": "host.turns[].speech is none only when the host knows it wrote nothing to Live (no append, refused, or not delivered) and unknown once an append may have reached it. An expectation with no speech key asserts nothing, and a client reads a missing or any other value as unknown: no value means spoken, played or heard.",
+    "scopes": "A step with scopes runs only for them. Everything else runs for the Windows and the iPhone host alike."
+  },
+  "assumptions": [
+    { "id": "T1", "text": "No client in this repository consumes jarvis.voice.input_text yet (checked: apps/windows, apps/ios, apps/web), so this is aligned to the contract text and its schemas, not to a client capture. The client in live-typed-client.testkit.ts is a reference for the rules, not for the screen." },
+    { "id": "T2", "text": "A Live WebRTC session shows the host no speech-started or speech-stopped event and has no documented server command that cuts model speech. The host therefore cannot tell that Dan is mid-sentence and cannot interrupt a reply, so ready says interruptResponse false." },
+    { "id": "T3", "text": "A typed message that cancels nothing is safe beside running work: assistant work never makes Send busy on Live (the relay refuses it only because a typed turn there starts a reply). Only the host's own busy port can say busy." },
+    { "id": "T4", "text": "ready is sent again when a new media epoch is ready, and a client treats a repeat as idempotent. With no media a typed frame is rejected not_ready and the draft stays with the client." },
+    { "id": "T5", "text": "jarvis.voice.reply.unavailable has only timeout and ambiguous, is once per accepted message and is the relay's own wire signal for a reply that never came. A Live typed turn sends it in two cases only, after the accepted receipt, socket open, once: timeout for a real timeout of its Jarvis turn, and ambiguous for an answer whose store was rejected, only while the call it was accepted in (socket, receipt, epoch and grant) still stands; ambiguous says no reply can be confirmed, not that the row is absent or that anything failed. Never when the turn has answer text that was stored (including an existing stored reply), and the relay must not send its own for a Live typed turn. Everything else (a failed, silent or stopped turn, a refused or undelivered append, a rejection that settles after the call ended or changed) has no frame: it is the host's outcome and Chat shows the stored answer when there is one. No reason is added. A client must not read silence as a delivery, and 'No reply received' is wrong when a stored answer exists." },
+    { "id": "T6", "text": "History settles an uncertain message only on the storage binding of the press API (337a36814), read by the same owner on the conversation the call confirmed: a message of kind voice whose submissionId is the client's own message id (a UUID, equal without regard to case) and that names a sourceTurnId. That is evidence of storage and nothing else: not a reply, not an injection, not speech. The same words, an entry with no submission fields, another kind (turn, steer or one this client does not know), another conversation, another id, another owner, a missing entry (including one missing from the page that was read), 'not saved' without such an entry, a new grant's silence and a repeated ready never settle it: the message stays uncertain and is never sent again; only Dan's confirm_not_saved releases the id. Two different stored messages for one id are ambiguous. UNVERIFIED: the typed host does not yet store through the press API, so today a typed Voice message has no submissionId in History and a client stays uncertain (the 'unbound' save in the history_binding sequence)." },
+    { "id": "T7", "text": "There is no context-only path. The typed text is never also sent to Live as quiet context and no second Realtime inference starts: the one existing Jarvis turn answers it, and a commentary acknowledgement means accepted for injection, never used, never spoken. A refusal is shown to the host and not retried." },
+    { "id": "T8", "text": "microphoneSuspended (optional boolean on both scopes) and ready's acceptsMicrophoneSuspended come from 28fea0668. A client sends the claim only after a ready that advertised it, while capture is suspended and Dan has not muted. The host advertises it only when its busy decision uses it, which on Live (no speech events, T2) it normally does not. A non-boolean value is invalid. It is per frame and never remembered." },
+    { "id": "T9", "text": "The binding is the host's, never a payload key. The host stamps each frame with {jarvisSessionId, epoch, grantId}: ready with the new epoch and the grant of the call, a receipt with the epoch and grant its message was accepted under, a refusal with the live epoch and grant (else the last ready's). The epoch alone does not name a call, because it counts per transport and restarts under a new grant. A device drops a frame stamped with another call's binding and takes a ready with a new binding as a new call. A message in flight when the call changes is uncertain and History settles it (iPhone c41045da2, 00ff77641, 55194c686)." },
+    { "id": "T10", "text": "windowsOrigin, windowsTabGrant and mailSelection are on the frame that binds the call only, and a Windows host validates them before saving (04b44a9ce). The host module takes them as given and passes them to persist; a refusal closes the socket. An iPhone frame never carries them." },
+    { "id": "T11", "text": "The saved message becomes one existing Jarvis turn (ask_jarvis, typed true) on the transport's one ask lane, run once after the receipt and only in the call (epoch and grant) it was accepted in. Its text answer is first stored in the conversation, then written to the SAME live session as spoken commentary, and only while that session is live or degraded under the same epoch and grant. An answer that is a visual, that failed, or that timed out is not stored or spoken. A stored answer that is too long, or whose session or grant changed, or that has no live session, stays in the conversation and is not written to Live; nothing is retried or replayed to another session." },
+    { "id": "T12", "text": "A session.commentary.append with delegation_id null and no delegation open is assumed to be voiced by the live model. UNVERIFIED: if Live ignores or queues it, the answer is stored and injected but never spoken, and no signal tells the host." },
+    { "id": "T13", "text": "The host's store of the answer is keyed by one answerKey per saved message and is idempotent for it. UNVERIFIED: the voice relay persists replies from output transcripts and the ask_jarvis executor does not, so whether the conversation store already de-duplicates by key is an integration decision." },
+    { "id": "T14", "text": "The typed message's Jarvis turn queues on the one ask lane behind a running lookup, so its answer can wait for it. A Stop or a hangup is not on that lane and applies at once. Whether a typed correction may steer a running lookup instead of waiting is the task-steering owner's decision, not this module's." },
+    { "id": "S1", "text": "Every id (message-1, reply-1, say-1, the UUIDs, grant-1), text and origin here is synthetic. The saved message id is the host's own; a receipt can arrive after the first reply events and its order against them is not asserted." },
+    { "id": "S2", "text": "The first terminal receipt for an id wins: a repeat is a no-op and a contradicting one is ignored. jarvis.live.control.result and jarvis.live.work.* frames, and silence on the device, never decide delivery." },
+    { "id": "S3", "text": "The fixture holds no timings. How long a save takes and whether Live uses or speaks the injected text are not known and are not asserted." },
+    { "id": "S4", "text": "A frame in client.receive is a synthetic fixture frame: the host never sent it, so it is never in toClient. A saved message whose step lists no receipt in toClient says in host.turns that the receipt was withheld; nothing is saved silently." }
+  ],
+  "steps": [
+    {
+      "name": "1 media is ready: Send is offered",
+      "note": "The host says ready only when a live session can take the answer, and says it cannot interrupt.",
+      "assumes": ["T2", "T4"],
+      "do": { "host": "ready", "epoch": 1 },
+      "expect": {
+        "toClient": [{ "type": "jarvis.voice.input_text.ready", "maxChars": 4000, "interruptResponse": false }],
+        "toClientEpochs": [1],
+        "draft": { "ready": true, "phase": "editing", "composer": "" }
+      }
+    },
+    {
+      "name": "2 Dan types a constraint",
+      "note": "Typing is local. Nothing goes to the host.",
+      "assumes": ["S1"],
+      "do": { "client": "type", "text": "Only the red one, and nothing before 9." },
+      "expect": { "clientSent": [], "draft": { "phase": "editing", "composer": "Only the red one, and nothing before 9." } }
+    },
+    {
+      "name": "3 Send: the host saves it before saying anything",
+      "note": "No receipt yet: the receipt means persisted, so it follows the save.",
+      "assumes": ["S1"],
+      "do": { "client": "send", "id": "5b0e7a11-3c2d-4f10-9a01-6d2c8b1e0001" },
+      "expect": {
+        "result": "sent",
+        "clientSent": [{ "type": "jarvis.voice.input_text", "clientMessageId": "5b0e7a11-3c2d-4f10-9a01-6d2c8b1e0001", "text": "Only the red one, and nothing before 9." }],
+        "persisted": ["Only the red one, and nothing before 9."],
+        "toClient": [],
+        "asked": [],
+        "draft": { "phase": "sending", "composer": "Only the red one, and nothing before 9." }
+      }
+    },
+    {
+      "name": "4 a control result and a work frame are not a receipt",
+      "note": "Neither says the message was saved. The draft stays sending. Both frames are synthetic: the host never sent them.",
+      "assumes": ["S2", "S4"],
+      "do": {
+        "client": "receive",
+        "synthetic": true,
+        "frames": [
+          { "type": "jarvis.live.control.result", "for": "jarvis.live.stop", "requestId": "req-1", "result": { "status": "applied", "stoppedCallIds": [], "receipt": { "scope": "playback", "workTouched": false, "calls": [] } }, "jarvisSessionId": "js-1", "grantId": "grant-1", "epoch": 1 },
+          { "type": "jarvis.live.work.finished", "delegationId": "d1", "callId": "c-ask", "outcome": "answered", "jarvisSessionId": "js-1", "grantId": "grant-1", "epoch": 1 }
+        ]
+      },
+      "expect": { "result": ["ignored", "ignored"], "draft": { "phase": "sending", "composer": "Only the red one, and nothing before 9." } }
+    },
+    {
+      "name": "5 Dan keeps editing while it is saved",
+      "note": "The composer is Dan's. The edit is not part of the message in flight.",
+      "assumes": ["S2"],
+      "do": { "client": "type", "text": "Only the red one, and nothing before 9. Also skip anything over 200." },
+      "expect": { "draft": { "phase": "sending", "composer": "Only the red one, and nothing before 9. Also skip anything over 200." } }
+    },
+    {
+      "name": "6 saved: accepted means persisted, and the later edit is kept",
+      "note": "Then exactly one Jarvis turn starts. The receipt says nothing about it.",
+      "assumes": ["T5", "T7", "T11", "S1"],
+      "do": { "world": "persist", "result": "ok" },
+      "expect": {
+        "toClient": [{ "type": "jarvis.voice.input_text.receipt", "clientMessageId": "5b0e7a11-3c2d-4f10-9a01-6d2c8b1e0001", "status": "accepted", "messageId": "message-1" }],
+        "toClientEpochs": [1],
+        "asked": [{ "text": "Only the red one, and nothing before 9.", "messageId": "message-1", "epoch": 1 }],
+        "savedTurns": ["Only the red one, and nothing before 9."],
+        "draft": {
+          "phase": "editing",
+          "composer": "Only the red one, and nothing before 9. Also skip anything over 200.",
+          "saved": [{ "messageId": "message-1", "text": "Only the red one, and nothing before 9." }]
+        }
+      }
+    },
+    {
+      "name": "7 the same receipt again changes nothing",
+      "note": "A duplicate is a no-op. The repeat is a synthetic frame; the host's own replay of a receipt is step 9.",
+      "assumes": ["S2", "S4"],
+      "do": { "client": "receive", "synthetic": true, "frames": [{ "type": "jarvis.voice.input_text.receipt", "clientMessageId": "5b0e7a11-3c2d-4f10-9a01-6d2c8b1e0001", "status": "accepted", "messageId": "message-1" }] },
+      "expect": {
+        "result": ["duplicate"],
+        "draft": { "phase": "editing", "composer": "Only the red one, and nothing before 9. Also skip anything over 200.", "saved": [{ "messageId": "message-1", "text": "Only the red one, and nothing before 9." }] }
+      }
+    },
+    {
+      "name": "8 a receipt for a message the client never sent is stale",
+      "note": "Matched by clientMessageId alone, so it changes nothing. The frame is synthetic: the host never sent it.",
+      "assumes": ["S2", "S4"],
+      "do": { "client": "receive", "synthetic": true, "frames": [{ "type": "jarvis.voice.input_text.receipt", "clientMessageId": "5b0e7a11-3c2d-4f10-9a01-6d2c8b1e00ff", "status": "accepted", "messageId": "message-99" }] },
+      "expect": {
+        "result": ["stale"],
+        "draft": { "phase": "editing", "saved": [{ "messageId": "message-1", "text": "Only the red one, and nothing before 9." }] }
+      }
+    },
+    {
+      "name": "9 the same id and words sent again: one saved message, one Jarvis turn",
+      "note": "The host replays its receipt. It saves nothing and asks nothing twice.",
+      "assumes": ["S1"],
+      "do": { "host": "receive", "frame": { "type": "jarvis.voice.input_text", "clientMessageId": "5b0e7a11-3c2d-4f10-9a01-6d2c8b1e0001", "text": "Only the red one, and nothing before 9." } },
+      "expect": {
+        "toClient": [{ "type": "jarvis.voice.input_text.receipt", "clientMessageId": "5b0e7a11-3c2d-4f10-9a01-6d2c8b1e0001", "status": "accepted", "messageId": "message-1" }],
+        "toClientEpochs": [1],
+        "persisted": [],
+        "asked": [],
+        "draft": { "saved": [{ "messageId": "message-1", "text": "Only the red one, and nothing before 9." }] }
+      }
+    },
+    {
+      "name": "10 the same id with other words is a conflict, and the first answer stands",
+      "note": "The client keeps what it knows.",
+      "assumes": ["S2"],
+      "do": { "host": "receive", "frame": { "type": "jarvis.voice.input_text", "clientMessageId": "5b0e7a11-3c2d-4f10-9a01-6d2c8b1e0001", "text": "Something else." } },
+      "expect": {
+        "toClient": [{ "type": "jarvis.voice.input_text.receipt", "clientMessageId": "5b0e7a11-3c2d-4f10-9a01-6d2c8b1e0001", "status": "rejected", "reason": "conflict" }],
+        "toClientEpochs": [1],
+        "persisted": [],
+        "draft": { "phase": "editing", "saved": [{ "messageId": "message-1", "text": "Only the red one, and nothing before 9." }] }
+      }
+    },
+    {
+      "name": "11 busy: rejected keeps the draft exactly as it is",
+      "note": "Only the host's own busy port says busy. A rejection consumes nothing and saves nothing.",
+      "assumes": ["T2", "T3"],
+      "do": [{ "world": "busy", "value": true }, { "client": "send", "id": "5b0e7a11-3c2d-4f10-9a01-6d2c8b1e0002" }],
+      "expect": {
+        "clientSent": [{ "type": "jarvis.voice.input_text", "clientMessageId": "5b0e7a11-3c2d-4f10-9a01-6d2c8b1e0002", "text": "Only the red one, and nothing before 9. Also skip anything over 200." }],
+        "toClient": [{ "type": "jarvis.voice.input_text.receipt", "clientMessageId": "5b0e7a11-3c2d-4f10-9a01-6d2c8b1e0002", "status": "rejected", "reason": "busy" }],
+        "toClientEpochs": [1],
+        "persisted": [],
+        "draft": {
+          "phase": "editing",
+          "composer": "Only the red one, and nothing before 9. Also skip anything over 200.",
+          "lastRejection": { "clientMessageId": "5b0e7a11-3c2d-4f10-9a01-6d2c8b1e0002", "reason": "busy" }
+        }
+      }
+    },
+    {
+      "name": "12 once idle the same words go under a new id",
+      "note": "The rejected id is spent; the host did not remember it.",
+      "assumes": ["S1"],
+      "do": [{ "world": "busy", "value": false }, { "client": "send", "id": "5b0e7a11-3c2d-4f10-9a01-6d2c8b1e0003" }],
+      "expect": {
+        "result": "sent",
+        "persisted": ["Only the red one, and nothing before 9. Also skip anything over 200."],
+        "toClient": [],
+        "draft": { "phase": "sending" }
+      }
+    },
+    {
+      "name": "13 saved again: nothing left in the composer",
+      "note": "The composer still equals what was sent, so it is cleared.",
+      "assumes": ["T11", "S1"],
+      "do": { "world": "persist", "result": "ok" },
+      "expect": {
+        "toClient": [{ "type": "jarvis.voice.input_text.receipt", "clientMessageId": "5b0e7a11-3c2d-4f10-9a01-6d2c8b1e0003", "status": "accepted", "messageId": "message-2" }],
+        "toClientEpochs": [1],
+        "asked": [{ "text": "Only the red one, and nothing before 9. Also skip anything over 200.", "messageId": "message-2", "epoch": 1 }],
+        "draft": { "phase": "editing", "composer": "" }
+      }
+    },
+    {
+      "name": "14 no media: not_ready, and the draft stays",
+      "note": "Between sessions there is no live session to answer into. The client keeps the words.",
+      "assumes": ["T4"],
+      "do": [{ "host": "epoch_ended" }, { "client": "type", "text": "Make it for two people." }, { "client": "send", "id": "5b0e7a11-3c2d-4f10-9a01-6d2c8b1e0004" }],
+      "expect": {
+        "toClient": [{ "type": "jarvis.voice.input_text.receipt", "clientMessageId": "5b0e7a11-3c2d-4f10-9a01-6d2c8b1e0004", "status": "rejected", "reason": "not_ready" }],
+        "toClientEpochs": [1],
+        "persisted": [],
+        "draft": { "phase": "editing", "composer": "Make it for two people.", "lastRejection": { "clientMessageId": "5b0e7a11-3c2d-4f10-9a01-6d2c8b1e0004", "reason": "not_ready" } }
+      }
+    },
+    {
+      "name": "15 a new session: ready again, and nothing from the last one is carried over",
+      "note": "A new Foundry session knows nothing of the last, and no answer or text is replayed into it.",
+      "assumes": ["T4", "T11"],
+      "do": { "host": "ready", "epoch": 2 },
+      "expect": {
+        "toClient": [{ "type": "jarvis.voice.input_text.ready", "maxChars": 4000, "interruptResponse": false }],
+        "toClientEpochs": [2],
+        "asked": [],
+        "spoken": []
+      }
+    },
+    {
+      "name": "16 an acknowledgement for an event the host never wrote is ignored",
+      "note": "Nothing about an append reaches the client, because there is no wire signal for it.",
+      "assumes": ["T5", "T7"],
+      "do": { "host": "lifecycle", "event": { "kind": "context", "epoch": 2, "channel": "spoken", "eventId": "say-99", "status": "refused", "code": "invalid_request" } },
+      "expect": {
+        "toClient": [],
+        "spoken": [],
+        "host": { "turns": [{ "clientMessageId": "5b0e7a11-3c2d-4f10-9a01-6d2c8b1e0001", "handoff": "none" }] }
+      }
+    },
+    {
+      "name": "17 Send again with the kept words",
+      "note": "The words rejected earlier are still in the composer.",
+      "assumes": ["S1"],
+      "do": { "client": "send", "id": "5b0e7a11-3c2d-4f10-9a01-6d2c8b1e0005" },
+      "expect": { "result": "sent", "persisted": ["Make it for two people."], "draft": { "phase": "sending" } }
+    },
+    {
+      "name": "18 saved",
+      "note": "One Jarvis turn for the one new message, in the new epoch.",
+      "assumes": ["T11"],
+      "do": { "world": "persist", "result": "ok" },
+      "expect": {
+        "toClient": [{ "type": "jarvis.voice.input_text.receipt", "clientMessageId": "5b0e7a11-3c2d-4f10-9a01-6d2c8b1e0005", "status": "accepted", "messageId": "message-3" }],
+        "toClientEpochs": [2],
+        "asked": [{ "text": "Make it for two people.", "messageId": "message-3", "epoch": 2 }],
+        "draft": { "phase": "editing", "composer": "" }
+      }
+    },
+    {
+      "name": "19 the link drops after Send: uncertain, and the host still saves",
+      "note": "The host may have saved it with no way to say so: the receipt is withheld because the link is down. The client does not know.",
+      "assumes": ["T6", "S1", "S4"],
+      "do": [
+        { "client": "type", "text": "Keep it under 50 dollars." },
+        { "client": "send", "id": "5b0e7a11-3c2d-4f10-9a01-6d2c8b1e0006" },
+        { "world": "link", "state": "down" },
+        { "world": "persist", "result": "ok" }
+      ],
+      "expect": {
+        "persisted": ["Keep it under 50 dollars."],
+        "toClient": [],
+        "asked": [],
+        "host": { "unreceipted": 1, "turns": [{ "clientMessageId": "5b0e7a11-3c2d-4f10-9a01-6d2c8b1e0006", "reply": "none", "receipt": "withheld" }] },
+        "draft": { "phase": "uncertain", "composer": "Keep it under 50 dollars.", "ready": false }
+      }
+    },
+    {
+      "name": "20 reconnected: Send stays refused while the message is uncertain",
+      "note": "No blind retry: a second frame could save the same words twice.",
+      "assumes": ["T4", "T6"],
+      "do": [{ "world": "reconnect" }, { "host": "ready", "epoch": 2 }, { "client": "send", "id": "5b0e7a11-3c2d-4f10-9a01-6d2c8b1e0007" }],
+      "expect": {
+        "result": "uncertain",
+        "clientSent": [],
+        "persisted": [],
+        "toClient": [{ "type": "jarvis.voice.input_text.ready", "maxChars": 4000, "interruptResponse": false }],
+        "toClientEpochs": [2],
+        "draft": { "phase": "uncertain", "ready": true, "composer": "Keep it under 50 dollars." }
+      }
+    },
+    {
+      "name": "21 History settles it: the one stored message that names this press",
+      "note": "The entry is kind voice, in the original conversation, read by the same owner, with submissionId equal to the client's id and a sourceTurnId. That proves it was stored, not that it was answered or heard. It is not sent again.",
+      "assumes": ["T6"],
+      "do": { "client": "reconcile", "history": "since_send" },
+      "expect": {
+        "result": "saved",
+        "draft": {
+          "phase": "editing",
+          "composer": "",
+          "saved": [
+            { "messageId": "message-1", "text": "Only the red one, and nothing before 9." },
+            { "messageId": "message-2", "text": "Only the red one, and nothing before 9. Also skip anything over 200." },
+            { "messageId": "message-3", "text": "Make it for two people." },
+            { "messageId": "message-4", "text": "Keep it under 50 dollars." }
+          ]
+        }
+      }
+    },
+    {
+      "name": "22 a frame lost on the way: History finds nothing and nothing is resent",
+      "note": "Not found yet is not proof it is not there, so it stays uncertain.",
+      "assumes": ["T6"],
+      "do": [
+        { "client": "type", "text": "Skip the airport hotels." },
+        { "world": "lose_next_frame" },
+        { "client": "send", "id": "5b0e7a11-3c2d-4f10-9a01-6d2c8b1e0008" },
+        { "world": "link", "state": "down" },
+        { "world": "reconnect" },
+        { "host": "ready", "epoch": 2 },
+        { "client": "reconcile", "history": "since_send" }
+      ],
+      "expect": {
+        "result": "not_found",
+        "clientSent": [{ "type": "jarvis.voice.input_text", "clientMessageId": "5b0e7a11-3c2d-4f10-9a01-6d2c8b1e0008", "text": "Skip the airport hotels." }],
+        "persisted": [],
+        "toClient": [{ "type": "jarvis.voice.input_text.ready", "maxChars": 4000, "interruptResponse": false }],
+        "toClientEpochs": [2],
+        "draft": { "phase": "uncertain", "composer": "Skip the airport hotels." }
+      }
+    },
+    {
+      "name": "23 Dan says it is not there: a new id, with the risk of a duplicate",
+      "note": "Only Dan's decision releases the old id.",
+      "assumes": ["T6"],
+      "do": [{ "client": "confirm_not_saved" }, { "client": "send", "id": "5b0e7a11-3c2d-4f10-9a01-6d2c8b1e0009" }],
+      "expect": {
+        "result": "sent",
+        "clientSent": [{ "type": "jarvis.voice.input_text", "clientMessageId": "5b0e7a11-3c2d-4f10-9a01-6d2c8b1e0009", "text": "Skip the airport hotels." }],
+        "persisted": ["Skip the airport hotels."],
+        "draft": { "phase": "sending" }
+      }
+    },
+    {
+      "name": "24 saved",
+      "note": "One Jarvis turn, in the current epoch only. This host connection saw no earlier turn.",
+      "assumes": ["T6", "T11"],
+      "do": { "world": "persist", "result": "ok" },
+      "expect": {
+        "toClient": [{ "type": "jarvis.voice.input_text.receipt", "clientMessageId": "5b0e7a11-3c2d-4f10-9a01-6d2c8b1e0009", "status": "accepted", "messageId": "message-5" }],
+        "toClientEpochs": [2],
+        "asked": [{ "text": "Skip the airport hotels.", "messageId": "message-5", "epoch": 2 }],
+        "draft": { "phase": "editing", "composer": "" }
+      }
+    },
+    {
+      "name": "25 Windows only: a frame may bind the workspace origin and tab",
+      "note": "The host validates and binds them; this module only passes them on. Never an iPhone frame.",
+      "scopes": ["windows"],
+      "assumes": ["T10"],
+      "do": { "host": "receive", "frame": { "type": "jarvis.voice.input_text", "clientMessageId": "5b0e7a11-3c2d-4f10-9a01-6d2c8b1e000a", "text": "Use the second calendar.", "windowsOrigin": { "app": "windows-test-origin" }, "windowsTabGrant": "tab-grant-synthetic" } },
+      "expect": {
+        "persisted": ["Use the second calendar."],
+        "persistedContext": [{ "windowsOrigin": { "app": "windows-test-origin" }, "windowsTabGrant": "tab-grant-synthetic" }],
+        "toClient": []
+      }
+    },
+    {
+      "name": "26 Windows only: saved with the origin and tab bound",
+      "note": "This client never typed that message, so it takes the receipt as stale and changes nothing.",
+      "scopes": ["windows"],
+      "assumes": ["T10", "S2"],
+      "do": { "world": "persist", "result": "ok" },
+      "expect": {
+        "toClient": [{ "type": "jarvis.voice.input_text.receipt", "clientMessageId": "5b0e7a11-3c2d-4f10-9a01-6d2c8b1e000a", "status": "accepted", "messageId": "message-6" }],
+        "toClientEpochs": [2],
+        "asked": [{ "text": "Use the second calendar.", "messageId": "message-6", "epoch": 2 }],
+        "draft": { "phase": "editing", "composer": "" }
+      }
+    },
+    {
+      "name": "27 iPhone only: Windows keys are an invalid frame",
+      "note": "The iPhone has no origin, tab grant or Mail selection to bind. The refusal consumes nothing.",
+      "scopes": ["iphone"],
+      "assumes": ["T10"],
+      "do": { "host": "receive", "invalid": true, "frame": { "type": "jarvis.voice.input_text", "clientMessageId": "5b0e7a11-3c2d-4f10-9a01-6d2c8b1e000a", "text": "Use the second calendar.", "windowsOrigin": { "app": "windows-test-origin" } } },
+      "expect": {
+        "persisted": [],
+        "toClient": [{ "type": "jarvis.voice.input_text.receipt", "clientMessageId": "5b0e7a11-3c2d-4f10-9a01-6d2c8b1e000a", "status": "rejected", "reason": "invalid" }],
+        "toClientEpochs": [2]
+      }
+    }
+  ],
+  "sequences": [
+    {
+      "name": "binding",
+      "note": "A receipt that belongs to a call that is gone is stale. History, not the receipt, settles the message.",
+      "assumes": ["T9", "T7", "S2"],
+      "steps": [
+        {
+          "name": "b1 ready in a media epoch",
+          "do": { "host": "ready", "epoch": 2 },
+          "expect": {
+            "toClient": [{ "type": "jarvis.voice.input_text.ready", "maxChars": 4000, "interruptResponse": false }],
+            "toClientEpochs": [2],
+            "draft": { "ready": true, "phase": "editing" }
+          }
+        },
+        {
+          "name": "b2 Send in that epoch",
+          "do": [{ "client": "type", "text": "No red-eyes." }, { "client": "send", "id": "5b0e7a11-3c2d-4f10-9a01-6d2c8b1e0101" }],
+          "expect": { "result": "sent", "persisted": ["No red-eyes."], "draft": { "phase": "sending" } }
+        },
+        {
+          "name": "b3 media is lost and a new epoch is ready before the save finishes",
+          "note": "A ready with a new binding is a new call: what was in flight is uncertain.",
+          "do": [{ "host": "epoch_ended" }, { "host": "ready", "epoch": 3 }],
+          "expect": {
+            "toClient": [{ "type": "jarvis.voice.input_text.ready", "maxChars": 4000, "interruptResponse": false }],
+            "toClientEpochs": [3],
+            "draft": { "phase": "uncertain", "ready": true, "composer": "No red-eyes." }
+          }
+        },
+        {
+          "name": "b4 the save finishes: the old call's receipt is stale and the answer is not started in the new call",
+          "note": "The receipt is stamped with the epoch it was accepted in. The draft does not move, and the message is saved with no Jarvis turn.",
+          "do": { "world": "persist", "result": "ok" },
+          "expect": {
+            "toClient": [{ "type": "jarvis.voice.input_text.receipt", "clientMessageId": "5b0e7a11-3c2d-4f10-9a01-6d2c8b1e0101", "status": "accepted", "messageId": "message-1" }],
+            "toClientEpochs": [2],
+            "delivered": ["stale"],
+            "asked": [],
+            "host": { "turns": [{ "clientMessageId": "5b0e7a11-3c2d-4f10-9a01-6d2c8b1e0101", "reply": "abandoned", "handoff": "none", "speech": "none" }] },
+            "draft": { "phase": "uncertain", "composer": "No red-eyes." }
+          }
+        },
+        {
+          "name": "b5 History settles it",
+          "do": { "client": "reconcile", "history": "since_send" },
+          "expect": {
+            "result": "saved",
+            "draft": { "phase": "editing", "composer": "", "saved": [{ "messageId": "message-1", "text": "No red-eyes." }] }
+          }
+        }
+      ]
+    },
+    {
+      "name": "capture",
+      "note": "28fea0668: the optional microphoneSuspended claim, on a host whose busy decision uses it.",
+      "assumes": ["T8"],
+      "host": { "acceptsMicrophoneSuspended": true, "busy": "unless_capture_suspended" },
+      "steps": [
+        {
+          "name": "c1 ready advertises the capability",
+          "do": { "host": "ready", "epoch": 1 },
+          "expect": {
+            "toClient": [{ "type": "jarvis.voice.input_text.ready", "maxChars": 4000, "interruptResponse": false, "acceptsMicrophoneSuspended": true }],
+            "toClientEpochs": [1],
+            "draft": { "ready": true }
+          }
+        },
+        {
+          "name": "c2 capture suspended and not muted: the claim goes with the frame",
+          "do": [{ "client": "type", "text": "Stop the booking." }, { "client": "send", "id": "5b0e7a11-3c2d-4f10-9a01-6d2c8b1e0201", "capture": { "suspended": true, "muted": false } }],
+          "expect": {
+            "result": "sent",
+            "clientSent": [{ "type": "jarvis.voice.input_text", "clientMessageId": "5b0e7a11-3c2d-4f10-9a01-6d2c8b1e0201", "text": "Stop the booking.", "microphoneSuspended": true }],
+            "persisted": ["Stop the booking."]
+          }
+        },
+        {
+          "name": "c3 saved",
+          "do": { "world": "persist", "result": "ok" },
+          "expect": {
+            "toClient": [{ "type": "jarvis.voice.input_text.receipt", "clientMessageId": "5b0e7a11-3c2d-4f10-9a01-6d2c8b1e0201", "status": "accepted", "messageId": "message-1" }],
+            "toClientEpochs": [1],
+            "asked": [{ "text": "Stop the booking.", "messageId": "message-1", "epoch": 1 }],
+            "draft": { "phase": "editing", "composer": "" }
+          }
+        },
+        {
+          "name": "c4 Dan has muted: no claim, so the host says busy and the draft is kept",
+          "do": [{ "client": "type", "text": "Also cancel the hotel." }, { "client": "send", "id": "5b0e7a11-3c2d-4f10-9a01-6d2c8b1e0202", "capture": { "suspended": true, "muted": true } }],
+          "expect": {
+            "clientSent": [{ "type": "jarvis.voice.input_text", "clientMessageId": "5b0e7a11-3c2d-4f10-9a01-6d2c8b1e0202", "text": "Also cancel the hotel." }],
+            "toClient": [{ "type": "jarvis.voice.input_text.receipt", "clientMessageId": "5b0e7a11-3c2d-4f10-9a01-6d2c8b1e0202", "status": "rejected", "reason": "busy" }],
+            "toClientEpochs": [1],
+            "persisted": [],
+            "draft": { "phase": "editing", "composer": "Also cancel the hotel.", "lastRejection": { "clientMessageId": "5b0e7a11-3c2d-4f10-9a01-6d2c8b1e0202", "reason": "busy" } }
+          }
+        },
+        {
+          "name": "c5 capture running: no claim either",
+          "do": { "client": "send", "id": "5b0e7a11-3c2d-4f10-9a01-6d2c8b1e0203", "capture": { "suspended": false, "muted": false } },
+          "expect": {
+            "clientSent": [{ "type": "jarvis.voice.input_text", "clientMessageId": "5b0e7a11-3c2d-4f10-9a01-6d2c8b1e0203", "text": "Also cancel the hotel." }],
+            "toClient": [{ "type": "jarvis.voice.input_text.receipt", "clientMessageId": "5b0e7a11-3c2d-4f10-9a01-6d2c8b1e0203", "status": "rejected", "reason": "busy" }],
+            "toClientEpochs": [1],
+            "persisted": []
+          }
+        },
+        {
+          "name": "c6 a claim that is not a boolean is an invalid frame",
+          "do": { "host": "receive", "invalid": true, "frame": { "type": "jarvis.voice.input_text", "clientMessageId": "5b0e7a11-3c2d-4f10-9a01-6d2c8b1e0204", "text": "Also cancel the hotel.", "microphoneSuspended": "yes" } },
+          "expect": {
+            "toClient": [{ "type": "jarvis.voice.input_text.receipt", "clientMessageId": "5b0e7a11-3c2d-4f10-9a01-6d2c8b1e0204", "status": "rejected", "reason": "invalid" }],
+            "toClientEpochs": [1],
+            "persisted": []
+          }
+        }
+      ]
+    },
+    {
+      "name": "capture_not_advertised",
+      "note": "Live shows the host no speech events, so by default ready does not offer the claim and a client never sends it.",
+      "assumes": ["T2", "T8"],
+      "host": { "busy": "unless_capture_suspended" },
+      "steps": [
+        {
+          "name": "u1 ready without the capability",
+          "do": { "host": "ready", "epoch": 1 },
+          "expect": {
+            "toClient": [{ "type": "jarvis.voice.input_text.ready", "maxChars": 4000, "interruptResponse": false }],
+            "toClientEpochs": [1]
+          }
+        },
+        {
+          "name": "u2 capture suspended, but the claim was never offered",
+          "do": [{ "client": "type", "text": "Stop." }, { "client": "send", "id": "5b0e7a11-3c2d-4f10-9a01-6d2c8b1e0211", "capture": { "suspended": true, "muted": false } }],
+          "expect": {
+            "clientSent": [{ "type": "jarvis.voice.input_text", "clientMessageId": "5b0e7a11-3c2d-4f10-9a01-6d2c8b1e0211", "text": "Stop." }],
+            "toClient": [{ "type": "jarvis.voice.input_text.receipt", "clientMessageId": "5b0e7a11-3c2d-4f10-9a01-6d2c8b1e0211", "status": "rejected", "reason": "busy" }],
+            "toClientEpochs": [1],
+            "persisted": []
+          }
+        }
+      ]
+    },
+    {
+      "name": "answered",
+      "note": "The smallest end-to-end proposal. Explicit Send: save, receipt, ONE existing Jarvis turn, then its answer stored and written to the SAME live session. Stored, injected and heard are three different things: the host reports the first two and never the third.",
+      "assumes": ["T11", "T12", "T13", "S1", "S2", "S3"],
+      "host": { "mode": "answered" },
+      "steps": [
+        {
+          "name": "a1 ready",
+          "do": { "host": "ready", "epoch": 1 },
+          "expect": {
+            "toClient": [{ "type": "jarvis.voice.input_text.ready", "maxChars": 4000, "interruptResponse": false }],
+            "toClientEpochs": [1],
+            "toClientGrants": ["grant-1"],
+            "asked": [],
+            "draft": { "ready": true }
+          }
+        },
+        {
+          "name": "a2 Send: nothing is asked before the save",
+          "do": [{ "client": "type", "text": "Only the red one." }, { "client": "send", "id": "5b0e7a11-3c2d-4f10-9a01-6d2c8b1e0301" }],
+          "expect": { "result": "sent", "persisted": ["Only the red one."], "asked": [], "toClient": [] }
+        },
+        {
+          "name": "a3 saved: the receipt first, then exactly one Jarvis turn",
+          "note": "Saved is all the receipt says. The follow-up reads the saved conversation, which now holds the constraint, and nothing is injected or voiced yet.",
+          "do": { "world": "persist", "result": "ok" },
+          "expect": {
+            "toClient": [{ "type": "jarvis.voice.input_text.receipt", "clientMessageId": "5b0e7a11-3c2d-4f10-9a01-6d2c8b1e0301", "status": "accepted", "messageId": "message-1" }],
+            "toClientEpochs": [1],
+            "asked": [{ "text": "Only the red one.", "messageId": "message-1", "epoch": 1 }],
+            "stored": [],
+            "spoken": [],
+            "savedTurns": ["Only the red one."],
+            "host": { "turns": [{ "clientMessageId": "5b0e7a11-3c2d-4f10-9a01-6d2c8b1e0301", "receipt": "sent", "reply": "running", "handoff": "none", "speech": "none", "noReplyFrame": "none" }] },
+            "draft": { "phase": "editing", "composer": "" }
+          }
+        },
+        {
+          "name": "a4 the same frame again: the receipt is replayed and nothing else",
+          "do": { "host": "receive", "frame": { "type": "jarvis.voice.input_text", "clientMessageId": "5b0e7a11-3c2d-4f10-9a01-6d2c8b1e0301", "text": "Only the red one." } },
+          "expect": {
+            "toClient": [{ "type": "jarvis.voice.input_text.receipt", "clientMessageId": "5b0e7a11-3c2d-4f10-9a01-6d2c8b1e0301", "status": "accepted", "messageId": "message-1" }],
+            "toClientEpochs": [1],
+            "delivered": ["duplicate"],
+            "persisted": [],
+            "asked": [],
+            "stored": [],
+            "spoken": []
+          }
+        },
+        {
+          "name": "a5 the answer arrives: stored first, then injected, never heard",
+          "note": "The text is in the conversation before it is written to the live session. Nothing says it was spoken, and no signal exists that could.",
+          "do": { "world": "answer", "result": { "status": "text", "text": "Red it is, and nothing before 9." } },
+          "expect": {
+            "stored": [{ "text": "Red it is, and nothing before 9.", "messageId": "message-1", "answerKey": "typed-answer:message-1", "epoch": 1, "grantId": "grant-1" }],
+            "spoken": [{ "text": "Red it is, and nothing before 9.", "eventId": "say-1" }],
+            "toClient": [],
+            "host": { "turns": [{ "clientMessageId": "5b0e7a11-3c2d-4f10-9a01-6d2c8b1e0301", "reply": "stored", "replyMessageId": "reply-1", "handoff": "sent", "speech": "unknown", "noReplyFrame": "none" }] }
+          }
+        },
+        {
+          "name": "a6 Foundry acknowledges the append: still only accepted for injection",
+          "do": { "world": "ack", "eventId": "say-1", "status": "acknowledged" },
+          "expect": {
+            "spoken": [],
+            "stored": [],
+            "host": { "turns": [{ "clientMessageId": "5b0e7a11-3c2d-4f10-9a01-6d2c8b1e0301", "reply": "stored", "handoff": "acknowledged", "speech": "unknown" }] }
+          }
+        },
+        {
+          "name": "a7 a second message is saved and asked once",
+          "do": [{ "client": "type", "text": "Make it for two." }, { "client": "send", "id": "5b0e7a11-3c2d-4f10-9a01-6d2c8b1e0302" }, { "world": "persist", "result": "ok" }],
+          "expect": {
+            "toClient": [{ "type": "jarvis.voice.input_text.receipt", "clientMessageId": "5b0e7a11-3c2d-4f10-9a01-6d2c8b1e0302", "status": "accepted", "messageId": "message-2" }],
+            "toClientEpochs": [1],
+            "asked": [{ "text": "Make it for two.", "messageId": "message-2", "epoch": 1 }]
+          }
+        },
+        {
+          "name": "a8 the session changed before the answer came: kept in the conversation, not voiced",
+          "note": "A new Foundry session has none of the last. The answer is stored, never carried across, and not retried.",
+          "do": [{ "host": "epoch_ended" }, { "host": "ready", "epoch": 2 }, { "world": "answer", "result": { "status": "text", "text": "Booked for two." } }],
+          "expect": {
+            "toClient": [{ "type": "jarvis.voice.input_text.ready", "maxChars": 4000, "interruptResponse": false }],
+            "toClientEpochs": [2],
+            "stored": [{ "text": "Booked for two.", "messageId": "message-2", "answerKey": "typed-answer:message-2", "epoch": 1, "grantId": "grant-1" }],
+            "spoken": [],
+            "asked": [],
+            "host": { "turns": [{ "clientMessageId": "5b0e7a11-3c2d-4f10-9a01-6d2c8b1e0302", "reply": "stored", "replyMessageId": "reply-2", "handoff": "not_delivered", "why": "session_changed", "speech": "none" }] }
+          }
+        },
+        {
+          "name": "a9 a visual answer is not stored or spoken",
+          "do": [{ "client": "type", "text": "Show me the map." }, { "client": "send", "id": "5b0e7a11-3c2d-4f10-9a01-6d2c8b1e0303" }, { "world": "persist", "result": "ok" }, { "world": "answer", "result": { "status": "silent" } }],
+          "expect": {
+            "stored": [],
+            "spoken": [],
+            "toClient": [{ "type": "jarvis.voice.input_text.receipt", "clientMessageId": "5b0e7a11-3c2d-4f10-9a01-6d2c8b1e0303", "status": "accepted", "messageId": "message-3" }],
+            "toClientEpochs": [2],
+            "asked": [{ "text": "Show me the map.", "messageId": "message-3", "epoch": 2 }],
+            "host": { "turns": [{ "clientMessageId": "5b0e7a11-3c2d-4f10-9a01-6d2c8b1e0303", "reply": "silent", "handoff": "none", "speech": "none", "noReplyFrame": "none" }] }
+          }
+        },
+        {
+          "name": "a10 a failed Jarvis turn is reported to the host only, and never run again",
+          "note": "No wire frame: a failed turn is the host's outcome; reply.unavailable is a real timeout, or a rejected store while the call stands.",
+          "do": [{ "client": "type", "text": "Anything else?" }, { "client": "send", "id": "5b0e7a11-3c2d-4f10-9a01-6d2c8b1e0304" }, { "world": "persist", "result": "ok" }, { "world": "answer", "result": { "status": "failed" } }],
+          "expect": {
+            "stored": [],
+            "spoken": [],
+            "toClient": [{ "type": "jarvis.voice.input_text.receipt", "clientMessageId": "5b0e7a11-3c2d-4f10-9a01-6d2c8b1e0304", "status": "accepted", "messageId": "message-4" }],
+            "toClientEpochs": [2],
+            "asked": [{ "text": "Anything else?", "messageId": "message-4", "epoch": 2 }],
+            "host": { "turns": [{ "clientMessageId": "5b0e7a11-3c2d-4f10-9a01-6d2c8b1e0304", "reply": "failed", "handoff": "none", "noReplyFrame": "none" }] }
+          }
+        },
+        {
+          "name": "a11 Foundry refuses the append: shown, and not retried",
+          "do": [
+            { "client": "type", "text": "Dark mode." },
+            { "client": "send", "id": "5b0e7a11-3c2d-4f10-9a01-6d2c8b1e0305" },
+            { "world": "persist", "result": "ok" },
+            { "world": "answer", "result": { "status": "text", "text": "Done." } },
+            { "world": "ack", "eventId": "say-2", "status": "refused" }
+          ],
+          "expect": {
+            "toClient": [{ "type": "jarvis.voice.input_text.receipt", "clientMessageId": "5b0e7a11-3c2d-4f10-9a01-6d2c8b1e0305", "status": "accepted", "messageId": "message-5" }],
+            "toClientEpochs": [2],
+            "stored": [{ "text": "Done.", "messageId": "message-5", "answerKey": "typed-answer:message-5", "epoch": 2, "grantId": "grant-1" }],
+            "spoken": [{ "text": "Done.", "eventId": "say-2" }],
+            "asked": [{ "text": "Dark mode.", "messageId": "message-5", "epoch": 2 }],
+            "host": { "turns": [{ "clientMessageId": "5b0e7a11-3c2d-4f10-9a01-6d2c8b1e0305", "reply": "stored", "handoff": "refused", "speech": "none" }] }
+          }
+        },
+        {
+          "name": "a12 an answer over the cap is stored and not voiced",
+          "do": [
+            { "client": "type", "text": "Read it all." },
+            { "client": "send", "id": "5b0e7a11-3c2d-4f10-9a01-6d2c8b1e0306" },
+            { "world": "persist", "result": "ok" },
+            { "world": "answer", "result": { "status": "text", "textLength": 1501 } }
+          ],
+          "expect": {
+            "toClient": [{ "type": "jarvis.voice.input_text.receipt", "clientMessageId": "5b0e7a11-3c2d-4f10-9a01-6d2c8b1e0306", "status": "accepted", "messageId": "message-6" }],
+            "toClientEpochs": [2],
+            "spoken": [],
+            "asked": [{ "text": "Read it all.", "messageId": "message-6", "epoch": 2 }],
+            "host": { "turns": [{ "clientMessageId": "5b0e7a11-3c2d-4f10-9a01-6d2c8b1e0306", "reply": "stored", "handoff": "not_delivered", "why": "too_long", "speech": "none" }] }
+          }
+        },
+        {
+          "name": "a13 a real timeout: the one case that tells the client there is no reply",
+          "note": "Only after the accepted receipt, stamped with the call it belongs to, and never when an answer exists. The client shows 'No reply received' for the latest accepted message only.",
+          "do": [
+            { "client": "type", "text": "What did the lookup find?" },
+            { "client": "send", "id": "5b0e7a11-3c2d-4f10-9a01-6d2c8b1e0307" },
+            { "world": "persist", "result": "ok" },
+            { "world": "answer", "result": { "status": "timeout" } }
+          ],
+          "expect": {
+            "stored": [],
+            "spoken": [],
+            "toClient": [
+              { "type": "jarvis.voice.input_text.receipt", "clientMessageId": "5b0e7a11-3c2d-4f10-9a01-6d2c8b1e0307", "status": "accepted", "messageId": "message-7" },
+              { "type": "jarvis.voice.reply.unavailable", "messageId": "message-7", "reason": "timeout" }
+            ],
+            "toClientEpochs": [2, 2],
+            "toClientGrants": ["grant-1", "grant-1"],
+            "delivered": ["applied", "applied"],
+            "host": { "turns": [{ "clientMessageId": "5b0e7a11-3c2d-4f10-9a01-6d2c8b1e0307", "reply": "no_reply", "handoff": "none", "speech": "none", "noReplyFrame": "sent" }] },
+            "draft": { "unanswered": ["message-7"] }
+          }
+        },
+        {
+          "name": "a14 the link drops before the save finishes: saved, no receipt, and no answer is run",
+          "note": "A reply nobody can match to a receipt is never started. The client reads History.",
+          "do": [
+            { "client": "type", "text": "One more thing." },
+            { "client": "send", "id": "5b0e7a11-3c2d-4f10-9a01-6d2c8b1e0308" },
+            { "world": "link", "state": "down" },
+            { "world": "persist", "result": "ok" }
+          ],
+          "expect": {
+            "toClient": [],
+            "asked": [],
+            "stored": [],
+            "spoken": [],
+            "host": { "unreceipted": 1, "turns": [{ "clientMessageId": "5b0e7a11-3c2d-4f10-9a01-6d2c8b1e0308", "reply": "none", "receipt": "withheld" }] },
+            "draft": { "phase": "uncertain" }
+          }
+        },
+        {
+          "name": "a15 History settles it without a resend",
+          "do": { "client": "reconcile", "history": "since_send" },
+          "expect": { "result": "saved", "persisted": [], "draft": { "phase": "editing", "composer": "" } }
+        }
+      ]
+    },
+    {
+      "name": "grant",
+      "note": "A new epoch number is not enough to name a call: another grant can reuse it. A ready for another grant is a new call, and the old receipt is stale.",
+      "assumes": ["T9", "S2"],
+      "host": { "mode": "answered" },
+      "steps": [
+        {
+          "name": "g1 ready for the first grant",
+          "do": { "host": "ready", "epoch": 1 },
+          "expect": {
+            "toClient": [{ "type": "jarvis.voice.input_text.ready", "maxChars": 4000, "interruptResponse": false }],
+            "toClientEpochs": [1],
+            "toClientGrants": ["grant-1"],
+            "draft": { "ready": true, "phase": "editing" }
+          }
+        },
+        {
+          "name": "g2 Send",
+          "do": [{ "client": "type", "text": "Use the second calendar." }, { "client": "send", "id": "5b0e7a11-3c2d-4f10-9a01-6d2c8b1e0401" }],
+          "expect": { "result": "sent", "persisted": ["Use the second calendar."], "asked": [] }
+        },
+        {
+          "name": "g3 another grant opens the same epoch number: a new call, so the draft is uncertain",
+          "do": { "host": "ready", "epoch": 1, "grantId": "grant-2" },
+          "expect": {
+            "toClient": [{ "type": "jarvis.voice.input_text.ready", "maxChars": 4000, "interruptResponse": false }],
+            "toClientEpochs": [1],
+            "toClientGrants": ["grant-2"],
+            "draft": { "phase": "uncertain", "ready": true, "composer": "Use the second calendar." }
+          }
+        },
+        {
+          "name": "g4 the save finishes: the receipt belongs to the first grant, so it is stale, and no answer starts in the second",
+          "do": { "world": "persist", "result": "ok" },
+          "expect": {
+            "toClient": [{ "type": "jarvis.voice.input_text.receipt", "clientMessageId": "5b0e7a11-3c2d-4f10-9a01-6d2c8b1e0401", "status": "accepted", "messageId": "message-1" }],
+            "toClientEpochs": [1],
+            "toClientGrants": ["grant-1"],
+            "delivered": ["stale"],
+            "asked": [],
+            "host": { "turns": [{ "clientMessageId": "5b0e7a11-3c2d-4f10-9a01-6d2c8b1e0401", "reply": "abandoned", "handoff": "none" }] },
+            "draft": { "phase": "uncertain", "composer": "Use the second calendar." }
+          }
+        }
+      ]
+    },
+    {
+      "name": "history_binding",
+      "note": "What History may and may not settle. Only the storage binding of the press API (T6) does. Every other reading, the same words included, leaves the message uncertain and sends nothing again. The save here is stored the way a typed Voice message is today, with no submission fields, so the client has nothing to settle on until an entry names the press.",
+      "assumes": ["T6", "T9", "S1", "S2", "S4"],
+      "steps": [
+        {
+          "name": "h1 ready for the first call",
+          "do": { "host": "ready", "epoch": 1 },
+          "expect": {
+            "toClient": [{ "type": "jarvis.voice.input_text.ready", "maxChars": 4000, "interruptResponse": false }],
+            "toClientEpochs": [1],
+            "draft": { "ready": true, "phase": "editing" }
+          }
+        },
+        {
+          "name": "h2 Send",
+          "do": [{ "client": "type", "text": "Book the 9:30 train." }, { "client": "send", "id": "5b0e7a11-3c2d-4f10-9a01-6d2c8b1e0501" }],
+          "expect": { "result": "sent", "persisted": ["Book the 9:30 train."], "draft": { "phase": "sending" } }
+        },
+        {
+          "name": "h3 the link drops while the save is pending: uncertain, and History has nothing yet",
+          "note": "An empty page is not proof the message is not saved. Nothing is sent again.",
+          "do": [{ "world": "link", "state": "down" }, { "client": "reconcile", "history": "since_send" }],
+          "expect": {
+            "result": "not_found",
+            "clientSent": [],
+            "persisted": [],
+            "toClient": [],
+            "draft": { "phase": "uncertain", "composer": "Book the 9:30 train." }
+          }
+        },
+        {
+          "name": "h4 the save finishes with no receipt and no submission fields in History",
+          "note": "The host stored the message and could not say so. This is how a typed Voice message is stored today: History has its words and nothing that names the press.",
+          "do": { "world": "persist", "result": "ok", "stored": "unbound" },
+          "expect": {
+            "toClient": [],
+            "asked": [],
+            "stored": [],
+            "spoken": [],
+            "host": { "unreceipted": 1, "turns": [{ "clientMessageId": "5b0e7a11-3c2d-4f10-9a01-6d2c8b1e0501", "reply": "none", "receipt": "withheld" }] },
+            "draft": { "phase": "uncertain" }
+          }
+        },
+        {
+          "name": "h5 a new grant opens and says ready: silence from the new call settles nothing",
+          "note": "A new call's ready is not a receipt and not evidence of storage.",
+          "do": [{ "world": "reconnect" }, { "host": "ready", "epoch": 2, "grantId": "grant-2" }],
+          "expect": {
+            "toClient": [{ "type": "jarvis.voice.input_text.ready", "maxChars": 4000, "interruptResponse": false }],
+            "toClientEpochs": [2],
+            "toClientGrants": ["grant-2"],
+            "draft": { "phase": "uncertain", "ready": true, "composer": "Book the 9:30 train." }
+          }
+        },
+        {
+          "name": "h6 the same words in History do not settle it",
+          "do": { "client": "reconcile", "history": "since_send" },
+          "expect": {
+            "result": "not_found",
+            "clientSent": [],
+            "persisted": [],
+            "toClient": [],
+            "draft": { "phase": "uncertain", "composer": "Book the 9:30 train." }
+          }
+        },
+        {
+          "name": "h7 an entry that names this press but is kind turn does not settle it",
+          "do": [
+            { "world": "history", "add": { "messageId": "message-kind-turn", "conversationId": "conversation-1", "text": "Book the 9:30 train.", "submissionId": "5b0e7a11-3c2d-4f10-9a01-6d2c8b1e0501", "submissionKind": "turn", "sourceTurnId": "message-kind-turn" } },
+            { "client": "reconcile", "history": "since_send" }
+          ],
+          "expect": { "result": "not_found", "clientSent": [], "persisted": [], "toClient": [], "draft": { "phase": "uncertain" } }
+        },
+        {
+          "name": "h8 an entry of kind voice in another conversation does not settle it",
+          "do": [
+            { "world": "history", "add": { "messageId": "message-other-conversation", "conversationId": "conversation-2", "text": "Book the 9:30 train.", "submissionId": "5b0e7a11-3c2d-4f10-9a01-6d2c8b1e0501", "submissionKind": "voice", "sourceTurnId": "message-other-conversation" } },
+            { "client": "reconcile", "history": "since_send" }
+          ],
+          "expect": { "result": "not_found", "clientSent": [], "persisted": [], "toClient": [], "draft": { "phase": "uncertain" } }
+        },
+        {
+          "name": "h9 an entry with this id and no sourceTurnId does not settle it",
+          "do": [
+            { "world": "history", "add": { "messageId": "message-no-source", "conversationId": "conversation-1", "text": "Book the 9:30 train.", "submissionId": "5b0e7a11-3c2d-4f10-9a01-6d2c8b1e0501", "submissionKind": "voice" } },
+            { "client": "reconcile", "history": "since_send" }
+          ],
+          "expect": { "result": "not_found", "clientSent": [], "persisted": [], "toClient": [], "draft": { "phase": "uncertain" } }
+        },
+        {
+          "name": "h10 a kind this client does not know does not settle it and does not fail the page",
+          "do": [
+            { "world": "history", "add": { "messageId": "message-future-kind", "conversationId": "conversation-1", "text": "Book the 9:30 train.", "submissionId": "5b0e7a11-3c2d-4f10-9a01-6d2c8b1e0501", "submissionKind": "dictation", "sourceTurnId": "message-future-kind" } },
+            { "client": "reconcile", "history": "since_send" }
+          ],
+          "expect": { "result": "not_found", "clientSent": [], "persisted": [], "toClient": [], "draft": { "phase": "uncertain" } }
+        },
+        {
+          "name": "h11 another press with the same words does not settle it",
+          "do": [
+            { "world": "history", "add": { "messageId": "message-other-press", "conversationId": "conversation-1", "text": "Book the 9:30 train.", "submissionId": "5b0e7a11-3c2d-4f10-9a01-6d2c8b1e0599", "submissionKind": "voice", "sourceTurnId": "message-other-press" } },
+            { "client": "reconcile", "history": "since_send" }
+          ],
+          "expect": { "result": "not_found", "clientSent": [], "persisted": [], "toClient": [], "draft": { "phase": "uncertain" } }
+        },
+        {
+          "name": "h12 the full binding read as another owner does not settle it",
+          "note": "The entry that does name this press is on the page, but the page was read as another account.",
+          "do": [
+            { "world": "history", "add": { "messageId": "message-stored", "conversationId": "conversation-1", "text": "Book the 9:30 train.", "submissionId": "5b0e7a11-3c2d-4f10-9a01-6d2c8b1e0501", "submissionKind": "voice", "sourceTurnId": "message-stored" } },
+            { "client": "reconcile", "history": "since_send", "owner": "owner-2" }
+          ],
+          "expect": { "result": "not_found", "clientSent": [], "persisted": [], "toClient": [], "draft": { "phase": "uncertain" } }
+        },
+        {
+          "name": "h13 the full binding read as the owner settles it: stored, nothing more",
+          "note": "Saved is evidence of storage only. Nothing is sent again, no Jarvis turn starts and no answer or speech is implied.",
+          "do": { "client": "reconcile", "history": "since_send" },
+          "expect": {
+            "result": "saved",
+            "clientSent": [],
+            "persisted": [],
+            "toClient": [],
+            "asked": [],
+            "stored": [],
+            "spoken": [],
+            "draft": { "phase": "editing", "composer": "", "saved": [{ "messageId": "message-stored", "text": "Book the 9:30 train." }], "unanswered": [] }
+          }
+        }
+      ]
+    }
+  ],
+  "unsupported": {
+    "note": "Without the trial wiring (the default) there is no Send: the host never says ready, and a frame that arrives anyway is refused with nothing saved and nothing sent upstream. The client keeps its draft.",
+    "assumes": ["T1"],
+    "lifecycle": { "kind": "ready", "epoch": 1, "video": false },
+    "frame": { "type": "jarvis.voice.input_text", "clientMessageId": "5b0e7a11-3c2d-4f10-9a01-6d2c8b1e0001", "text": "Only the red one, and nothing before 9." },
+    "expect": {
+      "toClient": [{ "type": "jarvis.voice.input_text.receipt", "clientMessageId": "5b0e7a11-3c2d-4f10-9a01-6d2c8b1e0001", "status": "rejected", "reason": "unavailable" }],
+      "toClientEpochs": [null],
+      "persisted": 0,
+      "readySent": 0
+    }
+  }
+}

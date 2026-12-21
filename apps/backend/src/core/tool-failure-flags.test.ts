@@ -142,6 +142,10 @@ describe('tool result status conformance', () => {
     expect(classifyResultStatus('made_up_unclassified_status')).toBeUndefined();
   });
 
+  it('keeps scanning the Live transport, so a new status word there is held to the same categories', () => {
+    expect(statuses.map(({ where }) => where.replace(/:\d+$/u, ''))).toContain('voice/live-webrtc.ts');
+  });
+
   it('classifies every tool result status literal into one of the seven agreed categories and never says Done without proof', () => {
     const unknown = statuses.filter(({ status }) => {
       const category = classifyResultStatus(status);
