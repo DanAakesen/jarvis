@@ -5,8 +5,9 @@
 // the real owner service in main and against synthetic ports in the offline check (scripts/live-webrtc/live-client-windows.fixture.ts).
 //
 // Authority stays here. The owner session token, the account key, the call's grant and its epoch, and the one-shot microphone grant never reach the renderer:
-//   - the OWNER comes from the signed-in session (`owner()`: token and account key) and is read once, when Live starts; that snapshot is the account the call is made
-//     for and the one History is read as. A session that cannot name its account refuses Live.
+//   - the OWNER comes from the signed-in session (`owner()`: token and account name) and is read once, when Live starts; that snapshot is the account the call is made
+//     for and the one History is read as. The account name is the session's own key, or for a session saved before sign-in kept one, a one-way hash of its token
+//     (owner-service.mjs `liveAccount`); a session with no name at all still refuses Live.
 //   - the MEDIA GRANT is the composer's own one-shot microphone intent (`takeMedia()`): each start consumes a fresh one, and an old grant is never carried to a new call.
 //   - the renderer gets scoped controls and renderer-safe events only (`publicEvent`, live-transport.mjs): start, stop, type, stop speech or work, share, read the state,
 //     settle from History, forget. Every argument is validated here, and every channel is refused for any window that is not the owner window (`owns`).
@@ -40,7 +41,7 @@ const named = value => typeof value === "string" && value.length > 0 && value.le
 
 /**
  * ipcMain, owns, send        the main process's own IPC, the owner-window check and its sender
- * owner()                    -> { token, ownerId? } for the signed-in session, or null
+ * owner()                    -> { token, ownerId } for the signed-in session, or null; `ownerId` is the account name the call is bound to, and a port that cannot name one refuses Live
  * takeMedia()                -> the composer's one-shot media intent, consumed; throws when there is none
  * realtime                   { start(media), stop(), sendText(id, text) }: the shipped Voice path, used only for a provider switch (a Live Start never falls back to it)
  * history()                  -> the newest page of GET /conversation/history, read as the signed-in owner ({ messages } with the route's own field names); absent where no History reader exists

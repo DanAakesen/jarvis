@@ -1919,6 +1919,7 @@ async function chain(options: { session?: Frame | null; inject?: boolean; ownHis
   const send = (channel: string, value: unknown) => { seen.push([channel, value]); for (const listener of inRenderer.get(channel) ?? []) listener({}, value); };
   // `panel` is the REAL browser panel (electron/panel-browser.mjs) behind a fake WebView2 helper: main hands its `sharedContext` and `revokeShare` to the owner service and its share changes to `voiceContextChanged`, exactly as main.mjs does.
   let service: any;
+  let ownerPort!: () => Promise<Frame | null>;
   const browser = options.panel ? realPanel(dir, () => service?.voiceContextChanged()) : undefined;
   const revokeShare = options.revokeShare || browser ? (tabId: string, grant: string) => { options.revokeShare?.(tabId, grant); browser?.panel.revokeShare(tabId, grant); } : undefined;
   service = registerOwnerService({
@@ -1928,7 +1929,7 @@ async function chain(options: { session?: Frame | null; inject?: boolean; ownHis
     artifacts: { html() {}, clear() {} },
     ...(revokeShare ? { revokeShare } : {}),
     ...(browser ? { sharedTab: browser.panel.sharedContext } : options.sharedTab ? { sharedTab: options.sharedTab } : {}),
-    liveTrial: options.inject === false ? undefined : (ports: Frame) => registerLiveTrial({ ...ports, after: w.clock.after, transport: { connect: w.tap.connect }, ...(options.ownHistory ? {} : { history }), owner: async () => (account === undefined ? (ports.owner as () => Promise<Frame | null>)() : account) }),
+    liveTrial: options.inject === false ? undefined : (ports: Frame) => { ownerPort = ports.owner as typeof ownerPort; return registerLiveTrial({ ...ports, after: w.clock.after, transport: { connect: w.tap.connect }, ...(options.ownHistory ? {} : { history }), owner: async () => (account === undefined ? ownerPort() : account) }); },
   });
 
   const call = async (sender: string, channel: string, ...args: unknown[]) => {
@@ -1966,6 +1967,8 @@ async function chain(options: { session?: Frame | null; inject?: boolean; ownHis
   cleanups.push(() => { try { service.close(); } catch { /* the window is gone already */ } try { browser?.panel.shutdown(); } catch { /* the helper is gone already */ } globalThis.fetch = realFetch; globalThis.WebSocket = realSocket; rmSync(dir, { recursive: true, force: true }); });
   return {
     w, win: exposed.jarvisWindow, live: exposed.jarvisLive, exposed, service, call, history, read, seen, outbound, sockets, route, served, looked, asRoute, browser,
+    /** The real owner service's own owner port, as the trial receives it, and the path of the saved session file in the temp userData folder. */
+    ownerPort: () => ownerPort(), session: join(dir, 'owner-session.dat'),
     /** SIMULATED: the account the owner port reports; undefined is the real session. */
     as(value: Frame | null | undefined) { account = value; },
     foreign: (channel: string, ...args: unknown[]) => call('other-window', channel, ...args),
@@ -2073,8 +2076,9 @@ describe('Windows Live trial: the main and preload binding', () => {
     expect(c.w.tap.connects).toHaveLength(1);
   }, TEST_MS);
 
-  it('binds the call to the signed-in owner and to a fresh microphone intent: no account key, no session, no intent and a spent intent each refuse before any socket, and a page the renderer supplies is ignored', async () => {
-    const anonymous = await chain({ session: { token: windowsToken, name: 'Dan' } });
+  it('binds the call to the signed-in owner and to a fresh microphone intent: an owner port that names no account, no session, no intent and a spent intent each refuse before any socket, and a page the renderer supplies is ignored', async () => {
+    const anonymous = await chain();
+    anonymous.as({ token: windowsToken });
     await anonymous.win.prepareMicrophone();
     await expect(anonymous.live.start()).rejects.toThrow(trialRefusals.signInAgain);
     expect(anonymous.w.tap.connects).toHaveLength(0);
@@ -2101,6 +2105,41 @@ describe('Windows Live trial: the main and preload binding', () => {
     c.read.rows = rows => rows;
     expect(await c.live.settleFromHistory()).toEqual({ status: 'read', verdicts: [{ id: id(1), status: 'saved', messageId: '1' }] });
     expect(c.outbound).toEqual([]);
+  }, TEST_MS);
+
+  it('starts Live for a desktop session saved before sign-in kept an account key: it holds only a token and a name, the call is bound to a one-way name of that session, and the saved file, the network and the renderer see nothing new', async () => {
+    const legacy = { token: windowsToken, name: 'Dan' };
+    const c = await chain({ session: legacy });
+    const saved = readFileSync(c.session, 'utf8');
+    const named = (await c.ownerPort())!;
+    // The name comes from the saved token alone: it is not that token and the same session names the same account on every read.
+    expect(named).toEqual({ token: windowsToken, ownerId: expect.stringMatching(/^session:[0-9a-f]{64}$/) });
+    expect(String(named.ownerId)).not.toContain(windowsToken);
+    expect(await c.ownerPort()).toEqual(named);
+
+    // Through the real owner service, the real preloads and the Live IPC it starts audio-only, and a press left in doubt is held for this session's name only.
+    await enterChained(c, 1);
+    expect(c.w.tap.connects).toHaveLength(1);
+    await lostPress(c, 1, 'Correction 1.');
+    expect((await c.live.state()).doubts).toEqual([id(1)]);
+    c.as({ token: windowsToken, ownerId: 'owner-b' });
+    expect((await c.live.state()).doubts).toEqual([]);
+    c.as(undefined);
+    expect((await c.live.state()).doubts).toEqual([id(1)]);
+
+    // Nothing was saved, sent or shown: the saved session is byte for byte as it was (no key added, no sign-out), no request left the machine, and neither the token nor its name reaches the renderer.
+    expect(readFileSync(c.session, 'utf8')).toBe(saved);
+    expect(JSON.parse(saved)).toEqual(legacy);
+    expect(c.outbound).toEqual([]);
+    expect(c.sockets).toEqual([]);
+    expectNoAuthority(c.w, c.seen);
+    expect(JSON.stringify(c.seen)).not.toContain(windowsToken);
+    expect(JSON.stringify(c.seen)).not.toContain(String(named.ownerId));
+
+    // After a restart the same saved session names the same account, another session names another, and a session that has an account key keeps naming the account by it. (Each chain replaces the last one's IPC, so these come last.)
+    expect(await (await chain({ session: legacy })).ownerPort()).toEqual(named);
+    expect((await (await chain({ session: { token: `${windowsToken}-other`, name: 'Dan' } })).ownerPort())!.ownerId).not.toBe(named.ownerId);
+    expect(await (await chain()).ownerPort()).toEqual({ token: windowsToken, ownerId });
   }, TEST_MS);
 
   it('reads History through the owner service itself: one authenticated GET of the newest page as the signed-in owner, the route\'s own names for a row, and a missing, malformed or differently named page settles nothing', async () => {
