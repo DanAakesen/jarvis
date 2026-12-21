@@ -29,11 +29,18 @@ import { createWindowsVoiceControlTiming } from './windows-control-timing.js';
  *    Live grant identity (`PiVoiceTurn.live`) either. A correction that is ever wired must compute its origin with the executor's own
  *    `voiceTurnOrigin` plus that identity, never a second rule; until then Dan's words are kept for him.
  *  - `control_windows` and `navigate_jarvis_ui`: the session offers `ask_jarvis` only, as `buildRealtimeTools({})` does without its
- *    Windows and navigation flags. The Live wire has no frame that carries a verified Windows origin, a UI-navigation session, a
- *    screen or iPhone vision to the backend (the camera and screen share is WebRTC video that goes to the model only), so those inputs
- *    are no-ops here, and so is the Home briefing (it needs `homeBriefingRef` and an instruction change).
- *  - A Windows origin on a SPOKEN request. It gets none, so the executor marks it `windowsScopeUnbound` (the calendar and the rest of
- *    the ask answer as on any call; a request to act on a Windows tab or screen does not).
+ *    Windows and navigation flags. The Live wire has no frame that carries a UI-navigation session, a screen capture or iPhone
+ *    vision to the backend (the camera and screen share is WebRTC video that goes to the model only), so those inputs are no-ops
+ *    here, and so is the Home briefing (it needs `homeBriefingRef` and an instruction change). The iPhone's origin needs no frame: the
+ *    executor derives it on the server (`phoneVoiceOrigin`).
+ *  - A Windows origin on a TYPED request, and a Mail selection on any request: a typed lookup has no `delegationId`, so the Windows app
+ *    treats it as never device motion and cannot confirm a stamp on it, and a selection needs a revisioned update frame that does not
+ *    exist yet. Both stay absent; a request that needs them is marked unbound, never guessed.
+ *
+ * What IS carried from the first offer: a Windows origin on a SPOKEN request is the one the offer named and the host verified
+ * (`LiveEntryBindContext.windowsOrigin`), re-read per request so a revoked shared-tab grant is gone. A call whose offer named none gets
+ * none, so the executor marks it `windowsScopeUnbound` (the calendar and the rest of the ask answer as on any call; a request to act
+ * on a Windows tab or screen does not).
  *
  * What IS shared with the Realtime relay (`voice-context.ts`): the owner's proactive context (read per PI turn, bounded, and absent
  * when unreadable) and the earlier-turn context (Dan's verified words and PI's own successful answers; never the model's speech,
@@ -192,10 +199,15 @@ function bindLiveWork(app: LiveTrialApp, context: LiveEntryBindContext): LiveEnt
         if (heard.status === 'uncorrelated') return { kind: 'uncorrelated' };
         words = await storeSpoken(delegationId, heard.text);
       }
+      // The origin is the one the host verified at the first offer (`windowsOrigin` getter), re-read per request so a revoked tab grant
+      // is gone; none when the offer named none, so the executor marks the call `windowsScopeUnbound`. Never the client's own words.
+      const windowsOrigin = context.windowsOrigin?.();
       return {
         kind: 'final',
-        // No `windowsOrigin`: nothing here can verify a Windows tab for speech, so the executor marks the call `windowsScopeUnbound`.
-        words: { turnId: `live-turn:${delegationId}`, text: words.text, messageId: words.messageId, sessionId: context.grant.jarvisSessionId, carPlay: false, typed: false },
+        words: {
+          turnId: `live-turn:${delegationId}`, text: words.text, messageId: words.messageId, sessionId: context.grant.jarvisSessionId, carPlay: false, typed: false,
+          ...(windowsOrigin ? { windowsOrigin } : {}),
+        },
       };
     },
   };

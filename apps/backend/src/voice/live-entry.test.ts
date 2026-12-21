@@ -26,7 +26,7 @@ import { registerWindowsBrowserReceipt } from '../core/windows-browser.js';
 import type { WindowsTurnOrigin } from '../core/windows-origin.js';
 import { createLogger } from '../logging.js';
 import { PiGatewayError } from '../pi/errors.js';
-import { createLiveEntryModule, LIVE_ENTRY_MAX_SDP_CHARS, type LiveEntryBindContext } from './live-entry.js';
+import { createLiveEntryModule, LIVE_ENTRY_MAX_SDP_CHARS, type LiveEntryBindContext, type LiveWindowsOriginPort } from './live-entry.js';
 import { connectLiveDevice, type LiveDevice } from './live-entry-client.testkit.js';
 import { speechEvidence, type TypedHistoryMessage } from './live-typed-client.testkit.js';
 import type { LiveDeviceStoppedReport, LiveStopLinkFactory } from './live-device-stop.js';
@@ -325,6 +325,10 @@ interface HarnessOptions {
   readonly stopLink?: boolean | 'throws';
   /** The host-built Windows origin the join owner's spoken `resolveOwnerWords` puts on Dan's words. */
   readonly spokenOrigin?: (call: { readonly grantId: string }) => WindowsTurnOrigin;
+  /** The join owner's spoken `resolveOwnerWords` puts on Dan's words the origin the host verified at the offer, as the trial entry does. */
+  readonly boundOrigin?: boolean;
+  /** Replaces the module's own Windows origin verification. Left out, the module verifies on the app's own Windows channel. */
+  readonly windowsOrigin?: LiveWindowsOriginPort;
   /** `false`: the join's cancel is recorded in `cancels` but does not end the held run, as a turn that ignores its cancel would. Default: it ends it. */
   readonly cancelEndsTurn?: boolean;
   /** Also mount the app's own Windows stream `/now/events` and its receipt route, the two routes a real Windows app uses. */
@@ -574,6 +578,7 @@ async function startHarness(options: HarnessOptions = {}): Promise<Harness> {
       bounds: PROPOSED_LIVE_BOUNDS,
       typed: options.typed ?? 'answered',
       ...(options.bindContext ? { bindContext: options.bindContext } : {}),
+      ...(options.windowsOrigin ? { windowsOrigin: options.windowsOrigin } : {}),
       ...(options.stopLink ? { stopLink: options.stopLink === 'throws' ? unbuildableStopLink : stopLink } : {}),
       bind: context => {
         binds.push(context);
@@ -608,6 +613,7 @@ async function startHarness(options: HarnessOptions = {}): Promise<Harness> {
               words: {
                 turnId: `turn-${call.identity.callId}`, text: 'words of Dan', messageId, sessionId: context.grant.jarvisSessionId, carPlay: false, typed: false,
                 ...(options.spokenOrigin ? { windowsOrigin: options.spokenOrigin(call) } : {}),
+                ...(options.boundOrigin && context.windowsOrigin?.() ? { windowsOrigin: context.windowsOrigin() } : {}),
               },
             };
           },
@@ -3178,6 +3184,214 @@ describe('Live entry: a device stop reaches Live through the app\'s own Windows 
     expect(harness.service.sessionIds()).toEqual([]);
     expect(harness.logged('voice.live_entry.failed')).toBe(1);
     await until(() => harness.store.ended.length === 1, 'the conversation to end');
+  });
+});
+
+describe('Live entry: the Windows origin an offer names is verified by the host, and the call carries only what it verified', () => {
+  const windowsClient = '7c1f1c4e-0a3b-4f5d-9e2a-3b6d8c0f1a21';
+  const bareClient = '2e6b0b64-8f1d-4c53-a7e9-4d0a6c1b9e32';
+  const tabOne = 'web-00000000-0000-4000-8000-000000000001';
+  const tabTwo = 'web-00000000-0000-4000-8000-000000000002';
+  const tabGrant = '3a9d2f4e-6b1c-4e7a-8d5f-0c2b7a9e1d44';
+  const otherGrant = '5c1e8a77-2d4b-4a39-9f60-7e3d1b2c4a58';
+  const stranger = '00000000-0000-0000-0000-000000000099';
+  const windowsPath = { token: windowsToken, path: '/voice/live' };
+  const shared = (sessionId: string, tabId = tabOne, grant = tabGrant) => ({ windowsOrigin: { sessionId, surface: 'browser', tabId }, windowsTabGrant: grant });
+  const desktop = (sessionId: string) => ({ windowsOrigin: { sessionId, surface: 'desktop' } });
+  const named = (callId: string, grantId: string) => ({ liveGrantId: grantId, epoch: 1, callId });
+  type Context = { windowsOrigin?: unknown; windowsTabGrant?: unknown };
+  const refusedFor = (device: LiveDevice) => device.of('jarvis.live.refused').filter(frame => frame.reason === 'windows_context_unavailable');
+  const nothingMade = (harness: Harness) => [harness.store.created.length, harness.binds.length, harness.service.creates.length];
+
+  /** Dan's Windows app as the broker holds it: connected under its own client id, with a snapshot that lists one open tab. */
+  async function world(options: HarnessOptions = {}) {
+    const harness = await startHarness({ boundOrigin: true, ...options });
+    const workspace = harness.app.workspaceCommands;
+    const link = (owner: string, client: string) => {
+      const connection = workspace.connect(owner, () => true, false, client);
+      cleanups.push(() => { connection.close(); });
+      return connection;
+    };
+    const app = link(ownerId, windowsClient);
+    const show = (windows: ReadonlyArray<{ viewId: string; title: string; state?: string }>) =>
+      workspace.updateSnapshot(ownerId, app.sessionId, { device: { kind: 'desktop' }, windows, contextPanelOpen: false } as never, windowsClient);
+    expect(show([{ viewId: tabOne, title: 'Tab one' }])).toBe(true);
+    return { harness, workspace, app, show, link, channel: workspace.windowsBrowser };
+  }
+
+  async function enterWith(harness: Harness, device: LiveDevice, context: Context, version = 1) {
+    await device.waitFor(() => device.state() === 'entry', 'the entry frame');
+    device.offer(offerSdp(version), context);
+    await device.waitFor(() => device.state() === 'live', 'jarvis.live.ready');
+    const sessionId = harness.sid();
+    await until(() => harness.service.attached(sessionId), 'the sideband');
+    return { ...device.binding()!, sessionId };
+  }
+
+  /** One more spoken ask in the call; resolves with the origin the executor was handed for it. */
+  async function ask(harness: Harness, live: { readonly sessionId: string }, n: number) {
+    harness.voiceAsk(live.sessionId, `delegation-${n}`, `call-${n}`);
+    await until(() => harness.started.length === n, `the work turn of call-${n}`);
+    return harness.started[n - 1]!.request.windowsOrigin;
+  }
+
+  it('a desktop origin the app really holds is bound to the call and named for it on Dan\'s spoken words, with no tab and no share', async () => {
+    const { harness, app } = await world();
+    const device = harness.device(windowsPath);
+    const call = await enterWith(harness, device, desktop(app.sessionId));
+    expect(await ask(harness, call, 1)).toEqual({ clientId: windowsClient, ownerId, surface: 'desktop', liveWork: named('call-1', call.grantId) });
+    expect(harness.logs.filter(line => line.includes('"msg":"voice.live_entry.windows_context"') && line.includes('"why":"origin_only"'))).toHaveLength(1);
+    // The session and the share are Dan's own: neither is ever written to the log.
+    expect(harness.logs.join('\n')).not.toContain(app.sessionId);
+  });
+
+  it('a shared tab carries its grant and its tab, the grant is Dan\'s only while the call lasts, and the end of the call revokes it', async () => {
+    const { harness, app, channel } = await world();
+    const device = harness.device(windowsPath);
+    const call = await enterWith(harness, device, shared(app.sessionId));
+    expect(channel.isRevoked(tabGrant)).toBe(false);
+    expect(await ask(harness, call, 1)).toEqual({ clientId: windowsClient, ownerId, surface: 'browser', tabId: tabOne, grant: tabGrant, liveWork: named('call-1', call.grantId) });
+    expect(harness.logs.filter(line => line.includes('"msg":"voice.live_entry.windows_context"') && line.includes('"why":"shared_tab"'))).toHaveLength(1);
+    expect(harness.logs.join('\n')).not.toContain(tabGrant);
+
+    device.end();
+    await closed(device);
+    await until(() => channel.isRevoked(tabGrant), 'the share to be revoked with the call');
+  });
+
+  it('a share revoked in mid-call is gone from the next ask while the call keeps its tab and its name', async () => {
+    const { harness, app, channel } = await world();
+    const device = harness.device(windowsPath);
+    const call = await enterWith(harness, device, shared(app.sessionId));
+    expect((await ask(harness, call, 1))?.grant).toBe(tabGrant);
+    harness.held.get('call-1')!('Done.');
+    await device.waitFor(() => device.of('jarvis.live.work.finished').length === 1, 'the first ask to finish');
+
+    channel.revokeGrant(tabGrant);
+    expect(await ask(harness, call, 2)).toEqual({ clientId: windowsClient, ownerId, surface: 'browser', tabId: tabOne, liveWork: named('call-2', call.grantId) });
+  });
+
+  it('an offer that names no origin binds none: the words reach the executor as they are, as before', async () => {
+    const { harness } = await world();
+    const device = harness.device(windowsPath);
+    const call = await enterWith(harness, device, {});
+    expect(await ask(harness, call, 1)).toBeUndefined();
+    expect(harness.logs.some(line => line.includes('"msg":"voice.live_entry.windows_context"'))).toBe(false);
+  });
+
+  it.each([
+    ['an app session the broker does not hold', (): Context => shared(stranger)],
+    ['a tab the app\'s snapshot does not list', (w: Awaited<ReturnType<typeof world>>): Context => shared(w.app.sessionId, tabTwo)],
+    ['a tab the app has minimised', (w: Awaited<ReturnType<typeof world>>): Context => {
+      w.show([{ viewId: tabOne, title: 'Tab one', state: 'minimised' }]);
+      return shared(w.app.sessionId);
+    }],
+    ['an app that has reported no snapshot yet', (w: Awaited<ReturnType<typeof world>>): Context => desktop(w.link(ownerId, bareClient).sessionId)],
+    ['another owner\'s app, which lists the very tab', (w: Awaited<ReturnType<typeof world>>): Context => {
+      const theirs = w.link(stranger, windowsClient);
+      w.workspace.updateSnapshot(stranger, theirs.sessionId, { device: { kind: 'desktop' }, windows: [{ viewId: tabOne, title: 'Tab one' }], contextPanelOpen: false } as never, windowsClient);
+      return shared(theirs.sessionId);
+    }],
+  ])('%s: the offer is denied, nothing is created, bound or replaced, and a corrected offer then enters on the same socket', async (_name, context) => {
+    const w = await world();
+    const { harness, app } = w;
+    const device = harness.device(windowsPath);
+    await device.waitFor(() => device.state() === 'entry', 'the entry frame');
+    device.offer(offerSdp(1), context(w));
+    await device.waitFor(() => refusedFor(device).length === 1, 'the refusal');
+    expect(refusedFor(device)[0]).toEqual({ type: 'jarvis.live.refused', status: 'denied', reason: 'windows_context_unavailable' });
+    expect(device.state()).toBe('entry');
+    await quiet();
+    expect(nothingMade(harness)).toEqual([0, 0, 0]);
+    expect(harness.logs.filter(line => line.includes('"msg":"voice.live_entry.offer"') && line.includes('"reason":"windows_context_unavailable"'))).toHaveLength(1);
+
+    w.show([{ viewId: tabOne, title: 'Tab one' }]);
+    device.offer(offerSdp(2), desktop(app.sessionId));
+    await device.waitFor(() => device.state() === 'live', 'ready after a corrected offer');
+    expect(nothingMade(harness)).toEqual([1, 1, 1]);
+  });
+
+  it('a refused offer from a second socket leaves the call the first one holds exactly as it was', async () => {
+    const { harness, app } = await world();
+    const first = harness.device(windowsPath);
+    const call = await enterWith(harness, first, desktop(app.sessionId));
+    const second = harness.device(windowsPath);
+    await second.waitFor(() => second.state() === 'entry', 'the entry frame');
+    second.offer(offerSdp(1), desktop(stranger));
+    await second.waitFor(() => refusedFor(second).length === 1, 'the refusal');
+    await quiet();
+    expect(first.state()).toBe('live');
+    expect(first.closedWith()).toBeUndefined();
+    expect(nothingMade(harness)).toEqual([1, 1, 1]);
+    expect(harness.closes(call.sessionId)).toBe(0);
+    expect(harness.store.ended).toEqual([]);
+    expect((await ask(harness, call, 1))?.liveWork).toEqual(named('call-1', call.grantId));
+  });
+
+  it.each([
+    ['an iPhone call that names an origin', iphoneToken, (app: string): Context => desktop(app)],
+    ['an origin that is not an origin', windowsToken, (): Context => ({ windowsOrigin: { sessionId: 'not-a-uuid', surface: 'desktop' } })],
+    ['an origin that says who it belongs to', windowsToken, (app: string): Context => ({ windowsOrigin: { sessionId: app, surface: 'desktop', ownerId } })],
+    ['a browser origin with no tab', windowsToken, (app: string): Context => ({ windowsOrigin: { sessionId: app, surface: 'browser' } })],
+    ['a share with no origin', windowsToken, (): Context => ({ windowsTabGrant: tabGrant })],
+    ['a share on a desktop origin', windowsToken, (app: string): Context => ({ ...desktop(app), windowsTabGrant: tabGrant })],
+    ['a share that is not a grant', windowsToken, (app: string): Context => ({ ...shared(app), windowsTabGrant: 'share-grant-1' })],
+  ])('%s: the entry is ended as invalid, and nothing is asked of the broker', async (_name, token, context) => {
+    const { harness, app } = await world();
+    const device = harness.device({ token, path: '/voice/live' });
+    await device.waitFor(() => device.state() === 'entry', 'the entry frame');
+    device.offer(offerSdp(1), context(app.sessionId));
+    await closed(device);
+    expect(device.closedWith()).toEqual({ code: 1008, reason: 'Invalid live event' });
+    await quiet();
+    expect(nothingMade(harness)).toEqual([0, 0, 0]);
+  });
+
+  it('a reconnect may repeat the context, or say nothing, and the call keeps the origin it was bound with', async () => {
+    const { harness, app } = await world();
+    const device = harness.device(windowsPath);
+    const call = await enterWith(harness, device, shared(app.sessionId));
+    device.offer(offerSdp(2), shared(app.sessionId));
+    await device.waitFor(() => device.of('jarvis.live.ready').length === 2, 'the reconnect');
+    device.offer(offerSdp(3));
+    await device.waitFor(() => device.of('jarvis.live.ready').length === 3, 'the reconnect that says nothing');
+    expect(harness.binds).toHaveLength(1);
+    expect(device.closedWith()).toBeUndefined();
+    expect((await ask(harness, { sessionId: harness.sid() }, 1))).toMatchObject({ surface: 'browser', tabId: tabOne, grant: tabGrant, liveWork: { liveGrantId: call.grantId, epoch: 3 } });
+  });
+
+  it.each([
+    ['another share', (app: string): Context => shared(app, tabOne, otherGrant), (app: string): Context => shared(app)],
+    ['another tab', (app: string): Context => shared(app, tabTwo), (app: string): Context => shared(app)],
+    ['a context added to a call that had none', (app: string): Context => desktop(app), (): Context => ({})],
+    ['a different origin on a call that had one', (app: string): Context => desktop(app), (app: string): Context => shared(app)],
+  ])('a reconnect that names %s ends the entry as invalid and binds nothing new', async (_name, again, first) => {
+    const { harness, app, show } = await world();
+    show([{ viewId: tabOne, title: 'Tab one' }, { viewId: tabTwo, title: 'Tab two' }]);
+    const device = harness.device(windowsPath);
+    await enterWith(harness, device, first(app.sessionId));
+    device.offer(offerSdp(2), again(app.sessionId));
+    await closed(device);
+    expect(device.closedWith()).toEqual({ code: 1008, reason: 'Invalid live event' });
+    expect(harness.binds).toHaveLength(1);
+    expect(harness.service.creates).toHaveLength(1);
+  });
+
+  it.each([
+    ['throws', (): WindowsTurnOrigin | undefined => { throw new Error('the port failed'); }],
+    ['answers nothing', (): WindowsTurnOrigin | undefined => undefined],
+    ['answers another owner\'s origin', (): WindowsTurnOrigin | undefined => ({ clientId: windowsClient, ownerId: stranger, surface: 'desktop' })],
+    ['answers an origin whose share is already revoked', (): WindowsTurnOrigin | undefined => ({ clientId: windowsClient, ownerId, surface: 'browser', tabId: tabOne, grant: tabGrant })],
+  ])('a verification port that %s denies the offer, and never binds what it returned', async (_name, resolve) => {
+    const port: LiveWindowsOriginPort = { resolve, isRevoked: () => true, revoke: () => undefined };
+    const harness = await startHarness({ boundOrigin: true, windowsOrigin: port });
+    const device = harness.device(windowsPath);
+    await device.waitFor(() => device.state() === 'entry', 'the entry frame');
+    device.offer(offerSdp(1), shared(bareClient));
+    await device.waitFor(() => refusedFor(device).length === 1, 'the refusal');
+    await quiet();
+    expect(device.state()).toBe('entry');
+    expect(nothingMade(harness)).toEqual([0, 0, 0]);
   });
 });
 
