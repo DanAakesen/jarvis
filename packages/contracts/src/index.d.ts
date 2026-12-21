@@ -2101,6 +2101,9 @@ export const uiNavigationFixtures: Readonly<{
 }>;
 
 export interface MailAddress { email: string; name?: string }
+/** A sender without a verified address. Never use it as a recipient; `name` is display text only. */
+export interface MailUnknownSender { email: ''; unknown: true; name?: string }
+export type MailSender = MailAddress | MailUnknownSender;
 export interface MailSelection { accountId: string; threadId: string; messageId: string; revision: string }
 export interface MailStatus {
   accountId: string | null;
@@ -2114,14 +2117,20 @@ export interface MailLabel extends MailLabelInput { id: string; type: 'system' |
 export interface MailAttachment { id: string; name: string; mimeType: string; size: number }
 export interface MailUpload { name: string; mimeType: string; base64: string }
 interface MailEnvelope extends Omit<MailSelection, 'accountId'> {
-  subject: string; from: MailAddress; at: string; labelIds: string[];
+  subject: string; from: MailSender; at: string; labelIds: string[];
 }
 export interface MailThread extends MailEnvelope {
   snippet: string; unread: boolean; starred: boolean; important: boolean;
   hasAttachments: boolean; count: number; draftId?: string;
 }
+/** Present only when part of a body could not be proven complete; absent means `text` is whole. */
+export interface MailContentGap {
+  status: 'alternative' | 'partial' | 'unavailable';
+  parts: { part: 'text' | 'html'; reason: 'incomplete' | 'invalid' | 'unsupported_encoding' | 'too_large' | 'missing' }[];
+}
 export interface MailMessage extends MailEnvelope {
   to: MailAddress[]; cc: MailAddress[]; replyTo: MailAddress[]; text: string; html?: string; attachments: MailAttachment[];
+  contentGap?: MailContentGap;
 }
 export interface MailDetail { thread: MailThread; messages: MailMessage[] }
 export interface MailThreadsQuery {
@@ -2160,14 +2169,21 @@ export interface MailDeleted { id: string; deleted: true }
 export interface MailReplySuggestionRequest { threadId: string; messageId: string; expectedRevision: string }
 /** Plain editable body for the normal Reply editor: no recipients, subject, quote or signature. */
 export interface MailReplySuggestion { text: string }
-export interface MailError { error: string; message: string; retryAfterSeconds?: number; outcomeUnknown?: boolean }
+export interface MailError {
+  error: string; message: string; retryAfterSeconds?: number; outcomeUnknown?: boolean;
+  /** false: the same request fails the same way (damaged or unreadable content). Never retry it. */
+  retryable?: false;
+}
 export const mailIdSchema: ZodType<string>;
 export const mailAddressSchema: ZodType<MailAddress>;
+export const mailUnknownSenderSchema: ZodType<MailUnknownSender>;
+export const mailSenderSchema: ZodType<MailSender>;
 export const mailSelectionSchema: ZodType<MailSelection>;
 export const mailStatusSchema: ZodType<MailStatus>;
 export const mailLabelInputSchema: ZodType<MailLabelInput>;
 export const mailLabelSchema: ZodType<MailLabel>;
 export const mailAttachmentSchema: ZodType<MailAttachment>;
+export const mailContentGapSchema: ZodType<MailContentGap>;
 export const mailUploadSchema: ZodType<MailUpload>;
 export const mailThreadSchema: ZodType<MailThread>;
 export const mailMessageSchema: ZodType<MailMessage>;
@@ -2186,6 +2202,36 @@ export const mailDeletedSchema: ZodType<MailDeleted>;
 export const mailReplySuggestionRequestSchema: ZodType<MailReplySuggestionRequest>;
 export const mailReplySuggestionSchema: ZodType<MailReplySuggestion>;
 export const mailErrorSchema: ZodType<MailError>;
+export type MailSyncPhase = 'idle'|'recent'|'history'|'recovering'|'paused'|'reconnect'|'error';
+export interface MailSyncState {
+  accountId: string; phase: MailSyncPhase; recentReady: boolean; historyComplete: boolean;
+  counts: Record<'threads'|'messages'|'bodiesPending'|'bodiesUnavailable'|'files', number>;
+  syncCursor: string | null; lastSyncedAt: string | null; nextAttemptAt: string | null;
+  notifications: { state: 'off'|'watching'|'expired'; expiresAt: string | null }; error: string | null;
+}
+export interface MailSyncRefresh { scope: 'changes'|'recent'|'full'|'bodies'; threadId?: string }
+export interface MailSyncBodies { threadId: string; result: 'refreshed'|'still_incomplete'|'deferred'|'complete'; retryAfterSeconds?: number }
+export interface MailSyncRefreshed { state: MailSyncState; bodies?: MailSyncBodies }
+export interface MailSyncPage extends MailPage { source: 'mirror'; complete: boolean; unsupported: string[] }
+export interface MailSyncDetail extends MailDetail {
+  source: 'mirror'; fetchedAt: string; bodyStates: { messageId: string; state: 'ready'|'pending'|'unavailable' }[];
+}
+export interface MailSyncChangesQuery { cursor: string; limit: number }
+export interface MailSyncChanges extends MailChanges { hasMore: boolean; phase: MailSyncPhase }
+export interface MailSyncLabels { labels: MailLabel[]; fetchedAt: string }
+export interface MailSyncNotification { emailAddress: string; historyId: string | number }
+export const mailSyncPhaseSchema: ZodType<MailSyncPhase>;
+export const mailSyncStateSchema: ZodType<MailSyncState>;
+export const mailSyncRefreshSchema: ZodType<MailSyncRefresh>;
+export const mailSyncRefreshedSchema: ZodType<MailSyncRefreshed>;
+export const mailSyncBodiesSchema: ZodType<MailSyncBodies>;
+export const mailSyncThreadsQuerySchema: ZodType<MailThreadsQuery>;
+export const mailSyncPageSchema: ZodType<MailSyncPage>;
+export const mailSyncDetailSchema: ZodType<MailSyncDetail>;
+export const mailSyncChangesQuerySchema: ZodType<MailSyncChangesQuery>;
+export const mailSyncChangesSchema: ZodType<MailSyncChanges>;
+export const mailSyncLabelsSchema: ZodType<MailSyncLabels>;
+export const mailSyncNotificationSchema: ZodType<MailSyncNotification>;
 export interface MailSendEvent { accountId: string; receipt: MailReceipt }
 export const mailSendEventSchema: ZodType<MailSendEvent>;
 export const mailQueuedSchema: ZodType<{receipts: MailReceipt[]}>;

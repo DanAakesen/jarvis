@@ -9,7 +9,8 @@ import type { GoogleApiClient } from './api-client.js';
 import type { MailStore } from './mail-store.js';
 import { digest, openMailbox, type Mailbox } from './mail-session.js';
 import { message } from './mail-read.js';
-import { envelope, header, readMessage, type RawMessage } from './mail-mime.js';
+import { envelope, header, type RawMessage } from './mail-mime.js';
+import { gapNotes, readableMessage, type MailReads } from './mail-readable.js';
 
 export interface MailSnapshot {
   selection: MailSelection;
@@ -17,11 +18,11 @@ export interface MailSnapshot {
 }
 export interface BoundMail extends MailSnapshot { sessionId: string }
 interface SelectedMail {
-  box: Mailbox; raw: RawMessage; store?: MailStore; active: () => boolean;
+  box: Mailbox; raw: RawMessage; store?: MailStore; reads?: MailReads; active: () => boolean;
 }
 declare module 'fastify' {
   interface FastifyInstance {
-    mailService?: { google: GoogleApiClient; store?: MailStore };
+    mailService?: { google: GoogleApiClient; store?: MailStore; reads?: MailReads };
   }
   interface FastifyRequest { selectedMail?: SelectedMail }
 }
@@ -62,16 +63,20 @@ export async function verifySelection(request: FastifyRequest, bound: BoundMail,
     const box = await openMailbox(service.google,request.server.ownerObjectId,signal,selection.accountId);
     const raw = await message(box,selection.messageId);
     if (!active() || raw.threadId !== selection.threadId || envelope(raw,box).revision !== selection.revision) throw new ToolRefusal(staleMail);
-    request.selectedMail = { box,raw,active,...(service.store ? {store:service.store} : {}) };
+    request.selectedMail = { box,raw,active,...(service.store ? {store:service.store} : {}),...(service.reads ? {reads:service.reads} : {}) };
   } catch { throw new ToolRefusal(staleMail); }
 }
 export async function selectedContent(selected: SelectedMail, offset: number) {
-  const mail = await readMessage(selected.box,selected.raw);
+  const {mail} = await (selected.reads ? selected.reads.read(selected.box,selected.raw) : readableMessage(selected.box,selected.raw));
   if (!selected.active()) throw new ToolRefusal(staleMail);
   const end = offset + 6000;
+  const contentWarnings = gapNotes(mail);
   return { untrusted:true, id:mail.messageId,threadId:mail.threadId,subject:mail.subject,from:mail.from,
     receivedDateTime:mail.at,body:mail.text.slice(offset,end),bodyTruncated:mail.text.length > end,
     nextBodyOffset:mail.text.length > end ? end : null, attachments:mail.attachments,
+    // The verified text of a body that is not whole is still shown, but marked so it is never treated as the full message.
+    ...(mail.contentGap ? {contentGap:mail.contentGap} : {}),
+    ...(contentWarnings.length ? {contentWarnings} : {}),
     sourceLink:'https://mail.google.com/mail/u/?authuser=' + encodeURIComponent(selected.box.email) + '#all/' + mail.threadId };
 }
 

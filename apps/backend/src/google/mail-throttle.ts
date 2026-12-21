@@ -96,22 +96,23 @@ export function quotaUnits(path: string, method = 'GET'): number {
 export interface Tally { calls: number; units: number; budget: boolean }
 export const newTally = (): Tally => ({ calls: 0, units: 0, budget: false });
 
-export type Lane = 'list' | 'read' | 'write';
+export type Lane = 'list' | 'read' | 'write' | 'sync';
 const gmailUnitsPerMinute = 6000;
 
 /**
  * Gmail gives one user 6,000 quota units a minute across every caller. This replica spends at most 80% of it and keeps
  * a share for the explicit reader: lists stop at 50% of the minute, a reader may use the rest, and writes are always
- * charged but never refused. A refused call spends nothing and carries the seconds until the minute has room.
+ * charged but never refused. The mirror's background reads (`sync`) stop at 30% so browsing and Undo never wait for a
+ * backfill. A refused call spends nothing and carries the seconds until the minute has room.
  */
-export function createQuota(perMinute = gmailUnitsPerMinute * 0.8, listUnits = gmailUnitsPerMinute * 0.5) {
+export function createQuota(perMinute = gmailUnitsPerMinute * 0.8, listUnits = gmailUnitsPerMinute * 0.5, syncUnits = gmailUnitsPerMinute * 0.3) {
   const window = 60_000;
   const spent: { at: number; units: number }[] = [];
   function take(lane: Lane, units: number): number {
     const now = Date.now();
     while (spent[0] && spent[0].at <= now - window) spent.shift();
     if (lane !== 'write') {
-      const cap = lane === 'list' ? listUnits : perMinute;
+      const cap = lane === 'list' ? listUnits : lane === 'sync' ? syncUnits : perMinute;
       let total = spent.reduce((sum, entry) => sum + entry.units, 0);
       if (total + units > cap) {
         for (const entry of spent) {

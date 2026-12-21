@@ -1,8 +1,8 @@
 import { defaultTreeAdapter as tree, parseFragment, type DefaultTreeAdapterMap } from 'parse5';
 import { z } from 'zod';
 import { mailAddressSchema, mailAttachmentSchema, mailIdSchema, type MailAddress, type MailAttachment,
-  type MailDraft, type MailMessage } from '@jarvis/contracts';
-import { check, digest, MailFault, MiB, opaque, type Mailbox } from './mail-session.js';
+  type MailDraft, type MailMessage, type MailSender, type MailUnknownSender } from '@jarvis/contracts';
+import { check, DamagedContent, digest, fault, MiB, opaque, type Mailbox } from './mail-session.js';
 
 const tags = new Set('p br div span b strong i em u s del sub sup pre code blockquote hr h1 h2 h3 h4 h5 h6 ul ol li table thead tbody tfoot tr td th'.split(' '));
 const skip = new Set('head title script style template noscript svg math object embed iframe audio video canvas input textarea select button'.split(' '));
@@ -81,10 +81,16 @@ export function addresses(value: string) {
   }
   return result;
 }
+// The display text of a From header that holds no verified address. It is never turned into one, and `email` stays empty so older clients that read it as a string keep working.
+function unknownSender(value: string): MailUnknownSender {
+  const text = decodeWords(value.replace(/<[^<>]*>?/gu, '').trim().replace(/^"|"$/gu, '')).replace(/\p{Cc}/gu, ' ').trim().slice(0, 255);
+  return { email: '', unknown: true, ...(text && !text.includes('@') ? { name: text } : {}) };
+}
+/** Whether a sender is a verified address that a reply may be sent to. */
+export const verified = (from: MailSender): from is MailAddress => !('unknown' in from);
 export function envelope(raw: RawMessage, box: Mailbox) {
   const field = (name: string) => header(raw.payload, name);
-  const from = addresses(field('from'))[0] ?? (raw.labelIds.includes('DRAFT') ? { email: box.email } : undefined);
-  check(from, 503, 'invalid_sender');
+  const from: MailSender = addresses(field('from'))[0] ?? (raw.labelIds.includes('DRAFT') ? { email: box.email } : unknownSender(field('from')));
   return { messageId: raw.id, threadId: raw.threadId, labelIds: raw.labelIds,
     revision: digest(box.accountId, raw.threadId, raw.id, raw.historyId, [...raw.labelIds].sort()),
     at: new Date(Number(raw.internalDate)).toISOString(), subject: decodeWords(field('subject')), from,
@@ -94,15 +100,25 @@ export function envelope(raw: RawMessage, box: Mailbox) {
 export function parts(raw: RawMessage) {
   const files: { attachment: MailAttachment; part: Part }[] = [];
   const bodies: Part[] = [];
-  const stack = [raw.payload];
+  // The multipart/alternative a body part belongs to: the parts that carry the same content in another format.
+  const alternatives = new Map<Part, Part>();
+  const stack: { part: Part; alternative?: Part }[] = [{ part: raw.payload }];
   let count = 0;
   while (stack.length) {
     check(++count <= 500, 413, 'too_large');
-    const part = stack.pop()!;
+    const { part, alternative } = stack.pop()!;
     const mime = part.mimeType?.toLowerCase() ?? '';
     if (!part.filename && !/^attachment/iu.test(header(part,'content-disposition'))) {
-      if (part.parts && mime.startsWith('multipart/')) { stack.push(...[...part.parts].reverse()); continue; }
-      if (mime === 'text/plain' || mime === 'text/html') { bodies.push(part); continue; }
+      if (part.parts && mime.startsWith('multipart/')) {
+        const inner = mime === 'multipart/alternative' ? part : alternative;
+        stack.push(...[...part.parts].reverse().map(child => ({ part: child, ...(inner ? { alternative: inner } : {}) })));
+        continue;
+      }
+      if (mime === 'text/plain' || mime === 'text/html') {
+        bodies.push(part);
+        if (alternative) alternatives.set(part, alternative);
+        continue;
+      }
     }
     if (!part.body) continue;
     const name = decodeWords(part.filename ?? '').replace(/[\p{Cc}/\\]/gu, '_').trim().slice(0,255) || 'attachment';
@@ -110,37 +126,105 @@ export function parts(raw: RawMessage) {
       mimeType: /^[\w.+-]+\/[\w.+-]+$/u.test(mime) ? mime : 'application/octet-stream', size: part.body.size });
     files.push({ attachment, part });
   }
-  return { files, bodies };
+  return { files, bodies, alternatives };
 }
 export async function bytes(box: Mailbox, raw: RawMessage, part: Part, max: number) {
   const body = part.body;
-  check(body && body.size !== undefined && body.size <= max, 413, 'too_large');
+  if (!body || body.size === undefined) throw new DamagedContent('invalid_content');
+  check(body.size <= max, 413, 'too_large');
   const data = body.attachmentId
     ? (await box.call(`/messages/${raw.id}/attachments/${opaque(body.attachmentId)}`, { maxResponseBytes: 2 * max + 1024 })).data
     : body.data;
-  check(typeof data === 'string' && /^[\w-]*={0,2}$/u.test(data), 503, 'invalid_content');
+  if (typeof data !== 'string' || !/^[\w-]*={0,2}$/u.test(data)) throw new DamagedContent('invalid_content');
   const buffer = Buffer.from(data,'base64url');
-  check(buffer.length === body.size, 503, 'incomplete_content');
+  if (buffer.length !== body.size) throw new DamagedContent('incomplete_content');
   return buffer;
 }
-export async function readMessage(box: Mailbox, raw: RawMessage): Promise<MailMessage> {
-  const { files, bodies } = parts(raw);
-  const plain: string[] = [], html: string[] = [];
-  let remaining = 2 * MiB;
-  check(bodies.length <= 64, 413, 'too_large');
-  for (const part of bodies) {
-    const data = await bytes(box, raw, part, remaining);
-    remaining -= data.length;
-    const charset = /charset\s*=\s*["']?([^\s;"']+)/iu.exec(header(part,'content-type'))?.[1];
-    let decoded: string;
-    try { decoded = new TextDecoder(charset ?? 'utf-8',{fatal:true}).decode(data); }
-    catch { throw new MailFault(503, 'unsupported_encoding'); }
-    (part.mimeType?.toLowerCase() === 'text/html' ? html : plain).push(decoded);
-  }
-  const rich = html.length ? inertHtml(html.join('\n')) : undefined;
-  return { ...envelope(raw, box), text: plain.join('\n') || rich?.text || '',
-    ...(rich?.html ? { html: rich.html } : {}), attachments: files.map(f => f.attachment) };
+
+type GapReason = 'incomplete' | 'invalid' | 'unsupported_encoding' | 'too_large' | 'missing';
+const gapReasons: Record<string, GapReason> = { incomplete_content: 'incomplete', invalid_content: 'invalid',
+  unsupported_encoding: 'unsupported_encoding', too_large: 'too_large' };
+/** The gap reason for damage that a retry cannot change. Anything else (a throttle, Gmail down) is not damage and must propagate. */
+function damage(error: unknown) {
+  const failure = fault(error);
+  return failure.code === 422 || (failure.code === 413 && failure.reason === 'too_large') ? gapReasons[failure.reason] : undefined;
 }
+/**
+ * One message, with every body part proven complete before it is shown. A part that fails is never passed on as text:
+ * the same message's other format is used when it is whole (multipart/alternative), and what cannot be recovered is
+ * named in `contentGap`. Sender, recipients, subject, date and attachments always survive. Only damage becomes a gap;
+ * a throttle or an unavailable Gmail still rejects so the caller can wait or retry.
+ */
+export async function readMessage(box: Mailbox, raw: RawMessage): Promise<MailMessage> {
+  const head = envelope(raw, box);
+  const unreadable = (reason: GapReason): MailMessage => ({ ...head, text: '', attachments: [],
+    contentGap: { status: 'unavailable', parts: [{ part: 'text', reason }] } });
+  let layout: ReturnType<typeof parts>;
+  try {
+    layout = parts(raw);
+    check(layout.bodies.length <= 64, 413, 'too_large');
+  } catch (error) {
+    const reason = damage(error);
+    if (!reason) throw error;
+    return unreadable(reason);
+  }
+  const { files, bodies, alternatives } = layout;
+  const kindOf = (part: Part) => part.mimeType?.toLowerCase() === 'text/html' ? 'html' : 'text';
+  const decoded = new Map<Part, string>();
+  const failed: { part: Part; kind: 'text' | 'html'; reason: GapReason }[] = [];
+  let remaining = 2 * MiB;
+  let exists: Promise<unknown> | undefined;
+  for (const part of bodies) {
+    try {
+      const data = await bytes(box, raw, part, remaining);
+      remaining -= data.length;
+      const charset = /charset\s*=\s*["']?([^\s;"']+)/iu.exec(header(part,'content-type'))?.[1];
+      try { decoded.set(part, new TextDecoder(charset ?? 'utf-8',{fatal:true}).decode(data)); }
+      catch { throw new DamagedContent('unsupported_encoding'); }
+    } catch (error) {
+      let reason = damage(error);
+      // A body stored as an attachment that Gmail no longer has is a gap, but only while the message itself still exists:
+      // a message that is gone, or any throttle or permission failure, keeps propagating.
+      if (!reason && fault(error).code === 404 && part.body?.attachmentId) {
+        exists ??= box.call(`/messages/${opaque(raw.id)}?format=minimal&fields=id`);
+        await exists;
+        reason = 'missing';
+      }
+      if (!reason) throw error;
+      failed.push({ part, kind: kindOf(part), reason });
+    }
+  }
+  const whole = (kind: 'text' | 'html') => !failed.some(f => f.kind === kind);
+  const content = (kind: 'text' | 'html') => whole(kind) ? bodies.filter(p => kindOf(p) === kind).map(p => decoded.get(p)!) : [];
+  const html = content('html');
+  let rich: ReturnType<typeof inertHtml> | undefined;
+  try { rich = html.length ? inertHtml(html.join('\n')) : undefined; }
+  catch (error) {
+    const reason = damage(error);
+    if (!reason) throw error;
+    for (const part of bodies.filter(p => kindOf(p) === 'html')) failed.push({ part, kind: 'html', reason });
+  }
+  const text = content('text').join('\n') || rich?.text || '';
+  // A failed part is covered when the same alternative holds a verified part of the other format, that format is shown whole
+  // and it actually carries content: an empty alternative proves nothing about what the damaged part said.
+  const substance = (kind: 'text' | 'html') => (kind === 'text' ? content('text').join('\n') : rich?.text ?? '').trim() !== '';
+  const covered = (f: (typeof failed)[number]) => {
+    const group = alternatives.get(f.part);
+    const other = f.kind === 'html' ? 'text' : 'html';
+    return !!group && whole(other) && substance(other) && bodies.some(p => kindOf(p) === other && alternatives.get(p) === group);
+  };
+  const gap = failed.length === 0 ? undefined : {
+    status: failed.every(covered) ? 'alternative' as const : text.trim() || rich?.html ? 'partial' as const : 'unavailable' as const,
+    parts: [...new Map(failed.map(f => [f.kind + f.reason, { part: f.kind, reason: f.reason }])).values()],
+  };
+  return { ...head, text, ...(rich?.html ? { html: rich.html } : {}), attachments: files.map(f => f.attachment),
+    ...(gap ? { contentGap: gap } : {}) };
+}
+
+// What a mirror stores for a body it has read. Damage is final for the Gmail revision, so it is `unavailable`, never `pending`
+// (which a worker retries); a throttle or a 5xx while reading is not a body state and leaves the body `pending`.
+export const bodyState = (message: Pick<MailMessage,'contentGap'>): 'ready' | 'unavailable' =>
+  message.contentGap && message.contentGap.status !== 'alternative' ? 'unavailable' : 'ready';
 
 function encoded(value: string) {
   const chunks = value.match(/.{1,10}/gu) ?? [];

@@ -383,7 +383,7 @@ function safeBoardDuration(value: unknown): value is number {
 
 const mailReasons = ['ok','cancelled','rate-limit','quota','throttled','insufficient-scope','api-disabled',
   'forbidden','credentials-expired','unavailable','not-found','rejected','too-large','invalid-response','permission',
-  'account_changed','not_connected','missing','incomplete_content','invalid_sender','stale_cursor','conflict','too_large'];
+  'account_changed','not_connected','missing','incomplete_content','invalid_content','unsupported_encoding','invalid_sender','stale_cursor','conflict','too_large'];
 
 // Mail list and thread detail diagnostics: closed reason and source values, bounded counts, one boolean. Never an id, address or text.
 function safeMailFields(input: Record<string, unknown>, counts: readonly string[]) {

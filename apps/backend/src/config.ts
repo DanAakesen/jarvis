@@ -52,6 +52,11 @@ export interface BackendConfig {
   inboxEnabled: boolean;
   /** Inbox follow-up nudges inside the proactive slots; needs JARVIS_INBOX_ENABLED and JARVIS_PROACTIVE_ENABLED. Exact "true" only. */
   inboxNudgesEnabled: boolean;
+  /**
+   * Durable Mail mirror (JARVIS_MAIL_MIRROR_ENABLED). Only the exact string "true" mounts it; the default is off, so a deploy
+   * alone leaves `/mail/sync/*`, the PI port, start-up resume, refresh and write hooks unmounted and starts no import.
+   */
+  mailMirrorEnabled: boolean;
   /** Owner session tokens (JARVIS_OWNER_SESSION_ENABLED). False keeps the backend accepting Entra tokens only. */
   ownerSessionEnabled: boolean;
   /** Backend Voice startup greeting announcement (`JARVIS_VOICE_STARTUP_GREETING === 'true'`). */
@@ -368,6 +373,10 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): BackendConfig 
   if (ownerSessionSetting !== undefined && ownerSessionSetting !== 'true' && ownerSessionSetting !== 'false') {
     throw new ConfigurationError('JARVIS_OWNER_SESSION_ENABLED must be true or false');
   }
+  const mailMirrorSetting = env.JARVIS_MAIL_MIRROR_ENABLED;
+  if (mailMirrorSetting !== undefined && mailMirrorSetting !== 'true' && mailMirrorSetting !== 'false') {
+    throw new ConfigurationError('JARVIS_MAIL_MIRROR_ENABLED must be true or false');
+  }
   const voiceStartupGreetingSetting = env.JARVIS_VOICE_STARTUP_GREETING;
   if (voiceStartupGreetingSetting !== undefined && voiceStartupGreetingSetting !== 'true' && voiceStartupGreetingSetting !== 'false') {
     throw new ConfigurationError('JARVIS_VOICE_STARTUP_GREETING must be true or false');
@@ -420,6 +429,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): BackendConfig 
     healthUploadEnabled: healthUploadSetting === 'true',
     inboxEnabled: env.JARVIS_INBOX_ENABLED === 'true',
     inboxNudgesEnabled: env.JARVIS_INBOX_NUDGES_ENABLED === 'true',
+    mailMirrorEnabled: mailMirrorSetting === 'true',
     ownerSessionEnabled: ownerSessionSetting === 'true',
     voiceStartupGreetingEnabled: voiceStartupGreetingSetting === 'true',
     voiceControlTimingEnabled: voiceControlTimingSetting !== 'false',

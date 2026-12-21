@@ -11,6 +11,7 @@ import { createMailList, type MailListMetrics } from './mail-list.js';
 import { createCooldown, createQuota, newTally, type Lane, type Quota, type Tally } from './mail-throttle.js';
 import { createDetailCache, type DetailSource } from './mail-detail.js';
 import { createReplySuggester, type ReplySuggestionPorts } from './mail-reply-suggestion.js';
+import { createMailReads } from './mail-readable.js';
 import { bytes, parts } from './mail-mime.js';
 import { canSend, dispatch, fileLimit, getDraft, saveDraft } from './mail-drafts.js';
 import { replay, type MailStore, type Operation } from './mail-store.js';
@@ -127,15 +128,18 @@ async function mutate(box: Mailbox | undefined, account: string, path: string, r
 }
 
 export function createMailModule(google: GoogleApiClient | undefined, store: MailStore | undefined, assist: boolean,
-  suggestions?: ReplySuggestionPorts, tuning: { readonly readGapMs?: number; readonly quota?: Quota } = {}): BackendModule {
-  const suggester = suggestions && createReplySuggester(suggestions);
+  suggestions?: ReplySuggestionPorts, tuning: { readonly readGapMs?: number; readonly quota?: Quota; readonly cooldown?: ReturnType<typeof createCooldown>;
+    /** Called after every write, even a failed one, so the durable mirror can read what changed. Never awaited longer than the caller chooses. */
+    readonly afterWrite?: (account: string) => Promise<void> } = {}): BackendModule {
+  const reads = createMailReads();
+  const suggester = suggestions && createReplySuggester(suggestions,Date.now,reads);
   return {id:'mail', tools:[],
     registerServices:app => {
       if (store) store.notify = (accountId,receipt) => {
         try { app.nowEventHub.publish({type:'mail_send_receipt',data:{accountId,receipt}}); }
         catch { app.log.warn('mail.receipt_event_unavailable'); }
       };
-      if (assist && google) app.decorate('mailService',{google,...(store ? {store} : {})});
+      if (assist && google) app.decorate('mailService',{google,reads,...(store ? {store} : {})});
     },
     registerRoutes:async app => {
     const owner = app.ownerObjectId;
@@ -148,7 +152,8 @@ export function createMailModule(google: GoogleApiClient | undefined, store: Mai
       const err = status === 413 ? new MailFault(413,'too_large') : status === 400 ? new MailFault(400,'invalid_request') : fault(e);
       if (err.code === 429) reply.header('Retry-After',String(err.retryAfterSeconds));
       reply.code(err.code).send({error:err.reason,message:err.unknown ? 'Outcome unknown. Check Gmail before trying again.' :
-        err.reason.replaceAll('_',' '),...(err.unknown ? {outcomeUnknown:true} : {}),...(err.code === 429 ? {retryAfterSeconds:err.retryAfterSeconds} : {})});
+        err.reason.replaceAll('_',' '),...(err.unknown ? {outcomeUnknown:true} : {}),...(err.code === 429 ? {retryAfterSeconds:err.retryAfterSeconds} : {}),
+        ...(err.code === 422 ? {retryable:false} : {})});
     });
     app.get('/mail/status',async () => {
       if (!google) return mailStatus(undefined,false,false,'not_connected');
@@ -175,7 +180,7 @@ export function createMailModule(google: GoogleApiClient | undefined, store: Mai
       const {account,store:queue} = await localQueue(req,store);
       return mutate(undefined,account,'/sends/:id/cancel',req,queue);
     });
-    const cooldown = createCooldown(owner);
+    const cooldown = tuning.cooldown ?? createCooldown(owner);
     // One Gmail quota budget and one detail cache per registration, shared by every route below.
     const quota = tuning.quota ?? createQuota();
     const details = createDetailCache<unknown>();
@@ -189,7 +194,7 @@ export function createMailModule(google: GoogleApiClient | undefined, store: Mai
       cooldown.check(account);
       try { return await work(); } catch (error) { throw cooldown.trip(account,error); }
     };
-    const listThreads = createMailList(google,owner,cooldown,tuning.readGapMs,{quota,observe:(account,thread,history) => details.observe(account,thread,history)});
+    const listThreads = createMailList(google,owner,cooldown,tuning.readGapMs,{quota,reads,observe:(account,thread,history) => details.observe(account,thread,history)});
     for (const path of ['/threads','/home']) app.get('/mail' + path,async req => {
       const account = input(mailIdSchema,req.headers['x-jarvis-mail-account']);
       const signal = AbortSignal.any([req.signal,AbortSignal.timeout(90_000)]);
@@ -292,7 +297,10 @@ export function createMailModule(google: GoogleApiClient | undefined, store: Mai
         else check(box.compose,403,'permission');
         // A write, even one that fails halfway, may have changed any open thread. Nothing cached before it is served after it.
         try { return await mutate(box,box.accountId,path,req,store); }
-        finally { details.clear(); }
+        finally {
+          details.clear();
+          await tuning.afterWrite?.(box.accountId).catch(() => undefined);
+        }
       }});
     }
     if (google && store) {

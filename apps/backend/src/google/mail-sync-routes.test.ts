@@ -1,0 +1,605 @@
+import { randomUUID } from 'node:crypto';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import Fastify from 'fastify';
+import { mailPageSchema, mailSyncChangesQuerySchema, mailSyncChangesSchema, mailSyncDetailSchema, mailSyncPageSchema, mailSyncRefreshedSchema, mailSyncStateSchema } from '@jarvis/contracts';
+import { loadConfig } from '../config.js';
+import { createMailModule } from './mail-routes.js';
+import { createGoogleModule } from './tools.js';
+import { createMailSyncModule, type MailSyncModuleOptions } from './mail-sync-routes.js';
+import { syncCursor } from './mail-sync-engine.js';
+import { createGoogleApiClient } from './api-client.js';
+import { createGoogleTokenProvider } from './oauth.js';
+import { memoryMailSyncStore } from './mail-sync-memory.js';
+import { fakeGmail } from './mail-sync-testkit.js';
+import { digest } from './mail-session.js';
+import { createCooldown, createQuota } from './mail-throttle.js';
+import type { MailStore } from './mail-store.js';
+
+const owner = randomUUID();
+const email = 'owner@example.org';
+const account = digest('mail', owner, email);
+const headers = { 'x-jarvis-mail-account': account };
+
+const apps: ReturnType<typeof Fastify>[] = [];
+afterEach(async () => { await Promise.all(apps.splice(0).map(app => app.close())); });
+
+async function setup(over: Partial<MailSyncModuleOptions> = {}, bound = true) {
+  const gmail = fakeGmail(email);
+  const store = memoryMailSyncStore();
+  const sent: string[] = [];
+  const owned = new Set([account]);
+  const accounts = { ownsAccount: async (id: string, a: string) => bound && id === owner && owned.has(a) } as unknown as MailStore;
+  const mirror = createMailSyncModule({ google: gmail.google, store, accounts, quota: createQuota(1e9, 1e9, 1e9), cooldown: createCooldown(owner),
+    engine: { autoDrive: false, gapMs: 0, recent: 30 }, ...over });
+  const app = Fastify();
+  apps.push(app);
+  app.decorate('ownerObjectId', owner);
+  app.addHook('onRequest', async req => { if (!req.headers.anonymous) req.principal = { objectId: req.headers.foreign ? randomUUID() : owner } as never; });
+  mirror.module.registerServices!(app);
+  app.register(mirror.module.registerRoutes);
+  await app.ready();
+  const refresh = () => app.inject({ method: 'POST', url: '/mail/sync/refresh', headers, payload: { scope: 'full' } });
+  const settle = async () => {
+    for (let i = 0; i < 100; i++) {
+      await refresh();
+      if (mailSyncStateSchema.parse((await app.inject({ url: '/mail/sync/state', headers })).json()).historyComplete) return;
+    }
+    throw new Error('did not sync');
+  };
+  return { app, gmail, store, accounts, owned, mirror, refresh, settle, sent };
+}
+
+describe('Mail mirror routes', () => {
+  it('serves owner-only, account-scoped reads and refuses everyone else', async () => {
+    const { app, gmail } = await setup();
+    gmail.fill(3);
+    const urls = ['/mail/sync/state', '/mail/sync/threads?folder=inbox&limit=10', '/mail/sync/home?filter=all&limit=10', '/mail/sync/labels', '/mail/sync/changes?cursor=x'];
+    for (const url of urls) {
+      expect((await app.inject({ url, headers: { ...headers, anonymous: '1' } })).statusCode, url).toBe(401);
+      expect((await app.inject({ url, headers: { ...headers, foreign: '1' } })).statusCode, url).toBe(401);
+      expect((await app.inject({ url })).statusCode, url).toBe(400);
+      expect((await app.inject({ url, headers: { 'x-jarvis-mail-account': digest('mail', owner, 'other@example.org') } })).statusCode, url).toBe(409);
+    }
+    expect((await app.inject({ method: 'POST', url: '/mail/sync/refresh', headers: { ...headers, foreign: '1' }, payload: {} })).statusCode).toBe(401);
+    expect(gmail.count()).toBe(0);
+  });
+
+  it('refuses an account the owner has not bound, without reading Gmail', async () => {
+    const { app, gmail } = await setup({}, false);
+    const reply = await app.inject({ url: '/mail/sync/threads?folder=inbox', headers });
+    expect(reply.statusCode).toBe(409);
+    expect(reply.json().error).toBe('account_changed');
+    expect(gmail.count()).toBe(0);
+  });
+
+  it('pages a synchronized mailbox through the same shapes as Gmail, with zero Gmail calls', async () => {
+    const { app, gmail, settle } = await setup();
+    gmail.fill(120);
+    await settle();
+    gmail.reset();
+    const state = mailSyncStateSchema.parse((await app.inject({ url: '/mail/sync/state', headers })).json());
+    expect(state).toMatchObject({ phase: 'idle', historyComplete: true, counts: { threads: 120 } });
+    const seen: string[] = [];
+    let next: string | null = null;
+    for (let i = 0; i < 10; i++) {
+      const reply = await app.inject({ url: '/mail/sync/threads?folder=inbox&limit=50' + (next ? '&cursor=' + encodeURIComponent(next) : ''), headers });
+      const page = mailSyncPageSchema.parse(reply.json());
+      expect(page).toMatchObject({ source: 'mirror', stale: false, complete: true });
+      seen.push(...page.items.map(t => t.threadId));
+      next = page.nextCursor;
+      if (!next) break;
+    }
+    expect(new Set(seen).size).toBe(120);
+    expect(seen[0]).toBe('t0119');
+    const search = mailSyncPageSchema.parse((await app.inject({ url: '/mail/sync/threads?folder=inbox&q=' + encodeURIComponent('invoice7 is:unread has:attachment OR larger:5M'), headers })).json());
+    expect(search.items).toHaveLength(0);
+    expect(search.unsupported).toEqual(expect.arrayContaining(['OR', 'larger:5M']));
+    const hits = mailSyncPageSchema.parse((await app.inject({ url: '/mail/sync/threads?folder=inbox&q=' + encodeURIComponent('invoice7 is:unread'), headers })).json());
+    expect(hits.items.length).toBe(12);
+    expect((await app.inject({ url: '/mail/sync/home?filter=unread&limit=5', headers })).json().items).toHaveLength(5);
+    expect(gmail.count()).toBe(0);
+  });
+
+  it('refuses a page cursor that belongs to another query', async () => {
+    const { app, gmail, settle } = await setup();
+    gmail.fill(10);
+    await settle();
+    const first = (await app.inject({ url: '/mail/sync/threads?folder=inbox&limit=3', headers })).json();
+    const other = await app.inject({ url: '/mail/sync/threads?folder=sent&limit=3&cursor=' + encodeURIComponent(first.nextCursor), headers });
+    expect(other.statusCode).toBe(409);
+    expect(other.json().error).toBe('stale_cursor');
+  });
+
+  it('opens 100 threads with full bodies from the mirror and never calls Gmail', async () => {
+    const { app, gmail, settle } = await setup();
+    gmail.fill(100);
+    await settle();
+    gmail.reset();
+    for (let i = 0; i < 100; i++) {
+      const reply = await app.inject({ url: `/mail/sync/threads/t${String(i).padStart(4, '0')}`, headers });
+      expect(reply.statusCode).toBe(200);
+      const detail = mailSyncDetailSchema.parse(reply.json());
+      expect(detail.messages[0]!.text).toContain(`Hello number ${i}`);
+      expect(detail.bodyStates).toEqual([{ messageId: detail.messages[0]!.messageId, state: 'ready' }]);
+    }
+    expect(gmail.count()).toBe(0);
+  });
+
+  it('tells a thread that is not mirrored yet from one that is gone', async () => {
+    const { app, gmail, settle } = await setup();
+    gmail.fill(2);
+    await app.inject({ url: '/mail/sync/state', headers });
+    const early = await app.inject({ url: '/mail/sync/threads/unknown', headers });
+    expect(early.statusCode).toBe(404);
+    expect(early.json().error).toBe('not_synced');
+    await settle();
+    const done = await app.inject({ url: '/mail/sync/threads/unknown', headers });
+    expect(done.statusCode).toBe(404);
+    expect(done.json().error).toBe('missing');
+  });
+
+  it('never calls an unreadable or not yet re-read thread missing, and says the listing is not complete while one is left out', async () => {
+    const { app, gmail, store, settle } = await setup();
+    gmail.fill(3);
+    gmail.send('broken');
+    gmail.corrupt('broken');
+    await settle();
+    gmail.reset();
+    const unreadable = await app.inject({ url: '/mail/sync/threads/broken', headers });
+    expect(unreadable.statusCode).toBe(404);
+    expect(unreadable.json().error).toBe('not_synced');
+    expect((await app.inject({ url: '/mail/sync/threads/unknown', headers })).json().error).toBe('missing');
+    const page = mailSyncPageSchema.parse((await app.inject({ url: '/mail/sync/threads?folder=inbox&limit=10', headers })).json());
+    expect(page).toMatchObject({ complete: false, stale: false });
+    expect(page.items.map(t => t.threadId)).not.toContain('broken');
+
+    // A thread the history named but the mirror has not re-read yet is not final either.
+    await store.patch(account, { skipped: [], pending: ['later'] });
+    expect((await app.inject({ url: '/mail/sync/threads/later', headers })).json().error).toBe('not_synced');
+    expect(mailSyncPageSchema.parse((await app.inject({ url: '/mail/sync/threads?folder=inbox&limit=10', headers })).json()).complete).toBe(false);
+
+    // Once nothing is left out, "missing" and "complete" hold again.
+    await store.patch(account, { pending: [] });
+    expect((await app.inject({ url: '/mail/sync/threads/later', headers })).json().error).toBe('missing');
+    expect(mailSyncPageSchema.parse((await app.inject({ url: '/mail/sync/threads?folder=inbox&limit=10', headers })).json()).complete).toBe(true);
+    expect(gmail.count()).toBe(0);
+  });
+
+  it('lists what changed since a cursor, and asks for a reset when the cursor is stale or foreign', async () => {
+    const { app, gmail, settle, mirror } = await setup();
+    gmail.fill(5);
+    await settle();
+    const start = (await app.inject({ url: '/mail/sync/state', headers })).json().syncCursor as string;
+    gmail.send('t0001', { text: 'again' });
+    gmail.drop('t0004');
+    await mirror.afterWrite(account);
+    const reply = await app.inject({ url: '/mail/sync/changes?cursor=' + encodeURIComponent(start), headers });
+    const feed = mailSyncChangesSchema.parse(reply.json());
+    expect(feed).toMatchObject({ changedThreadIds: ['t0001'], removedThreadIds: ['t0004'], resetRequired: false, hasMore: false, phase: 'idle' });
+    const again = mailSyncChangesSchema.parse((await app.inject({ url: '/mail/sync/changes?cursor=' + encodeURIComponent(feed.syncCursor), headers })).json());
+    expect(again).toMatchObject({ changedThreadIds: [], removedThreadIds: [] });
+    const foreign = await app.inject({ url: '/mail/sync/changes?cursor=' + encodeURIComponent(start), headers: { 'x-jarvis-mail-account': digest('mail', owner, 'x@example.org') } });
+    expect(foreign.statusCode).toBe(409);
+    expect((await app.inject({ url: '/mail/sync/changes?cursor=garbage', headers })).statusCode).toBe(409);
+  });
+
+  it('reads an attachment from Gmail once, keeps it, and serves every later open from the store', async () => {
+    const { app, gmail, settle } = await setup();
+    gmail.send('t1', { file: { name: 'contract.pdf', data: 'PDF-BYTES' } });
+    await settle();
+    const detail = mailSyncDetailSchema.parse((await app.inject({ url: '/mail/sync/threads/t1', headers })).json());
+    const message = detail.messages[0]!;
+    const attachment = message.attachments[0]!;
+    expect(attachment).toMatchObject({ name: 'contract.pdf' });
+    gmail.reset();
+    const url = `/mail/sync/messages/${message.messageId}/attachments/${attachment.id}`;
+    const first = await app.inject({ url, headers });
+    expect(first.statusCode).toBe(200);
+    expect(first.body).toBe('PDF-BYTES');
+    expect(first.headers['content-disposition']).toContain('contract.pdf');
+    expect(first.headers['x-content-type-options']).toBe('nosniff');
+    expect(gmail.count()).toBeGreaterThan(0);
+    gmail.reset();
+    for (let i = 0; i < 5; i++) expect((await app.inject({ url, headers })).body).toBe('PDF-BYTES');
+    expect(gmail.count()).toBe(0);
+    expect((await app.inject({ url: `/mail/sync/messages/${message.messageId}/attachments/nope`, headers })).statusCode).toBe(404);
+    expect((await app.inject({ url, headers: { ...headers, foreign: '1' } })).statusCode).toBe(401);
+  });
+
+  it('keeps serving the mirror, marked stale, while Gmail is down', async () => {
+    const { app, gmail, settle } = await setup();
+    gmail.fill(10);
+    await settle();
+    gmail.fail(() => new (class extends Error { kind = 'uncertain'; })());
+    await app.inject({ method: 'POST', url: '/mail/sync/refresh', headers, payload: { scope: 'changes' } });
+    const page = mailSyncPageSchema.parse((await app.inject({ url: '/mail/sync/threads?folder=inbox&limit=5', headers })).json());
+    expect(page.items).toHaveLength(5);
+  });
+
+  it('answers a Gmail push only when a verifier is supplied, and says the same for any address', async () => {
+    const without = await setup();
+    expect((await without.app.inject({ method: 'POST', url: '/mail/sync/notifications', payload: { emailAddress: email, historyId: '1' } })).statusCode).toBe(404);
+    const verify = vi.fn(async (req: { headers: Record<string, unknown> }) => req.headers.authorization === 'Bearer ok');
+    const { app, gmail, settle } = await setup({ verifyNotification: verify });
+    gmail.fill(2);
+    await settle();
+    const post = (authorization: string, address: string) => app.inject({ method: 'POST', url: '/mail/sync/notifications', headers: { authorization, anonymous: '1' }, payload: { emailAddress: address, historyId: '9' } });
+    expect((await post('Bearer no', email)).statusCode).toBe(401);
+    const known = await post('Bearer ok', email);
+    const unknown = await post('Bearer ok', 'nobody@example.org');
+    expect(known.statusCode).toBe(200);
+    expect(unknown.statusCode).toBe(200);
+    expect(unknown.json()).toEqual(known.json());
+  });
+
+  it('exposes the same mirror to in-process consumers through the pinned app.mailSync port, with zero Gmail calls', async () => {
+    const { app, gmail, settle } = await setup();
+    gmail.fill(3);
+    gmail.send('d1', { text: 'half-written invoice', labels: ['DRAFT'] });
+    await settle();
+    gmail.reset();
+    const port = app.mailSync!;
+    const state = mailSyncStateSchema.parse(await port.state());
+    expect(state).toMatchObject({ accountId: account, recentReady: true, historyComplete: true });
+    const page = mailSyncPageSchema.parse(await port.threads(account, { folder: 'inbox', limit: 10 } as never));
+    expect(page).toMatchObject({ source: 'mirror', complete: true, stale: false, unsupported: [] });
+    expect(page.items).toHaveLength(3);
+    const route = mailSyncPageSchema.parse((await app.inject({ url: '/mail/sync/threads?folder=inbox&limit=10', headers })).json());
+    expect(page).toEqual(route);
+    const detail = mailSyncDetailSchema.parse(await port.thread(account, page.items[0]!.threadId));
+    expect(detail.bodyStates.every(s => s.state === 'ready')).toBe(true);
+    // A search never claims exhaustive free text, and drafts are searched like any other folder instead of being listed whole.
+    expect(mailSyncPageSchema.parse(await port.threads(account, { folder: 'inbox', q: 'hello', limit: 10 } as never)).complete).toBe(false);
+    const drafts = mailSyncPageSchema.parse(await port.threads(account, { folder: 'drafts', q: 'subject:d1', limit: 10 } as never));
+    expect(drafts.items.map(t => t.threadId)).toEqual(['d1']);
+    expect(mailSyncPageSchema.parse(await port.threads(account, { folder: 'drafts', q: 'subject:nothing', limit: 10 } as never)).items).toEqual([]);
+    expect(gmail.count()).toBe(0);
+  });
+
+  it('rejects port reads for an account the owner does not hold, a thread the mirror lacks and a cancelled caller', async () => {
+    const { app, gmail, settle } = await setup();
+    gmail.fill(2);
+    await settle();
+    const port = app.mailSync!;
+    const other = digest('mail', owner, 'other@example.org');
+    await expect(port.threads(other, { folder: 'inbox', limit: 10 } as never)).rejects.toMatchObject({ reason: 'account_changed' });
+    await expect(port.thread(other, 't0000')).rejects.toMatchObject({ reason: 'account_changed' });
+    await expect(port.thread(account, 'nope')).rejects.toMatchObject({ code: 404 });
+    await expect(port.threads(account, { folder: 'inbox', limit: 99_999 } as never)).rejects.toMatchObject({ reason: 'invalid_request' });
+    await expect(port.state(AbortSignal.abort())).rejects.toBeDefined();
+    const unbound = await setup({}, false);
+    await expect(unbound.app.mailSync!.state()).rejects.toMatchObject({ reason: 'not_synced' });
+  });
+
+  it('pins reads to the linked mailbox: an offline switch from A to B never serves the still-fresh mirror of A', async () => {
+    const { app, gmail, owned, settle } = await setup();
+    gmail.fill(3);
+    await settle();
+    gmail.reset();
+    const port = app.mailSync!;
+    expect(mailSyncStateSchema.parse(await port.state())).toMatchObject({ accountId: account, recentReady: true, phase: 'idle' });
+    expect(gmail.count()).toBe(0);
+
+    // The owner links another Google account. A's mirror just synced and still looks fresh, and nothing has re-synced it yet.
+    const second = 'second@example.org';
+    const b = digest('mail', owner, second);
+    owned.add(b);
+    gmail.link(second);
+    await expect(port.state()).rejects.toMatchObject({ reason: 'not_synced' });
+    await expect(port.threads(account, { folder: 'inbox', limit: 10 } as never)).rejects.toMatchObject({ reason: 'account_changed' });
+    await expect(port.thread(account, 't0000')).rejects.toMatchObject({ reason: 'account_changed' });
+    expect((await app.inject({ url: '/mail/sync/threads?folder=inbox', headers })).json()).toMatchObject({ error: 'account_changed' });
+    expect((await app.inject({ url: '/mail/sync/threads/t0000', headers })).statusCode).toBe(409);
+    // The switch cost one profile call, then B is known without more.
+    expect(gmail.count('profile')).toBe(1);
+    gmail.reset();
+    await expect(port.state()).rejects.toMatchObject({ reason: 'not_synced' });
+    expect(gmail.count('profile')).toBe(0);
+
+    // B mirrors its own mailbox, and every reader now sees B only.
+    gmail.fill(2, 'b');
+    const headersB = { 'x-jarvis-mail-account': b };
+    for (let i = 0; i < 100; i++) {
+      await app.inject({ method: 'POST', url: '/mail/sync/refresh', headers: headersB, payload: { scope: 'full' } });
+      if (mailSyncStateSchema.parse((await app.inject({ url: '/mail/sync/state', headers: headersB })).json()).historyComplete) break;
+    }
+    expect(mailSyncStateSchema.parse(await port.state())).toMatchObject({ accountId: b, historyComplete: true });
+    const page = mailSyncPageSchema.parse(await port.threads(b, { folder: 'inbox', limit: 10 } as never));
+    expect(page.items.map(t => t.threadId).sort()).toEqual(['b0000', 'b0001']);
+    await expect(port.threads(account, { folder: 'inbox', limit: 10 } as never)).rejects.toMatchObject({ reason: 'account_changed' });
+  });
+
+  it('stops serving a mirror when the link is removed, and serves the last linked mailbox stale while Google cannot be reached', async () => {
+    const { app, gmail, settle } = await setup();
+    gmail.fill(2);
+    await settle();
+    const port = app.mailSync!;
+    const read = () => app.inject({ url: '/mail/sync/threads?folder=inbox', headers });
+
+    gmail.offline();
+    expect(mailSyncStateSchema.parse(await port.state()).accountId).toBe(account);
+    expect((await read()).statusCode).toBe(200);
+
+    gmail.disconnect();
+    await expect(port.state()).rejects.toMatchObject({ reason: 'reconnect' });
+    await expect(port.threads(account, { folder: 'inbox', limit: 10 } as never)).rejects.toMatchObject({ reason: 'reconnect' });
+    expect((await read()).json()).toMatchObject({ error: 'reconnect' });
+
+    // Reconnecting the same account over a new grant is confirmed again with one profile call.
+    gmail.online();
+    gmail.reset();
+    gmail.link(email, 'grant-new');
+    gmail.fill(2);
+    expect(mailSyncStateSchema.parse(await port.state()).accountId).toBe(account);
+    expect(gmail.count('profile')).toBe(1);
+  });
+
+  it('after a cold restart with Google unreachable answers 503 unavailable instead of trusting the owner binding or an old header', async () => {
+    const before = await setup();
+    before.gmail.fill(2);
+    await before.settle();
+    // A new process: the persisted mirror and the owner binding are there, nothing is pinned or confirmed, and Google cannot be reached.
+    const { app, gmail } = await setup({ store: before.store });
+    gmail.offline();
+    gmail.reset();
+    const port = app.mailSync!;
+    await expect(port.state()).rejects.toMatchObject({ code: 503, reason: 'unavailable' });
+    await expect(port.threads(account, { folder: 'inbox', limit: 10 } as never)).rejects.toMatchObject({ code: 503, reason: 'unavailable' });
+    await expect(port.thread(account, 't0000')).rejects.toMatchObject({ code: 503, reason: 'unavailable' });
+    for (const url of ['/mail/sync/state', '/mail/sync/threads?folder=inbox', '/mail/sync/home?filter=all', '/mail/sync/threads/t0000', '/mail/sync/labels', '/mail/sync/changes?cursor=x']) {
+      const reply = await app.inject({ url, headers });
+      expect([url, reply.statusCode, reply.json().error]).toEqual([url, 503, 'unavailable']);
+    }
+    expect((await app.inject({ method: 'POST', url: '/mail/sync/refresh', headers, payload: { scope: 'bodies' } })).statusCode).toBe(503);
+    expect(gmail.count('threads') + gmail.count('messages')).toBe(0);
+
+    // Once Google answers, the linked mailbox is confirmed and served again.
+    gmail.online();
+    expect((await app.inject({ url: '/mail/sync/state', headers })).statusCode).toBe(200);
+    expect(mailSyncStateSchema.parse(await port.state()).accountId).toBe(account);
+  });
+
+  it('with the real token cache, sees a relink or a revoked grant only when the cached access token refreshes', async () => {
+    const clock = { now: 1_800_000_000_000 };
+    let refreshToken = 'refresh-token-a';
+    let network: 'ok' | 'down' | 'invalid_grant' = 'ok';
+    let refreshes = 0;
+    let revoked = 0;
+    const tokens = createGoogleTokenProvider({
+      getCredentials: async () => ({ clientId: 'fixture-client', clientSecret: 'fixture-secret', refreshToken }),
+      onInvalidGrant: async () => { revoked++; },
+      now: () => clock.now,
+      fetch: async () => {
+        refreshes++;
+        if (network === 'down') throw new TypeError('offline');
+        if (network === 'invalid_grant') return Response.json({ error: 'invalid_grant' }, { status: 400 });
+        return Response.json({ access_token: 'access-' + refreshes, expires_in: 3600, scope: 'https://www.googleapis.com/auth/gmail.modify' });
+      },
+    });
+    const real = createGoogleApiClient({ tokens, fetch: async () => { throw new Error('Gmail is served by the fake'); } });
+    const { app, gmail, owned, settle } = await setup();
+    // The session identity (grant and token generation) comes from the real provider; the mailbox it reads is the fake Gmail.
+    const fake = gmail.google.openGmailSession!;
+    gmail.google.openGmailSession = async signal => {
+      const session = await real.openGmailSession!(signal);
+      return { ...await fake(signal), grantKey: session.grantKey, cacheKey: session.cacheKey };
+    };
+    gmail.fill(2);
+    await settle();
+    const port = app.mailSync!;
+    const minutes = (n: number) => { clock.now += n * 60_000; };
+    const inbox = { folder: 'inbox', limit: 10 } as never;
+    expect(refreshes).toBe(1);
+
+    // Within the hour the cached token answers: a network outage is not noticed, and neither is a relink.
+    network = 'down';
+    minutes(30);
+    const second = 'second@example.org';
+    const b = digest('mail', owner, second);
+    owned.add(b);
+    gmail.link(second);
+    refreshToken = 'refresh-token-b';
+    gmail.reset();
+    expect(mailSyncStateSchema.parse(await port.state()).accountId).toBe(account);
+    expect(mailSyncPageSchema.parse(await port.threads(account, inbox)).items).toHaveLength(2);
+    expect((await app.inject({ url: '/mail/sync/threads?folder=inbox', headers })).statusCode).toBe(200);
+    expect([refreshes, gmail.count('profile')]).toEqual([1, 0]);
+
+    // The cached token ends: the new grant is read, B is confirmed with one profile call and A is no longer served.
+    network = 'ok';
+    minutes(31);
+    await expect(port.state()).rejects.toMatchObject({ reason: 'not_synced' });
+    await expect(port.threads(account, inbox)).rejects.toMatchObject({ reason: 'account_changed' });
+    expect((await app.inject({ url: '/mail/sync/threads?folder=inbox', headers })).json()).toMatchObject({ error: 'account_changed' });
+    expect([refreshes, gmail.count('profile')]).toEqual([2, 1]);
+
+    // Google refuses the stored token on the next refresh: reconnect, the grant is reported once, and no mirror is served.
+    network = 'invalid_grant';
+    minutes(61);
+    await expect(port.state()).rejects.toMatchObject({ reason: 'reconnect' });
+    expect((await app.inject({ url: '/mail/sync/threads?folder=inbox', headers: { 'x-jarvis-mail-account': b } })).json()).toMatchObject({ error: 'reconnect' });
+    expect(revoked).toBeGreaterThanOrEqual(1);
+
+    // A refresh that cannot reach Google confirms nothing, so after a disconnect nothing is served either.
+    network = 'down';
+    await expect(port.state()).rejects.toMatchObject({ code: 503, reason: 'unavailable' });
+    expect((await app.inject({ url: '/mail/sync/state', headers: { 'x-jarvis-mail-account': b } })).statusCode).toBe(503);
+
+    // Reconnecting reads the new grant and confirms B again.
+    network = 'ok';
+    expect((await app.inject({ url: '/mail/sync/state', headers: { 'x-jarvis-mail-account': b } })).statusCode).toBe(200);
+  });
+
+  it('serves a thread with a damaged body: the readable messages stay, bodyStates agree with contentGap and the mirror says why', async () => {
+    const { app, gmail, settle } = await setup();
+    gmail.send('t1', { text: 'whole first message' });
+    gmail.send('t1', { text: 'cut', damage: 'text' });
+    gmail.send('t1', { text: 'plain', html: '<p>rich</p>', damage: 'text' });
+    await settle();
+    const detail = mailSyncDetailSchema.parse((await app.inject({ url: '/mail/sync/threads/t1', headers })).json());
+    expect(detail.bodyStates.map(s => s.state)).toEqual(['ready', 'unavailable', 'ready']);
+    expect(detail.messages.map(m => m.contentGap?.status)).toEqual([undefined, 'unavailable', 'alternative']);
+    expect(detail.messages[0]!.text).toBe('whole first message');
+    expect(detail.messages[1]!.from.email).toBe('friend@example.org');
+  });
+
+  it('lets an explicit refresh recover a truncated body and leaves opens to the mirror', async () => {
+    const { app, gmail, settle } = await setup();
+    gmail.send('t1', { text: 'was cut', damage: 'text' });
+    await settle();
+    const detail = async () => mailSyncDetailSchema.parse((await app.inject({ url: '/mail/sync/threads/t1', headers })).json());
+    expect((await detail()).bodyStates[0]!.state).toBe('unavailable');
+    gmail.threads.get('t1')![0]!.damage = undefined;
+    gmail.reset();
+    for (let i = 0; i < 3; i++) await detail();
+    expect(gmail.count()).toBe(0);
+    const bad = await app.inject({ method: 'POST', url: '/mail/sync/refresh', headers, payload: { scope: 'everything' } });
+    expect(bad.statusCode).toBe(400);
+    const res = await app.inject({ method: 'POST', url: '/mail/sync/refresh', headers, payload: { scope: 'bodies' } });
+    expect(res.statusCode).toBe(200);
+    const after = await detail();
+    expect(after.bodyStates[0]!.state).toBe('ready');
+    expect(after.messages[0]!.text).toBe('was cut');
+    expect(after.messages[0]!.contentGap).toBeUndefined();
+  });
+
+  it('refreshes one named thread in the authorized account and reports the result in the body, not the status', async () => {
+    const { app, gmail, settle } = await setup();
+    for (let i = 0; i < 22; i++) gmail.send(`t${String(i).padStart(2, '0')}`, { text: `was cut ${i}`, damage: 'text' });
+    await settle();
+    gmail.threads.get('t00')![0]!.damage = undefined;
+    const refresh = (payload: unknown, h: Record<string, string> = headers) => app.inject({ method: 'POST', url: '/mail/sync/refresh', headers: h, payload });
+    const other = { 'x-jarvis-mail-account': digest('mail', owner, 'other@example.org') };
+    expect((await refresh({ scope: 'bodies', threadId: 't00' }, other)).statusCode).toBe(409);
+    expect((await refresh({ scope: 'full', threadId: 't00' })).statusCode).toBe(400);
+    expect((await refresh({ scope: 'bodies', threadId: 'nope' })).json()).toMatchObject({ error: 'not_synced' });
+    gmail.reset();
+    const ok = await refresh({ scope: 'bodies', threadId: 't00' });
+    expect(ok.statusCode).toBe(200);
+    expect(mailSyncRefreshedSchema.parse(ok.json()).bodies).toEqual({ threadId: 't00', result: 'refreshed' });
+    expect(gmail.calls.filter(c => c.startsWith('threads/') && c !== 'threads/t00')).toEqual([]);
+    expect(mailSyncDetailSchema.parse((await app.inject({ url: '/mail/sync/threads/t00', headers })).json()).bodyStates[0]!.state).toBe('ready');
+    const again = mailSyncRefreshedSchema.parse((await refresh({ scope: 'bodies', threadId: 't01' })).json());
+    expect(again.bodies).toEqual({ threadId: 't01', result: 'still_incomplete' });
+    const soon = await refresh({ scope: 'bodies', threadId: 't01' });
+    expect(soon.statusCode).toBe(200);
+    expect(mailSyncRefreshedSchema.parse(soon.json()).bodies).toMatchObject({ result: 'deferred', retryAfterSeconds: expect.any(Number) });
+    // Existing callers: no threadId, no `bodies` in the answer.
+    expect(Object.keys((await refresh({ scope: 'changes' })).json())).toEqual(['state']);
+  });
+
+  it('keeps the mirror cursor opaque and valid for the strict schemas, and reports one list snapshot on every page', async () => {
+    const { app, gmail, settle, mirror } = await setup();
+    gmail.fill(10);
+    await settle();
+    const get = async (url: string) => (await app.inject({ url, headers })).json();
+    const state = mailSyncStateSchema.parse(await get('/mail/sync/state'));
+    expect(mailSyncChangesQuerySchema.parse({ cursor: state.syncCursor, limit: 50 })).toBeTruthy();
+    expect(state.syncCursor).toMatch(/^[\w-]+$/);
+    const first = mailSyncPageSchema.parse(await get('/mail/sync/threads?folder=inbox&limit=3'));
+    expect(first.syncCursor).toBe(state.syncCursor);
+    gmail.send('t0001', { text: 'arrives between pages' });
+    await mirror.afterWrite(account);
+    const second = mailSyncPageSchema.parse(await get('/mail/sync/threads?folder=inbox&limit=3&cursor=' + encodeURIComponent(first.nextCursor!)));
+    // The snapshot did not move, so changes since it still include the thread that changed after the first page.
+    expect(second.syncCursor).toBe(first.syncCursor);
+    expect(mailSyncPageSchema.parse(await get('/mail/sync/threads?folder=inbox&limit=3')).syncCursor).not.toBe(first.syncCursor);
+    const feed = mailSyncChangesSchema.parse(await get('/mail/sync/changes?cursor=' + encodeURIComponent(second.syncCursor!)));
+    expect(feed.changedThreadIds).toEqual(['t0001']);
+  });
+
+  it('asks for a relist when the cursor is ahead of the mirror, and a fresh list gives a usable cursor', async () => {
+    const { app, gmail, settle } = await setup();
+    gmail.fill(4);
+    await settle();
+    const ahead = syncCursor(account, 1, 99_999);
+    const reply = mailSyncChangesSchema.parse((await app.inject({ url: '/mail/sync/changes?cursor=' + encodeURIComponent(ahead), headers })).json());
+    expect(reply).toMatchObject({ resetRequired: true, changedThreadIds: [], removedThreadIds: [] });
+    const relist = mailSyncPageSchema.parse((await app.inject({ url: '/mail/sync/threads?folder=inbox&limit=10', headers })).json());
+    const feed = mailSyncChangesSchema.parse((await app.inject({ url: '/mail/sync/changes?cursor=' + encodeURIComponent(relist.syncCursor!), headers })).json());
+    expect(feed).toMatchObject({ resetRequired: false, changedThreadIds: [], hasMore: false });
+    const oldGeneration = syncCursor(account, 7, 0);
+    expect(mailSyncChangesSchema.parse((await app.inject({ url: '/mail/sync/changes?cursor=' + encodeURIComponent(oldGeneration), headers })).json()).resetRequired).toBe(true);
+  });
+
+  it('never calls a search exhaustive when text is bounded, a term is unsupported, bodies are missing or the mirror is behind', async () => {
+    const { app, gmail, settle, store } = await setup();
+    gmail.fill(6);
+    await settle();
+    const complete = async (q: string, folder = 'inbox') =>
+      mailSyncPageSchema.parse((await app.inject({ url: `/mail/sync/threads?folder=${folder}&q=${encodeURIComponent(q)}`, headers })).json()).complete;
+    expect(await complete('is:unread')).toBe(true);
+    expect(await complete('has:attachment')).toBe(true);
+    expect(await complete('invoice7')).toBe(false);
+    expect(await complete('is:unread larger:5M')).toBe(false);
+    const counts = vi.spyOn(store, 'counts');
+    counts.mockResolvedValue({ threads: 6, messages: 6, bodiesUnavailable: 2, files: 0 });
+    expect(await complete('has:attachment')).toBe(false);
+    expect(await complete('is:unread')).toBe(true);
+    counts.mockRestore();
+  });
+
+  it('follows a Gmail push with one history read and no thread listing', async () => {
+    const verify = vi.fn(async () => true);
+    const { app, gmail, settle } = await setup({ verifyNotification: verify });
+    gmail.fill(3);
+    await settle();
+    gmail.send('t0000', { text: 'pushed' });
+    gmail.reset();
+    expect((await app.inject({ method: 'POST', url: '/mail/sync/notifications', headers: { anonymous: '1' }, payload: { emailAddress: email, historyId: '9' } })).statusCode).toBe(200);
+    await vi.waitFor(async () => {
+      const detail = mailSyncDetailSchema.parse((await app.inject({ url: '/mail/sync/threads/t0000', headers })).json());
+      expect(detail.messages.at(-1)!.text).toBe('pushed');
+    });
+    expect(gmail.count('history')).toBeGreaterThan(0);
+    expect(gmail.count('threads')).toBe(1);
+  });
+});
+
+describe('Mail mirror deployment switch', () => {
+  it('is off unless JARVIS_MAIL_MIRROR_ENABLED is exactly "true", and refuses any other value', () => {
+    expect(loadConfig({}).mailMirrorEnabled).toBe(false);
+    expect(loadConfig({ JARVIS_MAIL_MIRROR_ENABLED: 'false' }).mailMirrorEnabled).toBe(false);
+    expect(loadConfig({ JARVIS_MAIL_MIRROR_ENABLED: 'true' }).mailMirrorEnabled).toBe(true);
+    expect(() => loadConfig({ JARVIS_MAIL_MIRROR_ENABLED: '1' })).toThrow('JARVIS_MAIL_MIRROR_ENABLED must be true or false');
+  });
+
+  it('mounted with default scheduling, one authenticated state read starts a Gmail import', async () => {
+    const { app, gmail } = await setup({ engine: {} });
+    gmail.fill(3);
+    expect((await app.inject({ url: '/mail/sync/state', headers })).statusCode).toBe(200);
+    await vi.waitFor(() => expect(gmail.count('threads')).toBeGreaterThan(0));
+  });
+
+  it('unmounted, leaves no mirror route or PI port and no Gmail call, while the ordinary Mail path and PI search keep reading Gmail', async () => {
+    const gmail = fakeGmail(email);
+    gmail.fill(3);
+    const app = Fastify();
+    apps.push(app);
+    app.decorate('ownerObjectId', owner);
+    app.addHook('onRequest', async req => { req.principal = { objectId: owner } as never; });
+    const mail = createMailModule(gmail.google, undefined, false, undefined, { readGapMs: 0 });
+    app.register(mail.registerRoutes);
+    await app.ready();
+
+    expect(app.mailSync).toBeUndefined();
+    for (const [method, url] of [['GET', '/mail/sync/state'], ['GET', '/mail/sync/threads?folder=inbox'], ['POST', '/mail/sync/refresh'], ['POST', '/mail/sync/notifications']] as const) {
+      expect((await app.inject({ method, url, headers, payload: {} })).statusCode, url).toBe(404);
+    }
+    expect(gmail.count('threads')).toBe(0);
+
+    const ordinary = await app.inject({ url: '/mail/threads', headers });
+    expect(ordinary.statusCode).toBe(200);
+    expect(mailPageSchema.parse(ordinary.json()).items).toHaveLength(3);
+
+    const requested: string[] = [];
+    const google = { request: vi.fn(async (_api: string, path: string) => {
+      requested.push(path);
+      return path.startsWith('/users/me/messages?') ? { messages: [] } : {};
+    }) };
+    const search = createGoogleModule(google as never, { timeZone: 'Europe/Copenhagen' }).tools.find(tool => tool.name === 'mail_search')!;
+    const result = await search.execute({ query: 'invoice' }, { server: app } as never, new AbortController().signal);
+    expect(requested).toEqual(['/users/me/messages?q=invoice&maxResults=5']);
+    expect(result).not.toHaveProperty('mirror');
+  });
+});

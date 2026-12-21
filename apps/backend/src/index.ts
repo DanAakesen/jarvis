@@ -208,6 +208,9 @@ import { createGoogleTokenProvider, type GoogleOAuthCredentials } from './google
 import { vaultCredentials } from './icloud/credentials.js';
 import { ICloudCalendar } from './icloud/calendar.js';
 import { createMailModule } from './google/mail-routes.js';
+import { createMailSyncModule } from './google/mail-sync-routes.js';
+import { sqlMailSyncStore } from './google/mail-sync-store.js';
+import { createCooldown, createQuota } from './google/mail-throttle.js';
 import { sqlMailStore } from './google/mail-store.js';
 import { createGoogleModule } from './google/tools.js';
 import { createGoogleDriveModule } from './google/drive-tools.js';
@@ -1685,7 +1688,15 @@ try {
     }),
     proactive: proactiveToolsModule,
   });
-  modules.push(createMailModule(rawGoogleApiClient, database ? sqlMailStore(database.pool) : undefined, !!piGateway,
+  const mailAccounts = database ? sqlMailStore(database.pool) : undefined;
+  // One Gmail quota budget and one throttle for the live mail routes and the durable mirror.
+  const mailQuota = createQuota();
+  const mailCooldown = createCooldown(config.auth.ownerObjectId);
+  // Off by default (JARVIS_MAIL_MIRROR_ENABLED): without the module there is no `/mail/sync/*`, no PI port, no resume and no write hook.
+  const mailSync = config.mailMirrorEnabled && database && mailAccounts ? createMailSyncModule({
+    google: rawGoogleApiClient, store: sqlMailSyncStore(database.pool), accounts: mailAccounts, quota: mailQuota, cooldown: mailCooldown,
+  }) : undefined;
+  modules.push(createMailModule(rawGoogleApiClient, mailAccounts, !!piGateway,
     approvalEndpoint && credential && usageStore?.recordFoundryUsage ? {
       model: createFoundryJsonCompletion({
         endpoint: approvalEndpoint, scope: FOUNDRY_SCOPE, maxContentBytes: 16 * 1024,
@@ -1702,7 +1713,8 @@ try {
         onFailure: onFoundryJsonFailure,
       }),
       ...(settingsStore ? { ownerContext: async () => buildMailReplyStyleContext(await readSettings(settingsStore)) } : {}),
-    } : undefined));
+    } : undefined, { quota: mailQuota, cooldown: mailCooldown, ...(mailSync ? { afterWrite: account => mailSync.afterWrite(account) } : {}) }));
+  if (mailSync) modules.push(mailSync.module);
   // Trial only: the Live 1.2 call route exists only when the trial deployments are configured. Realtime's `/voice` is unaffected.
   if (config.liveTrial && credential && config.foundryProjectEndpoint) {
     modules.push(createLiveTrialModule({

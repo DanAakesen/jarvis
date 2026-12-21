@@ -37,6 +37,8 @@ export interface GoogleReadSession {
 export interface GmailSession {
   /** Process-local credential generation, never a mailbox identity or a log field. */
   readonly cacheKey?: string;
+  /** The linked Google grant, stable across access-token refreshes and different after a reconnect or account switch. Opaque, never logged. */
+  readonly grantKey?: string;
   readonly scopes: readonly string[];
   call(path: string, options?: Omit<GoogleApiRequest, 'signal'>): Promise<Record<string, unknown>>;
 }
@@ -324,8 +326,10 @@ export function createGoogleApiClient({
     // Profile, preconditions and writes must use the very same credential even across a refresh.
     async openGmailSession(signal) {
       const token = await accessToken(signal);
+      const grantKey = tokens.grantKeyFor?.(token);
       return {
         cacheKey: createHash('sha256').update(token).digest('hex'),
+        ...(grantKey ? { grantKey } : {}),
         scopes: tokens.scopesFor?.(token) ?? [],
         call: (path, options) => request('gmail', '/users/me' + path, { ...options, signal }, token),
       };
