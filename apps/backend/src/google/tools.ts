@@ -9,7 +9,10 @@ import { mailDraftsReadout, mailSearchReadout } from './mail-readout.js';
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import type { FastifyRequest } from 'fastify';
-import type { NativeResultCalendarEvent } from '@jarvis/contracts';
+import type { MailMessage, MailSyncDetail, NativeResultCalendarEvent } from '@jarvis/contracts';
+import {
+  mirrorBodyState, mirrorMessageEntry, mirrorUnavailableEntry, openMirror,
+} from './mail-mirror.js';
 import {
   calendarNoVisualNote, calendarPartialVisualNote, calendarVisualAttachedNote, calendarVoiceVisualNote, presentInputSchema,
   readVerifiedCalendarIdentity,
@@ -2381,14 +2384,10 @@ export function createGoogleModule(
         }
         try {
           const query = new URLSearchParams({ q: queryText, maxResults: String(maxResults) });
-          const listing = await google.request('gmail', thread
-            ? `/users/me/threads/${thread}?format=minimal&fields=id,messages(id)` : `/users/me/messages?${query}`, { signal });
-          const entries = gmailItems(listing);
-          const messages = await Promise.all(entries.slice(offset, offset + maxResults).map(async (message) => {
-            if (typeof message.id !== 'string' || !message.id) return undefined;
+          const readGmail = async (id: string) => {
             const detail = await google.request(
               'gmail',
-              `/users/me/messages/${encodeURIComponent(message.id)}?format=full`,
+              `/users/me/messages/${encodeURIComponent(id)}?format=full`,
               { signal },
             ).catch((error: unknown) => {
               // One message that can never be read must not hide the healthy messages beside it.
@@ -2397,7 +2396,7 @@ export function createGoogleModule(
             });
             if (detail instanceof GoogleApiError) {
               return {
-                id: message.id,
+                id,
                 ...(thread ? { threadId: input?.threadId } : {}),
                 bodySource: 'unavailable', body: '', bodyTruncated: false,
                 contentWarnings: [detail.kind === 'not-found'
@@ -2408,7 +2407,7 @@ export function createGoogleModule(
             const from = headers.from ?? '';
             const match = /^(?:(.*?)\s*<)?([^<>\s]+@[^<>\s]+)>?$/u.exec(from);
             return {
-              id: message.id,
+              id,
               ...(typeof detail.threadId === 'string' ? { threadId: detail.threadId } : thread ? { threadId: input?.threadId } : {}),
               subject: (headers.subject ?? '(no subject)').slice(0, 300),
               from: {
@@ -2416,8 +2415,44 @@ export function createGoogleModule(
                 address: (match?.[2] ?? '').slice(0, 254),
               },
               receivedDateTime: gmailDate(detail.internalDate),
-              ...await gmailMessageContent(google, message.id, detail, signal, thread ? bodyOffset : undefined),
+              ...await gmailMessageContent(google, id, detail, signal, thread ? bodyOffset : undefined),
             };
+          };
+          // The durable mirror answers from local state; only what it cannot vouch for is read from Gmail.
+          const mirror = await openMirror(request.server?.mailSync, signal);
+          const fromMirror = (detail: MailSyncDetail, message: MailMessage, offsetInBody?: number) => {
+            const state = mirrorBodyState(detail, message);
+            if (state === 'ready') return mirrorMessageEntry(message, detail.fetchedAt, offsetInBody);
+            return state === 'unavailable' ? mirrorUnavailableEntry(message) : readGmail(message.messageId);
+          };
+          if (mirror && thread) {
+            const detail = await mirror.thread(thread);
+            if (detail) {
+              const page = detail.messages.slice(offset, offset + maxResults);
+              const messages = await Promise.all(page.map((message) => fromMirror(detail, message, bodyOffset)));
+              const more = offset + messages.length < detail.messages.length;
+              return {
+                messages, threadId: input?.threadId, nextOffset: more ? offset + messages.length : null, truncated: more,
+                mirror: { source: 'mirror', fetchedAt: detail.fetchedAt },
+              };
+            }
+          } else if (mirror) {
+            const found = await mirror.search(queryText, maxResults);
+            if (found) {
+              const messages = await Promise.all(found.threads.map(async (row) => {
+                const detail = await mirror.thread(row.threadId);
+                const message = detail?.messages.find((candidate) => candidate.messageId === row.messageId);
+                return detail && message ? fromMirror(detail, message) : readGmail(row.messageId);
+              }));
+              return { messages, truncated: found.truncated || messages.length === maxResults, mirror: found.coverage };
+            }
+          }
+          const listing = await google.request('gmail', thread
+            ? `/users/me/threads/${thread}?format=minimal&fields=id,messages(id)` : `/users/me/messages?${query}`, { signal });
+          const entries = gmailItems(listing);
+          const messages = await Promise.all(entries.slice(offset, offset + maxResults).map(async (message) => {
+            if (typeof message.id !== 'string' || !message.id) return undefined;
+            return readGmail(message.id);
           }));
           return {
             messages: messages.filter((message) => message !== undefined),
