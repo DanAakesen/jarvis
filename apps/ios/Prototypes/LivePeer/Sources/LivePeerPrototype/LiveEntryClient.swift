@@ -63,9 +63,36 @@ public final class LiveEntryClient: LiveBroker, LiveTypedChannel {
         var outbound: AsyncStream<Outbound>.Continuation?
         var reader: Task<Void, Never>?
         var writer: Task<Void, Never>?
+        // Set from the moment a hangup was written here until the host answered it (or could not): what the session holds
+        // until then is released by `settleHangup`. The timer bounds the wait.
+        var hangupSettled: (@MainActor () -> Void)?
+        var hangupTimer: Task<Void, Never>?
+        var hangupWaiters: [CheckedContinuation<Void, Never>] = []
 
         init(transport: any WebSocketTransport) { self.transport = transport }
+
+        /// Idempotent. Runs what waited for the hangup first, then lets the socket go.
+        func settleHangup() {
+            guard let settled = hangupSettled else { return }
+            hangupSettled = nil
+            hangupTimer?.cancel()
+            hangupTimer = nil
+            let waiting = hangupWaiters
+            hangupWaiters = []
+            settled()
+            waiting.forEach { $0.resume() }
+        }
+
+        /// Returns at once when no hangup waits on this link.
+        func untilHangupSettled() async {
+            guard hangupSettled != nil else { return }
+            await withCheckedContinuation { hangupWaiters.append($0) }
+        }
     }
+
+    /// How long a hangup waits for the host to answer it before the peer is let go anyway.
+    public typealias HangupWait = @MainActor @Sendable () async -> Void
+    public static let defaultHangupWait: HangupWait = { try? await Task.sleep(for: .seconds(2)) }
 
     public var onEvent: (@MainActor (LiveEntryEvent) -> Void)?
     /// Frames of another grant, dropped. For tests and diagnostics; never the frames themselves.
@@ -74,16 +101,21 @@ public final class LiveEntryClient: LiveBroker, LiveTypedChannel {
     private let baseURL: URL
     private let makeTransport: TransportFactory
     private let token: TokenProvider
+    private let hangupWait: HangupWait
     private var link: Link?
     private var awaiter: CheckedContinuation<LiveConnectOutcome, Never>?
     private var pendingOffer: String?
     private var opening = false
     private var connectSerial = 0
 
-    public init(baseURL: URL, token: @escaping TokenProvider, transport: @escaping TransportFactory) {
+    public init(
+        baseURL: URL, token: @escaping TokenProvider, transport: @escaping TransportFactory,
+        hangupWait: @escaping HangupWait = LiveEntryClient.defaultHangupWait
+    ) {
         self.baseURL = baseURL
         self.token = token
         self.makeTransport = transport
+        self.hangupWait = hangupWait
     }
 
     /// Whether a socket is open. A call exists on it only after `ready`.
@@ -126,6 +158,28 @@ public final class LiveEntryClient: LiveBroker, LiveTypedChannel {
         // A control for a call this socket does not carry cannot reach the host; the session learns of the loss itself.
         guard let link, link.phase == .live, let text = try? LiveEntryWire.control(frame) else { return }
         _ = link.outbound?.yield(Outbound(text: text, closesAfter: false, done: nil))
+    }
+
+    /// The hangup is written like any control, and the socket outlives it: End and the close wait until the host has
+    /// answered the hangup (`jarvis.live.ended`) or the wait ran out, and `settled` is the session's cue to let the peer go.
+    public func sendHangup(_ frame: LiveControlFrame, settled: @escaping @MainActor () -> Void) {
+        guard let link, link.phase == .live, link.hangupSettled == nil, let text = try? LiveEntryWire.control(frame) else {
+            settled()
+            return
+        }
+        let item = Outbound(text: text, closesAfter: false, done: { [weak link] error in
+            if error != nil { link?.settleHangup() }
+        })
+        if case .terminated = link.outbound?.yield(item) ?? .terminated {
+            settled()
+            return
+        }
+        link.hangupSettled = settled
+        let wait = hangupWait
+        link.hangupTimer = Task { @MainActor [weak link] in
+            await wait()
+            link?.settleHangup()
+        }
     }
 
     /// Dan ended a call that was still connecting. Only an offer that was never answered is ended here, with End: a call
@@ -192,8 +246,13 @@ public final class LiveEntryClient: LiveBroker, LiveTypedChannel {
                     continue
                 }
                 if item.closesAfter {
-                    opened.transportClosed = true
-                    await transport.close(code: 1000)
+                    // A hangup written just before End waits for the host's answer first: the call's peer goes before the
+                    // socket does, never the other way round.
+                    await opened.untilHangupSettled()
+                    if !opened.transportClosed {
+                        opened.transportClosed = true
+                        await transport.close(code: 1000)
+                    }
                     opened.broken = true
                 }
             }
@@ -250,7 +309,16 @@ public final class LiveEntryClient: LiveBroker, LiveTypedChannel {
 
     /// Returns false when the socket must stop being read.
     private func handle(_ raw: String, on link: Link) -> Bool {
-        guard link.phase != .ending, link.phase != .closed else { return false }
+        guard link.phase != .closed else { return false }
+        if link.phase == .ending {
+            // The call is over for this phone and everything the host still says is ignored, except its answer to a hangup
+            // that is still being waited for: that releases the peer, and only the call's own grant counts.
+            if link.hangupSettled != nil, case let .ended(_, _, grantId)? = try? LiveEntryWire.decode(raw),
+               let stamp = link.stamp, grantId == stamp.grantId {
+                link.settleHangup()
+            }
+            return link.hangupSettled != nil
+        }
         let frame: LiveEntryFrame
         do { frame = try LiveEntryWire.decode(raw) } catch {
             // A frame the host would never send, or one past its own cap: the socket is not trusted any more.
@@ -352,6 +420,8 @@ public final class LiveEntryClient: LiveBroker, LiveTypedChannel {
             Task { await transport.close(code: 1000) }
         }
         if self.link === link { self.link = nil }
+        // The socket is gone: nothing more will answer a hangup, so what waited for it is let go.
+        link.settleHangup()
     }
 
     private func resolve(_ outcome: LiveConnectOutcome) {

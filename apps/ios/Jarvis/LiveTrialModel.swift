@@ -2,6 +2,7 @@ import Foundation
 import JarvisCore
 import LivePeerPrototype
 import Observation
+import UIKit
 
 /// Why a Live call is not running, in the words the page shows. Resolved to copy in `LiveTrialCopy`.
 enum LiveTrialFailure: Equatable {
@@ -135,8 +136,19 @@ final class LiveTrialModel {
             return
         }
         guard isRunning else { return }
-        call?.hangUp()
+        if let call { hangUp(call) }
         refresh(force: true)
+    }
+
+    /// The hang-up is written first and the peer connection is let go once the host has heard it, a moment later. When Dan
+    /// has just left the app that moment is spent in the background, so the app asks to stay awake for it.
+    private func hangUp(_ call: LiveEntryCall) {
+        let lease = JarvisBackgroundTaskLease()
+        let task = UIApplication.shared.beginBackgroundTask(withName: "jarvis.live.hangup") { [lease] in
+            _ = lease.end(synchronous: true)
+        }
+        lease.install(task)
+        call.hangUp(whenPeerReleased: { _ = lease.end(synchronous: true) })
     }
 
     func toggleMute() {
@@ -174,7 +186,7 @@ final class LiveTrialModel {
         isPreparing = false
         // The call's own events still count while it ends: they carry the handoff to Chat.
         if let call {
-            call.hangUp()
+            hangUp(call)
             call.abandonResumption()
         }
         serial += 1
@@ -364,7 +376,7 @@ final class LiveTrialModel {
     /// hang-up, which clears it for an ordinary one.
     private func endUnconnected() {
         guard isLive, !peerConnected, let call else { return }
-        call.hangUp()
+        hangUp(call)
         failure = .noAudioLink
         refresh(force: true)
     }
@@ -379,7 +391,7 @@ final class LiveTrialModel {
                 guard let self, self.serial == mine else { return }
                 // Signing out, or another account, ends the call; its words go nowhere because the inbox refuses them.
                 if let epoch = self.epoch, epoch != VoiceScreenModel.shared.typedHandoffEpoch, self.isRunning {
-                    self.call?.hangUp()
+                    if let call = self.call { self.hangUp(call) }
                 }
                 self.watchPeer()
                 self.refresh()

@@ -83,9 +83,17 @@ public protocol LiveMedia: AnyObject {
     /// Routes captured frames of this source into the single video sender, replacing any other source.
     func attachVideo(_ source: LiveShareSource)
     func detachVideo()
+    /// Stops capture and playback and gives the audio session back, but leaves the peer connection up. Dan's hangup uses it
+    /// while the host is still being told: the microphone never waits for the host. `close()` releases it too, so both are
+    /// safe in either order. The default does nothing, which is how a media with no audio of its own behaves.
+    func releaseAudio()
     /// Tears down the peer connection and every track on it, video included. The session can call it more than once for
     /// one attempt (the end, then a late reply), so it must be safe to repeat.
     func close()
+}
+
+extension LiveMedia {
+    public func releaseAudio() {}
 }
 
 @MainActor
@@ -95,10 +103,21 @@ public protocol LiveBroker: AnyObject {
     /// Dan ended a call that is still connecting. A broker that can tell the host (an entry that has an End before
     /// `ready`) does so; the default does nothing, which is how the fixture broker and the existing tests behave.
     func cancelConnect()
+    /// Sends the hangup of a running call and calls `settled` once the host has answered it, or can no longer answer (the
+    /// socket was lost, the write failed, or the broker gave up waiting). The peer connection stays up until then: a peer
+    /// that closes first drops the provider's side channel under the host, which then cannot close the provider session
+    /// and has to treat the hangup as an orphan. `settled` must come exactly once and in bounded time. The default writes
+    /// the frame and settles at once, which is how the fixture broker and the existing tests behave.
+    func sendHangup(_ frame: LiveControlFrame, settled: @escaping @MainActor () -> Void)
 }
 
 extension LiveBroker {
     public func cancelConnect() {}
+
+    public func sendHangup(_ frame: LiveControlFrame, settled: @escaping @MainActor () -> Void) {
+        send(frame)
+        settled()
+    }
 }
 
 public enum LivePhase: Equatable, Sendable { case idle, connecting, live, degraded, ended, fellBack }
@@ -500,17 +519,25 @@ public final class LivePeerSession {
     /// reply arrives, a control would be answered `not_live`. The reply is hung up on arrival (see `start`). A hangup
     /// also stops the work the broker kept, so it is reported ended; cancelling while connecting sends no hangup, so
     /// kept work stays as it was. The broker is told (`cancelConnect`): the entry sends End only for a call it never
-    /// answered, and never for a reconnect of one that exists.
-    public func hangUp() {
+    /// answered, and never for a reconnect of one that exists. A running call keeps its peer connection up, with the
+    /// microphone and speaker already off, until the host has the hangup (see `LiveBroker.sendHangup`);
+    /// `whenPeerReleased` comes once the peer is gone, at once when there was nothing to wait for.
+    public func hangUp(whenPeerReleased: (@MainActor () -> Void)? = nil) {
         switch phase {
         case .connecting:
             broker.cancelConnect()
             finish(LiveEnd(reason: .hangup, reconnectable: false), keeping: .all)
+            whenPeerReleased?()
         case .live, .degraded:
-            send(.hangup)
+            // The host hears the hangup before the peer goes: the peer closing first drops the provider's side channel,
+            // and the host can then only log the hangup as an orphan.
+            let held = HeldPeer(media, then: whenPeerReleased)
+            media = nil
+            held.quiet()
+            sendHangup(settled: { held.release() })
             finish(LiveEnd(reason: .hangup, reconnectable: false))
         default:
-            break
+            whenPeerReleased?()
         }
     }
 
@@ -1146,6 +1173,16 @@ public final class LivePeerSession {
         return requestId
     }
 
+    /// The hangup of a running call. Without a call or a grant no frame can be made and nothing can answer it, so it settles
+    /// at once: the peer is never held for a hangup that was not sent.
+    private func sendHangup(settled: @escaping @MainActor () -> Void) {
+        guard identity != nil, let grant, let frame = controlFrame(.hangup, requestId: nil, grant: grant) else {
+            settled()
+            return
+        }
+        broker.sendHangup(frame, settled: settled)
+    }
+
     private func flushAwaitingGrant() {
         guard let grant else { return }
         let queued = awaitingGrant
@@ -1479,5 +1516,33 @@ public final class LivePeerSession {
         // The hangup stops the work the broker kept for that session, but only when no later call has begun: the later
         // call's `session.resumed` says what still runs, and its hangup may be stale at the broker.
         if ready.jarvisSessionId == knownSession, call == callSerial { endRetained() }
+    }
+}
+
+/// The peer connection of a call Dan hung up, kept for the host to hear the hangup. Its capture, playback and audio are
+/// released at once; the peer itself is closed when the broker settles the hangup, once, whichever way that comes.
+@MainActor
+private final class HeldPeer {
+    private var peer: (any LiveMedia)?
+    private var then: (@MainActor () -> Void)?
+
+    init(_ peer: (any LiveMedia)?, then: (@MainActor () -> Void)?) {
+        self.peer = peer
+        self.then = then
+    }
+
+    func quiet() {
+        peer?.setMicrophoneEnabled(false)
+        peer?.setRemotePlaybackEnabled(false)
+        peer?.detachVideo()
+        peer?.releaseAudio()
+    }
+
+    func release() {
+        peer?.close()
+        peer = nil
+        let done = then
+        then = nil
+        done?()
     }
 }

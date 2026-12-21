@@ -164,10 +164,25 @@ final class EntryRig {
     var nextSockets: [() -> FakeLiveSocket] = []
     var holdsOffers = false
     var holdsApply = false
+    /// While set, the entry's wait for the host to answer a hangup does not end by itself: the window in which the host
+    /// has not answered yet, until `releaseHangupWait()` stands in for the wait running out.
+    var holdsHangupWait = false
+    private var hangupWaiting: [CheckedContinuation<Void, Never>] = []
     private(set) var call: LiveEntryCall!
 
     var session: LivePeerSession { call.session }
     var media: FakeMedia { medias[medias.count - 1] }
+
+    private func waitForHangup() async {
+        guard holdsHangupWait else { return }
+        await withCheckedContinuation { hangupWaiting.append($0) }
+    }
+
+    func releaseHangupWait() {
+        let waiting = hangupWaiting
+        hangupWaiting = []
+        waiting.forEach { $0.resume() }
+    }
 
     init(owner: String = "owner-1", epoch: Int = 7) {
         call = LiveEntryCall(
@@ -193,6 +208,7 @@ final class EntryRig {
             },
             typedOwner: owner,
             typedOwnerEpoch: epoch,
+            hangupWait: { [unowned self] in await self.waitForHangup() },
             onEvent: { [unowned self] in events.append($0) })
     }
 

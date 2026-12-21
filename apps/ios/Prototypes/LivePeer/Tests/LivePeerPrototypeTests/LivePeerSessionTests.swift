@@ -113,6 +113,28 @@ final class LivePeerSessionTests: XCTestCase {
         XCTAssertEqual(Array(rig.session.work.keys), ["d_watch"])
     }
 
+    // MARK: Hangup
+
+    func testAHangupSilencesTheCallAtOnceButKeepsThePeerUntilTheHostHasHeardIt() async {
+        let rig = await Rig.live()
+        rig.broker.holdsHangups = true
+        var released = 0
+        rig.session.hangUp(whenPeerReleased: { released += 1 })
+
+        XCTAssertEqual(rig.session.phase, .ended)
+        XCTAssertEqual(rig.broker.sent.map(\.control), [.hangup])
+        XCTAssertFalse(rig.media.isMicrophoneEnabled)
+        XCTAssertFalse(rig.media.isPlaybackEnabled)
+        XCTAssertTrue(rig.media.isAudioReleased)
+        XCTAssertFalse(rig.media.isClosed, "the host has not heard the hangup yet")
+        XCTAssertEqual(released, 0)
+
+        rig.broker.settleHangups()
+        rig.broker.settleHangups()
+        XCTAssertTrue(rig.media.isClosed)
+        XCTAssertEqual(released, 1, "released once, however many times the broker settles")
+    }
+
     // MARK: Delayed reply
 
     func testAReplyAfterHangUpIsNotAppliedAndItsSessionIsHungUp() async {

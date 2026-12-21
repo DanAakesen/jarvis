@@ -38,9 +38,10 @@ public final class LiveEntryCall {
         requestIDs: (@MainActor () -> String)? = nil,
         typedOwner: String? = nil,
         typedOwnerEpoch: Int? = nil,
+        hangupWait: @escaping LiveEntryClient.HangupWait = LiveEntryClient.defaultHangupWait,
         onEvent: @escaping @MainActor (LivePeerEvent) -> Void
     ) {
-        client = LiveEntryClient(baseURL: baseURL, token: token, transport: transport)
+        client = LiveEntryClient(baseURL: baseURL, token: token, transport: transport, hangupWait: hangupWait)
         session = LivePeerSession(
             makeMedia: makeMedia,
             broker: client,
@@ -59,7 +60,9 @@ public final class LiveEntryCall {
     @discardableResult
     public func start(offerVideo: Bool = false) -> Task<Void, Never> { session.begin(offerVideo: offerVideo) }
 
-    public func hangUp() { session.hangUp() }
+    /// `whenPeerReleased` runs once the call's peer connection has been let go: when the host has heard the hangup (or a
+    /// short wait ran out), not when this returns. The microphone and the playback are off at once either way.
+    public func hangUp(whenPeerReleased: (@MainActor () -> Void)? = nil) { session.hangUp(whenPeerReleased: whenPeerReleased) }
 
     // MARK: From the socket
 

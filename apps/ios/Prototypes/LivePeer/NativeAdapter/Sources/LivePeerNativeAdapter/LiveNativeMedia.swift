@@ -149,6 +149,7 @@ public final class LiveNativeMedia: LiveMedia {
     private var micEnabled = false
     private var playbackEnabled = true
     private var tookAudio = false
+    private var audioReleased = false
     private var audioTake = 0
     // Audio belongs to the newest call that took it. An older call closing late must not stop or hand back its audio.
     private static var latestAudioTake = 0
@@ -280,6 +281,19 @@ public final class LiveNativeMedia: LiveMedia {
         videoSender?.track = nil
     }
 
+    /// Stops the call's audio and hands it back while the peer connection stays up. The session calls this the moment Dan
+    /// ends the call and then holds the peer until the host has heard the hangup, so the microphone never outlives the
+    /// call's end. `close()` after it finds nothing left to release.
+    public func releaseAudio() {
+        guard !closed, tookAudio else { return }
+        tookAudio = false
+        let newest = audioTake == Self.latestAudioTake
+        // Only the newest call's release waits for the audio unit to stop, and that wait owns the bridge until it does.
+        audioReleased = newest
+        if newest { RTCAudioSession.sharedInstance().isAudioEnabled = false }
+        finishAudio(tookAudio: true)
+    }
+
     public func close() {
         guard !closed else { return }
         closed = true
@@ -314,7 +328,8 @@ public final class LiveNativeMedia: LiveMedia {
         let handoff = handoff
         self.handoff = nil
         guard tookAudio, take == Self.latestAudioTake else {
-            audio.remove(bridge)
+            // Audio that was already released owns its bridge until the unit has stopped.
+            if !audioReleased { audio.remove(bridge) }
             return
         }
         let timeout = configuration.audioStopTimeout

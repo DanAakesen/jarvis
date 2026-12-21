@@ -86,6 +86,43 @@ final class LiveEntryTests: XCTestCase {
         XCTAssertEqual(rig.ends.map { $0.end.reason }, [.hangup])
     }
 
+    // MARK: The hangup reaches the host before the peer goes
+
+    func testThePeerAndTheSocketStayUpUntilTheHostAnswersTheHangup() async {
+        let rig = await EntryRig.live()
+        let socket = rig.sockets[0]
+        rig.holdsHangupWait = true
+        rig.call.hangUp()
+        await rig.until("the hangup and End are written") { Array(socket.sentTypes.suffix(2)) == ["jarvis.live.hangup", "jarvis.live.end"] }
+        XCTAssertTrue(rig.media.isAudioReleased, "the microphone never waits for the host")
+        XCTAssertFalse(rig.media.isMicrophoneEnabled)
+        XCTAssertFalse(rig.media.isClosed, "a peer closed first drops the provider's side channel under the host")
+        XCTAssertTrue(socket.closeCodes.isEmpty)
+
+        socket.push(HostFrames.ended("hangup", grant: "grant-other"))
+        await drain()
+        XCTAssertFalse(rig.media.isClosed, "another grant's end is not the answer")
+
+        socket.push(HostFrames.ended("hangup"))
+        await rig.until("the socket is closed") { socket.closeCodes == [1000] }
+        XCTAssertTrue(rig.media.isClosed, "the peer goes before the socket does")
+        rig.releaseHangupWait()
+    }
+
+    func testAHostThatNeverAnswersTheHangupIsWaitedForOnlyAShortWhile() async {
+        let rig = await EntryRig.live()
+        let socket = rig.sockets[0]
+        rig.holdsHangupWait = true
+        rig.call.hangUp()
+        await rig.until("End is written") { socket.sentTypes.last == "jarvis.live.end" }
+        XCTAssertFalse(rig.media.isClosed)
+        XCTAssertTrue(socket.closeCodes.isEmpty)
+
+        rig.releaseHangupWait()
+        await rig.until("the socket is closed") { socket.closeCodes == [1000] }
+        XCTAssertTrue(rig.media.isClosed)
+    }
+
     // MARK: Authorization
 
     func testAFailingOrUnusableTokenNeverOpensASocketAndIsNeverNamed() async {

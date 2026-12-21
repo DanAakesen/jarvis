@@ -17,6 +17,7 @@ final class FakeMedia: LiveMedia {
     private(set) var isPlaybackEnabled = true
     private(set) var attached: LiveShareSource?
     private(set) var isClosed = false
+    private(set) var isAudioReleased = false
     /// While set, `makeOffer` waits for `releaseOffer()`: the window in which Dan can end a call that has no offer yet.
     var holdsOffer = false
     private var offerWaiting: CheckedContinuation<Void, Never>?
@@ -58,6 +59,7 @@ final class FakeMedia: LiveMedia {
     func setRemotePlaybackEnabled(_ enabled: Bool) { isPlaybackEnabled = enabled }
     func attachVideo(_ source: LiveShareSource) { attached = source }
     func detachVideo() { attached = nil }
+    func releaseAudio() { isAudioReleased = true }
     func close() {
         isClosed = true
         attached = nil
@@ -81,6 +83,22 @@ final class FakeBroker: LiveBroker {
     }
 
     func send(_ frame: LiveControlFrame) { sent.append(frame) }
+
+    /// While set, a hangup is written but not settled until `settleHangups()`: the window in which the host has not yet
+    /// answered it and the peer must stay up.
+    var holdsHangups = false
+    private var unsettled: [@MainActor () -> Void] = []
+
+    func sendHangup(_ frame: LiveControlFrame, settled: @escaping @MainActor () -> Void) {
+        sent.append(frame)
+        if holdsHangups { unsettled.append(settled) } else { settled() }
+    }
+
+    func settleHangups() {
+        let all = unsettled
+        unsettled = []
+        all.forEach { $0() }
+    }
 
     /// Answers the oldest connect still waiting, which is how a delayed reply reaches the device.
     func reply(_ outcome: LiveConnectOutcome) { waiting.removeFirst().resume(returning: outcome) }
