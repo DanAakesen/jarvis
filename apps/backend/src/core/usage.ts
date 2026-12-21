@@ -1,5 +1,6 @@
 import type { FastifyInstance } from 'fastify';
 import type {
+  LiveUsage,
   UsageCostTotal,
   UsageEntry,
   UsagePeriod,
@@ -10,6 +11,7 @@ import type {
 } from '@jarvis/contracts';
 import type { JarvisTool } from './tool-registry.js';
 import { ToolFailure } from './tool-registry.js';
+import type { LiveCallObservation } from './live-usage.js';
 import { validImageItemId, validSessionId } from '../vision/screen.js';
 
 export type {
@@ -68,9 +70,15 @@ export interface UsageStore {
     healthCostTotals?: UsageCostTotal[];
     monthlyCostTotals?: UsageCostTotal[];
     toolCalls?: UsageToolCallCount[];
+    /** GPT-Live 1.2 calls that started in [from, to); absent when there were none. Never part of `entries` or the cost totals. */
+    liveUsage?: LiveUsage;
+    /** Set (to true) only when the Live read failed: the rest of the report is intact and the Live figures are unknown, not zero. Never alongside `liveUsage`. */
+    liveUsageUnavailable?: true;
   }>;
   recordFoundryUsage?(usage: FoundryModelUsage): Promise<void>;
   recordAudioTranscriptionUsage?(usage: AudioTranscriptionUsage): Promise<void>;
+  /** The host's one hook for a GPT-Live provider session (see `liveObservationFromLifecycle`); idempotent per provider session. */
+  recordLiveCall?(observation: LiveCallObservation): Promise<void>;
 }
 
 const periodDays: Record<Exclude<UsagePeriod, 'current_month' | 'last_month'>, number | null> = {
@@ -100,6 +108,12 @@ const roleCoverage: UsageRoleCoverage[] = [
     usageStatus: 'measured',
     costStatus: 'estimated',
     note: 'Foundry-reported GPT-Realtime 2.1 tokens use verified Sweden Central Global modality/cached list rates when full breakdown is reported; MAI-Transcribe-2-Streaming bills actual streamed audio at $0.54/audio hour introductory pricing through end of 2026.',
+  },
+  {
+    role: 'live',
+    usageStatus: 'measured',
+    costStatus: 'unverified',
+    note: 'GPT-Live 1.2 provider-reported duration (seconds, not billed time), recorded once per provider session in liveUsage and kept apart from GPT-Realtime. No amount is derived from it: no Live rate is verified, and the only evidence of an actual charge is the Azure bill, which posts about a day late. A call without a provider closure receipt may still be open and charging.',
   },
   {
     role: 'vision',

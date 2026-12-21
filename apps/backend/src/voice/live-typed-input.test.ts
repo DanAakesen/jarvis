@@ -221,7 +221,7 @@ function createWorld(scope: LiveTypedScope, spec: HostSpec = {}): World {
       if (op.host === 'ready') {
         state.epoch = op.epoch as number;
         if (typeof op.grantId === 'string') state.grantId = op.grantId;
-        host.lifecycle({ kind: 'ready', epoch: state.epoch, video: false });
+        host.lifecycle({ kind: 'ready', epoch: state.epoch, video: false, providerSessionId: 'sess_fixture' });
       } else if (op.host === 'epoch_ended') {
         const epoch = state.epoch ?? 0;
         state.epoch = undefined;
@@ -525,7 +525,7 @@ function rig(config: {
 }
 
 const input = (id: string, text: string, extra: Frame = {}): Frame => ({ type: 'jarvis.voice.input_text', clientMessageId: id, text, ...extra });
-const ready = (epoch: number): LiveLifecycleEvent => ({ kind: 'ready', epoch, video: false });
+const ready = (epoch: number): LiveLifecycleEvent => ({ kind: 'ready', epoch, video: false, providerSessionId: 'sess_fixture' });
 const accepted = (id: string, messageId: string) => ({ type: 'jarvis.voice.input_text.receipt', clientMessageId: id, status: 'accepted', messageId });
 const rejected = (id: string, reason: string) => ({ type: 'jarvis.voice.input_text.receipt', clientMessageId: id, status: 'rejected', reason });
 

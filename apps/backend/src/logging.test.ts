@@ -1646,6 +1646,17 @@ describe('structured log export', () => {
     expect(records.join('')).not.toMatch(/secret|123\.45|XXX/u);
   });
 
+  it('says a Usage report went out without its Live section with only the error class (#2634)', () => {
+    const records: string[] = [];
+    const output = new Writable({ write(chunk: Buffer, _encoding, done) { records.push(chunk.toString()); done(); } });
+    const logger = createLogger({ logLevel: 'info' }, undefined, output);
+    logger.warn({ failure: 'RequestError', message: 'secret', providerSessionId: 'sess_secret', err: new Error('secret') }, 'usage.live_unavailable');
+    logger.warn({ failure: 'Invalid name: secret' }, 'usage.live_unavailable');
+    const base = { level: 40, time: expect.any(Number), service: 'jarvis-backend', msg: 'usage.live_unavailable' };
+    expect(records.map(record => JSON.parse(record) as unknown)).toEqual([{ ...base, failure: 'RequestError' }, base]);
+    expect(records.join('')).not.toContain('secret');
+  });
+
   it.each(['http', 'auth', 'timeout', 'aborted', 'transport', 'protocol', 'internal'])(
     'retains the safe error kind %s and HTTP status boundaries', (kind) => {
       expect(safeErrorFields({ kind, statusCode: 100, message: 'message-secret' })).toEqual({ kind, statusCode: 100 });

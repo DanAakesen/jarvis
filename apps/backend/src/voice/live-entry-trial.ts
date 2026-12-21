@@ -283,6 +283,8 @@ export function createLiveTrialModule(options: LiveTrialModuleOptions): BackendM
         ...(options.clock ? { clock: options.clock } : {}),
         ...(options.bounds ? { bounds: options.bounds } : {}),
         bind: context => bindLiveWork(app, context),
+        // The database-backed usage store records each call's provider-reported seconds and closure (migration 0158); absent without a database.
+        ...(app.usageStore ? { usage: app.usageStore } : {}),
       });
       await entry.registerRoutes(app, pluginOptions);
     },

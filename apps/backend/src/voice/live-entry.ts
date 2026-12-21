@@ -3,6 +3,7 @@ import { isVoiceSettingsScope, mailSelectionSchema, type MailSelection } from '@
 import type { FastifyBaseLogger, FastifyRequest } from 'fastify';
 import WebSocket from 'ws';
 import type { ConversationStore } from '../core/conversation-store.js';
+import { createLiveUsageRecorder, type LiveUsageSink } from '../core/live-usage.js';
 import {
   markVoicePressUndispatched,
   saveTypedAnswer,
@@ -268,6 +269,12 @@ export interface LiveEntryHostOptions {
   /** `answered` (default): saved text becomes one `ask_jarvis` turn on the broker's lane. `unsupported`: no typed input; it is never announced. */
   readonly typed?: 'answered' | 'unsupported';
   readonly newId?: () => string;
+  /**
+   * Records each call's provider-reported seconds and closure once per provider session, so the Usage report can show them next to
+   * the confirmed or unconfirmed close. The provider session id stays inside this module and the store; it reaches no frame and no log.
+   * Absent: nothing is recorded.
+   */
+  readonly usage?: LiveUsageSink;
 }
 
 type LiveEntryLog = Pick<FastifyBaseLogger, 'info' | 'warn'>;
@@ -478,6 +485,8 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
     let opening = false;
     let openingSdp: string | undefined;
     let transport: LiveTransport | undefined;
+    // The Live usage hook for this call's grant. Its writes outlive the call (a close receipt and an orphan close arrive after it).
+    let usageRecorder: ReturnType<typeof createLiveUsageRecorder> | undefined;
     let typed: LiveTypedInput | undefined;
     let grant: LiveCallGrant | undefined;
     let conversation: Promise<string> | undefined;
@@ -916,6 +925,14 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
         };
         grant = minted;
         windowsContext = verified;
+        const recorder = createLiveUsageRecorder({
+          sink: options.usage,
+          jarvisSessionId,
+          now: () => clock.now(),
+          // Only the error class is logged: never the provider session id, the seconds or a message that may carry either.
+          onError: error => { log.warn({ where: 'usage', failure: safeFailure(error) }, 'voice.live_entry.error'); },
+        });
+        usageRecorder = recorder;
         const bindings = options.bind({
           ownerObjectId,
           scope,
@@ -1002,11 +1019,14 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
           bounds,
           sessionConfig: options.sessionConfig,
           client: frame => { hold(() => { send(frame); }); },
-          onLifecycle: lifecycle,
-          // The broker reports each orphan once and runs the host's ONE closer for it; reporting here is observational only.
-          onOrphan: () => { log.warn({ scope }, 'voice.live_entry.orphan_reported'); },
+          // The usage hook sees every event first: Foundry's `session.closed` often arrives after the call ended, and `lifecycle` drops it then.
+          onLifecycle: event => { recorder.lifecycle(event); lifecycle(event); },
+          // The broker reports each orphan once and runs the host's ONE closer for it; the host records it (one row per provider session)
+          // and logs it without the id.
+          onOrphan: sessionId => { recorder.orphanReported(sessionId); log.warn({ scope }, 'voice.live_entry.orphan_reported'); },
           closeOrphan: closeOrphanFor(log),
-          onOrphanSettled: (_sessionId, outcome) => {
+          onOrphanSettled: (sessionId, outcome) => {
+            recorder.orphanSettled(sessionId, outcome);
             const attempts = outcome.attempts !== undefined ? { attempts: outcome.attempts } : {};
             if (outcome.status === 'closed') {
               // Foundry's own `session.closed` from the closer's attach: its reason and provider-reported duration, the same pair a sideband close logs.
@@ -1227,6 +1247,8 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
         // A create or an attach that ended after the first `settle` has started its closer by now.
         settle(transport);
         await idle();
+        // The orphan closers have settled; their Usage writes and a late `session.closed` write finish before the process may stop.
+        await usageRecorder?.idle();
       },
       async replace(handover = false) {
         handedOver = handover;
