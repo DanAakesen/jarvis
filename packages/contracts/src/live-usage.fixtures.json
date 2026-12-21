@@ -1,0 +1,204 @@
+{
+  "about": "GET /usage bodies as the iPhone and Windows Usage overviews decode them (pricing and roleCoverage left out). liveUsage is the only addition: it is separate from entries, so an older client that never reads it decodes every report here unchanged. providerSeconds is the provider's reported duration (usage.seconds), not billed time, and no amount is ever derived from it; elapsedSeconds is Jarvis's own ready-to-end measurement, for comparison only. cost is always unverified with null amounts for now: the only evidence of an actual charge is the Azure bill (GET /usage/azure), shown separately. A total or a per-call figure is null when it is unknown, never 0, and a providerSeconds total with unreportedCalls above zero is a lower bound. mayStillBeCharging is a possibility drawn from a missing provider closure receipt, not a charge. endedUnconfirmed is the backend test's scenario (two ended calls, 216 and 46 provider seconds, no provider closure receipt, Azure bill not yet posted); providerConfirmed is the same calls after the provider's receipts; partlyReported has one confirmed call with seconds and one call with none; neverReported is a call with no provider figure and no end seen; orphanUnconfirmed is a provider session the host reported as orphaned and could not close, so its epoch is null and nothing is known about it. Seconds are provider or host seconds, timestamps are ISO 8601 UTC.",
+  "cases": {
+    "olderBackend": {
+      "period": "30d",
+      "from": "2026-06-14T12:00:00.000Z",
+      "to": "2026-07-14T12:00:00.000Z",
+      "entries": [
+        {
+          "taskId": null, "taskTitle": null, "projectId": null, "projectName": null,
+          "agent": "jarvis", "source": "voice", "metric": "minutes", "quantity": 3.5,
+          "costUsd": null, "costDkk": null, "role": "voice", "model": "gpt-realtime-2.1",
+          "at": "2026-07-14T08:30:00.000Z", "estimated": false, "costStatus": "unverified"
+        }
+      ],
+      "totalEntries": "1",
+      "truncated": false,
+      "healthToolUsage": { "date": "2026-07-14", "tools": [] },
+      "toolCalls": [],
+      "healthCostTotals": [],
+      "monthlyCostTotals": [],
+      "codexToolCallsToday": null
+    },
+    "endedUnconfirmed": {
+      "period": "30d",
+      "from": "2026-06-14T12:00:00.000Z",
+      "to": "2026-07-14T12:00:00.000Z",
+      "entries": [
+        {
+          "taskId": null, "taskTitle": null, "projectId": null, "projectName": null,
+          "agent": "jarvis", "source": "voice", "metric": "minutes", "quantity": 3.5,
+          "costUsd": null, "costDkk": null, "role": "voice", "model": "gpt-realtime-2.1",
+          "at": "2026-07-14T08:30:00.000Z", "estimated": false, "costStatus": "unverified"
+        }
+      ],
+      "totalEntries": "1",
+      "truncated": false,
+      "healthToolUsage": { "date": "2026-07-14", "tools": [] },
+      "toolCalls": [],
+      "healthCostTotals": [],
+      "monthlyCostTotals": [],
+      "codexToolCallsToday": null,
+      "liveUsage": {
+        "model": "gpt-live-1.2",
+        "calls": 2,
+        "providerSeconds": 262,
+        "unreportedCalls": 0,
+        "elapsedSeconds": 291.4,
+        "cost": { "status": "unverified", "usd": null, "dkk": null },
+        "unconfirmedCalls": 2,
+        "mayStillBeCharging": true,
+        "recent": [
+          {
+            "jarvisSessionId": "9b2e4d70-1c3a-4f86-8e5b-0a7d6c9f2b13", "epoch": 1,
+            "startedAt": "2026-07-14T09:06:40.000Z", "endedAt": "2026-07-14T09:07:41.000Z",
+            "elapsedSeconds": 61, "providerSeconds": 46, "providerSecondsFinal": false, "closure": "unconfirmed"
+          },
+          {
+            "jarvisSessionId": "3f6a9c1e-7b2d-4e58-9f0a-5d1c2b8e4a71", "epoch": 1,
+            "startedAt": "2026-07-14T09:00:00.000Z", "endedAt": "2026-07-14T09:03:50.400Z",
+            "elapsedSeconds": 230.4, "providerSeconds": 216, "providerSecondsFinal": false, "closure": "unconfirmed"
+          }
+        ]
+      }
+    },
+    "providerConfirmed": {
+      "period": "30d",
+      "from": "2026-06-14T12:00:00.000Z",
+      "to": "2026-07-14T12:00:00.000Z",
+      "entries": [
+        {
+          "taskId": null, "taskTitle": null, "projectId": null, "projectName": null,
+          "agent": "jarvis", "source": "voice", "metric": "minutes", "quantity": 3.5,
+          "costUsd": null, "costDkk": null, "role": "voice", "model": "gpt-realtime-2.1",
+          "at": "2026-07-14T08:30:00.000Z", "estimated": false, "costStatus": "unverified"
+        }
+      ],
+      "totalEntries": "1",
+      "truncated": false,
+      "healthToolUsage": { "date": "2026-07-14", "tools": [] },
+      "toolCalls": [],
+      "healthCostTotals": [],
+      "monthlyCostTotals": [],
+      "codexToolCallsToday": null,
+      "liveUsage": {
+        "model": "gpt-live-1.2",
+        "calls": 2,
+        "providerSeconds": 262,
+        "unreportedCalls": 0,
+        "elapsedSeconds": 291.4,
+        "cost": { "status": "unverified", "usd": null, "dkk": null },
+        "unconfirmedCalls": 0,
+        "mayStillBeCharging": false,
+        "recent": [
+          {
+            "jarvisSessionId": "9b2e4d70-1c3a-4f86-8e5b-0a7d6c9f2b13", "epoch": 1,
+            "startedAt": "2026-07-14T09:06:40.000Z", "endedAt": "2026-07-14T09:07:41.000Z",
+            "elapsedSeconds": 61, "providerSeconds": 46, "providerSecondsFinal": true, "closure": "confirmed"
+          },
+          {
+            "jarvisSessionId": "3f6a9c1e-7b2d-4e58-9f0a-5d1c2b8e4a71", "epoch": 1,
+            "startedAt": "2026-07-14T09:00:00.000Z", "endedAt": "2026-07-14T09:03:50.400Z",
+            "elapsedSeconds": 230.4, "providerSeconds": 216, "providerSecondsFinal": true, "closure": "confirmed"
+          }
+        ]
+      }
+    },
+    "partlyReported": {
+      "period": "30d",
+      "from": "2026-06-14T12:00:00.000Z",
+      "to": "2026-07-14T12:00:00.000Z",
+      "entries": [],
+      "totalEntries": "0",
+      "truncated": false,
+      "healthToolUsage": { "date": "2026-07-14", "tools": [] },
+      "toolCalls": [],
+      "healthCostTotals": [],
+      "monthlyCostTotals": [],
+      "codexToolCallsToday": null,
+      "liveUsage": {
+        "model": "gpt-live-1.2",
+        "calls": 2,
+        "providerSeconds": 216,
+        "unreportedCalls": 1,
+        "elapsedSeconds": 291.4,
+        "cost": { "status": "unverified", "usd": null, "dkk": null },
+        "unconfirmedCalls": 1,
+        "mayStillBeCharging": true,
+        "recent": [
+          {
+            "jarvisSessionId": "9b2e4d70-1c3a-4f86-8e5b-0a7d6c9f2b13", "epoch": 1,
+            "startedAt": "2026-07-14T09:06:40.000Z", "endedAt": "2026-07-14T09:07:41.000Z",
+            "elapsedSeconds": 61, "providerSeconds": null, "providerSecondsFinal": false, "closure": "unconfirmed"
+          },
+          {
+            "jarvisSessionId": "3f6a9c1e-7b2d-4e58-9f0a-5d1c2b8e4a71", "epoch": 1,
+            "startedAt": "2026-07-14T09:00:00.000Z", "endedAt": "2026-07-14T09:03:50.400Z",
+            "elapsedSeconds": 230.4, "providerSeconds": 216, "providerSecondsFinal": true, "closure": "confirmed"
+          }
+        ]
+      }
+    },
+    "neverReported": {
+      "period": "30d",
+      "from": "2026-06-14T12:00:00.000Z",
+      "to": "2026-07-14T12:00:00.000Z",
+      "entries": [],
+      "totalEntries": "0",
+      "truncated": false,
+      "healthToolUsage": { "date": "2026-07-14", "tools": [] },
+      "toolCalls": [],
+      "healthCostTotals": [],
+      "monthlyCostTotals": [],
+      "codexToolCallsToday": null,
+      "liveUsage": {
+        "model": "gpt-live-1.2",
+        "calls": 1,
+        "providerSeconds": null,
+        "unreportedCalls": 1,
+        "elapsedSeconds": null,
+        "cost": { "status": "unverified", "usd": null, "dkk": null },
+        "unconfirmedCalls": 1,
+        "mayStillBeCharging": true,
+        "recent": [
+          {
+            "jarvisSessionId": "c4d8e1f2-6a90-4b3c-8d7e-2f5a9b0c1e34", "epoch": 1,
+            "startedAt": "2026-07-14T09:10:00.000Z", "endedAt": null,
+            "elapsedSeconds": null, "providerSeconds": null, "providerSecondsFinal": false, "closure": "unconfirmed"
+          }
+        ]
+      }
+    },
+    "orphanUnconfirmed": {
+      "period": "30d",
+      "from": "2026-06-14T12:00:00.000Z",
+      "to": "2026-07-14T12:00:00.000Z",
+      "entries": [],
+      "totalEntries": "0",
+      "truncated": false,
+      "healthToolUsage": { "date": "2026-07-14", "tools": [] },
+      "toolCalls": [],
+      "healthCostTotals": [],
+      "monthlyCostTotals": [],
+      "codexToolCallsToday": null,
+      "liveUsage": {
+        "model": "gpt-live-1.2",
+        "calls": 1,
+        "providerSeconds": null,
+        "unreportedCalls": 1,
+        "elapsedSeconds": null,
+        "cost": { "status": "unverified", "usd": null, "dkk": null },
+        "unconfirmedCalls": 1,
+        "mayStillBeCharging": true,
+        "recent": [
+          {
+            "jarvisSessionId": "e7a1b3c5-2d4f-4a68-9b0c-1d3e5f7a9c2b", "epoch": null,
+            "startedAt": "2026-07-14T09:15:00.000Z", "endedAt": null,
+            "elapsedSeconds": null, "providerSeconds": null, "providerSecondsFinal": false, "closure": "unconfirmed"
+          }
+        ]
+      }
+    }
+  }
+}

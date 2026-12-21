@@ -1,7 +1,8 @@
+import { readFileSync } from 'node:fs';
 import { describe, expect, it, vi } from 'vitest';
 import Fastify, { type FastifyRequest } from 'fastify';
 import sql from 'mssql';
-import type { UsageEntry } from '@jarvis/contracts';
+import type { LiveUsage, UsageEntry } from '@jarvis/contracts';
 import { createUsageStore } from '../database/usage-store.js';
 import { getUsageTool, registerUsageRoutes } from './usage.js';
 import { audioTranscriptionCosts, foundryTokenCosts, recordedTokenCosts, inputCache } from './usage-pricing.js';
@@ -60,6 +61,32 @@ describe('GET /usage calendar reports', () => {
       expect(response.json()).toMatchObject({ period, from: firstDay, to: cutoff, pricing: { basis: 'estimate', unverifiedCosts: 'excluded' }, healthToolUsage: { date: now.slice(0, 10) } });
     } finally {
       vi.useRealTimers();
+      await app.close();
+    }
+  });
+});
+
+describe('GET /usage GPT-Live section', () => {
+  const { liveUsage } = (JSON.parse(readFileSync(new URL('../../../../packages/contracts/src/live-usage.fixtures.json', import.meta.url), 'utf8')) as {
+    cases: { endedUnconfirmed: { liveUsage: LiveUsage } };
+  }).cases.endedUnconfirmed;
+
+  it('carries the Live section next to, never inside, the priced ledger, and omits it when there were no calls', async () => {
+    const app = Fastify();
+    const list = vi.fn()
+      .mockResolvedValueOnce({ entries: [entry(1, 6)], totalEntries: '1', liveUsage })
+      .mockResolvedValueOnce({ entries: [entry(1, 6)], totalEntries: '1' });
+    app.decorate('usageStore', { list });
+    try {
+      await registerUsageRoutes(app);
+      const withLive = (await app.inject({ url: '/usage', query: { period: '7d' } })).json();
+      expect(withLive.liveUsage).toEqual(liveUsage);
+      expect(withLive.roleCoverage).toContainEqual(expect.objectContaining({ role: 'live', usageStatus: 'measured', costStatus: 'unverified' }));
+      expect(withLive.roleCoverage).toContainEqual(expect.objectContaining({ role: 'voice' }));
+      expect(withLive.entries).toHaveLength(1);
+      expect(withLive.healthCostTotals).toEqual([]);
+      expect((await app.inject({ url: '/usage', query: { period: '7d' } })).json()).not.toHaveProperty('liveUsage');
+    } finally {
       await app.close();
     }
   });

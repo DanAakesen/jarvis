@@ -5,6 +5,7 @@ import { databaseReadRequest } from './wake-retry.js';
 import type { HealthToolCount, UsageEntry, UsageStore } from '../core/usage.js';
 import { imageUsageEventId } from '../vision/screen.js';
 import { createScreenFrameUsageStore } from './screen-usage-store.js';
+import { createLiveUsageStore } from './live-usage-store.js';
 
 interface UsageRow extends Omit<UsageEntry, 'at'> {
   at: Date | string;
@@ -57,7 +58,9 @@ usage_rows AS (
 )`;
 
 export function createUsageStore(pool: sql.ConnectionPool): UsageStore {
+  const live = createLiveUsageStore(pool);
   return {
+    recordLiveCall: live.recordLiveCall,
     async totalCostDkk(from, to) {
       const { recordset } = await databaseReadRequest(pool)
         .input('from', sql.DateTime2, from)
@@ -162,6 +165,7 @@ export function createUsageStore(pool: sql.ConnectionPool): UsageStore {
         estimatedEntries: Number(estimatedEntries),
         unverifiedEntries: Number(unverifiedEntries),
       }));
+      const liveUsage = await live.liveUsage(from, to);
       return {
         entries,
         totalEntries: recordset[0]?.totalEntries ?? '0',
@@ -169,6 +173,7 @@ export function createUsageStore(pool: sql.ConnectionPool): UsageStore {
         healthCostTotals: totals.filter((_, index) => costTotals.recordset[index]?.period === 'daily'),
         monthlyCostTotals: totals.filter((_, index) => costTotals.recordset[index]?.period === 'monthly'),
         toolCalls: meteredTools.recordset.map(({ tool, count }) => ({ tool, count, costStatus: 'unverified' as const })),
+        ...(liveUsage ? { liveUsage } : {}),
       };
     },
     async recordFoundryUsage({ role, model, inputTokens, outputTokens, eventId, breakdown, cache, imageReservation, pricingUnverified }: FoundryModelUsage) {

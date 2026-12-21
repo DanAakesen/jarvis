@@ -1066,10 +1066,60 @@ export interface UsageToolCallCount {
 }
 
 export interface UsageRoleCoverage {
-  role: UsageRole;
+  /** `live` is GPT-Live 1.2, reported in `liveUsage` and never in `entries`, so it is not a `UsageRole`. */
+  role: UsageRole | 'live';
   usageStatus: UsageVerification;
   costStatus: UsageVerification;
   note: string;
+}
+
+/**
+ * `confirmed`: Foundry's own `session.closed` (or a confirmed orphan close) said this call stopped. `unconfirmed`: Jarvis has no such
+ * receipt, so the call may still be open at the provider and, if so, may still be charging; it may equally have ended or expired
+ * without telling us. It is a possibility drawn from the missing receipt alone, never evidence of a charge.
+ */
+export type LiveUsageClosure = 'confirmed' | 'unconfirmed';
+
+/** One GPT-Live 1.2 provider (Foundry) session, recorded once however Jarvis learned of it. */
+export interface LiveUsageCall {
+  jarvisSessionId: string;
+  /** The broker's connection epoch; null for a provider session the broker never made ready (an orphan). */
+  epoch: number | null;
+  startedAt: string;
+  /** When Jarvis saw the call end; null when it never saw an end (still open, or the backend restarted). */
+  endedAt: string | null;
+  /** Wall-clock seconds from connect to end, measured by Jarvis. An estimate for comparison, never billed time and never added to `providerSeconds`. */
+  elapsedSeconds: number | null;
+  /** The provider's own cumulative `usage.seconds` (latest snapshot, never a sum of snapshots): its reported duration, not billed time. Null when it reported none. */
+  providerSeconds: number | null;
+  /** True when `providerSeconds` is the provider's final figure from `session.closed`; false is a mid-call snapshot or none. */
+  providerSecondsFinal: boolean;
+  closure: LiveUsageClosure;
+}
+
+/**
+ * GPT-Live 1.2 voice usage in the report's period (calls that started in it), kept apart from GPT-Realtime 2.1 and never part of
+ * `entries`, `healthCostTotals` or `monthlyCostTotals`. Provider seconds are the provider's reported duration, not billed time, and
+ * no amount is ever derived from them; the only evidence of an actual charge is the Azure bill (`GET /usage/azure`), shown separately.
+ * Absent when no Live call started in the period, and from backends that predate it; older clients ignore it.
+ */
+export interface LiveUsage {
+  model: 'gpt-live-1.2';
+  calls: number;
+  /** Sum of each call's latest provider-reported seconds; elapsed time is never added in. Null when no call reported any, so unknown is never shown as 0. A lower bound while `unreportedCalls` is above zero. */
+  providerSeconds: number | null;
+  /** Calls with no provider seconds (nothing was reported before the end): their usage is unknown, not zero. */
+  unreportedCalls: number;
+  /** Sum of the calls' Jarvis-measured elapsed seconds, for comparison only; null when no call has one. */
+  elapsedSeconds: number | null;
+  /** Always `unverified` with null amounts for now: seconds do not make a charge, and the Azure bill is not broken out per call, so it cannot be matched to these calls. Never 0 for unknown. */
+  cost: { status: UsageVerification; usd: number | null; dkk: number | null };
+  /** Calls with no provider closure receipt. */
+  unconfirmedCalls: number;
+  /** True when `unconfirmedCalls` is above zero: Jarvis cannot rule out that a call is still open and charging. A possibility, not a charge. */
+  mayStillBeCharging: boolean;
+  /** Newest first, at most 20. */
+  recent: LiveUsageCall[];
 }
 
 export interface UsageReport {
@@ -1084,6 +1134,7 @@ export interface UsageReport {
   monthlyCostTotals: UsageCostTotal[];
   toolCalls: UsageToolCallCount[];
   roleCoverage: UsageRoleCoverage[];
+  liveUsage?: LiveUsage;
   codexToolCallsToday: null;
   truncated: boolean;
 }
