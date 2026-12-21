@@ -21,6 +21,10 @@ Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for 
 
 Add confirmed decisions here, newest first. When an entry is older than 14 days, keep a dated link to its text in Git history in the relevant [monthly index](#index-of-older-decisions). Preserve existing IDs and anchors; do not duplicate the text.
 
+### 2026-12-21 · Keep Live usage, closure and charges separate ([#2675](https://github.com/DanAakesen/jarvis/pull/2675))
+
+The host records one row per provider session in migration 0158. Reports group calls by start time. Only a provider receipt confirms closure. Keep provider seconds separate from elapsed time and leave missing figures unknown. Azure supplies charge evidence. A failed Live query sets `liveUsageUnavailable` and leaves ordinary Usage readable. Provider session identifiers stay internal.
+
 ### 2026-12-21 · Verify Live closure separately from End ([#2673](https://github.com/DanAakesen/jarvis/pull/2673))
 
 End returns immediately. If the control link is lost, the backend makes up to four attempts to close the orphaned session. Only Foundry’s `session.closed` confirms closure. Keep host elapsed time, provider-reported duration and billed cost separate. Azure aggregate usage provides a delayed cross-check.
