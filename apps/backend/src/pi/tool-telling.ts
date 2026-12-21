@@ -1,4 +1,5 @@
 import { recoveryCopy } from '@jarvis/contracts';
+import { withoutRouteNotes } from '../core/native-results.js';
 import { isStockConfirmation } from '../core/tool-calls.js';
 import type { PiTurnGrant } from './turns.js';
 
@@ -36,13 +37,14 @@ export function toldBy(facts: CallFacts): Pick<Receipt, 'failed' | 'answer' | 'p
     return { failed: true, unresolved: facts.intent === undefined ? {} : { intent: facts.intent } };
   }
   if (facts.outcome !== 'ok' || facts.notDone) return { failed: true };
-  const specific = !isStockConfirmation(facts.tool, facts.confirmation) && facts.confirmation.trim() !== '';
+  const said = withoutRouteNotes(facts.confirmation).trim();
+  const specific = !isStockConfirmation(facts.tool, said) && said !== '';
   if (facts.readOnly) {
     if (facts.readout !== undefined) return { answer: facts.readout };
-    return specific ? { partial: facts.confirmation.trim() } : {};
+    return specific ? { partial: said } : {};
   }
   if (facts.outcomeUnknown) return { unresolved: facts.intent === undefined ? {} : { intent: facts.intent } };
-  if (specific) return { answer: facts.confirmation.trim() };
+  if (specific) return { answer: said };
   return facts.changed ? { answer: recoveryCopy.done[facts.language] } : {};
 }
 

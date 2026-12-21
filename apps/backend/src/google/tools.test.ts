@@ -654,6 +654,26 @@ describe('the words for a next event or free time the model never answered', () 
     }
   });
 
+  it('never calls the next event certain, or none coming, when a calendar could not be read, and leaves a complete read as it was', async () => {
+    const providerDown = (): GoogleApiClient['calendarProviders'] => [{ bestEffort: true, discover: async () => ({ state: 'unavailable' }) }];
+    const found = tools({ events: [event('visit', 'Visit', '10:00', '12:00')], calendarProviders: providerDown() });
+    const seen = (await found.call('calendar_next_event', {})).result;
+    expect(seen).toMatchObject({ event: { id: 'visit' }, truncated: false, partial: true, warning: expect.any(String) });
+    expect(found.readout('calendar_next_event', seen, {}))
+      .toBe('The next event I found is Monday 23 November, 10:00 to 12:00, Visit. Some calendars could not be read, so there may be an earlier one.');
+    expect(found.readout('calendar_next_event', seen, {}, 'da')).toContain('Den næste aftale, jeg fandt, er mandag den 23. november');
+    const none = tools({ calendarProviders: providerDown() });
+    const unseen = (await none.call('calendar_next_event', {})).result;
+    expect(unseen).toMatchObject({ event: null, truncated: false, partial: true });
+    expect(none.readout('calendar_next_event', unseen, {})).toContain("can't say whether");
+    expect(none.readout('calendar_next_event', unseen, {}, 'da')).toContain('kan ikke sige');
+    const whole = tools({ events: [event('visit', 'Visit', '10:00', '12:00')] });
+    const complete = (await whole.call('calendar_next_event', {})).result;
+    expect(complete).not.toHaveProperty('partial');
+    expect(complete).not.toHaveProperty('warning');
+    expect(whole.readout('calendar_next_event', complete, {})).toBe('Your next event is Monday 23 November, 10:00 to 12:00, Visit.');
+  });
+
   it('lists the open stretches of the asked window in both languages, and says plainly when none is open', async () => {
     const { call, readout } = tools({ events: [event('dentist', 'Dentist', '11:00', '12:00')] });
     const { result } = await call('calendar_find_free_slots', dayWindow);

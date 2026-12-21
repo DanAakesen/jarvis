@@ -1200,11 +1200,13 @@ export function createGoogleModule(
         if (!Number.isFinite(after.getTime())) throw new ToolFailure('The current time is invalid.');
         const until = new Date(after.getTime() + nextEventLookAheadDays * 86_400_000);
         try {
-          const { events } = await personalRange(google, await calendarsFor(_request, signal), { from: after, to: until });
+          const { events, complete } = await personalRange(google, await calendarsFor(_request, signal), { from: after, to: until });
+          // An unreadable calendar may hold an earlier event, so a found event is not certainly the next one either.
+          const unreadable = complete === false ? { partial: true, warning: unreadableCalendarWarning } : {};
           const next = events.slice(0, 100).find(event => !declinedByDan(event) && googleDateTime(event.start, timeZone)! > after);
-          if (!next) return { timeZone, event: null, truncated: events.length > 100 };
+          if (!next) return { timeZone, event: null, truncated: events.length > 100, ...unreadable };
           const requiredNext = requiredEvent(next);
-          return { timeZone, event: eventSummary(requiredNext, timeZone), truncated: false };
+          return { timeZone, event: eventSummary(requiredNext, timeZone), truncated: false, ...unreadable };
         } catch (error) { googleFailure(error); }
       },
       readout: (result, _input, language) => safeReadout(() => nextEventReadout(result, timeZone, language)),

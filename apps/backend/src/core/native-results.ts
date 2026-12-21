@@ -354,6 +354,26 @@ export const calendarPhoneRefusedNote =
 export const calendarPhoneUncertainNote =
   'It is not known whether the list reached Dan\'s iPhone; it is saved in Chat.';
 
+const routeNotes = [visualAttachedNote, calendarPhoneShownNote, calendarPhoneRefusedNote, calendarPhoneUncertainNote];
+
+/**
+ * The route's sentence for a call without the notes it appends for the model. Those notes say what a screen showed or did not show;
+ * they are never a result, so a read whose only words are a stock sentence plus a note still has nothing to tell Dan.
+ */
+export function withoutRouteNotes(confirmation: string): string {
+  let rest = confirmation;
+  for (let found = true; found;) {
+    found = false;
+    for (const note of routeNotes) {
+      if (rest.endsWith(` ${note}`)) {
+        rest = rest.slice(0, -note.length - 1);
+        found = true;
+      }
+    }
+  }
+  return rest;
+}
+
 /** Plain words for why a schedule is partial. The wire carries only `complete` and this reason, never a second flag. */
 export function scheduleGapReason(gaps: { readonly unreadable?: boolean; readonly cutOff?: boolean; readonly omitted?: number }): string {
   const omitted = gaps.omitted ?? 0;
