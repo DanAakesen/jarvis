@@ -21,6 +21,18 @@ Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for 
 
 Add confirmed decisions here, newest first. When an entry is older than 14 days, keep a dated link to its text in Git history in the relevant [monthly index](#index-of-older-decisions). Preserve existing IDs and anchors; do not duplicate the text.
 
+### 2026-12-21 · Consolidate Windows on main ([#2686](https://github.com/DanAakesen/jarvis/pull/2686))
+
+New Windows work starts on main so Chat, encrypted Mail, Usage and Live share one baseline. Older signed-in sessions use an in-memory identifier for local matching without changing server authentication. Camera and screen sharing grant no browser control. A tab grant requires both windowsContext and windowsUnshare. The reviewed merge tree matched the qualified head and the preview differed only in documentation.
+
+### 2026-12-21 · Caption uploaded Chat frames ([#2695](https://github.com/DanAakesen/jarvis/pull/2695))
+
+The backend captions the frame bound to the Chat turn before handing it to the text agent. Keep that work in the shared vision budget and avoid duplicate client captioning. Continuous Live video follows its own path.
+
+### 2026-12-21 · Declare the shared Live video source on each offer ([#2691](https://github.com/DanAakesen/jarvis/pull/2691))
+
+The client declares camera or screen for each new offer. Sharing requires negotiated video. The device must detach the track on Stop because the host only records the sharing state. An unrelated tool call carries no visual evidence and must never replay a previous Stop.
+
 ### 2026-12-21 · Preserve the Live opt-in across infrastructure deployments ([#2681](https://github.com/DanAakesen/jarvis/pull/2681))
 
 Deploy reads both Live deployment names from the running backend and passes them together to Bicep. Removing both keeps Live off. An invalid or incomplete pair fails deployment visibly. Bicep creates no model deployment and Realtime remains the default.
