@@ -8358,6 +8358,76 @@ describe('work that keeps running when Dan interrupts the audio', () => {
     expect(pi.ran).toEqual([calendarText]);
   });
 
+  /** Dan's first ask runs; he then says `second` over it (answered in speech only); the model's resume call says `resumeRequest`. */
+  const secondWhileRunning = async (key: string, first: string, second: string, resumeRequest: string) => {
+    const pi = lookups({ [first]: 'Done.', [second]: 'Done.' });
+    const relay = await startRelay(storeFor(key), pi.agent);
+    micOn(relay);
+    await ask(relay, 'first', first);
+    await until(() => pi.ran.length === 1, 'first ask started');
+    await spokenOver(relay, 'second', second);
+    pi.finish(first);
+    await until(() => outputOf(relay, 'first') !== undefined && creates(relay).length === 1, 'first result handed over');
+    created(relay, 0, 'resp_resume_first');
+    relay.sendUpstream(completedToolResponse('call_resume', VOICE_TOOL_ASK_JARVIS, { request: resumeRequest }, 'resp_resume_first'));
+    return { pi, relay };
+  };
+
+  it('writes a task once when Dan repeats it word for word while it runs and the model restates it in new words', async () => {
+    const { pi, relay } = await secondWhileRunning('fu9', 'Add buy milk to my tasks.', 'add  Buy milk, to my tasks!', 'Create a task: buy milk');
+    await until(() => outputOf(relay, 'resume') !== undefined, 'repeat refused');
+    expect(outputOf(relay, 'resume')).toMatchObject({ ok: false, status: 'already_executed', doNotRetry: true });
+    await settle(liveSockets);
+    expect(pi.ran).toEqual(['Add buy milk to my tasks.']);
+  });
+
+  it.each([
+    ['milk and eggs', 'Add buy milk to my tasks.', 'Add buy milk and eggs to my tasks.'],
+    ['a minus sign', 'Set the freezer to -5 degrees.', 'Set the freezer to 5 degrees.'],
+  ])('still runs the second ask when Dan\'s words differ in meaning (%s)', async (_label, first, second) => {
+    const { pi, relay } = await secondWhileRunning(`fu10_${_label.replaceAll(' ', '_')}`, first, second, 'Create a task');
+    await until(() => pi.ran.length === 2, 'second ask started');
+    expect(pi.ran).toEqual([first, second]);
+    pi.finish(second);
+    await until(() => outputOf(relay, 'resume') !== undefined, 'second result handed over');
+  });
+
+  it('runs an ask Dan said twice while the first lookup ran exactly once', async () => {
+    const tasks = 'Also check my tasks for today.';
+    const pi = lookups({ [calendarText]: 'Two meetings.', [tasks]: 'Three tasks.' });
+    const relay = await startRelay(storeFor('fu11'), pi.agent);
+    micOn(relay);
+    await ask(relay, 'cal', calendarText);
+    await until(() => pi.ran.length === 1, 'calendar lookup started');
+    await spokenOver(relay, 'tasks1', tasks);
+    await spokenOver(relay, 'tasks2', tasks);
+    await calendarDone(relay, pi);
+    relay.sendUpstream(completedToolResponse('call_tasks', VOICE_TOOL_ASK_JARVIS, { request: 'Check the tasks.' }, 'resp_resume_cal'));
+    await until(() => pi.ran.length === 2, 'repeated ask started once');
+    expect(pi.ran).toEqual([calendarText, tasks]);
+    await settle(liveSockets);
+    expect(pi.ran).toEqual([calendarText, tasks]);
+  });
+
+  it('never claims a turn that a later turn already replaced by actually running', async () => {
+    const eggs = 'Actually, add eggs instead.';
+    const pi = lookups({ [calendarText]: 'Two meetings.', [eggs]: 'Done.' });
+    const relay = await startRelay(storeFor('fu12'), pi.agent);
+    micOn(relay);
+    await ask(relay, 'cal', calendarText);
+    await until(() => pi.ran.length === 1, 'calendar lookup started');
+    await spokenOver(relay, 'milk', 'Add milk to my tasks.');
+    await ask(relay, 'eggs', eggs);
+    await until(() => pi.ran.length === 2, 'correction started');
+    await calendarDone(relay, pi);
+
+    relay.sendUpstream(completedToolResponse('call_late', VOICE_TOOL_ASK_JARVIS, { request: 'Add milk to my tasks' }, 'resp_resume_cal'));
+    await until(() => outputOf(relay, 'late') !== undefined, 'call refused');
+    expect(outputOf(relay, 'late')).toMatchObject({ ok: false, status: 'already_executed', doNotRetry: true });
+    await settle(liveSockets);
+    expect(pi.ran).toEqual([calendarText, eggs]);
+  });
+
   it('never aborts a running lookup because more are running, and one stop-all ends every one of them', async () => {
     const work = workHost();
     const texts = ['q1', 'q2', 'q3', 'q4', 'q5'];

@@ -102,6 +102,20 @@ const VALID_ITEM_PATTERN = /^[A-Za-z0-9_-]{1,128}$/u;
 const MAX_PROVIDER_EVENT_IDS = 4_096;
 const MAX_RESPONSE_BINDINGS = 1_024;
 
+/**
+ * Dan's words as a sameness key: case, spacing and sentence punctuation drop out (apostrophes vanish, other marks become a space).
+ * Digits, a decimal point or a colon between digits, and symbols such as $ % # - + / stay, so "-5" and "5" or "$5" and "5" differ.
+ */
+const spokenWords = (text: string): string => text
+  .normalize('NFKC')
+  .toLowerCase()
+  .replace(/[.,:;!?"'`´’‘“”()[\]{}«»¿¡]/g, (mark, at: number, whole: string) => {
+    if ("'`´’‘".includes(mark)) return '';
+    return '.,:'.includes(mark) && /\d/.test(whole[at - 1] ?? '') && /\d/.test(whole[at + 1] ?? '') ? mark : ' ';
+  })
+  .replace(/\s+/g, ' ')
+  .trim();
+
 type ActivityReason =
   | 'response_started' | 'response_completed' | 'pi_started' | 'pi_finished'
   | 'tool_started' | 'tool_settled' | 'announcement_sent' | 'output_audio'
@@ -2944,11 +2958,17 @@ function registerVoiceRoute(
     /**
      * Whose words a call stands for. A call belongs to the turn its response is bound to. The one exception is a lookup made while a
      * finished result is being spoken (a resume) for a turn whose own run already happened, and only when nothing makes it a repeat
-     * or a guess: it is `ask_jarvis` (device control and every other tool keep the turn they were bound to), its `request` is not
-     * the one that turn already ran, and exactly one later turn of Dan's was answered in speech without a tool and never ran. That
-     * turn's own stored words then run, never the model's paraphrase, and the executor's once-per-turn guard stays what it is.
-     * Several such turns (a cancel or a correction beside the ask, say) cannot be told apart without reading the words, which
-     * nothing here does, so none is claimed and the executor refuses the repeat.
+     * or a guess: it is `ask_jarvis` (device control and every other tool keep the turn they were bound to), and exactly one ask
+     * remains among Dan's later turns after those rules:
+     * - a turn is a candidate only if it was answered in speech without a tool, never ran, and came after the last turn that did run
+     *   (a later correction that ran already stands for it);
+     * - words already served (the stored words or the run request of the bound turn or any later turn that ran) are a repeat: the
+     *   call's `request` and a candidate's stored words are both compared with them, case, spacing and sentence punctuation aside;
+     * - turns with the same words are one ask, and the earliest is claimed; different asks cannot be told apart without reading what
+     *   they mean, which nothing here does, so none is claimed and the executor refuses the repeat.
+     * The claimed turn's own stored words then run, never the model's paraphrase, and the executor's once-per-turn guard stays what it is.
+     * A lone short acknowledgement ("Okay") Dan said while the work ran is one such candidate when the model restates the first ask in
+     * new words: telling it from an ask also needs the meaning, so its words run as an ordinary turn.
      */
     const ownerOfCalls = (binding: ResponseBinding, calls: readonly CompletedResponseFunctionCallEntry[]): InputGroup | undefined => {
       const bound = binding.owner;
@@ -2959,28 +2979,34 @@ function registerVoiceRoute(
       if (!hasRun(bound)) return bound;
       const decide = (reason: 'same_request' | 'no_later_turn' | 'several_later_turns' | 'later_turn', later: number): void =>
         log.info({ channel: 'voice', language, reason, laterTurns: later }, 'voice.resumed_call_owner');
-      const sameRequest = (a: string, b: string): boolean => a.trim().replace(/\s+/g, ' ').toLowerCase() === b.trim().replace(/\s+/g, ' ').toLowerCase();
-      if (bound.ranRequest !== undefined && call.requestText !== undefined && sameRequest(call.requestText, bound.ranRequest)) {
+      const turns: InputGroup[] = [];
+      for (const entry of responseBindings.values()) {
+        if (entry.owner && entry.kind === 'owner_turn' && !turns.includes(entry.owner)) turns.push(entry.owner);
+      }
+      const start = turns.indexOf(bound);
+      if (start < 0) {
+        decide('no_later_turn', 0);
+        return bound;
+      }
+      const served = new Set<string>();
+      let lastRun = start;
+      turns.forEach((group, index) => {
+        if (index < start || !hasRun(group)) return;
+        lastRun = index;
+        for (const words of [spokenWords(group.text), spokenWords(group.ranRequest ?? '')]) if (words) served.add(words);
+      });
+      if (call.requestText !== undefined && served.has(spokenWords(call.requestText))) {
         decide('same_request', 0);
         return bound;
       }
-      const later: InputGroup[] = [];
-      let passedBound = false;
-      for (const candidate of responseBindings.values()) {
-        const group = candidate.owner;
-        if (!group || candidate.kind !== 'owner_turn') continue;
-        if (group === bound) {
-          passedBound = true;
-          continue;
-        }
-        if (passedBound && group.answeredWithoutTool && !hasRun(group) &&
-            group.transcriptionFinalized && !group.transcriptionFailed && group.text.trim()) later.push(group);
-      }
-      if (later.length === 1) {
-        decide('later_turn', 1);
+      const later = turns.slice(lastRun + 1).filter(group => group.answeredWithoutTool && group.transcriptionFinalized &&
+        !group.transcriptionFailed && spokenWords(group.text) !== '' && !served.has(spokenWords(group.text)));
+      const asks = new Set(later.map(group => spokenWords(group.text)));
+      if (asks.size === 1) {
+        decide('later_turn', later.length);
         return later[0];
       }
-      decide(later.length === 0 ? 'no_later_turn' : 'several_later_turns', later.length);
+      decide(asks.size === 0 ? 'no_later_turn' : 'several_later_turns', later.length);
       return bound;
     };
 
