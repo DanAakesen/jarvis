@@ -79,10 +79,14 @@ function setup(options: {
       messages.filter(message => message.sessionId === sessionId && message.role === 'dan' && BigInt(message.id) > BigInt(after)),
     getDanMessageIdBySourceItemId: async () => null,
     readRecentUserMessages: async () => [],
-    getHistory: async () => ({
-      messages: messages.map(message => ({
-        ...message, channel: 'chat', language: 'en', interrupted: false, voiceMinutes: null, toolCalls: [], attachments: [],
-      })),
+    getHistory: async ({ submissionOwner }: { submissionOwner?: string } = {}) => ({
+      messages: messages.map(message => {
+        // Like the SQL store: the receipt joins by message id and shows only to the owner whose receipt it is.
+        const [key, receipt] = [...receipts].find(([, saved]) => saved.messageId === message.id) ?? [];
+        const proof = key !== undefined && receipt !== undefined && submissionOwner !== undefined && key.startsWith(`${submissionOwner}:`)
+          ? { submissionId: key.slice(submissionOwner.length + 1), submissionKind: receipt.kind, sourceTurnId: receipt.turnId } : {};
+        return { ...message, channel: 'chat', language: 'en', interrupted: false, voiceMinutes: null, toolCalls: [], attachments: [], ...proof };
+      }),
       nextCursor: null,
     }),
   } as unknown as ConversationStore;
@@ -875,6 +879,101 @@ describe('PI is the default engine on the chat turn', () => {
         running.finish();
         expect((await first).events[0]!.data).not.toHaveProperty('submissionId');
         expect(sent(messages)).toEqual(['First request', 'Add oat milk']);
+      });
+
+      // The owner's two devices and a foreign caller, told apart the way the real middleware does: an owner session and a principal.
+      const identify = (app: ReturnType<typeof setup>['app']) => app.addHook('preHandler', async (request) => {
+        const device = request.headers['x-test-session'];
+        if (typeof device === 'string') request.ownerSession = { id: device, prefix: device.slice(0, 8) };
+        const principal = request.headers['x-test-principal'];
+        if (typeof principal === 'string' && request.principal) request.principal = { ...request.principal, objectId: principal };
+      });
+      const read = async (app: ReturnType<typeof setup>['app'], url: string, extra: Record<string, string> = {}) =>
+        (await app.inject({ method: 'GET', url, headers: { ...headers, ...extra } })).json();
+      const device = (name: string) => ({ 'x-test-session': name });
+      const stranger = { 'x-test-principal': '11111111-2222-4333-8444-555555555555' };
+
+      it('names the press that opened a running turn to its owner, so another device\'s open turn does not look like a lost Send', async () => {
+        const turns = sequence(2);
+        const { app } = setup({ piAgent: turns.agent, submissions: true });
+        identify(app);
+        const post = (payload: Record<string, unknown>, extra: Record<string, string>) => app.inject({
+          method: 'POST', url: '/conversation/sessions/7/turns', payload, headers: { ...headers, ...extra } });
+        const windows = post({ text: 'Windows question', submissionId: id }, device('windows-session'));
+        await turns.reached(0);
+        const active = (extra: Record<string, string>) => read(app, '/conversation/turns/active', extra).then(body => body.turns);
+        // Both devices see the owner's ID in lowercase. Their own ID is the only thing that can match, and `own` cannot say which Send it is.
+        expect(await active(device('windows-session'))).toEqual([expect.objectContaining({ messageId: '1', own: true, submissionId: id.toLowerCase() })]);
+        expect(await active(device('iphone-session'))).toEqual([expect.objectContaining({ messageId: '1', own: false, submissionId: id.toLowerCase() })]);
+        // Nobody but the owner learns an ID.
+        expect((await active({ ...device('iphone-session'), ...stranger }))[0]).not.toHaveProperty('submissionId');
+        turns.release(0);
+        await windows;
+        // The phone's open turn carries no ID of Windows' and the phone's own is not on the list: a turn without an ID proves nothing.
+        const phone = post({ text: 'Phone question' }, device('iphone-session'));
+        await turns.reached(1);
+        const [open] = await active(device('iphone-session'));
+        expect(open).toMatchObject({ messageId: expect.any(String), own: true });
+        expect(open).not.toHaveProperty('submissionId');
+        turns.release(1);
+        await phone;
+      });
+
+      it('proves a stored Send and Steer to the owner through history by ID, stored message and targeted turn, and to nobody else', async () => {
+        const running = gate();
+        const { app, turn } = setup({ piAgent: running.agent, submissions: true });
+        identify(app);
+        const first = turn({ text: 'First request', submissionId: id });
+        await running.entered;
+        expect((await steer(app, { text: 'Add oat milk', submissionId: another })).statusCode).toBe(202);
+        expect((await steer(app, { text: 'No ID from an old client' })).statusCode).toBe(202);
+        running.finish();
+        await first;
+        const proof = (body: { messages: Array<Record<string, unknown>> }) => body.messages.filter(message => message.role === 'dan')
+          .map(({ id: messageId, sessionId, role, text, submissionId, submissionKind, sourceTurnId }) =>
+            ({ messageId, sessionId, role, text, submissionId, submissionKind, sourceTurnId }));
+        expect(proof(await read(app, '/conversation/history', device('windows-session')))).toEqual([
+          { messageId: '1', sessionId: '7', role: 'dan', text: 'First request', submissionId: id.toLowerCase(), submissionKind: 'turn', sourceTurnId: '1' },
+          { messageId: '2', sessionId: '7', role: 'dan', text: 'Add oat milk', submissionId: another.toLowerCase(), submissionKind: 'steer', sourceTurnId: '1' },
+          { messageId: '3', sessionId: '7', role: 'dan', text: 'No ID from an old client' },
+        ]);
+        // Another principal reads the same history and sees no receipt at all.
+        expect(proof(await read(app, '/conversation/history', stranger)).every(message => message.submissionId === undefined)).toBe(true);
+      });
+
+      it('keeps a retry on its own turn: a Steer while one root runs, a later root, and a deliberate repeat are each their own message', async () => {
+        // Only the roots wait; the follow-up rounds a Steer causes answer at once.
+        const holds = new Map(['Morning plan', 'Evening plan'].map(text => [text, { start: Promise.withResolvers<void>(), hold: Promise.withResolvers<void>() }]));
+        const agent: ConversationAgent = { stream: async function* (input) {
+          if (!input.steering) { holds.get(input.text)?.start.resolve(); await holds.get(input.text)?.hold.promise; }
+          yield 'Answer.';
+        } };
+        const { app, messages } = setup({ piAgent: agent, submissions: true });
+        const second = '00000000-0000-4000-8000-0000000000a2';
+        const third = '00000000-0000-4000-8000-0000000000a3';
+        const first = post(app, { text: 'Morning plan', submissionId: id });
+        await holds.get('Morning plan')!.start.promise;
+        // The Steer is stored against the root that was running, and a deliberate repeat of its words is a second message.
+        expect((await steer(app, { text: 'Add oat milk', submissionId: another }, '1')).json()).toMatchObject({ id: '2', sourceTurnId: '1' });
+        expect((await steer(app, { text: 'Add oat milk', submissionId: second }, '1')).json()).toMatchObject({ id: '3', sourceTurnId: '1' });
+        holds.get('Morning plan')!.hold.resolve();
+        await first;
+        // A later root opens. The lost 202 of the first Steer is retried, even aimed at the new root: it is still the first root's message.
+        const later = post(app, { text: 'Evening plan', submissionId: third });
+        await holds.get('Evening plan')!.start.promise;
+        const [open] = (await read(app, '/conversation/turns/active')).turns;
+        expect(open).toMatchObject({ submissionId: third });
+        for (const target of ['1', open.messageId]) {
+          const retried = await steer(app, { text: 'Add oat milk', submissionId: another }, target);
+          expect([retried.statusCode, retried.json()]).toEqual([409, received(
+            { kind: 'steer', messageId: '2', sourceTurnId: '1', turnId: '1' }, another)]);
+        }
+        // Only a new press steers the later root, and it names that root.
+        expect((await steer(app, { text: 'Add oat milk', submissionId: '00000000-0000-4000-8000-0000000000a4' }, open.messageId)).json())
+          .toMatchObject({ sourceTurnId: open.messageId });
+        holds.get('Evening plan')!.hold.resolve();
+        await later;
+        expect(sent(messages)).toEqual(['Morning plan', 'Add oat milk', 'Add oat milk', 'Evening plan', 'Add oat milk']);
       });
     });
   });

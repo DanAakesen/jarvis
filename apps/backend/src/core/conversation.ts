@@ -229,6 +229,8 @@ interface ActiveChatTurn {
   readonly windowsOrigin?: WindowsTurnOrigin;
   /** The owner session that started the turn. It is compared with the caller's and never sent to a client. */
   readonly ownerSessionId?: string;
+  /** The owner and lowercase ID of the client submission that opened the turn. Only that owner is told the ID. */
+  readonly submission?: { readonly owner: string; readonly id: string };
   rootMessageId: string;
   phase: 'model' | 'tools' | 'finishing';
   consumedThrough: string;
@@ -300,6 +302,9 @@ const historySchema = {
           replyToTurnId: idSchema,
           reminderItemId: { type: 'string', format: 'uuid' },
           pushDelivery: { type: 'string', enum: ['abandoned'] },
+          submissionId: { type: 'string', format: 'uuid' },
+          submissionKind: { type: 'string', enum: ['turn', 'steer'] },
+          sourceTurnId: idSchema,
           interrupted: { type: 'boolean' },
           voiceMinutes: { type: ['number', 'null'], minimum: 0 },
           metadata: {
@@ -449,11 +454,19 @@ return {
     app.addHook('onClose', async () => {
       for (const turn of recoverableTurns.values()) turn.controller.abort();
     });
+    // `submissionId` names the press that opened the turn, so a client reattaching after a lost response recognises its own Send by
+    // the ID it minted. `own` cannot: every turn from the same owner, on any device, is `own`. Left out for a turn that carried no
+    // ID and for every caller but the owner.
+    const submittedByCaller = (turn: ActiveChatTurn, request: FastifyRequest) => {
+      const owner = draftOwner(request)?.toLowerCase();
+      return owner !== undefined && turn.submission?.owner === owner ? { submissionId: turn.submission.id } : undefined;
+    };
     app.get('/conversation/turns/active', async (request) => ({
       turns: [...activeTurns.values()].filter(active => active.runtimeTest === undefined).flatMap(active => {
         const turn = recoverableTurns.get(active.rootMessageId);
         return turn ? [{ sessionId: turn.sessionId, messageId: turn.messageId, language: active.language,
-          ...(isStopping(active) ? { stopping: true } : {}), ...startedByCaller(active, request) }] : [];
+          ...(isStopping(active) ? { stopping: true } : {}), ...startedByCaller(active, request),
+          ...submittedByCaller(active, request) }] : [];
       }),
     }));
     app.get<{ Params: { sessionId: string; messageId: string } }>(
@@ -793,12 +806,14 @@ return {
       const turnWindowsOrigin = origin && sharedTab && origin.tabId === sharedTab.id
         ? { ...origin, grant: sharedTab.grant }
         : origin;
+      const turnSubmission = session.runtimeTest ? undefined : submission;
       const activeTurn: ActiveChatTurn = {
         sessionId,
         language: session.language,
         ...(session.runtimeTest ? { runtimeTest: session.runtimeTest } : {}),
         ...(turnWindowsOrigin ? { windowsOrigin: turnWindowsOrigin } : {}),
         ...(request.ownerSession ? { ownerSessionId: request.ownerSession.id } : {}),
+        ...(turnSubmission ? { submission: { owner: turnSubmission.owner, id: submissionKey(turnSubmission.id) } } : {}),
         rootMessageId: '',
         phase: 'model',
         consumedThrough: '',
@@ -813,7 +828,6 @@ return {
       }
 
       let userMessage;
-      const turnSubmission = session.runtimeTest ? undefined : submission;
       try {
         if (sourceItemId && await store.getDanMessageIdBySourceItemId(sourceItemId)) {
           activeTurns.delete(sessionId);
@@ -1729,12 +1743,14 @@ return {
       }
       const session = resolvedSessionId ? await app.conversationStore.getSession(resolvedSessionId) : null;
       if (resolvedSessionId && !session) return reply.code(404).send({ error: 'Conversation source not found.' });
-      // The stored source selects the test scope. A request flag never chooses its runtime.
+      // The stored source selects the test scope. A request flag never chooses its runtime. Only the owner's own receipts are attached.
+      const submissionOwner = draftOwner(request);
       const page = await app.conversationStore.getHistory({
         limit,
         ...(before === undefined ? {} : { before }),
         ...(sessionId || session?.runtimeTest ? { sessionId: resolvedSessionId! } : {}),
         ...(!sourceMessageId && !sessionId ? { excludeRuntimeTests: true } : {}),
+        ...(submissionOwner && app.conversationStore.readSubmission ? { submissionOwner: submissionOwner.toLowerCase() } : {}),
       });
       return { ...page, ...(sourceMessageId && session?.runtimeTest ? { runtimeTest: session.runtimeTest } : {}) };
     });
