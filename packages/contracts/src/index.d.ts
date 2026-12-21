@@ -2026,8 +2026,14 @@ export interface MailThread extends MailEnvelope {
   snippet: string; unread: boolean; starred: boolean; important: boolean;
   hasAttachments: boolean; count: number; draftId?: string;
 }
+/** Present only when part of a body could not be proven complete; absent means `text` is whole. */
+export interface MailContentGap {
+  status: 'alternative' | 'partial' | 'unavailable';
+  parts: { part: 'text' | 'html'; reason: 'incomplete' | 'invalid' | 'unsupported_encoding' | 'too_large' }[];
+}
 export interface MailMessage extends MailEnvelope {
   to: MailAddress[]; cc: MailAddress[]; replyTo: MailAddress[]; text: string; html?: string; attachments: MailAttachment[];
+  contentGap?: MailContentGap;
 }
 export interface MailDetail { thread: MailThread; messages: MailMessage[] }
 export interface MailThreadsQuery {
@@ -2066,7 +2072,11 @@ export interface MailDeleted { id: string; deleted: true }
 export interface MailReplySuggestionRequest { threadId: string; messageId: string; expectedRevision: string }
 /** Plain editable body for the normal Reply editor: no recipients, subject, quote or signature. */
 export interface MailReplySuggestion { text: string }
-export interface MailError { error: string; message: string; retryAfterSeconds?: number; outcomeUnknown?: boolean }
+export interface MailError {
+  error: string; message: string; retryAfterSeconds?: number; outcomeUnknown?: boolean;
+  /** false: the same request fails the same way (damaged or unreadable content). Never retry it. */
+  retryable?: false;
+}
 export const mailIdSchema: ZodType<string>;
 export const mailAddressSchema: ZodType<MailAddress>;
 export const mailSelectionSchema: ZodType<MailSelection>;
@@ -2074,6 +2084,7 @@ export const mailStatusSchema: ZodType<MailStatus>;
 export const mailLabelInputSchema: ZodType<MailLabelInput>;
 export const mailLabelSchema: ZodType<MailLabel>;
 export const mailAttachmentSchema: ZodType<MailAttachment>;
+export const mailContentGapSchema: ZodType<MailContentGap>;
 export const mailUploadSchema: ZodType<MailUpload>;
 export const mailThreadSchema: ZodType<MailThread>;
 export const mailMessageSchema: ZodType<MailMessage>;

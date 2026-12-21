@@ -72,6 +72,8 @@ export async function selectedContent(selected: SelectedMail, offset: number) {
   return { untrusted:true, id:mail.messageId,threadId:mail.threadId,subject:mail.subject,from:mail.from,
     receivedDateTime:mail.at,body:mail.text.slice(offset,end),bodyTruncated:mail.text.length > end,
     nextBodyOffset:mail.text.length > end ? end : null, attachments:mail.attachments,
+    // Present when the body is not whole: say so instead of treating the text as the full message.
+    ...(mail.contentGap ? { contentGap:mail.contentGap } : {}),
     sourceLink:'https://mail.google.com/mail/u/?authuser=' + encodeURIComponent(selected.box.email) + '#all/' + mail.threadId };
 }
 

@@ -124,6 +124,7 @@ export async function needsReply(box: Mailbox, entries: RawMessage[], own: Reado
   const raw = await load(last.id);
   try {
     const message = await readMessage(box, raw);
+    if (message.contentGap && message.contentGap.status !== 'alternative') return false;
     return asksReader(message.subject, sentText(raw, message), transactionalSender.test(message.from.email.split('@')[0]!));
   } catch (error) {
     // Content that cannot be read as text is never evidence.

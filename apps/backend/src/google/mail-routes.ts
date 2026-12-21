@@ -148,7 +148,8 @@ export function createMailModule(google: GoogleApiClient | undefined, store: Mai
       const err = status === 413 ? new MailFault(413,'too_large') : status === 400 ? new MailFault(400,'invalid_request') : fault(e);
       if (err.code === 429) reply.header('Retry-After',String(err.retryAfterSeconds));
       reply.code(err.code).send({error:err.reason,message:err.unknown ? 'Outcome unknown. Check Gmail before trying again.' :
-        err.reason.replaceAll('_',' '),...(err.unknown ? {outcomeUnknown:true} : {}),...(err.code === 429 ? {retryAfterSeconds:err.retryAfterSeconds} : {})});
+        err.reason.replaceAll('_',' '),...(err.unknown ? {outcomeUnknown:true} : {}),...(err.code === 429 ? {retryAfterSeconds:err.retryAfterSeconds} : {}),
+        ...(err.code === 422 ? {retryable:false} : {})});
     });
     app.get('/mail/status',async () => {
       if (!google) return mailStatus(undefined,false,false,'not_connected');

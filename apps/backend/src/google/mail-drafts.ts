@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { mailDraftSchema, mailAttachmentSchema, type MailDraft, type MailDraftCreate, type MailDraftPatch,
   type MailAddress, type MailAttachmentRef } from '@jarvis/contracts';
-import { check, digest, fault, MailFault, MiB, opaque, openMailbox, type Mailbox } from './mail-session.js';
+import { check, DamagedContent, digest, fault, MailFault, MiB, opaque, openMailbox, type Mailbox } from './mail-session.js';
 import { addresses, buildMime, bytes, envelope, gmailMessage, header, inertHtml, parts, readMessage,
   type DraftFile, type RawMessage } from './mail-mime.js';
 import { message } from './mail-read.js';
@@ -68,7 +68,7 @@ async function filesFor(box: Mailbox, store: MailStore, source: RawMessage | und
   const loaded: DraftFile[] = [];
   for (const f of files) {
     const data = await f.get();
-    check(data.length === f.attachment.size,503,'incomplete_content');
+    if (data.length !== f.attachment.size) throw new DamagedContent('incomplete_content');
     loaded.push({attachment:f.attachment,data});
   }
   return loaded;
@@ -79,6 +79,8 @@ export async function getDraft(box: Mailbox, store: MailStore, draftId: string, 
   check(value.id === draftId);
   const raw = gmailMessage.parse(value.message);
   const mail = await readMessage(box,raw);
+  // Saving would overwrite the Gmail draft with the part that could be read.
+  if (mail.contentGap) throw new DamagedContent('incomplete_content');
   const revision = digest('draft',draftId,mail.revision);
   check(expected === undefined || revision === expected);
   const source: DraftSource = await store.source(box.accountId,draftId) ?? { mode:'compose', refs:references(raw,false) };
@@ -102,6 +104,8 @@ export async function saveDraft(box: Mailbox, store: MailStore, patch: MailDraft
       check(!patch.threadId || patch.threadId === raw.threadId);
       const mail = await readMessage(box,raw);
       const forward = mode === 'forward';
+      // A forward copies the body, so it must be whole. A reply needs only the header.
+      if (forward && mail.contentGap && mail.contentGap.status !== 'alternative') throw new DamagedContent('incomplete_content');
       const recipients = await replyRecipients(box,raw,patch);
       source = { mode, threadId:raw.threadId, messageId, refs:forward ? [] : references(raw,true),
         ...('recipientReviewRequired' in recipients ? {recipientReviewRequired:true} : {}) };

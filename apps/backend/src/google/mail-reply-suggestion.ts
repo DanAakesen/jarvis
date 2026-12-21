@@ -4,7 +4,7 @@ import { mailReplySuggestionSchema, type MailReplySuggestion, type MailReplySugg
 import type { ApprovalModelPort } from '../core/approval-interpreter.js';
 import { readMessage, envelope } from './mail-mime.js';
 import { message } from './mail-read.js';
-import { check, MailFault, ModelLimit, type Mailbox } from './mail-session.js';
+import { check, DamagedContent, MailFault, ModelLimit, type Mailbox } from './mail-session.js';
 
 export interface ReplySuggestionPorts {
   /** One tool-free JSON completion on the existing Foundry transport. It records its own usage. */
@@ -49,6 +49,8 @@ export function createReplySuggester(ports: ReplySuggestionPorts, now: () => num
       const mail = envelope(raw, box);
       check(mail.revision === request.expectedRevision, 409, 'stale_selection');
       const content = await readMessage(box, raw);
+      // A suggestion written from part of the email would answer a message nobody read.
+      if (content.contentGap && content.contentGap.status !== 'alternative') throw new DamagedContent('incomplete_content');
       const nonce = randomBytes(8).toString('hex');
       const owner = await ports.ownerContext?.(signal).catch(() => '') ?? '';
       const prompt = {
