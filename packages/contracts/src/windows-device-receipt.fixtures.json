@@ -1,0 +1,520 @@
+{
+  "version": 2,
+  "about": "Synthetic. Look up, steer, draft: Dan stops motion M1 on document D (revision R1) at passage P120 while motion M2 keeps going and lookup L answers. Lookup revision 2 returns organizer B before the obsolete revision 1 returns organizer A. The draft stays unsent and references B and P120. Three identities stay apart: device (session, motion, stop), source (document and revision, tab and load, anchor and digest) and task (chain and revision). The page address and the passage text stay in `device.local`, on the Windows app, and are never on the wire. Nothing here is real data.",
+  "device": {
+    "workspaceSessionId": "b2a0330f-aa26-4da0-a0dd-489ab7314e80",
+    "staleWorkspaceSessionId": "610f9d2a-658e-40ea-a236-d4f947833793",
+    "grants": {
+      "G1": "f6729f72-4746-4b96-b891-ed413ab5ad1d",
+      "G2": "73ab5fbf-d13c-4358-9104-a219fadad159"
+    },
+    "motions": {
+      "M1": {
+        "tabId": "web-7f76cdbd-3a46-4b2c-a1b0-1a3ee233be15",
+        "motionId": "9d63f0c4-e8f0-4124-a1da-4a330077175c",
+        "stopId": "805ea2c7-7aa9-46a5-b126-0e07fc1dd7f0"
+      },
+      "M2": {
+        "tabId": "web-2448bbbd-b115-446e-b2f9-f67914a7a588",
+        "motionId": "66be3d4f-3567-4317-bf92-c887963fd9a2"
+      }
+    },
+    "local": {
+      "D": { "url": "https://minutes.example.test/q2-planning" },
+      "M2Page": { "url": "https://calendar.example.test/week" },
+      "P120": { "text": "Agenda item 120: approve the Q2 budget." }
+    }
+  },
+  "source": {
+    "D": {
+      "load": "1735689600000.5",
+      "authoritative": { "documentId": "doc-q2-planning", "revision": "R1" }
+    },
+    "P120": {
+      "anchor": { "id": "P120" },
+      "digest": "ad77693d3a67e61ea517ed9ff829e76b"
+    }
+  },
+  "task": {
+    "chainId": "1",
+    "organizers": { "A": "Ada Aagaard", "B": "Bo Bruun" },
+    "lookup": {
+      "question": "Who organized yesterday's meeting?",
+      "arrivals": [
+        { "order": 1, "revision": "2", "organizer": "B", "state": "current" },
+        { "order": 2, "revision": "1", "organizer": "A", "state": "late" }
+      ]
+    }
+  },
+  "receipts": {
+    "start": {
+      "M1": {
+        "frameId": "9d63f0c4-e8f0-4124-a1da-4a330077175c",
+        "body": {
+          "sessionId": "b2a0330f-aa26-4da0-a0dd-489ab7314e80",
+          "tabId": "web-7f76cdbd-3a46-4b2c-a1b0-1a3ee233be15",
+          "success": true,
+          "result": { "acted": true, "action": "scroll", "scrollState": "running" }
+        }
+      },
+      "M2": {
+        "frameId": "66be3d4f-3567-4317-bf92-c887963fd9a2",
+        "body": {
+          "sessionId": "b2a0330f-aa26-4da0-a0dd-489ab7314e80",
+          "tabId": "web-2448bbbd-b115-446e-b2f9-f67914a7a588",
+          "success": true,
+          "result": { "acted": true, "action": "scroll", "scrollState": "running" }
+        }
+      }
+    },
+    "stopM1": [
+      {
+        "name": "with_passage",
+        "about": "What the Windows app can state today for a web page: the tab, the load, the element and its digest. No source: no web page states a document revision.",
+        "wire": "valid",
+        "result": {
+          "acted": true, "action": "scroll", "scrollState": "stopped",
+          "stoppedPassage": {
+            "motionId": "9d63f0c4-e8f0-4124-a1da-4a330077175c",
+            "tabId": "web-7f76cdbd-3a46-4b2c-a1b0-1a3ee233be15",
+            "load": "1735689600000.5",
+            "anchor": { "id": "P120" },
+            "digest": "ad77693d3a67e61ea517ed9ff829e76b"
+          }
+        },
+        "reads": "page"
+      },
+      {
+        "name": "with_passage_and_source",
+        "about": "Document D at revision R1, stated by a source the server already holds. Kept because the server's authoritative pair is exactly this one.",
+        "wire": "valid",
+        "authoritativeSource": true,
+        "result": {
+          "acted": true, "action": "scroll", "scrollState": "stopped",
+          "stoppedPassage": {
+            "motionId": "9d63f0c4-e8f0-4124-a1da-4a330077175c",
+            "tabId": "web-7f76cdbd-3a46-4b2c-a1b0-1a3ee233be15",
+            "load": "1735689600000.5",
+            "anchor": { "id": "P120" },
+            "digest": "ad77693d3a67e61ea517ed9ff829e76b",
+            "source": { "documentId": "doc-q2-planning", "revision": "R1" }
+          }
+        },
+        "reads": "document"
+      },
+      {
+        "name": "source_claimed_without_authority",
+        "about": "The app names a document and revision the server never established: the passage stays, the source is dropped.",
+        "wire": "valid",
+        "result": {
+          "acted": true, "action": "scroll", "scrollState": "stopped",
+          "stoppedPassage": {
+            "motionId": "9d63f0c4-e8f0-4124-a1da-4a330077175c",
+            "tabId": "web-7f76cdbd-3a46-4b2c-a1b0-1a3ee233be15",
+            "load": "1735689600000.5",
+            "anchor": { "id": "P120" },
+            "digest": "ad77693d3a67e61ea517ed9ff829e76b",
+            "source": { "documentId": "doc-q2-planning", "revision": "R1" }
+          }
+        },
+        "reads": "page"
+      },
+      {
+        "name": "source_differs_from_authority",
+        "about": "The server holds R1 and the app says R0: a different revision is not the authoritative one, so the source is dropped.",
+        "wire": "valid",
+        "authoritativeSource": true,
+        "result": {
+          "acted": true, "action": "scroll", "scrollState": "stopped",
+          "stoppedPassage": {
+            "motionId": "9d63f0c4-e8f0-4124-a1da-4a330077175c",
+            "tabId": "web-7f76cdbd-3a46-4b2c-a1b0-1a3ee233be15",
+            "load": "1735689600000.5",
+            "anchor": { "id": "P120" },
+            "digest": "ad77693d3a67e61ea517ed9ff829e76b",
+            "source": { "documentId": "doc-q2-planning", "revision": "R0" }
+          }
+        },
+        "reads": "page"
+      },
+      {
+        "name": "revision_is_the_load_token",
+        "about": "A load token is not a revision. A sender may not say so, and a server never accepts it as one.",
+        "wire": "invalid",
+        "authoritativeSource": true,
+        "result": {
+          "acted": true, "action": "scroll", "scrollState": "stopped",
+          "stoppedPassage": {
+            "motionId": "9d63f0c4-e8f0-4124-a1da-4a330077175c",
+            "tabId": "web-7f76cdbd-3a46-4b2c-a1b0-1a3ee233be15",
+            "load": "1735689600000.5",
+            "anchor": { "id": "P120" },
+            "digest": "ad77693d3a67e61ea517ed9ff829e76b",
+            "source": { "documentId": "doc-q2-planning", "revision": "1735689600000.5" }
+          }
+        },
+        "reads": "page"
+      },
+      {
+        "name": "revision_is_the_digest",
+        "about": "A digest of the text is not a revision either.",
+        "wire": "invalid",
+        "authoritativeSource": true,
+        "result": {
+          "acted": true, "action": "scroll", "scrollState": "stopped",
+          "stoppedPassage": {
+            "motionId": "9d63f0c4-e8f0-4124-a1da-4a330077175c",
+            "tabId": "web-7f76cdbd-3a46-4b2c-a1b0-1a3ee233be15",
+            "load": "1735689600000.5",
+            "anchor": { "id": "P120" },
+            "digest": "ad77693d3a67e61ea517ed9ff829e76b",
+            "source": { "documentId": "doc-q2-planning", "revision": "ad77693d3a67e61ea517ed9ff829e76b" }
+          }
+        },
+        "reads": "page"
+      },
+      {
+        "name": "document_id_is_the_page_address",
+        "about": "A page address is not a document id.",
+        "wire": "invalid",
+        "authoritativeSource": true,
+        "result": {
+          "acted": true, "action": "scroll", "scrollState": "stopped",
+          "stoppedPassage": {
+            "motionId": "9d63f0c4-e8f0-4124-a1da-4a330077175c",
+            "tabId": "web-7f76cdbd-3a46-4b2c-a1b0-1a3ee233be15",
+            "load": "1735689600000.5",
+            "anchor": { "id": "P120" },
+            "digest": "ad77693d3a67e61ea517ed9ff829e76b",
+            "source": { "documentId": "https://minutes.example.test/q2-planning", "revision": "R1" }
+          }
+        },
+        "reads": "page"
+      },
+      {
+        "name": "no_anchor",
+        "about": "The page has no element id at the top edge, or the app cannot say where it stopped (a receipt from before this contract): no stoppedPassage. The stop is confirmed and claims no passage.",
+        "wire": "valid",
+        "result": { "acted": true, "action": "scroll", "scrollState": "stopped" },
+        "reads": null
+      },
+      {
+        "name": "null_passage",
+        "about": "Absent means no passage; null is not part of the contract. A lenient server still reads it as no passage.",
+        "wire": "invalid",
+        "result": { "acted": true, "action": "scroll", "scrollState": "stopped", "stoppedPassage": null },
+        "reads": null
+      },
+      {
+        "name": "other_tab",
+        "about": "Well-formed, but about the tab of motion M2, not the tab the server stopped: dropped whole, never attached to this motion.",
+        "wire": "valid",
+        "result": {
+          "acted": true, "action": "scroll", "scrollState": "stopped",
+          "stoppedPassage": {
+            "motionId": "9d63f0c4-e8f0-4124-a1da-4a330077175c",
+            "tabId": "web-2448bbbd-b115-446e-b2f9-f67914a7a588",
+            "load": "1735689600000.5",
+            "anchor": { "id": "P120" },
+            "digest": "ad77693d3a67e61ea517ed9ff829e76b"
+          }
+        },
+        "reads": null
+      },
+      {
+        "name": "other_motion",
+        "about": "Well-formed, but about the motion M2 the server did not stop: dropped whole.",
+        "wire": "valid",
+        "result": {
+          "acted": true, "action": "scroll", "scrollState": "stopped",
+          "stoppedPassage": {
+            "motionId": "66be3d4f-3567-4317-bf92-c887963fd9a2",
+            "tabId": "web-7f76cdbd-3a46-4b2c-a1b0-1a3ee233be15",
+            "load": "1735689600000.5",
+            "anchor": { "id": "P120" },
+            "digest": "ad77693d3a67e61ea517ed9ff829e76b"
+          }
+        },
+        "reads": null
+      },
+      {
+        "name": "malformed_digest",
+        "wire": "invalid",
+        "result": {
+          "acted": true, "action": "scroll", "scrollState": "stopped",
+          "stoppedPassage": {
+            "motionId": "9d63f0c4-e8f0-4124-a1da-4a330077175c",
+            "tabId": "web-7f76cdbd-3a46-4b2c-a1b0-1a3ee233be15",
+            "load": "1735689600000.5",
+            "anchor": { "id": "P120" },
+            "digest": "not-a-digest"
+          }
+        },
+        "reads": null
+      },
+      {
+        "name": "empty_load",
+        "wire": "invalid",
+        "result": {
+          "acted": true, "action": "scroll", "scrollState": "stopped",
+          "stoppedPassage": {
+            "motionId": "9d63f0c4-e8f0-4124-a1da-4a330077175c",
+            "tabId": "web-7f76cdbd-3a46-4b2c-a1b0-1a3ee233be15",
+            "load": "",
+            "anchor": { "id": "P120" },
+            "digest": "ad77693d3a67e61ea517ed9ff829e76b"
+          }
+        },
+        "reads": null
+      },
+      {
+        "name": "page_address_and_text_on_the_wire",
+        "about": "The page address and the text of a passage stay on the device. A sender that adds either fails the wire schema; a server that receives them keeps neither.",
+        "wire": "invalid",
+        "result": {
+          "acted": true, "action": "scroll", "scrollState": "stopped",
+          "stoppedPassage": {
+            "motionId": "9d63f0c4-e8f0-4124-a1da-4a330077175c",
+            "tabId": "web-7f76cdbd-3a46-4b2c-a1b0-1a3ee233be15",
+            "load": "1735689600000.5",
+            "anchor": { "id": "P120" },
+            "digest": "ad77693d3a67e61ea517ed9ff829e76b",
+            "url": "https://minutes.example.test/q2-planning",
+            "text": "Agenda item 120: approve the Q2 budget."
+          }
+        },
+        "reads": "page"
+      }
+    ]
+  },
+  "resolve": {
+    "about": "Reading the passage again goes to the Windows session that stopped it, with a reference. The app rechecks its record, the share grant, the tab, the load, the anchor and the digest, and returns the text it verified or unavailable without a reason. The server accepts text only if its digest is the reference's.",
+    "reference": "document",
+    "cases": [
+      {
+        "name": "resolved",
+        "wire": "valid",
+        "resolution": { "status": "resolved", "text": "Agenda item 120: approve the Q2 budget." },
+        "accepted": true
+      },
+      {
+        "name": "text_of_another_passage",
+        "about": "A well-formed answer whose text does not hash to the reference's digest is unavailable, never a guess.",
+        "wire": "valid",
+        "resolution": { "status": "resolved", "text": "Agenda item 121: appoint the auditor." },
+        "accepted": false
+      },
+      {
+        "name": "unavailable",
+        "about": "Share ended, tab closed, page reloaded, anchor gone or text changed: all the same answer.",
+        "wire": "valid",
+        "resolution": { "status": "unavailable" },
+        "accepted": false
+      },
+      {
+        "name": "unavailable_with_a_reason",
+        "about": "The app never says which check failed.",
+        "wire": "invalid",
+        "resolution": { "status": "unavailable", "reason": "tab closed" },
+        "accepted": false
+      },
+      {
+        "name": "resolved_without_text",
+        "wire": "invalid",
+        "resolution": { "status": "resolved", "text": "" },
+        "accepted": false
+      }
+    ]
+  },
+  "handoff": {
+    "about": "The owner asks to carry the stopped passage into the conversation or draft that is open and authorized. A stop copies nothing. The Windows app checks the share before it reads, reads once, checks the share again, and only then delivers, once or not at all. A share that ends after delivery does not take back what was handed over. Once a share has ended, the old share is never read again: a revoked share gives no text, however the request arrived.",
+    "reference": "document",
+    "frame": {
+      "about": "How the server asks. One `windows-browser` event with kind `passage` goes to the Windows session that made the stop, only for an explicit request and only while grant G1 (the share the stop was made under) is not revoked. One receipt on `POST /now/windows/browser/:id/receipt` answers it. G2, a later share of the same tab, is not G1. The frame carries no address, no text and no document source.",
+      "now": 1735689601000,
+      "request": {
+        "id": "76457c10-aede-4be6-8503-03a1632b9aaa",
+        "kind": "passage",
+        "tabId": "web-7f76cdbd-3a46-4b2c-a1b0-1a3ee233be15",
+        "expiresAt": 1735689611000,
+        "grant": "f6729f72-4746-4b96-b891-ed413ab5ad1d",
+        "reference": {
+          "sessionId": "b2a0330f-aa26-4da0-a0dd-489ab7314e80",
+          "stopId": "805ea2c7-7aa9-46a5-b126-0e07fc1dd7f0",
+          "motionId": "9d63f0c4-e8f0-4124-a1da-4a330077175c",
+          "tabId": "web-7f76cdbd-3a46-4b2c-a1b0-1a3ee233be15",
+          "load": "1735689600000.5",
+          "anchor": { "id": "P120" },
+          "digest": "ad77693d3a67e61ea517ed9ff829e76b"
+        }
+      },
+      "receipt": {
+        "sessionId": "b2a0330f-aa26-4da0-a0dd-489ab7314e80",
+        "tabId": "web-7f76cdbd-3a46-4b2c-a1b0-1a3ee233be15",
+        "success": true,
+        "result": { "status": "resolved", "text": "Agenda item 120: approve the Q2 budget." }
+      },
+      "windowsAnswersUnavailableWhen": [
+        "the frame grant is not the grant of the stop record",
+        "the share is no longer live, before or after the read",
+        "the session is not the one that made the stop",
+        "the stop is unknown or the tab was reloaded (another load)",
+        "the anchor is gone or the digest of the live text is another",
+        "the stop was never recorded by an older app"
+      ],
+      "invalid": [
+        { "name": "another_tab_in_the_reference", "set": { "reference": { "tabId": "web-2448bbbd-b115-446e-b2f9-f67914a7a588" } } },
+        { "name": "a_document_source_on_the_wire", "set": { "reference": { "source": { "documentId": "doc-q2-planning", "revision": "R1" } } } },
+        { "name": "the_page_address_on_the_wire", "set": { "reference": { "url": "https://minutes.example.test/q2-planning" } } },
+        { "name": "the_text_on_the_wire", "set": { "text": "Agenda item 120: approve the Q2 budget." } },
+        { "name": "no_grant", "remove": ["grant"] },
+        { "name": "another_kind", "set": { "kind": "inspect" } }
+      ],
+      "invalidReceipts": [
+        { "name": "a_reason_for_unavailable", "set": { "result": { "status": "unavailable", "reason": "revoked" } } },
+        { "name": "a_failure", "set": { "success": false } },
+        { "name": "text_over_the_limit", "textLength": 4001 }
+      ]
+    },
+    "cases": [
+      {
+        "name": "authorized_throughout",
+        "revokedAt": null,
+        "windowsAnswer": { "status": "resolved", "text": "Agenda item 120: approve the Q2 budget." },
+        "delivered": true,
+        "passage": "verified",
+        "offerReshare": false
+      },
+      {
+        "name": "revoked_before_the_request",
+        "about": "The share is gone before the owner asks: nothing is read.",
+        "revokedAt": "before_request",
+        "windowsAnswer": { "status": "unavailable" },
+        "delivered": false,
+        "passage": "unavailable",
+        "offerReshare": true
+      },
+      {
+        "name": "revoked_during_the_read",
+        "about": "Revocation is never delayed by a read in flight. Whatever the read returns is thrown away.",
+        "revokedAt": "during_read",
+        "windowsAnswer": { "status": "unavailable" },
+        "delivered": false,
+        "passage": "unavailable",
+        "offerReshare": true
+      },
+      {
+        "name": "revoked_after_the_read_before_the_transfer",
+        "about": "The text was read while authorized, but the share is checked again after the read and before anything is handed over: nothing is delivered.",
+        "revokedAt": "after_read_before_transfer",
+        "windowsAnswer": { "status": "unavailable" },
+        "delivered": false,
+        "passage": "unavailable",
+        "offerReshare": true
+      },
+      {
+        "name": "revoked_after_the_transfer",
+        "about": "Text already delivered while authorized stays in that conversation or draft. Reading it again through the old share is unavailable.",
+        "revokedAt": "after_transfer",
+        "windowsAnswer": { "status": "resolved", "text": "Agenda item 120: approve the Q2 budget." },
+        "delivered": true,
+        "passage": "verified",
+        "offerReshare": false,
+        "laterWindowsAnswer": { "status": "unavailable" }
+      }
+    ],
+    "afterRevocation": {
+      "about": "Order of what a client may use once the share is gone: text already delivered to the authorized conversation or draft; else a document source authorized on its own, answering for the exact document, revision and anchor; else the passage is marked unavailable, the draft and its organizer are kept, and re-sharing is offered.",
+      "order": ["conversation", "source", "unavailable"],
+      "source": {
+        "reference": "document",
+        "cases": [
+          {
+            "name": "same_document_revision_and_anchor",
+            "wire": "valid",
+            "answer": { "status": "resolved", "source": { "documentId": "doc-q2-planning", "revision": "R1" }, "anchor": { "id": "P120" }, "text": "Agenda item 120: approve the Q2 budget." },
+            "accepted": true
+          },
+          {
+            "name": "newer_revision",
+            "about": "R2 is another document state. Its text, even if identical, is not the passage Dan stopped on.",
+            "wire": "valid",
+            "answer": { "status": "resolved", "source": { "documentId": "doc-q2-planning", "revision": "R2" }, "anchor": { "id": "P120" }, "text": "Agenda item 120: approve the revised Q2 budget." },
+            "accepted": false
+          },
+          {
+            "name": "other_document",
+            "wire": "valid",
+            "answer": { "status": "resolved", "source": { "documentId": "doc-q3-planning", "revision": "R1" }, "anchor": { "id": "P120" }, "text": "Agenda item 120: approve the Q3 budget." },
+            "accepted": false
+          },
+          {
+            "name": "other_anchor",
+            "wire": "valid",
+            "answer": { "status": "resolved", "source": { "documentId": "doc-q2-planning", "revision": "R1" }, "anchor": { "id": "P121" }, "text": "Agenda item 121: appoint the auditor." },
+            "accepted": false
+          },
+          {
+            "name": "digest_as_revision",
+            "about": "A digest of the text is not a revision: it does not match the authoritative R1.",
+            "wire": "valid",
+            "answer": { "status": "resolved", "source": { "documentId": "doc-q2-planning", "revision": "ad77693d3a67e61ea517ed9ff829e76b" }, "anchor": { "id": "P120" }, "text": "Agenda item 120: approve the Q2 budget." },
+            "accepted": false
+          },
+          {
+            "name": "no_revision",
+            "wire": "invalid",
+            "answer": { "status": "resolved", "source": { "documentId": "doc-q2-planning" }, "anchor": { "id": "P120" }, "text": "Agenda item 120: approve the Q2 budget." },
+            "accepted": false
+          },
+          {
+            "name": "no_anchor",
+            "wire": "invalid",
+            "answer": { "status": "resolved", "source": { "documentId": "doc-q2-planning", "revision": "R1" }, "text": "Agenda item 120: approve the Q2 budget." },
+            "accepted": false
+          }
+        ],
+        "withoutAuthoritativeSource": {
+          "about": "A page reference has no document or revision. A source cannot answer for it, whatever the address, digest or offset says.",
+          "reference": "page",
+          "answer": { "status": "resolved", "source": { "documentId": "doc-q2-planning", "revision": "R1" }, "anchor": { "id": "P120" }, "text": "Agenda item 120: approve the Q2 budget." },
+          "accepted": false
+        }
+      }
+    }
+  },
+  "expected": {
+    "stop": { "confirmedFor": "M1", "stillRunning": ["M2"] },
+    "references": {
+      "page": {
+        "sessionId": "b2a0330f-aa26-4da0-a0dd-489ab7314e80",
+        "stopId": "805ea2c7-7aa9-46a5-b126-0e07fc1dd7f0",
+        "motionId": "9d63f0c4-e8f0-4124-a1da-4a330077175c",
+        "tabId": "web-7f76cdbd-3a46-4b2c-a1b0-1a3ee233be15",
+        "load": "1735689600000.5",
+        "anchor": { "id": "P120" },
+        "digest": "ad77693d3a67e61ea517ed9ff829e76b"
+      },
+      "document": {
+        "sessionId": "b2a0330f-aa26-4da0-a0dd-489ab7314e80",
+        "stopId": "805ea2c7-7aa9-46a5-b126-0e07fc1dd7f0",
+        "motionId": "9d63f0c4-e8f0-4124-a1da-4a330077175c",
+        "tabId": "web-7f76cdbd-3a46-4b2c-a1b0-1a3ee233be15",
+        "load": "1735689600000.5",
+        "anchor": { "id": "P120" },
+        "digest": "ad77693d3a67e61ea517ed9ff829e76b",
+        "source": { "documentId": "doc-q2-planning", "revision": "R1" }
+      }
+    },
+    "draft": {
+      "state": "unsent",
+      "organizer": "B",
+      "passage": "document",
+      "withoutSource": { "passage": "page" },
+      "mustNotReference": ["A"],
+      "withoutAnchor": { "claimsPassage": false },
+      "revoked": { "state": "unsent", "organizer": "B", "passage": "unavailable", "offerReshare": true, "readsOldShare": false },
+      "revokedWithSource": { "state": "unsent", "organizer": "B", "passage": "document", "offerReshare": false, "readsOldShare": false }
+    }
+  }
+}

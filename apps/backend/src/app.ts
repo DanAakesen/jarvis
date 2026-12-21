@@ -96,6 +96,8 @@ import { installInboxCaptureLimits } from './auth/inbox-rate-limit.js';
 import type { InboxCaptureCredentials } from './auth/inbox-capture-credential.js';
 import type { PiAuth } from './auth/pi-credential.js';
 import { ChatBlockBuffer } from './core/chat-blocks.js';
+import { WorkContext } from './core/work-context.js';
+import { DraftHandoffs } from './core/draft-handoff.js';
 import { NativeResultBuffer } from './core/native-results.js';
 
 export interface BuildAppOptions {
@@ -485,6 +487,12 @@ export function buildApp(config: BackendConfig, logger: Logger = createLogger(co
   if (options.usageBilling) app.addHook('onClose', () => options.usageBilling!.close());
   app.decorate('conversationStore', options.conversationStore ?? null);
   app.decorate('chatBlocks', new ChatBlockBuffer());
+  app.decorate('workContext', new WorkContext());
+  app.decorate('draftHandoffs', new DraftHandoffs());
+  // Every confirmed Windows scroll stop reaches the owner's work context, including one a Voice command made that no Chat turn saw.
+  workspaceCommands.windowsBrowser.onScrollStopped = ({ owner, motion, stopId, evidence }) => {
+    app.workContext.recordScrollStop(owner, { motion, stopId, ...(evidence ? { evidence } : {}) });
+  };
   app.decorate('nativeResults', new NativeResultBuffer());
   app.decorate('proactiveConversationContext', options.proactiveConversationContext ?? null);
   app.decorate('conversationRuntimeTests', options.conversationRuntimeTests ?? null);

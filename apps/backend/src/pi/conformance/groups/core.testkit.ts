@@ -157,6 +157,9 @@ export const coreGroup: GroupFactory = (context) => {
     control_windows: [
       { label: 'refuse unbound non-Windows turn fail-closed', arguments: { request: 'Open settings' }, expect: 'refused' },
     ],
+    add_windows_passage_to_draft: [
+      { label: 'refuse when no Windows stop was confirmed', arguments: {}, expect: 'refused' },
+    ],
     navigate_jarvis_ui: [
       {
         label: 'navigate bound foreground Jarvis app to Health',

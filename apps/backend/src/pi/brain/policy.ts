@@ -9,7 +9,7 @@ const interactiveOnlyTools: ReadonlySet<string> = new Set([
   // Interactive-only controls: device/desktop/workspace/UI/settings/health-logging/approval-code tools
   // that belong to a live conversation and do not run in background wakes.
   'confirm_create_issue', 'confirm_project_archive',
-  'control_windows', 'navigate_jarvis_ui',
+  'control_windows', 'add_windows_passage_to_draft', 'navigate_jarvis_ui',
   'pc_act', 'pc_browser_act', 'pc_clipboard_write', 'pc_close', 'pc_media', 'pc_open',
   'workspace_command', 'workspaces_manage', 'folio_manage',
   'create_html_view', 'update_html_view', 'image_generation', 'codex_prompt',
