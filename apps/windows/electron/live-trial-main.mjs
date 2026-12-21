@@ -50,7 +50,7 @@ const named = value => typeof value === "string" && value.length > 0 && value.le
  * windows                    `{ shared(captured), resolve(captured), revoke(tabId, grant), holds(tabId, grant) }`, for a tab Dan explicitly shared; absent means no share can be named (the offer is then exactly `{type, sdp}`):
  *                            `shared` -> `{ tabId, title }` of the tab THIS press shared (the composer's media intent, never the current focus) or nothing, synchronously; `resolve` -> `{ origin: {sessionId, surface,
  *                            tabId?}, grant? }` for that same capture, or throws; `revoke` releases a grant; `holds` says whether the browser panel still shares that tab under that grant (a port without it cannot share:
- *                            the call is the ordinary one). The trial calls `resolve` only for a share and only when the entry advertised `windowsContext` and `windowsUnshare`. The returned `shareChanged()` is how the
+ *                            the call is the ordinary one). The trial calls `resolve` only for a share, and only when the entry advertised `windowsContext` and either `windowsUnshare` or the share is a `screen` video share. The returned `shareChanged()` is how the
  *                            panel's own stop reaches an open call (owner-service `voiceContextChanged`).
  */
 export function registerLiveTrial({ ipcMain, owns, send, origin, owner, takeMedia, realtime, history, lookup, epoch, windows, transport: transportOptions = {}, after = afterTimer, peerWait = 30000 }) {
@@ -64,18 +64,19 @@ export function registerLiveTrial({ ipcMain, owns, send, origin, owner, takeMedi
   // The renderer's RTCPeerConnection is a port: each request is matched by its id, and none outlives a reset.
   const waiting = new Map();
   let requests = 0;
-  function ask(op, sdp) {
+  function ask(op, sdp, extra) {
     const id = ++requests;
     const answered = new Promise((resolve, reject) => {
       const cancel = after(peerWait, () => { if (waiting.delete(id)) reject(new Error(trialRefusals.peer)); });
       waiting.set(id, { op, resolve, reject, cancel });
     });
-    send("owner:live-peer", { id, op, ...(sdp === undefined ? {} : { sdp }) });
+    send("owner:live-peer", { id, op, ...(sdp === undefined ? {} : { sdp }), ...(extra ?? {}) });
     return answered;
   }
+  // The offer is asked with the sources the host takes (`shares`) and the answer is applied with whether the host negotiated the video, so the renderer holds a video track only for a host that takes it.
   const peer = {
-    createOffer: () => ask("offer"),
-    applyAnswer: sdp => ask("answer", sdp),
+    createOffer: ({ shares } = {}) => ask("offer", undefined, { shares: Array.isArray(shares) ? shares.filter(source => source === "camera" || source === "screen") : [] }),
+    applyAnswer: (sdp, { video } = {}) => ask("answer", sdp, { video: video === true }),
     close: () => { send("owner:live-peer", { id: ++requests, op: "close" }); },
   };
   const trial = createLiveTrial({
@@ -106,8 +107,8 @@ export function registerLiveTrial({ ipcMain, owns, send, origin, owner, takeMedi
     if (!held) return;
     waiting.delete(result.id);
     held.cancel();
-    if (result.ok !== true || (held.op === "offer" && typeof result.sdp !== "string")) held.reject(new Error(trialRefusals.peer));
-    else held.resolve(held.op === "offer" ? result.sdp : undefined);
+    if (result.ok !== true || (held.op === "offer" && (typeof result.sdp !== "string" || (result.share !== undefined && result.share !== "camera" && result.share !== "screen")))) held.reject(new Error(trialRefusals.peer));
+    else held.resolve(held.op === "offer" ? { sdp: result.sdp, ...(result.share === undefined ? {} : { share: result.share }) } : undefined);
   });
 
   handle("start", async () => {

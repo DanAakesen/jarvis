@@ -716,7 +716,7 @@ export function ChatView({
         }
       }}
     >
-      {chat.live&&state.voice&&<VoiceSharing slot={shareSlot} preview={previewSlot}/>}
+      {chat.live&&state.voice&&<VoiceSharing slot={shareSlot} preview={previewSlot} live={state.liveCall?state.liveShare?.state??"off":null}/>}
       {!interactive&&<VoiceDock dock={dock} chat={chat} full={full}>
       {state.voice&&<ChatOrbStage activity={chat.orbState} still={reduced || !backgroundMotion} levels={chat.levels}/>}
       <AnimatePresence initial={false}>

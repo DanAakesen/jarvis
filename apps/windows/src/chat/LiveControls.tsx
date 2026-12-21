@@ -37,6 +37,22 @@ export function liveBarWords(chat: PreviewChat) {
   return { running: running > 0 ? `${running} running` : null, note: chat.state.liveNote };
 }
 
+/** The call's continuous video, as the controller reports it (shared/live-voice.mjs): sharing now with its one Stop, stopped by Dan (the call goes on; choosing the same source again resumes it), or ended by Jarvis (only a new Live call shares again). */
+function LiveVideo({ chat }: { chat: PreviewChat }) {
+  const controls = chat.liveControls;
+  const share = chat.state.liveShare;
+  if (!controls || !share) return null;
+  const what = share.source === "camera" ? "camera" : "screen";
+  return <ul className="jv-livework__list" aria-label="Live video">
+    <li className="jv-livework__row" data-phase={share.state}>
+      <span className="jv-livework__tool jv-trunc" title={share.label}>{"Video · " + share.label}</span>
+      <span className="jv-livework__state">{share.state === "running" ? "Sharing " + what : share.state === "stopped" ? "Stopped" : "Ended by Jarvis"}</span>
+      {share.state === "stopped" && <span className="jv-livework__kind">Choose the same source to resume</span>}
+      {share.state === "running" && <IconButton className="jv-livework__stop" label="Stop video" onClick={() => { void controls.stopVideo(); }}><Stop size={14} /></IconButton>}
+    </li>
+  </ul>;
+}
+
 /** The work the call announced, one line each with its own Stop, and the note about the last stop asked. The note's region is always present so a change is announced. */
 export function LiveWork({ chat }: { chat: PreviewChat }) {
   const controls = chat.liveControls;
@@ -45,6 +61,7 @@ export function LiveWork({ chat }: { chat: PreviewChat }) {
   const rows = rowsOf(chat);
   const off = whyOff(voiceText);
   return <div className="jv-livework">
+    <LiveVideo chat={chat} />
     {rows.length > 0 && <ul className="jv-livework__list" aria-label="Work Jarvis is running">
       {rows.map(row => {
         const name = row.tool || "work";

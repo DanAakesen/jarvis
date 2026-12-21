@@ -4,8 +4,9 @@
 // One End ends whichever call is running, including a Live call that is still being set up.
 //
 // Main owns the Live transport (live-transport.mjs: token, grant, epoch). The renderer owns the media, so the peer is a PORT here:
-//   { createOffer(): Promise<string>, applyAnswer(sdp: string): Promise<void>, close(): void }
-// `createOffer` returns the one non-trickle offer, `applyAnswer` takes the host's answer, and `close` stops the device at once. The tests use a fake
+//   { createOffer({shares}): Promise<string | {sdp, share?}>, applyAnswer(sdp: string, {video}): Promise<void>, close(): void }
+// `createOffer` returns the one non-trickle offer (a bare SDP for a peer with no video; `{sdp, share}` when it holds the video Dan explicitly shares, declared as `share`, only one of the entry's `shares`), `applyAnswer` takes the
+// host's answer and whether it negotiated the video, and `close` stops the device at once. The tests use a fake
 // peer with fake SDP; the real one is the renderer's RTCPeerConnection (scripts/live-webrtc/live-device-adapter.js), reached through the trial entry's peer
 // request (live-trial-main.mjs, live-trial-preload.cjs). That renderer side is shared/live-voice.mjs, reached by src/chat/useLiveTrialVoice.ts only when `window.jarvisLive`
 // exists (the private preview package or the unpackaged opt-in trial); it is exercised offline with a fake RTCPeerConnection and has not run in Chromium.
@@ -16,8 +17,9 @@
 //
 // The Windows context is a second port, and it is only ever for a tab Dan explicitly shared: `windows: { shared(), resolve(), revoke(tabId, grant), holds(tabId, grant) }`. `shared()` says, synchronously and
 // before anything else, which tab the press shared (`{ tabId, title }`), or nothing. No share means nothing is resolved, nothing is named and the offer is exactly `{type, sdp}`: where Dan
-// is, and a typed turn, never travel without a share. A share is named only when this call's entry frame advertised BOTH `windowsContext: true` (b871710ab) and `windowsUnshare: true` (d6ba0e83d, a share Dan can
-// take back; shared/live-wire.mjs `validEntry`, the host's own signals); a host that did not gets the ordinary call with exactly the offer it knew before, and the result says `sharing: "unavailable"` so Dan is told that Live
+// is, and a typed turn, never travel without a share. A share is named only when this call's entry frame advertised `windowsContext: true` (b871710ab) AND either `windowsUnshare: true` (d6ba0e83d, a share Dan can
+// take back) or the offer declares a `screen` share the host takes (07fb91b4b: its cue is a stop scoped to that tab, and the app's stop receipt is bound to the grant; shared/live-wire.mjs `validEntry`, the host's own signals); a host that
+// did not gets the ordinary call with exactly the offer it knew before, and the result says `sharing: "unavailable"` so Dan is told that Live
 // cannot use the tab. When it did, the context is resolved once per call, from the capture of the press (never from the current focus), after the entry and the peer's offer and before the one offer;
 // it is never recomputed, retried or dropped to make a call start: a context that cannot be resolved (the share ended, or no grant), or one the host denies, is an honest refusal
 // (`windows_context_unavailable`) and Dan presses Live again for a new one. The grant it holds (the browser tab Dan shared) is released once on every way out of the call, which also mints a fresh
@@ -26,10 +28,18 @@
 // Dan can take the tab back and keep the call: the browser panel's own stop (or closing the tab) is reported by owner-service as `shareChanged()`, and a tab whose grant the panel no longer holds (`windows.holds`,
 // which is also false for a share that was ended and started again: a share is one call's) is unshared. The local stop comes first and is immediate: the held grant is dropped and released in the same
 // turn, before anything is written, and this call never names a grant again. Only then is the host told (`transport.unshare()`, which waits for its word and ends the call visibly when it cannot get it).
-// A share is never started during a call: re-sharing is a new call.
+// A tab is never shared during a call: re-sharing a tab is a new call. Dan's video is the renderer's (shared/live-voice.mjs): it stops local capture first and only then tells the host (`jarvis.live.share`), may resume it in the same
+// epoch, and after the host withdrew consent needs a new call, because this client has no reconnect and a fresh offer is a new Live start.
 import { lateReceiptType, refusals } from "../shared/voice-text-wire.mjs";
 
 const windowsContextRefusal = "windows_context_unavailable";
+
+/** The peer's offer: the SDP string a peer without video returns, or `{sdp, share?}` from one that holds Dan's explicit camera or screen. Anything else is no offer. */
+const offerOf = made => {
+  if (typeof made === "string") return { sdp: made };
+  if (!made || typeof made !== "object" || typeof made.sdp !== "string" || (made.share !== undefined && made.share !== "camera" && made.share !== "screen")) return undefined;
+  return { sdp: made.sdp, ...(made.share === undefined ? {} : { share: made.share }) };
+};
 
 export function createLiveTrial({ transport, peer, realtime, windows, onEnded = () => {} }) {
   let armed = false;
@@ -95,13 +105,18 @@ export function createLiveTrial({ transport, peer, realtime, windows, onEnded = 
     if (entry.status !== "entry") { mode = "idle"; return { status: "refused", reason: entry.reason }; }
     if (ending) return leave({ status: "ended", mode: "starting" });
 
-    let sdp;
-    try { peerOpen = true; sdp = await peer.createOffer(); } catch { return leave({ status: "refused", reason: "offer_failed" }); }
+    let offered;
+    try { peerOpen = true; offered = offerOf(await peer.createOffer({ shares: entry.shares ?? [] })); } catch { return leave({ status: "refused", reason: "offer_failed" }); }
+    // The share the peer declares must be one this host takes, and the peer may declare it only with video it really holds: anything else is the device's mistake and no offer is sent.
+    if (!offered || (offered.share !== undefined && !entry.shares?.includes(offered.share))) return leave({ status: "refused", reason: "offer_failed" });
+    const { sdp, share } = offered;
     if (ending) return leave({ status: "ended", mode: "starting" });
 
     let context;
-    // "unavailable": Dan shared a tab and this host cannot take it AND let him take it back (both entry flags), or this port cannot tell when the panel stops it. The call is the ordinary one and Dan is told.
-    let sharing = shared && !(entry.windowsContext === true && entry.windowsUnshare === true && typeof windows.holds === "function") ? "unavailable" : undefined;
+    // "unavailable": Dan shared a tab and this host cannot take it (it advertised no `windowsContext`), cannot let him take it back (no `windowsUnshare`) while no `screen` share names it either, or this port cannot tell
+    // when the panel stops it. The call is the ordinary one and Dan is told.
+    const takesTab = entry.windowsContext === true && typeof windows?.holds === "function" && (entry.windowsUnshare === true || share === "screen");
+    let sharing = shared && !takesTab ? "unavailable" : undefined;
     if (shared && !sharing) {
       let named;
       try { named = await windows.resolve(); } catch { named = undefined; }
@@ -113,10 +128,11 @@ export function createLiveTrial({ transport, peer, realtime, windows, onEnded = 
     }
 
     let answer;
-    try { answer = await transport.offer(sdp, context); } catch { return leave({ status: "refused", reason: "offer_refused" }); }
+    try { answer = await transport.offer(sdp, context, share); } catch { return leave({ status: "refused", reason: "offer_refused" }); }
     if (answer.status === "ready") {
       if (ending) return leave({ status: "ended", mode: "starting" });
-      try { await peer.applyAnswer(answer.sdpAnswer); } catch {
+      // A host that did not negotiate the video gets none: the peer drops it before the answer is applied, so no track is left sending to a call that does not take it.
+      try { await peer.applyAnswer(answer.sdpAnswer, { video: answer.video }); } catch {
         closePeer();
         await transport.hangup().catch(() => undefined);
         mode = "idle";
@@ -124,7 +140,7 @@ export function createLiveTrial({ transport, peer, realtime, windows, onEnded = 
       }
       if (ending) return leave({ status: "ended", mode: "starting" });
       mode = "live";
-      return { status: "started", mode: "live", video: answer.video, ...(context && !unshared ? { sharing: "taken" } : sharing ? { sharing } : {}) };
+      return { status: "started", mode: "live", video: answer.video, ...(share ? { share } : {}), ...(context && !unshared ? { sharing: "taken" } : sharing ? { sharing } : {}) };
     }
     closePeer();
     if (answer.status === "denied") return leave({ status: "refused", reason: answer.reason });

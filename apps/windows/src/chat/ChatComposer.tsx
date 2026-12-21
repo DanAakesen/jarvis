@@ -67,7 +67,7 @@ export function ChatComposer({
     : state.voiceText === "reconnecting" ? "Voice is reconnecting. Your draft stays here." : state.voiceText === "waiting" ? refusals.waiting : state.voiceText === "briefing" ? refusals.briefing : state.micWait ? gateNotice : "";
   const voiceBlocked = inVoice && (state.voiceText !== "ready" || state.voiceSend === "sending");
   const [more, setMore] = useState(false);
-  const visual=useVisualFeed();
+  const visual=useVisualFeed(false,state.liveShare?.state??null);
   const [camera,setCamera]=useState(false);
   const picker=useRef<HTMLInputElement>(null);
   const pickerTicket=useRef<PickerTicket|undefined>(undefined);
@@ -154,10 +154,12 @@ export function ChatComposer({
     }
     submit(text);
   };
-  const menuItems=[{ label: "Photos", Icon: Image },{ label: "Camera", Icon: Camera },{ label: "Files", Icon: File },...visual.actions];
+  // A Live call takes video only at its start (shared/live-voice.mjs): while one runs, the composer offers no source unless Dan stopped the call's video and may resume it.
+  const visualActions = state.liveCall && state.liveShare?.state !== "stopped" ? [] : visual.actions;
+  const menuItems=[{ label: "Photos", Icon: Image },{ label: "Camera", Icon: Camera },{ label: "Files", Icon: File },...visualActions];
   function choose(label:string){
     setMore(false);
-    const action=visual.actions.find(a=>a.label===label);
+    const action=visualActions.find(a=>a.label===label);
     if(action)void action.run();
     else if(label==="Camera"){visual.stop();setCamera(true);}
     else pick(label==="Photos");
