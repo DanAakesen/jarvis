@@ -398,7 +398,7 @@ export interface LiveTraceMark {
 }
 
 export type LiveLifecycleEvent =
-  | { readonly kind: 'ready'; readonly epoch: number; readonly video: boolean }
+  | { readonly kind: 'ready'; readonly epoch: number; readonly video: boolean; readonly providerSessionId: string }
   | { readonly kind: 'degraded'; readonly epoch: number; readonly closeCode?: number }
   | { readonly kind: 'recovered'; readonly epoch: number }
   | { readonly kind: 'fallback'; readonly epoch: number; readonly reason: LiveFallbackReason }
@@ -1386,7 +1386,7 @@ export function createLiveTransport(options: LiveTransportOptions): LiveTranspor
         ],
       });
     }
-    options.onLifecycle?.({ kind: 'ready', epoch: epoch.n, video: epoch.video });
+    options.onLifecycle?.({ kind: 'ready', epoch: epoch.n, video: epoch.video, providerSessionId: sessionId });
     return {
       status: 'ready',
       jarvisSessionId: grant.jarvisSessionId,

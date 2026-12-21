@@ -9,7 +9,7 @@ import { SecretClient } from '@azure/keyvault-secrets';
 import { buildApp } from './app.js';
 import { BlobServiceClient } from '@azure/storage-blob';
 import { ConfigurationError, loadConfig } from './config.js';
-import { createLogger, createTelemetry, safeErrorFields } from './logging.js';
+import { createLogger, createTelemetry, errorClassName, safeErrorFields } from './logging.js';
 import { shutdown } from './shutdown.js';
 import { loadDatabaseConfig } from './database/config.js';
 import { createDatabase, registerDatabase } from './database/lifecycle.js';
@@ -374,7 +374,9 @@ try {
     : undefined;
   const conversationStore = database ? createConversationStore(database.pool) : undefined;
   const conversationSummaryStore = database ? createConversationSummaryStore(database.pool) : undefined;
-  const usageStore = database ? createUsageStore(database.pool) : undefined;
+  const usageStore = database ? createUsageStore(database.pool, {
+    onLiveUsageError: (error) => logger.warn({ failure: errorClassName(error) }, 'usage.live_unavailable'),
+  }) : undefined;
   const memoryStore = database ? createMemoryStore(database.pool) : undefined;
   const settingsStore = database ? createSettingsStore(database.pool) : undefined;
   const readXWatchlist = settingsStore ? async () => (await readSettings(settingsStore)).xWatchlist : undefined;

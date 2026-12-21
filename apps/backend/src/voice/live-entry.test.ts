@@ -11,6 +11,7 @@ import { AuthenticationDenied, type TokenVerifier } from '../auth/verify.js';
 import { OwnerSessionService } from '../auth/session/service.js';
 import { ownerSessionTokenPrefix } from '../auth/session/token.js';
 import { loadConfig } from '../config.js';
+import { registerUsageRoutes, type UsageStore } from '../core/usage.js';
 import {
   ConversationSubmissionConflictError,
   ConversationSubmissionJoinError,
@@ -27,6 +28,7 @@ import type { WindowsTurnOrigin } from '../core/windows-origin.js';
 import { createLogger } from '../logging.js';
 import { PiGatewayError } from '../pi/errors.js';
 import { createLiveEntryModule, LIVE_ENTRY_MAX_SDP_CHARS, type LiveEntryBindContext } from './live-entry.js';
+import { applyLiveObservation, summarizeLiveUsage, type LiveCallObservation, type LiveCallRow } from '../core/live-usage.js';
 import { connectLiveDevice, type LiveDevice } from './live-entry-client.testkit.js';
 import { speechEvidence, type TypedHistoryMessage } from './live-typed-client.testkit.js';
 import type { LiveDeviceStoppedReport, LiveStopLinkFactory } from './live-device-stop.js';
@@ -313,6 +315,8 @@ interface FakeStopLink {
 
 interface HarnessOptions {
   readonly enabled?: boolean;
+  /** Give the host an in-memory usage store that folds each observation with the same `applyLiveObservation` the SQL store runs. */
+  readonly usage?: boolean;
   readonly typed?: 'answered' | 'unsupported';
   /** Accepts a Windows typed frame's origin, tab grant and Mail selection; the default refuses any of them. */
   readonly bindContext?: () => string | undefined;
@@ -359,6 +363,10 @@ interface Harness {
   /** The grant each Foundry session body was authored for, in order. */
   readonly configGrants: Array<Parameters<ReturnType<typeof createLiveTrialSessionConfig>>[0]>;
   readonly logs: string[];
+  /** Every observation the host handed the usage store, in order (empty unless `usage`). */
+  readonly observations: LiveCallObservation[];
+  /** The rows those observations leave, one per provider session. */
+  usageRows(): LiveCallRow[];
   readonly gates: Array<{ release(): void }>;
   readonly upstreamSessions: WebSocket[];
   readonly port: number;
@@ -493,6 +501,8 @@ async function startHarness(options: HarnessOptions = {}): Promise<Harness> {
   const binds: LiveEntryBindContext[] = [];
   const configGrants: Array<Parameters<typeof sessionConfig>[0]> = [];
   const logs: string[] = [];
+  const observations: LiveCallObservation[] = [];
+  const ledger = new Map<string, LiveCallRow>();
   const gates: Array<{ release(): void }> = [];
   const devices: LiveDevice[] = [];
   const upstreamSessions: WebSocket[] = [];
@@ -568,6 +578,16 @@ async function startHarness(options: HarnessOptions = {}): Promise<Harness> {
       clock,
       bounds: PROPOSED_LIVE_BOUNDS,
       typed: options.typed ?? 'answered',
+      ...(options.usage
+        ? {
+          usage: {
+            recordLiveCall: async (observation: LiveCallObservation) => {
+              observations.push(observation);
+              ledger.set(observation.providerSessionId, applyLiveObservation(ledger.get(observation.providerSessionId), observation));
+            },
+          },
+        }
+        : {}),
       ...(options.bindContext ? { bindContext: options.bindContext } : {}),
       ...(options.stopLink ? { stopLink: options.stopLink === 'throws' ? unbuildableStopLink : stopLink } : {}),
       bind: context => {
@@ -659,7 +679,8 @@ async function startHarness(options: HarnessOptions = {}): Promise<Harness> {
 
   const harness: Harness = {
     turns: real?.turns,
-    service, store, clock, app, started, held, cancels, binds, stopLinks, configGrants, logs, gates, upstreamSessions, port,
+    service, store, clock, app, started, held, cancels, binds, stopLinks, configGrants, logs, observations, gates, upstreamSessions, port,
+    usageRows: () => [...ledger.values()],
     holdSpokenWrite() {
       let release: () => void = () => undefined;
       let reached: () => void = () => undefined;
@@ -1330,6 +1351,139 @@ describe('Live entry: the broker\'s grant on every envelope and one closer per o
     expect(harness.closes(call.sessionId)).toBe(1);
     expect(harness.logged('voice.live_entry.orphan_reported')).toBe(1);
     expect(outcomes(harness)).toBe(1);
+  });
+
+  describe('Usage: the host records each provider session once', () => {
+    const sessionsOf = (...calls: ReadonlyArray<{ readonly sessionId: string }>) => calls.map(call => call.sessionId);
+    // The provider session id is the key of the row and is nothing a client or a log may see.
+    const keepsProviderIdsInternal = (harness: Harness, devices: readonly LiveDevice[], ids: readonly string[]) => {
+      const everything = [...harness.logs, ...devices.flatMap(device => device.frames.map(frame => JSON.stringify(frame)))];
+      for (const id of ids) expect(everything.some(text => text.includes(id))).toBe(false);
+    };
+
+    it('records two ended calls with the provider seconds apart from the host\'s elapsed seconds and closure unconfirmed, then each receipt confirms its own row once', async () => {
+      const harness = await startHarness({ usage: true });
+      const ended = async (seconds: number, elapsedMs: number, count: number) => {
+        const device = harness.device();
+        const call = await enter(harness, device);
+        harness.clock.advance(60_000);
+        harness.service.emit(call.sessionId, { type: 'session.usage.updated', usage: { seconds } });
+        await until(() => harness.logged('voice.live_entry.session_usage') === count, 'the cumulative usage');
+        harness.clock.advance(elapsedMs - 60_000);
+        device.end();
+        await closed(device);
+        await until(() => harness.logged('voice.live_entry.epoch_ended') === count, 'the epoch to end');
+        await until(() => harness.closes(call.sessionId) === 1, 'session.close at Foundry');
+        return { call, device };
+      };
+      const a = await ended(216, 291_400, 1);
+      const b = await ended(46, 61_400, 2);
+      await until(() => harness.usageRows().length === 2 && harness.usageRows().every(row => row.endedAt !== null), 'both rows to be recorded');
+
+      // No receipt yet: the provider's seconds are known and the host's elapsed seconds are its own estimate, and nothing is confirmed.
+      expect(harness.usageRows().map(row => row.providerSessionId).sort()).toEqual(sessionsOf(a.call, b.call).sort());
+      expect(summarizeLiveUsage(harness.usageRows())).toMatchObject({
+        calls: 2, providerSeconds: 262, elapsedSeconds: 352.8, unreportedCalls: 0, unconfirmedCalls: 2, mayStillBeCharging: true,
+        cost: { status: 'unverified', usd: null, dkk: null },
+      });
+      expect(harness.usageRows().every(row => !row.providerSecondsFinal && row.closure === 'unconfirmed')).toBe(true);
+
+      // Whether a receipt arrives on the sideband or through the orphan closer depends on the call's teardown; the row is the same.
+      harness.service.closeSession(a.call.sessionId, 'close_requested', { seconds: 216 });
+      await until(() => harness.usageRows().filter(row => row.closure === 'confirmed').length === 1, 'the first row to confirm');
+      expect(summarizeLiveUsage(harness.usageRows())).toMatchObject({ providerSeconds: 262, unconfirmedCalls: 1, mayStillBeCharging: true });
+      harness.service.closeSession(b.call.sessionId, 'close_requested', { seconds: 46 });
+      await until(() => harness.usageRows().every(row => row.closure === 'confirmed'), 'the second row to confirm');
+      expect(summarizeLiveUsage(harness.usageRows())).toMatchObject({ calls: 2, providerSeconds: 262, unconfirmedCalls: 0, mayStillBeCharging: false });
+      expect(harness.usageRows().map(row => [row.providerSeconds, row.providerSecondsFinal]).sort()).toEqual([[216, true], [46, true]].sort());
+      keepsProviderIdsInternal(harness, [a.device, b.device], sessionsOf(a.call, b.call));
+    });
+
+    it('records a duplicated close signal once and never reads an unknown duration as zero', async () => {
+      const harness = await startHarness({ usage: true });
+      const knownDevice = harness.device();
+      const known = await enter(harness, knownDevice);
+      harness.service.emit(known.sessionId, { type: 'session.usage.updated', usage: { seconds: 60 } });
+      await until(() => harness.logged('voice.live_entry.session_usage') === 1, 'the cumulative usage');
+      knownDevice.end();
+      await closed(knownDevice);
+      await until(() => harness.closes(known.sessionId) === 1, 'session.close at Foundry');
+      // Foundry's receipt twice, the second with another figure: the first final figure stands and nothing is added.
+      harness.service.emit(known.sessionId, { type: 'session.closed', reason: 'close_requested', usage: { seconds: 216 } });
+      harness.service.emit(known.sessionId, { type: 'session.closed', reason: 'close_requested', usage: { seconds: 999 } });
+      await until(() => harness.usageRows().some(row => row.closure === 'confirmed'), 'the receipt to be recorded');
+      await quiet();
+      // Both receipts did reach the recorder, so the single sealed figure below is the row's doing and not the broker's.
+      expect(harness.observations.filter(o => o.providerSessionId === known.sessionId && o.providerSecondsFinal === true).map(o => o.providerSeconds)).toEqual([216, 999]);
+      expect(harness.usageRows()).toHaveLength(1);
+      expect(harness.usageRows()[0]).toMatchObject({ providerSessionId: known.sessionId, epoch: 1, closure: 'confirmed', providerSeconds: 216, providerSecondsFinal: true });
+      expect(summarizeLiveUsage(harness.usageRows())).toMatchObject({ calls: 1, providerSeconds: 216, unreportedCalls: 0, unconfirmedCalls: 0, mayStillBeCharging: false });
+
+      // A call whose provider never reported a duration: confirmed, but its seconds are unknown, not zero.
+      const silentDevice = harness.device();
+      const silent = await enter(harness, silentDevice);
+      silentDevice.end();
+      await closed(silentDevice);
+      await until(() => harness.closes(silent.sessionId) === 1, 'session.close at Foundry');
+      harness.service.closeSession(silent.sessionId, 'close_requested');
+      await until(() => harness.usageRows().find(row => row.providerSessionId === silent.sessionId)?.closure === 'confirmed', 'the receipt without a duration');
+      const silentRow = harness.usageRows().find(row => row.providerSessionId === silent.sessionId)!;
+      expect(silentRow).toMatchObject({ providerSeconds: null, providerSecondsFinal: false, closure: 'confirmed' });
+      expect(summarizeLiveUsage([silentRow])).toMatchObject({ calls: 1, providerSeconds: null, unreportedCalls: 1, mayStillBeCharging: false });
+      expect(summarizeLiveUsage(harness.usageRows())).toMatchObject({ calls: 2, providerSeconds: 216, unreportedCalls: 1 });
+      keepsProviderIdsInternal(harness, [knownDevice, silentDevice], sessionsOf(known, silent));
+    });
+
+    it('a session the broker never made ready has no epoch: a refused first close stays unconfirmed with no seconds, and the retried close confirms the same row', async () => {
+      const harness = await startHarness({ usage: true });
+      harness.service.failNextAttach(503);
+      const device = harness.device();
+      await device.waitFor(() => device.state() === 'entry', 'the entry frame');
+      device.offer(offerSdp(1));
+      await device.waitFor(() => device.of('jarvis.live.refused').length === 1, 'the refusal');
+      const orphan = harness.sid();
+      await until(() => harness.closes(orphan) === 1, 'the closer\'s session.close');
+      await until(() => harness.usageRows().length === 1, 'the orphan row');
+      expect(harness.usageRows()[0]).toMatchObject({ providerSessionId: orphan, epoch: null, closure: 'unconfirmed', providerSeconds: null, providerSecondsFinal: false });
+      expect(summarizeLiveUsage(harness.usageRows())).toMatchObject({ calls: 1, providerSeconds: null, unreportedCalls: 1, unconfirmedCalls: 1, mayStillBeCharging: true });
+
+      harness.service.closeSession(orphan, 'close_requested', { seconds: 12 });
+      await until(() => harness.logged('voice.live_entry.orphan_closed') === 1, 'the close to be confirmed');
+      await until(() => harness.usageRows()[0]?.closure === 'confirmed', 'the row to confirm');
+      expect(harness.usageRows()).toHaveLength(1);
+      expect(harness.usageRows()[0]).toMatchObject({ providerSessionId: orphan, epoch: null, closure: 'confirmed', providerSeconds: 12, providerSecondsFinal: true });
+      keepsProviderIdsInternal(harness, [device], [orphan]);
+    });
+
+    it('a close Foundry never confirms leaves the call unconfirmed after every retry: it may still be charging, and one row says so', async () => {
+      const harness = await startHarness({ usage: true });
+      const device = harness.device();
+      const call = await enter(harness, device);
+      harness.clock.advance(30_000);
+      device.end();
+      await closed(device);
+      await until(() => harness.closes(call.sessionId) === 1, 'session.close at Foundry');
+      const step = (check: () => boolean, what: string) => advanceUntil(harness, 250, check, what);
+      await step(() => outcomes(harness) === 1, 'the unconfirmed outcome');
+      expect(harness.logged('voice.live_entry.orphan_unconfirmed')).toBe(1);
+      await quiet();
+      expect(harness.usageRows()).toHaveLength(1);
+      expect(harness.usageRows()[0]).toMatchObject({ providerSessionId: call.sessionId, epoch: 1, elapsedSeconds: 30, providerSeconds: null, closure: 'unconfirmed' });
+      expect(summarizeLiveUsage(harness.usageRows())).toMatchObject({ calls: 1, providerSeconds: null, elapsedSeconds: 30, unreportedCalls: 1, unconfirmedCalls: 1, mayStillBeCharging: true });
+      keepsProviderIdsInternal(harness, [device], [call.sessionId]);
+    });
+
+    it('records nothing, and still runs the call, when the host has no usage store', async () => {
+      const harness = await startHarness();
+      const device = harness.device();
+      const call = await enter(harness, device);
+      device.end();
+      await closed(device);
+      await until(() => harness.closes(call.sessionId) === 1, 'session.close at Foundry');
+      harness.service.closeSession(call.sessionId, 'close_requested', { seconds: 5 });
+      await until(() => harness.logged('voice.live_entry.session_closed') === 1, 'the confirmed close');
+      expect(harness.observations).toEqual([]);
+    });
   });
 });
 
@@ -4071,7 +4225,7 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
   });
 
   /** The app's own wiring for one authenticated iPhone call: the real executor over the real PI turns, a simulated provider and a fake Foundry. */
-  async function startTrialCall() {
+  async function startTrialCall(usageStore?: UsageStore) {
     const service = await startFakeFoundry();
     const store = createFakeStore();
     const provider = simulatedProvider();
@@ -4081,11 +4235,16 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
       ownerSessions,
       conversationStore: store.store,
       piAgent: provider.agent as never,
-      modules: [createLiveTrialModule({
-        trial: { deployment: 'gpt-live-1.2', backendDeployment: 'fake-backend-deployment' },
-        ports: createLiveFoundryTrialPorts({ baseUrl: service.baseUrl, credential: () => ({ [FAKE_API_KEY_HEADER]: FAKE_API_KEY }) }),
-        clock: manualClock(),
-      })],
+      ...(usageStore ? { usageStore } : {}),
+      modules: [
+        createLiveTrialModule({
+          trial: { deployment: 'gpt-live-1.2', backendDeployment: 'fake-backend-deployment' },
+          ports: createLiveFoundryTrialPorts({ baseUrl: service.baseUrl, credential: () => ({ [FAKE_API_KEY_HEADER]: FAKE_API_KEY }) }),
+          clock: manualClock(),
+        }),
+        // The real Usage route, so a recorded call is read back the way a client reads it.
+        ...(usageStore ? [{ id: 'usage', tools: [], registerRoutes: registerUsageRoutes }] : []),
+      ],
     });
     await app.listen({ port: 0, host: '127.0.0.1' });
     const device = connectLiveDevice({
@@ -4107,8 +4266,34 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
     await device.waitFor(() => device.state() === 'live', 'jarvis.live.ready');
     const sessionId = service.sessionIds().at(-1)!;
     await until(() => service.attached(sessionId), 'the sideband');
-    return { service, store, provider, device, sessionId, commentary: () => service.received(sessionId).filter(frame => frame.type === 'session.commentary.append') };
+    return { app, service, store, provider, device, sessionId, commentary: () => service.received(sessionId).filter(frame => frame.type === 'session.commentary.append') };
   }
+
+  it('a call through the app\'s own wiring reaches GET /usage as one unconfirmed row with no provider id, then the provider\'s receipt confirms it', async () => {
+    const rows = new Map<string, LiveCallRow>();
+    const usageStore: UsageStore = {
+      list: async () => ({ entries: [], totalEntries: '0', ...(rows.size > 0 ? { liveUsage: summarizeLiveUsage([...rows.values()]) } : {}) }),
+      recordLiveCall: async observation => { rows.set(observation.providerSessionId, applyLiveObservation(rows.get(observation.providerSessionId), observation)); },
+    };
+    const { app, service, device, sessionId } = await startTrialCall(usageStore);
+    const report = async () => (await app.inject({ method: 'GET', url: '/usage?period=7d', headers: { authorization: `Bearer ${iphoneToken}` } })).json() as {
+      liveUsage?: { calls: number; providerSeconds: number | null; unreportedCalls: number; unconfirmedCalls: number; mayStillBeCharging: boolean; cost: unknown; recent: Array<Record<string, unknown>> };
+    };
+
+    service.emit(sessionId, { type: 'session.usage.updated', usage: { seconds: 21 } });
+    await until(() => rows.get(sessionId)?.providerSeconds === 21, 'the provider\'s seconds in the ledger');
+    device.end();
+    await until(() => rows.get(sessionId)?.endedAt != null, 'the ended call in the ledger');
+    const open = await report();
+    expect(open.liveUsage).toMatchObject({ calls: 1, providerSeconds: 21, unreportedCalls: 0, unconfirmedCalls: 1, mayStillBeCharging: true, cost: { status: 'unverified', usd: null, dkk: null } });
+    expect(open.liveUsage!.recent).toHaveLength(1);
+
+    service.closeSession(sessionId, 'close_requested', { seconds: 23 });
+    await until(() => rows.get(sessionId)?.closure === 'confirmed', 'the receipt in the ledger');
+    const confirmed = await report();
+    expect(confirmed.liveUsage).toMatchObject({ calls: 1, providerSeconds: 23, unconfirmedCalls: 0, mayStillBeCharging: false });
+    expect(JSON.stringify(confirmed)).not.toContain(sessionId);
+  });
 
   it('a typed Send is answered once through the real executor, a second lookup is stopped by name and cancels only its own turn, and a spoken call without verified words is refused', async () => {
     const { service, store, provider, device, sessionId, commentary } = await startTrialCall();
