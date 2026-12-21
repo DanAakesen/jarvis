@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { recoveryCopy } from '@jarvis/contracts';
 import { buildApp } from '../app.js';
 import { createPiAuth } from '../auth/pi-credential.js';
 import { loadConfig } from '../config.js';
@@ -73,6 +74,19 @@ function setup(channel: Channel, options: { applies?: boolean; device?: 'phone' 
       name: 'test_booking_with_visual', description: 'Test action that also attaches a visual.', inputSchema: { type: 'object', properties: {}, additionalProperties: false },
       execution: { defaultEffect: 'action' as const },
       execute: async () => { bookings(); markTurnVisual(); return { confirmation: 'Booked the meeting.' }; },
+    }, {
+      name: 'test_tasks_read', description: 'Test read with words.', inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+      execution: { defaultEffect: 'read' as const },
+      readout: () => 'I found 2 tasks. Pay rent, due tomorrow.',
+      execute: async () => ({ confirmation: 'Found 2 tasks.' }),
+    }, {
+      name: 'test_quiet_read', description: 'Test read that leaves no words.', inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+      execution: { defaultEffect: 'read' as const },
+      execute: async () => ({ confirmation: 'Looked it up.' }),
+    }, {
+      name: 'test_screen_read', description: 'Test read that is shown on screen.', inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+      execution: { defaultEffect: 'read' as const },
+      execute: async () => { markTurnVisual(); return { confirmation: 'Showed the schedule.' }; },
     }],
   };
   const app = buildApp(config, undefined, {
@@ -151,7 +165,7 @@ function setup(channel: Channel, options: { applies?: boolean; device?: 'phone' 
       try {
         for await (const chunk of gateway.stream({ channel, messageId: '42', sessionId: '7', text: 'show me', onVisualAnswer: visual }, 'Bearer x', new AbortController().signal)) chunks.push(chunk);
         return undefined;
-      } catch (error) { return error as { detail?: string; kind?: string; receipt?: string }; }
+      } catch (error) { return error as { detail?: string; kind?: string; receipt?: string; userMessage?: string }; }
     })();
     return { error: finished, visual, answers: [...answers], store };
   };
@@ -162,6 +176,9 @@ const created: Step = { tool: 'create_html_view', arguments: { title: 'Report', 
 const updated: Step = { tool: 'update_html_view', arguments: { artifactId, html: page('second') } };
 const noted: Step = { tool: 'test_note_action', arguments: {} };
 const booked: Step = { tool: 'test_booking_with_visual', arguments: {} };
+const tasksRead: Step = { tool: 'test_tasks_read', arguments: {} };
+const quietRead: Step = { tool: 'test_quiet_read', arguments: {} };
+const screenRead: Step = { tool: 'test_screen_read', arguments: {} };
 
 describe.each<Channel>(['chat', 'voice'])('a delivered HTML visual in a %s turn', (channel) => {
   it.each([['create_html_view', created], ['update_html_view', updated]])('stands alone after %s with no words from the model', async (_name, step) => {
@@ -247,5 +264,30 @@ describe.each<Channel>(['chat', 'voice'])('a delivered HTML visual in a %s turn'
     const run = await turn([{ ...created, callId: 'call-3' }, { ...created, callId: 'call-3' }, booked]);
     expect(run.answers[1]).toMatchObject({ duplicate: true });
     expect(run.error).toMatchObject({ detail: 'no_final_reply' });
+  });
+
+  it.each([['create_html_view', created], ['update_html_view', updated]])('tells a separate read beside %s instead of ending on the visual, in either order', async (_name, step) => {
+    for (const run of [[step, tasksRead], [tasksRead, step]]) {
+      const { turn } = setup(channel);
+      const result = await turn(run);
+      expect(result.error?.detail).toBe('no_final_reply');
+      expect(result.error?.userMessage).toContain('I found 2 tasks. Pay rent, due tomorrow.');
+      expect(result.visual).not.toHaveBeenCalled();
+    }
+  });
+
+  it('says the reply was not written when a read beside a shown read left no words', async () => {
+    const { turn } = setup(channel);
+    const run = await turn([screenRead, quietRead]);
+    expect(run.answers[0]).toMatchObject({ outcome: 'ok', visual: true });
+    expect(run.error).toMatchObject({ kind: 'reply_not_written', receipt: recoveryCopy.replyNotWritten.en, userMessage: recoveryCopy.replyNotWritten.en });
+    expect(run.visual).not.toHaveBeenCalled();
+  });
+
+  it('still ends on the visuals when every read showed its own', async () => {
+    const { turn } = setup(channel);
+    const run = await turn([created, screenRead]);
+    expect(run.error).toBeUndefined();
+    expect(run.visual).toHaveBeenCalledTimes(1);
   });
 });

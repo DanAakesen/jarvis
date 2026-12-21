@@ -659,10 +659,15 @@ function unexpectedFailure(error: unknown, turn: ResponseTurn | undefined, langu
   });
 }
 
-/** A visual Dan can see is the whole answer. An action is told in words, even when its receipt carries a visual, unless the tool only presents it. */
+/**
+ * A visual Dan can see is the whole answer only when it accounts for every call of the turn: each call produced a display itself
+ * (`visual`) or only presented one. Nothing records which earlier read a model-composed visual shows, so a read that produced no
+ * display of its own is a result of its own, told with or without words and never silenced by a display beside it. An action is told
+ * in words, even when its receipt carries a visual, unless the tool only presents it, and a failed call always is.
+ */
 function visualIsTheAnswer(grant: PiTurnGrant): boolean {
-  return grant.receipts.some(receipt => receipt.visual) &&
-    !grant.receipts.some(receipt => receipt.failed || (receipt.action && !(receipt.visual && receipt.presentationOnly)));
+  return grant.receipts.length > 0 && grant.receipts.every(receipt =>
+    !receipt.failed && receipt.visual === true && (!receipt.action || receipt.presentationOnly === true));
 }
 
 /** The kinds that stand for a turn which ended without the model's own answer; a cause such as a busy service keeps its own sentence. */
@@ -693,9 +698,11 @@ function withRecordedOutcome(error: PiGatewayError, turn: ResponseTurn | undefin
     : error.kind === 'cut_off' && grant.results.length > 0 ? 'cut_off_clean'
     : error.kind;
   if (!recovery.told && !recoveryKinds.has(kind)) return kind === error.kind ? error : new PiGatewayError(error.code, kind, { cause: error, detail: error.detail });
+  // Chat keeps the blocks of a turn only beside a told message, so a reply that was not written must not cost Dan the visual he can see.
+  const keepsVisual = kind === 'reply_not_written' && grant.receipts.some(receipt => receipt.visual) && !grant.receipts.some(receipt => receipt.failed);
   return new PiGatewayError(error.code, kind, {
     cause: error, detail: error.detail, words: recovery.words,
-    ...(recovery.told ? { receipt: recovery.spoken } : {}), ...(recovery.answered ? { answered: true } : {}),
+    ...(recovery.told || keepsVisual ? { receipt: recovery.spoken } : {}), ...(recovery.answered ? { answered: true } : {}),
   });
 }
 

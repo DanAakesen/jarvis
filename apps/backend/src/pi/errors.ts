@@ -14,7 +14,10 @@ export class PiGatewayError extends Error {
   readonly userMessage: string;
   readonly spokenMessage: string;
   readonly detail: string | undefined;
-  /** The spoken form of a final message backed by actual tool results, not an error string or model reply. Keep it out of diagnostics. */
+  /**
+   * The spoken form of a final message backed by actual tool results, not an error string or model reply, or the sentence that a reply
+   * was not written beside a visual Dan can see, so Chat stores it with that visual. Keep it out of diagnostics.
+   */
   readonly receipt: string | undefined;
   /** The receipt is the answer: a verified read told from its own result, with nothing changed and no step of the turn unverified. */
   readonly answered: boolean;

@@ -1922,7 +1922,7 @@ describe('PI gateway', () => {
     });
 
     describe('a visual Dan can see as the whole answer', () => {
-      const progressOnly = (registry: ReturnType<typeof setup>['registry'], receipts: Array<{ confirmation: string; action: boolean; failed?: boolean; visual?: boolean }>) =>
+      const progressOnly = (registry: ReturnType<typeof setup>['registry'], receipts: PiTurnGrant['receipts']) =>
         (call: Call) => {
           const grant = registry.resolve(turnOf(call))!;
           grant.results.push({ tool: 'show_in_chat', outcome: 'ok' });
@@ -1937,12 +1937,56 @@ describe('PI gateway', () => {
         for await (const chunk of gateway.stream({ messageId: '42', sessionId: '7', text: 'show my tasks', onVisualAnswer: visual }, 'Bearer x', new AbortController().signal)) seen.push(chunk);
         return { seen, visual };
       };
+      // The calendar is on Dan's screen with its own readout; the task list is a separate read that nothing on the screen shows.
+      const calendar = { confirmation: 'Showed your calendar.', action: false, visual: true, answer: 'You have 2 events tomorrow.' };
+      const tasks = { confirmation: 'Found 2 tasks.', action: false, answer: 'I found 2 tasks. Pay rent, due tomorrow.' };
+      const matches = { confirmation: 'Found 5 notes.', action: false, partial: 'Found 5 notes.' };
+      const quiet = { confirmation: 'Looked it up.', action: false };
+      const channels = ['chat', 'voice'] as const;
+      const endsAfter = async (gateway: ReturnType<typeof setup>['gateway'], channel: 'chat' | 'voice') => {
+        const visual = vi.fn();
+        const failure = await (async () => {
+          for await (const chunk of gateway.stream({ messageId: '42', sessionId: '7', text: 'show my tasks', channel, onVisualAnswer: visual }, 'Bearer x', new AbortController().signal)) void chunk;
+        })().then(() => undefined, (error: unknown) => error);
+        return { failure, visual };
+      };
 
       it('ends the turn with no text and says so, instead of failing with no reply', async () => {
         const { gateway, registry, store } = setup([call => progressOnly(registry, [{ confirmation: 'Shown in Chat.', action: false, visual: true }])(call)]);
         const { visual } = await stream(gateway);
         expect(visual).toHaveBeenCalledTimes(1);
         expect(store.turns[0]).toMatchObject({ outcome: 'ok' });
+      });
+
+      it('still ends the turn on the visuals when every read produced its own', async () => {
+        const { gateway, registry, store } = setup([call => progressOnly(registry, [calendar, { confirmation: 'Shown in Chat.', action: false, visual: true }])(call)]);
+        const { visual } = await stream(gateway);
+        expect(visual).toHaveBeenCalledTimes(1);
+        expect(store.turns[0]).toMatchObject({ outcome: 'ok' });
+      });
+
+      describe.each(channels)('beside a read the visual does not account for, in %s', channel => {
+        it('tells the other read once and never the displayed one, so the visual does not silence it', async () => {
+          const { gateway, registry } = setup([call => progressOnly(registry, [calendar, tasks])(call)]);
+          const { failure, visual } = await endsAfter(gateway, channel);
+          expect(failure).toMatchObject({ detail: 'no_final_reply', userMessage: tasks.answer, spokenMessage: tasks.answer, receipt: tasks.answer, answered: true });
+          expect(visual).not.toHaveBeenCalled();
+        });
+
+        it('tells a read that left no words as a reply that was not written, and keeps the visual with that sentence', async () => {
+          const { gateway, registry } = setup([call => progressOnly(registry, [calendar, quiet])(call)]);
+          const { failure, visual } = await endsAfter(gateway, channel);
+          expect(failure).toMatchObject({
+            detail: 'no_final_reply', kind: 'reply_not_written', userMessage: recoveryCopy.replyNotWritten.en, receipt: recoveryCopy.replyNotWritten.en, answered: false,
+          });
+          expect(visual).not.toHaveBeenCalled();
+        });
+
+        it('tells a list of matches beside the visual, never as the complete answer', async () => {
+          const { gateway, registry } = setup([call => progressOnly(registry, [calendar, matches])(call)]);
+          const { failure } = await endsAfter(gateway, channel);
+          expect(failure).toMatchObject({ userMessage: `${matches.partial} ${recoveryCopy.replyNotWritten.en}`, answered: false });
+        });
       });
 
       it.each([
@@ -1990,6 +2034,25 @@ describe('PI gateway', () => {
           const failure = await stream(gateway).catch((caught: unknown) => caught);
           expect(failure).toBeInstanceOf(PiGatewayError);
         });
+
+        describe.each(channels)('beside a read the visual does not account for, in %s', channel => {
+          it.each([
+            ['a read with words', [calendar, tasks], { userMessage: tasks.answer, receipt: tasks.answer, answered: true }],
+            ['a read with no words', [calendar, quiet], { userMessage: recoveryCopy.replyNotWritten.en, receipt: recoveryCopy.replyNotWritten.en, answered: false }],
+          ])('tells %s instead of ending clean on the visual', async (_name, receipts, expected) => {
+            const { gateway, registry } = setup([call => broke(registry, receipts)(call)]);
+            const { failure, visual } = await endsAfter(gateway, channel);
+            expect(failure).toMatchObject({ code: 'pi_failed', kind: 'reply_not_written', ...expected });
+            expect(visual).not.toHaveBeenCalled();
+          });
+
+          it('still ends clean when every read produced its own visual', async () => {
+            const { gateway, registry } = setup([call => broke(registry, [calendar, { confirmation: 'Shown in Chat.', action: false, visual: true }])(call)]);
+            const { failure, visual } = await endsAfter(gateway, channel);
+            expect(failure).toBeUndefined();
+            expect(visual).toHaveBeenCalledTimes(1);
+          });
+        });
       });
 
       describe('when the turn runs out of time after the visual, with the call item still open', () => {
@@ -2009,16 +2072,34 @@ describe('PI gateway', () => {
               },
             }), { headers: { 'content-type': 'text/event-stream' } });
           };
-        const timedOut = async (gateway: ReturnType<typeof setup>['gateway']) => {
+        const timedOut = async (gateway: ReturnType<typeof setup>['gateway'], channel: 'chat' | 'voice' = 'voice') => {
           const notices: string[] = [];
           const visual = vi.fn();
           const failure = await (async () => {
             for await (const chunk of gateway.stream({
-              messageId: '42', sessionId: '7', text: 'show my tasks', channel: 'voice', onVisualAnswer: visual, onTurnDeadline: text => { notices.push(text); },
+              messageId: '42', sessionId: '7', text: 'show my tasks', channel, onVisualAnswer: visual, onTurnDeadline: text => { notices.push(text); },
             }, 'Bearer x', new AbortController().signal)) void chunk;
           })().then(() => undefined, (error: unknown) => error);
           return { failure, notices, visual };
         };
+
+        it.each(channels)('tells a read the visual does not account for, once, and never ends clean on the visual, in %s', async channel => {
+          for (const [receipts, words] of [[[calendar, tasks], tasks.answer], [[calendar, quiet], recoveryCopy.replyNotWritten.en]] as const) {
+            const { gateway, registry } = setup([call => stalledAfter(registry, [...receipts])(call)], { turnTimeoutMs: 30 });
+            const { failure, notices, visual } = await timedOut(gateway, channel);
+            expect(failure).toMatchObject({ code: 'pi_timeout', kind: 'reply_not_written', userMessage: words, receipt: words });
+            expect(notices).toEqual([words]);
+            expect(visual).not.toHaveBeenCalled();
+          }
+        });
+
+        it('still ends clean with no notice when every read produced its own visual', async () => {
+          const { gateway, registry } = setup([call => stalledAfter(registry, [calendar, shown])(call)], { turnTimeoutMs: 30 });
+          const { failure, notices, visual } = await timedOut(gateway);
+          expect(failure).toBeUndefined();
+          expect(notices).toEqual([]);
+          expect(visual).toHaveBeenCalledTimes(1);
+        });
 
         it('ends the turn on the visual with no deadline notice, and still records the timeout', async () => {
           const { gateway, registry, store } = setup([call => stalledAfter(registry, [shown])(call)], { turnTimeoutMs: 30 });
