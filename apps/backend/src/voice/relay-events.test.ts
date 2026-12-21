@@ -32,7 +32,7 @@ import {
   type ReflexDecisionRequestShape,
 } from '../core/windows-app-decision.js';
 import { lookupSequentialWindowsAppDecisionOutcome } from '../core/windows-app-decision-adapter.js';
-import { windowsOriginForMessage, windowsOwnerRequestForMessage, windowsTurn, type WindowsTurnOrigin } from '../core/windows-origin.js';
+import { windowsOriginForMessage, windowsOwnerRequestForMessage, windowsTurn, type WindowsOriginInput, type WindowsTurnOrigin } from '../core/windows-origin.js';
 import { workspaceCommandTool } from '../core/workspace-commands.js';
 import type { BackendModule } from '../modules.js';
 import { voiceReplyUnavailableSchema, type WorkspaceCommand, type WorkspaceSnapshot } from '@jarvis/contracts';
@@ -50,6 +50,7 @@ import {
   type ConversationStore,
 } from '../core/conversation-store.js';
 import { decideSubmission, decideTypedAnswer, typedAnswerSourceItemId, type SubmissionReceipt } from '../core/conversation-submissions.js';
+import { saveVoicePress, voicePressContext } from '../core/voice-press.js';
 import { createLogger } from '../logging.js';
 import type { PiVoiceAgent } from './pi-voice.js';
 import { createVoiceRelayModule, VOICE_SUBPROTOCOL, type VoiceWorkControl, type VoiceWorkControlHost } from './relay.js';
@@ -153,7 +154,7 @@ function storeFor(sessionId: string, writes?: Array<{ id: string; role: string; 
   } as unknown as ConversationStore;
 }
 
-type LedgerFault = 'throw' | 'lose_ack' | 'unavailable';
+type LedgerFault = 'throw' | 'lose_ack' | 'unavailable' | 'target';
 
 /**
  * One in-memory conversation ledger shared by several relay connections, with the receipt rules the SQL store applies to a typed press:
@@ -183,8 +184,10 @@ function pressLedger() {
     delete state.fault;
     if (fault === 'throw') throw new Error('database unreachable');
     if (fault === 'unavailable') return null;
+    if (fault === 'target') throw new ConversationSubmissionConflictError('target');
     const key = `${submission.owner}:${submission.id}`;
-    const decision = decideSubmission(receipts.get(key), submission.payloadHash, submission.kind === 'voice' ? { sessionId: input.sessionId } : undefined);
+    const decision = decideSubmission(receipts.get(key), submission.payloadHash, submission.kind === 'voice'
+      ? { sessionId: input.sessionId, ...(submission.turnId === undefined ? {} : { joins: submission.turnId }) } : undefined);
     if ('replay' in decision) throw new ConversationSubmissionReceivedError(decision.replay);
     if ('conflict' in decision) throw new ConversationSubmissionConflictError(decision.reason);
     const row = push(input.sessionId, input.role, input.text, input.sourceItemId);
@@ -6275,7 +6278,8 @@ describe('Windows Voice typed input in the live Realtime conversation', () => {
       expect(receipts(relay)[0]).toEqual({ type: 'jarvis.voice.input_text.receipt', clientMessageId: id, status: 'accepted', messageId: '1' });
       expect(typedItems(relay)).toHaveLength(1);
       expect(responseCreates(relay)).toHaveLength(1);
-      expect(noteRequest.mock.calls).toEqual([[relay.owner, '1']]);
+      expect(noteRequest.mock.calls.map(call => call.slice(0, 2))).toEqual([[relay.owner, '1']]);
+      expect(noteRequest.mock.results.map(result => result.value)).toEqual(['pinned']);
 
       sendTyped(relay, id, 'Add oat milk'); // a repeat of an accepted press is answered from memory: no second save, no second item
       await until(() => receipts(relay).length === 2, 'repeat receipt');
@@ -6392,6 +6396,204 @@ describe('Windows Voice typed input in the live Realtime conversation', () => {
       speakReply(relay, 'resp_two', 'Here are your notes.');
       expect(await closed).toBe(1011);
       expect(ledger.messages.map(m => m.role)).toEqual(['dan']);
+    });
+
+    it('refuses a press the store says is aimed at another turn: draft kept, nothing sent, no pin, and one write on a later resend', async () => {
+      const ledger = pressLedger();
+      const relay = await connect(ledger, '9007');
+      const noteRequest = vi.spyOn(relay.app.workContext, 'noteRequest');
+      const id = inputTextId();
+      ledger.state.fault = 'target';
+      sendTyped(relay, id, 'Reschedule lunch');
+      await until(() => receipts(relay).length === 1, 'conflict receipt');
+      await settle(liveSockets);
+      expect(rejected(relay, 'conflict')).toHaveLength(1);
+      expect(ledger.state.attempts).toBe(1); // no automatic retry
+      expect(ledger.messages).toEqual([]);
+      expect(typedItems(relay)).toHaveLength(0);
+      expect(noteRequest).not.toHaveBeenCalled();
+
+      sendTyped(relay, id, 'Reschedule lunch');
+      await until(() => receipts(relay).length === 2, 'accepted receipt');
+      expect(receipts(relay)[1]).toMatchObject({ status: 'accepted', messageId: '1' });
+      expect(typedItems(relay)).toHaveLength(1);
+      expect(ledger.messages).toHaveLength(1);
+      expect(noteRequest.mock.calls.map(call => call[1])).toEqual(['1']);
+      expect(noteRequest.mock.calls[0]![2]).toBeDefined();
+    });
+
+    describe('with another adapter (Live) saving through the same receipts', () => {
+      const connectDesktop = (relay: Relay): WindowsOriginInput => {
+        const lease = crypto.randomUUID();
+        const connection = relay.broker.connect(relay.owner, () => true, false, lease);
+        relay.broker.updateSnapshot(relay.owner, connection.sessionId, {
+          device: { kind: 'desktop' }, windows: [], contextPanelOpen: true,
+        }, lease);
+        return { sessionId: connection.sessionId, surface: 'desktop' };
+      };
+      const mailSelection = { accountId: 'account', threadId: 'thread', messageId: 'syntheticPrivateMailId', revision: 'v1' };
+      const context = (fields: Parameters<typeof voicePressContext>[0]) => voicePressContext(fields)!;
+
+      it('recovers the saved root on a reconnect without joins and refuses the same id aimed at another turn, dispatching neither', async () => {
+        const ledger = pressLedger();
+        const relay = await connect(ledger, '9008');
+        const noteRequest = vi.spyOn(relay.app.workContext, 'noteRequest');
+        sendTyped(relay, inputTextId(), 'Start the report');
+        await until(() => receipts(relay).length === 1, 'root receipt');
+        expect(receipts(relay)[0]).toMatchObject({ status: 'accepted', messageId: '1' });
+        speakReply(relay, 'resp_root', 'Started.'); // the root is answered, so a resend is not refused as busy
+        await until(() => ledger.state.answers === 1, 'root answer saved');
+        expect(noteRequest).toHaveBeenCalledTimes(1);
+
+        const live = ledger.connect('9008');
+        const id = inputTextId();
+        const press = { owner: relay.owner, id, sessionId: '9008', text: 'Make it shorter', joins: '1' };
+        const stored = await saveVoicePress(live, press);
+        if (stored.status !== 'stored') throw new Error(`expected stored, got ${stored.status}`);
+        const saved = { messageId: stored.message.id, sessionId: '9008', turnId: '1' };
+        expect(await saveVoicePress(live, { ...press, joins: '9' })).toEqual({ status: 'conflict', reason: 'target' });
+        expect(await saveVoicePress(live, press)).toEqual({ status: 'saved', saved });
+        const withoutJoins = { owner: press.owner, id: press.id, sessionId: press.sessionId, text: press.text };
+        expect(await saveVoicePress(live, withoutJoins)).toEqual({ status: 'saved', saved });
+        expect(ledger.messages.filter(m => m.role === 'dan').map(m => m.text)).toEqual(['Start the report', 'Make it shorter']);
+
+        // The relay never sends a joins of its own: the same id and words from it find the stored press and echo it, and that is
+        // storage only. It sends nothing upstream and binds no stop, because it did not accept the request.
+        sendTyped(relay, id, 'Make it shorter');
+        await until(() => receipts(relay).length === 2, 'saved receipt');
+        expect(receipts(relay)[1]).toEqual({ type: 'jarvis.voice.input_text.receipt', clientMessageId: id, status: 'accepted', messageId: stored.message.id });
+        await settle(liveSockets);
+        expect(typedItems(relay)).toHaveLength(1); // only the root's
+        expect(responseCreates(relay)).toHaveLength(1);
+        expect(noteRequest).toHaveBeenCalledTimes(1);
+        expect(ledger.messages.filter(m => m.role === 'dan')).toHaveLength(2);
+      });
+
+      it('hashes the Windows origin and Mail selection the way Live does, and refuses a different origin or Mail revision as other words', async () => {
+        const ledger = pressLedger();
+        const relay = await connect(ledger, '9009');
+        relay.app.mailService = { google: {} as never };
+        const windowsOrigin = connectDesktop(relay);
+        const id = inputTextId();
+        relay.browser.send(JSON.stringify({
+          type: 'jarvis.voice.input_text', clientMessageId: id, text: 'Summarise this mail', windowsOrigin, mailSelection,
+        }));
+        await until(() => receipts(relay).length === 1, 'accepted receipt');
+        expect(receipts(relay)[0]).toMatchObject({ status: 'accepted', messageId: '1' });
+
+        const live = ledger.connect('9009');
+        const press = {
+          owner: relay.owner, id, sessionId: '9009', text: 'Summarise this mail',
+          context: context({ windowsOrigin, mailSelection }),
+        };
+        expect(await saveVoicePress(live, press)).toMatchObject({ status: 'saved', saved: { messageId: '1' } });
+        expect(await saveVoicePress(live, {
+          ...press, context: context({ windowsOrigin: { ...windowsOrigin, sessionId: crypto.randomUUID() }, mailSelection }),
+        })).toEqual({ status: 'conflict', reason: 'payload' });
+        expect(await saveVoicePress(live, {
+          ...press, context: context({ windowsOrigin, mailSelection: { ...mailSelection, revision: 'v2' } }),
+        })).toEqual({ status: 'conflict', reason: 'payload' });
+        expect(await saveVoicePress(live, { ...press, context: context({ windowsOrigin }) }))
+          .toEqual({ status: 'conflict', reason: 'payload' });
+        expect(ledger.messages).toHaveLength(1);
+      });
+    });
+
+    describe('between the commit and the dispatch', () => {
+      it('commits a press whose call ends while it is being saved, sends and pins nothing, and answers a resend from storage alone', async () => {
+        const ledger = pressLedger();
+        const first = await connect(ledger, '9021');
+        const noteRequest = vi.spyOn(first.app.workContext, 'noteRequest');
+        let release!: () => void;
+        ledger.state.gate = new Promise<void>(resolve => { release = resolve; });
+        const id = inputTextId();
+        sendTyped(first, id, 'Send the invoice');
+        await until(() => ledger.state.attempts === 1, 'press save started');
+        first.browser.close();
+        await settle(liveSockets);
+        release();
+        delete ledger.state.gate;
+        await until(() => ledger.messages.length === 1, 'press committed');
+        await settle(liveSockets);
+        expect(typedItems(first)).toHaveLength(0);
+        expect(responseCreates(first)).toHaveLength(0);
+        expect(noteRequest).not.toHaveBeenCalled();
+        expect(receipts(first)).toEqual([]);
+
+        // What is known afterwards is that the press is stored; whether the model ever heard it is not recorded anywhere.
+        const second = await connect(ledger, '9021');
+        sendTyped(second, id, 'Send the invoice');
+        await until(() => receipts(second).length === 1, 'saved receipt');
+        expect(receipts(second)[0]).toEqual({ type: 'jarvis.voice.input_text.receipt', clientMessageId: id, status: 'accepted', messageId: '1' });
+        await settle(liveSockets);
+        expect(typedItems(second)).toHaveLength(0);
+        expect(responseCreates(second)).toHaveLength(0);
+        expect(ledger.messages).toHaveLength(1);
+      });
+    });
+
+    describe('the sound and the press', () => {
+      const pcm = (seconds: number) => Buffer.alloc(seconds * 48_000, 3).toString('base64');
+      const cancelledIds = (relay: Relay) =>
+        relay.received.filter(e => e.type === 'jarvis.voice.response.cancelled').map(e => e.responseId);
+      const startPlaying = async (ledger: ReturnType<typeof pressLedger>, conversationId: string) => {
+        const relay = await startRelay(ledger.connect(conversationId), idle, undefined, { headers: windowsHeaders, interruptResponse: true });
+        relay.browser.send(JSON.stringify({ type: 'jarvis.microphone.active' }));
+        await speakTurn(relay, 'item_count', 'Count to 10');
+        relay.sendUpstream({ type: 'response.created', response: { id: 'resp_count' } });
+        relay.sendUpstream({ type: 'response.output_audio.delta', response_id: 'resp_count', delta: pcm(5) });
+        relay.sendUpstream({ type: 'response.output_audio_transcript.done', response_id: 'resp_count', transcript: 'One, two, three, four, five.' });
+        relay.sendUpstream({ type: 'response.done', response: { id: 'resp_count', status: 'completed' } });
+        await until(() => relay.received.some(e => e.type === 'jarvis.voice.response.completed'), 'reply completed');
+        return relay;
+      };
+
+      it('cuts the playing sound as soon as a new Send is accepted, before its press is stored, and sends the item only once stored', async () => {
+        const ledger = pressLedger();
+        const relay = await startPlaying(ledger, '9022');
+        let release!: () => void;
+        ledger.state.gate = new Promise<void>(resolve => { release = resolve; });
+        sendTyped(relay, inputTextId(), 'Stop counting');
+        await until(() => ledger.state.attempts === 1, 'press save started');
+        await until(() => cancelledIds(relay).length === 1, 'sound cut');
+        expect(typedItems(relay)).toHaveLength(0);
+        expect(receipts(relay)).toEqual([]);
+
+        release();
+        delete ledger.state.gate;
+        await until(() => receipts(relay).length === 1, 'accepted receipt');
+        expect(receipts(relay)[0]).toMatchObject({ status: 'accepted' });
+        expect(typedItems(relay)).toHaveLength(1);
+        expect(cancelledIds(relay)).toHaveLength(1);
+      });
+
+      it.each([
+        { fault: 'lose_ack', cuts: false },
+        { fault: 'throw', cuts: true },
+      ] as const)('on a resend of an id that ended with $fault, cuts a newer reply only where the resend is the one that stores', async ({ fault, cuts }) => {
+        const ledger = pressLedger();
+        const relay = await connect(ledger, '9023');
+        const id = inputTextId();
+        ledger.state.fault = fault;
+        sendTyped(relay, id, 'Move the dentist');
+        await until(() => receipts(relay).length === 1, 'unknown outcome receipt');
+        expect(rejected(relay, 'unavailable')).toHaveLength(1);
+
+        relay.browser.send(JSON.stringify({ type: 'jarvis.microphone.active' }));
+        await speakTurn(relay, 'item_count', 'Count to 10');
+        relay.sendUpstream({ type: 'response.created', response: { id: 'resp_count' } });
+        relay.sendUpstream({ type: 'response.output_audio.delta', response_id: 'resp_count', delta: pcm(5) });
+        relay.sendUpstream({ type: 'response.output_audio_transcript.done', response_id: 'resp_count', transcript: 'One, two, three.' });
+        relay.sendUpstream({ type: 'response.done', response: { id: 'resp_count', status: 'completed' } });
+        await until(() => relay.received.some(e => e.type === 'jarvis.voice.response.completed'), 'reply completed');
+
+        sendTyped(relay, id, 'Move the dentist');
+        await until(() => receipts(relay).length === 2, 'second receipt');
+        expect(receipts(relay)[1]).toMatchObject({ status: 'accepted', messageId: expect.any(String) });
+        expect(cancelledIds(relay)).toHaveLength(cuts ? 1 : 0);
+        expect(relay.upstreamEvents.filter(e => e.type === 'response.cancel')).toHaveLength(0);
+        expect(typedItems(relay)).toHaveLength(cuts ? 1 : 0);
+      });
     });
   });
 });
@@ -7415,9 +7617,9 @@ describe('work that keeps running when Dan interrupts the audio', () => {
       const context = relay.app.workContext;
       const pinned: Array<{ id: string; dispatched: number }> = [];
       const noteRequest = context.noteRequest.bind(context);
-      vi.spyOn(context, 'noteRequest').mockImplementation((owner, id) => {
+      vi.spyOn(context, 'noteRequest').mockImplementation((owner, id, view) => {
         pinned.push({ id, dispatched: pi.ran.length });
-        noteRequest(owner, id);
+        return noteRequest(owner, id, view);
       });
 
       micOn(relay);
@@ -7586,8 +7788,75 @@ describe('work that keeps running when Dan interrupts the audio', () => {
       expect(relay.app.workContext.stopForRequest(owner, writes[0]!.id, { mayStopItself: true })).toEqual({ kind: 'none' });
     });
 
-    // Core's begin-request hook is outstanding: the pin is taken once the write completes, so a stop that lands while the message
-    // is still being written is sampled into its view. When the hook exists, the view taken before the wait is bound here.
-    it.todo('binds a request to the stop view it began with when a stop lands while its own message is still being written');
+    // The view is taken when the request is accepted, before its first write is queued, and bound to the message that write stores.
+    // A stop landing while that write is still pending is therefore never the stop the message means; a later request sees it.
+    it.each([
+      { how: 'spoken', inView: true },
+      { how: 'spoken', inView: false },
+      { how: 'typed', inView: true },
+      { how: 'typed', inView: false },
+    ] as const)('binds a $how request to the stop it began with (one in view: $inView) when another stop lands while its own message is being written', async ({ how, inView }) => {
+      const writes: Stored[] = [];
+      const hold: { gate?: Promise<void>; started: number } = { started: 0 };
+      const inner = numberedStore(`wk13-${how}-${inView}`, writes);
+      const store = {
+        ...inner,
+        addMessage: async (input: Parameters<ConversationStore['addMessage']>[0]) => {
+          if (input.role === 'dan') {
+            hold.started += 1;
+            await hold.gate;
+          }
+          return inner.addMessage(input);
+        },
+      } as unknown as ConversationStore;
+      const relay = await startRelay(store, { async *stream() { yield 'Okay.'; } }, undefined, { headers: windowsHeaders });
+      const context = relay.app.workContext;
+      const owner = relay.owner;
+      const noteRequest = vi.spyOn(context, 'noteRequest');
+      micOn(relay);
+      if (inView) context.recordScrollStop(owner, { motion: motion('m1'), stopId: 'stop-1' });
+      let release!: () => void;
+      hold.gate = new Promise<void>(resolve => { release = resolve; });
+
+      const typedReceipt = how === 'typed' ? types(relay, 'First request') : undefined;
+      if (how === 'spoken') {
+        relay.sendUpstream({ type: 'input_audio_buffer.speech_started', item_id: 'item_first' });
+        await relay.commitTurn('item_first');
+        relay.sendMai({ type: 'conversation.item.input_audio_transcription.completed', transcript: 'First request' });
+      }
+      await until(() => hold.started === 1, 'first write started');
+      expect(writes).toEqual([]);
+      expect(noteRequest).not.toHaveBeenCalled();
+      // An unrelated stop lands during that write.
+      context.recordScrollStop(owner, { motion: motion('m2'), stopId: 'stop-2' });
+      release();
+      delete hold.gate;
+      if (typedReceipt) expect(await typedReceipt).toMatchObject({ status: 'accepted' });
+      await until(() => writes.length === 1, 'first message stored');
+      const first = writes[0]!.id;
+      expect(noteRequest).toHaveBeenCalledTimes(1);
+      expect(noteRequest.mock.calls[0]![1]).toBe(first);
+      expect(noteRequest.mock.results[0]!.value).toBe('pinned');
+
+      // The reply ends, then Dan asks again: a fresh request, whose view holds the later stop.
+      if (how === 'typed') await until(() => creates(relay).length === 1, 'typed reply created');
+      relay.sendUpstream({ type: 'response.created', response: { id: 'resp_first' } });
+      speakAudio(relay, 'resp_first');
+      finishReply(relay, 'resp_first', 'Okay.');
+      await settle(liveSockets);
+      if (how === 'spoken') await speaks(relay, 'item_second', 'Second request');
+      else expect(await types(relay, 'Second request')).toMatchObject({ status: 'accepted' });
+      const second = writes.find(write => write.text === 'Second request')!.id;
+      expect(noteRequest.mock.calls.map(call => call[1])).toEqual([first, second]);
+      expect(noteRequest.mock.results.map(result => result.value)).toEqual(['pinned', 'pinned']);
+
+      expect(context.stopForRequest(owner, first, { mayStopItself: false })).toEqual(
+        inView ? { kind: 'stop', entry: expect.objectContaining({ stopId: 'stop-1' }) } : { kind: 'none' },
+      );
+      expect(context.stopForRequest(owner, first, { mayStopItself: true })).toEqual(inView ? { kind: 'moved' } : { kind: 'none' });
+      expect(context.stopForRequest(owner, second, { mayStopItself: false })).toEqual({
+        kind: 'stop', entry: expect.objectContaining({ stopId: 'stop-2' }),
+      });
+    });
   });
 });

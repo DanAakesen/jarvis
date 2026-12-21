@@ -7,14 +7,20 @@ import {
   WINDOWS_VOICE_CONTROL_TIMING_VERSION,
 } from './windows-control-timing.js';
 import { IphoneVoiceVision, type VoiceFrameCaptioner } from './iphone-vision.js';
-import { isWindowsClientId, withVoiceTab, type WindowsTurnOrigin } from '../core/windows-origin.js';
+import {
+  isWindowsClientId,
+  isWindowsOriginInput,
+  withVoiceTab,
+  type WindowsOriginInput,
+  type WindowsTurnOrigin,
+} from '../core/windows-origin.js';
+import type { RequestView } from '../core/work-context.js';
 import { createHash, randomUUID } from 'node:crypto';
 import type { FastifyBaseLogger } from 'fastify';
 import WebSocket, { type RawData } from 'ws';
 import type { BackendModule } from '../modules.js';
 import type { ConversationMessage } from '../core/conversation-store.js';
-import { saveTypedAnswer, saveVoicePress, type VoicePressSave } from '../core/voice-press.js';
-import { typedPressContext } from './typed-press.js';
+import { saveTypedAnswer, saveVoicePress, voicePressContext, type VoicePressSave } from '../core/voice-press.js';
 import type { VisionWatchService } from '../vision/watch.js';
 import { createVoiceDiagnostics, VOICE_STARTUP_CLOSE_CODE } from './diagnostics.js';
 import { createVoiceCredentialCache } from './credential-cache.js';
@@ -107,6 +113,8 @@ interface InputGroup {
   readonly carPlay: boolean;
   readonly windowsOrigin?: WindowsTurnOrigin;
   readonly mail?: MailSnapshot;
+  /** The owner's work context as it stood when this spoken turn began, bound to its message at first persistence and never retaken. */
+  readonly requestView?: RequestView;
   readonly briefing?: { ref: HomeBriefingRef; origin: unknown; bound: Promise<boolean> };
   text: string;
   lastDeltaAt: number;
@@ -511,6 +519,8 @@ function registerVoiceRoute(
     let sessionId: string | undefined;
     let carPlay = false;
     let windowsOrigin: WindowsTurnOrigin | undefined;
+    // The origin exactly as the client named it (it carries the app session the resolved origin drops), for the press's one context.
+    let windowsOriginInput: WindowsOriginInput | undefined;
     let mail: MailSnapshot | undefined;
     let mailSession: string | undefined;
     function updateMail(value: unknown, origin: unknown, same: boolean) {
@@ -1548,11 +1558,15 @@ function registerVoiceRoute(
       if (handledToolCalls.size >= MAX_TRANSCRIPTS_PER_SESSION) {
         closeSession(1008, 'Too many voice turns');
       }
+      // The view is taken here, where the spoken turn begins and before it awaits anything (transcription, the persistence queue,
+      // its own save), so a stop that lands while it is being saved is never taken for one it had in view.
+      const requestView = app.workContext?.acceptRequest(ownerObjectId);
       const group: InputGroup = {
         carPlay,
         createdEpoch: bargeInEpoch,
         ...(windowsOrigin ? { windowsOrigin } : {}),
         ...(mail ? {mail} : {}),
+        ...(requestView ? { requestView } : {}),
         ...(pendingBriefing ? { briefing: pendingBriefing } : {}),
         ...(providerItemId ? { providerItemId } : {}),
         id: `input_${randomUUID().replaceAll('-', '')}`,
@@ -1615,9 +1629,10 @@ function registerVoiceRoute(
           sourceItemId: group.id,
         }));
         if (!message) throw new Error('Voice owner message was not stored');
-        // The stop in view for this message is pinned once, where it is first stored and before any tool call can resolve a stop
-        // for it, as Chat does. The group's memoised persistence means a retry never pins again, and a later message never reuses it.
-        app.workContext?.noteRequest(ownerObjectId, message.id);
+        // The view taken when this turn began is bound to this message at its first storage, before any tool call can resolve a stop
+        // for it. The group's memoised persistence means a retry never binds again, a later message never reuses it, and a turn with
+        // no view stays unknown.
+        if (group.requestView) app.workContext?.noteRequest(ownerObjectId, message.id, group.requestView);
         group.persisted = message;
         app.nowEventHub.publish({ type: 'refresh' });
         return message;
@@ -2083,6 +2098,9 @@ function registerVoiceRoute(
 
     // Typed owner text (Windows and iPhone scopes): one accepted turn per client message ID for this connection.
     const typedTurns = new Map<string, { hash: string; messageId?: string }>();
+    // IDs whose last attempt on this call ended without a stored outcome (refused, conflicting, unavailable or lost). The same ID again
+    // is a retry reconciling an old receipt, which never cuts the sound of a newer response: only an attempt that stores the press does.
+    const unsettledPresses = new Set<string>();
     const TYPED_UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u;
     const TYPED_EVENT_KEYS = new Set([
       'type', 'clientMessageId', 'text', 'windowsOrigin', 'windowsTabGrant', 'mailSelection', 'microphoneSuspended',
@@ -2196,6 +2214,7 @@ function registerVoiceRoute(
           return;
         }
         windowsOrigin = bound;
+        windowsOriginInput = isWindowsOriginInput(event.windowsOrigin) ? event.windowsOrigin : undefined;
         if (windowsOrigin.grant) windowsGrants.add(windowsOrigin.grant);
         typedBound = true;
         if (event.mailSelection !== undefined && !updateMail(event.mailSelection, event.windowsOrigin, false)) {
@@ -2205,29 +2224,44 @@ function registerVoiceRoute(
         syncRealtimeSessionConfig();
       }
 
+      // The server's view of the owner's stops is taken here, at acceptance: after every gate that can refuse the frame, before the
+      // cut, the persistence queue or anything else this press awaits, and kept for this request alone. It is bound to the stored
+      // message only where this attempt stores it.
+      const requestView = app.workContext?.acceptRequest(ownerObjectId);
       typedTurns.set(clientMessageId, { hash });
       // Whatever spoken turn is still queued here is one the gate released (nothing was heard, or the provider has gone
-      // quiet): drop it so no later provider reply is taken for an answer to it.
+      // quiet): drop it so no later provider reply is taken for an answer to it. The cut follows with it: a new Send stops the
+      // sound at once and never waits for storage, while a retry of an ID that earlier ended without a stored outcome only
+      // reconciles an old receipt and cuts nothing unless this attempt is the one that stores the press.
       const released = { no_speech: 0, provider_quiet: 0 };
-      for (const abandoned of unansweredInputQueue.splice(0)) {
-        const why = spokenTurnRelease(abandoned);
-        if (why) released[why] += 1;
-        abandoned.boundToResponse = true;
-      }
-      if (hasAudioWorkAhead() || (canInterruptActiveResponse() && playbackLive())) interruptPlayback('typed_input');
-      // Speech that was not open (stopped, muted or never real) but commits later still belongs to the new epoch.
-      if (currentInput && !currentInput.committed && !currentInput.boundToResponse) currentInput.createdEpoch = bargeInEpoch;
-      startupGreeting.cancelPendingSend();
-      startupGreeting.onOwnerInput();
+      const abandonedAtPress = [...unansweredInputQueue];
+      const cutForPress = (): void => {
+        for (const abandoned of abandonedAtPress) {
+          const index = unansweredInputQueue.indexOf(abandoned);
+          if (index < 0) continue;
+          unansweredInputQueue.splice(index, 1);
+          const why = spokenTurnRelease(abandoned);
+          if (why) released[why] += 1;
+          abandoned.boundToResponse = true;
+        }
+        if (hasAudioWorkAhead() || (canInterruptActiveResponse() && playbackLive())) interruptPlayback('typed_input');
+        // Speech that was not open (stopped, muted or never real) but commits later still belongs to the new epoch.
+        if (currentInput && !currentInput.committed && !currentInput.boundToResponse) currentInput.createdEpoch = bargeInEpoch;
+        startupGreeting.cancelPendingSend();
+        startupGreeting.onOwnerInput();
+      };
+      const reconciling = unsettledPresses.has(clientMessageId);
+      if (!reconciling) cutForPress();
       // Stopping the sound above never waits for storage. What follows is the press itself: the confirmed owner and this
       // conversation, resolved once here, with the same client message ID and the words and the stable context that give them meaning.
       // The origin and Mail selection are the ones this frame was authorized with; a later change to either never edits this press.
       const pressSessionId = sessionId;
       const originAtPress = windowsOrigin;
+      const originInputAtPress = windowsOriginInput;
       const mailAtPress = mail;
       const groupId = `input_${randomUUID().replaceAll('-', '')}`;
-      const pressContext = typedPressContext({
-        ...(originAtPress ? { origin: originAtPress } : {}),
+      const pressContext = voicePressContext({
+        ...(originInputAtPress ? { windowsOrigin: originInputAtPress } : {}),
         ...(mailAtPress ? { mailSelection: mailAtPress.selection } : {}),
       });
       const press = {
@@ -2240,11 +2274,16 @@ function registerVoiceRoute(
       };
       const pressFailed = (outcome: 'conflict' | 'unavailable', failure?: unknown): void => {
         // The draft is kept and nothing is sent to the model: no retry here, no independent dispatch and no success is claimed.
+        // What storage holds for this ID is not known, so the same ID again reconciles it before it may cut anything.
         typedTurns.delete(clientMessageId);
+        unsettledPresses.add(clientMessageId);
+        if (unsettledPresses.size > MAX_TRANSCRIPTS_PER_SESSION) unsettledPresses.delete(unsettledPresses.values().next().value!);
         if (failure !== undefined) log.warn({ failure: safeFailure(failure), language }, 'voice.typed_press_unsaved');
         receipt(outcome);
       };
       const dispatchStoredPress = (message: ConversationMessage): void => {
+        unsettledPresses.delete(clientMessageId);
+        if (reconciling) cutForPress();
         const group: InputGroup = {
           carPlay,
           createdEpoch: bargeInEpoch,
@@ -2265,9 +2304,10 @@ function registerVoiceRoute(
           persistence: Promise.resolve(message),
           nextEventSequence: 0,
         };
-        // The stop in view is pinned here, once, where the press is first stored and before anything can act on it.
-        // A press found already saved never reaches this function.
-        app.workContext?.noteRequest(ownerObjectId, message.id);
+        // The stop in view is bound here, once, where this attempt stored the press and before anything can act on it, to the view
+        // taken when the press was accepted and never one taken after storage. A press found already saved, or that failed or was
+        // refused, never reaches this function, so it binds nothing and stays unknown.
+        if (requestView) app.workContext?.noteRequest(ownerObjectId, message.id, requestView);
         latestInput = group;
         enqueueUnansweredInput(group);
         recordVoiceHistory('dan', group.id, text);
@@ -2313,7 +2353,8 @@ function registerVoiceRoute(
         if (saved.status === 'saved') {
           // The press is already stored (a lost ack, or a retry on another connection of this conversation). Storage is the only
           // thing that is known: the stored ids are echoed, and nothing is sent upstream, because whether the model heard or
-          // answered it is not something the store can say.
+          // answered it is not something the store can say. It cuts nothing and binds no view: it is a receipt, not a new request.
+          unsettledPresses.delete(clientMessageId);
           const known = typedTurns.get(clientMessageId);
           if (known) known.messageId = saved.saved.messageId;
           sendClient({
@@ -3548,6 +3589,7 @@ function registerVoiceRoute(
             closeSession(1008, 'Windows workspace connection changed'); return;
           }
           windowsOrigin = bound;
+          windowsOriginInput = isWindowsOriginInput(event.windowsOrigin) ? event.windowsOrigin : undefined;
           if (windowsOrigin.grant) windowsGrants.add(windowsOrigin.grant);
         }
         if (firstAudio && optedIn) {
@@ -3673,6 +3715,7 @@ function registerVoiceRoute(
       if (current.grant && !(next.grant === current.grant && next.tabId === current.tabId)) revokeWindowsGrant(current.grant);
       if (next.grant) windowsGrants.add(next.grant);
       windowsOrigin = next;
+      windowsOriginInput = isWindowsOriginInput(event.windowsOrigin) ? event.windowsOrigin : windowsOriginInput;
       answer(true, next.grant ? 'shared' : 'unshared');
     }
 
