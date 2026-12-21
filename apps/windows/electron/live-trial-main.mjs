@@ -5,8 +5,9 @@
 // the real owner service in main and against synthetic ports in the offline check (scripts/live-webrtc/live-client-windows.fixture.ts).
 //
 // Authority stays here. The owner session token, the account key, the call's grant and its epoch, and the one-shot microphone grant never reach the renderer:
-//   - the OWNER comes from the signed-in session (`owner()`: token and account key) and is read once, when Live starts; that snapshot is the account the call is made
-//     for and the one History is read as. A session that cannot name its account refuses Live.
+//   - the OWNER comes from the signed-in session (`owner()`: token and account name) and is read once, when Live starts; that snapshot is the account the call is made
+//     for and the one History is read as. The account name is the session's own key, or for a session saved before sign-in kept one, a one-way hash of its token
+//     (owner-service.mjs `liveAccount`); a session with no name at all still refuses Live.
 //   - the MEDIA GRANT is the composer's own one-shot microphone intent (`takeMedia()`): each start consumes a fresh one, and an old grant is never carried to a new call.
 //   - the renderer gets scoped controls and renderer-safe events only (`publicEvent`, live-transport.mjs): start, stop, type, stop speech or work, share, read the state,
 //     settle from History, forget. Every argument is validated here, and every channel is refused for any window that is not the owner window (`owns`).
@@ -40,7 +41,7 @@ const named = value => typeof value === "string" && value.length > 0 && value.le
 
 /**
  * ipcMain, owns, send        the main process's own IPC, the owner-window check and its sender
- * owner()                    -> { token, ownerId? } for the signed-in session, or null
+ * owner()                    -> { token, ownerId } for the signed-in session, or null; `ownerId` is the account name the call is bound to, and a port that cannot name one refuses Live
  * takeMedia()                -> the composer's one-shot media intent, consumed; throws when there is none
  * realtime                   { start(media), stop(), sendText(id, text) }: the shipped Voice path, used only for a provider switch (a Live Start never falls back to it)
  * history()                  -> the newest page of GET /conversation/history, read as the signed-in owner ({ messages } with the route's own field names); absent where no History reader exists
@@ -50,7 +51,7 @@ const named = value => typeof value === "string" && value.length > 0 && value.le
  * windows                    `{ shared(captured), resolve(captured), revoke(tabId, grant), holds(tabId, grant) }`, for a tab Dan explicitly shared; absent means no share can be named (the offer is then exactly `{type, sdp}`):
  *                            `shared` -> `{ tabId, title }` of the tab THIS press shared (the composer's media intent, never the current focus) or nothing, synchronously; `resolve` -> `{ origin: {sessionId, surface,
  *                            tabId?}, grant? }` for that same capture, or throws; `revoke` releases a grant; `holds` says whether the browser panel still shares that tab under that grant (a port without it cannot share:
- *                            the call is the ordinary one). The trial calls `resolve` only for a share and only when the entry advertised `windowsContext` and `windowsUnshare`. The returned `shareChanged()` is how the
+ *                            the call is the ordinary one). The trial calls `resolve` only for a share, and only when the entry advertised both `windowsContext` and `windowsUnshare` (a video share grants no tab). The returned `shareChanged()` is how the
  *                            panel's own stop reaches an open call (owner-service `voiceContextChanged`).
  */
 export function registerLiveTrial({ ipcMain, owns, send, origin, owner, takeMedia, realtime, history, lookup, epoch, windows, transport: transportOptions = {}, after = afterTimer, peerWait = 30000 }) {
@@ -64,18 +65,19 @@ export function registerLiveTrial({ ipcMain, owns, send, origin, owner, takeMedi
   // The renderer's RTCPeerConnection is a port: each request is matched by its id, and none outlives a reset.
   const waiting = new Map();
   let requests = 0;
-  function ask(op, sdp) {
+  function ask(op, sdp, extra) {
     const id = ++requests;
     const answered = new Promise((resolve, reject) => {
       const cancel = after(peerWait, () => { if (waiting.delete(id)) reject(new Error(trialRefusals.peer)); });
       waiting.set(id, { op, resolve, reject, cancel });
     });
-    send("owner:live-peer", { id, op, ...(sdp === undefined ? {} : { sdp }) });
+    send("owner:live-peer", { id, op, ...(sdp === undefined ? {} : { sdp }), ...(extra ?? {}) });
     return answered;
   }
+  // The offer is asked with the sources the host takes (`shares`) and the answer is applied with whether the host negotiated the video, so the renderer holds a video track only for a host that takes it.
   const peer = {
-    createOffer: () => ask("offer"),
-    applyAnswer: sdp => ask("answer", sdp),
+    createOffer: ({ shares } = {}) => ask("offer", undefined, { shares: Array.isArray(shares) ? shares.filter(source => source === "camera" || source === "screen") : [] }),
+    applyAnswer: (sdp, { video } = {}) => ask("answer", sdp, { video: video === true }),
     close: () => { send("owner:live-peer", { id: ++requests, op: "close" }); },
   };
   const trial = createLiveTrial({
@@ -106,8 +108,8 @@ export function registerLiveTrial({ ipcMain, owns, send, origin, owner, takeMedi
     if (!held) return;
     waiting.delete(result.id);
     held.cancel();
-    if (result.ok !== true || (held.op === "offer" && typeof result.sdp !== "string")) held.reject(new Error(trialRefusals.peer));
-    else held.resolve(held.op === "offer" ? result.sdp : undefined);
+    if (result.ok !== true || (held.op === "offer" && (typeof result.sdp !== "string" || (result.share !== undefined && result.share !== "camera" && result.share !== "screen")))) held.reject(new Error(trialRefusals.peer));
+    else held.resolve(held.op === "offer" ? { sdp: result.sdp, ...(result.share === undefined ? {} : { share: result.share }) } : undefined);
   });
 
   handle("start", async () => {

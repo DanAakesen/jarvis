@@ -372,11 +372,11 @@ run({name:"live-controls",native:true,live:true,timeout:600000,workspace:(op,inp
     await wc.debugger.sendCommand("Emulation.setFocusEmulationEnabled",{enabled:true});
     const active=()=>lv("active");
     await is("Mute takes keyboard focus",await lv("focus",dockControls+' [aria-label="Mute microphone"]'),ok=>ok===true);
-    // Share and Camera sit between Mute and the stops; they are only passed through, never pressed (that would ask the synthetic main for capture sources).
+    // A Live call that declared no video has no share buttons (they show only to resume a video Dan stopped), so the walk passes only the call's own stops.
     const walk=[];
-    for(let i=0;i<4;i++){await tab();walk.push(await active());}
-    await is("Tab walks the composer's controls in the order they are drawn, each with a visible focus ring, and reaches Stop all work with the count and End; there is no speaker control",walk,
-      w=>w.map(a=>a?.label).join("|")==="Share window or screen|Live camera|Stop all work, 4 running|End voice and return to typing"&&w.every(a=>a.focusVisible&&a.outline!=="none"&&a.outlineWidth>=1.5));
+    for(let i=0;i<2;i++){await tab();walk.push(await active());}
+    await is("Tab walks the composer's controls in the order they are drawn, each with a visible focus ring, and reaches Stop all work with the count and End; there is no speaker control and no share button on a call with no video",walk,
+      w=>w.map(a=>a?.label).join("|")==="Stop all work, 4 running|End voice and return to typing"&&w.every(a=>a.focusVisible&&a.outline!=="none"&&a.outlineWidth>=1.5));
     await tab(true);
     await is("Shift+Tab goes back to Stop all work",await active(),a=>/^Stop all work/.test(a?.label??""));
     live.next=[{status:"applied",receipt:{calls:[{effect:"requested"},{effect:"never_started"}]}}];

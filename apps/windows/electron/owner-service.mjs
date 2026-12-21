@@ -26,6 +26,14 @@ import {mailboxStore} from "./mailbox-blobs.mjs";
 import {readQueue} from "./read-queue.mjs";
 const origin = "https://ca-jarvis-backend-rmw7kae3bza6a.gentlewave-c06098a7.swedencentral.azurecontainerapps.io";
 
+// The account a Live call is made for. A session saved by the first Windows builds holds only the token and the name (sign-in saved no account key then), and the server
+// names no account to a client: its session record keeps the account server-side and `/me` answers only the name. Such a session is still valid until the server ends it, so the
+// call is made for the session itself: a one-way hash of the server-issued token, the same credential identity the offline store, the mailbox and the browser key already use
+// (`ownerKey||token`). It is derived on each read and never saved, sent, shown or logged, so it changes no stored file, and a new sign-in names the account by its key as before.
+const liveAccount = session => typeof session.ownerKey === "string" && session.ownerKey
+  ? session.ownerKey
+  : "session:" + createHash("sha256").update("jarvis-windows-live-account\n" + session.token).digest("hex");
+
 export function registerOwnerService({ owns, userData, send, artifacts, closeDocuments, resetPanel, panelDecision, panelPassage, sharedTab, revokeShare, pcHost, liveTrial }) {
   const file = join(userData, "owner-session.dat");
   let session;
@@ -179,7 +187,7 @@ export function registerOwnerService({ owns, userData, send, artifacts, closeDoc
       revoke:(id,grant)=>{revokeShare?.(id,grant);feed.pruneStops();},
       holds:(id,grant)=>sharedTab?.(id,grant)?.windowsTab?.grant===grant
     },
-    owner:async()=>{const s=await current();return s?{token:s.token,ownerId:typeof s.ownerKey==="string"?s.ownerKey:undefined}:null;},
+    owner:async()=>{const s=await current();return s?{token:s.token,ownerId:liveAccount(s)}:null;},
     takeMedia:()=>{
       const intent=voiceIntent;voiceIntent=undefined;
       if(!intent||Date.now()>=micUntil)throw Error("Start voice from the composer.");

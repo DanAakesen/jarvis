@@ -1,6 +1,7 @@
 // UI preview only. No provider, microphone, audio playback or external action.
 import { replyUnavailableNotice } from "./voice-text-wire.mjs";
 /** @typedef {{key: string, executor: "lookup" | "provider", tool: string, phase: "running" | "unknown", stoppable: boolean, note?: string, effect?: "stopped" | "not_stopped"}} LiveWorkRow */
+/** @typedef {{source: "camera" | "screen", label: string, state: "running" | "stopped" | "revoked"}} LiveShareState */
 export const sampleTranscript =
   "Help me make a little space for focused work today.";
 export const initialChat = {
@@ -30,10 +31,12 @@ export const initialChat = {
   answers: {},
   // Optional Live only (shared/live-voice.mjs): `liveCall` is true while a Live call is running (the stop controls show only then), `liveWork` is the work this call announced, as lines (`running` or
   // `unknown` outcome, whether one stop may name it, the last stop asked of it) and `liveNote` the one note under the stop controls. All stay empty on every other call, and a line leaves only
-  // on the host's own finish: a stop result is never a removal.
+  // on the host's own finish: a stop result is never a removal. `liveShare` is the Live call's continuous video (merged host `2b0cd93e3`), null when the call declared none: its source, the feed's label and
+  // `running`, `stopped` (Dan stopped it: the capture ended on this PC and the call goes on) or `revoked` (the host withdrew consent: only a new call shares again).
   liveCall: false,
   liveWork: /** @type {LiveWorkRow[]} */ ([]),
   liveNote: /** @type {string|null} */ (null),
+  liveShare: /** @type {LiveShareState|null} */ (null),
   request: 0,
   input: "typing",
   transcript: "",

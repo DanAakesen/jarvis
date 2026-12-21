@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { devicePreferences, subscribeDevicePreferences } from "../ui/device-preferences";
 import { createLivePeer, createLiveVoice } from "../../shared/live-voice.mjs";
+import { currentFeed, watchFeeds } from "./live-video";
 import type { useDesktopVoice } from "./useDesktopVoice";
 
 type Realtime=ReturnType<typeof useDesktopVoice>;
@@ -8,8 +9,8 @@ type Callbacks=Parameters<typeof useDesktopVoice>[1]&{
   /** Main's exact lookup located the answer of a press the host called ambiguous: the ids to find in the original History (the Realtime hook has no such path). */
   answered?:(found:{messageId:string;answerMessageId:string;sessionId:string})=>void;
 };
-/** The optional Live stops. They exist only in the opt-in trial and answer for the Live call alone: with no Live call they do nothing, and a Realtime call never shows them. `stopAll` and `stopOne` ask the host to stop work; there is no speaker control, because the microphone is the only mute and Jarvis's voice plays on. */
-export type LiveControls={stopAll:()=>Promise<unknown>;stopOne:(key:string)=>Promise<unknown>};
+/** The optional Live stops. They exist only in the opt-in trial and answer for the Live call alone: with no Live call they do nothing, and a Realtime call never shows them. `stopAll` and `stopOne` ask the host to stop work; there is no speaker control, because the microphone is the only mute and Jarvis's voice plays on. `stopVideo` ends the call's continuous video: the capture stops here first, then the host is told, and the call goes on. */
+export type LiveControls={stopAll:()=>Promise<unknown>;stopOne:(key:string)=>Promise<unknown>;stopVideo:()=>Promise<unknown>};
 
 const after=(ms:number,run:()=>void)=>{const timer=window.setTimeout(run,ms);return ()=>window.clearTimeout(timer);};
 
@@ -62,7 +63,9 @@ export function useLiveTrialVoice(owner:string|null,callbacks:Callbacks,realtime
         if(!navigator.mediaDevices?.getUserMedia)throw new DOMException("Microphone capture is unavailable in this browser.","NotSupportedError");
         return navigator.mediaDevices.getUserMedia({audio:input?{deviceId:{exact:input}}:true});
       },
-      createPeer:stream=>createLivePeer({RTCPeerConnection:window.RTCPeerConnection,stream,onRemote:playRemote,after}),
+      createPeer:(stream,picture)=>createLivePeer({RTCPeerConnection:window.RTCPeerConnection,stream,onRemote:playRemote,after,video:picture}),
+      // The feed Dan selected before the press, if any; only the offer can start video (shared/live-voice.mjs).
+      video:{current:currentFeed},
       after,
       callbacks:{
         patch:values=>sink.current.patch(values),status:text=>sink.current.status(text),error:text=>sink.current.error(text),ended:()=>sink.current.ended(),
@@ -76,14 +79,19 @@ export function useLiveTrialVoice(owner:string|null,callbacks:Callbacks,realtime
   useEffect(()=>{
     if(!controller||!live)return;
     const off=live.onEvent(controller.control.receive),offMedia=api?.onMediaStop(()=>controller.control.stop());
+    // The page's own share ending (Dan, the picker or the OS) is the video ending; a feed Dan picks later resumes a video he stopped.
+    const offFeeds=watchFeeds(event=>{
+      if(event.type==="gone")controller.control.videoEnded(event.feed);
+      else void controller.control.resumeVideo(event.feed);
+    });
     return ()=>{
-      off();offMedia?.();controller.unwatch();
+      off();offMedia?.();offFeeds();controller.unwatch();
       controller.control.dispose();
       controller.speaker.pause();controller.speaker.srcObject=null;
     };
   },[controller]);
   const controls=useMemo<LiveControls|null>(()=>controller?{
-    stopAll:()=>controller.control.stopAll(),stopOne:key=>controller.control.stopOne(key)
+    stopAll:()=>controller.control.stopAll(),stopOne:key=>controller.control.stopOne(key),stopVideo:()=>controller.control.stopVideo()
   }:null,[controller]);
   if(!controller)return {...realtime,controls:null,liveEntry:false,startLive:async()=>{}};
   const {control}=controller;
