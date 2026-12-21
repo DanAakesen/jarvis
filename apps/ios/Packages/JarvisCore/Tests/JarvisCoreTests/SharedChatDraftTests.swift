@@ -574,6 +574,16 @@ final class SharedChatDraftTests: XCTestCase {
         private(set) var saves = 0
         private(set) var appliedSaves = 0
         private(set) var sent: [String] = []
+        /// The newest draft revision a send consumed, and the composite revision that send left behind (the backend keeps
+        /// both in memory, like the mark).
+        private var sentRevision = 0
+        private var supersededRevision: Int?
+
+        enum Outcome: Equatable {
+            case stored
+            case alreadySent(draftRevision: Int, sentRevision: Int)
+            case supersededComposite(draftRevision: Int, sentRevision: Int, currentRevision: Int)
+        }
 
         init(text: String, revision: Int) {
             self.text = text
@@ -610,9 +620,20 @@ final class SharedChatDraftTests: XCTestCase {
             return true
         }
 
-        func send(_ message: String, namingDraft draftRevision: Int?, proving: Bool = true) {
+        /// A send that names a draft revision, the way the backend answers it: an older or equal revision than the newest
+        /// consumed one is refused, the composite that a proven send left behind is refused with the revision that remains
+        /// (`knowsComposites: false` is an older replica that accepts it again), and anything else is stored.
+        @discardableResult
+        func send(_ message: String, namingDraft draftRevision: Int?, proving: Bool = true, knowsComposites: Bool = true) -> Outcome {
+            if let draftRevision {
+                if draftRevision <= sentRevision { return .alreadySent(draftRevision: draftRevision, sentRevision: sentRevision) }
+                if knowsComposites, draftRevision == supersededRevision, draftRevision < revision {
+                    return .supersededComposite(draftRevision: draftRevision, sentRevision: draftRevision - 1, currentRevision: revision)
+                }
+            }
             sent.append(message)
-            guard let draftRevision else { return }
+            guard let draftRevision else { return .stored }
+            sentRevision = draftRevision
             if draftRevision == revision {
                 text = ""
                 revision += 1
@@ -621,7 +642,9 @@ final class SharedChatDraftTests: XCTestCase {
                 text = proof.passage
                 revision += 1
                 mark = nil
+                supersededRevision = proof.revision
             }
+            return .stored
         }
     }
 
@@ -640,6 +663,10 @@ final class SharedChatDraftTests: XCTestCase {
         private var persistedEditor = ""
         private var tickets = 0
         private var saveUnderWay: (() -> Void)?
+        /// True while the box holds words the owner typed, false once the app put text there (a restore or a refresh).
+        private var typedByOwner = false
+        /// What the phone knew about the draft revision its send carried, as the glue records it beside the send.
+        private(set) var evidence: ChatSentDraftEvidence?
 
         init(_ server: DraftServer) {
             self.server = server
@@ -657,13 +684,21 @@ final class SharedChatDraftTests: XCTestCase {
             guard tickets == 0, editor != state.text else { return }
             editor = state.text
             persistedEditor = editor
+            typedByOwner = false
             shown.append(editor)
         }
 
         func type(_ text: String) {
             editor = text
-            state.edit(text)
+            typedByOwner = true
+            state.edit(text, typedDuringSend: tickets > 0)
             persist()
+        }
+
+        /// The app puts text back into the box (a failed send handing its words back), which is never the owner's typing.
+        func restore(_ text: String) {
+            editor = text
+            typedByOwner = false
         }
 
         func refresh() {
@@ -704,6 +739,7 @@ final class SharedChatDraftTests: XCTestCase {
             state.beginSubmission()
             editor = ""
             persistedEditor = ""
+            typedByOwner = false
             return ticket
         }
 
@@ -716,14 +752,22 @@ final class SharedChatDraftTests: XCTestCase {
                 guard remote.text.isEmpty else { return nil }
                 state.observe(remote)
             }
+            evidence = state.sentDraftEvidence
             return state.base.revision
         }
 
-        func finish(draftRevision: Int?, received: Bool) {
+        /// `supersededBy` is the current revision a refusal named: the draft that was sent is stored as nothing.
+        func finish(draftRevision: Int?, received: Bool, supersededBy currentRevision: Int? = nil) {
             tickets -= 1
-            if received, let draftRevision { state.acceptedSubmission(revision: draftRevision) }
+            if received, let draftRevision {
+                if let currentRevision {
+                    state.supersededSubmission(revision: draftRevision, currentRevision: currentRevision)
+                } else {
+                    state.acceptedSubmission(revision: draftRevision)
+                }
+            }
             if tickets == 0 {
-                if !editor.isEmpty { state.edit(editor) }
+                if !editor.isEmpty { state.edit(editor, typedDuringSend: typedByOwner) }
                 persist()
             }
         }
@@ -736,9 +780,16 @@ final class SharedChatDraftTests: XCTestCase {
             return joined
         }
 
+        func resolve(useLocal: Bool) {
+            state.resolveConflict(useLocal: useLocal)
+            persist()
+            show()
+        }
+
         func rebuild() {
             state = try! JSONDecoder().decode(SharedChatDraftState.self, from: persisted)
             editor = persistedEditor
+            typedByOwner = false
             tickets = 0
             saveUnderWay = nil
             if !editor.isEmpty { state.edit(editor) }
@@ -968,5 +1019,163 @@ final class SharedChatDraftTests: XCTestCase {
         XCTAssertEqual(phone.state.text, passage)
         XCTAssertNil(phone.state.conflict)
         XCTAssertFalse(phone.shown.contains { $0.contains(words) })
+    }
+
+    // MARK: A composite (the earlier draft A plus the passage P) refused because A was sent first elsewhere
+
+    private enum CompositeAnswer { case refusalSeen, answerLost, rebuiltBeforeAnswer }
+
+    /// The phone read the draft with the passage added (revision 4, with its mark), pressed Send, and another device sent
+    /// A from the revision before it. The backend keeps only P and refuses the composite as one made from a draft that
+    /// was already sent. The refusal is read against what the phone saw, and the ticket closes as a supersession; when
+    /// the answer is lost instead, the draft is read the ordinary way.
+    private func sendCompositeAfterTheEarlierDraftWasSent(typing next: [String] = [], answer: CompositeAnswer) -> Phone {
+        let server = DraftServer(text: draftBefore, revision: 3)
+        let phone = Phone(server)
+        XCTAssertTrue(server.addPassage(passage, pinnedTo: 3))
+        phone.refresh()
+        XCTAssertEqual(phone.state.text, draftAfter)
+        let ticket = phone.press()
+        let revision = phone.revision(for: ticket)
+        XCTAssertEqual(revision, 4)
+        XCTAssertEqual(phone.evidence, ChatSentDraftEvidence(revision: 4, savedText: draftAfter, passageBaseRevision: 3))
+        let stale = server.read()
+        for text in next { phone.type(text) }
+        XCTAssertEqual(server.send(draftBefore, namingDraft: 3), .stored, "Another device sent the earlier draft first")
+        XCTAssertEqual(server.text, passage)
+        let outcome = server.send(ticket.text, namingDraft: revision)
+        XCTAssertEqual(outcome, .supersededComposite(draftRevision: 4, sentRevision: 3, currentRevision: 5))
+        switch (answer, outcome) {
+        case let (.refusalSeen, .supersededComposite(draft, sent, current)):
+            let refusal = DraftAlreadySent(draftRevision: draft, sentRevision: sent, currentRevision: current)
+            XCTAssertEqual(
+                ChatDraftAlreadySentPolicy.outcome(for: refusal, submittedText: ticket.text, sentDraft: phone.evidence, history: nil),
+                .supersededComposite(provenSplit: true)
+            )
+            phone.finish(draftRevision: revision, received: true, supersededBy: current)
+        case (.rebuiltBeforeAnswer, _):
+            phone.rebuild()
+        default:
+            phone.finish(draftRevision: revision, received: false)
+        }
+        // A lagging replica that still serves the refused composite answers a read before the newer one does.
+        let beforeTheStaleRead = phone.state
+        phone.read(stale)
+        XCTAssertEqual(phone.state, beforeTheStaleRead, "A read older than what the refusal named changes nothing")
+        phone.settle()
+        XCTAssertEqual(server.sent, [draftBefore], "A went out once and the composite was never stored")
+        XCTAssertEqual(server.appliedSaves, 0, "Nothing the phone does overwrites the passage the server keeps")
+        return phone
+    }
+
+    func testACompositeWhoseEarlierDraftWasSentFirstLeavesOnlyThePassageAndIsNeverStagedOrSentAgain() {
+        for answer in [CompositeAnswer.refusalSeen, .answerLost] {
+            let phone = sendCompositeAfterTheEarlierDraftWasSent(answer: answer)
+            XCTAssertEqual(phone.state.text, passage, "\(answer)")
+            XCTAssertEqual(phone.editor, passage, "\(answer)")
+            XCTAssertNil(phone.state.pending)
+            XCTAssertNil(phone.state.conflict)
+            XCTAssertEqual(phone.shown.last, passage, "\(answer)")
+            if answer == .refusalSeen {
+                XCTAssertEqual(phone.shown, [draftAfter, passage], "The refused composite is never put back in the box")
+            }
+            XCTAssertEqual(phone.server.saves, 0, "\(answer)")
+        }
+    }
+
+    func testANewDraftTypedWhileACompositeWasRefusedStaysWithItsOwnerAndTheRemainingPassageIsOffered() throws {
+        for answer in [CompositeAnswer.refusalSeen, .answerLost, .rebuiltBeforeAnswer] {
+            let phone = sendCompositeAfterTheEarlierDraftWasSent(typing: [other], answer: answer)
+            XCTAssertEqual(phone.state.text, other, "\(answer)")
+            XCTAssertEqual(phone.state.conflict?.text, passage, "\(answer)")
+            XCTAssertEqual(phone.server.text, passage, "\(answer)")
+            let preview = try XCTUnwrap(phone.state.mergePreview, "\(answer)")
+            XCTAssertEqual(preview.text, other + "\n\n" + passage, "The passage once, after the owner's draft")
+            XCTAssertTrue(phone.merge(preview))
+            phone.settle()
+            XCTAssertEqual(phone.server.text, other + "\n\n" + passage, "\(answer)")
+            XCTAssertEqual(phone.server.appliedSaves, 1, "\(answer)")
+            XCTAssertEqual(phone.server.sent, [draftBefore], "\(answer)")
+        }
+    }
+
+    // MARK: The next draft has the same words as the one just sent, and the answer to the send is lost
+
+    private func sendAThenTypeTheSameWords(received: Bool, rebuild: Bool = false) -> Phone {
+        let server = DraftServer(text: draftBefore, revision: 3)
+        let phone = Phone(server)
+        let ticket = phone.press()
+        let revision = phone.revision(for: ticket)
+        phone.type(draftBefore)
+        XCTAssertEqual(server.send(ticket.text, namingDraft: revision), .stored)
+        if rebuild { phone.rebuild() } else { phone.finish(draftRevision: revision, received: received) }
+        phone.settle()
+        XCTAssertEqual(server.sent, [draftBefore], "The message went out once")
+        return phone
+    }
+
+    func testAFreshDraftWithTheSameWordsSurvivesALostAnswerThatClearedTheDraft() {
+        for (received, rebuild) in [(false, false), (false, true), (true, false)] {
+            let phone = sendAThenTypeTheSameWords(received: received, rebuild: rebuild)
+            let name = "answer seen: \(received), rebuilt: \(rebuild)"
+            XCTAssertEqual(phone.state.text, draftBefore, name)
+            XCTAssertEqual(phone.editor, draftBefore, name)
+            XCTAssertFalse(phone.shown.contains(""), "\(name): the box is never blanked")
+            XCTAssertEqual(phone.server.sent, [draftBefore], name)
+            if received {
+                XCTAssertNil(phone.state.conflict, name)
+                XCTAssertEqual(phone.server.text, draftBefore, "\(name): saved as the new draft")
+                XCTAssertEqual(phone.server.appliedSaves, 1, name)
+            } else {
+                // Nothing proves the sent draft was cleared by this phone's own send, so the cleared draft and the new
+                // words wait for a choice and nothing is saved over either.
+                XCTAssertEqual(phone.state.conflict?.text, "", name)
+                XCTAssertEqual(phone.server.text, "", name)
+                XCTAssertEqual(phone.server.appliedSaves, 0, name)
+                phone.resolve(useLocal: true)
+                phone.settle()
+                XCTAssertEqual(phone.server.text, draftBefore, "\(name): kept on request, saved once")
+                XCTAssertEqual(phone.server.appliedSaves, 1, name)
+                XCTAssertEqual(phone.server.sent, [draftBefore], "\(name): the sent words are never posted again")
+            }
+        }
+    }
+
+    func testOnlyWordsTheOwnerTypedAfterSendingAreKeptAsADraftOfTheirOwn() {
+        // A text the app puts back after a failed send is the request, not a new draft: it is never staged or saved.
+        let server = DraftServer(text: draftBefore, revision: 3)
+        let phone = Phone(server)
+        let ticket = phone.press()
+        let revision = phone.revision(for: ticket)
+        phone.restore(ticket.text)
+        phone.finish(draftRevision: revision, received: false)
+        XCTAssertNil(phone.state.pending)
+        phone.settle()
+        XCTAssertEqual(server.saves, 0)
+        XCTAssertEqual(server.text, draftBefore)
+
+        // The owner clearing the box on purpose still clears the draft, also after typing the same words first.
+        let cleared = DraftServer(text: draftBefore, revision: 3)
+        let clearing = Phone(cleared)
+        let second = clearing.press()
+        let secondRevision = clearing.revision(for: second)
+        clearing.type(draftBefore)
+        clearing.type("")
+        cleared.send(second.text, namingDraft: secondRevision)
+        clearing.finish(draftRevision: secondRevision, received: false)
+        clearing.settle()
+        XCTAssertEqual(clearing.state.text, "")
+        XCTAssertNil(clearing.state.conflict)
+        XCTAssertEqual(cleared.text, "")
+    }
+
+    func testAStateStoredBeforeTheseFieldsExistedStillLoadsAndKeepsItsMeaning() throws {
+        let stored = #"{"base":{"text":"saved","revision":3},"pending":"edited","awaitingClear":false}"#
+        var state = try JSONDecoder().decode(SharedChatDraftState.self, from: Data(stored.utf8))
+        XCTAssertEqual(state.text, "edited")
+        XCTAssertNil(state.awaitedRevision)
+        XCTAssertNil(state.composite)
+        state.observe(.init(text: "saved", revision: 3))
+        XCTAssertEqual(state.sentDraftEvidence, ChatSentDraftEvidence(revision: 3, savedText: "saved", passageBaseRevision: nil))
     }
 }

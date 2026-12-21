@@ -3523,6 +3523,13 @@ final class JarvisChatModel: ObservableObject {
     /// the owner whole (the failed request for a send, the composer for a steer) with a plain notice, and only the owner's
     /// own Send or Retry can send it, under a fresh revision. The shared draft is released at the refused revision, so
     /// that next send reads the server's current one instead of repeating this one.
+    ///
+    /// A refusal that names a newer current revision (`superseded_composite`) means the draft this was made from went out
+    /// first and the server stored nothing for the composite. It is never settled as sent: with this device's own
+    /// evidence that the composite was exactly that draft plus a passage, the earlier part is the message that was sent and
+    /// the passage stays in the shared draft, so nothing is kept. Without that evidence the whole text is kept apart, never
+    /// in the composer and never sent again by itself, for a send and a steer alike. The draft is read again from the
+    /// revision the server named, so a newer edit and the remaining passage are both met there.
     private func settleDraftAlreadySent(
         _ refusal: DraftAlreadySent,
         request: PendingDispatchedSubmission,
@@ -3548,10 +3555,24 @@ final class JarvisChatModel: ObservableObject {
             for: refusal,
             submittedText: request.text,
             submittedAttachmentIDs: request.uploadedAttachmentIDs,
+            carriesFrame: request.visualFrame != nil,
+            sentDraft: sharedDraft?.evidence(for: submission),
             history: page
         )
         guard releaseRegistration() else { return }
         switch outcome {
+        case .supersededComposite(let provenSplit):
+            // Never marked sent, never put back and never sent again: the earlier draft went out once and the server
+            // stored nothing for this composite. The shared draft is read again from the revision the server named,
+            // so the passage that remains and anything the owner typed meanwhile are met there as the usual choice.
+            if provenSplit {
+                actionError = nil
+                turnNotice = chatCopy(.draftSupersededSent)
+            } else {
+                dismissTurnNotice()
+                keepUnprovenRequest(request, notice: .draftSupersededApart)
+            }
+            sharedDraft?.finish(submission, acceptedRevision: acceptedRevision, supersededBy: refusal.currentRevision)
         case .alreadySent(let messageID):
             for attachment in request.attachments { uploadedAttachmentIDs[attachment.id] = nil }
             sharedDraft?.finish(submission, acceptedRevision: acceptedRevision)

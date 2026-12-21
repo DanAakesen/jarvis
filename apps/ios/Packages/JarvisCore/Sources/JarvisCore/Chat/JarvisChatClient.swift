@@ -634,14 +634,27 @@ public final class JarvisChatClient: Sendable {
 
     /// Decodes a `draft_already_sent` refusal for the exact revision this request carried. Anything else, including a
     /// refusal for another revision or session or one sent without a revision, is not recognised and returns nil.
+    ///
+    /// A refusal tagged `superseded_composite` is the one shape whose sent revision lies below the refused one. It is
+    /// recognised only with a newer current revision and without a stored message or turn, because nothing was stored.
+    /// The message it may name for the older send is never read. Any other `reason` keeps the plain rules.
     static func draftRefusal(from data: Data, sessionId: String, requestedRevision: Int?) -> DraftAlreadySent? {
         guard let requestedRevision, data.count <= 16 * 1024,
               let body = try? JSONDecoder().decode(DraftAlreadySentBody.self, from: data),
               body.code == "draft_already_sent",
-              let revision = body.draftRevision, revision == requestedRevision,
-              let sent = body.sentRevision, (1...2_147_483_646).contains(sent), revision >= 1, revision <= sent
+              let revision = body.draftRevision, revision == requestedRevision, revision >= 1,
+              let sent = body.sentRevision, (1...2_147_483_646).contains(sent)
         else { return nil }
         if let echoed = body.sessionId, echoed != sessionId { return nil }
+        if sent < revision {
+            guard body.reason == "superseded_composite",
+                  let current = body.currentRevision, current > revision, current <= 2_147_483_647,
+                  body.messageId == nil, body.turnId == nil
+            else { return nil }
+            return DraftAlreadySent(
+                draftRevision: revision, sentRevision: sent, sessionId: sessionId, currentRevision: current
+            )
+        }
         var messageId: String?
         if let value = body.messageId {
             // The server names the stored message only for the revision it sent.
@@ -737,6 +750,8 @@ private struct DraftAlreadySentBody: Decodable {
     let messageId: String?
     let sessionId: String?
     let turnId: String?
+    let reason: String?
+    let currentRevision: Int?
 }
 
 private struct SteerTurnRequest: Encodable {

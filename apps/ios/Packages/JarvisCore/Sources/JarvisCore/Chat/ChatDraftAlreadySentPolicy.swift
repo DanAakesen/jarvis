@@ -36,6 +36,27 @@ public enum ChatDraftAlreadySentOutcome: Equatable, Sendable {
     case alreadySent(messageID: String)
     /// Nothing was stored for this request. The text goes back to the owner, who decides whether to send it again.
     case keepForOwner(ChatDraftKeepReason)
+    /// The server refused a composite: the draft it was made from was sent first, so the earlier message went out once and
+    /// only the passage added to it is still unsent. Nothing was stored for this request and it is never sent as it stands.
+    /// With `provenSplit` this device saw that exact composite and its handoff mark, the refusal names the draft the mark
+    /// names, and this request was that composite word for word with no files, so the earlier message is the sent part
+    /// and the passage stays in the shared draft: nothing is kept. Without it nothing proves what this text holds, so it
+    /// is kept whole and apart for the owner. Either way it is never settled as sent, and the draft is read again.
+    case supersededComposite(provenSplit: Bool)
+}
+
+/// What the owner's device knew about the draft revision it sent, taken when that send began.
+public struct ChatSentDraftEvidence: Equatable, Sendable {
+    public let revision: Int
+    public let savedText: String
+    /// The draft revision the backend's handoff mark said this revision was made from, when this device read the mark.
+    public let passageBaseRevision: Int?
+
+    public init(revision: Int, savedText: String, passageBaseRevision: Int?) {
+        self.revision = revision
+        self.savedText = savedText
+        self.passageBaseRevision = passageBaseRevision
+    }
 }
 
 /// Decides what a `draft_already_sent` refusal means for the text just submitted. The refusal only proves that the
@@ -47,8 +68,19 @@ public enum ChatDraftAlreadySentPolicy {
         for refusal: DraftAlreadySent,
         submittedText: String,
         submittedAttachmentIDs: [String] = [],
+        carriesFrame: Bool = false,
+        sentDraft: ChatSentDraftEvidence? = nil,
         history: ChatHistoryPage?
     ) -> ChatDraftAlreadySentOutcome {
+        if refusal.isSupersededComposite {
+            let trimmed = { (text: String) in text.trimmingCharacters(in: .whitespacesAndNewlines) }
+            let proven = submittedAttachmentIDs.isEmpty && !carriesFrame
+                && refusal.draftRevision == refusal.sentRevision + 1
+                && sentDraft?.revision == refusal.draftRevision
+                && sentDraft?.passageBaseRevision == refusal.sentRevision
+                && sentDraft.map { trimmed($0.savedText) == trimmed(submittedText) } == true
+            return .supersededComposite(provenSplit: proven)
+        }
         guard let messageID = refusal.messageId else { return .keepForOwner(.newerSentElsewhere) }
         guard let stored = history?.messages.first(where: {
             $0.id == messageID && $0.role == .dan && $0.channel == .chat &&

@@ -9,6 +9,9 @@ public struct ComposerDraft: Equatable, Sendable {
     /// Counts every change to the text inside this input session, whoever made it, so a later reader can tell that the
     /// draft is exactly as it was left without comparing words. A write that changes nothing does not count.
     public private(set) var editCount = 0
+    /// True when the text now in the box was last changed by what the owner typed or dictated, and false for a text the
+    /// app put back or swapped in. A later reader can tell fresh words from a restored send even when both read the same.
+    public private(set) var lastEditByOwner = false
 
     public init(text: String = "") { self.text = text }
 
@@ -19,12 +22,12 @@ public struct ComposerDraft: Equatable, Sendable {
         var appended = text
         if let last = appended.last, !last.isWhitespace { appended.append(" ") }
         appended.append(transcript)
-        set(appended)
+        set(appended, byOwner: true)
     }
 
     public mutating func edit(_ text: String, revision: UUID) {
         guard revision == self.revision else { return }
-        set(text)
+        set(text, byOwner: true)
     }
 
     public mutating func consume() -> String {
@@ -32,6 +35,7 @@ public struct ComposerDraft: Equatable, Sendable {
         revision = UUID()
         text = ""
         editCount = 0
+        lastEditByOwner = false
         return submitted
     }
 
@@ -43,10 +47,11 @@ public struct ComposerDraft: Equatable, Sendable {
         return true
     }
 
-    private mutating func set(_ newText: String) {
+    private mutating func set(_ newText: String, byOwner: Bool = false) {
         guard newText != text else { return }
         text = newText
         editCount += 1
+        lastEditByOwner = byOwner
     }
 }
 

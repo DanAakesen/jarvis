@@ -105,6 +105,8 @@
 "chat.draftEditedAfterSentApart" = "The draft was already sent, so this edit was not. It waits apart from your newer draft, which is unchanged. Check Chat before sending it again.";
 "chat.draftNewerSent" = "A newer version of this draft was already sent. Your text is back in the box. Check Chat before sending it again.";
 "chat.draftNewerSentApart" = "A newer version of this draft was already sent. This older text waits apart from your newer draft, which is unchanged. Check Chat before sending it again.";
+"chat.draftSupersededSent" = "The first part of this message was already sent once, so it was not sent again. What came after it is still in your draft.";
+"chat.draftSupersededApart" = "The first part of this message was already sent once, so this whole text was not sent again. It waits apart from your draft. Check Chat before sending it again.";
 "chat.draftSentUnconfirmed" = "This draft was already sent, but Chat could not show it yet. Your text is back in the box. Check Chat before sending it again.";
 "chat.draftSentUnconfirmedApart" = "This draft was already sent, but Chat could not show it yet. The text waits apart from your newer draft, which is unchanged. Check Chat before sending it again.";
 "chat.submissionUnproven" = "Chat could not confirm which message this was, so nothing was sent again. Your text is back in the box. Check Chat before sending it again.";

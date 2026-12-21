@@ -196,6 +196,8 @@ public enum JarvisChatLocalizationKey: String, CaseIterable, Sendable {
     case draftEditedAfterSentApart = "chat.draftEditedAfterSentApart"
     case draftNewerSent = "chat.draftNewerSent"
     case draftNewerSentApart = "chat.draftNewerSentApart"
+    case draftSupersededSent = "chat.draftSupersededSent"
+    case draftSupersededApart = "chat.draftSupersededApart"
     case draftSentUnconfirmed = "chat.draftSentUnconfirmed"
     case draftSentUnconfirmedApart = "chat.draftSentUnconfirmedApart"
     case submissionUnproven = "chat.submissionUnproven"

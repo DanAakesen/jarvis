@@ -427,19 +427,32 @@ public struct ChatAttachmentUpload: Sendable {
 /// stored for the refused request. `messageId` is present only when the refused revision is the one that was sent, so it
 /// names the stored message; a revision older than `sentRevision` has no message of its own. `turnId` is present only
 /// when that message started a turn that can still be followed (a steer has none).
+///
+/// `currentRevision` is present only on a refused composite (`reason: superseded_composite`): a draft revision made by
+/// adding a passage to the draft before it, refused because that earlier draft was sent first. Its `sentRevision` is the
+/// earlier draft, strictly below `draftRevision`, and `currentRevision` is the draft the server holds now, newer than
+/// the refused one. It carries no `messageId` or `turnId` because nothing was stored for it. The message the server
+/// names for an older revision (`sentMessageId`) is the newest one sent, not this revision's words, so it is not read.
 public struct DraftAlreadySent: Equatable, Sendable {
     public let draftRevision: Int
     public let sentRevision: Int
     public let messageId: String?
     public let sessionId: String?
     public let turnId: String?
+    public let currentRevision: Int?
 
-    public init(draftRevision: Int, sentRevision: Int, messageId: String? = nil, sessionId: String? = nil, turnId: String? = nil) {
+    public var isSupersededComposite: Bool { currentRevision != nil }
+
+    public init(
+        draftRevision: Int, sentRevision: Int, messageId: String? = nil, sessionId: String? = nil, turnId: String? = nil,
+        currentRevision: Int? = nil
+    ) {
         self.draftRevision = draftRevision
         self.sentRevision = sentRevision
         self.messageId = messageId
         self.sessionId = sessionId
         self.turnId = turnId
+        self.currentRevision = currentRevision
     }
 }
 

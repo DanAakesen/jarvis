@@ -29,12 +29,26 @@ public struct SharedChatDraftState: Codable, Equatable, Sendable {
     public private(set) var pending: String?
     public private(set) var conflict: SharedChatDraftSnapshot?
     public private(set) var awaitingClear = false
+    /// The newest draft revision the server vouched for in a refusal. Until a read reaches it, nothing older is believed,
+    /// because the draft this device holds was refused and a lagging replica could still serve it.
+    public private(set) var awaitedRevision: Int?
+    /// The one revision this device last read with a handoff mark, and the revision that mark says it was made from.
+    /// Only the two numbers are kept, never the mark or the passage, and only so that a refusal of that revision can be
+    /// read against what this device saw (see `sentDraftEvidence`).
+    public private(set) var composite: SharedChatDraftComposite?
     public var text: String { pending ?? (awaitingClear ? "" : base.text) }
 
     public init() {}
 
-    public mutating func edit(_ text: String) {
-        pending = text == base.text && conflict == nil && !awaitingClear ? nil : text
+    /// `typedDuringSend` is true only for words the owner typed or dictated after pressing Send. Their request has left
+    /// the draft, so a draft of the very same words is still a newer edit of its own: it is kept even when it equals the
+    /// saved text, or a lost answer that clears the draft would take it with the sent one. A restored or replaced text
+    /// is not that identity and follows the ordinary rule, except that an edit already kept for exactly these words
+    /// stays kept when the box is read again (a rebuilt screen hands back what it holds).
+    public mutating func edit(_ text: String, typedDuringSend: Bool = false) {
+        let continuesBase = text == base.text && conflict == nil && !awaitingClear
+        let keepsEdit = !Self.isBlank(text) && (typedDuringSend || pending == text)
+        pending = continuesBase && !keepsEdit ? nil : text
     }
 
     /// A different remote draft is never joined into an unsent local edit on its own. The draft carries only text and a
@@ -49,8 +63,11 @@ public struct SharedChatDraftState: Codable, Equatable, Sendable {
     /// passage (see `holds`): words the owner pasted say nothing about this stop, so they are never taken as proof that it
     /// was joined, and both versions stay.
     public mutating func observe(_ remote: SharedChatDraftSnapshot) {
-        // A read older than the base, or older than the draft an open choice already holds, arrived out of order.
-        guard remote.revision >= max(base.revision, conflict?.revision ?? 0) else { return }
+        // A read older than the base, older than the draft an open choice already holds, or older than the revision a
+        // refusal vouched for arrived out of order.
+        guard remote.revision >= max(base.revision, conflict?.revision ?? 0, awaitedRevision ?? 0) else { return }
+        awaitedRevision = nil
+        noteComposite(remote)
         if let passage = passageBehindSentDraft(in: remote) {
             continueAfterSentDraft(remote, passage: passage)
             return
@@ -195,9 +212,18 @@ public struct SharedChatDraftState: Codable, Equatable, Sendable {
     public mutating func acknowledgeWrite(_ remote: SharedChatDraftSnapshot, submitted: String) {
         // A result older than what this device already read never moves the base back.
         guard remote.revision >= base.revision else { return }
+        noteComposite(remote)
         base = remote.plain
         if pending == submitted { pending = nil }
         conflict = nil
+    }
+
+    private mutating func noteComposite(_ remote: SharedChatDraftSnapshot) {
+        if let mark = remote.handoff, mark.baseRevision >= 0, remote.revision == mark.baseRevision &+ 1 {
+            composite = SharedChatDraftComposite(revision: remote.revision, baseRevision: mark.baseRevision)
+        } else if composite?.revision != remote.revision {
+            composite = nil
+        }
     }
 
     public mutating func resolveConflict(useLocal: Bool) {
@@ -225,6 +251,37 @@ public struct SharedChatDraftState: Codable, Equatable, Sendable {
         // Acceptance alone does not say whether another client won the draft CAS.
         // Confirm the new base before publishing anything typed during the send.
         awaitingClear = true
+    }
+
+    /// The server refused the draft this device sent, a composite whose earlier draft had been sent first, and stored
+    /// nothing for it. The refused text is never the draft again and is never marked sent: what the server holds now
+    /// (the passage that remains, at `currentRevision` or later) is read before anything is believed, and a newer edit
+    /// the owner typed meanwhile stays with the owner and meets that read as the usual choice between two drafts. A
+    /// refusal that arrives after the draft moved on, or while a choice is open, changes nothing.
+    public mutating func supersededSubmission(revision: Int, currentRevision: Int) {
+        guard base.revision == revision, conflict == nil, currentRevision > revision else { return }
+        awaitingClear = true
+        awaitedRevision = max(awaitedRevision ?? 0, currentRevision)
+    }
+
+    /// What this device knows about the draft revision it would send now, kept beside the send so a refusal of that
+    /// revision can be read against it later, after the state has moved on.
+    public var sentDraftEvidence: ChatSentDraftEvidence {
+        ChatSentDraftEvidence(
+            revision: base.revision,
+            savedText: base.text,
+            passageBaseRevision: composite.flatMap { $0.revision == base.revision ? $0.baseRevision : nil }
+        )
+    }
+}
+
+/// A draft revision the backend made by adding a stopped passage to an earlier one, as this device read it.
+public struct SharedChatDraftComposite: Codable, Equatable, Sendable {
+    public let revision: Int
+    public let baseRevision: Int
+    public init(revision: Int, baseRevision: Int) {
+        self.revision = revision
+        self.baseRevision = baseRevision
     }
 }
 

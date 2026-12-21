@@ -17,6 +17,25 @@ final class ChatDraftAlreadySentTests: XCTestCase {
         return HTTPResponse(statusCode: 409, body: (try? JSONSerialization.data(withJSONObject: body)) ?? Data())
     }
 
+    /// The backend's refusal of a composite whose earlier draft was sent first: `sentRevision` is below the refused
+    /// revision and `currentRevision` above it. It may also name the message of the older send (`sentMessageId`).
+    private func supersededRefusal(
+        _ revision: Int, sent: Int, current: Int?, reason: String? = "superseded_composite", sessionId: String? = "12",
+        messageId: String? = nil, turnId: String? = nil, sentMessageId: String? = "77"
+    ) -> HTTPResponse {
+        var body: [String: Any] = [
+            "error": "Already sent.", "code": "draft_already_sent", "draftRevision": revision, "sentRevision": sent,
+        ]
+        body["reason"] = reason
+        body["currentRevision"] = current
+        body["sessionId"] = sessionId
+        body["messageId"] = messageId
+        body["turnId"] = turnId
+        body["sentMessageId"] = sentMessageId
+        body["sentSessionId"] = sessionId
+        return HTTPResponse(statusCode: 409, body: (try? JSONSerialization.data(withJSONObject: body)) ?? Data())
+    }
+
     private func requestedRevision(_ transport: AnswerTransport) async throws -> Int? {
         let recorded = await transport.requests()
         let request = try XCTUnwrap(recorded.first)
@@ -74,6 +93,128 @@ final class ChatDraftAlreadySentTests: XCTestCase {
                 .draftAlreadySent(DraftAlreadySent(draftRevision: 2, sentRevision: 5, sessionId: "12"))
             )
         }
+    }
+
+    func testASupersededCompositeIsTypedOnBothRoutesAndNeverReadAsSentOrBusy() async throws {
+        // Revision 5 was made by adding a passage to revision 4, and revision 4 was sent first. The server stored
+        // nothing for 5 and now holds 6. The message it names for the older send is never read.
+        let expected = DraftAlreadySent(draftRevision: 5, sentRevision: 4, sessionId: "12", currentRevision: 6)
+        XCTAssertTrue(expected.isSupersededComposite)
+        XCTAssertNil(expected.messageId)
+
+        let sendTransport = AnswerTransport([supersededRefusal(5, sent: 4, current: 6)])
+        do {
+            _ = try await chat(sendTransport).sendTurn(sessionId: "12", text: "A and P", draftRevision: 5)
+            XCTFail("A superseded composite must not open a turn")
+        } catch {
+            XCTAssertEqual(error as? JarvisChatClientError, .draftAlreadySent(expected))
+        }
+        let sendCount = await sendTransport.requests().count
+        XCTAssertEqual(sendCount, 1, "A refusal is never replayed")
+
+        let steerTransport = AnswerTransport([supersededRefusal(5, sent: 4, current: 6)])
+        do {
+            _ = try await chat(steerTransport).steerTurn(sessionId: "12", text: "A and P", turnId: "60", draftRevision: 5)
+            XCTFail("A superseded composite must not steer")
+        } catch {
+            XCTAssertEqual(error as? JarvisChatClientError, .draftAlreadySent(expected))
+        }
+        let steerCount = await steerTransport.requests().count
+        XCTAssertEqual(steerCount, 1, "A refusal is never replayed")
+    }
+
+    func testASupersededRefusalThatDoesNotFitItsOwnShapeKeepsTheOldMeaningOfTheConflict() async throws {
+        let notSuperseded: [HTTPResponse] = [
+            supersededRefusal(5, sent: 4, current: 6, reason: nil),
+            supersededRefusal(5, sent: 4, current: 6, reason: "something_else"),
+            supersededRefusal(5, sent: 4, current: nil),
+            supersededRefusal(5, sent: 4, current: 5),
+            supersededRefusal(5, sent: 4, current: 4),
+            supersededRefusal(5, sent: 4, current: 6, messageId: "88"),
+            supersededRefusal(5, sent: 4, current: 6, turnId: "88"),
+            supersededRefusal(5, sent: 4, current: 2_147_483_648),
+            supersededRefusal(5, sent: 4, current: 6, sessionId: "99"),
+            // A refusal for another revision than the one this request carried is never recognised.
+            supersededRefusal(6, sent: 4, current: 7),
+        ]
+        for answer in notSuperseded {
+            let transport = AnswerTransport([answer])
+            do {
+                _ = try await chat(transport).sendTurn(sessionId: "12", text: "A and P", draftRevision: 5)
+                XCTFail("A 409 must not open a turn")
+            } catch {
+                XCTAssertEqual(error as? JarvisClientError, .httpStatus(409), String(decoding: answer.body, as: UTF8.self))
+            }
+        }
+
+        // The tag only counts below the refused revision: a plain refusal that carries a stray reason stays plain.
+        let stray = try await replayRefusal(
+            #"{"code":"draft_already_sent","draftRevision":5,"sentRevision":5,"messageId":"88","sessionId":"7","reason":"superseded_composite","currentRevision":6}"#,
+            steer: false, revision: 5
+        )
+        XCTAssertFalse(stray.isSupersededComposite)
+        XCTAssertEqual(stray.messageId, "88")
+    }
+
+    func testAnOlderRefusalNamingASentMessageIsNeverSettledByThatMessage() async throws {
+        // `sentMessageId` on an older revision names the newest sent message, not this revision's words. Even when that
+        // message reads exactly like the submitted text, nothing proves it was this request, so it stays with the owner.
+        let older = try await replayRefusal(
+            #"{"code":"draft_already_sent","draftRevision":2,"sentRevision":5,"sessionId":"7","sentMessageId":"88","sentSessionId":"7"}"#,
+            steer: false, revision: 2
+        )
+        XCTAssertFalse(older.isSupersededComposite)
+        XCTAssertNil(older.messageId)
+        XCTAssertEqual(
+            ChatDraftAlreadySentPolicy.outcome(
+                for: older, submittedText: "Ready", history: try storedMessage("88", text: "Ready", sessionID: "7")
+            ),
+            .keepForOwner(.newerSentElsewhere)
+        )
+    }
+
+    func testASupersededCompositeIsSplitOnlyWhenThisDeviceSawExactlyThatCompositeAndNothingElseWasInIt() throws {
+        let refused = DraftAlreadySent(draftRevision: 5, sentRevision: 4, sessionId: "12", currentRevision: 6)
+        let saw = ChatSentDraftEvidence(revision: 5, savedText: "A\n\nP", passageBaseRevision: 4)
+        func outcome(
+            _ text: String = "A\n\nP", attachments: [String] = [], frame: Bool = false, evidence: ChatSentDraftEvidence?,
+            refusal: DraftAlreadySent? = nil
+        ) -> ChatDraftAlreadySentOutcome {
+            ChatDraftAlreadySentPolicy.outcome(
+                for: refusal ?? refused, submittedText: text, submittedAttachmentIDs: attachments, carriesFrame: frame,
+                sentDraft: evidence, history: nil
+            )
+        }
+
+        XCTAssertEqual(outcome(evidence: saw), .supersededComposite(provenSplit: true))
+        XCTAssertEqual(outcome("  A\n\nP\n", evidence: saw), .supersededComposite(provenSplit: true))
+
+        // Every missing or mismatching piece of evidence keeps the whole text apart. Nothing is ever settled as sent.
+        let unproven = ChatDraftAlreadySentOutcome.supersededComposite(provenSplit: false)
+        XCTAssertEqual(outcome(evidence: nil), unproven, "A device that never read the mark proves nothing")
+        XCTAssertEqual(outcome(evidence: .init(revision: 5, savedText: "A\n\nP", passageBaseRevision: nil)), unproven)
+        XCTAssertEqual(outcome(evidence: .init(revision: 5, savedText: "A\n\nP", passageBaseRevision: 3)), unproven)
+        XCTAssertEqual(outcome(evidence: .init(revision: 4, savedText: "A\n\nP", passageBaseRevision: 4)), unproven)
+        XCTAssertEqual(outcome("A\n\nP and more", evidence: saw), unproven, "Words the device did not save are its own")
+        XCTAssertEqual(outcome(attachments: ["5"], evidence: saw), unproven)
+        XCTAssertEqual(outcome(frame: true, evidence: saw), unproven)
+        let sentFirstElsewhere = DraftAlreadySent(draftRevision: 5, sentRevision: 3, sessionId: "12", currentRevision: 6)
+        XCTAssertEqual(outcome(evidence: saw, refusal: sentFirstElsewhere), unproven, "The mark must name the revision sent first")
+    }
+
+    func testSupersededCompositeCopyIsPlainAndSaysWhereTheTextWent() {
+        let plain = #"\b(409|revision|server|HTTP|API)\b"#
+        let sent = JarvisChatLocalization.string(.draftSupersededSent, language: .en)
+        let apart = JarvisChatLocalization.string(.draftSupersededApart, language: .en)
+        XCTAssertNotEqual(sent, JarvisChatLocalizationKey.draftSupersededSent.rawValue)
+        XCTAssertNotEqual(apart, JarvisChatLocalizationKey.draftSupersededApart.rawValue)
+        for text in [sent, apart] {
+            XCTAssertNil(text.range(of: plain, options: [.regularExpression, .caseInsensitive]), text)
+            XCTAssertNil(text.range(of: "back in the", options: .caseInsensitive), "It never goes back into the box")
+        }
+        XCTAssertNil(sent.range(of: "apart", options: .caseInsensitive))
+        XCTAssertNotNil(apart.range(of: "apart", options: .caseInsensitive))
+        XCTAssertNotNil(apart.range(of: "Check Chat", options: .caseInsensitive))
     }
 
     func testEveryOtherConflictKeepsItsOldMeaning() async throws {
