@@ -1,7 +1,10 @@
 import { createHash } from 'node:crypto';
+import { defaultSettings, readSettings } from '../core/settings.js';
 import type { BackendModule } from '../modules.js';
 import { createLiveEntryModule, LIVE_ENTRY_MODULE_ID, type LiveEntryBindContext, type LiveEntryBindings } from './live-entry.js';
 import { createLiveFoundryTrialPorts, type LiveFoundryTrialPorts } from './live-foundry-trial.js';
+import { createLiveShareDiagnostics } from './live-share-diagnostics.js';
+import { createLiveSharedView, LIVE_SHARED_VIEW_TOOLS } from './live-shared-view.js';
 import { createLiveSpokenWords } from './live-spoken-words.js';
 import { createLiveTrialSessionConfig, type LiveTrialFunctionTool } from './live-trial-config.js';
 import { lookupEnd, type LiveBounds, type LiveClock } from './live-webrtc.js';
@@ -28,9 +31,11 @@ import { createWindowsVoiceControlTiming } from './windows-control-timing.js';
  *  - A correction of a running Live lookup: Live joins are off, so none reaches `PiVoiceTurns.correct`, and the Live turn carries no
  *    Live grant identity (`PiVoiceTurn.live`) either. A correction that is ever wired must compute its origin with the executor's own
  *    `voiceTurnOrigin` plus that identity, never a second rule; until then Dan's words are kept for him.
- *  - `control_windows` and `navigate_jarvis_ui`: the session offers `ask_jarvis` only, as `buildRealtimeTools({})` does without its
+ *  - `control_windows` and `navigate_jarvis_ui`: the session offers `ask_jarvis` and the two shared-view tools (`live-shared-view.ts`:
+ *    `watch_for_change`, `report_observation`), as `buildRealtimeTools({})` does without its
  *    Windows and navigation flags. The Live wire has no frame that carries a UI-navigation session, a screen capture or iPhone
- *    vision to the backend (the camera and screen share is WebRTC video that goes to the model only), so those inputs are no-ops
+ *    vision to the backend (the camera and screen share is WebRTC video sent to Foundry, which the documented contract describes
+ *    only as audio input, so what the model perceives is unproven), so those inputs are no-ops
  *    here, and so is the Home briefing (it needs `homeBriefingRef` and an instruction change). The iPhone's origin needs no frame: the
  *    executor derives it on the server (`phoneVoiceOrigin`).
  *  - A Windows origin on a TYPED request, and a Mail selection on any request: a typed lookup has no `delegationId`, so the Windows app
@@ -41,6 +46,14 @@ import { createWindowsVoiceControlTiming } from './windows-control-timing.js';
  * (`LiveEntryBindContext.windowsOrigin`), re-read per request so a revoked shared-tab grant is gone. A call whose offer named none gets
  * none, so the executor marks it `windowsScopeUnbound` (the calendar and the rest of the ask answer as on any call; a request to act
  * on a Windows tab or screen does not).
+ *
+ * What Dan shares (`live-shared-view.ts`): the two side tools run on the Live host, not in the Voice executor. `report_observation`
+ * works with no earlier registration; `watch_for_change` records Dan's own verified words once. Both end with the call and with each
+ * share change, and the Instructions text (`voice.sharedViewInstruction`) is read per offer. It goes to BOTH places the contract has for
+ * text, `session.instructions` (the Live voice model) and `delegation.responses.instructions` (the backend model); the tools go only
+ * to `delegation.responses.tools`, so only a delegation can call them. `live-share-diagnostics.ts` logs, as counts and fixed words,
+ * whether the share began, whether the model delegated with nothing from Dan, which tool it called, what the tool answered and
+ * whether the model spoke after; never a word.
  *
  * What IS shared with the Realtime relay (`voice-context.ts`): the owner's proactive context (read per PI turn, bounded, and absent
  * when unreadable) and the earlier-turn context (Dan's verified words and PI's own successful answers; never the model's speech,
@@ -229,13 +242,27 @@ function bindLiveWork(app: LiveTrialApp, context: LiveEntryBindContext): LiveEnt
     pending.catch(() => { if (spoken.get(delegationId) === pending) spoken.delete(delegationId); });
     return pending;
   };
+  // What Dan shares: the model's own observations and any "when X, do Y" he asked for, on one lifecycle with the call. The grant ending
+  // ends every watch, and nothing more is accepted.
+  const sharedView = createLiveSharedView({
+    request,
+    origin: () => context.windowsOrigin?.(),
+    sharing: context.sharing,
+  });
+  context.signal.addEventListener('abort', () => { sharedView.end(); }, { once: true });
+  if (context.signal.aborted) sharedView.end();
+  // What the call showed of it, as counts and fixed words only (`live-share-diagnostics.ts`); it observes and decides nothing.
+  const diagnostics = createLiveShareDiagnostics({ log: app.log, now: () => performance.now(), sharing: context.sharing });
   return {
     executor,
+    sideTools: epoch => sharedView.sideTools(epoch).map(tool => diagnostics.tool(tool, epoch)),
+    // The share record the tools judge by is updated first, so nothing logged can delay a stop or a switch.
+    onLifecycle: event => { sharedView.lifecycle(event); diagnostics.lifecycle(event); },
     // Only a dispatched lookup reaches this, with its own identity. The PI turn is keyed as the executor keys it.
     stopRunningWork: (identity: VoiceToolIdentity, tool: string) => {
       if (tool === VOICE_TOOL_ASK_JARVIS) piTurns.cancel(identity.delegationId ?? identity.callId);
     },
-    observeProvider: event => { transcript.observe(event); },
+    observeProvider: event => { transcript.observe(event); diagnostics.provider(event); },
     resolveOwnerWords: async call => {
       const { delegationId } = call.identity;
       const stored = spoken.get(delegationId);
@@ -272,14 +299,29 @@ export function createLiveTrialModule(options: LiveTrialModuleOptions): BackendM
         return;
       }
       const instructions = buildRealtimeInstructions({ language: 'en' });
+      const tools = [...(buildRealtimeTools({}) as unknown as readonly LiveTrialFunctionTool[]), ...LIVE_SHARED_VIEW_TOOLS];
+      const configFor = (text: string) => createLiveTrialSessionConfig({
+        liveDeployment: options.trial.deployment,
+        instructions: text,
+        backend: { deployment: options.trial.backendDeployment, instructions: text, tools },
+      });
+      // Built once here as well, so a wrong deployment name or tool still fails at start-up, as it did before the body was read per call.
+      configFor(instructions);
+      // One session body per call, read when Dan's offer arrives, so an edit to his shared-view Instructions applies to the next call. A blank
+      // one (he removed it) drops only the text: the two tools stay, because a share can still be reported on and a watch still registered.
+      const sessionBody = async () => {
+        let shared: string = defaultSettings.voice.sharedViewInstruction;
+        if (app.settingsStore) {
+          try { shared = (await readSettings(app.settingsStore)).voice.sharedViewInstruction; } catch {
+            app.log.warn({ failure: 'shared_view_instruction_unreadable' }, 'voice.live_entry.failed');
+          }
+        }
+        return configFor(shared.trim().length > 0 ? `${instructions}\n\n${shared.trim()}` : instructions)();
+      };
       const entry = createLiveEntryModule({
         enabled: true,
         ports: options.ports,
-        sessionConfig: createLiveTrialSessionConfig({
-          liveDeployment: options.trial.deployment,
-          instructions,
-          backend: { deployment: options.trial.backendDeployment, instructions, tools: buildRealtimeTools({}) as unknown as readonly LiveTrialFunctionTool[] },
-        }),
+        sessionConfig: sessionBody,
         ...(options.clock ? { clock: options.clock } : {}),
         ...(options.bounds ? { bounds: options.bounds } : {}),
         bind: context => bindLiveWork(app, context),

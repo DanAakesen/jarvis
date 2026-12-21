@@ -128,7 +128,8 @@ const ownerSessionEvents = new Set([
 
 // The experimental, opt-in Live trial host entry: a call opened, an offer answered, a call ended, the Foundry sideband dropping or
 // recovering, an epoch ending, Foundry's cumulative usage and its `session.closed`, a Foundry session the broker reported as orphaned
-// and how each attempt and its close ended, how a typed press and its answer were saved, and what a device stop receipt came to.
+// and how each attempt and its close ended, how a typed press and its answer were saved, what a device stop receipt came to, and the
+// stages of what Dan shares (shared, delegated, called, answered, spoken) as counts and fixed words.
 const liveEntryEvents = new Set([
   'voice.live_entry.opened', 'voice.live_entry.offer', 'voice.live_entry.ended', 'voice.live_entry.failed',
   'voice.live_entry.orphan_reported', 'voice.live_entry.orphan_attempt', 'voice.live_entry.orphan_closed',
@@ -139,7 +140,7 @@ const liveEntryEvents = new Set([
   'voice.live_entry.typed_refused', 'voice.live_entry.typed_answer', 'voice.live_entry.device_stop',
   'voice.live_entry.typed_undispatched', 'voice.live_entry.typed_undispatched_failed', 'voice.live_entry.typed_stop',
   'voice.live_entry.typed_handoff', 'voice.live_entry.typed_speech', 'voice.live_entry.proactive_context_unavailable',
-  'voice.live_entry.windows_context', 'voice.live_entry.answer_stored',
+  'voice.live_entry.windows_context', 'voice.live_entry.answer_stored', 'voice.live_entry.shared_view',
 ]);
 
 const events = new Set([
@@ -451,6 +452,35 @@ function safeFields(input: Record<string, unknown>, historical = false): Record<
     if (['open', 'inspect', 'act'].includes(String(input.kind))) fields.kind = input.kind;
     if (typeof input.outcome === 'string' && windowsBrowserOutcomes.has(input.outcome)) fields.outcome = input.outcome;
     if (Number.isSafeInteger(input.ms) && Number(input.ms) >= 0 && Number(input.ms) <= 600_000) fields.ms = input.ms;
+    return fields;
+  }
+  // What a Live call showed of Dan's share (`live-share-diagnostics.ts`): a fixed stage, the epoch and our own words and counts. Never a
+  // word Dan or the model said, an observation, a watch, a delegation or call id, or a session.
+  if (input.msg === 'voice.live_entry.shared_view') {
+    const fields: Record<string, unknown> = {};
+    const pick = (key: string, allowed: readonly string[]) => {
+      const value = input[key];
+      if (typeof value === 'string' && allowed.includes(value)) fields[key] = value;
+    };
+    const tools = ['ask_jarvis', 'watch_for_change', 'report_observation', 'other'];
+    pick('stage', ['share', 'delegation', 'call', 'result', 'spoke']);
+    pick('source', ['camera', 'screen']);
+    pick('state', ['started', 'stopped', 'revoked']);
+    pick('target', ['client', 'responses']);
+    pick('sharing', ['none', 'camera', 'screen', 'both']);
+    pick('tool', tools);
+    pick('after', tools);
+    pick('then', ['stop_scroll', 'respond']);
+    for (const key of ['status', 'reason'] as const) {
+      const value = input[key];
+      if (typeof value === 'string' && /^[a-z][a-z0-9_]{0,39}$/u.test(value)) fields[key] = value;
+    }
+    if (typeof input.watch === 'boolean') fields.watch = input.watch;
+    if (Number.isSafeInteger(input.epoch) && Number(input.epoch) >= 1 && Number(input.epoch) <= 1_000) fields.epoch = input.epoch;
+    for (const key of ['inputFragments', 'sinceInputMs', 'ms'] as const) {
+      const value = input[key];
+      if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 && value <= 86_400_000) fields[key] = value;
+    }
     return fields;
   }
   // One Live trial entry step: our own fixed words, the scope, the epoch and an error class. Never a session, grant, device, offer or endpoint.

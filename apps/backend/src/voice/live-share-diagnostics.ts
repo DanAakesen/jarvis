@@ -1,0 +1,132 @@
+import { readLiveDelegationEvent, type LiveSideTool } from './live-delegation.js';
+import { LIVE_TOOL_REPORT_OBSERVATION, LIVE_TOOL_WATCH_FOR_CHANGE } from './live-shared-view.js';
+import type { LiveLifecycleEvent, LiveShareSource } from './live-webrtc.js';
+import { VOICE_TOOL_ASK_JARVIS } from './tool-contract.js';
+
+/*
+ * What one Live call can show about what Dan shares, in order, without recording any of it. One log name, `voice.live_entry.shared_view`,
+ * with a `stage` that separates the four things a test of "Jarvis reacts to what I share while I stay silent" has to tell apart:
+ *
+ *  - `share`       Dan's share of one source began, ended or was withdrawn (the transport's own lifecycle, the same authority the tools use).
+ *  - `delegation`  The model started a delegation (`session.delegation.created`), with what Dan had said just before it: `inputFragments`
+ *                  (transcript fragments seen since the previous delegation) and `sinceInputMs` (how long on the provider's timeline after
+ *                  the last fragment of his). 0 fragments while `sharing` is not `none` is a delegation Dan did not speak for.
+ *  - `call`        The backend model called a function tool (`ask_jarvis`, `watch_for_change`, `report_observation`, or `other`).
+ *  - `result`      A side tool answered: its fixed `status` and `reason`, never its text. `not_recorded` with `not_sharing` or `stale_scene`
+ *                  is a stale observation that was refused.
+ *  - `spoke`       The model's first speech fragment after that answer. It is "model speech seen", never what was said or that Dan heard it.
+ *
+ * A `call` with no `result` never reached the tool's judgment (Dan's words were unavailable or unattributable, the arguments were
+ * invalid, or the call was stopped). A `result` with no `spoke` means no model speech reached the sideband after it. Nothing logged here
+ * is a word of Dan's, an observation, a model's text, an id or a watch: only enumerated words, booleans and counts.
+ *
+ * Transcript fragments can arrive after the delegation they belong to, so `inputFragments` on `call` (counted at that later moment) is
+ * the better reading when the two differ. None of this changes what the call does: every step here is observation, and a failure to log
+ * is swallowed.
+ */
+
+export const LIVE_SHARE_LOG = 'voice.live_entry.shared_view';
+
+const SOURCES: readonly LiveShareSource[] = ['screen', 'camera'];
+const KNOWN_TOOLS: ReadonlySet<string> = new Set([VOICE_TOOL_ASK_JARVIS, LIVE_TOOL_WATCH_FOR_CHANGE, LIVE_TOOL_REPORT_OBSERVATION]);
+const WORD = /^[a-z][a-z0-9_]{0,39}$/u;
+
+export interface LiveShareDiagnosticsOptions {
+  readonly log: { info(fields: Record<string, unknown>, message: string): void };
+  /** The host's own clock, in milliseconds. */
+  readonly now: () => number;
+  /** Whether Dan is sharing this source now. */
+  readonly sharing: (source: LiveShareSource) => boolean;
+}
+
+export interface LiveShareDiagnostics {
+  /** The transport's lifecycle event. Never throws. */
+  lifecycle(event: LiveLifecycleEvent): void;
+  /** Any event the provider sent on the session's sideband. Never throws. */
+  provider(event: Readonly<Record<string, unknown>>): void;
+  /** The same tool, logging the status of each answer it gives. */
+  tool(tool: LiveSideTool, epoch: number): LiveSideTool;
+}
+
+const millis = (value: unknown): number | undefined => (typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : undefined);
+const word = (value: unknown): string | undefined => (typeof value === 'string' && WORD.test(value) ? value : undefined);
+const source = (value: unknown): LiveShareSource | undefined => (value === 'screen' || value === 'camera' ? value : undefined);
+const toolName = (name: string): string => (KNOWN_TOOLS.has(name) ? name : 'other');
+
+export function createLiveShareDiagnostics(options: LiveShareDiagnosticsOptions): LiveShareDiagnostics {
+  let epoch: number | undefined;
+  let inputFragments = 0;
+  let lastInputEnd: number | undefined;
+  let answeredAt: { readonly tool: string; readonly at: number } | undefined;
+
+  const emit = (fields: Record<string, unknown>) => {
+    try {
+      options.log.info({ ...fields, ...(epoch !== undefined && fields.epoch === undefined ? { epoch } : {}) }, LIVE_SHARE_LOG);
+    } catch { /* A diagnostic never changes what the call does. */ }
+  };
+  const sharingNow = (): 'none' | LiveShareSource | 'both' => {
+    const now = SOURCES.filter(item => { try { return options.sharing(item); } catch { return false; } });
+    return now.length === 2 ? 'both' : now[0] ?? 'none';
+  };
+
+  return {
+    lifecycle: event => {
+      if (event.kind === 'ready') {
+        // A new provider session has its own timeline and its own transcript.
+        epoch = event.epoch;
+        inputFragments = 0;
+        lastInputEnd = undefined;
+        answeredAt = undefined;
+      } else if (event.kind === 'share') {
+        emit({ stage: 'share', epoch: event.epoch, source: event.source, state: event.state });
+      } else if (event.kind === 'ended') {
+        answeredAt = undefined;
+      }
+    },
+    provider: event => {
+      try {
+        if (event.type === 'session.input_transcript.delta') {
+          inputFragments += 1;
+          const end = millis(event.end_ms);
+          if (end !== undefined) lastInputEnd = end;
+          return;
+        }
+        if (event.type === 'session.output_transcript.delta') {
+          if (answeredAt) {
+            emit({ stage: 'spoke', after: answeredAt.tool, ms: Math.max(0, Math.round(options.now() - answeredAt.at)) });
+            answeredAt = undefined;
+          }
+          return;
+        }
+        const signal = readLiveDelegationEvent(event);
+        if (signal.kind === 'delegation') {
+          const offset = millis(event.offset_ms);
+          emit({
+            stage: 'delegation', target: signal.target, sharing: sharingNow(), inputFragments,
+            ...(offset !== undefined && lastInputEnd !== undefined ? { sinceInputMs: Math.max(0, Math.round(offset - lastInputEnd)) } : {}),
+          });
+          inputFragments = 0;
+        } else if (signal.kind === 'tool_call') {
+          emit({ stage: 'call', tool: toolName(signal.call.name), sharing: sharingNow(), inputFragments });
+        }
+      } catch { /* A diagnostic never changes what the call does. */ }
+    },
+    tool: (tool, toolEpoch) => ({
+      ...tool,
+      run: async input => {
+        const output = await tool.run(input);
+        const status = word(output.status);
+        const reason = word(output.reason);
+        const where = source(input.arguments.source);
+        const then = input.arguments.then === 'stop_scroll' || input.arguments.then === 'respond' ? input.arguments.then : undefined;
+        const watch = typeof input.arguments.watch_id === 'string' && input.arguments.watch_id.trim().length > 0;
+        emit({
+          stage: 'result', epoch: toolEpoch, tool: toolName(tool.name), ...(where ? { source: where } : {}), ...(then ? { then } : {}), ...(watch ? { watch } : {}),
+          ...(status ? { status } : {}), ...(reason ? { reason } : {}),
+        });
+        answeredAt = { tool: toolName(tool.name), at: options.now() };
+        return output;
+      },
+    }),
+  };
+}

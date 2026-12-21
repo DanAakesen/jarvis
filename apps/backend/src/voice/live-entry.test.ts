@@ -12,6 +12,7 @@ import { OwnerSessionService } from '../auth/session/service.js';
 import { ownerSessionTokenPrefix } from '../auth/session/token.js';
 import { loadConfig } from '../config.js';
 import { registerUsageRoutes, type UsageStore } from '../core/usage.js';
+import { defaultSettings, type SettingsStore } from '../core/settings.js';
 import {
   ConversationSubmissionConflictError,
   ConversationSubmissionJoinError,
@@ -38,8 +39,9 @@ import { FAKE_API_KEY, FAKE_API_KEY_HEADER, startFakeFoundry, until, type FakeFo
 import { createLiveFoundryTrialPorts } from './live-foundry-trial.js';
 import { createLiveSpokenWords } from './live-spoken-words.js';
 import { createLiveTrialModule, liveTrialBaseUrl } from './live-entry-trial.js';
+import { createLiveSharedView, LIVE_TOOL_REPORT_OBSERVATION, LIVE_TOOL_WATCH_FOR_CHANGE, VISUAL_JUDGE_CHOICE } from './live-shared-view.js';
 import { createLiveTrialSessionConfig, type LiveTrialFunctionTool } from './live-trial-config.js';
-import { PROPOSED_LIVE_BOUNDS, type LiveClock, type LiveEffectOutcome } from './live-webrtc.js';
+import { PROPOSED_LIVE_BOUNDS, type LiveClock, type LiveEffectOutcome, type LiveLifecycleEvent } from './live-webrtc.js';
 import { createPiVoiceTurns, type PiVoiceAgent, type PiVoiceTurns } from './pi-voice.js';
 import { buildRealtimeInstructions, buildRealtimeTools, GPT_REALTIME_DEPLOYMENT } from './realtime-protocol.js';
 import { createVoiceRelayModule, VOICE_SUBPROTOCOL } from './relay.js';
@@ -357,6 +359,8 @@ interface HarnessOptions {
    * own record is the evidence.
    */
   readonly realTurns?: PiVoiceAgent;
+  /** Offer the trial entry's shared-view tools on the call, over the app's own Decision classifier and Windows channel. */
+  readonly sharedView?: boolean;
 }
 
 interface Harness {
@@ -619,7 +623,12 @@ async function startHarness(options: HarnessOptions = {}): Promise<Harness> {
         // The join owner's spoken storage: it takes the request view FIRST, stores Dan's utterance once, pins the stop in view only
         // where it CREATES the message, and hands the stored id to the broker as the words' message.
         const spoken = new Map<string, string>();
+        const sharedView = options.sharedView && context.request
+          ? createLiveSharedView({ request: context.request, origin: () => context.windowsOrigin?.(), sharing: context.sharing })
+          : undefined;
+        if (sharedView) context.signal.addEventListener('abort', () => { sharedView.end(); }, { once: true });
         return {
+          ...(sharedView ? { sideTools: (epoch: number) => sharedView.sideTools(epoch), onLifecycle: (event: LiveLifecycleEvent) => { sharedView.lifecycle(event); } } : {}),
           executor: real?.executor ?? executor,
           stopRunningWork: (identity: VoiceToolIdentity, tool: string) => {
             cancels.push({ identity, tool });
@@ -3514,18 +3523,25 @@ describe('Live entry: a device stop reaches Live through the app\'s own Windows 
     const tabGrant = '3a9d2f4e-6b1c-4e7a-8d5f-0c2b7a9e1d44';
     const video = ['audio', 'video', 'application'] as const;
 
-    /** `said` replaces the words kept for a call; call 2 is an unrelated lookup and every other call asks to scroll. */
-    async function sharing(said: Readonly<Record<string, string>> = {}) {
+    /**
+     * `said` replaces the words kept for a call; call 2 is an unrelated lookup and every other call asks to scroll. `shared` offers the two
+     * shared-view tools on the call, and then Decision is a stand-in that meets the condition when `meets` accepts the framed report; with
+     * no `shared`, it is the spy that would answer "stop" to any words.
+     */
+    async function sharing(said: Readonly<Record<string, string>> = {}, shared?: { readonly meets: (frame: string) => boolean }) {
       const silent = new Set<string>();
       const asked: string[] = [];
       const classifier: ReflexClassifier = {
         classify: async (text, targets) => {
           asked.push(text);
+          const judged = targets.find(({ choice }) => choice === VISUAL_JUDGE_CHOICE);
+          if (judged) return { addressed: true, intent: 'chat', confidence: 0.99, needsConfirmation: false, wholeRequest: true, target: shared?.meets(text) ? judged : null };
           return { addressed: true, intent: 'action', confidence: 0.99, needsConfirmation: false, wholeRequest: true, target: targets.find(({ choice }) => choice === 'browser_shared_scroll_stop') ?? null };
         },
       };
       const harness = await startHarness({
         boundOrigin: true, windowsRoutes: true, classifier, words: id => said[id] ?? (id === 'call-2' ? lookup : 'Scroll down.'), unspoken: id => silent.has(id),
+        ...(shared ? { sharedView: true } : {}),
       });
       const app = await connectWindowsApp(harness);
       expect(harness.app.workspaceCommands.updateSnapshot(
@@ -3780,6 +3796,154 @@ describe('Live entry: a device stop reaches Live through the app\'s own Windows 
       expect(audio.device.results.get(started)!.result).toMatchObject({ status: 'rejected', reason: 'video_not_permitted' });
       expect(JSON.parse(await silentCall(audio, audioCall, 3))).toMatchObject({ status: 'uncorrelated_turn' });
       expect(audio.device.state()).toBe('live');
+    });
+
+    // The shared-view tools on the real app. REAL: the entry, the transport and its share state, the app's own Windows channel with its stop command
+    // and receipt, the one executor lane, and both tools. SIMULATED: what the model sees (every report is a frame the test sends) and Decision,
+    // which here meets the condition only for a report that says the heading is at the top. No frame of video is involved.
+    describe('the shared-view tools on the real call', () => {
+      const pricing = 'Scroll down until you reach the Pricing heading, then stop.';
+      const atTop = 'The Pricing heading is now at the top of the shared tab.';
+      const meets = (frame: string) => frame.includes('is now at the top');
+      /** The model calls a side tool with no new words of Dan's; the output it is handed back. */
+      const callTool = (w: Pick<Sharing, 'harness'>, live: { readonly sessionId: string }, n: number, name: string, args: Record<string, unknown>) => {
+        const delegation = `delegation-${n}`;
+        const { service } = w.harness;
+        service.emit(live.sessionId, { type: 'session.delegation.created', delegation: { id: delegation, type: 'delegation', target: 'responses', response_id: `resp_${delegation}` } });
+        service.emit(live.sessionId, { type: 'response.event', delegation_id: delegation, event: { type: 'response.output_item.done', item: { type: 'function_call', call_id: `call-${n}`, name, arguments: JSON.stringify(args) } } });
+        service.emit(live.sessionId, { type: 'response.event', delegation_id: delegation, event: { type: 'response.completed' } });
+        return outputOf(w, live, n).then(output => JSON.parse(output) as Record<string, unknown>);
+      };
+      const report = (w: Sharing, live: { readonly sessionId: string }, n: number, observation: string, watchId?: unknown) => callTool(w, live, n, LIVE_TOOL_REPORT_OBSERVATION, {
+        source: 'screen', observation, ...(typeof watchId === 'string' ? { watch_id: watchId } : {}),
+      });
+
+      it('stops the scroll once when a report shows the Pricing heading, never for an unrelated or repeated report, and leaves the other lookup running', async () => {
+        const w = await sharing({ 'call-3': pricing, 'call-7': pricing }, { meets });
+        const { harness } = w;
+        const live = await join(w, video, 'screen');
+        await startScroll(w, await ask(w, live, 1));
+        harness.held.get('call-1')!('The page is scrolling.');
+        const other = await ask(w, live, 2);
+        expect(other.request.text).toBe(lookup);
+
+        const armed = await callTool(w, live, 3, LIVE_TOOL_WATCH_FOR_CHANGE, { source: 'screen', then: 'stop_scroll' });
+        expect(armed).toMatchObject({ ok: true, status: 'armed', then: 'stop_scroll' });
+        expect(harness.started.map(run => run.callId)).toEqual(['call-1', 'call-2']);
+
+        // A report about something else, and one that is delayed: the scroll runs on and nothing is sent.
+        expect(await report(w, live, 4, 'A table of contact details is on screen.', armed.watch_id)).toMatchObject({ ok: true, status: 'condition_not_met' });
+        expect(stopFrames(w)).toEqual([]);
+        expect(scrolling(w)).toBe(true);
+
+        // The report that shows it: one stop reaches the app, and the answer carries the app's own confirmation.
+        const met = report(w, live, 5, atTop, armed.watch_id);
+        await until(() => stopFrames(w).length === 1, 'the one stop to reach the app');
+        expect(await post(harness, w.app, String(stopFrames(w)[0]!.id), sharedTab, true, stoppedReceipt)).toBe(204);
+        expect(await met).toMatchObject({ ok: true, status: 'condition_met', action: 'stop_scroll', stopped: true });
+        expect(scrolling(w)).toBe(false);
+
+        // The same report again, and the same request again: no second stop, and no question to Decision about either. Exactly the two framed
+        // reports reached Decision; the stop itself asked it nothing.
+        expect(await report(w, live, 6, atTop, armed.watch_id)).toMatchObject({ ok: true, status: 'noted' });
+        expect(await callTool(w, live, 7, LIVE_TOOL_WATCH_FOR_CHANGE, { source: 'screen', then: 'stop_scroll' })).toMatchObject({ ok: false, status: 'not_registered', reason: 'no_scroll_running' });
+        await quiet();
+        expect(stopFrames(w)).toHaveLength(1);
+        expect(w.asked.map(text => text.startsWith('Dan\'s request:'))).toEqual([true, true]);
+
+        // The unrelated lookup was neither stopped nor answered by any of this, and finishes as its own answer.
+        expect(harness.cancels).toEqual([]);
+        expect(other.signal.aborted).toBe(false);
+        expect(harness.started).toHaveLength(2);
+        harness.held.get('call-2')!('Priya organised it.');
+        expect(await outputOf(w, live, 2)).toContain('Priya organised it.');
+        expect(w.device.state()).toBe('live');
+      });
+
+      it('answers an unprompted report with no registration and no new words of Dan\'s, and hands the model a continuation to tell him', async () => {
+        const w = await sharing({}, { meets: () => false });
+        const live = await join(w, video, 'screen');
+        expect(await report(w, live, 1, 'A build error banner just appeared at the top of the page.')).toEqual({ ok: true, status: 'noted' });
+        const frames = w.harness.service.received(live.sessionId);
+        const output = frames.findIndex(frame => frame.type === 'response.item.create' && (frame.item as { call_id?: string }).call_id === 'call-1');
+        expect(output).toBeGreaterThanOrEqual(0);
+        await until(() => w.harness.service.received(live.sessionId).findIndex(frame => frame.type === 'response.create') > output, 'the response that tells Dan');
+        expect(w.harness.started).toEqual([]);
+        expect(w.harness.cancels).toEqual([]);
+        expect(w.asked).toEqual([]);
+        expect(stopFrames(w)).toEqual([]);
+      });
+
+      it('does not record an unprompted report when Dan is not sharing, however meaningful it sounds', async () => {
+        const idle = await sharing({}, { meets: () => false });
+        const alone = await join(idle, ['audio', 'application']);
+        expect(await report(idle, alone, 1, 'A build error banner just appeared.')).toMatchObject({ ok: false, status: 'not_recorded', reason: 'not_sharing' });
+        expect(idle.asked).toEqual([]);
+        expect(idle.harness.started).toEqual([]);
+      });
+
+      it('ends the watch when Dan\'s share ends: a later report of the heading is not recorded, a restarted share has no stale watch, and the scroll is untouched', async () => {
+        const w = await sharing({ 'call-3': pricing }, { meets });
+        const { device } = w;
+        const live = await join(w, video, 'screen');
+        await startScroll(w, await ask(w, live, 1));
+        w.harness.held.get('call-1')!('The page is scrolling.');
+        const armed = await callTool(w, live, 3, LIVE_TOOL_WATCH_FOR_CHANGE, { source: 'screen', then: 'stop_scroll' });
+        expect(armed).toMatchObject({ status: 'armed' });
+
+        const ended = device.control('jarvis.live.share', { source: 'screen', state: 'stopped' });
+        await device.waitFor(() => device.results.has(ended), 'the share stop result');
+        expect(await report(w, live, 4, atTop, armed.watch_id)).toMatchObject({ ok: false, status: 'not_recorded', reason: 'not_sharing' });
+
+        const resumed = device.control('jarvis.live.share', { source: 'screen', state: 'started' });
+        await device.waitFor(() => device.results.has(resumed), 'the share start result');
+        expect(await report(w, live, 5, atTop, armed.watch_id)).toMatchObject({ ok: true, status: 'noted' });
+        await quiet();
+        expect(stopFrames(w)).toEqual([]);
+        expect(scrolling(w)).toBe(true);
+        expect(w.asked).toEqual([]);
+        expect(device.state()).toBe('live');
+      });
+
+      it('follows a switch between camera and screen: the old request ends, the running scroll goes on, and only a new request stops it, once', async () => {
+        const w = await sharing({ 'call-3': pricing, 'call-8': pricing }, { meets });
+        const { device } = w;
+        const live = await join(w, video, 'screen', true);
+        await startScroll(w, await ask(w, live, 1));
+        w.harness.held.get('call-1')!('The page is scrolling.');
+        const armed = await callTool(w, live, 3, LIVE_TOOL_WATCH_FOR_CHANGE, { source: 'screen', then: 'stop_scroll' });
+        expect(armed).toMatchObject({ status: 'armed' });
+
+        // The camera takes the sender: Dan's screen request ends, but a switch is not a stop, so the scroll it was about runs on.
+        expect(await shareControl(w, 'camera', 'started')).toMatchObject({ status: 'applied', stoppedCallIds: [] });
+        expect(await report(w, live, 4, atTop, armed.watch_id)).toMatchObject({ ok: false, status: 'not_recorded', reason: 'not_sharing' });
+        expect(await callTool(w, live, 5, LIVE_TOOL_WATCH_FOR_CHANGE, { source: 'screen', then: 'stop_scroll' })).toMatchObject({ ok: false, status: 'not_registered', reason: 'not_sharing' });
+        expect(scrolling(w)).toBe(true);
+        expect(stopFrames(w)).toEqual([]);
+
+        // Back on the screen the old request is not revived: its report is noted and never judged.
+        expect(await shareControl(w, 'screen', 'started')).toMatchObject({ status: 'applied', stoppedCallIds: [] });
+        expect(await report(w, live, 6, atTop, armed.watch_id)).toMatchObject({ ok: true, status: 'noted' });
+        await quiet();
+        expect(stopFrames(w)).toEqual([]);
+        expect(w.asked).toEqual([]);
+
+        // Dan asks again: that request stops the scroll once, and a repeat of the report sends nothing more.
+        const again = await callTool(w, live, 8, LIVE_TOOL_WATCH_FOR_CHANGE, { source: 'screen', then: 'stop_scroll' });
+        expect(again).toMatchObject({ ok: true, status: 'armed' });
+        expect(again.watch_id).not.toBe(armed.watch_id);
+        const met = report(w, live, 9, atTop, again.watch_id);
+        await until(() => stopFrames(w).length === 1, 'the one stop to reach the app');
+        expect(await post(w.harness, w.app, String(stopFrames(w)[0]!.id), sharedTab, true, stoppedReceipt)).toBe(204);
+        expect(await met).toMatchObject({ ok: true, status: 'condition_met', action: 'stop_scroll', stopped: true });
+        expect(await report(w, live, 10, atTop, again.watch_id)).toMatchObject({ ok: true, status: 'noted' });
+        await quiet();
+        expect(stopFrames(w)).toHaveLength(1);
+        expect(w.asked.map(text => text.startsWith('Dan\'s request:'))).toEqual([true]);
+        expect(device.state()).toBe('live');
+        // The host leaves the transport's share record off, so nothing about what is shared was written to the model.
+        expect(w.harness.service.received(live.sessionId).filter(frame => frame.type === 'session.thinking.append')).toEqual([]);
+      });
     });
   });
 });
@@ -4807,18 +4971,31 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
   });
 
   /** The app's own wiring for one authenticated iPhone call: the real executor over the real PI turns, a simulated provider and a fake Foundry. */
-  async function startTrialCall(options: { readonly proactiveRead?: (owner: string) => Promise<string | undefined>; readonly usageStore?: UsageStore } = {}) {
+  async function startTrialCall(options: {
+    readonly proactiveRead?: (owner: string) => Promise<string | undefined>;
+    readonly usageStore?: UsageStore;
+    /** What the app's Settings store holds, read at each offer; left out, the app has no store. */
+    readonly settingsStore?: SettingsStore;
+    /** Collects the app's own log lines (otherwise the log is silent). */
+    readonly logs?: string[];
+    /** The iPhone offers a video section and starts sharing its camera on the offer. */
+    readonly shareCamera?: boolean;
+  } = {}) {
     const service = await startFakeFoundry();
     const store = createFakeStore();
     const provider = simulatedProvider();
     const { auth, ownerSessions } = createAuth();
-    const app = buildApp(config, createLogger({ logLevel: 'silent' }), {
+    const { logs } = options;
+    const app = buildApp(config, logs
+      ? createLogger({ logLevel: 'info' }, undefined, new Writable({ write(chunk: Buffer, _encoding, done) { logs.push(chunk.toString()); done(); } }))
+      : createLogger({ logLevel: 'silent' }), {
       auth,
       ownerSessions,
       conversationStore: store.store,
       piAgent: provider.agent as never,
       ...(options.proactiveRead ? { proactiveConversationContext: { read: options.proactiveRead } as never } : {}),
       ...(options.usageStore ? { usageStore: options.usageStore } : {}),
+      ...(options.settingsStore ? { settingsStore: options.settingsStore } : {}),
       modules: [
         createLiveTrialModule({
           trial: { deployment: 'gpt-live-1.2', backendDeployment: 'fake-backend-deployment' },
@@ -4845,7 +5022,7 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
 
     // The authenticated device enters and the call is up: the real app minted the grant from the owner-session socket.
     await device.waitFor(() => device.state() === 'entry', 'the entry frame');
-    device.offer(offerSdp(1));
+    device.offer(options.shareCamera ? offerSdp(1, ['audio', 'video', 'application']) : offerSdp(1), options.shareCamera ? { share: 'camera' } : undefined);
     await device.waitFor(() => device.state() === 'live', 'jarvis.live.ready');
     const sessionId = service.sessionIds().at(-1)!;
     await until(() => service.attached(sessionId), 'the sideband');
@@ -5026,6 +5203,117 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
     await until(() => provider.runs.length === 1, 'the turn runs without it');
     expect(provider.runs[0]!.proactiveContext).toBeUndefined();
     expect(device.closedWith()).toBeUndefined();
+  });
+
+  // What Dan shares, as the app wires it. REAL: the trial module, the app's Settings read, the session body the fake Foundry receives and the
+  // two tools running on the Live host. SIMULATED: Foundry, and every frame the model would send; no model looks at any video here.
+  describe('the shared-view tools and the visible Instructions text', () => {
+    const settingsWith = (stored: Record<string, string>): SettingsStore => ({ read: async () => stored, write: async () => undefined }) as SettingsStore;
+    const toolNames = (session: Record<string, unknown>) => ((session.delegation as { responses: { tools: Array<{ name: string }> } }).responses.tools).map(tool => tool.name);
+    const instructionsOf = (session: Record<string, unknown>) => ({
+      live: String(session.instructions),
+      responses: String((session.delegation as { responses: { instructions: string } }).responses.instructions),
+    });
+    const baseline = buildRealtimeInstructions({ language: 'en' });
+
+    it('offers both tools beside the three Voice tools and the default Instructions text in both places, with no Settings stored', async () => {
+      const { service } = await startTrialCall({ settingsStore: settingsWith({}) });
+      const [{ session }] = service.creates as [{ session: Record<string, unknown> }];
+      expect(toolNames(session)).toEqual(expect.arrayContaining([LIVE_TOOL_WATCH_FOR_CHANGE, LIVE_TOOL_REPORT_OBSERVATION]));
+      expect(toolNames(session)).toHaveLength(buildRealtimeTools({}).length + 2);
+      const { live, responses } = instructionsOf(session);
+      expect(live).toBe(`${baseline}\n\n${defaultSettings.voice.sharedViewInstruction}`);
+      expect(responses).toBe(live);
+      expect(defaultSettings.voice.sharedViewInstruction).toContain('even when he hasn\'t asked you to watch for anything');
+    });
+
+    it('offers the same text when the app has no Settings store, and falls back to it, with a log, when the store cannot be read', async () => {
+      const none = await startTrialCall();
+      expect(instructionsOf(none.service.creates[0]!.session).live).toBe(`${baseline}\n\n${defaultSettings.voice.sharedViewInstruction}`);
+
+      const broken = await startTrialCall({ settingsStore: { read: async () => { throw new Error('private detail'); }, write: async () => undefined } as SettingsStore });
+      const { live } = instructionsOf(broken.service.creates[0]!.session);
+      expect(live).toBe(`${baseline}\n\n${defaultSettings.voice.sharedViewInstruction}`);
+      expect(live).not.toContain('private detail');
+      expect(toolNames(broken.service.creates[0]!.session)).toContain(LIVE_TOOL_REPORT_OBSERVATION);
+    });
+
+    it('reads Dan\'s edit at the next offer, and a blank text drops only the text: both tools stay', async () => {
+      const stored: Record<string, string> = { 'voice.shared_view_instruction': JSON.stringify('Say nothing about my screen unless I ask.') };
+      const { service, device } = await startTrialCall({ settingsStore: settingsWith(stored) });
+      expect(instructionsOf(service.creates[0]!.session).live).toBe(`${baseline}\n\nSay nothing about my screen unless I ask.`);
+
+      stored['voice.shared_view_instruction'] = JSON.stringify('   ');
+      device.offer(offerSdp(2));
+      await device.waitFor(() => device.of('jarvis.live.ready').length === 2, 'the second offer');
+      expect(service.creates).toHaveLength(2);
+      const blank = service.creates[1]!.session;
+      expect(instructionsOf(blank).live).toBe(baseline);
+      expect(instructionsOf(blank).responses).toBe(baseline);
+      expect(toolNames(blank)).toEqual(expect.arrayContaining([LIVE_TOOL_WATCH_FOR_CHANGE, LIVE_TOOL_REPORT_OBSERVATION]));
+    });
+
+    it('answers a report with no share, and no registration of any kind, as not recorded, through the app\'s own tools, and runs no Voice work', async () => {
+      const { service, provider, sessionId } = await startTrialCall();
+      service.emit(sessionId, { type: 'session.delegation.created', delegation: { id: 'delegation-1', type: 'delegation', target: 'responses', response_id: 'resp_1' } });
+      service.emit(sessionId, {
+        type: 'response.event', delegation_id: 'delegation-1',
+        event: { type: 'response.output_item.done', item: { type: 'function_call', call_id: 'call-1', name: LIVE_TOOL_REPORT_OBSERVATION, arguments: JSON.stringify({ source: 'screen', observation: 'A build error banner is showing.' }) } },
+      });
+      service.emit(sessionId, { type: 'response.event', delegation_id: 'delegation-1', event: { type: 'response.completed' } });
+      await until(() => JSON.stringify(service.received(sessionId)).includes('not_sharing'), 'the answer to the report');
+      const frames = service.received(sessionId);
+      const output = frames.find(frame => frame.type === 'response.item.create' && (frame.item as { type?: string }).type === 'function_call_output');
+      expect(JSON.parse(String((output!.item as { output: unknown }).output))).toMatchObject({ ok: false, status: 'not_recorded', reason: 'not_sharing' });
+      expect(frames.some(frame => frame.type === 'response.create')).toBe(true);
+      expect(provider.runs).toEqual([]);
+    });
+
+    // The next live test of "Jarvis notices what I share while I stay silent" reads these rows. REAL: the trial wiring, the transport's share lifecycle
+    // and the tools. SIMULATED: every provider frame. The log carries stages and counts, never a word of Dan's, an observation or the model's text.
+    it('logs the share, an unprompted delegation, the observation, the model\'s speech and a refused stale report as stages, with no content', async () => {
+      const logs: string[] = [];
+      const { service, device, sessionId } = await startTrialCall({ logs, shareCamera: true });
+      const stages = () => logs.filter(line => line.includes('"msg":"voice.live_entry.shared_view"')).map(line => JSON.parse(line) as Record<string, unknown>);
+      const delegate = (n: number, name: string, args: Record<string, unknown>, offset_ms: number) => {
+        service.emit(sessionId, { type: 'session.delegation.created', offset_ms, delegation: { id: `delegation-${n}`, type: 'delegation', target: 'responses', response_id: `resp_${n}` } });
+        service.emit(sessionId, { type: 'response.event', delegation_id: `delegation-${n}`, event: { type: 'response.output_item.done', item: { type: 'function_call', call_id: `call-${n}`, name, arguments: JSON.stringify(args) } } });
+        service.emit(sessionId, { type: 'response.event', delegation_id: `delegation-${n}`, event: { type: 'response.completed' } });
+        return until(() => service.received(sessionId).some(frame => frame.type === 'response.item.create' && (frame.item as { call_id?: string }).call_id === `call-${n}`), `the answer to call-${n}`);
+      };
+      const report = (n: number, offset_ms: number) => delegate(n, LIVE_TOOL_REPORT_OBSERVATION, { source: 'camera', observation: `PRIVATE-OBSERVATION-${n}` }, offset_ms);
+      expect(stages()).toEqual([expect.objectContaining({ stage: 'share', source: 'camera', state: 'started', epoch: 1 })]);
+
+      // The model delegates with nothing from Dan, reports what it sees, and then speaks.
+      await report(1, 4_000);
+      service.emit(sessionId, { type: 'session.output_transcript.delta', delta: 'PRIVATE-SPEECH', start_ms: 4_500, end_ms: 5_000 });
+      await until(() => stages().some(row => row.stage === 'spoke'), 'the model speech to be seen');
+      expect(stages().slice(1)).toEqual([
+        expect.objectContaining({ stage: 'delegation', target: 'responses', sharing: 'camera', inputFragments: 0 }),
+        expect.objectContaining({ stage: 'call', tool: LIVE_TOOL_REPORT_OBSERVATION, sharing: 'camera', inputFragments: 0 }),
+        expect.objectContaining({ stage: 'result', tool: LIVE_TOOL_REPORT_OBSERVATION, source: 'camera', status: 'noted', epoch: 1 }),
+        expect.objectContaining({ stage: 'spoke', after: LIVE_TOOL_REPORT_OBSERVATION }),
+      ]);
+      expect(stages().find(row => row.stage === 'delegation')).not.toHaveProperty('sinceInputMs');
+
+      // A delegation after Dan spoke says so in numbers; the words themselves are not logged.
+      service.emit(sessionId, { type: 'session.input_transcript.delta', delta: 'PRIVATE-WORDS', start_ms: 6_000, end_ms: 6_400 });
+      service.emit(sessionId, { type: 'session.delegation.created', offset_ms: 6_900, delegation: { id: 'delegation-2', type: 'delegation', target: 'responses', response_id: 'resp_2' } });
+      await until(() => stages().filter(row => row.stage === 'delegation').length === 2, 'the second delegation');
+      expect(stages().filter(row => row.stage === 'delegation')[1]).toMatchObject({ inputFragments: 1, sinceInputMs: 500 });
+
+      // Dan stops sharing: the old source is over, and a report about it afterwards is refused as such.
+      const stop = device.control('jarvis.live.share', { source: 'camera', state: 'stopped' });
+      await device.waitFor(() => device.results.has(stop), 'the share stop result');
+      await report(3, 8_000);
+      const rows = stages();
+      expect(rows).toContainEqual(expect.objectContaining({ stage: 'share', source: 'camera', state: 'stopped', epoch: 1 }));
+      expect(rows.filter(row => row.stage === 'call').at(-1)).toMatchObject({ sharing: 'none' });
+      expect(rows.filter(row => row.stage === 'result').at(-1)).toMatchObject({ status: 'not_recorded', reason: 'not_sharing', source: 'camera' });
+
+      const everything = logs.join('\n');
+      for (const secret of ['PRIVATE-OBSERVATION', 'PRIVATE-SPEECH', 'PRIVATE-WORDS', 'delegation-1', 'call-1', 'resp_1', sessionId]) expect(everything).not.toContain(secret);
+    });
   });
 
   it('takes for each delegation only the words Dan said after the last turn boundary and before it, and nothing it cannot place', () => {
