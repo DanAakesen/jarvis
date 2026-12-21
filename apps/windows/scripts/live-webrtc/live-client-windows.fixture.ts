@@ -143,6 +143,8 @@ const hostAdvertises = process.env.LIVE_CLIENT_CONTEXT === '1';
 const hostUnshare = process.env.LIVE_CLIENT_UNSHARE === '1';
 const hostShares = hostAdvertises && hostUnshare;
 const hostStrict = process.env.LIVE_CLIENT_STRICT === '1';
+// `hostVideo` is `shares: ['camera', 'screen']` in the entry frame (the merged host 2b0cd93e3). This client declares no share and offers audio only, so the frame is only expected, never acted on.
+const hostVideo = process.env.LIVE_CLIENT_SHARES === '1';
 const id = (n: number) => typedId(500 + n);
 const BAD_SDP = 'v=0\r\no=- 9 1 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n';
 
@@ -356,7 +358,7 @@ describe('Windows Live client: enter, ready and the immediate hangup', () => {
     expect(grant.origin).toBe('windows');
     // The main process authenticates: the owner session token and the Windows scope go on the socket, and nowhere else.
     expect(w.tap.connects).toEqual([{ url: 'wss://jarvis.test/voice/live', protocols: ['jarvis.voice.v2', `jarvis.auth.${windowsToken}`], headers: { 'x-jarvis-voice-scope': 'windows' } }]);
-    expect(w.tap.received[0]).toEqual({ type: 'jarvis.live.entry', experimental: true, scope: 'windows', maxSdpChars: 65536, ...(hostAdvertises ? { windowsContext: true } : {}), ...(hostUnshare ? { windowsUnshare: true } : {}) });
+    expect(w.tap.received[0]).toEqual({ type: 'jarvis.live.entry', experimental: true, scope: 'windows', maxSdpChars: 65536, ...(hostAdvertises ? { windowsContext: true } : {}), ...(hostUnshare ? { windowsUnshare: true } : {}), ...(hostVideo ? { shares: ['camera', 'screen'] } : {}) });
     expect(w.tap.sent).toEqual([{ type: 'jarvis.live.offer', sdp: expect.stringContaining('v=0') }]);
     expect(w.peer.answers).toEqual([expect.stringContaining('v=0')]);
     expect(w.transport.state()).toMatchObject({ phase: 'live', bound: true, staleDropped: 0 });
