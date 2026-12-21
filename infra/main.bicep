@@ -28,6 +28,9 @@ param foundryCopilotPolicyCompatibility string = ''
 @secure()
 param piAgentConfiguration object
 
+@description('The opt-in GPT-Live trial pair captured from the existing app by the deploy workflow: both deployment names, or {} for off. An ordinary revision keeps an enabled pair and never enables an unconfigured environment; Bicep creates neither deployment.')
+param liveTrialConfiguration object = {}
+
 @description('The non-secret GitHub App ID used by the backend to mint installation tokens.')
 param githubAppId string = ''
 
@@ -165,6 +168,7 @@ var deployVaultMirror = vaultMirrorEnabled && !empty(vaultMirrorImage)
 var piAgentConfigured = !empty(piAgentConfiguration.agentName) && !empty(piAgentConfiguration.mcpSecret)
 var piGithubConfigured = !empty(piAgentConfiguration.githubToken) && !empty(piAgentConfiguration.githubFingerprint)
 var piAzureConfigured = !empty(piAgentConfiguration.azureMcpUrl) && !empty(piAgentConfiguration.azureMcpClientId)
+var liveTrialConfigured = !empty(liveTrialConfiguration.?deployment) && !empty(liveTrialConfiguration.?backendDeployment)
 
 resource backendIdentity 'Microsoft.ManagedIdentity/userAssignedIdentities@2023-01-31' existing = {
   name: last(split(backendIdentityResourceId, '/'))
@@ -1128,6 +1132,15 @@ resource backendApp 'Microsoft.App/containerApps@2024-03-01' = if (deployBackend
             {
               name: 'JARVIS_VOICE_AGENT_NAME'
               value: piAgentConfiguration.voiceAgentName
+            }
+          ] : [], liveTrialConfigured ? [
+            {
+              name: 'JARVIS_LIVE_TRIAL_DEPLOYMENT'
+              value: liveTrialConfiguration.deployment
+            }
+            {
+              name: 'JARVIS_LIVE_TRIAL_BACKEND_DEPLOYMENT'
+              value: liveTrialConfiguration.backendDeployment
             }
           ] : [], empty(foundryCopilotAgentName) ? [] : [
             {
