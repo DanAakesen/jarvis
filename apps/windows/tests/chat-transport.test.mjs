@@ -851,29 +851,43 @@ test("startup never guesses between two active sessions",async()=>{
   assert.equal(await client.resume(),false);
 });
 
-test("a sampled frame is bound to this turn; a stale receipt cannot submit it",async()=>{
-  const visual={source:"camera",frame:"/9j/abcd"};
-  let stale=true,turn,payload;
+test("a sampled frame is described for this turn; a stale or empty description cannot submit it",async()=>{
+  const visual={source:"camera",frame:"/9j/abcd"},frameId="F".repeat(32);
+  let stale=true,description="A desk with a red mug.",turn,payload;
   const client=createChatTransport(async(_method,path,body)=>{
     if(path==="/conversation/sessions")return Response.json({id:"15"});
     if(path==="/screen/frames"){
-      assert.equal(body.mode,"handle");
+      // A stored handle alone has no description, and the PI turn refuses a frame it cannot read as text (`cannot_see_frame`).
+      assert.equal("mode" in body,false);
       assert.equal(body.sessionId,"15");
       turn=body.turnId;
-      return Response.json({turnId:stale?"old":turn,frameId:"frame-1",capturedAt:"2026-11-01T00:00:00Z"});
+      return Response.json({turnId:stale?"old":turn,description,frameId,capturedAt:"2026-11-01T00:00:00Z",question:null});
     }
     payload=body;
     return new Response(chunks(['event: done\ndata: {}\n\n']));
   },()=>{});
   await assert.rejects(client.send("Describe this",1,[],visual),/confirm this frame/);
   assert.equal(payload,undefined);
-  stale=false;
+  stale=false;description="  ";
+  await assert.rejects(client.send("Describe this",1,[],visual),/confirm this frame/);
+  assert.equal(payload,undefined);
+  description="  A desk with a red mug.  ";
   await client.send("Describe this",1,[],visual);
-  assert.equal(payload.visualContext.turnId,turn);
-  assert.equal(payload.visualContext.source,"camera");
-  assert.equal(payload.visualContext.frameId,"frame-1");
+  assert.deepEqual(payload.visualContext,{source:"camera",turnId:turn,capturedAt:"2026-11-01T00:00:00Z",description:"A desk with a red mug.",frameId});
   assert.equal(payload.draftRevision,1);
   assert.ok(!JSON.stringify(payload).includes(visual.frame));
+  // A server that kept no frame still gives the turn its description, and a malformed frame id is never sent.
+  for(const kept of [undefined,"bad id!"]){
+    payload=undefined;
+    const again=createChatTransport(async(_method,path,body)=>{
+      if(path==="/conversation/sessions")return Response.json({id:"15"});
+      if(path==="/screen/frames")return Response.json({turnId:body.turnId,description:"A desk with a red mug.",...(kept?{frameId:kept}:{}),capturedAt:"2026-11-01T00:00:00Z",question:null});
+      payload=body;return new Response(chunks(['event: done\ndata: {}\n\n']));
+    },()=>{});
+    await again.send("Describe this",1,[],visual);
+    assert.equal("frameId" in payload.visualContext,false);
+    assert.equal(payload.visualContext.description,"A desk with a red mug.");
+  }
 });
 test("a turn carries the UI navigation binding only when the app has one for the page it is on",async()=>{
   const turns=[];let binding={"x-jarvis-ui-session":"s1","x-jarvis-ui-device":"win-1","x-jarvis-ui-binding":"uibind_"+"A".repeat(32)},finish;

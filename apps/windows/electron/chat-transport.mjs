@@ -183,15 +183,18 @@ export function createChatTransport(request, emit, origins){
           throw Error("Invalid visual frame. Check the preview and try again.");
         }
         const turnId=crypto.randomUUID();
+        // The PI turn can only use a text description of the frame: a stored frame handle alone ends the turn with `cannot_see_frame`. So the frame is described in this
+        // request (the describe path Voice already uses), and the turn carries that description with this turn's id and the stored frame's id when the server kept one.
         const result=await (await request("POST","/screen/frames",{
-          sessionId,frame:visual.frame,mode:"handle",turnId,
+          sessionId,frame:visual.frame,turnId,
         })).json();
         if(start!==generation)return;
-        if(result.turnId!==turnId||typeof result.frameId!=="string"||
-          !/^[A-Za-z0-9_-]{1,128}$/.test(result.frameId)||!Number.isFinite(Date.parse(result.capturedAt))){
+        const description=typeof result.description==="string"?result.description.trim():"";
+        if(result.turnId!==turnId||!description||Array.from(description).length>5000||!Number.isFinite(Date.parse(result.capturedAt))){
           throw Error("Jarvis could not confirm this frame.");
         }
-        visualContext={source:visual.source,turnId,frameId:result.frameId,capturedAt:result.capturedAt};
+        const frameId=typeof result.frameId==="string"&&/^[A-Za-z0-9_-]{1,128}$/.test(result.frameId)?result.frameId:undefined;
+        visualContext={source:visual.source,turnId,capturedAt:result.capturedAt,description,...(frameId?{frameId}:{})};
       }
       origins?.confirmShare?.(captured);
       const briefed=homeBriefingRef?{homeBriefingRef:{id:homeBriefingRef.id,revision:homeBriefingRef.revision}}:{};
