@@ -1142,10 +1142,11 @@ describe('one Send, Steer or typed Voice press, named by its client ID, on SQL S
   const steer = (app: Replica, sessionId: string, payload: Record<string, unknown>, turnId?: string) => app.inject({
     method: 'POST', url: `/conversation/sessions/${sessionId}/steer`, payload, headers: turnId ? { ...headers, 'x-jarvis-turn-id': turnId } : headers,
   });
+  // The wire identity both clients read from History: the channel and conversation of the message, and what the receipt says about its press.
   const proof = async (app: Replica, sessionId: string) => ((await app.inject({ method: 'GET', url: `/conversation/history?sessionId=${sessionId}`, headers }))
     .json<{ messages: Array<Record<string, unknown>> }>().messages)
     .filter(message => message.role === 'dan')
-    .map(({ text, submissionId, submissionKind, sourceTurnId }) => ({ text, submissionId, submissionKind, sourceTurnId }));
+    .map(({ channel, sessionId: inSession, text, submissionId, submissionKind, sourceTurnId }) => ({ channel, sessionId: inSession, text, submissionId, submissionKind, sourceTurnId }));
   const danMessages = async (text: string) => [...(await control.request().input('text', sql.NVarChar(sql.MAX), text)
     .query<{ id: string; sessionId: string }>(`SELECT CONVERT(varchar(20), id) AS id, CONVERT(varchar(20), jarvis_session_id) AS sessionId
       FROM dbo.messages WHERE role = N'dan' AND text = @text ORDER BY id`)).recordset];
@@ -1250,9 +1251,9 @@ describe('one Send, Steer or typed Voice press, named by its client ID, on SQL S
     held.finish();
     expect((await running).statusCode).toBe(200);
     // The root has completed and its first replica may be gone: the owner's history on the other replica still proves the press.
-    const after = { text, submissionId: id, submissionKind: 'steer', sourceTurnId: rootId };
+    const after = { channel: 'chat', sessionId: session.id, text, submissionId: id, submissionKind: 'steer', sourceTurnId: rootId };
     expect(await proof(phoneApp, session.id)).toEqual([
-      { text: `Morning plan ${label}`, submissionId: expect.any(String), submissionKind: 'turn', sourceTurnId: rootId }, after,
+      { channel: 'chat', sessionId: session.id, text: `Morning plan ${label}`, submissionId: expect.any(String), submissionKind: 'turn', sourceTurnId: rootId }, after,
     ]);
     const late = await post(phoneApp, session.id, { text, submissionId: id });
     expect(late.json()).toMatchObject({ code: 'submission_received', kind: 'steer', messageId: steered.id, sourceTurnId: rootId });
@@ -1373,8 +1374,8 @@ describe('one Send, Steer or typed Voice press, named by its client ID, on SQL S
     const [id, text] = [randomUUID(), `Add oat milk ${label}`];
     expect((await post(ownerApp, session.id, { text, submissionId: id })).statusCode).toBe(200);
     const [stored] = await danMessages(text) as [DanRow, ...DanRow[]];
-    const mine = { text, submissionId: id, submissionKind: 'turn', sourceTurnId: stored.id };
-    expect(await proof(strangerApp, session.id)).toEqual([{ text, submissionId: undefined, submissionKind: undefined, sourceTurnId: undefined }]);
+    const mine = { channel: 'chat', sessionId: session.id, text, submissionId: id, submissionKind: 'turn', sourceTurnId: stored.id };
+    expect(await proof(strangerApp, session.id)).toEqual([{ channel: 'chat', sessionId: session.id, text, submissionId: undefined, submissionKind: undefined, sourceTurnId: undefined }]);
     expect(await proof(replica(phonePool, phoneAgent.agent), session.id)).toEqual([mine]);
 
     // Another principal's request with the same ID is not the owner's press: it opens no receipt and is not refused by the owner's.
@@ -1420,7 +1421,7 @@ describe('one Send, Steer or typed Voice press, named by its client ID, on SQL S
 
     // The Chat history of either device proves the press as a Voice press that belongs to its own turn, and Chat never replays it.
     const phoneApp = replica(phonePool, idle.agent);
-    expect(await proof(phoneApp, session.id)).toEqual([{ text: first.text, submissionId: first.id, submissionKind: 'voice', sourceTurnId: messageId }]);
+    expect(await proof(phoneApp, session.id)).toEqual([{ channel: 'voice', sessionId: session.id, text: first.text, submissionId: first.id, submissionKind: 'voice', sourceTurnId: messageId }]);
     const chatSend = await post(phoneApp, (await phone.createSession(chat)).id, { text: first.text, submissionId: first.id });
     expect(chatSend.statusCode).toBe(409);
     expect(chatSend.json()).toMatchObject({ code: 'submission_conflict', submissionId: first.id });
