@@ -3941,6 +3941,8 @@ describe('Live entry: a device stop reaches Live through the app\'s own Windows 
         expect(stopFrames(w)).toHaveLength(1);
         expect(w.asked.map(text => text.startsWith('Dan\'s request:'))).toEqual([true]);
         expect(device.state()).toBe('live');
+        // The host leaves the transport's share record off, so nothing about what is shared was written to the model.
+        expect(w.harness.service.received(live.sessionId).filter(frame => frame.type === 'session.thinking.append')).toEqual([]);
       });
     });
   });

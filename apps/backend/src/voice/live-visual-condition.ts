@@ -18,8 +18,9 @@ import type { LiveLifecycleEvent, LiveShareSource } from './live-webrtc.js';
  *    is only noted: it carries no authority, is never judged against Dan's words and moves nothing. Sharing alone grants no control.
  *
  * This module calls no model of its own, writes no model-facing text and writes no context record; the host supplies the tools, the
- * instruction and the judge, and the transport's own `shareContext` record (W4a, off until Dan approves it) is the only writer of what
- * the device shares. The share lifecycle is the authority for what is shared: the one video sender means a switch arrives as the
+ * instruction and the judge. Nothing here depends on the transport's `shareContext` record (W4a), which stays off until it has a proven
+ * production caller and verified handling of a refused write; were it turned on it would be the only writer of what the device
+ * shares. The share lifecycle is the authority for what is shared: the one video sender means a switch arrives as the
  * `stopped` of the old source and then the `started` of the new one, and a reconnect is a new epoch. It holds these rules:
  *
  *  - Dan's words and the model's observation are two different things. `words` come from the verified turn and are the only
