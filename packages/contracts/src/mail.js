@@ -9,10 +9,11 @@ const mimeType = z.string().max(127).regex(/^[\w.+-]+\/[\w.+-]+$/u);
 export const mailAddressSchema = z.strictObject({ email: z.email().max(254), name: name.optional() });
 /**
  * A sender that cannot be turned into a verified address (no From header, or one that is not a valid address such as
- * root@localhost). It carries no email on purpose: a client shows "Unknown sender" with `name` as text when present, and
- * never builds a Reply recipient from it. `name` is display text from the header, not an address.
+ * root@localhost). `email` is the empty string on purpose: clients installed before this shape read `from.email` as a
+ * string and must not throw, and an empty value is never a deliverable address. A client shows "Unknown sender" (or `name`,
+ * display text from the header) and never builds a Reply recipient from it.
  */
-export const mailUnknownSenderSchema = z.strictObject({ unknown: z.literal(true), name: name.optional() });
+export const mailUnknownSenderSchema = z.strictObject({ email: z.literal(''), unknown: z.literal(true), name: name.optional() });
 export const mailSenderSchema = z.union([mailAddressSchema, mailUnknownSenderSchema]);
 const addresses = z.array(mailAddressSchema);
 const contacts = { to: addresses, cc: addresses };

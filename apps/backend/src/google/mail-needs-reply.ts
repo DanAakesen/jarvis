@@ -1,5 +1,5 @@
 import type { MailMessage } from '@jarvis/contracts';
-import { envelope, header, parts, readMessage, type RawMessage } from './mail-mime.js';
+import { envelope, header, parts, readMessage, verified, type RawMessage } from './mail-mime.js';
 import { MailFault, type Mailbox } from './mail-session.js';
 
 // Needs reply is a quiet, model-free list. A thread qualifies only with positive evidence that the latest
@@ -20,11 +20,11 @@ export function replyCandidate(box: Mailbox, entries: RawMessage[], own: Readonl
     last.labelIds.some(l => blockedLabels.includes(l))) return undefined;
   const mine = new Set([box.email, ...own, ...entries.filter(m => m.labelIds.includes('SENT')).flatMap(m => {
     const { from } = envelope(m, box);
-    return 'email' in from ? [from.email.toLowerCase()] : [];
+    return verified(from) ? [from.email.toLowerCase()] : [];
   })]);
   const mail = envelope(last, box);
   // A sender without a verified address cannot be answered, so it is never a reply candidate.
-  if (!('email' in mail.from)) return undefined;
+  if (!verified(mail.from)) return undefined;
   const sender = mail.from.email.toLowerCase();
   if (mine.has(sender) || mail.to.length > maxRecipients || !mail.to.some(a => mine.has(a.email.toLowerCase()))) return undefined;
   if (automatedSender.test(sender.split('@')[0]!) || automatedHeaders.some(name => header(last.payload, name))) return undefined;
@@ -129,7 +129,7 @@ export async function needsReply(box: Mailbox, entries: RawMessage[], own: Reado
   const raw = await load(last.id);
   try {
     const message = await readMessage(box, raw);
-    if (message.contentGap && message.contentGap.status !== 'alternative' || !('email' in message.from)) return false;
+    if (message.contentGap && message.contentGap.status !== 'alternative' || !verified(message.from)) return false;
     return asksReader(message.subject, sentText(raw, message), transactionalSender.test(message.from.email.split('@')[0]!));
   } catch (error) {
     // Content that cannot be read as text is never evidence.

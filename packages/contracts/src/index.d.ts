@@ -2008,7 +2008,7 @@ export const uiNavigationFixtures: Readonly<{
 
 export interface MailAddress { email: string; name?: string }
 /** A sender without a verified address. Never use it as a recipient; `name` is display text only. */
-export interface MailUnknownSender { unknown: true; name?: string }
+export interface MailUnknownSender { email: ''; unknown: true; name?: string }
 export type MailSender = MailAddress | MailUnknownSender;
 export interface MailSelection { accountId: string; threadId: string; messageId: string; revision: string }
 export interface MailStatus {

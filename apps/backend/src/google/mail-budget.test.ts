@@ -342,7 +342,7 @@ describe('damaged Gmail MIME parts', () => {
     state.intercept = async path => path === '/messages/mt2/attachments/gone' ? new Response(null,{status:404}) : undefined;
     const page = mailPageSchema.parse((await get('/mail/threads')).json());
     expect(page.items).toHaveLength(4);
-    expect(page.items[0]!.from).toEqual({unknown:true});
+    expect(page.items[0]!.from).toEqual({email:'',unknown:true});
     const open = async () => {
       const details = [];
       for (const id of ['t0','t1','t2','t3']) {
@@ -355,8 +355,8 @@ describe('damaged Gmail MIME parts', () => {
     const [unknown,empty,missing,fine] = await open();
     // No sender is invented: the unusable header becomes an explicit unknown sender and the healthy message is untouched.
     expect(unknown!.messages[0]).toMatchObject({text:'Fine message',from:{email:'friend@firma.example'}});
-    expect(unknown!.messages[1]).toMatchObject({text:'Sent from a robot',from:{unknown:true}});
-    expect(unknown!.messages[1]!.from).not.toHaveProperty('email');
+    expect(unknown!.messages[1]).toMatchObject({text:'Sent from a robot',from:{email:'',unknown:true}});
+    expect(unknown!.messages[1]!.from).toEqual({email:'',unknown:true});
     expect(unknown!.messages[1]).not.toHaveProperty('contentGap');
     // A blank plain text cannot stand in for the damaged HTML, so nothing is presented as the message.
     expect(empty!.messages[0]).toMatchObject({contentGap:{status:'unavailable',parts:[{part:'html',reason:'incomplete'}]}});

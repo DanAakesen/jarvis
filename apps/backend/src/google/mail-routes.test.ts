@@ -242,10 +242,10 @@ describe('owner Mail', () => {
     const {box,store,call} = await setup();
     const sender = (value?: string) => gmailMessage.parse({...mail('m1'),payload:{...mail().payload,
       headers:[...mail().payload.headers.filter(h => h.name !== 'From'),...(value === undefined ? [] : [{name:'From',value}])]}});
-    expect(envelope(sender('root@localhost'),box).from).toEqual({unknown:true});
-    expect(envelope(sender(),box).from).toEqual({unknown:true});
-    expect(envelope(sender('Postmaster <root@localhost>'),box).from).toEqual({unknown:true,name:'Postmaster'});
-    expect(await readMessage(box,sender('root@localhost'))).toMatchObject({text:'Dinner?',from:{unknown:true}});
+    expect(envelope(sender('root@localhost'),box).from).toEqual({email:'',unknown:true});
+    expect(envelope(sender(),box).from).toEqual({email:'',unknown:true});
+    expect(envelope(sender('Postmaster <root@localhost>'),box).from).toEqual({email:'',unknown:true,name:'Postmaster'});
+    expect(await readMessage(box,sender('root@localhost'))).toMatchObject({text:'Dinner?',from:{email:'',unknown:true}});
     const original = call.getMockImplementation()!;
     call.mockImplementation(async (path,options) => path.split('?')[0] === '/messages/m1' ? sender('Postmaster <root@localhost>') : original(path,options));
     for (const mode of ['reply','reply_all'] as const) {

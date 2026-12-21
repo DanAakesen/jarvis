@@ -81,11 +81,13 @@ export function addresses(value: string) {
   }
   return result;
 }
-// The display text of a From header that holds no verified address. It is never turned into one.
+// The display text of a From header that holds no verified address. It is never turned into one, and `email` stays empty so older clients that read it as a string keep working.
 function unknownSender(value: string): MailUnknownSender {
   const text = decodeWords(value.replace(/<[^<>]*>?/gu, '').trim().replace(/^"|"$/gu, '')).replace(/\p{Cc}/gu, ' ').trim().slice(0, 255);
-  return { unknown: true, ...(text && !text.includes('@') ? { name: text } : {}) };
+  return { email: '', unknown: true, ...(text && !text.includes('@') ? { name: text } : {}) };
 }
+/** Whether a sender is a verified address that a reply may be sent to. */
+export const verified = (from: MailSender): from is MailAddress => !('unknown' in from);
 export function envelope(raw: RawMessage, box: Mailbox) {
   const field = (name: string) => header(raw.payload, name);
   const from: MailSender = addresses(field('from'))[0] ?? (raw.labelIds.includes('DRAFT') ? { email: box.email } : unknownSender(field('from')));

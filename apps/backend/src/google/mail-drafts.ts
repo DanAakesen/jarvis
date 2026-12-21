@@ -3,7 +3,7 @@ import { z } from 'zod';
 import { mailDraftSchema, mailAttachmentSchema, type MailDraft, type MailDraftCreate, type MailDraftPatch,
   type MailAddress, type MailAttachmentRef } from '@jarvis/contracts';
 import { check, DamagedContent, digest, fault, MailFault, MiB, opaque, openMailbox, type Mailbox } from './mail-session.js';
-import { addresses, buildMime, bytes, envelope, gmailMessage, header, inertHtml, parts, readMessage,
+import { addresses, buildMime, bytes, envelope, gmailMessage, header, inertHtml, parts, readMessage, verified,
   type DraftFile, type RawMessage } from './mail-mime.js';
 import { message } from './mail-read.js';
 import type { DraftSource, MailStore } from './mail-store.js';
@@ -35,9 +35,9 @@ async function replyRecipients(box: Mailbox, original: RawMessage, input: MailDr
     const source = envelope(original,box);
     if (['reply-to','to','cc'].some(key => header(original.payload,key) && !addresses(header(original.payload,key)).length)) return review;
     // Without a Reply-To or a verified From there is nobody to address; Dan chooses the recipient.
-    const sender = source.replyTo.length ? source.replyTo : 'email' in source.from ? [source.from] : [];
+    const sender = source.replyTo.length ? source.replyTo : verified(source.from) ? [source.from] : [];
     if (!sender.length) return review;
-    const own = 'email' in source.from && self.has(source.from.email.toLowerCase());
+    const own = verified(source.from) && self.has(source.from.email.toLowerCase());
     const to = input.to ?? (own ? source.to : sender).filter(other);
     const cc = input.cc ?? (input.mode === 'reply_all' ? [...source.to,...source.cc].filter(other) : []);
     return { to, cc, bcc:explicit.bcc };
@@ -112,7 +112,7 @@ export async function saveDraft(box: Mailbox, store: MailStore, patch: MailDraft
       source = { mode, threadId:raw.threadId, messageId, refs:forward ? [] : references(raw,true),
         ...('recipientReviewRequired' in recipients ? {recipientReviewRequired:true} : {}) };
       base = { ...recipients, subject:(forward ? 'Fwd: ' : /^re:/iu.test(mail.subject) ? '' : 'Re: ') + mail.subject,
-        ...(forward ? { text:`\n\n---------- Forwarded message ----------\nFrom: ${'email' in mail.from ? mail.from.email : 'Unknown sender'}\nDate: ${mail.at}\nSubject: ${mail.subject}\n\n${mail.text}`,
+        ...(forward ? { text:`\n\n---------- Forwarded message ----------\nFrom: ${verified(mail.from) ? mail.from.email : 'Unknown sender'}\nDate: ${mail.at}\nSubject: ${mail.subject}\n\n${mail.text}`,
           attachments:mail.attachments.map(f => ({attachmentId:f.id})) } : {}) };
     }
   } else {
