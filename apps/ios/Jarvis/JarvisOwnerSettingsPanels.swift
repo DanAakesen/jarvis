@@ -251,10 +251,15 @@ struct JarvisOwnerVoiceRows: View {
             }
         } else {
             // A server that does not know the per-device model leaves the choice to this device, so Live stays
-            // reachable there until the server is replaced.
+            // reachable there until the server is replaced. Only Realtime is known to be available, and it is said so;
+            // a Live chosen earlier stays chosen: nothing here rewrites it, and a Voice start never turns it into Realtime.
             JarvisSettingsDropdownRow(
-                title: JarvisSettingsCopy.voiceModel, note: JarvisSettingsCopy.voiceModelNote,
-                options: [realtime, live], selection: legacyChoice.rawValue, isDisabled: readOnly,
+                title: JarvisSettingsCopy.voiceModel, note: JarvisSettingsCopy.voiceModelLegacyNote,
+                options: [
+                    .init(id: realtime.id, title: realtime.title, note: JarvisSettingsCopy.voiceModelAvailable),
+                    .init(id: live.id, title: live.title, note: JarvisSettingsCopy.voiceModelNotConfirmed),
+                ],
+                selection: legacyChoice.rawValue, isDisabled: readOnly,
                 showsDivider: false, identifier: "settings.voice.model"
             ) { value in
                 guard let choice = VoiceModelChoice(rawValue: value) else { return }

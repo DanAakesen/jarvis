@@ -71,6 +71,7 @@ enum LiveVoiceCopy {
         case .couldNotStart: "Live could not start on this iPhone. Try again, or choose Realtime 2.1 in Settings."
         case .couldNotReach: "Could not reach Live. Check the connection and try again."
         case .stopped: "Live was stopped. Start it again to continue."
+        case .replaced: "A newer Live call took this call's place. Start again to continue."
         case .dropped: "The connection dropped. Start again to continue."
         case .ended: "The call ended."
         }

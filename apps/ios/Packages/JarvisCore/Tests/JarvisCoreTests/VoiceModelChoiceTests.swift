@@ -68,6 +68,10 @@ final class VoiceModelChoiceTests: XCTestCase {
         let legacy = try settings(model: nil)
         XCTAssertEqual(VoiceStartRouting.route(for: legacy, legacyChoice: { .live }), .live)
         XCTAssertEqual(VoiceStartRouting.route(for: legacy, legacyChoice: { .realtime }), .realtime)
+        let defaults = store()
+        VoiceModelPreference.save(.live, to: defaults)
+        XCTAssertEqual(VoiceStartRouting.route(for: legacy, legacyChoice: { VoiceModelPreference.load(from: defaults) }), .live, "a saved Live is tried, never swapped for Realtime")
+        XCTAssertEqual(VoiceModelPreference.load(from: defaults), .live, "starting a call never rewrites the saved choice")
         let current = try settings(model: "realtime")
         XCTAssertEqual(VoiceStartRouting.route(for: current, legacyChoice: { .live }), .realtime, "a server that knows the model is the only authority")
     }

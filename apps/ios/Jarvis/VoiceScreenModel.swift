@@ -1440,6 +1440,10 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
     /// A Live call that ended without Dan ending it: the usage page can show what the provider recorded for it.
     var liveOffersUsageCheck: Bool { callModel == .live && live.hasEnded && voiceState == .failed }
 
+    /// The host ended this Live call because a newer one took its place. Voice shows it as a notice, not a fault, and it
+    /// starts nothing: the next call is Dan's own Start voice again.
+    var liveWasReplaced: Bool { callModel == .live && voiceState == .failed && live.failure == .replaced }
+
     func dismissLiveReplyNotice(messageID: String) {
         guard callModel == .live else { return }
         live.dismissReplyNotice(messageID: messageID)

@@ -228,6 +228,9 @@ struct VoiceScreenView: View {
         return false
     }
 
+    /// A Live call that a newer call replaced is a caution, not a fault; every other end that is not Dan's is critical.
+    private var endTone: VoiceTone { model.liveWasReplaced ? .caution : .critical }
+
     private var showsCaptionsArea: Bool {
         model.isCaptionsEnabled && !isError && !expandedWindow
     }
@@ -426,7 +429,7 @@ struct VoiceScreenView: View {
     }
 
     private var stateTone: VoiceTone {
-        if isError { return .critical }
+        if isError { return endTone }
         if isReconnecting || (model.voiceState == .listening && model.isMuted) { return .caution }
         if model.showsWorking { return .accent }
         switch model.voiceState {
@@ -541,7 +544,7 @@ struct VoiceScreenView: View {
     private var message: some View {
         if isError {
             VoiceMessageBox(
-                tone: .critical,
+                tone: endTone,
                 text: model.errorMessage ?? voice(.microphoneUnavailable),
                 actionTitle: errorActionTitle,
                 actionIdentifier: "voice.restart",

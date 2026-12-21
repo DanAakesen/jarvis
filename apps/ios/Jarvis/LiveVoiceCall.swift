@@ -8,7 +8,8 @@ import UIKit
 enum LiveVoiceFailure: Equatable {
     case signInRequired, microphoneOff, voiceRunning, unavailable
     case couldNotStart, couldNotReach, notAvailable
-    case stopped, dropped, ended
+    /// `replaced` is the host ending this call because a newer Live call took its place: the host's own reason, not a fault.
+    case stopped, replaced, dropped, ended
 }
 
 /// What Voice says about the camera or screen Dan asked for last, when something needs saying.
@@ -485,7 +486,8 @@ final class LiveVoiceCall {
     private static func failure(ended end: LiveEnd) -> LiveVoiceFailure? {
         switch end.reason {
         case .hangup: nil
-        case .revoked, "replaced": .stopped
+        case .revoked: .stopped
+        case "replaced": .replaced
         case .transportLost, .desynchronised: .dropped
         default: .ended
         }
