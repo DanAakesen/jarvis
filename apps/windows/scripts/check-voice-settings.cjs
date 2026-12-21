@@ -213,6 +213,11 @@ void app.whenReady().then(async () => {
             voiceState = makeVoiceState({ ...voiceState, revision: hexRev(701), voiceModel: "live" });
             return { conflict: { error: "voice_settings_changed", message: "Voice settings changed since you loaded them. Refresh and try again.", current: structuredClone(voiceState) } };
           }
+          if (voiceSaveMode === "conflict-v3-revision-only") {
+            // Another device (for example the iPhone scope) saved meanwhile: the revision is one hash across devices, so the 409 carries the same Windows fields on a newer revision.
+            voiceState = makeVoiceState({ ...voiceState, revision: hexRev(901) });
+            return { conflict: { error: "voice_settings_changed", message: "Voice settings changed since you loaded them. Refresh and try again.", current: structuredClone(voiceState) } };
+          }
           if (voiceSaveMode === "uncertain-applied") {
             const { expectedRevision: _ignored, ...changes } = input;
             voiceState = makeVoiceState({ ...voiceState, ...changes, revision: hexRev(100 + voiceWrites.length) });
@@ -723,6 +728,48 @@ void app.whenReady().then(async () => {
     }
     if (modelPressed() !== "Live 1.2") throw Error("Saving the Voice edit changed the Voice model");
 
+    // 409 where another device saved but changed none of the Windows fields (the revision is one hash across devices, so an iPhone edit is enough): both of this page's edits
+    // are staged again on the newer revision, nothing is saved by itself, and the next Save sends exactly those two edits and nothing the other device owns.
+    voiceState = makeVoiceState({ revision: hexRev(900), englishStyle: "natural", voiceModel: "realtime", options: v3Options(true) });
+    controller.drafts.voice.set({});
+    voiceSaveMode = "conflict-v3-revision-only";
+    await remount(12);
+    await press("Voice");
+    await wait(() => find('[data-voice-settings="ready"]') && modelPressed() === "Realtime 2.1");
+    setSelect("voice.voice", "cedar");
+    modelButton("Live 1.2").click();
+    await wait(() => modelPressed() === "Live 1.2");
+    const writesBeforeRevOnly = voiceWrites.length;
+    const readsBeforeRevOnly = voiceReads.length;
+    await press("Save voice settings");
+    await wait(() => find('[data-voice-settings="ready"] .voice-conflict'));
+    if (voiceWrites.length !== writesBeforeRevOnly + 1) throw Error("A stale Voice save was replayed");
+    if (voiceReads.length !== readsBeforeRevOnly) throw Error("A 409 that carries the current profile must not need another read");
+    if (modelPressed() !== "Live 1.2" || find('select[name="voice.voice"]').value !== "cedar") throw Error("Both edits must be staged again after a revision-only 409");
+    voiceSaveMode = "ok";
+    await press("Save voice settings");
+    await wait(() => voiceWrites.length === writesBeforeRevOnly + 2 && (find('[data-voice-settings="ready"]')?.textContent || "").includes("Saved"));
+    const revOnlyWrite = voiceWrites.at(-1);
+    if (revOnlyWrite.expectedRevision !== hexRev(901) || revOnlyWrite.version !== 3 || revOnlyWrite.voice !== "cedar" || revOnlyWrite.voiceModel !== "live" || Object.keys(revOnlyWrite).length !== 4) {
+      throw Error("The staged-again edits must be the only change, on the newer revision: " + JSON.stringify(revOnlyWrite));
+    }
+
+    // The profile names Live 1.2 as stored but its list does not offer it at all (the contract allows this): it reads as stored and unavailable, never as Realtime 2.1.
+    voiceState = makeVoiceState({
+      revision: hexRev(850),
+      englishStyle: "natural",
+      voiceModel: "live",
+      options: { ...v3Options(false), voiceModels: [{ id: "realtime", available: true }] },
+    });
+    controller.drafts.voice.set({});
+    await remount(13);
+    await press("Voice");
+    await wait(() => find('[data-voice-settings="ready"]') && modelButton("Live 1.2"));
+    if (modelPressed() !== "Live 1.2" || modelButton("Realtime 2.1").disabled) {
+      throw Error("A stored Live 1.2 missing from the list must show as stored and unavailable, with Realtime 2.1 selectable");
+    }
+    if (!/Live 1\.2 is selected but not available right now/.test(find('[aria-label="Voice model"]').closest(".jv-setrow").textContent)) throw Error("The unlisted stored Live 1.2 did not say why Voice will not start");
+
     // Live is stored but the server cannot offer it right now: the page says so explicitly, keeps Live 1.2 as the stored choice (never switches by itself),
     // and lets Dan choose Realtime 2.1, which saves on the v3 wire.
     voiceState = makeVoiceState({ revision: hexRev(800), englishStyle: "natural", voiceModel: "live", options: v3Options(false) });
@@ -759,7 +806,7 @@ void app.whenReady().then(async () => {
 
   // Verify every single GET and PATCH executed by the UI maps strictly to ?scope=windows.
   assert.ok(recorded.voiceReads.length >= 10, "Expected recorded voice reads");
-  assert.equal(recorded.voiceWrites.length, 17, "Expected exact 17 voice writes across all scenarios");
+  assert.equal(recorded.voiceWrites.length, 19, "Expected exact 19 voice writes across all scenarios");
   const wireSuffix = input => input.version === 2 || input.version === 3 ? "&version=" + input.version : "";
   for (const input of recorded.voiceReads) {
     const req = workspaceRequest("voiceSettings", input);
@@ -773,7 +820,7 @@ void app.whenReady().then(async () => {
     assert.equal(req.path, "/settings/voice?scope=windows" + wireSuffix(input));
   }
   assert.ok(recorded.voiceReads.every(input => input.version === 1 || input.version === 2 || input.version === 3), "Every read names its wire version");
-  console.log("Voice settings UI check passed (exact GET/PATCH /settings/voice?scope=windows, scope:'windows' echo on GET/receipt/readbacks, missing/wrong scope rejection, dark & light layout, advertised voices without implicit change, speed separate from pause, unsupported read-only gating, single partial PATCH, 409 reconcile with the carried profile, 422 voice_model_unavailable, stored-but-unavailable Live 1.2, 500/uncertain readback, PC controls, read-only runtime models, 404/other-400 failure and legacy-400 older-server fallback).");
+  console.log("Voice settings UI check passed (exact GET/PATCH /settings/voice?scope=windows, scope:'windows' echo on GET/receipt/readbacks, missing/wrong scope rejection, dark & light layout, advertised voices without implicit change, speed separate from pause, unsupported read-only gating, single partial PATCH, 409 reconcile with the carried profile (including another device that changed only the revision), 422 voice_model_unavailable, stored-but-unavailable Live 1.2 (listed or missing from the list), 500/uncertain readback, PC controls, read-only runtime models, 404/other-400 failure and legacy-400 older-server fallback).");
   clearTimeout(deadline);
   app.exit(0);
 }).catch(e => {

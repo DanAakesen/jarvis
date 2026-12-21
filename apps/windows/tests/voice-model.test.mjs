@@ -46,8 +46,11 @@ test("Realtime 2.1 is the default and the answer wherever the server offers no c
 
 test("Live starts only when this device chose it and it is available; every other case names the reason and starts nothing", () => {
   assert.deepEqual(planVoiceStart(voiceModelChoice(profile("live")), host), { route: "live" });
+  const liveUnlisted = { ...profile("live"), options: { ...profile("live").options, voiceModels: [{ id: "realtime", available: true }] } };
   const refusals = [
     [voiceModelChoice(profile("live", false)), host, voiceModelMessages.unavailable],
+    // A stored Live the server's list leaves out is Live unavailable, never an unreadable profile and never a silent Realtime.
+    [voiceModelChoice(liveUnlisted), host, voiceModelMessages.unavailable],
     [voiceModelChoice(profile("live")), { liveHost: false, briefing: false }, voiceModelMessages.noLiveHost],
     [voiceModelChoice(profile("live")), { liveHost: true, briefing: true }, voiceModelMessages.briefing],
     [null, host, voiceModelMessages.unknown],

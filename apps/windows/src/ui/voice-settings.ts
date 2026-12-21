@@ -185,10 +185,10 @@ export function isVoiceSettings(value: unknown): value is VoiceSettingsState {
   // Version 2 and 3 fields are optional, but when they are present they must be exactly what the contract allows.
   if (value.englishStyle !== undefined && !isEnglishStyle(value.englishStyle)) return false;
   if (styles !== undefined && (!Array.isArray(styles) || !styles.every(isEnglishStyle))) return false;
-  // The Voice model and its offered list come together or not at all, and the current model must be one of the listed ones.
+  // The Voice model and its offered list come together or not at all. Like the contract, a stored model the list does not name is still a valid profile.
   if ((value.voiceModel === undefined) !== (voiceModels === undefined)) return false;
   if (value.voiceModel !== undefined) {
-    if (!isVoiceModel(value.voiceModel) || !isVoiceModelList(voiceModels) || !voiceModels.some(option => option.id === value.voiceModel)) return false;
+    if (!isVoiceModel(value.voiceModel) || !isVoiceModelList(voiceModels)) return false;
   }
 
   return true;
@@ -213,9 +213,12 @@ export function formatEnglishStyle(value: VoiceEnglishStyle): string {
   return value === "british_masculine" ? "British male" : "Natural";
 }
 
-/** The Voice models this server lists for the device, in its order. Empty when the server offers no choice. */
+/** The Voice models this server lists for the device, in its order. Empty when the server offers no choice. A stored model the list leaves out is shown as unavailable, never dropped. */
 export function advertisedVoiceModels(state: VoiceSettingsState): VoiceModelOption[] {
-  return state.voiceModel === undefined ? [] : [...(state.options.voiceModels ?? [])];
+  if (state.voiceModel === undefined) return [];
+  const listed = [...(state.options.voiceModels ?? [])];
+  if (!listed.some(option => option.id === state.voiceModel)) listed.push({ id: state.voiceModel, available: false });
+  return listed;
 }
 
 export function voiceModelAvailable(state: VoiceSettingsState, model: VoiceModel): boolean {

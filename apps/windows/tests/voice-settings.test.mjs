@@ -34,6 +34,8 @@ import {
   voiceResponseValidationError,
   voiceWireVersion,
 } from "../src/ui/voice-settings.ts";
+import { workspaceRequest } from "../electron/workspace-request.mjs";
+import * as contract from "../../../packages/contracts/src/voice-settings.js";
 
 const REV_1 = "1".repeat(64);
 const REV_2 = "2".repeat(64);
@@ -299,7 +301,7 @@ test("readVoiceProfile asks v3 first and steps down only on the legacy unsupport
     { refused: { status: 404 } },
     { refused: { status: 405, message: "Method Not Allowed" } },
     { refused: { status: 400 } },
-    { refused: { status: 400, message: "version must be 1, 2 or 3; version 2 or 3 requires scope=windows" } },
+    { refused: { status: 400, message: "version must be 1, 2 or 3; version 2 requires scope=windows and version 3 requires scope=windows or iphone" } },
     { refused: { status: 500 } },
   ]) {
     calls.length = 0;
@@ -376,13 +378,19 @@ test("The Voice model exists only when the server offers it, is validated with i
   assert.equal(formatVoiceModel("realtime"), "Realtime 2.1");
   assert.equal(formatVoiceModel("live"), "Live 1.2");
   assert.equal(isVoiceSettings(v3State), true);
-  // Both-or-neither, current inside the list, Realtime always listed, no duplicates, no unknown id.
+  // Both-or-neither, Realtime always listed, no duplicates, no unknown id (the same rules as the contract's isVoiceModelOptionList).
   assert.equal(isVoiceSettings({ ...v3State, voiceModel: undefined }), false);
   assert.equal(isVoiceSettings({ ...v3State, options: { ...v3State.options, voiceModels: undefined } }), false);
   assert.equal(isVoiceSettings({ ...v3State, voiceModel: "gpt-live" }), false);
   assert.equal(isVoiceSettings({ ...v3State, options: { ...v3State.options, voiceModels: [{ id: "live", available: true }] } }), false);
   assert.equal(isVoiceSettings({ ...v3State, options: { ...v3State.options, voiceModels: [{ id: "realtime", available: true }, { id: "realtime", available: true }] } }), false);
   assert.equal(isVoiceSettings({ ...v3State, options: { ...v3State.options, voiceModels: [{ id: "realtime", available: "yes" }] } }), false);
+  // A stored Live the list does not name is a valid profile (the contract allows it): it reads as stored but unavailable, never as Realtime.
+  const unlisted = { ...v3State, voiceModel: "live", options: { ...v3State.options, voiceModels: [{ id: "realtime", available: true }] } };
+  assert.equal(isVoiceSettings(unlisted), true);
+  assert.deepEqual(advertisedVoiceModels(unlisted), [{ id: "realtime", available: true }, { id: "live", available: false }]);
+  assert.equal(voiceModelAvailable(unlisted, "live"), false);
+  assert.equal(canEditVoiceModel(unlisted), true);
   // Live reported unavailable is still a valid profile; the choice that is already saved stays readable.
   const liveDown = { ...v3State, options: { ...v3State.options, voiceModels: [{ id: "realtime", available: true }, { id: "live", available: false }] } };
   assert.equal(isVoiceSettings(liveDown), true);
@@ -411,3 +419,113 @@ test("Choosing a Voice model saves exactly it on the v3 wire, never an unavailab
   assert.match(refused.reason, /Live 1\.2 is not available right now\. Nothing was changed\./);
   assert.equal(buildVoiceSavePayload(v2State, { voiceModel: "live" }).payload, undefined);
 });
+
+// The merged v3 contract (packages/contracts/src/voice-settings.js, the shape the backend sends) is the reference for every fixture and request in this file.
+const contractModels = (...entries) => ({ ...v3State.options, voiceModels: entries.map(([id, available]) => ({ id, available })) });
+
+test("Every v3 answer the contract accepts, the Windows reader accepts too, and the shapes the contract refuses are refused here", () => {
+  const liveDown = { ...v3State, options: contractModels(["realtime", true], ["live", false]) };
+  const cases = [
+    v3State,
+    { ...v3State, voiceModel: "live" },
+    liveDown,
+    { ...liveDown, voiceModel: "live" },
+    { ...v3State, revision: REV_2, voice: "ash", speed: 0.75, noiseReduction: "off", interruptResponse: false, startupGreetingEnabled: false },
+    { ...v3State, options: { ...v3State.options, speed: null } },
+    { ...v3State, options: contractModels(["live", true], ["realtime", true]) },
+    { ...v3State, voiceModel: "live", options: contractModels(["realtime", true]) },
+    { ...v3State, englishStyle: "natural" },
+  ];
+  for (const profile of cases) {
+    assert.equal(contract.isVoiceSettingsResponseV3(profile), true, "the fixture itself must satisfy the contract: " + JSON.stringify(profile.options.voiceModels));
+    assert.equal(isVoiceSettings(profile), true, "a contract-valid v3 answer must be readable: " + JSON.stringify(profile.options.voiceModels));
+    assert.equal(voiceWireVersion(profile), 3);
+  }
+
+  const refused = [
+    { ...v3State, voiceModel: "gpt-live" },
+    { ...v3State, voiceModel: undefined },
+    { ...v3State, options: { ...v3State.options, voiceModels: undefined } },
+    { ...v3State, options: contractModels() },
+    { ...v3State, options: contractModels(["live", true]) },
+    { ...v3State, options: contractModels(["realtime", true], ["realtime", false]) },
+    { ...v3State, options: contractModels(["realtime", true], ["other", true]) },
+    { ...v3State, options: { ...v3State.options, voiceModels: [{ id: "realtime", available: "yes" }] } },
+    { ...v3State, revision: "not-a-revision" },
+    { ...v3State, appliesTo: "now" },
+    { ...v3State, scope: "shared" },
+  ];
+  for (const profile of refused) {
+    assert.equal(contract.isVoiceSettingsResponseV3(profile), false, "the contract must refuse it: " + JSON.stringify(profile.voiceModel) + JSON.stringify(profile.options.voiceModels));
+    assert.equal(isVoiceSettings(profile), false, "the Windows reader must refuse it too: " + JSON.stringify(profile.voiceModel) + JSON.stringify(profile.options.voiceModels));
+  }
+  // The iPhone scope is a valid v3 answer for the contract but never for this device: a Windows app must not adopt it.
+  assert.equal(isVoiceSettings({ ...v3State, scope: "iphone" }), false);
+});
+
+test("Every v3 save the Windows page builds is a PATCH the contract accepts, on the one windows route, with the revision it read", () => {
+  const live = { ...v3State, voiceModel: "live" };
+  const natural = { ...v3State, englishStyle: "natural" };
+  const drafts = [
+    [v3State, stageVoiceField(v3State, {}, "voiceModel", "live")],
+    [live, stageVoiceField(live, {}, "voiceModel", "realtime")],
+    [v3State, stageVoiceField(v3State, stageVoiceField(v3State, {}, "voice", "cedar"), "speed", 1.25)],
+    [natural, stageEnglishStyleReset(natural, {})],
+    [v3State, stageVoiceField(v3State, {}, "englishStyle", "natural")],
+    [v3State, stageVoiceField(v3State, {}, "interruptResponse", false)],
+    [v3State, stageVoiceField(v3State, {}, "startupGreetingEnabled", false)],
+    [v3State, stageVoiceField(v3State, {}, "noiseReduction", "far_field")],
+    [v3State, stageVoiceField(v3State, {}, "turnDetectionEagerness", "high")],
+  ];
+  for (const [state, draft] of drafts) {
+    const { payload } = buildVoiceSavePayload(state, draft);
+    assert.ok(payload, "a staged edit must build a payload: " + JSON.stringify(draft));
+    assert.equal(payload.version, 3);
+    assert.equal(payload.expectedRevision, state.revision);
+    const request = workspaceRequest("saveVoiceSettings", payload);
+    assert.equal(request.method, "PATCH");
+    assert.equal(request.path, "/settings/voice?scope=windows&version=3");
+    assert.equal(contract.isVoiceSettingsPatchV3(request.body), true, "the contract must accept " + JSON.stringify(request.body));
+    assert.equal("version" in request.body, false);
+    assert.equal("scope" in request.body, false);
+  }
+  // Only what the user changed is on the wire: a Voice model choice never carries the other settings along.
+  assert.deepEqual(workspaceRequest("saveVoiceSettings", buildVoiceSavePayload(v3State, drafts[0][1]).payload).body, { expectedRevision: REV_1, voiceModel: "live" });
+  // The wire contract also takes null to reset the Voice model; the page never sends it, but the request builder must keep it valid.
+  assert.equal(contract.isVoiceSettingsPatchV3(workspaceRequest("saveVoiceSettings", { expectedRevision: REV_1, voiceModel: null, version: 3 }).body), true);
+  // The contract refuses an empty patch and an unknown model; so does the request builder, before anything leaves the device.
+  assert.equal(contract.isVoiceSettingsPatchV3({ expectedRevision: REV_1 }), false);
+  assert.throws(() => workspaceRequest("saveVoiceSettings", { expectedRevision: REV_1, version: 3 }), /Invalid voice settings/);
+  assert.equal(contract.isVoiceSettingsPatchV3({ expectedRevision: REV_1, voiceModel: "gpt-live" }), false);
+  assert.throws(() => workspaceRequest("saveVoiceSettings", { expectedRevision: REV_1, voiceModel: "gpt-live", version: 3 }), /Invalid voice settings/);
+});
+
+test("A stale save from another device, even an iPhone edit that changed none of the Windows fields, never overwrites it and is only staged again by the user", () => {
+  const previous = { ...v3State, voice: "marin", voiceModel: "realtime", englishStyle: "natural" };
+  const staged = { baseRevision: previous.revision, voice: "cedar", voiceModel: "live" };
+
+  // The revision is one hash across every device scope, so an iPhone edit makes the held revision stale with the Windows fields unchanged.
+  const iphoneEdit = { ...previous, revision: REV_2 };
+  assert.equal(contract.isVoiceSettingsResponseV3(iphoneEdit), true);
+  const unchanged = reconcileVoiceConflict(previous, staged, iphoneEdit);
+  assert.deepEqual(unchanged.nextDraft, { baseRevision: REV_2, voice: "cedar", voiceModel: "live" });
+  assert.equal(unchanged.dropped, "");
+  const resend = buildVoiceSavePayload(iphoneEdit, unchanged.nextDraft).payload;
+  assert.deepEqual(resend, { expectedRevision: REV_2, version: 3, voice: "cedar", voiceModel: "live" });
+  assert.equal(contract.isVoiceSettingsPatchV3(workspaceRequest("saveVoiceSettings", resend).body), true);
+
+  // Another Windows session changed the same fields meanwhile: that newer value wins, and only what it did not touch is staged again.
+  const bothChanged = { ...previous, revision: REV_3, voice: "ash", voiceModel: "live" };
+  assert.equal(contract.isVoiceSettingsResponseV3(bothChanged), true);
+  const afterBoth = reconcileVoiceConflict(previous, staged, bothChanged);
+  assert.deepEqual(afterBoth.nextDraft, {});
+  assert.match(afterBoth.dropped, /Cedar|cedar/);
+  assert.equal(buildVoiceSavePayload(bothChanged, afterBoth.nextDraft).payload, undefined);
+
+  // Whatever is staged again is based on the revision the server just carried, never on the stale one.
+  assert.equal(unchanged.nextDraft.baseRevision, iphoneEdit.revision);
+  const partial = reconcileVoiceConflict(previous, { baseRevision: previous.revision, voice: "cedar", speed: 1.25 }, { ...bothChanged, voiceModel: "realtime" });
+  assert.deepEqual(partial.nextDraft, { baseRevision: REV_3, speed: 1.25 });
+  assert.deepEqual(buildVoiceSavePayload({ ...bothChanged, voiceModel: "realtime" }, partial.nextDraft).payload, { expectedRevision: REV_3, version: 3, speed: 1.25 });
+});
+
