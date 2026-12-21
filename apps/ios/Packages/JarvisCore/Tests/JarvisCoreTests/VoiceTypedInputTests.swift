@@ -793,7 +793,7 @@ final class VoiceTypedInputTests: XCTestCase {
 
     func testTheDropWarningSurvivesDismissEndAndADifferentAcceptedSend() throws {
         var input = typing()
-        let lost = try XCTUnwrap(input.submit(draft: "Hello"))
+        let lost = try XCTUnwrap(input.submit(draft: "Hello", scope: scope()))
         input.connectionLost()
         XCTAssertEqual(input.uncertaintyNotice, .unconfirmed, "A drop with no confirmation is still uncertain")
 
@@ -811,7 +811,10 @@ final class VoiceTypedInputTests: XCTestCase {
         let again = try XCTUnwrap(input.submit(draft: "Hello"))
         XCTAssertNotEqual(again.clientMessageID, lost.clientMessageID)
         input.receive(receipt(again.clientMessageID, .accepted(messageID: "m2")))
+        XCTAssertNotNil(input.uncertaintyNotice, "A deliberate repeat that was accepted is not the dropped message's confirmation")
+        XCTAssertEqual(input.settle(try receipt(lost.clientMessageID), epoch: 1)?.text, "Hello")
         XCTAssertNil(input.uncertaintyNotice, "Only the message's own confirmation settles it")
+        XCTAssertNil(input.notice)
     }
 
     // MARK: Handoff to Chat
@@ -1107,7 +1110,51 @@ final class VoiceTypedInputTests: XCTestCase {
         XCTAssertEqual(input.uncertainSessionIDs(epoch: 1), [], "Only the press in flight is left, and it waits for its own receipt")
     }
 
-    func testAReceiptThatIsNotTheirsSettlesNothingAndAnEarlierPressNeverSilencesALaterOneWithTheSameWords() throws {
+    func testAnIdenticalPressSentAndAcceptedLaterLeavesTheLostOneRecoverableUntilItsOwnReceipt() throws {
+        var input = typing()
+        let lost = try XCTUnwrap(input.submit(draft: "Hello", scope: scope("12")))
+        input.connectionLost()
+        input.receive(ready)
+        XCTAssertNil(input.submit(draft: "Hello", scope: scope("13")))
+        XCTAssertEqual(input.notice, .mayBeSent)
+
+        // The new connection reports another conversation; the deliberate repeat is made there under its own id.
+        let repeated = try XCTUnwrap(input.submit(draft: "Hello", scope: scope("13")))
+        XCTAssertNotEqual(repeated.clientMessageID, lost.clientMessageID)
+        XCTAssertNil(input.submit(draft: "Hello", scope: scope("13")))
+        XCTAssertEqual(input.notice, .confirming)
+        XCTAssertEqual(input.receive(receipt(repeated.clientMessageID, .accepted(messageID: "m2"))), .accepted(text: "Hello"))
+        XCTAssertEqual(input.notice, .unconfirmed, "The accepted repeat leaves the first press's notice standing")
+        XCTAssertEqual(input.uncertaintyNotice, .unconfirmed, "The accepted repeat does not confirm the first press")
+        XCTAssertEqual(input.uncertainSessionIDs(epoch: 1), ["12"], "The first press is still read in its own conversation")
+
+        // The same words again do not warn about a press the owner already pressed through.
+        var typedAgain = input
+        XCTAssertNotNil(typedAgain.submit(draft: "Hello", scope: scope("13")))
+
+        // Only the exact owner, conversation and id settle it; the accepted repeat is not a way in.
+        let before = input
+        for wrong in [
+            try receipt(repeated.clientMessageID),
+            try receipt(repeated.clientMessageID, session: "13"),
+            try receipt(lost.clientMessageID, session: "13"),
+            try receipt(UUID().uuidString),
+            try receipt(lost.clientMessageID, root: ""),
+        ] {
+            var probe = input
+            XCTAssertNil(probe.settle(wrong, epoch: 1), "\(wrong)")
+            XCTAssertEqual(probe, before, "\(wrong)")
+        }
+        var otherAccount = input
+        XCTAssertNil(otherAccount.settle(try receipt(lost.clientMessageID), epoch: 2))
+        XCTAssertEqual(otherAccount, before)
+
+        XCTAssertEqual(input.settle(try receipt(lost.clientMessageID.uppercased()), epoch: 1)?.text, "Hello")
+        XCTAssertNil(input.uncertaintyNotice)
+        XCTAssertNil(input.settle(try receipt(lost.clientMessageID), epoch: 1), "A press settles once")
+    }
+
+    func testTwoLostPressesWithTheSameWordsAreSettledOneByOneByTheirOwnProof() throws {
         var input = typing()
         let first = try XCTUnwrap(input.submit(draft: "Hello", scope: scope()))
         input.connectionLost()
@@ -1118,28 +1165,20 @@ final class VoiceTypedInputTests: XCTestCase {
         input.outcomeUnknown(second.clientMessageID)
         input.connectionLost()
         input.receive(ready)
-        XCTAssertNil(input.submit(draft: "Hello", scope: scope()))
+        XCTAssertNil(input.submit(draft: "Hello", scope: scope()), "The second press is a lost press nobody warned about yet")
         XCTAssertEqual(input.notice, .mayBeSent)
 
-        // The superseded press is not in the way of the later one, whatever the proof says about it.
-        let before = input
-        for wrong in [
-            try receipt(first.clientMessageID),
-            try receipt(UUID().uuidString),
-            try receipt(second.clientMessageID, session: "13"),
-            try receipt(second.clientMessageID, root: ""),
-        ] {
-            var probe = input
-            XCTAssertNil(probe.settle(wrong, epoch: 1), "\(wrong)")
-            XCTAssertEqual(probe, before, "\(wrong)")
-        }
-        var otherAccount = input
-        XCTAssertNil(otherAccount.settle(try receipt(second.clientMessageID), epoch: 2))
-        XCTAssertEqual(otherAccount, before)
+        // The owner's History holds the second press only. The first one, and the owner's say over it, stay.
+        let page = try history([stored("90", voiceEcho(second.clientMessageID, source: "90"))])
+        XCTAssertEqual(input.settle(history: page, epoch: 1).map(\.clientMessageID), [second.clientMessageID])
+        XCTAssertEqual(input.notice, .unconfirmed, "The warning is gone with the press it was for")
+        XCTAssertEqual(input.uncertainSessionIDs(epoch: 1), ["12"])
 
-        XCTAssertEqual(input.settle(try receipt(second.clientMessageID), epoch: 1)?.text, "Hello")
+        let firstPage = try history([stored("88", voiceEcho(first.clientMessageID, source: "88"))])
+        XCTAssertEqual(input.settle(history: firstPage, epoch: 1).map(\.clientMessageID), [first.clientMessageID])
         XCTAssertNil(input.notice)
         XCTAssertNil(input.uncertaintyNotice)
+        XCTAssertNotNil(input.submit(draft: "Hello", scope: scope()), "Nothing is left to warn about")
     }
 
     func testAPressAwaitingItsOwnReceiptAndOneWithoutAConversationAreLeftAlone() throws {

@@ -100,6 +100,9 @@ public struct VoiceTypedInput: Equatable, Sendable {
     /// Presses whose outcome was unknown when the connection dropped, oldest first. The relay forgot their ids, but the
     /// owner's History can still name them (`settle(history:epoch:)`).
     private var droppedPresses: [Submission] = []
+    /// Dropped presses whose warning the owner already pressed through on purpose. They stay uncertain until their
+    /// own receipt, but the same words do not warn again for them.
+    private var acknowledgedPressIDs: Set<String> = []
     private var warnedText: String?
 
     public init() {}
@@ -110,11 +113,17 @@ public struct VoiceTypedInput: Equatable, Sendable {
     /// The one message waiting for its receipt. A receipt for any other id is not an answer to it.
     public var pendingMessageID: String? { pending?.submission.clientMessageID }
 
+    /// Dropped presses with these words whose warning the owner has not pressed through yet.
+    private func unwarnedDroppedPresses(with text: String) -> [Submission] {
+        droppedPresses.filter { $0.text == text && !acknowledgedPressIDs.contains($0.clientMessageID) }
+    }
+
     /// Starts one Send. Returns nil, keeping the draft, when nothing may go out; the notice says why.
     /// The same text as an unconfirmed message on this connection reuses its id, and with it the replies that
     /// existed at the first press, so the relay answers from its own record instead of saving it twice. After a
     /// drop the relay has no record: the first press of that text only warns, and the second press sends it
-    /// under a new id. Any other text gets a new id. `scope` is where the press is made (the signed-in session and
+    /// under a new id; the first press stays uncertain, recoverable by its own id, until its own receipt. Any
+    /// other text gets a new id. `scope` is where the press is made (the signed-in session and
     /// the conversation the relay confirmed); a retry keeps the scope of the press it repeats.
     public mutating func submit(
         draft: String,
@@ -136,13 +145,16 @@ public struct VoiceTypedInput: Equatable, Sendable {
             notice = .tooLong
             return nil
         }
-        if droppedPresses.contains(where: { $0.text == text }) {
+        let unwarned = unwarnedDroppedPresses(with: text)
+        if !unwarned.isEmpty {
             guard warnedText == text else {
                 warnedText = text
                 notice = .mayBeSent
                 return nil
             }
-            droppedPresses.removeAll { $0.text == text }
+            // A deliberate repeat is a new message under its own id. The earlier presses are not settled by it:
+            // they stay recoverable by their own ids until their own receipt.
+            acknowledgedPressIDs.formUnion(unwarned.map(\.clientMessageID))
         }
         warnedText = nil
         let earlier = unconfirmed.first { $0.submission.text == text }
@@ -211,10 +223,15 @@ public struct VoiceTypedInput: Equatable, Sendable {
         switch status {
         case .accepted(let messageID):
             acceptedMessageID = messageID
-            // Only this text is settled; any other uncertain message keeps its warning.
-            droppedPresses.removeAll { $0.text == sent.submission.text }
-            if warnedText == sent.submission.text { warnedText = nil }
-            if notice == .unconfirmed || notice == .mayBeSent || (notice == .confirming && pending == nil) { notice = nil }
+            // Only this press is settled, by its own id. Another uncertain press, even one with the same words, keeps
+            // its place, its warning and its notice until its own receipt.
+            let othersUncertain = pending != nil || !unconfirmed.isEmpty || !droppedPresses.isEmpty
+            switch notice {
+            case .confirming: if pending == nil { notice = othersUncertain ? .unconfirmed : nil }
+            case .unconfirmed: notice = othersUncertain ? .unconfirmed : nil
+            case .mayBeSent: if !othersUncertain { notice = nil }
+            default: break
+            }
             if interruptsResponse { silencedResponseIDs.formUnion(sent.earlierResponseIDs) }
             return .accepted(text: sent.submission.text)
         case .rejected(let reason):
@@ -281,8 +298,11 @@ public struct VoiceTypedInput: Equatable, Sendable {
             .first(where: { $0.heldPress.isProven(by: receipt, epoch: epoch) }) else { return nil }
         droppedPresses.removeAll { $0.clientMessageID == press.clientMessageID }
         unconfirmed.removeAll { $0.submission.clientMessageID == press.clientMessageID }
+        acknowledgedPressIDs.remove(press.clientMessageID)
+        // The warning stands only while a press with those words is still unwarned about; another press's receipt,
+        // or the owner having pressed through it, does not keep it alive.
+        if let warnedText, unwarnedDroppedPresses(with: warnedText).isEmpty { self.warnedText = nil }
         let stillUncertain = droppedPresses + unconfirmed.map(\.submission)
-        if let warnedText, !stillUncertain.contains(where: { $0.text == warnedText }) { self.warnedText = nil }
         if notice == .unconfirmed || notice == .mayBeSent {
             if stillUncertain.isEmpty {
                 notice = nil
@@ -310,6 +330,7 @@ public struct VoiceTypedInput: Equatable, Sendable {
             }
             if droppedPresses.count > Self.unconfirmedLimit {
                 droppedPresses.removeFirst(droppedPresses.count - Self.unconfirmedLimit)
+                acknowledgedPressIDs.formIntersection(droppedPresses.map(\.clientMessageID))
             }
         }
         warnedText = nil
