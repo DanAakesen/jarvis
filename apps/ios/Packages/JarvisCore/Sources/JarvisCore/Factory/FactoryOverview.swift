@@ -1,0 +1,237 @@
+import Foundation
+
+/// `GET /factory/overview`: one GitHub-backed readout of project delivery (#2688). The backend builds it from the
+/// Factory board, the task records, checks and the release record, so the phone never combines sources itself.
+public struct FactoryOverview: Codable, Equatable, Sendable {
+    public struct Project: Codable, Equatable, Sendable {
+        public let id: String
+        public let repo: String
+    }
+
+    public struct Counts: Codable, Equatable, Sendable {
+        public let needsDan: Int
+        public let working: Int
+        public let queued: Int
+        public let done: Int
+        public let total: Int
+    }
+
+    public struct Drift: Codable, Equatable, Sendable {
+        public enum Kind: String, Codable, Sendable {
+            case taskIssue = "task_issue"
+            case taskPullRequest = "task_pull_request"
+            case missedEvent = "missed_event"
+        }
+
+        public let kind: Kind
+        public let issue: Int?
+        public let detail: String
+    }
+
+    public enum Reason: String, Codable, Sendable { case request, event, reconcile }
+
+    public let project: Project
+    public let generatedAt: String
+    public let reconciledAt: String?
+    public let reason: Reason
+    public let stale: Bool
+    public let doneWindowHours: Int
+    public let counts: Counts
+    public let items: [FactoryOverviewItem]
+    public let truncated: Bool
+    public let drift: [Drift]
+
+    public static let maximumItems = 150
+    public static let maximumDrift = 100
+
+    /// The same checks `isFactoryOverview` runs in the contracts package, so a half-understood payload is an error
+    /// and never a wrong figure.
+    public var isConsistent: Bool {
+        counts.needsDan + counts.working + counts.queued + counts.done == counts.total
+            && items.count <= Self.maximumItems
+            && drift.count <= Self.maximumDrift
+            && items.allSatisfy(\.isConsistent)
+    }
+}
+
+public enum FactoryOverviewTone: String, Codable, CaseIterable, Sendable {
+    case needsDan = "needs_dan"
+    case working
+    case queued
+    case done
+}
+
+public enum FactoryOverviewWorker: String, Codable, Sendable {
+    case jarvis = "Jarvis"
+    case copilot = "Copilot"
+    case copilotLocal = "CopilotLocal"
+    case codex = "Codex"
+    case dan = "Dan"
+}
+
+public enum FactoryOverviewPriority: String, Codable, Comparable, Sendable {
+    case high, normal, low
+
+    private var rank: Int {
+        switch self {
+        case .high: 0
+        case .normal: 1
+        case .low: 2
+        }
+    }
+
+    public static func < (lhs: Self, rhs: Self) -> Bool { lhs.rank < rhs.rank }
+}
+
+public enum FactoryOverviewStepID: String, Codable, CaseIterable, Sendable {
+    case queued, coding
+    case pullRequest = "pull_request"
+    case checks, review, merged, released
+}
+
+public struct FactoryOverviewStep: Codable, Equatable, Identifiable, Sendable {
+    public enum State: String, Codable, Sendable {
+        case complete, current, pending, unknown
+        case needsDan = "needs_dan"
+    }
+
+    public let id: FactoryOverviewStepID
+    public let state: State
+    public let detail: String?
+}
+
+public struct FactoryOverviewRollout: Codable, Equatable, Sendable {
+    public enum Status: String, Codable, Sendable {
+        case verified, pending, failed, unknown
+        case notRequired = "not_required"
+    }
+
+    public enum Basis: String, Codable, Sendable {
+        case exact
+        case laterRelease = "later_release"
+        case noDeployRun = "no_deploy_run"
+        case none
+    }
+
+    public let status: Status
+    public let basis: Basis
+    public let sha: String?
+    public let detail: String
+}
+
+public struct FactoryOverviewItem: Codable, Equatable, Identifiable, Sendable {
+    public struct Issue: Codable, Equatable, Sendable {
+        public let number: Int
+        public let url: String
+        public let title: String
+    }
+
+    public struct Area: Codable, Equatable, Sendable {
+        public enum Source: String, Codable, Sendable { case label, branch, title }
+        public let name: String
+        public let source: Source
+    }
+
+    public struct PullRequest: Codable, Equatable, Sendable {
+        public enum Checks: String, Codable, Sendable { case none, pending, passing, failing }
+        public let number: Int
+        public let url: String
+        public let draft: Bool
+        public let checks: Checks
+    }
+
+    public let issue: Issue
+    public let taskId: String?
+    public let worker: FactoryOverviewWorker?
+    public let priority: FactoryOverviewPriority?
+    public let area: Area?
+    public let milestone: String?
+    public let phase: String?
+    public let tone: FactoryOverviewTone
+    public let headline: String
+    public let action: String?
+    public let steps: [FactoryOverviewStep]
+    public let pr: PullRequest?
+    public let rollout: FactoryOverviewRollout?
+    public let updatedAt: String
+    public let evidenceAt: String
+    public let stale: Bool
+
+    public var id: Int { issue.number }
+
+    /// Red is for what Dan must do or decide, so `action` exists exactly when the tone is `needsDan`.
+    public var isConsistent: Bool {
+        (tone == .needsDan) == (action != nil)
+            && (steps.isEmpty || steps.map(\.id) == FactoryOverviewStepID.allCases)
+    }
+
+    /// The step the work is at: the one that needs Dan, else the current one, else the last complete one.
+    public var activeStep: FactoryOverviewStep? {
+        steps.first { $0.state == .needsDan }
+            ?? steps.first { $0.state == .current }
+            ?? steps.last { $0.state == .complete }
+    }
+
+    /// How many of the steps are complete, for a compact "4 of 7".
+    public var completedSteps: Int { steps.filter { $0.state == .complete }.count }
+}
+
+public extension FactoryOverview {
+    /// Needs-Dan first, then working, queued and done; inside a tone the backend's order stands.
+    func items(in tone: FactoryOverviewTone) -> [FactoryOverviewItem] {
+        items.filter { $0.tone == tone }
+    }
+
+    /// The compact widget and Floor line: what needs Dan, else what is working, else what is queued.
+    var attention: FactoryOverviewItem? {
+        items(in: .needsDan).first ?? items(in: .working).first
+    }
+}
+
+public enum FactoryOverviewCopy {
+    public static func step(_ id: FactoryOverviewStepID) -> String {
+        switch id {
+        case .queued: "Queued"
+        case .coding: "Coding"
+        case .pullRequest: "PR open"
+        case .checks: "Checks"
+        case .review: "Review"
+        case .merged: "Merged"
+        case .released: "Released"
+        }
+    }
+
+    public static func tone(_ tone: FactoryOverviewTone) -> String {
+        switch tone {
+        case .needsDan: "Needs you"
+        case .working: "Working"
+        case .queued: "Queued"
+        case .done: "Done"
+        }
+    }
+
+    public static func priority(_ priority: FactoryOverviewPriority) -> String {
+        switch priority {
+        case .high: "High"
+        case .normal: "Normal"
+        case .low: "Low"
+        }
+    }
+
+    public static func rollout(_ status: FactoryOverviewRollout.Status) -> String {
+        switch status {
+        case .verified: "Live"
+        case .pending: "Deploying"
+        case .failed: "Deploy failed"
+        case .unknown: "Release unconfirmed"
+        case .notRequired: "No release"
+        }
+    }
+
+    /// "Step 4 of 7: Checks" for the line under a row; nil when the backend sent no steps.
+    public static func progress(_ item: FactoryOverviewItem) -> String? {
+        guard let active = item.activeStep, !item.steps.isEmpty,
+              let index = item.steps.firstIndex(where: { $0.id == active.id }) else { return nil }
+        return "Step \(index + 1) of \(item.steps.count): \(step(active.id))"
+    }
+}

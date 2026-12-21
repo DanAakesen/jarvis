@@ -18,7 +18,7 @@ public enum JarvisWidgetCopy: String, CaseIterable, Sendable {
     case inMinutes, inHoursMinutes, inHours, tomorrow, moreThisWeek, needsYou, openApp
     case minutesShort, hoursShort, hoursMinutesShort, factoryCounts, tasksCaption, late, needsYouCount, then, healthPeriod, healthAt
     case displayNameHomeBriefing, noBriefing
-
+    case delivery, working, queued, doneTitle, emptyDelivery, deliveryNeedsYou, deliveryAsOf, deliveryNothingOpen
     public func text(language: JarvisAppLanguage) -> String {
         Self.table[self] ?? ""
     }
@@ -113,6 +113,14 @@ public enum JarvisWidgetCopy: String, CaseIterable, Sendable {
         .healthAt: "Apple Health %@",
         .displayNameHomeBriefing: "Home briefing",
         .noBriefing: "No briefing right now",
+        .delivery: "Delivery",
+        .working: "Working",
+        .queued: "Queued",
+        .doneTitle: "Done",
+        .emptyDelivery: "No delivery items",
+        .deliveryNeedsYou: "%@ need you",
+        .deliveryAsOf: "As of %@",
+        .deliveryNothingOpen: "Nothing open",
     ]
 
     public func formatted(_ argument: String, language: JarvisAppLanguage) -> String {

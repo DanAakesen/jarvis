@@ -45,6 +45,28 @@ public final class JarvisFactoryClient: Sendable {
         ) { try Self.parseBoard($0, projectId: projectId) }
     }
 
+    /// The delivery overview (#2688). The server answers `no-store` but sends a validator, so the conditional read
+    /// still spares the body when nothing changed.
+    public func fetchOverview(projectId: String, validator: String?) async throws -> JarvisFetchResult<FactoryOverview> {
+        guard isValidFactoryID(projectId) else { throw JarvisFactoryClientError.invalidRequest }
+        return try await client.conditionalGet(
+            path: ["factory", "overview"],
+            queryItems: [URLQueryItem(name: "project", value: projectId)],
+            validator: validator
+        ) { try Self.parseOverview($0, projectId: projectId) }
+    }
+
+    static func parseOverview(_ response: HTTPResponse, projectId: String) throws -> FactoryOverview {
+        guard response.statusCode == 200,
+              response.body.count <= maximumResponseBytes,
+              let overview = try? JSONDecoder().decode(FactoryOverview.self, from: response.body),
+              overview.project.id == projectId,
+              overview.isConsistent else {
+            throw JarvisFactoryClientError.invalidResponse
+        }
+        return overview
+    }
+
     private static func parseProjects(_ response: HTTPResponse) throws -> [FactoryProject] {
         guard response.statusCode == 200,
               response.body.count <= maximumResponseBytes,

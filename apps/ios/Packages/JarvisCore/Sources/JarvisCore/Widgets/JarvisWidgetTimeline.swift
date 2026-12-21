@@ -2,6 +2,8 @@ import Foundation
 
 public enum JarvisWidgetTopic: String, Sendable {
     case gym, factory, notes, home, agenda, voice, chat
+    /// The GitHub-backed delivery overview of the Factory (#2688); a tap opens the Software Factory page.
+    case delivery
     /// The Home briefing: the Lock Screen widget glances at its current message and opens that message in the app.
     case briefing
     /// Opens Home straight into Dictate (#2301): the Dictate widget and Control Centre control.
@@ -54,11 +56,14 @@ public enum JarvisWidgetKind: String, CaseIterable, Sendable {
     case lockTalk = "jarvis.widget.lock.talk"
     case dictateSmall = "jarvis.widget.dictate.small"
     case lockDictate = "jarvis.widget.lock.dictate"
+    case deliverySmall = "jarvis.widget.delivery.small"
+    case deliveryMedium = "jarvis.widget.delivery.medium"
 
     public var topic: JarvisWidgetTopic {
         switch self {
         case .gymSteps, .gymWorkouts, .gymMedium, .gymLarge: .gym
         case .factoryStatus, .factoryDone, .factoryMedium, .factoryLarge, .lockFactory: .factory
+        case .deliverySmall, .deliveryMedium: .delivery
         case .notesSmall, .notesMedium, .notesLarge, .lockTasks: .notes
         case .homeSmall, .homeMedium, .homeLarge: .home
         case .agendaSmall: .agenda
@@ -84,7 +89,7 @@ public enum JarvisWidgetPolicy {
     public static func refreshInterval(_ topic: JarvisWidgetTopic) -> TimeInterval {
         switch topic {
         case .gym: 30 * 60
-        case .factory, .notes, .home, .agenda, .briefing, .voice, .chat, .dictate: 15 * 60
+        case .factory, .notes, .home, .agenda, .briefing, .voice, .chat, .dictate, .delivery: 15 * 60
         }
     }
 
@@ -127,7 +132,7 @@ public struct JarvisWidgetEntry: Equatable, Sendable {
     public var home: JarvisWidgetViewState<JarvisHomeWidgetData>
     public var agenda: JarvisWidgetViewState<JarvisAgendaWidgetData> = .loading
     public var briefing: JarvisWidgetViewState<JarvisHomeBriefingWidgetData> = .loading
-
+    public var delivery: JarvisWidgetViewState<JarvisDeliveryWidgetData> = .loading
     public init(
         date: Date,
         language: JarvisAppLanguage,
@@ -181,6 +186,7 @@ public enum JarvisWidgetTimeline {
                 result.composition = missing ? .loading : .error
                 result.agenda = missing ? .loading : .error
                 result.briefing = missing ? .loading : .error
+                result.delivery = missing ? .loading : .error
                 return result
             }
             var notes = snapshot.notes
@@ -207,6 +213,8 @@ public enum JarvisWidgetTimeline {
             result.agenda = JarvisWidgetPolicy.resolve(snapshot.agenda, topic: .agenda, generatedAt: \.generatedAt,
                                                       isEmpty: { _ in false }, now: date)
             result.briefing = JarvisHomeBriefingWidgetData.resolve(snapshot.homeBriefing, now: date)
+            result.delivery = JarvisWidgetPolicy.resolve(snapshot.delivery, topic: .delivery, generatedAt: \.generatedAt,
+                                                        isEmpty: \.isEmpty, now: date)
             let daily = JarvisWidgetPolicy.resolve(snapshot.gym, topic: .gym, generatedAt: \.generatedAt,
                                                   isEmpty: { $0.dayActivity == nil }, now: date)
             if case let .content(gym, stale) = daily, calendar.isDate(gym.lastDay, inSameDayAs: date) {
@@ -232,6 +240,7 @@ public enum JarvisWidgetTimeline {
             if topic == .home, let date = snapshot.home.value?.generatedAt { generated.append((date, .home)) }
             if [.agenda, .home].contains(topic), let date = snapshot.agenda.value?.generatedAt { generated.append((date, .agenda)) }
             if topic == .briefing, let date = snapshot.homeBriefing.value?.generatedAt { generated.append((date, .briefing)) }
+            if topic == .delivery, let date = snapshot.delivery.value?.generatedAt { generated.append((date, .delivery)) }
         }
         let staleDates = generated
             .map { $0.date.addingTimeInterval(JarvisWidgetPolicy.staleAfter($0.topic)) }
@@ -274,6 +283,7 @@ public enum JarvisWidgetLink {
         switch topic {
         case .gym: return .health
         case .factory: return .softwareFactory
+        case .delivery: return .softwareFactory
         case .notes: return .notes
         case .home: return .today
         case .agenda: return .calendar

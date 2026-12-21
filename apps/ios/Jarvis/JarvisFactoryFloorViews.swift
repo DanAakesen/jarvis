@@ -215,6 +215,8 @@ struct FactoryFloorView: View {
     @Binding var expandedTaskID: String?
     let onNewTask: () -> Void
     let onClearFilters: () -> Void
+    var delivery: FactoryOverview?
+    var onOpenTask: (String) -> Void = { _ in }
     @Environment(\.jarvisTheme) private var theme
 
     private var copy: JarvisFactoryCopy { context.copy }
@@ -273,6 +275,9 @@ struct FactoryFloorView: View {
                 }
                 let hidden = every.needsYou.count - shown.needsYou.count
                 if hidden > 0 { FactoryHiddenNeedsLine(count: hidden, onClear: onClearFilters) }
+            }
+            if let delivery {
+                FactoryDeliveryView(overview: delivery, copy: copy, onOpenTask: onOpenTask)
             }
         }
     }

@@ -78,12 +78,14 @@ final class JarvisWidgetSnapshotPublisher {
         async let composition = loadComposition(now: now)
         async let gym = loadGym(now: now)
         async let factory = loadFactory(now: now, language: .default)
+        async let delivery = loadDelivery(now: now)
         async let notes = loadNotes(now: now)
         async let agenda = loadAgenda(now: now)
         let (gymResult, factoryResult, notesResult) = await (gym, factory, notes)
         await briefing.ensure()
         apply(await composition, to: &snapshot.composition)
         apply(await agenda, to: &snapshot.agenda)
+        apply(await delivery, to: &snapshot.delivery)
         apply(gymResult, to: &snapshot.gym)
         apply(factoryResult, to: &snapshot.factory)
         apply(notesResult, to: &snapshot.notes)
@@ -206,6 +208,26 @@ final class JarvisWidgetSnapshotPublisher {
             return .success(JarvisWidgetBuilder.factory(
                 now: now, calendar: .current, language: language, tasks: tasks, confirmations: confirmations
             ))
+        } catch {
+            return .failure(error)
+        }
+    }
+
+    /// The delivery overview of up to three projects, read through the same cache the Factory page uses. The backend
+    /// reconciles GitHub itself, so this is one read per project and never a second source.
+    private func loadDelivery(now: Date) async -> Result<JarvisDeliveryWidgetData, Error> {
+        guard let factoryClient else { return .failure(JarvisTodayDataError.unavailable) }
+        do {
+            var overviews: [FactoryOverview] = []
+            for project in try await factoryClient.projects().prefix(3) {
+                let projectID = project.id
+                let resolved: JarvisResolved<FactoryOverview> = await JarvisAppCache.repository(
+                    .factory, scope: "overview:\(projectID)"
+                ) { try await factoryClient.fetchOverview(projectId: projectID, validator: $0) }.resolve()
+                guard let overview = resolved.value else { throw resolved.error ?? JarvisClientError.networkFailure }
+                overviews.append(overview)
+            }
+            return .success(JarvisWidgetBuilder.delivery(now: now, overviews: overviews))
         } catch {
             return .failure(error)
         }

@@ -103,6 +103,7 @@ struct JarvisFactoryArea: View {
     @State private var projects: [FactoryProject] = []
     @State private var selectedProjectID = ""
     @State private var boards: [String: FactoryBoard] = [:]
+    @State private var overviews: [String: FactoryOverview] = [:]
     @State private var releaseViews: [String: FactoryReleaseView] = [:]
     @State private var projectLoading = true
     @State private var contentLoading = false
@@ -370,7 +371,9 @@ struct JarvisFactoryArea: View {
                 context: context,
                 expandedTaskID: $expandedTaskID,
                 onNewTask: openNewTask,
-                onClearFilters: clearFilters
+                onClearFilters: clearFilters,
+                delivery: overviews[selectedProjectID],
+                onOpenTask: showTask
             )
         case .board:
             FactoryBoardView(
@@ -593,10 +596,35 @@ struct JarvisFactoryArea: View {
             guard !Task.isCancelled, contentRequest == request, contentContext == context else { return }
             connection = previewState == .offline
                 ? .offline : previewState == .reconnecting ? .reconnecting : .connected
+            if !loadsReleases {
+                await loadOverview(
+                    client: client, projectID: projectID, force: force || refreshVersion > 0,
+                    request: request, context: context
+                )
+            }
         } catch {
             guard !Task.isCancelled, contentRequest == request, contentContext == context else { return }
             contentErrors.insert(context)
             if JarvisFactoryConnectionPolicy.isNetworkFailure(error) { connection = .offline }
+        }
+    }
+
+    /// The delivery overview rides on the board: it loads after the board and a failure leaves the page as it is, with
+    /// the last overview if there is one, so a slow or missing overview never hides the board.
+    private func loadOverview(
+        client: JarvisFactoryClient, projectID: String, force: Bool, request: UUID, context: String
+    ) async {
+        let repository: JarvisRepository<FactoryOverview> = await JarvisAppCache.repository(
+            .factory, scope: "overview:\(projectID)"
+        ) {
+            try await client.fetchOverview(projectId: projectID, validator: $0)
+        }
+        for await update in repository.updates(force: force) {
+            guard !Task.isCancelled, contentRequest == request, contentContext == context else { return }
+            switch update {
+            case .cached(let value, _), .fresh(let value): overviews[projectID] = value
+            case .failed, .refreshing: break
+            }
         }
     }
 

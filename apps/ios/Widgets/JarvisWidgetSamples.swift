@@ -72,6 +72,22 @@ enum JarvisWidgetSamples {
         JarvisHomeWidgetData(generatedAt: now, approvals: 1, running: 2)
     }
 
+    /// One item that waits for Dan and two being worked, as the Delivery widget draws them.
+    static var delivery: JarvisDeliveryWidgetData {
+        JarvisDeliveryWidgetData(
+            generatedAt: now, needsDan: 1, working: 4, queued: 2, done: 3,
+            items: [
+                .init(id: 2688, title: "Factory project overview", tone: .needsDan,
+                      line: "Decide the priority and area labels", area: "Factory", priority: .high,
+                      stepsDone: 2, stepCount: 7, stepName: "PR open"),
+                .init(id: 2689, title: "Home layout", tone: .working, line: "Checks running",
+                      area: "iPhone", stepsDone: 3, stepCount: 7, stepName: "Checks"),
+                .init(id: 2686, title: "Windows integration", tone: .working, line: "Deploy is running",
+                      area: "Windows", stepsDone: 6, stepCount: 7, stepName: "Released"),
+            ]
+        )
+    }
+
     /// A made-up day around `now`: one meeting running, then a few later today and one tomorrow.
     static var agenda: JarvisAgendaWidgetData {
         let day = calendar.startOfDay(for: now)
@@ -114,6 +130,7 @@ enum JarvisWidgetSamples {
         home: JarvisWidgetViewState<JarvisHomeWidgetData>? = nil,
         agenda: JarvisWidgetViewState<JarvisAgendaWidgetData>? = nil,
         briefing: JarvisWidgetViewState<JarvisHomeBriefingWidgetData>? = nil,
+        delivery: JarvisWidgetViewState<JarvisDeliveryWidgetData>? = nil,
         language: JarvisAppLanguage = .en
     ) -> JarvisWidgetEntry {
         var entry = JarvisWidgetEntry(
@@ -125,6 +142,7 @@ enum JarvisWidgetSamples {
         )
         entry.agenda = agenda ?? .content(Self.agenda, isStale: false)
         entry.briefing = briefing ?? .content(Self.homeBriefing, isStale: false)
+        entry.delivery = delivery ?? .content(Self.delivery, isStale: false)
         // A populated gallery illustration; missing readings in real snapshots stay missing.
         switch entry.gym {
         case .loading: entry.composition = .loading
