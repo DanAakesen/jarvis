@@ -5947,7 +5947,10 @@ describe('a verified read when the model wrote no final text', () => {
    */
   const gatewayThat = (
     recorded: (grant: PiTurnGrant, request: number) => void | Promise<void>,
-    options: { hang?: (request: number) => boolean; timeoutMs?: number; closing?: string; registry?: ReturnType<typeof createPiTurnRegistry> } = {},
+    options: {
+      hang?: (request: number) => boolean; timeoutMs?: number; closing?: string; finalOnly?: string;
+      registry?: ReturnType<typeof createPiTurnRegistry>;
+    } = {},
   ): PiVoiceAgent => {
     const registry = options.registry ?? createPiTurnRegistry();
     const activations = {
@@ -5994,13 +5997,21 @@ describe('a verified read when the model wrote no final text', () => {
           },
         }),
       ];
+      // Some providers send the reply text only in the completed response, after the progress note and the call.
+      const completedOutput = options.finalOnly === undefined ? {} : {
+        output: [
+          { type: 'message', id: 'msg_1', role: 'assistant', status: 'completed', phase: 'commentary', content: [{ type: 'output_text', text: 'Checking.', annotations: [] }] },
+          { ...item, status: 'completed' },
+          { type: 'message', id: 'msg_2', role: 'assistant', status: 'completed', phase: 'final_answer', content: [{ type: 'output_text', text: options.finalOnly, annotations: [] }] },
+        ],
+      };
       return new Response(new ReadableStream({
         start(controller) {
           for (const text of [
             frame({ type: 'response.output_text.delta', item_id: 'msg_1', output_index: 0, content_index: 0, delta: 'Checking.' }),
             frame({ type: 'response.output_item.added', item }),
             ...closing,
-            frame({ type: 'response.completed', response: { status: 'completed', usage: { input_tokens: 100, input_tokens_details: { cached_tokens: 0 }, output_tokens: 5 } } }),
+            frame({ type: 'response.completed', response: { status: 'completed', ...completedOutput, usage: { input_tokens: 100, input_tokens_details: { cached_tokens: 0 }, output_tokens: 5 } } }),
           ]) controller.enqueue(new TextEncoder().encode(text));
           controller.close();
         },
@@ -6195,12 +6206,13 @@ describe('a verified read when the model wrote no final text', () => {
 
     /**
      * One voice turn whose model calls `calls` through the door and then ends without an answer, or with `closing` as the reply it
-     * wrote only as a closed message item. `maps` is the Apple Maps Server API the real `apple_maps` handler talks to.
+     * wrote only as a closed message item, or with `finalOnly` as the reply that only the completed response carries. `maps` is the
+     * Apple Maps Server API the real `apple_maps` handler talks to.
      */
     const turnThatCalls = async (
       calls: Array<string | { name: string; arguments: Record<string, unknown> }>,
       text: string,
-      options: { closing?: string; maps?: AppleMapsServer } = {},
+      options: { closing?: string; finalOnly?: string; maps?: AppleMapsServer } = {},
     ) => {
       const registry = createPiTurnRegistry();
       const piAuth = createPiAuth(config.auth.tenantId, 'E'.repeat(43));
@@ -6231,7 +6243,11 @@ describe('a verified read when the model wrote no final text', () => {
           const reply = JSON.parse((JSON.parse(body) as { result: { content: Array<{ text: string }> } }).result.content[0]!.text) as { outcome: unknown };
           doorOutcomes.push([name, reply.outcome]);
         }
-      }, { registry, ...(options.closing === undefined ? {} : { closing: options.closing }) }), logs, {
+      }, {
+        registry,
+        ...(options.closing === undefined ? {} : { closing: options.closing }),
+        ...(options.finalOnly === undefined ? {} : { finalOnly: options.finalOnly }),
+      }), logs, {
         piAuth,
         ...(options.maps ? { appleMapsServer: options.maps } : {}),
         modules: [
@@ -6304,6 +6320,23 @@ describe('a verified read when the model wrote no final text', () => {
         expect(doorOutcomes).toEqual([['apple_maps', 'ok']]);
         expect(route).toHaveBeenCalledTimes(1);
         expect(output).toEqual({ ok: true, outcome: 'ok', answer: reply });
+        expect(creates(relay)).toHaveLength(1);
+        expect(turnLog).toMatchObject([{ outcome: 'ok' }]);
+        expect(turnLog[0]).not.toHaveProperty('answeredFromResult');
+        expect(logs.join('')).not.toContain(reply);
+      });
+
+      it('hands over the model\'s own reply when the provider sends its text only at the end, once, and not the readout', async () => {
+        const { route, maps } = server();
+        const reply = 'It is an 11 minute walk, about 900 metres.';
+        const { relay, logs, doorOutcomes, output, turnLog } = await turnThatCalls(
+          [{ name: 'apple_maps', arguments: lookup }], 'How long to walk to Central Station?', { maps, finalOnly: reply },
+        );
+
+        expect(doorOutcomes).toEqual([['apple_maps', 'ok']]);
+        expect(route).toHaveBeenCalledTimes(1);
+        expect(output).toEqual({ ok: true, outcome: 'ok', answer: reply });
+        expect(functionOutputs(relay.upstreamEvents).filter(o => o.callId === 'call_rd11')).toHaveLength(1);
         expect(creates(relay)).toHaveLength(1);
         expect(turnLog).toMatchObject([{ outcome: 'ok' }]);
         expect(turnLog[0]).not.toHaveProperty('answeredFromResult');
