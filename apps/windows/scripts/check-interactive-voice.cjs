@@ -104,7 +104,7 @@ app.whenReady().then(async()=>{
         case "notes":return {notes:[],hasMore:false};
         case "tasks":return {items:[]};
         case "calendar":return {events:[]};
-        case "voiceSettings":return {refused:{status:404}};
+        case "voiceSettings":return {refused:{status:400,message:"version must be 1 or 2, and version 2 requires scope=windows"}};
         default:return {};
       }
     },

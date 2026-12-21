@@ -231,7 +231,26 @@ export function formatVoiceModel(value: VoiceModel): string {
   return value === "live" ? "Live 1.2" : "Realtime 2.1";
 }
 
-/** One read that tries the newest wire version and steps down, one version at a time, only when the server refuses it. */
+/** A version 3 answer that lists the Voice models but leaves the current one unset means the default, Realtime 2.1. */
+export function normalizeVoiceProfile(value: unknown): unknown {
+  if (!isRecord(value) || !isRecord(value.options) || !Array.isArray(value.options.voiceModels)) return value;
+  if (value.voiceModel !== undefined && value.voiceModel !== null) return value;
+  return { ...value, voiceModel: "realtime" };
+}
+
+/** What a server that predates version 3 answers to a version 3 read: the one refusal that means "an older server". Every other refusal or failure is a failure, not an older server. */
+export const LEGACY_VOICE_VERSION_ERROR = "version must be 1 or 2, and version 2 requires scope=windows";
+
+export function isLegacyVoiceVersionRefusal(value: unknown): boolean {
+  if (!isRecord(value) || !isRecord(value.refused)) return false;
+  const { status, message } = value.refused;
+  return status === 400 && typeof message === "string" && message.trim() === LEGACY_VOICE_VERSION_ERROR;
+}
+
+/**
+ * One read that tries the newest wire version. It steps down from version 3 only when the server says it does not know version 3 (the legacy refusal above), so a failed, missing or
+ * unavailable route never passes for an older server. From version 2 it steps down to the exact version 1 route as before.
+ */
 export async function readVoiceProfile(
   read: (input: { fresh?: boolean; version: 1 | 2 | 3 }) => Promise<unknown>,
   fresh: boolean,
@@ -241,9 +260,51 @@ export async function readVoiceProfile(
   const refused = (value: unknown): value is { refused: { status: number } } => isRecord(value) && isRecord(value.refused);
   for (let version = prefer; ; version--) {
     const answer = await ask(version as 1 | 2 | 3);
-    if (!refused(answer)) return answer;
-    if (version === 1) throw new Error(`Jarvis returned HTTP ${answer.refused.status}.`);
+    if (!refused(answer)) return normalizeVoiceProfile(answer);
+    const canStepDown = version === 3 ? isLegacyVoiceVersionRefusal(answer) : version === 2;
+    if (!canStepDown) throw new Error(`Jarvis returned HTTP ${answer.refused.status}.`);
   }
+}
+
+/** The server refused a Voice model it cannot offer right now (voice_model_unavailable): nothing was saved, and `current` is the profile as the server holds it. */
+export type VoiceModelRefusal = { refused: { status: 422; message: "voice_model_unavailable"; model?: VoiceModel; current?: unknown } };
+
+export function isVoiceModelRefusal(value: unknown): value is VoiceModelRefusal {
+  return isRecord(value) && isRecord(value.refused) && value.refused.status === 422 && value.refused.message === "voice_model_unavailable";
+}
+
+/** The profile a 409 (voice_settings_changed) carries, or undefined when the body has none. */
+export function conflictCurrentProfile(conflict: unknown): unknown {
+  return isRecord(conflict) ? conflict.current : undefined;
+}
+
+export type VoiceConflictOutcome = {
+  nextDraft: VoiceSettingsDraft;
+  /** The edits staged again on the newer settings. */
+  kept: string;
+  /** The edits not staged again because the server holds a newer, different choice for that setting. */
+  dropped: string;
+};
+
+/**
+ * After a stale save the page adopts the server's current profile and stages only what the user changed, on that profile. A setting someone else changed since the page read it keeps
+ * the newer value: the user's older edit to that same setting is not staged again. Nothing is saved here; the user saves the result.
+ */
+export function reconcileVoiceConflict(previous: VoiceSettingsState, attempted: VoiceSettingsDraft, latest: VoiceSettingsState): VoiceConflictOutcome {
+  const wanted = changedVoiceFields(previous, attempted);
+  const serverChanged = (field: VoiceEditableField) =>
+    field === "speed" ? !sameVoiceSpeed(previous.speed, latest.speed) : previous[field] !== latest[field];
+  const payload: Record<string, unknown> = { expectedRevision: latest.revision };
+  for (const field of wanted) if (!serverChanged(field)) payload[field] = attempted[field];
+  const nextDraft = payloadToDraft(latest, payload as VoiceSavePayload);
+  const staged = new Set(changedVoiceFields(latest, nextDraft));
+  const lost: VoiceSettingsDraft = { baseRevision: previous.revision };
+  for (const field of wanted) if (!staged.has(field)) (lost as Record<string, unknown>)[field] = attempted[field];
+  return {
+    nextDraft,
+    kept: describeStagedVoiceChanges(latest, nextDraft),
+    dropped: describeStagedVoiceChanges(latest, lost),
+  };
 }
 
 export function hasVoiceScopeMismatch(value: unknown): boolean {
@@ -671,12 +732,6 @@ export function isHttp404Error(error: unknown): boolean {
 export function isHttp409Error(error: unknown): boolean {
   const message = error instanceof Error ? error.message : String(error ?? "");
   return /\b409\b/.test(message);
-}
-
-/** The server refused a Voice model it cannot offer right now (voice_model_unavailable). Nothing was saved. */
-export function isHttp422Error(error: unknown): boolean {
-  const message = error instanceof Error ? error.message : String(error ?? "");
-  return /\b422\b/.test(message);
 }
 
 export function friendlyVoiceError(error: unknown, fallback: string): string {

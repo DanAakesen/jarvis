@@ -24,6 +24,7 @@ import {
   canEditSpeed,
   canEditVoiceChoice,
   canEditVoiceModel,
+  conflictCurrentProfile,
   DEFAULT_ENGLISH_STYLE,
   describeStagedVoiceChanges,
   describeVoiceProfile,
@@ -38,10 +39,12 @@ import {
   hasVoiceScopeMismatch,
   isHttp404Error,
   isHttp409Error,
-  isHttp422Error,
   isVoiceConflict,
+  isVoiceModelRefusal,
   isVoiceSettings,
+  normalizeVoiceProfile,
   readVoiceProfile,
+  reconcileVoiceConflict,
   reconcileVoiceReadback,
   saveVoiceReceiptMatches,
   stageEnglishStyleReset,
@@ -60,7 +63,20 @@ export type VoiceDraftStore = ReturnType<typeof settingsDraft<VoiceSettingsDraft
 type ConflictNotice = {
   attemptedSummary: string;
   refreshed: VoiceSettingsState;
+  /** Set when the page re-staged the user's change on the newer settings; absent for a plain refresh that dropped the draft. */
+  kept?: string;
+  dropped?: string;
 };
+
+function conflictText(notice: ConflictNotice): string {
+  if (notice.kept === undefined) return notice.attemptedSummary ? ` Your staged changes (${notice.attemptedSummary}) were not saved.` : "";
+  const parts = [
+    notice.kept && `Your change (${notice.kept}) is staged again on the newer settings. Save to apply it.`,
+    notice.dropped && `Not staged again, because the server already holds a newer value: ${notice.dropped}.`,
+    !notice.kept && !notice.dropped && notice.attemptedSummary && `Your change (${notice.attemptedSummary}) is already set.`,
+  ].filter(Boolean);
+  return parts.length ? ` ${parts.join(" ")}` : "";
+}
 
 function WindowsProfileTag() {
   return (
@@ -250,7 +266,13 @@ export function VoiceServerSettings({
   // Live is selectable only where the server offers it now and this app can start it; the reason is always written out next to the choice.
   const liveHost = !!window.jarvisLive;
   const modelHelp = `Applies from your next call. Changing it never starts or ends a call.${
-    liveListed && !liveListed.available ? " Live 1.2 is not available right now." : liveListed && !liveHost ? " This Windows app cannot start Live 1.2 yet." : ""
+    liveListed && !liveListed.available
+      ? state.voiceModel === "live"
+        ? " Live 1.2 is selected but not available right now, so Voice will not start until you choose Realtime 2.1 here."
+        : " Live 1.2 is not available right now."
+      : liveListed && !liveHost
+        ? " This Windows app cannot start Live 1.2 yet."
+        : ""
   }`;
   const englishChoices = advertisedEnglishStyles(state);
   const englishEditable = canEditEnglishStyle(state);
@@ -285,13 +307,18 @@ export function VoiceServerSettings({
     setConflict(null);
   }
 
-  async function refreshAfterConflict(previous: VoiceSettingsState, attemptedDraft: VoiceSettingsDraft) {
+  // A stale save is answered with the server's current profile, which is adopted as it is; only when the answer carries none is it read once. Only the user's own change is staged
+  // again on it, and a setting the server changed meanwhile keeps its newer value. Nothing is saved here.
+  async function refreshAfterConflict(previous: VoiceSettingsState, attemptedDraft: VoiceSettingsDraft, carried?: unknown) {
     const api = window.jarvisWindow;
     if (!api) return;
     setBusy("verifying");
     const attemptedSummary = describeStagedVoiceChanges(previous, attemptedDraft);
     try {
-      const latest = await readVoiceProfile(input => api.workspace<unknown>("voiceSettings", input), true, voiceWireVersion(previous));
+      const offered = normalizeVoiceProfile(carried);
+      const latest = isVoiceSettings(offered)
+        ? offered
+        : await readVoiceProfile(input => api.workspace<unknown>("voiceSettings", input), true, voiceWireVersion(previous));
       if (!isVoiceSettings(latest)) {
         const reason =
           voiceResponseValidationError(latest, "readback") ??
@@ -310,10 +337,13 @@ export function VoiceServerSettings({
       }
       setState(latest);
       hasStateRef.current = true;
-      draft.set({});
+      const outcome = reconcileVoiceConflict(previous, attemptedDraft, latest);
+      draft.set(outcome.nextDraft);
       setConflict({
         attemptedSummary,
         refreshed: latest,
+        kept: outcome.kept,
+        dropped: outcome.dropped,
       });
     } catch {
       setError("Windows voice settings changed elsewhere, and Jarvis could not refresh the latest values. Refresh before trying again.");
@@ -388,12 +418,28 @@ export function VoiceServerSettings({
     setConflict(null);
     try {
       const response = await api.workspace<unknown>("saveVoiceSettings", payload);
-      if (isVoiceConflict(response)) {
-        await refreshAfterConflict(previous, submittedDraft);
+      if (isVoiceModelRefusal(response)) {
+        const model = response.refused.model ?? payload.voiceModel;
+        const message = `${model ? formatVoiceModel(model) : "That Voice model"} is not available right now. Nothing was saved.`;
+        // The refusal carries the profile as the server holds it (a stored Live stays Live): show that, keep only the other edits staged, and never switch the model on the user's behalf.
+        const held = normalizeVoiceProfile(response.refused.current);
+        if (isVoiceSettings(held)) {
+          setState(held);
+          hasStateRef.current = true;
+          draft.set(reconcileVoiceConflict(previous, submittedDraft, held).nextDraft);
+          setError(held.revision === previous.revision ? message : `${message} Your Windows voice profile also changed on the server. Review it before saving again.`);
+        } else {
+          await readbackAfterUncertain(previous, payload, null, message);
+        }
         return;
       }
-      if (saveVoiceReceiptMatches(response, payload)) {
-        setState(response);
+      if (isVoiceConflict(response)) {
+        await refreshAfterConflict(previous, submittedDraft, conflictCurrentProfile(response.conflict));
+        return;
+      }
+      const receipt = normalizeVoiceProfile(response);
+      if (saveVoiceReceiptMatches(receipt, payload)) {
+        setState(receipt);
         hasStateRef.current = true;
         draft.saved(submittedDraft);
         setStatus("Saved. Applies from your next Windows Voice session.");
@@ -409,10 +455,7 @@ export function VoiceServerSettings({
       if (isHttp409Error(err)) {
         await refreshAfterConflict(previous, submittedDraft);
       } else {
-        const message = isHttp422Error(err) && payload.voiceModel
-          ? `${formatVoiceModel(payload.voiceModel)} is not available right now. Nothing was saved.`
-          : friendlyVoiceError(err, "Could not confirm whether Windows voice settings were saved.");
-        await readbackAfterUncertain(previous, payload, err, message);
+        await readbackAfterUncertain(previous, payload, err, friendlyVoiceError(err, "Could not confirm whether Windows voice settings were saved."));
       }
     } finally {
       setBusy(null);
@@ -710,8 +753,7 @@ export function VoiceServerSettings({
           <span className="jv-grow">
             <b>Voice settings changed elsewhere</b>
             <small>
-              Refreshed to {describeVoiceProfile(conflict.refreshed)}.
-              {conflict.attemptedSummary && ` Your staged changes (${conflict.attemptedSummary}) were not saved.`}
+              Refreshed to {describeVoiceProfile(conflict.refreshed)}.{conflictText(conflict)}
             </small>
           </span>
           <button

@@ -1,6 +1,5 @@
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { devicePreferences, subscribeDevicePreferences } from "../ui/device-preferences";
-import { readVoiceProfile } from "../ui/voice-settings";
 import { createLivePeer, createLiveVoice, liveMessages } from "../../shared/live-voice.mjs";
 import { currentFeed, watchFeeds } from "./live-video";
 import { createVoicePress, voiceModelMessages, voiceModels } from "./voice-model";
@@ -18,9 +17,10 @@ const after=(ms:number,run:()=>void)=>{const timer=window.setTimeout(run,ms);ret
 
 /**
  * The shared Voice controls, with Live 1.2 as the device's own choice beside Realtime 2.1. The usual Voice press (`start`, also the wake word) reads the Voice model this device chose
- * in Settings → Voice (shipped as the server's per-device profile, `voice-model.ts`) and starts exactly that one: Realtime 2.1 by default and for a server that offers no choice, Live only
- * when chosen, once. It never changes provider on its own: an unreadable choice, a build with no Live, a Live the server says is unavailable and a press that carries a briefing Live cannot
- * take all stop with a plain message and start nothing. Changing the setting never starts or ends a call; it applies from the next press. `window.jarvisLive` exists only in the private
+ * in Settings → Voice (the server's per-device profile, read fresh on every press, `voice-model.ts`) and starts exactly that one: Realtime 2.1 by default and for an older server that
+ * answers the read with the legacy unsupported-version refusal, Live only when chosen, once. It never changes provider on its own: a choice that cannot be read, a build with no Live, a Live
+ * the server says is unavailable and a press that carries a briefing Live cannot take all stop with a plain message and start nothing. Changing the setting never starts or ends a call;
+ * it applies from the next press. `window.jarvisLive` exists only in the private
  * preview package (built with --live-preview) or an unpackaged run that opts in (electron/live-trial-preload.cjs); without it the Realtime controls are unchanged. Where the server does not
  * yet offer the choice, the explicit `startLive` entry stays (`liveEntry`) and is the only way to a Live call. A running call is controlled by whichever path owns it. The grant, the epoch and the token never reach this page.
  *
@@ -50,7 +50,7 @@ export function useLiveTrialVoice(owner:string|null,callbacks:Callbacks,realtime
   }),[]);
   const offers=useSyncExternalStore(voiceModels.subscribe,voiceModels.offersChoice);
   useEffect(()=>{
-    voiceModels.bind(owner,api&&owner?()=>readVoiceProfile(input=>api.workspace<unknown>("voiceSettings",input),true):null);
+    voiceModels.bind(owner,api&&owner?()=>api.workspace<unknown>("voiceSettings",{fresh:true,version:3}):null);
     voiceModels.refresh();
     press.cancel();
     return ()=>voiceModels.bind(null,null);

@@ -1,15 +1,22 @@
-import { isVoiceSettings, voiceModelAvailable, type VoiceModel } from "../ui/voice-settings.ts";
+import { isLegacyVoiceVersionRefusal, isVoiceSettings, normalizeVoiceProfile, voiceModelAvailable, type VoiceModel } from "../ui/voice-settings.ts";
 
 /**
- * Which Voice model this device's calls use. The server's per-device Voice profile is the only authority (Settings → Voice writes it, this reads it): nothing is kept on this PC,
- * so a relaunch reads the same answer again. `offered: false` is a server that lists no Voice model, where every call is Realtime and the explicit Live entry stays.
+ * Which Voice model this device's calls use. The server's per-device Voice profile is the only authority (Settings → Voice writes it, every Voice press reads it): nothing is kept on
+ * this PC, so a relaunch reads the same answer again. `offered: false` is a server that answers the version 3 read with the legacy "unsupported version" refusal or lists no Voice
+ * model: there every call is Realtime and the explicit Live entry stays.
  */
 export type VoiceModelChoice = { offered: false } | { offered: true; model: VoiceModel; liveAvailable: boolean };
 
 export function voiceModelChoice(profile: unknown): VoiceModelChoice | null {
-  if (!isVoiceSettings(profile)) return null;
-  if (profile.voiceModel === undefined) return { offered: false };
-  return { offered: true, model: profile.voiceModel, liveAvailable: voiceModelAvailable(profile, "live") };
+  const normalized = normalizeVoiceProfile(profile);
+  if (!isVoiceSettings(normalized)) return null;
+  if (normalized.voiceModel === undefined) return { offered: false };
+  return { offered: true, model: normalized.voiceModel, liveAvailable: voiceModelAvailable(normalized, "live") };
+}
+
+/** One answer to the version 3 read. Only the legacy refusal means an older server; any other refusal or odd answer is "not confirmed", never a guess. */
+export function voiceModelChoiceFromRead(answer: unknown): VoiceModelChoice | null {
+  return isLegacyVoiceVersionRefusal(answer) ? { offered: false } : voiceModelChoice(answer);
 }
 
 export const voiceModelMessages = Object.freeze({
@@ -36,9 +43,6 @@ export function planVoiceStart(choice: VoiceModelChoice | null, press: { liveHos
 }
 
 type Reader = () => Promise<unknown>;
-type Known = { choice: VoiceModelChoice; at: number };
-
-const endpointMissing = (error: unknown) => error instanceof Error && /^Jarvis returned HTTP (404|405)\./.test(error.message);
 
 export type HomeBriefingRef = { id: string; revision: string };
 
@@ -78,39 +82,29 @@ export function createVoicePress(run: {
 }
 
 /**
- * The device's Voice model as the page last saw it, per signed-in owner. Settings publishes every confirmed profile; a press uses what is known while it is fresh and otherwise
- * reads once (bounded), keeping the last confirmed answer when that read fails. A failed read with nothing known is `null`, never a guess.
+ * The device's Voice model per signed-in owner. Every press reads the server's profile again (no cache, no shared read that began before the press), bounded so the browser's user
+ * activation is still valid when the microphone is asked for. An answer that cannot be confirmed (failed, slow, malformed, or a different owner by then) is `null`: the press refuses
+ * and never guesses. Settings publishes the profiles it confirms, and a late answer only updates whether the choice is offered (which decides the explicit Live entry), never a press.
  */
-export function createVoiceModelStore(options: { now?: () => number; wait?: (ms: number) => Promise<void>; freshMs?: number; timeoutMs?: number } = {}) {
-  const now = options.now ?? Date.now;
+export function createVoiceModelStore(options: { wait?: (ms: number) => Promise<void>; timeoutMs?: number } = {}) {
   const wait = options.wait ?? ((ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms)));
-  const freshMs = options.freshMs ?? 60_000;
   const timeoutMs = options.timeoutMs ?? 2_500;
   let owner: string | null = null;
   let read: Reader | null = null;
-  let known: Known | null = null;
-  let inflight: Promise<void> | null = null;
   let generation = 0;
+  let readSeq = 0;
   let offers = false;
   const listeners = new Set<() => void>();
 
-  function remember(choice: VoiceModelChoice) {
-    known = { choice, at: now() };
-    const next = choice.offered;
-    if (next !== offers) {
-      offers = next;
-      for (const listener of [...listeners]) listener();
-    }
+  function setOffers(next: boolean) {
+    if (next === offers) return;
+    offers = next;
+    for (const listener of [...listeners]) listener();
   }
 
   function reset() {
     generation++;
-    known = null;
-    inflight = null;
-    if (offers) {
-      offers = false;
-      for (const listener of [...listeners]) listener();
-    }
+    setOffers(false);
   }
 
   /** Follows the signed-in owner. A different owner starts from nothing; the same owner keeps what it knows. */
@@ -123,43 +117,29 @@ export function createVoiceModelStore(options: { now?: () => number; wait?: (ms:
   function publish(account: string | null, profile: unknown) {
     if (!account || account !== owner) return;
     const choice = voiceModelChoice(profile);
-    if (choice) remember(choice);
+    if (choice) setOffers(choice.offered);
   }
 
-  function refresh(): Promise<void> {
-    if (!read) return Promise.resolve();
-    if (inflight) return inflight;
-    const mine = generation, ask = read;
-    const run: Promise<void> = ask().then(profile => {
-      if (mine !== generation) return;
-      const choice = voiceModelChoice(profile);
-      if (choice) remember(choice);
-    }, error => {
-      // A server with no Windows voice settings at all offers no choice, which is the answer, not a failure to check.
-      if (mine === generation && endpointMissing(error)) remember({ offered: false });
-    }).finally(() => { if (inflight === run) inflight = null; });
-    inflight = run;
-    return run;
+  /** One fresh read. Settles with the owner's answer, or null when it failed or the owner changed meanwhile. */
+  function ask(): Promise<VoiceModelChoice | null> {
+    const reader = read;
+    if (!reader) return Promise.resolve(null);
+    const mine = generation, seq = ++readSeq;
+    return new Promise<unknown>(resolve => resolve(reader())).then(voiceModelChoiceFromRead, () => null).then(choice => {
+      if (mine !== generation) return null;
+      if (choice && seq === readSeq) setOffers(choice.offered);
+      return choice;
+    });
   }
 
-  /** A choice the page may still act on: fresh, and not a Live that was last seen unavailable (that one is read again before a press is refused). */
-  function usable(): boolean {
-    if (!known || now() - known.at >= freshMs) return false;
-    const { choice } = known;
-    return !(choice.offered && choice.model === "live" && !choice.liveAvailable);
-  }
-
-  async function resolve(): Promise<VoiceModelChoice | null> {
-    if (usable()) return known!.choice;
-    const asked = refresh();
-    await Promise.race([asked, wait(timeoutMs)]);
-    return known?.choice ?? null;
+  function resolve(): Promise<VoiceModelChoice | null> {
+    return Promise.race([ask(), wait(timeoutMs).then(() => null)]);
   }
 
   return {
     bind,
     publish,
-    refresh: () => { void refresh(); },
+    refresh: () => { void ask(); },
     resolve,
     reset: () => { owner = null; read = null; reset(); },
     /** True while the server is known to offer the Voice model choice; the explicit Live entry is shown otherwise. */

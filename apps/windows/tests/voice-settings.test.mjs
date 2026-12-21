@@ -17,7 +17,11 @@ import {
   canEditEnglishStyle,
   canEditVoiceModel,
   formatVoiceModel,
-  isHttp422Error,
+  conflictCurrentProfile,
+  isLegacyVoiceVersionRefusal,
+  isVoiceModelRefusal,
+  normalizeVoiceProfile,
+  reconcileVoiceConflict,
   voiceModelAvailable,
   isVoiceConflict,
   isVoiceSettings,
@@ -273,24 +277,36 @@ test("English delivery resets to the default only through an explicit staged nul
   assert.equal(buildVoiceSavePayload(withoutDefault, { englishStyle: null }).payload, undefined);
 });
 
-test("readVoiceProfile asks v3 first and steps down one version at a time, only when the newer one is refused", async () => {
+test("readVoiceProfile asks v3 first and steps down only on the legacy unsupported-version refusal, never on another failure", async () => {
   const calls = [];
   const reader = replies => async input => { calls.push(input); return replies.shift(); };
+  const legacy = { refused: { status: 400, message: "version must be 1 or 2, and version 2 requires scope=windows" } };
 
   assert.equal(await readVoiceProfile(reader([v3State]), true), v3State);
   assert.deepEqual(calls, [{ fresh: true, version: 3 }]);
 
   calls.length = 0;
-  assert.equal(await readVoiceProfile(reader([{ refused: { status: 400 } }, v2State]), false), v2State);
+  assert.equal(await readVoiceProfile(reader([legacy, v2State]), false), v2State);
   assert.deepEqual(calls, [{ version: 3 }, { version: 2 }]);
 
+  // Version 2 steps down to the exact version 1 route as before.
   calls.length = 0;
-  assert.equal(await readVoiceProfile(reader([{ refused: { status: 404 } }, { refused: { status: 404 } }, fullState]), false), fullState);
+  assert.equal(await readVoiceProfile(reader([legacy, { refused: { status: 404 } }, fullState]), false), fullState);
   assert.deepEqual(calls, [{ version: 3 }, { version: 2 }, { version: 1 }]);
 
-  calls.length = 0;
-  await assert.rejects(readVoiceProfile(reader([{ refused: { status: 404 } }, { refused: { status: 404 } }, { refused: { status: 404 } }]), false), /HTTP 404/);
-  assert.equal(calls.length, 3);
+  // A missing route, a method refusal, a plain or different 400, a server error and a transport failure are failures, not an older server.
+  for (const answer of [
+    { refused: { status: 404 } },
+    { refused: { status: 405, message: "Method Not Allowed" } },
+    { refused: { status: 400 } },
+    { refused: { status: 400, message: "version must be 1, 2 or 3; version 2 or 3 requires scope=windows" } },
+    { refused: { status: 500 } },
+  ]) {
+    calls.length = 0;
+    await assert.rejects(readVoiceProfile(reader([answer, v2State]), false), /HTTP \d{3}\./);
+    assert.deepEqual(calls, [{ version: 3 }]);
+  }
+  await assert.rejects(readVoiceProfile(async () => { throw new Error("offline"); }, true), /offline/);
 
   calls.length = 0;
   assert.equal(await readVoiceProfile(reader([{ refused: { status: 404 } }, fullState]), false, 2), fullState);
@@ -299,6 +315,56 @@ test("readVoiceProfile asks v3 first and steps down one version at a time, only 
   calls.length = 0;
   await assert.rejects(readVoiceProfile(reader([{ refused: { status: 400 } }]), true, 1), /HTTP 400/);
   assert.deepEqual(calls, [{ fresh: true, version: 1 }]);
+});
+
+test("A version 3 answer without a stored model means Realtime 2.1, the legacy refusal is exact, and the 422 refusal carries the profile the server holds", () => {
+  const unset = { ...v3State, voiceModel: null };
+  assert.equal(normalizeVoiceProfile(unset).voiceModel, "realtime");
+  assert.equal(isVoiceSettings(normalizeVoiceProfile(unset)), true);
+  assert.equal(normalizeVoiceProfile(v2State), v2State);
+  assert.equal(normalizeVoiceProfile({ ...v3State, voiceModel: "live" }).voiceModel, "live");
+
+  const legacy = { refused: { status: 400, message: "version must be 1 or 2, and version 2 requires scope=windows" } };
+  assert.equal(isLegacyVoiceVersionRefusal(legacy), true);
+  assert.equal(isLegacyVoiceVersionRefusal({ refused: { ...legacy.refused, status: 404 } }), false);
+  assert.equal(isLegacyVoiceVersionRefusal({ refused: { status: 400 } }), false);
+  assert.equal(isLegacyVoiceVersionRefusal({ refused: { status: 400, message: "version must be 1, 2 or 3" } }), false);
+  assert.equal(isLegacyVoiceVersionRefusal(v3State), false);
+
+  const unavailable = { refused: { status: 422, message: "voice_model_unavailable", model: "live", current: v3State } };
+  assert.equal(isVoiceModelRefusal(unavailable), true);
+  assert.equal(isVoiceModelRefusal({ refused: { status: 422, message: "other" } }), false);
+  assert.equal(isVoiceModelRefusal({ refused: { status: 409, message: "voice_model_unavailable" } }), false);
+  assert.equal(conflictCurrentProfile({ current: v3State }), v3State);
+  assert.equal(conflictCurrentProfile({}), undefined);
+});
+
+test("After a stale save only the user's own edit is staged again on the newer settings, and a newer choice is never overwritten", () => {
+  const previous = { ...v3State, voice: "marin" };
+  const draft = (fields = {}) => ({ baseRevision: previous.revision, ...fields });
+
+  // Someone else switched the model to Live; the user only changed the voice: the voice is kept, the newer model stays.
+  const liveElsewhere = { ...previous, revision: REV_2, voiceModel: "live" };
+  const kept = reconcileVoiceConflict(previous, draft({ voice: "cedar" }), liveElsewhere);
+  assert.deepEqual(buildVoiceSavePayload(liveElsewhere, kept.nextDraft).payload, { expectedRevision: REV_2, version: 3, voice: "cedar" });
+  assert.match(kept.kept, /Cedar|cedar/);
+  assert.equal(kept.dropped, "");
+
+  // The user chose Live while another device already switched this profile to Live: nothing to stage again, and nothing is overwritten.
+  const sameModel = reconcileVoiceConflict(previous, draft({ voiceModel: "live" }), liveElsewhere);
+  assert.equal(sameModel.nextDraft.voiceModel, undefined);
+  assert.equal(buildVoiceSavePayload(liveElsewhere, sameModel.nextDraft).payload, undefined);
+
+  // The user's older voice edit is not staged again when someone else already chose a different voice.
+  const sameServerChange = reconcileVoiceConflict(previous, draft({ voice: "cedar" }), { ...previous, revision: REV_2, voice: "ash" });
+  assert.equal(sameServerChange.kept, "");
+  assert.match(sameServerChange.dropped, /Cedar|cedar/);
+  assert.equal(buildVoiceSavePayload({ ...previous, revision: REV_2, voice: "ash" }, sameServerChange.nextDraft).payload, undefined);
+
+  // Nothing is saved by reconciling: the draft is only staged, and a reset to the default (null) survives when the server did not change it.
+  const english = { ...previous, englishStyle: "natural" };
+  const reset = reconcileVoiceConflict(english, draft({ englishStyle: null }), { ...english, revision: REV_2, voice: "echo" });
+  assert.equal(reset.nextDraft.englishStyle, null);
 });
 
 test("The Voice model exists only when the server offers it, is validated with its list and names the v3 wire", () => {
@@ -344,6 +410,4 @@ test("Choosing a Voice model saves exactly it on the v3 wire, never an unavailab
   assert.equal(refused.payload, undefined);
   assert.match(refused.reason, /Live 1\.2 is not available right now\. Nothing was changed\./);
   assert.equal(buildVoiceSavePayload(v2State, { voiceModel: "live" }).payload, undefined);
-  assert.equal(isHttp422Error(new Error("Jarvis returned HTTP 422.")), true);
-  assert.equal(isHttp422Error(new Error("Jarvis returned HTTP 409.")), false);
 });

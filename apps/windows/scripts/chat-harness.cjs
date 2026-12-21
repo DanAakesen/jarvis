@@ -276,8 +276,8 @@ function run(options,scenario){
           case "tasks":return {items:[]};
           case "calendar":return {events:[]};
           case "folderOrder":return {orders:[]};
-          // A server that has no Windows voice settings: ordinary Voice is Realtime and no Voice model choice exists.
-          case "voiceSettings":return {refused:{status:404}};
+          // An older server: it refuses the version 3 voice read with its unsupported-version error. Ordinary Voice is Realtime and no Voice model choice exists.
+          case "voiceSettings":return {refused:{status:400,message:"version must be 1 or 2, and version 2 requires scope=windows"}};
           default:return {};
         }
       },

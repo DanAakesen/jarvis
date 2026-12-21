@@ -65,6 +65,14 @@ export function checkNowRefusal(operation, status, said) {
   const run=code==="already_running"&&said?.run&&typeof said.run==="object"&&typeof said.run.id==="string"&&said.run.id.length<=100?{run:{id:said.run.id}}:{};
   return {refused:{status,message:code,...run}};
 }
+// A Voice model the server cannot offer right now (HTTP 422 voice_model_unavailable) saved nothing. The refusal names the model and carries the profile as the server has it,
+// so the page shows what is stored without another read. Any other 422 is not an answer the page can act on.
+export function voiceSettingsRefusal(operation, status, said) {
+  if(operation!=="saveVoiceSettings"||status!==422||said?.error!=="voice_model_unavailable")return null;
+  const model=said.model==="live"||said.model==="realtime"?{model:said.model}:{};
+  const current=said.current&&typeof said.current==="object"&&!Array.isArray(said.current)?{current:said.current}:{};
+  return {refused:{status:422,message:"voice_model_unavailable",...model,...current}};
+}
 export function workspaceRequest(operation, input={}) {
   if (!input || typeof input !== "object" || Array.isArray(input)) throw new Error("Invalid workspace input.");
   if(operation==="voiceSettings"){
@@ -370,7 +378,7 @@ export function workspaceRequest(operation, input={}) {
           if (value !== null && !["natural", "british_masculine"].includes(value)) throw new Error("Invalid voice settings.");
           body.englishStyle = value;
         } else if (key === "voiceModel") {
-          if (!["realtime", "live"].includes(value)) throw new Error("Invalid voice settings.");
+          if (value !== null && !["realtime", "live"].includes(value)) throw new Error("Invalid voice settings.");
           body.voiceModel = value;
         }
       }

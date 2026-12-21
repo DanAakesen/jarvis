@@ -61,21 +61,22 @@ test("Live starts only when this device chose it and it is available; every othe
   assert.equal(voiceModelChoice({ ...profile("live"), voiceModel: "other" }), null);
 });
 
-function storeWith(replies) {
-  let clock = 0;
+const legacyRefusal = { refused: { status: 400, message: "version must be 1 or 2, and version 2 requires scope=windows" } };
+
+function storeWith(replies, { wait = () => new Promise(() => {}) } = {}) {
   const reads = [];
-  const store = createVoiceModelStore({ now: () => clock, wait: () => new Promise(() => {}) });
-  const reader = async () => { reads.push(clock); const next = replies.shift(); if (next instanceof Error) throw next; return next; };
-  return { store, reads, reader, tick: ms => { clock += ms; } };
+  const store = createVoiceModelStore({ wait });
+  const reader = async () => { reads.push(reads.length + 1); const next = replies.shift(); if (next instanceof Error) throw next; return next; };
+  return { store, reads, reader };
 }
 
 test("Selecting Live in Settings is what the next press uses, and a relaunch reads the same choice from the server", async () => {
-  const first = storeWith([]);
+  const first = storeWith([profile("live")]);
   first.store.bind("dan", first.reader);
   first.store.publish("dan", profile("live"));
-  assert.deepEqual(await first.store.resolve(), { offered: true, model: "live", liveAvailable: true });
-  assert.equal(first.reads.length, 0);
   assert.equal(first.store.offersChoice(), true);
+  assert.deepEqual(await first.store.resolve(), { offered: true, model: "live", liveAvailable: true });
+  assert.equal(first.reads.length, 1);
 
   // A new app run starts with nothing and asks the server; nothing was kept on this PC.
   const relaunched = storeWith([profile("live")]);
@@ -85,68 +86,77 @@ test("Selecting Live in Settings is what the next press uses, and a relaunch rea
   assert.equal(relaunched.reads.length, 1);
 });
 
-test("Switching back to Realtime applies from the next press, and a stale answer is read again once", async () => {
-  const { store, reads, reader, tick } = storeWith([profile("realtime")]);
+test("Every press reads the server again, so switching the model applies from the next press and never from a cached answer", async () => {
+  const { store, reads, reader } = storeWith([profile("live"), profile("realtime"), profile("live", false)]);
   store.bind("dan", reader);
-  store.publish("dan", profile("live"));
-  assert.equal((await store.resolve()).model, "live");
   store.publish("dan", profile("realtime"));
+  assert.equal((await store.resolve()).model, "live");
   assert.equal((await store.resolve()).model, "realtime");
-  assert.equal(reads.length, 0);
-
-  tick(61_000);
-  store.publish("dan", profile("live"));
-  tick(61_000);
-  assert.equal((await store.resolve()).model, "realtime");
-  assert.equal(reads.length, 1);
+  assert.deepEqual(await store.resolve(), { offered: true, model: "live", liveAvailable: false });
+  assert.equal(reads.length, 3);
 });
 
-test("A read that fails keeps the last confirmed choice; with nothing known the press is refused, never guessed", async () => {
-  const none = storeWith([new Error("offline")]);
-  none.store.bind("dan", none.reader);
-  assert.equal(await none.store.resolve(), null);
+test("A read that fails, is slow or comes back unusable is null even when the last confirmed choice was known: the press is refused, never guessed", async () => {
+  for (const reply of [
+    new Error("offline"),
+    new Error("Jarvis returned HTTP 503."),
+    { refused: { status: 404 } },
+    { refused: { status: 405, message: "Method Not Allowed" } },
+    { refused: { status: 400, message: "version must be 1, 2 or 3; version 2 or 3 requires scope=windows" } },
+    { refused: { status: 400 } },
+    { ...profile("live"), voiceModel: "other" },
+    "not a profile",
+    undefined,
+  ]) {
+    const { store, reader } = storeWith([reply]);
+    store.bind("dan", reader);
+    store.publish("dan", profile("live"));
+    assert.equal(await store.resolve(), null, JSON.stringify(reply instanceof Error ? reply.message : reply));
+    assert.equal(store.offersChoice(), true, "a failed read keeps what the page last confirmed for the explicit Live entry");
+  }
 
-  const known = storeWith([new Error("offline")]);
-  known.store.bind("dan", known.reader);
-  known.store.publish("dan", profile("live"));
-  known.tick(120_000);
-  assert.equal((await known.store.resolve()).model, "live");
-  assert.equal(known.reads.length, 1);
+  // A read that never answers is cut off, and its late answer neither starts anything nor reaches a later press.
+  let late;
+  const slow = createVoiceModelStore({ wait: async () => {} });
+  slow.bind("dan", () => new Promise(resolve => { late = resolve; }));
+  assert.equal(await slow.resolve(), null);
+  late(profile("live"));
+  await new Promise(resolve => setTimeout(resolve, 0));
+  assert.equal(slow.offersChoice(), true);
+  const nothing = createVoiceModelStore({ wait: async () => {} });
+  assert.equal(await nothing.resolve(), null);
 });
 
-test("A Live last seen unavailable is read again before a press is refused, and a different owner starts from nothing", async () => {
-  const { store, reads, reader } = storeWith([profile("live", true)]);
-  store.bind("dan", reader);
-  store.publish("dan", profile("live", false));
-  assert.deepEqual(await store.resolve(), { offered: true, model: "live", liveAvailable: true });
-  assert.equal(reads.length, 1);
-
+test("A different owner starts from nothing, and a read that lands after the owner changed is dropped", async () => {
+  let release;
+  const store = createVoiceModelStore();
+  store.bind("dan", () => new Promise(resolve => { release = resolve; }));
+  const pending = store.resolve();
   store.bind("someone-else", null);
+  release(profile("live"));
+  assert.equal(await pending, null);
   assert.equal(store.offersChoice(), false);
   assert.equal(await store.resolve(), null);
   store.publish("dan", profile("live"));
-  assert.equal(await store.resolve(), null);
+  assert.equal(store.offersChoice(), false);
 });
 
-test("An older server keeps the explicit Live entry: offersChoice is false until a profile lists the Voice model", async () => {
-  const { store, reader } = storeWith([olderServer]);
+test("Only the legacy unsupported-version refusal means an older server: Realtime, with the explicit Live entry kept", async () => {
+  const { store, reader } = storeWith([legacyRefusal, olderServer]);
   store.bind("dan", reader);
   const seen = [];
   const off = store.subscribe(() => seen.push(store.offersChoice()));
   assert.deepEqual(await store.resolve(), { offered: false });
   assert.equal(store.offersChoice(), false);
+  // A server that answers with a profile that lists no Voice model is the same older server.
+  assert.deepEqual(await store.resolve(), { offered: false });
   store.publish("dan", profile("realtime"));
   assert.equal(store.offersChoice(), true);
+  // The legacy refusal flips it back, because the server is the one authority.
+  store.publish("dan", olderServer);
+  assert.equal(store.offersChoice(), false);
   off();
-  assert.deepEqual(seen, [true]);
-
-  // A server with no Windows voice settings at all is the same answer, not an unreadable one.
-  const none = storeWith([new Error("Jarvis returned HTTP 404.")]);
-  none.store.bind("dan", none.reader);
-  assert.deepEqual(await none.store.resolve(), { offered: false });
-  const down = storeWith([new Error("Jarvis returned HTTP 503.")]);
-  down.store.bind("dan", down.reader);
-  assert.equal(await down.store.resolve(), null);
+  assert.deepEqual(seen, [true, false]);
 });
 
 function pressWith(choice, overrides = {}) {

@@ -148,6 +148,13 @@ void app.whenReady().then(async () => {
         if (op === "voiceSettings") {
           voiceReads.push(input);
           if (voiceReadMode === "404") return { refused: { status: 404, message: "" } };
+          // An older server: it refuses version 3 with its legacy unsupported-version error, and the version 2 route is missing too, so only the exact version 1 read answers.
+          if (voiceReadMode === "legacy-chain") {
+            if (input.version === 3) return { refused: { status: 400, message: "version must be 1 or 2, and version 2 requires scope=windows" } };
+            if (input.version === 2) return { refused: { status: 404, message: "" } };
+          }
+          // A 400 that is not the legacy text is a failure, not an older server.
+          if (voiceReadMode === "other-400") return { refused: { status: 400, message: "version must be 1, 2 or 3; version 2 and 3 require scope=windows" } };
           if (voiceReadMode === "malformed") return { scope: "windows", revision: "bad", voice: "marin" };
           if (voiceReadMode === "missing-scope") {
             const { scope: _omitted, ...unscoped } = structuredClone(voiceState);
@@ -193,7 +200,18 @@ void app.whenReady().then(async () => {
             throw Error("Jarvis returned HTTP 500.");
           }
           if (voiceSaveMode === "422") {
-            throw Error("Jarvis returned HTTP 422.");
+            // The exact 422 body of the route: the model it refused and the profile as the server holds it, wrapped by the owner service as a refusal.
+            voiceState = makeVoiceState({
+              ...voiceState,
+              revision: hexRev(601),
+              options: { ...voiceState.options, voiceModels: [{ id: "realtime", available: true }, { id: "live", available: false }] },
+            });
+            return { refused: { status: 422, message: "voice_model_unavailable", model: "live", current: structuredClone(voiceState) } };
+          }
+          if (voiceSaveMode === "conflict-v3-newer-model") {
+            // Another device chose Live 1.2 after this page read the profile: the exact 409 body of the route carries the newer profile.
+            voiceState = makeVoiceState({ ...voiceState, revision: hexRev(701), voiceModel: "live" });
+            return { conflict: { error: "voice_settings_changed", message: "Voice settings changed since you loaded them. Refresh and try again.", current: structuredClone(voiceState) } };
           }
           if (voiceSaveMode === "uncertain-applied") {
             const { expectedRevision: _ignored, ...changes } = input;
@@ -497,8 +515,8 @@ void app.whenReady().then(async () => {
     if (!/Retry/.test(find('[data-voice-settings="unavailable"]').textContent || "")) throw Error("Unavailable state has no Retry");
     if (/[/]settings[/]voice|scope=windows/.test(host.textContent || "")) throw Error("Unavailable state leaked a raw route");
     if (find('select[name="voice.voice"]')) throw Error("Windows voice picker rendered despite 404");
-    if (voiceReads.slice(readsBefore404).map(r => r.version).join() !== "3,2,1") {
-      throw Error("404 on v3 did not step down through v2 to exactly one v1 read: " + JSON.stringify(voiceReads.slice(readsBefore404)));
+    if (voiceReads.slice(readsBefore404).map(r => r.version).join() !== "3") {
+      throw Error("A 404 on v3 is a failure, not an older server: it must not step down or guess: " + JSON.stringify(voiceReads.slice(readsBefore404)));
     }
     const minimizeRow = [...host.querySelectorAll("label.jv-setrow")].find(l => l.textContent?.includes("Minimize windows when voice starts"));
     const minimizeToggle = minimizeRow?.querySelector('input[type="checkbox"]');
@@ -506,6 +524,28 @@ void app.whenReady().then(async () => {
     minimizeToggle.click();
     await press("Save changes");
     await wait(() => generalWrites.length === 1 && minimizeOnStart === true);
+
+    // 8b. Only the legacy unsupported-version refusal marks an older server: it steps down to v2 and then to exactly one v1 read, and the page shows that profile.
+    voiceReadMode = "legacy-chain";
+    const readsBeforeLegacy = voiceReads.length;
+    await remount(30);
+    await press("Voice");
+    await wait(() => find('[data-voice-settings="ready"]'));
+    if (voiceReads.slice(readsBeforeLegacy).map(r => r.version).join() !== "3,2,1") {
+      throw Error("The legacy refusal did not step down through v2 to exactly one v1 read: " + JSON.stringify(voiceReads.slice(readsBeforeLegacy)));
+    }
+    if (!find('[data-voice-settings="ready"]')?.textContent?.includes("This server does not offer a choice. Calls use Realtime 2.1.")) {
+      throw Error("An older server must say it offers no Voice model choice");
+    }
+
+    // 8c. A different 400 (even about the version) is a failure: no step-down, an honest unavailable state.
+    voiceReadMode = "other-400";
+    const readsBeforeOther400 = voiceReads.length;
+    await remount(31);
+    await press("Voice");
+    await wait(() => find('[data-voice-settings="unavailable"] [role="alert"]'));
+    if (voiceReads.slice(readsBeforeOther400).map(r => r.version).join() !== "3") throw Error("A non-legacy 400 stepped down");
+    if (find('select[name="voice.voice"]')) throw Error("Voice picker rendered after a non-legacy 400");
 
     // 9. Malformed 200 payload -> honest unavailable state, no crash.
     voiceReadMode = "malformed";
@@ -566,7 +606,7 @@ void app.whenReady().then(async () => {
     if (find('[aria-label="English delivery"] [aria-pressed="true"]')?.textContent !== "British male") throw Error("Receipt did not show the resolved default");
     if (resetButton()) throw Error("Use default offered when the default is already in effect");
 
-    // 9d. The real 409 body is read back once on the v2 wire, drops the stale draft and never replays the write.
+    // 9d. The real 409 body carries the current profile: the page adopts it with no extra read, never replays the write, and stages again only the edit the server has not changed since.
     voiceSaveMode = "conflict-v2-real";
     setSelect("voice.voice", "cedar");
     const writesBeforeV2Conflict = voiceWrites.length;
@@ -574,9 +614,10 @@ void app.whenReady().then(async () => {
     await press("Save voice settings");
     await wait(() => find('[data-voice-settings="ready"] .voice-conflict'));
     if (voiceWrites.length !== writesBeforeV2Conflict + 1) throw Error("v2 409 replayed the write");
-    if (voiceReads.length !== readsBeforeV2Conflict + 1 || !voiceReads.at(-1).fresh || voiceReads.at(-1).version !== 2) throw Error("v2 409 did not read back fresh on v2");
-    if (find('[aria-label="English delivery"] [aria-pressed="true"]')?.textContent !== "Natural") throw Error("v2 409 readback did not refresh English delivery");
-    if (Object.keys(controller.drafts.voice.get()).length !== 0) throw Error("v2 409 kept the stale draft");
+    if (voiceReads.length !== readsBeforeV2Conflict) throw Error("A 409 that carries the current profile must not need another read");
+    if (find('[aria-label="English delivery"] [aria-pressed="true"]')?.textContent !== "Natural") throw Error("v2 409 did not adopt the carried English delivery");
+    if (Object.keys(controller.drafts.voice.get()).length !== 0) throw Error("v2 409 kept the older edit although the server holds a newer voice");
+    if (!/Not staged again, because the server already holds a newer value/.test(find('[data-voice-settings="ready"] .voice-conflict')?.textContent || "")) throw Error("v2 409 did not say the older edit was dropped");
     voiceSaveMode = "ok";
 
     // 9e. Version 3 server (#2634): Voice model is the first row, shows what the server says, keeps Live 1.2 off with a reason while this app cannot start it,
@@ -637,7 +678,7 @@ void app.whenReady().then(async () => {
       throw Error("An unavailable Live 1.2 must be off with its reason");
     }
 
-    // A server that refuses the choice at save time (HTTP 422) says nothing was saved and keeps showing what the server has.
+    // A server that refuses the choice at save time (HTTP 422 voice_model_unavailable) says nothing was saved, adopts the profile it carries and never retries.
     voiceState = makeVoiceState({ revision: hexRev(600), englishStyle: "natural", voiceModel: "realtime", options: v3Options(true) });
     controller.drafts.voice.set({});
     voiceSaveMode = "422";
@@ -646,10 +687,64 @@ void app.whenReady().then(async () => {
     await wait(() => find('[data-voice-settings="ready"]') && modelButton("Live 1.2") && !modelButton("Live 1.2").disabled);
     modelButton("Live 1.2").click();
     await wait(() => modelPressed() === "Live 1.2");
+    const writesBefore422 = voiceWrites.length;
+    const readsBefore422 = voiceReads.length;
     await press("Save voice settings");
     await wait(() => (find('[data-voice-settings="ready"]')?.textContent || "").includes("Live 1.2 is not available right now. Nothing was saved."));
-    if (modelPressed() === undefined) throw Error("Voice model vanished after a refused save");
+    if (voiceWrites.length !== writesBefore422 + 1) throw Error("A refused Voice model was retried");
+    if (voiceReads.length !== readsBefore422) throw Error("A 422 that carries the current profile must not need another read");
+    if (modelPressed() !== "Realtime 2.1" || !modelButton("Live 1.2").disabled) throw Error("After a refused save the page must show what the server holds (Realtime 2.1, Live 1.2 off)");
+    if (Object.keys(controller.drafts.voice.get()).length !== 0) throw Error("A refused Voice model stayed staged");
     voiceSaveMode = "ok";
+
+    // 409 on a Voice model page: another device chose Live 1.2 meanwhile. The newer choice stays, only this edit (Voice) is staged again, nothing is saved by itself,
+    // and the next Save sends exactly that edit on the newer revision, never the older Voice model.
+    voiceState = makeVoiceState({ revision: hexRev(700), englishStyle: "natural", voiceModel: "realtime", options: v3Options(true) });
+    controller.drafts.voice.set({});
+    voiceSaveMode = "conflict-v3-newer-model";
+    await remount(10);
+    await press("Voice");
+    await wait(() => find('[data-voice-settings="ready"]') && modelPressed() === "Realtime 2.1");
+    setSelect("voice.voice", "cedar");
+    const writesBeforeNewer = voiceWrites.length;
+    const readsBeforeNewer = voiceReads.length;
+    await press("Save voice settings");
+    await wait(() => find('[data-voice-settings="ready"] .voice-conflict'));
+    if (voiceWrites.length !== writesBeforeNewer + 1) throw Error("A stale Voice save was replayed");
+    if (voiceReads.length !== readsBeforeNewer) throw Error("A 409 that carries the current profile must not need another read");
+    if (modelPressed() !== "Live 1.2") throw Error("The newer Live 1.2 choice from the server was overwritten by the stale page");
+    if (find('select[name="voice.voice"]').value !== "cedar") throw Error("The edit to Voice was not staged again on the newer settings");
+    if (!/staged again on the newer settings/.test(find('[data-voice-settings="ready"] .voice-conflict')?.textContent || "")) throw Error("The stale save did not say the edit is staged again");
+    voiceSaveMode = "ok";
+    await press("Save voice settings");
+    await wait(() => voiceWrites.length === writesBeforeNewer + 2 && (find('[data-voice-settings="ready"]')?.textContent || "").includes("Saved"));
+    if (JSON.stringify(voiceWrites.at(-1)) !== JSON.stringify({ expectedRevision: hexRev(701), version: 3, voice: "cedar" })) {
+      throw Error("The staged-again edit must be the only change on the newer revision: " + JSON.stringify(voiceWrites.at(-1)));
+    }
+    if (modelPressed() !== "Live 1.2") throw Error("Saving the Voice edit changed the Voice model");
+
+    // Live is stored but the server cannot offer it right now: the page says so explicitly, keeps Live 1.2 as the stored choice (never switches by itself),
+    // and lets Dan choose Realtime 2.1, which saves on the v3 wire.
+    voiceState = makeVoiceState({ revision: hexRev(800), englishStyle: "natural", voiceModel: "live", options: v3Options(false) });
+    controller.drafts.voice.set({});
+    await remount(11);
+    await press("Voice");
+    await wait(() => find('[data-voice-settings="ready"]') && modelButton("Live 1.2"));
+    const storedLiveRow = find('[aria-label="Voice model"]').closest(".jv-setrow");
+    if (modelPressed() !== "Live 1.2" || !/Live 1\.2 is selected but not available right now, so Voice will not start until you choose Realtime 2\.1 here/.test(storedLiveRow.textContent)) {
+      throw Error("A stored but unavailable Live 1.2 must stay shown as stored, with the explicit consequence: " + storedLiveRow.textContent);
+    }
+    if (modelButton("Realtime 2.1").disabled) throw Error("Realtime 2.1 must stay selectable when the stored Live 1.2 is unavailable");
+    const writesBeforeStoredLive = voiceWrites.length;
+    modelButton("Realtime 2.1").click();
+    await wait(() => modelPressed() === "Realtime 2.1");
+    if (voiceWrites.length !== writesBeforeStoredLive) throw Error("Choosing Realtime 2.1 saved automatically");
+    await press("Save voice settings");
+    await wait(() => voiceWrites.length === writesBeforeStoredLive + 1 && (find('[data-voice-settings="ready"]')?.textContent || "").includes("Saved"));
+    if (JSON.stringify(voiceWrites.at(-1)) !== JSON.stringify({ expectedRevision: hexRev(800), version: 3, voiceModel: "realtime" })) {
+      throw Error("Unexpected switch-away-from-unavailable-Live payload: " + JSON.stringify(voiceWrites.at(-1)));
+    }
+    if (modelPressed() !== "Realtime 2.1") throw Error("The receipt did not keep Realtime 2.1");
     delete window.jarvisLive;
 
     // 10. Open Windows button switches category cleanly.
@@ -664,7 +759,7 @@ void app.whenReady().then(async () => {
 
   // Verify every single GET and PATCH executed by the UI maps strictly to ?scope=windows.
   assert.ok(recorded.voiceReads.length >= 10, "Expected recorded voice reads");
-  assert.equal(recorded.voiceWrites.length, 14, "Expected exact 14 voice writes across all scenarios");
+  assert.equal(recorded.voiceWrites.length, 17, "Expected exact 17 voice writes across all scenarios");
   const wireSuffix = input => input.version === 2 || input.version === 3 ? "&version=" + input.version : "";
   for (const input of recorded.voiceReads) {
     const req = workspaceRequest("voiceSettings", input);
@@ -678,7 +773,7 @@ void app.whenReady().then(async () => {
     assert.equal(req.path, "/settings/voice?scope=windows" + wireSuffix(input));
   }
   assert.ok(recorded.voiceReads.every(input => input.version === 1 || input.version === 2 || input.version === 3), "Every read names its wire version");
-  console.log("Voice settings UI check passed (exact GET/PATCH /settings/voice?scope=windows, scope:'windows' echo on GET/receipt/readbacks, missing/wrong scope rejection, dark & light layout, advertised voices without implicit change, speed separate from pause, unsupported read-only gating, single partial PATCH, 409 refresh, 500/uncertain readback, PC controls, read-only runtime models, 404/malformed fallback).");
+  console.log("Voice settings UI check passed (exact GET/PATCH /settings/voice?scope=windows, scope:'windows' echo on GET/receipt/readbacks, missing/wrong scope rejection, dark & light layout, advertised voices without implicit change, speed separate from pause, unsupported read-only gating, single partial PATCH, 409 reconcile with the carried profile, 422 voice_model_unavailable, stored-but-unavailable Live 1.2, 500/uncertain readback, PC controls, read-only runtime models, 404/other-400 failure and legacy-400 older-server fallback).");
   clearTimeout(deadline);
   app.exit(0);
 }).catch(e => {

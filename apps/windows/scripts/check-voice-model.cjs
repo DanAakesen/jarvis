@@ -2,25 +2,40 @@
 // the real Windows page (src/chat), the real optional-Live preload (window.jarvisLive) and the real Live controller around a SYNTHETIC main process and a SYNTHETIC server: the device's
 // Voice settings answer what this script says, the owner:live-* channels answer what this script says, no host, no relay, no account, no network, no paid call. The microphone is an
 // oscillator stream that is never played. It proves, on the rendered page and the calls that reach main:
-//  - an older server (no Voice model choice) keeps Voice on Realtime 2.1 and the one explicit Live entry;
-//  - a device set to Live: the usual Voice button starts exactly one Live call (no Realtime start, no second start), the standalone Live entry is gone, and End ends that call once;
+//  - an older server (it refuses the version 3 voice read with its legacy unsupported-version error) keeps Voice on Realtime 2.1 and the one explicit Live entry, also when it appears mid-session;
+//  - a device set to Live: the usual Voice button starts exactly one Live call (no Realtime start, no second start, one microphone start even for a double press), the standalone Live
+//    entry is gone, and End ends that call once;
+//  - every press reads the device's Voice model again (fresh, version 3, Windows scope): switching the model between presses, without relaunching, applies from the next press;
 //  - the device switched back to Realtime 2.1 and the app relaunched: the same Voice button starts exactly one Realtime call and never opens Live;
+//  - a read that cannot be confirmed (missing route, server error, offline, no answer, malformed answer) starts nothing and never falls back to either provider; the next press recovers;
 //  - a device set to Live whose server says Live is unavailable, and a Live host that refuses the start: nothing starts, no silent fallback to Realtime, and the page says so and where to change it.
 // Not covered: the Settings control itself (scripts/check-voice-settings.cjs), a real host, a real packaged app, audible audio. Build first (vite build) and run: npx electron scripts/check-voice-model.cjs
 const {run}=require("./chat-harness.cjs");
 
 const REV="1".repeat(64);
-const server={model:"live",liveAvailable:true,offered:true,reads:0};
+const LEGACY="version must be 1 or 2, and version 2 requires scope=windows";
+const server={model:"live",liveAvailable:true,mode:"offered",inputs:[]};
 const profile=()=>{
   const base={scope:"windows",revision:REV,voice:"marin",turnDetectionEagerness:"medium",startupGreetingEnabled:true,noiseReduction:"near_field",interruptResponse:true,speed:1,englishStyle:"natural",
     options:{voices:["marin","cedar"],turnDetectionEagerness:["auto","medium"],noiseReduction:["near_field","off"],speed:{min:0.25,max:1.5,step:0.05},interruptResponse:true,englishStyle:["natural","british_masculine"]},appliesTo:"next_session"};
-  if(!server.offered)return base;
   return {...base,voiceModel:server.model,options:{...base.options,voiceModels:[{id:"realtime",available:true},{id:"live",available:server.liveAvailable}]}};
+};
+// What the synthetic server answers to the version 3 voice read, by mode.
+const answer=()=>{
+  switch(server.mode){
+    case "offered":return profile();
+    case "legacy":return {refused:{status:400,message:LEGACY}};
+    case "missing":return {refused:{status:404}};
+    case "error":return {refused:{status:500}};
+    case "offline":throw new Error("offline");
+    case "hang":return new Promise(()=>{});
+    case "malformed":return {scope:"windows",revision:REV};
+  }
 };
 const live={starts:0,stops:0,refuse:false};
 
-run({name:"voice-model",native:true,live:true,timeout:240000,workspace:(op,input)=>{
-  if(op==="voiceSettings"){server.reads++;return input?.version===3?profile():{refused:{status:404}};}
+run({name:"voice-model",native:true,live:true,timeout:300000,workspace:(op,input)=>{
+  if(op==="voiceSettings"){server.inputs.push(input);return input?.version===3?answer():{refused:{status:404}};}
   return undefined;
 },handlers:()=>({
   "owner:live-start":()=>{live.starts++;if(live.refuse)return {status:"refused",unavailable:true};live.running=true;return {status:"started",mode:"live"};},
@@ -37,6 +52,8 @@ run({name:"voice-model",native:true,live:true,timeout:240000,workspace:(op,input
   const dock=()=>wc.executeJavaScript(`({entry:[...document.querySelectorAll('.jv-dock button')].filter(b=>b.getAttribute('aria-label')==='Start a Live call').length,
     voice:!!document.querySelector('.jv-dock [data-slot=voice]'),liveCall:!!document.querySelector('.jv-ic-voice-controls')})`);
   const pressVoice=async()=>{await wc.executeJavaScript("document.querySelector('.jv-dock [data-slot=voice]').click()");};
+  // Two clicks in the same tick on the same button: one user press that lands twice must still be one start.
+  const doublePress=async()=>{await wc.executeJavaScript("(()=>{const b=document.querySelector('.jv-dock [data-slot=voice]');b.click();b.click();})()");};
   const counts=()=>({live:live.starts,stops:live.stops,realtime:calls.start});
   const step=async(name,fn)=>{try{await fn();}catch(error){failures.push(name+" threw: "+(error?.message||error));}};
   const openFresh=async()=>{
@@ -45,30 +62,32 @@ run({name:"voice-model",native:true,live:true,timeout:240000,workspace:(op,input
     await h.stubMicrophone();
     await until(async()=>(await dock()).voice,"the Voice button");
   };
+  const endCall=async()=>{await press("End voice and return to typing");await sleep(300);};
 
   await step("older server",async()=>{
-    server.offered=false;
+    server.mode="legacy";
     await h.openChat("interactive");
     await h.stubMicrophone();
     await until(async()=>(await dock()).voice,"the Voice button");
     await expect("a server with no Voice model choice keeps the one explicit Live entry beside Voice",dock,d=>d.entry===1&&d.voice);
     await pressVoice();
     await expect("Voice on that server starts Realtime 2.1 once and never opens Live",async()=>counts(),c=>c.realtime===1&&c.live===0,8000);
+    await is("the older server's refusal was asked for the Windows scope at version 3, fresh, and nothing else was tried",server.inputs.at(-1),i=>i?.version===3&&i?.fresh===true);
     await press("End voice and return to typing");
     await expect("End ends the Realtime call",async()=>calls.stop,n=>n>=1);
   });
 
   await step("device set to Live: the usual Voice button starts one Live call",async()=>{
-    server.offered=true;server.model="live";server.liveAvailable=true;
+    server.mode="offered";server.model="live";server.liveAvailable=true;
     const before=counts();
     await openFresh();
     await expect("once the server offers the choice the standalone Live entry is gone and the usual Voice button stays",dock,d=>d.entry===0&&d.voice);
     await is("opening the app or reading the setting starts nothing",{...counts()},c=>c.live===before.live&&c.realtime===before.realtime);
-    await pressVoice();
+    await doublePress();
     await until(async()=>live.starts===before.live+1&&(await dock()).liveCall,"the Live call from the usual Voice button");
     send({type:"jarvis.voice.input_text.ready",maxChars:4000});
     await sleep(500);
-    await is("one press is one Live start and no Realtime start",counts(),c=>c.live===before.live+1&&c.realtime===before.realtime);
+    await is("one press is one Live start, one microphone start and no Realtime start, even when the click lands twice",{c:counts(),mic:await p("mic")},s=>s.c.live===before.live+1&&s.c.realtime===before.realtime&&s.mic===1);
     await press("End voice and return to typing",".jv-dock .jv-ic-voice-controls");
     await expect("End ends that one Live call and the page returns to typing with the Voice button",async()=>({c:counts(),d:await dock()}),s=>s.c.stops===before.stops+1&&!s.d.liveCall&&s.d.voice&&s.d.entry===0);
   });
@@ -78,14 +97,52 @@ run({name:"voice-model",native:true,live:true,timeout:240000,workspace:(op,input
     const before=counts();
     await openFresh();
     await is("relaunching on Realtime starts nothing and still shows no standalone Live entry",{c:counts(),d:await dock()},s=>s.c.live===before.live&&s.c.realtime===before.realtime&&s.d.entry===0);
-    await pressVoice();
+    await doublePress();
     await expect("the same Voice button now starts exactly one Realtime call and never opens Live",async()=>counts(),c=>c.realtime===before.realtime+1&&c.live===before.live,8000);
-    await press("End voice and return to typing");
-    await sleep(300);
+    await sleep(500);
+    await is("that press was one microphone start",await p("mic"),n=>n===1);
+    await endCall();
   });
 
+  await step("the model is read again on every press, so a switch applies to the next call without relaunching",async()=>{
+    server.mode="offered";server.model="realtime";server.liveAvailable=true;
+    await openFresh();
+    const reads=()=>server.inputs.length;
+    const r0=reads(),c0=counts();
+    await pressVoice();
+    await expect("Realtime selected: the press starts Realtime once",async()=>counts(),c=>c.realtime===c0.realtime+1&&c.live===c0.live,8000);
+    await endCall();
+    server.model="live";
+    await pressVoice();
+    await until(async()=>live.starts===c0.live+1&&(await dock()).liveCall,"the Live call after the model was switched on the server");
+    await is("the very next press used the new model (Live), no Realtime start in its place",counts(),c=>c.realtime===c0.realtime+1&&c.live===c0.live+1);
+    await press("End voice and return to typing",".jv-dock .jv-ic-voice-controls");
+    await sleep(300);
+    server.model="realtime";
+    await pressVoice();
+    await expect("switching back applies at the next press too",async()=>counts(),c=>c.realtime===c0.realtime+2&&c.live===c0.live+1,8000);
+    await endCall();
+    await is("each press read the device's setting fresh at version 3 for the Windows scope",{n:reads()-r0,all:server.inputs.slice(r0).every(i=>i?.version===3&&i?.fresh===true)},s=>s.n>=3&&s.all);
+  });
+
+  for(const mode of ["missing","error","offline","hang","malformed"]){
+    await step("a read that cannot be confirmed ("+mode+") starts nothing",async()=>{
+      server.mode=mode;server.model="live";server.liveAvailable=true;
+      const before=counts();
+      await openFresh();
+      await pressVoice();
+      await expect("the page says nothing started and why ("+mode+")",async()=>p("alert"),a=>a.some(t=>/Could not check which Voice model this device uses\. Nothing started\./.test(t)),8000);
+      await is("no Live start, no Realtime start and no microphone: no silent fallback to either provider ("+mode+")",{c:counts(),mic:await p("mic")},s=>s.c.live===before.live&&s.c.realtime===before.realtime&&s.mic===0);
+      server.mode="offered";
+      await pressVoice();
+      await until(async()=>live.starts===before.live+1&&(await dock()).liveCall,"the Live call once the server answers again ("+mode+")");
+      await press("End voice and return to typing",".jv-dock .jv-ic-voice-controls");
+      await sleep(300);
+    });
+  }
+
   await step("Live chosen but unavailable on the server",async()=>{
-    server.model="live";server.liveAvailable=false;
+    server.mode="offered";server.model="live";server.liveAvailable=false;
     const before=counts();
     await openFresh();
     await pressVoice();
@@ -94,7 +151,7 @@ run({name:"voice-model",native:true,live:true,timeout:240000,workspace:(op,input
   });
 
   await step("Live host refuses the start",async()=>{
-    server.model="live";server.liveAvailable=true;live.refuse=true;
+    server.mode="offered";server.model="live";server.liveAvailable=true;live.refuse=true;
     const before=counts();
     await openFresh();
     await pressVoice();
