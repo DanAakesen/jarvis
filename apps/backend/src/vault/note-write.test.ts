@@ -395,7 +395,7 @@ describe('natural-language Vault export intent', () => {
     expect(model).toHaveBeenCalledTimes(3);
   });
 
-  it('keeps text read from an attached image out of the owner’s words', async () => {
+  it('keeps text read from an attached image out of the owner’s words, and calls an image the check could not read a retryable failure', async () => {
     const ownerText = 'Create a People note for the contact in this screenshot and link it from my Personal/Me.md note.';
     const model = vi.fn(async (prompt: ApprovalModelPrompt) => {
       const reply = prompt.user.split(/^REPLY-\w+ .*$/mu)[1]!.split(/^END-REPLY-\w+$/mu)[0]!;
@@ -413,7 +413,7 @@ describe('natural-language Vault export intent', () => {
     await expect(call('vault_write', {
       path: 'Personal/People/Alex Example.md', content: '# Alex Example\n\n- Email: alex@example.test',
       reason: 'owner asked', automaticCapture: false,
-    }, owner)).rejects.toBeInstanceOf(ToolRefusal);
+    }, owner)).rejects.toSatisfy((error: unknown) => error instanceof ToolFailure && /attached file could not be read/u.test(error.message));
     expect(model).toHaveBeenCalledOnce();
     expect(write).not.toHaveBeenCalled();
   });
@@ -1030,19 +1030,59 @@ describe('Vault write verification with files attached to the owner message', ()
     ['a file still being processed', { [contactShot.id]: { status: 'uploaded', content: contactCard } }],
     ['a file with an empty description', { [contactShot.id]: { status: 'ready', content: '  ' } }],
     ['a file that cannot be read', { [contactShot.id]: new Error('storage unavailable') }],
-  ] as const)('falls back to the typed words alone for %s', async (_label, files) => {
+  ] as const)('checks the typed words alone for %s, and calls a refusal that needed the file a retryable attachment failure', async (_label, files) => {
     const prompts: ApprovalModelPrompt[] = [];
     const { call, write } = await fixture(undefined, undefined, ownerText);
     const { turn, read } = ownerTurn(evidenceVerifier(prompts), files as Readonly<Record<string, StoredFile>>);
 
-    await expect(call('vault_write', create, turn)).rejects.toBeInstanceOf(ToolRefusal);
+    const failure = await call('vault_write', create, turn).catch((error: unknown) => error);
+    expect(failure).toBeInstanceOf(ToolFailure);
+    expect(failure).not.toBeInstanceOf(ToolRefusal);
+    expect((failure as Error).message).toMatch(/attached file could not be read.*nothing was written.*not a refusal/u);
+    expect((failure as Error).message).not.toMatch(/does not request/u);
     expect(read).toHaveBeenCalledOnce();
     expect(prompts).toHaveLength(1);
     expect(prompts[0]!.user).not.toContain('ATTACHMENTS-');
     expect(write).not.toHaveBeenCalled();
   });
 
-  it('uses only the ready file among several, and reports a verifier outage as a failure with files attached', async () => {
+  it('still writes what the owner’s typed words support when the attached file cannot be read, and retries with the file once it is ready', async () => {
+    const prompts: ApprovalModelPrompt[] = [];
+    const { call, write } = await fixture(undefined, undefined, ownerText);
+    const typedOnly = { ...create, path: 'Personal/People/Alex Contact.md', content: '# Contact' };
+
+    const pending = ownerTurn(evidenceVerifier(prompts), { [contactShot.id]: { status: 'uploaded', content: '' } });
+    await expect(call('vault_write', typedOnly, pending.turn)).resolves.toMatchObject({ path: typedOnly.path });
+    await expect(call('vault_write', create, pending.turn)).rejects.toBeInstanceOf(ToolFailure);
+    expect(write).toHaveBeenCalledTimes(1);
+
+    const ready = ownerTurn(evidenceVerifier(prompts), { [contactShot.id]: { status: 'ready', content: contactCard } });
+    await expect(call('vault_write', create, ready.turn)).resolves.toMatchObject({ path: create.path });
+    expect(write).toHaveBeenCalledTimes(2);
+  });
+
+  it('keeps a refusal as a refusal whenever readable file evidence reached the check', async () => {
+    const prompts: ApprovalModelPrompt[] = [];
+    const { call, write } = await fixture(undefined, undefined, ownerText);
+    const mixed = ownerTurn(evidenceVerifier(prompts), {
+      [contactShot.id]: { status: 'ready', content: contactCard },
+      [otherShot.id]: { status: 'failed', content: 'Not available' },
+    }, [contactShot, otherShot]);
+
+    await expect(call('vault_write', { ...create, content: `${create.content}\n- Favourite colour: teal` }, mixed.turn))
+      .rejects.toBeInstanceOf(ToolRefusal);
+    expect(block(prompts[0]!, 'ATTACHMENTS')).toContain('FILE 1: contact.png');
+    expect(write).not.toHaveBeenCalled();
+  });
+
+  it('reports a verifier outage as the outage, not as an unreadable file', async () => {
+    const { call } = await fixture(undefined, undefined, ownerText);
+    const down = ownerTurn(async () => { throw new Error('provider unavailable'); }, { [contactShot.id]: { status: 'failed', content: '' } });
+    await expect(call('vault_write', create, down.turn))
+      .rejects.toSatisfy((error: unknown) => error instanceof ToolFailure && /intent check could not run/u.test(error.message));
+  });
+
+  it('uses only the ready file among several', async () => {
     const prompts: ApprovalModelPrompt[] = [];
     const { call } = await fixture(undefined, undefined, ownerText);
     const mixed = ownerTurn(evidenceVerifier(prompts), {
@@ -1052,10 +1092,6 @@ describe('Vault write verification with files attached to the owner message', ()
     await expect(call('vault_write', create, mixed.turn)).resolves.toMatchObject({ path: create.path });
     expect(block(prompts[0]!, 'ATTACHMENTS')).toContain('FILE 1: contact.png');
     expect(block(prompts[0]!, 'ATTACHMENTS')).not.toContain('FILE 2');
-
-    const down = ownerTurn(async () => { throw new Error('provider unavailable'); }, { [contactShot.id]: { status: 'ready', content: contactCard } });
-    await expect(call('vault_write', { ...create, path: 'Personal/People/Alex Two.md' }, down.turn))
-      .rejects.toSatisfy((error: unknown) => error instanceof ToolFailure && /could not run/u.test(error.message));
   });
 
   it('bounds the files it reads and drops them, rather than refusing, when they would not fit the request', async () => {

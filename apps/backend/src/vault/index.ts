@@ -2098,7 +2098,9 @@ export function createVaultModule(options: {
       throw new ToolRefusal('This Vault change is too long to verify in one request. Nothing was written; use the Notes or Tasks editor for the full content.');
     }
     // File text is optional evidence: when it cannot be read or does not fit, the check runs on the typed words alone.
-    let attachments = kind === 'note' ? await vaultExportAttachments(request, source, signal) : undefined;
+    const filesAttached = kind === 'note' && (source.attachments?.length ?? 0) > 0;
+    const readable = filesAttached ? await vaultExportAttachments(request, source, signal) : [];
+    let attachments = readable.length > 0 ? readable : undefined;
     if (attachments && !vaultExportRequestFits({
       intent, summary: proposal, reply: source.text, attachments, ...(conversationContext ? { conversationContext } : {}),
     })) attachments = undefined;
@@ -2118,6 +2120,10 @@ export function createVaultModule(options: {
     if (path === 'failed') {
       throw new ToolFailure('The Vault intent check could not run, so nothing was written. This is not a refusal of the request; it can be tried again after a short wait.');
     }
+    // Files were attached but none could be read, so the check never saw what the owner pointed at: that is not a decision on the request.
+    if (filesAttached && readable.length === 0) {
+      throw new ToolFailure('The attached file could not be read, so nothing was written. This is not a refusal of the request; try again once the file is ready, or attach it again.');
+    }
     throw new ToolRefusal('The verified owner message does not request this Vault destination and action. Nothing was written.');
   }
 
@@ -2126,10 +2132,10 @@ export function createVaultModule(options: {
     request: FastifyRequest,
     source: VerifiedOwnerSource,
     signal: AbortSignal,
-  ): Promise<readonly ApprovalAttachment[] | undefined> {
+  ): Promise<readonly ApprovalAttachment[]> {
     const store = request.server?.conversationAttachments;
     const owner = request.server?.ownerObjectId;
-    if (!source.attachments?.length || !store || !owner) return undefined;
+    if (!source.attachments?.length || !store || !owner) return [];
     const files = await Promise.all(source.attachments.slice(0, MAX_VAULT_EXPORT_ATTACHMENTS).map(async (reference) => {
       try {
         const file = await store.read(owner, reference.id, 0);
@@ -2140,8 +2146,7 @@ export function createVaultModule(options: {
         return undefined;
       }
     }));
-    const ready = files.filter((file): file is ApprovalAttachment => file !== undefined);
-    return ready.length > 0 ? ready : undefined;
+    return files.filter((file): file is ApprovalAttachment => file !== undefined);
   }
 
   async function vaultExportConversationContext(request: FastifyRequest, source: VerifiedOwnerSource): Promise<string | undefined> {
