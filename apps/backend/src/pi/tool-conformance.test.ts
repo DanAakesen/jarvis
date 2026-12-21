@@ -272,7 +272,8 @@ describe('daily reads and writes through the existing MCP door', () => {
       ['Calendar, free time', 'calendar_find_free_slots', { startDateTime: '2026-11-23T08:00:00+01:00', endDateTime: '2026-11-23T18:00:00+01:00', durationMinutes: 60 }, 'when am I free for an hour', 'answer'],
       ['Maps', 'apple_maps', { query: 'station', nearby: 'category', mode: 'walking' }, 'find the nearest station', 'answer'],
       ['a Factory project list', 'list_projects', {}, 'which projects do I have', 'answer'],
-      ['a read no tool has declared words for', 'list_releases', { projectId: '1' }, 'what releases does jarvis have', 'silent'],
+      ['a Factory release list', 'list_releases', { projectId: '1' }, 'what releases does jarvis have', 'answer'],
+      ['a read no tool has declared words for', 'get_release', { releaseId: '11' }, 'is release eleven deployed', 'silent'],
     ];
 
     it.each(reads)('%s is told as a finished read and never as a failure, in both languages', async (_name, tool, args, text, told) => {

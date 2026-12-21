@@ -6284,7 +6284,8 @@ describe('a verified read when the model wrote no final text', () => {
     describe('for the registered apple_maps tool', () => {
       const lookup = { query: 'Central Station', origin: 'Home Street 1', mode: 'walking' };
       const mapsUrl = 'https://maps.apple.com/?saddr=Home+Street+1&daddr=Central+Station&dirflg=w';
-      const readout = `Apple Maps found a route: 11 min on foot, 900 m. Open it in Apple Maps: ${mapsUrl}`;
+      // Voice hears the words alone; the link that opens the route is for Chat.
+      const readout = 'Apple Maps found a route: 11 min on foot, 900 m.';
       const server = () => {
         const route = vi.fn(async () => ({
           mapsUrl,

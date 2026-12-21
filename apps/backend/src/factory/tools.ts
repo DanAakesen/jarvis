@@ -12,6 +12,7 @@ import { isPiCall, isPiWake, piWakeSource } from '../core/pi-authority.js';
 import { readAttachedOwnerMessage } from '../core/owner-message.js';
 import { taskStates, type TaskState } from './task-lifecycle.js';
 import { factoryTasksReadout } from './task-readout.js';
+import { factoryReleasesReadout } from './release-readout.js';
 import { factoryProjectsReadout } from './project-readout.js';
 import { projectFields, type Project, type UpdateProject } from './projects.js';
 import type { IssueWorkerChoice, TaskDetail, TaskListFilters, TaskRecord } from './task-store.js';
@@ -1315,6 +1316,7 @@ export const factoryTools: readonly JarvisTool[] = [
       additionalProperties: false,
     },
     reflexSafe: true,
+    readout: factoryReleasesReadout,
     execute: async (input, request) => {
       const project = await activeProject((input as { projectId: string }).projectId, request);
       const store = requireStore(request.server.releaseViewStore, 'Release service');

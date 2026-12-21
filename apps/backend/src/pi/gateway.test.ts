@@ -1617,16 +1617,26 @@ describe('PI gateway', () => {
           });
         });
 
-        it('tells the action and not a read it made stale, and says it could not confirm while a call stays open', async () => {
+        it('tells the confirmed action first and marks the read it may have changed, and says it could not confirm while a call stays open', async () => {
+          const { gateway, registry } = setup([call => readThen(registry, grant => {
+            grant.actions.count += 1;
+            grant.receipts.push({ confirmation: 'Added event.', action: true, answer: 'Added event.', changed: true });
+          })(call)]);
+          await expect(ask(gateway, 'chat')).rejects.toMatchObject({
+            kind: 'cut_off',
+            receipt: `Added event. ${recoveryCopy.earlier.en} ${answer} ${recoveryCopy.replyNotWritten.en} ${recoveryCopy.unsure.en}`,
+            answered: false,
+          });
+        });
+
+        it('keeps the read plain when the action was not proven to change anything', async () => {
           const { gateway, registry } = setup([call => readThen(registry, grant => {
             grant.actions.count += 1;
             grant.receipts.push({ confirmation: 'Added event.', action: true, answer: 'Added event.' });
           })(call)]);
-          await expect(ask(gateway, 'chat')).rejects.toMatchObject({
-            kind: 'cut_off',
-            receipt: `Added event. ${recoveryCopy.replyNotWritten.en} ${recoveryCopy.unsure.en}`,
-            answered: false,
-          });
+          const failure = await ask(gateway, 'chat').catch((error: unknown) => error as PiGatewayError);
+          expect(failure.receipt).toContain(answer);
+          expect(failure.receipt).not.toContain(recoveryCopy.earlier.en);
         });
 
         it('delivers the result when the turn runs out of time after the read', async () => {
@@ -1979,6 +1989,58 @@ describe('PI gateway', () => {
           const { gateway, registry } = setup([call => broke(registry, receipts)(call)]);
           const failure = await stream(gateway).catch((caught: unknown) => caught);
           expect(failure).toBeInstanceOf(PiGatewayError);
+        });
+      });
+
+      describe('when the turn runs out of time after the visual, with the call item still open', () => {
+        const shown = { confirmation: 'Shown in Chat.', action: false, visual: true };
+        const stalledAfter = (registry: ReturnType<typeof setup>['registry'], receipts: PiTurnGrant['receipts'], over: { wordsFirst?: string; running?: boolean } = {}) =>
+          (call: Call) => {
+            const grant = registry.resolve(turnOf(call))!;
+            grant.results.push({ tool: 'show_in_chat', outcome: 'ok' });
+            grant.receipts.push(...receipts);
+            if (over.running) grant.requests.count += 1;
+            const item = { type: 'mcp_call', id: 'mcp_1', name: 'call_tool', server_label: 'jarvis' };
+            return new Response(new ReadableStream({
+              start(stream) {
+                const encoder = new TextEncoder();
+                stream.enqueue(encoder.encode(frame({ type: 'response.output_item.added', item })));
+                if (over.wordsFirst) stream.enqueue(encoder.encode(delta(over.wordsFirst)));
+              },
+            }), { headers: { 'content-type': 'text/event-stream' } });
+          };
+        const timedOut = async (gateway: ReturnType<typeof setup>['gateway']) => {
+          const notices: string[] = [];
+          const visual = vi.fn();
+          const failure = await (async () => {
+            for await (const chunk of gateway.stream({
+              messageId: '42', sessionId: '7', text: 'show my tasks', channel: 'voice', onVisualAnswer: visual, onTurnDeadline: text => { notices.push(text); },
+            }, 'Bearer x', new AbortController().signal)) void chunk;
+          })().then(() => undefined, (error: unknown) => error);
+          return { failure, notices, visual };
+        };
+
+        it('ends the turn on the visual with no deadline notice, and still records the timeout', async () => {
+          const { gateway, registry, store } = setup([call => stalledAfter(registry, [shown])(call)], { turnTimeoutMs: 30 });
+          const { failure, notices, visual } = await timedOut(gateway);
+          expect(failure).toBeUndefined();
+          expect(notices).toEqual([]);
+          expect(visual).toHaveBeenCalledTimes(1);
+          expect(store.turns[0]).toMatchObject({ outcome: 'timeout' });
+        });
+
+        it.each([
+          ['a visual that was only staged, not displayed', [{ confirmation: 'Shown in Chat.', action: false }], {}],
+          ['an action ran beside it', [{ confirmation: 'Completed task: Pay rent.', action: true }, shown], {}],
+          ['a write was left unresolved beside it', [{ confirmation: 'Not confirmed.', action: true, unresolved: {} }, shown], {}],
+          ['a call is still running beside it', [shown], { running: true }],
+          ['words came before the deadline', [shown], { wordsFirst: 'Here are your tasks.' }],
+        ])('still fails in words and tells Dan when %s', async (_name, receipts, over) => {
+          const { gateway, registry } = setup([call => stalledAfter(registry, receipts, over)(call)], { turnTimeoutMs: 30 });
+          const { failure, notices, visual } = await timedOut(gateway);
+          expect(failure).toMatchObject({ code: 'pi_timeout' });
+          expect(notices).toHaveLength(1);
+          expect(visual).not.toHaveBeenCalled();
         });
       });
 

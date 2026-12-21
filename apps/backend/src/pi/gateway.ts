@@ -1657,8 +1657,16 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
     let failure: PiGatewayError | undefined;
     let rounds = 1;
     let timeoutFailure: PiGatewayError | undefined;
+    // Text since the last tool call and whether a long reply was kept, outside the try so a failed turn can tell a visual-only answer.
+    let segment = '';
+    let retainedReply = false;
     // The owner's own words decide the language of everything said for him when the model does not answer.
     const ownerLanguage = detectLanguage([input.text]);
+    // A visual Dan can see, with only reads behind it and no words after it, is the answer however the turn ended: a stream that broke
+    // and a deadline that passed read the same, and neither is a failure he must hear about.
+    const displayedOnly = () => turn !== undefined && !retainedReply && !segment.trim() && visualIsTheAnswer(turn.grant) &&
+      !effectsPossible(turn, true) && !turn.grant.receipts.some(receipt => receipt.unresolved);
+    let deadlineNoticed = false;
     const deadlineFailure = () => {
       const hasSuccessfulReceipt = turn !== undefined && turn.grant.receipts.some(receipt => !receipt.failed);
       const actionPossible = turn !== undefined && (actionUnverified(turn) ||
@@ -1668,7 +1676,8 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
       }), turn, ownerLanguage);
     };
     const notifyDeadline = () => {
-      if (!timedOut()) return;
+      if (!timedOut() || displayedOnly()) return;
+      deadlineNoticed = true;
       const error = deadlineFailure();
       try { input.onTurnDeadline?.(error.spokenMessage); }
       catch { logStreamFailure('deadline_notice_failed', null); }
@@ -1713,9 +1722,6 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
     let firstTextMs: number | null = null;
     let outcome: PiTurnRecord['outcome'] | undefined;
     let sawText = false;
-    // Text since the last tool call and whether a long reply was kept, outside the try so a failed turn can tell a visual-only answer.
-    let segment = '';
-    let retainedReply = false;
     const spend = createSpendTracker();
     let clientItems = 0;
     let nativeCalls = 0;
@@ -1909,13 +1915,19 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
         // The conversation itself may be gone; forget it so the next message starts a new one.
         await options.store.dropConversation(options.owner, AbortSignal.timeout(5_000)).catch(() => {});
       }
-      if (outcome === 'timeout') throw failure = deadlineFailure();
+      if (outcome === 'timeout') {
+        failure = deadlineFailure();
+        // Only when Dan was not already told the turn timed out; the outcome stays a timeout for the record.
+        if (!deadlineNoticed && displayedOnly()) {
+          try { input.onVisualAnswer?.(); } catch { /* Observing the turn never changes it. */ }
+          return;
+        }
+        throw failure;
+      }
       if (outcome === 'failed' && !rejectedSelection) {
         const recovered = withRecordedOutcome(error instanceof PiGatewayError ? error : unexpectedFailure(error, turn, ownerLanguage), turn, ownerLanguage);
         failure = recovered;
-        // A visual Dan can see, with only reads behind it and no words after it, is the answer: the same as a turn that ended cleanly.
-        if (turn && !retainedReply && !segment.trim() && visualIsTheAnswer(turn.grant) && !effectsPossible(turn, true) &&
-            !turn.grant.receipts.some(receipt => receipt.unresolved)) {
+        if (displayedOnly()) {
           try { input.onVisualAnswer?.(); } catch { /* Observing the turn never changes it. */ }
           return;
         }

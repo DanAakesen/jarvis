@@ -1519,7 +1519,7 @@ describe('PI MCP door: replayed requests, repeated actions and the call ledger',
     expect(grant.remote.unverified).toBe(0);
     expect(grant.receipts).toEqual([{
       confirmation: 'GitHub reported success for the "issue write" request.', action: true,
-      answer: 'GitHub reported success for the "issue write" request.',
+      answer: 'GitHub reported success for the "issue write" request.', changed: true,
     }]);
 
     await tool('call_tool', call(grant.turn, 'gh_issue_write', { step: 2 }));
@@ -2258,10 +2258,10 @@ describe('PI MCP door: replayed requests, repeated actions and the call ledger',
     await tool('call_tool', call(grant.turn, 'probe_uncertain_write', {}), as('c-4'));
 
     expect(grant.receipts).toEqual([
-      { confirmation: 'Saved the item.', action: true, answer: 'Saved the item.' },
-      { confirmation: 'Not done. The target does not exist.', action: true, failed: true },
-      { confirmation: 'Not done. The downstream service is unavailable.', action: true, failed: true },
-      { confirmation: 'The save may have gone through.', action: true, failed: true, unresolved: {} },
+      { confirmation: 'Saved the item.', action: true, area: 'probe', answer: 'Saved the item.', changed: true },
+      { confirmation: 'Not done. The target does not exist.', action: true, area: 'probe', failed: true },
+      { confirmation: 'Not done. The downstream service is unavailable.', action: true, area: 'probe', failed: true },
+      { confirmation: 'The save may have gone through.', action: true, area: 'probe', failed: true, unresolved: {} },
     ]);
   });
 
@@ -2299,9 +2299,9 @@ describe('PI MCP door: replayed requests, repeated actions and the call ledger',
     await tool('call_tool', call(grant.turn, 'probe_throwing', {}), as('r-2'));
     await tool('call_tool', call(grant.turn, 'probe_refused_read', {}), as('r-3'));
     expect(grant.receipts).toEqual([
-      { confirmation: 'Looked it up.', action: false, answer: words },
-      { confirmation: 'Looked it up.', action: false },
-      { confirmation: 'Not done. Not allowed.', action: false, failed: true },
+      { confirmation: 'Looked it up.', action: false, area: 'probe', answer: words },
+      { confirmation: 'Looked it up.', action: false, area: 'probe' },
+      { confirmation: 'Not done. Not allowed.', action: false, area: 'probe', failed: true },
     ]);
     expect(answered.text).not.toContain(words);
     expect(logged()).not.toContain(words);
@@ -2358,16 +2358,19 @@ describe('PI MCP door: replayed requests, repeated actions and the call ledger',
     await tool('call_tool', call(grant.turn, 'probe_refused', {}), as('n-5'));
     expect(grant.receipts).toHaveLength(5);
     const mixed = found('en');
-    // The write is told first and never stands for the answer. The list read before it describes a state the write changed, so it is
-    // not told; a read after it is, and a read with nothing to tell or a refused read is said once and plainly.
+    // The write is told first and never stands for the answer. The list read before it shares its module, so it may describe a state
+    // the write changed: it is still told, after a plain mark that it is from before. A read after the write is told as is, and a read
+    // with nothing to tell or a refused read is said once and plainly.
     expect(mixed.words).toBe([
       'I renamed the meeting "Weekly sync".',
       "I couldn't see all of them, so I can't say there are no widgets.",
+      recoveryCopy.earlier.en,
+      'I found 2 widgets. Blue widget. Red.',
       recoveryCopy.replyNotWritten.en,
       recoveryCopy.generic.en,
     ].join(' '));
     expect(mixed).toMatchObject({ told: true, answered: false, readSucceeded: true });
-    expect(mixed.words).not.toMatch(/ROW-SECRET|Blue widget/u);
+    expect(mixed.words).not.toMatch(/ROW-SECRET/u);
     expect(grant.receipts.filter(receipt => receipt.action)).toHaveLength(1);
   });
 });

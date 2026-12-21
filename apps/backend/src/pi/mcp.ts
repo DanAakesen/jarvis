@@ -1096,6 +1096,7 @@ export function createPiMcpRoutes(options: {
               grant.receipts.push({
                 confirmation,
                 action: effect === 'action',
+                area: tool.moduleId,
                 ...told,
                 ...(readout?.link && told.answer !== undefined ? { link: readout.link } : {}),
                 // Set by the route only for a visual the owner can see; see core/index.ts.

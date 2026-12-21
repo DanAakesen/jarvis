@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { factoryProjectsReadout } from '../factory/project-readout.js';
+import { factoryReleasesReadout } from '../factory/release-readout.js';
+import { RELEASE_LIST_LIMIT } from '../factory/release-view.js';
 import { factoryTasksReadout } from '../factory/task-readout.js';
 import { mailDraftsReadout, mailSearchReadout } from '../google/mail-readout.js';
 import { vaultSearchIsEvidence, vaultSearchReadout } from '../vault/search-readout.js';
@@ -157,6 +159,19 @@ describe('the list readouts the real tools declare', () => {
     expect(factoryProjectsReadout(list, {}, 'en')).not.toMatch(/SECRET/u);
     expect(factoryProjectsReadout([], {}, 'en')).toBe('I found no Factory projects.');
     expect(factoryProjectsReadout({ projects: list }, {}, 'en')).toBeUndefined();
+  });
+
+  it('tells Factory releases by version and state, and says a full list may have older ones behind it', () => {
+    const list = (count: number) => ({
+      project: { id: '1', name: 'Jarvis', repo: 'REPO-SECRET' },
+      releases: Array.from({ length: count }, (_, index) => ({ id: `r${index}`, version: `2026.11.${count - index}`, sha: 'SHA-SECRET', status: index === 0 ? 'deploying' : 'released' })),
+    });
+    expect(factoryReleasesReadout(list(2), {}, 'en')).toBe('I found 2 Factory releases. 2026.11.2, deploying. 2026.11.1, released.');
+    expect(factoryReleasesReadout(list(2), {}, 'da')).toBe('Jeg fandt 2 Factory-udgivelser. 2026.11.2, udrulles. 2026.11.1, udgivet.');
+    expect(factoryReleasesReadout(list(2), {}, 'en')).not.toMatch(/SECRET/u);
+    expect(factoryReleasesReadout(list(0), {}, 'en')).toBe('I found no Factory releases.');
+    expect(factoryReleasesReadout(list(RELEASE_LIST_LIMIT), {}, 'en')).toContain(`The list was cut off at ${RELEASE_LIST_LIMIT} Factory releases, so there may be more.`);
+    expect(factoryReleasesReadout([], {}, 'en')).toBeUndefined();
   });
 
   it('names the notes a search matched by file and heading, never by their text, and keeps a task search on the task words', () => {
