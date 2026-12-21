@@ -314,6 +314,8 @@ struct JarvisSettingsArea: View {
                       action: .page(.notifications)),
                 .init(id: "appleHealth", title: JarvisSettingsCopy.appleHealth, note: JarvisSettingsCopy.appleHealthNote,
                       action: .page(.healthCredential)),
+                .init(id: "liveTrial", title: JarvisSettingsCopy.liveTrial, note: JarvisSettingsCopy.liveTrialNote,
+                      action: .page(.liveTrial)),
             ]
         case .account:
             []
@@ -546,6 +548,8 @@ struct JarvisSettingsArea: View {
             ) { allDevices in Task { await signOut(allDevices: allDevices) } }
         case .notifications:
             JarvisSettingsNotificationsPage()
+        case .liveTrial:
+            JarvisSettingsLiveTrialPage()
         case .savedMemories:
             JarvisMemorySettingsView(client: client, language: language, readOnly: model.readOnly, onFailure: noteResourceFailure)
         case .trainingTargets:

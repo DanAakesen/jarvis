@@ -1,0 +1,32 @@
+import Foundation
+import LivePeerNativeAdapter
+import LivePeerPrototype
+
+/// The one file of the app that touches the WebRTC adapter. A Live call takes the microphone and speaker through
+/// WebRTC's own audio unit, so Voice's capture engine must not run beside it: the call is refused while Voice is busy,
+/// and Voice ends a running Live call before it starts (`LiveTrialModel.yieldToVoice`).
+@MainActor
+private final class LiveTrialAudio: LiveAudioHandoff {
+    func liveWillTakeAudio() async throws {
+        if VoiceScreenModel.shared.isVoiceBusy { throw LiveTrialError.voiceIsBusy }
+    }
+
+    // Voice's engine is never running while a Live call is, so there is nothing to give back.
+    func liveDidReleaseAudio() {}
+}
+
+enum LiveTrialError: Error {
+    case voiceIsBusy
+}
+
+@MainActor
+enum LiveTrialNative {
+    /// `session` is read when a native event arrives, because the media is made before the session that owns it exists.
+    static func makeMedia(session: @escaping @MainActor () -> LivePeerSession?) -> any LiveMedia {
+        LiveNativeMedia(
+            configuration: LiveNativeConfiguration(dataChannelLabel: LiveHostInputs.eventChannelLabel),
+            handoff: LiveTrialAudio(),
+            onEvent: { event in session()?.handleNative(event) }
+        )
+    }
+}

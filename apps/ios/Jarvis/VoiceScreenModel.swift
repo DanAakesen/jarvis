@@ -424,6 +424,8 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
             return
         }
         guard !isStarting, !isEnding, !returnToChatRequested, sessionClient == nil else { return }
+        // Voice and a Live trial call never share the microphone: starting Voice ends one that is running.
+        LiveTrialModel.shared.yieldToVoice()
         startedFromCarPlay = fromCarPlay
         sessionHandoffEpoch = typedHandoffInbox.currentEpoch
         // Only a Chat of this same signed-in session may have named the call's originating Chat.
@@ -1177,6 +1179,21 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
         typedHandoffInbox.take(epoch: epoch)
     }
 
+    /// The signed-in session a handoff would be accepted for. Nil while that session is invalidated.
+    var typedHandoffEpoch: Int? { typedHandoffInbox.currentEpoch }
+
+    /// A Live call that ended leaves its unsent words and uncertain presses in the same inbox a Voice call uses, so the
+    /// same Chat takes them once and the same rules keep them apart. False when the signed-in session moved on.
+    @discardableResult
+    func depositLiveHandoff(_ handoff: VoiceTypedHandoff, epoch: Int) -> Bool {
+        typedHandoffInbox.deposit(handoff, epoch: epoch)
+    }
+
+    /// True while a Voice call is starting, running, ending or minimised, so a Live call is never opened beside it.
+    var isVoiceBusy: Bool {
+        isSessionActive || isStarting || isEnding || sessionClient != nil || isMinimized
+    }
+
     /// Sign-out, revocation or an expired session: nothing waiting or still running may reach the next account.
     /// Called synchronously, before the shell is replaced, so no end or failure path can slip a handoff in later.
     func invalidateTypedHandoff() {
@@ -1717,7 +1734,7 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
     }
 }
 
-private struct MissingVoiceAccessTokenProvider: AccessTokenProvider {
+struct MissingVoiceAccessTokenProvider: AccessTokenProvider {
     func currentToken(for request: HTTPRequest) async throws -> String {
         throw JarvisClientError.signInRequired
     }
