@@ -1,0 +1,363 @@
+import Foundation
+import JarvisCore
+
+// The authenticated client of `/voice/live`: one socket, one call. It is the `LiveBroker` (the offer, the answer and the
+// closed controls) and the `LiveTypedChannel` (Dan's typed text) of one `LivePeerSession`, over the same socket, the way
+// the host serves it (live-entry.ts and live-entry-client.testkit.ts at b02dbd236).
+//
+// What it is not. It never decides anything about a call: a frame is decoded, checked against the grant the last `ready`
+// named, and handed on; the session, its holds and the shared matcher decide. It never retries: a lost socket, a
+// refusal and a late reply are each reported once, and only Dan's own `start()` opens another. It never opens a socket
+// or reads the token before an offer is asked for, so nothing captures or dials on a reconnect Dan did not start. It
+// never logs, and the token only exists as a local between the provider and the opening request's subprotocol.
+//
+// One socket is one conversation at the host. A first offer mints the conversation and its grant; a later offer on the
+// SAME open socket is a reconnect (same grant, new epoch); a socket that closed is gone for good, because the host ends
+// the call when its socket closes (no reconnect grace, L2), so the next call opens a new socket and gets a NEW
+// conversation. The session already offers the old conversation's unsent words and uncertain presses to its own Chat
+// when a different conversation answers.
+
+/// What the client tells its owner, after a call was answered. Everything before that is the answer to `connect`.
+public enum LiveEntryEvent: Equatable, Sendable {
+    /// A broker frame of the current grant. The session still checks its session, grant and epoch.
+    case broker(LiveServerFrame)
+    /// A typed frame, stamped with the call the last `ready` named: the wire carries no binding.
+    case typed(VoiceServerMessage, LiveEntryStamp)
+    /// The host stopped the call (`jarvis.live.ended`) and is closing the socket.
+    case ended(LiveCode, LiveEntryStamp)
+    /// The socket went away with no word from the host. The host ends the call when its socket closes.
+    case closed(LiveEntryStamp)
+}
+
+/// The call a `ready` named. Typed frames and the host's own end are made for it and nothing else.
+public struct LiveEntryStamp: Equatable, Sendable {
+    public let jarvisSessionId: String
+    public let grantId: String
+    public let epoch: Int
+}
+
+@MainActor
+public final class LiveEntryClient: LiveBroker, LiveTypedChannel {
+    /// Every socket is a new transport; a transport is never reused across calls.
+    public typealias TransportFactory = @MainActor @Sendable () -> any WebSocketTransport
+    /// The signed-in owner's session token, read once per socket. Not retained, not logged, never in the URL.
+    public typealias TokenProvider = @Sendable () async throws -> String
+
+    private enum Phase { case awaitingEntry, idle, offering, live, ending, closed }
+
+    private struct Outbound: Sendable {
+        let text: String
+        let closesAfter: Bool
+        let done: (@MainActor @Sendable (Error?) -> Void)?
+    }
+
+    @MainActor
+    private final class Link {
+        let transport: any WebSocketTransport
+        var phase: Phase = .awaitingEntry
+        var maxSdpChars = LiveEntryWire.maxOfferCharacters
+        var stamp: LiveEntryStamp?
+        var acceptsMicrophoneClaim = false
+        var broken = false
+        var transportClosed = false
+        var outbound: AsyncStream<Outbound>.Continuation?
+        var reader: Task<Void, Never>?
+        var writer: Task<Void, Never>?
+
+        init(transport: any WebSocketTransport) { self.transport = transport }
+    }
+
+    public var onEvent: (@MainActor (LiveEntryEvent) -> Void)?
+    /// Frames of another grant, dropped. For tests and diagnostics; never the frames themselves.
+    public private(set) var staleFrames = 0
+
+    private let baseURL: URL
+    private let makeTransport: TransportFactory
+    private let token: TokenProvider
+    private var link: Link?
+    private var awaiter: CheckedContinuation<LiveConnectOutcome, Never>?
+    private var pendingOffer: String?
+    private var opening = false
+    private var connectSerial = 0
+
+    public init(baseURL: URL, token: @escaping TokenProvider, transport: @escaping TransportFactory) {
+        self.baseURL = baseURL
+        self.token = token
+        self.makeTransport = transport
+    }
+
+    /// Whether a socket is open. A call exists on it only after `ready`.
+    public var isOpen: Bool {
+        guard let link else { return false }
+        return link.phase != .closed && link.phase != .ending
+    }
+
+    // MARK: LiveBroker
+
+    public func connect(offerSDP: String) async -> LiveConnectOutcome {
+        // The next offer only after the previous one was answered or refused (L3).
+        guard awaiter == nil, !opening else { return .denied(.invalidOffer) }
+        connectSerial += 1
+        let serial = connectSerial
+        if link == nil || link?.phase == .closed {
+            link = nil
+            opening = true
+            defer { opening = false }
+            let opened: Link
+            do { opened = try await open() } catch {
+                return .fallback(error as? LiveEntryError == .localFailure ? .localFailure : .transportLost)
+            }
+            guard serial == connectSerial else {
+                // End was pressed while the socket opened. Nothing is minted before an offer, but End is explicit.
+                end(opened)
+                return .fallback(.hangup)
+            }
+            link = opened
+        }
+        guard let link, link.phase != .closed, link.phase != .ending else { return .fallback(.transportLost) }
+        return await withCheckedContinuation { continuation in
+            awaiter = continuation
+            pendingOffer = offerSDP
+            deliverOffer(on: link)
+        }
+    }
+
+    public func send(_ frame: LiveControlFrame) {
+        // A control for a call this socket does not carry cannot reach the host; the session learns of the loss itself.
+        guard let link, link.phase == .live, let text = try? LiveEntryWire.control(frame) else { return }
+        _ = link.outbound?.yield(Outbound(text: text, closesAfter: false, done: nil))
+    }
+
+    /// Dan ended a call that was still connecting. Only an offer that was never answered is ended here, with End: a call
+    /// this socket already answered (a reconnect) keeps waiting for its reply, and the session hangs that reply up when
+    /// it arrives, so work the host kept is left as it was.
+    public func cancelConnect() {
+        connectSerial += 1
+        guard let link, awaiter != nil, link.stamp == nil, link.phase == .awaitingEntry || link.phase == .idle || link.phase == .offering else { return }
+        end(link)
+        resolve(.fallback(.hangup))
+    }
+
+    /// The session is finished with this socket (a final end, a fall back, or Dan abandoning a resumable end): End the
+    /// call the socket carries and close it. Not while an offer is unanswered (`cancelConnect` and the late-reply hangup
+    /// own that), and nothing is sent on a socket that is already going away.
+    public func release() {
+        guard let link, awaiter == nil, link.phase == .idle || link.phase == .live else { return }
+        end(link)
+    }
+
+    // MARK: LiveTypedChannel
+
+    public func sendInputText(clientMessageID: String, text: String, captureSuspended: Bool) async throws {
+        guard let link, link.phase == .live, awaiter == nil else { throw VoiceProtocolError.invalidState }
+        #if JARVISCORE_MICROPHONE_CLAIM
+        let message = VoiceClientMessage.inputText(
+            clientMessageID: clientMessageID, text: text, microphoneSuspended: captureSuspended && link.acceptsMicrophoneClaim)
+        #else
+        let message = VoiceClientMessage.inputText(clientMessageID: clientMessageID, text: text)
+        #endif
+        try await write(try message.jsonString(), on: link)
+    }
+
+    // MARK: Opening
+
+    private func open() async throws -> Link {
+        // Everything up to the transport is local: a token problem never reaches the network and never names the token.
+        let protocols: [String]
+        let url: URL
+        do {
+            let secret = try await token()
+            protocols = try LiveEntryEndpoint.subprotocols(token: secret)
+            url = try LiveEntryEndpoint.url(baseURL: baseURL)
+        } catch { throw LiveEntryError.localFailure }
+        let transport = makeTransport()
+        try await transport.connect(url: url, subprotocols: protocols)
+        let opened = Link(transport: transport)
+        let (stream, continuation) = AsyncStream.makeStream(of: Outbound.self)
+        opened.outbound = continuation
+        // The writer owns its link until the stream is finished: End is the last item queued, and the client lets go of the
+        // link the moment it queues it, so a weak reference would drop End. The stream is finished by every way a link ends.
+        opened.writer = Task { @MainActor [weak self] in
+            for await item in stream {
+                if opened.broken {
+                    item.done?(VoiceProtocolError.invalidState)
+                    continue
+                }
+                do {
+                    try await transport.send(text: item.text)
+                    item.done?(nil)
+                } catch {
+                    item.done?(error)
+                    self?.lost(opened)
+                    continue
+                }
+                if item.closesAfter {
+                    opened.transportClosed = true
+                    await transport.close(code: 1000)
+                    opened.broken = true
+                }
+            }
+        }
+        opened.reader = Task { @MainActor [weak self, weak opened] in
+            let frames = await transport.receive()
+            do {
+                for try await raw in frames {
+                    guard let self, let opened else { return }
+                    if !self.handle(raw, on: opened) { return }
+                }
+            } catch {}
+            if let self, let opened { self.lost(opened) }
+        }
+        return opened
+    }
+
+    // MARK: Sending
+
+    private func write(_ text: String, on link: Link) async throws {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            let item = Outbound(text: text, closesAfter: false, done: { error in
+                if let error { continuation.resume(throwing: error) } else { continuation.resume() }
+            })
+            // A finished stream wrote nothing: say so, so the caller knows nothing left the phone.
+            if case .terminated = link.outbound?.yield(item) ?? .terminated {
+                continuation.resume(throwing: VoiceProtocolError.invalidState)
+            }
+        }
+    }
+
+    private func deliverOffer(on link: Link) {
+        // Before the entry frame the offer waits: it is sent when that frame arrives.
+        guard let sdp = pendingOffer, link.phase == .idle || link.phase == .live else { return }
+        pendingOffer = nil
+        guard sdp.utf16.count <= link.maxSdpChars, let text = try? LiveEntryWire.offer(sdp) else {
+            resolve(.denied(.invalidOffer))
+            return
+        }
+        link.phase = .offering
+        _ = link.outbound?.yield(Outbound(text: text, closesAfter: false, done: nil))
+    }
+
+    /// End, then close once it is flushed. Everything the socket still delivers is ignored from here on.
+    private func end(_ link: Link) {
+        guard link.phase != .ending, link.phase != .closed else { return }
+        link.phase = .ending
+        _ = link.outbound?.yield(Outbound(text: LiveEntryWire.end(), closesAfter: true, done: nil))
+        link.outbound?.finish()
+        if self.link === link { self.link = nil }
+    }
+
+    // MARK: Receiving
+
+    /// Returns false when the socket must stop being read.
+    private func handle(_ raw: String, on link: Link) -> Bool {
+        guard link.phase != .ending, link.phase != .closed else { return false }
+        let frame: LiveEntryFrame
+        do { frame = try LiveEntryWire.decode(raw) } catch {
+            // A frame the host would never send, or one past its own cap: the socket is not trusted any more.
+            lost(link)
+            return false
+        }
+        switch frame {
+        case let .entry(_, max):
+            guard link.phase == .awaitingEntry else { return true }
+            link.maxSdpChars = max
+            link.phase = .idle
+            deliverOffer(on: link)
+        case let .ready(ready):
+            guard link.phase == .offering, awaiter != nil, let grant = ready.grantId else { return true }
+            link.stamp = LiveEntryStamp(jarvisSessionId: ready.jarvisSessionId, grantId: grant, epoch: ready.epoch)
+            link.acceptsMicrophoneClaim = false
+            link.phase = .live
+            resolve(.ready(ready))
+        case let .refused(status, reason):
+            guard link.phase == .offering else { return true }
+            switch status {
+            case .denied:
+                if reason == .revoked || reason == "replaced" {
+                    // The host finishes the entry with these two: the socket is going away, not waiting for a new offer.
+                    link.phase = .closed
+                    finish(link)
+                    resolve(.denied(reason))
+                    return false
+                }
+                // The entry stays open for a corrected offer; a call that was already answered here stays too.
+                link.phase = .idle
+                resolve(.denied(reason))
+            case .fallback:
+                // Nothing of Live exists for this device: the host closes the socket, so this one is finished here.
+                link.phase = .closed
+                finish(link)
+                resolve(.fallback(reason))
+                return false
+            }
+        case let .ended(reason, _, grantId):
+            if let stamp = link.stamp, grantId != stamp.grantId { return true }
+            link.phase = .closed
+            finish(link)
+            if awaiter != nil {
+                resolve(Self.outcome(forEnd: reason))
+            } else if let stamp = link.stamp {
+                onEvent?(.ended(reason, stamp))
+            }
+            return false
+        case let .broker(frame):
+            if let stamp = link.stamp, frame.grantId != stamp.grantId {
+                staleFrames += 1
+                return true
+            }
+            onEvent?(.broker(frame))
+        case let .typed(message):
+            // Only the call this socket last answered. While an offer is in flight (a same-socket re-offer) the stamp is
+            // still the earlier call's: a receipt read then is not applied to the call being answered, and the press it
+            // names stays unresolved until the owner's History proves it (see LiveEntryCall).
+            guard link.phase == .live, let stamp = link.stamp else { return true }
+            #if JARVISCORE_MICROPHONE_CLAIM
+            if case let .inputTextReady(_, _, accepts) = message { link.acceptsMicrophoneClaim = accepts }
+            #endif
+            onEvent?(.typed(message, stamp))
+        case .ignored:
+            break
+        }
+        return true
+    }
+
+    private static func outcome(forEnd reason: LiveCode) -> LiveConnectOutcome {
+        switch reason {
+        case .revoked, "replaced": .denied(reason)
+        default: .fallback(reason)
+        }
+    }
+
+    /// The socket is gone. Idempotent; the host's own end (`ended`) already closed the link and is not repeated here.
+    private func lost(_ link: Link) {
+        guard link.phase != .closed else { return }
+        let wasEnding = link.phase == .ending
+        link.phase = .closed
+        finish(link)
+        guard !wasEnding else { return }
+        if awaiter != nil {
+            resolve(.fallback(.transportLost))
+        } else if let stamp = link.stamp {
+            onEvent?(.closed(stamp))
+        }
+    }
+
+    private func finish(_ link: Link) {
+        link.broken = true
+        link.outbound?.finish()
+        link.reader?.cancel()
+        if !link.transportClosed {
+            link.transportClosed = true
+            let transport = link.transport
+            Task { await transport.close(code: 1000) }
+        }
+        if self.link === link { self.link = nil }
+    }
+
+    private func resolve(_ outcome: LiveConnectOutcome) {
+        guard let continuation = awaiter else { return }
+        awaiter = nil
+        pendingOffer = nil
+        continuation.resume(returning: outcome)
+    }
+}
