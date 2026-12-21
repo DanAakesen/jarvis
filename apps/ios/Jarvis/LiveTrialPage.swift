@@ -14,6 +14,8 @@ private enum LiveTrialCopy {
     static let muted = "Live, muted"
     static let idle = "Not started"
     static let ended = "Ended"
+    static let endedNote = "Ended on this iPhone. The provider confirms closure separately, so check Live usage for a fresh report."
+    static let checkUsage = "Check Live usage"
     static let voiceBusy = "End the Voice call first. Live and Voice cannot share the microphone."
     static let inChat = "Your unsent words are in Chat."
     static let ambiguous = "A reply may exist. Check the conversation in Chat."
@@ -39,6 +41,8 @@ private enum LiveTrialCopy {
 struct JarvisSettingsLiveTrialPage: View {
     @Environment(\.scenePhase) private var scenePhase
     private let model = LiveTrialModel.shared
+    /// Opens the Usage page on the Live panel with a report read from the server, for an ended call.
+    var onOpenLiveUsage: () -> Void = {}
 
     var body: some View {
         JarvisSettingsPage(title: LiveTrialCopy.title, model: nil, onLeave: { model.leave() }) {
@@ -114,6 +118,13 @@ struct JarvisSettingsLiveTrialPage: View {
                 title: voice(.end), identifier: "live.end", isFullWidth: true, role: .danger
             ) { model.end() }
         } else {
+            if model.hasEnded {
+                JarvisNote(title: LiveTrialCopy.endedNote)
+                    .accessibilityIdentifier("live.endedNote")
+                JarvisLabelledButton(
+                    title: LiveTrialCopy.checkUsage, identifier: "live.checkUsage", isFullWidth: true
+                ) { onOpenLiveUsage() }
+            }
             JarvisLabelledButton(
                 title: LiveTrialCopy.start, identifier: "live.start", isDisabled: !model.canStart,
                 isFullWidth: true, role: .primary

@@ -109,6 +109,7 @@ struct JarvisSettingsArea: View {
     var fixtureMode = false
     @Binding var initialPage: JarvisSettingsPageID?
     var onOpenProactiveSettings: () -> Void = {}
+    var onOpenLiveUsage: () -> Void = {}
     let onSignedOut: () -> Void
 
     @State private var model: JarvisSettingsSaveModel
@@ -131,6 +132,7 @@ struct JarvisSettingsArea: View {
         fixtureMode: Bool = false,
         initialPage: Binding<JarvisSettingsPageID?> = .constant(nil),
         onOpenProactiveSettings: @escaping () -> Void = {},
+        onOpenLiveUsage: @escaping () -> Void = {},
         onSignedOut: @escaping () -> Void
     ) {
         self.client = client
@@ -138,6 +140,7 @@ struct JarvisSettingsArea: View {
         self.fixtureMode = fixtureMode
         self._initialPage = initialPage
         self.onOpenProactiveSettings = onOpenProactiveSettings
+        self.onOpenLiveUsage = onOpenLiveUsage
         self.onSignedOut = onSignedOut
         _model = State(initialValue: JarvisSettingsSaveModel(client: client, didSave: { await JarvisAppCache.invalidate(.settings) }))
     }
@@ -549,7 +552,7 @@ struct JarvisSettingsArea: View {
         case .notifications:
             JarvisSettingsNotificationsPage()
         case .liveTrial:
-            JarvisSettingsLiveTrialPage()
+            JarvisSettingsLiveTrialPage(onOpenLiveUsage: onOpenLiveUsage)
         case .savedMemories:
             JarvisMemorySettingsView(client: client, language: language, readOnly: model.readOnly, onFailure: noteResourceFailure)
         case .trainingTargets:

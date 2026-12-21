@@ -6,7 +6,10 @@ import SwiftUI
 /// measured (for comparison, never added), the cost (no amount unless the server sends one for a verified or
 /// estimated rate; the Azure tab holds the only evidence of an actual charge) and whether the provider confirmed each
 /// call closed. A missing figure reads "No figure", never zero, and a missing closure receipt reads as a possibility
-/// ("may still be charging"), never as a charge or as stopped. What to say is decided in `JarvisLiveUsageModel`.
+/// ("may still be charging"), never as a charge or as stopped. What to say is decided in `JarvisLiveUsageModel`. When
+/// the server could not query Live usage the panel says it is unavailable, never "no calls" or zero. Two notes keep
+/// an end on this iPhone apart from the provider's confirmation and say that Azure posts charges after a call and
+/// never ties one to a single Live call.
 struct JarvisLiveUsagePanel: View {
     let section: JarvisLiveUsageSection
     let format: JarvisProviderUsageFormat
@@ -24,6 +27,14 @@ struct JarvisLiveUsagePanel: View {
                 )
             }
             .accessibilityIdentifier("usage.live.unreadable")
+        case .unavailable:
+            JarvisPanel(title: JarvisLiveUsageModel.title) {
+                JarvisEmptyState(
+                    title: JarvisLiveUsageModel.unavailableTitle,
+                    message: JarvisLiveUsageModel.unavailableNote
+                )
+            }
+            .accessibilityIdentifier("usage.live.unavailable")
         }
     }
 
@@ -77,6 +88,9 @@ struct JarvisLiveUsagePanel: View {
                 showsTopDivider: true
             )
             .accessibilityIdentifier("usage.live.closure")
+            if model.mayStillBeCharging {
+                noteText(JarvisLiveUsageModel.endedHereNote)
+            }
             JarvisKeyValueRow(
                 label: JarvisLiveUsageModel.durationLabel, value: model.durationValue, isMono: true,
                 showsTopDivider: true
@@ -107,6 +121,7 @@ struct JarvisLiveUsagePanel: View {
             )
             .accessibilityIdentifier("usage.live.cost")
             noteText(JarvisLiveUsageModel.unverifiedCostNote)
+            noteText(JarvisLiveUsageModel.azureLagNote)
         case .amount(let value, let currencyCode, let isEstimate):
             let amount = format.money(value, currency: currencyCode)
             JarvisKeyValueRow(
@@ -115,6 +130,7 @@ struct JarvisLiveUsagePanel: View {
             )
             .accessibilityIdentifier("usage.live.cost")
             noteText(JarvisLiveUsageModel.amountCostNote)
+            noteText(JarvisLiveUsageModel.azureLagNote)
         }
     }
 

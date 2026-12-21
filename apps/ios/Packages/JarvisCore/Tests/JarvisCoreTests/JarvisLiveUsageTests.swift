@@ -51,11 +51,12 @@ final class JarvisLiveUsageTests: XCTestCase {
 
     private struct NotReported: Error {}
 
-    private func report(live: String?) throws -> JarvisUsageReport {
+    private func report(live: String?, unavailable: String? = nil) throws -> JarvisUsageReport {
         var json = #"{"period":"30d","from":"2026-06-14T12:00:00.000Z","to":"2026-07-14T12:00:00.000Z","#
             + #""entries":[],"totalEntries":"0","truncated":false,"toolCalls":[],"healthCostTotals":[],"#
             + #""monthlyCostTotals":[],"codexToolCallsToday":null"#
         if let live { json += #","liveUsage":\#(live)"# }
+        if let unavailable { json += #","liveUsageUnavailable":\#(unavailable)"# }
         return try JSONDecoder().decode(JarvisUsageReport.self, from: Data((json + "}").utf8))
     }
 
@@ -183,5 +184,51 @@ final class JarvisLiveUsageTests: XCTestCase {
         let unreadable = try report(live: #""yes""#)
         let again = try JSONDecoder().decode(JarvisUsageReport.self, from: JSONEncoder().encode(unreadable))
         XCTAssertEqual(again.liveUsage, .unreadable)
+    }
+
+    func testAQueryErrorOnTheServerIsUnavailableNeverZeroAndTheRestOfUsageStaysReadable() throws {
+        let unavailable = try report(live: nil, unavailable: "true")
+        XCTAssertTrue(unavailable.isValid)
+        XCTAssertEqual(unavailable.liveSection, .unavailable)
+        let summary = JarvisUsageSummary(report: unavailable, period: .thirtyDays)
+        XCTAssertEqual(summary.liveUsage, .unavailable)
+        XCTAssertFalse(summary.hasLiveCalls)
+
+        // The server claims nothing about the calls, so a section beside the flag is not shown as if it were current.
+        XCTAssertEqual(try report(live: endedUnconfirmed, unavailable: "true").liveSection, .unavailable)
+
+        // An old host sends no flag, and a false flag says nothing: both behave as before.
+        for old in [try report(live: endedUnconfirmed), try report(live: endedUnconfirmed, unavailable: "false")] {
+            XCTAssertEqual(old.liveSection, old.liveUsage)
+            XCTAssertTrue(JarvisUsageSummary(report: old, period: .thirtyDays).hasLiveCalls)
+        }
+        XCTAssertNil(try report(live: nil).liveSection)
+        XCTAssertNil(try report(live: nil, unavailable: "false").liveSection)
+
+        // A flag that is not a Boolean never fails the report and never hides a readable section.
+        for odd in [#""yes""#, "1", "null", "{}"] {
+            let read = try report(live: endedUnconfirmed, unavailable: odd)
+            XCTAssertTrue(read.isValid, odd)
+            if odd != "null" { XCTAssertEqual(read.liveUsageUnavailable, .unreadable, odd) }
+            XCTAssertEqual(read.liveSection, read.liveUsage, odd)
+        }
+        XCTAssertEqual(try report(live: nil, unavailable: #""yes""#).liveSection, .unreadable)
+
+        let cached = try JSONDecoder().decode(JarvisUsageReport.self, from: JSONEncoder().encode(unavailable))
+        XCTAssertEqual(cached, unavailable)
+        XCTAssertEqual(cached.liveSection, .unavailable)
+    }
+
+    func testTheClosureAndAzureWordsKeepLocalEndApartFromTheProviderAndNeverClaimAPerCallBill() {
+        let words = [
+            JarvisLiveUsageModel.azureLagNote, JarvisLiveUsageModel.endedHereNote,
+            JarvisLiveUsageModel.unavailableTitle, JarvisLiveUsageModel.unavailableNote,
+        ]
+        for text in words {
+            XCTAssertFalse(text.isEmpty)
+            XCTAssertFalse(text.localizedCaseInsensitiveContains("billed"), text)
+        }
+        XCTAssertTrue(JarvisLiveUsageModel.azureLagNote.localizedCaseInsensitiveContains("never tied to a single Live call"))
+        XCTAssertTrue(JarvisLiveUsageModel.endedHereNote.localizedCaseInsensitiveContains("does not confirm"))
     }
 }

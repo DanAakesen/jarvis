@@ -54,6 +54,8 @@ final class LiveTrialModel {
 
     var isRunning: Bool { phase == .connecting || phase == .live || phase == .degraded }
     var isLive: Bool { phase == .live || phase == .degraded }
+    /// A call that was started here has ended. This is Jarvis's own record: only the provider's receipt confirms it closed.
+    var hasEnded: Bool { phase == .ended || phase == .fellBack }
     var isConnecting: Bool { isPreparing || phase == .connecting }
 
     var canStart: Bool { !isPreparing && !isRunning && !voiceIsBusy }

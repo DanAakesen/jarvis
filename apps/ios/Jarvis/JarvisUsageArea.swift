@@ -14,6 +14,27 @@ struct JarvisUsageArea: View {
     var onOpenProactiveSettings: () -> Void = {}
     var fixedNow: Date? = nil
 
+    /// `opensLiveCheck` is the route from an ended Live call: the page opens on the Tasks and agents tab and reads the
+    /// report from the server, never from the copy kept before the call ended.
+    init(
+        client: JarvisUsageClient?,
+        proactiveClient: JarvisProactiveClient? = nil,
+        language: JarvisAppLanguage,
+        onRetryConfiguration: @escaping () -> Void,
+        onOpenProactiveSettings: @escaping () -> Void = {},
+        fixedNow: Date? = nil,
+        opensLiveCheck: Bool = false
+    ) {
+        self.client = client
+        self.proactiveClient = proactiveClient
+        self.language = language
+        self.onRetryConfiguration = onRetryConfiguration
+        self.onOpenProactiveSettings = onOpenProactiveSettings
+        self.fixedNow = fixedNow
+        _tab = State(initialValue: opensLiveCheck ? .tasks : .azure)
+        _liveCheckPending = State(initialValue: opensLiveCheck)
+    }
+
     private enum Tab: String, CaseIterable, Identifiable {
         case azure
         case tasks
@@ -54,6 +75,9 @@ struct JarvisUsageArea: View {
     @State private var showAllTasks = false
     @State private var reloadToken = 0
     @State private var forceReload = false
+    /// True until a Live check read the report from the server. While it is true a cached report, a "not modified"
+    /// answer and a saved copy shown after a failure are all pre-End data, so none of them is shown as the answer.
+    @State private var liveCheckPending = false
     @State private var loadedScope: String?
     @State private var requestID = UUID()
 
@@ -1039,7 +1063,8 @@ struct JarvisUsageArea: View {
             load = .failed(.notConfigured)
             return
         }
-        let force = forceReload
+        let force = forceReload || liveCheckPending
+        let mustBeFresh = liveCheckPending
         forceReload = false
         refreshFailure = nil
         isRefreshing = true
@@ -1051,21 +1076,31 @@ struct JarvisUsageArea: View {
             cache: JarvisAppCache.shared,
             kind: .usage,
             scope: scope
-        ) { try await client.fetchReport(period: selected, validator: $0) }
+        ) {
+            // A Live check sends no validator, so the answer is a full read and never "not modified" against the
+            // copy kept before the call ended.
+            try await client.fetchReport(period: selected, validator: mustBeFresh ? nil : $0)
+        }
         for await update in repository.updates(force: force) {
             guard !Task.isCancelled, requestID == currentRequest, period == selected else { return }
             switch update {
             case .cached(_, isStale: true):
                 if summary == nil { load = .loading }
-            case .cached(let report, isStale: false), .fresh(let report):
+            case .cached(let report, isStale: false):
+                guard !mustBeFresh else { break }
                 loadedScope = scope
                 load = .loaded(JarvisUsageSummary(report: report, period: selected))
                 refreshFailure = nil
+            case .fresh(let report):
+                loadedScope = scope
+                load = .loaded(JarvisUsageSummary(report: report, period: selected))
+                refreshFailure = nil
+                liveCheckPending = false
             case .refreshing:
                 break
             case .failed(let error, let cached):
                 let failure = JarvisInsightsFailure(error)
-                if let cached {
+                if let cached, !mustBeFresh {
                     loadedScope = scope
                     load = .loaded(JarvisUsageSummary(report: cached, period: selected))
                     refreshFailure = failure

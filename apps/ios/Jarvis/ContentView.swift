@@ -46,6 +46,9 @@ struct ContentView: View {
     @State private var notesClient: JarvisNotesClient?
     @State private var notesSelectedTab: JarvisNotesTab = .notes
     @State private var proactiveSelectedTab: JarvisProactiveTab = .log
+    /// Set by "Check Live usage" on an ended Live call: the next arrival at Usage opens the Live panel with a report
+    /// read from the server. Cleared when Usage is left, so an ordinary visit afterwards is unchanged.
+    @State private var usageOpensLiveCheck = false
     /// A quick action from Home waiting for its page; the page clears it.
     @State private var quickAction: JarvisQuickAction?
     @State private var pendingNotePath: String?
@@ -652,7 +655,8 @@ struct ContentView: View {
                 language: language,
                 onRetryConfiguration: { remakeInsightsClients() },
                 onOpenProactiveSettings: { openProactiveSettings() },
-                fixedNow: navigationFixtureMode ? JarvisInsightsFixtureTransport.now : nil
+                fixedNow: navigationFixtureMode ? JarvisInsightsFixtureTransport.now : nil,
+                opensLiveCheck: usageOpensLiveCheck
             )
         } else if destination == .status {
             JarvisStatusArea(
@@ -700,6 +704,7 @@ struct ContentView: View {
                 fixtureMode: navigationFixtureMode,
                 initialPage: $pendingSettingsPage,
                 onOpenProactiveSettings: { openProactiveSettings() },
+                onOpenLiveUsage: { openLiveUsage() },
                 onSignedOut: {
                     NotificationCenter.default.post(name: .jarvisSessionRevoked, object: nil)
                 }
@@ -848,6 +853,11 @@ struct ContentView: View {
         navigate(to: .proactive)
     }
 
+    private func openLiveUsage() {
+        usageOpensLiveCheck = true
+        navigate(to: .usage)
+    }
+
     private func navigate(to destination: JarvisDestination) {
         navigation.navigate(to: destination)
     }
@@ -865,6 +875,7 @@ struct ContentView: View {
             pendingNotePath = nil
         }
         if previous == .proactive && destination != .proactive { proactiveSelectedTab = .log }
+        if previous == .usage && destination != .usage { usageOpensLiveCheck = false }
         // The Chat that Live was reached from is only the one Dan came from; leaving Settings forgets it.
         if previous == .settings && destination != .settings { LiveTrialModel.shared.rememberChatOrigin(nil) }
         if destination == .voice {

@@ -249,6 +249,9 @@ public struct JarvisUsageReport: Codable, Equatable, Sendable {
     /// GPT-Live voice usage, kept apart from `entries`. Nil on a server that does not send it; `unreadable` when it
     /// was sent but cannot be read, which never fails the rest of the report.
     public let liveUsage: JarvisLiveUsageSection?
+    /// The server's top-level `liveUsageUnavailable`: it could not query Live usage for this request. Nil from a
+    /// server that does not send it. Read the outcome through `liveSection`.
+    public let liveUsageUnavailable: JarvisLiveUsageFlag?
 
     public init(
         period: String,
@@ -264,7 +267,8 @@ public struct JarvisUsageReport: Codable, Equatable, Sendable {
         healthCostTotals: [JarvisUsageCostTotal]? = nil,
         monthlyCostTotals: [JarvisUsageCostTotal]? = nil,
         pricing: JarvisUsagePricing? = nil,
-        liveUsage: JarvisLiveUsageSection? = nil
+        liveUsage: JarvisLiveUsageSection? = nil,
+        liveUsageUnavailable: JarvisLiveUsageFlag? = nil
     ) {
         self.period = period
         self.from = from
@@ -280,6 +284,17 @@ public struct JarvisUsageReport: Codable, Equatable, Sendable {
         self.monthlyCostTotals = monthlyCostTotals
         self.pricing = pricing
         self.liveUsage = liveUsage
+        self.liveUsageUnavailable = liveUsageUnavailable
+    }
+
+    /// What the Live panel reads. The server's "unavailable" wins over any figure sent beside it, because it claims
+    /// nothing; a flag that cannot be read leaves any readable section as it is and otherwise reads as unreadable.
+    public var liveSection: JarvisLiveUsageSection? {
+        switch liveUsageUnavailable {
+        case .unavailable: .unavailable
+        case .unreadable: liveUsage ?? .unreadable
+        case .clear, nil: liveUsage
+        }
     }
 
     static let agents: Set<String> = ["codex", "copilot", "jarvis"]
@@ -523,7 +538,7 @@ public struct JarvisUsageSummary: Equatable, Sendable {
         hasEstimates = costTotals?.contains { $0.estimatedEntries > 0 } == true
             || report.entries.contains { $0.costDkk != nil && ($0.estimated || $0.costStatus == "estimated") }
         pricing = report.pricing
-        liveUsage = report.liveUsage
+        liveUsage = report.liveSection
         let pricedTotals = usesCost && costTotals?.isEmpty == false ? costTotals : nil
         totalValue = pricedTotals?.reduce(0) { $0 + $1.dkk }
             ?? report.entries.reduce(0) { $0 + Self.measure($1, usesCost: usesCost) }

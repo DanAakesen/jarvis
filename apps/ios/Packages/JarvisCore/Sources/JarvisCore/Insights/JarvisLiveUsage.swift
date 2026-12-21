@@ -102,6 +102,10 @@ extension JarvisLiveUsage.Call {
 public enum JarvisLiveUsageSection: Codable, Equatable, Sendable {
     case reported(JarvisLiveUsage)
     case unreadable
+    /// The server said it could not query Live usage for this request (the top-level `liveUsageUnavailable`). It is
+    /// told as unavailable, never as "no calls" or zero, and the rest of the report stays readable. It comes from
+    /// `JarvisUsageReport.liveSection`; the `liveUsage` key itself never decodes to it.
+    case unavailable
 
     public init(from decoder: Decoder) throws {
         if let live = try? JarvisLiveUsage(from: decoder), live.isValid {
@@ -116,7 +120,7 @@ public enum JarvisLiveUsageSection: Codable, Equatable, Sendable {
         switch self {
         case .reported(let live):
             try live.encode(to: encoder)
-        case .unreadable:
+        case .unreadable, .unavailable:
             var container = encoder.singleValueContainer()
             try container.encode([String: String]())
         }
@@ -125,6 +129,33 @@ public enum JarvisLiveUsageSection: Codable, Equatable, Sendable {
     var isValid: Bool {
         if case .reported(let live) = self { return live.isValid }
         return true
+    }
+}
+
+/// The optional top-level `liveUsageUnavailable` on `GET /usage`, sent as `true` only when the Live query failed.
+/// Only `true` says Live is unavailable. `false` makes no claim, and a value that is not a Boolean is kept as
+/// unreadable instead of failing the report, so the ordinary usage stays readable either way.
+public enum JarvisLiveUsageFlag: Codable, Equatable, Sendable {
+    case unavailable
+    case clear
+    case unreadable
+
+    public init(from decoder: Decoder) throws {
+        if let value = try? decoder.singleValueContainer().decode(Bool.self) {
+            self = value ? .unavailable : .clear
+        } else {
+            self = .unreadable
+        }
+    }
+
+    /// An unreadable flag is kept in the cache as an empty object, which is not a Boolean and decodes back to it.
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        switch self {
+        case .unavailable: try container.encode(true)
+        case .clear: try container.encode(false)
+        case .unreadable: try container.encode([String: String]())
+        }
     }
 }
 
@@ -202,6 +233,8 @@ public struct JarvisLiveUsageModel: Equatable, Sendable {
     public static let unverifiedCost = "Unverified"
     public static let unverifiedCostNote = "Seconds are not a charge, so no amount is shown. The Azure bill is the only evidence of an actual charge: see the Azure tab."
     public static let amountCostNote = "The Azure bill is the only evidence of an actual charge: see the Azure tab."
+    public static let azureLagNote = "Azure posts charges after the call, so a recent call may not show there yet, and a charge is never tied to a single Live call."
+    public static let endedHereNote = "Ending a call on this iPhone does not confirm it closed. Only the provider's own receipt does."
     public static let recentTitle = "Recent Live calls"
     public static let noFigure = "No figure"
     public static let noFigureNote = "No call reported a figure. Usage is unknown, not zero."
@@ -212,6 +245,8 @@ public struct JarvisLiveUsageModel: Equatable, Sendable {
     public static let noCalls = "No Live calls in this period"
     public static let unreadableTitle = "Live usage could not be read"
     public static let unreadableNote = "The server sent it in a form this version of the app does not know, so nothing is assumed. See the Azure tab for actual charges."
+    public static let unavailableTitle = "Live usage is unavailable right now"
+    public static let unavailableNote = "The server could not read it for this request. No Live figure is assumed, not even zero, and the rest of Usage is unaffected. Refresh to try again. See the Azure tab for actual charges."
     static let closedWords = "Closed by the provider"
     static let endedNotConfirmedWords = "Ended in Jarvis, provider has not confirmed"
     static let noEndSeenWords = "No end seen: open or lost"
