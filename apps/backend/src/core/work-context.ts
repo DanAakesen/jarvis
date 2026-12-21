@@ -107,6 +107,24 @@ export type RequestedStop =
 
 const maxRequests = 256;
 
+declare const requestViewBrand: unique symbol;
+
+/**
+ * The server's own record of which stop was in view, or that none was, at the instant an owner request was accepted, taken before
+ * any await of that request's own save. It is opaque and single-use: it is bound to the owner it was taken for, only the
+ * `WorkContext` that took it accepts it (so one from another process or replica is never valid), and it binds to at most one message.
+ */
+export interface RequestView {
+  readonly [requestViewBrand]: true;
+}
+
+/**
+ * `pinned`: the view is now the message's anchor. `kept`: the message already had one and it is unchanged. `refused`: nothing
+ * was anchored (a view this context did not take for this owner, a view already spent on another message, or a message id that is
+ * not an increasing integer or whose pin was dropped); the message stays `unknown` while stops are on record.
+ */
+export type RequestPin = 'pinned' | 'kept' | 'refused';
+
 function readPassage(anchor: unknown, digest: unknown): StoppedPassage | undefined {
   const anchorId = typeof anchor === 'object' && anchor !== null && !Array.isArray(anchor) ? (anchor as { id?: unknown }).id : undefined;
   // eslint-disable-next-line no-control-regex
@@ -155,6 +173,8 @@ export class WorkContext {
   private readonly owners = new Map<string, WorkContextEntry[]>();
   /** The newest stop in view (its ordinal, 0 for none) when each owner message arrived, by owner and message id. */
   private readonly requests = new Map<string, { readonly at: number; readonly order: bigint; readonly inView: number }>();
+  /** What each accepted request saw, by the opaque view handed to its caller. `messageId` is set by the first message it is used for. */
+  private readonly views = new WeakMap<RequestView, { readonly owner: string; readonly inView: number; messageId?: string }>();
   /** The newest message id whose pin was dropped. Ids only grow, so a message at or below it is never pinned late. */
   private retiredThrough = 0n;
   private ordinal = 0;
@@ -207,22 +227,41 @@ export class WorkContext {
   }
 
   /**
-   * Pins the newest stop in view at the moment an owner message is stored, so the stop that message later means is the one Dan
-   * had in view when he asked, not whichever stop lands before a tool call runs. The first call for a message wins and a replay
-   * changes nothing. Only the server's own order of stops is used: never the text of the message and never a clock comparison.
+   * Takes the server's view of the owner's stops at the moment a request is accepted: call it first, before the request awaits
+   * anything (a lookup, an earlier write, its own save), because a stop that lands during that wait belongs to a later moment.
+   * The newest stop's server order, or that there is none, is held with the owner. Nothing is stored for a request that never
+   * saves, and the view can only be used with `noteRequest`.
+   */
+  acceptRequest(owner: string): RequestView {
+    const view = Object.freeze({}) as unknown as RequestView;
+    this.views.set(view, { owner: owner.toLowerCase(), inView: this.latestScrollStop(owner)?.ordinal ?? 0 });
+    return view;
+  }
+
+  /**
+   * Binds the view taken when an owner request was accepted to the one message that request stored, so the stop that message
+   * later means is the one Dan had in view when he asked, not whichever stop lands while the message is being saved or before a
+   * tool call runs. Call it only for the attempt that stored the message, never for a duplicate, replayed or failed save: it is
+   * the first successful message identity that takes the view, a view is spent by its first message, and the first pin of a
+   * message wins. Only the server's own order of stops is used: never the text of the message and never a clock comparison.
    *
    * A pin taken late would claim whatever stop is newest by then, so a message whose pin was dropped (expired or pushed out) is
    * never pinned again, and a message id that has no order is not pinned at all. Such a message stays unknown.
    */
-  noteRequest(owner: string, messageId: string): void {
-    const key = `${owner.toLowerCase()}\u0000${messageId}`;
-    if (this.requests.has(key)) return;
+  noteRequest(owner: string, messageId: string, view: RequestView): RequestPin {
+    const held = this.views.get(view);
+    if (!held || held.owner !== owner.toLowerCase()) return 'refused';
+    const key = `${held.owner}\u0000${messageId}`;
+    if (held.messageId !== undefined) return held.messageId === messageId && this.requests.has(key) ? 'kept' : 'refused';
+    held.messageId = messageId;
+    if (this.requests.has(key)) return 'kept';
     const order = messageOrder(messageId);
-    if (order === undefined || order <= this.retiredThrough) return;
+    if (order === undefined || order <= this.retiredThrough) return 'refused';
     const at = this.now();
-    for (const [held, request] of this.requests) if (at - request.at > this.ttlMs) this.retire(held);
-    this.requests.set(key, { at, order, inView: this.latestScrollStop(owner)?.ordinal ?? 0 });
+    for (const [other, request] of this.requests) if (at - request.at > this.ttlMs) this.retire(other);
+    this.requests.set(key, { at, order, inView: held.inView });
     while (this.requests.size > maxRequests) this.retire(this.requests.keys().next().value!);
+    return 'pinned';
   }
 
   private retire(key: string): void {

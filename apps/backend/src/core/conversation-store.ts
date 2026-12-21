@@ -172,7 +172,9 @@ export interface ConversationStore {
      * throws `ConversationSubmissionReceivedError`; one accepted with different words, voice context, kind or conversation throws
      * `ConversationSubmissionConflictError`. `turnId` is the running turn a steer joins, or the running press a typed Voice
      * correction joins (then verified against the owner's unanswered press in this conversation, else
-     * `ConversationSubmissionJoinError`); a turn or a press is its own.
+     * `ConversationSubmissionJoinError`); a turn or a press is its own. For a typed Voice press the joined press is part of its
+     * identity: the ID retried with an explicit `turnId` other than the one it was saved with (or one for a press saved on its
+     * own) throws `ConversationSubmissionConflictError('target')`, and a retry without one is answered with the saved binding.
      */
     readonly submission?: {
       readonly owner: string;

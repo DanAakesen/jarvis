@@ -104,6 +104,13 @@ describe('committed SQL manifest', () => {
     expect(down.sql).toContain('DROP COLUMN daily_x_watch_checks_limit');
   });
 
+  it('refuses to roll back stored typed Voice press receipts instead of deleting their duplicate-write evidence', async () => {
+    const { sql } = await readDownMigration('0154_conversation_voice_press.sql');
+    expect(sql).toMatch(/IF EXISTS \(SELECT 1 FROM dbo\.conversation_submissions WHERE kind = 'voice'\)\s+THROW 51154/u);
+    expect(sql).not.toMatch(/\bDELETE\b/iu);
+    expect(sql.indexOf('THROW')).toBeLessThan(sql.indexOf('DROP CONSTRAINT'));
+  });
+
   it('reads down scripts from down/ without treating them as forward migrations', async () => {
     const path = await directory();
     await mkdir(join(path, 'down'));

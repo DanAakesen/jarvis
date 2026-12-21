@@ -6,6 +6,8 @@ const base = { channel: 'chat' as const, chainId: '10' };
 const digest = 'a'.repeat(32);
 const motion = { workspaceSessionId: 'ws-1', tabId: 'web-1', motionId: 'm1' };
 const expected = { tabId: 'web-1', motionId: 'm1', stopId: 's1' };
+// A request accepted and stored back to back: nothing lands between the two moments.
+const pin = (context: WorkContext, who: string, messageId: string) => context.noteRequest(who, messageId, context.acceptRequest(who));
 
 describe('stopped passage on the stop receipt', () => {
   it('keeps the tab, the load and the passage the page itself named, and nothing else', () => {
@@ -108,8 +110,8 @@ describe('work context', () => {
     it('is the stop in view when it arrived, never a later one, unless the message made that stop itself', () => {
       const context = new WorkContext();
       context.recordScrollStop(owner, { motion, stopId: 's1' });
-      context.noteRequest(owner, '20');
-      context.noteRequest(owner, '20');
+      pin(context, owner, '20');
+      pin(context, owner, '20');
       context.recordScrollStop(owner, { motion: second, stopId: 's2' });
       // A replayed capture changes nothing, and a later stop never stands in for the one in view.
       expect(context.stopForRequest(owner, '20', { mayStopItself: false })).toMatchObject({ kind: 'stop', entry: { stopId: 's1' } });
@@ -127,28 +129,28 @@ describe('work context', () => {
       let now = 0;
       const context = new WorkContext({ now: () => now, ttlMs: 1000 });
       context.recordScrollStop(owner, { motion, stopId: 's1' });
-      context.noteRequest(owner, '100');
+      pin(context, owner, '100');
       expect(context.stopForRequest(owner, '100', { mayStopItself: false })).toMatchObject({ kind: 'stop', entry: { stopId: 's1' } });
       // More than 256 other messages push it out, and then a later stop lands.
-      for (let id = 101; id <= 101 + 256; id += 1) context.noteRequest(owner, String(id));
+      for (let id = 101; id <= 101 + 256; id += 1) pin(context, owner, String(id));
       context.recordScrollStop(owner, { motion: second, stopId: 's2' });
       expect(context.stopForRequest(owner, '100', { mayStopItself: false })).toEqual({ kind: 'unknown' });
       // A duplicate persistence of the same message, noted late, would pin the newest stop: it is not pinned at all.
-      context.noteRequest(owner, '100');
-      context.noteRequest(owner, '100');
+      expect(pin(context, owner, '100')).toBe('refused');
+      expect(pin(context, owner, '100')).toBe('refused');
       expect(context.stopForRequest(owner, '100', { mayStopItself: false })).toEqual({ kind: 'unknown' });
       expect(context.stopForRequest(owner, '100', { mayStopItself: true })).toEqual({ kind: 'unknown' });
 
       // The same when the pin expires instead.
       const timed = new WorkContext({ now: () => now, ttlMs: 1000 });
       timed.recordScrollStop(owner, { motion, stopId: 's1' });
-      timed.noteRequest(owner, '30');
+      pin(timed, owner, '30');
       now = 900;
       timed.recordScrollStop(owner, { motion: second, stopId: 's2' });
       now = 1100;
-      timed.noteRequest(owner, '31');
+      pin(timed, owner, '31');
       expect(timed.stopForRequest(owner, '30', { mayStopItself: false })).toEqual({ kind: 'unknown' });
-      timed.noteRequest(owner, '30');
+      expect(pin(timed, owner, '30')).toBe('refused');
       expect(timed.stopForRequest(owner, '30', { mayStopItself: false })).toEqual({ kind: 'unknown' });
       // A message stored after that is pinned as usual.
       expect(timed.stopForRequest(owner, '31', { mayStopItself: false })).toMatchObject({ kind: 'stop', entry: { stopId: 's2' } });
@@ -157,7 +159,7 @@ describe('work context', () => {
     it('pins nothing for a message id that has no order, and still takes the stop that message made itself', () => {
       const context = new WorkContext();
       context.recordScrollStop(owner, { motion, stopId: 's1' });
-      context.noteRequest(owner, 'not-a-number');
+      expect(pin(context, owner, 'not-a-number')).toBe('refused');
       expect(context.stopForRequest(owner, 'not-a-number', { mayStopItself: false })).toEqual({ kind: 'unknown' });
       context.recordScrollStop(owner, { ...base, sessionId: 'a', revision: 'not-a-number', motion: second, stopId: 's2' });
       expect(context.stopForRequest(owner, 'not-a-number', { mayStopItself: true })).toMatchObject({ kind: 'stop', entry: { stopId: 's2' } });
@@ -166,15 +168,90 @@ describe('work context', () => {
     it('finds nothing when no stop was in view, for another owner, or after the stop in view has expired', () => {
       let now = 0;
       const context = new WorkContext({ now: () => now, ttlMs: 1000 });
-      context.noteRequest(owner, '20');
+      pin(context, owner, '20');
       context.recordScrollStop(owner, { motion, stopId: 's1' });
       expect(context.stopForRequest(owner, '20', { mayStopItself: false })).toEqual({ kind: 'none' });
 
-      context.noteRequest(owner, '21');
+      pin(context, owner, '21');
       expect(context.stopForRequest('00000000-0000-4000-8000-000000000002', '21', { mayStopItself: false })).toEqual({ kind: 'none' });
       expect(context.stopForRequest(owner, '21', { mayStopItself: false })).toMatchObject({ kind: 'stop', entry: { stopId: 's1' } });
       now = 1001;
       expect(context.stopForRequest(owner, '21', { mayStopItself: false })).toEqual({ kind: 'none' });
+    });
+
+    // The view is the server's own record of what was in view when the request was accepted, taken before its save awaits anything.
+    describe('the view taken when the request was accepted', () => {
+      const other = '00000000-0000-4000-8000-000000000002';
+
+      it('keeps the stop that was in view while the request is saved, and no stop at all when there was none, whatever lands meanwhile', () => {
+        const context = new WorkContext();
+        context.recordScrollStop(owner, { motion, stopId: 's1' });
+        const withStop = context.acceptRequest(owner);
+        const withoutStop = context.acceptRequest(other);
+        // Another tab stops while both requests are being saved.
+        context.recordScrollStop(owner, { motion: second, stopId: 's2' });
+        context.recordScrollStop(other, { motion, stopId: 's3' });
+        expect(context.noteRequest(owner, '40', withStop)).toBe('pinned');
+        expect(context.noteRequest(other, '41', withoutStop)).toBe('pinned');
+        expect(context.stopForRequest(owner, '40', { mayStopItself: false })).toMatchObject({ kind: 'stop', entry: { stopId: 's1' } });
+        expect(context.stopForRequest(owner, '40', { mayStopItself: true })).toEqual({ kind: 'moved' });
+        // A stop that was not there when the request arrived is never what it meant: absence is recorded, not sampled late.
+        expect(context.stopForRequest(other, '41', { mayStopItself: false })).toEqual({ kind: 'none' });
+        expect(context.stopForRequest(other, '41', { mayStopItself: true })).toEqual({ kind: 'none' });
+      });
+
+      it('gives each request the stop of its own moment even when a later request is stored first', () => {
+        const context = new WorkContext();
+        context.recordScrollStop(owner, { motion, stopId: 's1' });
+        const earlier = context.acceptRequest(owner);
+        context.recordScrollStop(owner, { motion: second, stopId: 's2' });
+        const later = context.acceptRequest(owner);
+        expect(context.noteRequest(owner, '51', later)).toBe('pinned');
+        expect(context.noteRequest(owner, '52', earlier)).toBe('pinned');
+        expect(context.stopForRequest(owner, '51', { mayStopItself: true })).toMatchObject({ kind: 'stop', entry: { stopId: 's2' } });
+        expect(context.stopForRequest(owner, '52', { mayStopItself: false })).toMatchObject({ kind: 'stop', entry: { stopId: 's1' } });
+      });
+
+      it('binds to the first message identity only: a second message, a failed id or a repeat never moves it', () => {
+        const context = new WorkContext();
+        context.recordScrollStop(owner, { motion, stopId: 's1' });
+        const view = context.acceptRequest(owner);
+        // An id the server cannot order is refused and still spends the view, so it cannot be used for another message.
+        expect(context.noteRequest(owner, 'not-a-number', view)).toBe('refused');
+        expect(context.noteRequest(owner, '60', view)).toBe('refused');
+        const next = context.acceptRequest(owner);
+        expect(context.noteRequest(owner, '61', next)).toBe('pinned');
+        context.recordScrollStop(owner, { motion: second, stopId: 's2' });
+        // The same message again and the same view for another message change nothing.
+        expect(context.noteRequest(owner, '61', next)).toBe('kept');
+        expect(context.noteRequest(owner, '62', next)).toBe('refused');
+        expect(context.noteRequest(owner, '61', context.acceptRequest(owner))).toBe('kept');
+        expect(context.stopForRequest(owner, '61', { mayStopItself: false })).toMatchObject({ kind: 'stop', entry: { stopId: 's1' } });
+        expect(context.stopForRequest(owner, '60', { mayStopItself: false })).toEqual({ kind: 'unknown' });
+        expect(context.stopForRequest(owner, '62', { mayStopItself: false })).toEqual({ kind: 'unknown' });
+      });
+
+      it('pins nothing for a request that never stored, and never for a view from another owner or another process', () => {
+        const context = new WorkContext();
+        context.recordScrollStop(owner, { motion, stopId: 's1' });
+        context.acceptRequest(owner);
+        expect(context.stopForRequest(owner, '70', { mayStopItself: false })).toEqual({ kind: 'unknown' });
+        // Another owner's view is refused, is not consumed by the refusal, and gives that owner nothing.
+        const view = context.acceptRequest(owner);
+        context.recordScrollStop(other, { motion, stopId: 's9' });
+        expect(context.noteRequest(other, '70', view)).toBe('refused');
+        expect(context.stopForRequest(other, '70', { mayStopItself: false })).toEqual({ kind: 'unknown' });
+        expect(context.noteRequest(owner, '71', view)).toBe('pinned');
+        // A view taken by another process (or a restarted one) is not a view of this server, even for the same owner.
+        const elsewhere = new WorkContext();
+        elsewhere.recordScrollStop(owner, { motion, stopId: 's1' });
+        const foreign = elsewhere.acceptRequest(owner);
+        context.recordScrollStop(owner, { motion: second, stopId: 's2' });
+        expect(context.noteRequest(owner, '72', foreign)).toBe('refused');
+        expect(context.noteRequest(owner, '72', {} as never)).toBe('refused');
+        expect(context.stopForRequest(owner, '72', { mayStopItself: false })).toEqual({ kind: 'unknown' });
+        expect(context.stopForRequest(owner, '72', { mayStopItself: true })).toEqual({ kind: 'unknown' });
+      });
     });
   });
 

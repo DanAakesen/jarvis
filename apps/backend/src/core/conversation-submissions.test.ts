@@ -15,7 +15,11 @@ import {
   typedAnswerSourceItemId,
   type SubmissionReceipt,
 } from './conversation-submissions.js';
-import { readVoicePress, saveTypedAnswer, saveVoicePress, voicePressPayloadHash, type VoicePress } from './voice-press.js';
+import {
+  readVoicePress, saveTypedAnswer, saveVoicePress, voicePressContext, voicePressPayloadHash,
+  type VoicePress, type VoicePressContextFields,
+} from './voice-press.js';
+import { WorkContext } from './work-context.js';
 
 describe('client submission identity', () => {
   it('hashes the words and attachments of one press, not the order or case of its attachment IDs', () => {
@@ -61,7 +65,8 @@ function memoryStore() {
       if (!submission) throw new Error('Test store needs a submission');
       const key = `${submission.owner}:${submission.id}`;
       const decision = decideSubmission(receipts.get(key), submission.payloadHash,
-        submission.kind === 'voice' ? { sessionId: input.sessionId } : undefined);
+        submission.kind === 'voice'
+          ? { sessionId: input.sessionId, ...(submission.turnId === undefined ? {} : { joins: submission.turnId }) } : undefined);
       if ('replay' in decision) throw new ConversationSubmissionReceivedError(decision.replay);
       if ('conflict' in decision) throw new ConversationSubmissionConflictError(decision.reason);
       if (submission.kind === 'voice' && submission.turnId) {
@@ -192,5 +197,152 @@ describe('typed Voice press persistence', () => {
     for (const bad of [{ owner: 'not-a-uuid' }, { id: 'x' }, { sessionId: '0' }, { text: '  ' }, { joins: 'abc' }]) {
       await expect(saveVoicePress(store, press(bad))).rejects.toThrow('Invalid voice press');
     }
+  });
+
+  describe('the press a correction joined is part of its identity', () => {
+    const SECOND_ROOT_ID = 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee';
+    // Two unanswered presses of one owner in one conversation (messages 1 and 2) and a correction saved onto the first (message 3).
+    const setup = async () => {
+      const { store, messages } = memoryStore();
+      await saveVoicePress(store, press());
+      await saveVoicePress(store, press({ id: SECOND_ROOT_ID, text: 'Add bread' }));
+      const correction = press({ id: CORRECTION_ID, text: 'Actually soy milk', joins: '1' });
+      expect(await saveVoicePress(store, correction)).toMatchObject({ status: 'stored', message: { id: '3' } });
+      return { store, messages, correction };
+    };
+
+    it('is a conflict, not a success, when a correction ID with the same words names the other unanswered press', async () => {
+      const { store, messages, correction } = await setup();
+      const elsewhere = { ...correction, joins: '2' };
+
+      expect(await saveVoicePress(store, elsewhere)).toEqual({ status: 'conflict', reason: 'target' });
+      expect(await readVoicePress(store, elsewhere)).toEqual({ status: 'conflict', reason: 'target' });
+      // Nothing was stored or answered and the receipt still binds the first press: no second request exists to resend.
+      expect(messages).toHaveLength(3);
+      expect(messages.some(item => item.role === 'jarvis')).toBe(false);
+      expect(await readVoicePress(store, correction)).toEqual({ status: 'saved', saved: { messageId: '3', sessionId: '7', turnId: '1' } });
+
+      // The correction cannot join itself either, and other words still conflict on the words first.
+      expect(await saveVoicePress(store, { ...correction, joins: '3' })).toEqual({ status: 'conflict', reason: 'target' });
+      expect(await saveVoicePress(store, { ...elsewhere, text: 'Actually oat milk' })).toEqual({ status: 'conflict', reason: 'payload' });
+      expect(messages).toHaveLength(3);
+    });
+
+    it('answers a reconnect that lost the target, or repeats the right one, with the actual binding even after the press was answered', async () => {
+      const { store, messages, correction } = await setup();
+      const withoutTarget: VoicePress = { owner: OWNER, id: CORRECTION_ID, sessionId: '7', text: 'Actually soy milk' };
+
+      expect(await saveVoicePress(store, withoutTarget)).toEqual({ status: 'saved', saved: { messageId: '3', sessionId: '7', turnId: '1' } });
+      expect(await readVoicePress(store, withoutTarget)).toEqual({ status: 'saved', saved: { messageId: '3', sessionId: '7', turnId: '1' } });
+      expect(await saveVoicePress(store, correction)).toEqual({ status: 'saved', saved: { messageId: '3', sessionId: '7', turnId: '1' } });
+
+      await saveTypedAnswer(store, { owner: OWNER, sessionId: '7', requestMessageId: '1', text: 'Soy milk added.', model: null });
+      expect(await saveVoicePress(store, correction)).toEqual({ status: 'saved', saved: { messageId: '3', sessionId: '7', turnId: '1' } });
+      expect(await saveVoicePress(store, { ...correction, joins: '2' })).toEqual({ status: 'conflict', reason: 'target' });
+      expect(messages).toHaveLength(4);
+    });
+
+    it('is a conflict when a press saved on its own is reused as a correction, for the other press or for itself', async () => {
+      const { store, messages } = await setup();
+
+      for (const joins of ['1', '2', '3']) {
+        const asCorrection = press({ joins });
+        expect(await saveVoicePress(store, asCorrection)).toEqual({ status: 'conflict', reason: 'target' });
+        expect(await readVoicePress(store, asCorrection)).toEqual({ status: 'conflict', reason: 'target' });
+      }
+      expect(await saveVoicePress(store, press())).toEqual({ status: 'saved', saved: { messageId: '1', sessionId: '7', turnId: '1' } });
+      expect(messages).toHaveLength(3);
+    });
+
+    it('keeps a Chat steer retry as it was: only a typed Voice press carries a target', () => {
+      const steer = { kind: 'steer', payloadHash: submissionPayloadHash('Add oat milk'), sessionId: '7', messageId: '2', turnId: '1' } as const;
+      expect(decideSubmission(steer, steer.payloadHash)).toEqual({ replay: steer });
+      const voice = { kind: 'voice', payloadHash: 'h', sessionId: '7', messageId: '2', turnId: '1' } as const;
+      expect(decideSubmission(voice, 'h', { sessionId: '7' })).toEqual({ replay: voice });
+      expect(decideSubmission(voice, 'h', { sessionId: '7', joins: '1' })).toEqual({ replay: voice });
+      expect(decideSubmission(voice, 'h', { sessionId: '7', joins: '9' })).toEqual({ conflict: true, reason: 'target' });
+    });
+  });
+
+  describe('the context every transport hashes', () => {
+    const windowsOrigin = { sessionId: '0f8fad5b-d9cb-469f-a165-70867728950e', surface: 'browser', tabId: 'web-6b29fc40-ca47-1067-b31d-00dd010662da' } as const;
+    const mailSelection = { accountId: 'a1', threadId: 't1', messageId: 'm1', revision: 'r1' };
+
+    it('is the Windows origin and mail selection as sent, so a reconnect with new per-call ids still finds its press', () => {
+      const sent = voicePressContext({ windowsOrigin, mailSelection });
+      const reconnect = voicePressContext({
+        windowsOrigin: { ...windowsOrigin, grant: 'grant-2', epoch: 9 },
+        mailSelection: { ...mailSelection, callId: 'call-2' },
+        windowsTabGrant: 'grant-2', liveGrantId: 'live-2', sourceItemId: 'item-2',
+      } as unknown as VoicePressContextFields);
+      expect(reconnect).toEqual(sent);
+      expect(sent).toEqual({ windowsOrigin, mailSelection });
+      expect(voicePressPayloadHash('Add oat milk', reconnect)).toBe(voicePressPayloadHash('Add oat milk', sent));
+
+      expect(voicePressContext({})).toBeUndefined();
+      expect(voicePressPayloadHash('Add oat milk', voicePressContext({}))).toBe(voicePressPayloadHash('Add oat milk'));
+      const widget = { sessionId: windowsOrigin.sessionId, surface: 'widget' } as const;
+      expect(voicePressPayloadHash('Add oat milk', voicePressContext({ windowsOrigin: widget })))
+        .toBe(voicePressPayloadHash('Add oat milk', { windowsOrigin: widget }));
+      expect(voicePressPayloadHash('Add oat milk', voicePressContext({ windowsOrigin, mailSelection: { ...mailSelection, revision: 'r2' } })))
+        .not.toBe(voicePressPayloadHash('Add oat milk', sent));
+    });
+  });
+
+  describe('the stop in view when a typed press was accepted', () => {
+    const stopOn = (context: WorkContext, owner: string, motionId: string) =>
+      context.recordScrollStop(owner, { motion: { workspaceSessionId: 'ws-1', tabId: 'web-1', motionId }, stopId: `stop-${motionId}` });
+    // The order a transport follows: take the view first, save, and bind it only when this attempt stored the message.
+    const attempt = async (context: WorkContext, store: Pick<ConversationStore, 'addMessage'>, voice: VoicePress) => {
+      const view = context.acceptRequest(voice.owner);
+      const saved = await saveVoicePress(store, voice);
+      return { saved, pin: saved.status === 'stored' ? context.noteRequest(voice.owner, saved.message.id, view) : undefined };
+    };
+    const meant = (context: WorkContext, owner: string, messageId: string, mayStopItself = false) => {
+      const requested = context.stopForRequest(owner, messageId, { mayStopItself });
+      return requested.kind === 'stop' ? requested.entry.stopId : requested.kind;
+    };
+
+    it('keeps the stop that was in view, or that there was none, while the write is held, for the attempt that stored the press only', async () => {
+      const { store } = memoryStore();
+      const context = new WorkContext();
+      const released = Promise.withResolvers<void>();
+      const entered = Promise.withResolvers<void>();
+      const held: Pick<ConversationStore, 'addMessage'> = {
+        addMessage: async input => { entered.resolve(); await released.promise; return store.addMessage(input); },
+      };
+      stopOn(context, OWNER, 'm1');
+      const storing = attempt(context, held, press());
+      await entered.promise;
+      stopOn(context, OWNER, 'm2');
+      released.resolve();
+      expect(await storing).toMatchObject({ saved: { status: 'stored', message: { id: '1' } }, pin: 'pinned' });
+      expect(meant(context, OWNER, '1')).toBe('stop-m1');
+      expect(meant(context, OWNER, '1', true)).toBe('moved');
+
+      // A reconnect, another replica, a changed payload and a refused join stored nothing, so none of them binds or moves anything.
+      expect((await attempt(context, store, press({ id: PRESS_ID.toUpperCase() }))).pin).toBeUndefined();
+      expect(await attempt(context, store, press({ text: 'Add soy milk' }))).toMatchObject({ saved: { status: 'conflict' } });
+      expect(await attempt(context, store, press({ id: CORRECTION_ID, joins: '9' }))).toMatchObject({ saved: { status: 'join_refused' } });
+      expect(meant(context, OWNER, '1')).toBe('stop-m1');
+
+      // No stop was in view for this owner when the press arrived: the stop that lands while it is saved is not taken for it.
+      const quiet = Promise.withResolvers<void>();
+      const reached = Promise.withResolvers<void>();
+      const slow: Pick<ConversationStore, 'addMessage'> = {
+        addMessage: async input => { reached.resolve(); await quiet.promise; return store.addMessage(input); },
+      };
+      const other = attempt(context, slow, press({ owner: OTHER_OWNER }));
+      await reached.promise;
+      stopOn(context, OTHER_OWNER, 'm3');
+      quiet.resolve();
+      const stored = await other;
+      expect(stored).toMatchObject({ saved: { status: 'stored' }, pin: 'pinned' });
+      if (stored.saved.status !== 'stored') throw new Error('expected a stored press');
+      expect(meant(context, OTHER_OWNER, stored.saved.message.id)).toBe('none');
+      expect(meant(context, OTHER_OWNER, stored.saved.message.id, true)).toBe('none');
+      // One owner's stop is never another owner's: the first owner's message still means its own stop.
+      expect(meant(context, OWNER, '1')).toBe('stop-m1');
+    });
   });
 });
