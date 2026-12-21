@@ -242,7 +242,8 @@ struct WatchGlanceView: View {
         case .health: "Opens Health"
         case .tasks: "Opens your tasks"
         case .agenda: "Opens your agenda"
-        case .brief: "Opens the full brief"
+        case .brief: "Opens the daily brief"
+        case .homeMessage: "Opens the full message"
         }
     }
 
@@ -265,6 +266,7 @@ extension WatchGlanceRoute {
         case .tasks: .tasks
         case .agenda: .agenda
         case .brief: .home
+        case .homeMessage: .homeMessage
         }
     }
 }

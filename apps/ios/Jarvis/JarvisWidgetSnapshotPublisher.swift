@@ -98,7 +98,7 @@ final class JarvisWidgetSnapshotPublisher {
     /// Writes the Home briefing section on its own after the store changed, then reloads the widgets. The Watch glance
     /// gets the same copy, also when the store was disconnected, so a sign-out or account change clears it there too.
     private func publishBriefing() {
-        JarvisWatchBridge.shared.homeBriefingChanged(briefing.widgetSection())
+        JarvisWatchBridge.shared.homeBriefingChanged(briefing.watchBriefing(sentAt: Date()))
         guard let store, briefing.isConnected, !JarvisComposition.accountAccessSuspended else { return }
         var snapshot: JarvisWidgetSnapshot
         if case .snapshot(let previous) = store.load() { snapshot = previous } else { snapshot = JarvisWidgetSnapshot() }

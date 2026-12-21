@@ -45,11 +45,15 @@ final class WatchGlanceTests: XCTestCase {
     /// The Home briefing (`/home/briefing`) as the iPhone's store hands it over.
     private func home(_ entries: [JarvisHomeBriefingWidgetData.Entry], status: JarvisWidgetSnapshot.Section<JarvisHomeBriefingWidgetData>.Status = .ok,
                       state: JarvisHomeBriefingWidgetData.State = .ready, readAge: TimeInterval = 60,
-                      sentAge: TimeInterval = 60) -> WatchHomeBriefing {
+                      sentAge: TimeInterval = 60, bodies: [WatchHomeBriefing.Body] = []) -> WatchHomeBriefing {
         WatchHomeBriefing(
             section: .init(status: status, value: .init(generatedAt: now.addingTimeInterval(-readAge), state: state,
                                                         serverGeneratedAt: now.addingTimeInterval(-readAge), entries: entries)),
-            sentAt: now.addingTimeInterval(-sentAge))
+            bodies: bodies, sentAt: now.addingTimeInterval(-sentAge))
+    }
+
+    private func body(_ id: String, _ text: String, revision: String = "1") -> WatchHomeBriefing.Body {
+        .init(id: id, revision: revision, text: text)
     }
 
     private func event(_ title: String, start: TimeInterval, length: TimeInterval = 1_800) -> JarvisTodayCalendarEntry {
@@ -148,7 +152,7 @@ final class WatchGlanceTests: XCTestCase {
 
     func testTheWireLimitDropsLaterMessagesBeforeTheCurrentOne() throws {
         let many = (0..<400).map { message("m\($0)", String(repeating: "Long headline. ", count: 12), expiresIn: 1_800 + Double($0)) }
-        var value = dashboard(home: home(many))
+        var value = dashboard(home: home(many, bodies: many.map { body($0.id, String(repeating: "é", count: 400)) }))
         value.agenda = []
         let bounded = try value.bounded()
         let kept = try XCTUnwrap(bounded.homeBriefing?.section.value?.entries)
@@ -156,6 +160,113 @@ final class WatchGlanceTests: XCTestCase {
         XCTAssertEqual(kept.first?.id, "m0")
         XCTAssertLessThan(kept.count, many.count)
         XCTAssertLessThanOrEqual(try JSONEncoder().encode(bounded).count, WatchLimits.payloadBytes)
+        // A message that is dropped takes its text with it, and the first message keeps its text.
+        let texts = try XCTUnwrap(bounded.homeBriefing?.bodies)
+        XCTAssertEqual(Set(texts.map(\.id)), Set(kept.map(\.id)))
+        XCTAssertTrue(texts.contains { $0.id == "m0" })
+    }
+
+    // MARK: Home message page
+
+    func testTheTapOpensTheHomeMessageWithItsFullTextNotTheDailyBrief() throws {
+        let daily = brief("Daily brief: rain after lunch. Pack a coat.", highlights: ["rain"])
+        let text = "Your design review starts at 09:00 in the studio. Bring last week's notes."
+        let briefing = home([message("a", "Design review is at 09:00.", highlights: ["09:00", "notes"])],
+                            bodies: [body("a", "  \(text)\n")])
+        let value = dashboard(brief: daily, home: briefing)
+
+        let page = try XCTUnwrap(value.homeBriefing).page(opened: nil, now: now)
+        guard case .current(let shown) = page else { return XCTFail("Expected the current message, got \(page)") }
+        XCTAssertEqual(shown.headline, "Design review is at 09:00.")
+        XCTAssertEqual(shown.body, text)
+        XCTAssertFalse(shown.body?.contains("rain") ?? true)
+        // The page is the one the glance's headline came from.
+        XCTAssertEqual(glance(dashboard: value).briefing.headline, shown.headline)
+        // Highlights are accented where they occur, by the iPhone card's rule.
+        XCTAssertEqual(shown.runs.headline.filter(\.isAccent).map(\.text), ["09:00"])
+        XCTAssertEqual(shown.runs.body.filter(\.isAccent).map(\.text), ["notes"])
+    }
+
+    func testTextIsPairedOnlyWithTheRevisionItBelongsToAndAnEmptyTextIsNone() throws {
+        let briefing = home([message("a", "First."), message("b", "Second.")],
+                            bodies: [body("a", "Old text.", revision: "0"), body("b", "   ")])
+        guard case .current(let first) = briefing.page(opened: nil, now: now) else { return XCTFail("Expected a message") }
+        XCTAssertNil(first.body, "text of another revision is never shown")
+        guard case .current(let second) = briefing.page(opened: .init(id: "b", revision: "1"), now: now) else {
+            return XCTFail("Expected a message")
+        }
+        XCTAssertNil(second.body)
+    }
+
+    func testAMessageThatChangesWhileThePageIsOpenIsNeverShownAsTheOneThatWasOpened() throws {
+        let opened = JarvisHomeBriefingRef(id: "a", revision: "1")
+        let before = home([message("a", "First."), message("b", "Second.")],
+                          bodies: [body("a", "First text."), body("b", "Second text.")])
+        guard case .current(let same) = before.page(opened: opened, now: now) else { return XCTFail("Expected a message") }
+        XCTAssertEqual(same.body, "First text.")
+
+        // The iPhone hands over a copy without it: dismissed or replaced. The page says so and shows what is current.
+        let dismissed = home([message("b", "Second.")], sentAge: 5, bodies: [body("b", "Second text.")])
+        guard case .gone(let current) = dismissed.page(opened: opened, now: now) else { return XCTFail("Expected a gone message") }
+        XCTAssertEqual(current?.headline, "Second.")
+        XCTAssertEqual(current?.body, "Second text.")
+
+        // Dismissed with nothing left: nothing is shown as current.
+        let emptied = home([], state: .empty, sentAge: 5)
+        XCTAssertEqual(emptied.page(opened: opened, now: now), .gone(current: nil))
+        XCTAssertEqual(emptied.page(opened: nil, now: now), .empty)
+
+        // The message expires while the next one is still live: the page does not claim the first is current.
+        let expiring = home([message("a", "First.", expiresIn: 600), message("b", "Second.", expiresIn: 3_000)],
+                            bodies: [body("a", "First text."), body("b", "Second text.")])
+        guard case .gone(let next) = expiring.page(opened: opened, now: now.addingTimeInterval(900)) else {
+            return XCTFail("Expected an expired message")
+        }
+        XCTAssertEqual(next?.headline, "Second.")
+        // A message that is still live stays on the page even when an earlier one has expired.
+        guard case .current(let kept) = expiring.page(opened: .init(id: "b", revision: "1"), now: now.addingTimeInterval(900)) else {
+            return XCTFail("Expected the pinned message")
+        }
+        XCTAssertEqual(kept.body, "Second text.")
+
+        // A new revision of the same message is shown and said to be the latest version.
+        let revised = JarvisHomeBriefingWidgetData.Entry(
+            id: "a", revision: "2", headline: "First, revised.", highlights: [], expiresAt: now.addingTimeInterval(1_800))
+        let voted = home([revised], sentAge: 5, bodies: [body("a", "Revised text.", revision: "2")])
+        guard case .revised(let latest) = voted.page(opened: opened, now: now) else { return XCTFail("Expected a revision") }
+        XCTAssertEqual(latest.body, "Revised text.")
+    }
+
+    func testThePageClaimsNothingFromAnOverdueFailedOrUnreadBriefing() {
+        let entries = [message("a", "Design review is next.", expiresIn: 7_200)]
+        let opened = JarvisHomeBriefingRef(id: "a", revision: "1")
+        for briefing in [
+            home(entries, readAge: 3_700), home(entries, status: .error), home(entries, status: .offline),
+            WatchHomeBriefing(section: .init(), sentAt: now),
+        ] {
+            XCTAssertEqual(briefing.page(opened: opened, now: now), .notCurrent)
+            XCTAssertEqual(briefing.page(opened: nil, now: now), .notCurrent)
+        }
+        // A server that cannot say, and a message with no visible text, are not an empty briefing either.
+        XCTAssertEqual(home([], state: .unavailable).page(opened: nil, now: now), .notCurrent)
+        XCTAssertEqual(home([message("a", "   ")]).page(opened: nil, now: now), .notCurrent)
+    }
+
+    func testTheFullTextTravelsWithTheDashboardAndAnOlderCopyWithoutItStillDecodes() throws {
+        let value = dashboard(home: home([message("a", "Design review is next.")], bodies: [body("a", "Full text.")]))
+        let decoded = try JSONDecoder().decode(WatchDashboardSnapshot.self, from: JSONEncoder().encode(value))
+        XCTAssertEqual(decoded.homeBriefing?.bodies, [body("a", "Full text.")])
+
+        var object = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(value)) as? [String: Any])
+        var briefing = try XCTUnwrap(object["homeBriefing"] as? [String: Any])
+        briefing.removeValue(forKey: "bodies")
+        object["homeBriefing"] = briefing
+        let older = try JSONDecoder().decode(WatchDashboardSnapshot.self, from: JSONSerialization.data(withJSONObject: object))
+        XCTAssertEqual(older.homeBriefing?.bodies, [])
+        guard case .current(let shown) = try XCTUnwrap(older.homeBriefing).page(opened: nil, now: now) else {
+            return XCTFail("Expected a message")
+        }
+        XCTAssertNil(shown.body, "a copy without text opens the headline and says the full message is on the iPhone")
     }
 
     func testNextEventLineNothingPlannedAndUnknownAgendaAreDistinct() {
@@ -296,13 +407,15 @@ final class WatchGlanceTests: XCTestCase {
 
     // MARK: Navigation
 
-    func testProposalOpensChatHealthTasksAndTheBriefAndAHostCanChangeEachPart() {
+    func testProposalOpensChatHealthTasksAndTheHomeMessageAndAHostCanChangeEachPart() {
         let proposal = WatchGlanceConfiguration.proposal
         XCTAssertEqual(proposal.orb.route(voiceActive: true), .chat)
         XCTAssertEqual(proposal.orb.route(voiceActive: false), .startChat)
         XCTAssertEqual(proposal.steps.route(voiceActive: false), .health)
         XCTAssertEqual(proposal.tasks.route(voiceActive: false), .tasks)
-        XCTAssertEqual(proposal.briefing.route(voiceActive: false), .brief)
+        // The briefing opens the message the glance shows, never the Daily-brief page, which stays selectable.
+        XCTAssertEqual(proposal.briefing.route(voiceActive: false), .homeMessage)
+        XCTAssertEqual(WatchGlanceConfiguration.Destination.brief.route(voiceActive: false), .brief)
 
         var changed = proposal
         changed.briefing = .agenda

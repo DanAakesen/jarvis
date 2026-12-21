@@ -75,6 +75,9 @@ import SwiftUI
                 entries: [JarvisHomeBriefingWidgetData.Entry(
                     id: "fixture-home", revision: "1", headline: "Design review is next.",
                     highlights: ["Design review"], expiresAt: now.addingTimeInterval(3600))])),
+            bodies: [.init(
+                id: "fixture-home", revision: "1",
+                text: "Your design review starts at 09:00 in the studio. Bring the notes from last week and the open questions on the Watch layout.")],
             sentAt: now)
         value.sourceUpdatedAt["notes"] = now
         return value

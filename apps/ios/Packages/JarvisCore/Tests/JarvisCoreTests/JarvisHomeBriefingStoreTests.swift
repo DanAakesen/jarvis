@@ -790,6 +790,32 @@ final class JarvisHomeBriefingStoreTests: XCTestCase {
         XCTAssertEqual(store.widgetSection().status, .loading)
     }
 
+    func testTheWatchCopyCarriesTheTextOfEachMessageTheWidgetCopyCarriesAndIsClearedOnDisconnect() async {
+        let other = JarvisHomeBriefingItem(
+            id: "b", revision: "r1", headline: "Rain from 16:00", body: "Rain starts at 16:00, so take a coat.",
+            highlights: ["16:00"], expiresAt: start.addingTimeInterval(600), feedback: nil
+        )
+        let reader = FakeBriefingReader(reads: [.success(.briefing(briefing([item("a"), other])))])
+        let store = makeStore(reader)
+        await store.reload()
+        let watch = store.watchBriefing(sentAt: start)
+        XCTAssertEqual(watch.section, store.widgetSection(), "the glance follows the same copy the Lock Screen does")
+        XCTAssertEqual(watch.bodies, [
+            .init(id: "a", revision: "r1", text: "Traffic is heavy, so leave at 14:10 to arrive."),
+            .init(id: "b", revision: "r1", text: "Rain starts at 16:00, so take a coat."),
+        ])
+        guard case .current(let shown) = watch.page(opened: .init(id: "b", revision: "r1"), now: start) else {
+            return XCTFail("Expected the second message")
+        }
+        XCTAssertEqual(shown.body, "Rain starts at 16:00, so take a coat.")
+
+        store.disconnect()
+        let cleared = store.watchBriefing(sentAt: start.addingTimeInterval(1))
+        XCTAssertTrue(cleared.bodies.isEmpty, "no text of the last account stays on the Watch")
+        XCTAssertNil(cleared.section.value)
+        XCTAssertEqual(cleared.page(opened: nil, now: start), .notCurrent)
+    }
+
     func testAReadThatFinishesAfterDisconnectIsDropped() async {
         let reader = FakeBriefingReader(reads: [.success(.briefing(briefing([item("a")])))], holdsReads: true)
         let store = makeStore(reader)

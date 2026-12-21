@@ -20,7 +20,7 @@ struct JarvisWatchApp: App {
 }
 
 enum WatchRoute: String, Hashable {
-    case chat, startChat, menu, tasks, health, workouts, lifts, factory, agenda, bodyFat, notes, home, nutrition, logLift
+    case chat, startChat, menu, tasks, health, workouts, lifts, factory, agenda, bodyFat, notes, home, homeMessage, nutrition, logLift
     #if DEBUG
     case complications, logLiftComplication, taskDetail, taskEdit, personalNewTask, project, factoryNewTask, newLift
     #endif
@@ -57,6 +57,7 @@ struct WatchRoot: View {
         if arguments.contains("--watch-screen=body-fat") { path = [.bodyFat] }
         if arguments.contains("--watch-screen=notes") { path = [.notes] }
         if arguments.contains("--watch-screen=home") { path = [.home] }
+        if arguments.contains("--watch-screen=home-message") { path = [.homeMessage] }
         if arguments.contains("--watch-screen=nutrition") { path = [.nutrition] }
         if arguments.contains("--watch-screen=complications") { path = [.complications] }
         if arguments.contains("--watch-screen=lifts") { path = [.lifts] }
@@ -95,6 +96,7 @@ struct WatchRoot: View {
                 case .bodyFat: WatchBodyFatView().watchCaptureReady("body-fat")
                 case .notes: WatchNotesView().watchCaptureReady("notes")
                 case .home: WatchHomeBriefView().watchCaptureReady("home")
+                case .homeMessage: WatchHomeMessageView().watchCaptureReady("home-message")
                 case .nutrition: WatchNutritionView().watchCaptureReady("nutrition")
                 case .logLift:
                     WatchLiftCaptureView {

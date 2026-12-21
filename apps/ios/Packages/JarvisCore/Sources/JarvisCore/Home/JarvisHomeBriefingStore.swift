@@ -46,12 +46,17 @@ public enum JarvisHomeBriefingSelection {
     /// The headline and body runs of one message: at most two phrases are accented in all, the headline first, and a
     /// phrase found in the headline is not looked for again in the body.
     public static func accents(for item: JarvisHomeBriefingItem) -> (headline: [Run], body: [Run]) {
+        accents(headline: item.headline, body: item.body, highlights: item.highlights)
+    }
+
+    /// The same rule for a surface that holds the parts of a message rather than the item (the Watch page).
+    public static func accents(headline: String, body: String, highlights: [String]) -> (headline: [Run], body: [Run]) {
         var inHeadline: [String] = []
         var inBody: [String] = []
-        for phrase in item.highlights.prefix(2) {
-            if item.headline.contains(phrase) { inHeadline.append(phrase) } else if item.body.contains(phrase) { inBody.append(phrase) }
+        for phrase in highlights.prefix(2) {
+            if headline.contains(phrase) { inHeadline.append(phrase) } else if body.contains(phrase) { inBody.append(phrase) }
         }
-        return (runs(item.headline, accents: inHeadline), runs(item.body, accents: inBody))
+        return (runs(headline, accents: inHeadline), runs(body, accents: inBody))
     }
 
     /// The highlights the headline does not already carry, for a glance that draws only the headline. Same rule as
@@ -667,5 +672,17 @@ public extension JarvisHomeBriefingStore {
         let status: JarvisWidgetSnapshot.Section<JarvisHomeBriefingWidgetData>.Status =
             failure == .offline ? .offline : (failure == .error ? .error : .ok)
         return .init(status: status, value: data)
+    }
+
+    /// What the Watch keeps of the briefing: the widget's copy, so the glance follows the Lock Screen rule, plus the
+    /// full text of each message that copy carries, so a tap on the glance can open the very same message. The text
+    /// is what this store already holds from its one read; nothing is read again and no model runs. Cleared with the
+    /// widget copy on a disconnect.
+    func watchBriefing(sentAt: Date) -> WatchHomeBriefing {
+        let section = widgetSection()
+        let carried = Set(section.value?.entries.map(\.ref) ?? [])
+        let bodies = items.filter { carried.contains($0.ref) }
+            .map { WatchHomeBriefing.Body(id: $0.id, revision: $0.revision, text: $0.body) }
+        return WatchHomeBriefing(section: section, bodies: bodies, sentAt: sentAt)
     }
 }

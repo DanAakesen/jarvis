@@ -226,7 +226,10 @@ public struct WatchGlanceConfiguration: Equatable, Sendable {
         case health
         case tasks
         case agenda
+        /// The Watch's Home brief page, which shows the Daily brief.
         case brief
+        /// The full text of the Home briefing message the glance shows.
+        case homeMessage
         /// The part is not tappable.
         case off
     }
@@ -240,13 +243,14 @@ public struct WatchGlanceConfiguration: Equatable, Sendable {
         self.orb = orb; self.steps = steps; self.tasks = tasks; self.briefing = briefing
     }
 
-    /// The orb opens chat, the steps Health, the tasks Tasks, and the briefing the full Home brief.
-    public static let proposal = WatchGlanceConfiguration(orb: .chat, steps: .health, tasks: .tasks, briefing: .brief)
+    /// The orb opens chat, the steps Health, the tasks Tasks, and the briefing the full text of the same Home
+    /// briefing message, never the Daily brief.
+    public static let proposal = WatchGlanceConfiguration(orb: .chat, steps: .health, tasks: .tasks, briefing: .homeMessage)
 }
 
 /// A Watch page a glance part can open. The Watch app maps each to its own route.
 public enum WatchGlanceRoute: Equatable, Sendable {
-    case chat, startChat, health, tasks, agenda, brief
+    case chat, startChat, health, tasks, agenda, brief, homeMessage
 }
 
 extension WatchGlanceConfiguration.Destination {
@@ -259,6 +263,7 @@ extension WatchGlanceConfiguration.Destination {
         case .tasks: .tasks
         case .agenda: .agenda
         case .brief: .brief
+        case .homeMessage: .homeMessage
         case .off: nil
         }
     }

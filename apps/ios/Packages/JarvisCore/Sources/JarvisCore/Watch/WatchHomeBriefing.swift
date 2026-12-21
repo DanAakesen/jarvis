@@ -1,19 +1,43 @@
 import Foundation
 
-/// The iPhone's Home briefing as the Watch glance reads it: the copy `JarvisHomeBriefingStore` keeps for the Lock
-/// Screen widget (`widgetSection()`), handed over unchanged whenever that store changes. It is the briefing
-/// behind `/home/briefing`, not the Daily brief (`WatchDashboardSnapshot.brief`, `/home/brief`), which the Watch's
-/// Home brief page and Home complication keep using. Nothing here is read again or written by the Watch, and no
-/// model runs for it.
+/// The iPhone's Home briefing as the Watch reads it: the copy `JarvisHomeBriefingStore` keeps for the Lock Screen
+/// widget (`widgetSection()`), plus the full text of each message in it, handed over whenever that store changes
+/// (`watchBriefing(sentAt:)`). The glance draws the headline; a tap opens the full text of the same message. It is the
+/// briefing behind `/home/briefing`, not the Daily brief (`WatchDashboardSnapshot.brief`, `/home/brief`), which the
+/// Watch's Home brief page and Home complication keep using. Nothing here is read again or written by the Watch, and
+/// no model runs for it.
 public struct WatchHomeBriefing: Codable, Equatable, Sendable {
+    /// The full text of one message. It belongs to exactly that revision: text is never paired with another one.
+    public struct Body: Codable, Equatable, Sendable {
+        public let id: String
+        public let revision: String
+        public let text: String
+
+        public init(id: String, revision: String, text: String) {
+            self.id = id
+            self.revision = revision
+            self.text = text
+        }
+    }
+
     public var section: JarvisWidgetSnapshot.Section<JarvisHomeBriefingWidgetData>
+    /// Full texts for the messages in `section`. Empty in a copy that carries none, which the page says.
+    public var bodies: [Body]
     /// When the iPhone handed this copy over. A dismissal changes the store but not its read time, so this, and not
     /// the section, orders two copies that reach the Watch out of order (reply and application context).
     public var sentAt: Date
 
-    public init(section: JarvisWidgetSnapshot.Section<JarvisHomeBriefingWidgetData>, sentAt: Date) {
+    public init(section: JarvisWidgetSnapshot.Section<JarvisHomeBriefingWidgetData>, bodies: [Body] = [], sentAt: Date) {
         self.section = section
+        self.bodies = bodies
         self.sentAt = sentAt
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        section = try container.decode(JarvisWidgetSnapshot.Section<JarvisHomeBriefingWidgetData>.self, forKey: .section)
+        bodies = try container.decodeIfPresent([Body].self, forKey: .bodies) ?? []
+        sentAt = try container.decode(Date.self, forKey: .sentAt)
     }
 
     /// The message to show at `now`, by the same rule as the Lock Screen widget: the first live message, in the order
@@ -24,6 +48,34 @@ public struct WatchHomeBriefing: Codable, Equatable, Sendable {
         .init(JarvisHomeBriefingWidgetData.resolve(section, now: now))
     }
 
+    /// What the page behind a tap on the glance shows at `now`. `opened` is the message the glance showed when it was
+    /// tapped; nil follows the first live message. The same trust rule as `message(at:)` applies, so the page never
+    /// shows text the glance would not, and it is worked out again from this copy each time the copy or the clock
+    /// changes: a message that was replaced, dismissed or expired while the page is open is never shown as current.
+    public func page(opened: JarvisHomeBriefingRef?, now: Date) -> WatchHomeMessagePage {
+        switch JarvisHomeBriefingWidgetData.resolve(section, now: now) {
+        case .empty:
+            return opened == nil ? .empty : .gone(current: nil)
+        case .content(let data, let isStale):
+            // An entry with no visible headline is not a message, as on the glance.
+            let live = isStale ? [] : data.entries.map(message).filter { !$0.headline.isEmpty }
+            guard !live.isEmpty else { return .notCurrent }
+            guard let opened else { return .current(live[0]) }
+            guard let match = live.first(where: { $0.ref.id == opened.id }) else { return .gone(current: live[0]) }
+            return match.ref.revision == opened.revision ? .current(match) : .revised(match)
+        case .loading, .error, .offline:
+            return .notCurrent
+        }
+    }
+
+    private func message(_ entry: JarvisHomeBriefingWidgetData.Entry) -> WatchHomeMessage {
+        let text = bodies.first { $0.id == entry.id && $0.revision == entry.revision }?.text
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return WatchHomeMessage(
+            ref: entry.ref, headline: entry.headline.trimmingCharacters(in: .whitespacesAndNewlines),
+            highlights: entry.highlights, body: text?.isEmpty == false ? text : nil, expiresAt: entry.expiresAt)
+    }
+
     /// The copy to keep when two meet: the one the iPhone handed over last.
     public static func newer(_ first: Self?, _ second: Self?) -> Self? {
         guard let first else { return second }
@@ -31,11 +83,44 @@ public struct WatchHomeBriefing: Codable, Equatable, Sendable {
         return second.sentAt > first.sentAt ? second : first
     }
 
-    /// Wire-size reduction: later messages go first, the current one stays.
+    /// Wire-size reduction: later messages go first, with their text; the current one stays.
     mutating func dropLastMessage() -> Bool {
-        guard var data = section.value, data.entries.count > 1 else { return false }
+        guard var data = section.value, data.entries.count > 1, let last = data.entries.last else { return false }
         data.entries.removeLast()
         section.value = data
+        bodies.removeAll { $0.id == last.id && $0.revision == last.revision }
         return true
     }
+}
+
+/// One message of the Home briefing, as the Watch page draws it.
+public struct WatchHomeMessage: Equatable, Sendable {
+    public let ref: JarvisHomeBriefingRef
+    public let headline: String
+    public let highlights: [String]
+    /// The full text, or nil when this copy of the briefing does not carry it.
+    public let body: String?
+    public let expiresAt: Date
+
+    /// The headline and the text in plain and accented runs, by the rule the iPhone card uses.
+    public var runs: (headline: [JarvisHomeBriefingSelection.Run], body: [JarvisHomeBriefingSelection.Run]) {
+        JarvisHomeBriefingSelection.accents(headline: headline, body: body ?? "", highlights: highlights)
+    }
+}
+
+/// What the page behind the glance's briefing shows. A message is never invented and never shown as current when the
+/// briefing no longer says so; this follows `JarvisHomeBriefingOpening`, the iPhone's rule for a tapped Lock Screen
+/// message.
+public enum WatchHomeMessagePage: Equatable, Sendable {
+    /// The message the glance showed, unchanged.
+    case current(WatchHomeMessage)
+    /// The same message with a newer revision: shown, and said to be the latest version. The server changes the
+    /// revision for a vote as well as for new text, so this never claims the content changed.
+    case revised(WatchHomeMessage)
+    /// The message has expired, been dismissed or replaced. `current` is the message that is live now, if any.
+    case gone(current: WatchHomeMessage?)
+    /// The server confirmed that the briefing has nothing live.
+    case empty
+    /// Not read yet, or a failed or overdue read: nothing is claimed about the briefing.
+    case notCurrent
 }

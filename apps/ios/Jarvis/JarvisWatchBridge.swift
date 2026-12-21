@@ -1067,10 +1067,11 @@ final class JarvisWatchBridge: NSObject, WCSessionDelegate, VoiceLiveActivityCon
     }
     /// The Home briefing store changed: a read, a dismissal, a replacement, an expiry or a sign-out. The Watch gets the
     /// new copy at once, merged into the dashboard snapshot last sent, so it never keeps showing a message the iPhone
-    /// no longer shows. Nothing is read again and no model runs. Before the Watch has asked for a dashboard, or when
-    /// nobody is signed in, the copy waits for the next snapshot.
-    func homeBriefingChanged(_ section: JarvisWidgetSnapshot.Section<JarvisHomeBriefingWidgetData>) {
-        homeBriefing = WatchHomeBriefing(section: section, sentAt: Date())
+    /// no longer shows, and the page behind the glance opens the full text of the same message. Nothing is read again
+    /// and no model runs. Before the Watch has asked for a dashboard, or when nobody is signed in, the copy waits for
+    /// the next snapshot.
+    func homeBriefingChanged(_ briefing: WatchHomeBriefing) {
+        homeBriefing = briefing
         guard client != nil, var snapshot = dashboardSnapshot, WCSession.default.activationState == .activated,
               WCSession.default.isPaired, WCSession.default.isWatchAppInstalled else { return }
         snapshot.homeBriefing = homeBriefing
