@@ -149,6 +149,23 @@ describe('mail_search over the durable mirror', () => {
     expect(result.messages[2]).not.toHaveProperty('receivedDateTime');
   });
 
+  it('keeps an unknown sender readable beside healthy messages: no address, the name as text, no Gmail read', async () => {
+    const mirror = port();
+    const unknown = { unknown: true as const, name: 'Root Daemon' };
+    const mixed = { ...detail('t'),
+      bodyStates: [{ messageId: 'm1', state: 'ready' as const }, { messageId: 'm2', state: 'ready' as const }, { messageId: 'm3', state: 'unavailable' as const }],
+      messages: [message('m1', 't', 'Healthy', 30), { ...message('m2', 't', 'From nobody', 20), from: unknown },
+        { ...message('m3', 't', 'Half', 5), from: { unknown: true as const }, contentGap: { status: 'partial' as const, parts: [{ part: 'html' as const, reason: 'missing' as const }] } }] };
+    expect(mailSyncDetailSchema.safeParse(mixed).success).toBe(true);
+    mirror.thr.mockResolvedValue(mixed);
+    const { result, requested } = await run(mirror.value, { threadId: 't', maxResults: 3 });
+    expect(requested).toEqual([]);
+    expect(result.messages[0]).toMatchObject({ from: { address: 'anna@example.com' } });
+    expect(result.messages[1]).toMatchObject({ id: 'm2', body: 'From nobody', from: { name: 'Root Daemon', address: '', unknown: true } });
+    expect(result.messages[2]).toMatchObject({ from: { name: '', address: '', unknown: true }, contentGap: { status: 'partial' },
+      contentWarnings: ['Part of the message text is no longer available.'] });
+  });
+
   it('refuses a mirrored thread whose body states contradict the message and reads Gmail instead', async () => {
     const mirror = port();
     const base = detail('t');

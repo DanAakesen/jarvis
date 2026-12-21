@@ -2413,6 +2413,8 @@ export function createGoogleModule(
               from: {
                 name: (match?.[1] ?? '').replace(/^"|"$/gu, '').slice(0, 200),
                 address: (match?.[2] ?? '').slice(0, 254),
+                // Display text only: an unverified sender is never a recipient.
+                ...(match ? {} : { unknown: true }),
               },
               receivedDateTime: gmailDate(detail.internalDate),
               ...await gmailMessageContent(google, id, detail, signal, thread ? bodyOffset : undefined),

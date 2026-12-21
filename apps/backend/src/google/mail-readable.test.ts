@@ -4,6 +4,7 @@ import { GoogleApiError } from './api-client.js';
 import { createGoogleModule } from './tools.js';
 import { gapNotes, createMailReads, incomplete, readableMessage } from './mail-readable.js';
 import { selectedContent } from './mail-selection.js';
+import { needsReply, replyCandidate } from './mail-needs-reply.js';
 import type { RawMessage } from './mail-mime.js';
 import type { Mailbox } from './mail-session.js';
 
@@ -61,6 +62,28 @@ describe('readable mail with an unreadable part', () => {
     expect(read.mail.contentGap).toEqual({ status:'partial', parts:[{ part:'html', reason:'too_large' }] });
     const throttled = box(async () => { throw new GoogleApiError('throttled', 429); });
     await expect(readableMessage(throttled, raw([part('text/plain', { attachmentId:'x', size:5 })]))).rejects.toMatchObject({ kind:'throttled' });
+  });
+
+  it('reports a body attachment Gmail no longer has as a missing gap, while the message still exists', async () => {
+    const gone = box(async path => {
+      if (path.includes('/attachments/')) throw new GoogleApiError('not-found', 404);
+      return { id:'m1' };
+    });
+    const read = await readableMessage(gone, raw([part('text/plain', inline(ask)), part('text/html', { attachmentId:'x', size:9 })], mixed));
+    expect(read.mail.contentGap).toEqual({ status:'partial', parts:[{ part:'html', reason:'missing' }] });
+    expect(gapNotes(read.mail)).toEqual(['Part of the message text is no longer available.']);
+  });
+
+  it('opens a message from an unparseable sender, shows no address and never makes it a reply candidate', async () => {
+    const message = raw([part('text/plain', inline(ask))], { mimeType:'multipart/mixed' });
+    const headers = message.payload.headers!;
+    headers[0] = { name:'From', value:'"Root Daemon" <root@localhost>' };
+    const read = await readableMessage(box(), message);
+    expect(read.mail.from).toEqual({ unknown:true, name:'Root Daemon' });
+    expect(replyCandidate(box(), [message])).toBeUndefined();
+    expect(await needsReply(box(), [message], new Set(), async () => message)).toBe(false);
+    const content = await selectedContent({ box:box(), raw:message, active:() => true }, 0);
+    expect(content).toMatchObject({ from:{ unknown:true, name:'Root Daemon' } });
   });
 });
 

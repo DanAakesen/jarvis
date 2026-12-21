@@ -141,7 +141,10 @@ export function mirrorMessageEntry(message: MailMessage, fetchedAt: string, body
     id: message.messageId,
     threadId: message.threadId,
     subject: message.subject.slice(0, 300),
-    from: { name: (message.from.name ?? '').slice(0, 200), address: message.from.email.slice(0, 254) },
+    from: 'email' in message.from
+      ? { name: (message.from.name ?? '').slice(0, 200), address: message.from.email.slice(0, 254) }
+      // The name is display text only; an unknown sender has no address and is never a recipient.
+      : { name: (message.from.name ?? '').slice(0, 200), address: '', unknown: true },
     receivedDateTime: message.at,
     body: text.slice(start, end),
     bodySource: 'mirror-text',

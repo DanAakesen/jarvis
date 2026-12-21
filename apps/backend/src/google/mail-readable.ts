@@ -19,6 +19,7 @@ const notes: Record<MailContentGap['parts'][number]['reason'], string> = {
   unsupported_encoding: 'Part of the message text uses an unsupported character encoding.',
   invalid: 'Part of the message text is damaged.',
   incomplete: 'Part of the message text is incomplete.',
+  missing: 'Part of the message text is no longer available.',
 };
 /** True when the body is not whole: part of it was dropped and no other format of the message covers it. */
 export const incomplete = (mail: MailMessage) => !!mail.contentGap && mail.contentGap.status !== 'alternative';
