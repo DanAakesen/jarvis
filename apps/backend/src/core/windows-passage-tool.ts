@@ -6,8 +6,9 @@ import { windowsOriginForMessage } from './windows-origin.js';
 import { handOffStoppedWindowsPassage } from './windows-passage.js';
 
 const noStop = 'There is no recent Windows stop to continue from. Nothing changed.';
-const namedNoPassage = 'The Windows stop Dan means did not name a readable passage, so there is nothing to add, and no earlier stop stands in for it. Nothing changed. He can stop again where he wants to continue.';
-const stopMoved = 'Windows recorded a newer stop than the one in view when Dan asked, or a newer one on that tab than this conversation recorded, so it is not clear which passage Dan means. Nothing changed. He can stop again where he wants to continue.';
+const namedNoPassage = 'The Windows stop Dan means did not name a readable passage, so there is nothing to add, and no earlier stop stands in for it. Nothing changed.';
+const stopMoved = 'Windows recorded a newer stop than the one in view when Dan asked, or a newer one on that tab than this conversation recorded, so it is not clear which passage Dan means. Nothing changed.';
+const stopUnknown = 'This server holds no record of which Windows stop was in view when Dan asked, so it is not clear which passage he means. Nothing changed.';
 
 /**
  * The one entry from Chat or Voice to the stopped-passage handoff. It runs only when Dan's own message in this turn asks to
@@ -17,11 +18,13 @@ const stopMoved = 'Windows recorded a newer stop than the one in view when Dan a
  * The stop is one the broker confirmed (recorded from its own receipt, never from the model or the client), named by its stop id,
  * and it is the stop Dan's message means: the one that message made, else the one in view when the message arrived. A stop that
  * landed later, on another tab or session, is not taken in its place, and when the message may have made it itself nothing is
- * added. A stop that named no passage is not replaced by an older or a concurrent one, and the broker's newest passage on that
+ * added. A message the server holds no record of the view for (never noted, pushed out, expired, restarted or noted on another
+ * replica) never makes the newest stop the one meant: nothing is added and the answer says it is not clear which stop is meant.
+ * A stop that named no passage is not replaced by an older or a concurrent one, and the broker's newest passage on that
  * tab must be that same stop, so a stop the context missed cannot make an older passage stand in. The grant and the reference come
  * from that stop's own receipt. The draft's revision is read when the call starts and the text is accepted only into exactly that
  * version, so a draft edited or sent on either device in the meantime is left untouched and nothing lands in the empty draft that
- * follows a send. The answer never carries the page text.
+ * follows a send. The answers state outcomes only and never carry the page text.
  */
 export const addWindowsPassageToDraftTool: JarvisTool = {
   name: 'add_windows_passage_to_draft',
@@ -49,6 +52,7 @@ export const addWindowsPassageToDraftTool: JarvisTool = {
     });
     if (!channel || !requested || requested.kind === 'none') throw new ToolRefusal(noStop);
     if (requested.kind === 'moved') return { delivered: false, stopMoved: true, message: stopMoved };
+    if (requested.kind === 'unknown') return { delivered: false, stopUnknown: true, message: stopUnknown };
 
     const { stopId, motion } = requested.entry;
     const held = stopId ? channel.stoppedPassage(owner, stopId) : undefined;
@@ -97,29 +101,28 @@ export const addWindowsPassageToDraftTool: JarvisTool = {
       return {
         delivered: false,
         unavailable: true,
-        offerReshare: true,
-        message: 'The passage is no longer readable. Dan’s draft is unchanged. Offer to share the Windows tab again.',
+        message: 'The passage is no longer readable. Dan’s draft is unchanged.',
       };
     }
     if (result.status === 'not_delivered') {
       return {
         delivered: false,
         draftChanged: true,
-        message: 'Dan’s draft changed or could not take the passage, so nothing was added. His draft is unchanged and he can ask again.',
+        message: 'Dan’s draft changed or could not take the passage, so nothing was added. His draft is unchanged.',
       };
     }
     if (result.status === 'in_progress') {
       return {
         delivered: false,
         inProgress: true,
-        message: 'Windows is still busy with the tab, so nothing was added. The share is still on and Dan’s draft is unchanged. Do not offer to share again; he can ask again in a moment.',
+        message: 'Windows is still busy with the tab, so nothing was added. The share is still on and Dan’s draft is unchanged.',
       };
     }
     // Any other answer changed nothing, and is never reported as a success.
     return {
       delivered: false,
-      tryAgain: true,
-      message: 'The passage could not be read just now, so nothing was added. Dan’s draft is unchanged and he can ask again shortly.',
+      notRead: true,
+      message: 'The passage could not be read just now, so nothing was added. Dan’s draft is unchanged.',
     };
   },
 };

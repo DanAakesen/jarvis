@@ -118,8 +118,49 @@ describe('work context', () => {
       // The stop the message itself claims is its own, whichever is newer.
       context.recordScrollStop(owner, { ...base, sessionId: 'a', revision: '20', motion });
       expect(context.stopForRequest(owner, '20', { mayStopItself: true })).toMatchObject({ kind: 'stop', entry: { stopId: 's1' } });
-      // A message no transport noted has no anchor and keeps the newest stop.
-      expect(context.stopForRequest(owner, '21', { mayStopItself: true })).toMatchObject({ kind: 'stop', entry: { stopId: 's2' } });
+      // A message this server holds no pin for cannot say which stop was in view, so the newest stop is never assumed.
+      expect(context.stopForRequest(owner, '21', { mayStopItself: true })).toEqual({ kind: 'unknown' });
+      expect(context.stopForRequest(owner, '21', { mayStopItself: false })).toEqual({ kind: 'unknown' });
+    });
+
+    it('is unknown, never the newest stop, for a message whose pin was pushed out or expired, even when it is noted again', () => {
+      let now = 0;
+      const context = new WorkContext({ now: () => now, ttlMs: 1000 });
+      context.recordScrollStop(owner, { motion, stopId: 's1' });
+      context.noteRequest(owner, '100');
+      expect(context.stopForRequest(owner, '100', { mayStopItself: false })).toMatchObject({ kind: 'stop', entry: { stopId: 's1' } });
+      // More than 256 other messages push it out, and then a later stop lands.
+      for (let id = 101; id <= 101 + 256; id += 1) context.noteRequest(owner, String(id));
+      context.recordScrollStop(owner, { motion: second, stopId: 's2' });
+      expect(context.stopForRequest(owner, '100', { mayStopItself: false })).toEqual({ kind: 'unknown' });
+      // A duplicate persistence of the same message, noted late, would pin the newest stop: it is not pinned at all.
+      context.noteRequest(owner, '100');
+      context.noteRequest(owner, '100');
+      expect(context.stopForRequest(owner, '100', { mayStopItself: false })).toEqual({ kind: 'unknown' });
+      expect(context.stopForRequest(owner, '100', { mayStopItself: true })).toEqual({ kind: 'unknown' });
+
+      // The same when the pin expires instead.
+      const timed = new WorkContext({ now: () => now, ttlMs: 1000 });
+      timed.recordScrollStop(owner, { motion, stopId: 's1' });
+      timed.noteRequest(owner, '30');
+      now = 900;
+      timed.recordScrollStop(owner, { motion: second, stopId: 's2' });
+      now = 1100;
+      timed.noteRequest(owner, '31');
+      expect(timed.stopForRequest(owner, '30', { mayStopItself: false })).toEqual({ kind: 'unknown' });
+      timed.noteRequest(owner, '30');
+      expect(timed.stopForRequest(owner, '30', { mayStopItself: false })).toEqual({ kind: 'unknown' });
+      // A message stored after that is pinned as usual.
+      expect(timed.stopForRequest(owner, '31', { mayStopItself: false })).toMatchObject({ kind: 'stop', entry: { stopId: 's2' } });
+    });
+
+    it('pins nothing for a message id that has no order, and still takes the stop that message made itself', () => {
+      const context = new WorkContext();
+      context.recordScrollStop(owner, { motion, stopId: 's1' });
+      context.noteRequest(owner, 'not-a-number');
+      expect(context.stopForRequest(owner, 'not-a-number', { mayStopItself: false })).toEqual({ kind: 'unknown' });
+      context.recordScrollStop(owner, { ...base, sessionId: 'a', revision: 'not-a-number', motion: second, stopId: 's2' });
+      expect(context.stopForRequest(owner, 'not-a-number', { mayStopItself: true })).toMatchObject({ kind: 'stop', entry: { stopId: 's2' } });
     });
 
     it('finds nothing when no stop was in view, for another owner, or after the stop in view has expired', () => {

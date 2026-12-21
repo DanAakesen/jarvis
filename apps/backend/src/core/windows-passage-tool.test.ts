@@ -65,7 +65,9 @@ async function setup(options: { readonly draft?: { readonly text: string; readon
   const audit: ToolCallRecord[] = [];
   const store = {
     getHistory: async () => ({
-      messages: [{ id: messageId, sessionId: '1', role: 'dan', text: 'Continue from where I stopped on Windows in my draft.', model: null, at: new Date() }] satisfies ConversationMessage[],
+      messages: Array.from({ length: 9 }, (_, index) => ({
+        id: String(Number(messageId) + index), sessionId: '1', role: 'dan', text: 'Continue from where I stopped on Windows in my draft.', model: null, at: new Date(),
+      })) satisfies ConversationMessage[],
     }),
     readDraft: async () => {
       const read = { text: draft.text, revision: draft.revision };
@@ -145,11 +147,15 @@ async function setup(options: { readonly draft?: { readonly text: string; readon
   };
   const stop = options.stopped === false ? undefined : await stopOnPassage();
 
-  /** One call through the real dispatcher, the way the chat model makes it. A null header is left out. */
-  const call = async (headers: Record<string, string | null> = {}, payload: Record<string, unknown> = {}) => {
+  /**
+   * One call through the real dispatcher, the way the chat model makes it. A null header is left out. The first call for a message
+   * notes the stop in view first, as the conversation route does when it stores Dan's message, unless `stored` is false.
+   */
+  const call = async (headers: Record<string, string | null> = {}, payload: Record<string, unknown> = {}, { stored = true } = {}) => {
     const merged = {
       authorization: `Bearer ${piAuth.dispatch.token}`, 'content-type': 'application/json', 'x-jarvis-pi': 'turn', 'x-jarvis-message-id': messageId, ...headers,
     };
+    if (stored && merged['x-jarvis-message-id']) app.workContext.noteRequest(owner, merged['x-jarvis-message-id']);
     const response = await app.inject({
       method: 'POST',
       url: '/tools/add_windows_passage_to_draft',
@@ -308,16 +314,15 @@ describe('add_windows_passage_to_draft through the tool route', () => {
       await h.stopOnPassage({ naming: false });
       const answer = await h.call();
       expect(answer.body).toMatchObject({ outcome: 'ok', result: { delivered: false, noPassage: true } });
-      expect(answer.body.result).not.toHaveProperty('offerReshare');
       nothingAsked(h, passageText);
     });
 
-    it('serves a valid stop again after a plain one, and the plain one never hides it for good', async () => {
+    it('serves a valid stop again after a plain one, once Dan asks again, and the plain one never hides it for good', async () => {
       const h = await setup({ draft: { text: 'To: Anna', revision: 2 } });
       await h.stopOnPassage({ naming: false });
       expect((await h.call()).body.result).toMatchObject({ noPassage: true });
       await h.stopOnPassage({ text: second });
-      expect((await h.call()).body.result).toMatchObject({ delivered: true, added: true });
+      expect((await h.call({ 'x-jarvis-message-id': '7002' })).body.result).toMatchObject({ delivered: true, added: true });
       expect(h.draft.text).toBe(`To: Anna\n\n${second}`);
     });
 
@@ -400,6 +405,54 @@ describe('add_windows_passage_to_draft through the tool route', () => {
         nothingAsked(h, second);
       });
     });
+
+    describe('when the server holds no record of the stop in view when Dan asked', () => {
+      const unknown = (h: Awaited<ReturnType<typeof setup>>) => {
+        expect(h.draft).toEqual({ text: 'To: Anna\n\nSee you at 5, and', revision: 4 });
+        expect(h.passageFrames()).toEqual([]);
+        expect(h.sent).toEqual([]);
+        expect(JSON.stringify(h.draft)).not.toContain(second);
+      };
+      const withDraft = { draft: { text: 'To: Anna\n\nSee you at 5, and', revision: 4 } };
+
+      it('adds nothing and says which stop is not known, for a message nothing noted, while a stop is on record', async () => {
+        const h = await setup(withDraft);
+        const m2 = await h.stopOnPassage({ text: second, tab: h.shareTab() });
+        const answer = await h.call({}, {}, { stored: false });
+        expect(answer.body).toMatchObject({ outcome: 'ok', result: { delivered: false, stopUnknown: true } });
+        expect(m2.stopId).not.toBe(h.stop.stopId);
+        unknown(h);
+      });
+
+      it('adds nothing for a message whose pin was pushed out by 256 others, even when it is stored again after a later stop', async () => {
+        const h = await setup(withDraft);
+        h.app.workContext.noteRequest(owner, messageId);
+        for (let id = 7100; id <= 7100 + 256; id += 1) h.app.workContext.noteRequest(owner, String(id));
+        await h.stopOnPassage({ text: second, tab: h.shareTab() });
+        // The duplicate persistence of the same message, after the later stop, must not pin that stop for it.
+        h.app.workContext.noteRequest(owner, messageId);
+        const answer = await h.call({}, {}, { stored: false });
+        expect(answer.body.result).toMatchObject({ delivered: false, stopUnknown: true });
+        unknown(h);
+      });
+
+      it('still takes the stop that very message made when nothing is known about its view, though a later stop landed', async () => {
+        const h = await setup(withDraft);
+        const ownTab = h.shareTab();
+        const own = await h.stopOnPassage({ text: 'Own: the stop this message made.', tab: ownTab });
+        h.app.workContext.recordScrollStop(owner, {
+          sessionId: '1', channel: 'chat', revision: messageId, chainId: messageId,
+          motion: { motionId: own.motionId, workspaceSessionId: h.workspaceSession, tabId: ownTab.tabId },
+          stopId: own.stopId,
+        });
+        await h.stopOnPassage({ text: second, tab: h.shareTab() });
+        const answer = await h.call({}, {}, { stored: false });
+        expect(answer.body.result).toMatchObject({ delivered: true, added: true });
+        expect(h.draft.text).toContain('Own: the stop this message made.');
+        expect(h.draft.text).not.toContain(second);
+        expect(h.passageFrames()[0]).toMatchObject({ reference: { stopId: own.stopId } });
+      });
+    });
   });
 
   describe('when the share ends', () => {
@@ -407,20 +460,21 @@ describe('add_windows_passage_to_draft through the tool route', () => {
       const h = await setup({ draft: { text: 'To: Anna', revision: 2 } });
       h.whileReading.push(() => h.channel.revokeGrant(h.grant));
       const answer = await h.call();
-      expect(answer.body.result).toMatchObject({ delivered: false, unavailable: true, offerReshare: true });
+      expect(answer.body.result).toMatchObject({ delivered: false, unavailable: true });
+      expect(answer.body.result).not.toHaveProperty('offerReshare');
       expect(h.draft).toEqual({ text: 'To: Anna', revision: 2 });
     });
 
-    it('keeps the stop after the share ends or Windows closes, asks Windows for nothing and offers to share the tab again', async () => {
+    it('keeps the stop after the share ends or Windows closes, and asks Windows for nothing', async () => {
       const revoked = await setup({ draft: { text: 'To: Anna', revision: 2 } });
       revoked.channel.revokeGrant(revoked.grant);
-      expect((await revoked.call()).body.result).toMatchObject({ delivered: false, unavailable: true, offerReshare: true });
+      expect((await revoked.call()).body.result).toMatchObject({ delivered: false, unavailable: true });
       expect(revoked.draft).toEqual({ text: 'To: Anna', revision: 2 });
       expect(revoked.passageFrames()).toEqual([]);
 
       const closed = await setup({ draft: { text: 'To: Anna', revision: 2 } });
       closed.disconnect();
-      expect((await closed.call()).body.result).toMatchObject({ delivered: false, unavailable: true, offerReshare: true });
+      expect((await closed.call()).body.result).toMatchObject({ delivered: false, unavailable: true });
       expect(closed.draft).toEqual({ text: 'To: Anna', revision: 2 });
       expect(closed.passageFrames()).toEqual([]);
     });
@@ -438,7 +492,7 @@ describe('add_windows_passage_to_draft through the tool route', () => {
     type Harness = Awaited<ReturnType<typeof setup>>;
     // The broker remembers only the newest 256 revoked grants, so this many later shares ending pushes the first one out.
     const rotateGrantHistory = (h: Harness) => { for (let index = 0; index < 300; index += 1) h.channel.revokeGrant(`later-share-${index}`); };
-    const gone = { delivered: false, unavailable: true, offerReshare: true };
+    const gone = { delivered: false, unavailable: true };
 
     it('cannot be reopened by the ask, whatever Dan types on either device after the share ended and the grant history rotated', async () => {
       const h = await setup({ draft: { text: 'To: Anna\n\nSee you at 5', revision: 4 } });
@@ -514,13 +568,12 @@ describe('add_windows_passage_to_draft through the tool route', () => {
   });
 
   describe('when Windows is busy with the tab', () => {
-    it('says so without offering a new share, adds nothing, and delivers once the tab is free again', async () => {
+    it('says the tab is busy, adds nothing, and delivers once the tab is free again', async () => {
       const h = await setup({ draft: { text: 'To: Anna', revision: 2 } });
       const open = h.channel.request(owner, h.workspaceSession, { kind: 'inspect', tabId: h.tabId } as WindowsBrowserRequest, new AbortController().signal, h.grant);
       const busyFrame = h.frames.at(-1)!;
       const busy = await h.call();
       expect(busy.body.result).toMatchObject({ delivered: false, inProgress: true });
-      expect(busy.body.result).not.toHaveProperty('offerReshare');
       expect(busy.body.result).not.toHaveProperty('unavailable');
       expect(h.draft).toEqual({ text: 'To: Anna', revision: 2 });
       expect(h.passageFrames()).toEqual([]);
@@ -535,7 +588,7 @@ describe('add_windows_passage_to_draft through the tool route', () => {
       const h = await setup({ draft: { text: 'To: Anna', revision: 2 } });
       void h.channel.request(owner, h.workspaceSession, { kind: 'inspect', tabId: h.tabId } as WindowsBrowserRequest, new AbortController().signal, h.grant).catch(() => undefined);
       h.channel.revokeGrant(h.grant);
-      expect((await h.call()).body.result).toMatchObject({ delivered: false, unavailable: true, offerReshare: true });
+      expect((await h.call()).body.result).toMatchObject({ delivered: false, unavailable: true });
       expect(h.draft).toEqual({ text: 'To: Anna', revision: 2 });
     });
   });
@@ -655,7 +708,7 @@ describe('add_windows_passage_to_draft through the tool route', () => {
 
       const later = 'Headcount: hiring is paused until the Q4 review.';
       const newest = await h.stopOnPassage({ text: later });
-      expect((await h.call()).body.result).toMatchObject({ delivered: true, added: true });
+      expect((await h.call({ 'x-jarvis-message-id': '7002' })).body.result).toMatchObject({ delivered: true, added: true });
       const next = await readDraft(h);
       expect(next.handoff).toEqual({ id: newest.stopId, baseRevision: 5, digest: fullDigest(later) });
       expect(passageAfter({ text: first.text, revision: 5 }, next)).toBe(later);
@@ -775,7 +828,7 @@ describe.skipIf(!windowsFeed)(
       const w = await withWindowsApp({ text: 'To: Anna', revision: 2 });
       await w.stopOn(passageText);
       w.hooks.afterRead = () => { w.shares.delete(w.tab.tabId); w.channel.revokeGrant(w.tab.grant); };
-      const gone = { delivered: false, unavailable: true, offerReshare: true };
+      const gone = { delivered: false, unavailable: true };
       expect((await w.call()).body.result).toMatchObject(gone);
       expect(w.hooks.reads).toBe(1);
       expect(w.draft).toEqual({ text: 'To: Anna', revision: 2 });
@@ -789,7 +842,7 @@ describe.skipIf(!windowsFeed)(
       expect(w.draft).toEqual({ text: 'To: Anna\n\nSee you at 6', revision: 3 });
     });
 
-    it('lets a second ask join the app\'s read already under way: one read, one write, and nobody is asked to share again', async () => {
+    it('lets a second ask join the app\'s read already under way: one read, one write', async () => {
       const w = await withWindowsApp({ text: 'To: Anna', revision: 2 });
       await w.stopOn(passageText);
       const release = w.hold('holdRead');
@@ -800,7 +853,6 @@ describe.skipIf(!windowsFeed)(
       const answers = await Promise.all(asks);
       for (const answer of answers) {
         expect(answer.body.result).toMatchObject({ delivered: true });
-        expect(answer.body.result).not.toHaveProperty('offerReshare');
         expect(answer.body.result).not.toHaveProperty('inProgress');
       }
       expect(answers.filter((answer) => answer.body.result?.added === true)).toHaveLength(1);
@@ -818,7 +870,6 @@ describe.skipIf(!windowsFeed)(
       await w.turns();
       const busy = await w.call();
       expect(busy.body.result).toMatchObject({ delivered: false, inProgress: true });
-      expect(busy.body.result).not.toHaveProperty('offerReshare');
       expect(busy.body.result).not.toHaveProperty('unavailable');
       expect(w.hooks.reads).toBe(0);
       expect(w.passageFrames()).toEqual([]);

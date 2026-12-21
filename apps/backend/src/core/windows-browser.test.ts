@@ -3754,6 +3754,32 @@ describe('the real Windows Chat turn for a web destination', () => {
         expect(stopFrames(chat)).toHaveLength(1);
       });
 
+      it('never answers another Live grant, epoch or call that reuses a turn id with the first one\'s stop, and a repeat of the same call sends nothing', async () => {
+        const chat = await scrollingLookupChat({ passage });
+        const { origin } = voiceTurn(chat);
+        const live = { liveGrantId: randomUUID(), epoch: 1, callId: 'call-1' };
+        const turnId = randomUUID();
+        const first = await liveStop(chat, { turnId, origin: { ...origin, liveWork: live } });
+        expect(first).toMatchObject({ status: 'stopped', outcome: { stopId: stopFrames(chat)[0]!.id } });
+
+        // Epoch and call id repeat across overlapping grants of one owner, so each part of the name keeps its own key; so does a turn with none.
+        const others: WindowsTurnOrigin[] = [
+          origin,
+          { ...origin, liveWork: { ...live, liveGrantId: randomUUID() } },
+          { ...origin, liveWork: { ...live, epoch: 2 } },
+          { ...origin, liveWork: { ...live, callId: 'call-2' } },
+        ];
+        for (const other of others) {
+          const answer = await liveStop(chat, { turnId, origin: other });
+          expect(answer).not.toHaveProperty('replayed');
+          expect(answer).not.toMatchObject({ status: 'stopped' });
+        }
+        expect(stopFrames(chat)).toHaveLength(1);
+        expect(await liveStop(chat, { turnId, origin: { ...origin, liveWork: { ...live } } }))
+          .toMatchObject({ status: 'stopped', replayed: true, outcome: { stopId: stopFrames(chat)[0]!.id } });
+        expect(stopFrames(chat)).toHaveLength(1);
+      });
+
       it('claims a stop only on the app\'s confirmed receipt, and does not let a repeat of the turn retry one that may have happened', async () => {
         const chat = await scrollingLookupChat({ stopReceipt: { scrollState: 'running' } });
         const turnId = randomUUID();

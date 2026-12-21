@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import type { FastifyRequest } from 'fastify';
 import { resolveActiveScrollStop, type ReflexClassifier, type ScrollStopResult } from './reflex.js';
 import type { StopMotion } from './work-context.js';
@@ -44,10 +45,14 @@ export function stopSharedScrollForTurn(
   classifier: ReflexClassifier,
   turn: ScrollStopTurn,
 ): Promise<TurnScrollStopResult> {
-  // A local turn id is only unique within one Windows session, so the key names the whole origin: another session, tab or share
-  // that reuses the same id gets its own stop and never another's confirmed one.
-  const { ownerId, clientId, surface, tabId, grant } = turn.origin;
-  const key = JSON.stringify([ownerId, clientId, surface, tabId ?? null, grant ?? null, turn.turnId]);
+  // A local turn id is only unique within one Windows session, so the key names the whole origin: another session, tab, share or
+  // Live call (its grant, epoch and call id, which Chat and Voice turns do not have) that reuses the same id gets its own stop and
+  // never another's confirmed one. The key is a digest held in memory only, so the share grant is not kept as it was received.
+  const { ownerId, clientId, surface, tabId, grant, liveWork } = turn.origin;
+  const key = createHash('sha256').update(JSON.stringify([
+    ownerId, clientId, surface, tabId ?? null, grant ?? null,
+    liveWork?.liveGrantId ?? null, liveWork?.epoch ?? null, liveWork?.callId ?? null, turn.turnId,
+  ])).digest('hex');
   const now = Date.now();
   const held = turns.get(key);
   if (held && now - held.at <= turnTtlMs) return held.result.then((result) => ({ ...result, replayed: true as const }));

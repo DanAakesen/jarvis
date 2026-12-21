@@ -741,6 +741,22 @@ describe('PI is the default engine on the chat turn', () => {
         expect(sent(messages)).toEqual(['First request', 'Add oat milk']);
       });
 
+      it('notes the stop in view once per stored message, so a retry of a lost Send or Steer can never pin a later stop for it', async () => {
+        const running = gate();
+        const { app, turn } = setup({ piAgent: running.agent, submissions: true });
+        const noted = vi.spyOn(app.workContext, 'noteRequest');
+        const first = turn({ text: 'First request', submissionId: id });
+        await running.entered;
+        expect((await steer(app, { text: 'Add oat milk', submissionId: another })).statusCode).toBe(202);
+        expect(noted.mock.calls.map(([, messageId]) => messageId)).toEqual(['1', '2']);
+        // The responses were lost and Dan retries after another stop landed: both are identified from their receipts and stored nothing.
+        expect((await steer(app, { text: 'Add oat milk', submissionId: another })).json().code).toBe('submission_received');
+        running.finish();
+        await first;
+        expect((await turn({ text: 'First request', submissionId: id })).status).toBe(409);
+        expect(noted).toHaveBeenCalledTimes(2);
+      });
+
       it('answers a retry of a Send whose response was lost, on either route and even though its draft was consumed', async () => {
         const { app, turn, messages, saveDraft } = setup({ piAgent: answers, drafts: true, submissions: true });
         const revision = saveDraft('Book the table');
