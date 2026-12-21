@@ -39,7 +39,7 @@ export const mailSyncRefreshedSchema = z.strictObject({ state: mailSyncStateSche
 const fresh = {
   // `stale` from mailPageSchema keeps its meaning: the mirror is behind Gmail or still filling.
   source: z.literal('mirror'),
-  complete: z.boolean(), // Mirror holds the whole history, so counts and search are exhaustive.
+  complete: z.boolean(), // True only when the whole history is mirrored, the mirror is current, every search term was applied (unsupported is empty) and each term can be answered from what the mirror keeps. Free text reads a bounded set of body words and an attachment filter needs bodies, so neither is exhaustive; check this before saying "no more".
   // Query terms outside the supported Gmail subset. Never silently ignored; the result then excludes them.
   unsupported: z.array(z.string().max(128)).max(16),
 };

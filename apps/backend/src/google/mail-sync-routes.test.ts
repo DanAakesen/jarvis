@@ -1,8 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import Fastify from 'fastify';
-import { mailSyncChangesSchema, mailSyncDetailSchema, mailSyncPageSchema, mailSyncStateSchema } from '@jarvis/contracts';
+import { mailSyncChangesQuerySchema, mailSyncChangesSchema, mailSyncDetailSchema, mailSyncPageSchema, mailSyncStateSchema } from '@jarvis/contracts';
 import { createMailSyncModule, type MailSyncModuleOptions } from './mail-sync-routes.js';
+import { syncCursor } from './mail-sync-engine.js';
 import { memoryMailSyncStore } from './mail-sync-memory.js';
 import { fakeGmail } from './mail-sync-testkit.js';
 import { digest } from './mail-session.js';
@@ -205,5 +206,72 @@ describe('Mail mirror routes', () => {
     expect(app.mailSync!.store).toBe(store);
     expect((await app.mailSync!.store.threads(account, { labels: [], notLabels: [], terms: [], limit: 10 })).items).toHaveLength(3);
     expect(await app.mailSync!.accounts.ownsAccount(owner, account)).toBe(true);
+  });
+
+  it('keeps the mirror cursor opaque and valid for the strict schemas, and reports one list snapshot on every page', async () => {
+    const { app, gmail, settle, mirror } = await setup();
+    gmail.fill(10);
+    await settle();
+    const get = async (url: string) => (await app.inject({ url, headers })).json();
+    const state = mailSyncStateSchema.parse(await get('/mail/sync/state'));
+    expect(mailSyncChangesQuerySchema.parse({ cursor: state.syncCursor, limit: 50 })).toBeTruthy();
+    expect(state.syncCursor).toMatch(/^[\w-]+$/);
+    const first = mailSyncPageSchema.parse(await get('/mail/sync/threads?folder=inbox&limit=3'));
+    expect(first.syncCursor).toBe(state.syncCursor);
+    gmail.send('t0001', { text: 'arrives between pages' });
+    await mirror.afterWrite(account);
+    const second = mailSyncPageSchema.parse(await get('/mail/sync/threads?folder=inbox&limit=3&cursor=' + encodeURIComponent(first.nextCursor!)));
+    // The snapshot did not move, so changes since it still include the thread that changed after the first page.
+    expect(second.syncCursor).toBe(first.syncCursor);
+    expect(mailSyncPageSchema.parse(await get('/mail/sync/threads?folder=inbox&limit=3')).syncCursor).not.toBe(first.syncCursor);
+    const feed = mailSyncChangesSchema.parse(await get('/mail/sync/changes?cursor=' + encodeURIComponent(second.syncCursor!)));
+    expect(feed.changedThreadIds).toEqual(['t0001']);
+  });
+
+  it('asks for a relist when the cursor is ahead of the mirror, and a fresh list gives a usable cursor', async () => {
+    const { app, gmail, settle } = await setup();
+    gmail.fill(4);
+    await settle();
+    const ahead = syncCursor(account, 1, 99_999);
+    const reply = mailSyncChangesSchema.parse((await app.inject({ url: '/mail/sync/changes?cursor=' + encodeURIComponent(ahead), headers })).json());
+    expect(reply).toMatchObject({ resetRequired: true, changedThreadIds: [], removedThreadIds: [] });
+    const relist = mailSyncPageSchema.parse((await app.inject({ url: '/mail/sync/threads?folder=inbox&limit=10', headers })).json());
+    const feed = mailSyncChangesSchema.parse((await app.inject({ url: '/mail/sync/changes?cursor=' + encodeURIComponent(relist.syncCursor!), headers })).json());
+    expect(feed).toMatchObject({ resetRequired: false, changedThreadIds: [], hasMore: false });
+    const oldGeneration = syncCursor(account, 7, 0);
+    expect(mailSyncChangesSchema.parse((await app.inject({ url: '/mail/sync/changes?cursor=' + encodeURIComponent(oldGeneration), headers })).json()).resetRequired).toBe(true);
+  });
+
+  it('never calls a search exhaustive when text is bounded, a term is unsupported, bodies are missing or the mirror is behind', async () => {
+    const { app, gmail, settle, store } = await setup();
+    gmail.fill(6);
+    await settle();
+    const complete = async (q: string, folder = 'inbox') =>
+      mailSyncPageSchema.parse((await app.inject({ url: `/mail/sync/threads?folder=${folder}&q=${encodeURIComponent(q)}`, headers })).json()).complete;
+    expect(await complete('is:unread')).toBe(true);
+    expect(await complete('has:attachment')).toBe(true);
+    expect(await complete('invoice7')).toBe(false);
+    expect(await complete('is:unread larger:5M')).toBe(false);
+    const counts = vi.spyOn(store, 'counts');
+    counts.mockResolvedValue({ threads: 6, messages: 6, bodiesUnavailable: 2, files: 0 });
+    expect(await complete('has:attachment')).toBe(false);
+    expect(await complete('is:unread')).toBe(true);
+    counts.mockRestore();
+  });
+
+  it('follows a Gmail push with one history read and no thread listing', async () => {
+    const verify = vi.fn(async () => true);
+    const { app, gmail, settle } = await setup({ verifyNotification: verify });
+    gmail.fill(3);
+    await settle();
+    gmail.send('t0000', { text: 'pushed' });
+    gmail.reset();
+    expect((await app.inject({ method: 'POST', url: '/mail/sync/notifications', headers: { anonymous: '1' }, payload: { emailAddress: email, historyId: '9' } })).statusCode).toBe(200);
+    await vi.waitFor(async () => {
+      const detail = mailSyncDetailSchema.parse((await app.inject({ url: '/mail/sync/threads/t0000', headers })).json());
+      expect(detail.messages.at(-1)!.text).toBe('pushed');
+    });
+    expect(gmail.count('history')).toBeGreaterThan(0);
+    expect(gmail.count('threads')).toBe(1);
   });
 });

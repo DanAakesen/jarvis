@@ -47,15 +47,17 @@ function input<T>(schema: z.ZodType<T>, value: unknown): T {
 }
 
 const pageScope = (account: string, scope: unknown) => account + ':sync-page:' + digest(scope).slice(0, 16);
-const encodePage = (account: string, scope: unknown, next: NonNullable<ThreadPage['next']>) => cursor(pageScope(account, scope), `${next.at}.${next.id}`);
+interface Snapshot { generation: number; seq: number }
+/** The page cursor carries the change position read before the first page, so every page of one listing reports the same list snapshot. */
+const encodePage = (account: string, scope: unknown, snapshot: Snapshot, next: NonNullable<ThreadPage['next']>) =>
+  cursor(pageScope(account, scope), `${snapshot.generation}.${snapshot.seq}.${next.at}.${next.id}`);
 function decodePage(account: string, scope: unknown, value: string | undefined) {
   if (!value) return undefined;
-  const raw = resume(pageScope(account, scope), value);
-  const split = raw.indexOf('.');
-  const at = Number(raw.slice(0, split));
-  const id = raw.slice(split + 1);
-  check(split > 0 && Number.isSafeInteger(at) && mailIdSchema.safeParse(id).success, 409, 'stale_cursor');
-  return { at, id };
+  const [generation, seq, at, ...rest] = resume(pageScope(account, scope), value).split('.');
+  const id = rest.join('.');
+  const numbers = [generation, seq, at].map(Number);
+  check(rest.length > 0 && numbers.every(Number.isSafeInteger) && mailIdSchema.safeParse(id).success, 409, 'stale_cursor');
+  return { snapshot: { generation: numbers[0]!, seq: numbers[1]! }, at: numbers[2]!, id };
 }
 
 export function createMailSyncModule(options: MailSyncModuleOptions): { module: BackendModule; afterWrite: (account: string) => Promise<void> } {
@@ -121,19 +123,31 @@ export function createMailSyncModule(options: MailSyncModuleOptions): { module: 
 
       const list = async (account: string, q: z.infer<typeof mailThreadsQuerySchema>, scope: unknown): Promise<MailSyncPage> => {
         const current = await state(account);
-        const at = decodePage(account, scope, q.cursor);
+        const paged = decodePage(account, scope, q.cursor);
+        const at = paged && { at: paged.at, id: paged.id };
+        // The change position is read before the page. A change committed meanwhile is then in the page and again in `changes`, never missed.
+        const stored = await store.state(account);
+        check(stored && (!paged || paged.snapshot.generation === stored.generation), 409, 'stale_cursor');
+        const snapshot = paged?.snapshot ?? { generation: stored.generation, seq: stored.seq };
         const stale = !current.recentReady || current.phase === 'recovering' || current.phase === 'error' || current.phase === 'reconnect';
         let page: ThreadPage;
         let unsupported: string[] = [];
+        // Exhaustive only when the mirror is whole and current, every term was applied and the mirror can answer each term.
+        // Free text reads a bounded set of body words per thread, and an attachment filter needs the bodies, so neither is proof of "no more".
+        let answerable = true;
         if (q.folder === 'drafts') {
           page = await store.drafts(account, q.limit, at);
         } else {
           const parsed = folderQuery(q, at);
           unsupported = parsed.unsupported;
+          const { terms, hasAttachment } = parsed.query;
+          answerable = !terms.some(t => t.kind === 'x');
+          if (answerable && (hasAttachment !== undefined || terms.some(t => t.kind === 'a'))) answerable = (await store.counts(account)).bodiesUnavailable === 0;
           page = await store.threads(account, parsed.query);
         }
-        return { items: page.items, nextCursor: page.next ? encodePage(account, scope, page.next) : null, syncCursor: current.syncCursor, stale,
-          fetchedAt: current.lastSyncedAt ?? new Date().toISOString(), source: 'mirror', complete: current.historyComplete, unsupported };
+        return { items: page.items, nextCursor: page.next ? encodePage(account, scope, snapshot, page.next) : null,
+          syncCursor: syncCursor(account, snapshot.generation, snapshot.seq), stale, fetchedAt: current.lastSyncedAt ?? new Date().toISOString(),
+          source: 'mirror', complete: current.historyComplete && !stale && !unsupported.length && answerable, unsupported };
       };
       app.get('/mail/sync/threads', async req => {
         const account = await owned(req);
