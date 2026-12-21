@@ -98,6 +98,9 @@ function lookups() {
 
 function world(options: { tools?: JarvisTool[]; bridges?: RemoteMcpBridge[]; replies: Reply[] }) {
   const registry = createPiTurnRegistry();
+  /** The stored message each grant was opened for, in the order the gateway opened them, and the message each tool call was audited under. */
+  const begins: string[] = [];
+  const records: Array<{ messageId: string; tool: string }> = [];
   const auth = createPiAuth(config.auth.tenantId, secret);
   // The real logger, so what the tests read is what would be exported.
   const written: string[] = [];
@@ -109,7 +112,7 @@ function world(options: { tools?: JarvisTool[]; bridges?: RemoteMcpBridge[]; rep
         registry, auth, monthlyCapDkk: 250, bridges: options.bridges ?? [],
       }) }],
     auth: async () => { throw new Error('rejected'); },
-    toolCallStore: { record: async () => {} },
+    toolCallStore: { record: async row => { records.push({ messageId: row.messageId, tool: row.tool }); } },
     piAuth: auth,
   });
   apps.push(app);
@@ -140,6 +143,7 @@ function world(options: { tools?: JarvisTool[]; bridges?: RemoteMcpBridge[]; rep
   const activations: PiActivationService = {
     situation: { context: async () => ({ text: '', view: {} as never }) } as never,
     async begin(input) {
+      begins.push(input.messageId);
       const grant = registry.open({
         ownerObjectId: input.ownerObjectId, sessionId: input.sessionId, messageId: input.messageId, signal: input.signal,
         activation: {
@@ -186,7 +190,7 @@ function world(options: { tools?: JarvisTool[]; bridges?: RemoteMcpBridge[]; rep
     }
     expect(JSON.stringify([handed, calls, written, voiceLogs])).not.toContain(words);
   };
-  return { registry, turns, calls, responses, handed, door, outcomeOf, written, voiceLogs, expectWordsNowhere };
+  return { registry, turns, calls, responses, handed, door, outcomeOf, written, voiceLogs, expectWordsNowhere, begins, records };
 }
 
 const running = (messageId: string, delegationId: string, text: string) =>
@@ -412,5 +416,115 @@ describe('a correction while the provider runs Jarvis tools itself, through the 
     expect(await ticket.outcome).toEqual(tooLate('turn_ended'));
     expect(responses()[1]!.body!.input).toEqual([{ type: 'function_call_output', call_id: 'call_1', output: unavailable('lookup') }]);
     expectWordsNowhere();
+  });
+});
+
+describe('a second explicit Send while a lookup is pending, run as its own ordinary Voice turn', () => {
+  const second = running('43', 'call-b', words);
+
+  it('waits for the first turn, then runs once with its own message, its own grant and its own audit rows', async () => {
+    const lookup = lookups();
+    const { turns, registry, responses, begins, records, door, calls } = world({
+      tools: [lookup.tool],
+      replies: [
+        async call => {
+          const turn = turnOf(call);
+          await door.find(turn, 'slot_lookup');
+          await door.call(turn, 'slot_lookup', { day: 'monday' });
+          return sse(created('resp_1'), ...managed('mcp_1', 'call_tool'), ...message('Monday is free.'), completed);
+        },
+        async call => {
+          const turn = turnOf(call);
+          await door.find(turn, 'slot_lookup');
+          await door.call(turn, 'slot_lookup', { day: 'tuesday' });
+          return sse(created('resp_2'), ...managed('mcp_2', 'call_tool'), ...message('Tuesday is free.'), completed);
+        },
+      ],
+    });
+    const a = turns.run(running('42', 'call-a', 'Find a slot'));
+    await lookup.started('monday');
+    const b = turns.run(second);
+    await new Promise(resolve => setTimeout(resolve, 25));
+
+    // Nothing of the second turn exists while the first runs: no grant, no provider request, no tool call. It cannot steer the first.
+    expect(begins).toEqual(['42']);
+    expect(registry.size).toBe(1);
+    expect(responses()).toHaveLength(1);
+    expect(lookup.ran).toEqual(['monday']);
+
+    lookup.finish('monday');
+    expect(await a).toMatchObject({ outcome: 'ok', reply: 'Monday is free.' });
+    await lookup.started('tuesday');
+    lookup.finish('tuesday');
+    expect(await b).toMatchObject({ outcome: 'ok', reply: 'Tuesday is free.' });
+
+    expect(begins).toEqual(['42', '43']);
+    expect(lookup.ran).toEqual(['monday', 'tuesday']);
+    // Each call is audited under the message it was made for, never the other's.
+    expect(records).toEqual([{ messageId: '42', tool: 'slot_lookup' }, { messageId: '43', tool: 'slot_lookup' }]);
+    const [first, next] = responses();
+    expect(turnOf(next!)).not.toBe(turnOf(first!));
+    expect(JSON.stringify(first!.body)).not.toContain(words);
+    expect(JSON.stringify(next!.body)).toContain(words);
+    expect(calls.filter(call => call.url.includes('/cancel'))).toEqual([]);
+    expect(registry.size).toBe(0);
+  });
+
+  it('is not stopped by the first turn being cancelled, and starts only after it has ended', async () => {
+    const lookup = lookups();
+    const { turns, registry, responses, begins, records, door } = world({
+      tools: [lookup.tool],
+      replies: [
+        async call => {
+          const turn = turnOf(call);
+          await door.find(turn, 'slot_lookup');
+          void door.call(turn, 'slot_lookup', { day: 'monday' });
+          await new Promise(() => {});
+          return sse(created('resp_1'), completed);
+        },
+        async call => {
+          const turn = turnOf(call);
+          await door.find(turn, 'slot_lookup');
+          await door.call(turn, 'slot_lookup', { day: 'tuesday' });
+          return sse(created('resp_2'), ...managed('mcp_2', 'call_tool'), ...message('Tuesday is free.'), completed);
+        },
+      ],
+    });
+    const a = turns.run(running('42', 'call-a', 'Find a slot'));
+    await lookup.started('monday');
+    const b = turns.run(second);
+    turns.cancel('call-a');
+    expect(await a).toMatchObject({ outcome: 'cancelled' });
+    await lookup.started('tuesday');
+    lookup.finish('tuesday');
+    expect(await b).toMatchObject({ outcome: 'ok', reply: 'Tuesday is free.' });
+    lookup.finish('monday');
+    expect(begins).toEqual(['42', '43']);
+    expect(records.filter(row => row.messageId === '43')).toEqual([{ messageId: '43', tool: 'slot_lookup' }]);
+    expect(responses()).toHaveLength(2);
+    await vi.waitFor(() => expect(registry.size).toBe(0));
+  });
+
+  it('is cancelled while it waits: no grant, no provider request, and the first turn is untouched', async () => {
+    const lookup = lookups();
+    const { turns, registry, responses, begins, door } = world({
+      tools: [lookup.tool],
+      replies: [async call => {
+        const turn = turnOf(call);
+        await door.find(turn, 'slot_lookup');
+        await door.call(turn, 'slot_lookup', { day: 'monday' });
+        return sse(created('resp_1'), ...managed('mcp_1', 'call_tool'), ...message('Monday is free.'), completed);
+      }],
+    });
+    const a = turns.run(running('42', 'call-a', 'Find a slot'));
+    await lookup.started('monday');
+    const b = turns.run(second);
+    turns.cancel('call-b');
+    expect(await b).toMatchObject({ outcome: 'cancelled' });
+    lookup.finish('monday');
+    expect(await a).toMatchObject({ outcome: 'ok', reply: 'Monday is free.' });
+    expect(begins).toEqual(['42']);
+    expect(responses()).toHaveLength(1);
+    expect(registry.size).toBe(0);
   });
 });
