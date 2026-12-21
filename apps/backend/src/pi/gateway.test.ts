@@ -1299,6 +1299,44 @@ describe('PI gateway', () => {
     ]);
   });
 
+  it.each(['queued', 'running'] as const)('ends only the lookup a stop names when two lookups take turns in the shared conversation, whichever one is %s', async (named) => {
+    const slow = Promise.withResolvers<ReadableStreamDefaultController<Uint8Array>>();
+    const { gateway, calls, registry } = setup([
+      () => new Response(new ReadableStream({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode(frame({ type: 'response.created', response: { id: 'resp_first' } }) + delta('Sunny')));
+          slow.resolve(controller);
+        },
+      }), { headers: { 'content-type': 'text/event-stream' } }),
+      () => sse(delta('Rain.'), completed(1, 0, 1)),
+    ]);
+    const voice = createPiVoiceTurns({ agent: gateway, signal: new AbortController().signal, speak: () => {}, busy: () => {}, log: () => {} });
+    const lookup = (delegationId: string, text: string) => voice.run({ messageId: '42', sessionId: '7', text, delegationId, startedAt: performance.now() });
+    const paths = () => calls.filter(call => call.url.includes('/responses')).map(call => new URL(call.url).pathname.split('/openai')[1]);
+
+    const first = lookup('call_first', 'Weather in Aarhus?');
+    const controller = await slow.promise;
+    const second = lookup('call_second', 'Weather in Oslo?');
+    await new Promise(resolve => setTimeout(resolve, 20));
+    expect(paths()).toEqual(['/responses']); // the second waits its turn behind the first: it is not sent next to it
+
+    if (named === 'queued') {
+      voice.cancel('call_second');
+      await expect(second).resolves.toMatchObject({ outcome: 'cancelled' });
+      expect(paths()).toEqual(['/responses']); // never sent, so there is nothing at Foundry to cancel
+      controller.enqueue(new TextEncoder().encode(delta(' and warm.') + completed(1, 0, 1)));
+      controller.close();
+      await expect(first).resolves.toMatchObject({ outcome: 'ok', reply: 'Sunny and warm.' });
+    } else {
+      voice.cancel('call_first');
+      controller.enqueue(new TextEncoder().encode(delta('late answer'))); // wakes the read the stop interrupted; it is dropped
+      await expect(first).resolves.toMatchObject({ outcome: 'cancelled' });
+      await expect(second).resolves.toMatchObject({ outcome: 'ok', reply: 'Rain.' });
+      expect(paths()).toEqual(['/responses', '/responses/resp_first/cancel', '/responses']);
+    }
+    expect(registry.size).toBe(0);
+  });
+
   it.each([
     [false, recoveryCopy.generic.en],
     [true, recoveryCopy.unsure.en],

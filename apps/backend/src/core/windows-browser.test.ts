@@ -48,16 +48,17 @@ import {
   windowsActionsBlockedRefusalMessage,
   windowsActionsBlockedToolRefusal,
   windowsTurn,
+  windowsTurnRequest,
   type WindowsTurnOrigin,
 } from './windows-origin.js';
 import { WorkspaceCommandBroker, workspaceCommandTool } from './workspace-commands.js';
 import { stopSharedScrollForTurn, type ScrollStopTurn } from './scroll-stop.js';
 import {
   activeScrollMotion, browserSharedTerminal, createJevReflexClassifier, createReflexTargets, findChatReflexReplay, maxDecisionChoices,
-  maxDecisionRequestBytes, reflexTurnNote, registerChatReflex, runReflexTurn, spokenWebChoices,
+  maxDecisionRequestBytes, reflexTargets, reflexTurnNote, registerChatReflex, runReflexTurn, scrollMotionAtCue, spokenWebChoices,
   startWindowsVoiceFastPath, webOpenTerminal, windowsFastPathOutcome, windowsNoExecReply,
   windowsReflexBudgetMs, windowsTerminalChoices, workspaceCommandTerminal, type ReflexClassifier, type ReflexTarget,
-  type WindowsCommandTargetProvider,
+  type WindowsCommandTargetProvider, type WindowsVoiceFastPathOptions,
 } from './reflex.js';
 import {
   buildSpokenDomainTokenPlan, extractExplicitWebUrls, listWindowsWebDestinations, resolveSpokenWebDestination,
@@ -3662,6 +3663,177 @@ describe('the real Windows Chat turn for a web destination', () => {
       expect(ended.app.workContext.entries(ended.owner)).toEqual([]);
     });
 
+    describe('the stop a Voice turn sends for the scroll Dan named when he began to speak', () => {
+      type Chat = Awaited<ReturnType<typeof scrollingLookupChat>>;
+      const stopWords: ReflexClassifier = {
+        classify: async (_text, targets) => ({
+          addressed: true, intent: 'action', confidence: 0.96, needsConfirmation: false, wholeRequest: true,
+          target: targets.find(({ choice }) => choice === 'browser_shared_scroll_stop') ?? null,
+        }),
+      };
+      const newerReply = 'The scroll changed since you spoke: a newer one is running, so it was left alone and nothing was stopped.';
+      let nextMessage = 9600;
+      /** The real Voice fast path, started as the relay starts it, with the cue the relay captured when Dan began to speak. */
+      function cuedStop(chat: Chat, options: WindowsVoiceFastPathOptions = {}, classifier: ReflexClassifier = stopWords) {
+        const { request, origin } = voiceTurn(chat);
+        return startWindowsVoiceFastPath(request, classifier, 'Stop scrolling', String(nextMessage++), origin, new AbortController().signal, options);
+      }
+      const cueOf = (chat: Chat) => { const { request, origin } = voiceTurn(chat); return scrollMotionAtCue(request, origin); };
+      const endScroll = (chat: Chat) => chat.broker.windowsBrowser.scrollEnded(chat.owner, chat.connection.sessionId, chat.motionId, chat.tabId);
+      const stopFrames = (chat: Chat) => chat.frames.filter((frame) => frame.kind === 'act' && frame.input.mode === 'stop');
+      const startScroll = (chat: Chat) => chat.broker.requestWindowsBrowser(voiceTurn(chat).origin, {
+        kind: 'act', tabId: chat.tabId,
+        input: { tabId: chat.tabId, snapshotId: 'snap-stop', elementIndex: 0, action: 'scroll', direction: 'down', mode: 'continuous' },
+      }, new AbortController().signal);
+      const recordedStops = (chat: Chat) => chat.app.workContext.entries(chat.owner).filter(({ kind }) => kind === 'scroll_stop');
+
+      it('names the scroll that runs, none once it ended, and nothing for a Windows app that left', async () => {
+        const chat = await scrollingLookupChat();
+        expect(cueOf(chat)).toEqual({ workspaceSessionId: chat.connection.sessionId, tabId: chat.tabId, motionId: chat.motionId });
+        expect(endScroll(chat)).toBe(true);
+        expect(cueOf(chat)).toBeNull();
+        chat.disconnectBrowser();
+        expect(cueOf(chat)).toBeUndefined();
+      });
+
+      it('stops the scroll Dan named, once, and still stops the one running when the transport named none; other controls and the lookup are untouched', async () => {
+        const chat = await scrollingLookupChat({ passage });
+        const named = cueOf(chat)!;
+        const lookup = chat.turn('Who organized yesterday\'s meeting?', { shared: true });
+        await chat.firstRoundStarted;
+
+        // A cue never turns another control into a stop: Decision picked nothing, so nothing is sent.
+        const noTarget: ReflexClassifier = {
+          classify: async () => ({ addressed: true, intent: 'action', confidence: 0.96, needsConfirmation: false, wholeRequest: true, target: null }),
+        };
+        expect((await cuedStop(chat, { expectedMotion: named }, noTarget)).reply).toBeUndefined();
+        expect(stopFrames(chat)).toEqual([]);
+
+        expect(await cuedStop(chat, { expectedMotion: named })).toMatchObject({ reply: 'Stopped scrolling.' });
+        expect(stopFrames(chat)).toHaveLength(1);
+        expect(recordedStops(chat)).toMatchObject([{ motion: named, stopId: stopFrames(chat)[0]!.id }]);
+        expect(chat.piInputs).toHaveLength(1);
+        chat.releaseRound();
+        expect((await lookup).at(-1)).toMatchObject({ name: 'done', data: { text: lookupAnswer } });
+
+        const unnamed = await scrollingLookupChat();
+        expect(await cuedStop(unnamed)).toMatchObject({ reply: 'Stopped scrolling.' });
+        expect(stopFrames(unnamed)).toHaveLength(1);
+      });
+
+      it('never stops a newer scroll than the one Dan named, whether it started before or while Decision resolves, and leaves the lookup running', async () => {
+        const before = await scrollingLookupChat({ passage });
+        const named = cueOf(before)!;
+        const lookup = before.turn('Who organized yesterday\'s meeting?', { shared: true });
+        await before.firstRoundStarted;
+        await startScroll(before);
+        const newer = cueOf(before)!;
+        expect(newer.motionId).not.toBe(named.motionId);
+        expect(await cuedStop(before, { expectedMotion: named })).toMatchObject({ reply: newerReply, terminalStatus: 'stale' });
+        expect(stopFrames(before)).toEqual([]);
+        expect(cueOf(before)).toEqual(newer);
+        expect(recordedStops(before)).toEqual([]);
+        // The lookup was neither cancelled nor asked again.
+        expect(before.piInputs).toHaveLength(1);
+        before.releaseRound();
+        expect((await lookup).at(-1)).toMatchObject({ name: 'done', data: { text: lookupAnswer } });
+        // The newer scroll is stopped by a stop that names it.
+        expect(await cuedStop(before, { expectedMotion: newer })).toMatchObject({ reply: 'Stopped scrolling.' });
+        expect(stopFrames(before)).toHaveLength(1);
+
+        const during = await scrollingLookupChat({ passage });
+        const duringNamed = cueOf(during)!;
+        const replacing: ReflexClassifier = { classify: async (...args) => { await startScroll(during); return stopWords.classify(...args); } };
+        expect(await cuedStop(during, { expectedMotion: duringNamed }, replacing)).toMatchObject({ reply: newerReply });
+        expect(stopFrames(during)).toEqual([]);
+        expect(cueOf(during)).toBeDefined();
+        expect(cueOf(during)?.motionId).not.toBe(duringNamed.motionId);
+        expect(recordedStops(during)).toEqual([]);
+      });
+
+      it('never stops a scroll that started after the cue found none, whether before or while Decision resolves, and sends the stop as before when none ever did', async () => {
+        const before = await scrollingLookupChat();
+        endScroll(before);
+        expect(cueOf(before)).toBeNull();
+        await startScroll(before);
+        expect(await cuedStop(before, { expectedMotion: null })).toMatchObject({ reply: newerReply });
+        expect(stopFrames(before)).toEqual([]);
+        expect(cueOf(before)).toBeDefined();
+
+        const during = await scrollingLookupChat();
+        endScroll(during);
+        const starting: ReflexClassifier = { classify: async (...args) => { await startScroll(during); return stopWords.classify(...args); } };
+        expect(await cuedStop(during, { expectedMotion: null }, starting)).toMatchObject({ reply: newerReply });
+        expect(stopFrames(during)).toEqual([]);
+        expect(cueOf(during)).toBeDefined();
+
+        // The broker's idea of idle is not proof the app stopped moving, so a stop for a cue that found none is still sent while none has started since.
+        const idle = await scrollingLookupChat();
+        endScroll(idle);
+        expect(await cuedStop(idle, { expectedMotion: null })).toMatchObject({ reply: 'Stopped scrolling.' });
+        expect(stopFrames(idle)).toHaveLength(1);
+      });
+
+      it('checks the scroll again when its target was built before Decision answered, and when the cue names another tab, session or scroll', async () => {
+        const chat = await scrollingLookupChat({ passage });
+        const named = cueOf(chat)!;
+        const { request, origin } = voiceTurn(chat);
+        const built = await windowsTurn.run(origin, () => reflexTargets(windowsTurnRequest(request, origin), 'Stop scrolling'));
+        expect(built.map(({ choice }) => choice)).toContain('browser_shared_scroll_stop');
+
+        // A refusal sends nothing, so the same scroll is still there for the stop that names it.
+        for (const other of [
+          { ...named, tabId: `web-${randomUUID()}` },
+          { ...named, workspaceSessionId: randomUUID() },
+          { ...named, motionId: randomUUID() },
+        ]) {
+          expect(await cuedStop(chat, { expectedMotion: other, precomputedTargets: built })).toMatchObject({ reply: newerReply });
+          expect(stopFrames(chat)).toEqual([]);
+          expect(recordedStops(chat)).toEqual([]);
+        }
+        expect(await cuedStop(chat, { expectedMotion: named, precomputedTargets: built })).toMatchObject({ reply: 'Stopped scrolling.' });
+        expect(stopFrames(chat)).toHaveLength(1);
+
+        const replaced = await scrollingLookupChat({ passage });
+        const replacedNamed = cueOf(replaced)!;
+        const replacedTurn = voiceTurn(replaced);
+        const replacedBuilt = await windowsTurn.run(replacedTurn.origin, () => reflexTargets(windowsTurnRequest(replacedTurn.request, replacedTurn.origin), 'Stop scrolling'));
+        await startScroll(replaced);
+        expect(await cuedStop(replaced, { expectedMotion: replacedNamed, precomputedTargets: replacedBuilt })).toMatchObject({ reply: newerReply });
+        expect(stopFrames(replaced)).toEqual([]);
+      });
+
+      it('sends no stop for a scroll that ended, a share that ended or a Windows app that left, even for a target built earlier or while Decision resolves', async () => {
+        const ended = await scrollingLookupChat({ passage });
+        const endedNamed = cueOf(ended)!;
+        expect(endScroll(ended)).toBe(true);
+        expect(await cuedStop(ended, { expectedMotion: endedNamed })).toMatchObject({ reply: 'The scroll changed since you spoke: it had already ended, so nothing was stopped.' });
+
+        const revoked = await scrollingLookupChat({ passage });
+        const revokedNamed = cueOf(revoked)!;
+        const { request, origin } = voiceTurn(revoked);
+        const built = await windowsTurn.run(origin, () => reflexTargets(windowsTurnRequest(request, origin), 'Stop scrolling'));
+        revoked.broker.windowsBrowser.revokeGrant(revoked.grant);
+        expect(await cuedStop(revoked, { expectedMotion: revokedNamed, precomputedTargets: built })).toMatchObject({ reply: 'Sharing that tab has ended, so nothing was stopped.' });
+
+        const revoking = await scrollingLookupChat({ passage });
+        const revokingNamed = cueOf(revoking)!;
+        const duringDecision: ReflexClassifier = { classify: async (...args) => { revoking.broker.windowsBrowser.revokeGrant(revoking.grant); return stopWords.classify(...args); } };
+        expect(await cuedStop(revoking, { expectedMotion: revokingNamed }, duringDecision)).toMatchObject({ reply: 'Sharing that tab has ended, so nothing was stopped.' });
+
+        const gone = await scrollingLookupChat({ passage });
+        const goneNamed = cueOf(gone)!;
+        const leaving: ReflexClassifier = { classify: async (...args) => { gone.disconnectBrowser(); return stopWords.classify(...args); } };
+        expect(await cuedStop(gone, { expectedMotion: goneNamed }, leaving))
+          .toMatchObject({ reply: 'The Windows app that shared that tab is no longer connected, so nothing was stopped.' });
+
+        for (const chat of [ended, revoked, revoking, gone]) {
+          expect(stopFrames(chat)).toEqual([]);
+          expect(recordedStops(chat)).toEqual([]);
+        }
+      });
+    });
+
     describe('the targeted stop a Live session asks for while ask_jarvis is busy', () => {
       const stopWords: ReflexClassifier = {
         classify: async (_text, targets) => ({
@@ -3728,6 +3900,22 @@ describe('the real Windows Chat turn for a web destination', () => {
         expect(activeScrollMotion(request, origin)?.motionId).not.toBe(named.motionId);
         expect(activeScrollMotion(request, origin)).toBeDefined();
         expect(chat.app.workContext.entries(chat.owner)).toEqual([]);
+      });
+
+      it('never stops a scroll that started after the cue found none, and sends nothing while none runs', async () => {
+        const idle = await scrollingLookupChat();
+        idle.broker.windowsBrowser.scrollEnded(idle.owner, idle.connection.sessionId, idle.motionId, idle.tabId);
+        expect(await liveStop(idle, { expectedMotion: null })).toEqual({ status: 'not_stopped', reason: 'not_running' });
+
+        const started = await scrollingLookupChat();
+        started.broker.windowsBrowser.scrollEnded(started.owner, started.connection.sessionId, started.motionId, started.tabId);
+        await startScroll(started);
+        expect(await liveStop(started, { expectedMotion: null })).toEqual({ status: 'not_stopped', reason: 'stale_motion' });
+
+        for (const chat of [idle, started]) {
+          expect(stopFrames(chat)).toEqual([]);
+          expect(chat.app.workContext.entries(chat.owner)).toEqual([]);
+        }
       });
 
       it('never answers another Windows session, tab or share that reuses a turn id with the first one\'s confirmed stop', async () => {

@@ -162,6 +162,7 @@ const events = new Set([
   'voice.typed_input', 'voice.response_create_unanswered', 'voice.response_terminal_missing', 'voice.response_create_released', 'voice.response_ownership_ambiguous', 'voice.response_ownership_uncertain', 'voice.response_metadata_not_echoed',
   'windows.control_refused', 'voice.owner_input_waiting_on_announcement_binding', 'voice.owner_turn_answered_without_tool',
   'voice.activity_published', 'voice.playback_interrupted', 'voice.playback_receipt',
+  'voice.work_stopped', 'voice.resume_covered', 'voice.typed_press_unsaved', 'voice.typed_press_undispatched', 'voice.typed_correction',
   'voice.mai_transcription_failed', 'phone.mai_transcription_failed', 'voice.mai_credential_refresh_failed',
   'voice.mai_wait_outcome', 'voice.mai_session_summary',
   'credentials.codex_renewal', 'dispatcher.start_failed',
@@ -1442,7 +1443,7 @@ function safeFields(input: Record<string, unknown>, historical = false): Record<
   }
   if (input.msg === 'voice.typed_input') {
     // Outcome and length only; the typed words never reach this event.
-    if (['accepted', 'invalid', 'not_ready', 'busy', 'unavailable', 'conflict'].includes(String(input.outcome))) {
+    if (['accepted', 'invalid', 'not_ready', 'busy', 'unavailable', 'conflict', 'already_saved'].includes(String(input.outcome))) {
       fields.outcome = input.outcome;
     }
     const length = input.textLength;
@@ -1476,6 +1477,33 @@ function safeFields(input: Record<string, unknown>, historical = false): Record<
     }
     if (typeof input.audible === 'boolean') fields.audible = input.audible;
     if (input.reason === 'speech_started' || input.reason === 'typed_input') fields.reason = input.reason;
+    if (input.language === 'da' || input.language === 'en') fields.language = input.language;
+  }
+  if (input.msg === 'voice.work_stopped' || input.msg === 'voice.resume_covered' || input.msg === 'voice.typed_press_unsaved') {
+    // How many lookups a stop ended, how many results one spoken answer already covered, and the language: never ids, words or causes.
+    for (const key of ['stopped', 'covered']) {
+      const value = input[key];
+      if (typeof value === 'number' && Number.isSafeInteger(value) && value > 0 && value <= 1000) fields[key] = value;
+    }
+    if (input.language === 'da' || input.language === 'en') fields.language = input.language;
+  }
+  if (input.msg === 'voice.typed_press_undispatched') {
+    // What recording a never-dispatched press ended as, by kind only: never ids, words or causes.
+    if (['stored', 'existing', 'no_press', 'answered', 'no_store', 'unrecorded'].includes(String(input.outcome))) {
+      fields.outcome = input.outcome;
+    }
+    if (input.language === 'da' || input.language === 'en') fields.language = input.language;
+  }
+  if (input.msg === 'voice.typed_correction') {
+    // What became of Dan's correction of a running lookup, by kind only: never ids, words or causes.
+    if (['admitted', 'duplicate', 'refused'].includes(String(input.admission))) fields.admission = input.admission;
+    if (['delivered', 'too_late', 'unknown', 'refused'].includes(String(input.outcome))) fields.outcome = input.outcome;
+    // The follow-up round that carried a delivered correction: a count, never words.
+    if (Number.isSafeInteger(input.round) && Number(input.round) >= 0) fields.round = input.round;
+    if ([
+      'turn_ended', 'cancelled', 'replaced', 'session_ended', 'timeout', 'failed', 'unconfirmed',
+      'empty', 'no_running_turn', 'ambiguous_root', 'session_mismatch', 'origin_mismatch', 'unsupported', 'conflict',
+    ].includes(String(input.reason))) fields.reason = input.reason;
     if (input.language === 'da' || input.language === 'en') fields.language = input.language;
   }
   if (input.msg === 'voice.activity_published') {

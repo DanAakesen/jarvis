@@ -131,6 +131,16 @@ describe('unconfirmedOutcome', () => {
   });
 });
 
+describe('classifyResultStatus for Voice results', () => {
+  it('never counts a refused, cut-off or merely handed-over Voice result as done', () => {
+    for (const status of ['cancelled_before_dispatch', 'refused_ambiguous', 'transcription_unavailable', 'uncorrelated_turn', 'invalid_arguments', 'too_late']) {
+      expect(classifyResultStatus(status), status).toBe('not_done');
+    }
+    expect(classifyResultStatus('interrupted_after_dispatch')).toBe('unverified');
+    expect(classifyResultStatus('delivered')).toBe('requested_or_queued');
+  });
+});
+
 describe('boundedConfirmation', () => {
   it('never splits a surrogate pair or an emoji sequence when it shortens', () => {
     const family = '👨‍👩‍👧';
