@@ -125,13 +125,7 @@ export type LiveOwnerWordsResult =
   /** No spoken request is associated with the call. */
   | { readonly kind: 'uncorrelated' }
   /** An utterance exists but no final words; `recognitionDown` when speech recognition itself is unavailable. */
-  | { readonly kind: 'unavailable'; readonly recognitionDown: boolean }
-  /**
-   * The host answered the call itself, so the executor does not run and the call never takes the `ask_jarvis` lane: it neither waits
-   * behind work that is running nor holds it up. For a host that settled the call from something other than Dan's words (the Live
-   * share's cue stop, live-share-cue.ts), where `uncorrelated` would only ask him to repeat himself.
-   */
-  | { readonly kind: 'answered'; readonly output: VoiceToolOutput };
+  | { readonly kind: 'unavailable'; readonly recognitionDown: boolean };
 
 export interface LiveToolCall {
   readonly identity: VoiceToolIdentity & { readonly delegationId: string };
@@ -342,7 +336,6 @@ export function createLiveDelegationAdapter(options: LiveDelegationAdapterOption
       if (slot.settled) return;
       if (owner.kind === 'uncorrelated') return answer(slot, UNCORRELATED);
       if (owner.kind === 'unavailable') return answer(slot, unavailableWords(owner.recognitionDown));
-      if (owner.kind === 'answered') return answer(slot, owner.output);
       slot.executing = true;
       const settlement = await executor.execute({
         request: { ...owner.words, tool: call.name, ...slot.identity },

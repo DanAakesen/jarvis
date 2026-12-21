@@ -43,8 +43,10 @@ import { serializeAskJarvis } from './tool-policy.js';
  *     begins at `ready` when the answer has an active video section, ends with `jarvis.live.share {state:'stopped'}` (the same epoch
  *     may resume it), with `revokeShare` (the declaration is withdrawn: only a new offer that declares it again can share) or with
  *     the epoch, and is told to the host as the `share` lifecycle event and in `snapshot().sharing`, the one record of what is being
- *     shared. The backend never receives a frame: that the model perceives the track at all, and what it does on a cue, is the
- *     provider's and cannot be observed here.
+ *     shared. Ending it here is the host's record only: the provider's view of the track ends only when the device stops the track
+ *     or the call ends, which `revokeShare` enforces (it asks the device to drop the share, then ends the call after `shareAckMs`).
+ *     The entry host does not call `revokeShare` and supplies no `shareDependents`. The backend never receives a frame: that the
+ *     model perceives the track at all, and what it does on a cue, is the provider's and cannot be observed here.
  *  W5 There is no way to cut model speech from the server. A spoken stop is the device silencing its own playback.
  *  W6 How fast `session.close` ends media and the provider session is unknown, so `revoke` is immediate on the server side and bounded
  *     only by what Foundry does after it.

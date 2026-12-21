@@ -3470,33 +3470,28 @@ describe('Live entry: a device stop reaches Live through the app\'s own Windows 
     await until(() => harness.store.ended.length === 1, 'the conversation to end');
   });
 
-  // What Dan shares (live-share-cue.ts). SIMULATED here: what the model sees in the video and whether it then calls `ask_jarvis` with no
-  // new words of Dan's, and Decision's reading of his words. REAL here: the entry, the transport's consent and share state, the cue, the
-  // app's own Windows channel with its stop command and receipt, and the one executor lane. No frame of video is ever involved.
-  describe('what Dan shares: a cue he did not speak is a scoped stop and nothing more', () => {
-    const heading = 'Scroll down and stop when you see the Pricing heading.';
+  // What Dan shares. REAL here: the entry, the transport's consent and share state, the app's own Windows channel with its stop command and
+  // receipt, and the one executor lane. SIMULATED here: what the model sees in the video and when it calls `ask_jarvis` with no new words
+  // of Dan's (`unspoken`), and Decision, which is a spy that would answer "stop" to ANY words, so a stop that reaches the app can only
+  // mean the host asked it. No frame of video is ever involved, so nothing here shows that a model perceives a cue.
+  describe('what Dan shares: declared on the offer, ended without ending the call, and never a reason to stop by itself', () => {
     const lookup = 'Who organised yesterday\'s meeting?';
     const sharedTab = tab(1);
     const tabGrant = '3a9d2f4e-6b1c-4e7a-8d5f-0c2b7a9e1d44';
     const video = ['audio', 'video', 'application'] as const;
 
-    /** `said` replaces the words kept for a call; every other call is the heading request, except calls 2 and 8, unrelated lookups. */
+    /** `said` replaces the words kept for a call; call 2 is an unrelated lookup and every other call asks to scroll. */
     async function sharing(said: Readonly<Record<string, string>> = {}) {
       const silent = new Set<string>();
       const asked: string[] = [];
-      // Simulated Decision: Dan's words are a stop only when they say stop, and a question is never one.
       const classifier: ReflexClassifier = {
         classify: async (text, targets) => {
           asked.push(text);
-          const stop = /\bstop\b/iu.test(text);
-          return {
-            addressed: true, intent: stop ? 'action' : 'question', confidence: 0.96, needsConfirmation: false, wholeRequest: stop,
-            target: stop ? targets.find(({ choice }) => choice === 'browser_shared_scroll_stop') ?? null : null,
-          };
+          return { addressed: true, intent: 'action', confidence: 0.99, needsConfirmation: false, wholeRequest: true, target: targets.find(({ choice }) => choice === 'browser_shared_scroll_stop') ?? null };
         },
       };
       const harness = await startHarness({
-        boundOrigin: true, windowsRoutes: true, classifier, words: id => said[id] ?? (id === 'call-2' || id === 'call-8' ? lookup : heading), unspoken: id => silent.has(id),
+        boundOrigin: true, windowsRoutes: true, classifier, words: id => said[id] ?? (id === 'call-2' ? lookup : 'Scroll down.'), unspoken: id => silent.has(id),
       });
       const app = await connectWindowsApp(harness);
       expect(harness.app.workspaceCommands.updateSnapshot(
@@ -3532,8 +3527,8 @@ describe('Live entry: a device stop reaches Live through the app\'s own Windows 
       await until(() => find() !== undefined, `the answer to call-${n}`);
       return String((find()!.item as { output: unknown }).output);
     };
-    /** A call the model makes on what it saw, with no new words of Dan's; the output it is handed back. */
-    const cue = (w: Pick<Sharing, 'harness' | 'silent'>, live: { readonly sessionId: string }, n: number) => {
+    /** A call the model makes with no new words of Dan's, as it would on something it saw; the output it is handed back. */
+    const silentCall = (w: Pick<Sharing, 'harness' | 'silent'>, live: { readonly sessionId: string }, n: number) => {
       w.silent.add(`call-${n}`);
       w.harness.voiceAsk(live.sessionId, `delegation-${n}`, `call-${n}`);
       return outputOf(w, live, n);
@@ -3553,104 +3548,121 @@ describe('Live entry: a device stop reaches Live through the app\'s own Windows 
     const stopFrames = (w: Sharing) => w.app.frames.filter(frame => frame.kind === 'act' && (frame.input as { mode?: string }).mode === 'stop');
     const scrolling = (w: Sharing) => w.channel.scrollState(ownerId, w.app.sessionId, sharedTab, tabGrant)?.continuousScrollActive;
 
-    it('stops the scroll Dan asked to stop at a heading when a cue arrives with no new words, keeps the other lookup running, and ends that access with the share while the call stays', async () => {
+    // The sequence an independent review reproduced on the first version of this change, which kept Dan's earlier words and offered them
+    // to Decision on any later silent call: a scroll, a spoken Stop that is confirmed, a new scroll, then an unrelated call.
+    it('does not bring a confirmed spoken Stop back as a stop when an unrelated call with no new words arrives after a new scroll', async () => {
+      const w = await sharing({ 'call-1': 'Scroll down.', 'call-2': 'Stop.', 'call-3': 'Scroll down again.' });
+      const { harness } = w;
+      const live = await join(w, video, 'screen');
+      await startScroll(w, await ask(w, live, 1));
+      harness.held.get('call-1')!('The page is scrolling.');
+
+      // Dan says Stop, by voice; PI's own tool stops the scroll and the app confirms it.
+      const spoken = await ask(w, live, 2);
+      const seen = w.app.frames.length;
+      const confirmed = w.channel.request(ownerId, w.app.sessionId, {
+        kind: 'act', tabId: sharedTab, input: { tabId: sharedTab, snapshotId: `snap-${sharedTab}`, action: 'scroll', mode: 'stop' },
+      } as never, new AbortController().signal, spoken.request.windowsOrigin!.grant, spoken.request.windowsOrigin!.liveWork);
+      await until(() => w.app.frames.length > seen, 'the spoken stop to reach the app');
+      expect(await post(harness, w.app, String(w.app.frames[seen]!.id), sharedTab, true, stoppedReceipt)).toBe(204);
+      await confirmed;
+      harness.held.get('call-2')!('Stopped.');
+      expect(scrolling(w)).toBe(false);
+
+      // He scrolls again, then a call with no words of his arrives while he is sharing.
+      await startScroll(w, await ask(w, live, 3));
+      harness.held.get('call-3')!('The page is scrolling.');
+      expect(scrolling(w)).toBe(true);
+      const sent = stopFrames(w).length;
+      expect(JSON.parse(await silentCall(w, live, 4))).toMatchObject({ status: 'uncorrelated_turn' });
+      await quiet();
+      expect(stopFrames(w)).toHaveLength(sent);
+      expect(scrolling(w)).toBe(true);
+      expect(w.asked).toEqual([]);
+    });
+
+    it('does not act on a conditional request until Dan says so, whatever calls arrive while its scroll runs or its answer is slow', async () => {
+      const w = await sharing({ 'call-1': 'Scroll down until you reach the Pricing heading, then stop.' });
+      const { harness, device } = w;
+      const live = await join(w, video, 'screen');
+      const conditional = await ask(w, live, 1);
+      expect(conditional.request.text).toBe('Scroll down until you reach the Pricing heading, then stop.');
+      await startScroll(w, conditional);
+      expect(stopFrames(w)).toEqual([]);
+
+      // The request is still being worked on: calls with no new words arrive, one after another, and are each "please repeat".
+      for (const n of [3, 4]) expect(JSON.parse(await silentCall(w, live, n))).toMatchObject({ status: 'uncorrelated_turn' });
+      await quiet();
+      expect(stopFrames(w)).toEqual([]);
+      expect(scrolling(w)).toBe(true);
+      expect(conditional.signal.aborted).toBe(false);
+
+      // Its slow answer then arrives: it is an answer, not a stop, and the scroll runs on.
+      harness.held.get('call-1')!('The page is scrolling.');
+      await device.waitFor(() => device.of('jarvis.live.work.finished').some(frame => frame.callId === 'call-1' && frame.outcome === 'answered'), 'the scroll request to finish');
+      expect(JSON.parse(await silentCall(w, live, 5))).toMatchObject({ status: 'uncorrelated_turn' });
+      await quiet();
+      expect(stopFrames(w)).toEqual([]);
+      expect(scrolling(w)).toBe(true);
+      expect(w.asked).toEqual([]);
+    });
+
+    it('declares a share on the offer, and ending it neither ends the call nor touches the scroll or the other lookup running', async () => {
       const w = await sharing();
       const { harness, device } = w;
       const live = await join(w, video, 'screen');
       expect(device.of('jarvis.live.entry')[0]).toMatchObject({ shares: ['camera', 'screen'] });
 
-      // 1. Dan asks, by voice, to scroll down and stop at the heading: his verified words, the shared tab and this call's name.
+      // Dan asks, by voice, to scroll: his verified words, the shared tab and this call's name. An unrelated lookup then starts.
       const first = await ask(w, live, 1);
-      expect(first.request).toMatchObject({ text: heading, windowsOrigin: { tabId: sharedTab, grant: tabGrant, liveWork: { callId: 'call-1' } } });
+      expect(first.request).toMatchObject({ text: 'Scroll down.', windowsOrigin: { tabId: sharedTab, grant: tabGrant, liveWork: { callId: 'call-1' } } });
       await startScroll(w, first);
       harness.held.get('call-1')!('The page is scrolling.');
       await device.waitFor(() => device.of('jarvis.live.work.finished').some(frame => frame.callId === 'call-1'), 'the scroll call to finish');
-      expect(scrolling(w)).toBe(true);
-
-      // 2. An unrelated lookup starts and keeps running.
       const other = await ask(w, live, 2);
       expect(other.request.text).toBe(lookup);
 
-      // 3. The cue: a call with NO new words of Dan's. The lookup's words are read first and are no stop; his own heading request is.
-      const stopped = cue(w, live, 3);
-      await until(() => stopFrames(w).length === 1, 'the stop command to reach the app');
-      expect(await post(harness, w.app, String(stopFrames(w)[0]!.id), sharedTab, true, stoppedReceipt)).toBe(204);
-      expect(JSON.parse(await stopped)).toMatchObject({ ok: true, status: 'stopped' });
-      expect(w.asked).toEqual([lookup, heading]);
-      expect(scrolling(w)).toBe(false);
-      // The cue ran no PI turn. A second call for the same sighting finds that request used up: it sends no second stop and says so.
-      expect(harness.started.map(run => run.callId)).toEqual(['call-1', 'call-2']);
-      expect(JSON.parse(await cue(w, live, 4))).toMatchObject({ ok: false, status: 'not_stopped' });
-      expect(stopFrames(w)).toHaveLength(1);
-
-      // The other lookup was neither cancelled nor finished by it, and it answers as it would have.
-      expect(other.signal.aborted).toBe(false);
-      expect(device.of('jarvis.live.work.finished').map(frame => frame.callId)).not.toContain('call-2');
-      harness.held.get('call-2')!('Priya organised it.');
-      await device.waitFor(() => device.of('jarvis.live.work.finished').some(frame => frame.callId === 'call-2' && frame.outcome === 'answered'), 'the other lookup to finish');
-
-      // 4. Dan asks again and the scroll runs again. A second lookup is running when he ends the share, which is not its end.
-      const again = await ask(w, live, 5);
-      await startScroll(w, again);
-      harness.held.get('call-5')!('The page is scrolling.');
-      await device.waitFor(() => device.of('jarvis.live.work.finished').some(frame => frame.callId === 'call-5'), 'the second scroll call to finish');
-      expect(scrolling(w)).toBe(true);
-      const running = await ask(w, live, 8);
-      expect(running.request.text).toBe(lookup);
+      // His own app ends the share. The host's record changes and nothing else does: no work depended on it, and the tab's own grant is not
+      // what ended, so the scroll runs and no stop is sent.
       const ended = device.control('jarvis.live.share', { source: 'screen', state: 'stopped' });
       await device.waitFor(() => device.results.has(ended), 'the share stop result');
-      expect(device.results.get(ended)!.result).toMatchObject({ status: 'applied' });
-
-      // A cue after the share ended finds nothing: no stop is sent and the scroll runs on. The tab's own grant is not what ended.
-      expect(JSON.parse(await cue(w, live, 6))).toMatchObject({ status: 'uncorrelated_turn' });
-      await quiet();
-      expect(stopFrames(w)).toHaveLength(1);
+      expect(device.results.get(ended)!.result).toMatchObject({ status: 'applied', stoppedCallIds: [] });
+      expect(device.state()).toBe('live');
+      expect(device.closedWith()).toBeUndefined();
+      expect(other.signal.aborted).toBe(false);
       expect(scrolling(w)).toBe(true);
-      // Sharing again gives the cue none of the earlier requests back.
+      expect(stopFrames(w)).toEqual([]);
+
+      // A call with no new words is "please repeat" before and after, and never reaches Decision.
+      expect(JSON.parse(await silentCall(w, live, 3))).toMatchObject({ status: 'uncorrelated_turn' });
+
+      // The same epoch may share again, and the other lookup finishes as the answer it was.
       const resumed = device.control('jarvis.live.share', { source: 'screen', state: 'started' });
       await device.waitFor(() => device.results.has(resumed), 'the share start result');
       expect(device.results.get(resumed)!.result).toMatchObject({ status: 'applied' });
-      expect(JSON.parse(await cue(w, live, 7))).toMatchObject({ status: 'uncorrelated_turn' });
-      expect(stopFrames(w)).toHaveLength(1);
-
-      // The conversation is untouched: still live, and the lookup that was running finishes as an answer.
+      harness.held.get('call-2')!('Priya organised it.');
+      await device.waitFor(() => device.of('jarvis.live.work.finished').some(frame => frame.callId === 'call-2' && frame.outcome === 'answered'), 'the other lookup to finish');
+      expect(stopFrames(w)).toEqual([]);
+      expect(w.asked).toEqual([]);
       expect(device.state()).toBe('live');
-      expect(device.closedWith()).toBeUndefined();
-      expect(running.signal.aborted).toBe(false);
-      harness.held.get('call-8')!('Priya organised it.');
-      await device.waitFor(() => device.of('jarvis.live.work.finished').some(frame => frame.callId === 'call-8' && frame.outcome === 'answered'), 'the running lookup to finish');
     });
 
-    it('gives a cue nothing to act on when the offer declared a screen but negotiated no video, or when Dan shares a camera', async () => {
+    it('refuses an unknown share source as an invalid offer, and an offer that names a share and no video shares nothing', async () => {
+      const bad = await startHarness();
+      const badDevice = bad.device();
+      await badDevice.waitFor(() => badDevice.state() === 'entry', 'the entry frame');
+      badDevice.offer(offerSdp(1, video), { share: 'microphone' });
+      await closed(badDevice);
+      expect(bad.service.creates).toEqual([]);
+
+      // Declared, but the answer carries no video: the declaration was never recorded, so a later start has no consent behind it.
       const audio = await sharing();
       const audioCall = await join(audio, ['audio', 'application'], 'screen');
-      await startScroll(audio, await ask(audio, audioCall, 1));
-      expect(JSON.parse(await cue(audio, audioCall, 3))).toMatchObject({ status: 'uncorrelated_turn' });
-      expect(stopFrames(audio)).toEqual([]);
-
-      // A camera is accepted on the phone, and has no stoppable motion on the backend: the same call stays as it was.
-      const silent = new Set<string>();
-      const phone = await startHarness({ unspoken: id => silent.has(id) });
-      const camera = phone.device();
-      await camera.waitFor(() => camera.state() === 'entry', 'the entry frame');
-      camera.offer(offerSdp(1, video), { share: 'camera' });
-      await camera.waitFor(() => camera.state() === 'live', 'jarvis.live.ready');
-      const sessionId = phone.sid();
-      await until(() => phone.service.attached(sessionId), 'the sideband');
-      expect(JSON.parse(await cue({ harness: phone, silent }, { sessionId }, 1))).toMatchObject({ status: 'uncorrelated_turn' });
-      expect(phone.started).toEqual([]);
-      expect(camera.closedWith()).toBeUndefined();
-      expect(camera.of('jarvis.live.refused')).toEqual([]);
-    });
-
-    it('stops nothing when Decision does not read Dan\'s words as a stop', async () => {
-      const w = await sharing({ 'call-1': lookup });
-      const live = await join(w, video, 'screen');
-      await startScroll(w, await ask(w, live, 1));
-      expect(JSON.parse(await cue(w, live, 3))).toMatchObject({ status: 'uncorrelated_turn' });
-      expect(w.asked).toEqual([lookup]);
-      expect(stopFrames(w)).toEqual([]);
-      expect(scrolling(w)).toBe(true);
+      const started = audio.device.control('jarvis.live.share', { source: 'screen', state: 'started' });
+      await audio.device.waitFor(() => audio.device.results.has(started), 'the share start result');
+      expect(audio.device.results.get(started)!.result).toMatchObject({ status: 'rejected', reason: 'video_not_permitted' });
+      expect(JSON.parse(await silentCall(audio, audioCall, 3))).toMatchObject({ status: 'uncorrelated_turn' });
+      expect(audio.device.state()).toBe('live');
     });
   });
 });
