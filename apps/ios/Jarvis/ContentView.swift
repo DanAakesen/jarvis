@@ -573,7 +573,8 @@ struct ContentView: View {
                 language: language,
                 fixtureMode: fixtureMode && !navigationFixtureMode,
                 onMinimize: { navigate(to: navigation.cameFromToday ? .today : .chat) },
-                onEnd: { returnToChatAfterVoiceIfNeeded() }
+                onEnd: { returnToChatAfterVoiceIfNeeded() },
+                onOpenLiveUsage: { openLiveUsage() }
             )
         } else if destination == .today {
             JarvisTodayScreen(
@@ -704,7 +705,6 @@ struct ContentView: View {
                 fixtureMode: navigationFixtureMode,
                 initialPage: $pendingSettingsPage,
                 onOpenProactiveSettings: { openProactiveSettings() },
-                onOpenLiveUsage: { openLiveUsage() },
                 onSignedOut: {
                     NotificationCenter.default.post(name: .jarvisSessionRevoked, object: nil)
                 }
@@ -855,6 +855,8 @@ struct ContentView: View {
 
     private func openLiveUsage() {
         usageOpensLiveCheck = true
+        // Back from Usage must not land on the Voice screen, where opening it again would start another call.
+        navigate(to: .chat)
         navigate(to: .usage)
     }
 
@@ -876,8 +878,6 @@ struct ContentView: View {
         }
         if previous == .proactive && destination != .proactive { proactiveSelectedTab = .log }
         if previous == .usage && destination != .usage { usageOpensLiveCheck = false }
-        // The Chat that Live was reached from is only the one Dan came from; leaving Settings forgets it.
-        if previous == .settings && destination != .settings { LiveTrialModel.shared.rememberChatOrigin(nil) }
         if destination == .voice {
             // Content Jarvis presented while a session was minimised carries over into the panel; a new session
             // drops stale content when it starts (VoiceScreenView).

@@ -5,7 +5,7 @@ import SwiftUI
 /// keep those views until they are rebuilt. Proactive settings (including background location for Proactive)
 /// live exclusively in Proactive > Settings.
 enum JarvisSettingsPageID: Hashable {
-    case instructions, models, roleModels, limits, factory, appearance, account, notifications, liveTrial
+    case instructions, models, roleModels, limits, factory, appearance, account, notifications
     case savedMemories, trainingTargets, nutritionTargets, healthGoals, healthCredential
     case deployments, newDeployment
 }

@@ -113,13 +113,16 @@ struct VoiceStateLine: View {
     }
 }
 
-/// A caution or critical note under the state line, with an optional small action.
+/// A caution or critical note under the state line, with an optional small action and, beside it, an optional second.
 struct VoiceMessageBox: View {
     let tone: VoiceTone
     let text: String
     var actionTitle: String?
     var actionIdentifier = ""
     var action: (() -> Void)?
+    var secondActionTitle: String?
+    var secondActionIdentifier = ""
+    var secondAction: (() -> Void)?
 
     @Environment(\.jarvisDesign) private var design
     @Environment(\.jarvisTheme) private var theme
@@ -132,8 +135,18 @@ struct VoiceMessageBox: View {
                 JarvisIcon(.exclamationmarkTriangle).foregroundStyle(color)
                 Text(text).foregroundStyle(design.palette.ink)
             }
-            if let actionTitle, let action {
-                JarvisLabelledButton(title: actionTitle, identifier: actionIdentifier, isCompact: true, action: action)
+            if (actionTitle != nil && action != nil) || (secondActionTitle != nil && secondAction != nil) {
+                HStack(spacing: VoiceDesign.stateGap) {
+                    if let actionTitle, let action {
+                        JarvisLabelledButton(title: actionTitle, identifier: actionIdentifier, isCompact: true, action: action)
+                    }
+                    if let secondActionTitle, let secondAction {
+                        JarvisLabelledButton(
+                            title: secondActionTitle, identifier: secondActionIdentifier, isCompact: true,
+                            action: secondAction
+                        )
+                    }
+                }
             }
         }
         .font(JarvisFont.font(size: VoiceDesign.messageFontSize))

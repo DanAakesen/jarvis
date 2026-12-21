@@ -1,5 +1,6 @@
 import AVFoundation
 import JarvisCore
+import LivePeerPrototype
 import ReplayKit
 import SwiftUI
 import UIKit
@@ -42,6 +43,8 @@ struct VoiceScreenView: View {
     var fixtureMode = false
     let onMinimize: () -> Void
     let onEnd: () -> Void
+    /// Opens the Usage page on its Live check, for a Live call that ended without Dan ending it.
+    var onOpenLiveUsage: () -> Void = {}
 
     @State private var showsCameraScreen = false
     @State private var videoExpanded = false
@@ -194,7 +197,7 @@ struct VoiceScreenView: View {
         .background {
             VoiceSystemBroadcastPicker(
                 accessibilityLabel: JarvisVoiceLocalization.string(.broadcastPicker),
-                presentationToken: screenSharePickerToken
+                presentationToken: screenSharePickerToken &+ model.liveBroadcastPickerToken
             )
             .frame(width: 1, height: 1) // design-guard: allow numericFrame — hidden system screen-sharing picker
             .opacity(0.01)
@@ -491,8 +494,8 @@ struct VoiceScreenView: View {
                 VoiceStateLine(
                     text: stateText,
                     detail: stateDetail,
-                    sharing: model.isScreenSharing ? voice(.sharingScreen) : nil,
-                    cameraNote: model.isCameraEnabled || model.isCameraStarting
+                    sharing: model.isScreenSharing || model.liveShowsScreen ? voice(.sharingScreen) : nil,
+                    cameraNote: model.isCameraEnabled || model.isCameraStarting || model.liveShowsCamera
                         ? voice(model.isCameraInterrupted ? .videoPaused : .videoOn) : nil,
                     tone: stateTone,
                     isWaiting: !fixtureMode && (model.voiceState == .thinking || model.showsWorking),
@@ -542,10 +545,16 @@ struct VoiceScreenView: View {
                 text: model.errorMessage ?? voice(.microphoneUnavailable),
                 actionTitle: errorActionTitle,
                 actionIdentifier: "voice.restart",
-                action: errorAction
+                action: errorAction,
+                secondActionTitle: model.liveOffersUsageCheck ? LiveVoiceCopy.checkUsage : nil,
+                secondActionIdentifier: "voice.live.usage",
+                secondAction: model.liveOffersUsageCheck ? onOpenLiveUsage : nil
             )
         } else if let errorMessage = model.errorMessage {
             VoiceMessageBox(tone: .critical, text: errorMessage)
+        } else if let notice = model.liveSourceNotice {
+            VoiceMessageBox(tone: notice.isProblem ? .critical : .caution, text: notice.text)
+                .accessibilityIdentifier("voice.live.source")
         } else if model.showsConnectionRecovery {
             VoiceMessageBox(
                 tone: .caution,
@@ -648,6 +657,7 @@ struct VoiceScreenView: View {
     }
 
     private var plusRows: [VoicePlusRow] {
+        if model.callModel == .live { return livePlusRows }
         var rows: [VoicePlusRow] = []
         rows.append(VoicePlusRow(
             id: "photo", title: voice(.camera), systemImage: "camera", isDisabled: model.visualInputUnavailable
@@ -693,6 +703,38 @@ struct VoiceScreenView: View {
             model.toggleSpeaker()
         })
         return rows
+    }
+
+    /// A Live call has the one source it was started with, declared with the offer: it can be stopped and started again
+    /// in the same call, and nothing else can be added to it. A call without a source says so in one disabled row.
+    /// Photo, switching camera and the speaker belong to the Realtime call's own audio and camera, so they are not here.
+    private var livePlusRows: [VoicePlusRow] {
+        switch model.liveSource {
+        case .camera:
+            let isOn = model.liveShareIsBusy
+            return [VoicePlusRow(
+                id: "video",
+                title: voice(isOn ? .disableVideo : .enableVideo),
+                systemImage: isOn ? "video.slash" : "video",
+                isDisabled: !isOn && !model.liveCanStartShare
+            ) {
+                if isOn { model.stopLiveShare() } else { model.startLiveShare() }
+            }]
+        case .screen:
+            let isOn = model.liveShareIsBusy
+            return [VoicePlusRow(
+                id: "share",
+                title: voice(isOn ? .stopSharing : .shareScreen),
+                systemImage: isOn ? "stop.circle" : "rectangle.on.rectangle",
+                isDisabled: !isOn && !model.liveCanStartShare
+            ) {
+                if isOn { model.stopLiveShare() } else { model.startLiveShare() }
+            }]
+        case nil:
+            return [VoicePlusRow(
+                id: "source", title: LiveVoiceCopy.sourceAtStart, systemImage: "video.slash", isDisabled: true
+            ) {}]
+        }
     }
 
     private var minimizeGesture: some Gesture {

@@ -539,13 +539,6 @@ struct JarvisChatScreen: View {
         model.suspendObservation()
         model.stopLiveStream()
         if isScreenSharing { stopScreenSharing() }
-        nameChatForLiveTrial()
-    }
-
-    /// A Live call is started from Settings, so Chat names who it is as it goes there: only for that destination, and
-    /// nothing for any other, which also replaces whatever an earlier visit named.
-    private func nameChatForLiveTrial() {
-        LiveTrialModel.shared.rememberChatOrigin(navigation.currentDestination == .settings ? model.voiceLaunchOrigin() : nil)
     }
 
     private func syncWarmOpenContext(isActive: Bool? = nil) {

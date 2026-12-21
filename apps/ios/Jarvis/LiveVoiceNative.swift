@@ -6,20 +6,20 @@ import LivePeerNativeAdapter
 import LivePeerPrototype
 
 /// The one file of the app that touches the WebRTC adapter. A Live call takes the microphone and speaker through
-/// WebRTC's own audio unit, so Voice's capture engine must not run beside it: the call is refused while Voice is busy,
-/// and Voice ends a running Live call before it starts (`LiveTrialModel.yieldToVoice`).
+/// WebRTC's own audio unit, so Voice's Realtime capture engine must not run beside it. `VoiceScreenModel` starts only one
+/// of the two for a call, and a Live call is refused while a Realtime call holds the microphone.
 @MainActor
-private final class LiveTrialAudio: LiveAudioHandoff {
+private final class LiveVoiceAudio: LiveAudioHandoff {
     func liveWillTakeAudio() async throws {
-        if VoiceScreenModel.shared.isVoiceBusy { throw LiveTrialError.voiceIsBusy }
+        if VoiceScreenModel.shared.isRealtimeBusy { throw LiveVoiceError.realtimeIsBusy }
     }
 
-    // Voice's engine is never running while a Live call is, so there is nothing to give back.
+    // Voice's Realtime engine is never running while a Live call is, so there is nothing to give back.
     func liveDidReleaseAudio() {}
 }
 
-enum LiveTrialError: Error {
-    case voiceIsBusy
+enum LiveVoiceError: Error {
+    case realtimeIsBusy
 }
 
 /// Carries the screen into the call. The broadcast extension writes a JPEG of the screen into the container it shares
@@ -33,7 +33,7 @@ enum LiveTrialError: Error {
 /// began is never taken, read or ended here. Ending the request always reaches the extension, also before the broadcast
 /// has started and also while the app is suspended.
 @MainActor
-final class LiveTrialScreen {
+final class LiveVoiceScreen {
     nonisolated private static let interval: Duration = .milliseconds(250)
     /// An unchanged screen is sent again this often, so the track never goes quiet while the broadcast is live.
     nonisolated private static let repeatAfter: Duration = .seconds(1)
@@ -49,7 +49,7 @@ final class LiveTrialScreen {
 
     fileprivate let feed = LiveScreenFeed()
     private var pump: Task<Void, Never>?
-    // The request this page made for the broadcast it asked Dan for; nil when none is open.
+    // The request this call made for the broadcast it asked Dan for; nil when none is open.
     private var bridge: VoiceScreenShareBridge?
 
     var occupant: Occupant {
@@ -60,10 +60,10 @@ final class LiveTrialScreen {
         }
     }
 
-    /// Dan's broadcast, the one made for this page's request, is running now.
+    /// Dan's broadcast, the one made for this call's request, is running now.
     var isBroadcasting: Bool { bridge?.isSharing == true }
 
-    /// Dan asked this page to share the screen: a new request is made, before the system's sheet is shown. A request
+    /// Dan asked this call to share the screen: a new request is made, before the system's sheet is shown. A request
     /// left from before is ended first, so an old broadcast never carries on as this one.
     func begin() {
         stop()
@@ -91,8 +91,8 @@ final class LiveTrialScreen {
         }
     }
 
-    /// Stops the frames and ends this page's request, whether its broadcast is running or the system has not started it
-    /// yet. Only this page's own request is ended, never a broadcast another screen began. Safe when nothing runs.
+    /// Stops the frames and ends this call's request, whether its broadcast is running or the system has not started it
+    /// yet. Only this call's own request is ended, never a broadcast another screen began. Safe when nothing runs.
     func stop() {
         pump?.cancel()
         pump = nil
@@ -154,18 +154,18 @@ final class LiveTrialScreen {
 }
 
 @MainActor
-enum LiveTrialNative {
+enum LiveVoiceNative {
     /// `session` is read when a native event arrives, because the media is made before the session that owns it exists.
     /// `captureFailed` hears of a camera or screen that could not start before the session stops that share, so Dan is
     /// told why it ended.
     static func makeMedia(
         session: @escaping @MainActor () -> LivePeerSession?,
-        screen: LiveTrialScreen,
+        screen: LiveVoiceScreen,
         captureFailed: @escaping @MainActor (LiveShareSource) -> Void
     ) -> any LiveMedia {
         LiveNativeMedia(
             configuration: LiveNativeConfiguration(dataChannelLabel: LiveHostInputs.eventChannelLabel),
-            handoff: LiveTrialAudio(),
+            handoff: LiveVoiceAudio(),
             screenFeed: screen.feed,
             onEvent: { event in
                 if case let .captureFailed(source) = event { captureFailed(source) }

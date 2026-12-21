@@ -281,7 +281,6 @@ enum JarvisViewTypeCatalog {
         ("JarvisSettingsHueStrip", { JarvisSettingsHueStrip.Body.self }),
         ("JarvisSettingsInstructionsPage", { JarvisSettingsInstructionsPage.Body.self }),
         ("JarvisSettingsLimitsPage", { JarvisSettingsLimitsPage.Body.self }),
-        ("JarvisSettingsLiveTrialPage", { JarvisSettingsLiveTrialPage.Body.self }),
         ("JarvisSettingsMemoryRows", { JarvisSettingsMemoryRows.Body.self }),
         ("JarvisSettingsModelsPage", { JarvisSettingsModelsPage.Body.self }),
         ("JarvisSettingsNavRow", { JarvisSettingsNavRow.Body.self }),

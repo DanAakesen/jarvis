@@ -1,4 +1,5 @@
 import JarvisCore
+import LivePeerPrototype
 import SwiftUI
 
 /// The Voice screen's floating footer: the control row, with the typed composer (once the relay offers typing) below
@@ -151,7 +152,7 @@ struct VoiceTypedComposer: View {
                 isFocused: isFocused,
                 inputIdentifier: "voice.input",
                 collapsesWhenUnfocused: true,
-                rimState: model.typedInput.isSending ? .thinking : (hasText ? .typing : .idle),
+                rimState: model.typedIsSending ? .thinking : (hasText ? .typing : .idle),
                 isRimAnimated: !fixtureMode,
                 onSubmit: { model.sendTypedMessage() },
                 header: { EmptyView() },
@@ -172,7 +173,7 @@ struct VoiceTypedComposer: View {
                         title: voice(.typedSend),
                         identifier: "voice.send",
                         isDisabled: !model.canSendTyped,
-                        isBusy: model.typedInput.isSending,
+                        isBusy: model.typedIsSending,
                         action: { model.sendTypedMessage() }
                     )
                 },
@@ -183,13 +184,22 @@ struct VoiceTypedComposer: View {
 
     @ViewBuilder
     private var notices: some View {
-        if let notice = model.typedInput.notice {
+        if let notice = model.typedNotice {
             JarvisFailureNotice(
                 title: voice(notice.localizationKey),
                 actionTitle: JarvisChatLocalization.string(.dismiss, language: language),
                 action: { model.dismissTypedNotice() }
             )
             .accessibilityIdentifier("voice.typedNotice")
+            .accessibilityAddTraits(.updatesFrequently)
+        }
+        ForEach(model.liveReplyNotices, id: \.messageID) { notice in
+            JarvisFailureNotice(
+                title: notice.reason == .timeout ? voice(.typedUnanswered) : LiveVoiceCopy.ambiguous,
+                actionTitle: JarvisChatLocalization.string(.dismiss, language: language),
+                action: { model.dismissLiveReplyNotice(messageID: notice.messageID) }
+            )
+            .accessibilityIdentifier("voice.liveReplyNotice")
             .accessibilityAddTraits(.updatesFrequently)
         }
         if model.typedReconnecting {
@@ -266,7 +276,7 @@ private struct VoiceCaptionsButton: View {
             ),
             text: "CC",
             tone: model.isCaptionsEnabled ? .on : .normal,
-            isEnabled: model.controlsLookLive,
+            isEnabled: model.controlsLookLive && model.callModel != .live,
             identifier: "voice.captions"
         ) {
             if !model.isCaptionsEnabled && expandedWindow {

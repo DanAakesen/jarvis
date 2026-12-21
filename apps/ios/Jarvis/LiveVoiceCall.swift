@@ -4,24 +4,35 @@ import LivePeerPrototype
 import Observation
 import UIKit
 
-/// Why a Live call is not running, in the words the page shows. Resolved to copy in `LiveTrialCopy`.
-enum LiveTrialFailure: Equatable {
+/// Why a Live call is not running, in the words Voice shows. Resolved to copy in `LiveVoiceCopy`.
+enum LiveVoiceFailure: Equatable {
     case signInRequired, microphoneOff, voiceRunning, unavailable
     case couldNotStart, couldNotReach, notAvailable
     case stopped, dropped, ended
 }
 
-/// The Settings > Live trial call. Live 1.2 is a separate, explicitly chosen call: nothing here connects until Dan
-/// presses Start, a fall back never starts Voice, and normal Voice is untouched (it ends a running Live call before it
-/// starts, and Live is refused while Voice is busy). The model owns the one `LiveEntryCall`, the host's receipt timer, the
-/// check of held presses against the shared matcher, and the offer of unsent words to Chat.
+/// What Voice says about the source the Live call was started with, when something needs saying.
+struct LiveVoiceSourceNotice: Equatable {
+    let text: String
+    /// A source that is not on and will not start by itself, as against a picture that is not arriving yet.
+    let isProblem: Bool
+}
+
+/// The Live 1.2 call behind the Voice screen, used when this device's Voice setting is Live. It is the same call Voice
+/// always starts: nothing connects until the usual Voice button is pressed, a fall back never starts Realtime, and a
+/// Realtime call is never running beside it. The model owns the one `LiveEntryCall`, the host's receipt timer, the check
+/// of held presses against the shared matcher, and the offer of unsent words to Chat. `VoiceScreenModel` is the Voice
+/// shell around it and reads it through `onChange`.
 ///
 /// `LivePeerSession` is not observable. `revision` moves on every event and after every action; a light poll catches the
 /// changes that arrive with no event (a typed notice, a receipt that settled a press).
 @MainActor
 @Observable
-final class LiveTrialModel {
-    static let shared = LiveTrialModel()
+final class LiveVoiceCall {
+    static let shared = LiveVoiceCall()
+
+    /// Runs after every change Voice should see, so the shell can mirror the call's state. Set once by `VoiceScreenModel`.
+    @ObservationIgnored var onChange: (() -> Void)?
 
     /// Names Dan's signed-in owner to the session. The phone has one owner, and the epoch tells the signed-in sessions apart.
     private static let typedOwner = "signed-in"
@@ -31,15 +42,10 @@ final class LiveTrialModel {
     /// How long an earlier request may take to end its broadcast: its lease (15 s) with a margin.
     private static let endingBroadcastWait: Duration = .seconds(20)
 
-    private(set) var failure: LiveTrialFailure?
+    private(set) var failure: LiveVoiceFailure?
     private(set) var isPreparing = false
     private(set) var movedToChat = false
-    /// Dan's choice, made before Start: nothing (nil), his camera or his screen. The call declares only this source when
-    /// it is offered, and the source is on from the moment the call is ready. The host takes the declaration with the
-    /// offer, so a call started without a source cannot have one added, and a call never shares any other source than the
-    /// one it declared. Kept in memory only: it is off again when Dan leaves the page or the app.
-    private(set) var shareChoice: LiveShareSource?
-    /// Moves each time the system's broadcast sheet is asked for; the page presents it.
+    /// Moves each time the system's broadcast sheet is asked for; Voice presents it.
     private(set) var broadcastPickerToken = 0
     private var revision = 0
 
@@ -54,19 +60,22 @@ final class LiveTrialModel {
     @ObservationIgnored private var receiptMessageID: String?
     @ObservationIgnored private var matchTask: Task<Void, Never>?
     @ObservationIgnored private var fingerprint = ""
+    @ObservationIgnored private var endReported = false
     @ObservationIgnored private var chatOrigin: VoiceHeldPress.LaunchOrigin?
     @ObservationIgnored private var videoState = LiveVideoState()
     // What the camera's statistics last said (counts and the track's state), shown beside its status.
     @ObservationIgnored private var cameraReading: LiveVideoFlowSample?
-    // The source this call was started with: the only one it may share. It is the choice as it was at Start.
+    // The source Dan started this call with (Chat's Video), nil for none: the only one it may share. The call declares it
+    // with the offer, and the host takes the declaration with the offer, so a call started without a source cannot have one
+    // added, and a call never shares any other source. Every call asks for its source again; it is never carried over.
     @ObservationIgnored private var callShare: LiveShareSource?
     // `videoSerial` names the camera or screen request still current; a stop or the end of the call voids it.
     @ObservationIgnored private var videoSerial = 0
     @ObservationIgnored private var videoTask: Task<Void, Never>?
     // The screen hand-off lives as long as the model: the media is made again for every call, the feed it takes is the same.
-    @ObservationIgnored private let screen = LiveTrialScreen()
+    @ObservationIgnored private let screen = LiveVoiceScreen()
 
-    // MARK: What the page reads
+    // MARK: What Voice reads
 
     var phase: LivePhase {
         _ = revision
@@ -76,13 +85,12 @@ final class LiveTrialModel {
     var isRunning: Bool { phase == .connecting || phase == .live || phase == .degraded }
     var isLive: Bool { phase == .live || phase == .degraded }
     /// A call that was started here has ended. This is Jarvis's own record: only the provider's receipt confirms it closed.
-    var hasEnded: Bool { phase == .ended || phase == .fellBack }
+    /// The end is counted when the engine reports it, so the finished call a restart still holds is never taken for the new one.
+    var hasEnded: Bool { endReported && (phase == .ended || phase == .fellBack) }
     var isConnecting: Bool { isPreparing || phase == .connecting }
 
-    var canStart: Bool { !isPreparing && !isRunning && !voiceIsBusy }
-
-    /// Live and Voice never share the microphone; Start waits until the Voice call has ended.
-    var voiceIsBusy: Bool { VoiceScreenModel.shared.isVoiceBusy }
+    /// A call can start when none is starting or running and no Realtime call holds the microphone.
+    var canStart: Bool { !isPreparing && !isRunning && !VoiceScreenModel.shared.isRealtimeBusy }
 
     var isMuted: Bool {
         _ = revision
@@ -127,7 +135,7 @@ final class LiveTrialModel {
         return isLive && call?.session.videoNegotiated == true
     }
 
-    /// The source this call was started with, while a call is starting or running: the one the page shows the status of.
+    /// The source this call was started with, while a call is starting or running: the one Voice shows the status of.
     var callSource: LiveShareSource? { isPreparing || isRunning ? callShare : nil }
 
     /// What that source is doing.
@@ -152,6 +160,31 @@ final class LiveTrialModel {
         return cameraReading
     }
 
+    /// What Voice says about the call's source: the sheet to answer, the camera's counts while its picture is awaited,
+    /// a camera that sends no picture (with the counts that show where it stops) or a source that is not on, and why. Nil
+    /// while the source is off or on, so a working call says nothing.
+    var sourceNotice: LiveVoiceSourceNotice? {
+        guard let source = callSource else { return nil }
+        switch shareStatus {
+        case .noPicture(let fault):
+            let facts = source == .camera ? cameraFacts.map(LiveVoiceCopy.cameraFacts) : nil
+            return LiveVoiceSourceNotice(
+                text: [LiveVoiceCopy.noPicture(fault), facts].compactMap { $0 }.joined(separator: "\n"), isProblem: false
+            )
+        case .problem(let problem):
+            let text = problem == .endedByHost && shareWithdrawn
+                ? LiveVoiceCopy.withdrawn(source) : LiveVoiceCopy.problem(problem, source)
+            return LiveVoiceSourceNotice(text: text, isProblem: true)
+        case .preparing where source == .screen:
+            return LiveVoiceSourceNotice(text: LiveVoiceCopy.screenSheet, isProblem: false)
+        case .starting where source == .camera:
+            // While the picture is awaited, the counts show where it stops if it does not arrive.
+            return cameraFacts.map { LiveVoiceSourceNotice(text: LiveVoiceCopy.cameraFacts($0), isProblem: false) }
+        case .off, .preparing, .starting, .on:
+            return nil
+        }
+    }
+
     /// Dan stopped the source, or it stopped by itself, and the call still has it to give back.
     var canStartShare: Bool {
         guard let source = callSource, hasVideo, call?.session.declaredShare == source else { return false }
@@ -159,11 +192,6 @@ final class LiveTrialModel {
     }
 
     // MARK: Dan's actions
-
-    func setShareChoice(_ source: LiveShareSource?) {
-        guard !isPreparing, !isRunning else { return }
-        shareChoice = source
-    }
 
     /// Starts the call's source again in the same call, only because Dan asked. Never another source.
     func startShare() {
@@ -195,16 +223,22 @@ final class LiveTrialModel {
         UIApplication.shared.open(url)
     }
 
-    func start() {
+    /// Starts the call, from the usual Voice button. `source` is the one source Dan asked for before it began (Chat's
+    /// Video), or nil for audio only. `origin` names the Chat he started from, so what he typed and any press that stayed
+    /// uncertain can be found again in that conversation; nil when he did not start from a Chat.
+    func start(origin: VoiceHeldPress.LaunchOrigin?, sharing source: LiveShareSource?) {
         guard canStart else { return }
         failure = nil
         movedToChat = false
-        callShare = shareChoice
+        endReported = false
+        callShare = source
+        chatOrigin = origin
         isPreparing = true
         attempt += 1
         let mine = attempt
         startTask?.cancel()
         startTask = Task { [weak self] in await self?.prepare(attempt: mine) }
+        changed()
     }
 
     /// End a running call, or cancel one that is still preparing.
@@ -257,15 +291,13 @@ final class LiveTrialModel {
         refresh(force: true)
     }
 
-    /// Dan left the page or the app. A call nobody can see or end is never left running, and what he typed goes to Chat.
+    /// Ends the call, or cancels a start that is still preparing. What was typed and not sent goes to Chat with the call.
     func leave() {
         attempt += 1
         startTask?.cancel()
         startTask = nil
         isPreparing = false
         endVideo()
-        // Dan chooses a source again for every visit: what the camera or the screen showed is never carried to the next one.
-        shareChoice = nil
         callShare = nil
         // The call's own events still count while it ends: they carry the handoff to Chat.
         if let call {
@@ -279,21 +311,7 @@ final class LiveTrialModel {
         failure = nil
         movedToChat = false
         fingerprint = ""
-        revision += 1
-    }
-
-    /// The Chat Dan left to open Settings, named by that Chat as it went. A call started from here begins from it, so what
-    /// he typed and any press that stayed uncertain can be found again in that conversation. Nil when he reached Settings
-    /// from anywhere else: nothing is ever taken from the Chat that happens to be open when the call ends.
-    func rememberChatOrigin(_ origin: VoiceHeldPress.LaunchOrigin?) {
-        chatOrigin = origin
-    }
-
-    /// Voice is about to start: the two never share the microphone, so a Live call that is starting or running ends first.
-    /// Nothing happens while Live is idle.
-    func yieldToVoice() {
-        guard isPreparing || isRunning else { return }
-        leave()
+        changed()
     }
 
     // MARK: Starting
@@ -332,9 +350,10 @@ final class LiveTrialModel {
                 }
             }
             let baseURL = try JarvisComposition.apiBaseURL()
-            guard !VoiceScreenModel.shared.isVoiceBusy else { return finishPreparing(.voiceRunning, attempt: mine) }
+            guard !VoiceScreenModel.shared.isRealtimeBusy else { return finishPreparing(.voiceRunning, attempt: mine) }
             begin(baseURL: baseURL, epoch: epoch, declaring: declared)
             isPreparing = false
+            changed()
         } catch let error as JarvisClientError {
             if case .signInRequired = error {
                 finishPreparing(.signInRequired, attempt: mine)
@@ -346,20 +365,22 @@ final class LiveTrialModel {
         }
     }
 
-    private func finishPreparing(_ reason: LiveTrialFailure, attempt mine: Int) {
+    private func finishPreparing(_ reason: LiveVoiceFailure, attempt mine: Int) {
         guard attempt == mine else { return }
         isPreparing = false
         failure = reason
         endVideo()
+        changed()
     }
 
-    /// A call that ended or fell back keeps its own session (and the presses it could not settle) for the next Start while
+    /// A call that ended or fell back keeps its own session (and the presses it could not settle) for the next start while
     /// the signed-in session is the same one; anything else starts a new call. `share` is the one source the offer names,
     /// or nil for a call that shares nothing.
     private func begin(baseURL: URL, epoch: Int, declaring share: LiveShareSource?) {
         if let existing = call, self.epoch == epoch, !isRunning {
             existing.session.stageLaunchOrigin(chatOrigin)
             existing.start(offerVideo: share != nil, declaring: share)
+            startPolling(serial: serial)
             refresh(force: true)
             return
         }
@@ -376,7 +397,7 @@ final class LiveTrialModel {
             token: { try await Self.sessionToken() },
             transport: { LiveURLSessionTransport() },
             makeMedia: { [weak self] in
-                LiveTrialNative.makeMedia(
+                LiveVoiceNative.makeMedia(
                     session: {
                         guard let self, self.serial == mine else { return nil }
                         return self.call?.session
@@ -412,9 +433,11 @@ final class LiveTrialModel {
         changeVideo { $0.apply(event) }
         switch event {
         case .fellBack(let code):
+            endReported = true
             endVideo()
             failure = Self.failure(fellBack: code)
         case .ended(let end, let offer):
+            endReported = true
             endVideo()
             failure = Self.failure(ended: end)
             if let offer { deliver(offer) } else if end.reconnectable { matchHolds() }
@@ -429,7 +452,7 @@ final class LiveTrialModel {
         refresh(force: true)
     }
 
-    private static func failure(fellBack code: LiveCode) -> LiveTrialFailure? {
+    private static func failure(fellBack code: LiveCode) -> LiveVoiceFailure? {
         switch code {
         case .hangup: nil
         case .localFailure: .couldNotStart
@@ -438,7 +461,7 @@ final class LiveTrialModel {
         }
     }
 
-    private static func failure(ended end: LiveEnd) -> LiveTrialFailure? {
+    private static func failure(ended end: LiveEnd) -> LiveVoiceFailure? {
         switch end.reason {
         case .hangup: nil
         case .revoked, "replaced": .stopped
@@ -461,13 +484,13 @@ final class LiveTrialModel {
 
     // MARK: Camera and screen
 
-    /// Moves the video state and tells the page only when it changed, so the light poll never redraws for nothing.
+    /// Moves the video state and tells Voice only when it changed, so the light poll never redraws for nothing.
     private func changeVideo(_ change: (inout LiveVideoState) -> Void) {
         var next = videoState
         change(&next)
         guard next != videoState else { return }
         videoState = next
-        revision += 1
+        changed()
     }
 
     /// The phone gets ready for the source, before the host is asked. The camera needs permission. The screen needs the
@@ -485,7 +508,7 @@ final class LiveTrialModel {
                 changeVideo { $0.blocked(.screen, .unavailable) }
                 return false
             }
-            // An earlier request of this page is still ending its broadcast (a second or two at most, up to its lease
+            // An earlier request is still ending its broadcast (a second or two at most, up to its lease
             // when the app was killed): the system's sheet would offer to stop it instead of starting a new one.
             let deadline = ContinuousClock.now + Self.endingBroadcastWait
             while screen.occupant == .endingLive, ContinuousClock.now < deadline {
@@ -540,7 +563,7 @@ final class LiveTrialModel {
         refresh(force: true)
     }
 
-    /// Nothing from the camera or the screen outlives the call, the page or the app.
+    /// Nothing from the camera or the screen outlives the call.
     private func endVideo() {
         videoSerial += 1
         videoTask?.cancel()
@@ -563,12 +586,17 @@ final class LiveTrialModel {
                 }
                 self.refresh()
                 self.checkCameraFlow(self.call?.session)
+                // An ended call has nothing left to watch; the next start watches again.
+                if self.hasEnded {
+                    self.pollTask = nil
+                    return
+                }
             }
         }
     }
 
     /// Asks the session for a fresh reading of the camera's picture while the camera is shared. The session reads at most
-    /// once a second and never twice at once, so the poll can call this on every tick. The verdict reaches the page through
+    /// once a second and never twice at once, so the poll can call this on every tick. The verdict reaches Voice through
     /// the next `refresh`, which this ends with.
     private func checkCameraFlow(_ session: LivePeerSession?) {
         guard let session, session.activeShare == .camera else { return }
@@ -592,10 +620,10 @@ final class LiveTrialModel {
 
     private func refresh(force: Bool = false) {
         guard let session = call?.session else {
-            if force { revision += 1 }
+            if force { changed() }
             return
         }
-        // A share the page does not show as starting or on is never left running: one that began at ready after Dan
+        // A share Voice does not show as starting or on is never left running: one that began at ready after Dan
         // stopped it, or after its broadcast ended, is ended at once.
         if session.phase == .live || session.phase == .degraded,
            let active = session.activeShare, !videoState.status(active).isBusy {
@@ -615,13 +643,20 @@ final class LiveTrialModel {
         let reading = session.activeShare == .camera ? session.cameraReading : nil
         if reading != cameraReading {
             cameraReading = reading
-            revision += 1
+            changed()
         }
         if force || current != fingerprint {
             fingerprint = current
-            revision += 1
+            changed()
         }
         watchReceipt(session)
+    }
+
+    /// Tells Voice. The model is not observable through the session, so the revision moves with every change and the
+    /// shell mirrors what it shows.
+    private func changed() {
+        revision += 1
+        onChange?()
     }
 
     /// The host owns the one receipt timer: it belongs to the press the session is waiting on, and stops when that is
