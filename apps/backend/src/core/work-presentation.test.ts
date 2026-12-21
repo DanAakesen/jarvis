@@ -1,7 +1,7 @@
 import type { FastifyRequest } from 'fastify';
 import { describe, expect, it, vi } from 'vitest';
 import type { WorkspaceCommand } from '@jarvis/contracts';
-import { startWorkPresentation } from './work-presentation.js';
+import { googlePresentation, startWorkPresentation } from './work-presentation.js';
 import { calendarPhoneRefusedNote, calendarPhoneShownNote, calendarPhoneUncertainNote } from './native-results.js';
 import { phoneTurn } from './phone-origin.js';
 import { markWindowsScopeUnbound, windowsTurn } from './windows-origin.js';
@@ -53,6 +53,38 @@ describe('work presentation in phone Voice', () => {
     });
     expect(await shown('calendar_create_event', { status: 'completed', summary: 'Dentist added on Monday at 09:00.' })).toMatchObject({
       renderer: 'status', data: { label: 'Done.', value: 'Dentist added on Monday at 09:00.', state: 'ok' },
+    });
+  });
+});
+
+describe('visible evidence of a calendar read some calendar could not answer', () => {
+  const unreadable = 'Some calendars could not be read, so events may be missing.';
+  const dentist = { subject: 'Dentist', start: '2026-12-14T08:00:00Z', end: '2026-12-14T09:00:00Z' };
+
+  it('is never a clear status or a complete list, empty or populated, and a complete read still is', async () => {
+    const read = (value: Record<string, unknown>, tool = 'calendar_list_events') => googlePresentation(tool, { timeZone: 'Europe/Copenhagen', ...value });
+
+    // The same empty read is "no events" only when every calendar answered.
+    expect(read({ events: [] })).toMatchObject({ status: { label: 'No events in this period.', state: 'ok' } });
+    const emptyPartial = read({ events: [], truncated: false, partial: true });
+    expect(emptyPartial).toMatchObject({ status: { state: 'warning' }, incomplete: unreadable });
+    expect(JSON.stringify(emptyPartial)).not.toContain('No events in this period');
+
+    // A populated read keeps its events and ends with the reason, which is also the partial source reason.
+    expect(read({ events: [dentist] })).toMatchObject({ items: [{ title: 'Dentist' }] });
+    const populated = read({ events: [dentist], truncated: false, partial: true });
+    expect(populated).toMatchObject({ items: [{ title: 'Dentist' }, { title: unreadable }], incomplete: unreadable });
+
+    // The next event: none found is "cannot tell", and a found one may not be the earliest.
+    expect(read({ event: null, truncated: false }, 'calendar_next_event')).toMatchObject({ status: { state: 'ok' } });
+    expect(read({ event: null, truncated: false, partial: true }, 'calendar_next_event'))
+      .toMatchObject({ status: { state: 'warning' }, incomplete: unreadable });
+    expect(read({ event: dentist, truncated: false, partial: true }, 'calendar_next_event'))
+      .toMatchObject({ items: [{ title: 'Dentist' }, { title: unreadable }], incomplete: unreadable });
+
+    // The window the live path opens carries the same partial source.
+    expect(await shown('calendar_find_free_slots', { durationMinutes: 30, slots: [], partial: true })).toMatchObject({
+      renderer: 'status', source: { status: 'partial' }, data: { state: 'warning' },
     });
   });
 });

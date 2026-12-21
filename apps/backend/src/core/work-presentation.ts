@@ -6,7 +6,7 @@ import {
 import { knowledgeGraphView } from '../vault/index.js';
 import { archiveVoiceWindow } from './chat-blocks.js';
 import {
-  calendarPhoneRefusedNote, calendarPhoneShownNote, calendarPhoneUncertainNote, extractCalendarResultTitles,
+  calendarPhoneRefusedNote, calendarPhoneShownNote, calendarPhoneUncertainNote, extractCalendarResultTitles, scheduleGapReason,
   type VoiceCalendarArchiveInput,
 } from './native-results.js';
 import { readSettings } from './settings.js';
@@ -51,12 +51,12 @@ function escape(value: string): string {
 }
 
 /**
- * Static, value-free notes for a Google result the tool reports as incomplete (truncated) or that the presenter cuts
- * to fit. They go inside the view and, as the source reason, into a partial source, so an incomplete answer is never
- * shown as the whole truth. They never repeat anything from the result.
+ * Static, value-free notes for a Google result the tool reports as incomplete (truncated or partial) or that the presenter
+ * cuts to fit. They go inside the view and, as the source reason, into a partial source, so an incomplete answer is never
+ * shown as the whole truth. They never repeat anything from the result. A calendar gap is worded by `scheduleGapReason`,
+ * the same words the staged schedule carries.
  */
 const incompleteNotes = {
-  moreEvents: 'More events exist than are shown.',
   noEvents: 'No events were found in the part of the calendar that was searched.',
   noNextEvent: 'No upcoming event found in the part of your calendar that was searched.',
   uncertainSlots: 'Calendar results were incomplete, so some of these slots may not be free.',
@@ -74,9 +74,9 @@ type GoogleStatus = { label: string; value?: string; state: 'ok' | 'warning' | '
 
 /**
  * An agenda for calendar_list_events / calendar_next_event results, one list item per event (subject, then its day, time and
- * place), or undefined for any other shape. A result the tool reports as truncated, or one with more events than the list holds,
- * ends with a plain note item and is marked incomplete; an empty result is a status, and never claims nothing exists when the
- * search was incomplete.
+ * place), or undefined for any other shape. A result the tool reports as truncated or partial (some calendar could not be
+ * read), or one with more events than the list holds, ends with a plain note item and is marked incomplete; an empty result is
+ * a status, and never claims nothing exists when the search was incomplete.
  */
 type CalendarAgendaResult =
   | { items: GeneratedViewListItem[]; incomplete?: string; displayedEvents: number; sourceEventCount: number; completeAlignment: boolean }
@@ -111,17 +111,19 @@ function calendarAgenda(value: Record<string, unknown>): CalendarAgendaResult | 
     }
     const sourceEventCount = value.events.length;
     const completeAlignment = items.length === sourceEventCount;
-    const incomplete = value.truncated === true || items.length > googleRowLimit;
+    const unreadable = value.partial === true;
+    const cutOff = value.truncated === true || items.length > googleRowLimit;
+    const reason = scheduleGapReason({ unreadable, cutOff });
     if (!items.length) {
-      return incomplete
-        ? { status: { label: incompleteNotes.noEvents, state: 'warning' }, incomplete: incompleteNotes.noEvents, displayedEvents: 0, sourceEventCount, completeAlignment }
+      return unreadable || cutOff
+        ? { status: { label: incompleteNotes.noEvents, state: 'warning' }, incomplete: unreadable ? reason : incompleteNotes.noEvents, displayedEvents: 0, sourceEventCount, completeAlignment }
         : { status: { label: 'No events in this period.', state: 'ok' }, displayedEvents: 0, sourceEventCount, completeAlignment };
     }
-    if (!incomplete) return { items, displayedEvents: items.length, sourceEventCount, completeAlignment };
+    if (!unreadable && !cutOff) return { items, displayedEvents: items.length, sourceEventCount, completeAlignment };
     const shownItems = items.slice(0, googleRowLimit - 1);
     return {
-      items: [...shownItems, { title: incompleteNotes.moreEvents }],
-      incomplete: incompleteNotes.moreEvents,
+      items: [...shownItems, { title: reason }],
+      incomplete: reason,
       displayedEvents: shownItems.length,
       sourceEventCount,
       completeAlignment,
@@ -174,7 +176,7 @@ function mailList(
  * bodies and confirmation codes never go on screen; mail rows show only subject, sender and date. A result the tool
  * reports as truncated, or that does not fit, carries a static note and an `incomplete` text for the partial source.
  */
-function googlePresentation(tool: string, value: Record<string, unknown>): GooglePresentation | undefined {
+export function googlePresentation(tool: string, value: Record<string, unknown>): GooglePresentation | undefined {
   const title = tool.startsWith('mail_') ? 'Mail' : 'Calendar';
   const status = value.status;
   if (status === 'awaiting_confirmation') {
@@ -185,6 +187,7 @@ function googlePresentation(tool: string, value: Record<string, unknown>): Googl
     return { title, status: { label: outcomeLabels[status]!, value: safeText(value.summary, 500), state: status === 'partial' ? 'warning' : 'ok' } };
   }
   const truncated = value.truncated === true;
+  const partial = value.partial === true;
   const agenda = calendarAgenda(value);
   if (agenda !== undefined) {
     const meta = {
@@ -198,10 +201,11 @@ function googlePresentation(tool: string, value: Record<string, unknown>): Googl
   }
   if (tool === 'calendar_next_event' && 'event' in value) {
     if (value.event === null) {
-      return truncated ? { title, status: { label: incompleteNotes.noNextEvent, state: 'warning' }, incomplete: incompleteNotes.noNextEvent }
+      return truncated || partial
+        ? { title, status: { label: incompleteNotes.noNextEvent, state: 'warning' }, incomplete: partial ? scheduleGapReason({ unreadable: true, cutOff: truncated }) : incompleteNotes.noNextEvent }
         : { title, status: { label: 'No upcoming event in the next 60 days.', state: 'ok' } };
     }
-    const next = calendarAgenda({ timeZone: value.timeZone, events: [value.event], truncated: value.truncated });
+    const next = calendarAgenda({ timeZone: value.timeZone, events: [value.event], truncated: value.truncated, partial: value.partial });
     if (next === undefined) return undefined;
     const meta = {
       displayedEvents: next.displayedEvents,
@@ -235,12 +239,13 @@ function googlePresentation(tool: string, value: Record<string, unknown>): Googl
       return from && to ? [{ title: `${from} to ${to}` }] : [];
     });
     const cut = value.slots.length > googleRowLimit;
+    const uncertain = truncated || partial;
     if (!items.length) {
-      return truncated || cut ? { title: 'Free time', status: { label: incompleteNotes.noSlots, state: 'warning' }, incomplete: incompleteNotes.noSlots }
+      return uncertain || cut ? { title: 'Free time', status: { label: incompleteNotes.noSlots, state: 'warning' }, incomplete: incompleteNotes.noSlots }
         : { title: 'Free time', status: { label: `No free ${length}slots found in that period.`, state: 'ok' } };
     }
     // Free time is computed from the events the tool read, so an incomplete event list can show busy time as free.
-    const note = [...(truncated ? [incompleteNotes.uncertainSlots] : []), ...(cut ? [incompleteNotes.moreSlots] : [])].join(' ');
+    const note = [...(uncertain ? [incompleteNotes.uncertainSlots] : []), ...(cut ? [incompleteNotes.moreSlots] : [])].join(' ');
     const title = length ? `Free ${length}slots` : 'Free time';
     return note
       ? { title, items: [...items.slice(0, googleRowLimit - 1), { title: note.slice(0, 200) }], incomplete: note }
@@ -510,7 +515,7 @@ function beginWorkPresentation(tool: string, rawInput: unknown, request: Fastify
     const updatedAt = new Date().toISOString();
     const source: GeneratedViewSource = data.complete
       ? { id: 'now', status: 'complete', updatedAt }
-      : { id: 'now', status: 'partial', updatedAt, reason: nativeCalendar.incompleteReason ?? incompleteNotes.moreEvents };
+      : { id: 'now', status: 'partial', updatedAt, reason: nativeCalendar.incompleteReason ?? scheduleGapReason({}) };
     // The origin also scopes the open-or-update check to that app's own snapshot and routes both commands to its connection.
     windowsTurn.run(windowsRequester, () => showView(viewId, {
       version: 1, title: nativeCalendar.fallbackView.title, renderer: 'calendar-schedule', source, data,
