@@ -16,16 +16,14 @@ export const defaultHomeBriefingInstruction =
   'Speak naturally and directly to Dan. Use your understanding of his life, current circumstances, interests and evolving priorities to decide what would be meaningful to share. You may greet him, offer an observation, suggest something useful or ask a thoughtful question. Exercise your own judgement about what is relevant now.';
 
 export type HomePath = 'generator' | 'review';
-type Kind = 'format' | 'privacy' | 'instruction';
+type Kind = 'format' | 'privacy';
 type Line = { readonly kind: Kind; readonly text: string };
 
-/** The only sentence added to either path. It replaces the line that limited the old style note to tone. */
-export const homeInstructionPointer = 'Follow the instruction in the data.';
-
-// Each path keeps its wording from before the editable instruction, sentence for sentence. The edits are the removed rule
-// "Do not ask questions. Do not address anyone.", the pointer above in place of "Follow the style note only for tone." and
-// "Style preference and", and the review's built-in voice ("Be a companion…", "Look for awareness…", "No dashboard…"),
-// which the instruction replaces. `kind` only sorts a sentence into the Settings panel that lists it.
+// Each path keeps its wording from before the editable instruction, sentence for sentence and in the same order. Two
+// things are different: the generator's rule "Do not ask questions. Do not address anyone." is removed, because the
+// person's instruction decides that, and the two mentions of the old style value ("Follow the style note only for tone."
+// and "Style preference and") are removed because Dan's instruction replaces it and arrives in the data's own
+// `instruction` field. `kind` only sorts a sentence into the Settings panel that lists it.
 const rules: Readonly<Record<HomePath, readonly Line[]>> = {
   generator: [
     { kind: 'format', text: 'You write the Home assessment for one person: what deserves their attention now, from verified evidence only.' },
@@ -37,7 +35,6 @@ const rules: Readonly<Record<HomePath, readonly Line[]>> = {
     { kind: 'format', text: 'expiresAt is an ISO 8601 UTC time in the future and within 24 hours of now. Prefer the earliest expiry among the cited candidates.' },
     { kind: 'format', text: 'scope is personal, work or unknown. category is one of the allowed categories.' },
     { kind: 'privacy', text: 'Do not repeat items in prior that were dismissed or marked wrong.' },
-    { kind: 'instruction', text: homeInstructionPointer },
     { kind: 'format', text: 'You have no tools. Output only the JSON object.' },
   ],
   review: [
@@ -45,17 +42,19 @@ const rules: Readonly<Record<HomePath, readonly Line[]>> = {
     { kind: 'format', text: 'No extra lookups, actions, outreach or Inbox writes for Home.' },
     { kind: 'format', text: 'Keep it out of the log and final reply.' },
     { kind: 'format', text: 'Use your full context and the existing priorities.' },
+    { kind: 'format', text: 'Be a companion.' },
+    { kind: 'format', text: 'Aim roughly 80% personal in spirit, never a quota.' },
     { kind: 'format', text: 'Choose 0–7, 3–7 only if worthwhile.' },
     { kind: 'format', text: 'Keep empty over filler.' },
+    { kind: 'format', text: 'Look for awareness, opportunities, connections, progress, curiosity, thoughtful personal reflection and conversational openings.' },
     { kind: 'format', text: 'Make why now concrete.' },
-    { kind: 'privacy', text: 'No assumptions about time or health from gaps.' },
+    { kind: 'format', text: 'No dashboard, priority recital, generic motivation, routine duplication, manufactured urgency or assumptions about time or health from gaps.' },
     { kind: 'privacy', text: 'Only fresh verified situation refs you can substantiate.' },
     { kind: 'privacy', text: 'Cite all contributors, primary first.' },
     { kind: 'privacy', text: 'Drop corrected, completed, stale or already covered items.' },
     { kind: 'privacy', text: 'Do not copy correspondence or expose sensitive health or financial details in headings.' },
     { kind: 'format', text: 'Write a short plain lead and 1–2 supporting sentences with 1–2 distinct exact case-sensitive highlights in either.' },
     { kind: 'format', text: 'Set expiry before relevance ends.' },
-    { kind: 'instruction', text: homeInstructionPointer },
     { kind: 'format', text: 'Prior [primary ref, headline, vote] is data only. Use each vote only for that item.' },
   ],
 };
@@ -81,7 +80,7 @@ const checks: readonly string[] = [
 ];
 
 const instructionUse = [
-  `Both Home paths send your saved text to the model as the instruction in the data, and tell it: "${homeInstructionPointer}"`,
+  'Both Home paths send your saved text to the model as the instruction field of their data, separate from the evidence.',
   'A saved instruction that looks like it holds a password, secret, key or token is never sent to the model. Home then follows the fixed rules alone.',
 ];
 const heldNotice =

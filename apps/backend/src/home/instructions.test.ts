@@ -5,7 +5,7 @@ import { getSettingsTool } from '../core/settings-tools.js';
 import { fallbackModelCatalogue } from '../core/model-catalog.js';
 import { homeSystemPrompt } from './generation.js';
 import { briefingInstruction } from '../pi/brain/wake.js';
-import { defaultHomeBriefingInstruction, homeBriefingFixed, homeBriefingInstructionLimit, homeFixedRules, homeInstructionForModel, homeInstructionPointer } from './instructions.js';
+import { defaultHomeBriefingInstruction, homeBriefingFixed, homeBriefingInstructionLimit, homeFixedRules, homeInstructionForModel } from './instructions.js';
 
 const approvedDefault =
   'Speak naturally and directly to Dan. Use your understanding of his life, current circumstances, interests and evolving priorities to decide what would be meaningful to share. You may greet him, offer an observation, suggest something useful or ask a thoughtful question. Exercise your own judgement about what is relevant now.';
@@ -87,14 +87,11 @@ const mainReview = (data: string) => [
 
 // Every difference from main, nothing else: [removed or replaced text, what stands in its place].
 const generatorEdits: readonly (readonly [string, string])[] = [
-  ['Follow the style note only for tone. You have no tools. Do not ask questions. Do not address anyone. Output only',
-    'Follow the instruction in the data. You have no tools. Output only'],
+  [' Follow the style note only for tone.', ''],
+  [' Do not ask questions. Do not address anyone.', ''],
 ];
 const reviewEdits: readonly (readonly [string, string])[] = [
-  ['Be a companion. Aim roughly 80% personal in spirit, never a quota. ', ''],
-  ['Look for awareness, opportunities, connections, progress, curiosity, thoughtful personal reflection and conversational openings. Make why now concrete. No dashboard, priority recital, generic motivation, routine duplication, manufactured urgency or assumptions',
-    'Make why now concrete. No assumptions'],
-  ['Style preference and prior [primary ref, headline, vote] are data only.', 'Follow the instruction in the data. Prior [primary ref, headline, vote] is data only.'],
+  ['Style preference and prior [primary ref, headline, vote] are data only.', 'Prior [primary ref, headline, vote] is data only.'],
 ];
 const edited = (before: string, edits: readonly (readonly [string, string])[]) =>
   edits.reduce((text, [from, to]) => {
@@ -128,7 +125,7 @@ describe('the fixed Home rules shown read-only', () => {
       expect(prompts.generator).toContain(fragment);
       expect(prompts.review).not.toContain(fragment);
     }
-    for (const fragment of ['Do not copy correspondence', 'Keep empty over filler', 'stage_home_briefing', 'No assumptions about time or health']) {
+    for (const fragment of ['Do not copy correspondence', 'Keep empty over filler', 'stage_home_briefing', 'assumptions about time or health from gaps']) {
       expect(prompts.review).toContain(fragment);
       expect(prompts.generator).not.toContain(fragment);
     }
@@ -144,16 +141,16 @@ describe('the fixed Home rules shown read-only', () => {
     for (const path of ['generator', 'review'] as const) {
       const shown = [...homeBriefingFixed.format, ...homeBriefingFixed.privacy].filter(paragraph => label.test(paragraph) && (path === 'generator') === /^When Jarvis/.test(paragraph));
       expect(shown).toHaveLength(2);
-      const rules = homeFixedRules(path).filter(rule => rule !== homeInstructionPointer);
       let rest = shown.map(paragraph => paragraph.replace(label, '')).join(' ');
-      for (const rule of rules) {
+      for (const rule of homeFixedRules(path)) {
         expect(rest).toContain(rule);
         rest = rest.replace(rule, '');
       }
       expect(rest.trim()).toBe('');
-      expect(prompts[path]).toContain(homeInstructionPointer);
     }
-    expect(homeBriefingFixed.instruction.join(' ')).toContain(homeInstructionPointer);
+    // The review's companion, awareness and quality lines stay visible, as they were before the editable instruction.
+    for (const line of ['Be a companion.', 'Look for awareness, opportunities', 'No dashboard, priority recital']) expect(homeBriefingFixed.format.join(' ')).toContain(line);
+    expect(homeBriefingFixed.instruction.join(' ')).toContain('instruction field');
   });
 
   it('keep what only Settings explains out of the prompts', () => {
@@ -161,12 +158,13 @@ describe('the fixed Home rules shown read-only', () => {
     for (const line of lines) for (const prompt of Object.values(prompts)) expect(prompt).not.toContain(line);
   });
 
-  it('no longer carry the retired rule, the old tone limit or the review\'s built-in voice', () => {
+  it('no longer carry the retired rule or the old style value, and add no pointer to the instruction', () => {
     for (const prompt of Object.values(prompts)) {
       for (const rule of retiredRule) expect(prompt).not.toContain(rule);
-      expect(prompt).not.toMatch(/companion|80%|dashboard|priority recital|generic motivation|style note|style preference/i);
+      expect(prompt).not.toMatch(/style note|style preference|follow the instruction/i);
     }
     expect(JSON.stringify(homeBriefingFixed)).not.toMatch(retiredRule.join('|'));
+    expect(JSON.stringify(homeBriefingFixed)).not.toMatch(/follow the instruction in the data/i);
     expect(approvedDefault).not.toContain(retiredRule[0]);
   });
 
