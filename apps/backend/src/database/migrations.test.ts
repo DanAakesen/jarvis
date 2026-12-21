@@ -129,9 +129,10 @@ describe('committed SQL manifest', () => {
 
   it('refuses to roll back draft handoff runs, the evidence that lets a Send leave every stopped passage and refuse the stale composites', async () => {
     const { sql } = await readDownMigration('0157_conversation_draft_handoff_run.sql');
-    expect(sql).toMatch(/IF EXISTS \(SELECT 1 FROM dbo\.conversation_drafts WHERE handoff_run_revision IS NOT NULL\)\s+THROW 51157/u);
-    expect(sql.indexOf('THROW')).toBeLessThan(sql.indexOf('DROP COLUMN'));
-    expect(sql).toContain('DROP COLUMN handoff_run_revision, handoff_run_base, handoff_run_start, handoff_run_digest;');
+    expect(sql).toMatch(/IF EXISTS \(SELECT 1 FROM dbo\.conversation_drafts WHERE handoff_run IS NOT NULL\)\s+THROW 51157/u);
+    expect(sql.indexOf('THROW')).toBeLessThan(sql.indexOf('DROP CONSTRAINT'));
+    expect(sql.indexOf('DROP CONSTRAINT CK_conversation_drafts_handoff_run;')).toBeLessThan(sql.indexOf('DROP COLUMN'));
+    expect(sql).toContain('DROP COLUMN handoff_run;');
     expect(sql).not.toMatch(/\b(DELETE|TRUNCATE|UPDATE)\b/iu);
   });
 
