@@ -7,7 +7,7 @@ import type { ConversationAgent } from '../core/chat-agent.js';
 import { createConversationModule } from '../core/conversation.js';
 import { submissionPayloadHash } from '../core/conversation-submissions.js';
 import { ConversationSubmissionReceivedError } from '../core/conversation-store.js';
-import { readVoicePress, saveTypedAnswer, saveVoicePress, voicePressContext, type VoicePress } from '../core/voice-press.js';
+import { markVoicePressUndispatched, readVoicePress, saveTypedAnswer, saveVoicePress, voicePressContext, type VoicePress } from '../core/voice-press.js';
 import { loadDatabaseConfig } from './config.js';
 import { consumeDraft } from './conversation-drafts.js';
 import { applyMigrations, readDownMigration, readMigrations, revertMigration } from './migrations.js';
@@ -1164,6 +1164,30 @@ describe('one Send, Steer or typed Voice press, named by its client ID, on SQL S
     return { press: root, messageId: saved.message.id };
   };
   const idOf = (result: unknown) => (result as { message: { id: string } }).message.id;
+  const mark = (store: typeof windows, sessionId: string, requestMessageId: string, who = owner) =>
+    markVoicePressUndispatched(store, { owner: who, sessionId, requestMessageId });
+  const markedAt = async (messageId: string) => (await control.request().input('messageId', sql.BigInt, BigInt(messageId))
+    .query<{ at: Date | null }>('SELECT undispatched_at AS at FROM dbo.conversation_submissions WHERE message_id = @messageId')).recordset.map(row => row.at);
+  // What History says of each Dan message's dispatch; a missing field is told apart from a present one.
+  const dispatchOf = async (app: Replica, sessionId: string) => Object.fromEntries(((await app.inject({ method: 'GET', url: `/conversation/history?sessionId=${sessionId}`, headers }))
+    .json<{ messages: Array<Record<string, unknown>> }>().messages)
+    .filter(message => message.role === 'dan')
+    .map(message => [message.id as string, 'submissionDispatch' in message ? message.submissionDispatch : 'absent']));
+  // The owner's receipt lock, taken the way the store takes it and kept by another connection, so a store waits its own 5 seconds and gives up.
+  const holdOwnerLock = async (who: string) => {
+    const holder = new sql.Transaction(control);
+    await holder.begin();
+    let held = true;
+    const release = async () => { if (held) { held = false; await holder.rollback(); } };
+    try {
+      const granted = await holder.request().input('owner', sql.UniqueIdentifier, who).query<{ granted: number }>(`DECLARE @lockResult int;
+        DECLARE @resource nvarchar(255) = CONCAT(N'jarvis.conversation-receipts:', LOWER(CONVERT(nvarchar(36), @owner)));
+        EXEC @lockResult = sys.sp_getapplock @Resource=@resource, @LockMode='Exclusive', @LockOwner='Transaction', @LockTimeout=0;
+        SELECT @lockResult AS granted;`);
+      if (granted.recordset[0]!.granted < 0) throw new Error('The owner receipt lock was not granted');
+    } catch (error) { await release(); throw error; }
+    return release;
+  };
   const typedAnswers = async (sessionId: string, messageId: string) => (await control.request()
     .input('sessionId', sql.BigInt, BigInt(sessionId)).input('key', sql.NVarChar(128), `typed-answer:${messageId}`)
     .query<{ id: string; text: string }>(`SELECT CONVERT(varchar(20), id) AS id, text FROM dbo.messages
@@ -1666,6 +1690,169 @@ describe('one Send, Steer or typed Voice press, named by its client ID, on SQL S
     expect([(await danMessages(retry.text)).length, (await danMessages(typed)).length, (await typedAnswers(session.id, root)).length, idle.roots()]).toEqual([1, 1, 1, [typed]]);
   });
 
+  it('records once that a stored press was never handed to the model, for its first writer only, apart from answers and corrections', async () => {
+    const [session, other, chatSession] = await Promise.all([windows.createSession(voice), windows.createSession(voice), windows.createSession(chat)]);
+    const idle = agentFor(false);
+    const phoneApp = replica(phonePool, idle.agent);
+    const label = randomUUID();
+    const first = press(session.id, `Add oat milk ${label}`);
+    const rootId = idOf(await saveVoicePress(windows, first));
+    const saved = { messageId: rootId, sessionId: session.id, turnId: rootId };
+    const answer = (requestMessageId: string) => saveTypedAnswer(phone, { owner, sessionId: session.id, requestMessageId, text: 'Done.', model: 'm' });
+    const chatText = `Chat Send ${label}`;
+    const chatSend = await windows.addMessage({ sessionId: chatSession.id, role: 'dan', text: chatText, model: null,
+      submission: { owner, id: randomUUID(), kind: 'turn', payloadHash: submissionPayloadHash(chatText) } });
+
+    // Unmarked is unknown: neither History nor a replay says anything about the dispatch, exactly what a server without 0155 answers.
+    expect(await dispatchOf(phoneApp, session.id)).toEqual({ [rootId]: 'absent' });
+    expect(await readVoicePress(phone, first)).toEqual({ status: 'saved', saved });
+    expect(await markedAt(rootId)).toEqual([null]);
+
+    // The receipt is the only authority: another owner, another conversation, a Chat Send and a message without a receipt are never marked.
+    const refused = { status: 'unavailable', reason: 'no_press' };
+    expect(await mark(phone, session.id, rootId, randomUUID())).toEqual(refused);
+    expect(await mark(phone, other.id, rootId)).toEqual(refused);
+    expect(await mark(phone, chatSession.id, chatSend!.id)).toEqual(refused);
+    expect(await mark(phone, session.id, '999999999999')).toEqual(refused);
+    expect([await markedAt(rootId), await markedAt(chatSend!.id)]).toEqual([[null], [null]]);
+
+    // The first writer records it once; every later writer, on either replica and with any spelling of the owner, finds it and writes nothing.
+    expect(await mark(windows, session.id, rootId)).toEqual({ status: 'stored' });
+    const [at] = await markedAt(rootId);
+    expect(at).toBeInstanceOf(Date);
+    expect(await mark(phone, session.id, rootId)).toEqual({ status: 'existing' });
+    expect(await mark(windows, session.id, rootId, owner.toUpperCase())).toEqual({ status: 'existing' });
+    expect(await markedAt(rootId)).toEqual([at]);
+
+    // A replay and History then carry it, and it is evidence only: nothing was stored, answered or dispatched.
+    const marked = { ...saved, dispatch: 'undispatched' };
+    expect(await readVoicePress(phone, first)).toEqual({ status: 'saved', saved: marked });
+    expect(await saveVoicePress(phone, first)).toEqual({ status: 'saved', saved: marked });
+    expect(await dispatchOf(phoneApp, session.id)).toEqual({ [rootId]: 'undispatched' });
+    expect([await counts(session.id), idle.calls]).toEqual([{ dan: 1, jarvis: 0, receipts: 1 }, []]);
+
+    // A later answer is still stored once and the evidence stays as it was: a repeat finds it, never an `answered` refusal.
+    expect(await answer(rootId)).toMatchObject({ status: 'stored' });
+    expect(await mark(windows, session.id, rootId)).toEqual({ status: 'existing' });
+    expect([await markedAt(rootId), await dispatchOf(phoneApp, session.id), (await counts(session.id)).jarvis]).toEqual([[at], { [rootId]: 'undispatched' }, 1]);
+
+    // A press that was answered first was dispatched: nothing is written, and History and a replay stay silent about it.
+    const second = press(session.id, `Add bread ${label}`);
+    const secondId = idOf(await saveVoicePress(windows, second));
+    expect(await answer(secondId)).toMatchObject({ status: 'stored' });
+    expect(await mark(windows, session.id, secondId)).toEqual({ status: 'unavailable', reason: 'answered' });
+    expect(await markedAt(secondId)).toEqual([null]);
+    expect(await readVoicePress(phone, second)).toEqual({ status: 'saved', saved: { messageId: secondId, sessionId: session.id, turnId: secondId } });
+    expect((await dispatchOf(phoneApp, session.id))[secondId]).toBe('absent');
+
+    // A correction is marked on its own receipt: it never marks the press it joined, and that press's answer never blocks it.
+    const third = await storeRoot(session.id, `Add butter ${label}`);
+    const [c1, c2] = [press(session.id, `Salted ${label}`, { joins: third.messageId }), press(session.id, `Unsalted ${label}`, { joins: third.messageId })];
+    const [c1Id, c2Id] = [idOf(await saveVoicePress(windows, c1)), idOf(await saveVoicePress(windows, c2))];
+    expect(await mark(windows, session.id, c1Id)).toEqual({ status: 'stored' });
+    expect([await markedAt(third.messageId), await markedAt(c1Id), await markedAt(c2Id)]).toEqual([[null], [expect.any(Date)], [null]]);
+    expect(await answer(third.messageId)).toMatchObject({ status: 'stored' });
+    expect(await mark(windows, session.id, c2Id)).toEqual({ status: 'stored' });
+    expect(await mark(windows, session.id, third.messageId)).toEqual({ status: 'unavailable', reason: 'answered' });
+    expect(await readVoicePress(phone, c2)).toEqual({ status: 'saved', saved: { messageId: c2Id, sessionId: session.id, turnId: third.messageId, dispatch: 'undispatched' } });
+    expect(await dispatchOf(phoneApp, session.id)).toMatchObject({ [third.messageId]: 'absent', [c1Id]: 'undispatched', [c2Id]: 'undispatched' });
+    expect(idle.calls).toEqual([]);
+  });
+
+  it('runs marks, answers, replays, corrections and Chat Sends of one owner together without a deadlock, with one marker and one answer', async () => {
+    const [session, chatSession] = await Promise.all([windows.createSession(voice), windows.createSession(chat)]);
+    const chatSend = (store: typeof windows, text: string) => store.addMessage({ sessionId: chatSession.id, role: 'dan', text, model: null,
+      submission: { owner, id: randomUUID(), kind: 'turn', payloadHash: submissionPayloadHash(text) } });
+    const rounds = 20;
+    for (let round = 0; round < rounds; round += 1) {
+      const label = randomUUID();
+      const { press: root, messageId } = await storeRoot(session.id, `Root ${label}`);
+      const answer = (text: string) => ({ owner, sessionId: session.id, requestMessageId: messageId, text, model: 'm' });
+      const settled = await Promise.allSettled([
+        mark(windows, session.id, messageId),
+        mark(phone, session.id, messageId),
+        saveTypedAnswer(windows, answer('Answer one.')),
+        saveTypedAnswer(phone, answer('Answer two.')),
+        saveVoicePress(phone, root),
+        saveVoicePress(windows, press(session.id, `Correction ${label}`, { joins: messageId })),
+        chatSend(windows, `Chat Send ${label}`),
+        chatSend(phone, `Chat Send two ${label}`),
+      ]);
+      // A deadlock victim or a lock timeout would show here as a rejection.
+      expect(settled.filter(item => item.status === 'rejected')).toEqual([]);
+      const [markOne, markTwo, answerOne, answerTwo, replay] = settled.map(item => (item as PromiseFulfilledResult<{ status: string; reason?: string }>).value);
+      expect([answerOne!.status, answerTwo!.status].sort()).toEqual(['existing', 'stored']);
+      expect(replay!.status).toBe('saved');
+      // Both marks came first (one writes, the other finds it) or the answer did (neither writes): never two markers, never a mark over an answer.
+      const outcome = [markOne!, markTwo!].map(item => item.reason ?? item.status).sort();
+      expect([['existing', 'stored'], ['answered', 'answered']]).toContainEqual(outcome);
+      expect((await markedAt(messageId)).map(at => at !== null)).toEqual([outcome.includes('stored')]);
+      expect(await typedAnswers(session.id, messageId)).toHaveLength(1);
+    }
+    expect((await counts(session.id)).jarvis).toBe(rounds);
+  });
+
+  it('marks nothing while the owner receipt lock is unavailable, keeps the press unmarked, writes once on an explicit retry and never holds another owner', async () => {
+    const [session, other] = await Promise.all([windows.createSession(voice), windows.createSession(voice)]);
+    const idle = agentFor(false);
+    const phoneApp = replica(phonePool, idle.agent);
+    const label = randomUUID();
+    const { messageId } = await storeRoot(session.id, `Root ${label}`);
+    const stranger = randomUUID();
+    const snapshot = async () => ({ counts: await counts(session.id), marks: await markedAt(messageId), history: await dispatchOf(phoneApp, session.id) });
+    const before = await snapshot();
+    expect(before).toEqual({ counts: { dan: 1, jarvis: 0, receipts: 1 }, marks: [null], history: { [messageId]: 'absent' } });
+
+    const release = await holdOwnerLock(owner);
+    try {
+      // Another owner has its own lock: its press is stored and marked while this owner's lock is held.
+      const strangerId = idOf(await saveVoicePress(phone, press(other.id, `Stranger ${label}`, { owner: stranger })));
+      expect(await mark(phone, other.id, strangerId, stranger)).toEqual({ status: 'stored' });
+
+      await expect(mark(windows, session.id, messageId)).rejects.toMatchObject({ number: 51002, message: 'Conversation receipts unavailable' });
+      // No marker, message or receipt was written, and History says nothing about the press.
+      expect(await snapshot()).toEqual(before);
+    } finally { await release(); }
+
+    // Nothing retried by itself: only the owner's own explicit retry marks, and it marks once.
+    expect(await markedAt(messageId)).toEqual([null]);
+    expect(await mark(windows, session.id, messageId)).toEqual({ status: 'stored' });
+    expect(await mark(phone, session.id, messageId)).toEqual({ status: 'existing' });
+    expect(await dispatchOf(phoneApp, session.id)).toMatchObject({ [messageId]: 'undispatched' });
+    expect(idle.calls).toEqual([]);
+  });
+
+  it('adds the nullable undispatched marker right after the typed Voice press kind, keeps saved receipts unmarked and still accepts writes that do not know it', async () => {
+    const [receipt, voicePress, marker] = ['0153_conversation_submissions.sql', '0154_conversation_voice_press.sql', '0155_conversation_voice_press_undispatched.sql'];
+    const names = (await readMigrations()).map(migration => migration.name);
+    expect(names.indexOf(marker)).toBe(names.indexOf(voicePress) + 1);
+    const small = `jarvis_ci_${randomUUID().replaceAll('-', '')}`;
+    await administrator.request().batch(`CREATE DATABASE [${small}];`);
+    const connection = new sql.ConnectionPool({ ...configuration, database: small });
+    try {
+      await connection.connect();
+      const migrations = (await readMigrations()).filter(migration => [receipt, voicePress, marker].includes(migration.name));
+      const insert = () => connection.request().input('owner', sql.UniqueIdentifier, owner).input('id', sql.UniqueIdentifier, randomUUID())
+        .query(`INSERT dbo.conversation_submissions (owner_object_id, submission_id, payload_hash, kind, session_id, message_id, turn_message_id)
+          VALUES (@owner, @id, REPLICATE('a', 64), N'voice', 1, 2, 2)`);
+      const markers = async () => (await connection.request().query<{ at: Date | null }>('SELECT undispatched_at AS at FROM dbo.conversation_submissions')).recordset.map(row => row.at);
+
+      expect(await applyMigrations(connection, migrations.slice(0, 2))).toEqual([receipt, voicePress]);
+      await insert();
+      expect(await applyMigrations(connection, migrations)).toEqual([marker]);
+      const column = (await connection.request().query<{ nullable: boolean; type: string; scale: number }>(
+        `SELECT is_nullable AS nullable, TYPE_NAME(system_type_id) AS type, scale FROM sys.columns
+        WHERE object_id = OBJECT_ID(N'dbo.conversation_submissions') AND name = N'undispatched_at'`)).recordset;
+      expect(column).toEqual([{ nullable: true, type: 'datetime2', scale: 3 }]);
+      // A press saved before the column existed, and one written by a server that does not name it, read as unknown.
+      await insert();
+      expect(await markers()).toEqual([null, null]);
+    } finally {
+      await connection.close();
+      await administrator.request().batch(`ALTER DATABASE [${small}] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [${small}];`);
+    }
+  });
+
   it('adds the receipt table right after the sent-revision guard, keeps its keys and rolls back to nothing', async () => {
     const [guard, receipt] = ['0152_conversation_draft_sent.sql', '0153_conversation_submissions.sql'];
     const names = (await readMigrations()).map(migration => migration.name);
@@ -1760,11 +1947,12 @@ describe('one Send, Steer or typed Voice press, named by its client ID, on SQL S
   });
 
   it('rolls the Chat migrations back newest first: each refuses while its evidence exists and an unused schema reverses cleanly', async () => {
-    const order = ['0112_conversation_drafts.sql', '0152_conversation_draft_sent.sql', '0153_conversation_submissions.sql', '0154_conversation_voice_press.sql'];
+    const order = ['0112_conversation_drafts.sql', '0152_conversation_draft_sent.sql', '0153_conversation_submissions.sql', '0154_conversation_voice_press.sql', '0155_conversation_voice_press_undispatched.sql'];
     const migrations = (await readMigrations()).filter(migration => order.includes(migration.name));
     expect(migrations.map(migration => migration.name)).toEqual(order);
     // Newest first: what each down script protects, how to see it, and how an operator clears it after retaining a copy.
     const guards = [
+      { name: order[4]!, refusal: /Undispatched Voice press markers exist/u, evidence: 'SELECT kind AS item FROM dbo.conversation_submissions WHERE undispatched_at IS NOT NULL', expected: ['voice'], clear: 'UPDATE dbo.conversation_submissions SET undispatched_at = NULL' },
       { name: order[3]!, refusal: /Typed Voice press receipts exist/u, evidence: `SELECT kind AS item FROM dbo.conversation_submissions WHERE kind = 'voice'`, expected: ['voice'], clear: `DELETE dbo.conversation_submissions WHERE kind = 'voice'` },
       { name: order[2]!, refusal: /Chat submission receipts exist/u, evidence: 'SELECT kind AS item FROM dbo.conversation_submissions', expected: ['turn'], clear: 'DELETE dbo.conversation_submissions' },
       { name: order[1]!, refusal: /Sent draft markers exist/u, evidence: `SELECT CONCAT(sent_revision, ':', sent_message_id) AS item FROM dbo.conversation_drafts WHERE sent_message_id IS NOT NULL`, expected: ['4:41'], clear: 'UPDATE dbo.conversation_drafts SET sent_revision = NULL, sent_message_id = NULL' },
@@ -1794,6 +1982,7 @@ describe('one Send, Steer or typed Voice press, named by its client ID, on SQL S
           VALUES (@owner, @id, REPLICATE('a', 64), @kind, 1, 2, 2)`);
       await insertReceipt('turn');
       await insertReceipt('voice');
+      await connection.request().query(`UPDATE dbo.conversation_submissions SET undispatched_at = SYSUTCDATETIME() WHERE kind = N'voice'`);
       await connection.request().query(`INSERT dbo.conversation_drafts (owner_object_id, revision, draft_text, sent_revision, sent_message_id)
         VALUES (NEWID(), 5, N'', 4, 41), (NEWID(), 2, N'still typing', NULL, NULL)`);
 

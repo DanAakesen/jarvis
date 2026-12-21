@@ -74,8 +74,12 @@ async function setup(options: { readonly draft?: { readonly text: string; readon
       afterDraftRead.splice(0).forEach((action) => action());
       return read;
     },
-    writeDraft: async (_owner: string, text: string, expectedRevision: number) => {
-      if (expectedRevision !== draft.revision) return { applied: false, draft: { text: draft.text, revision: draft.revision } };
+    // Like the SQL store: a retried save of the words already stored at a later revision reads as applied, unless the caller asked for an exact write.
+    writeDraft: async (_owner: string, text: string, expectedRevision: number, options?: { exact?: boolean }) => {
+      if (expectedRevision !== draft.revision) {
+        const alreadyApplied = !options?.exact && expectedRevision < draft.revision && text === draft.text;
+        return { applied: alreadyApplied, draft: { text: draft.text, revision: draft.revision } };
+      }
       Object.assign(draft, { text, revision: expectedRevision + 1 });
       return { applied: true, draft: { text: draft.text, revision: draft.revision } };
     },
@@ -722,6 +726,36 @@ describe('add_windows_passage_to_draft through the tool route', () => {
       expect(passageAfter({ text: first.text, revision: 5 }, next)).toBe(later);
       // A client still on the revision before cannot take the second passage for the first.
       expect(passageAfter(base, next)).toBeUndefined();
+    });
+
+    it('claims nothing when another device saves the same words between reading the draft and writing it', async () => {
+      const h = await setup({ draft: base });
+      // Dan pastes the passage on the iPhone just before the tool's own write: the revision after the base is his, not the tool's.
+      h.whileReading.push(() => h.afterDraftRead.push(() => h.phone.types(`${base.text}\n\n${passageText}`)));
+      const answer = await h.call();
+      expect(answer.body.result).toMatchObject({ delivered: true, added: false, replayed: false });
+      const read = await readDraft(h);
+      expect(read).toEqual({ text: `${base.text}\n\n${passageText}`, revision: 5 });
+      expect(read).not.toHaveProperty('handoff');
+    });
+
+    it('tells a replay of the same stop from the same words put there another way, and ends the replay once the draft moves', async () => {
+      const h = await setup({ draft: base });
+      expect((await h.call()).body.result).toMatchObject({ added: true, replayed: false });
+      const added = await readDraft(h);
+      expect((await h.call()).body.result).toMatchObject({ delivered: true, added: false, replayed: true });
+      expect(await readDraft(h)).toEqual(added);
+      // The same words typed back on the next revision are only words: the stop is no longer the one that made this revision.
+      h.phone.types(added.text);
+      expect((await h.call()).body.result).toMatchObject({ delivered: true, added: false, replayed: false });
+      expect(await readDraft(h)).toEqual({ text: added.text, revision: 6 });
+    });
+
+    it('adds the passage when its words only occur inside longer text, and does not take them for the passage', async () => {
+      const inside = `To: Anna\n\nNote: ${passageText} (copied)`;
+      const h = await setup({ draft: { text: inside, revision: 3 } });
+      expect((await h.call()).body.result).toMatchObject({ delivered: true, added: true });
+      expect(await readDraft(h)).toMatchObject({ text: `${inside}\n\n${passageText}`, revision: 4, handoff: { baseRevision: 3 } });
     });
   });
 });

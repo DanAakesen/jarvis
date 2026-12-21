@@ -1,6 +1,8 @@
 import Fastify from 'fastify';
 import { expect, it, vi } from 'vitest';
-import { appendToChatDraft, registerConversationDraftRoutes } from './conversation-drafts.js';
+import {
+  appendPassageToChatDraft, appendToChatDraft, holdsPassage, noStoredDraft, registerConversationDraftRoutes, sendDraft,
+} from './conversation-drafts.js';
 import type { ConversationStore } from './conversation-store.js';
 
 it('appends a passage to the shared draft without sending, overwriting or duplicating', async () => {
@@ -83,6 +85,65 @@ it('delivers into the exact draft revision it was asked for and never merges int
   expect(await appendToChatDraft(store, 'owner', 'Item 120.', () => true, 5)).toBe(true);
   expect(writeDraft).toHaveBeenCalledTimes(3);
   expect(draft).toEqual({ text: 'Typed meanwhile\n\nItem 120.', revision: 6 });
+});
+
+it('takes only a whole block for the passage, never words inside other words or longer blocks', () => {
+  expect(holdsPassage('start', 'art')).toBe(false);
+  expect(holdsPassage('Item 1200. And more', 'Item 120.')).toBe(false);
+  expect(holdsPassage('Note: Item 120. (copied)', 'Item 120.')).toBe(false);
+  expect(holdsPassage('Item 120.', 'Item 120.')).toBe(true);
+  expect(holdsPassage('A\n\nItem 120.\n', 'Item 120.')).toBe(true);
+  expect(holdsPassage('Item 120.\n\nA', 'Item 120.')).toBe(true);
+  expect(holdsPassage('A\n\nItem 120.\n\nB', 'Item 120.')).toBe(true);
+  expect(holdsPassage('anything', ' ')).toBe(false);
+});
+
+it('claims an append only for the write it made, and reports words already there as present', async () => {
+  const draft = { text: 'To: Bo\n\nstart', revision: 3 };
+  const writeDraft = vi.fn(async (_owner: string, text: string, expected: number, options?: { exact?: boolean }) => {
+    if (expected !== draft.revision) return { applied: !options?.exact && expected < draft.revision && text === draft.text, draft: { ...draft } };
+    Object.assign(draft, { text, revision: expected + 1 });
+    return { applied: true, draft: { ...draft } };
+  });
+  const store = { readDraft: vi.fn(async () => ({ ...draft })), writeDraft };
+  // 'art' occurs in 'start' only inside a word: it is added, and the write is exact so no other writer's revision can be claimed.
+  expect(await appendPassageToChatDraft(store, 'o', 'art', () => true, 3)).toEqual({
+    outcome: 'added', draft: { text: 'To: Bo\n\nstart\n\nart', revision: 4 }, start: 'To: Bo\n\nstart'.length + 2,
+  });
+  expect(writeDraft).toHaveBeenLastCalledWith('o', 'To: Bo\n\nstart\n\nart', 3, { exact: true });
+  // The same words saved by another device between this read and write are theirs: present, never added, nothing claimed.
+  store.readDraft.mockImplementationOnce(async () => ({ text: 'To: Bo\n\nstart', revision: 3 }));
+  expect(await appendPassageToChatDraft(store, 'o', 'art', () => true, 3)).toEqual({ outcome: 'present', draft: { text: 'To: Bo\n\nstart\n\nart', revision: 4 } });
+  // An empty or blank draft takes the passage alone, from the start of the text.
+  Object.assign(draft, { text: ' \n', revision: 9 });
+  expect(await appendPassageToChatDraft(store, 'o', 'art')).toEqual({ outcome: 'added', draft: { text: 'art', revision: 10 }, start: 0 });
+});
+
+it('does not take a draft sent in between for the passage, whatever its words contain', async () => {
+  // The pinned revision was sent: the cleared draft that follows holds other words that merely contain the passage.
+  const sentThenTyped = { text: 'start', revision: 5 };
+  const writeDraft = vi.fn();
+  const store = { readDraft: async () => sentThenTyped, writeDraft };
+  expect(await appendPassageToChatDraft(store, 'o', 'art', () => true, 4)).toEqual({ outcome: 'refused' });
+  expect(await appendToChatDraft(store, 'o', 'art', () => true, 4)).toBe(false);
+  expect(writeDraft).not.toHaveBeenCalled();
+});
+
+it('keeps the passage alone when a send of the revision before it commits, only on proof, and records the sent revision', () => {
+  const added = { text: 'A\n\nP', revision: 2, sentRevision: null, sentMessageId: null };
+  const proof = vi.fn((_draft: { text: string; revision: number }, sent: number) => (sent === 1 ? 'P' : undefined));
+  expect(sendDraft(added, 1, '9', proof)).toEqual({ next: { text: 'P', revision: 3, sentRevision: 1, sentMessageId: '9' } });
+  expect(proof).toHaveBeenCalledWith({ text: 'A\n\nP', revision: 2, sentRevision: null, sentMessageId: null }, 1);
+  // Without proof the draft stays whole, as for any older revision.
+  expect(sendDraft(added, 1, '9')).toEqual({ next: { text: 'A\n\nP', revision: 2, sentRevision: 1, sentMessageId: '9' } });
+  expect(sendDraft(added, 1, '9', () => undefined)).toEqual({ next: { text: 'A\n\nP', revision: 2, sentRevision: 1, sentMessageId: '9' } });
+  // Only the revision directly before is asked about; a send of the draft itself clears it as before; a repeat is refused.
+  const further = { ...added, revision: 3 };
+  expect(sendDraft(further, 1, '9', proof)).toEqual({ next: { text: 'A\n\nP', revision: 3, sentRevision: 1, sentMessageId: '9' } });
+  expect(sendDraft(added, 2, '9', proof)).toEqual({ next: { text: '', revision: 3, sentRevision: 2, sentMessageId: '9' } });
+  expect(sendDraft({ ...noStoredDraft, text: 'P', revision: 3, sentRevision: 1, sentMessageId: '9' }, 1, '10', proof)).toEqual({
+    refused: { sentRevision: 1, messageId: '9' },
+  });
 });
 
 it('serves private draft text only to its owner and returns the winning revision on conflict', async () => {

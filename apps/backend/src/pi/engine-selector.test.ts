@@ -52,7 +52,7 @@ function setup(options: {
         const message = { id: String(messages.length + 1), sessionId, role, text, model, at: new Date(),
           ...(replyToTurnId === undefined ? {} : { replyToTurnId }) };
         if (options.drafts && input.draft) {
-          const decision = sendDraft(draft.current, input.draft.revision, message.id);
+          const decision = sendDraft(draft.current, input.draft.revision, message.id, input.draft.remainder);
           if ('refused' in decision) {
             const { sentRevision, messageId } = decision.refused;
             const sentSession = messages.find(saved => saved.id === messageId)?.sessionId;
@@ -85,7 +85,8 @@ function setup(options: {
         // Like the SQL store: the receipt joins by message id and shows only to the owner whose receipt it is.
         const [key, receipt] = [...receipts].find(([, saved]) => saved.messageId === message.id) ?? [];
         const proof = key !== undefined && receipt !== undefined && submissionOwner !== undefined && key.startsWith(`${submissionOwner}:`)
-          ? { submissionId: key.slice(submissionOwner.length + 1), submissionKind: receipt.kind, sourceTurnId: receipt.turnId } : {};
+          ? { submissionId: key.slice(submissionOwner.length + 1), submissionKind: receipt.kind, sourceTurnId: receipt.turnId,
+            ...(receipt.kind === 'voice' && receipt.undispatched ? { submissionDispatch: 'undispatched' } : {}) } : {};
         return { ...message, channel: 'chat', language: 'en', interrupted: false, voiceMinutes: null, toolCalls: [], attachments: [], ...proof };
       }),
       nextCursor: null,
@@ -277,7 +278,7 @@ describe('PI is the default engine on the chat turn', () => {
     });
     expect(activated).toEqual(['hi']);
     expect(messages.map(message => message.text)).toEqual(['hi', 'One more request']);
-    expect(saved.mock.calls.map(([input]) => input.draft)).toEqual([2, 5].map(revision => ({ owner: config.auth.ownerObjectId, revision })));
+    expect(saved.mock.calls.map(([input]) => input.draft)).toEqual([2, 5].map(revision => ({ owner: config.auth.ownerObjectId, revision, remainder: expect.any(Function) })));
   });
 
   it.each([
@@ -1072,6 +1073,25 @@ describe('PI is the default engine on the chat turn', () => {
         ]);
         // Another principal reads the same history and sees no receipt at all.
         expect(proof(await read(app, '/conversation/history', stranger)).every(message => message.submissionId === undefined)).toBe(true);
+      });
+
+      it('shows an undispatched typed Voice press to its owner only, and leaves a press or a Chat message without the marker unknown', async () => {
+        const { app, messages, receipts } = setup({ submissions: true });
+        identify(app);
+        const owner = config.auth.ownerObjectId.toLowerCase();
+        const at = new Date(0);
+        // Messages 1 and 2 are typed presses (one marked), 3 is a Chat message that a bad write marked, 4 is an older server's press.
+        for (const [index, [kind, undispatched]] of ([['voice', true], ['voice', false], ['turn', true], ['voice', undefined]] as const).entries()) {
+          const messageId = String(index + 1);
+          messages.push({ id: messageId, sessionId: '7', role: 'dan', text: `Press ${messageId}`, model: null, at });
+          receipts.set(`${owner}:00000000-0000-4000-8000-00000000000${messageId}`, {
+            kind, payloadHash: 'h', sessionId: '7', messageId, turnId: messageId, ...(undispatched === undefined ? {} : { undispatched }),
+          });
+        }
+        const dispatch = (body: { messages: Array<Record<string, unknown>> }) => body.messages.map(message => message.submissionDispatch);
+        expect(dispatch(await read(app, '/conversation/history', device('windows-session'))))
+          .toEqual(['undispatched', undefined, undefined, undefined]);
+        expect(dispatch(await read(app, '/conversation/history', stranger))).toEqual([undefined, undefined, undefined, undefined]);
       });
 
       it('keeps a retry on its own turn: a Steer while one root runs, a later root, and a deliberate repeat are each their own message', async () => {
