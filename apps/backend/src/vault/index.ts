@@ -5,7 +5,8 @@ import type { RenameJournal, VaultPreferenceChange } from './notes-preferences.j
 import type { FastifyRequest } from 'fastify';
 import { isPiCall, isPiWake, piWakeSource } from '../core/pi-authority.js';
 import { readAttachedOwnerMessage } from '../core/owner-message.js';
-import { approvalInterpretationFor, MAX_VAULT_EXPORT_REPLY_CHARS, MAX_VAULT_EXPORT_SUMMARY_CHARS, vaultExportRequestFits } from '../core/approval-interpreter.js';
+import { approvalInterpretationFor, MAX_VAULT_EXPORT_ATTACHMENTS, MAX_VAULT_EXPORT_REPLY_CHARS, MAX_VAULT_EXPORT_SUMMARY_CHARS, vaultExportRequestFits, type ApprovalAttachment } from '../core/approval-interpreter.js';
+import type { ConversationAttachmentReference } from '../core/conversation-store.js';
 import {
   createTaskWriter, newTaskText, TaskWriteError, WAKE_TASK_SOURCE, type TaskCreateInput, type TaskEditInput,
   taskCreateSchema, taskCompleteSchema, taskDeleteSchema, taskEditSchema,
@@ -617,6 +618,8 @@ interface VerifiedOwnerSource {
   readonly messageId: string;
   readonly sessionId: string;
   readonly text: string;
+  /** Files stored with this exact owner message; set only when the live message matches the stored text. */
+  readonly attachments?: readonly ConversationAttachmentReference[];
 }
 
 function hasControlCharacters(value: string): boolean {
@@ -2056,7 +2059,11 @@ export function createVaultModule(options: {
       throw new ToolRefusal('Vault writes are available only in an active owner-initiated Chat or Voice turn. Nothing was written.');
     }
     assertCaptureIsSafe(source.text, `${content}\n${reason}`);
-    return { ...source, id: header, sessionId: ownerMessage.sessionId };
+    const attached = (ownerMessage as { readonly attachments?: readonly ConversationAttachmentReference[] }).attachments;
+    return {
+      ...source, id: header, sessionId: ownerMessage.sessionId,
+      ...(Array.isArray(attached) && attached.length > 0 && ownerMessage.text === source.text ? { attachments: attached } : {}),
+    };
   }
 
   async function storedOwnerSource(
@@ -2090,12 +2097,18 @@ export function createVaultModule(options: {
         !vaultExportRequestFits({ intent, summary: proposal, reply: source.text, ...(conversationContext ? { conversationContext } : {}) })) {
       throw new ToolRefusal('This Vault change is too long to verify in one request. Nothing was written; use the Notes or Tasks editor for the full content.');
     }
+    // File text is optional evidence: when it cannot be read or does not fit, the check runs on the typed words alone.
+    let attachments = kind === 'note' ? await vaultExportAttachments(request, source, signal) : undefined;
+    if (attachments && !vaultExportRequestFits({
+      intent, summary: proposal, reply: source.text, attachments, ...(conversationContext ? { conversationContext } : {}),
+    })) attachments = undefined;
     const { verdict, path } = await approvalInterpretationFor(request)({
       family: 'vault_export',
       intent,
       reply: source.text,
       summary: proposal,
       ...(conversationContext ? { conversationContext } : {}),
+      ...(attachments ? { attachments } : {}),
       messageId: source.id,
       sessionId: source.sessionId,
       actionKey: `vault-export:${kind}:${createHash('sha256').update(proposal).digest('hex')}`,
@@ -2106,6 +2119,29 @@ export function createVaultModule(options: {
       throw new ToolFailure('The Vault intent check could not run, so nothing was written. This is not a refusal of the request; it can be tried again after a short wait.');
     }
     throw new ToolRefusal('The verified owner message does not request this Vault destination and action. Nothing was written.');
+  }
+
+  /** Ready text or description of the files stored with this exact owner message, read for the owner only. */
+  async function vaultExportAttachments(
+    request: FastifyRequest,
+    source: VerifiedOwnerSource,
+    signal: AbortSignal,
+  ): Promise<readonly ApprovalAttachment[] | undefined> {
+    const store = request.server?.conversationAttachments;
+    const owner = request.server?.ownerObjectId;
+    if (!source.attachments?.length || !store || !owner) return undefined;
+    const files = await Promise.all(source.attachments.slice(0, MAX_VAULT_EXPORT_ATTACHMENTS).map(async (reference) => {
+      try {
+        const file = await store.read(owner, reference.id, 0);
+        return file?.status === 'ready' && file.content.trim()
+          ? { name: reference.name, contentType: reference.contentType, text: file.content } : undefined;
+      } catch {
+        signal.throwIfAborted();
+        return undefined;
+      }
+    }));
+    const ready = files.filter((file): file is ApprovalAttachment => file !== undefined);
+    return ready.length > 0 ? ready : undefined;
   }
 
   async function vaultExportConversationContext(request: FastifyRequest, source: VerifiedOwnerSource): Promise<string | undefined> {
