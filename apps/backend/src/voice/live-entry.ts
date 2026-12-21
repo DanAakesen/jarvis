@@ -11,7 +11,7 @@ import {
   type VoicePressContext,
 } from '../core/voice-press.js';
 import { linkWindowsStopsToLive } from '../core/windows-live-effect.js';
-import { isWindowsOriginInput, type WindowsOriginInput } from '../core/windows-origin.js';
+import { isWindowsClientId, isWindowsOriginInput, withVoiceTab, type WindowsOriginInput, type WindowsTurnOrigin } from '../core/windows-origin.js';
 import type { RequestPin, RequestView, WorkContext } from '../core/work-context.js';
 import type { BackendModule } from '../modules.js';
 import type { LiveFrame, LiveOwnerWordsResult } from './live-delegation.js';
@@ -62,7 +62,8 @@ import { VOICE_TOOL_ASK_JARVIS, type VoiceToolIdentity } from './tool-contract.j
  *
  * No authority comes from the client. The provider ports (credential, endpoint, deployment), the session config, the executor and
  * Dan's verified words are injected by the host; the grant (Jarvis session, grant id, origin, device instance) is minted here from
- * the authenticated socket and is never read from a frame. The client sends only an SDP offer, the closed controls the broker
+ * the authenticated socket and is never read from a frame. The client sends only an SDP offer (on Windows it may name its app session
+ * and tab, which the host verifies and never trusts), the closed controls the broker
  * already allows, an End, and typed text.
  *
  * What each word means here, kept apart because they are different evidence:
@@ -167,6 +168,21 @@ import { VOICE_TOOL_ASK_JARVIS, type VoiceToolIdentity } from './tool-contract.j
  * The typed work frames carry no `delegationId` (the call id is `typed_<messageId>`) and the iPhone and Windows Live clients decode that
  * shape, current and resumed; nothing here invents a `delegationId`.
  *
+ * Where Dan is, for a spoken ask on Windows. The FIRST offer of a Windows call may carry `windowsOrigin {sessionId, surface, tabId?}` (the
+ * shared binding's own shape: the Windows app session, its surface, and for a browser surface the `web-` tab) and, for a shared tab only,
+ * `windowsTabGrant` (the client's own uuid for the one tab Dan shares). The host never keeps the frame as an origin. Before the call begins
+ * it asks the app's own Windows channel (`LiveWindowsOriginPort`, by default `resolveWindowsOrigin` and `withVoiceTab` over
+ * `app.workspaceCommands`) and binds only an origin of THIS owner's connected app, with a snapshot that lists the tab and does not hold it
+ * minimised, and a grant not yet revoked. Anything else is `jarvis.live.refused {status: "denied", reason: "windows_context_unavailable"}`:
+ * the entry stays open, nothing is created, replaced or ended (a call this owner already has is untouched), and the origin is never
+ * guessed. A shape the shared binding would not take, or any of it on the iPhone scope, ends the entry as `invalid`. A reconnect may repeat
+ * the same context or say nothing, never change or add one. The bound origin reaches the join owner as `bindContext.windowsOrigin()`
+ * (the trial puts it on Dan's spoken words, where `resolveOwnerWords` stamps the call's name on it); a grant that has been revoked since
+ * is left off it, and the grant is revoked when the call ends however it ends, as a Realtime connection's close does. The iPhone origin
+ * needs no frame: the shared executor derives it server-side. Not carried, so unproven rather than assumed: the Mail selection and later
+ * tab or selection changes (they go stale in a long call and need a revisioned update frame), screenshots, UI navigation and draft
+ * context, and any origin for a typed press (a typed lookup has no `delegationId`, so the Windows app cannot confirm a stamp for it).
+ *
  * Assumptions, all unverified against a real service: L1 one active Live entry per owner is enough (a second socket replaces the
  * first); L2 a client that lost its socket sends a return offer once and never falls back to a new call unasked (a socket lost before
  * `ready` has nothing to return to); L3 a client sends the next offer only after the previous one answered or refused.
@@ -210,6 +226,25 @@ export interface LiveEntryBindContext {
   readonly anchorRequest: (messageId: string, view: RequestView | undefined) => RequestPin | 'no_view';
   /** The authenticated request of the socket that opened this call, for a join whose tools act for that owner session. Absent on a host built without one. */
   readonly request?: FastifyRequest | undefined;
+  /**
+   * The Windows origin the host verified for this call's first offer (a Windows scope that named a running Windows app of this owner,
+   * and optionally its shared tab), read again at each spoken request: a tab grant revoked since is dropped from it, the origin is
+   * never rebuilt from a later frame. Undefined for a call that named none, so a request is then `windowsScopeUnbound`. It is for
+   * SPOKEN requests only; a typed turn never carries it (`bindContext` refuses typed context).
+   */
+  readonly windowsOrigin?: () => WindowsTurnOrigin | undefined;
+}
+
+/**
+ * How the host verifies the Windows origin a first offer names. `createLiveEntryModule` supplies one on `app.workspaceCommands`; a host
+ * built directly has none, and then an offer that names an origin is refused, never trusted.
+ */
+export interface LiveWindowsOriginPort {
+  /** The origin for this owner, or undefined when the app session, its snapshot, the tab or the grant does not check out. Never throws. */
+  resolve(ownerObjectId: string, origin: WindowsOriginInput, tabGrant: string | undefined): WindowsTurnOrigin | undefined;
+  isRevoked(tabGrant: string): boolean;
+  /** Ends a shared-tab grant for good. Called once when the call that carried it ends. */
+  revoke(tabGrant: string): void;
 }
 
 export interface LiveEntryHostOptions {
@@ -220,6 +255,8 @@ export interface LiveEntryHostOptions {
   readonly bind: (context: LiveEntryBindContext) => LiveEntryBindings;
   /** Validates and binds a Windows typed frame's `windowsOrigin`, `windowsTabGrant` and `mailSelection`. Default: refuse any of them. */
   readonly bindContext?: (context: LiveTypedContext) => string | undefined;
+  /** Verifies the Windows origin (and shared tab) a first offer names. Default: none, so such an offer is refused. */
+  readonly windowsOrigin?: LiveWindowsOriginPort;
   /**
    * The Windows stop link. `createLiveEntryModule` supplies one per grant on `app.workspaceCommands.windowsBrowser` unless it is given
    * another (`(binding, report) => linkWindowsStopsToLive(channel, binding, report)`); a host built directly has none unless it passes
@@ -313,6 +350,29 @@ const hasOnlyKeys = (frame: Readonly<Record<string, unknown>>, allowed: readonly
   Object.keys(frame).every(key => allowed.includes(key));
 
 const refuseWindowsContext = () => 'Typed context is not supported on a Live call';
+
+// What a first offer says about where Dan is, exactly as the shared Voice binding takes it (`isWindowsOriginInput`, and a tab grant
+// only for a browser surface): the Windows app session, its surface and tab, and optionally the grant of the one tab he shares.
+// A shape the shared binding would not accept is `invalid`, and so is any of it on the iPhone scope. `key` is these words, never a
+// permission: the origin is only ever built by the host (`LiveWindowsOriginPort`).
+interface OfferContext {
+  readonly origin: WindowsOriginInput;
+  readonly tab: string | undefined;
+  readonly key: string;
+}
+interface VerifiedOfferContext {
+  readonly origin: WindowsTurnOrigin;
+  readonly key: string;
+}
+
+function readOfferContext(frame: Readonly<Record<string, unknown>>, scope: LiveTypedScope): OfferContext | undefined | 'invalid' {
+  const { windowsOrigin: origin, windowsTabGrant: tab } = frame;
+  if (origin === undefined && tab === undefined) return undefined;
+  if (scope !== 'windows' || !isWindowsOriginInput(origin)) return 'invalid';
+  if (tab === undefined) return { origin, tab: undefined, key: JSON.stringify([origin.sessionId, origin.surface, origin.tabId ?? null, null]) };
+  if (origin.surface !== 'browser' || !isWindowsClientId(tab)) return 'invalid';
+  return { origin, tab, key: JSON.stringify([origin.sessionId, origin.surface, origin.tabId ?? null, tab]) };
+}
 
 // An answer storage did not store as new. Named so the typed input's error log tells it apart from a thrown storage failure.
 class LiveTypedAnswerNotStored extends Error {
@@ -441,6 +501,10 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
     let handedOver = false;
     const ownerKey = ownerObjectId.toLowerCase();
     let stops: LiveGrantStops | undefined;
+    // The Windows origin this call's first offer named and the host verified, with the offer's own words for it (`key`), so a reconnect
+    // offer can only repeat them. Set once, when the grant is minted; no later frame rebinds it, and the client's words are never a stamp.
+    let windowsContext: VerifiedOfferContext | undefined;
+    let openingContext: string | undefined;
     // The view taken when a typed frame arrived, for the one `persist` the broker calls synchronously inside that `receive`. It is
     // spent there, before any await, so it belongs to that request only and a later write can never reuse it.
     let accepting: { readonly id: string; readonly view: RequestView } | undefined;
@@ -788,6 +852,22 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
       send({ type: 'jarvis.live.refused', status: 'denied', reason: 'conversation_unavailable' });
     };
 
+    // The one answer to an offer whose Windows origin the host could not verify (no such app session of this owner, a tab that is gone
+    // or minimised, a revoked or foreign grant, or a host with nothing to verify it with): the entry stays open, nothing was created,
+    // replaced or ended, and the origin is never guessed. Dan's client decides whether to offer again, with a context it can still stand behind.
+    const denyContext = () => {
+      log.info({ outcome: 'denied', reason: 'windows_context_unavailable' }, 'voice.live_entry.offer');
+      send({ type: 'jarvis.live.refused', status: 'denied', reason: 'windows_context_unavailable' });
+    };
+
+    // The origin a spoken request carries: the one verified at the offer, minus a shared-tab grant that has been revoked since (the
+    // Windows app ended the share, or the call that carried it ended). It is never rebuilt from a frame and never gains a grant.
+    const windowsOriginNow = (): WindowsTurnOrigin | undefined => {
+      const bound = windowsContext?.origin;
+      if (!bound?.grant || !options.windowsOrigin?.isRevoked(bound.grant)) return bound;
+      return { clientId: bound.clientId, ownerId: bound.ownerId, surface: bound.surface, ...(bound.tabId ? { tabId: bound.tabId } : {}) };
+    };
+
     // Whether `wanted` is a conversation this very owner, on this device kind and owner session, may return to: the one a lost socket
     // left open, or the one of a call still held by a socket that has not been seen to close yet. Never another call's, never one that
     // ended, and nothing a client says about itself decides it.
@@ -800,7 +880,7 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
       return undefined;
     };
 
-    const begin = async (sdp: string, wanted: string | undefined): Promise<void> => {
+    const begin = async (sdp: string, wanted: string | undefined, verified: VerifiedOfferContext | undefined): Promise<void> => {
       try {
         const source = wanted === undefined ? undefined : claimReturn(wanted);
         if (wanted !== undefined && source === undefined) {
@@ -835,6 +915,7 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
           video: [],
         };
         grant = minted;
+        windowsContext = verified;
         const bindings = options.bind({
           ownerObjectId,
           scope,
@@ -844,7 +925,11 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
           acceptRequest,
           anchorRequest,
           request: connection.request,
+          windowsOrigin: windowsOriginNow,
         });
+        if (verified) {
+          log.info({ scope, outcome: 'bound', why: verified.origin.grant ? 'shared_tab' : 'origin_only' }, 'voice.live_entry.windows_context');
+        }
         // The typed turns this grant handed to the broker, by the call id the broker lists them under, for as long as their run is open.
         const typedTurns = new Map<string, TypedTurn>();
         const refuseTypedStop = (why: string) => { log.warn({ outcome: 'refused', why }, 'voice.live_entry.typed_stop'); };
@@ -888,17 +973,20 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
           };
         }
         const { observeProvider, ...transportBindings } = bindings;
-        const sideband: LiveSidebandPort = observeProvider
-          ? {
-            attach: (sessionId, handlers, signal) => options.ports.sideband.attach(sessionId, {
-              ...handlers,
-              event: event => {
+        // Every provider event also reaches the typed input, which reads only transcript fragments, so a stored answer's spoken append
+        // can be measured whether or not the trial supplied `observeProvider`. Nothing it does changes what the transport sees.
+        const sideband: LiveSidebandPort = {
+          attach: (sessionId, handlers, signal) => options.ports.sideband.attach(sessionId, {
+            ...handlers,
+            event: event => {
+              if (observeProvider) {
                 try { observeProvider(event); } catch (error) { log.warn({ where: 'observe', failure: safeFailure(error) }, 'voice.live_entry.error'); }
-                handlers.event(event);
-              },
-            }, signal),
-          }
-          : options.ports.sideband;
+              }
+              try { typed?.providerEvent(event); } catch (error) { log.warn({ where: 'typed_observe', failure: safeFailure(error) }, 'voice.live_entry.error'); }
+              handlers.event(event);
+            },
+          }, signal),
+        };
         const created: LiveTransport = createLiveTransport({
           ...transportBindings,
           ...(bindings.stopRunningWork ? { stopRunningWork: guardTypedStop(bindings.stopRunningWork) } : {}),
@@ -978,6 +1066,21 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
           close: (code, reason) => { finish('typed', { code, reason }); },
           bindContext: options.bindContext ?? refuseWindowsContext,
           ...(typedMode === 'answered' ? { answered } : {}),
+          // What happened to a stored answer's spoken append, and what the provider's transcript showed after it: fixed words and the
+          // epoch only, never the text. It records and changes nothing, so a missing row means nothing was observed.
+          onOutcome: outcome => {
+            if (outcome.kind === 'handoff') {
+              log.info(
+                { outcome: outcome.state, ...(outcome.why ? { why: outcome.why } : {}), ...(outcome.code ? { reason: outcome.code } : {}), epoch: outcome.epoch },
+                'voice.live_entry.typed_handoff',
+              );
+            } else {
+              log.info(
+                { outcome: outcome.evidence, ...(outcome.why ? { why: outcome.why } : {}), epoch: outcome.epoch },
+                'voice.live_entry.typed_speech',
+              );
+            }
+          },
           onError: error => { log.warn({ failure: safeFailure(error) }, 'voice.live_entry.typed_error'); },
         });
         await connect(sdp);
@@ -989,7 +1092,7 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
     const offer = (frame: Readonly<Record<string, unknown>>) => {
       const sdp = frame.sdp;
       const wanted = frame.jarvisSessionId;
-      if (!hasOnlyKeys(frame, ['type', 'sdp', 'jarvisSessionId']) || typeof sdp !== 'string' || sdp.length === 0 || sdp.length > LIVE_ENTRY_MAX_SDP_CHARS) {
+      if (!hasOnlyKeys(frame, ['type', 'sdp', 'jarvisSessionId', 'windowsOrigin', 'windowsTabGrant']) || typeof sdp !== 'string' || sdp.length === 0 || sdp.length > LIVE_ENTRY_MAX_SDP_CHARS) {
         finish('invalid');
         return;
       }
@@ -999,10 +1102,20 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
         finish('invalid');
         return;
       }
+      // Where Dan is, for a Windows call that says so. A shape the shared binding would not take (or any of it on the iPhone) ends the entry.
+      const named = readOfferContext(frame, scope);
+      if (named === 'invalid') {
+        finish('invalid');
+        return;
+      }
       if (transport) {
         // A later offer on the same call is a reconnect: the same grant, a new epoch, the old epoch ended as `replaced`. It may name
-        // only this call's own conversation.
+        // only this call's own conversation, and only repeat the Windows context it was bound with (or say nothing, and keep it): it can never change or add one.
         if (wanted !== undefined && wanted !== own?.id) {
+          finish('invalid');
+          return;
+        }
+        if (named !== undefined && named.key !== windowsContext?.key) {
           finish('invalid');
           return;
         }
@@ -1011,12 +1124,33 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
       }
       if (opening) {
         // The same offer again while the call is opening is a retry; anything else waits for the answer (L3).
-        if (sdp !== openingSdp) finish('invalid');
+        if (sdp !== openingSdp || named?.key !== openingContext) finish('invalid');
         return;
+      }
+      // The context is checked before the call begins, because beginning replaces the call this owner already has: a context that does
+      // not check out refuses this offer and leaves that call as it was. The host builds the origin; nothing of the frame is kept as one.
+      let verified: VerifiedOfferContext | undefined;
+      if (named !== undefined) {
+        const port = options.windowsOrigin;
+        let origin: WindowsTurnOrigin | undefined;
+        try {
+          origin = port?.resolve(ownerObjectId, named.origin, named.tab);
+        } catch {
+          origin = undefined;
+        }
+        if (!port || !origin || origin.ownerId.toLowerCase() !== ownerKey || (origin.grant !== undefined && port.isRevoked(origin.grant))) {
+          denyContext();
+          return;
+        }
+        const tabGrant = origin.grant;
+        // A shared tab lasts as long as the call that carried it, however the call ends: the same rule as a Realtime connection's close.
+        if (tabGrant) abort.signal.addEventListener('abort', () => { port.revoke(tabGrant); }, { once: true });
+        verified = { origin, key: named.key };
       }
       opening = true;
       openingSdp = sdp;
-      void begin(sdp, wanted);
+      openingContext = named?.key;
+      void begin(sdp, wanted, verified);
     };
 
     const control = (frame: Readonly<Record<string, unknown>>) => {
@@ -1226,7 +1360,17 @@ export function createLiveEntryModule(options: LiveEntryModuleOptions): BackendM
       // takes the Windows app's receipts, so a Stop the app makes itself is observed and never routed through this module.
       const stopLink: LiveStopLinkFactory = options.stopLink ??
         ((binding, report) => linkWindowsStopsToLive(app.workspaceCommands.windowsBrowser, binding, report));
-      const host = createLiveEntryHost({ ...options, stopLink });
+      // The Windows origin (and shared tab) a first offer names is verified on the app's own Windows channel, the same checks the
+      // Realtime relay makes, unless the host injected another: an offer is never trusted for it.
+      const windowsOrigin: LiveWindowsOriginPort = options.windowsOrigin ?? {
+        resolve: (owner, input, tab) => {
+          const origin = withVoiceTab(app.workspaceCommands.resolveWindowsOrigin(owner, input), tab);
+          return origin?.grant !== undefined && app.workspaceCommands.windowsBrowser.isRevoked(origin.grant) ? undefined : origin;
+        },
+        isRevoked: grant => app.workspaceCommands.windowsBrowser.isRevoked(grant),
+        revoke: grant => { app.workspaceCommands.windowsBrowser.revokeGrant(grant); },
+      };
+      const host = createLiveEntryHost({ ...options, stopLink, windowsOrigin });
       registerLiveEntryRoute(app, host);
       // A conversation a lost socket left open for its owner is not any connection's to end, so the app's own shutdown ends it.
       app.shutdownConnections.add(() => host.endRetained());
