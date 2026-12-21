@@ -30,6 +30,12 @@ First look for a way to preserve the capability and Dan’s freedom to interact.
 
 For example, a generated visual can respond continuously to speech and camera input together. Preserve Dan’s active session through redraws and compatible updates without repeated prompts. Keep Stop available and respect his choice of what to share and with whom.
 
+## Connect what Jarvis knows
+
+**Dan's vault is his personal knowledge graph across work, home and projects. Jarvis and PI connect it with live sources and synchronized data so he gets one picture.** Sources stay authoritative for live records such as mail, calendar and tasks. Synchronized stores support retrieval. The vault holds the durable people, projects, relationships, preferences, decisions and commitments, each with its provenance. It is not a bulk copy of a source.
+
+Jarvis and PI read the existing notes and the current evidence before they answer or act, reconcile what has changed and take Dan's corrections as the latest word. They distinguish confirmed facts from inference wherever either appears, including in the vault. When something durable is worth keeping, they connect it to the notes that already exist, following the vault's working agreement, and do not create a duplicate. Chat, Voice and Home give the same answer from the same sources, and Dan can trace each claim back to them.
+
 ## Shared responsibility
 
 **Assess every shared capability on Windows and iPhone by default.** Before assigning work, check how the same user journey works on both platforms. Cover implementation, interaction and testing on each, including when one client already supports the behaviour. Platform differences must be deliberate, justified and documented. The Orchestrator owns cross-platform acceptance and reports what was verified on each platform and what remains untested.
