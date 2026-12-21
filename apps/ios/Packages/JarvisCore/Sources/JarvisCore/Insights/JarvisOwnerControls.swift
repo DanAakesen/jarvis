@@ -745,7 +745,18 @@ public enum JarvisPiBudgetWrite: Equatable, Sendable {
     case conflict(JarvisPiBudget?)
 }
 
-// MARK: - Voice settings (this iPhone, scope=iphone, contract v1)
+// MARK: - Voice settings (this iPhone, scope=iphone, contract v3; v1 only against a server that does not know v3)
+
+/// One entry of `options.voiceModels`: a voice model the server knows and whether this backend can start it now.
+public struct JarvisVoiceModelOffer: Equatable, Sendable {
+    public let id: VoiceModelChoice
+    public let available: Bool
+
+    public init(id: VoiceModelChoice, available: Bool) {
+        self.id = id
+        self.available = available
+    }
+}
 
 public struct JarvisVoiceSettings: Decodable, Equatable, Sendable {
     public let revision: String
@@ -755,6 +766,10 @@ public struct JarvisVoiceSettings: Decodable, Equatable, Sendable {
     public let noiseReduction: String
     public let interruptResponse: Bool
     public let speed: Double
+    /// The voice model this device's next call uses. Nil on a legacy (v1) read and on a value this build does not know.
+    public let voiceModel: VoiceModelChoice?
+    /// `options.voiceModels`. Nil on a legacy (v1) read. Models this build does not know are left out.
+    public let voiceModels: [JarvisVoiceModelOffer]?
     public let voices: [String]
     public let eagernessChoices: [String]
     public let noiseReductionChoices: [String]
@@ -763,11 +778,18 @@ public struct JarvisVoiceSettings: Decodable, Equatable, Sendable {
 
     private enum CodingKeys: String, CodingKey {
         case revision, voice, turnDetectionEagerness, startupGreetingEnabled, noiseReduction, interruptResponse
-        case speed, options
+        case speed, voiceModel, options
     }
 
-    private enum OptionKeys: String, CodingKey { case voices, turnDetectionEagerness, noiseReduction, speed }
+    private enum OptionKeys: String, CodingKey { case voices, turnDetectionEagerness, noiseReduction, speed, voiceModels }
     private struct SpeedBounds: Decodable { let min: Double; let max: Double; let step: Double }
+    private struct RawOffer: Decodable { let id: String; let available: Bool }
+
+    /// Live 1.2 can be started now: the server lists it as available. A list without Live means it is not offered.
+    public var liveIsAvailable: Bool { voiceModels?.first { $0.id == .live }?.available ?? false }
+
+    /// True when the server speaks the per-device model contract (v3), false for a legacy read.
+    public var choosesVoiceModel: Bool { voiceModel != nil && voiceModels != nil }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -778,7 +800,13 @@ public struct JarvisVoiceSettings: Decodable, Equatable, Sendable {
         noiseReduction = try c.decode(String.self, forKey: .noiseReduction)
         interruptResponse = try c.decode(Bool.self, forKey: .interruptResponse)
         speed = try c.decode(Double.self, forKey: .speed)
+        voiceModel = ((try? c.decodeIfPresent(String.self, forKey: .voiceModel)) ?? nil).flatMap(VoiceModelChoice.init(rawValue:))
         let o = try? c.nestedContainer(keyedBy: OptionKeys.self, forKey: .options)
+        voiceModels = ((try? o?.decodeIfPresent([RawOffer].self, forKey: .voiceModels)) ?? nil).map { offers in
+            offers.compactMap { offer in
+                VoiceModelChoice(rawValue: offer.id).map { JarvisVoiceModelOffer(id: $0, available: offer.available) }
+            }
+        }
         voices = ((try? o?.decodeIfPresent([String].self, forKey: .voices)) ?? nil) ?? Self.fallbackVoices
         eagernessChoices = ((try? o?.decodeIfPresent([String].self, forKey: .turnDetectionEagerness)) ?? nil)
             ?? ["auto", "low", "medium", "high"]
@@ -800,12 +828,13 @@ public struct JarvisVoiceSettingsPatch: Equatable, Sendable {
     public var noiseReduction: String?
     public var interruptResponse: Bool?
     public var speed: Double?
+    public var voiceModel: VoiceModelChoice?
 
     public init() {}
 
     public var isEmpty: Bool {
         voice == nil && turnDetectionEagerness == nil && startupGreetingEnabled == nil && noiseReduction == nil
-            && interruptResponse == nil && speed == nil
+            && interruptResponse == nil && speed == nil && voiceModel == nil
     }
 
     /// Drops every edit that equals the saved value, so only real changes are ever sent.
@@ -817,6 +846,7 @@ public struct JarvisVoiceSettingsPatch: Equatable, Sendable {
         if patch.noiseReduction == saved.noiseReduction { patch.noiseReduction = nil }
         if patch.interruptResponse == saved.interruptResponse { patch.interruptResponse = nil }
         if let speed = patch.speed, abs(speed - saved.speed) <= 0.0001 { patch.speed = nil }
+        if patch.voiceModel == saved.voiceModel { patch.voiceModel = nil }
         return patch
     }
 
@@ -830,6 +860,7 @@ public struct JarvisVoiceSettingsPatch: Equatable, Sendable {
         if let noiseReduction { body["noiseReduction"] = .string(noiseReduction) }
         if let interruptResponse { body["interruptResponse"] = .bool(interruptResponse) }
         if let speed { body["speed"] = .number(speed) }
+        if let voiceModel { body["voiceModel"] = .string(voiceModel.rawValue) }
         return body
     }
 }
@@ -837,6 +868,8 @@ public struct JarvisVoiceSettingsPatch: Equatable, Sendable {
 public enum JarvisVoiceSettingsWrite: Equatable, Sendable {
     case saved(JarvisVoiceSettings)
     case conflict(JarvisVoiceSettings?)
+    /// The server cannot start the chosen voice model. Nothing was saved; `current` is what the server has now.
+    case unavailable(message: String, current: JarvisVoiceSettings?)
 }
 
 /// The monthly PI cap the owner is choosing: their own amount, or the standard one from the server.
@@ -857,10 +890,12 @@ public struct JarvisVoiceValues: Equatable, Sendable {
     public var noiseReduction: String
     public var interruptResponse: Bool
     public var speed: Double
+    /// Nil against a legacy server, which has no per-device model.
+    public var voiceModel: VoiceModelChoice?
 
     public init(
         voice: String, turnDetectionEagerness: String, startupGreetingEnabled: Bool,
-        noiseReduction: String, interruptResponse: Bool, speed: Double
+        noiseReduction: String, interruptResponse: Bool, speed: Double, voiceModel: VoiceModelChoice? = nil
     ) {
         self.voice = voice
         self.turnDetectionEagerness = turnDetectionEagerness
@@ -868,13 +903,15 @@ public struct JarvisVoiceValues: Equatable, Sendable {
         self.noiseReduction = noiseReduction
         self.interruptResponse = interruptResponse
         self.speed = Self.quantized(speed)
+        self.voiceModel = voiceModel
     }
 
     public init(_ settings: JarvisVoiceSettings) {
         self.init(
             voice: settings.voice, turnDetectionEagerness: settings.turnDetectionEagerness,
             startupGreetingEnabled: settings.startupGreetingEnabled, noiseReduction: settings.noiseReduction,
-            interruptResponse: settings.interruptResponse, speed: settings.speed
+            interruptResponse: settings.interruptResponse, speed: settings.speed,
+            voiceModel: settings.choosesVoiceModel ? settings.voiceModel : nil
         )
     }
 
@@ -890,6 +927,7 @@ public struct JarvisVoiceValues: Equatable, Sendable {
         if noiseReduction != saved.noiseReduction { patch.noiseReduction = noiseReduction }
         if interruptResponse != saved.interruptResponse { patch.interruptResponse = interruptResponse }
         if speed != saved.speed { patch.speed = speed }
+        if let voiceModel, voiceModel != saved.voiceModel { patch.voiceModel = voiceModel }
         return patch
     }
 
@@ -904,7 +942,8 @@ public struct JarvisVoiceValues: Equatable, Sendable {
             noiseReduction: draft.noiseReduction == from.noiseReduction ? next.noiseReduction : draft.noiseReduction,
             interruptResponse: draft.interruptResponse == from.interruptResponse
                 ? next.interruptResponse : draft.interruptResponse,
-            speed: draft.speed == from.speed ? next.speed : draft.speed
+            speed: draft.speed == from.speed ? next.speed : draft.speed,
+            voiceModel: draft.voiceModel == from.voiceModel ? next.voiceModel : draft.voiceModel
         )
     }
 }
@@ -1085,25 +1124,99 @@ public final class JarvisOwnerControlsClient: Sendable {
     /// which shares the transport of this client.
     var homeBriefing: JarvisHomeBriefingClient { JarvisHomeBriefingClient(client: client) }
 
-    public func voiceSettings() async throws -> JarvisVoiceSettings {
-        try await get(["settings", "voice"], query: [URLQueryItem(name: "scope", value: "iphone")])
+    /// The server's wording when it does not know `version=3` yet. Only this exact refusal means "an older server";
+    /// any other 400, a 404, a timeout or a malformed answer is a failure the caller must show.
+    static let legacyVoiceVersionRefusal = "version must be 1 or 2, and version 2 requires scope=windows"
+
+    private static func isLegacyVoiceVersionRefusal(_ body: Data) -> Bool {
+        struct Refusal: Decodable { let error: String }
+        guard body.count <= 4_096, let refusal = try? JSONDecoder().decode(Refusal.self, from: body) else { return false }
+        return refusal.error == legacyVoiceVersionRefusal
+    }
+
+    private static func voiceQuery(version3: Bool) -> [URLQueryItem] {
+        var query = [URLQueryItem(name: "scope", value: "iphone")]
+        if version3 { query.append(URLQueryItem(name: "version", value: "3")) }
+        return query
+    }
+
+    /// Reads this iPhone's voice settings, preferring contract v3 (which carries the per-device voice model). Only a
+    /// server that refuses `version=3` with its exact legacy answer is read as v1, and that read has no model. `fresh`
+    /// is the read made when a call starts: no cache, one bounded attempt and no retries, so Dan's tap never waits long.
+    public func voiceSettings(fresh: Bool = false) async throws -> JarvisVoiceSettings {
+        let response = try await readVoice(version3: true, fresh: fresh)
+        switch response.statusCode {
+        case 404:
+            throw JarvisClientError.httpStatus(404)
+        case 400:
+            guard Self.isLegacyVoiceVersionRefusal(response.body) else { throw JarvisClientError.httpStatus(400) }
+            let legacy = try await readVoice(version3: false, fresh: fresh)
+            if legacy.statusCode == 404 { throw JarvisClientError.httpStatus(404) }
+            return try decode(legacy)
+        default:
+            let settings: JarvisVoiceSettings = try decode(response)
+            guard settings.choosesVoiceModel else { throw JarvisInsightsError.invalidResponse }
+            return settings
+        }
+    }
+
+    static let freshVoiceReadTimeout = Duration.seconds(8)
+
+    private func readVoice(version3: Bool, fresh: Bool) async throws -> HTTPResponse {
+        try await client.performAuthenticatedRequest(
+            method: .get,
+            path: ["settings", "voice"],
+            queryItems: Self.voiceQuery(version3: version3),
+            headers: fresh ? ["Cache-Control": "no-cache"] : [:],
+            idempotent: !fresh,
+            additionalSuccessStatuses: version3 ? [400, 404] : [404],
+            timeout: fresh ? Self.freshVoiceReadTimeout : nil
+        )
     }
 
     public func updateVoiceSettings(_ patch: JarvisVoiceSettingsPatch, expectedRevision: String) async throws -> JarvisVoiceSettingsWrite {
         guard !patch.isEmpty else { throw JarvisInsightsError.invalidRequest }
-        let response = try await client.performAuthenticatedRequest(
+        let response = try await sendVoicePatch(patch, expectedRevision: expectedRevision, version3: true)
+        if response.statusCode == 400, Self.isLegacyVoiceVersionRefusal(response.body) {
+            // An older server has no voice model to save: the other edits go through as v1, the model edit cannot.
+            var legacyPatch = patch
+            legacyPatch.voiceModel = nil
+            guard !legacyPatch.isEmpty else { throw JarvisClientError.httpStatus(400) }
+            return try voiceWrite(
+                try await sendVoicePatch(legacyPatch, expectedRevision: expectedRevision, version3: false)
+            )
+        }
+        return try voiceWrite(response)
+    }
+
+    private func sendVoicePatch(
+        _ patch: JarvisVoiceSettingsPatch, expectedRevision: String, version3: Bool
+    ) async throws -> HTTPResponse {
+        try await client.performAuthenticatedRequest(
             method: .patch,
             path: ["settings", "voice"],
-            queryItems: [URLQueryItem(name: "scope", value: "iphone")],
+            queryItems: Self.voiceQuery(version3: version3),
             body: try JSONEncoder().encode(patch.body(expectedRevision: expectedRevision)),
             idempotent: false,
-            additionalSuccessStatuses: [409]
+            additionalSuccessStatuses: version3 ? [400, 409, 422] : [409]
         )
-        if response.statusCode == 409 {
+    }
+
+    private func voiceWrite(_ response: HTTPResponse) throws -> JarvisVoiceSettingsWrite {
+        switch response.statusCode {
+        case 400:
+            throw JarvisClientError.httpStatus(400)
+        case 409:
             struct Conflict: Decodable { let current: JarvisVoiceSettings? }
             return .conflict((try? JSONDecoder().decode(Conflict.self, from: response.body))?.current)
+        case 422:
+            struct Refusal: Decodable { let error: String; let message: String?; let current: JarvisVoiceSettings? }
+            guard let refusal = try? JSONDecoder().decode(Refusal.self, from: response.body),
+                  refusal.error == "voice_model_unavailable" else { throw JarvisInsightsError.invalidResponse }
+            return .unavailable(message: refusal.message ?? "", current: refusal.current)
+        default:
+            return .saved(try decode(response))
         }
-        return .saved(try decode(response))
     }
 
     // 404 means "this backend does not offer it (yet)": shown as unavailable, never as an empty list. A 503 is a

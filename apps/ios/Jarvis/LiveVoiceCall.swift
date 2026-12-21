@@ -18,7 +18,7 @@ struct LiveVoiceSourceNotice: Equatable {
     let isProblem: Bool
 }
 
-/// The Live 1.2 call behind the Voice screen, used when this device's Voice setting is Live. It is the same call Voice
+/// The Live 1.2 call behind the Voice screen, used when the server's Voice model is Live. It is the same call Voice
 /// always starts: nothing connects until the usual Voice button is pressed, a fall back never starts Realtime, and a
 /// Realtime call is never running beside it. The model owns the one `LiveEntryCall`, the host's receipt timer, the check
 /// of held presses against the shared matcher, and the offer of unsent words to Chat. `VoiceScreenModel` is the Voice

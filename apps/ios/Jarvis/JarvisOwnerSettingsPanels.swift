@@ -120,13 +120,15 @@ struct JarvisOwnerPiBudgetPanel: View {
     }
 }
 
-/// Settings > Models > Voice role: the voice options for this iPhone (contract v1, `scope=iphone`), including the
-/// greeting, inside the existing Voice role panel under its shared model and reasoning. Dropdowns and switches save at
-/// once, the slider when released; rapid changes are one write at a time and the last choice wins. A failed save or a
-/// change made elsewhere keeps what was chosen.
+/// Settings > Models > Voice role: the voice options for this iPhone (contract v3, `scope=iphone`), starting with the
+/// voice model (Realtime 2.1 or Live 1.2) and including the greeting, inside the existing Voice role panel under its
+/// shared model and reasoning. Dropdowns and switches save at once, the slider when released; rapid changes are one
+/// write at a time and the last choice wins. A failed save or a change made elsewhere keeps what was chosen.
 struct JarvisOwnerVoiceRows: View {
     @Environment(\.jarvisDesign) private var design
     @Environment(\.jarvisOwnerControls) private var owner
+    // Only a server that does not know the per-device voice model leaves it to this device.
+    @State private var legacyChoice = VoiceModelPreference.load()
     let language: JarvisAppLanguage
     var readOnly = false
 
@@ -157,11 +159,15 @@ struct JarvisOwnerVoiceRows: View {
                                      identifier: "settings.voice.stale") { Task { await owner.loadVoice() } }
             }
             fields(owner, saved, shown)
-            JarvisAutosaveLine(
-                field: owner.voiceField,
-                conflictMessage: "Voice settings changed elsewhere. Your choices are kept.",
-                identifier: "settings.voice"
-            )
+            if let refusal = owner.voiceModelRefusal {
+                refusalLine(refusal)
+            } else {
+                JarvisAutosaveLine(
+                    field: owner.voiceField,
+                    conflictMessage: "Voice settings changed elsewhere. Your choices are kept.",
+                    identifier: "settings.voice"
+                )
+            }
         } else {
             JarvisOwnerSlotPlaceholder(
                 isLoading: owner.voice.isLoading || owner.voice.failure == nil,
@@ -175,11 +181,12 @@ struct JarvisOwnerVoiceRows: View {
     @ViewBuilder
     private func fields(_ owner: JarvisOwnerControlsModel, _ saved: JarvisVoiceSettings, _ shown: JarvisVoiceValues) -> some View {
         let base = owner.voiceField.saved?.value
+        modelRow(owner, saved, shown, base)
         JarvisSettingsDropdownRow(
             title: JarvisOwnerSettingsCopy.voice,
             options: saved.voices.map { .init(id: $0, title: $0.capitalized) },
             selection: shown.voice, isUnsaved: base.map { $0.voice != shown.voice } ?? false, isDisabled: readOnly,
-            showsDivider: false, identifier: "settings.voice.voice"
+            identifier: "settings.voice.voice"
         ) { value in owner.editVoice { $0.voice = value } }
         JarvisSettingsSliderRow(
             title: JarvisOwnerSettingsCopy.speed, value: shown.speed, range: saved.speedRange,
@@ -214,6 +221,61 @@ struct JarvisOwnerVoiceRows: View {
             isUnsaved: base.map { $0.startupGreetingEnabled != shown.startupGreetingEnabled } ?? false,
             isDisabled: readOnly, identifier: "settings.voice.greeting"
         )
+    }
+
+    /// The voice model of this device, the first row of the voice options. Choosing it saves the choice on the server
+    /// for this iPhone and the next Voice call uses it; nothing is started, ended or moved by the change. A choice the
+    /// server cannot take is not saved and is explained in place of the save status. Live 1.2 is offered only while the
+    /// server says it is available, except that a stored Live stays visible and can be switched back to Realtime 2.1.
+    @ViewBuilder
+    private func modelRow(
+        _ owner: JarvisOwnerControlsModel, _ saved: JarvisVoiceSettings, _ shown: JarvisVoiceValues,
+        _ base: JarvisVoiceValues?
+    ) -> some View {
+        let realtime = JarvisSettingsDropdownRow.Option(id: VoiceModelChoice.realtime.rawValue, title: JarvisSettingsCopy.voiceRealtime)
+        let live = JarvisSettingsDropdownRow.Option(id: VoiceModelChoice.live.rawValue, title: JarvisSettingsCopy.voiceLive)
+        if saved.choosesVoiceModel {
+            let chosen = shown.voiceModel ?? .realtime
+            let storedLiveUnavailable = chosen == .live && !saved.liveIsAvailable
+            let options = saved.liveIsAvailable || chosen == .live ? [realtime, live] : [realtime]
+            JarvisSettingsDropdownRow(
+                title: JarvisSettingsCopy.voiceModel,
+                note: storedLiveUnavailable ? JarvisSettingsCopy.voiceModelStoredLiveUnavailableNote
+                    : saved.liveIsAvailable ? JarvisSettingsCopy.voiceModelNote : JarvisSettingsCopy.voiceModelUnavailableNote,
+                options: options, selection: chosen.rawValue,
+                isUnsaved: base.map { $0.voiceModel != shown.voiceModel } ?? false,
+                isDisabled: readOnly || options.count < 2, showsDivider: false, identifier: "settings.voice.model"
+            ) { value in
+                guard let choice = VoiceModelChoice(rawValue: value) else { return }
+                owner.editVoice { $0.voiceModel = choice }
+            }
+        } else {
+            // A server that does not know the per-device model leaves the choice to this device, so Live stays
+            // reachable there until the server is replaced.
+            JarvisSettingsDropdownRow(
+                title: JarvisSettingsCopy.voiceModel, note: JarvisSettingsCopy.voiceModelNote,
+                options: [realtime, live], selection: legacyChoice.rawValue, isDisabled: readOnly,
+                showsDivider: false, identifier: "settings.voice.model"
+            ) { value in
+                guard let choice = VoiceModelChoice(rawValue: value) else { return }
+                legacyChoice = choice
+                VoiceModelPreference.save(choice)
+            }
+        }
+    }
+
+    /// Why a chosen voice model was not saved. It replaces the save status, so "Saved" is never shown for a refusal.
+    @ViewBuilder
+    private func refusalLine(_ message: String) -> some View {
+        HStack(spacing: 0) {
+            JarvisStatusMark(kind: .critical, title: message)
+            Spacer(minLength: 0)
+        }
+        .font(JarvisFont.font(size: 12))
+        .jarvisPadding(.horizontal, .large)
+        .jarvisPadding(.vertical, .xSmall)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("settings.voice.modelRefusal")
     }
 }
 

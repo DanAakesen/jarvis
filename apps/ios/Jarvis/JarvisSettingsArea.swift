@@ -88,7 +88,6 @@ private struct JarvisSettingsEntry: Identifiable {
         case memory
         case calendar
         case minimiseWindows
-        case voiceModel
         case unavailable
     }
 
@@ -125,8 +124,6 @@ struct JarvisSettingsArea: View {
     @State private var signingOut = false
     @State private var loadGeneration = 0
     @State private var debugState: String?
-    // This device's Voice model. It is read from the device, so it shows offline and after a relaunch.
-    @State private var voiceChoice = VoiceModelPreference.load()
 
     init(
         client: JarvisSettingsClient?,
@@ -317,8 +314,6 @@ struct JarvisSettingsArea: View {
                       action: .page(.notifications)),
                 .init(id: "appleHealth", title: JarvisSettingsCopy.appleHealth, note: JarvisSettingsCopy.appleHealthNote,
                       action: .page(.healthCredential)),
-                .init(id: "voiceModel", title: JarvisSettingsCopy.voiceModel, note: JarvisSettingsCopy.voiceModelNote,
-                      action: .voiceModel),
             ]
         case .account:
             []
@@ -464,35 +459,12 @@ struct JarvisSettingsArea: View {
         case .minimiseWindows:
             JarvisSettingsFields(model: model, language: language)
                 .toggle(entry.title, note: entry.note, path: "voice.minimizeWindowsOnVoiceStart", divider: showsDivider)
-        case .voiceModel:
-            voiceModelRow(entry, showsDivider: showsDivider)
         case .unavailable:
             JarvisSettingsNavRow(
                 title: entry.title, note: entry.note, value: entry.value, isDisabled: true, showsChevron: false,
                 showsDivider: showsDivider, identifier: "settings.row.\(entry.id)"
             ) {}
             .accessibilityHint(JarvisSettingsCopy.unavailable)
-        }
-    }
-
-    /// The Voice model of this device. Choosing it only saves the choice here: the next Voice call uses it, and nothing
-    /// is started, ended or moved by the change.
-    private func voiceModelRow(_ entry: JarvisSettingsEntry, showsDivider: Bool) -> some View {
-        let offersLive = VoiceModelOptions(options: model.response?.options).offersLive
-        return JarvisSettingsChoiceRow(
-            title: entry.title,
-            note: offersLive ? entry.note : JarvisSettingsCopy.voiceModelLiveNotOffered,
-            options: [
-                (value: VoiceModelChoice.realtime.rawValue, title: JarvisSettingsCopy.voiceRealtime),
-                (value: VoiceModelChoice.live.rawValue, title: JarvisSettingsCopy.voiceLive),
-            ],
-            selection: voiceChoice.rawValue,
-            showsDivider: showsDivider,
-            identifier: "settings.voiceModel"
-        ) { value in
-            guard let choice = VoiceModelChoice(rawValue: value) else { return }
-            voiceChoice = choice
-            VoiceModelPreference.save(choice)
         }
     }
 

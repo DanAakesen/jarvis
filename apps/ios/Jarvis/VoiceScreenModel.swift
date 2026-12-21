@@ -114,6 +114,12 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
     private(set) var photoIsSent = false
     private var sessionGeneration = 0
     private var isStarting = false
+    /// One Voice start at a time reads this device's setting. It is the gate between the tap and the microphone, so a
+    /// second tap, End, or an answer that arrives late opens nothing.
+    @ObservationIgnored private let startResolver = VoiceStartResolver()
+    /// True after a start was refused (Live 1.2 chosen but not available, or the setting could not be read). Coming back
+    /// to the app never retries it: a start is only ever Dan's tap, with a fresh read.
+    private var startRefused = false
     private var connectionPresentationMachine = VoiceConnectionPresentationStateMachine()
     private var interruptionMachine = VoiceAudioInterruptionStateMachine()
     private var isAudioInterrupted = false
@@ -133,7 +139,7 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
     }
     private(set) var typedInput = VoiceTypedInput()
     private(set) var typedOffered = false
-    /// The voice this screen's call uses, chosen once when the call starts from this device's Voice setting and kept
+    /// The voice this screen's call uses, chosen once when the call starts from the server's Voice model and kept
     /// until the call is over, so changing the setting never moves a call that is running.
     private(set) var callModel: VoiceModelChoice = .realtime
     private let live = LiveVoiceCall.shared
@@ -410,11 +416,16 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
 
     var isPreview: Bool { screenshotState != nil }
 
-    func start(fromCarPlay: Bool = false) async {
-        await Task { @MainActor in await self.performStart(fromCarPlay: fromCarPlay) }.value
+    func start(fromCarPlay: Bool = false, resolvingModel: Bool = true) async {
+        await Task { @MainActor in
+            await self.performStart(fromCarPlay: fromCarPlay, resolvingModel: resolvingModel)
+        }.value
     }
 
-    func performStart(fromCarPlay: Bool = false) async {
+    /// `resolvingModel` is false only for a Realtime call that is being brought back (a dropped connection, or a failed
+    /// start retried after the microphone came on): it is the same call, so a setting changed since is not applied to it
+    /// and no read is needed while the connection is down.
+    func performStart(fromCarPlay: Bool = false, resolvingModel: Bool = true) async {
 #if targetEnvironment(simulator)
         if ProcessInfo.processInfo.arguments.contains("--ui-test-navigation") {
             guard sessionClient == nil else { return }
@@ -440,13 +451,26 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
             isAudioReady = true
             return
         }
-        guard !isStarting, !isEnding, !returnToChatRequested, sessionClient == nil,
-              !live.isPreparing, !live.isRunning else { return }
-        // This device's Voice setting is read once, here, at the moment of the call. The Watch and CarPlay have no Live
-        // path, so they always start Realtime. A call that is running is never moved by a change to the setting.
-        if !fromCarPlay, VoiceModelPreference.load() == .live {
-            startLive()
-            return
+        guard canBeginStart else { return }
+        // A Voice start reads this device's setting from the server once, here, at the moment of the call: Realtime 2.1
+        // by default, Live 1.2 only when it is chosen and available. The Watch and CarPlay have no Live path, so they
+        // always start Realtime. A call that is running is never moved by a change to the setting, and a refusal or a
+        // failed read starts no call at all: nothing falls back to the other voice.
+        startRefused = false
+        if !fromCarPlay && resolvingModel {
+            let route = await startResolver.resolve(read: { try await Self.readVoiceSettings() })
+            // nil: another tap is already waiting for the answer, or End came first. The answer belongs to no start.
+            guard let route, canBeginStart else { return }
+            switch route {
+            case .refused(let reason):
+                refuseStart(reason)
+                return
+            case .live:
+                startLive()
+                return
+            case .realtime:
+                break
+            }
         }
         callModel = .realtime
         liveTracking = false
@@ -560,6 +584,41 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
             await liveActivity.end()
             if let failedClient { try? await failedClient.end() }
         }
+    }
+
+    /// Nothing is in the way of a new call: none is starting, ending, running or waiting for Chat to take over. The tap's
+    /// own wait for the setting is not counted here (`startResolver` stops a second tap), so the check can be repeated
+    /// after that wait: a CarPlay call may have started meanwhile.
+    private var canBeginStart: Bool {
+        !isStarting && !isEnding && !returnToChatRequested && sessionClient == nil && !live.isPreparing && !live.isRunning
+    }
+
+    /// This device's voice setting, read fresh from the server for the call that is about to start. A read that does not
+    /// answer is a refusal to start, never a guess; only a server that does not know the setting answers with the
+    /// device's own preference (see `VoiceStartResolver`).
+    private static func readVoiceSettings() async throws -> JarvisVoiceSettings {
+        let http = try JarvisComposition.makeClient(accessTokenProvider: MissingVoiceAccessTokenProvider())
+        return try await JarvisOwnerControlsClient(client: http).voiceSettings(fresh: true)
+    }
+
+    /// No call starts: the screen says why, offers Start voice again (which reads the setting again), and no provider is
+    /// opened and no microphone is taken. Dan chooses the other voice in Settings or tries again. The Chat that opened
+    /// Voice stays staged for that retry; a camera chosen for the call does not, because sharing is only ever chosen for
+    /// the call that starts.
+    private func refuseStart(_ reason: VoiceStartRefusal) {
+        callModel = .realtime
+        liveTracking = false
+        startRefused = true
+        startsWithCamera = false
+        errorMessage = switch reason {
+        case .liveUnavailable: VoiceModelCopy.startLiveUnavailable
+        case .settingsUnreadable: VoiceModelCopy.startSettingsUnreadable
+        }
+        microphoneDenied = false
+        signInRequired = false
+        isAudioReady = false
+        liveActivitySessionID = nil
+        voiceState = .failed
     }
 
     /// Starts Dan's call on Live 1.2. It runs under this same Voice screen, state, controls and End as a Realtime call:
@@ -701,10 +760,11 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
 
     func retryIfNeeded() async {
         // A failed Live call is never started again by coming back to the app: that is a paid call, so only Dan's
-        // Start voice again does it. Turning the microphone on in Settings does, as it does for Realtime.
+        // Start voice again does it. Neither is a start that was refused: it read the setting once and said why.
+        // Turning the microphone on in Settings does, as it does for Realtime.
         guard connectionPresentationState != .lost,
-              microphoneDenied || (voiceState == .failed && callModel == .realtime) else { return }
-        await start(fromCarPlay: startedFromCarPlay)
+              microphoneDenied || (voiceState == .failed && callModel == .realtime && !startRefused) else { return }
+        await start(fromCarPlay: startedFromCarPlay, resolvingModel: false)
     }
 
     func retryNow() async {
@@ -727,7 +787,7 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
         guard sessionGeneration == retryGeneration,
               connectionPresentationState == .retrying else { return }
         isStarting = false
-        await start(fromCarPlay: startedFromCarPlay)
+        await start(fromCarPlay: startedFromCarPlay, resolvingModel: false)
     }
 
     func openSettings() {
@@ -859,6 +919,8 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
 
     func end(returnToChat: Bool = true) async {
         guard !isEnding else { return }
+        // A start still waiting for the setting is over: its answer, when it comes, belongs to no call.
+        let cancelledResolution = startResolver.cancel()
         if callModel == .live {
             await endLive(returnToChat: returnToChat)
             return
@@ -877,7 +939,12 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
                 UIApplication.shared.endBackgroundTask(backgroundTask)
             }
         }
-        let cancelledStart = isStarting
+        // A refused start opened no call, so ending it is only leaving: there is nothing to end and nothing failed.
+        let cancelledStart = isStarting || cancelledResolution || startRefused
+        if startRefused {
+            startRefused = false
+            errorMessage = nil
+        }
         sessionGeneration += 1
         isStarting = false
         let endingClient = sessionClient
@@ -1441,7 +1508,8 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
     /// Chat names itself as the originating Chat just before it opens Voice. Only a call that has not started takes it;
     /// a call already running keeps the origin it began with, and an unusable origin stages nothing.
     func stageLaunchOrigin(_ origin: VoiceHeldPress.LaunchOrigin?) {
-        stagedLaunchOrigin = (sessionClient == nil && !isStarting && !live.isPreparing && !live.isRunning) ? origin : nil
+        stagedLaunchOrigin = (sessionClient == nil && !isStarting && !startResolver.isResolving
+            && !live.isPreparing && !live.isRunning) ? origin : nil
     }
 
     func clearLaunchOrigin() {

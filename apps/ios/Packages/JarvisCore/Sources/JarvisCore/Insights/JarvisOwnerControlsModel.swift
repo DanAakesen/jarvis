@@ -107,6 +107,9 @@ public final class JarvisOwnerControlsModel {
     public private(set) var outreach = JarvisOwnerSlot<[JarvisOutreachRecord]>()
     public private(set) var piBudget = JarvisOwnerSlot<JarvisPiBudget>()
     public private(set) var voice = JarvisOwnerSlot<JarvisVoiceSettings>()
+    /// Why the server did not take the owner's choice of voice model (Live 1.2 not available), shown in place of the
+    /// save status until the next edit or read. Nothing was saved when this is set.
+    public private(set) var voiceModelRefusal: String?
 
     /// In-place saves for the two revision-guarded settings. Reading adopts a value and never writes.
     public let budgetField = JarvisGuardedAutosave<JarvisBudgetCap, String>()
@@ -191,7 +194,7 @@ public final class JarvisOwnerControlsModel {
     public func resetSession() {
         generation += 1
         watches = .init(); spending = .init(); summary = .init(); inbox = .init(); limits = .init()
-        reminders = .init(); outreach = .init(); piBudget = .init(); voice = .init()
+        reminders = .init(); outreach = .init(); piBudget = .init(); voice = .init(); voiceModelRefusal = nil
         budgetField.reset(); voiceField.reset(); homeBriefing.reset()
         writing = false; reminderMessage = [:]; ratingFailure = nil; unconfirmedRatings = [:]
         ratingInFlight = []; outreachConfirmed = [:]; outreachVersion = 0; linkedItemRatingVersion = 0
@@ -286,6 +289,7 @@ public final class JarvisOwnerControlsModel {
     public func loadVoice() async {
         let field = voiceField
         let ticket = field.writeCount
+        voiceModelRefusal = nil
         await run(\.voice, accepting: { next in
             guard field.writeCount == ticket, !field.isSaving else { return false }
             field.adopt(.init(value: JarvisVoiceValues(next), revision: next.revision))
@@ -348,6 +352,7 @@ public final class JarvisOwnerControlsModel {
     /// Changes the displayed voice form. Dropdowns and switches save at once, the slider when it is released.
     public func editVoice(timing: JarvisAutosaveTiming = .now, _ mutation: (inout JarvisVoiceValues) -> Void) {
         guard var values = voiceField.displayed else { return }
+        voiceModelRefusal = nil
         mutation(&values)
         values.speed = JarvisVoiceValues.quantized(values.speed)
         voiceField.edit(values, timing: timing)
@@ -371,6 +376,16 @@ public final class JarvisOwnerControlsModel {
             guard started == generation else { throw CancellationError() }
             if let latest { applyVoice(latest) }
             return .conflict(latest.map { .init(value: JarvisVoiceValues($0), revision: $0.revision) })
+        case .unavailable(let message, let current):
+            // Nothing was saved. What the server holds now replaces the draft, so the form shows the model that
+            // calls will really use, and the owner is told why in place of a "Saved" line.
+            let latest: JarvisVoiceSettings?
+            if let current { latest = current } else { latest = try? await client.voiceSettings() }
+            guard started == generation else { throw CancellationError() }
+            guard let latest else { throw JarvisInsightsError.invalidResponse }
+            applyVoice(latest)
+            voiceModelRefusal = message.isEmpty ? VoiceModelCopy.liveUnavailable : message
+            return .saved(.init(value: JarvisVoiceValues(latest), revision: latest.revision))
         }
     }
 
