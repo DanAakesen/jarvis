@@ -4,6 +4,7 @@ import { factoryProjectsReadout } from '../factory/project-readout.js';
 import { factoryReleasesReadout } from '../factory/release-readout.js';
 import { RELEASE_LIST_LIMIT } from '../factory/release-view.js';
 import { factoryTasksReadout } from '../factory/task-readout.js';
+import { workStatusReadout } from '../factory/work-status-readout.js';
 import { mailDraftsReadout, mailSearchReadout } from '../google/mail-readout.js';
 import { gymLiftsReadout, gymSessionsReadout } from '../health/tools/gym-readout.js';
 import { vaultSearchIsEvidence, vaultSearchReadout } from '../vault/search-readout.js';
@@ -205,6 +206,85 @@ describe('the list readouts the real tools declare', () => {
     expect(factoryTasksReadout(page(2, { offset: 5 }), {}, 'en')).toBeUndefined();
     expect(factoryTasksReadout(page(2), {}, 'en')).not.toMatch(/SECRET/u);
     expect(factoryTasksReadout(page(1, { tasks: [{ title: 'Odd', state: 'SomethingNew' }] }), {}, 'en')).toBe('I found 1 Factory task. Odd.');
+  });
+
+  it('tells Factory work status from its typed evidence, and never says delivered, none or not started for one it could not fully read', () => {
+    const status = (over: Record<string, unknown> = {}) => ({
+      verdict: 'in_progress', partial: false,
+      project: { id: '1', name: 'Jarvis', repo: 'REPO-SECRET' },
+      issue: { number: 701, url: 'URL-SECRET', title: 'TITLE-SECRET', state: 'open', labels: ['LABEL-SECRET'] },
+      tasks: [{ id: '101', issueNumber: 701, title: 'TITLE-SECRET', state: 'Running', activity: 'ACTIVITY-SECRET', attemptCount: 1, linked: true }],
+      pullRequests: [{ number: 705, url: 'URL-SECRET', state: 'open', draft: false, merged: false, checks: 'pending', mergeSha: null }],
+      deployments: [], warnings: ['WARNING-SECRET'], ...over,
+    });
+    const merged = { number: 695, url: 'URL-SECRET', state: 'merged', draft: false, merged: true, checks: 'passed', mergeSha: 'SHA-SECRET' };
+    const delivered = status({
+      verdict: 'delivered', issue: { number: 690, url: 'URL-SECRET', title: 'TITLE-SECRET', state: 'closed', labels: [] },
+      tasks: [{ id: '90', issueNumber: 690, title: 'TITLE-SECRET', state: 'Done', activity: null, attemptCount: 1, linked: true }],
+      pullRequests: [merged], deployments: [{ sha: 'SHA-SECRET', status: 'verified', source: 'release', url: 'URL-SECRET' }],
+    });
+    expect(workStatusReadout(status(), {}, 'en')).toBe('Status for Jarvis: in progress. Issue #701 is open. 1 Factory task: 1 running. Pull request #705: open, checks pending.');
+    expect(workStatusReadout(status(), {}, 'da')).toBe('Status for Jarvis: i gang. Issue #701 er åben. 1 Factory-opgave: 1 kører. Pull request #705: åben, checks venter.');
+    expect(workStatusReadout(delivered, {}, 'en')).toBe(
+      'Status for Jarvis: delivered. Issue #690 is closed. 1 Factory task: 1 done. Pull request #695: merged. Deployment of the merged change: 1 verified.',
+    );
+    expect(workStatusReadout(delivered, {}, 'da')).toBe(
+      'Status for Jarvis: leveret. Issue #690 er lukket. 1 Factory-opgave: 1 færdig. Pull request #695: merget. Udrulning af den mergede ændring: 1 bekræftet.',
+    );
+    expect(workStatusReadout(status({ issue: { number: 702, state: 'open' }, tasks: [], pullRequests: [], verdict: 'not_started' }), {}, 'en')).toBe(
+      'Status for Jarvis: no sign that work has started. Issue #702 is open. I found no Factory task for it.',
+    );
+    expect(workStatusReadout(status({ issue: { number: 702, state: 'open' }, tasks: [], pullRequests: [], verdict: 'not_started' }), {}, 'da')).toBe(
+      'Status for Jarvis: ingen tegn på, at arbejdet er startet. Issue #702 er åben. Jeg fandt ingen Factory-opgave til det.',
+    );
+    for (const text of [workStatusReadout(status(), {}, 'en'), workStatusReadout(delivered, {}, 'da')]) expect(text).not.toMatch(/SECRET/u);
+  });
+
+  it('puts a failing pull request first and counts the rest of a long list instead of naming it', () => {
+    const pull = (number: number, state: string, checks: string, draft = false) => ({ number, state, checks, draft, merged: state === 'merged' });
+    const text = workStatusReadout({
+      verdict: 'needs_attention', partial: false, project: { name: 'Jarvis' }, issue: null,
+      tasks: [{ state: 'Running' }, { state: 'NeedsAttention' }, { state: 'SomethingNew' }],
+      pullRequests: [pull(1, 'merged', 'passed'), pull(2, 'merged', 'passed'), pull(3, 'closed', 'failed'), pull(4, 'open', 'pending', true), pull(5, 'open', 'failed')],
+      deployments: [{ status: 'verified' }, { status: 'failed' }], warnings: [],
+    }, {}, 'en');
+    expect(text).toBe(
+      'Status for Jarvis: needs attention. 3 Factory tasks: 1 running, 1 needs attention, 1 in another state. Pull request #5: open, checks failed. '
+      + 'Pull request #4: a draft, checks pending. Pull request #3: closed without merging. 2 more pull requests are not listed. '
+      + 'Deployments of the merged changes: 1 verified, 1 failed.',
+    );
+  });
+
+  it('keeps a status it could not fully read incomplete, with no verdict, and never claims delivery that its evidence does not back', () => {
+    const base = { verdict: 'needs_attention', partial: true, project: { name: 'Jarvis' }, issue: null, tasks: [], pullRequests: [], deployments: [], warnings: ['WARNING-SECRET'] };
+    expect(workStatusReadout({ ...base, tasks: [{ state: 'Running' }] }, {}, 'en')).toBe(
+      'Here is what I could read for Jarvis. 1 Factory task: 1 running. Some of it could not be read, so this may be incomplete.',
+    );
+    expect(workStatusReadout({ ...base, tasks: [{ state: 'Running' }] }, {}, 'da')).toBe(
+      'Det her kunne jeg læse for Jarvis. 1 Factory-opgave: 1 kører. Noget kunne ikke læses, så det kan være ufuldstændigt.',
+    );
+    expect(workStatusReadout(base, {}, 'en')).toBe("I couldn't read the status of that work in Jarvis, so I can't say where it stands.");
+    expect(workStatusReadout({ ...base, project: null }, {}, 'da')).toBe('Jeg kunne ikke læse status for det arbejde, så jeg kan ikke sige, hvor langt det er.');
+    // A delivered verdict needs a closed issue, a merged pull request and a verified deployment; without them it is told as incomplete.
+    const unverified = workStatusReadout({
+      ...base, verdict: 'delivered', partial: false, issue: { number: 690, state: 'closed' },
+      pullRequests: [{ number: 695, state: 'merged', checks: 'passed' }], deployments: [{ status: 'pending' }],
+    }, {}, 'en')!;
+    expect(unverified).toBe(
+      'Here is what I could read for Jarvis. Issue #690 is closed. Pull request #695: merged. '
+      + 'Deployment of the merged change: 1 pending. Some of it could not be read, so this may be incomplete.',
+    );
+    for (const text of [unverified, workStatusReadout({ ...base, project: null }, {}, 'en')!]) expect(text).not.toMatch(/delivered|Status for|no sign|found no|SECRET/u);
+  });
+
+  it('gives no work status words for a result it cannot trust', () => {
+    const good = { verdict: 'in_progress', partial: false, project: { name: 'Jarvis' }, issue: { number: 701, state: 'open' }, tasks: [], pullRequests: [], deployments: [] };
+    expect(workStatusReadout(good, {}, 'en')).toBeDefined();
+    for (const bad of [
+      null, [], {}, { ...good, verdict: 'finished' }, { ...good, partial: undefined }, { ...good, tasks: 'none' },
+      { ...good, pullRequests: [{ state: 'open' }] }, { ...good, pullRequests: [{ number: 1, state: 'weird' }] }, { ...good, issue: 'x' },
+      { ...good, issue: null, tasks: [], pullRequests: [] },
+    ]) expect(workStatusReadout(bad, {}, 'en')).toBeUndefined();
   });
 
   it('tells Factory projects by name from the bare list the tool returns, and leaves another shape alone', () => {

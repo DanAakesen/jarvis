@@ -3,6 +3,7 @@ import { approvalDeciderFor } from '../core/approval-interpreter.js';
 import type { VaultIndexStore } from '../database/memory-store.js';
 import { readAttachedOwnerMessage } from '../core/owner-message.js';
 import { ToolRefusal, type JarvisTool } from '../core/tool-registry.js';
+import { workStatusReadout } from '../factory/work-status-readout.js';
 import { gymTools } from '../health/tools/gym.js';
 import type { BackendModule } from '../modules.js';
 import { createVaultModule } from '../vault/index.js';
@@ -110,10 +111,12 @@ function fixtureTools(store: MemoryConversationStore): { tools: JarvisTool[]; fa
       description: 'Status of Jarvis work: the project, its Factory tasks, pull requests and deployments. Read-only. Fixture with the real tool name and result shape.',
       inputSchema: { type: 'object', properties: { query: { type: 'string', minLength: 1, maxLength: 100 }, project: { type: 'string', maxLength: 80 } }, additionalProperties: false },
       execution: { defaultEffect: 'read' },
+      readout: workStatusReadout,
       execute: async () => ({
-        verdict: 'in_progress', project: 'jarvis', issue: null,
-        tasks: [{ id: '412', title: 'Keep chat and voice behaving the same', state: 'running' }],
-        pullRequests: [{ number: 2004, title: 'Let native harness calls finish', state: 'merged' }], deployments: [], warnings: [], partial: false,
+        verdict: 'in_progress', project: { id: '1', name: 'Jarvis', repo: 'DanAakesen/jarvis' }, issue: null,
+        tasks: [{ id: '412', issueNumber: null, title: 'Keep chat and voice behaving the same', state: 'Running', activity: null, attemptCount: 1, linked: false }],
+        pullRequests: [{ number: 2004, url: 'https://github.com/DanAakesen/jarvis/pull/2004', state: 'merged', draft: false, merged: true, checks: 'passed', mergeSha: null }],
+        deployments: [], warnings: [], partial: false,
       }),
     },
     {
