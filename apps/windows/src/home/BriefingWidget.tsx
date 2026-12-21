@@ -19,9 +19,12 @@ const nothing = () => () => {};
 function Text({ runs }: { runs: Run[] }) {
   return <>{runs.map((run, index) => run.accent ? <mark key={index} className="jv-briefing__mark">{run.text}</mark> : <Fragment key={index}>{run.text}</Fragment>)}</>;
 }
-function Message({ item, ghost }: { item: Item; ghost?: boolean }) {
+type Room = { w: number; h: number };
+/** The leaving message keeps the room the controls took while it was current, so its lines wrap as they did and never slide under the buttons while it fades. */
+function Message({ item, ghost, room }: { item: Item; ghost?: boolean; room?: Room }) {
   const runs = accents(item);
   return <div className={"jv-briefing__msg" + (ghost ? " is-leaving" : " is-entering")} aria-hidden={ghost || undefined}>
+    {ghost && room && room.w > 0 && <span className="jv-briefing__room" style={{ width: room.w, height: room.h }} />}
     <p className="jv-briefing__lead"><Text runs={runs.headline} /></p>
     {item.body && <p className="jv-briefing__body"><Text runs={runs.body} /></p>}
   </div>;
@@ -50,8 +53,9 @@ function BriefingBody({ account, controls, reduced, voice, onChat, onVoice }: Pr
   const [selected, setSelected] = useState<string | null>(null), [bump, setBump] = useState(0);
   const [hover, setHover] = useState(false), [focus, setFocus] = useState(false), [menu, setMenu] = useState(false);
   const awake = useAwake(), [played, setPlayed] = useState(false);
-  const [sweeping, setSweeping] = useState(false), [ghost, setGhost] = useState<Item | null>(null);
-  const more = useRef<HTMLButtonElement>(null), last = useRef(0), shown = useRef<Item | null>(null), following = useRef(false);
+  const [sweeping, setSweeping] = useState(false), [ghost, setGhost] = useState<{ item: Item; room: Room } | null>(null);
+  const more = useRef<HTMLButtonElement>(null), tools = useRef<HTMLDivElement>(null), room = useRef<Room>({ w: 0, h: 0 });
+  const last = useRef(0), shown = useRef<Item | null>(null), following = useRef(false);
   const index = reselect(items, selected, last.current);
   const item: Item | undefined = items[index];
   useEffect(() => { last.current = index; }, [index]);
@@ -91,12 +95,14 @@ function BriefingBody({ account, controls, reduced, voice, onChat, onVoice }: Pr
     const before = shown.current;
     shown.current = item ?? null;
     if (before && item && before.id !== item.id && !still()) {
-      setGhost(before);
+      setGhost({ item: before, room: room.current });
       const timer = window.setTimeout(() => setGhost(null), 360);
       return () => window.clearTimeout(timer);
     }
     setGhost(null);
   }, [item?.id]);
+  // Declared after the effect above, so it still holds the size of the controls the leaving message was read beside.
+  useLayoutEffect(() => { room.current = tools.current ? { w: tools.current.offsetWidth, h: tools.current.offsetHeight } : { w: 0, h: 0 }; });
 
   const pending = !!item && !!state.pending[item.id];
   const cooling = Date.now() < state.coolUntil;
@@ -131,41 +137,43 @@ function BriefingBody({ account, controls, reduced, voice, onChat, onVoice }: Pr
     onFocus={event => { if (event.target.matches(":focus-visible")) setFocus(true); }}
     onBlur={event => { if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setFocus(false); }}>
     {editing && <LayoutHandles page="Home" actions={controls} />}
-    {/* One compact row above the message, so the message keeps the rest of the panel: moving between messages on the left, what to do with this one and the panel's own actions on the right. */}
-    {(count > 1 || !!item || !!account || !editing) && <div className="jv-briefing__head" role="toolbar" aria-label="Home message">
-      {count > 1 && <div className="jv-briefing__nav">
-        <button type="button" className="jv-icon-btn jv-icon-btn--sm" aria-label="Previous message" data-tip="Previous" onClick={() => go(-1)}><CaretLeft size={14} aria-hidden="true" /></button>
-        <div className="jv-briefing__dots" role="group" aria-label="Messages">
-          {items.map((other, at) => <button type="button" key={other.id} className="jv-briefing__dot" aria-label={`Message ${at + 1} of ${count}`} aria-current={at === index || undefined} onClick={() => pick(at)} />)}
+    {/* The message starts at the top left and fills the card. The controls float at the top right inside the same flow, so the lines beside them are shorter and the lines below use the full width. */}
+    <div className="jv-briefing__stage">
+      {(count > 1 || !!item || !!account || !editing) && <div ref={tools} className="jv-briefing__tools" role="toolbar" aria-label="Home message">
+        {count > 1 && <div className="jv-briefing__nav">
+          <button type="button" className="jv-icon-btn jv-icon-btn--sm" aria-label="Previous message" data-tip="Previous" onClick={() => go(-1)}><CaretLeft size={14} aria-hidden="true" /></button>
+          <div className="jv-briefing__dots" role="group" aria-label="Messages">
+            {items.map((other, at) => <button type="button" key={other.id} className="jv-briefing__dot" aria-label={`Message ${at + 1} of ${count}`} aria-current={at === index || undefined} onClick={() => pick(at)} />)}
+          </div>
+          <button type="button" className="jv-icon-btn jv-icon-btn--sm" aria-label="Next message" data-tip="Next" onClick={() => go(1)}><CaretRight size={14} aria-hidden="true" /></button>
+          <button type="button" className="jv-icon-btn jv-icon-btn--sm" aria-label={wants ? "Pause rotation" : "Play rotation"} data-tip={wants ? "Pause" : "Play"} onClick={togglePlay}>
+            {wants ? <Pause size={14} aria-hidden="true" /> : <Play size={14} aria-hidden="true" />}</button>
+        </div>}
+        <div className="jv-briefing__act">
+          {item && <>
+            <button type="button" className="jv-icon-btn jv-icon-btn--sm" aria-label="Good message" aria-pressed={item.feedback === "up"} data-tip="Good" disabled={pending} onClick={() => act("up")}><ThumbsUp size={14} weight={item.feedback === "up" ? "fill" : "regular"} aria-hidden="true" /></button>
+            <button type="button" className="jv-icon-btn jv-icon-btn--sm" aria-label="Not helpful" aria-pressed={item.feedback === "down"} data-tip="Not helpful" disabled={pending} onClick={() => act("down")}><ThumbsDown size={14} weight={item.feedback === "down" ? "fill" : "regular"} aria-hidden="true" /></button>
+            <button type="button" className="jv-icon-btn jv-icon-btn--sm" aria-label="Dismiss this message" data-tip="Dismiss" disabled={pending} onClick={() => act("dismiss")}><X size={14} aria-hidden="true" /></button>
+            {ready && <span className="jv-briefing__split" aria-hidden="true" />}
+            {ready && <button type="button" className="jv-icon-btn jv-icon-btn--sm jv-briefing__chat" aria-label="Continue in Chat" data-tip="Continue in Chat" onClick={() => void follow("chat")}><ChatCircle size={16} aria-hidden="true" /></button>}
+            {ready && <button type="button" className="jv-icon-btn jv-icon-btn--sm jv-briefing__talk" aria-label={liveVoice && !voice ? "Talk about this, not available with Live 1.2" : "Talk about this"} aria-disabled={liveVoice || undefined}
+              data-tip={voice ? "Voice is already open" : liveVoice ? voiceModelMessages.briefingTip : "Talk about this"} disabled={voice} onClick={() => void follow("voice")}><Microphone size={16} aria-hidden="true" /></button>}
+          </>}
+          {account && <button type="button" className="jv-icon-btn jv-icon-btn--sm" aria-label="Look again" data-tip="Look again" aria-busy={state.refreshing || undefined} disabled={state.refreshing || cooling || !store}
+            onClick={refresh}><ArrowClockwise size={14} className={state.refreshing ? "is-spinning" : undefined} aria-hidden="true" /></button>}
+          {!editing && <button ref={more} type="button" className="jv-icon-btn jv-icon-btn--sm" aria-label="Home options" aria-haspopup="menu" aria-expanded={menu} onClick={() => setMenu(!menu)}><DotsThree size={16} weight="bold" aria-hidden="true" /></button>}
         </div>
-        <button type="button" className="jv-icon-btn jv-icon-btn--sm" aria-label="Next message" data-tip="Next" onClick={() => go(1)}><CaretRight size={14} aria-hidden="true" /></button>
-        <button type="button" className="jv-icon-btn jv-icon-btn--sm" aria-label={wants ? "Pause rotation" : "Play rotation"} data-tip={wants ? "Pause" : "Play"} onClick={togglePlay}>
-          {wants ? <Pause size={14} aria-hidden="true" /> : <Play size={14} aria-hidden="true" />}</button>
       </div>}
-      <div className="jv-briefing__act">
-        {item && <>
-          <button type="button" className="jv-icon-btn jv-icon-btn--sm" aria-label="Good message" aria-pressed={item.feedback === "up"} data-tip="Good" disabled={pending} onClick={() => act("up")}><ThumbsUp size={14} weight={item.feedback === "up" ? "fill" : "regular"} aria-hidden="true" /></button>
-          <button type="button" className="jv-icon-btn jv-icon-btn--sm" aria-label="Not helpful" aria-pressed={item.feedback === "down"} data-tip="Not helpful" disabled={pending} onClick={() => act("down")}><ThumbsDown size={14} weight={item.feedback === "down" ? "fill" : "regular"} aria-hidden="true" /></button>
-          <button type="button" className="jv-icon-btn jv-icon-btn--sm" aria-label="Dismiss this message" data-tip="Dismiss" disabled={pending} onClick={() => act("dismiss")}><X size={14} aria-hidden="true" /></button>
-          {ready && <span className="jv-briefing__split" aria-hidden="true" />}
-          {ready && <button type="button" className="jv-icon-btn jv-icon-btn--sm jv-briefing__chat" aria-label="Continue in Chat" data-tip="Continue in Chat" onClick={() => void follow("chat")}><ChatCircle size={16} aria-hidden="true" /></button>}
-          {ready && <button type="button" className="jv-icon-btn jv-icon-btn--sm jv-briefing__talk" aria-label={liveVoice && !voice ? "Talk about this, not available with Live 1.2" : "Talk about this"} aria-disabled={liveVoice || undefined}
-            data-tip={voice ? "Voice is already open" : liveVoice ? voiceModelMessages.briefingTip : "Talk about this"} disabled={voice} onClick={() => void follow("voice")}><Microphone size={16} aria-hidden="true" /></button>}
-        </>}
-        {account && <button type="button" className="jv-icon-btn jv-icon-btn--sm" aria-label="Look again" data-tip="Look again" aria-busy={state.refreshing || undefined} disabled={state.refreshing || cooling || !store}
-          onClick={refresh}><ArrowClockwise size={14} className={state.refreshing ? "is-spinning" : undefined} aria-hidden="true" /></button>}
-        {!editing && <button ref={more} type="button" className="jv-icon-btn jv-icon-btn--sm" aria-label="Home options" aria-haspopup="menu" aria-expanded={menu} onClick={() => setMenu(!menu)}><DotsThree size={16} weight="bold" aria-hidden="true" /></button>}
-      </div>
-    </div>}
-    {item
-      ? <div className="jv-briefing__stage" role="group" aria-label={count > 1 ? `Home message ${index + 1} of ${count}` : "Home message"} onClick={text} data-follow={ready && !editing ? "" : undefined}>
-          {ghost && <Message item={ghost} ghost />}
-          <Message key={item.id} item={item} />
-        </div>
-      : view === "loading"
-        ? <div className="jv-briefing__stage" aria-busy="true" role="status" aria-label="Reading Home"><span className="jv-briefing__sketch" /><span className="jv-briefing__sketch is-short" /></div>
-        : <div className="jv-briefing__stage jv-briefing__quiet" role="status"><p>{quietWords[view]}</p>
-            {retryable && <button type="button" className="jv-btn jv-btn--sm" disabled={Date.now() < (state.holdUntil ?? 0)} title={Date.now() < (state.holdUntil ?? 0) ? "Jarvis asked the app to wait before reading again." : undefined} onClick={() => void store?.retry()}><ArrowClockwise size={14} aria-hidden="true" />Retry</button>}</div>}
+      {item
+        ? <div className="jv-briefing__msgs" role="group" aria-label={count > 1 ? `Home message ${index + 1} of ${count}` : "Home message"} onClick={text} data-follow={ready && !editing ? "" : undefined}>
+            {ghost && <Message item={ghost.item} ghost room={ghost.room} />}
+            <Message key={item.id} item={item} />
+          </div>
+        : view === "loading"
+          ? <div className="jv-briefing__wait" aria-busy="true" role="status" aria-label="Reading Home"><span className="jv-briefing__sketch" /><span className="jv-briefing__sketch is-short" /></div>
+          : <div className="jv-briefing__quiet" role="status"><p>{quietWords[view]}</p>
+              {retryable && <button type="button" className="jv-btn jv-btn--sm" disabled={Date.now() < (state.holdUntil ?? 0)} title={Date.now() < (state.holdUntil ?? 0) ? "Jarvis asked the app to wait before reading again." : undefined} onClick={() => void store?.retry()}><ArrowClockwise size={14} aria-hidden="true" />Retry</button>}</div>}
+    </div>
     {issue && <p className="jv-briefing__issue" role="status"><span>{issue}</span>
       {state.notice && <button type="button" className="jv-icon-btn jv-icon-btn--sm" aria-label="Dismiss message" onClick={() => store?.dismissNotice()}><X size={12} aria-hidden="true" /></button>}</p>}
     {menu && more.current && <Menu anchor={more.current} label="Home options" onClose={() => setMenu(false)}>

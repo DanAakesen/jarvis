@@ -134,11 +134,16 @@ button.jv-note { width: 100%; border-width: 0 0 1px; border-style: solid; border
 html[data-theme=light] .jv-briefing__in { --jv-glint: color-mix(in srgb, var(--accent-ink) 35%, var(--surface)); }
 .is-editing .jv-briefing__in { padding: var(--space-4); pointer-events: none; }
 .is-editing .jv-briefing__in > .jv-panel-tools, .is-editing .jv-briefing__in > .jv-widget__grip, .is-editing .jv-briefing__in > .jv-widget__size { pointer-events: auto; }
-.jv-briefing__stage { position: relative; flex: 1; min-height: 0; display: grid; align-content: safe center; overflow-y: auto; scrollbar-width: thin; }
-.jv-briefing__stage[data-follow] { cursor: pointer; }
-.jv-briefing__msg { grid-area: 1 / 1; min-width: 0; display: flex; flex-direction: column; gap: var(--space-2); padding-block: 2px; }
+/* The stage is the whole card. The controls float at its top right and the message starts at its top left, so the lines beside the controls are shorter and every line below them runs the full width.
+   The margins reach 6px into the stage's padding so the controls' glyphs sit on the card's padding edge, and the top 2px keep the focus ring inside the scroll area. */
+.jv-briefing__stage { position: relative; flex: 1; min-height: 0; margin: -2px -6px 0; padding: 2px 6px 0; overflow-y: auto; scrollbar-width: thin; }
+.jv-briefing__msgs { position: relative; min-width: 0; }
+.jv-briefing__msgs[data-follow] { cursor: pointer; }
+.jv-briefing__msg { min-width: 0; padding-block: 2px; }
+.jv-briefing__msg.is-leaving { position: absolute; inset: 0 0 auto; }
+.jv-briefing__room { float: right; margin: 0 -6px 0 var(--space-2); }
 .jv-briefing__lead { margin: 0; font: 500 clamp(20px, 1.6cqw + 12px, 32px) / 1.2 var(--font-sans); letter-spacing: -.012em; color: var(--ink); text-wrap: balance; overflow-wrap: anywhere; }
-.jv-briefing__body { margin: 0; max-width: 64em; font: 400 clamp(16px, .45cqw + 13px, 19px) / 1.55 var(--font-sans); color: var(--ink-muted); text-wrap: pretty; overflow-wrap: anywhere; white-space: pre-line; }
+.jv-briefing__body { margin: var(--space-2) 0 0; max-width: 64em; font: 400 clamp(16px, .45cqw + 13px, 19px) / 1.55 var(--font-sans); color: var(--ink-muted); text-wrap: pretty; overflow-wrap: anywhere; white-space: pre-line; }
 .jv-briefing__mark { background: none; color: var(--accent-ink); }
 .jv-briefing__msg.is-entering { animation: jv-briefing-in calc(260ms * var(--jv-motion, 1)) var(--jv-ease, ease) both; }
 .jv-briefing__msg.is-leaving { z-index: 0; pointer-events: none; animation: jv-briefing-out calc(240ms * var(--jv-motion, 1)) var(--jv-ease, ease) both; }
@@ -147,23 +152,28 @@ html[data-theme=light] .jv-briefing__in { --jv-glint: color-mix(in srgb, var(--a
 /* The light crosses the accent words once, through the glyphs only. */
 .jv-briefing__in.is-sweeping .jv-briefing__mark { color: transparent; background: linear-gradient(100deg, var(--accent-ink) 0 40%, var(--jv-glint) 50%, var(--accent-ink) 60% 100%) 100% 0 / 250% 100% no-repeat; -webkit-background-clip: text; background-clip: text; animation: jv-briefing-glint calc(1600ms * var(--jv-motion, 1)) var(--jv-ease, ease) 1 forwards; }
 @keyframes jv-briefing-glint { to { background-position: 0 0; } }
-.jv-briefing__quiet { justify-items: start; gap: var(--space-2); }
 .jv-briefing__quiet p { margin: 0; font: 400 clamp(16px, .45cqw + 13px, 19px) / 1.5 var(--font-sans); color: var(--ink-muted); }
-.jv-briefing__sketch { display: block; height: 14px; width: min(60%, 28em); margin-block: 6px; border-radius: 7px; background: var(--fill-control); }
+.jv-briefing__quiet .jv-btn { display: flex; width: fit-content; margin-top: var(--space-2); }
+/* Block boxes of their own, so the placeholder bars start beside the controls or below them and never run under them. */
+.jv-briefing__sketch { display: flow-root; height: 14px; width: min(60%, 28em); margin-block: 6px; border-radius: 7px; background: var(--fill-control); }
 .jv-briefing__sketch.is-short { width: min(36%, 16em); }
 .jv-briefing__issue { display: flex; align-items: center; gap: var(--space-2); margin: 0; font-size: 12px; color: var(--ink-muted); }
-.jv-briefing__head { flex: none; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0 var(--space-2); min-height: var(--size-control-sm); margin-inline: -6px; }
+.jv-briefing__tools { float: right; position: relative; z-index: 1; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0 var(--space-2); max-width: 100%; min-height: var(--size-control-sm); margin: 0 -6px 0 var(--space-2); }
 .jv-briefing__nav, .jv-briefing__act { display: flex; align-items: center; gap: 2px; }
 .jv-briefing__act { margin-left: auto; }
-.jv-briefing__head .jv-icon-btn { color: var(--ink-muted); }
-.jv-briefing__head .jv-icon-btn:hover, .jv-briefing__head .jv-icon-btn:focus-visible { color: var(--ink); }
+.jv-briefing__tools .jv-icon-btn { color: var(--ink-muted); }
+/* The stage scrolls, so a hint above a control would be cut off: it opens below, and the controls at either end keep theirs inside the stage's edges. */
+.jv .jv-briefing__tools [data-tip]::after { bottom: auto; top: calc(100% + 4px); }
+.jv .jv-briefing__nav > :first-child::after { left: 0; transform: none; }
+.jv .jv-briefing__act > :nth-last-child(-n+2)::after { left: auto; right: 0; transform: none; }
+.jv-briefing__tools .jv-icon-btn:hover, .jv-briefing__tools .jv-icon-btn:focus-visible { color: var(--ink); }
 .jv-briefing__split { flex: none; width: 1px; height: 15px; margin-inline: 4px; background: var(--line-strong); }
-.jv-briefing__head .jv-briefing__chat { color: var(--ink); }
-.jv-briefing__head .jv-briefing__talk { width: calc(var(--size-control-sm) + 2px); height: calc(var(--size-control-sm) + 2px); margin-left: 2px; border-radius: 50%; color: var(--accent-ink); background: color-mix(in srgb, var(--accent-ink) 7%, transparent); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent-ink) 45%, transparent); }
-.jv-briefing__head .jv-briefing__talk:hover:not(:disabled):not([aria-disabled=true]), .jv-briefing__head .jv-briefing__talk:focus-visible { color: var(--accent-ink); background: color-mix(in srgb, var(--accent-ink) 16%, transparent); }
+.jv-briefing__tools .jv-briefing__chat { color: var(--ink); }
+.jv-briefing__tools .jv-briefing__talk { width: calc(var(--size-control-sm) + 2px); height: calc(var(--size-control-sm) + 2px); margin-left: 2px; border-radius: 50%; color: var(--accent-ink); background: color-mix(in srgb, var(--accent-ink) 7%, transparent); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent-ink) 45%, transparent); }
+.jv-briefing__tools .jv-briefing__talk:hover:not(:disabled):not([aria-disabled=true]), .jv-briefing__tools .jv-briefing__talk:focus-visible { color: var(--accent-ink); background: color-mix(in srgb, var(--accent-ink) 16%, transparent); }
 /* Not available (a call is open, or this device uses Live 1.2): dimmed and still named by its tip; the ring stays so the control keeps its place. */
-.jv-briefing__head .jv-briefing__talk:disabled, .jv-briefing__head .jv-briefing__talk[aria-disabled=true] { opacity: .5; cursor: not-allowed; }
-.jv-briefing__head .jv-icon-btn[aria-pressed=true] { color: var(--accent-ink); }
+.jv-briefing__tools .jv-briefing__talk:disabled, .jv-briefing__tools .jv-briefing__talk[aria-disabled=true] { opacity: .5; cursor: not-allowed; }
+.jv-briefing__tools .jv-icon-btn[aria-pressed=true] { color: var(--accent-ink); }
 .jv-briefing__dots { display: flex; align-items: center; justify-content: center; margin-inline: 2px; }
 .jv-briefing__dot { position: relative; flex: none; width: 16px; height: var(--size-control-sm); padding: 0; border: 0; background: none; cursor: pointer; transition: width var(--jv-base) var(--jv-ease); }
 .jv-briefing__dot::before { content: ""; position: absolute; left: 50%; top: 50%; width: 5px; height: 5px; margin: -2.5px 0 0 -2.5px; border-radius: 5px; background: var(--ink-faint); transition: background var(--jv-fast), width var(--jv-base) var(--jv-ease), margin var(--jv-base) var(--jv-ease); }

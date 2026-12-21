@@ -127,7 +127,7 @@ const setup = (async () => {
         },
         fit() {
             const stage = q('.jv-briefing__stage'), lead = q('.jv-briefing__msg:not(.is-leaving) .jv-briefing__lead'), body = q('.jv-briefing__msg:not(.is-leaving) .jv-briefing__body'), section = q('[data-widget=briefing]');
-            const box = section.getBoundingClientRect(), bar = q('.jv-briefing__head').getBoundingClientRect();
+            const box = section.getBoundingClientRect(), bar = q('.jv-briefing__tools').getBoundingClientRect();
             return {
                 lead: parseFloat(getComputedStyle(lead).fontSize), body: body ? parseFloat(getComputedStyle(body).fontSize) : 0,
                 leadWeight: getComputedStyle(lead).fontWeight, family: getComputedStyle(lead).fontFamily.slice(0, 20),
@@ -138,22 +138,79 @@ const setup = (async () => {
                 panel: { radius: parseFloat(getComputedStyle(section).borderTopLeftRadius), filled: getComputedStyle(section).backgroundColor !== 'rgba(0, 0, 0, 0)' },
             };
         },
-        // Where the message sits in the panel: its inset against the page's panel padding, how much of the width it uses (the width the stage has left once a scrollbar takes its share) and whether the first control's glyph stands on the same edge.
+        // Where the message sits in the panel: its inset against the page's panel padding, how much of the width it uses and whether the last control's glyph stands on the same right edge as the text.
         textRoom() {
-            const section = q('[data-widget=briefing]'), box = section.getBoundingClientRect(), stage = q('.jv-briefing__stage');
+            const section = q('[data-widget=briefing]'), box = section.getBoundingClientRect(), msgs = q('.jv-briefing__msgs');
             const msg = q('.jv-briefing__msg:not(.is-leaving)'), lead = msg.querySelector('.jv-briefing__lead'), body = msg.querySelector('.jv-briefing__body');
             const probe = document.createElement('div'); probe.style.cssText = 'position:absolute;visibility:hidden;width:var(--jv-pad)'; section.appendChild(probe);
             const pad = probe.getBoundingClientRect().width; probe.remove();
-            const border = parseFloat(getComputedStyle(section).borderLeftWidth), glyph = q('.jv-briefing__head button svg');
-            const leadBox = lead.getBoundingClientRect(), bodyBox = body && body.getBoundingClientRect(), stageBox = stage.getBoundingClientRect();
+            const border = parseFloat(getComputedStyle(section).borderLeftWidth), glyph = [...document.querySelectorAll('.jv-briefing__tools button svg')].pop();
+            const leadBox = lead.getBoundingClientRect(), bodyBox = body && body.getBoundingClientRect(), msgsBox = msgs.getBoundingClientRect(), stage = q('.jv-briefing__stage');
             const lines = el => el ? Math.round(el.getBoundingClientRect().height / parseFloat(getComputedStyle(el).lineHeight)) : 0;
+            // A scrollbar takes its share of the right side only when the message is long enough to scroll.
+            const bar = stage.offsetWidth - stage.clientWidth;
             return {
-                pad, inset: leadBox.left - box.left - border, rightInset: box.right - border - stageBox.right,
-                glyphOffset: glyph ? glyph.getBoundingClientRect().left - leadBox.left : null,
+                pad, inset: leadBox.left - box.left - border, rightInset: box.right - border - msgsBox.right - bar,
+                glyphRight: glyph ? Math.round((msgsBox.right - glyph.getBoundingClientRect().right) * 10) / 10 : null,
                 leadWidth: leadBox.width, bodyWidth: bodyBox ? bodyBox.width : 0, bodyFont: body ? parseFloat(getComputedStyle(body).fontSize) : 0,
-                text: stage.clientWidth, leadLines: lines(lead), bodyLines: lines(body),
+                text: msgsBox.width, leadLines: lines(lead), bodyLines: lines(body),
                 leadEnd: Math.round(leadBox.right - box.left), card: Math.round(box.width),
             };
+        },
+        // The card as one message: nothing but the controls and the message in it, and where its first line starts.
+        chrome() {
+            const section = q('[data-widget=briefing]'), box = section.getBoundingClientRect(), inner = q('.jv-briefing__in'), stage = q('.jv-briefing__stage');
+            const lead = q('.jv-briefing__msg:not(.is-leaving) .jv-briefing__lead');
+            const rules = [...inner.querySelectorAll('*')].filter(el => !el.closest('button, .jv-panel-tools, .jv-widget__size') && ['Top', 'Right', 'Bottom', 'Left'].some(side => parseFloat(getComputedStyle(el)['border' + side + 'Width']) > 0 && getComputedStyle(el)['border' + side + 'Style'] !== 'none'));
+            const first = lead && lead.getBoundingClientRect();
+            return {
+                head: !!section.querySelector('.jv-briefing__head'),
+                headings: section.querySelectorAll('h1, h2, h3, h4, h5, h6, [role=heading], hr, [role=separator]').length,
+                rules: rules.map(el => el.className.toString().slice(0, 30)),
+                stage: [...stage.children].map(el => el.className.toString().split(' ')[0]),
+                top: first ? Math.round((first.top - box.top) * 10) / 10 : null,
+            };
+        },
+        // Every piece of text, placeholder bar and Retry button on the card against every control, caught wherever they stand, a leaving message included.
+        reading() {
+            const rect = el => el.getBoundingClientRect(), section = q('[data-widget=briefing]');
+            const controls = [...section.querySelectorAll('.jv-briefing__tools button, .jv-briefing__tools .jv-briefing__split, .jv-briefing__issue button')].map(el => ({ name: el.getAttribute('aria-label') ?? el.className.toString().slice(0, 24), box: rect(el) }));
+            const content = [];
+            for (const root of section.querySelectorAll('.jv-briefing__msg, .jv-briefing__quiet p, .jv-briefing__issue span')) {
+                const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+                for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+                    if (!node.textContent.trim()) continue;
+                    const range = document.createRange(); range.selectNodeContents(node);
+                    // A text rect is the font's content area, a few pixels taller than the line it sits on, so it is trimmed to the line before it is held against a control.
+                    for (const box of range.getClientRects()) if (box.width > 0 && box.height > 0) content.push({ text: node.textContent.trim().slice(0, 18), box: { left: box.left, right: box.right, top: box.top + 3, bottom: box.bottom - 3 }, lead: !!node.parentElement.closest('.jv-briefing__lead'), leaving: !!root.closest('.is-leaving') });
+                }
+            }
+            for (const el of section.querySelectorAll('.jv-briefing__sketch, .jv-briefing__quiet .jv-btn')) content.push({ text: el.className.toString().slice(0, 18), box: rect(el), lead: false, leaving: false });
+            const hit = (a, b) => a.left < b.right - .5 && b.left < a.right - .5 && a.top < b.bottom - .5 && b.top < a.bottom - .5;
+            const under = content.flatMap(piece => controls.filter(control => hit(piece.box, control.box)).map(control => piece.text + ' under ' + control.name));
+            const tools = q('.jv-briefing__tools'), toolsBox = tools && rect(tools), stage = q('.jv-briefing__stage'), notice = q('.jv-briefing__issue');
+            const settled = content.filter(piece => !piece.leaving), beside = toolsBox ? settled.filter(piece => piece.box.top < toolsBox.bottom - 1) : [];
+            const below = toolsBox ? settled.filter(piece => piece.box.top >= toolsBox.bottom - 1 && !piece.text.startsWith('jv-')) : [];
+            return {
+                under, pieces: content.length, leaving: content.filter(piece => piece.leaving).length,
+                beside: beside.length, besideEnd: beside.length ? Math.round(Math.max(...beside.map(piece => piece.box.right))) : null, toolsLeft: toolsBox ? Math.round(toolsBox.left) : null,
+                belowEnd: below.length ? Math.round(Math.max(...below.map(piece => piece.box.right))) : null, toolsBottom: toolsBox ? Math.round(toolsBox.bottom) : null, toolsHeight: toolsBox ? Math.round(toolsBox.height) : 0,
+                noticeBelow: notice ? rect(notice).top >= rect(stage).bottom - 1 : null,
+            };
+        },
+        // Selecting the next message and reading the card in the next frames, while the old one is still leaving.
+        async crossfade() {
+            fx.click('Next message');
+            await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+            return fx.reading();
+        },
+        // A Danish message with long compound words, to read beside the controls at the narrowest and the widest.
+        useDanish() {
+            srv.items = [
+                make('d1', 'Din søster lander klokken seks, og toget kører direkte ind til byen.', 'Hendes fly fra Aarhus lander efter planen, og toget fra lufthavnen tager kun tyve minutter. Jeg har set på Sundhedsforsikringsselskabernes regning og på Landbrugsfagligeuddannelsesinstitutionernes tilmelding. Et bord ved vinduet passer fint til en første aften hjemme, og vejrudsigten lover tørvejr hele vejen fra stationen til døren.', ['lander klokken seks']),
+                make('d2', 'Lørdag er blevet åben.', 'Regnen klarer op til frokost, og eftermiddagen er stadig fri. Hvad med en gåtur langs vandet?', ['åben']),
+                make('d3', 'Pakken fra Postnord er på vej.', 'Den leveres i morgen mellem otte og tolv.', ['Postnord']),
+            ];
         },
         // The whole widget as the owner sees it: where each control is, whether anything covers or clips it, and how readable it is at rest.
         layout() {
@@ -162,7 +219,7 @@ const setup = (async () => {
             const lum = ([r, g, b]) => { const f = v => { v /= 255; return v <= .03928 ? v / 12.92 : ((v + .055) / 1.055) ** 2.4; }; return .2126 * f(r) + .7152 * f(g) + .0722 * f(b); };
             const ratio = (a, b) => { const [x, y] = [lum(rgb(a)), lum(rgb(b))].sort((m, n) => n - m); return (x + .05) / (y + .05); };
             const surface = getComputedStyle(section).backgroundColor;
-            const controls = [...document.querySelectorAll('.jv-briefing__head button')].map(button => {
+            const controls = [...document.querySelectorAll('.jv-briefing__tools button')].map(button => {
                 const r = button.getBoundingClientRect(), hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
                 return { label: button.getAttribute('aria-label'), inside: r.left >= box.left + 1 - .5 && r.right <= box.right - 1 + .5 && r.top >= box.top && r.bottom <= box.bottom - 1 + .5, reachable: !!hit && button.contains(hit), width: r.width, height: r.height, ratio: ratio(getComputedStyle(button).color, surface), rect: [r.left, r.top, r.right, r.bottom] };
             });
@@ -172,17 +229,29 @@ const setup = (async () => {
             const active = dots.find(dot => dot.hasAttribute('aria-current'));
             const pill = active && getComputedStyle(active, '::before');
             const quiet = dots.find(dot => !dot.hasAttribute('aria-current'));
-            const bar = q('.jv-briefing__head'), barBox = bar.getBoundingClientRect(), stage = q('.jv-briefing__stage'), stageBox = stage.getBoundingClientRect();
+            const bar = q('.jv-briefing__tools'), barBox = bar.getBoundingClientRect(), stage = q('.jv-briefing__stage'), stageBox = stage.getBoundingClientRect();
             const others = [...document.querySelectorAll('.jv-widget:not(.jv-briefing)')].map(el => el.getBoundingClientRect());
             const spill = [...section.querySelectorAll('*')].filter(el => el.getBoundingClientRect().right > box.right + .5 && getComputedStyle(el).position !== 'absolute').map(el => el.className.toString().slice(0, 40) + ':' + Math.round(el.getBoundingClientRect().right - box.right)).slice(0, 6);
             const headline = q('.jv-briefing__msg:not(.is-leaving) .jv-briefing__lead');
             stage.scrollTop = 0;
             const top = headline.getBoundingClientRect().top >= stage.getBoundingClientRect().top - 1;
             let opacity = 1; for (let el = bar; el; el = el.parentElement) opacity *= parseFloat(getComputedStyle(el).opacity);
+            // A control's hint is a pseudo-element, so measure it from its computed box: it must open inside the stage, where nothing clips it.
+            const tipsOut = [...document.querySelectorAll('.jv-briefing__tools [data-tip]')].flatMap(button => {
+                const cs = getComputedStyle(button, '::after'), r = button.getBoundingClientRect(), m = new DOMMatrixReadOnly(cs.transform === 'none' ? undefined : cs.transform);
+                const pad = cs.boxSizing === 'border-box' ? () => 0 : key => parseFloat(cs[key]) || 0;
+                const num = key => parseFloat(cs[key]) || 0, w = num('width') + pad('paddingLeft') + pad('paddingRight'), h = num('height') + pad('paddingTop') + pad('paddingBottom');
+                const left = r.left + (cs.left === 'auto' ? r.width - num('right') - w : num('left')) + m.m41, top = r.top + (cs.top === 'auto' ? r.height - num('bottom') - h : num('top')) + m.m42;
+                const inside = left >= stageBox.left - .5 && left + w <= stageBox.left + stage.clientWidth + .5 && top >= stageBox.top - .5 && top + h <= stageBox.bottom + .5;
+                return inside ? [] : [button.getAttribute('aria-label') + ':' + [left, top, left + w, top + h].map(Math.round).join(',') + ' in ' + [stageBox.left, stageBox.top, stageBox.left + stage.clientWidth, stageBox.bottom].map(Math.round).join(',')];
+            });
             return {
-                controls, overlap, labels: controls.map(c => c.label), opacity, spill, top, scrolls: stage.scrollHeight > stage.clientHeight + 1, sideScroll: (q('.jv-home').scrollWidth > q('.jv-home').clientWidth + 1) || spill.length > 0,
-                barInside: barBox.left >= box.left && barBox.right <= box.right && barBox.bottom <= box.bottom,
-                stageHeight: Math.round(stageBox.height), headHeight: Math.round(barBox.height), headAbove: barBox.bottom <= stageBox.top + .5, gapBelow: Math.round((box.bottom - stageBox.bottom) * 10) / 10, gapAbove: Math.round((barBox.top - box.top) * 10) / 10,
+                tipsOut,
+                controls, overlap, labels: controls.map(c => c.label), opacity, spill, top, scrolls: stage.scrollHeight > stage.clientHeight + 1,
+                sideScroll: (q('.jv-home').scrollWidth > q('.jv-home').clientWidth + 1) || spill.length > 0 || stage.scrollWidth > stage.clientWidth + 1,
+                stageOver: [...stage.querySelectorAll('*')].filter(el => { const r = el.getBoundingClientRect(); return r.width > 0 && (r.right > stageBox.left + stage.clientWidth + .5 || r.left < stageBox.left - 1); }).map(el => el.tagName + '.' + el.className.toString().slice(0, 30) + ':' + Math.round(el.getBoundingClientRect().left - stageBox.left) + '/' + Math.round(el.getBoundingClientRect().right - stageBox.left - stage.clientWidth)).slice(0, 6), stageSide: stage.scrollWidth - stage.clientWidth,
+                barInside: tipsOut.length === 0 && barBox.left >= box.left && barBox.right <= box.right && barBox.bottom <= box.bottom,
+                stageHeight: Math.round(stageBox.height), toolsHeight: Math.round(barBox.height), toolsInStage: barBox.top >= stageBox.top - .5 && barBox.top <= stageBox.top + 6, gapBelow: Math.round((box.bottom - stageBox.bottom) * 10) / 10, gapAbove: Math.round((barBox.top - box.top) * 10) / 10,
                 dots: dots.length, pillWidth: pill ? parseFloat(pill.width) : 0, pillHeight: pill ? parseFloat(pill.height) : 0, dotWidth: quiet ? parseFloat(getComputedStyle(quiet, '::before').width) : 0,
                 dotRatio: quiet ? ratio(getComputedStyle(quiet, '::before').backgroundColor, surface) : 0,
                 apart: others.every(o => o.left >= box.right || o.right <= box.left || o.top >= box.bottom - .5 || o.bottom <= box.top + .5), siblings: others.length,
@@ -209,11 +278,11 @@ const setup = (async () => {
         focusLabel(label) { const el = [...document.querySelectorAll('button')].find(b => b.getAttribute('aria-label') === label); el.focus(); return document.activeElement === el; },
         pressed: label => [...document.querySelectorAll('button')].find(b => b.getAttribute('aria-label') === label)?.getAttribute('aria-pressed') ?? null,
         disabledOf: labels => labels.map(label => [...document.querySelectorAll('button')].find(b => b.getAttribute('aria-label') === label)?.disabled),
-        // What the panel is made of, top to bottom, apart from the edit handles: the header comes first and nothing sits under the message.
+        // What the panel is made of, top to bottom, apart from the edit handles: the message with its controls, and the notice when there is one.
         parts: () => [...q('.jv-briefing__in').children].map(el => el.className.toString().split(' ')[0]).filter(name => name && !/^jv-(panel-tools|widget__size)$/.test(name)),
-        // In edit mode the handles and the header must not share any area.
+        // In edit mode the handles and the controls must not share any area.
         editOverlap() {
-            const rect = el => el.getBoundingClientRect(), mine = [...document.querySelectorAll('.jv-briefing__head button')];
+            const rect = el => el.getBoundingClientRect(), mine = [...document.querySelectorAll('.jv-briefing__tools button')];
             const handles = [...document.querySelectorAll('[data-widget=briefing] .jv-panel-tools button, [data-widget=briefing] .jv-widget__size, [data-widget=briefing] .jv-widget__dim')];
             const hit = (a, b) => a.left < b.right - .5 && b.left < a.right - .5 && a.top < b.bottom - .5 && b.top < a.bottom - .5;
             return { controls: mine.length, handles: handles.length, clashes: mine.flatMap(m => handles.filter(h => hit(rect(m), rect(h))).map(h => m.getAttribute('aria-label') + '/' + (h.getAttribute('aria-label') ?? h.className))) };
@@ -251,7 +320,20 @@ const check = async () => {
         if (expected) assert.equal(await run('fx.lead()'), expected, 'the message did not change before the picture');
         fs.writeFileSync(path.join(shots, name + '.png'), (await window.webContents.capturePage()).toPNG());
     };
-    const resize = (w, h) => { window.setContentSize(w, h); return sleep(250); };
+    const resize = async (w, h) => {
+        // A window the desktop has minimised reports no size at all; bring it back before sizing it.
+        if (window.isMinimized()) window.showInactive();
+        window.setContentSize(w, h);
+        // The window takes a moment to reach its size and the page a moment more to lay itself out at it; measure only once both have.
+        let inner = 0;
+        for (let i = 0; i < 80; i++) {
+            inner = await run('window.innerWidth');
+            if (Math.abs(inner - w / window.webContents.getZoomFactor()) <= 3) break;
+            await sleep(50);
+        }
+        assert.ok(Math.abs(inner - w / window.webContents.getZoomFactor()) <= 3, 'the window did not reach ' + w + ' px (it is ' + inner + ' px, content ' + JSON.stringify(window.getContentSize()) + ', minimised ' + window.isMinimized() + ', visible ' + window.isVisible() + ')');
+        await sleep(250);
+    };
     await load();
     if (shots) window.showInactive();
     const log = [], pass = text => log.push(text);
@@ -543,7 +625,7 @@ const check = async () => {
     await run('fx.mount()');
     await until('fx.lead()');
     await run('fx.click("Next message")');
-    await run('document.querySelector(".jv-briefing__stage").click()');
+    await run('document.querySelector(".jv-briefing__msgs").click()');
     await until('fx.events.length===1');
     await eq('fx.events', ['chat'], 'clicking the text continues in Chat');
     await run('fx.clearFollowUp()');
@@ -589,7 +671,7 @@ const check = async () => {
     const edit = await lead();
     await sleep(700);
     assert.equal(await lead(), edit, 'editing holds the message');
-    await run('document.querySelector(".jv-briefing__stage").click()');
+    await run('document.querySelector(".jv-briefing__msgs").click()');
     await eq('fx.events', [], 'clicking the text while editing does nothing');
     await eq('document.querySelector(".jv-briefing__in").style.pointerEvents||getComputedStyle(document.querySelector(".jv-briefing__stage")).pointerEvents', 'none');
     await shot('briefing-edit-dark');
@@ -674,7 +756,7 @@ const check = async () => {
         }
         assert.ok(seven.top, name + ': the headline is at the top of the message, never cut off above the scroll: ' + words);
         assert.ok(seven.talk && seven.talk.round && seven.talk.ring, name + ': Voice is the round outlined button: ' + words);
-        assert.ok(!seven.sideScroll && seven.barInside && seven.apart && seven.siblings === 2 && seven.page <= (wide ? 1400 : 700), name + ': nothing clips, scrolls sideways or touches the siblings: ' + words);
+        assert.ok(!seven.sideScroll && seven.barInside && seven.apart && seven.siblings === 2 && seven.page <= (wide ? 1400 : 700), name + ': nothing clips, scrolls sideways or touches the siblings: ' + JSON.stringify({ ...seven, controls: undefined }));
         assert.ok(wide ? seven.width >= 1150 : Math.abs(seven.width - 320) <= 1, name + ': the widget is the intended width: ' + words);
         if (!long) assert.ok(!seven.scrolls, name + ': the short message fits: ' + words);
         else assert.ok(await run('(()=>{const s=fx.stage();s.scrollTop=s.scrollHeight;const b=document.querySelector(".jv-briefing__msg:not(.is-leaving) .jv-briefing__body").getBoundingClientRect(),r=s.getBoundingClientRect();return b.bottom<=r.bottom+1;})()'), name + ': the end of the long message can be reached');
@@ -682,7 +764,7 @@ const check = async () => {
         const room = await run('fx.textRoom()'), roomWords = name + ': ' + JSON.stringify(room);
         assert.ok(Math.abs(room.inset - room.pad) <= .5 && Math.abs(room.rightInset - room.pad) <= .5, name + ': the message sits on the same panel padding as the other widgets, on both sides: ' + roomWords);
         assert.ok(room.leadWidth >= room.text - 1 && room.bodyWidth >= Math.min(room.text, 64 * room.bodyFont) - 1, name + ': the message uses the width the panel gives it: ' + roomWords);
-        assert.ok(room.glyphOffset !== null && Math.abs(room.glyphOffset) <= 3, name + ': the first control stands on the same edge as the text: ' + roomWords);
+        assert.ok(room.glyphRight !== null && Math.abs(room.glyphRight) <= 3, name + ': the last control stands on the same right edge as the text: ' + roomWords);
         roomSeen.push(name + ' inset ' + room.inset + ' lead ' + Math.round(room.leadWidth) + ' body ' + Math.round(room.bodyWidth) + ' of ' + Math.round(room.text));
         await shot('grid-' + name, expected);
         seen.push(name + ' ' + seven.width + 'x' + seven.height + ' reading ' + seven.stageHeight);
@@ -717,7 +799,7 @@ const check = async () => {
     window.webContents.setZoomFactor(1);
     await resize(1200, 420);
 
-    // 15. The header: feedback, dismiss and the panel's actions stand in one compact row above the message, and the message keeps the rest of the panel.
+    // 15. The card is one message: no title, header row or divider, the controls float at the top right, the message starts at the top left and takes the full width beneath them, and no text is ever under a control.
     const oneOrder = ['Good message', 'Not helpful', 'Dismiss this message', 'Continue in Chat', 'Talk about this', 'Look again', 'Home options'];
     const threeOrder = ['Previous message', 'Message 1 of 3', 'Message 2 of 3', 'Message 3 of 3', 'Next message', 'Pause rotation'].concat(oneOrder);
     const headSeen = [];
@@ -733,20 +815,127 @@ const check = async () => {
         await sleep(250);
         await settled('Saturday has opened up.');
         const head = await run('fx.layout()'), words = name + ': ' + JSON.stringify(head);
-        await eq('fx.parts()', ['jv-briefing__head', 'jv-briefing__stage'], name + ': the header comes first, then the message, and nothing sits under the message');
+        await eq('fx.parts()', ['jv-briefing__stage'], name + ': the message and its controls are the whole card, and nothing sits under the message');
+        const chrome = await run('fx.chrome()'), chromeWords = name + ': ' + JSON.stringify(chrome);
+        assert.ok(!chrome.head && chrome.headings === 0 && chrome.rules.length === 0, name + ': no title, header row or divider: ' + chromeWords);
+        assert.equal(chrome.stage[0], 'jv-briefing__tools', name + ': the controls come first in the flow and float at the top right: ' + chromeWords);
+        assert.ok(chrome.top !== null && chrome.top <= 14 && chrome.top >= 4, name + ': the message starts at the top left, within the slim padding band, with no spacer: ' + chromeWords);
         assert.deepEqual(head.labels, count === 1 ? oneOrder : threeOrder, words);
         assert.deepEqual(head.overlap, [], name + ': no control overlaps another: ' + words);
         for (const control of head.controls) assert.ok(control.inside && control.reachable, name + ': ' + control.label + ' is inside the panel and not covered: ' + words);
-        assert.ok(head.headAbove && head.top && !head.sideScroll, name + ': the header is above the message and nothing clips or scrolls sideways: ' + words);
-        assert.ok(head.gapBelow <= 16, name + ': the message runs to the panel padding, with no footer band under it: ' + words);
-        assert.ok(head.headHeight < 2 * 26 || (!wide && count > 1 && head.headHeight < 3 * 26), name + ': the header wraps only when its two groups cannot share one row: ' + words);
-        if (wide || count === 1) assert.ok(head.headHeight < 2 * 26, name + ': the header is one row: ' + words);
+        assert.ok(head.toolsInStage && head.top && !head.sideScroll, name + ': the controls open the message and nothing clips or scrolls sideways: ' + words);
+        assert.ok(head.gapAbove <= 12, name + ': the controls stay in the slim top padding: ' + words);
+        assert.ok(head.toolsHeight < 2 * 26 || (!wide && count > 1 && head.toolsHeight < 3 * 26), name + ': the controls wrap only when the move group and the actions cannot share one row: ' + words);
+        if (wide || count === 1) assert.ok(head.toolsHeight < 2 * 26, name + ': the controls are one row: ' + words);
+        const reading = await run('fx.reading()'), readingWords = name + ': ' + JSON.stringify(reading);
         await shot('header-' + name, 'Saturday has opened up.');
-        headSeen.push(name + ' header ' + head.headHeight + ' reading ' + head.stageHeight + ' below ' + head.gapBelow);
+        if (shots && theme === 'dark' && count === 3) for (const label of ['Previous message', 'Look again']) {
+            const at = await run(`(() => { const r = [...document.querySelectorAll('button')].find(b => b.getAttribute('aria-label') === ${JSON.stringify(label)}).getBoundingClientRect(); return [Math.round(r.left + r.width / 2), Math.round(r.top + r.height / 2)]; })()`);
+            window.webContents.sendInputEvent({ type: 'mouseMove', x: at[0], y: at[1] });
+            await sleep(300);
+            await shot('hint-' + (wide ? 'wide' : '320') + '-' + label.split(' ')[0].toLowerCase());
+            window.webContents.sendInputEvent({ type: 'mouseMove', x: 2, y: 2 });
+        }
+        assert.deepEqual(reading.under, [], name + ': no text under a control: ' + readingWords);
+        assert.ok(reading.besideEnd === null || reading.besideEnd <= reading.toolsLeft + .5, name + ': lines beside the controls stop before them: ' + readingWords);
+        headSeen.push(name + ' controls ' + head.toolsHeight + ' px high, message from ' + chrome.top + ' px');
     }
     await resize(1200, 420);
     await run('fx.theme("dark")');
-    pass('The header holds the move controls, the thumbs, dismiss, Chat, Voice, refresh and options for one message and for several, wide and at 320 px in both themes, one row except where the groups cannot share one; nothing overlaps, nothing is covered, nothing sits under the message (' + headSeen.join('; ') + ')');
+    pass('The card is one message with no title, header row or divider: the controls for one message and for several float at the top right, wide and at 320 px in both themes, one row except where the groups cannot share one; the first line starts at the top left in the slim padding; nothing overlaps, nothing is covered and no text sits under a control (' + headSeen.join('; ') + ')');
+
+    // 15a. Long text beside the controls: the lines beside them stop short, the lines below take the full width, nothing is under a button, in English and in Danish, with an unbreakable word, a leaving message and the notice, narrow and wide, dark and light.
+    const longSeen = [];
+    for (const wide of [false, true]) for (const theme of ['dark', 'light']) for (const [kind, count] of [['long', 1], ['long', 3], ['danish', 1], ['danish', 3], ['word', 1], ['word', 3]]) {
+        const name = (wide ? 'wide' : '320') + '-' + theme + '-' + kind + '-' + count;
+        await run('fx.reset()');
+        await run('fx.many(3)');
+        if (kind === 'long') await run('(()=>{const all=fx.fixtures();fx.srv.items=[all[2],all[0],all[1]];})()');
+        if (kind === 'danish') await run('fx.useDanish()');
+        if (kind === 'word') await run('(()=>{fx.srv.items=[fx.make("w","A very long word","Check https://example.invalid/a/really/long/address/that/has/no/spaces/at/all/and/keeps/going/for/a/while/longer?with=parameters&and=more Supercalifragilisticexpialidocious" + " lands.".repeat(8),["lands"]),...fx.fixtures()];})()');
+        await run('(()=>{fx.srv.items=fx.srv.items.slice(0,' + count + ');})()');
+        await run('fx.theme(' + JSON.stringify(theme) + ')');
+        await resize(wide ? 1400 : 700, 900);
+        await run('fx.mount({grid:true,width:' + (wide ? 1300 : 420) + '})');
+        await until('fx.lead()');
+        await run('fx.fitWidth(' + (wide ? 1200 : 320) + ')');
+        await sleep(250);
+        const expected = await lead();
+        await settled(expected);
+        const reading = await run('fx.reading()'), words = name + ': ' + JSON.stringify(reading);
+        assert.deepEqual(reading.under, [], name + ': no text under a control: ' + words);
+        // When the controls take the whole width (several messages at 320 px) they stand in two rows and the text starts below them; otherwise its first lines are beside them.
+        const oneRow = reading.toolsHeight < 2 * 26;
+        assert.ok(reading.pieces > 0 && (oneRow ? reading.beside > 0 : reading.beside === 0), name + ': the first lines are read beside the controls when they share a row, and below them when they take the width: ' + words);
+        assert.ok(reading.besideEnd === null || reading.besideEnd <= reading.toolsLeft + .5, name + ': lines beside the controls stop before them: ' + words);
+        if (kind === 'long') assert.ok(reading.belowEnd !== null && reading.belowEnd > reading.toolsLeft + 12, name + ': lines below the controls take the full width, past their left edge: ' + words);
+        const fit = await run('fx.layout()');
+        assert.ok(!fit.sideScroll && fit.top, name + ': no sideways overflow and the first line is not cut off: ' + JSON.stringify(fit));
+        await run('fx.stage().scrollTop=0');
+        assert.ok(await run('(()=>{const s=fx.stage();s.scrollTop=s.scrollHeight;const b=document.querySelector(".jv-briefing__msg:not(.is-leaving) .jv-briefing__body").getBoundingClientRect(),r=s.getBoundingClientRect();return b.bottom<=r.bottom+1;})()'), name + ': the end of the message can be reached');
+        await run('fx.stage().scrollTop=0');
+        await shot('read-' + name, expected);
+        longSeen.push(name + ' beside ' + reading.beside + ' below ' + reading.belowEnd + '/' + reading.toolsLeft);
+        // The message that is leaving is still read beside the controls while it fades, then the next one takes its place.
+        if (kind === 'long' && count === 3) {
+            const mid = await run('fx.crossfade()'), midWords = name + ': ' + JSON.stringify(mid);
+            assert.deepEqual(mid.under, [], name + ': no text, leaving or entering, under a control during the change: ' + midWords);
+            assert.ok(mid.leaving > 0, name + ': the leaving message was caught on screen: ' + midWords);
+            await run('fx.settle()');
+        }
+    }
+    await resize(1200, 420);
+    await run('fx.theme("dark")');
+    pass('Long text beside the controls: lines beside them stop short, lines below take the full width, no text is under a control in English, Danish (long compound words) or with an unbreakable address, narrow and wide, dark and light, and a message that is leaving is read beside them too (' + longSeen.join('; ') + ')');
+
+    // 15a2. The states and the notice: quiet, loading, Retry and the notice stay clear of the controls and below them.
+    for (const wide of [false, true]) {
+        const name = wide ? 'wide' : '320';
+        for (const state of ['empty', 'unavailable', 'loading', 'notice']) {
+            await run('fx.reset()');
+            if (state === 'empty' || state === 'unavailable') await run('(()=>{fx.srv.state=' + JSON.stringify(state) + ';})()');
+            if (state === 'loading') await run('fx.srv.delay=600000');
+            await resize(wide ? 1400 : 700, 900);
+            await run('fx.mount({grid:true,width:' + (wide ? 1300 : 420) + '})');
+            if (state === 'loading') await until('document.querySelector("[aria-busy=true]")', 'the loading outline');
+            else if (state === 'notice') {
+                await until('fx.lead()');
+                await run('(()=>{fx.srv.fail={message:"Jarvis could not reach the server."};})()');
+                await run('fx.click("Look again")');
+                await until('document.querySelector(".jv-briefing__issue")', 'the notice');
+            } else await until('document.body.innerText.includes(' + JSON.stringify(state === 'empty' ? 'Nothing for Home right now.' : 'Home is unavailable right now.') + ')');
+            await run('fx.fitWidth(' + (wide ? 1200 : 320) + ')');
+            await sleep(250);
+            const reading = await run('fx.reading()'), words = name + ' ' + state + ': ' + JSON.stringify(reading);
+            assert.deepEqual(reading.under, [], name + ' ' + state + ': nothing under a control: ' + words);
+            assert.ok(reading.pieces > 0, name + ' ' + state + ': there is something to read: ' + words);
+            if (state === 'notice') assert.ok(reading.noticeBelow === true, name + ': the notice sits below the message and its controls: ' + words);
+            assert.ok(!(await run('(()=>{const s=document.querySelector("[data-widget=briefing]"),h=document.querySelector(".jv-home");return s.scrollWidth>s.clientWidth+1||h.scrollWidth>h.clientWidth+1;})()')), name + ' ' + state + ': no sideways overflow');
+            await shot('state-' + name + '-' + state);
+        }
+    }
+    await run('fx.reset()');
+    await resize(1200, 420);
+    pass('Quiet, unavailable, loading and the notice: the text, the placeholder bars, Retry and the notice never sit under a control, narrow and wide; the notice stays below the message');
+
+    // 15a3. Edit mode: the handles and the controls share no area and the message keeps its first line at the top left.
+    for (const wide of [false, true]) {
+        await run('fx.reset()');
+        await run('fx.many(3)');
+        await resize(wide ? 1400 : 700, 900);
+        await run('fx.mount({grid:true,editing:true,width:' + (wide ? 1300 : 420) + '})');
+        await until('fx.lead()');
+        await run('fx.fitWidth(' + (wide ? 1200 : 320) + ')');
+        await sleep(250);
+        const over = await run('fx.editOverlap()'), reading = await run('fx.reading()'), edited = await run('fx.layout()');
+        assert.ok(!edited.sideScroll && edited.barInside, (wide ? 'wide' : '320') + ': no sideways scroll while editing and the hints open inside the card: ' + JSON.stringify({ over: edited.stageOver, side: edited.stageSide, tips: edited.tipsOut }));
+        assert.deepEqual(over.clashes, [], (wide ? 'wide' : '320') + ': the edit handles and the controls share no area: ' + JSON.stringify(over));
+        assert.deepEqual(reading.under, [], (wide ? 'wide' : '320') + ': no text under a control while editing: ' + JSON.stringify(reading));
+        await shot('edit-' + (wide ? 'wide' : '320'));
+    }
+    await run('fx.reset()');
+    await resize(1200, 420);
+    pass('Edit mode: the move, resize and remove handles and the message controls share no area, and no text is under a control');
 
     // 15b. A vote on the second message is written for that message and revision only; the selection stays; dismissing advances.
     await run('fx.reset()');
@@ -769,8 +958,8 @@ const check = async () => {
     await run('fx.click("Previous message")');
     await until('fx.lead()==="Mia\u2019s R&D note & the <b>plan</b>"');
     await eq('fx.pressed("Good message")', 'true', 'and the vote is still there when the message returns');
-    await run('document.querySelector(".jv-briefing__head").click()');
-    await eq('fx.events', [], 'the header is not part of the message: nothing continues in Chat');
+    await run('document.querySelector(".jv-briefing__tools").click()');
+    await eq('fx.events', [], 'the controls are not part of the message: nothing continues in Chat');
     await run('fx.click("Dismiss this message")');
     await until('fx.lead()==="Your sister lands at six."', 'the next message follows the dismissal');
     await eq('fx.calls.filter(c=>c.operation==="homeBriefingFeedback").map(c=>c.id+":"+c.expectedRevision+":"+c.action).join()', 'b:r1:up,b:r2:dismiss', 'dismissed with the revision the vote produced');
@@ -781,7 +970,7 @@ const check = async () => {
     await until('fx.lead()==="Saturday has opened up."', 'the last of the list falls back to the one before it');
     await eq('fx.has("Next message")', false, 'one message left: the move controls leave, feedback stays');
     await eq('fx.has("Good message")&&fx.has("Not helpful")&&fx.has("Dismiss this message")', true);
-    await eq('fx.parts()', ['jv-briefing__head', 'jv-briefing__stage']);
+    await eq('fx.parts()', ['jv-briefing__stage']);
     pass('A vote on the second message is written for it alone with its revision, the selection and the vote survive moving away and back, nothing is sent to Chat, dismissing advances to the next message, and the last of the list falls back to the one before');
 
     // 15c. The second message changed on the server meanwhile: the answer carries the current briefing; nothing of the vote is shown, the selection stays, and a second try uses the new revision.
