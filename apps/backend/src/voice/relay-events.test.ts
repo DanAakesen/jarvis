@@ -6407,6 +6407,43 @@ describe('a verified read when the model wrote no final text', () => {
     expect(ran).toHaveLength(1);
   });
 
+  // The gateway never calls a turn that ran a write answered; the relay still never hands such a turn over as a plain result.
+  it('keeps a verified read a failure when the same turn reported a write receipt', async () => {
+    const agent: PiVoiceAgent = {
+      async *stream(input) {
+        input.onWriteReceipts?.([{ tool: 'zz_gauge_set', effect: 'action', outcome: 'ok', changed: true }]);
+        for (const chunk of [] as string[]) yield chunk;
+        throw readWithoutText(agenda);
+      },
+    };
+    const relay = await startRelay(storeFor('rd12'), agent);
+    relay.browser.send(JSON.stringify({ type: 'jarvis.microphone.active' }));
+    const frameOf = (type: string) => relay.received.find(frame => frame.type === type);
+    const commands = ['navigate', 'back', 'select_item', 'open_item', 'fill_draft', 'undo_draft'];
+    const deviceInstanceId = 'ios-rd12';
+    relay.browser.send(JSON.stringify({
+      type: 'jarvis.ui_navigation.capability',
+      capability: {
+        version: 1, platform: 'ios', deviceInstanceId, supportedRoutes: ['home', 'agenda', 'reminders'],
+        supportedCommands: commands, supportedEditableFields: ['priority_text'],
+      },
+    }));
+    await until(() => frameOf('jarvis.ui_navigation.ready') !== undefined, 'ui navigation ready');
+    const { sessionId } = frameOf('jarvis.ui_navigation.ready') as { sessionId: string };
+    relay.browser.send(JSON.stringify({
+      type: 'jarvis.ui_navigation.context',
+      context: {
+        version: 1, sessionId, deviceInstanceId, sequence: 1, activeRoute: 'home', allowedCommands: commands,
+        rowRefs: [], editableFields: [], capturedAt: new Date().toISOString(),
+      },
+    }));
+    await until(() => frameOf('jarvis.ui_navigation.context.ack') !== undefined, 'context ack');
+
+    await ask(relay, 'rd12');
+    await until(() => outputOf(relay, 'rd12') !== undefined, 'failure handed over');
+    expect(outputOf(relay, 'rd12')).toMatchObject({ ok: false, outcome: 'failed', answer: agenda });
+  });
+
   it('says nothing of a read that was still running when Dan spoke again, and gives the next turn its own answer', async () => {
     let firstRead = false;
     const relay = await startRelay(storeFor('rd4'), gatewayThat(
