@@ -140,8 +140,6 @@ interface InputGroup {
   answered?: boolean;
   /** A typed press's one stored answer has been written or found: any later reply of this press is its own message. */
   answerSaved?: boolean;
-  /** The stored message of the earlier press the owner named for this typed press. Its words belong to that turn, so the store keeps no answer of its own for it. */
-  readonly joinsMessageId?: string;
   /** Waiting for the response.create that answers this group: a provider-started response must not take it. */
   claimed?: boolean;
   nextEventSequence: number;
@@ -1229,8 +1227,7 @@ function registerVoiceRoute(
             // A typed press has one stored answer, derived from its stored message: a second write for it, from a retry or another
             // adapter, finds that answer instead of adding one. Any later reply of the same press (a spoken lookup result) is
             // its own message. A store that cannot derive it (no such method) keeps the relay's own write.
-            const pressAnswer = press?.typed && press.persisted && !press.answerSaved && group.announcementSource === null &&
-              press.joinsMessageId === undefined
+            const pressAnswer = press?.typed && press.persisted && !press.answerSaved && group.announcementSource === null
               ? await saveTypedAnswer(store, {
                 owner: ownerObjectId,
                 sessionId,
@@ -2099,19 +2096,35 @@ function registerVoiceRoute(
       }
     };
 
-    // Typed owner text (Windows and iPhone scopes): one accepted turn per client message ID for this connection.
-    const typedTurns = new Map<string, { hash: string; messageId?: string; joins?: string }>();
+    // Typed owner text (Windows and iPhone scopes): one accepted turn per client message ID for this connection. `origin` and `mail` are
+    // the pieces of the press's context (as `voicePressContext` shapes them) that the press was stored with.
+    const typedTurns = new Map<string, { hash: string; messageId?: string; origin?: string; mail?: string }>();
     // IDs whose last attempt on this call ended without a stored outcome (refused, conflicting, unavailable or lost). The same ID again
     // is a retry reconciling an old receipt, which never cuts the sound of a newer response: only an attempt that stores the press does.
     const unsettledPresses = new Set<string>();
     const TYPED_UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u;
-    // `joins` is the stored message ID of the earlier press the owner chose to correct. It is never filled in by the relay.
     const TYPED_EVENT_KEYS = new Set([
-      'type', 'clientMessageId', 'text', 'windowsOrigin', 'windowsTabGrant', 'mailSelection', 'microphoneSuspended', 'joins',
+      'type', 'clientMessageId', 'text', 'windowsOrigin', 'windowsTabGrant', 'mailSelection', 'microphoneSuspended',
     ]);
     // The iPhone has no Windows origin, tab grant or Mail selection to bind, so any of them is an invalid frame.
-    const IPHONE_TYPED_EVENT_KEYS = new Set(['type', 'clientMessageId', 'text', 'microphoneSuspended', 'joins']);
-    const TYPED_JOINS_PATTERN = /^[1-9]\d{0,18}$/u;
+    const IPHONE_TYPED_EVENT_KEYS = new Set(['type', 'clientMessageId', 'text', 'microphoneSuspended']);
+    const contextPiece = (context: ReturnType<typeof voicePressContext>, key: 'windowsOrigin' | 'mailSelection'): string | undefined =>
+      context?.[key] === undefined ? undefined : JSON.stringify(context[key]);
+    // A retry of a known ID that names the context again must name the one the press was stored with: the text hash alone does not
+    // identify a press, and the store refuses the same change as a payload conflict across connections. A retry that names none
+    // asserts nothing and is the same press.
+    const retryChangesContext = (event: Record<string, unknown>, known: { origin?: string; mail?: string }): boolean => {
+      if (event.windowsOrigin !== undefined) {
+        const origin = isWindowsOriginInput(event.windowsOrigin) ? event.windowsOrigin : undefined;
+        if (!origin || contextPiece(voicePressContext({ windowsOrigin: origin }), 'windowsOrigin') !== known.origin) return true;
+      }
+      if (event.mailSelection === null) return known.mail !== undefined;
+      if (event.mailSelection !== undefined) {
+        const parsed = mailSelectionSchema.safeParse(event.mailSelection);
+        if (!parsed.success || contextPiece(voicePressContext({ mailSelection: parsed.data }), 'mailSelection') !== known.mail) return true;
+      }
+      return false;
+    };
     const typedInputAllowed = (voiceScope === 'windows' || voiceScope === 'iphone') && !optedIn;
     // True once an accepted typed turn carried the binding; the first audio then must not bind again.
     let typedBound = false;
@@ -2148,8 +2161,7 @@ function registerVoiceRoute(
       if (
         typeof rawText !== 'string' || rawText.length > voiceInputTextMaxChars || /\p{Surrogate}/u.test(rawText) ||
         !rawText.trim() || !Object.keys(event).every(key => allowedKeys.has(key)) ||
-        (event.microphoneSuspended !== undefined && typeof event.microphoneSuspended !== 'boolean') ||
-        (event.joins !== undefined && !(typeof event.joins === 'string' && TYPED_JOINS_PATTERN.test(event.joins)))
+        (event.microphoneSuspended !== undefined && typeof event.microphoneSuspended !== 'boolean')
       ) {
         if (awaitingReceipt) {
           closeSession(1008, 'Invalid voice event');
@@ -2159,12 +2171,9 @@ function registerVoiceRoute(
       }
       const text = rawText.trim();
       const hash = createHash('sha256').update(text).digest('hex');
-      const joins = typeof event.joins === 'string' ? event.joins : undefined;
       const known = typedTurns.get(clientMessageId);
       if (known) {
-        // A retry that names another press, or names one for an ID first sent on its own, is not the same press; one that names
-        // none asserts nothing and is the same press. The store applies the same rule across connections.
-        if (known.hash !== hash || (joins !== undefined && known.joins !== joins)) {
+        if (known.hash !== hash || retryChangesContext(event, known)) {
           // While the first turn is still being saved its receipt is pending for this id; a rejection under the
           // same id could be taken for that receipt, so the outcome is left unknown by closing the call.
           if (known.messageId === undefined) {
@@ -2237,7 +2246,6 @@ function registerVoiceRoute(
       // cut, the persistence queue or anything else this press awaits, and kept for this request alone. It is bound to the stored
       // message only where this attempt stores it.
       const requestView = app.workContext?.acceptRequest(ownerObjectId);
-      typedTurns.set(clientMessageId, { hash, ...(joins === undefined ? {} : { joins }) });
       // Whatever spoken turn is still queued here is one the gate released (nothing was heard, or the provider has gone
       // quiet): drop it so no later provider reply is taken for an answer to it. The cut follows with it: a new Send stops the
       // sound at once and never waits for storage, while a retry of an ID that earlier ended without a stored outcome only
@@ -2273,13 +2281,19 @@ function registerVoiceRoute(
         ...(originInputAtPress ? { windowsOrigin: originInputAtPress } : {}),
         ...(mailAtPress ? { mailSelection: mailAtPress.selection } : {}),
       });
+      const originPiece = contextPiece(pressContext, 'windowsOrigin');
+      const mailPiece = contextPiece(pressContext, 'mailSelection');
+      typedTurns.set(clientMessageId, {
+        hash,
+        ...(originPiece === undefined ? {} : { origin: originPiece }),
+        ...(mailPiece === undefined ? {} : { mail: mailPiece }),
+      });
       const press = {
         owner: ownerObjectId,
         id: clientMessageId,
         sessionId: pressSessionId,
         text,
         ...(pressContext ? { context: pressContext } : {}),
-        ...(joins === undefined ? {} : { joins }),
         sourceItemId: groupId,
       };
       const pressFailed = (outcome: 'conflict' | 'unavailable', failure?: unknown): void => {
@@ -2312,7 +2326,6 @@ function registerVoiceRoute(
           typed: true,
           persisted: message,
           persistence: Promise.resolve(message),
-          ...(joins === undefined ? {} : { joinsMessageId: joins }),
           nextEventSequence: 0,
         };
         // The stop in view is bound here, once, where this attempt stored the press and before anything can act on it, to the view
@@ -2359,6 +2372,11 @@ function registerVoiceRoute(
         flushReplyUnavailable(group);
       };
       const settlePress = (saved: VoicePressSave): void => {
+        // Where the call ended while the press was being saved and the outcome is `stored` is the one place the relay knows a newly
+        // stored press was never handed to the model: `dispatchStoredPress` and `sendUpstream` were not attempted. Nothing is told to
+        // the device (the connection is gone) or written to the store here; durable evidence of that is for the store owner (see the
+        // Voice section of architecture.md). A `sendUpstream` that returned false, a socket that failed later or a reply that never
+        // came is not this case.
         if (controller.signal.aborted || !termination.isActive) return;
         if (saved.status === 'stored') return dispatchStoredPress(saved.message);
         if (saved.status === 'saved') {
@@ -2377,10 +2395,7 @@ function registerVoiceRoute(
           log.info({ outcome: 'already_saved', channel: 'voice', scope: voiceScope, language }, 'voice.typed_input');
           return;
         }
-        // A correction the store refuses (not this owner's unanswered press of this conversation) stores nothing and leaves the ID
-        // free: the draft stays with Dan, and he decides whether to send it on its own. Nothing is inferred or redirected here.
-        if (saved.status === 'join_refused') log.info({ joinRefused: saved.reason, channel: 'voice', scope: voiceScope, language }, 'voice.typed_input');
-        pressFailed(saved.status === 'conflict' || saved.status === 'join_refused' ? 'conflict' : 'unavailable');
+        pressFailed(saved.status === 'conflict' ? 'conflict' : 'unavailable');
       };
       typedPressSaving = true;
       void (async () => {
