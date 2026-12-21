@@ -131,8 +131,8 @@ final class JarvisOwnerControlsTests: XCTestCase {
 
     func testVoiceReadAndWriteAreScopedToIphoneVersion3AndOnlySendChangedFields() async throws {
         let transport = OwnerFakeTransport([
-            ("GET", "/api/settings/voice", 200, voiceJSON(revision: "r1", greeting: true)),
-            ("PATCH", "/api/settings/voice", 200, voiceJSON(revision: "r2", greeting: false, model: "live")),
+            ("GET", "/api/settings/voice", 200, voiceJSON(revision: VoiceSettingsWire.r1, greeting: true)),
+            ("PATCH", "/api/settings/voice", 200, voiceJSON(revision: VoiceSettingsWire.r2, greeting: false, model: "live")),
         ])
         let client = JarvisOwnerControlsClient(client: try makeClient(transport))
         let saved = try await client.voiceSettings(fresh: true)
@@ -143,7 +143,7 @@ final class JarvisOwnerControlsTests: XCTestCase {
         patch.voiceModel = .live
         let write = try await client.updateVoiceSettings(patch, expectedRevision: saved.revision)
         guard case .saved(let next) = write else { return XCTFail("expected saved") }
-        XCTAssertEqual(next.revision, "r2")
+        XCTAssertEqual(next.revision, VoiceSettingsWire.r2)
         XCTAssertEqual(next.voiceModel, .live)
         let requests = await transport.requests
         XCTAssertEqual(requests[0].url.query, "scope=iphone&version=3")
@@ -153,6 +153,7 @@ final class JarvisOwnerControlsTests: XCTestCase {
         let object = try XCTUnwrap(try JSONSerialization.jsonObject(with: body) as? [String: Any])
         XCTAssertEqual(Set(object.keys), ["scope", "expectedRevision", "startupGreetingEnabled", "voiceModel"])
         XCTAssertEqual(object["scope"] as? String, "iphone")
+        XCTAssertEqual(object["expectedRevision"] as? String, VoiceSettingsWire.r1)
         XCTAssertEqual(object["voiceModel"] as? String, "live")
     }
 
@@ -160,9 +161,9 @@ final class JarvisOwnerControlsTests: XCTestCase {
         let legacy = Data(#"{"error":"version must be 1 or 2, and version 2 requires scope=windows"}"#.utf8)
         let old = OwnerFakeTransport([
             ("GET", "/api/settings/voice", 400, legacy),
-            ("GET", "/api/settings/voice", 200, voiceJSON(revision: "r1", greeting: true, model: nil)),
+            ("GET", "/api/settings/voice", 200, voiceJSON(revision: VoiceSettingsWire.r1, greeting: true, model: nil)),
             ("PATCH", "/api/settings/voice", 400, legacy),
-            ("PATCH", "/api/settings/voice", 200, voiceJSON(revision: "r2", greeting: false, model: nil)),
+            ("PATCH", "/api/settings/voice", 200, voiceJSON(revision: VoiceSettingsWire.r2, greeting: false, model: nil)),
         ])
         let client = JarvisOwnerControlsClient(client: try makeClient(old))
         let read = try await client.voiceSettings(fresh: true)
@@ -170,7 +171,7 @@ final class JarvisOwnerControlsTests: XCTestCase {
         var patch = JarvisVoiceSettingsPatch()
         patch.startupGreetingEnabled = false
         patch.voiceModel = .live
-        guard case .saved = try await client.updateVoiceSettings(patch, expectedRevision: "r1") else {
+        guard case .saved = try await client.updateVoiceSettings(patch, expectedRevision: VoiceSettingsWire.r1) else {
             return XCTFail("the other edit still saves on an old server")
         }
         let requests = await old.requests
@@ -178,7 +179,8 @@ final class JarvisOwnerControlsTests: XCTestCase {
         let retried = try XCTUnwrap(try JSONSerialization.jsonObject(with: try XCTUnwrap(requests[3].body)) as? [String: Any])
         XCTAssertNil(retried["voiceModel"], "an old server is never sent a model it cannot save")
 
-        let other = Data(#"{"error":"version must be 1, 2 or 3"}"#.utf8)
+        // The wording a v3 server gives for a request it does not accept is a failure, not an old server.
+        let other = Data(#"{"error":"version must be 1, 2 or 3; version 2 requires scope=windows and version 3 requires scope=windows or iphone"}"#.utf8)
         for refusal in [(400, other), (400, Data("{}".utf8)), (404, Data()), (500, Data())] {
             let transport = OwnerFakeTransport([("GET", "/api/settings/voice", refusal.0, refusal.1)])
             do {
@@ -188,7 +190,7 @@ final class JarvisOwnerControlsTests: XCTestCase {
             let sent = await transport.requests
             XCTAssertEqual(sent.count, 1, "no v1 read follows a failure that is not the legacy refusal")
         }
-        let silent = OwnerFakeTransport([("GET", "/api/settings/voice", 200, voiceJSON(revision: "r1", greeting: true, model: nil))])
+        let silent = OwnerFakeTransport([("GET", "/api/settings/voice", 200, voiceJSON(revision: VoiceSettingsWire.r1, greeting: true, model: nil))])
         do {
             _ = try await JarvisOwnerControlsClient(client: try makeClient(silent)).voiceSettings(fresh: true)
             XCTFail("a version 3 answer without the model is not a version 3 answer")
@@ -404,8 +406,8 @@ final class JarvisOwnerControlsTests: XCTestCase {
     @MainActor
     func testVoiceConflictKeepsOnlyEditsStillDifferentFromNewSaved() async throws {
         let transport = OwnerFakeTransport([
-            ("GET", "/api/settings/voice", 200, voiceJSON(revision: "r1", greeting: true)),
-            ("PATCH", "/api/settings/voice", 409, conflictBody(error: "voice_settings_changed", current: voiceJSON(revision: "r2", greeting: false))),
+            ("GET", "/api/settings/voice", 200, voiceJSON(revision: VoiceSettingsWire.r1, greeting: true)),
+            ("PATCH", "/api/settings/voice", 409, VoiceSettingsWire.conflict(current: voiceJSON(revision: VoiceSettingsWire.r2, greeting: false))),
         ])
         let model = JarvisOwnerControlsModel(client: JarvisOwnerControlsClient(client: try makeClient(transport)))
         await model.loadVoice()
@@ -420,15 +422,15 @@ final class JarvisOwnerControlsTests: XCTestCase {
         XCTAssertEqual(model.voiceField.status, .conflict)
         XCTAssertEqual(model.voiceField.draft?.speed, 0.9, "my change is kept")
         XCTAssertEqual(model.voiceField.draft?.startupGreetingEnabled, false)
-        XCTAssertEqual(model.voiceField.saved?.revision, "r2")
+        XCTAssertEqual(model.voiceField.saved?.revision, VoiceSettingsWire.r2)
     }
 
     @MainActor
     func testAStaleVoiceModelEditReconcilesOnlyItselfAndNeverOverwritesTheNewerChoice() async throws {
         let transport = OwnerFakeTransport([
-            ("GET", "/api/settings/voice", 200, voiceJSON(revision: "r1", greeting: true)),
-            ("PATCH", "/api/settings/voice", 409, conflictBody(error: "voice_settings_changed", current: voiceJSON(revision: "r2", greeting: false))),
-            ("PATCH", "/api/settings/voice", 200, voiceJSON(revision: "r3", greeting: false, model: "live")),
+            ("GET", "/api/settings/voice", 200, voiceJSON(revision: VoiceSettingsWire.r1, greeting: true)),
+            ("PATCH", "/api/settings/voice", 409, VoiceSettingsWire.conflict(current: voiceJSON(revision: VoiceSettingsWire.r2, greeting: false))),
+            ("PATCH", "/api/settings/voice", 200, voiceJSON(revision: VoiceSettingsWire.r3, greeting: false, model: "live")),
         ])
         let model = JarvisOwnerControlsModel(client: JarvisOwnerControlsClient(client: try makeClient(transport)))
         await model.loadVoice()
@@ -442,20 +444,82 @@ final class JarvisOwnerControlsTests: XCTestCase {
         let requests = await transport.requests
         let retried = try XCTUnwrap(try JSONSerialization.jsonObject(with: try XCTUnwrap(requests.last?.body)) as? [String: Any])
         XCTAssertEqual(Set(retried.keys), ["scope", "expectedRevision", "voiceModel"], "only the intended edit is sent again")
-        XCTAssertEqual(retried["expectedRevision"] as? String, "r2")
+        XCTAssertEqual(retried["expectedRevision"] as? String, VoiceSettingsWire.r2)
         XCTAssertEqual(model.voiceField.displayed?.voiceModel, .live)
         XCTAssertEqual(model.voiceField.displayed?.startupGreetingEnabled, false)
     }
 
     @MainActor
-    func testAnUnavailableLiveChoiceSavesNothingAndTheFormShowsWhatCallsWillUse() async throws {
-        let message = "Live 1.2 is not available on this backend. Your voice settings were not changed."
-        var refusal = Data(#"{"error":"voice_model_unavailable","model":"live","message":"\#(message)","current":"#.utf8)
-        refusal.append(voiceJSON(revision: "r1", greeting: true, liveAvailable: false))
-        refusal.append(Data("}".utf8))
+    func testAnotherDevicesEditToItsOwnVoiceSettingsDoesNotStopThisIphonesChoice() async throws {
+        // One revision covers every device and scope: Windows saving its own model makes this phone's revision stale
+        // while the values this phone reads back are the same.
         let transport = OwnerFakeTransport([
-            ("GET", "/api/settings/voice", 200, voiceJSON(revision: "r1", greeting: true, liveAvailable: false)),
-            ("PATCH", "/api/settings/voice", 422, refusal),
+            ("GET", "/api/settings/voice", 200, voiceJSON(revision: VoiceSettingsWire.r1, greeting: true)),
+            ("PATCH", "/api/settings/voice", 409, VoiceSettingsWire.conflict(current: voiceJSON(revision: VoiceSettingsWire.r2, greeting: true))),
+            ("PATCH", "/api/settings/voice", 200, voiceJSON(revision: VoiceSettingsWire.r3, greeting: true, model: "live")),
+        ])
+        let model = JarvisOwnerControlsModel(client: JarvisOwnerControlsClient(client: try makeClient(transport)))
+        await model.loadVoice()
+        model.editVoice { $0.voiceModel = .live }
+        await model.voiceField.settle()
+        XCTAssertEqual(model.voiceField.status, .saved, "nothing of this phone's own settings moved, so there is nothing to decide")
+        XCTAssertNil(model.voiceField.draft)
+        XCTAssertEqual(model.voiceField.displayed?.voiceModel, .live)
+        XCTAssertEqual(model.voiceField.saved?.revision, VoiceSettingsWire.r3)
+        let requests = await transport.requests
+        XCTAssertEqual(requests.count, 3, "one read, the refused write and the write again")
+        let again = try XCTUnwrap(try JSONSerialization.jsonObject(with: try XCTUnwrap(requests[2].body)) as? [String: Any])
+        XCTAssertEqual(Set(again.keys), ["scope", "expectedRevision", "voiceModel"], "only this edit is sent again")
+        XCTAssertEqual(again["expectedRevision"] as? String, VoiceSettingsWire.r2)
+        XCTAssertEqual(again["scope"] as? String, "iphone")
+    }
+
+    @MainActor
+    func testTheResendAfterAStaleVoiceSaveIsBoundedAndEndsInTheOwnersChoice() async throws {
+        let transport = OwnerFakeTransport([
+            ("GET", "/api/settings/voice", 200, voiceJSON(revision: VoiceSettingsWire.r1, greeting: true)),
+            ("PATCH", "/api/settings/voice", 409, VoiceSettingsWire.conflict(current: voiceJSON(revision: VoiceSettingsWire.r2, greeting: true))),
+            ("PATCH", "/api/settings/voice", 409, VoiceSettingsWire.conflict(current: voiceJSON(revision: VoiceSettingsWire.r3, greeting: true))),
+            ("PATCH", "/api/settings/voice", 409, VoiceSettingsWire.conflict(current: voiceJSON(revision: VoiceSettingsWire.r4, greeting: true))),
+        ])
+        let model = JarvisOwnerControlsModel(client: JarvisOwnerControlsClient(client: try makeClient(transport)))
+        await model.loadVoice()
+        model.editVoice { $0.voiceModel = .live }
+        await model.voiceField.settle()
+        let requests = await transport.requests
+        XCTAssertEqual(requests.count, 4, "one read and three writes, then it stops")
+        XCTAssertEqual(model.voiceField.status, .conflict)
+        XCTAssertEqual(model.voiceField.draft?.voiceModel, .live, "my choice is kept for me to decide")
+        XCTAssertEqual(model.voiceField.saved?.revision, VoiceSettingsWire.r4)
+    }
+
+    func testAnAnswerForAnotherScopeIsNeverShownOrSavedAsThisIphones() async throws {
+        let windows = voiceJSON(revision: VoiceSettingsWire.r1, greeting: true, scope: "windows")
+        let transport = OwnerFakeTransport([
+            ("GET", "/api/settings/voice", 200, windows),
+            ("PATCH", "/api/settings/voice", 409, VoiceSettingsWire.conflict(current: windows)),
+        ])
+        let client = JarvisOwnerControlsClient(client: try makeClient(transport))
+        do {
+            _ = try await client.voiceSettings(fresh: true)
+            XCTFail("Windows' settings are not this iPhone's")
+        } catch {}
+        var patch = JarvisVoiceSettingsPatch()
+        patch.voiceModel = .live
+        guard case .conflict(let current) = try await client.updateVoiceSettings(patch, expectedRevision: VoiceSettingsWire.r1) else {
+            return XCTFail("a stale revision is a conflict")
+        }
+        XCTAssertNil(current, "the answer for another scope is dropped and the phone reads its own settings again")
+    }
+
+    @MainActor
+    func testAnUnavailableLiveChoiceSavesNothingAndTheFormShowsWhatCallsWillUse() async throws {
+        let message = VoiceSettingsWire.liveRefusal
+        let transport = OwnerFakeTransport([
+            ("GET", "/api/settings/voice", 200, voiceJSON(revision: VoiceSettingsWire.r1, greeting: true, liveAvailable: false)),
+            ("PATCH", "/api/settings/voice", 422, VoiceSettingsWire.refusal(
+                current: voiceJSON(revision: VoiceSettingsWire.r1, greeting: true, liveAvailable: false)
+            )),
         ])
         let model = JarvisOwnerControlsModel(client: JarvisOwnerControlsClient(client: try makeClient(transport)))
         await model.loadVoice()
@@ -2756,18 +2820,14 @@ final class JarvisOwnerControlsTests: XCTestCase {
     // MARK: Helpers
 
     private func voiceSettings() throws -> JarvisVoiceSettings {
-        try JSONDecoder().decode(JarvisVoiceSettings.self, from: voiceJSON(revision: "r1", greeting: true))
+        try JSONDecoder().decode(JarvisVoiceSettings.self, from: voiceJSON(revision: VoiceSettingsWire.r1, greeting: true))
     }
 
-    /// `model` nil is an answer from an older server: no `voiceModel` and no `options.voiceModels`.
-    private func voiceJSON(revision: String, greeting: Bool, model: String? = "realtime", liveAvailable: Bool = true) -> Data {
-        let v3 = model.map {
-            #","voiceModel":"\#($0)","options":{"voiceModels":[{"id":"realtime","available":true},{"id":"live","available":\#(liveAvailable)}]}"#
-        } ?? ""
-        return Data("""
-        {"revision":"\(revision)","voice":"cedar","turnDetectionEagerness":"auto","startupGreetingEnabled":\(greeting),
-         "noiseReduction":"near_field","interruptResponse":true,"speed":1.0\(v3)}
-        """.utf8)
+    /// The backend's own wire shape (`VoiceSettingsWire`). `model` nil is an older server's answer.
+    private func voiceJSON(
+        revision: String, greeting: Bool, model: String? = "realtime", liveAvailable: Bool = true, scope: String = "iphone"
+    ) -> Data {
+        VoiceSettingsWire.settings(revision: revision, greeting: greeting, model: model, liveAvailable: liveAvailable, scope: scope)
     }
 
     private func budgetJSON(cap: Double, revision: String) -> Data {

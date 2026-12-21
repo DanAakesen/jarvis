@@ -25,14 +25,10 @@ final class VoiceModelChoiceTests: XCTestCase {
     }
 
     private func settings(model: String?, liveAvailable: Bool = true) throws -> JarvisVoiceSettings {
-        let v3 = model.map {
-            #","voiceModel":"\#($0)","options":{"voiceModels":[{"id":"realtime","available":true},{"id":"live","available":\#(liveAvailable)}]}"#
-        } ?? ""
-        let json = """
-        {"revision":"r1","voice":"cedar","turnDetectionEagerness":"auto","startupGreetingEnabled":true,
-         "noiseReduction":"near_field","interruptResponse":true,"speed":1.0\(v3)}
-        """
-        return try JSONDecoder().decode(JarvisVoiceSettings.self, from: Data(json.utf8))
+        try JSONDecoder().decode(
+            JarvisVoiceSettings.self,
+            from: VoiceSettingsWire.settings(revision: VoiceSettingsWire.r1, model: model, liveAvailable: liveAvailable)
+        )
     }
 
     @MainActor
@@ -121,5 +117,52 @@ private final class ReadGate {
     func answer(_ settings: JarvisVoiceSettings) {
         waiting?.resume(returning: settings)
         waiting = nil
+    }
+}
+
+/// Voice settings as the backend sends them (contract v3, `scope=iphone`): the same keys and `options` block, a
+/// 64-hex revision, and the exact 409 and 422 bodies. The tests that decode these use the real wire shape, not a
+/// shortened one that the server would never send.
+enum VoiceSettingsWire {
+    /// One revision is a single hash over every device's settings, so these are plain 64-character hex strings.
+    static func revision(_ digit: Character) -> String { String(repeating: digit, count: 64) }
+    static let r1 = revision("1")
+    static let r2 = revision("2")
+    static let r3 = revision("3")
+    static let r4 = revision("4")
+    static let liveRefusal = "Live 1.2 is not available on this backend. Your voice settings were not changed."
+
+    /// `model` nil is an older server's answer (v1): no `voiceModel` and no `options.voiceModels`.
+    static func settings(
+        revision: String, greeting: Bool = true, model: String? = "realtime", liveAvailable: Bool = true,
+        voice: String = "cedar", speed: Double = 1.0, scope: String = "iphone"
+    ) -> Data {
+        let offers = model == nil
+            ? "" : #","voiceModels":[{"id":"realtime","available":true},{"id":"live","available":\#(liveAvailable)}]"#
+        let chosen = model.map { #","voiceModel":"\#($0)""# } ?? ""
+        return Data("""
+        {"revision":"\(revision)","scope":"\(scope)","voice":"\(voice)","turnDetectionEagerness":"auto",
+         "startupGreetingEnabled":\(greeting),"noiseReduction":"near_field","interruptResponse":true,"speed":\(speed),
+         "options":{"voices":["cedar","marin","alloy","ash","ballad","coral","echo","sage","shimmer","verse"],
+          "turnDetectionEagerness":["auto","low","medium","high"],"noiseReduction":["near_field","far_field","off"],
+          "speed":{"min":0.25,"max":1.5,"step":0.05},"interruptResponse":true\(offers)},
+         "appliesTo":"next_session"\(chosen)}
+        """.utf8)
+    }
+
+    /// The 409 for a stale revision. `current` is the answer for the same scope, read again from the store.
+    static func conflict(current: Data) -> Data {
+        var body = Data(#"{"error":"voice_settings_changed","message":"Voice settings changed since you loaded them. Refresh and try again.","current":"#.utf8)
+        body.append(current)
+        body.append(Data("}".utf8))
+        return body
+    }
+
+    /// The 422 for `voiceModel: "live"` while Live cannot start. Nothing was saved; `current` is unchanged.
+    static func refusal(current: Data) -> Data {
+        var body = Data(#"{"error":"voice_model_unavailable","model":"live","message":"\#(liveRefusal)","current":"#.utf8)
+        body.append(current)
+        body.append(Data("}".utf8))
+        return body
     }
 }

@@ -358,34 +358,49 @@ public final class JarvisOwnerControlsModel {
         voiceField.edit(values, timing: timing)
     }
 
+    /// A stale save is sent again at most this many times when none of this iPhone's own values moved.
+    private static let staleVoiceResends = 2
+
     private func writeVoice(_ values: JarvisVoiceValues, _ revision: String) async throws -> JarvisGuardedWrite<JarvisVoiceValues, String> {
         guard let client else { throw JarvisClientError.invalidBaseURL }
         let started = generation
         guard let base = voiceField.saved?.value else { throw JarvisClientError.invalidBaseURL }
         let patch = values.patch(against: base)
         guard !patch.isEmpty else { return .saved(.init(value: base, revision: revision)) }
-        let result = try await client.updateVoiceSettings(patch, expectedRevision: revision)
-        guard started == generation else { throw CancellationError() }
-        switch result {
-        case .saved(let next):
-            applyVoice(next)
-            return .saved(.init(value: JarvisVoiceValues(next), revision: next.revision))
-        case .conflict(let current):
-            let latest: JarvisVoiceSettings?
-            if let current { latest = current } else { latest = try? await client.voiceSettings() }
+        var expected = revision
+        var resends = 0
+        while true {
+            let result = try await client.updateVoiceSettings(patch, expectedRevision: expected)
             guard started == generation else { throw CancellationError() }
-            if let latest { applyVoice(latest) }
-            return .conflict(latest.map { .init(value: JarvisVoiceValues($0), revision: $0.revision) })
-        case .unavailable(let message, let current):
-            // Nothing was saved. What the server holds now replaces the draft, so the form shows the model that
-            // calls will really use, and the owner is told why in place of a "Saved" line.
-            let latest: JarvisVoiceSettings?
-            if let current { latest = current } else { latest = try? await client.voiceSettings() }
-            guard started == generation else { throw CancellationError() }
-            guard let latest else { throw JarvisInsightsError.invalidResponse }
-            applyVoice(latest)
-            voiceModelRefusal = message.isEmpty ? VoiceModelCopy.liveUnavailable : message
-            return .saved(.init(value: JarvisVoiceValues(latest), revision: latest.revision))
+            switch result {
+            case .saved(let next):
+                applyVoice(next)
+                return .saved(.init(value: JarvisVoiceValues(next), revision: next.revision))
+            case .conflict(let current):
+                let latest: JarvisVoiceSettings?
+                if let current { latest = current } else { latest = try? await client.voiceSettings() }
+                guard started == generation else { throw CancellationError() }
+                if let latest { applyVoice(latest) }
+                // The revision is one hash over every device and scope, so a stale save can be another device's edit
+                // to its own settings. When none of this iPhone's values moved, only this edit is sent again on the
+                // new revision. Anything that did move is the owner's to resolve, with their edit kept.
+                if let latest, resends < Self.staleVoiceResends, JarvisVoiceValues(latest) == base {
+                    resends += 1
+                    expected = latest.revision
+                    continue
+                }
+                return .conflict(latest.map { .init(value: JarvisVoiceValues($0), revision: $0.revision) })
+            case .unavailable(let message, let current):
+                // Nothing was saved. What the server holds now replaces the draft, so the form shows the model that
+                // calls will really use, and the owner is told why in place of a "Saved" line.
+                let latest: JarvisVoiceSettings?
+                if let current { latest = current } else { latest = try? await client.voiceSettings() }
+                guard started == generation else { throw CancellationError() }
+                guard let latest else { throw JarvisInsightsError.invalidResponse }
+                applyVoice(latest)
+                voiceModelRefusal = message.isEmpty ? VoiceModelCopy.liveUnavailable : message
+                return .saved(.init(value: JarvisVoiceValues(latest), revision: latest.revision))
+            }
         }
     }
 

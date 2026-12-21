@@ -777,7 +777,7 @@ public struct JarvisVoiceSettings: Decodable, Equatable, Sendable {
     public let speedStep: Double
 
     private enum CodingKeys: String, CodingKey {
-        case revision, voice, turnDetectionEagerness, startupGreetingEnabled, noiseReduction, interruptResponse
+        case revision, scope, voice, turnDetectionEagerness, startupGreetingEnabled, noiseReduction, interruptResponse
         case speed, voiceModel, options
     }
 
@@ -793,6 +793,10 @@ public struct JarvisVoiceSettings: Decodable, Equatable, Sendable {
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        // The server echoes the scope it answered for. Another device's settings are never shown or saved as this one's.
+        if let scope = try c.decodeIfPresent(String.self, forKey: .scope), scope != "iphone" {
+            throw DecodingError.dataCorruptedError(forKey: .scope, in: c, debugDescription: "voice settings of another scope")
+        }
         revision = try c.decode(String.self, forKey: .revision)
         voice = try c.decode(String.self, forKey: .voice)
         turnDetectionEagerness = try c.decode(String.self, forKey: .turnDetectionEagerness)
