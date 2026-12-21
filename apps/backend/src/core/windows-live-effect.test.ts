@@ -903,7 +903,7 @@ async function liveWorld(options: { index?: 1 | 2; shared?: World; stamp?: (call
     resolveOwnerWords: call => {
       const liveWork = stamp(call);
       return {
-        status: 'final',
+        kind: 'final',
         words: {
           turnId: `turn-${call.identity.callId}`, text: 'Dan’s own words', messageId: `message-${call.identity.callId}`, sessionId: 'session-1', carPlay: false, typed: false,
           windowsOrigin: { clientId: 'client-live', ownerId: owner, surface: 'browser', ...(liveWork ? { liveWork } : {}) },

@@ -171,7 +171,7 @@ async function createRig(sessionConfig: () => Record<string, unknown>, options: 
     client: frame => { toDevice.push(JSON.parse(JSON.stringify(frame)) as Frame); },
     executor,
     resolveOwnerWords: call => ({
-      status: 'final',
+      kind: 'final',
       words: { turnId: `turn-${call.identity.callId}`, text: 'words of Dan', messageId: `message-${call.identity.callId}`, sessionId: 'session-1', carPlay: false, typed: false },
     }),
     onLifecycle: event => { lifecycle.push(event); },

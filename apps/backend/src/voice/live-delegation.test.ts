@@ -83,7 +83,7 @@ function harness(overrides: Partial<LiveDelegationAdapterOptions> & { hold?: rea
     },
   };
   const resolveOwnerWords = vi.fn((call: { identity: VoiceToolIdentity }): LiveOwnerWordsResult =>
-    ({ status: 'final', words: words(overrides.turnOf?.(call.identity.callId) ?? `turn-${call.identity.callId}`) }));
+    ({ kind: 'final', words: words(overrides.turnOf?.(call.identity.callId) ?? `turn-${call.identity.callId}`) }));
   const adapter = createLiveDelegationAdapter({
     executor,
     send: frame => frames.push(frame as Frame),
@@ -215,7 +215,7 @@ describe('Foundry Live translation adapter', () => {
     expect(JSON.stringify(fx.resolveOwnerWords.mock.calls[0])).not.toContain('delete everything');
 
     const none = harness();
-    none.resolveOwnerWords.mockReturnValueOnce({ status: 'uncorrelated' }).mockReturnValueOnce({ status: 'unavailable', recognitionDown: true });
+    none.resolveOwnerWords.mockReturnValueOnce({ kind: 'uncorrelated' }).mockReturnValueOnce({ kind: 'unavailable', recognitionDown: true });
     for (const [delegation, call] of [['item_d1', 'call_a'], ['item_d2', 'call_b']] as const) {
       none.adapter.receive(created(delegation, 'responses'));
       none.adapter.receive(toolCall(delegation, call));
@@ -352,7 +352,7 @@ describe('Foundry Live translation adapter', () => {
     await settle();
 
     fx.adapter.supersede({ delegationId: 'item_a' });
-    resolveWords({ status: 'final', words: words('turn-1') });
+    resolveWords({ kind: 'final', words: words('turn-1') });
     fx.adapter.receive(toolCall('item_a', 'call_2'));
     await fx.adapter.idle();
 
@@ -680,7 +680,7 @@ describe('Foundry Live adapter against the real Voice tool executor', () => {
       send: frame => frames.push(frame as Frame),
       resolveOwnerWords: ({ identity }) => {
         const turn = options.turnFor?.(identity.callId) ?? 'turn-1';
-        return { status: 'final', words: { ...words(turn, `Dan said ${turn}`), ...(scope === 'windows' ? { windowsOrigin } : {}) } };
+        return { kind: 'final', words: { ...words(turn, `Dan said ${turn}`), ...(scope === 'windows' ? { windowsOrigin } : {}) } };
       },
       stopRunningWork: (_identity, tool) => { if (tool === VOICE_TOOL_ASK_JARVIS) host.piTurns.cancel(); },
       ...(options.serialize === undefined ? {} : { serializeAskJarvis: options.serialize }),
@@ -1116,7 +1116,7 @@ describe('Foundry Live adapter: urgent input on a slow read, with a clock', () =
 
   it('stops a call whose owner words are still pending on detach, and never starts it', async () => {
     const fx = harness({
-      resolveOwnerWords: (_call, signal) => new Promise(resolve => signal.addEventListener('abort', () => resolve({ status: 'unavailable', recognitionDown: false }))),
+      resolveOwnerWords: (_call, signal) => new Promise(resolve => signal.addEventListener('abort', () => resolve({ kind: 'unavailable', recognitionDown: false }))),
     });
     fx.adapter.receive(created('item_w', 'responses', 'resp_w'));
     fx.adapter.receive(toolCall('item_w', 'call_w'));
@@ -1150,7 +1150,7 @@ describe('Foundry Live adapter: urgent input on a slow read, with a clock', () =
       executor,
       serializeAskJarvis: false,
       send: frame => frames.push(frame as Frame),
-      resolveOwnerWords: ({ identity }) => ({ status: 'final', words: words(`turn-${identity.callId}`) }),
+      resolveOwnerWords: ({ identity }) => ({ kind: 'final', words: words(`turn-${identity.callId}`) }),
       stopRunningWork: identity => stopped.push(identity.callId),
     });
     for (const id of ['a', 'b', 'c']) {

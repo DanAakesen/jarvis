@@ -231,7 +231,7 @@ function rig(options: RigOptions = {}) {
       granted.push(call);
       const liveWork = options.stamp?.(call);
       return {
-        status: 'final',
+        kind: 'final',
         words: {
           turnId: `turn-${call.identity.callId}`,
           text: 'Dan’s own words',

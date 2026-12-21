@@ -440,14 +440,14 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
     // tool moves a device, and an unstamped call can never be confirmed. Anything already on the origin is overwritten or, where
     // this call may not carry one, removed: a name never comes from a client, and the transport accepts only this grant, epoch and call.
     const stampLiveWork = (call: LiveGrantedToolCall, owner: LiveOwnerWordsResult): LiveOwnerWordsResult => {
-      if (owner.status !== 'final') return owner;
+      if (owner.kind !== 'final') return owner;
       const origin = owner.words.windowsOrigin;
       if (origin === undefined) return owner;
       const unnamed = { ...origin };
       delete unnamed.liveWork;
       const trusted = scope === 'windows' && typeof origin.ownerId === 'string' && origin.ownerId.toLowerCase() === ownerKey;
       return {
-        status: 'final',
+        kind: 'final',
         words: { ...owner.words, windowsOrigin: trusted ? { ...unnamed, liveWork: liveWorkName(call) } : unnamed },
       };
     };

@@ -834,7 +834,7 @@ export function createLiveTransport(options: LiveTransportOptions): LiveTranspor
   // reported to the host, and taken off the words, so no motion can be registered on the device side under a name that is not this
   // call's (and no sibling grant's receipt route can adopt it).
   const readStamp = (owner: LiveOwnerWordsResult, epoch: number, callId: string): { readonly owner: LiveOwnerWordsResult; readonly stamped: boolean } => {
-    if (owner.status !== 'final') return { owner, stamped: false };
+    if (owner.kind !== 'final') return { owner, stamped: false };
     const origin = record(owner.words.windowsOrigin);
     if (!origin || !('liveWork' in origin)) return { owner, stamped: false };
     const work = record(origin.liveWork);
@@ -842,7 +842,7 @@ export function createLiveTransport(options: LiveTransportOptions): LiveTranspor
     options.onError?.(new Error('the Live work stamp names another grant, epoch or call'), 'tool');
     const unstamped = { ...origin };
     delete unstamped.liveWork;
-    return { owner: { status: 'final', words: { ...owner.words, windowsOrigin: unstamped } as unknown as LiveOwnerWords }, stamped: false };
+    return { owner: { kind: 'final', words: { ...owner.words, windowsOrigin: unstamped } as unknown as LiveOwnerWords }, stamped: false };
   };
 
   const finished = (entry: LiveLedgerEntry) =>

@@ -115,12 +115,17 @@ export function readLiveDelegationEvent(event: Record<string, unknown>): LiveDel
 /** What the adapter's host must supply for a call: Dan's own words and where they came from (G1). */
 export type LiveOwnerWords = Omit<VoiceToolRequest, keyof VoiceToolIdentity | 'tool'>;
 
+/**
+ * The host's answer to "whose words are these?". It is a transport state between the host and this adapter, never a tool result:
+ * it has no `status`, because a `status` is what the tool-conformance scan and `classifyResultStatus` hold to a tool outcome, and
+ * `final` is not one. What Dan hears or the model reads comes from the `VoiceToolOutput` the adapter answers with.
+ */
 export type LiveOwnerWordsResult =
-  | { readonly status: 'final'; readonly words: LiveOwnerWords }
+  | { readonly kind: 'final'; readonly words: LiveOwnerWords }
   /** No spoken request is associated with the call. */
-  | { readonly status: 'uncorrelated' }
+  | { readonly kind: 'uncorrelated' }
   /** An utterance exists but no final words; `recognitionDown` when speech recognition itself is unavailable. */
-  | { readonly status: 'unavailable'; readonly recognitionDown: boolean };
+  | { readonly kind: 'unavailable'; readonly recognitionDown: boolean };
 
 export interface LiveToolCall {
   readonly identity: VoiceToolIdentity & { readonly delegationId: string };
@@ -329,8 +334,8 @@ export function createLiveDelegationAdapter(options: LiveDelegationAdapterOption
       if (!isVoiceServerToolName(call.name)) return answer(slot, refuseVoiceToolCall({ ...slot.identity, name: call.name }, 'unsupported_tool').output);
       const owner = await options.resolveOwnerWords({ identity: slot.identity, tool: call.name }, slot.controller.signal);
       if (slot.settled) return;
-      if (owner.status === 'uncorrelated') return answer(slot, UNCORRELATED);
-      if (owner.status === 'unavailable') return answer(slot, unavailableWords(owner.recognitionDown));
+      if (owner.kind === 'uncorrelated') return answer(slot, UNCORRELATED);
+      if (owner.kind === 'unavailable') return answer(slot, unavailableWords(owner.recognitionDown));
       slot.executing = true;
       const settlement = await executor.execute({
         request: { ...owner.words, tool: call.name, ...slot.identity },

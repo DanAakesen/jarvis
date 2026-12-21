@@ -599,7 +599,7 @@ async function startHarness(options: HarnessOptions = {}): Promise<Harness> {
               context.anchorRequest(messageId, view);
             }
             return {
-              status: 'final',
+              kind: 'final',
               words: {
                 turnId: `turn-${call.identity.callId}`, text: 'words of Dan', messageId, sessionId: context.grant.jarvisSessionId, carPlay: false, typed: false,
                 ...(options.spokenOrigin ? { windowsOrigin: options.spokenOrigin(call) } : {}),

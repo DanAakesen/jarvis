@@ -157,12 +157,12 @@ function bindLiveWork(app: LiveTrialApp, context: LiveEntryBindContext): LiveEnt
       if (stored) words = await stored;
       else {
         const heard = transcript.read(delegationId);
-        if (heard.status === 'no_transcript') return { status: 'unavailable', recognitionDown: true };
-        if (heard.status === 'uncorrelated') return { status: 'uncorrelated' };
+        if (heard.status === 'no_transcript') return { kind: 'unavailable', recognitionDown: true };
+        if (heard.status === 'uncorrelated') return { kind: 'uncorrelated' };
         words = await storeSpoken(delegationId, heard.text);
       }
       return {
-        status: 'final',
+        kind: 'final',
         // No `windowsOrigin`: nothing here can verify a Windows tab for speech, so the executor marks the call `windowsScopeUnbound`.
         words: { turnId: `live-turn:${delegationId}`, text: words.text, messageId: words.messageId, sessionId: context.grant.jarvisSessionId, carPlay: false, typed: false },
       };

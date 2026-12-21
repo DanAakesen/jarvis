@@ -149,7 +149,7 @@ async function createRig(options: RigOptions = {}): Promise<Rig> {
     stopRunningWork: (identity, tool) => { cancelled.push(`${identity.callId}:${tool}`); },
     onError: (error, source) => { brokerErrors.push(`${source}: ${error instanceof Error ? error.message : String(error)}`); },
     resolveOwnerWords: call => ({
-      status: 'final',
+      kind: 'final',
       words: { turnId: `turn-${call.identity.callId}`, text: 'words of Dan', messageId: `message-${call.identity.callId}`, sessionId: 'js-1', carPlay: false, typed: false },
     }),
     onLifecycle: event => { holder.host?.lifecycle(event); },
