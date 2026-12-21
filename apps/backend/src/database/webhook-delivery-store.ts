@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import sql from 'mssql';
 import type { AlertNotifier, ActivityAlert } from '../alerts.js';
-import { notifyAlert } from '../alerts.js';
+import { deploymentFailureTitle, notifyAlert } from '../alerts.js';
 import { insertActivityAlert } from './alert-store.js';
 import type { WebhookDeliveryStore } from '../github/webhook-delivery.js';
 import type { GithubWebhookMapping } from '../github/webhook-mapping.js';
@@ -240,7 +240,7 @@ async function applyMapping(transaction: sql.Transaction, mapping: GithubWebhook
   const alert: ActivityAlert = {
     type: 'deployment_failure',
     dedupeKey: `${dedupePrefix}${mapping.id}`,
-    title: `Deployment failed: ${mapping.environment}`,
+    title: deploymentFailureTitle(mapping.environment),
     link: project.recordset[0]?.releaseId
       ? `release:${project.recordset[0].releaseId}`
       : `project:${projectId}`,

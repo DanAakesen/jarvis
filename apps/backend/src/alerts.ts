@@ -10,6 +10,10 @@ export interface ActivityAlert {
   link: string | null;
 }
 
+export function deploymentFailureTitle(environment: string): string {
+  return `Deployment failed: ${environment}`;
+}
+
 export type AlertNotifier = (alert: Pick<ActivityAlert, 'type' | 'dedupeKey'>) => void;
 
 export function createAlertNotifier(telemetry?: TelemetrySink): AlertNotifier {
