@@ -887,6 +887,7 @@ describe('structured log export', () => {
     ['pi.priority', { policyVersion: 3, waiting: 12, closed: 4, collapsed: 2, model: 6, fallback: 0, deferred: 0 }],
     ['voice.live_entry.offer', { scope: 'windows', outcome: 'ready', epoch: 2, video: false }],
     ['voice.live_entry.orphan_reported', { scope: 'iphone' }],
+    ['voice.live_entry.orphan_closed', { outcome: 'closed', reason: 'close_requested', seconds: 46.2, attempts: 2 }],
     ['voice.live_entry.orphan_unconfirmed', { outcome: 'unconfirmed', why: 'no_confirmation' }],
     ['voice.live_entry.orphan_unconfirmed', { outcome: 'unconfirmed', why: 'attach_rejected', httpStatus: 503, attempts: 4 }],
     ['voice.live_entry.orphan_attempt', { outcome: 'unconfirmed', attempt: 2, why: 'attach_timeout' }],

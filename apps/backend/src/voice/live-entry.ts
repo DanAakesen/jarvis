@@ -291,6 +291,8 @@ type EndReason =
 const NOTIFIED: ReadonlySet<EndReason> = new Set<EndReason>(['end', 'hangup', 'content', 'replaced', 'revoked', 'shutdown', 'failed']);
 // Foundry's own `session.closed` reasons, so a provider string never reaches a log field.
 const FOUNDRY_CLOSE_REASONS: ReadonlySet<string> = new Set(['close_requested', 'expired', 'content', 'remote_hangup', 'connection_lost']);
+const closeReasonWord = (reason: string | undefined): string =>
+  reason !== undefined && FOUNDRY_CLOSE_REASONS.has(reason) ? reason : reason === undefined || reason === 'unknown' ? 'unknown' : 'other';
 const CLOSE: Readonly<Record<EndReason, readonly [number, string]>> = {
   end: [1000, 'Live ended'],
   hangup: [1000, 'Live ended'],
@@ -702,7 +704,7 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
         } else {
           const callSeconds = callSecondsOf.get(event.epoch);
           log.info({
-            reason: FOUNDRY_CLOSE_REASONS.has(event.closeReason) ? event.closeReason : event.closeReason === 'unknown' ? 'unknown' : 'other',
+            reason: closeReasonWord(event.closeReason),
             epoch: event.epoch,
             ...provider,
             ...(callSeconds !== undefined ? { callSeconds } : {}),
@@ -917,8 +919,13 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
           closeOrphan: closeOrphanFor(log),
           onOrphanSettled: (_sessionId, outcome) => {
             const attempts = outcome.attempts !== undefined ? { attempts: outcome.attempts } : {};
-            if (outcome.status === 'closed') log.info({ outcome: 'closed', ...attempts }, 'voice.live_entry.orphan_closed');
-            else log.warn({ outcome: 'unconfirmed', why: outcome.why, ...attempts, ...(outcome.httpStatus !== undefined ? { httpStatus: outcome.httpStatus } : {}) }, 'voice.live_entry.orphan_unconfirmed');
+            if (outcome.status === 'closed') {
+              // Foundry's own `session.closed` from the closer's attach: its reason and billed seconds, the same pair a sideband close logs.
+              const seconds = outcome.usage?.seconds;
+              log.info({ outcome: 'closed', reason: closeReasonWord(outcome.reason), ...(typeof seconds === 'number' ? { seconds } : {}), ...attempts }, 'voice.live_entry.orphan_closed');
+            } else {
+              log.warn({ outcome: 'unconfirmed', why: outcome.why, ...attempts, ...(outcome.httpStatus !== undefined ? { httpStatus: outcome.httpStatus } : {}) }, 'voice.live_entry.orphan_unconfirmed');
+            }
           },
           onError: (error, where) => { log.warn({ where, failure: safeFailure(error) }, 'voice.live_entry.error'); },
         });
