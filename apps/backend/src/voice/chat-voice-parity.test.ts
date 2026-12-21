@@ -1097,14 +1097,14 @@ describe.concurrent('Chat and Voice behave the same for the same owner request',
       expectParity(rows);
     }, 60_000);
 
-    it('S18h gives one plain sentence, not the placeholder, when the work-status read has no words of its own', async () => {
+    it('S18h says the reply was not written, not the placeholder or a failed lookup, when the work-status read has no words of its own', async () => {
       const { rows, chat, voice } = await runBoth({
         title: 'S18h: an accepted response is rate limited after loading work status',
         ...sequence(['What is the status of the Jarvis project?']),
         script: [{ steps: [find('work status'), call('get_work_status', { project: 'jarvis' })], failWith: 'rate_limit_exceeded' }],
       });
       for (const observation of [chat, voice]) {
-        expect(observation.turns[0]).toMatchObject({ kind: 'failure', reply: null, failure: recoveryCopy.generic.en });
+        expect(observation.turns[0]).toMatchObject({ kind: 'failure', reply: null, failure: recoveryCopy.replyNotWritten.en });
         expect(observation.turns[0]!.failure).not.toContain('I got the work status');
       }
       expectParity(rows);

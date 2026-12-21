@@ -624,6 +624,58 @@ describe('finding free time', () => {
   });
 });
 
+describe('the words for a next event or free time the model never answered', () => {
+  const dayWindow = { startDateTime: '2026-11-23T09:00:00+01:00', endDateTime: '2026-11-23T17:00:00+01:00', durationMinutes: 60 };
+  const meeting = (id: string) => event(id, id, '14:00', '15:00');
+
+  it('names the next event from the verified result in both languages, and leaves the model-visible result unchanged', async () => {
+    const { call, readout } = tools({ events: [event('visit', 'Visit', '10:00', '12:00')] });
+    const { result } = await call('calendar_next_event', {});
+    expect(readout('calendar_next_event', result, {})).toBe('Your next event is Monday 23 November, 10:00 to 12:00, Visit.');
+    expect(readout('calendar_next_event', result, {}, 'da')).toBe('Din næste aftale er mandag den 23. november, 10:00 til 12:00, Visit.');
+    expect(JSON.stringify(result)).not.toContain('Your next event');
+  });
+
+  it('says nothing is coming only when the search finished, and not when it stopped at the page limit', async () => {
+    const empty = tools();
+    const finished = (await empty.call('calendar_next_event', {})).result;
+    const none = empty.readout('calendar_next_event', finished, {});
+    expect(none).toContain('nothing in your calendar in the next 60 days');
+    const declined = (id: string) => ({ ...meeting(id), attendees: [{ self: true, responseStatus: 'declined' }] });
+    const busy = tools({ calendarPage: calendarPages([
+      Array.from({ length: 49 }, (_, i) => declined('first-' + i)),
+      Array.from({ length: 50 }, (_, i) => declined('second-' + i)),
+      [declined('hundredth'), meeting('beyond-limit')],
+    ]) });
+    const stopped = (await busy.call('calendar_next_event', {})).result;
+    expect(stopped).toMatchObject({ event: null, truncated: true });
+    for (const language of ['en', 'da'] as const) {
+      expect(busy.readout('calendar_next_event', stopped, {}, language)).not.toBe(empty.readout('calendar_next_event', finished, {}, language));
+    }
+  });
+
+  it('lists the open stretches of the asked window in both languages, and says plainly when none is open', async () => {
+    const { call, readout } = tools({ events: [event('dentist', 'Dentist', '11:00', '12:00')] });
+    const { result } = await call('calendar_find_free_slots', dayWindow);
+    expect(readout('calendar_find_free_slots', result, dayWindow)).toBe(
+      'You have 2 open stretches of at least 60 minutes on Monday 23 November between 09:00 and 17:00. 09:00 to 11:00. 12:00 to 17:00.',
+    );
+    expect(readout('calendar_find_free_slots', result, dayWindow, 'da')).toContain('Du har 2 ledige tidsrum');
+    const full = tools({ events: [event('all-day', 'Offsite', '00:00', '23:59')] });
+    const { result: none } = await full.call('calendar_find_free_slots', dayWindow);
+    expect(none).toMatchObject({ slots: [] });
+    expect(full.readout('calendar_find_free_slots', none, dayWindow)).toContain('no open stretch');
+  });
+
+  it('gives no words for a window it cannot read, or a result of another shape', async () => {
+    const { call, readout } = tools();
+    const { result } = await call('calendar_find_free_slots', dayWindow);
+    expect(readout('calendar_find_free_slots', result, { startDateTime: 'soon', endDateTime: 'later' })).toBeUndefined();
+    expect(readout('calendar_find_free_slots', { event: null }, dayWindow)).toBeUndefined();
+    expect(readout('calendar_next_event', { slots: [] }, {})).toBeUndefined();
+  });
+});
+
 describe('repeating a write', () => {
   const create = { subject: 'Dentist', startDateTime: '2026-11-26T14:00:00+01:00', endDateTime: '2026-11-26T14:45:00+01:00' };
   const batch = {

@@ -88,7 +88,8 @@ const stockPlaceholders = /answered\.|Looked it up|^Shown\.|I got the work statu
 /**
  * What Dan reads or hears if the model wrote nothing after this one call, told from the receipts the door recorded: one rule for every
  * tool, so a tool registered tomorrow is held to it without a line of its own. The words must be a plain sentence, never a tool name, a
- * placeholder or raw data; a failed call must never sound done; and a call that changed nothing must never warn about a change.
+ * placeholder or raw data; a failed call must never sound done; a call that changed nothing must never warn about a change; and a read that
+ * succeeded must never be told as a failed lookup, even when no words came from it.
  */
 export function recoveryProblems(
   tool: string, outcome: ExecutedCase['outcome'], readOnly: boolean, receipts: ConformanceTurn['grant']['receipts'],
@@ -104,6 +105,9 @@ export function recoveryProblems(
       found.push(`${where}: a ${outcome} call has no failure sentence`);
     }
     if (outcome === 'ok' && readOnly && words.includes(recoveryCopy.unsure[language])) found.push(`${where}: a successful read warns about a change`);
+    if (outcome === 'ok' && readOnly && receipts.length > 0 && words.includes(recoveryCopy.generic[language])) {
+      found.push(`${where}: a successful read is told as a failed lookup`);
+    }
   }
   return found;
 }

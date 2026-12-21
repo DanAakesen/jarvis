@@ -38,15 +38,15 @@ export const failureCopy = Object.freeze({
 /**
  * What Chat and Voice say when a tool ran but the model wrote no answer, or a turn failed with nothing to tell, in the language Dan
  * wrote or spoke. `generic` is the whole message for an ordinary failure. `unsure` is said only when something may have changed and
- * the server could not confirm it. `done` and `replyNotWritten` finish a message built from verified tool results; `more` marks a
- * list the message cut short. Short, plain, one sentence each, with no advice about trying again.
+ * the server could not confirm it. `replyNotWritten` is the whole message for a read that finished while the reply was never written,
+ * and ends a message built from verified results that is not the whole answer; `done` ends a write that changed something. Short,
+ * plain, one sentence each, with no advice about trying again.
  */
 export const recoveryCopy = Object.freeze({
   generic: Object.freeze({ en: "That didn't work.", da: 'Det virkede ikke.' }),
   unsure: Object.freeze({ en: "I couldn't confirm whether that went through.", da: 'Jeg kunne ikke bekræfte, om det lykkedes.' }),
   done: Object.freeze({ en: 'Done.', da: 'Det er gjort.' }),
   replyNotWritten: Object.freeze({ en: "I couldn't finish writing the reply.", da: 'Jeg nåede ikke at skrive svaret færdigt.' }),
-  more: Object.freeze({ en: "There's more that I couldn't list.", da: 'Der er mere, som jeg ikke kunne vise.' }),
 });
 
 /** The words the web client itself uses when it cannot finish a turn; the server never sends these. Chat only. */

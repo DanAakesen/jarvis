@@ -60,7 +60,7 @@ describe('what Dan hears when the model wrote no answer', () => {
 
   it('gives a verified read as the whole answer, and a write as an answer that still needs the model closing words', () => {
     const read = evidence([receipt({ answer: 'Nothing today.' })]);
-    expect(read).toEqual({ words: 'Nothing today.', told: true, answered: true });
+    expect(read).toEqual({ words: 'Nothing today.', told: true, answered: true, readSucceeded: true });
     const write = evidence([receipt({ action: true, answer: 'Added event: Dentist.' })]);
     expect(write).toMatchObject({ words: `Added event: Dentist. ${recoveryCopy.replyNotWritten.en}`, told: true, answered: false });
   });
@@ -84,11 +84,9 @@ describe('what Dan hears when the model wrote no answer', () => {
     expect(danish.words).toBe(recoveryCopy.unsure.da);
   });
 
-  it('lists at most five results and says there is more, with no partial text when a full answer exists', () => {
+  it('tells every verified result, with no cap, and no partial text when a full answer exists', () => {
     const many = evidence(Array.from({ length: 8 }, (_, at) => receipt({ answer: `Result ${at}.` })));
-    expect(many.words.startsWith('Result 0. Result 1. Result 2. Result 3. Result 4. ')).toBe(true);
-    expect(many.words).toContain(recoveryCopy.more.en);
-    expect(many.words).not.toContain('Result 5.');
+    expect(many.words).toBe(Array.from({ length: 8 }, (_, at) => `Result ${at}.`).join(' '));
     expect(many.answered).toBe(true);
     expect(evidence([receipt({ answer: 'Full.' }), receipt({ partial: 'Part.' })]).words).toBe(`Full. ${recoveryCopy.replyNotWritten.en}`);
     expect(evidence([receipt({ partial: 'Part.' })]).words).toBe(`Part. ${recoveryCopy.replyNotWritten.en}`);
@@ -99,6 +97,23 @@ describe('what Dan hears when the model wrote no answer', () => {
     expect(evidence([receipt({ visual: true })]).words).toBe(recoveryCopy.replyNotWritten.en);
     expect(evidence([receipt({ visual: true }), receipt({ action: true, answer: 'Added event: Dentist.' })]).words)
       .toBe(`Added event: Dentist. ${recoveryCopy.replyNotWritten.en}`);
+  });
+
+  it('says a read that finished but was never answered is a reply not written, not a failed lookup, in both languages', () => {
+    for (const language of ['en', 'da'] as const) {
+      const silent = evidence([receipt()], { language });
+      expect(silent).toEqual({ words: recoveryCopy.replyNotWritten[language], told: false, answered: false, readSucceeded: true });
+      expect(evidence([receipt({ failed: true })], { language })).toMatchObject({ words: recoveryCopy.generic[language], readSucceeded: false });
+      expect(evidence([receipt(), receipt({ failed: true })], { language }).words)
+        .toBe(`${recoveryCopy.replyNotWritten[language]} ${recoveryCopy.generic[language]}`);
+    }
+  });
+
+  it('keeps an unconfirmed action clear beside a silent read, and a write alone with nothing told is not a read', () => {
+    expect(evidence([receipt(), unresolvedReceipt('x')]).words).toBe(recoveryCopy.unsure.en);
+    expect(evidence([receipt()], { unverified: true, effects: true }).words).toBe(recoveryCopy.unsure.en);
+    expect(evidence([receipt({ action: true })], { effects: true })).toMatchObject({ words: recoveryCopy.unsure.en, readSucceeded: false });
+    expect(evidence([receipt({ action: true })]).words).toBe(recoveryCopy.generic.en);
   });
 });
 
@@ -111,5 +126,7 @@ describe('the registry-wide guard on what Dan is told', () => {
     expect(recoveryProblems(tool, 'ok', true, [receipt({ answer: `${tool} answered.` })])).not.toEqual([]);
     expect(recoveryProblems(tool, 'ok', true, [receipt({ answer: '{"events":[]}' })])).not.toEqual([]);
     expect(recoveryProblems(tool, 'error', true, [receipt({ answer: 'Found 2 things.' })])).not.toEqual([]);
+    expect(recoveryProblems(tool, 'ok', true, [receipt()])).toEqual([]);
+    expect(recoveryProblems(tool, 'ok', true, [receipt({ failed: true })])).not.toEqual([]);
   });
 });

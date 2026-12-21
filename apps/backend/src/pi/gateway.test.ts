@@ -1552,21 +1552,22 @@ describe('PI gateway', () => {
         return seen;
       };
 
-      it.each(['chat', 'voice'] as const)('ends %s with one plain sentence, no warning about other actions and one request, when the read has no words of its own', async channel => {
+      it.each(['chat', 'voice'] as const)('ends %s saying the reply was not written, with no warning about other actions and one request, when the read has no words of its own', async channel => {
         const logs: Array<[string, Record<string, unknown>]> = [];
         const { gateway, registry, calls, store } = setup([
           call => progressAfterRead(registry)(call),
         ], { log: (event, fields) => { logs.push([event, fields]); } });
         const failure = await ask(gateway, channel).catch((error: unknown) => error);
+        // The read succeeded, so it is a reply that was not written, never the sentence for a failed lookup.
         expect(failure).toMatchObject({
-          kind: 'no_reply', detail: 'no_final_reply', userMessage: recoveryCopy.generic.en, spokenMessage: recoveryCopy.generic.en, receipt: undefined,
+          kind: 'reply_not_written', detail: 'no_final_reply', userMessage: recoveryCopy.replyNotWritten.en, spokenMessage: recoveryCopy.replyNotWritten.en, receipt: undefined,
         });
         // A placeholder such as "Looked it up." is never told, and neither is a warning the ledger does not support.
-        expect(`${(failure as PiGatewayError).userMessage} ${(failure as PiGatewayError).spokenMessage}`).not.toMatch(/may already be done|Looked it up/u);
+        expect(`${(failure as PiGatewayError).userMessage} ${(failure as PiGatewayError).spokenMessage}`).not.toMatch(/may already be done|Looked it up|didn't work/u);
         expect(responsesOf(calls)).toHaveLength(1);
         expect(store.turns[0]).toMatchObject({ outcome: 'failed', outputTokens: 5 });
         expect(logs.find(([event]) => event === 'pi.turn')![1]).toMatchObject({
-          outcome: 'failed', failureKind: 'no_reply', failureDetail: 'no_final_reply',
+          outcome: 'failed', failureKind: 'reply_not_written', failureDetail: 'no_final_reply',
         });
       });
 
@@ -1677,15 +1678,15 @@ describe('PI gateway', () => {
           }), { headers: { 'content-type': 'text/event-stream' } });
         };
 
-        it('says one plain sentence, with no warning, when the tool has no words of its own', async () => {
+        it('says the reply was not written, with no warning, when the tool has no words of its own', async () => {
           const seen: { grant?: Grant } = {};
           const { gateway, registry, calls } = setup([call => stallAfter(registry, 'synthetic_unseen_tool', lookup, seen)(call)], { turnTimeoutMs: 30 });
           const { failure, notices } = await spoken(registry, gateway);
           expect(failure).toMatchObject({
-            code: 'pi_timeout', kind: 'took_too_long_clean', userMessage: recoveryCopy.generic.en, spokenMessage: recoveryCopy.generic.en, receipt: undefined,
+            code: 'pi_timeout', kind: 'reply_not_written', userMessage: recoveryCopy.replyNotWritten.en, spokenMessage: recoveryCopy.replyNotWritten.en, receipt: undefined,
           });
-          expect(notices).toEqual([recoveryCopy.generic.en]);
-          expect(`${(failure as PiGatewayError).userMessage} ${notices.join(' ')}`).not.toMatch(/may already be done|Looked it up/u);
+          expect(notices).toEqual([recoveryCopy.replyNotWritten.en]);
+          expect(`${(failure as PiGatewayError).userMessage} ${notices.join(' ')}`).not.toMatch(/may already be done|Looked it up|didn't work/u);
           expect(responsesOf(calls)).toHaveLength(1);
           expect(seen.grant!.results).toHaveLength(1);
           expect(seen.grant!.actions.count).toBe(0);
@@ -3148,10 +3149,19 @@ describe('PI gateway', () => {
         expect(harnessCalls(logs)).toEqual([expect.objectContaining({ classification, sawText: true })]);
       });
 
+      const failedFrame = (output?: unknown[]) => frame({ type: 'response.failed', response: { error: { code: 'server_error' }, ...(output ? { output } : {}) } });
+      const incompleteFrame = (output?: unknown[]) => frame({ type: 'response.incomplete', response: { status: 'incomplete', error: { code: 'server_error' }, ...(output ? { output } : {}) } });
+
       it.each([
         ['a failed response', [created('resp_1'), delta(first), frame({ type: 'response.failed', response: { error: { code: 'server_error' } } })]],
         ['an incomplete response', [created('resp_1'), delta(first), frame({ type: 'response.incomplete', response: { status: 'incomplete', error: { code: 'server_error' } } })]],
         ['a truncated frame', [created('resp_1'), delta(first), 'event: response.completed\ndata: {"type":"response.completed","response":{"status":"comp']],
+        ['a failed response after the text only a closed message item carried', [created('resp_1'), closedBy('both'), failedFrame()]],
+        ['an incomplete response after the text only a closed message item carried', [created('resp_1'), closedBy('id'), incompleteFrame()]],
+        ['a failed response after the text only a closed content part carried', [created('resp_1'), partBy('both', first), failedFrame()]],
+        ['a failed response whose own output holds the text', [created('resp_1'), failedFrame([finalMessage(first)])]],
+        ['an incomplete response whose own output holds the text', [created('resp_1'), incompleteFrame([finalMessage(first)])]],
+        ['a failed response whose output holds the text and a finished call', [created('resp_1'), failedFrame([finalMessage(first), { ...statusless, status: 'completed' }])]],
       ])('ends the turn as an error, with one request and no follow-up, on %s', async (_name, frames) => {
         for (const seed of seeds) {
           expect(await play([frames, [created('resp_2'), delta(second), completed(1, 0, 1)]], seed), `seed ${seed}`)

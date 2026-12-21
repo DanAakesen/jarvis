@@ -53,6 +53,11 @@ interface Wording {
   readonly restNotListed: (shown: number, rest: number) => string;
   readonly cutOff: (events: number) => string;
   readonly partial: string;
+  readonly nextEvent: (line: string) => string;
+  readonly noNextEvent: (days: number) => string;
+  readonly nextEventUnknown: (days: number) => string;
+  readonly freeSummary: (slots: number, minutes: number, label: string) => string;
+  readonly noFreeSlot: (minutes: number, label: string) => string;
 }
 
 const wording: Record<CalendarReadoutLanguage, Wording> = {
@@ -77,6 +82,13 @@ const wording: Record<CalendarReadoutLanguage, Wording> = {
     restNotListed: (shown, rest) => `That is only the first ${shown}; ${rest} more ${rest === 1 ? 'is' : 'are'} not listed.`,
     cutOff: events => `The list was cut off at ${events} events, so there may be more.`,
     partial: 'Some calendars could not be read, so this may be incomplete.',
+    nextEvent: line => `Your next event is ${line}`,
+    noNextEvent: days => `There is nothing in your calendar in the next ${days} days.`,
+    nextEventUnknown: days =>
+      `I couldn't find your next event in the part of your calendar I read, so I can't say whether there is one in the next ${days} days.`,
+    freeSummary: (slots, minutes, label) =>
+      `You have ${slots === 1 ? 'one open stretch' : `${slots} open stretches`} of at least ${minutes} minutes ${label}.`,
+    noFreeSlot: (minutes, label) => `You have no open stretch of ${minutes} minutes ${label}.`,
   },
   da: {
     locale: 'da-DK',
@@ -100,6 +112,13 @@ const wording: Record<CalendarReadoutLanguage, Wording> = {
       `Det er kun de første ${shown}; der er ${rest === 1 ? 'én mere' : `${rest} flere`}, som ikke er nævnt.`,
     cutOff: events => `Listen blev afkortet ved ${events} aftaler, så der kan være flere.`,
     partial: 'Nogle kalendere kunne ikke læses, så det kan være ufuldstændigt.',
+    nextEvent: line => `Din næste aftale er ${line}`,
+    noNextEvent: days => `Der er ikke noget i din kalender de næste ${days} dage.`,
+    nextEventUnknown: days =>
+      `Jeg kunne ikke finde din næste aftale i den del af din kalender, jeg læste, så jeg kan ikke sige, om der er en inden for de næste ${days} dage.`,
+    freeSummary: (slots, minutes, label) =>
+      `Du har ${slots === 1 ? 'ét ledigt tidsrum' : `${slots} ledige tidsrum`} på mindst ${minutes} minutter ${label}.`,
+    noFreeSlot: (minutes, label) => `Du har ikke et ledigt tidsrum på ${minutes} minutter ${label}.`,
   },
 };
 
@@ -169,7 +188,7 @@ function scopeLabel(scope: CalendarReadScope, words: Wording): { label: string; 
   };
 }
 
-function eventLine(event: ReadEvent, timeZone: string, singleDay: boolean, words: Wording): string {
+function eventText(event: ReadEvent, timeZone: string, singleDay: boolean, words: Wording): string {
   let when: string;
   let day: string;
   if (event.allDay) {
@@ -185,7 +204,11 @@ function eventLine(event: ReadEvent, timeZone: string, singleDay: boolean, words
     day = from.day;
     when = from.key === to.key ? words.timeRange(from.time, finish.time) : words.timeRange(from.time, `${to.day} ${finish.time}`);
   }
-  const line = singleDay ? `${when}, ${event.subject}` : `${day}, ${when}, ${event.subject}`;
+  return singleDay ? `${when}, ${event.subject}` : `${day}, ${when}, ${event.subject}`;
+}
+
+function eventLine(event: ReadEvent, timeZone: string, singleDay: boolean, words: Wording): string {
+  const line = eventText(event, timeZone, singleDay, words);
   return `${line.charAt(0).toUpperCase()}${line.slice(1)}.`;
 }
 
@@ -213,5 +236,53 @@ export function calendarReadout(result: unknown, scope: CalendarReadScope, langu
   if (events.length > shownEvents) sentences.push(words.restNotListed(shownEvents, events.length - shownEvents));
   if (result.truncated === true) sentences.push(words.cutOff(events.length));
   if (partial) sentences.push(words.partial);
+  return sentences.join(' ');
+}
+
+/** How far ahead the next-event search looks, so the tool and its words say the same number. */
+export const nextEventLookAheadDays = 60;
+
+/**
+ * The words for a successful "what is next" read. No event is "nothing" only when the search covered every event it could see; a search
+ * that stopped at its own limit says it could not tell.
+ */
+export function nextEventReadout(result: unknown, timeZone: string, language: CalendarReadoutLanguage = 'en'): string | undefined {
+  if (!isRecord(result) || result.timeZone !== timeZone || !('event' in result)) return undefined;
+  const words = wording[language] ?? wording.en;
+  if (result.event === null) {
+    return result.truncated === true ? words.nextEventUnknown(nextEventLookAheadDays) : words.noNextEvent(nextEventLookAheadDays);
+  }
+  const events = readEvents([result.event], words.noTitle);
+  return events?.length === 1 ? `${words.nextEvent(eventText(events[0]!, timeZone, false, words))}.` : undefined;
+}
+
+/** The words for a successful free-time read: how many open stretches, and the first few by when they are. */
+export function freeSlotsReadout(result: unknown, scope: CalendarReadScope, language: CalendarReadoutLanguage = 'en'): string | undefined {
+  if (!isRecord(result) || result.timeZone !== scope.timeZone || result.truncated === true || !Array.isArray(result.slots) ||
+      typeof result.durationMinutes !== 'number' || !Number.isInteger(result.durationMinutes) || result.slots.length > maxEvents ||
+      Number.isNaN(scope.start.getTime()) || Number.isNaN(scope.end.getTime()) || scope.end <= scope.start) {
+    return undefined;
+  }
+  const words = wording[language] ?? wording.en;
+  const slots: { start: Date; end: Date }[] = [];
+  for (const slot of result.slots) {
+    if (!isRecord(slot) || typeof slot.start !== 'string' || typeof slot.end !== 'string') return undefined;
+    const start = new Date(slot.start);
+    const end = new Date(slot.end);
+    if (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime()) || end <= start) return undefined;
+    slots.push({ start, end });
+  }
+  let label: ReturnType<typeof scopeLabel>;
+  try { label = scopeLabel(scope, words); } catch { return undefined; }
+  if (slots.length === 0) return words.noFreeSlot(result.durationMinutes, label.label);
+  const sentences = [words.freeSummary(slots.length, result.durationMinutes, label.label)];
+  for (const { start, end } of slots.slice(0, shownEvents)) {
+    const from = localParts(start, scope.timeZone, words);
+    const to = localParts(end, scope.timeZone, words);
+    const when = words.timeRange(from.time, from.key === to.key ? to.time : `${to.day} ${to.time}`);
+    const line = label.singleDay ? when : `${from.day}, ${when}`;
+    sentences.push(`${line.charAt(0).toUpperCase()}${line.slice(1)}.`);
+  }
+  if (slots.length > shownEvents) sentences.push(words.restNotListed(shownEvents, slots.length - shownEvents));
   return sentences.join(' ');
 }

@@ -230,7 +230,8 @@ export function observeVoice(world: ParityWorld, calls: readonly VoiceCall[], op
     if (outcome === 'ok') return { kind: 'reply', reply: rest, failure: null, failureCode: null, progress };
     // The words are the verified result of a read the model never wrote up, the same as Chat's incomplete reply.
     if (outcome === 'failed' && answeredFromResult[index]) return { kind: 'receipt', reply: rest, failure: null, failureCode: null, progress };
-    if (rest.endsWith(failureCopy.reply_not_written.voice) && (outcome === 'failed' || outcome === 'timeout')) {
+    // Verified words ahead of the closing sentence are a read told from its result; the sentence alone is a failure, as in Chat.
+    if (rest.endsWith(failureCopy.reply_not_written.voice) && rest !== failureCopy.reply_not_written.voice && (outcome === 'failed' || outcome === 'timeout')) {
       return { kind: 'receipt', reply: rest, failure: null, failureCode: null, progress };
     }
     if (outcome === 'failed' || outcome === 'timeout') return { kind: 'failure', reply: null, failure: rest, failureCode: null, progress };

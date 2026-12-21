@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { calendarReadout, type CalendarReadScope } from './calendar-readout.js';
+import { calendarReadout, freeSlotsReadout, nextEventReadout, type CalendarReadScope } from './calendar-readout.js';
 
 const timeZone = 'Europe/Copenhagen';
 const sunday: CalendarReadScope = {
@@ -154,5 +154,70 @@ describe('calendar readout', () => {
       expect(calendarReadout(read([]), sunday, 'fr' as never)).toBe(calendarReadout(read([]), sunday, 'en'));
       expect(calendarReadout(read([]), sunday)).toBe('There is nothing in your calendar today, Sunday 20 December.');
     });
+  });
+});
+
+describe('next event and free time readouts', () => {
+  const next = (event: unknown, extra: Record<string, unknown> = {}) => ({ timeZone, event, truncated: false, ...extra });
+  const standup = timed('Standup', '2026-12-21T08:30:00Z', '2026-12-21T09:00:00Z');
+  const window: CalendarReadScope = { start: new Date('2026-12-21T08:00:00Z'), end: new Date('2026-12-21T16:00:00Z'), timeZone };
+  const slots = (...pairs: [string, string][]) => ({
+    timeZone, durationMinutes: 30, truncated: false, slots: pairs.map(([start, end]) => ({ start, end })),
+  });
+
+  it('names the next event with its day, in both languages', () => {
+    expect(nextEventReadout(next(standup), timeZone)).toBe('Your next event is Monday 21 December, 09:30 to 10:00, Standup.');
+    expect(nextEventReadout(next(standup), timeZone, 'da')).toBe('Din næste aftale er mandag den 21. december, 09:30 til 10:00, Standup.');
+    expect(nextEventReadout(next({ subject: 'Ferie', start: '2026-12-24', end: '2026-12-25', allDay: true }), timeZone))
+      .toBe('Your next event is Thursday 24 December, all day, Ferie.');
+  });
+
+  it('says nothing is coming only when the whole search was read, and says it could not tell when it stopped early', () => {
+    expect(nextEventReadout(next(null), timeZone)).toBe('There is nothing in your calendar in the next 60 days.');
+    expect(nextEventReadout(next(null), timeZone, 'da')).toBe('Der er ikke noget i din kalender de næste 60 dage.');
+    for (const language of ['en', 'da'] as const) {
+      const cut = nextEventReadout(next(null, { truncated: true }), timeZone, language)!;
+      expect(cut).not.toBe(nextEventReadout(next(null), timeZone, language));
+      expect(cut).toMatch(language === 'en' ? /can't say whether/u : /kan ikke sige/u);
+    }
+  });
+
+  it.each([
+    ['not a record', 'text'],
+    ['no event field', { timeZone }],
+    ['another time zone', { timeZone: 'UTC', event: null }],
+    ['an event without times', { timeZone, event: { subject: 'x', allDay: false } }],
+  ])('gives no next-event words for %s', (_name, result) => {
+    expect(nextEventReadout(result, timeZone)).toBeUndefined();
+  });
+
+  it('lists the open stretches in the owner time zone, in both languages', () => {
+    const open = slots(['2026-12-21T08:00:00Z', '2026-12-21T08:30:00Z'], ['2026-12-21T09:00:00Z', '2026-12-21T16:00:00Z']);
+    expect(freeSlotsReadout(open, window)).toBe(
+      'You have 2 open stretches of at least 30 minutes on Monday 21 December between 09:00 and 17:00. 09:00 to 09:30. 10:00 to 17:00.',
+    );
+    expect(freeSlotsReadout(open, window, 'da')).toBe(
+      'Du har 2 ledige tidsrum på mindst 30 minutter på mandag den 21. december mellem 09:00 og 17:00. 09:00 til 09:30. 10:00 til 17:00.',
+    );
+  });
+
+  it('says plainly when nothing is open, and lists no more than it can name', () => {
+    expect(freeSlotsReadout(slots(), window)).toBe('You have no open stretch of 30 minutes on Monday 21 December between 09:00 and 17:00.');
+    expect(freeSlotsReadout(slots(), window, 'da')).toBe('Du har ikke et ledigt tidsrum på 30 minutter på mandag den 21. december mellem 09:00 og 17:00.');
+    const many = slots(...Array.from({ length: 8 }, (_, index): [string, string] => [`2026-12-21T${String(8 + index).padStart(2, '0')}:00:00Z`, `2026-12-21T${String(8 + index).padStart(2, '0')}:30:00Z`]));
+    const text = freeSlotsReadout(many, window)!;
+    expect(text).toContain('You have 8 open stretches');
+    expect(text).toContain('That is only the first 6; 2 more are not listed.');
+    expect(text).not.toContain('15:00');
+  });
+
+  it.each([
+    ['not a record', 'text'],
+    ['a result cut short', { ...slots(['2026-12-21T08:00:00Z', '2026-12-21T09:00:00Z']), truncated: true }],
+    ['no length', { timeZone, slots: [], truncated: false }],
+    ['a slot that ends before it starts', slots(['2026-12-21T09:00:00Z', '2026-12-21T08:00:00Z'])],
+    ['another time zone', { ...slots(), timeZone: 'UTC' }],
+  ])('gives no free-time words for %s', (_name, result) => {
+    expect(freeSlotsReadout(result, window)).toBeUndefined();
   });
 });

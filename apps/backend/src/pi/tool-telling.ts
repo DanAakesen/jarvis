@@ -5,9 +5,6 @@ import type { PiTurnGrant } from './turns.js';
 type Language = 'da' | 'en';
 type Receipt = PiTurnGrant['receipts'][number];
 
-/** The most results one recovery message lists before it says there is more. */
-const listed = 5;
-
 export interface CallFacts {
   readonly tool: string;
   readonly readOnly: boolean;
@@ -76,6 +73,8 @@ export interface Recovery {
   readonly told: boolean;
   /** The message is the complete answer to a read: every call is in words and nothing failed or is unconfirmed. */
   readonly answered: boolean;
+  /** At least one read finished successfully, so a turn with no model answer is a reply that was not written, not a failed lookup. */
+  readonly readSucceeded: boolean;
 }
 
 const unique = (items: string[]): string[] => items.filter((item, at) => items.indexOf(item) === at);
@@ -92,26 +91,26 @@ export function recoveryWords(evidence: RecoveryEvidence): Recovery {
   const answers = unique(spoken.flatMap(receipt => receipt.answer?.trim() || []));
   const partials = answers.length > 0 ? [] : unique(spoken.flatMap(receipt => receipt.partial?.trim() || []));
   const told = answers.length > 0 ? answers : partials;
-  const sentences = told.slice(0, listed);
-  if (told.length > listed) sentences.push(recoveryCopy.more[language]);
+  const sentences = [...told];
 
   const unresolved = unique(receipts.filter(receipt => receipt.unresolved).map(receipt => unresolvedSentence(receipt, language)));
   const failed = receipts.some(receipt => receipt.failed && !receipt.unresolved);
   const succeeded = receipts.filter(receipt => !receipt.failed);
   // A write's receipt is never the whole answer: the model's closing words could add what the receipt does not say.
   const complete = answers.length > 0 && succeeded.every(receipt => receipt.visual === true || (!receipt.action && receipt.answer !== undefined));
-  if (told.length > 0 && !complete) sentences.push(recoveryCopy.replyNotWritten[language]);
+  // A read that finished and left nothing to tell is a reply that was not written, never the sentence for a failed lookup.
+  const readSucceeded = succeeded.some(receipt => !receipt.action);
+  const uncertain = unresolved.length > 0 || evidence.unverified;
+  if (!complete && (told.length > 0 || (readSucceeded && !uncertain))) sentences.push(recoveryCopy.replyNotWritten[language]);
   if (failed) sentences.push(recoveryCopy.generic[language]);
   sentences.push(...unresolved);
   if (unresolved.length === 0 && evidence.unverified) sentences.push(recoveryCopy.unsure[language]);
-  if (sentences.length === 0) {
-    sentences.push(succeeded.some(receipt => receipt.visual) ? recoveryCopy.replyNotWritten[language]
-      : evidence.effects ? recoveryCopy.unsure[language] : recoveryCopy.generic[language]);
-  }
+  if (sentences.length === 0) sentences.push(evidence.effects ? recoveryCopy.unsure[language] : recoveryCopy.generic[language]);
   return {
     words: unique(sentences).join(' '),
     told: told.length > 0,
     answered: complete && !failed && unresolved.length === 0 && !evidence.unverified,
+    readSucceeded,
   };
 }
 

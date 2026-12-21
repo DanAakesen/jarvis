@@ -2,6 +2,7 @@ import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { afterAll, describe, expect, it, vi } from 'vitest';
+import { recoveryCopy } from '@jarvis/contracts';
 import { MAX_CATALOGUE_BYTES, MAX_TOOL_DESCRIPTION_CHARACTERS, effectOf, isCurrentAssistantTool, isSituationActivationTool, isWakeTool, type RegisteredTool } from '../core/tool-registry.js';
 import { readOnlyTools, writingTools } from '../core/tool-effects.js';
 import { isBrainOnlyTool } from './brain/policy.js';
@@ -250,9 +251,69 @@ describe('daily reads and writes through the existing MCP door', () => {
       const said = apple.readout!(call.result, { query: 'station', nearby: 'category', mode: 'walking' }, 'en');
       expect(said).toBeTruthy();
       expect(turn.grant.receipts).toEqual([expect.objectContaining({ action: false, answer: said })]);
-      expect(recoveryWords({ receipts: turn.grant.receipts, language: 'en', unverified: false, effects: false })).toEqual({ words: said, told: true, answered: true });
+      expect(recoveryWords({ receipts: turn.grant.receipts, language: 'en', unverified: false, effects: false })).toEqual({ words: said, told: true, answered: true, readSucceeded: true });
       expect(turn.grant.actions.count).toBe(0);
     } finally { turn.close(); }
+  });
+
+  describe('a read that finished and left no model words, through the real handlers', () => {
+    let messageId = 9400;
+    const reads: readonly [string, string, Record<string, unknown>, string][] = [
+      ['a task list the tool has no readout for', 'list_tasks', {}, 'which tasks are running right now'],
+      ['an empty task search', 'list_tasks', { search: 'nothing matches this' }, 'is there a task about the moon'],
+      ['Mail', 'mail_search', { query: 'from:anna invoice' }, 'find the email from Anna about the invoice'],
+      ['Notes', 'vault_search', { query: 'reading list' }, 'find my reading list note'],
+      ['Calendar, the next event', 'calendar_next_event', { after: '2026-11-23T13:30:00+01:00' }, 'what is my next event after lunch'],
+      ['Calendar, nothing ahead', 'calendar_next_event', { after: '2027-06-01T00:00:00+02:00' }, 'what is my next event after the summer holiday'],
+      ['Calendar, free time', 'calendar_find_free_slots', { startDateTime: '2026-11-23T08:00:00+01:00', endDateTime: '2026-11-23T18:00:00+01:00', durationMinutes: 60 }, 'when am I free for an hour'],
+      ['Maps', 'apple_maps', { query: 'station', nearby: 'category', mode: 'walking' }, 'find the nearest station'],
+    ];
+
+    it.each(reads)('%s is told as a finished read and never as a failure, in both languages', async (_name, tool, args, text) => {
+      for (const language of ['en', 'da'] as const) {
+        const turn = world.client.openTurn();
+        try {
+          messageId += 1;
+          world.context.ownerMessage.id = String(messageId);
+          world.context.ownerMessage.text = text;
+          turn.grant.language = language;
+          await world.client.find(turn, tool);
+          const call = await world.client.call(turn, tool, args);
+          expect(call.outcome, call.raw).toBe('ok');
+          expect(turn.grant.receipts).toHaveLength(1);
+          const [receipt] = turn.grant.receipts;
+          const recovered = recoveryWords({ receipts: turn.grant.receipts, language, unverified: false, effects: false });
+          expect(recovered.readSucceeded).toBe(true);
+          expect(recovered.words).not.toContain(recoveryCopy.generic[language]);
+          expect(recovered.words).not.toContain(recoveryCopy.unsure[language]);
+          expect(recovered.answered).toBe(receipt!.answer !== undefined);
+          expect(recovered.told).toBe(receipt!.answer !== undefined || receipt!.partial !== undefined);
+          if (!recovered.told) expect(recovered.words).toBe(recoveryCopy.replyNotWritten[language]);
+          expect(turn.grant.actions.count).toBe(0);
+        } finally { turn.close(); }
+      }
+    });
+
+    it('tells a refused read as a failure, and a refused read beside a finished one as both', async () => {
+      const turn = world.client.openTurn();
+      try {
+        messageId += 1;
+        world.context.ownerMessage.id = String(messageId);
+        world.context.ownerMessage.text = 'what tasks are open, and find my notes';
+        await world.client.find(turn, 'vault_search');
+        await world.client.find(turn, 'list_tasks');
+        const refused = await world.client.call(turn, 'vault_search', { kind: 'notes' });
+        expect(refused.outcome).toBe('refused');
+        const failedOnly = recoveryWords({ receipts: turn.grant.receipts, language: 'en', unverified: false, effects: false });
+        expect(failedOnly).toEqual({ words: recoveryCopy.generic.en, told: false, answered: false, readSucceeded: false });
+        expect((await world.client.call(turn, 'list_tasks', {})).outcome).toBe('ok');
+        for (const language of ['en', 'da'] as const) {
+          const mixed = recoveryWords({ receipts: turn.grant.receipts, language, unverified: false, effects: false });
+          expect(mixed).toMatchObject({ readSucceeded: true, answered: false });
+          expect(mixed.words).toBe(`${recoveryCopy.replyNotWritten[language]} ${recoveryCopy.generic[language]}`);
+        }
+      } finally { turn.close(); }
+    });
   });
 
   it('discovers reminders, validates the schema, and replays a write without another dispatch', async () => {

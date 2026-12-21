@@ -4,7 +4,7 @@ import { byStart, calendarFailure, calendarPattern, ICloudCalendar } from '../ic
 import { isCloud, isCloudEvent } from '../icloud/caldav.js';
 import { CalendarError } from '../icloud/credentials.js';
 import { calendarLocalTime, localDateTimeUtc, validDateParts } from '../calendar-time.js';
-import { calendarReadout } from './calendar-readout.js';
+import { calendarReadout, freeSlotsReadout, nextEventLookAheadDays, nextEventReadout } from './calendar-readout.js';
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import type { FastifyRequest } from 'fastify';
@@ -1198,7 +1198,7 @@ export function createGoogleModule(
         const input = object(raw);
         const after = input?.after === undefined ? now() : dateTime(input.after, 'after');
         if (!Number.isFinite(after.getTime())) throw new ToolFailure('The current time is invalid.');
-        const until = new Date(after.getTime() + 60 * 86_400_000);
+        const until = new Date(after.getTime() + nextEventLookAheadDays * 86_400_000);
         try {
           const { events } = await personalRange(google, await calendarsFor(_request, signal), { from: after, to: until });
           const next = events.slice(0, 100).find(event => !declinedByDan(event) && googleDateTime(event.start, timeZone)! > after);
@@ -1207,6 +1207,7 @@ export function createGoogleModule(
           return { timeZone, event: eventSummary(requiredNext, timeZone), truncated: false };
         } catch (error) { googleFailure(error); }
       },
+      readout: (result, _input, language) => safeReadout(() => nextEventReadout(result, timeZone, language)),
     },
     {
       name: 'calendar_find_free_slots',
@@ -1273,6 +1274,12 @@ export function createGoogleModule(
           };
         } catch (error) { googleFailure(error); }
       },
+      readout: (result, raw, language) => safeReadout(() => {
+        const input = object(raw);
+        const start = dateTime(input?.startDateTime, 'startDateTime');
+        const end = dateTime(input?.endDateTime, 'endDateTime');
+        return freeSlotsReadout(result, { start, end, timeZone }, language);
+      }),
     },
     {
       name: 'calendar_create_event',

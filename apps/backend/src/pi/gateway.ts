@@ -686,7 +686,7 @@ function withRecordedOutcome(error: PiGatewayError, turn: ResponseTurn | undefin
     (error.kind === 'took_too_long' && !hasSuccessfulReceipt);
   const kind = uncertain
     ? error.code === 'pi_timeout' ? 'took_too_long' : 'cut_off'
-    : recovery.told ? 'reply_not_written'
+    : recovery.told || recovery.readSucceeded ? 'reply_not_written'
     // The deadline found a call item still open, but the door's own ledger shows nothing but finished reads.
     : error.kind === 'took_too_long' && !effects ? 'took_too_long_clean'
     : error.kind === 'cut_off' && grant.results.length > 0 ? 'cut_off_clean'
