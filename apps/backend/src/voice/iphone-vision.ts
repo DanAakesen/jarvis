@@ -28,6 +28,8 @@ export interface VoiceFrameCaptioner {
     readonly sessionId: string;
     readonly frameId: string;
     readonly turnId?: string;
+    // The message the frame is bound to. Voice uses its own turn; a Chat turn passes the saved owner message.
+    readonly messageId?: string;
     readonly question?: string;
     readonly capturedAt?: Date;
     readonly signal: AbortSignal;
@@ -54,7 +56,7 @@ export function createVoiceFrameCaptioner(dependencies: {
       const identity = {
         ownerObjectId: input.ownerObjectId,
         sessionId: input.sessionId,
-        messageId: `voice:${input.turnId ?? input.frameId}`,
+        messageId: input.messageId ?? `voice:${input.turnId ?? input.frameId}`,
         ...(input.turnId === undefined ? {} : { turnId: input.turnId }),
       };
       if (!dependencies.frameStore.bind(input.frameId, identity)) {
@@ -154,7 +156,7 @@ function truncateQuestion(value: string): string | undefined {
   return Array.from(trimmed).slice(0, MAX_QUESTION_CHARACTERS).join('').trim() || undefined;
 }
 
-function mapVisionErrorReason(error: unknown): VoiceVisualReason {
+export function mapVisionErrorReason(error: unknown): VoiceVisualReason {
   if (error instanceof ScreenVisionError) {
     if (error.code === 'budget_exhausted' || error.code === 'daily_limit' || error.code === 'frame_rate_limited') {
       return error.code;
