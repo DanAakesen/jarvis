@@ -16,6 +16,10 @@ import { createPiRoutes, type PiModuleOptions } from './routes.js';
 import { createMemoryPiStore } from './store.js';
 import { createPiTurnRegistry, piTurnPattern } from './turns.js';
 import type { PiActivationService } from './activation.js';
+import sharp from 'sharp';
+import { FrameStore } from '../vision/frame-store.js';
+import { ScreenVisionService, type ScreenFrameUsageStore, type ScreenVisionModel } from '../vision/screen.js';
+import { createVoiceFrameCaptioner, type VoiceFrameCaptioner } from '../voice/iphone-vision.js';
 
 const config = loadConfig({ STATIC_WEB_APP_ORIGIN: 'https://fixture.azurestaticapps.net' });
 const apps: ReturnType<typeof buildApp>[] = [];
@@ -33,6 +37,9 @@ function setup(options: {
   submissions?: boolean;
   // Holds a receipt lookup, so a test can change the running turn while a request waits for it.
   beforeRead?: () => Promise<void>;
+  // The private frame store and the vision captioner the Chat route uses for a frame the client uploaded as a handle.
+  frames?: FrameStore;
+  frameCaptioner?: VoiceFrameCaptioner;
 } = {}) {
   const messages: ConversationMessage[] = [];
   const draft = { current: noStoredDraft, lock: Promise.resolve() };
@@ -111,7 +118,7 @@ function setup(options: {
   } as unknown as ConversationStore;
   const current: ConversationAgent = { stream: async function* () { yield 'from the current engine'; } };
   const app = buildApp(config, undefined, {
-    modules: [createConversationModule(), ...(options.pi
+    modules: [createConversationModule(options.frames, options.frameCaptioner ? { frameCaptioner: options.frameCaptioner } : {}), ...(options.pi
       ? [{ id: 'pi', tools: [], registerRoutes: createPiRoutes(options.pi) }] : [])],
     auth: async () => ({ objectId: config.auth.ownerObjectId, tenantId: config.auth.tenantId, displayName: 'Owner' }),
     conversationStore: store, conversationAgent: current,
@@ -138,11 +145,10 @@ function setup(options: {
   return { app, turn, messages, saveDraft, draft: () => draft.current, receipts, channels };
 }
 
-it('answers the iPhone Azure question through PI MCP in a reused owner conversation when its context changes', async () => {
-  const registry = createPiTurnRegistry();
-  const store = createMemoryPiStore();
+// A PI activation that only opens the turn's tool grant, so a test can run the real gateway without the situation service.
+function fixtureActivations(registry: ReturnType<typeof createPiTurnRegistry>): PiActivationService {
   let activationSequence = 0;
-  const activations: PiActivationService = {
+  return {
     situation: { context: async () => ({ text: '', view: {} as never }) } as never,
     async begin(input) {
       activationSequence += 1;
@@ -164,6 +170,12 @@ it('answers the iPhone Azure question through PI MCP in a reused owner conversat
     },
     async failed() {},
   };
+}
+
+it('answers the iPhone Azure question through PI MCP in a reused owner conversation when its context changes', async () => {
+  const registry = createPiTurnRegistry();
+  const store = createMemoryPiStore();
+  const activations = fixtureActivations(registry);
   const owner = config.auth.ownerObjectId;
   await store.bindConversation(owner, 'jarvis-pi', 'existing-pi-conversation', AbortSignal.timeout(1_000));
   const secret = 'A'.repeat(43);
@@ -1488,5 +1500,95 @@ describe('PI is the default engine on the chat turn', () => {
   it('exposes the unconfigured agent as an error, not as a reply', async () => {
     await expect(createUnconfiguredPiAgent().stream({ messageId: '1', text: 'x' }, 'a', new AbortController().signal)[Symbol.asyncIterator]().next())
       .rejects.toMatchObject({ code: 'pi_not_configured' });
+  });
+});
+
+// Windows and iPhone Chat upload the frame with `mode: "handle"` and send only its handle on the turn. PI never receives the image,
+// so the route has to turn that handle into the real vision description before the gateway composes the turn.
+describe('Chat hands a client-uploaded frame to PI as a real vision description', () => {
+  const owner = config.auth.ownerObjectId;
+  const stores: FrameStore[] = [];
+  afterEach(() => { for (const frames of stores.splice(0)) frames.close(); });
+
+  async function world(vision: { reserve?: 'reserved' | 'limit' } = {}) {
+    const frames = new FrameStore();
+    stores.push(frames);
+    const images: Buffer[] = [];
+    const model: ScreenVisionModel = {
+      describe: async ({ image }) => {
+        images.push(image);
+        return { description: 'A red mug on a wooden desk.', inputTokens: 100, outputTokens: 12 };
+      },
+    };
+    const usage: ScreenFrameUsageStore = {
+      reserveImage: async () => vision.reserve ?? 'reserved', recordImageTokens: async () => {},
+      reserveFrame: async () => 'reserved', recordTokens: async () => {},
+    };
+    const frameCaptioner = createVoiceFrameCaptioner({
+      frameStore: frames, screenVision: new ScreenVisionService(model, usage),
+      readVisionSettings: async () => ({ model: 'gpt-6-luna', limitUsd: 2 }),
+    });
+    const registry = createPiTurnRegistry();
+    const store = createMemoryPiStore();
+    await store.bindConversation(owner, 'jarvis-pi', 'existing-pi-conversation', AbortSignal.timeout(1_000));
+    const piRequests: string[] = [];
+    const gateway = createPiGateway({
+      agentName: 'jarvis-pi', projectEndpoint: 'https://foundry.example/api/projects/jarvis',
+      owner, store, registry, activations: fixtureActivations(registry), monthlyCapDkk: 250, timeZone: 'Europe/Copenhagen',
+      getToken: async () => 'fixture', context: async () => '',
+      fetcher: async (_url, init) => {
+        piRequests.push((JSON.parse(String(init?.body)) as { input: Array<{ content: string }> }).input[0]!.content);
+        return new Response(
+          `data: ${JSON.stringify({ type: 'response.output_text.delta', delta: 'I can see a red mug.' })}\n\ndata: {"type":"response.completed","response":{}}\n\n`,
+          { headers: { 'content-type': 'text/event-stream' } },
+        );
+      },
+    });
+    const chat = setup({ piAgent: gateway, frames, frameCaptioner });
+    const upload = async (sessionId = '7') => frames.put({
+      ownerObjectId: owner, sessionId, turnId: 'turn-camera-1',
+      image: await sharp({ create: { width: 16, height: 16, channels: 3, background: { r: 200, g: 40, b: 40 } } }).jpeg().toBuffer(),
+      capturedAt: Date.now(),
+    });
+    const ask = (visualContext: Record<string, unknown>) => chat.turn({ engine: 'pi', text: 'can you see?', visualContext });
+    const handle = (frameId: string) => ({ source: 'camera', turnId: 'turn-camera-1', frameId, capturedAt: new Date().toISOString() });
+    return { ...chat, images, piRequests, upload, ask, handle };
+  }
+
+  it('gives PI the vision description of the handle, consumes the frame once and never replays it', async () => {
+    const { ask, handle, upload, images, piRequests } = await world();
+    const frameId = await upload();
+    const answer = await ask(handle(frameId));
+    expect(answer.events.map(event => event.name)).toEqual(['user', 'delta', 'done']);
+    expect(answer.events.at(-1)?.data).toMatchObject({ visualPath: 'caption', visualReason: 'image_accepted' });
+    expect(piRequests).toHaveLength(1);
+    expect(piRequests[0]).toContain('[Shared camera context, text only: "A red mug on a wooden desk."]');
+    expect(images).toHaveLength(1);
+    expect(images[0]!.every(byte => byte === 0)).toBe(true);
+    const replay = await ask(handle(frameId));
+    expect(replay.events.at(-1)).toEqual({ name: 'error', data: { error: failureCopy.cannot_see_frame.chat, code: 'pi_unsupported' } });
+    expect(images).toHaveLength(1);
+    expect(piRequests).toHaveLength(1);
+  });
+
+  it('still refuses with cannot_see_frame, and invents nothing, when the vision step fails', async () => {
+    const { ask, handle, upload, images, piRequests, messages } = await world({ reserve: 'limit' });
+    const answer = await ask(handle(await upload()));
+    expect(answer.events.at(-1)).toEqual({ name: 'error', data: { error: failureCopy.cannot_see_frame.chat, code: 'pi_unsupported' } });
+    expect(images).toHaveLength(0);
+    expect(piRequests).toHaveLength(0);
+    expect(messages.filter(message => message.role === 'jarvis')).toHaveLength(0);
+  });
+
+  it('does not caption a frame that belongs to another conversation, and leaves a client description untouched', async () => {
+    const { ask, handle, upload, images, piRequests } = await world();
+    const foreign = await ask(handle(await upload('8')));
+    expect(foreign.events.at(-1)).toEqual({ name: 'error', data: { error: failureCopy.cannot_see_frame.chat, code: 'pi_unsupported' } });
+    expect(images).toHaveLength(0);
+    expect(piRequests).toHaveLength(0);
+    const described = await ask({ ...handle(await upload()), description: 'A blue cup on a shelf.' });
+    expect(described.events.map(event => event.name)).toEqual(['user', 'delta', 'done']);
+    expect(piRequests[0]).toContain('[Shared camera context, text only: "A blue cup on a shelf."]');
+    expect(images).toHaveLength(0);
   });
 });
