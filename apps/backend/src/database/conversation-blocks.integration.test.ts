@@ -1873,14 +1873,14 @@ describe('one Send, Steer or typed Voice press, named by its client ID, on SQL S
       expect(await handoffColumns(who)).toMatchObject({ revision: 2, handoffRevision: 1 });
 
       // Adding a passage to an existing draft is an UPDATE: the claim is written in the same statement as the revision it describes. Dan's edit
-      // ended the earlier run, so this passage starts one of its own.
+      // ended the earlier run, so this passage starts one of its own, behind the earlier chain that stays in the row as evidence of its revisions.
       const composite = `${typed}\n\n${passage}`;
-      const claim = { text: composite, revision: 3, handoff: claimed(3, typed.length + 2) };
+      const run = [{ revision: 1, start: 0, digest }, { revision: 3, start: typed.length + 2, digest }];
+      const claim = { text: composite, revision: 3, handoff: { ...handoff(typed.length + 2), run } };
       expect(await phone.writeDraft!(who, composite, 2, { exact: true, handoff: handoff(typed.length + 2) })).toEqual({ applied: true, draft: claim });
       for (const store of [windows, fresh]) expect(await store.readDraft!(who)).toEqual(claim);
       expect(await handoffColumns(who)).toEqual({
-        revision: 3, handoffRevision: 3, handoffId: `stop-${label}`, handoffStart: typed.length + 2, handoffDigest: digest,
-        handoffRun: [{ revision: 3, start: typed.length + 2, digest }],
+        revision: 3, handoffRevision: 3, handoffId: `stop-${label}`, handoffStart: typed.length + 2, handoffDigest: digest, handoffRun: run,
       });
       expect((await fresh.writeDraft!(who, `${composite} and more`, 3)).draft).toEqual({ text: `${composite} and more`, revision: 4 });
       expect(await windows.readDraft!(who)).toEqual({ text: `${composite} and more`, revision: 4 });
@@ -1994,6 +1994,55 @@ describe('one Send, Steer or typed Voice press, named by its client ID, on SQL S
     expect(await draftState()).toMatchObject({ text: '', revision: revision + 3, sentRevision: revision + 2, superseded: revision + 1 });
   });
 
+  it('keeps one A and Dan\'s B+Q when A commits late after his edit B and a second passage Q, and refuses A+P with a new ID on both routes', async () => {
+    const [held, idle] = [agentFor(true), agentFor(false)];
+    const [windowsApp, phoneApp] = [replica(windowsPool, held.agent), replica(phonePool, idle.agent)];
+    const session = await windows.createSession(chat);
+    const label = randomUUID();
+    const { running, rootId } = await startRoot(windowsApp, held, session.id, `Morning plan ${label}`);
+    // A at r, A+P at r+1, Dan's edit B at r+2 and B+Q at r+3: the second passage starts a chain after his edit.
+    const { text, revision, composite } = await passageDraft(label);
+    const edit = `${composite}\n\nB ${label}`;
+    expect((await windows.writeDraft!(owner, edit, revision + 1)).draft).toEqual({ text: edit, revision: revision + 2 });
+    const second = `Q stopped at the shelf ${label}`;
+    const both = `${edit}\n\n${second}`;
+    expect(await windows.writeDraft!(owner, both, revision + 2, {
+      exact: true, handoff: { id: `stop-Q-${label}`, digest: draftHandoffDigest(second), start: edit.length + 2 },
+    })).toMatchObject({ applied: true, draft: { text: both, revision: revision + 3 } });
+    // The first chain stays in the row as the revisions it made, in front of the chain after Dan's edit (older drafts' entries may come before both).
+    expect((await handoffColumns(owner)).handoffRun?.map(entry => entry.revision).slice(-2)).toEqual([revision + 1, revision + 3]);
+
+    expect((await post(phoneApp, session.id, { text, draftRevision: revision, submissionId: randomUUID() })).statusCode).toBe(200);
+    const [stored, ...extra] = await danMessages(text) as [DanRow, ...DanRow[]];
+    expect(extra).toEqual([]);
+    expect(await draftState()).toEqual({ text: both, revision: revision + 3, sentRevision: revision, sentMessageId: stored.id, superseded: revision + 1 });
+
+    for (const via of ['turns', 'steer'] as const) {
+      const id = randomUUID();
+      const body = { text: composite, draftRevision: revision + 1, submissionId: id };
+      const refused = via === 'turns' ? await post(phoneApp, session.id, body) : await steer(windowsApp, session.id, body, rootId);
+      expect(refused.statusCode).toBe(409);
+      expect(refused.json()).toMatchObject({
+        code: 'draft_already_sent', reason: 'superseded_composite', draftRevision: revision + 1, sentRevision: revision, currentRevision: revision + 3, sentMessageId: stored.id,
+      });
+      for (const absent of ['messageId', 'turnId', 'sessionId']) expect(refused.json()).not.toHaveProperty(absent);
+      expect(await receipts(id)).toEqual([]);
+    }
+    expect(await danMessages(composite)).toEqual([]);
+    expect(await danMessages(text)).toHaveLength(1);
+    expect(await draftState()).toEqual({ text: both, revision: revision + 3, sentRevision: revision, sentMessageId: stored.id, superseded: revision + 1 });
+
+    // B+Q and a later edit are ordinary Sends: the marker of the refused composite never holds them back.
+    expect((await post(phoneApp, session.id, { text: both, draftRevision: revision + 3, submissionId: randomUUID() })).statusCode).toBe(200);
+    expect(await danMessages(both)).toHaveLength(1);
+    const next = (await windows.writeDraft!(owner, `Next ${label}`, revision + 4)).draft;
+    expect((await post(phoneApp, session.id, { text: next.text, draftRevision: next.revision, submissionId: randomUUID() })).statusCode).toBe(200);
+    expect(await danMessages(next.text)).toHaveLength(1);
+    held.finish();
+    expect((await running).statusCode).toBe(200);
+    expect([...held.calls, ...idle.calls].map(call => call.text)).not.toContain(composite);
+  });
+
   it('keeps one of A and A+P when both race an edit of the same draft, without a deadlock, a 500 or a second message', async () => {
     const [windowsApp, phoneApp] = [replica(windowsPool, agentFor(false).agent), replica(phonePool, agentFor(false).agent)];
     const editor = createConversationStore(control);
@@ -2054,7 +2103,8 @@ describe('one Send, Steer or typed Voice press, named by its client ID, on SQL S
     const { texts, revisions, passages } = await runDraft(createConversationStore(writer), label).finally(() => writer.close());
     const last = revisions.at(-1)!;
     const run = (await handoffColumns(owner)).handoffRun;
-    expect(run?.map(entry => entry.revision)).toEqual(revisions.slice(1));
+    // The row also holds the chains of drafts before this one, as evidence; the newest chain is the passages just added.
+    expect(run?.map(entry => entry.revision).slice(-(revisions.length - 1))).toEqual(revisions.slice(1));
     const restarted = new sql.ConnectionPool({ ...configuration, database });
     await restarted.connect();
     try {
