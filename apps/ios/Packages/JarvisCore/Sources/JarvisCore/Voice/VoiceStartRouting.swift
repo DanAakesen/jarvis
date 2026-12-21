@@ -18,14 +18,12 @@ public enum VoiceStartRefusal: Equatable, Sendable {
 }
 
 public enum VoiceStartRouting {
-    /// The route for a settings answer. A server that does not know the per-device model (a legacy read) leaves the
-    /// choice to this device's own preference; a server that does know it is the only authority.
-    public static func route(
-        for settings: JarvisVoiceSettings, legacyChoice: () -> VoiceModelChoice
-    ) -> VoiceStartRoute {
-        guard settings.choosesVoiceModel, let model = settings.voiceModel else {
-            return legacyChoice() == .live ? .live : .realtime
-        }
+    /// The route for a settings answer. The server is the only authority: a server that knows the per-device model
+    /// decides, and a server that does not (a legacy read) has only Realtime 2.1 to start. Nothing stored on this
+    /// device chooses or overrides it, and a Live press never becomes Realtime by itself, because Live is only ever
+    /// started when the server's own answer says Live.
+    public static func route(for settings: JarvisVoiceSettings) -> VoiceStartRoute {
+        guard settings.choosesVoiceModel, let model = settings.voiceModel else { return .realtime }
         switch model {
         case .realtime: return .realtime
         case .live: return settings.liveIsAvailable ? .live : .refused(.liveUnavailable)
@@ -45,17 +43,14 @@ public final class VoiceStartResolver {
 
     /// The route for this tap, or nil when there is nothing to start: another tap is already resolving, the start was
     /// cancelled, or the answer came too late. `read` is the fresh read of this device's voice settings.
-    public func resolve(
-        read: () async throws -> JarvisVoiceSettings,
-        legacyChoice: () -> VoiceModelChoice = { VoiceModelPreference.load() }
-    ) async -> VoiceStartRoute? {
+    public func resolve(read: () async throws -> JarvisVoiceSettings) async -> VoiceStartRoute? {
         guard !isResolving else { return nil }
         isResolving = true
         ticket += 1
         let mine = ticket
         let route: VoiceStartRoute
         do {
-            route = VoiceStartRouting.route(for: try await read(), legacyChoice: legacyChoice)
+            route = VoiceStartRouting.route(for: try await read())
         } catch is CancellationError {
             release(mine)
             return nil

@@ -127,8 +127,6 @@ struct JarvisOwnerPiBudgetPanel: View {
 struct JarvisOwnerVoiceRows: View {
     @Environment(\.jarvisDesign) private var design
     @Environment(\.jarvisOwnerControls) private var owner
-    // Only a server that does not know the per-device voice model leaves it to this device.
-    @State private var legacyChoice = VoiceModelPreference.load()
     let language: JarvisAppLanguage
     var readOnly = false
 
@@ -250,22 +248,15 @@ struct JarvisOwnerVoiceRows: View {
                 owner.editVoice { $0.voiceModel = choice }
             }
         } else {
-            // A server that does not know the per-device model leaves the choice to this device, so Live stays
-            // reachable there until the server is replaced. Only Realtime is known to be available, and it is said so;
-            // a Live chosen earlier stays chosen: nothing here rewrites it, and a Voice start never turns it into Realtime.
+            // A server that does not know the per-device model has only Realtime 2.1 to start, and the row says so.
+            // Nothing on this device chooses or remembers a voice model: the server is the only authority, so the row
+            // offers no other choice and a Voice start there is always Realtime 2.1.
             JarvisSettingsDropdownRow(
                 title: JarvisSettingsCopy.voiceModel, note: JarvisSettingsCopy.voiceModelLegacyNote,
-                options: [
-                    .init(id: realtime.id, title: realtime.title, note: JarvisSettingsCopy.voiceModelAvailable),
-                    .init(id: live.id, title: live.title, note: JarvisSettingsCopy.voiceModelNotConfirmed),
-                ],
-                selection: legacyChoice.rawValue, isDisabled: readOnly,
+                options: [.init(id: realtime.id, title: realtime.title, note: JarvisSettingsCopy.voiceModelAvailable)],
+                selection: realtime.id, isDisabled: true,
                 showsDivider: false, identifier: "settings.voice.model"
-            ) { value in
-                guard let choice = VoiceModelChoice(rawValue: value) else { return }
-                legacyChoice = choice
-                VoiceModelPreference.save(choice)
-            }
+            ) { _ in }
         }
     }
 

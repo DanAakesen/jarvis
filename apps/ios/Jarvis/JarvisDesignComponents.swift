@@ -692,11 +692,14 @@ extension JarvisKpiTile where Foot == EmptyView {
 // MARK: - Toast, empty, loading, failed, offline
 
 /// A short confirmation with an optional action (`.jv-ptoast`): surface-raised, a strong ring and the float shadow.
+/// `onDismiss` adds a small close button for a toast that stays until it is dealt with.
 struct JarvisToast: View {
     let text: String
     var systemImage: String?
     var actionTitle: String?
     var action: (() -> Void)?
+    var dismissLabel: String?
+    var onDismiss: (() -> Void)?
     @Environment(\.jarvisDesign) private var design
     @Environment(\.jarvisTheme) private var theme
     @Environment(\.colorScheme) private var colorScheme
@@ -720,6 +723,17 @@ struct JarvisToast: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+            }
+            if let dismissLabel, let onDismiss {
+                Button(action: onDismiss) {
+                    Image(systemName: "xmark").font(JarvisFont.font(size: 12, weight: .semibold))
+                        .foregroundStyle(palette.inkMuted)
+                        .frame(minWidth: JarvisSwiftUITheme.baseline.size.touchTarget,
+                               minHeight: JarvisSwiftUITheme.baseline.size.touchTarget)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(dismissLabel)
             }
         }
         .padding(.leading, 14)

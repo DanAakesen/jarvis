@@ -812,6 +812,42 @@ struct VoiceStoppedNotice: View {
     }
 }
 
+/// A Live call that opened has ended, by Dan's End, by leaving the app or by the host: its usage can be checked from
+/// Chat, Home or any page, without starting Voice again. It stays until the usage page is opened, Dan closes it, a new
+/// call starts, or the account changes. A call the host ended while it was minimised has its own notice first.
+struct LiveUsageNotice: View {
+    @Environment(\.jarvisOpenLiveUsage) private var openUsage
+    let model: VoiceScreenModel
+
+    @ViewBuilder
+    var body: some View {
+        if model.liveUsageCheckOffered, !model.stoppedWhileMinimized {
+            JarvisToast(
+                text: LiveVoiceCopy.message(.ended),
+                systemImage: "clock",
+                actionTitle: LiveVoiceCopy.checkUsage,
+                action: openUsage,
+                dismissLabel: LiveVoiceCopy.dismissUsageCheck,
+                onDismiss: { model.dismissLiveUsageCheck() }
+            )
+            .accessibilityElement(children: .contain)
+            .accessibilityIdentifier("voice.live.usageNotice")
+        }
+    }
+}
+
+private struct JarvisOpenLiveUsageKey: EnvironmentKey {
+    static let defaultValue: () -> Void = {}
+}
+
+extension EnvironmentValues {
+    /// Opens the Live usage check. The shell sets it once, so any page that shows `LiveUsageNotice` reaches it.
+    var jarvisOpenLiveUsage: () -> Void {
+        get { self[JarvisOpenLiveUsageKey.self] }
+        set { self[JarvisOpenLiveUsageKey.self] = newValue }
+    }
+}
+
 /// The minimised call (`.jv-pq-vbar`). It takes the composer's place on Home and Chat, so the two are never shown
 /// together, and sits above the navigation on pages without a composer. The wave mark, the state with its looping
 /// icon and the call's time, the last line said, Mute and End. Tapping the bar goes back to the voice screen.

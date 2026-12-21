@@ -5,8 +5,8 @@ import SwiftUI
 /// fold into one row between edits, and two lights run on its edge (`JarvisComposerLights`). While a voice call is
 /// minimised its bar takes the composer's place on Home and Chat; the two are never shown together and a minimised
 /// call takes no typing. The composer comes back when the call ends.
-/// Rows above it (`notices`, the stopped-voice notice) end where the composer field ends while the folded composer
-/// shows its accessory, so whatever floats above that accessory (Home's +) never covers them.
+/// Rows above it (`notices`, the stopped-voice notice, the Live usage check) end where the composer field ends while
+/// the folded composer shows its accessory, so whatever floats above that accessory (Home's +) never covers them.
 struct JarvisComposerBar<Header: View, Leading: View, Actions: View, CompactAccessory: View, Notices: View>: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.jarvisTheme) private var theme
@@ -93,6 +93,7 @@ struct JarvisComposerBar<Header: View, Leading: View, Actions: View, CompactAcce
                 notices
                 if let voice, !inCall {
                     VoiceStoppedNotice(model: voice, announces: announcesVoiceStatus, onOpen: onRestoreVoice)
+                    LiveUsageNotice(model: voice)
                 }
             }
             .padding(.trailing, clearance)

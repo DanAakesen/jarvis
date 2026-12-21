@@ -7,6 +7,7 @@ enum LiveVoiceCopy {
     static let inChat = "Your unsent words are in Chat."
     static let ambiguous = "A reply may exist. Check the conversation in Chat."
     static let checkUsage = "Check Live usage"
+    static let dismissUsageCheck = "Dismiss"
     static let screenSheet = "Start the broadcast in the sheet iOS shows."
     /// A call whose offer had no video section never gains one: the host decides it when it answers the offer.
     static let noVideo = "This call has no video. Start a new call to share the camera or screen."

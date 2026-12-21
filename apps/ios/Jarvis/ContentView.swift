@@ -208,6 +208,7 @@ struct ContentView: View {
         .ignoresSafeArea(.container)
         .environment(\.jarvisOpenSwipeRow, $openSwipeRow)
         .environment(\.jarvisOwnerControls, ownerControls)
+        .environment(\.jarvisOpenLiveUsage, { openLiveUsage() })
         .preferredColorScheme(themeColorScheme)
         .task(id: scenePhase == .active) {
             guard scenePhase == .active, !fixtureMode, let settingsClient else { return }
@@ -439,14 +440,19 @@ struct ContentView: View {
                         + (showsNavigation ? JarvisShellMetrics.navHeight : 0))
                     .accessibilityHidden(navigation.isSidebarOpen)
                 }
-                // A call that stopped while minimised leaves its notice in the bar's place.
-                if ![.chat, .today, .voice].contains(navigation.currentDestination) && voiceModel.stoppedWhileMinimized {
-                    VoiceStoppedNotice(model: voiceModel, announces: true) { navigate(to: .voice) }
-                        .jarvisPadding(.horizontal, .large)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
-                        .padding(.bottom, safeAreaInsets.bottom + VoiceScreenMetrics.voiceControlBottomInset
-                            + (showsNavigation ? JarvisShellMetrics.navHeight : 0))
-                        .accessibilityHidden(navigation.isSidebarOpen)
+                // A call that stopped while minimised leaves its notice in the bar's place, and a Live call that
+                // opened and ended leaves its usage check beside it.
+                if ![.chat, .today, .voice].contains(navigation.currentDestination)
+                    && (voiceModel.stoppedWhileMinimized || voiceModel.liveUsageCheckOffered) {
+                    VStack(spacing: JarvisChatScreenMetrics.chatComposerSpacing) {
+                        VoiceStoppedNotice(model: voiceModel, announces: true) { navigate(to: .voice) }
+                        LiveUsageNotice(model: voiceModel)
+                    }
+                    .jarvisPadding(.horizontal, .large)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+                    .padding(.bottom, safeAreaInsets.bottom + VoiceScreenMetrics.voiceControlBottomInset
+                        + (showsNavigation ? JarvisShellMetrics.navHeight : 0))
+                    .accessibilityHidden(navigation.isSidebarOpen)
                 }
 
                 if shell.isSearchPresented {
@@ -855,6 +861,7 @@ struct ContentView: View {
 
     private func openLiveUsage() {
         usageOpensLiveCheck = true
+        voiceModel.dismissLiveUsageCheck()
         // Back from Usage must not land on the Voice screen, where opening it again would start another call.
         navigate(to: .chat)
         navigate(to: .usage)

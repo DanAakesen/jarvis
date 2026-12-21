@@ -28,6 +28,10 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
     /// The call ended or failed while minimised, not by the owner's End: Home and Chat show a notice above the
     /// composer until the owner opens voice or starts a new call.
     private(set) var stoppedWhileMinimized = false
+    /// A Live call that opened has ended, by Dan's End, by leaving the app or by the host, and its usage has not been
+    /// opened yet: Chat, Home and Voice offer "Check Live usage" without starting Voice again. It lasts until the
+    /// usage page is opened, a new call starts, or the signed-in account changes.
+    private(set) var liveUsageCheckOffered = false
     private(set) var connectionPresentationState: VoiceConnectionPresentationState = .connected
     private(set) var microphoneDenied = false
     private(set) var signInRequired = false
@@ -96,6 +100,9 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
     private let screenShareBridge = VoiceScreenShareBridge()
     @ObservationIgnored private var audioRouteObserver: AnyCancellable?
     @ObservationIgnored private var cameraBackgroundObserver: AnyCancellable?
+    /// Bound to one Live call: created when it starts and dropped by every path that ends it. Leaving the app ends the
+    /// call with any camera or screen share it has, so nothing keeps capturing behind another app or the lock screen.
+    @ObservationIgnored private var liveBackgroundObserver: AnyCancellable?
     /// Chat's "Enable video" opens Voice with the camera on: the screen starts it once the session is up.
     var startsWithCamera = false
     private var captureTask: Task<Void, Never>?
@@ -466,6 +473,8 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
                 refuseStart(reason)
                 return
             case .live:
+                // The app was left while the setting was being read: a Live call never opens behind another app.
+                guard UIApplication.shared.applicationState != .background else { return }
                 startLive()
                 return
             case .realtime:
@@ -474,6 +483,8 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
         }
         callModel = .realtime
         liveTracking = false
+        liveBackgroundObserver = nil
+        liveUsageCheckOffered = false
         startedFromCarPlay = fromCarPlay
         sessionHandoffEpoch = typedHandoffInbox.currentEpoch
         // Only a Chat of this same signed-in session may have named the call's originating Chat.
@@ -594,8 +605,7 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
     }
 
     /// This device's voice setting, read fresh from the server for the call that is about to start. A read that does not
-    /// answer is a refusal to start, never a guess; only a server that does not know the setting answers with the
-    /// device's own preference (see `VoiceStartResolver`).
+    /// answer is a refusal to start, never a guess; the server is the only authority (see `VoiceStartResolver`).
     private static func readVoiceSettings() async throws -> JarvisVoiceSettings {
         let http = try JarvisComposition.makeClient(accessTokenProvider: MissingVoiceAccessTokenProvider())
         return try await JarvisOwnerControlsClient(client: http).voiceSettings(fresh: true)
@@ -649,7 +659,34 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
         startsWithCamera = false
         live.onChange = { [weak self] in self?.syncLive() }
         liveTracking = true
+        liveUsageCheckOffered = false
+        liveBackgroundObserver = NotificationCenter.default
+            .publisher(for: UIApplication.didEnterBackgroundNotification)
+            .sink { [weak self] _ in
+                Task { @MainActor in await self?.endLiveForLeavingApp() }
+            }
         live.start(origin: callLaunchOrigin, sharing: source)
+    }
+
+    /// Leaving the app (another app, the Home Screen, the lock screen) ends the Live call that is starting or running,
+    /// and with it the camera, the screen share and the Live Activity: nothing keeps capturing in the background. It is
+    /// Dan's End, so what he typed goes to Chat and the usage check is offered. A call that already failed has nothing
+    /// to end, and a Realtime call is not touched.
+    private func endLiveForLeavingApp() async {
+        guard callModel == .live, liveTracking, live.isPreparing || live.isRunning else { return }
+        var backgroundTask: UIBackgroundTaskIdentifier = .invalid
+        backgroundTask = UIApplication.shared.beginBackgroundTask(withName: "End Live call") {
+            if backgroundTask != .invalid {
+                UIApplication.shared.endBackgroundTask(backgroundTask)
+                backgroundTask = .invalid
+            }
+        }
+        defer {
+            if backgroundTask != .invalid {
+                UIApplication.shared.endBackgroundTask(backgroundTask)
+            }
+        }
+        await end(returnToChat: true)
     }
 
     /// What the Voice screen shows for the Live call, written only where it moved. A call that ended or fell back is
@@ -703,6 +740,8 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
 
     private func failLive() {
         let failure = live.failure
+        liveBackgroundObserver = nil
+        if live.hasEnded { liveUsageCheckOffered = true }
         var message = LiveVoiceCopy.message(failure ?? .ended)
         if live.movedToChat { message += " " + LiveVoiceCopy.inChat }
         if voiceState != .failed { voiceState = .failed }
@@ -737,7 +776,16 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
         sessionGeneration += 1
         isMinimized = false
         liveTracking = false
+        liveBackgroundObserver = nil
+        // A call that opened leaves a usage record Dan can check, so End offers it. Ending while the call was only
+        // being prepared opened nothing, and a sign-out or a new session epoch offers nothing to the next account.
+        let hadCall = live.isRunning
         live.end()
+        if !returnToChat {
+            liveUsageCheckOffered = false
+        } else if hadCall {
+            liveUsageCheckOffered = true
+        }
         liveSuppress = true
         typedDraft = ComposerDraft()
         liveSuppress = false
@@ -1437,8 +1485,13 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
         live.stopShare(source)
     }
 
-    /// A Live call that ended without Dan ending it: the usage page can show what the provider recorded for it.
-    var liveOffersUsageCheck: Bool { callModel == .live && live.hasEnded && voiceState == .failed }
+    /// A Live call that opened has ended and its usage has not been opened yet: the Voice message offers the check too.
+    var liveOffersUsageCheck: Bool { callModel == .live && liveUsageCheckOffered && voiceState == .failed }
+
+    /// The usage page is open or Dan closed the offer: Chat, Home and Voice stop offering it for this call.
+    func dismissLiveUsageCheck() {
+        liveUsageCheckOffered = false
+    }
 
     /// The host ended this Live call because a newer one took its place. Voice shows it as a notice, not a fault, and it
     /// starts nothing: the next call is Dan's own Start voice again.
@@ -1508,6 +1561,7 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
         sessionHandoffEpoch = nil
         stagedLaunchOrigin = nil
         callLaunchOrigin = nil
+        liveUsageCheckOffered = false
     }
 
     /// Chat names itself as the originating Chat just before it opens Voice. Only a call that has not started takes it;

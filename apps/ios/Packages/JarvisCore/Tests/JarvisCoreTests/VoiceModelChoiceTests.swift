@@ -2,28 +2,6 @@ import XCTest
 @testable import JarvisCore
 
 final class VoiceModelChoiceTests: XCTestCase {
-    private func store() -> UserDefaults {
-        let suite = "voice-model-\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suite)!
-        defaults.removePersistentDomain(forName: suite)
-        return defaults
-    }
-
-    func testRealtimeIsTheDefaultAndALaterBuildsValueIsNeverLive() {
-        let defaults = store()
-        XCTAssertEqual(VoiceModelPreference.load(from: defaults), .realtime)
-        defaults.set("live-2", forKey: VoiceModelPreference.key)
-        XCTAssertEqual(VoiceModelPreference.load(from: defaults), .realtime)
-    }
-
-    func testTheChoiceIsKeptOnTheDeviceAndSwitchesBack() {
-        let defaults = store()
-        VoiceModelPreference.save(.live, to: defaults)
-        XCTAssertEqual(VoiceModelPreference.load(from: defaults), .live)
-        VoiceModelPreference.save(.realtime, to: defaults)
-        XCTAssertEqual(VoiceModelPreference.load(from: defaults), .realtime)
-    }
-
     private func settings(model: String?, liveAvailable: Bool = true) throws -> JarvisVoiceSettings {
         try JSONDecoder().decode(
             JarvisVoiceSettings.self,
@@ -37,7 +15,7 @@ final class VoiceModelChoiceTests: XCTestCase {
         var held = try settings(model: "realtime")
         var reads = 0
         func tap() async -> VoiceStartRoute? {
-            await resolver.resolve(read: { reads += 1; return held }, legacyChoice: { .live })
+            await resolver.resolve(read: { reads += 1; return held })
         }
         let first = await tap()
         XCTAssertEqual(first, .realtime, "Realtime 2.1 is the default and starts at /voice")
@@ -55,25 +33,18 @@ final class VoiceModelChoiceTests: XCTestCase {
         let resolver = VoiceStartResolver()
         let stored = try settings(model: "live", liveAvailable: false)
         XCTAssertEqual(stored.voiceModel, .live, "a stored Live stays Live while it is unavailable")
-        let refused = await resolver.resolve(read: { stored }, legacyChoice: { .realtime })
+        let refused = await resolver.resolve(read: { stored })
         XCTAssertEqual(refused, .refused(.liveUnavailable))
         struct Offline: Error {}
-        let unreadable = await resolver.resolve(read: { throw Offline() }, legacyChoice: { .live })
-        XCTAssertEqual(unreadable, .refused(.settingsUnreadable), "a failed read starts no provider, not even the local choice")
+        let unreadable = await resolver.resolve(read: { throw Offline() })
+        XCTAssertEqual(unreadable, .refused(.settingsUnreadable), "a failed read starts no provider, not even a guess")
         XCTAssertFalse(resolver.isResolving)
     }
 
-    @MainActor
-    func testAnOldServerLeavesTheChoiceToThisDevice() throws {
-        let legacy = try settings(model: nil)
-        XCTAssertEqual(VoiceStartRouting.route(for: legacy, legacyChoice: { .live }), .live)
-        XCTAssertEqual(VoiceStartRouting.route(for: legacy, legacyChoice: { .realtime }), .realtime)
-        let defaults = store()
-        VoiceModelPreference.save(.live, to: defaults)
-        XCTAssertEqual(VoiceStartRouting.route(for: legacy, legacyChoice: { VoiceModelPreference.load(from: defaults) }), .live, "a saved Live is tried, never swapped for Realtime")
-        XCTAssertEqual(VoiceModelPreference.load(from: defaults), .live, "starting a call never rewrites the saved choice")
-        let current = try settings(model: "realtime")
-        XCTAssertEqual(VoiceStartRouting.route(for: current, legacyChoice: { .live }), .realtime, "a server that knows the model is the only authority")
+    func testAnOldServerOnlyStartsRealtimeAndNothingOnTheDeviceChoosesTheModel() throws {
+        XCTAssertEqual(VoiceStartRouting.route(for: try settings(model: nil)), .realtime, "an old server has only Realtime 2.1")
+        XCTAssertEqual(VoiceStartRouting.route(for: try settings(model: "realtime")), .realtime)
+        XCTAssertEqual(VoiceStartRouting.route(for: try settings(model: "live")), .live)
     }
 
     @MainActor
