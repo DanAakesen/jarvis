@@ -6,6 +6,12 @@ export {
 export { healthQuerySources, healthQuerySourcesV1, healthQuerySourcesV2, healthQuerySourcesV3, healthQuerySourcesV5, healthQuerySourcesV6, healthQuerySourcesV6WithoutTrainingTargets, healthCapabilitiesVersion, healthCapabilitiesAccept, healthQuerySchema, isHealthQuery } from './health.js';
 export { vaultMirrorStatusSchema, vaultMirrorStatusViewSchema } from './vault-mirror.js';
 export { failureCopy, clientFailureCopy, recoveryCopy } from './failure-copy.js';
+import { backdropImageRevisionPattern, backdropModes, isBackdropRevision } from './backdrop.js';
+export {
+  backdropModes, backdropImageRevisionPattern, backdropImageLimits, backdropContrast, backdropPalettes, backdropVeilGrid,
+  isBackdropRevision, isBackdropSelection, contrastRatio, backdropPageAmount, readableBackdropColor, backdropScrimOpacity,
+  backdropToneGrid, backdropVeil,
+} from './backdrop.js';
 import {
   createChatBlockInputSchema, createChatBlockValidator,
 } from './chat-blocks.js';
@@ -151,6 +157,15 @@ const baseAppearanceFields = {
   'surface-tint': color('advanced', 'Surface tint', 'Fladefarve'),
   ...Object.fromEntries(Object.entries(surfaceLabels).map(([key, labels]) => [key, color('advanced', ...labels)])),
   background: choice('advanced', 'Background', 'Baggrund', 'living-aurora', ['living-aurora', 'daylight-studio']),
+  // The personal backdrop is not part of a theme: it stays when a theme is picked.
+  backdrop: choice('basic', 'Backdrop', 'Baggrund', 'dots', backdropModes),
+  'backdrop-color': color('basic', 'Backdrop colour', 'Baggrundsfarve'),
+  'backdrop-image': {
+    group: 'basic',
+    label: appearanceLabels('Backdrop image', 'Baggrundsbillede'),
+    default: null,
+    schema: { type: ['string', 'null'], pattern: backdropImageRevisionPattern, minLength: 32, maxLength: 32 },
+  },
   glow: scalar('advanced', 'Glow', 'Glød', 1, 0, 1),
   density: { ...choice('advanced', 'Density', 'Tæthed', 'cosy', ['compact', 'cosy', 'standard', 'spacious', 'comfortable']), nativeEditor: true },
   motion: { ...choice('advanced', 'Motion', 'Bevægelse', 'full', ['full', 'calm', 'reduced']), nativeEditor: true },
@@ -246,6 +261,7 @@ export function isAppearanceFieldValue(key, value) {
   if (!Object.hasOwn(appearanceFieldSchemas, key)) return false;
   if (key === 'themes') return isAppearanceThemes(value);
   if (key === 'theme-id') return value === null || isAppearanceThemeId(value);
+  if (key === 'backdrop-image') return isBackdropRevision(value);
   const schema = appearanceFieldSchemas[key];
   if (Array.isArray(schema.type)) return typeof value === 'string' && /^#[0-9a-f]{6}$/iu.test(value);
   if (schema.type === 'boolean') return typeof value === 'boolean';
