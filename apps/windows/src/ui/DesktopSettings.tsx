@@ -297,7 +297,9 @@ export function DesktopSettings({controller}:{controller:AppearanceController}) 
     const parts=sections[visible]??[], placed=new Set(parts.flatMap(part=>part.paths));
     const rest=visibleFields.filter(f=>!placed.has(f.path));
     return [...parts.map(part=>({title:part.title,note:part.note,fields:part.paths.flatMap(path=>visibleFields.filter(f=>f.path===path))})),{title:undefined,note:undefined,fields:rest}]
-      .filter(part=>part.fields.length).map((part,i)=><Section key={part.title??i} title={part.title} note={part.note}>{part.fields.map(fieldControl)}</Section>);
+      .filter(part=>part.fields.length).map((part,i)=><Section key={part.title??i} title={part.title} note={part.note}>{part.fields.flatMap(f=>f.path==="homeBriefing.instruction"&&homeFixed?.notice.length
+        ?[fieldControl(f),<Row plain key={f.path+".notice"} label="Instruction not sent" help={<span role="status">{homeFixed.notice.join(" ")}</span>}/>]
+        :[fieldControl(f)])}</Section>);
   }
   const saveBar=<>
     {dirty?<span className="jv-status jv-status--caution"><i className="jv-dot"/>{dirty} unsaved {dirty===1?"change":"changes"}</span>
@@ -352,7 +354,9 @@ export function DesktopSettings({controller}:{controller:AppearanceController}) 
       {visible==="Voice"&&<VoiceServerSettings account={account} draft={voiceDraft} refreshToken={voiceRefresh}/>}
       <fieldset className="jv-setfields settings-fields" disabled={busy}>{fieldLists()}</fieldset>
       {homeFixed?.format.length?<Rules title="Home format rules" note="Fixed. The shape and size of a briefing. Your instruction cannot change them." lines={homeFixed.format}/>:null}
-      {homeFixed?.privacy.length?<Rules title="Home privacy rules" note="Fixed. What a briefing may and may not show. Your instruction cannot change them." lines={homeFixed.privacy}/>:null}
+      {homeFixed?.privacy.length?<Rules title="Home privacy rules" note="Fixed. Your instruction works within these rules." lines={homeFixed.privacy}/>:null}
+      {homeFixed?.checks.length?<Rules title="Home checks" note="Fixed. What the server verifies before an item shows." lines={homeFixed.checks}/>:null}
+      {homeFixed?.instruction.length?<Rules title="Home instruction" note="Fixed. What happens to the text you save." lines={homeFixed.instruction}/>:null}
       {visible==="Voice"&&<VoiceLocalSettings/>}
       {visible==="Instructions"&&<ProfileHistory entries={history.data?.entries??[]} error={history.error??null}
         busy={busy||!!dirty} onRetry={history.refresh} onRestore={entry=>void restoreProfile(entry)}/>}

@@ -33,9 +33,10 @@ test("the Home briefing instruction is its own long field, and clearing it saves
 });
 
 test("the fixed Home rules are shown as sent and are absent when the server sends none",()=>{
-  const rules={format:["Return the briefing as JSON.","Return the briefing as JSON.","  "," ",7],privacy:["Never show a credential."]};
-  assert.deepEqual(homeRules({settings:{},options:{homeBriefingFixed:rules}}),{format:["Return the briefing as JSON.","Return the briefing as JSON."],privacy:["Never show a credential."]});
-  assert.deepEqual(homeRules({settings:{},options:{homeBriefingFixed:{}}}),{format:[],privacy:[]});
+  const rules={format:["Return the briefing as JSON.","Return the briefing as JSON.","  "," ",7],privacy:["Never show a credential."],checks:["Links are rejected."],instruction:["A credential-like instruction is not sent."],notice:["Not sent. Remove that wording and save again."]};
+  assert.deepEqual(homeRules({settings:{},options:{homeBriefingFixed:rules}}),{format:["Return the briefing as JSON.","Return the briefing as JSON."],privacy:["Never show a credential."],checks:["Links are rejected."],instruction:["A credential-like instruction is not sent."],notice:["Not sent. Remove that wording and save again."]});
+  assert.deepEqual(homeRules({settings:{},options:{homeBriefingFixed:{format:["x"],privacy:["y"]}}}),{format:["x"],privacy:["y"],checks:[],instruction:[],notice:[]});
+  assert.deepEqual(homeRules({settings:{},options:{homeBriefingFixed:{}}}),{format:[],privacy:[],checks:[],instruction:[],notice:[]});
   assert.equal(homeRules({settings:{},options:{}}),undefined);
   assert.equal(homeRules({settings:{},options:{homeBriefingFixed:["x"]}}),undefined);
   assert.equal(homeRules({settings:{},options:{homeBriefingFixed:"x"}}),undefined);

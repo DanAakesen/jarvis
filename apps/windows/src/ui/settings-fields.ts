@@ -68,13 +68,14 @@ function strings(value:unknown){
   return Array.isArray(value)?[...new Set(value.filter((x):x is string=>typeof x==="string"&&!!x.trim()))]:[];
 }
 
-/** The fixed Home instructions the server sends beside the owner's own. Shown read-only; every line is kept as sent. */
-export function homeRules(report:SettingsReport):{format:string[];privacy:string[]}|undefined{
+/** The fixed Home rules the server sends beside the owner's own, and the notice when the saved instruction is withheld. Shown read-only; every line is kept as sent. */
+export type HomeRules={format:string[];privacy:string[];checks:string[];instruction:string[];notice:string[]};
+export function homeRules(report:SettingsReport):HomeRules|undefined{
   const rules=getPath(report.options,"homeBriefingFixed");
   if(!rules||typeof rules!=="object"||Array.isArray(rules))return;
   const lines=(value:unknown)=>Array.isArray(value)?value.filter((x):x is string=>typeof x==="string"&&!!x.trim()):[];
-  const {format,privacy}=rules as ObjectTree;
-  return {format:lines(format),privacy:lines(privacy)};
+  const {format,privacy,checks,instruction,notice}=rules as ObjectTree;
+  return {format:lines(format),privacy:lines(privacy),checks:lines(checks),instruction:lines(instruction),notice:lines(notice)};
 }
 
 export function roleModels(report:SettingsReport,role:string){
