@@ -8,7 +8,7 @@ import { createMailModule } from './mail-routes.js';
 import { type Job, type MailStore, type Operation } from './mail-store.js';
 import { dispatch, getDraft, saveDraft } from './mail-drafts.js';
 import { digest, MiB, openMailbox } from './mail-session.js';
-import { buildMime, envelope, gmailMessage, inertHtml, readMessage } from './mail-mime.js';
+import { bodyState, buildMime, envelope, gmailMessage, inertHtml, readMessage } from './mail-mime.js';
 import { changes, matchesView } from './mail-read.js';
 import { selectedDraft, sendSelected, verifySelection } from './mail-selection.js';
 import type { ReplySuggestionPorts } from './mail-reply-suggestion.js';
@@ -231,6 +231,7 @@ describe('owner Mail', () => {
       parts:[{part:'text',reason:'incomplete'},{part:'html',reason:'invalid'}]}});
     expect(none).not.toHaveProperty('html');
     expect(none.attachments).toEqual([]);
+    expect([fromHtml,piece,none].map(bodyState)).toEqual(['ready','unavailable','unavailable']);
   });
   it('uses the profile cursor before reads and resets expired history without accepting another account',async () => {
     const {box,call} = await setup();

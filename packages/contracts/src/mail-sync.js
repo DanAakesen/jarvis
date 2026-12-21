@@ -50,8 +50,21 @@ export const mailSyncPageSchema = mailPageSchema.extend(fresh);
 export const mailSyncDetailSchema = mailDetailSchema.extend({
   source: z.literal('mirror'),
   fetchedAt: stamp,
-  // Messages whose full body is not mirrored yet or cannot be read. Their text is empty, not invented.
+  // pending: the body is not mirrored yet, so text is empty and nothing is invented; it will be retried.
+  // unavailable: the body cannot be read (damaged MIME part, see `contentGap` on the message); it is final for this
+  // Gmail revision and never retried, and the message may still carry verified partial text.
+  // ready: the body is whole, or `contentGap.status` is `alternative`.
   bodyStates: z.array(z.strictObject({ messageId: id, state: z.enum(['ready', 'pending', 'unavailable']) })),
+}).superRefine((detail, ctx) => {
+  const byId = new Map(detail.messages.map(message => [message.messageId, message]));
+  detail.bodyStates.forEach(({ messageId, state }, index) => {
+    const message = byId.get(messageId);
+    const issue = (text) => ctx.addIssue({ code: 'custom', path: ['bodyStates', index, 'state'], message: text });
+    if (!message) return issue('bodyStates must name a message of the thread');
+    const gap = message.contentGap?.status;
+    if (state === 'pending' && (gap || message.text || message.html)) issue('a pending body has no content and no gap');
+    if (state !== 'unavailable' && gap && gap !== 'alternative') issue('a body with a gap that loses content is unavailable');
+  });
 });
 
 export const mailSyncChangesQuerySchema = z.strictObject({ cursor: id, limit: z.coerce.number().int().min(1).max(500).default(200) });

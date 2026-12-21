@@ -26,3 +26,25 @@ test('Mail mirror reads keep the /mail shapes and add freshness without loosenin
       to: [], cc: [], replyTo: [], text: '', attachments: [] }] };
   assert.deepEqual(wire.mailSyncDetailSchema.parse(detail), detail);
 });
+
+test('Mail mirror body states agree with a message content gap and never claim a lost body is whole', () => {
+  const at = '2026-01-01T12:00:00.000Z';
+  const from = { email: 'a@example.org' };
+  const message = (messageId, extra = {}) => ({ threadId: 't1', messageId, revision: 'r1', subject: 'Plans', from, at, labelIds: ['INBOX'],
+    to: [], cc: [], replyTo: [], text: '', attachments: [], ...extra });
+  const gap = (status) => ({ status, parts: [{ part: 'html', reason: 'incomplete' }] });
+  const detail = (messages, states) => ({ thread, source: 'mirror', fetchedAt: at, messages,
+    bodyStates: states.map(([messageId, state]) => ({ messageId, state })) });
+  const ok = detail([message('a', { text: 'Hi', contentGap: gap('alternative') }), message('b', { contentGap: gap('unavailable') }),
+    message('c', { text: 'Part', contentGap: gap('partial') }), message('d')], [['a', 'ready'], ['b', 'unavailable'], ['c', 'unavailable'], ['d', 'pending']]);
+  assert.deepEqual(wire.mailSyncDetailSchema.parse(ok), ok);
+  // Existing strict readers keep rejecting mirror fields, so a client decodes the mirror with the sync schema.
+  assert.equal(wire.mailDetailSchema.safeParse(ok).success, false);
+  assert.equal(wire.mailDetailSchema.safeParse({ thread, messages: ok.messages }).success, true);
+  const lie = (state, extra) => wire.mailSyncDetailSchema.safeParse(detail([message('a', extra)], [['a', state]])).success;
+  assert.equal(lie('ready', { contentGap: gap('unavailable') }), false);
+  assert.equal(lie('ready', { text: 'Part', contentGap: gap('partial') }), false);
+  assert.equal(lie('pending', { text: 'Hi' }), false);
+  assert.equal(lie('pending', { contentGap: gap('alternative') }), false);
+  assert.equal(wire.mailSyncDetailSchema.safeParse(detail([message('a')], [['x', 'ready']])).success, false);
+});
