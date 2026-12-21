@@ -21,6 +21,18 @@ Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for 
 
 Add confirmed decisions here, newest first. When an entry is older than 14 days, keep a dated link to its text in Git history in the relevant [monthly index](#index-of-older-decisions). Preserve existing IDs and anchors; do not duplicate the text.
 
+### 2026-12-21 · Preserve the Live opt-in across infrastructure deployments ([#2681](https://github.com/DanAakesen/jarvis/pull/2681))
+
+Deploy reads both Live deployment names from the running backend and passes them together to Bicep. Removing both keeps Live off. An invalid or incomplete pair fails deployment visibly. Bicep creates no model deployment and Realtime remains the default.
+
+### 2026-12-21 · Keep failed TestFlight deployments out of Now ([#2679](https://github.com/DanAakesen/jarvis/pull/2679))
+
+The shared Now feed filters failed deployments at read time using the exact environment title written by the producer for ios-testflight. It leaves other alerts intact and preserves diagnostic history without deleting or dismissing records.
+
+### 2026-12-21 · Verify each Vault change against its request ([#2682](https://github.com/DanAakesen/jarvis/pull/2682))
+
+Evaluate each proposed note change against the corresponding owner request. A referenced attachment from that same message may supply facts about the named person or item. Only the owner can authorize an action and choose its destination. Report a verifier outage or missing readable evidence separately from a refusal when text alone cannot establish the request.
+
 ### 2026-12-21 · Share Voice context and confirmed answers ([#2678](https://github.com/DanAakesen/jarvis/pull/2678))
 
 Live, Realtime and Chat share proactive and prior-turn context. The host verifies Windows origin and tab identity on the app channel at the first offer. Clients preserve the requested context on failure. Sharing ends with the call. Earlier revocation requires a separate unshare message. The backend stores each confirmed PI answer once in History. A speech request alone cannot establish that Dan heard it.
