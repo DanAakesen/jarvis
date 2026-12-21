@@ -1649,34 +1649,43 @@ public struct PendingDispatchedSubmissionDescriptor: Equatable, Sendable {
     public let text: String
     public let submittedAttachmentIDs: [String]
     public let priorMessageIDs: Set<String>
+    /// The press that posted this request, when it carried an id. Only the server naming that id settles the request.
+    public let press: ChatHeldPress?
 
     public init(
         sessionID: String?,
         text: String,
         submittedAttachmentIDs: [String] = [],
-        priorMessageIDs: Set<String>
+        priorMessageIDs: Set<String>,
+        press: ChatHeldPress? = nil
     ) {
         self.sessionID = sessionID
         self.text = text
         self.submittedAttachmentIDs = submittedAttachmentIDs
         self.priorMessageIDs = priorMessageIDs
+        self.press = press
     }
 }
 
 public enum ChatDispatchedSubmissionReconciliation: Equatable, Sendable {
     /// A running reply is followed and there was no unsent text to protect.
     case reattached
+    /// The server named this very press: the active-turn list names it as the opening Send of a running turn, or a stored
+    /// message of the history carries its id for the same conversation and turn. This is proof of storage and of nothing
+    /// else: the words are in the conversation and must not be sent again, and nothing is said about the reply. The
+    /// receipt's `turnID` is set only when the turn it opened is running and can be followed.
+    case storedHere(ChatSubmissionReceipt)
     /// A reply is running in this session and is followed, while a request whose answer was lost is still unsettled.
-    /// The active-turn list does not say which submission started it, so it can be the reply to that request or a turn
-    /// another device started. It never settles the request as delivered: the text stays recoverable with its owner
-    /// and is never sent again by itself. Nothing stored here claims the words, so this is not `.sameWordsFound`.
+    /// The active-turn list names the press that opened a turn, and this one did not name the lost request's, so it can be
+    /// a turn another device started (even with the same words) or the reply to a request an older server stored without
+    /// an id. It never settles the request as delivered: the text stays recoverable with its owner and is never sent
+    /// again by itself. Nothing stored here claims the words, so this is not `.sameWordsFound`.
     case activeTurnFound
     case deferred
     /// A message with exactly these words, with exactly these files, is stored in this session after the request was
-    /// sent. Neither the stored message nor the history carries the identity of the submission that was sent, so this
-    /// can be the request whose answer was lost, the same words from another device or a deliberate repeat. It never
-    /// settles the request as delivered, with or without a reply: the text stays recoverable with its owner and is never
-    /// sent again by itself.
+    /// sent, and the server named no press for it. It can be the request whose answer was lost (on a server that does not
+    /// echo ids), the same words from another device or a deliberate repeat. It never settles the request as delivered,
+    /// with or without a reply: the text stays recoverable with its owner and is never sent again by itself.
     case sameWordsFound(userMessageID: String)
     case unknown
     case absent
@@ -1699,11 +1708,13 @@ public enum ChatDispatchedSubmissionReconciliation: Equatable, Sendable {
 }
 
 /// Shared async reconciliation seam used by `JarvisChatModel` after an ambiguous post-dispatch transport drop.
-/// Checks active turns first for the exact submission session, then pages session-scoped server history via
-/// `sessionId` + `before` cursor without replacing the unified timeline. Failed active-turn or history reads,
-/// missing positive correlation, or exhausting the page bound before reaching `priorMessageIDs` all yield `.unknown`
-/// so pending recovery stays intact without auto-resubmission. A stored message with the same words is only ever
-/// `.sameWordsFound`: the history carries no identity of the submission, so it never settles the request as delivered.
+/// A request that carried a press id is looked for by that id first: in the active-turn list (the opening Send of a
+/// running turn) and in the session history (the stored message), and only the server naming the id settles it as
+/// `.storedHere`. Otherwise the reply that is running is followed and the request stays with its owner; with nothing
+/// running, the session history is paged via `sessionId` + `before` without replacing the unified timeline. Failed
+/// reads, missing positive correlation, or exhausting the page bound before reaching `priorMessageIDs` all yield
+/// `.unknown` so pending recovery stays intact without auto-resubmission. A stored message with the same words is only
+/// ever `.sameWordsFound`: without the press's id it never settles the request as delivered.
 public enum ChatDispatchedSubmissionReconciler {
     @MainActor
     public static func reconcile(
@@ -1712,24 +1723,40 @@ public enum ChatDispatchedSubmissionReconciler {
         maxPages: Int = 10,
         isSending: @MainActor () -> Bool,
         isSuspended: @MainActor () -> Bool,
+        listActiveTurns: (@MainActor () async -> [ActiveChatTurn]?)? = nil,
         reattachActiveTurn: @MainActor (_ targetSessionID: String?) async -> ChatActiveTurnReattachOutcome,
         fetchSessionHistoryPage: @MainActor (_ sessionID: String, _ before: String?) async -> ChatHistoryPage?
     ) async -> ChatDispatchedSubmissionReconciliation {
         guard !isSuspended() else { return .deferred }
         let targetSessionID = pending?.sessionID ?? fallbackSessionID
+        let press = pending?.press
+        // The server naming the press is the only proof, and the running turn it opened is then exactly the one to follow.
+        if let press, let listActiveTurns {
+            let turns = await listActiveTurns()
+            guard !Task.isCancelled, !isSuspended() else { return .deferred }
+            if let turns, let receipt = press.proof(in: turns) { return .storedHere(receipt) }
+        }
         let outcome = await reattachActiveTurn(targetSessionID)
         guard !Task.isCancelled, !isSuspended() else { return .deferred }
         // Following a reply never proves it answers this request: only an unsent request needs to stay recoverable.
         let followed: ChatDispatchedSubmissionReconciliation = pending == nil ? .reattached : .activeTurnFound
+        let followsReply: Bool
         switch outcome {
         case .attached:
-            return followed
+            followsReply = true
         case .busy:
-            return isSending() ? followed : .deferred
+            guard isSending() else { return .deferred }
+            followsReply = true
         case .lookupFailed:
             return .unknown
         case .noActiveTurn:
-            if isSending() { return followed }
+            followsReply = isSending()
+        }
+        if followsReply {
+            return await provenWhileFollowing(
+                press: press, pending: pending, sessionID: targetSessionID, maxPages: maxPages, followed: followed,
+                isSuspended: isSuspended, fetchSessionHistoryPage: fetchSessionHistoryPage
+            )
         }
         guard let pending, let sessionID = targetSessionID, !sessionID.isEmpty else {
             return .unknown
@@ -1747,6 +1774,7 @@ public enum ChatDispatchedSubmissionReconciler {
                 return .unknown
             }
             guard !Task.isCancelled, !isSuspended() else { return .deferred }
+            if let receipt = press?.proof(in: page) { return .storedHere(receipt) }
             for message in page.messages where accumulatedIDs.insert(message.id).inserted {
                 accumulatedMessages.append(message)
             }
@@ -1771,5 +1799,35 @@ public enum ChatDispatchedSubmissionReconciler {
             }
         }
         return .unknown
+    }
+
+    /// A reply is being followed. When the lost request carried an id, the history is read for that id too, because the
+    /// running reply may be another device's while this press's message is already stored behind it. Reading never
+    /// resends anything, and a history that cannot be read or does not name the press leaves the result as it was.
+    @MainActor
+    private static func provenWhileFollowing(
+        press: ChatHeldPress?,
+        pending: PendingDispatchedSubmissionDescriptor?,
+        sessionID: String?,
+        maxPages: Int,
+        followed: ChatDispatchedSubmissionReconciliation,
+        isSuspended: @MainActor () -> Bool,
+        fetchSessionHistoryPage: @MainActor (_ sessionID: String, _ before: String?) async -> ChatHistoryPage?
+    ) async -> ChatDispatchedSubmissionReconciliation {
+        guard let press, let pending, let sessionID, !sessionID.isEmpty else { return followed }
+        var cursor: String?
+        var seenCursors = Set<String>()
+        for _ in 0..<max(1, maxPages) {
+            guard let page = await fetchSessionHistoryPage(sessionID, cursor) else { return followed }
+            guard !Task.isCancelled, !isSuspended() else { return .deferred }
+            if let receipt = press.proof(in: page) { return .storedHere(receipt) }
+            // Everything older than the request's own predecessors was stored before it was sent.
+            let reachedPast = page.messages.contains { pending.priorMessageIDs.contains($0.id) }
+            guard !reachedPast, let next = page.nextCursor, !next.isEmpty, seenCursors.insert(next).inserted else {
+                return followed
+            }
+            cursor = next
+        }
+        return followed
     }
 }

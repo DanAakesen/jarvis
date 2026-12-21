@@ -1928,6 +1928,128 @@ final class ChatTurnObservationCoordinatorTests: XCTestCase {
         XCTAssertFalse(ChatFollowingEffects(holdsFailedRequest: true).mayReplaceNotice)
     }
 
+    @MainActor
+    func testTheServerNamingThePressSettlesItWithoutSendingAgainAndNeverClaimsAnotherDevicesTurn() async throws {
+        let words = "Yes, book it"
+        let press = ChatHeldPress.begin().posted(.init(kind: .turn, sessionID: "12"))
+        let steering = ChatHeldPress.begin().posted(.init(kind: .steer, sessionID: "12", targetTurnID: "60"))
+        let windows = ChatHeldPress.begin()
+        func row(_ id: String, session: String = "12", role: String = "dan", echo: [String: Any] = [:]) -> [String: Any] {
+            var item: [String: Any] = [
+                "id": id, "sessionId": session, "channel": "chat", "language": "en", "role": role,
+                "text": role == "dan" ? words : "Booked.", "at": "2026-11-22T12:00:00Z", "interrupted": false,
+                "toolCalls": [], "attachments": [],
+            ]
+            item.merge(echo) { $1 }
+            return item
+        }
+        func page(_ rows: [[String: Any]], next: String? = nil) throws -> ChatHistoryPage {
+            var body: [String: Any] = ["messages": rows]
+            body["nextCursor"] = next
+            return try JSONDecoder().decode(ChatHistoryPage.self, from: JSONSerialization.data(withJSONObject: body))
+        }
+        // The server lowercases what the phone mints; an upper-case echo must read the same.
+        func mine(_ id: String) -> [String: Any] {
+            ["submissionId": press.id.rawValue.uppercased(), "submissionKind": "turn", "sourceTurnId": id]
+        }
+        func theirs(_ id: String) -> [String: Any] {
+            ["submissionId": windows.id.rawValue, "submissionKind": "turn", "sourceTurnId": id]
+        }
+        func receipt(_ message: String, turn: String? = nil) -> ChatSubmissionReceipt {
+            ChatSubmissionReceipt(
+                submissionID: press.id, kind: .turn, sessionID: "12", messageID: message, sourceTurnID: message, turnID: turn
+            )
+        }
+
+        var reattaches = 0
+        var historyReads = 0
+        func reconcile(
+            press held: ChatHeldPress? = press,
+            active: [ActiveChatTurn]? = [],
+            outcome: ChatActiveTurnReattachOutcome = .noActiveTurn,
+            history: @escaping (String?) -> ChatHistoryPage?
+        ) async -> ChatDispatchedSubmissionReconciliation {
+            await ChatDispatchedSubmissionReconciler.reconcile(
+                pending: PendingDispatchedSubmissionDescriptor(
+                    sessionID: "12", text: words, submittedAttachmentIDs: [], priorMessageIDs: ["10"], press: held
+                ),
+                fallbackSessionID: "12",
+                isSending: { false },
+                isSuspended: { false },
+                listActiveTurns: { active },
+                reattachActiveTurn: { _ in
+                    reattaches += 1
+                    return outcome
+                },
+                fetchSessionHistoryPage: { _, before in
+                    historyReads += 1
+                    return history(before)
+                }
+            )
+        }
+
+        // The list of running turns names this phone's own opening Send: it is stored, it is the turn to follow, and
+        // neither the discovery by conversation nor the history is needed to say so.
+        let named = ActiveChatTurn(sessionId: "12", messageId: "88", submissionId: press.id)
+        let byList = await reconcile(
+            active: [ActiveChatTurn(sessionId: "12", messageId: "46", submissionId: windows.id), named]
+        ) { _ in nil }
+        XCTAssertEqual(byList, .storedHere(receipt("88", turn: "88")))
+        XCTAssertEqual([reattaches, historyReads], [0, 0])
+
+        // Another device's turn with the same words is followed and settles nothing, even with this phone's request
+        // missing from the history.
+        reattaches = 0
+        let windowsTurn = ActiveChatTurn(sessionId: "12", messageId: "46", submissionId: windows.id)
+        let otherDevice = await reconcile(active: [windowsTurn], outcome: .attached) { _ in
+            try? page([row("10"), row("46", echo: theirs("46"))])
+        }
+        XCTAssertEqual(otherDevice, .activeTurnFound)
+        XCTAssertEqual(reattaches, 1, "Watching the other device's turn comes before anything is proven")
+
+        // A later root is running, and this phone's request is stored behind it on a second page: found by its id
+        // alone, in its own conversation and turn, without a second root being taken for it.
+        let behind = await reconcile(active: [windowsTurn], outcome: .attached) { before in
+            before == nil
+                ? try? page([row("46", echo: theirs("46"))], next: "c1")
+                : try? page([row("44", echo: mine("44")), row("10")])
+        }
+        XCTAssertEqual(behind, .storedHere(receipt("44")))
+
+        // The press's id under another conversation (another account's or another chat's row) proves nothing, and neither
+        // does a stored message that names a different target than the press posted to.
+        let elsewhere = await reconcile(outcome: .attached) { _ in
+            try? page([row("44", session: "99", echo: mine("44")), row("10")])
+        }
+        XCTAssertEqual(elsewhere, .activeTurnFound)
+        let steerOnly = await reconcile(
+            press: steering, active: [ActiveChatTurn(sessionId: "12", messageId: "60", submissionId: steering.id)],
+            outcome: .attached
+        ) { _ in
+            try? page([row("90", echo: ["submissionId": steering.id.rawValue, "submissionKind": "steer", "sourceTurnId": "70"])])
+        }
+        XCTAssertEqual(steerOnly, .activeTurnFound, "The list names an opening Send only, and a later root is another target")
+
+        // With nothing running, the history alone proves it, by id, and still never by words.
+        let stored = await reconcile { _ in try? page([row("44", echo: mine("44")), row("10")]) }
+        XCTAssertEqual(stored, .storedHere(receipt("44")))
+        // The press fell in the gap before it committed: it is on neither list, and nothing is sent again.
+        let precommit = await reconcile { _ in try? page([row("10")]) }
+        XCTAssertEqual(precommit, .absent)
+        // An older server echoes no id: the same words from another device are only the same words.
+        let older = await reconcile { _ in try? page([row("42"), row("10")]) }
+        XCTAssertEqual(older, .sameWordsFound(userMessageID: "42"))
+
+        // A request with no press is never looked up by id, and following a reply for it reads no history.
+        historyReads = 0
+        let noPress = await reconcile(press: nil, outcome: .attached) { _ in try? page([row("44", echo: mine("44"))]) }
+        XCTAssertEqual(noPress, .activeTurnFound)
+        XCTAssertEqual(historyReads, 0)
+        // A list that cannot be read decides nothing: the reply is followed as before.
+        let unreadable = await reconcile(active: nil, outcome: .attached) { _ in nil }
+        XCTAssertEqual(unreadable, .activeTurnFound)
+    }
+
     func testAnAcknowledgedTurnIsFoundAgainByItsOwnIdentityBeforeAnythingIsChosenByConversation() {
         // This phone's own request was acknowledged, so the exact turn is remembered; Windows then started another turn in
         // the same conversation. The remembered turn is looked up first and discovery by conversation is never consulted.

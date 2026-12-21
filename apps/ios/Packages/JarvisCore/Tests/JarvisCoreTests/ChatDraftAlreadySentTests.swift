@@ -689,6 +689,143 @@ final class ChatSubmissionPressTests: XCTestCase {
         XCTAssertEqual(ChatHeldPress.unprovenCopyKey(placement: .keptApart), .submissionUnprovenApart)
     }
 
+    private func storedRow(
+        _ id: String, session: String = "12", role: String = "dan", _ echo: [String: Any] = [:]
+    ) -> [String: Any] {
+        var fields: [String: Any] = [
+            "id": id, "sessionId": session, "channel": "chat", "language": "en", "role": role, "text": "Yes, book it",
+            "at": "2026-11-22T12:00:00Z", "interrupted": false, "toolCalls": [], "attachments": [],
+        ]
+        fields.merge(echo) { $1 }
+        return fields
+    }
+
+    private func storedMessage(_ row: [String: Any]) throws -> ChatHistoryMessage {
+        try JSONDecoder().decode(ChatHistoryMessage.self, from: JSONSerialization.data(withJSONObject: row))
+    }
+
+    private func runningTurn(_ message: String, session: String = "12", submission: String? = nil) throws -> ActiveChatTurn {
+        var fields: [String: Any] = ["sessionId": session, "messageId": message, "language": "en"]
+        fields["submissionId"] = submission
+        return try JSONDecoder().decode(ActiveChatTurn.self, from: JSONSerialization.data(withJSONObject: fields))
+    }
+
+    private func echo(_ press: ChatHeldPress, _ kind: String, source: String, upper: Bool = false) -> [String: Any] {
+        [
+            "submissionId": upper ? press.id.rawValue.uppercased() : press.id.rawValue,
+            "submissionKind": kind, "sourceTurnId": source,
+        ]
+    }
+
+    func testTheHistoryNamesAPressByItsOwnIDAndProvesStorageOnly() throws {
+        let send = ChatHeldPress.begin().posted(.init(kind: .turn, sessionID: "12"))
+        let steer = ChatHeldPress.begin().posted(.init(kind: .steer, sessionID: "12", targetTurnID: "60"))
+        let other = ChatHeldPress.begin()
+
+        // The phone mints a lowercase id and the server may answer in either case.
+        XCTAssertEqual(send.id.rawValue, send.id.rawValue.lowercased())
+        for upper in [false, true] {
+            XCTAssertEqual(
+                send.proof(in: try storedMessage(storedRow("88", echo(send, "turn", source: "88", upper: upper)))),
+                ChatSubmissionReceipt(submissionID: send.id, kind: .turn, sessionID: "12", messageID: "88", sourceTurnID: "88")
+            )
+            XCTAssertEqual(
+                steer.proof(in: try storedMessage(storedRow("90", echo(steer, "steer", source: "60", upper: upper))))?.messageID,
+                "90"
+            )
+        }
+
+        // A lost Steer 202, found after the root finished and Windows began a later root with the same words.
+        let page = try JSONDecoder().decode(
+            ChatHistoryPage.self,
+            from: JSONSerialization.data(withJSONObject: ["messages": [
+                storedRow("60", echo(other, "turn", source: "60")),
+                storedRow("90", echo(steer, "steer", source: "60")),
+                storedRow("95", echo(other, "turn", source: "95")),
+            ]])
+        )
+        XCTAssertEqual(steer.proof(in: page)?.messageID, "90")
+        XCTAssertNil(send.proof(in: page))
+
+        // None of these is proof: another device's press with identical words, no echo at all (an older server), the
+        // id under another conversation (another account), a later root, the other route, a contradicting root,
+        // another author, and an unreadable kind or target.
+        let nothing: [[String: Any]] = [
+            storedRow("89", echo(other, "turn", source: "89")),
+            storedRow("88"),
+            storedRow("88", session: "99", echo(send, "turn", source: "88")),
+            storedRow("91", echo(steer, "steer", source: "70")),
+            storedRow("88", echo(send, "steer", source: "60")),
+            storedRow("90", echo(steer, "turn", source: "90")),
+            storedRow("88", echo(send, "turn", source: "87")),
+            storedRow("88", role: "jarvis", echo(send, "turn", source: "88")),
+            storedRow("88", echo(send, "later", source: "88")),
+            storedRow("88", ["submissionId": send.id.rawValue, "submissionKind": "turn"]),
+            storedRow("88", ["submissionId": "not-an-id", "submissionKind": "turn", "sourceTurnId": "88"]),
+        ]
+        for row in nothing {
+            let message = try storedMessage(row)
+            XCTAssertNil(send.proof(in: message), "\(row)")
+            XCTAssertNil(steer.proof(in: message), "\(row)")
+        }
+        // The same words are never looked at, so a draft with different words still names its own stored message.
+        XCTAssertNotNil(
+            send.proof(in: try storedMessage(storedRow("88", echo(send, "turn", source: "88")).merging(["text": "Edited"]) { $1 }))
+        )
+
+        // A Steer whose answer was lost and was sent again as a Send may be stored on either route.
+        let both = steer.posted(.init(kind: .turn, sessionID: "12"))
+        XCTAssertNotNil(both.proof(in: try storedMessage(storedRow("90", echo(both, "steer", source: "60")))))
+        XCTAssertNotNil(both.proof(in: try storedMessage(storedRow("88", echo(both, "turn", source: "88")))))
+    }
+
+    func testTheRunningTurnsListNamesOnlyTheOpeningSendOfAPress() throws {
+        let send = ChatHeldPress.begin().posted(.init(kind: .turn, sessionID: "12"))
+        let steer = ChatHeldPress.begin().posted(.init(kind: .steer, sessionID: "12", targetTurnID: "60"))
+        let other = ChatHeldPress.begin()
+
+        for echoed in [send.id.rawValue, send.id.rawValue.uppercased()] {
+            let turns = [try runningTurn("46", submission: other.id.rawValue), try runningTurn("88", submission: echoed)]
+            XCTAssertEqual(
+                send.proof(in: turns),
+                ChatSubmissionReceipt(
+                    submissionID: send.id, kind: .turn, sessionID: "12", messageID: "88", sourceTurnID: "88", turnID: "88"
+                )
+            )
+            // It names the press that opened the turn, so it is never evidence of a Steer into it.
+            XCTAssertNil(steer.proof(in: [try runningTurn("60", submission: steer.id.rawValue)]))
+            XCTAssertNotNil(steer.posted(.init(kind: .turn, sessionID: "12")).proof(in: [try runningTurn("88", submission: steer.id.rawValue)]))
+        }
+        // A later root of another device with the same words, no id (an older server), another conversation and an
+        // unreadable id are all only a turn to watch.
+        let watched = [
+            try runningTurn("46", submission: other.id.rawValue), try runningTurn("47"),
+            try runningTurn("88", session: "99", submission: send.id.rawValue),
+            try runningTurn("88", submission: "not-an-id"),
+        ]
+        XCTAssertNil(send.proof(in: watched))
+        XCTAssertEqual(watched.last?.messageId, "88")
+        XCTAssertNil(watched.last?.submissionId)
+        // The id is evidence about a turn and not part of what the turn is.
+        XCTAssertEqual(try runningTurn("88", submission: send.id.rawValue), try runningTurn("88"))
+        XCTAssertEqual(Set([try runningTurn("88", submission: send.id.rawValue), try runningTurn("88")]).count, 1)
+    }
+
+    func testOnlyThisPressSendIsProvenByTheEventOfItsOwnStream() throws {
+        let send = ChatHeldPress.begin().posted(.init(kind: .turn, sessionID: "12"))
+        let steer = ChatHeldPress.begin().posted(.init(kind: .steer, sessionID: "12", targetTurnID: "60"))
+        func event(_ id: String, _ echo: [String: Any] = [:]) throws -> ChatMessage {
+            var fields: [String: Any] = ["id": id, "sessionId": "12", "role": "dan", "text": "Ready", "at": "2026-11-22T12:00:00Z"]
+            fields.merge(echo) { $1 }
+            return try JSONDecoder().decode(ChatMessage.self, from: JSONSerialization.data(withJSONObject: fields))
+        }
+        XCTAssertEqual(send.proof(inUserEvent: try event("88", ["submissionId": send.id.rawValue.uppercased()]))?.turnID, "88")
+        // A followed turn's event carries another press's id or none, and a Steer is proven by its answer or the history.
+        XCTAssertNil(send.proof(inUserEvent: try event("46", ["submissionId": ChatHeldPress.begin().id.rawValue])))
+        XCTAssertNil(send.proof(inUserEvent: try event("46")))
+        XCTAssertNil(steer.proof(inUserEvent: try event("88", ["submissionId": steer.id.rawValue])))
+    }
+
     func testAHeldPressKeepsItsIDOnlyWhileTheComposerIsExactlyAsItLeftIt() {
         var composer = ComposerDraft(text: "Ready")
         let press = ChatHeldPress.begin()
