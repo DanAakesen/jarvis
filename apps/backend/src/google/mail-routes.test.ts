@@ -295,6 +295,29 @@ describe('owner Mail', () => {
     expect(mime).toContain(Buffer.from('Message\nSignature').toString('base64'));
     expect(mime).toContain('multipart/alternative');
   });
+  it('never opens, overwrites or sends a stored draft whose body or attachment cannot be read, and leaves it in Gmail untouched',async () => {
+    const {app,call,raw,draft,send} = await setup();
+    const patch = (payload: object) => app.inject({method:'PATCH',url:'/mail/drafts/correct',
+      headers:{...headers,'idempotency-key':randomUUID(),'if-match':'"' + draft.revision + '"'},payload});
+    const writes = () => call.mock.calls.filter(([path,options]) => options?.method && path !== '/profile');
+    const refused = {error:'incomplete_content',message:'incomplete content',retryable:false};
+    const before = writes().length;
+    // A retained attachment that fails its size check stops a save, so the edit cannot replace the draft with fewer files.
+    raw().payload.parts[1]!.body.size += 3;
+    expect((await app.inject({url:'/mail/drafts/correct',headers})).statusCode).toBe(200);
+    const edited = await patch({subject:'Changed'});
+    expect(edited.statusCode).toBe(422);
+    expect(edited.json()).toEqual(refused);
+    raw().payload.parts[1]!.body.size -= 3;
+    // A body that cannot be read is never returned as an empty or partial draft, and nothing can save or send it.
+    raw().payload.parts[0]!.body.size += 7;
+    for (const result of [await app.inject({url:'/mail/drafts/correct',headers}),await patch({text:'New text'}),await send()]) {
+      expect(result.statusCode).toBe(422);
+      expect(result.json()).toEqual(refused);
+      expect(result.headers['retry-after']).toBeUndefined();
+    }
+    expect(writes()).toHaveLength(before);
+  });
   it('rejects oversize uploads and invalid preconditions before touching Gmail drafts', async () => {
     const {app,call} = await setup();
     const result = await app.inject({method:'POST',url:'/mail/attachments',headers:{...headers,'idempotency-key':randomUUID()},
