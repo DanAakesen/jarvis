@@ -165,7 +165,7 @@ export function folderQuery(q: Pick<MailThreadsQuery, 'folder' | 'labelId' | 'q'
     case 'archive': query.notLabels.push('INBOX', 'DRAFT', 'SENT'); break;
     case 'needs_reply': query.labels.push('INBOX'); query.needsReply = true; break;
     case 'waiting': query.labels.push('SENT'); query.waiting = true; break;
-    case 'drafts': break;
+    case 'drafts': query.labels.push('DRAFT'); break;
   }
   if (!open) for (const hidden of ['TRASH', 'SPAM']) if (!query.labels.includes(hidden) && !query.notLabels.includes(hidden)) query.notLabels.push(hidden);
   return { query, unsupported: parsed.unsupported };

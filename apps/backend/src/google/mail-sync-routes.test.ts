@@ -36,7 +36,7 @@ async function setup(over: Partial<MailSyncModuleOptions> = {}, bound = true) {
   const settle = async () => {
     for (let i = 0; i < 100; i++) {
       await refresh();
-      if (app.mailSync && (await app.mailSync.sync.describe(account)).historyComplete) return;
+      if (mailSyncStateSchema.parse((await app.inject({ url: '/mail/sync/state', headers })).json()).historyComplete) return;
     }
     throw new Error('did not sync');
   };
@@ -199,13 +199,43 @@ describe('Mail mirror routes', () => {
     expect(unknown.json()).toEqual(known.json());
   });
 
-  it('exposes the same mirror to in-process consumers through app.mailSync', async () => {
-    const { app, gmail, settle, store } = await setup();
+  it('exposes the same mirror to in-process consumers through the pinned app.mailSync port, with zero Gmail calls', async () => {
+    const { app, gmail, settle } = await setup();
     gmail.fill(3);
+    gmail.send('d1', { text: 'half-written invoice', labels: ['DRAFT'] });
     await settle();
-    expect(app.mailSync!.store).toBe(store);
-    expect((await app.mailSync!.store.threads(account, { labels: [], notLabels: [], terms: [], limit: 10 })).items).toHaveLength(3);
-    expect(await app.mailSync!.accounts.ownsAccount(owner, account)).toBe(true);
+    gmail.reset();
+    const port = app.mailSync!;
+    const state = mailSyncStateSchema.parse(await port.state());
+    expect(state).toMatchObject({ accountId: account, recentReady: true, historyComplete: true });
+    const page = mailSyncPageSchema.parse(await port.threads(account, { folder: 'inbox', limit: 10 } as never));
+    expect(page).toMatchObject({ source: 'mirror', complete: true, stale: false, unsupported: [] });
+    expect(page.items).toHaveLength(3);
+    const route = mailSyncPageSchema.parse((await app.inject({ url: '/mail/sync/threads?folder=inbox&limit=10', headers })).json());
+    expect(page).toEqual(route);
+    const detail = mailSyncDetailSchema.parse(await port.thread(account, page.items[0]!.threadId));
+    expect(detail.bodyStates.every(s => s.state === 'ready')).toBe(true);
+    // A search never claims exhaustive free text, and drafts are searched like any other folder instead of being listed whole.
+    expect(mailSyncPageSchema.parse(await port.threads(account, { folder: 'inbox', q: 'hello', limit: 10 } as never)).complete).toBe(false);
+    const drafts = mailSyncPageSchema.parse(await port.threads(account, { folder: 'drafts', q: 'subject:d1', limit: 10 } as never));
+    expect(drafts.items.map(t => t.threadId)).toEqual(['d1']);
+    expect(mailSyncPageSchema.parse(await port.threads(account, { folder: 'drafts', q: 'subject:nothing', limit: 10 } as never)).items).toEqual([]);
+    expect(gmail.count()).toBe(0);
+  });
+
+  it('rejects port reads for an account the owner does not hold, a thread the mirror lacks and a cancelled caller', async () => {
+    const { app, gmail, settle } = await setup();
+    gmail.fill(2);
+    await settle();
+    const port = app.mailSync!;
+    const other = digest('mail', owner, 'other@example.org');
+    await expect(port.threads(other, { folder: 'inbox', limit: 10 } as never)).rejects.toMatchObject({ reason: 'account_changed' });
+    await expect(port.thread(other, 't0000')).rejects.toMatchObject({ reason: 'account_changed' });
+    await expect(port.thread(account, 'nope')).rejects.toMatchObject({ code: 404 });
+    await expect(port.threads(account, { folder: 'inbox', limit: 99_999 } as never)).rejects.toMatchObject({ reason: 'invalid_request' });
+    await expect(port.state(AbortSignal.abort())).rejects.toBeDefined();
+    const unbound = await setup({}, false);
+    await expect(unbound.app.mailSync!.state()).rejects.toMatchObject({ reason: 'not_synced' });
   });
 
   it('serves a thread with a damaged body: the readable messages stay, bodyStates agree with contentGap and the mirror says why', async () => {
