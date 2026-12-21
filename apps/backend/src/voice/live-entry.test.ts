@@ -1270,6 +1270,47 @@ describe('Live entry: the broker\'s grant on every envelope and one closer per o
     expect(harness.logs.some(line => line.includes(call.sessionId))).toBe(false);
   });
 
+  it('a closer that is still retrying holds nothing for the next sockets: ones that close before any offer mint nothing, and the next offer is answered at once', async () => {
+    const harness = await startHarness();
+    const first = harness.device();
+    const call = await enter(harness, first);
+    harness.service.dropSideband(call.sessionId);
+    await first.waitFor(() => first.of('jarvis.live.state').some(frame => frame.state === 'degraded'), 'the degraded state');
+    harness.service.failNextAttach(503);
+    first.end();
+    await closed(first);
+    await until(() => harness.logs.some(line => line.includes('"msg":"voice.live_entry.orphan_attempt"') && line.includes('"why":"attach_rejected"')), 'the first refused attempt');
+    // The manual clock does not move: the closer waits on its retry delay for the whole rest of the test.
+    expect(outcomes(harness)).toBe(0);
+
+    // The phone's next sockets: each is told the entry at once and goes away before it ever offered.
+    for (let socket = 1; socket <= 3; socket += 1) {
+      const idle = harness.device();
+      await idle.waitFor(() => idle.state() === 'entry', 'the entry frame');
+      idle.close();
+      await until(() => harness.logged('voice.live_entry.ended') === 1 + socket, 'the idle socket to end');
+    }
+    const idleEnds = harness.logs.filter(line => line.includes('"msg":"voice.live_entry.ended"') && line.includes('"reason":"socket"') && line.includes('"session":false'));
+    expect(idleEnds).toHaveLength(3);
+    expect(harness.service.creates).toHaveLength(1);
+    expect(harness.store.created).toHaveLength(1);
+    expect(harness.binds).toHaveLength(1);
+
+    // The next real offer does not wait for the old closer: a new session, and the old closer has still not given an outcome.
+    const second = harness.device();
+    const next = await enter(harness, second, 2);
+    expect(next.sessionId).not.toBe(call.sessionId);
+    expect(harness.service.creates).toHaveLength(2);
+    expect(outcomes(harness)).toBe(0);
+
+    // The old closer still finishes on its own schedule, and only Foundry's confirmation says closed.
+    await advanceUntil(harness, 250, () => harness.closes(call.sessionId) === 1, 'the retry after the first reattach delay');
+    harness.service.closeSession(call.sessionId, 'close_requested', { seconds: 15 });
+    await until(() => harness.logged('voice.live_entry.orphan_closed') === 1, 'the close to be confirmed');
+    expect(harness.logged('voice.live_entry.orphan_unconfirmed')).toBe(0);
+    expect(harness.closes(next.sessionId)).toBe(0);
+  });
+
   it('a device lost while the sideband is down still gets its Foundry session closed: one orphan, one confirmed closer, and the conversation kept for its return', async () => {
     const harness = await startHarness();
     const device = harness.device();
