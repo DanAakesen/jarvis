@@ -33,20 +33,42 @@ import { serializeAskJarvis } from './tool-policy.js';
  *  W2 A sideband attached late or again gets no replay of earlier events. A re-sent tool call is deduplicated by the adapter.
  *  W3 Whether the device's own data channel (`oai-events`) can carry commands that act as authority is unknown, so the device
  *     never sends on it and `fromClient` is a closed allowlist of `jarvis.live.*` controls.
- *  W4 Video is documented only by the Dec 18 announcement (gpt-live-1.2, WebRTC only), not by Learn: not its resolution, rate,
- *     events, billing start or use with delegation. It is taken as decided by the SDP offer at creation, so adding a share
- *     mid-call is a new session, never a renegotiation. Dan's own sharing here is a Jarvis grant, not a Foundry feature.
- *     The offer carries that consent: `LiveOffer.share` names the ONE source Dan is sharing on this offer (the host sets it from its
- *     own validated frame, never from a grant the device names). A video section with no declaration, on a grant that allows no
- *     source, is denied `video_not_permitted`; a declaration with no video section shares nothing. The declaration belongs to the
- *     epoch, so a reconnect that omits it carries no share and a connect still in flight never changes the epoch it replaces. Sharing
- *     begins at `ready` when the answer has an active video section, ends with `jarvis.live.share {state:'stopped'}` (the same epoch
- *     may resume it), with `revokeShare` (the declaration is withdrawn: only a new offer that declares it again can share) or with
- *     the epoch, and is told to the host as the `share` lifecycle event and in `snapshot().sharing`, the one record of what is being
- *     shared. Ending it here is the host's record only: the provider's view of the track ends only when the device stops the track
- *     or the call ends, which `revokeShare` enforces (it asks the device to drop the share, then ends the call after `shareAckMs`).
- *     The entry host does not call `revokeShare` and supplies no `shareDependents`. The backend never receives a frame: that the
- *     model perceives the track at all, and what it does on a cue, is the provider's and cannot be observed here.
+ *  W4 Video is documented by the Dec 18 announcement (gpt-live-1.2, WebRTC only) and by OpenAI's GPT-Live WebRTC guide, not by
+ *     Foundry's Learn pages (audio only): not its resolution, rate, events, billing start or use with delegation, and not that
+ *     Foundry accepts an unused send-only video section or a track swapped on its sender. OpenAI documents exactly that path: a
+ *     send-only video transceiver added BEFORE the offer opens no camera, and the device later attaches a track with
+ *     `sender.replaceTrack` (`replaceTrack(null)` stops it) on the same sender, so camera and screen need no new offer, while a call
+ *     whose offer had no video section can only gain one in a new session. So video is decided by the SDP offer at creation: a call
+ *     that neither carried nor reserved a video section never gains one (that is a new call Dan starts himself, never a hidden
+ *     restart or a renegotiation). Dan's own sharing here is a Jarvis grant, not a Foundry feature.
+ *     The offer carries his consent in one of two ways, both read from the host's own validated frame and never from a grant the
+ *     device names. `LiveOffer.share` names the ONE source Dan is sharing on this offer, live from `ready`. `LiveOffer.reserveVideo`
+ *     reserves the video section with nothing shared: each source then starts only when Dan's device sends
+ *     `jarvis.live.share {state:'started'}` for it. A video section with neither, on a grant that allows no source, is denied
+ *     `video_not_permitted`; a declaration or reservation with no video section shares nothing (`started` is then
+ *     `video_not_negotiated`, and `ready.video` said so). They belong to the epoch, so a reconnect that omits them carries no share
+ *     and no reservation, and a connect still in flight never changes the epoch it replaces. One sender carries one source: a start
+ *     of the other source is a switch, which records the first as stopped and the second as started (never two at once). Sharing
+ *     ends with `jarvis.live.share {state:'stopped'}` (the same epoch may start it again), with `revokeShare` (the consent for that
+ *     source is withdrawn: only a new offer that gives it again can share it) or with the epoch, and is told to the host as the
+ *     `share` lifecycle event and in `snapshot().sharing`, the one record of what is being shared. Ending it here is the host's
+ *     record only: it stops no work (nothing depends on a share unless `shareDependents` says so), it touches no Windows tab grant,
+ *     and the provider's view of the track ends only when the device stops the track or the call ends, which `revokeShare` enforces
+ *     (it asks the device to drop the share, then ends the call after `shareAckMs`). The server cannot see or cut RTP, so "no
+ *     capture before Dan chooses" is the device's rule: it announces `started` before it attaches a track. The entry host does not
+ *     call `revokeShare` and supplies no `shareDependents`. The backend never receives a frame: that the model perceives the track
+ *     at all, and what it does on a cue, is the provider's and cannot be observed here.
+ *  W4a Frames the model already received stay in its conversation after a Stop or a switch (OpenAI documents this for
+ *     `replaceTrack(null)`), so what the model last saw is not what is shared now. Two records say which is current, and neither
+ *     is an instruction. (1) For a host and a device: each applied change is one `share` lifecycle event, in order and with no
+ *     sequence number, and `snapshot().sharing` already shows it when the event fires (a switch is `stopped` of the old source,
+ *     then `started` of the new, and no event or snapshot ever shows two). An observation or a watch binds to `{source, epoch}`
+ *     and ends on the `stopped` or `revoked` of its source, on a newer epoch's `ready`, or on `ended`; a reconnect is a new
+ *     session with no memory of the old frames (W7), so nothing old can be answered into it. (2) For the model, only when the
+ *     host sets `shareContext`: one quiet `appendContext` record per applied change, written after both halves of a switch,
+ *     `{"jarvis_live_share":{"sharing":"screen"|null,"ended":"camera"}}` (`ended` only when a source ended; `sharing` null when
+ *     nothing is shared), and for a declared share at `ready` `{"jarvis_live_share":{"sharing":"camera"}}`. Best effort: a refusal
+ *     is the `context` event and never ends the call. It is off by default, and no host turns it on until Dan approves that text.
  *  W5 There is no way to cut model speech from the server. A spoken stop is the device silencing its own playback.
  *  W6 How fast `session.close` ends media and the provider session is unknown, so `revoke` is immediate on the server side and bounded
  *     only by what Foundry does after it.
@@ -163,6 +185,8 @@ export interface LiveOffer {
   readonly sdp: string;
   /** The one source Dan is sharing on this offer (W4). Consent is per offer: leave it out and a video section needs a source the grant allows. */
   readonly share?: LiveShareSource;
+  /** The offer's video section is Dan's to use later: nothing is shared until a source is started on the live call (W4). It carries no consent for capture by itself. */
+  readonly reserveVideo?: boolean;
 }
 
 export interface LiveSessionPort {
@@ -461,7 +485,7 @@ export interface LiveTransportSnapshot {
   readonly epoch?: number;
   readonly phase?: 'connecting' | 'live' | 'degraded' | 'ended';
   readonly video: boolean;
-  /** The sources Dan is sharing now: what the current epoch's offer declared and its answer negotiated, less what he stopped or the server revoked. Empty once the epoch ends. */
+  /** The source Dan is sharing now (at most one: the video has one sender): what the current epoch's offer declared, or his device started on a reserved video, less what he stopped, switched from or the server revoked. Empty once the epoch ends. */
   readonly sharing: readonly LiveShareSource[];
   readonly outbox: number;
   readonly ledger: readonly LiveLedgerEntry[];
@@ -538,6 +562,11 @@ export interface LiveTransportOptions extends Pick<LiveDelegationAdapterOptions,
   readonly resolveOwnerWords: (call: LiveGrantedToolCall, signal: AbortSignal) => Promise<LiveOwnerWordsResult> | LiveOwnerWordsResult;
   /** Delegations whose work depends on a shared source and ends with it. The host knows this; the transport does not guess. */
   readonly shareDependents?: (source: LiveShareSource) => readonly string[];
+  /**
+   * Off unless the host turns it on (W4a): each change of what Dan's device sends is also written to the live model as one quiet,
+   * factual record (`appendContext`), so frames it already holds are not mistaken for the current source. It is no instruction.
+   */
+  readonly shareContext?: boolean;
   /** Default PROPOSED_RETAIN_ON. An empty set stops all work whenever a session ends. */
   readonly retainOn?: ReadonlySet<LiveEndReason>;
   readonly onRetained?: (result: LiveRetainedResult) => void;
@@ -674,7 +703,12 @@ interface Epoch {
   video: boolean;
   /** What this epoch's offer declared Dan was sharing, while the declaration stands (W4). */
   declared: LiveShareSource | undefined;
+  /** The sources the offer's reserved video may start, while that consent stands (W4). */
+  readonly reserved: Set<LiveShareSource>;
+  /** At most one source: the video has one sender. */
   readonly sharing: Set<LiveShareSource>;
+  /** How many share records this epoch wrote to the model (`shareContext`); the count makes each event id its own. */
+  shareNotes: number;
   stopReason: 'stopped' | 'share_ended' | undefined;
   closeTimer: (() => void) | undefined;
 }
@@ -750,7 +784,7 @@ export function createLiveTransport(options: LiveTransportOptions): LiveTranspor
   // The host's own lookups (W14) by call id: a namespace of its own, apart from the ledger of the provider's calls.
   const lookups = new Map<string, HostLookupState>();
   const lookupOf = new WeakMap<VoiceToolRun, HostLookupState>();
-  let connecting: { readonly sdp: string; readonly share: LiveShareSource | undefined; readonly promise: Promise<LiveConnectResult> } | undefined;
+  let connecting: { readonly sdp: string; readonly share: LiveShareSource | undefined; readonly reserveVideo: boolean; readonly promise: Promise<LiveConnectResult> } | undefined;
   let current: Epoch | undefined;
   let epochCount = 0;
   let failures = 0;
@@ -1123,7 +1157,7 @@ export function createLiveTransport(options: LiveTransportOptions): LiveTranspor
     options.onLifecycle?.({ kind: 'ended', epoch: epoch.n, reason, reconnectable, closeSent, unfinishedCallIds: unfinished, retainedCallIds: retainedIds });
   }
 
-  const openEpoch = (declared: LiveShareSource | undefined): Epoch => {
+  const openEpoch = (declared: LiveShareSource | undefined, reserved: boolean): Epoch => {
     epochCount += 1;
     const n = epochCount;
     const tracked: VoiceToolExecutor = {
@@ -1189,7 +1223,9 @@ export function createLiveTransport(options: LiveTransportOptions): LiveTranspor
       contextPending: new Map(),
       video: false,
       declared,
+      reserved: new Set(reserved ? ['camera', 'screen'] : []),
       sharing: new Set(),
+      shareNotes: 0,
       stopReason: undefined,
       closeTimer: undefined,
     };
@@ -1325,8 +1361,26 @@ export function createLiveTransport(options: LiveTransportOptions): LiveTranspor
   const shareEvent = (epoch: Epoch, source: LiveShareSource, state: 'started' | 'stopped' | 'revoked') =>
     options.onLifecycle?.({ kind: 'share', epoch: epoch.n, source, state });
 
-  // A source may be shared by what this offer declared, or (as before) by a source the grant itself allows. Nothing else is Dan's consent.
-  const mayShare = (epoch: Epoch, source: LiveShareSource) => allowedVideo.has(source) || epoch.declared === source;
+  // W4a: one quiet, factual record per applied change of what the device sends. Facts only, no instruction, and best effort: an
+  // `unavailable` or refused write leaves the call as it was. It is written after the whole change, so a switch is one record.
+  const noteShare = (epoch: Epoch, sharing: LiveShareSource | null, ended?: LiveShareSource) => {
+    if (options.shareContext !== true || current !== epoch) return;
+    epoch.shareNotes += 1;
+    append('quiet', JSON.stringify({ jarvis_live_share: { sharing, ...(ended ? { ended } : {}) } }), `share-${epoch.n}-${epoch.shareNotes}`);
+  };
+
+  // A source may be shared by what this offer declared or reserved, or (as before) by a source the grant itself allows. Nothing else is Dan's consent.
+  const mayShare = (epoch: Epoch, source: LiveShareSource) => allowedVideo.has(source) || epoch.declared === source || epoch.reserved.has(source);
+
+  // One end of a share: the device's own stop, or the first half of a switch. It releases what waited on the device's answer to a revoke
+  // and stops only what is registered as depending on this source.
+  const releaseShare = (epoch: Epoch, source: LiveShareSource): readonly LiveLedgerEntry[] => {
+    const acks = shareAcks.get(epoch);
+    acks?.get(source)?.();
+    acks?.delete(source);
+    if (epoch.sharing.delete(source)) shareEvent(epoch, source, 'stopped');
+    return entriesOf(epoch, stopWork(epoch, 'share_ended', options.shareDependents?.(source) ?? []));
+  };
 
   const applyShare = (epoch: Epoch, frame: Readonly<Record<string, unknown>>): LiveControlResult => {
     const source = frame.source;
@@ -1334,23 +1388,25 @@ export function createLiveTransport(options: LiveTransportOptions): LiveTranspor
     if (frame.state === 'started') {
       const reason = !mayShare(epoch, source) ? 'video_not_permitted' : !epoch.video ? 'video_not_negotiated' : undefined;
       if (!reason) {
-        // Resuming in the same epoch is allowed; a repeat of a share already running changes nothing.
+        // The video has one sender: the other source is replaced on it, so the first is stopped before the second starts, never both.
+        // A repeat of the share already running changes nothing, and resuming in the same epoch is allowed.
+        const other = [...epoch.sharing].find(held => held !== source);
+        const replaced = other ? releaseShare(epoch, other) : [];
         if (!epoch.sharing.has(source)) {
           epoch.sharing.add(source);
           shareEvent(epoch, source, 'started');
+          noteShare(epoch, source, other);
         }
-        return { status: 'applied', stoppedCallIds: [] };
+        return { status: 'applied', stoppedCallIds: replaced.map(entry => entry.callId), ...(replaced.length > 0 ? { receipt: workReceipt(replaced) } : {}) };
       }
       // The device is told to drop it. A refused share is never silently kept.
       toClient(epoch.n, { type: 'jarvis.live.share.revoke', source, reason });
       return rejected(reason);
     }
     mark('share.stopped', epoch);
-    const acks = shareAcks.get(epoch);
-    acks?.get(source)?.();
-    acks?.delete(source);
-    if (epoch.sharing.delete(source)) shareEvent(epoch, source, 'stopped');
-    const stopped = entriesOf(epoch, stopWork(epoch, 'share_ended', options.shareDependents?.(source) ?? []));
+    const wasSharing = epoch.sharing.has(source);
+    const stopped = releaseShare(epoch, source);
+    if (wasSharing) noteShare(epoch, null, source);
     return { status: 'applied', stoppedCallIds: stopped.map(entry => entry.callId), ...(stopped.length > 0 ? { receipt: workReceipt(stopped) } : {}) };
   };
 
@@ -1358,10 +1414,10 @@ export function createLiveTransport(options: LiveTransportOptions): LiveTranspor
     if (revoked) return { status: 'denied', reason: 'revoked' };
     const inspected = inspectOffer(offer.sdp);
     if (!inspected.ok) return { status: 'denied', reason: 'invalid_offer' };
-    if (inspected.video && offer.share === undefined && allowedVideo.size === 0) return { status: 'denied', reason: 'video_not_permitted' };
+    if (inspected.video && offer.share === undefined && offer.reserveVideo !== true && allowedVideo.size === 0) return { status: 'denied', reason: 'video_not_permitted' };
     if (failures >= bounds.maxLiveFailures) return { status: 'fallback', reason: 'live_unavailable' };
     if (current && current.phase !== 'ended') end(current, 'replaced');
-    const epoch = openEpoch(inspected.video ? offer.share : undefined);
+    const epoch = openEpoch(inspected.video ? offer.share : undefined, offer.reserveVideo === true);
     current = epoch;
     mark('connect.received', epoch);
 
@@ -1429,6 +1485,7 @@ export function createLiveTransport(options: LiveTransportOptions): LiveTranspor
     if (epoch.video && epoch.declared && !hasEnded(epoch)) {
       epoch.sharing.add(epoch.declared);
       shareEvent(epoch, epoch.declared, 'started');
+      noteShare(epoch, epoch.declared);
     }
     return {
       status: 'ready',
@@ -1468,12 +1525,12 @@ export function createLiveTransport(options: LiveTransportOptions): LiveTranspor
   return {
     connect(offer) {
       // The same offer while its connect is still in flight is the device retrying: one Foundry session, one answer.
-      if (connecting?.sdp === offer.sdp && connecting.share === offer.share) return connecting.promise;
+      if (connecting?.sdp === offer.sdp && connecting.share === offer.share && connecting.reserveVideo === (offer.reserveVideo === true)) return connecting.promise;
       const promise = connectOnce(offer);
       const clear = () => {
         if (connecting?.promise === promise) connecting = undefined;
       };
-      connecting = { sdp: offer.sdp, share: offer.share, promise };
+      connecting = { sdp: offer.sdp, share: offer.share, reserveVideo: offer.reserveVideo === true, promise };
       promise.then(clear, clear);
       return promise;
     },
@@ -1509,9 +1566,13 @@ export function createLiveTransport(options: LiveTransportOptions): LiveTranspor
     revokeShare(source, reason = 'revoked') {
       allowedVideo.delete(source);
       const epoch = current;
-      // The consent the offer gave is withdrawn with the share: only a new offer that declares it again can share it.
+      // The consent the offer gave is withdrawn with the share: only a new offer that gives it again can share it.
       if (epoch?.declared === source) epoch.declared = undefined;
-      if (epoch?.sharing.delete(source)) shareEvent(epoch, source, 'revoked');
+      epoch?.reserved.delete(source);
+      if (epoch?.sharing.delete(source)) {
+        shareEvent(epoch, source, 'revoked');
+        noteShare(epoch, null, source);
+      }
       const dependents = options.shareDependents?.(source) ?? [];
       for (const [key, kept] of retained) {
         if (dependents.includes(kept.entry.delegationId)) stopRetained(key, 'share_ended');

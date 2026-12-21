@@ -51,6 +51,8 @@ const completed = (delegationId: string) => ({ type: 'response.event', delegatio
 const sdp = (...kinds: string[]) => `${['v=0', 'o=- 1 1 IN IP4 127.0.0.1', 's=-', 't=0 0', ...kinds.map(kind => (kind === 'application' ? 'm=application 9 UDP/DTLS/SCTP webrtc-datachannel' : `m=${kind} 9 UDP/TLS/RTP/SAVPF 111`))].join('\r\n')}\r\n`;
 const AUDIO = sdp('audio', 'application');
 const AUDIO_VIDEO = sdp('audio', 'video', 'application');
+// What a reserved video section looks like in the offer: an active, send-only video m-line with no track behind it, so nothing is captured.
+const AUDIO_IDLE_VIDEO = AUDIO_VIDEO.replace(/^m=video .*$/mu, line => `${line}\r\na=mid:1\r\na=sendonly`);
 
 function fakeClock() {
   let now = 0;
@@ -169,6 +171,8 @@ interface RigOptions {
   readonly cancelFails?: boolean;
   /** False: the executor refuses before it dispatches anything, as a refusal of `ask_jarvis` does. */
   readonly dispatches?: boolean;
+  /** The host turns on the quiet record of what the device shares (W4a). Absent: off, as every host is until Dan approves its text. */
+  readonly shareContext?: boolean;
 }
 
 /** What a held tool finishes with when a test says so: its output (and whether it is the whole answer as a visual), or no output at all. */
@@ -218,6 +222,8 @@ function rig(options: RigOptions = {}) {
       });
     },
   };
+  const shareSeen: Array<{ epoch: number; change: string; sharing: LiveShareSource[] }> = [];
+  const view: { snapshot?: () => { readonly sharing: readonly LiveShareSource[] } } = {};
   const transport = createLiveTransport({
     grant,
     session: foundry.session,
@@ -248,15 +254,21 @@ function rig(options: RigOptions = {}) {
       if (options.cancelFails) throw new Error('cancel failed');
     },
     shareDependents: source => options.dependents?.[source] ?? [],
+    ...(options.shareContext ? { shareContext: true } : {}),
     ...(options.retainOn ? { retainOn: options.retainOn } : {}),
     ...(options.continuation ? { continuation: options.continuation } : {}),
     onRetained: result => kept.push(result),
     observe: mark => marks.push(mark),
-    onLifecycle: event => lifecycle.push(event),
+    onLifecycle: event => {
+      lifecycle.push(event);
+      // What a consumer of the share events sees at the instant of each one: the event beside what the snapshot says is shared then.
+      if (event.kind === 'share') shareSeen.push({ epoch: event.epoch, change: `${event.source}:${event.state}`, sharing: [...(view.snapshot?.().sharing ?? [])] });
+    },
     onOrphan: id => orphans.push(id),
     onError: (_error, where) => { errors.push(where); },
     ...(options.closeOrphan ? { closeOrphan: options.closeOrphan, onOrphanSettled: (sessionId: string, outcome: LiveOrphanOutcome) => { settledOrphans.push({ sessionId, outcome }); } } : {}),
   });
+  view.snapshot = () => transport.snapshot();
 
   const live = () => [...foundry.links].reverse().find(link => link.attached && !link.closed)!;
   const finish = (callId: string, late?: Late) => { held.get(callId)?.(late); };
@@ -275,7 +287,7 @@ function rig(options: RigOptions = {}) {
   const deviceOf = (type: string) => toDevice.filter(frame => frame.type === type);
   const ended = () => lifecycle.find(event => event.kind === 'ended');
 
-  return { clock, foundry, transport, toDevice, marks, lifecycle, orphans, settledOrphans, errors, stopped, executed, requests, kept, granted, live, finish, fail, feed, watch, control, stop, ready, markNames, deviceOf, ended };
+  return { clock, foundry, transport, toDevice, marks, lifecycle, shareSeen, orphans, settledOrphans, errors, stopped, executed, requests, kept, granted, live, finish, fail, feed, watch, control, stop, ready, markNames, deviceOf, ended };
 }
 
 const origins = ['iphone', 'windows'] as const;
@@ -440,6 +452,213 @@ describe('Foundry Live WebRTC transport broker (offline)', () => {
     const declined = rig({ answerVideo: false });
     expect(await declined.transport.connect({ sdp: AUDIO_VIDEO, share: 'screen' })).toMatchObject({ status: 'ready', video: false });
     expect(declined.transport.snapshot().sharing).toEqual([]);
+  });
+
+  it('keeps a reserved video section with nothing shared and switches its one sender between camera and screen with no new offer, stopping only what depends on the source it leaves', async () => {
+    const r = rig({ dependents: { camera: ['d_motion'] } });
+    const sharing = () => r.transport.snapshot().sharing;
+    const shareEvents = () => r.lifecycle.flatMap(event => (event.kind === 'share' ? [`${event.source}:${event.state}`] : []));
+    const share = (source: 'camera' | 'screen', state: 'started' | 'stopped') => r.control({ type: 'jarvis.live.share', source, state });
+
+    // Reserved and negotiated: video is there, nothing is shared and nothing is recorded as shared until the device says so.
+    expect(await r.transport.connect({ sdp: AUDIO_VIDEO, reserveVideo: true })).toMatchObject({ status: 'ready', video: true });
+    expect(sharing()).toEqual([]);
+    expect(shareEvents()).toEqual([]);
+    r.watch('d_motion', 'c_motion');
+    r.watch('d_other', 'c_other', VOICE_TOOL_NAVIGATE_JARVIS_UI);
+    await settle();
+
+    expect(share('camera', 'started')).toEqual({ status: 'applied', stoppedCallIds: [] });
+    expect(sharing()).toEqual(['camera']);
+    // Screen on the same sender: the camera is stopped first and the work that depended on it ends, never two sources at once.
+    expect(share('screen', 'started')).toEqual({ status: 'applied', stoppedCallIds: ['c_motion'], receipt: workReceipt('c_motion', 'd_motion') });
+    expect(sharing()).toEqual(['screen']);
+    expect(share('camera', 'started')).toEqual({ status: 'applied', stoppedCallIds: [] });
+    expect(sharing()).toEqual(['camera']);
+    // A repeated start changes nothing; Stop sharing clears it, and a second stop is a no-op.
+    expect(share('camera', 'started')).toEqual({ status: 'applied', stoppedCallIds: [] });
+    expect(share('camera', 'stopped')).toEqual({ status: 'applied', stoppedCallIds: [] });
+    expect(share('camera', 'stopped')).toEqual({ status: 'applied', stoppedCallIds: [] });
+    expect(sharing()).toEqual([]);
+    expect(shareEvents()).toEqual(['camera:started', 'camera:stopped', 'screen:started', 'screen:stopped', 'camera:started', 'camera:stopped']);
+
+    // One call throughout: no new Foundry session, the same epoch, the other work running, and no revoke sent to the device.
+    expect(r.foundry.creates).toHaveLength(1);
+    expect(r.transport.snapshot()).toMatchObject({ phase: 'live', epoch: 1 });
+    expect(r.transport.snapshot().ledger).toMatchObject([{ callId: 'c_motion', outcome: 'share_ended' }, { callId: 'c_other', outcome: 'running' }]);
+    expect(r.deviceOf('jarvis.live.share.revoke')).toEqual([]);
+    expect(r.stopped).toEqual(['c_motion:ask_jarvis']);
+    r.transport.close();
+    expect(sharing()).toEqual([]);
+  });
+
+  it('records a reservation only for what the offer reserved: a video offer with neither is still refused, a withdrawn source cannot be started, and an answer without video gains none', async () => {
+    const r = rig();
+    expect(await r.transport.connect({ sdp: AUDIO_VIDEO })).toEqual({ status: 'denied', reason: 'video_not_permitted' });
+
+    // Declared screen plus a reservation: the screen is live from ready, and revoking one source withdraws only that source.
+    expect(await r.transport.connect({ sdp: AUDIO_VIDEO, share: 'screen', reserveVideo: true })).toMatchObject({ status: 'ready', video: true });
+    expect(r.transport.snapshot().sharing).toEqual(['screen']);
+    r.transport.revokeShare('camera', 'dan_stopped_sharing');
+    expect(r.control({ type: 'jarvis.live.share', source: 'camera', state: 'started' })).toEqual({ status: 'rejected', reason: 'video_not_permitted' });
+    expect(r.control({ type: 'jarvis.live.share', source: 'screen', state: 'started' })).toMatchObject({ status: 'applied' });
+
+    // A new offer starts from what it says: the reservation of the last one is not carried over.
+    expect(await r.transport.connect({ sdp: AUDIO_VIDEO, share: 'screen' })).toMatchObject({ status: 'ready', video: true });
+    expect(r.control({ type: 'jarvis.live.share', source: 'camera', state: 'started' })).toEqual({ status: 'rejected', reason: 'video_not_permitted' });
+
+    // A reservation on an offer or an answer with no video section gains no video: the start is refused, the device is told, nothing is shared.
+    for (const [offer, answerVideo] of [[AUDIO, true], [AUDIO_VIDEO, false]] as const) {
+      const none = rig({ answerVideo });
+      expect(await none.transport.connect({ sdp: offer, reserveVideo: true })).toMatchObject({ status: 'ready', video: false });
+      expect(none.control({ type: 'jarvis.live.share', source: 'camera', state: 'started' })).toEqual({ status: 'rejected', reason: 'video_not_negotiated' });
+      expect(none.deviceOf('jarvis.live.share.revoke')).toMatchObject([{ source: 'camera', reason: 'video_not_negotiated' }]);
+      expect(none.transport.snapshot()).toMatchObject({ phase: 'live', sharing: [] });
+    }
+  });
+
+  // W4a, for a host and a device. SIMULATED: a consumer that reads `snapshot().sharing` at the instant of each `share` event, as a visual
+  // condition bound to {source, epoch} would. It shows what is told and in what order, not what a model perceives.
+  it('tells a consumer of the share events each change once and in order, with one source at most at every event, through Stop, a switch, a restart, a revoke, a hangup and a reconnect', async () => {
+    const r = rig();
+    const share = (source: 'camera' | 'screen', state: 'started' | 'stopped') => r.control({ type: 'jarvis.live.share', source, state });
+    expect(await r.transport.connect({ sdp: AUDIO_IDLE_VIDEO, reserveVideo: true })).toMatchObject({ status: 'ready', video: true });
+    share('camera', 'started');
+    share('camera', 'started');
+    share('screen', 'started');
+    share('screen', 'stopped');
+    share('screen', 'stopped');
+    share('screen', 'started');
+    share('camera', 'started');
+    r.transport.revokeShare('camera');
+    share('screen', 'started');
+    expect(r.control({ type: 'jarvis.live.hangup' })).toMatchObject({ status: 'applied' });
+    expect(r.transport.snapshot().sharing).toEqual([]);
+
+    // A reconnect is a new session: its share is only what its own offer declares, and nothing of the old one is carried into it.
+    expect(await r.transport.connect({ sdp: AUDIO_IDLE_VIDEO, share: 'screen', reserveVideo: true })).toMatchObject({ status: 'ready', epoch: 2 });
+    expect(await r.transport.connect({ sdp: AUDIO_IDLE_VIDEO, reserveVideo: true })).toMatchObject({ status: 'ready', epoch: 3 });
+    expect(r.transport.snapshot().sharing).toEqual([]);
+    expect(r.shareSeen.map(seen => `${seen.epoch}:${seen.change}:${seen.sharing.join()}`)).toEqual([
+      '1:camera:started:camera',
+      '1:camera:stopped:', '1:screen:started:screen',
+      '1:screen:stopped:',
+      '1:screen:started:screen',
+      '1:screen:stopped:', '1:camera:started:camera',
+      '1:camera:revoked:',
+      '1:screen:started:screen',
+      '2:screen:started:screen',
+    ]);
+    const order = r.lifecycle.flatMap(event => (event.kind === 'share' ? [`share${event.epoch}`] : event.kind === 'ready' || event.kind === 'ended' ? [`${event.kind}${event.epoch}`] : []));
+    expect(order.slice(-6)).toEqual(['share1', 'ended1', 'ready2', 'share2', 'ended2', 'ready3']);
+  });
+
+  it('writes one quiet factual record per change of what the device shares, only when the host turns it on, and a refusal or an outage never ends the call', async () => {
+    const record = (sharing: string | null, ended?: string) => JSON.stringify({ jarvis_live_share: { sharing, ...(ended ? { ended } : {}) } });
+    const append = (eventId: string, content: string) => ({ type: 'session.thinking.append', event_id: eventId, delegation_id: null, content });
+
+    // Off unless the host sets it: nothing is written, whatever the device shares.
+    const off = rig();
+    await off.transport.connect({ sdp: AUDIO_IDLE_VIDEO, reserveVideo: true });
+    off.control({ type: 'jarvis.live.share', source: 'camera', state: 'started' });
+    off.control({ type: 'jarvis.live.share', source: 'camera', state: 'stopped' });
+    expect(off.live().sent).toEqual([]);
+
+    const r = rig({ shareContext: true });
+    const share = (source: 'camera' | 'screen', state: 'started' | 'stopped') => r.control({ type: 'jarvis.live.share', source, state });
+    expect(await r.transport.connect({ sdp: AUDIO_IDLE_VIDEO, reserveVideo: true })).toMatchObject({ status: 'ready', video: true });
+    // Reserved and nothing shared: the new session holds no frame, so there is nothing to say.
+    expect(r.live().sent).toEqual([]);
+    share('camera', 'started');
+    share('camera', 'started');
+    share('screen', 'started');
+    share('screen', 'stopped');
+    share('screen', 'stopped');
+    share('camera', 'started');
+    r.transport.revokeShare('camera');
+    // A switch is one record, a repeat and a second stop are none, and the facts carry no instruction.
+    expect(r.live().sent).toEqual([
+      append('share-1-1', record('camera')),
+      append('share-1-2', record('screen', 'camera')),
+      append('share-1-3', record(null, 'screen')),
+      append('share-1-4', record('camera')),
+      append('share-1-5', record(null, 'camera')),
+    ]);
+
+    // Foundry's answer is the `context` event: a refusal is reported and the call, its share state and its audio go on.
+    const link = r.live();
+    link.emit({ type: 'session.thinking.appended', client_event_id: 'share-1-1' });
+    link.emit({ type: 'error', error: { client_event_id: 'share-1-2', code: 'invalid_event' } });
+    expect(r.lifecycle.filter(event => event.kind === 'context').map(event => event.kind === 'context' && [event.eventId, event.status, event.code])).toEqual([
+      ['share-1-1', 'acknowledged', undefined],
+      ['share-1-2', 'refused', 'invalid_event'],
+    ]);
+    expect(r.transport.snapshot()).toMatchObject({ phase: 'live', epoch: 1 });
+
+    // While the sideband is down the record waits in order with the rest and is written on recovery; the call is not ended by it.
+    const live = r.live();
+    expect(share('screen', 'started')).toMatchObject({ status: 'applied' });
+    live.drop();
+    expect(share('screen', 'stopped')).toMatchObject({ status: 'applied' });
+    expect(r.transport.snapshot()).toMatchObject({ phase: 'degraded', outbox: 1 });
+    r.clock.advance(PROPOSED_LIVE_BOUNDS.reattachDelaysMs[0]!);
+    await settle();
+    expect(r.live().sent).toEqual([append('share-1-7', record(null, 'screen'))]);
+    expect(r.transport.snapshot()).toMatchObject({ phase: 'live', sharing: [] });
+
+    // A declared share is written once the session is ready; a reconnect without one writes nothing (a new session holds no frame).
+    const declared = rig({ shareContext: true });
+    await declared.transport.connect({ sdp: AUDIO_IDLE_VIDEO, share: 'camera' });
+    expect(declared.live().sent).toEqual([append('share-1-1', record('camera'))]);
+    await declared.transport.connect({ sdp: AUDIO_IDLE_VIDEO, reserveVideo: true });
+    expect(declared.live().sent).toEqual([]);
+    declared.control({ type: 'jarvis.live.share', source: 'screen', state: 'started' });
+    expect(declared.live().sent).toEqual([append('share-2-1', record('screen'))]);
+
+    // Nothing is written for a start that was refused or for a call with no video to share.
+    const audio = rig({ shareContext: true });
+    await audio.transport.connect({ sdp: AUDIO });
+    audio.control({ type: 'jarvis.live.share', source: 'camera', state: 'started' });
+    expect(audio.live().sent).toEqual([]);
+  });
+
+  // UNPROVEN on Foundry, so only what the broker does with each answer it could give is pinned here. SIMULATED: the answers. Whether Foundry
+  // accepts an idle send-only video section, what replaceTrack does on its side and whether such a section bills are exactly what a first
+  // real call must show (docs/architecture.md, Live video).
+  it('forwards the reserved video section as the device made it, and each answer Foundry could give leaves the call, its work and a plain audio retry intact', async () => {
+    // Accepted: the offer reaches Foundry unchanged and the answer carries the video.
+    const accepted = rig();
+    expect(await accepted.transport.connect({ sdp: AUDIO_IDLE_VIDEO, reserveVideo: true })).toMatchObject({ status: 'ready', video: true });
+    expect(accepted.foundry.creates[0]!.sdpOffer).toBe(AUDIO_IDLE_VIDEO);
+    expect(accepted.transport.snapshot().sharing).toEqual([]);
+
+    // Answered with the video section inactive: the call is audio only, a start is refused and the device is told, and nothing restarts.
+    const inactive = rig({ answerVideo: false });
+    expect(await inactive.transport.connect({ sdp: AUDIO_IDLE_VIDEO, reserveVideo: true })).toMatchObject({ status: 'ready', video: false });
+    inactive.watch('d_work', 'c_work');
+    await settle();
+    expect(inactive.control({ type: 'jarvis.live.share', source: 'camera', state: 'started' })).toEqual({ status: 'rejected', reason: 'video_not_negotiated' });
+    expect(inactive.deviceOf('jarvis.live.share.revoke')).toMatchObject([{ source: 'camera', reason: 'video_not_negotiated' }]);
+    expect(inactive.transport.snapshot()).toMatchObject({ phase: 'live', sharing: [], ledger: [{ callId: 'c_work', outcome: 'running' }] });
+    expect(inactive.foundry.creates).toHaveLength(1);
+
+    // Rejected at create: a fallback, never a hidden retry; one failure is counted and the same call offered as audio only then connects.
+    const refused = rig();
+    refused.foundry.modes.create.push('fail');
+    expect(await refused.transport.connect({ sdp: AUDIO_IDLE_VIDEO, reserveVideo: true })).toEqual({ status: 'fallback', reason: 'create_failed' });
+    expect(refused.foundry.creates).toHaveLength(1);
+    expect(refused.transport.snapshot()).toMatchObject({ failures: 1, phase: 'ended' });
+    expect(await refused.transport.connect({ sdp: AUDIO })).toMatchObject({ status: 'ready', video: false });
+    expect(refused.foundry.creates.map(create => create.sdpOffer)).toEqual([AUDIO_IDLE_VIDEO, AUDIO]);
+    expect(refused.transport.snapshot().failures).toBe(0);
+
+    // Legacy: an audio-only offer with no reservation and no share is exactly as before, and nothing it sends can start a share.
+    const legacy = rig({ shareContext: true });
+    expect(await legacy.transport.connect({ sdp: AUDIO })).toMatchObject({ status: 'ready', video: false });
+    expect(legacy.foundry.creates[0]!.sdpOffer).toBe(AUDIO);
+    expect(legacy.control({ type: 'jarvis.live.share', source: 'screen', state: 'started' })).toEqual({ status: 'rejected', reason: 'video_not_permitted' });
+    expect(legacy.transport.snapshot()).toMatchObject({ phase: 'live', video: false, sharing: [] });
+    expect(legacy.live().sent).toEqual([]);
   });
 
   it('keeps two slow reads through a sideband outage: results wait once, flush in order, and a replayed call is not run again', async () => {

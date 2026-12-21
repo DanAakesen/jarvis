@@ -186,17 +186,23 @@ import { VOICE_TOOL_ASK_JARVIS, type VoiceToolIdentity } from './tool-contract.j
  * context, and any origin for a typed press (a typed lookup has no `delegationId`, so the Windows app cannot confirm a stamp for it).
  *
  * What Dan shares. An offer that carries video (a camera or a shared tab) is refused `video_not_permitted` unless it declares
- * `share: "camera" | "screen"`, the ONE source Dan is explicitly sharing on THIS offer (the entry frame says
- * `shares: ["camera","screen"]`, so a client that does not see it never sends one). The declaration is the consent: it is read from
- * the offer, never from an earlier one or from a frame later, and the transport records it only for an answer that negotiated video
- * (`snapshot().sharing`, the `share` lifecycle event). The grant is still minted with no media of its own. What removes the record
- * today: the device's own `jarvis.live.share {state: "stopped"}`, a new offer that does not declare it, and the end of the call. That
- * changes what the host knows, and nothing more. It does not cut the provider's view of the track (only the device stopping its
- * track, or the call ending, does), it does not revoke the Windows tab grant, and it stops no work, because no work is registered as
- * depending on a share (`shareDependents` is not supplied). The transport's `revokeShare`, which asks the device to drop a share and
- * ends the call when it does not, has no caller in this host. What the model perceives in the video, and whether it acts on it, are
- * Foundry's and cannot be observed here: the backend never receives a frame, and a call with no spoken request stays `uncorrelated`
- * ("please repeat"), never a stop, whatever is shared.
+ * `share: "camera" | "screen"`, the ONE source Dan is explicitly sharing on THIS offer, or `reserveVideo: true`, the video section
+ * he keeps in the offer with nothing shared so he can start a source later in the same call (the entry frame says
+ * `shares: ["camera","screen"]` and `reserveVideo: true`, so a client that does not see them never sends them). The declaration is
+ * the consent: it is read from the offer, never from an earlier one, and the transport records it only for an answer that negotiated
+ * video (`snapshot().sharing`, the `share` lifecycle event). A call whose offer had no video section never gains one: that is a new
+ * call, which only Dan starts. With a reservation, the device's own `jarvis.live.share {source, state: "started"}` starts a source and
+ * a started source while another shares is a switch (the first one stopped, the second started, never both), with no new offer, call
+ * or restart. The grant is still minted with no media of its own. What removes the record: the device's own `jarvis.live.share
+ * {state: "stopped"}`, a switch, a new offer that does not declare it, and the end of the call. That changes what the host knows,
+ * and nothing more. It does not cut the provider's view of the track (only the device stopping its track, or the call ending, does),
+ * it does not revoke the Windows tab grant, and it stops no work, because no work is registered as depending on a share
+ * (`shareDependents` is not supplied): a lookup or a scroll keeps running through a start, a switch and a stop. The transport's
+ * `revokeShare`, which asks the device to drop a share and ends the call when it does not, has no caller in this host. The model
+ * keeps frames it already received after a Stop or a switch, so a host may also set the transport's `shareContext` (passed through
+ * the bindings; no host sets it until Dan approves the record's text, W4a): one quiet factual record per change, never an instruction.
+ * What the model perceives in the video, and whether it acts on it, are Foundry's and cannot be observed here: the backend never
+ * receives a frame, and a call with no spoken request stays `uncorrelated` ("please repeat"), never a stop, whatever is shared.
  *
  * Assumptions, all unverified against a real service: L1 one active Live entry per owner is enough (a second socket replaces the
  * first); L2 a client that lost its socket sends a return offer once and never falls back to a new call unasked (a socket lost before
@@ -386,11 +392,18 @@ interface VerifiedOfferContext {
   readonly key: string;
 }
 
-// An allow-list, not a pass-through: `share` names only what the transport knows how to declare. Anything else ends the entry as invalid.
-function readOfferShare(frame: Readonly<Record<string, unknown>>): LiveShareSource | undefined | 'invalid' {
-  const { share } = frame;
-  if (share === undefined) return undefined;
-  return share === 'camera' || share === 'screen' ? share : 'invalid';
+// An allow-list, not a pass-through: `share` names only what the transport knows how to declare, and `reserveVideo` is a plain boolean.
+// Anything else ends the entry as invalid.
+interface OfferVideo {
+  readonly share: LiveShareSource | undefined;
+  readonly reserve: boolean;
+}
+
+function readOfferVideo(frame: Readonly<Record<string, unknown>>): OfferVideo | 'invalid' {
+  const { share, reserveVideo } = frame;
+  if (share !== undefined && share !== 'camera' && share !== 'screen') return 'invalid';
+  if (reserveVideo !== undefined && typeof reserveVideo !== 'boolean') return 'invalid';
+  return { share, reserve: reserveVideo === true };
 }
 
 function readOfferContext(frame: Readonly<Record<string, unknown>>, scope: LiveTypedScope): OfferContext | undefined | 'invalid' {
@@ -505,7 +518,7 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
     let finished = false;
     let opening = false;
     let openingSdp: string | undefined;
-    let openingShare: LiveShareSource | undefined;
+    let openingVideo: OfferVideo | undefined;
     let transport: LiveTransport | undefined;
     // The Live usage hook for this call's grant. Its writes outlive the call (a close receipt and an orphan close arrive after it).
     let usageRecorder: ReturnType<typeof createLiveUsageRecorder> | undefined;
@@ -823,17 +836,17 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
       hold(() => typed?.lifecycle(event));
     };
 
-    const connect = async (sdp: string, share: LiveShareSource | undefined): Promise<void> => {
+    const connect = async (sdp: string, video: OfferVideo): Promise<void> => {
       const active = transport;
       if (!active || finished) return;
-      // The same offer is the same SDP declaring the same share: a different declaration is not a retry.
-      const offered = `${share ?? ''}|${sdp}`;
+      // The same offer is the same SDP declaring the same share and reservation: a different declaration is not a retry.
+      const offered = `${video.share ?? ''}|${video.reserve ? 'reserve' : ''}|${sdp}`;
       if (inFlightSdp === offered) return;
       inFlightSdp = offered;
       connectSeq += 1;
       const seq = connectSeq;
       connecting += 1;
-      const attempt = active.connect({ sdp, ...(share ? { share } : {}) });
+      const attempt = active.connect({ sdp, ...(video.share ? { share: video.share } : {}), ...(video.reserve ? { reserveVideo: true } : {}) });
       inFlight.add(attempt);
       let result: LiveConnectResult;
       try {
@@ -913,7 +926,7 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
       return undefined;
     };
 
-    const begin = async (sdp: string, wanted: string | undefined, verified: VerifiedOfferContext | undefined, share: LiveShareSource | undefined): Promise<void> => {
+    const begin = async (sdp: string, wanted: string | undefined, verified: VerifiedOfferContext | undefined, video: OfferVideo): Promise<void> => {
       try {
         const source = wanted === undefined ? undefined : claimReturn(wanted);
         if (wanted !== undefined && source === undefined) {
@@ -1127,7 +1140,7 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
           },
           onError: error => { log.warn({ failure: safeFailure(error) }, 'voice.live_entry.typed_error'); },
         });
-        await connect(sdp, share);
+        await connect(sdp, video);
       } catch (error) {
         fail(error);
       }
@@ -1136,14 +1149,15 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
     const offer = (frame: Readonly<Record<string, unknown>>) => {
       const sdp = frame.sdp;
       const wanted = frame.jarvisSessionId;
-      if (!hasOnlyKeys(frame, ['type', 'sdp', 'jarvisSessionId', 'windowsOrigin', 'windowsTabGrant', 'share']) || typeof sdp !== 'string' || sdp.length === 0 || sdp.length > LIVE_ENTRY_MAX_SDP_CHARS) {
+      if (!hasOnlyKeys(frame, ['type', 'sdp', 'jarvisSessionId', 'windowsOrigin', 'windowsTabGrant', 'share', 'reserveVideo']) || typeof sdp !== 'string' || sdp.length === 0 || sdp.length > LIVE_ENTRY_MAX_SDP_CHARS) {
         finish('invalid');
         return;
       }
-      // What Dan shares on THIS offer, or nothing. It is his own explicit declaration for the video this very SDP carries, never read
-      // from an earlier offer: the transport accepts it only for an answer that negotiated video, and a share needs a new offer.
-      const share = readOfferShare(frame);
-      if (share === 'invalid') {
+      // What Dan declares on THIS offer for the video this very SDP carries: a source he shares now, a reserved video section he may
+      // switch later, both or neither. Never read from an earlier offer, and the transport accepts it only for an answer that
+      // negotiated video: a call without a video section never gains one (that is a new call, which only Dan starts).
+      const video = readOfferVideo(frame);
+      if (video === 'invalid') {
         finish('invalid');
         return;
       }
@@ -1170,12 +1184,12 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
           finish('invalid');
           return;
         }
-        void connect(sdp, share);
+        void connect(sdp, video);
         return;
       }
       if (opening) {
         // The same offer again while the call is opening is a retry; anything else waits for the answer (L3).
-        if (sdp !== openingSdp || named?.key !== openingContext || share !== openingShare) finish('invalid');
+        if (sdp !== openingSdp || named?.key !== openingContext || video.share !== openingVideo?.share || video.reserve !== openingVideo?.reserve) finish('invalid');
         return;
       }
       // The context is checked before the call begins, because beginning replaces the call this owner already has: a context that does
@@ -1200,9 +1214,9 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
       }
       opening = true;
       openingSdp = sdp;
-      openingShare = share;
+      openingVideo = video;
       openingContext = named?.key;
-      void begin(sdp, wanted, verified, share);
+      void begin(sdp, wanted, verified, video);
     };
 
     const control = (frame: Readonly<Record<string, unknown>>) => {
@@ -1293,7 +1307,8 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
     log.info({ scope }, 'voice.live_entry.opened');
     // `windowsContext` says this host can verify the Windows origin a first offer names. A client that does not see it names none: an older
     // host ends the entry as invalid for the unknown offer key, and a host built without a verifier refuses it. `shares` says an offer
-    // may declare the one source Dan shares (`share`), and a client that does not see it never sends one.
+    // may declare the one source Dan shares (`share`), and `reserveVideo` says it may keep a video section with nothing shared and
+    // switch sources later in the same call. A client that does not see them never sends them.
     send({
       type: 'jarvis.live.entry',
       experimental: true,
@@ -1301,6 +1316,7 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
       maxSdpChars: LIVE_ENTRY_MAX_SDP_CHARS,
       ...(scope === 'windows' && options.windowsOrigin ? { windowsContext: true } : {}),
       shares: ['camera', 'screen'],
+      reserveVideo: true,
     });
     return entry;
   };
