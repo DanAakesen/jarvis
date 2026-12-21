@@ -1,3 +1,4 @@
+import "./check-contracts.mjs";
 import {packager} from "@electron/packager";
 import {build} from "vite";
 import {cp, mkdir, mkdtemp, rm, writeFile} from "node:fs/promises";
@@ -8,6 +9,9 @@ import pkg from "../package.json" with {type:"json"};
 
 // Bundle only main-process dependencies. The installed application never resolves
 // packages through the development checkout or the shared contracts symlink.
+// --live-preview builds the private preview: it ships the optional Live trial's preload and the marker electron/live-preview.json that main.mjs reads, so Dan can start Live
+// from the composer without an environment variable. A normal package carries neither and Realtime is the only call path.
+const livePreview=process.argv.includes("--live-preview");
 const arch=windowsArchitecture();
 const output=await mkdtemp(join(tmpdir(),"jarvis-output-"));
 const stage=await mkdtemp(join(tmpdir(),"jarvis-windows-"));
@@ -21,6 +25,10 @@ try{
   await mkdir(join(stage,"public"));
   for(const icon of ["jarvis.ico","jarvis-tray-on-dark.ico","jarvis-tray-on-light.ico"])await cp("public/"+icon,join(stage,"public",icon));
   await cp("electron/preload.cjs",join(stage,"electron/preload.cjs"));
+  if(livePreview){
+    await cp("electron/live-trial-preload.cjs",join(stage,"electron/live-trial-preload.cjs"));
+    await writeFile(join(stage,"electron/live-preview.json"),JSON.stringify({liveTrial:true}));
+  }
   await cp("dist",join(stage,"dist"),{recursive:true});
   await writeFile(join(stage,"package.json"),JSON.stringify({
     name:pkg.name,productName:"Jarvis",version:pkg.version,type:"module",main:pkg.main

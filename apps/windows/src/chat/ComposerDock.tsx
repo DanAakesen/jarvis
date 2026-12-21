@@ -1,15 +1,23 @@
 import { useEffect, useRef, useState, type ComponentType, type CSSProperties, type ReactNode, type RefObject } from "react";
 import { ArrowUp, Microphone, Plus, Stop, StopCircle, X } from "@phosphor-icons/react";
 import { edge, measure, rest, step, still } from "./composer-lights.mjs";
+import { Button } from "../design/Buttons";
 
 type Props = {
   id: string;
   field: RefObject<HTMLTextAreaElement | null>; bind: (element: HTMLTextAreaElement | null) => void;
-  text: string; busy: boolean; live: boolean; dictating: boolean; slot: "stop" | "send" | "voice"; sendLabel: string;
+  text: string; busy: boolean; live: boolean; dictating: boolean;
+  /** During Ask Jarvis dictation the trailing button is Send: it finishes the dictation and sends the final text. */
+  dictationSend?: boolean; slot: "stop" | "send" | "voice"; sendLabel: string;
   more: boolean; setMore: (open: boolean) => void; plus: RefObject<HTMLButtonElement | null>; menu: RefObject<HTMLDivElement | null>;
   menuItems: { label: string; Icon: ComponentType<{ size?: number }> }[]; choose: (label: string) => void; menuDisabled: boolean;
   send: () => void; stop: () => void; voice: () => void; toggleDictation: () => void; cancelDictation: () => void;
-  draft: (text: string) => void; paste: (files: File[]) => void; reduced: boolean; children: ReactNode;
+  draft: (text: string) => void; paste: (files: File[]) => void; reduced: boolean;
+  /** The one-line reason Voice cannot take a typed message right now; the Send button is disabled while it is set. */
+  sendBlocked?: string;
+  inlineVoice?: ReactNode; voiceActive?: boolean; voiceBand?: ReactNode; placeholder?: string; children: ReactNode;
+  /** The explicit Live start of the private preview. Given only where Live exists; it is offered beside Voice, never instead of it, and starts nothing by itself. */
+  liveStart?: () => void;
 };
 
 // One light is six stacked dashes, long and faint to short and solid, so it fades out along the edge.
@@ -162,6 +170,7 @@ export function ComposerDock(p: Props) {
     onSubmit={event => { event.preventDefault(); p.send(); }}
     onKeyDown={event => { if (event.key === "Escape" && p.more) { event.preventDefault(); event.stopPropagation(); p.setMore(false); p.plus.current?.focus(); } }}>
     <span ref={fx} className="jv-dock__fx" aria-hidden="true"><Trace glow /><Trace /><span ref={ripples} className="jv-dock__rps" /></span>
+    {p.voiceBand}
     <div className="jv-dock__extras">{p.children}</div>
     {p.more && <div ref={p.menu} className="jv-float jv-menu jv-dock__menu" role="menu" aria-label="Add to conversation" tabIndex={-1}>
       {p.menuItems.map(({ label, Icon }) => <button type="button" key={label} className="jv-menu-row" role="menuitem" disabled={p.menuDisabled} onClick={() => p.choose(label)}><Icon size={16} />{label}</button>)}
@@ -171,17 +180,20 @@ export function ComposerDock(p: Props) {
         disabled={p.busy || p.dictating} onClick={() => p.setMore(!p.more)}><Plus size={18} aria-hidden="true" /></button>
       <label className="jv-sr" htmlFor={p.id}>Ask Jarvis</label>
       <textarea id={p.id} ref={p.bind} rows={1} value={p.text} maxLength={p.live ? 20000 : 4000} readOnly={p.dictating}
-        placeholder={p.dictating ? "Listening…" : p.busy && p.live ? "Steer this reply" : "Ask Jarvis"}
+        placeholder={p.dictating ? "Listening…" : p.placeholder ?? (p.busy && p.live ? "A reply is running" : "Ask Jarvis")}
         onPaste={event => { const files = Array.from(event.clipboardData.files); if (files.length) { event.preventDefault(); p.paste(files); } }}
         onChange={event => p.draft(event.target.value)} onKeyUp={place} onClick={place} onSelect={place}
         onKeyDown={event => { if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); p.send(); } }} />
       {p.dictating && <button type="button" className="jv-icon-btn" aria-label="Cancel dictation" title="Cancel dictation" onClick={p.cancelDictation}><X size={16} aria-hidden="true" /></button>}
-      <button type="button" className={"jv-icon-btn" + (p.dictating ? " is-on" : "")} aria-pressed={p.dictating} disabled={p.busy}
+      {!p.inlineVoice && !p.voiceActive && <button type="button" className={"jv-icon-btn" + (p.dictating ? " is-on" : "")} aria-pressed={p.dictating} disabled={p.busy}
         aria-label={p.dictating ? "Use dictation text" : p.live ? "Start dictation" : "Start dictation preview"}
-        title={p.busy ? "Stop the reply before dictating" : p.dictating ? "Finish dictation" : "Dictate a message"} onClick={p.toggleDictation}>
-        {p.dictating ? <StopCircle size={18} aria-hidden="true" /> : <Microphone size={18} aria-hidden="true" />}</button>
-      <ComposerGo slot={p.slot} label={label} title={p.slot === "voice" ? (p.live ? "Start voice" : "Start voice preview") : label}
-        disabled={p.dictating && p.slot !== "stop"} onClick={p.slot === "stop" ? p.stop : p.slot === "voice" ? p.voice : undefined} />
+        title={p.busy ? "Stop the reply before dictating" : p.dictating ? "Stop dictation and review the text" : "Dictate a message"} onClick={p.toggleDictation}>
+        {p.dictating ? <StopCircle size={18} aria-hidden="true" /> : <Microphone size={18} aria-hidden="true" />}</button>}
+      {p.liveStart && !p.inlineVoice && !p.voiceActive && !p.dictating && p.slot === "voice" && <Button variant="quiet" className="jv-dock__live" aria-label="Start a Live call"
+        title="Live call (private preview). Voice stays the standard call." onClick={p.liveStart}>Live</Button>}
+      {((!p.inlineVoice && !p.voiceActive) || p.slot !== "voice") && <ComposerGo slot={p.slot} label={label} title={p.slot === "voice" ? (p.live ? "Start voice" : "Start voice preview") : p.slot === "send" && p.sendBlocked ? label + ": " + p.sendBlocked : p.dictationSend ? "Finish dictation and send" : label}
+        disabled={(p.dictating && p.slot !== "stop" && !p.dictationSend) || (p.slot === "send" && !!p.sendBlocked)} onClick={p.slot === "stop" ? p.stop : p.slot === "voice" ? p.voice : undefined} />}
+      {p.inlineVoice && <div className="jv-ic-voice-controls">{p.inlineVoice}</div>}
     </div>
   </form>;
 }

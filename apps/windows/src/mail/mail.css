@@ -1,0 +1,281 @@
+/* Mail. Layout, rows and the writing area. Colour, type, spacing and motion come from the tokens; the shared panel, button, field and menu classes do the rest. */
+.jv-mail-page .jv-pagehead .jv-mail-unread { color: var(--ink-muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+.jv-mail-cols { flex: 1; min-height: 0; display: flex; align-items: stretch; gap: 0; container-type: inline-size; }
+.jv-mail-cols > .jv-panel { min-width: 0; }
+.jv-mail-side { flex: none; width: var(--mail-side, 208px); }
+.jv-mail-stage { flex: 1; min-width: 0; min-height: 0; position: relative; display: flex; }
+.jv-mail-listwrap { flex: 1; min-width: 0; min-height: 0; display: flex; }
+.jv-mail-listpane { flex: 1; min-width: 0; }
+.jv-mail-reader { flex: 1; min-width: 0; }
+.jv-mail-over { position: absolute; inset: 0; z-index: 2; animation: jv-mail-rise var(--jv-base, .2s) var(--jv-ease, ease) both; }
+@keyframes jv-mail-rise { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
+.jv-mail-sep { flex: none; width: var(--jv-gap); position: relative; cursor: col-resize; touch-action: none; outline: 0; }
+.jv-mail-sep::after { content: ""; position: absolute; inset: 0 calc(var(--jv-gap) / 2 - 1px); border-radius: var(--radius-pill); background: transparent; transition: background var(--jv-fast, .12s) var(--jv-ease, ease); }
+.jv-mail-sep:is(:hover, :focus-visible, [data-drag])::after { background: var(--accent); }
+.jv-mail-sep:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; border-radius: var(--radius-control); }
+
+.jv-mail-side .jv-menu-row.is-drop, .jv-mail-side .jv-menu-row[data-drop] { background: var(--accent-soft); box-shadow: inset 0 0 0 1px var(--accent); }
+.jv-mail-side .jv-menu-head { display: flex; align-items: center; gap: var(--space-1); padding-right: var(--space-2); }
+.jv-mail-side .jv-menu-head .jv-grow { min-width: 0; }
+.jv-mail-labelrow { display: flex; align-items: center; min-width: 0; }
+.jv-mail-labelrow > .jv-menu-row { flex: 1; min-width: 0; }
+.jv-mail-hint { margin: 0; padding: var(--space-1) var(--space-3) var(--space-2); color: var(--ink-faint); font-size: 12px; line-height: 16px; }
+
+.jv-mail-listhead { display: flex; flex-direction: column; gap: var(--space-2); padding: var(--space-2) var(--space-3); border-bottom: 1px solid var(--line); }
+.jv-mail-chips { display: flex; flex-wrap: wrap; gap: var(--space-1); }
+.jv-mail-chips .jv-chip { cursor: pointer; border: 0; font: inherit; }
+.jv-mail-chips .jv-chip[aria-pressed=true] { background: var(--accent-soft); color: var(--ink); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 45%, transparent); }
+.jv-mail-bulk { display: flex; align-items: center; gap: var(--space-1); flex-wrap: wrap; min-height: var(--size-control-sm, 28px); }
+.jv-mail-bulk strong { font-size: 12px; margin-right: var(--space-1); font-variant-numeric: tabular-nums; }
+.jv-mail-heur { margin: 0; color: var(--ink-faint); font-size: 12px; line-height: 16px; }
+.jv-mail-busy { font-variant-numeric: tabular-nums; }
+
+.jv-mail-row { display: grid; grid-template-columns: 28px 24px minmax(0, 1fr); align-items: center; gap: var(--space-1); height: 54px; padding: 0 var(--space-3) 0 var(--space-2); border-bottom: 1px solid var(--line); cursor: default; min-width: 0; position: relative; }
+.jv-mail-row:hover { background: var(--fill-control); }
+.jv-mail-page { --mail-open: color-mix(in srgb, var(--accent) 7%, transparent); --mail-gutter: 40px; --mail-foot: 52px; }
+/* The open row and the reader under it are one surface: the same tint, no edge between them. The row's cue is the tint, the strong subject and the turned plus. */
+.jv-mail-row.is-open, .jv-mail-row.is-open:hover { background: var(--mail-open); border-bottom-color: transparent; }
+.jv-mail-row.is-open .jv-mail-subject { color: var(--ink); font-weight: 600; }
+.jv-mail-row.is-open .jv-mail-plus { color: var(--accent-ink); }
+.jv-mail-row.is-cursor::after { content: ""; position: absolute; inset: 1px; border-radius: var(--radius-control); box-shadow: inset 0 0 0 2px var(--focus); pointer-events: none; }
+.jv-mail-row[data-dragging] { opacity: .5; }
+.jv-mail-row.is-cursor:not(:has(:focus-visible))::after { display: none; }
+.jv-mail-pick { display: grid; place-items: center; width: 28px; height: 28px; margin: 0; cursor: pointer; }
+.jv-mail-pick input { margin: 0; width: 14px; height: 14px; accent-color: var(--accent); cursor: pointer; }
+.jv-mail-plus { display: grid; place-items: center; width: 24px; height: 24px; padding: 0; border: 0; border-radius: var(--radius-control); background: transparent; color: var(--ink-muted); cursor: pointer; }
+.jv-mail-plus:hover { background: var(--fill-selected); color: var(--ink); }
+.jv-mail-plus:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; }
+.jv-mail-plus svg { transition: transform var(--jv-base, .2s) var(--jv-ease, ease); }
+.jv-mail-plus[aria-expanded=true] svg { transform: rotate(45deg); }
+.jv-mail-main { display: grid; grid-template-columns: 14px minmax(96px, 200px) minmax(0, 1fr) auto; grid-template-areas: "ind from subject when" "ind from snippet when"; align-content: center; column-gap: var(--space-2); min-width: 0; height: 100%; border: 0; padding: 0; background: transparent; text-align: left; font: inherit; color: inherit; cursor: pointer; outline: 0; border-radius: var(--radius-control); }
+/* The cursor row draws one ring around the whole row, so its main button adds none. */
+.jv-mail-main:focus-visible { outline: 0; }
+/* The indicator column is always there, so the text does not move when a row is read or unread. */
+.jv-mail-ind { grid-area: ind; display: grid; place-items: center; align-self: center; width: 14px; height: 14px; }
+.jv-mail-from { grid-area: from; align-self: center; min-width: 0; font-size: 13px; line-height: 18px; font-weight: 450; color: var(--ink-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.jv-mail-when { grid-area: when; align-self: center; color: var(--ink-faint); font-size: 12px; font-variant-numeric: tabular-nums; }
+.jv-mail-subject { grid-area: subject; min-width: 0; font-size: 13px; line-height: 18px; color: var(--ink-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.jv-mail-subject svg { margin-left: var(--space-1); vertical-align: -2px; }
+.jv-mail-snippet { grid-area: snippet; min-width: 0; color: var(--ink-faint); font-size: 12px; line-height: 16px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.jv-mail-row.is-unread:not(.is-open) { background: color-mix(in srgb, var(--accent) 5%, transparent); }
+.jv-mail-row.is-unread:not(.is-open):hover { background: color-mix(in srgb, var(--accent) 9%, transparent); }
+.jv-mail-row.is-unread .jv-mail-from { font-weight: 660; color: var(--ink); }
+.jv-mail-row.is-unread .jv-mail-subject { font-weight: 600; color: var(--ink); }
+.jv-mail-row.is-unread .jv-mail-snippet { color: var(--ink-muted); }
+.jv-mail-row.is-unread .jv-mail-when { color: var(--accent-ink); font-weight: 570; }
+/* The quick actions sit over the time on hover or focus, so a row keeps its width and its height. */
+.jv-mail-flags { position: absolute; right: var(--space-2); top: 50%; transform: translateY(-50%); display: flex; align-items: center; gap: 2px; padding: 0 2px; border-radius: var(--radius-control); background: var(--surface-raised); box-shadow: inset 0 0 0 1px var(--line); color: var(--ink-faint); opacity: 0; pointer-events: none; transition: opacity var(--jv-fast, .12s) var(--jv-ease, ease); }
+.jv-mail-row:is(:hover, :focus-within) .jv-mail-flags, .jv-mail-flags:has(.is-on) { opacity: 1; pointer-events: auto; }
+.jv-mail-flags .jv-icon-btn { width: 28px; height: 28px; }
+.jv-mail-dot { width: 9px; height: 9px; border-radius: var(--radius-pill); background: var(--accent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 16%, transparent); }
+.jv-mail-star.is-on { color: var(--caution); }
+.jv-mail-count { font-size: 12px; font-variant-numeric: tabular-nums; color: var(--ink-faint); }
+.jv-mail-draft { color: var(--critical); font-size: 12px; }
+
+/* The open message. The slot only changes height; the reader inside has the target height, so it is uncovered like a curtain and its text never reflows while it moves. */
+.jv-mail-item { min-width: 0; }
+.jv-mail-slot { overflow: hidden; height: 0; transition: height var(--jv-slow, .42s) var(--jv-ease, ease); }
+.jv-mail-slot.is-dragging { transition: none; }
+.jv-mail-inline { box-sizing: border-box; display: flex; flex-direction: column; min-width: 0; height: var(--mail-h, 480px); background: var(--mail-open); border-bottom: 1px solid var(--line); overflow: hidden; }
+.jv-mail-inline[data-narrow] { --mail-gutter: var(--space-4); }
+.jv-mail-meta { flex: none; display: flex; flex-wrap: wrap; align-items: center; column-gap: var(--space-3); row-gap: 0; min-height: 44px; padding: 0 var(--space-3) 0 var(--mail-gutter); border-bottom: 1px solid var(--line); min-width: 0; }
+.jv-mail-fromline { display: flex; align-items: baseline; flex-wrap: wrap; column-gap: var(--space-2); row-gap: 0; flex: 1 1 280px; min-width: 0; padding-block: 5px; font-size: 12px; }
+/* Who the letter is from and to, in one line that wraps rather than cuts: the name, the address, then the people. It opens the full list of addresses. */
+.jv-mail-who { display: flex; align-items: baseline; flex-wrap: wrap; column-gap: var(--space-2); row-gap: 0; min-width: 0; max-width: 100%; margin-left: -6px; padding: 1px 6px; border: 0; border-radius: var(--radius-control); background: transparent; color: var(--ink-muted); font: inherit; text-align: left; cursor: pointer; }
+.jv-mail-who:hover { background: var(--fill-control); }
+.jv-mail-who:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; }
+.jv-mail-who strong { flex: 0 1 auto; min-width: 0; max-width: 100%; color: var(--ink); font-size: 13px; font-weight: 600; overflow-wrap: anywhere; }
+.jv-mail-who .jv-mail-to { min-width: 0; overflow-wrap: anywhere; }
+.jv-mail-caret { align-self: center; flex: none; color: var(--ink-faint); transition: transform var(--jv-fast, .12s) var(--jv-ease, ease); }
+.jv-mail-who[aria-expanded=true] .jv-mail-caret { transform: rotate(180deg); }
+.jv-mail-fromline .jv-mail-when { flex: none; margin-left: auto; color: var(--ink-faint); font-size: 12px; font-variant-numeric: tabular-nums; }
+/* An address is never cut short at its end. The part before the @ gives way first, down to a few characters; the domain keeps its room and wraps when it must. */
+.jv-mail-addr { display: inline-flex; min-width: 0; max-width: 100%; color: var(--ink-muted); }
+.jv-mail-addr > .jv-sr { user-select: none; }
+.jv-mail-local { flex: 0 1000 auto; min-width: calc(var(--keep, 4) * 1ch); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.jv-mail-domain { flex: 0 1 auto; min-width: 0; overflow-wrap: anywhere; }
+.jv-mail-addr.is-plain { display: inline; overflow-wrap: anywhere; }
+.jv-mail-people { flex: 0 0 100%; display: grid; gap: 2px; margin: 0; padding: 0 0 var(--space-2); font-size: 12px; }
+.jv-mail-people > div { display: grid; grid-template-columns: 32px minmax(0, 1fr); gap: var(--space-2); }
+.jv-mail-people dt { color: var(--ink-faint); }
+.jv-mail-people dd { margin: 0; color: var(--ink-muted); overflow-wrap: anywhere; -webkit-user-select: text; user-select: text; }
+.jv-mail-earlier { flex: none; height: 24px; padding: 0 var(--space-2); border: 0; border-radius: var(--radius-control); background: transparent; color: var(--ink-muted); font: inherit; font-size: 12px; cursor: pointer; }
+.jv-mail-earlier:hover, .jv-mail-earlier[aria-pressed=true] { background: var(--fill-control); color: var(--ink); }
+.jv-mail-earlier:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; }
+.jv-mail-views { display: inline-flex; gap: 2px; flex: none; padding: 2px; border-radius: var(--radius-control); background: var(--fill-control); }
+.jv-mail-views .jv-chip { cursor: pointer; border: 0; font: inherit; height: 22px; background: transparent; color: var(--ink-muted); box-shadow: none; }
+.jv-mail-views .jv-chip[aria-pressed=true] { background: var(--fill-selected); color: var(--ink); box-shadow: none; }
+.jv-mail-views .jv-chip:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; }
+.jv-mail-split { flex: 1; min-height: 0; display: flex; overflow: hidden; container-type: inline-size; }
+.jv-mail-track { flex: 1; min-width: 0; min-height: 0; display: flex; }
+.jv-mail-orig { flex: 1 1 0; min-width: 0; min-height: 0; display: flex; flex-direction: column; }
+.jv-mail-letter { flex: 1; min-height: 0; overflow: auto; display: flex; flex-direction: column; padding: var(--space-4) var(--space-4) var(--space-4) var(--mail-gutter); outline: 0; }
+.jv-mail-letter:focus-visible { box-shadow: inset 0 0 0 2px var(--focus); }
+.jv-mail-letter > .jv-mail-msg { flex: none; width: 100%; max-width: 680px; }
+.jv-mail-letter > .jv-mail-note { margin-bottom: var(--space-3); }
+.jv-mail-acts, .jv-mail-inline .jv-mail-footer { box-sizing: border-box; flex: none; position: relative; display: flex; flex-wrap: nowrap; align-items: center; gap: var(--space-2); height: var(--mail-foot); border-top: 1px solid var(--line); }
+.jv-mail-acts { padding: 0 var(--space-3) 0 var(--mail-gutter); }
+.jv-mail-acts .jv-grow, .jv-mail-footer .jv-grow { flex: 1 1 0; min-width: 0; }
+.jv-mail-fold { display: inline-flex; align-items: center; flex: none; min-width: 0; }
+/* A folded action stays mounted, so its state and its place in the menu survive, but it takes no room and cannot be reached except through More. */
+.jv-mail-fold.is-folded { position: absolute; visibility: hidden; pointer-events: none; }
+/* More carries a small dot while something in it needs to be seen: the open reply's mode or a saved reply. The dot is a second cue; More's name says it in words. */
+.jv-mail-fold[data-more]:not(.is-folded) { position: relative; }
+.jv-mail-fold[data-more][data-marked]:not(.is-folded)::after { content: ""; position: absolute; top: 2px; right: 2px; width: 6px; height: 6px; border-radius: var(--radius-pill); background: var(--accent); pointer-events: none; }
+.jv-mail-resume { max-width: 200px; display: inline-block; overflow: hidden; text-overflow: ellipsis; line-height: calc(var(--size-control-sm) - 2px); }
+.jv-mail-replycol { flex: 0 0 0; min-width: 0; min-height: 0; overflow: hidden; display: flex; justify-content: flex-end; transition: flex-basis var(--jv-slow, .42s) var(--jv-ease, ease); }
+.jv-mail-replycol.is-in { flex-basis: 50%; }
+/* The letter keeps the width it will have beside the reply from the moment the column is mounted, so its text wraps once, not on every frame of the slide. */
+.jv-mail-inline:not([data-narrow]) .jv-mail-track.has-reply .jv-mail-orig { flex: none; width: 50cqw; }
+/* The one fine rule between the two columns. The reply keeps its own left and right edges; the footers of both columns share one height, so their lines meet. */
+.jv-mail-replyin { --rp-l: var(--space-5); --rp-r: var(--space-4); flex: none; width: 50cqw; min-height: 0; display: flex; flex-direction: column; box-shadow: -1px 0 0 var(--line); }
+.jv-mail-inline[data-narrow] .jv-mail-replyin { --rp-l: var(--mail-gutter); }
+.jv-mail-replyin > .jv-mail-write { flex: 1; min-height: 0; overflow: auto; border-radius: 0; box-shadow: none; background: transparent; padding: var(--space-3) 0 0; gap: var(--space-2); }
+/* The bottom edge resizes the open message. At rest it is a short quiet bar; it names itself on hover and focus, and shows the height while it is dragged. */
+.jv-mail-gripbar { position: relative; flex: none; display: flex; }
+.jv-mail-grip { position: relative; flex: 1; min-width: 0; display: grid; place-items: center; height: 14px; cursor: ns-resize; touch-action: none; outline: 0; }
+.jv-mail-grip i { width: 28px; height: 3px; border-radius: var(--radius-pill); background: var(--line-strong); transition: background var(--jv-fast, .12s) var(--jv-ease, ease); }
+.jv-mail-grip:is(:hover, .is-drag, :focus-visible) i { background: var(--accent); }
+.jv-mail-grip:focus-visible { box-shadow: inset 0 0 0 2px var(--focus); }
+.jv-mail-gripnote { position: absolute; top: 0; bottom: 0; left: calc(50% + 24px); right: var(--space-3); display: flex; align-items: center; color: var(--ink-faint); font-size: 11px; line-height: 14px; font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; opacity: 0; pointer-events: none; transition: opacity var(--jv-fast, .12s) var(--jv-ease, ease); }
+.jv-mail-grip:is(:hover, .is-drag, :focus-visible) .jv-mail-gripnote { opacity: 1; }
+/* Fit to window, for the pointer: on the left of the bar so it never meets the note on the right. Quiet until the bar is hovered or focused, and always shown while it is on. */
+.jv-mail-fit { position: absolute; top: 0; bottom: 0; left: var(--space-3); width: 32px; padding: 0; display: grid; place-items: center; border: 0; border-radius: var(--radius-control); background: transparent; color: var(--ink-faint); cursor: pointer; opacity: 0; transition: opacity var(--jv-fast, .12s) var(--jv-ease, ease), color var(--jv-fast, .12s) var(--jv-ease, ease); }
+.jv-mail-gripbar:is(:hover, :focus-within) .jv-mail-fit, .jv-mail-fit[aria-pressed=true] { opacity: 1; }
+.jv-mail-fit:hover, .jv-mail-fit[aria-pressed=true] { color: var(--accent); }
+.jv-mail-fit:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
+/* One column at a time when narrow: the two panes sit side by side on a track that slides. */
+.jv-mail-inline[data-narrow] .jv-mail-track { flex: none; width: 100%; transition: transform var(--jv-slow, .42s) var(--jv-ease, ease); }
+.jv-mail-inline[data-narrow] .jv-mail-orig, .jv-mail-inline[data-narrow] .jv-mail-replycol { flex: 0 0 100%; transition: none; }
+.jv-mail-inline[data-narrow] .jv-mail-replyin { width: 100%; }
+.jv-mail-inline[data-narrow] .jv-mail-split[data-view=reply] .jv-mail-track { transform: translateX(-100%); }
+.jv-mail-inline[data-narrow] .jv-mail-split[data-view=reply] .jv-mail-orig, .jv-mail-inline[data-narrow] .jv-mail-split[data-view=original] .jv-mail-replycol { visibility: hidden; transition: visibility 0s linear var(--jv-slow, .42s); }
+.jv-mail-msg { display: flex; flex-direction: column; gap: var(--space-2); padding: 0; min-width: 0; outline: 0; }
+.jv-mail-msg:focus-visible { outline: 2px solid var(--focus); outline-offset: 6px; border-radius: var(--radius-control); }
+/* A message is text on the surface, separated from the next by one hairline: no card, no avatar. Its sender is named once, in the bar above, or in its own one-line head. */
+.jv-mail-msg + .jv-mail-msg { margin-top: var(--space-3); padding-top: var(--space-3); border-top: 1px solid var(--line); }
+.jv-mail-msghead { display: flex; align-items: baseline; flex-wrap: wrap; column-gap: var(--space-2); row-gap: 0; min-width: 0; min-height: 24px; border: 0; background: transparent; padding: 0; font: inherit; font-size: 12px; color: inherit; text-align: left; cursor: pointer; width: 100%; border-radius: var(--radius-control); }
+.jv-mail-msghead:hover strong { text-decoration: underline; text-underline-offset: 3px; }
+.jv-mail-msghead:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+.jv-mail-msghead strong { flex: 0 1 auto; max-width: 100%; font-size: 13px; font-weight: 600; overflow-wrap: anywhere; }
+.jv-mail-gist { flex: 1; min-width: 0; color: var(--ink-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.jv-mail-msghead .jv-mail-when { flex: none; margin-left: auto; color: var(--ink-faint); font-variant-numeric: tabular-nums; }
+.jv-mail-recips { margin: calc(var(--space-1) * -1) 0 0; color: var(--ink-faint); font-size: 12px; overflow-wrap: anywhere; }
+.jv-mail-avatar { flex: none; display: grid; place-items: center; width: 32px; height: 32px; border-radius: var(--radius-pill); background: var(--accent-soft); color: var(--ink); font-size: 12px; font-weight: 600; }
+.jv-mail-body { font-size: 13px; line-height: 20px; overflow-wrap: anywhere; min-width: 0; color: var(--ink); }
+.jv-mail-body.is-text { white-space: pre-wrap; }
+.jv-mail-body a { color: var(--accent-ink, var(--accent)); text-decoration: underline; cursor: pointer; }
+.jv-mail-body img { max-width: 100%; height: auto; }
+.jv-mail-body blockquote { margin: var(--space-2) 0; padding-left: var(--space-3); color: var(--ink-muted); }
+.jv-mail-body table { max-width: 100%; border-collapse: collapse; }
+.jv-mail-note { margin: 0; color: var(--ink-muted); font-size: 12px; }
+.jv-mail-files { display: flex; flex-wrap: wrap; gap: var(--space-2); }
+.jv-mail-file { display: inline-flex; align-items: center; gap: var(--space-2); max-width: 100%; padding: 0 var(--space-2); height: 30px; border: 0; border-radius: var(--radius-control); background: var(--fill-control); color: var(--ink); font: inherit; font-size: 12px; cursor: pointer; }
+.jv-mail-file:hover { background: var(--fill-selected); }
+.jv-mail-file:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; }
+.jv-mail-file span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.jv-mail-file small { color: var(--ink-faint); font-size: 11px; flex: none; }
+.jv-mail-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
+
+.jv-mail-write { display: flex; flex-direction: column; gap: var(--space-2); padding: var(--space-3); border-radius: var(--radius-card); background: var(--surface-raised); box-shadow: 0 0 0 1px var(--line-strong); min-width: 0; }
+.jv-mail-write.is-page { flex: 1; min-height: 0; border-radius: 0; box-shadow: none; background: transparent; padding: var(--space-3) var(--space-4); }
+.jv-mail-field { display: grid; grid-template-columns: 52px minmax(0, 1fr) auto; align-items: center; gap: var(--space-2); }
+.jv-mail-field > label { color: var(--ink-muted); font-size: 12px; }
+.jv-mail-field .jv-input, .jv-mail-field input, .jv-mail-field textarea { min-width: 0; width: 100%; }
+.jv-mail-field input, .jv-mail-field textarea, .jv-mail-subject-in { height: var(--size-control-sm, 30px); padding: 0 var(--space-2); border: 0; border-radius: var(--radius-control); background: var(--fill-field, var(--fill-control)); color: var(--ink); font: inherit; font-size: 13px; box-shadow: inset 0 0 0 1px var(--line); }
+/* An address field grows to show every address instead of scrolling the end out of sight; Enter commits it, so it never holds a line break. */
+.jv-mail-field textarea { display: block; box-sizing: border-box; height: auto; min-height: var(--size-control-sm, 30px); padding-block: 4px; resize: none; overflow: hidden; line-height: 20px; white-space: pre-wrap; overflow-wrap: anywhere; field-sizing: content; }
+.jv-mail-field:has(textarea) { align-items: start; }
+.jv-mail-field:has(textarea) > label { padding-top: 4px; line-height: 20px; }
+.jv-mail-field input:focus-visible, .jv-mail-field textarea:focus-visible { outline: 2px solid var(--focus); outline-offset: 0; }
+.jv-mail-field input[aria-invalid=true], .jv-mail-field textarea[aria-invalid=true] { box-shadow: inset 0 0 0 1px var(--critical); }
+.jv-mail-field small { grid-column: 2 / 4; color: var(--ink-muted); font-size: 12px; }
+.jv-mail-field small.is-bad { color: var(--critical); }
+.jv-mail-fmt { display: flex; align-items: center; gap: var(--space-1); flex-wrap: wrap; }
+.jv-mail-editor { flex: 1; min-height: 140px; max-height: 100%; overflow: auto; padding: var(--space-2); border-radius: var(--radius-control); background: var(--fill-field, var(--fill-control)); box-shadow: inset 0 0 0 1px var(--line); color: var(--ink); font-size: 13px; line-height: 20px; outline: 0; overflow-wrap: anywhere; }
+.jv-mail-editor:focus-visible { box-shadow: inset 0 0 0 2px var(--focus); }
+.jv-mail-editor:empty::before { content: attr(data-placeholder); color: var(--ink-faint); }
+.jv-mail-editor blockquote { margin: var(--space-2) 0; padding-left: var(--space-3); color: var(--ink-muted); }
+.jv-mail-state { display: flex; align-items: center; gap: var(--space-2); min-height: 20px; color: var(--ink-muted); font-size: 12px; }
+.jv-mail-state[role=alert] { color: var(--critical); }
+.jv-mail-footer { display: flex; align-items: center; gap: var(--space-2); flex-wrap: wrap; }
+.jv-mail-footer .jv-grow { flex: 1; }
+.jv-mail-review { display: flex; flex-direction: column; gap: var(--space-1); margin: 0; padding: 0; list-style: none; font-size: 13px; }
+.jv-mail-review li { display: flex; gap: var(--space-2); }
+.jv-mail-review li > span:first-child { flex: none; width: 56px; color: var(--ink-muted); }
+.jv-mail-review li > span:last-child { overflow-wrap: anywhere; min-width: 0; }
+.jv-mail-warn { margin: 0; padding: var(--space-2); border-radius: var(--radius-control); background: color-mix(in srgb, var(--caution) 14%, transparent); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--caution) 45%, transparent); font-size: 12px; }
+.jv-mail-edit { flex: 1; min-height: 0; display: flex; flex-direction: column; gap: var(--space-2); }
+.jv-mail-edit[hidden] { display: none; }
+.jv-mail-step { display: flex; flex-direction: column; gap: var(--space-2); animation: jv-mail-step var(--jv-base, .2s) var(--jv-ease, ease) both; }
+@keyframes jv-mail-step { from { opacity: 0; transform: translateX(8px); } to { opacity: 1; transform: none; } }
+.jv-mail-alt { display: flex; flex-direction: column; gap: var(--space-2); padding: var(--space-2); border-radius: var(--radius-control); background: var(--fill-control); animation: jv-mail-step var(--jv-base, .2s) var(--jv-ease, ease) both; }
+.jv-mail-alt p { margin: 0; font-size: 12px; color: var(--ink-muted); }
+.jv-mail-alt blockquote { margin: 0; max-height: 120px; overflow: auto; padding: var(--space-2); border-radius: var(--radius-control); background: var(--surface-raised); font-size: 13px; line-height: 20px; white-space: pre-wrap; overflow-wrap: anywhere; outline: 0; }
+.jv-mail-alt blockquote:focus-visible { box-shadow: inset 0 0 0 2px var(--focus); }
+.jv-mail-altacts { display: flex; gap: var(--space-2); flex-wrap: wrap; }
+.jv-mail-reviewbody { margin: 0; max-height: 240px; overflow: auto; padding: var(--space-2); border-radius: var(--radius-control); background: var(--fill-field, var(--fill-control)); box-shadow: inset 0 0 0 1px var(--line); color: var(--ink); font: inherit; font-size: 13px; line-height: 20px; white-space: pre-wrap; overflow-wrap: anywhere; outline: 0; }
+.jv-mail-reviewbody:focus-visible { box-shadow: inset 0 0 0 2px var(--focus); }
+.jv-mail-cuts { margin: 0; padding: 0 0 0 var(--space-4); max-height: 120px; overflow: auto; font-size: 13px; line-height: 20px; overflow-wrap: anywhere; }
+.jv-mail-cuts li { text-decoration: line-through; color: var(--ink-muted); }
+.jv-mail-drafting { display: flex; align-items: center; gap: var(--space-2); }
+.jv-mail-pulse { flex: none; width: 8px; height: 8px; border-radius: var(--radius-pill); background: var(--accent); animation: jv-mail-pulse 1.2s ease-in-out infinite; }
+@keyframes jv-mail-pulse { 0%, 100% { opacity: .35; } 50% { opacity: 1; } }
+.jv-mail-editor.is-arrived { animation: jv-mail-arrive var(--jv-slow, .42s) var(--jv-ease, ease) both; }
+@keyframes jv-mail-arrive { from { opacity: .35; } to { opacity: 1; } }
+.jv-mail-notice { margin: 0; padding: var(--space-2) var(--space-3); border-bottom: 1px solid var(--line); font-size: 12px; color: var(--ink-muted); display: flex; align-items: center; gap: var(--space-2); }
+.jv-mail-notice.is-bad { color: var(--critical); }
+.jv-mail-notice .jv-grow { flex: 1; }
+.jv-mail-name { width: 100%; height: var(--size-control-sm, 30px); padding: 0 var(--space-2); border: 0; border-radius: var(--radius-control); background: var(--fill-field, var(--fill-control)); color: var(--ink); font: inherit; font-size: 13px; box-shadow: inset 0 0 0 1px var(--line); }
+.jv-mail-name:focus-visible { outline: 2px solid var(--focus); }
+
+/* Inside a conversation the reply is part of the same surface: no card, no boxed fields, one left edge (--rp-l) for the fields, the toolbar, the text and the review, and a footer on the same line as the letter's. */
+.jv-mail-inline .jv-mail-write { padding: var(--space-3) 0 0; gap: var(--space-2); }
+.jv-mail-inline .jv-mail-write > :not(.jv-mail-edit):not(.jv-mail-step), .jv-mail-inline .jv-mail-edit > :not(.jv-mail-footer):not(.jv-mail-scroll), .jv-mail-inline .jv-mail-step > :not(.jv-mail-footer):not(.jv-mail-scroll) { margin-inline: var(--rp-l) var(--rp-r); }
+.jv-mail-inline .jv-mail-edit, .jv-mail-inline .jv-mail-step { flex: 1; min-height: 0; gap: var(--space-2); }
+/* The fields, the editor and the review scroll on their own; the footer under them does not, so Send, Keep editing and Close stay in view at the lowest height with the longest addresses. The small padding keeps a focus ring from being cut off at the scroll edge. */
+.jv-mail-inline .jv-mail-scroll { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; gap: var(--space-2); margin-block: -3px; padding: 3px var(--rp-r) 3px var(--rp-l); overflow-x: hidden; overflow-y: auto; overscroll-behavior: contain; }
+.jv-mail-inline .jv-mail-field { grid-template-columns: 36px minmax(0, 1fr) auto; gap: var(--space-1) var(--space-2); }
+.jv-mail-inline .jv-mail-field input, .jv-mail-inline .jv-mail-field textarea { height: 28px; padding: 0; border-radius: 0; background: transparent; box-shadow: inset 0 -1px 0 var(--line); }
+.jv-mail-inline .jv-mail-field textarea { height: auto; min-height: 28px; padding-block: 4px; }
+.jv-mail-inline .jv-mail-field :is(input, textarea):focus-visible { outline: 1px solid color-mix(in srgb, var(--focus) 70%, transparent); outline-offset: 2px; border-radius: var(--radius-control); box-shadow: none; }
+.jv-mail-inline .jv-mail-field :is(input, textarea)[aria-invalid=true] { box-shadow: inset 0 -1px 0 var(--critical); }
+.jv-mail-inline .jv-mail-field .jv-btn--ghost { padding: 0 var(--space-1); margin-right: calc(var(--space-1) * -1); }
+.jv-mail-inline .jv-mail-scroll > .jv-mail-fmt { margin-left: -6px; gap: 0; flex-wrap: nowrap; }
+.jv-mail-inline .jv-mail-fmt .jv-icon-btn { width: 28px; height: 28px; }
+.jv-mail-inline .jv-mail-editor { min-height: 72px; padding: 0; border-radius: 0; background: transparent; box-shadow: none; }
+.jv-mail-inline .jv-mail-editor:focus-visible { outline: 1px solid color-mix(in srgb, var(--focus) 70%, transparent); outline-offset: 4px; border-radius: var(--radius-control); box-shadow: none; }
+.jv-mail-inline .jv-mail-state { display: block; flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* An error is read in full, not clipped to one line. */
+.jv-mail-inline .jv-mail-state[role=alert] { white-space: normal; overflow-wrap: anywhere; line-height: 16px; max-height: 32px; }
+.jv-mail-inline .jv-mail-footer { padding: 0 var(--space-4) 0 var(--rp-l); margin-top: auto; }
+.jv-mail-inline .jv-mail-footer .jv-btn--ghost { padding: 0 var(--space-2); }
+.jv-mail-inline .jv-mail-review { display: grid; grid-template-columns: 56px minmax(0, 1fr); gap: var(--space-1) var(--space-2); }
+.jv-mail-inline .jv-mail-review li { display: contents; }
+.jv-mail-inline .jv-mail-review li > span:first-child { width: auto; font-size: 12px; line-height: 20px; }
+.jv-mail-inline .jv-mail-step .jv-sub { margin-block: 0; }
+/* Which message the reply answers, when it is not the one named in the bar. */
+.jv-mail-replyto { margin: var(--space-3) var(--rp-r) 0 var(--rp-l); color: var(--ink-muted); font-size: 12px; overflow-wrap: anywhere; }
+.jv-mail-replyto b { color: var(--ink); font-weight: 600; }
+.jv-mail-inline .jv-mail-replyto + .jv-mail-write { padding-top: var(--space-2); }
+.jv-mail-step .jv-sub:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; border-radius: var(--radius-control); }
+.jv-mail-inline .jv-mail-reviewbody { flex: 0 1 auto; min-height: 56px; max-height: none; padding: var(--space-3) 0; border-radius: 0; background: transparent; box-shadow: none; border-block: 1px solid var(--line); }
+.jv-mail-inline .jv-mail-reviewbody:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; border-radius: var(--radius-control); }
+.jv-mail-inline .jv-mail-warn, .jv-mail-inline .jv-mail-alt { padding: var(--space-2) 0; border-radius: 0; background: transparent; box-shadow: none; border-block: 1px solid var(--line); }
+.jv-mail-inline .jv-mail-warn { color: var(--ink); }
+.jv-mail-inline .jv-mail-alt blockquote { padding: 0; background: transparent; border-radius: var(--radius-control); }
+.jv-mail-inline .jv-mail-files { gap: var(--space-1) var(--space-2); }
+.jv-mail-inline .jv-mail-file { background: transparent; box-shadow: inset 0 0 0 1px var(--line); }
+.jv-mail-inline .jv-mail-file:hover { background: var(--fill-control); }
+
+.jv-mail-page .jv-empty { flex: 1; min-height: 160px; justify-content: center; }
+.jv-mail-page .jv-lib-ask { width: min(420px, calc(100% - 32px)); }
+.jv-mail-body.is-text, .jv-mail-row, .jv-mail-sep::after { -webkit-user-select: text; }
+
+@media (prefers-reduced-motion: reduce) {
+  .jv-mail-sep::after, .jv-mail-slot, .jv-mail-plus svg, .jv-mail-flags, .jv-mail-replycol, .jv-mail-inline[data-narrow] .jv-mail-track, .jv-mail-grip i, .jv-mail-gripnote, .jv-mail-fit, .jv-mail-caret { transition: none !important; }
+  .jv-mail-over, .jv-mail-step, .jv-mail-alt, .jv-mail-pulse, .jv-mail-editor.is-arrived { animation: none !important; }
+}
+html[data-motion=reduced] :is(.jv-mail-slot, .jv-mail-plus svg, .jv-mail-flags, .jv-mail-replycol, .jv-mail-inline[data-narrow] .jv-mail-track, .jv-mail-grip i, .jv-mail-gripnote, .jv-mail-fit, .jv-mail-caret) { transition: none !important; }
+html[data-motion=reduced] .jv-mail-sep::after { transition: none !important; }
+html[data-motion=reduced] :is(.jv-mail-over, .jv-mail-step, .jv-mail-alt, .jv-mail-pulse, .jv-mail-editor.is-arrived) { animation: none !important; }

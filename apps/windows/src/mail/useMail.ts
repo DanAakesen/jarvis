@@ -1,0 +1,87 @@
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { notify } from "../design/Feedback";
+import { createComposer, emptyCompose, type Composer } from "./compose.ts";
+import { createMailStore } from "./mail-store.ts";
+import { RECENT_STATUS_MS } from "./hub.ts";
+import { mailRuntime } from "./runtime.ts";
+import type { DraftMode } from "./mail-types.ts";
+
+const noSubscribe = () => () => {};
+const timer = (fn: () => void, ms: number) => { const id = window.setTimeout(fn, ms); return () => window.clearTimeout(id); };
+
+/** The Mail list and open conversation of one account. Every window of the app shares the runtime's hub, not this store. */
+export function useMailStore(account: string | null) {
+  const runtime = mailRuntime();
+  const store = useMemo(() => createMailStore({ adapterFor: runtime.adapterFor, status: () => runtime.hub.recent(RECENT_STATUS_MS), cache: runtime.cache }), [account, runtime]);
+  const state = useSyncExternalStore(store.subscribe, () => store.state);
+  const hub = useSyncExternalStore(runtime.hub.subscribe, () => runtime.hub.status);
+  useEffect(() => {
+    void store.init();
+    return () => store.dispose();
+  }, [store, runtime]);
+  // A change since the last sync is read on focus and every ninety seconds while the window is visible. No other polling.
+  // A list read Gmail asked to wait for is read again by the store once the window is visible and the pause is over.
+  useEffect(() => {
+    const run = () => { if (document.visibilityState === "visible") { void store.sync(); store.resume(); } };
+    const id = window.setInterval(run, 90_000);
+    window.addEventListener("focus", run);
+    document.addEventListener("visibilitychange", run);
+    return () => { window.clearInterval(id); window.removeEventListener("focus", run); document.removeEventListener("visibilitychange", run); };
+  }, [store]);
+  return { runtime, store, state, status: hub };
+}
+
+export type Writing = { composer: Composer; mode: DraftMode; threadId?: string; messageId?: string; touched: boolean; inline: boolean; source?: { threadId: string; messageId: string; revision: string } };
+
+/** Whether this writing holds anything worth keeping: the person typed, or Jarvis's suggestion or a rewrite is in the body. An untouched, empty reply is the only thing that is dropped. */
+export const kept = (w: Writing) => w.touched || w.composer.state.suggested > 0 || !!w.composer.state.alternative;
+
+/** One message being written at a time: a new message, or a reply, reply-all or forward under a conversation. */
+export function useWriting(store: ReturnType<typeof createMailStore>, accountId: string | null) {
+  const runtime = mailRuntime();
+  const [writing, setWriting] = useState<Writing | null>(null);
+  const composer = writing?.composer ?? null;
+  const empty = useMemo(() => emptyCompose(), []);
+  const state = useSyncExternalStore(composer ? composer.subscribe : noSubscribe, () => composer ? composer.state : empty);
+  const live = useRef<Writing | null>(null);
+  live.current = writing;
+  // Leaving the page saves what was typed first; a failure is said, since nothing else will.
+  useEffect(() => () => {
+    const c = live.current?.composer;
+    if (!c) return;
+    void c.flush().then(() => { if (c.state.saveError) notify("A Mail draft could not be saved. The last changes were lost.", { error: true }); }).finally(() => c.dispose());
+  }, []);
+
+  /** `suggest` names the one message a reply is for (ids and its own revision, frozen by the caller): the editor opens at once and the suggestion fills in when it arrives. */
+  async function begin(next: { mode: DraftMode; threadId?: string; messageId?: string; draftId?: string; inline?: boolean; to?: { email: string; name?: string }[]; signature?: string; suggest?: { threadId: string; messageId: string; revision: string } }) {
+    if (!accountId) return null;
+    const sends = runtime.hub.sends ?? (await runtime.hub.refresh().then(() => runtime.hub.sends).catch(() => null));
+    if (!sends) return null;
+    writing?.composer.dispose();
+    const made = createComposer({ adapter: store.adapter, accountId, sends, schedule: timer, autosaveMs: 1500 });
+    setWriting({ composer: made, mode: next.mode, threadId: next.threadId, messageId: next.messageId, source: next.suggest, touched: !!next.draftId, inline: next.inline ?? (!next.draftId && next.mode !== "compose") });
+    if (next.draftId) await made.open(next.draftId);
+    else {
+      await made.create(next);
+      if (next.suggest && made.state.phase === "ready") void made.suggest(next.suggest);
+    }
+    return made;
+  }
+
+  /** Leaves the writing area. A draft nobody has changed is removed so Drafts holds only real messages; anything else stays saved. */
+  async function leave() {
+    const current = live.current;
+    if (!current) return;
+    const { composer: c } = current;
+    await c.flush();
+    if (!kept(current) && c.state.draft && !c.state.saveError) await c.discard(); else c.close();
+    c.dispose();
+    setWriting(null);
+    store.invalidate();
+    void store.loadLabels();
+  }
+
+  /** The view calls this when the person types, so an untouched draft is removed on leave and a touched one is kept. */
+  const touch = () => { if (live.current && !live.current.touched) live.current.touched = true; };
+  return { writing, composer, state, begin, leave, touch, drop: () => { live.current?.composer.dispose(); setWriting(null); } };
+}

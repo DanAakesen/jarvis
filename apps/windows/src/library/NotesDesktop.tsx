@@ -13,6 +13,9 @@ import { formatDate, type Library, type Note } from "./useLibrary";
 import { useNoteSearch } from "./useNoteSearch";
 import { NoteContextMenu, useNoteMenu } from "./NoteMenu";
 import { FolderContextMenu, useFolderMenu } from "./FolderMenu";
+import { useControl, useControlPart, useVisibleKeys } from "../control/useWorkspaceControl";
+import { useGuidedNote, useNoteCommands } from "../control/useNoteCommands";
+import { isRowVisibleInBox, isSelectedNoteRow, noteControlItems, noteControlState, noteListSignature } from "./notes-control.mjs";
 import "../design/library.css";
 
 type Mode = "edit" | "read";
@@ -45,7 +48,7 @@ export function useNoteMode() {
   return [mode, setMode] as const;
 }
 
-export function NoteDetail({ library, note, existing, mode, setMode, pane }: { library: Library; note: Note; existing: boolean; mode: Mode; setMode: (mode: Mode) => void; pane?: RecordPane }) {
+export function NoteDetail({ library, note, existing, mode, setMode, pane, onFocusChange }: { library: Library; note: Note; existing: boolean; mode: Mode; setMode: (mode: Mode) => void; pane?: RecordPane; onFocusChange?: (focused: boolean) => void }) {
   const { notes } = library;
   const { anchor } = notes;
   const title = useRef<HTMLInputElement>(null);
@@ -66,6 +69,10 @@ export function NoteDetail({ library, note, existing, mode, setMode, pane }: { l
   const [linkError, setLinkError] = useState("");
   const [focused, setFocused] = useState(false);
   const [properties, setProperties] = useState(false);
+  useEffect(() => {
+    onFocusChange?.(focused);
+    return () => { onFocusChange?.(false); };
+  }, [focused, onFocusChange]);
   // A note that does not exist yet has nothing to read.
   const shown: Mode = existing ? mode : "edit";
   const write = (text: string) => notes.change({ ...note, body: text });
@@ -149,10 +156,10 @@ export function NoteDetail({ library, note, existing, mode, setMode, pane }: { l
       <span className="jv-sub jv-trunc">{existing ? folderName(anchor?.folder ?? note.folder) : "New note"}</span>
       {unsaved && <span className="jv-status jv-status--caution"><PencilSimple aria-hidden="true" />{existing ? "Unsaved changes" : "Not saved yet"}</span>}
       <span className="jv-grow" />
-      {!pane && <button type="button" className="jv-icon-btn jv-icon-btn--sm jv-note-focus" aria-pressed={focused}
+      {!pane && <button type="button" className="jv-icon-btn jv-icon-btn--sm jv-note-focus" data-control-toggle="Focus on note" aria-pressed={focused}
         aria-label={focused ? "Show folders and notes" : "Focus on note"} title={focused ? "Show folders and notes (Esc)" : "Focus on note"}
         onClick={() => setFocused(!focused)}>{focused ? <ArrowsInSimple size={15} /> : <ArrowsOutSimple size={15} />}</button>}
-      {existing && <Seg label="Note view" value={shown} options={[["edit", "Edit"], ["read", "Read"]]} onChange={setMode} />}
+      {existing && <Seg label="Note view" value={shown} options={[["edit", "Edit"], ["read", "Read"]]} onChange={setMode} control />}
       {existing && <button type="button" className="jv-icon-btn jv-icon-btn--sm" aria-pressed={pinned} title={pinned ? "Unpin note" : "Pin note"} aria-label={pinned ? "Unpin note" : "Pin note"}
         onClick={() => library.remote ? void library.preference({ op: pinned ? "unpinNote" : "pinNote", path: note.id }) : library.togglePreviewNotePin(note)}>
         <PushPin size={15} weight={pinned ? "fill" : "regular"} aria-hidden="true" /></button>}
@@ -200,7 +207,7 @@ export function NoteDetail({ library, note, existing, mode, setMode, pane }: { l
           }}
           onKeyDown={event => noteKeys(event, write)} /></label>
         : <article className="jv-doc">
-          {note.body.trim() ? <MarkdownText source={note.body} onNote={openLink} />
+          {note.body.trim() ? <MarkdownText notePath={library.remote?anchor?.id:undefined} source={note.body} onNote={openLink} />
             : <p className="jv-faint">This note has no text yet. <button type="button" className="jv-link jv-lib-inline" onClick={() => setMode("edit")}>Write the note</button></p>}
           {tasks.length > 0 && <section aria-label="Tasks in this note"><h3>Tasks</h3>
             {tasks.map(task => <div className="jv-doc__task" key={task.id} data-done={task.done}>
@@ -218,9 +225,9 @@ export function NoteDetail({ library, note, existing, mode, setMode, pane }: { l
     </div>}
     {shown === "edit" && <NoteToolbar field={body} onChange={write} />}
     <footer className="jv-panel__foot">
-      <button type="button" className="jv-btn jv-btn--sm jv-btn--ghost" aria-expanded={properties && !!head} disabled={!head} title={head ? undefined : "This note has no properties"} onClick={() => setProperties(!properties)}>
+      <button type="button" className="jv-btn jv-btn--sm jv-btn--ghost" data-control-toggle="Properties" aria-expanded={properties && !!head} disabled={!head} title={head ? undefined : "This note has no properties"} onClick={() => setProperties(!properties)}>
         <SlidersHorizontal size={13} aria-hidden="true" />Properties</button>
-      {shown === "edit" && links.length > 0 && <button type="button" className="jv-btn jv-btn--sm jv-btn--ghost" title="Linked notes (Ctrl+click a link in the text to open it)" aria-expanded={linksOpen} onClick={() => setLinksOpen(!linksOpen)}><Link size={14} />Links</button>}
+      {shown === "edit" && links.length > 0 && <button type="button" className="jv-btn jv-btn--sm jv-btn--ghost" title="Linked notes (Ctrl+click a link in the text to open it)" data-control-toggle="Links" aria-expanded={linksOpen} onClick={() => setLinksOpen(!linksOpen)}><Link size={14} />Links</button>}
       <span className="jv-trunc">{plural(wordCount(note.body), "word")}{tasks.length ? " · " + plural(openTasks, "open task") : ""}</span>
       <span className="jv-grow" />
       {existing ? <>
@@ -236,6 +243,7 @@ export function NoteDetail({ library, note, existing, mode, setMode, pane }: { l
 }
 
 export function NotesDesktop({ library }: { library: Library }) {
+  useGuidedNote(library);
   const { notes, folder, setFolder, newNote } = library;
   const { draft, anchor, query } = notes;
   const indexed = useNoteSearch(library.account, query, library.revision);
@@ -246,14 +254,21 @@ export function NotesDesktop({ library }: { library: Library }) {
   const [adding, setAdding] = useState(false), [name, setName] = useState("");
   const [limit, setLimit] = usePageState("limit", page);
   const [opening, setOpening] = useState("");
+  const [detailFocused, setDetailFocused] = useState(false);
   const [mode, setMode] = useNoteMode();
+  useNoteCommands(library,()=>setMode("edit"));
   const change = useChange();
+  const errorState = useRef({ last: "", tick: 0 });
+  if (library.error !== errorState.current.last) {
+    if (library.error) errorState.current.tick += 1;
+    errorState.current.last = library.error;
+  }
   // A folder chosen from elsewhere (a link in a note, Search, a task's source note) brings the list back to that folder.
   const [lastFolder, setLastFolder] = usePageState("folder", folder);
   useLayoutEffect(() => {
     if (folder !== lastFolder) { setView("folder"); setLimit(page); setLastFolder(folder); }
   }, [folder, lastFolder, setLastFolder, setLimit, setView]);
-  useEffect(() => { if (opening && (anchor?.id === opening || library.error)) setOpening(""); }, [opening, anchor?.id, library.error]);
+  useEffect(() => { if (opening && (anchor?.id === opening || draft?.id === opening || library.error)) setOpening(""); }, [opening, anchor?.id, draft?.id, library.error]);
 
   const search = query.trim().toLowerCase();
   const pins = library.prefs.pinnedNotePaths;
@@ -291,6 +306,31 @@ export function NotesDesktop({ library }: { library: Library }) {
   // Beside the list while no note is open: the pinned notes, or the first of the list when none is pinned.
   const pickUp = (pinned.length ? pinned : notes.rows).slice(0, 6);
   const pinOrder = !search && view === "pinned" && ordering ? pinned.map(note => note.id) : undefined;
+  const selection = { anchorId: anchor?.id ?? null, draftId: draft?.id ?? null };
+  const away = Boolean(search || view !== "folder" || !folder);
+  const editedIds = new Set(notes.edits.keys());
+  // Voice and Chat can open a note row in sight, by its title only, with the current visible selection marked.
+  const scroller = useRef<HTMLDivElement>(null);
+  const shownRows = searching || search && indexed.error ? [] : listed.slice(0, limit);
+  const listSignature = noteListSignature({
+    rows: shownRows, hasDraft: Boolean(draft), focused: detailFocused, openingId: opening, away, pinOrder: Boolean(pinOrder),
+    editedIds, openTaskCount: id => openTasks.get(id) ?? 0, hasPreview: note => Boolean(firstLine(note.body)),
+  });
+  const visible = useVisibleKeys(scroller, listSignature);
+  const live = useRef({ shownIds: new Set<string>(), localIds: new Set<string>(), remote: false, hidden: false });
+  live.current = {
+    shownIds: new Set(shownRows.map(note => note.id)),
+    localIds: new Set([...notes.items.map(note => note.id), ...notes.edits.keys()]),
+    remote: library.remote,
+    hidden: detailFocused,
+  };
+  useControlPart(useControl(), "notes", noteControlItems({
+    shownRows, visibleKeys: visible, listHidden: detailFocused, selection,
+    isDraftOnly: id => notes.edits.get(id)?.anchor === null,
+    open,
+    isAvailable: (id, key) => !live.current.hidden && live.current.shownIds.has(id)
+      && (live.current.remote || live.current.localIds.has(id)) && isRowVisibleInBox(scroller.current, key),
+  }), noteControlState({ anchorId: anchor?.id ?? null, draftId: draft?.id ?? null, error: library.error, errorTick: errorState.current.tick }));
 
   function chooseRoot(note?: Note) {
     notes.setQuery("");
@@ -342,7 +382,7 @@ export function NotesDesktop({ library }: { library: Library }) {
   }
   function open(note: Pick<Note, "id">) {
     library.clearNoteTrail();
-    if (library.remote && note.id !== anchor?.id) setOpening(note.id);
+    if (library.remote && note.id !== anchor?.id && !notes.edits.has(note.id)) setOpening(note.id);
     void notes.open(note.id);
   }
   function branch(path: string, depth: number): React.ReactNode {
@@ -364,12 +404,12 @@ export function NotesDesktop({ library }: { library: Library }) {
     });
   }
   function noteRow(note: Note) {
-    const selected = note.id === (anchor?.id ?? draft?.id), edited = notes.edits.has(note.id), tasks = openTasks.get(note.id) ?? 0;
-    const away = search || view !== "folder" || !folder;
+    const draftOnly = notes.edits.get(note.id)?.anchor === null;
+    const selected = isSelectedNoteRow(note.id, draftOnly, selection), edited = notes.edits.has(note.id), tasks = openTasks.get(note.id) ?? 0;
     const text = firstLine(note.body);
     const meta = [note.id === opening ? "Opening…" : "", away ? folderName(note.folder) : "", tasks ? plural(tasks, "open task") : "", note.body.trim() ? plural(wordCount(note.body), "word") : ""].filter(Boolean).join(" · ");
     return <div className="jv-lib-noterow" key={note.id}>
-      <button type="button" className={"jv-note" + (selected ? " is-selected" : "")} data-record-id={note.id} aria-current={selected || undefined} aria-label={`Open note: ${note.title || "Untitled note"}`} onClick={() => open(note)} {...(notes.edits.get(note.id)?.anchor === null ? {} : menu.bind(note))}>
+      <button type="button" className={"jv-note" + (selected ? " is-selected" : "")} data-record-id={note.id} data-control-key={"note:" + note.id} aria-current={selected || undefined} aria-label={`Open note: ${note.title || "Untitled note"}`} onClick={() => open(note)} {...(draftOnly ? {} : menu.bind(note))}>
         <span className="jv-note__top"><b className="jv-trunc">{note.title || "Untitled note"}</b></span>
         {text && <span className="jv-note__text jv-trunc">{text}</span>}
         {(note.pinned || edited || meta) && <span className="jv-note__meta">{note.pinned && <PushPin weight="fill" aria-label="Pinned" />}{edited && <PencilSimple aria-label="Unsaved changes" />}<span className="jv-trunc">{meta}</span></span>}
@@ -410,7 +450,7 @@ export function NotesDesktop({ library }: { library: Library }) {
                 <span className="jv-grow jv-trunc">Root notes</span><span className="jv-faint">{rootNotes.length}</span>
               </button>
               {rootNotes.map(note => {
-                const selected = note.id === (anchor?.id ?? draft?.id);
+                const selected = isSelectedNoteRow(note.id, false, selection);
                 const title = note.title || "Untitled note";
                 return <button type="button" key={note.id} title={title} aria-label={"Open root note: " + title}
                   className={"jv-menu-row jv-lib-row" + (selected ? " is-active" : "")} aria-current={selected || undefined}
@@ -443,7 +483,7 @@ export function NotesDesktop({ library }: { library: Library }) {
           {!search && view === "pinned" ? pinned.length > 1 && <button type="button" className="jv-btn jv-btn--sm jv-btn--ghost" aria-pressed={ordering} onClick={() => setOrdering(!ordering)}>{ordering ? "Done" : "Pinned order"}</button>
             : <Seg label="Sort notes" value={library.prefs.noteSort} options={[["updated", "Updated"], ["title", "Title"], ["manual", "Manual"]]} onChange={value => void change.perform(() => library.preference({ op: "noteSort", value }))} />}
         </header>
-        <div className="jv-panel__body jv-panel__body--flush jv-scroll">
+        <div ref={scroller} className="jv-panel__body jv-panel__body--flush jv-scroll">
           {search && indexed.error ? <p className="jv-lib-note" role="alert">{indexed.error} <button type="button" className="jv-btn jv-btn--sm jv-btn--ghost" onClick={indexed.retry}>Retry search</button></p>
             : searching ? <Loading rows={5} />
               : listed.length ? <>
@@ -456,7 +496,7 @@ export function NotesDesktop({ library }: { library: Library }) {
               </ListState>}
         </div>
       </section>
-      {draft ? <NoteDetail key={draft.id} library={library} note={draft} existing={!!anchor} mode={mode} setMode={setMode} />
+      {draft ? <NoteDetail key={draft.id} library={library} note={draft} existing={!!anchor} mode={mode} setMode={setMode} onFocusChange={setDetailFocused} />
         : pickUp.length ? <section className="jv-panel jv-lib-detail jv-pickup" aria-label="Notes to pick up">
           <header className="jv-panel__head"><h3>{pinned.length ? "Pinned" : "Latest"}</h3><span className="jv-sub">pick up where you left off</span></header>
           <div className="jv-panel__body jv-scroll"><div className="jv-pickup__grid">{pickUp.map(note => { const text = excerpt(note.body); return <button type="button" className="jv-pickup__card" key={note.id} aria-label={"Open note: " + (note.title || "Untitled note")} onClick={() => open(note)}>

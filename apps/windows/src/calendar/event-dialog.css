@@ -1,0 +1,84 @@
+/* Recurring event scope selector and provider/limit notes inside EventDialog.
+   Follows jarvis-design ScreenCalendarEventDesktop: flat surfaces, theme tokens, no gradients or one-sided borders. */
+.jv-evform__scope {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+  min-width: 0;
+}
+
+.jv-evform__scope .jv-seg {
+  max-width: 100%;
+  flex-wrap: wrap;
+}
+
+.jv-evform__scope-hint {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  color: var(--ink-muted);
+  font-size: 12px;
+  line-height: 17px;
+}
+
+.jv-evform__scope-hint svg {
+  flex: none;
+  margin-top: 2px;
+  color: var(--ink-faint);
+}
+
+.jv-evform__notice {
+  grid-column: 1 / -1;
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: var(--jv-r-control);
+  background: var(--fill-control);
+  border: 1px solid var(--line-strong);
+  color: var(--ink-muted);
+  font-size: 12px;
+  line-height: 17px;
+}
+
+.jv-evform__notice svg {
+  flex: none;
+  margin-top: 2px;
+  color: var(--ink-faint);
+}
+
+.jv-evform__notice-body {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+  flex: 1;
+}
+
+.jv-evform__work-wrap {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+  min-width: 0;
+}
+
+.jv-evform__work-note {
+  color: var(--ink-faint);
+  font-size: 11.5px;
+  line-height: 16px;
+}
+
+.jv-evdialog .jv-toggle:disabled {
+  opacity: .45;
+  cursor: not-allowed;
+}
+
+.jv-evdialog__delnote {
+  color: var(--ink-faint);
+  font-size: 11.5px;
+  line-height: 16px;
+  white-space: nowrap;
+}

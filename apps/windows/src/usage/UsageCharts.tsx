@@ -33,16 +33,18 @@ export function CostChart({ buckets, series, unit, format, selected, onSelect, l
   const [host, width, plotHeight] = usePlotSize(), [at, setAt] = useState<number | null>(null);
   const height = plotHeight || 232;
   const count = buckets.length;
-  const apart = type === "grouped" || type === "line", used = series.map((_, part) => part).filter(part => buckets.some(b => b.parts[part] > 0));
-  const top = Math.max(...buckets.flatMap(b => apart ? b.parts : [b.total]), 0);
-  const step = niceStep(top || 1, 4), max = Math.max(step, Math.ceil(top / step) * step);
+  const apart = type === "grouped" || type === "line", used = series.map((_, part) => part).filter(part => buckets.some(b => b.parts[part] !== 0));
+  // Credits are negative amounts: bars hang below the axis, so a net total is never mistaken for a total of charges.
+  const values = buckets.flatMap(b => apart ? b.parts : [b.parts.reduce((sum, v) => v > 0 ? sum + v : sum, 0), b.parts.reduce((sum, v) => v < 0 ? sum + v : sum, 0), b.total]);
+  const top = Math.max(...values, 0), lowest = Math.min(...values, 0);
+  const step = niceStep((top - lowest) || 1, 4), max = Math.max(step, Math.ceil(top / step) * step), min = Math.floor(lowest / step) * step;
   const left = 46, right = 4, bottom = 20, pad = 24, plotW = Math.max(0, width - left - right), plotH = height - bottom - pad;
   const slot = count ? plotW / count : 0, bar = Math.max(1, Math.min(22, slot - Math.min(3, slot * .25)));
-  const y = (v: number) => pad + plotH - v / max * plotH;
+  const y = (v: number) => pad + (max - v) / (max - min) * plotH;
   const cx = (i: number) => left + slot * (i + .5);
   const every = Math.max(1, Math.ceil(count / Math.max(1, Math.floor(plotW / 54))));
   const ticks: number[] = [];
-  for (let v = 0; v <= max + step / 2; v += step) ticks.push(v);
+  for (let v = min; v <= max + step / 2; v += step) ticks.push(Math.abs(v) < step / 1e6 ? 0 : v);
   const shown = at !== null && buckets[at] ? buckets[at] : null;
   return <div className="jv-plot" ref={host}>
     <svg className="jv-svg" width={width} height={height} role="img" aria-labelledby={id}>
@@ -52,12 +54,14 @@ export function CostChart({ buckets, series, unit, format, selected, onSelect, l
         <text className="jv-tick" x={left - 6} y={y(v) + 4} textAnchor="end">{format(v)}</text></g>)}
       {buckets.map((b, i) => i % every === 0 && <text key={b.at} className="jv-tick" x={cx(i)} y={height - 5} textAnchor="middle">{b.tick}</text>)}
       {(type === "stacked" || type === "grouped") && buckets.map((b, i) => {
-        let base = 0;
+        let up = 0, down = 0;
         const wide = type === "grouped" ? bar / Math.max(1, used.length) : bar;
         return <g key={i} opacity={(selected === null || selected === b.at) && (at === null || at === i) ? 1 : .5}>{b.parts.map((v, part) => {
-          const from = type === "grouped" ? 0 : base, x = cx(i) - bar / 2 + (type === "grouped" ? used.indexOf(part) * wide : 0), w = Math.max(1, type === "grouped" && wide > 3 ? wide - 1 : wide);
-          base += v;
-          return v > 0 && <rect key={part} className="jv-mark" x={x} width={w} y={y(from + v)} height={Math.max(1, y(from) - y(from + v) - (from && bar > 3 ? 1.5 : 0))} rx={Math.min(2, w / 2)} fill={series[part].colour} />;
+          const from = type === "grouped" ? 0 : v < 0 ? down : up, x = cx(i) - bar / 2 + (type === "grouped" ? used.indexOf(part) * wide : 0), w = Math.max(1, type === "grouped" && wide > 3 ? wide - 1 : wide);
+          if (type !== "grouped") { if (v < 0) down += v; else up += v; }
+          if (v === 0) return null;
+          const gap = from && bar > 3 ? 1.5 : 0;
+          return <rect key={part} className="jv-mark" x={x} width={w} y={Math.min(y(from), y(from + v)) + (v < 0 ? gap : 0)} height={Math.max(1, Math.abs(y(from) - y(from + v)) - gap)} rx={Math.min(2, w / 2)} fill={series[part].colour} />;
         })}</g>;
       })}
       {(type === "line" || type === "area") && count > 0 && used.map((part, n) => {
@@ -79,7 +83,7 @@ export function CostChart({ buckets, series, unit, format, selected, onSelect, l
     </div>
     {shown && <div className="jv-tip" style={{ opacity: 1, left: Math.min(Math.max(0, cx(at!) + 14), Math.max(0, width - 190)), top: 4 }}>
       <div className="jv-tip__x">{shown.label}</div>
-      {series.map((s, part) => shown.parts[part] > 0 && <div key={s.name}><i className="jv-key" style={key(s.colour)} /><span>{s.name}</span><b>{format(shown.parts[part])}</b></div>)}
+      {series.map((s, part) => shown.parts[part] !== 0 && <div key={s.name}><i className="jv-key" style={key(s.colour)} /><span>{s.name}</span><b>{format(shown.parts[part])}</b></div>)}
       <div className="is-total"><i /><span>Total</span><b>{format(shown.total)} {unit}</b></div>
     </div>}
   </div>;

@@ -1,0 +1,90 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import {nativeBinding,matchesTask} from "../src/chat/native-results.mjs";
+import {workspaceRequest} from "../electron/workspace-request.mjs";
+const block={type:"voice-window",id:"bac741fd-f705-416e-8798-ea6072739274",data:{view:{renderer:"timeline"}}};
+const base={version:1,blockId:block.id};
+const task={...base,kind:"task",taskId:"a".repeat(64),taskVersion:"b".repeat(64),done:false};
+const one=v=>nativeBinding([v],[block],block);
+test("only one typed link on the same message and block can offer a native action",()=>{
+  assert.equal(one(task),task);
+  for(const v of [{...task,version:2},{...task,done:1},{...task,taskId:"1"},{...task,action:"complete"},{...task,blockId:"other"}])assert.equal(one(v),undefined);
+  assert.equal(nativeBinding([task,task],[block],block),undefined);
+  assert.equal(nativeBinding([task],[block,block],block),undefined);
+  assert.equal(nativeBinding([task],[block],{...block,data:{view:{renderer:"html-app"}}}),undefined);
+  assert.equal(nativeBinding(Array(8).fill({}).concat(task),[block],block),undefined);
+});
+test("task identity, state and version must all still match",()=>{
+  const row={id:task.taskId,version:task.taskVersion,done:false};
+  assert.ok(matchesTask(task,[row]));
+  for(const items of [[],[row,row],[{...row,done:true}],[{...row,version:"old"}],[{...row,id:"new"}]])assert.ok(!matchesTask(task,items));
+});
+test("exact calendar identities, real training ranges and independent billing periods",()=>{
+  const event={eventId:"1",calendarId:"other",readOnly:true};
+  const link={...base,kind:"calendar",events:[event]};
+  assert.equal(one(link),link);
+  for(const events of [[],[event,event],[{...event,calendarId:""}],[{...event,readOnly:null}]])assert.equal(one({...link,events}),undefined);
+  const training={...base,kind:"training",startDate:"2026-02-01",endDate:"2026-02-28"};
+  assert.equal(one(training),training);
+  assert.equal(one({...training,endDate:"2026-02-29"}),undefined);
+  const cost={...base,kind:"cost",period:"all",source:"usage"};
+  assert.equal(one(cost),cost);
+  assert.ok(one({...cost,period:"today"}));
+  assert.equal(one({...cost,source:"azure",period:"today"}),undefined);
+  assert.equal(one({...cost,source:"azure"}),undefined);
+  assert.throws(()=>workspaceRequest("azureBill",{period:"all",groupBy:"service"}));
+  assert.equal(workspaceRequest("azureBill",{period:"30d",groupBy:"meter"}).path,"/usage/azure?period=30d&groupBy=meter");
+  const github=workspaceRequest("githubUsage",{period:"30d",month:"2020-01",path:"/other"});
+  assert.deepEqual([github.method,github.path,github.body],["GET","/usage/github",undefined]);
+  assert.equal(workspaceRequest("resultTasks").method,"GET");
+});
+
+test("a server-built calendar schedule binds to one block, and viewId is carried only by the Voice window's copy", () => {
+  const events = [{eventId:"e1",calendarId:"primary",readOnly:false,title:"Standup",allDay:false,start:"2026-12-21T08:00:00.000Z",end:"2026-12-21T08:30:00.000Z"}];
+  const inline = {...base,kind:"calendar-schedule",timeZone:"Europe/Copenhagen",complete:true,range:{start:"2026-12-20T23:00:00.000Z",end:"2026-12-27T23:00:00.000Z"},events};
+  const schedule = {...inline,viewId:"google-turn-1"};
+  assert.equal(one(schedule),schedule);
+  for (const bad of [inline,{...schedule,viewId:"1google"},{...schedule,viewId:"x".repeat(65)},{...schedule,viewId:7},{...schedule,timeZone:"Mars/Base"},{...schedule,events:[]},{...schedule,events:[{...events[0],end:"2026-12-21T07:00:00.000Z"}]},{...schedule,kind:"calendar"}]) assert.equal(one(bad),undefined);
+  // An inline view block forbids the link; a chart block cannot hold a schedule at all.
+  const view = {...block,type:"view"};
+  assert.equal(nativeBinding([inline],[view],view),inline);
+  assert.equal(nativeBinding([schedule],[view],view),undefined);
+  const chart = {...block,type:"chart"};
+  assert.equal(nativeBinding([schedule],[chart],chart),undefined);
+  // A mixed reply keeps each kind separate: a competing entry for the same block drops it, another block's entry does not.
+  assert.equal(nativeBinding([schedule,{...task,blockId:block.id}],[block],block),undefined);
+  const other = {...block,id:"3f2b8c1e-5a7d-4e90-8b12-6c4d9e0a1f23"};
+  assert.equal(nativeBinding([task,{...schedule,blockId:other.id}],[block,other],other).kind,"calendar-schedule");
+});
+
+test("the live schedule command is accepted by the shared validator only server-built, with its viewId equal to the command's", async () => {
+  const {isWorkspaceCommand,isWorkspaceModelCommand}=await import("@jarvis/contracts");
+  const data={timeZone:"Europe/Copenhagen",complete:true,range:{start:"2026-12-20T23:00:00.000Z",end:"2026-12-27T23:00:00.000Z"},
+    events:[{eventId:"e1",calendarId:"primary",readOnly:false,title:"Standup",allDay:false,start:"2026-12-21T08:00:00.000Z",end:"2026-12-21T08:30:00.000Z"}]};
+  const command=(d,operation="create")=>({commandId:"c1",operation,viewId:"google-turn-1",target:"desktop",
+    view:{version:1,title:"Your week",renderer:"calendar-schedule",source:{id:"now",status:"complete"},data:d}});
+  for(const operation of ["create","update"]){
+    assert.equal(isWorkspaceCommand(command({...data,viewId:"google-turn-1"},operation)),true);
+    assert.equal(isWorkspaceCommand(command(data,operation)),false);
+    assert.equal(isWorkspaceCommand(command({...data,viewId:"google-turn-2"},operation)),false);
+  }
+  assert.equal(isWorkspaceModelCommand(command({...data,viewId:"google-turn-1"})),false);
+});
+
+test("server limits for block IDs, calendar identities and training dates", () => {
+  for(const id of [block.id.toUpperCase(),block.id.replace("-416e","-116e"),block.id.replace("-8798","-7798")]){
+    const other={...block,id};
+    assert.equal(nativeBinding([{...task,blockId:id}],[other],other),undefined);
+  }
+  const event={eventId:"x".repeat(1024),calendarId:"y".repeat(512),readOnly:false};
+  const events=Array.from({length:50},(_,i)=>({...event,eventId:i?String(i):event.eventId}));
+  const calendar={...base,kind:"calendar",events};
+  assert.equal(one(calendar),calendar);
+  assert.equal(one({...calendar,events:[...events,{...event,eventId:"51"}]}),undefined);
+  for(const bad of [{eventId:event.eventId+"x"},{calendarId:event.calendarId+"y"},{calendarId:" a"},{eventId:"b "},{eventId:"a\u0085b"}]){
+    assert.equal(one({...calendar,events:[{...event,...bad}]}),undefined);
+  }
+  const range={...base,kind:"training",startDate:"2024-01-01",endDate:"2025-01-01"};
+  assert.equal(one(range),range);
+  assert.equal(one({...range,endDate:"2025-01-02"}),undefined);
+});

@@ -153,7 +153,97 @@ async function check(){
   await call(owner,ids[0],"share",true);
   assert.throws(()=>feed.confirmShare(captured),/Sharing ended/);
   await assert.rejects(inspect());
+  // Start without sharing. The owner shares the second real WebView2 tab during the same call.
+  await feed.publish(lease,snapshot(1));
+  const liveSocket=new Socket(),events=[];
+  const live=createVoiceTransport({origin:"https://example.org",owner:async()=>({token:"fixture"}),emit:e=>events.push(e),
+    origins:feed,revokeShare:panel.revokeShare,connect:()=>liveSocket});
+  const receive=frame=>liveSocket.dispatchEvent(new MessageEvent("message",{data:JSON.stringify(frame)}));
+  await live.start(feed.captureOrigin());
+  receive({type:"jarvis.session.ready",windowsVoiceContextUpdates:true});
+  live.send({type:"jarvis.voice.input_audio.append",audio:"AAAA"});
+  assert.equal(liveSocket.frame.windowsTabGrant,undefined);
+  await call(owner,ids[1],"share",true);
+  await live.refresh();
+  const update=liveSocket.frame;
+  assert.equal(update.type,"jarvis.voice.windows.context");
+  assert.equal(update.windowsOrigin.tabId,ids[1]);
+  assert(!events.some(e=>e.type==="windows-share"&&e.tab));
+  const midCall=withVoiceTab(broker.resolveWindowsOrigin(owner,update.windowsOrigin),update.windowsTabGrant);
+  receive({type:"jarvis.voice.windows.context.result",revision:update.revision,applied:true});
+  assert.equal(events.at(-1).tab.id,ids[1]);
+  const readSecond=()=>broker.requestWindowsBrowser(midCall,{kind:"inspect",tabId:ids[1]},signal);
+  // A local button with the same label as the reported control, without setting any browser preferences.
+  await evaluate(1,`(()=>{const b=document.createElement("button");b.textContent="Afvis alle";
+    b.onclick=()=>b.textContent="Clicked";document.body.prepend(b);return true;})()`);
+  const second=await readSecond();
+  assert.equal(second.url,site+"/page1");
+  const button=second.elements.find(e=>e.name==="Afvis alle");
+  assert(button);
+  await broker.requestWindowsBrowser(midCall,{kind:"act",tabId:ids[1],input:{
+    tabId:ids[1],snapshotId:second.snapshotId,elementIndex:button.index,action:"click"}},signal);
+  assert.equal(await evaluate(1,"document.querySelector('button').textContent"),"Clicked");
+  assert(await reached());
+  // Reveal the previous tab without relying on permission to read a hidden tab.
+  const secondSite=createServer((_req,res)=>{
+    res.writeHead(200,{"Content-Type":"text/html"});
+    res.end("<!doctype html><title>Other site</title><h1>Another origin</h1>");
+  });
+  secondSite.listen(0,"127.0.0.1");await once(secondSite,"listening");
+  const destination="http://127.0.0.1:"+secondSite.address().port+"/other-site";
+  await call(owner,ids[1],"hide");
+  let revealed=0;
+  const send=win.webContents.send.bind(win.webContents);
+  win.webContents.send=(channel,event)=>{
+    if(channel==="panel:state"&&event.reveal){
+      assert.equal(event.id,ids[1]);
+      assert.equal(event.revealUrl,destination);
+      revealed++;
+      void call(owner,event.id,"bounds",{x:0,y:250,width:500,height:245,reveal:event.reveal});
+    }else send(channel,event);
+  };
+  const desktop=broker.resolveWindowsOrigin(owner,{sessionId:fresh.sessionId,surface:"desktop"});
+  const opened=await broker.requestWindowsBrowser(desktop,{kind:"open",tabId:ids[1],create:false,url:destination},signal);
+  win.webContents.send=send;
+  assert.equal(revealed,1);
+  assert.equal(opened.tabId,ids[1]);
+  assert.equal((await readSecond()).url,destination);
+  assert.equal(panel.sharedContext(ids[1])?.windowsTab.grant,update.windowsTabGrant);
+  await evaluate(1,`(()=>{const list=document.createElement("section");list.setAttribute("aria-label","Headlines");
+    list.style.cssText="height:100px;overflow:auto";list.innerHTML="<p>Headline</p>".repeat(20);
+    document.body.style.minHeight="400vh";document.body.prepend(list);return true;})()`);
+  for(const direction of ["down","up"]){
+    const snapshot=await readSecond();
+    const area=snapshot.elements.find(e=>e.role==="scroll area"&&e.name==="Headlines");
+    assert(area);
+    await broker.requestWindowsBrowser(midCall,{kind:"act",tabId:ids[1],input:{
+      tabId:ids[1],snapshotId:snapshot.snapshotId,elementIndex:area.index,action:"scroll",direction}},signal);
+    assert.equal(await evaluate(1,"document.querySelector('section').scrollTop > 0"),direction==="down");
+    assert.equal(await evaluate(1,"window.scrollY"),0);
+  }
+  // The server can pick a page scroll by index even when the first real control scrolls a different list.
+  for(const direction of ["down","up"]){
+    const snapshot=await readSecond(),page=snapshot.elements[0];
+    assert.equal(page.role,"scroll area");
+    assert.equal(page.name,"Page");
+    assert.equal(page.value,direction==="down"?"more below":"more above and below");
+    const receipt=await broker.requestWindowsBrowser(midCall,{kind:"act",tabId:ids[1],input:{
+      tabId:ids[1],snapshotId:snapshot.snapshotId,elementIndex:page.index,action:"scroll",direction}},signal);
+    assert.equal(receipt.acted,true);
+    assert.equal(receipt.action,"scroll");
+    assert.equal(await evaluate(1,"window.scrollY > 0"),direction==="down");
+    assert.equal(await evaluate(1,"document.querySelector('section').scrollTop"),0);
+  }
+  assert.equal((await readSecond()).elements[0].value,"more below");
+  assert(await reached());
+  await call(owner,ids[1],"share",false);
+  await live.refresh();
+  assert.equal(liveSocket.frame.revision,update.revision+1);
+  assert.equal(liveSocket.frame.windowsTabGrant,undefined);
+  await assert.rejects(readSecond());
+  secondSite.close();
+  live.reset();
   feed.stop(lease);disconnect();web.close();await panel.reset();fixture.close();await vite.close();
-  console.log("Original Chat and Voice tab, reconnect, Decision loop, post-action check, second tab and grant revocation passed.");
+  console.log("Original Chat and Voice tab, reconnect, Decision loop, post-action check, second tab, mid-call share, click, hidden tab reuse across origins, indexed page and nested scrolling and revocation passed.");
 }
 app.whenReady().then(check).then(()=>app.exit(0)).catch(e=>{console.error(e);app.exit(1);});

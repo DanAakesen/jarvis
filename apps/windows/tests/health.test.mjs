@@ -55,15 +55,69 @@ test("logged workouts count per muscle group and once per kind of activity", () 
     logged: [{ startedAt: "2026-12-08T17:35:00", sessionType: "chest_triceps_core", muscleGroups: ["Chest", "Triceps"] }, { startedAt: "2026-12-10T18:00:00", sessionType: "legs_core", muscleGroups: ["Quads", "Cardio"] },
       { startedAt: "2026-12-09T18:00:00", sessionType: "other", muscleGroups: [], title: "Climbing" }, { startedAt: "2026-11-20T18:00:00", sessionType: "cardio", muscleGroups: ["Cardio"] },
       { startedAt: "2026-12-07T18:00:00", sessionType: "cardio", muscleGroups: ["Cardio"], deletedAt: "2026-12-07T19:00:00Z" }],
-    synced: [{ workout_date: "2026-12-08", workout_type: "Traditional Strength Training" }, { workout_date: "2026-12-06", workout_type: "traditional_strength_training" },
+    synced: [{ workout_date: "2026-12-08", start_at: "2026-12-08T17:30:00", workout_type: "Traditional Strength Training" }, { workout_date: "2026-12-06", workout_type: "traditional_strength_training" },
       { workout_date: "2026-12-05", workout_type: "Outdoor Walk" }, { workout_date: "2026-12-04", workout_type: "walking" }] });
   // A workout counts once for each of its groups; one from before groups existed is named as such. Earlier and removed workouts are left out.
-  assert.deepEqual(types.filter(row => row.group === "split").map(row => [row.name, row.count]), [["Cardio", 1], ["Chest", 1], ["No muscle group", 1], ["Quads", 1], ["Triceps", 1]]);
-  // The chest day has a watch workout, so it adds no second strength session; the quads and cardio day has none, so it adds one of each.
-  assert.deepEqual(types.filter(row => row.group === "activity").map(row => [row.name, row.count]), [["Strength training", 3], ["Walking", 2], ["Cardio", 1], ["Climbing", 1]]);
+  assert.deepEqual(types.filter(row => row.group === "split").map(row => [row.name, row.count]), [["Cardio", 1], ["Chest", 1], ["Quads", 1], ["Triceps", 1]]);
+  // A mixed gym log counts once, and walks and climbing stay outside workout totals.
+  assert.deepEqual(types.filter(row => row.group === "activity").map(row => [row.name, row.count]), [["Strength training", 3]]);
   // The server returns muscle groups in its own order; the save is still confirmed.
   assert(confirmedTraining({ id: "w", muscleGroups: ["Chest", "Triceps"], deletedAt: null }, { muscleGroups: ["Triceps", "Chest"] }, "w"));
   assert(!confirmedTraining({ id: "w", muscleGroups: ["Chest"], deletedAt: null }, { muscleGroups: ["Triceps", "Chest"] }, "w"));
   assert.equal(requestNow("logLift", { idempotencyKey: "0f0e0d0c-0b0a-4908-8706-050403020100", exerciseName: "Squat" }).path, "/health/max-lifts");
   assert.equal(requestNow("exercises", { limit: "200" }).path, "/health/exercises?limit=200");
     assert.equal(activityNameNow("Indoor Run"), "Running");});
+
+import { countSessions, sessionsPerDay, sessionKind, loggedKind } from "../src/home/home-data.mjs";
+import { filterWorkoutLog } from "../src/health/guided-health.mjs";
+
+test("Home, Health and result charts count only gym and runs, retaining raw activities", () => {
+  for (const id of [20, 50, "HKWorkoutActivityTypeFunctionalStrengthTraining", "Traditional Strenght Training", "gym"]) assert.equal(sessionKind(id), "gym");
+  for (const id of [37, "runs", "rawValue: 37", "track run", "Treadmill Running", "trail_run", "indoor run"]) assert.equal(sessionKind(id), "run");
+  for (const id of [11, 59, 63, "core_training", "cross_training", "HIIT", "cardio", "walking", "cycling", "swimming", "treadmill walk", "treadmill", "running drills"]) assert.equal(sessionKind(id), null);
+  const day = "2026-03-02", next = "2026-03-03";
+  const synced = ["traditional_strength_training", "treadmill_run", "walking"].map((workout_type,id) => ({
+    id, workout_type, workout_date: id === 2 ? next : day, start_at: (id === 2 ? next : day)+"T10:00:00", duration_seconds: 1800, active_energy_value: 175, active_energy_unit:"kcal"
+  }));
+  const logged = ["Chest","Cardio"].map(group => ({ id:group, startedAt:day+"T10:15:00", sessionType:"other", muscleGroups:[group] }));
+  assert.equal(sessionsOf(synced.slice(2), []).length, 0);
+  assert.deepEqual(countSessions(synced,logged,day,next), {gym:1,run:1});
+  assert.deepEqual(sessionsPerDay(synced,logged,[day,next],next,"gym"), [1,0]);
+  assert.deepEqual(filterWorkoutLog(logged).map(w=>w.id), ["Chest"]);
+  const sessions = sessionsOf(synced,logged);
+  assert.equal(sessions.length,2);
+  assert.equal(sessions.at(-1).day,day);
+  assert.equal(new Set(sessions.map(s=>s.day)).size,1);
+  assert.equal(weeksOf(sessions,[day],1,1)[0].minutes,60);
+  assert.equal(sessionsOf(synced,logged,true).at(-1).activeKcal,175);
+});
+
+test("ambiguous HealthKit types, explicit manual titles and gym splits", () => {
+  for (const type of [null, "", "other", 3000, "unknown", "treadmill"])
+    assert.equal(sessionKind(type, "HKWorkoutActivityType.init(rawValue: 37)"), "run");
+  for (const type of ["Treadmill walk", 52, "cycling", "cardio", "core_training", "swimming"])
+    assert.equal(sessionKind(type, "running"), null);
+  for (const type of ["chest","legs_core","gym session","weight lifting","weight training","gym workout"])
+    assert.equal(sessionKind(type), "gym");
+  for (const title of ["Morning run", "TreadmillRunning", "Løb i skoven", "Lang løbetur"])
+    assert.equal(loggedKind({sessionType:"cardio",muscleGroups:["Cardio"],title}),"run");
+  for (const title of ["Walking to the gym", "Treadmill", "Gåtur til gym", "HIIT", "Cardio", "walk/run"])
+    assert.equal(loggedKind({sessionType:"other",title}),null);
+  assert.equal(loggedKind({sessionType:"other",title:"Styrketræning"}),"gym");
+  assert.equal(loggedKind({sessionType:"other",muscleGroups:["Core"]}),"gym");
+  assert.equal(loggedKind({sessionType:"cardio",title:"Gym"}),null);
+  assert.equal(loggedKind({sessionType:"legs_core"}),"gym");
+});
+
+test("each watch workout pairs with the nearest unused manual log strictly under two hours", () => {
+  const day="2026-03-02";
+  const watch=(id,time)=>({id,workout_date:day,workout_type:"treadmill",activity_identifier:37,start_at:day+"T"+time});
+  const log=(id,time)=>({id,sessionType:"cardio",title:"Løbetur",startedAt:day+"T"+time});
+  const logs=[log("far","11:00:00"),log("near","10:01:00")];
+  const one=sessionsOf([watch("a","10:00:00")],logs);
+  assert.deepEqual(one.map(s=>s.id),["a","far"]);
+  assert.equal(one[0].logId,"near");
+  assert.deepEqual(sessionsOf([watch("a","10:00:00"),watch("b","10:02:00")],logs).map(s=>s.logId),["near","far"]);
+  assert.equal(sessionsOf([watch("a","10:00:00")],[log("b","12:00:00")]).length,2);
+  assert.equal(sessionsOf([watch("a","10:00:00")],[log("b","11:59:59")]).length,1);
+});

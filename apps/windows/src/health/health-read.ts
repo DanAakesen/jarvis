@@ -3,7 +3,8 @@ import { addDays, daysBetween } from "../home/home-data.mjs";
 import { listReport, sampleLifts, sampleWorkouts, type Lift, type QueryPage, type Row, type Workout } from "../chat/health-data";
 
 export type Read<T> = { data?: T; loading: boolean; error?: string };
-export type Rows = { items: Row[]; synced: string | null; partial: boolean };
+export type Rows = { items: Row[]; synced: string | null; partial: boolean; from?: string; to?: string };
+export type WorkoutLogReport = { items: Workout[]; hasMore?: boolean };
 type Page = QueryPage<Row> & { freshness?: { sourceProcessedCommittedAt?: string | null } };
 type Entry = { load: () => Promise<unknown>; state: Read<unknown>; run: number; name?: string };
 const waiting: Read<never> = { loading: true };
@@ -11,6 +12,7 @@ const waiting: Read<never> = { loading: true };
 /** Every read of the Health page, kept by key so the tabs share what is loaded and one refresh reloads it all. */
 export class HealthStore {
   private entries = new Map<string, Entry>();
+  private mounted = new Map<string,number>();
   private listeners = new Set<() => void>();
   subscribe = (listener: () => void) => { this.listeners.add(listener); return () => { this.listeners.delete(listener); }; };
   get<T>(key: string) { return (this.entries.get(key)?.state ?? waiting) as Read<T>; }
@@ -28,8 +30,22 @@ export class HealthStore {
     }).catch(() => { /* Without a copy the read simply waits for the server. */ });
     void this.fetch(key);
   }
-  /** Coming back to the page: what was loaded is shown at once and read again behind it. */
-  revisit() { for (const [key, entry] of this.entries) if (!entry.state.loading) void this.fetch(key); }
+  /** Refresh a returning report once, even when multiple visible charts share it. */
+  watch(key:string,load:()=>Promise<unknown>,name?:string){
+    const count=this.mounted.get(key)??0;
+    this.mounted.set(key,count+1);
+    const entry=this.entries.get(key);
+    if(!entry)this.ensure(key,load,name);
+    else if(!count&&!entry.state.loading){
+      entry.load=load;
+      void this.fetch(key);
+    }
+    return ()=>{
+      const remaining=(this.mounted.get(key)??1)-1;
+      if(remaining)this.mounted.set(key,remaining);
+      else this.mounted.delete(key);
+    };
+  }
   /** Reloads one read, or all of them. What is on screen stays until the new answer is in. */
   refresh(key?: string) { for (const name of key ? [key] : [...this.entries.keys()]) void this.fetch(name); }
   private async fetch(key: string) {
@@ -59,17 +75,28 @@ export function healthStore(owner: string | null) {
   return kept.store;
 }
 
-export type Span = 7 | 30 | 90 | 365;
+export type Span = 7 | 30 | 90 | 365 | "last_month";
 export type HealthScope = { store: HealthStore; account: string | null; today: string; span: Span };
 export const HealthContext = createContext<HealthScope | null>(null);
 export const useHealth = () => useContext(HealthContext)!;
 /** The last 365 days, oldest first. One request may span at most 366 days. */
 export const yearOf = (today: string) => daysBetween(addDays(today, -364), today);
 
+/** Stable store key for a `useRows` query so callers can inspect live read state without triggering extra fetches. */
+export function rowsKey(account: string | null, today: string, source: string, extra: Record<string, string | boolean> = {}) {
+  const dated = source !== "daily.health.lifts";
+  const parameters = { source, ...extra, ...(dated ? { startDate: addDays(today, -364), endDate: today } : {}) };
+  return JSON.stringify([account, parameters]);
+}
+export function reportKey(account: string | null, operation: string, parameters: Record<string, string | number | boolean>) {
+  return JSON.stringify([account, operation, parameters]);
+}
+export const WORKOUT_LOG_PARAMS = { limit: "500" } as const;
+
 /** A read kept in the page's store under a key. */
 export function useStored<T>(key: string, load: () => Promise<T>, name?: string) {
   const { store } = useHealth();
-  useEffect(() => store.ensure(key, load, name), [store, key]);
+  useEffect(() => store.watch(key, load, name), [store, key]);
   const state = useSyncExternalStore(store.subscribe, () => store.get<T>(key));
   return { ...state, refresh: () => store.refresh(key) };
 }
@@ -79,10 +106,12 @@ export type Stored<T> = ReturnType<typeof useStored<T>>;
 export function useRows(source: string, extra: Record<string, string | boolean> = {}, wide = true): Stored<Rows> {
   const { account, today } = useHealth();
   const dated = source !== "daily.health.lifts";
-  const parameters = { source, ...extra, ...(dated ? { startDate: addDays(today, -364), endDate: today } : {}) };
-  return useStored<Rows>(JSON.stringify([account, parameters]), async () => {
+  const from = dated ? addDays(today, -364) : undefined;
+  const to = dated ? today : undefined;
+  const parameters = { source, ...extra, ...(dated ? { startDate: from!, endDate: to! } : {}) };
+  return useStored<Rows>(rowsKey(account, today, source, extra), async () => {
     const api = window.jarvisWindow;
-    if (!api) return { items: sampleRows(source, String(extra.metric ?? ""), today), synced: null, partial: false };
+    if (!api) return { items: sampleRows(source, String(extra.metric ?? ""), today), synced: null, partial: false, ...(dated ? { from, to } : {}) };
     if (!account) throw new Error("Sign in to load your health data.");
     const items: Row[] = [];
     let cursor: unknown, synced: string | null = null;
@@ -94,7 +123,7 @@ export function useRows(source: string, extra: Record<string, string | boolean> 
       cursor = report.coverage.hasMore ? report.coverage.next : undefined;
       if (!cursor) break;
     }
-    return { items, synced, partial: !!cursor };
+    return { items, synced, partial: !!cursor, ...(dated ? { from, to } : {}) };
   }, [source, ...Object.values(extra)].join(".").replace(/[^\w.-]/g, "-"));
 }
 /** One daily measurement for the last year. A measurement the phone does not sync reads as no rows. */
@@ -103,7 +132,7 @@ export const useMetric = (metric: string) => useRows("daily.health.metrics", { m
 /** A single report such as the targets or the workout log. */
 export function useReport<T>(operation: string, parameters: Record<string, string | number | boolean>, preview: () => T, validate: (value: T) => boolean): Stored<T> {
   const { account } = useHealth();
-  return useStored<T>(JSON.stringify([account, operation, parameters]), async () => {
+  return useStored<T>(reportKey(account, operation, parameters), async () => {
     const api = window.jarvisWindow;
     if (api && !account) throw new Error("Sign in to load your health data.");
     const data = api ? await api.workspace<T>(operation, parameters) : preview();
@@ -114,9 +143,10 @@ export function useReport<T>(operation: string, parameters: Record<string, strin
 
 export type Targets = { targets: Record<string, number | null> };
 const targetsReport = (value: Targets) => !!value?.targets && typeof value.targets === "object";
+const workoutLogReport = (value: WorkoutLogReport) => listReport(value) && (value.hasMore === undefined || typeof value.hasMore === "boolean");
 export const useTrainingTargets = () => useReport<Targets>("trainingTargets", {}, () => ({ targets: { gymSessionsPerWeek: 3, runSessionsPerWeek: 2, dailySteps: 8000 } }), targetsReport);
 export const useNutritionTargets = () => useReport<Targets>("nutritionTargets", {}, () => ({ targets: { restingKcal: 1900, deficitKcal: 200, proteinGrams: 130 } }), targetsReport);
-export const useWorkoutLog = () => useReport<{ items: Workout[] }>("workoutLog", { limit: "100" }, sampleWorkouts, listReport);
+export const useWorkoutLog = () => useReport<WorkoutLogReport>("workoutLog", WORKOUT_LOG_PARAMS, () => ({ ...sampleWorkouts(), hasMore: false }), workoutLogReport);
 /** Every max lift, from the server, whichever device logged it. */
 export function useLifts() {
   const read = useRows("daily.health.lifts", {}, false);

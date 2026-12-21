@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState, type ComponentType } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, useState, type ComponentType } from "react";
 import { ArrowLeft, ArrowRight, ChatCircleDots, SidebarSimple, CheckCircle, Globe, MagnifyingGlass, NotePencil, Palette, Plus } from "@phosphor-icons/react";
 import { IconButton } from "../design/Buttons";
 import { formatDate, type Library } from "../library/useLibrary";
@@ -14,6 +14,7 @@ export function DesktopCommands({page,go,library,browse,wide,setWide,sideChat,to
   const [trail,setTrail]=useState({pages:[page],position:0});
   const [query,setQuery]=useState("");
   const [index,setIndex]=useState(0);
+  const paletteId=useId();
   const dialog=useRef<HTMLDialogElement>(null);
   useLayoutEffect(()=>{
     setTrail(old=>{
@@ -66,10 +67,10 @@ export function DesktopCommands({page,go,library,browse,wide,setWide,sideChat,to
     if(row){dialog.current?.close();row.run();}
   }
   function show(){
-    setQuery("");setIndex(0);
     const sheet=dialog.current;
     const bounds=sheet?.closest(".full-chat-app")?.querySelector(".full-chat-main")?.getBoundingClientRect();
-    if(!sheet||!bounds)return;
+    if(!sheet||!bounds||sheet.open)return;
+    setQuery("");setIndex(0);
     const width=Math.min(520,bounds.width-24);
     Object.assign(sheet.style,{top:bounds.top+16+"px",left:bounds.left+(bounds.width-width)/2+"px",width:width+"px",maxHeight:bounds.height-32+"px"});
     sheet.showModal();
@@ -93,12 +94,12 @@ export function DesktopCommands({page,go,library,browse,wide,setWide,sideChat,to
   });
   useLayoutEffect(()=>{dialog.current?.querySelector('[aria-selected=true]')?.scrollIntoView({block:"nearest"});},[query,index]);
   return <div className="desktop-commands">
-    <IconButton label={wide?"Collapse navigation":"Expand navigation"} aria-pressed={wide} onClick={()=>setWide(!wide)}><SidebarSimple size={16}/></IconButton>
+    <IconButton label={wide?"Collapse navigation":"Expand navigation"} data-control-toggle="Expand navigation" aria-pressed={wide} onClick={()=>setWide(!wide)}><SidebarSimple size={16}/></IconButton>
     <IconButton label="Back" disabled={trail.position===0} onClick={()=>step(-1)}><ArrowLeft size={16}/></IconButton>
     <IconButton label="Forward" disabled={trail.position===trail.pages.length-1} onClick={()=>step(1)}><ArrowRight size={16}/></IconButton>
-    <IconButton label="Command palette" title="Command palette (Ctrl+K)" aria-keyshortcuts="Control+K" onClick={show}><MagnifyingGlass size={16}/></IconButton>
+    <IconButton label="Command palette" title="Command palette (Ctrl+K)" data-control-activate="Command palette" aria-haspopup="dialog" aria-controls={paletteId} aria-keyshortcuts="Control+K" onClick={show}><MagnifyingGlass size={16}/></IconButton>
     {toggleChat&&<IconButton label={sideChat?"Hide Chat beside page":"Open Chat beside page"} title="Chat beside page (Ctrl+Shift+J)" aria-expanded={sideChat} aria-keyshortcuts="Control+Shift+J" onClick={toggleChat}><ChatCircleDots size={17} weight={sideChat?"fill":"regular"}/></IconButton>}
-    <dialog ref={dialog} className="jv-float jv-palette" aria-label="Command palette"
+    <dialog id={paletteId} ref={dialog} className="jv-float jv-palette" aria-label="Command palette"
       onKeyDown={e=>{
         e.stopPropagation();
         if(e.key==="Enter"){e.preventDefault();invoke(index);}
@@ -111,7 +112,7 @@ export function DesktopCommands({page,go,library,browse,wide,setWide,sideChat,to
         <input role="combobox" aria-label="Search commands" aria-controls="command-rows" aria-expanded="true"
           aria-activedescendant={rows[index]?"command-"+index:undefined} placeholder="Go to a page, find a task or note, or start something"
           value={query} onChange={e=>{setQuery(e.target.value);setIndex(0);}}/>
-        <button type="button" className="jv-kbd" aria-label="Close command palette" onClick={()=>dialog.current?.close()}>Esc</button>
+        <button type="button" className="jv-kbd" aria-label="Close command palette" data-control-activate="Close" aria-controls={paletteId} onClick={()=>dialog.current?.close()}>Esc</button>
       </label>
       <div id="command-rows" className="jv-palette__rows" role="listbox" aria-label="Commands">
         {rows.map(({id,group,label,Icon,hint,key},i)=><div key={id} role="presentation">

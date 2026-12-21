@@ -1,18 +1,26 @@
 import {createContext, useContext, useEffect, useMemo, useSyncExternalStore, type ReactNode} from "react";
-import {eventFields} from "../../shared/event-time.mjs";
+import {allowsDeferredRetry, buildSavePayload, buildSaveRequest, unconfirmedRecurringMessage, type EditScope} from "../calendar/recurring-edit.mjs";
 import {online,useOnline} from "../ui/connectivity";
 import {useExitGuard} from "../ui/useExitGuard";
 import type {CalendarEntry} from "./calendar-data";
+import {recordCalendarChange} from "./calendar-changes.mjs";
 
-export type Draft = CalendarEntry & {fresh:boolean; original?:CalendarEntry};
-/** What a save sends: the times and title, the place only when it changed, a repeat rule only when one is set, and the
- *  work calendar choice for a new event or when it changed. */
+export type Draft = CalendarEntry & {
+  fresh: boolean;
+  original?: CalendarEntry;
+  /** Explicit recurring edit scope chosen in the dialog ("this", "following", or "series"). */
+  editScope?: EditScope;
+  /** True only when the owner explicitly changed the Repeat selector during this edit. */
+  recurrenceEdited?: boolean;
+  /** Known master recurrence lines when editing "following", used to avoid redundant recurrence writes. */
+  seriesRecurrence?: string[];
+  /** Clicked occurrence retained when editing "series" so single-occurrence delete and scope switching stay exact. */
+  occurrenceAnchor?: CalendarEntry;
+};
+/** What a save sends: the times and title, the place only when it changed, a repeat rule only when explicitly changed,
+ *  optional `scope: "following"` on a split, and the work calendar choice for a new event or when it changed. */
 export function eventPayload(draft:Draft) {
-  const location=(draft.location??"").trim(), before=draft.fresh?"":draft.original?.location??"";
-  // A change is written to the calendar the event is in, not always the main one.
-  const calendar=!draft.fresh&&draft.calendarId&&draft.calendarId!=="primary"?{calendarId:draft.calendarId}:{};
-  const work=typeof draft.workMirror==="boolean"&&(draft.fresh||draft.workMirror!==draft.original?.workMirror)?{workMirror:draft.workMirror}:{};
-  return {...eventFields(draft),...calendar,...work,...(location!==before.trim()?{location}:{}),...(draft.recurrence?.length?{recurrence:draft.recurrence}:{})};
+  return buildSavePayload(draft);
 }
 type Pending = {draft:Draft; review?:string};
 type Local = {draft:Draft|null; initial:Draft|null; pending:Pending[]; queued?:boolean};
@@ -101,17 +109,22 @@ export function EventDraft({owner,children}:{owner:string|null;children:ReactNod
         change({draft,review:"Sync was interrupted. Check the event before retrying."});
         await store.persist();
         if(!active||!online()){change(next);return;}
-        await api!.workspace(draft.fresh?"createEvent":"saveEvent",{...eventPayload(draft),id:draft.id,...(draft.fresh?{}:{etag:draft.etag})});
-        retryDelay=30000;change();
+        const request=buildSaveRequest(draft);
+        await api!.workspace(request.op,request.input);
+        retryDelay=30000;change();recordCalendarChange(draft);
       }catch(e){
         const message=e instanceof Error?e.message:"The event needs review.";
         if(message.includes("server could not confirm the change")){
-          // Creates retain their event ID and updates retain their original If-Match.
-          if(active){
-            retryTimer=window.setTimeout(()=>{retryTimer=0;void flush();},retryDelay);
-            retryDelay=Math.min(300000,retryDelay*2);
+          if(!allowsDeferredRetry(draft)){
+            change({draft,review:unconfirmedRecurringMessage(draft.editScope??"this")});
+          }else{
+            // Creates retain their event ID and non-recurring updates retain their original If-Match.
+            if(active){
+              retryTimer=window.setTimeout(()=>{retryTimer=0;void flush();},retryDelay);
+              retryDelay=Math.min(300000,retryDelay*2);
+            }
+            change({draft});
           }
-          change({draft});
         }else change({draft,review:message});
       }
       finally{store.update({syncingId:null},false);flushing=false;if(active&&online())void flush();}

@@ -38,6 +38,7 @@ export function WindowsSettings(){
     ["solid","Reduce transparency","Solid surfaces, no glass or frost."],
     ["reduceMotion","Reduce motion","No background motion or travelling lights."],
     ["notifications","Keep Jarvis in the system tray for alerts when I close the window",undefined],
+    ["approvalButtons","Show approval details and buttons in Windows notifications","Requires tray alerts. Request text may appear on the lock screen. Jarvis pop-ups always include both buttons."],
   ] as const;
   return <Pane footer={<span className="jv-sub">Saved on this PC as you change it.</span>}>
     {error&&<p className="jv-setalert" role="alert"><WarningCircle/>{error}</p>}

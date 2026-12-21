@@ -1,11 +1,13 @@
 import { notify } from "../design/Feedback";
 import {useRecovery} from "./useRecovery";
 import { readLifts, gymSession, liftError } from "./gym-note";
-import { useEffect, useRef, useState } from "react";
+import { createHomeTaskEntryController } from "../home/home-task-entry.mjs";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 
 import { collectNotes } from "./useNoteSearch";
 import { movedPath } from "./note-menu.mjs";
 import { openMarkdown, editedMarkdown, createNotePath } from "../../shared/vault-note.mjs";
+import { recordEdit, renameEdit } from "../control/workspace-control.mjs";
 
 type NotePosition = { scroll: number; start: number; end: number; mode: "read" | "edit"; focused: boolean };
 export type Note = {
@@ -33,6 +35,9 @@ export type Task = {
   done: boolean;
 };
 export type Scope = "All" | "Work" | "Personal";
+export type QuickCreateTaskResult =
+  | { ok: true; task: Task; queued?: boolean }
+  | { ok: false; error: string; stale?: boolean };
 
 export const folders = ["Work", "Work/Projects", "Personal", "Personal/Home"];
 const sampleNotes: Note[] = [
@@ -211,6 +216,7 @@ export function useLibrary(account: string | null) {
   useEffect(() => { confirmedTasks.current.clear(); }, [account]);
   const {error:recoveryError,ready:restored,persistNow,kept:editsKept}=useRecovery(account,localNotes,localTasks);
   const [saving,setSaving]=useState(false);
+  const [,setQueueTick]=useState(0);
   const connected=useOnline();
   useEffect(()=>api?.onOfflineError?.(()=>setError("Windows could not store an offline copy.")),[api]);
   const queued=[...localNotes.edits.values(),...localTasks.edits.values()].filter(e=>e.queued).length;
@@ -387,6 +393,7 @@ export function useLibrary(account: string | null) {
       setConflict(null);
       if(!receipt.commit||receipt.path!==(destination??path))throw new Error("The saved note could not be verified. Refresh to check the note.");
       localNotes.edits.delete(note.id);
+      setEdited(recent=>renameEdit(recent,note.id,receipt.path));
       notify(previous ? "Note saved" : "Note created");
       refresh();
       if(localNotes.selected()===note.id&&(!requestedNote.current||requestedNote.current===note.id)){
@@ -483,6 +490,31 @@ export function useLibrary(account: string | null) {
       refresh();
     });
   }
+  async function sendTaskWrite(task:Task,previous:Task|null,run:number):Promise<Task|null>{
+    const common={scope:(task.scope??"Personal").toLowerCase(),priority:task.priority.toLowerCase(),due:task.due||null,time:task.time||null};
+    const identity=previous?{path:previous.noteId,line:previous.line,text:previous.title,version:previous.version}:null;
+    const exact=!!(task.remindAtDue&&task.priority==="High"&&task.due&&task.time);
+    const metadata={
+      ...(exact!==!!previous?.remindAtDue?{remindAtDue:exact}:{}),
+      ...(task.notes!==previous?.notes&&task.notes!=="[redacted]"?{notes:task.notes}:{}),
+      ...(!previous&&task.timeZone?{timeZone:task.timeZone}:{})
+    };
+    const body=identity?{...identity,...common,newText:task.title.trim()}:{text:task.title.trim(),scope:common.scope,priority:common.priority,...(task.due?{due:task.due}:{}),...(task.time?{time:task.time}:{})};
+    const receipt=await api!.workspace<RemoteTask>(previous?"saveTask":"createTask",{...body,...metadata});
+    if(run!==generation.current)return null;
+    if(!receipt.id||!receipt.version||!receipt.path||!Number.isInteger(receipt.line)||
+      previous&&(receipt.path!==previous.noteId||receipt.line!==previous.line||receipt.id!==previous.id)||
+      receipt.text!==task.title.trim()&&receipt.text!=="[redacted]"||
+      receipt.priority!==common.priority||receipt.scope!==common.scope||
+      (receipt.dueDate||null)!==common.due||(receipt.dueTime||null)!==common.time||
+      metadata.notes!==undefined&&(receipt.notes??"").trim()!==metadata.notes.trim()||
+      metadata.timeZone!==undefined&&receipt.timeZone!==metadata.timeZone||
+      !!receipt.remindAtDue!==exact||receipt.done!==(previous?.done??false)){
+      refresh();
+      throw new Error("The task save could not be verified. Check the list before retrying. Your edits are still here.");
+    }
+    return fromTask(receipt);
+  }
   function saveTask(){submitTask();}
   function submitTask(edit?:Pending<Task>){
     if(!api){
@@ -499,29 +531,8 @@ export function useLibrary(account: string | null) {
         if(run!==generation.current)return;
         localTasks.edits.delete(task.id);if(localTasks.selected()===task.id)localTasks.close();refresh();return;
       }
-      const common={scope:(task.scope??"Personal").toLowerCase(),priority:task.priority.toLowerCase(),due:task.due||null,time:task.time||null};
-      const identity=previous?{path:previous.noteId,line:previous.line,text:previous.title,version:previous.version}:null;
-      const exact=!!(task.remindAtDue&&task.priority==="High"&&task.due&&task.time);
-      const metadata={
-        ...(exact!==!!previous?.remindAtDue?{remindAtDue:exact}:{}),
-        ...(task.notes!==previous?.notes&&task.notes!=="[redacted]"?{notes:task.notes}:{}),
-        ...(!previous&&task.timeZone?{timeZone:task.timeZone}:{})
-      };
-      const body=identity?{...identity,...common,newText:task.title.trim()}:{text:task.title.trim(),scope:common.scope,priority:common.priority,...(task.due?{due:task.due}:{}),...(task.time?{time:task.time}:{})};
-      const receipt=await api.workspace<RemoteTask>(previous?"saveTask":"createTask",{...body,...metadata});
-      if(run!==generation.current)return;
-      if(!receipt.id||!receipt.version||!receipt.path||!Number.isInteger(receipt.line)||
-        previous&&(receipt.path!==previous.noteId||receipt.line!==previous.line||receipt.id!==previous.id)||
-        receipt.text!==task.title.trim()&&receipt.text!=="[redacted]"||
-        receipt.priority!==common.priority||receipt.scope!==common.scope||
-        (receipt.dueDate||null)!==common.due||(receipt.dueTime||null)!==common.time||
-        metadata.notes!==undefined&&(receipt.notes??"").trim()!==metadata.notes.trim()||
-        metadata.timeZone!==undefined&&receipt.timeZone!==metadata.timeZone||
-        !!receipt.remindAtDue!==exact||receipt.done!==(previous?.done??false)){
-        refresh();
-        throw new Error("The task save could not be verified. Check the list before retrying. Your edits are still here.");
-      }
-      const saved=fromTask(receipt);
+      const saved=await sendTaskWrite(task,previous,run);
+      if(!saved||run!==generation.current)return;
       notify(previous ? "Task saved" : "Task created");
       localTasks.edits.delete(task.id);
       localTasks.setItems(items=>items.some(t=>t.id===saved.id)?items.map(t=>t.id===saved.id?saved:t):[saved,...items]);
@@ -529,7 +540,74 @@ export function useLibrary(account: string | null) {
       refresh();
     });
   }
-  const notes={...localNotes,rows:remote?localNotes.rows.map(n=>({...n,pinned:notePins.includes(n.id)})):localNotes.rows,items:remote?localNotes.items.map(n=>({...n,pinned:notePins.includes(n.id)})):localNotes.items,open:openNote,close:()=>{++opening.current;requestedNote.current=null;localNotes.close();},create:saveNote};
+  /** Creates one task using the native createTask path without touching active drafts, selection, saving lock, or right-hand panes. */
+  async function quickCreateTask(rawTitle:string,dueAt:string|null,targetScope:Scope):Promise<QuickCreateTaskResult>{
+    const title=rawTitle.trim().slice(0,400);
+    if(!title)return {ok:false,error:"Enter a task title."};
+    const task=buildTaskDraft(title,dueAt,targetScope);
+    if(!api){
+      localTasks.setItems(items=>[task,...items]);
+      notify("Task created");
+      return {ok:true,task};
+    }
+    if(!account)return {ok:false,error:"Sign in to add a task."};
+    const run=generation.current;
+    try{
+      if(!online()){
+        try{
+          await prepare(localTasks.edits,{anchor:null,draft:task});
+        }catch(e){
+          localTasks.edits.delete(task.id);
+          throw e;
+        }
+        if(run!==generation.current)return {ok:false,error:"",stale:true};
+        setQueueTick(n=>n+1);
+        notify("Task queued for sync");
+        return {ok:true,task,queued:true};
+      }
+      const saved=await sendTaskWrite(task,null,run);
+      if(!saved||run!==generation.current)return {ok:false,error:"",stale:true};
+      notify("Task created");
+      localTasks.setItems(items=>items.some(t=>t.id===saved.id)?items.map(t=>t.id===saved.id?saved:t):[saved,...items]);
+      refresh();
+      return {ok:true,task:saved};
+    }catch(e){
+      if(run!==generation.current)return {ok:false,error:"",stale:true};
+      const message=e instanceof Error?e.message:"Could not confirm the save.";
+      return {
+        ok:false,
+        error:/HTTP 409/.test(message)?"This record changed on another device. Try adding the task again.":message,
+      };
+    }
+  }
+  // Accepted titles must still save after leaving Home. Only an account change
+  // or closing the app ends this queue. Never replay a previous account's tasks.
+  const homeTaskEntry=useMemo(()=>{
+    const listeners=new Set<()=>void>();
+    const controller=createHomeTaskEntryController({
+      createTask:({title,scope,dueAt})=>binding.write
+        ? binding.write(title,dueAt,scope)
+        : Promise.resolve({ok:false as const,stale:true,error:""}),
+      onChange:()=>listeners.forEach(listener=>listener()),
+    });
+    const binding={write:null as typeof quickCreateTask|null};
+    return {...controller,binding,subscribe:(listener:()=>void)=>{
+      listeners.add(listener);
+      return ()=>{ listeners.delete(listener); };
+    }};
+  },[account]);
+  useLayoutEffect(()=>{
+    homeTaskEntry.binding.write=quickCreateTask;
+    return ()=>{homeTaskEntry.binding.write=null;};
+  });
+  // The note the owner last changed, kept per account in memory only, so "the note I was editing" names it.
+  const [edited,setEdited]=useState<{account:string|null;ids:string[]}>({account:null,ids:[]});
+  useEffect(()=>setEdited({account:null,ids:[]}),[account]);
+  function changeNote(note:Note){
+    if(localNotes.selected()===note.id)setEdited(recent=>recordEdit(recent,account,note.id));
+    localNotes.change(note);
+  }
+  const notes={...localNotes,change:changeNote,rows:remote?localNotes.rows.map(n=>({...n,pinned:notePins.includes(n.id)})):localNotes.rows,items:remote?localNotes.items.map(n=>({...n,pinned:notePins.includes(n.id)})):localNotes.items,open:openNote,close:()=>{++opening.current;requestedNote.current=null;localNotes.close();},create:saveNote};
   // The editor's anchor is the comparison baseline for unsaved changes, not the current completion state.
   const tasks={...localTasks,rows:localTasks.items,create:saveTask,change:(task:Task)=>localTasks.change(
     !api&&task.remindAtDue&&(!task.due||!task.time||task.priority!=="High")?{...task,remindAtDue:false}:task
@@ -598,29 +676,29 @@ export function useLibrary(account: string | null) {
       ? "Work"
       : "Personal";
   }
-  function newTask(){suggestTask("",null,scope);}
-  function suggestTask(title:string,dueAt:string|null,scope:Scope) {
+  function buildTaskDraft(title:string,dueAt:string|null,targetScope:Scope):Task {
     const source = notes.items.find((note) =>
-      scope === "Work"
+      targetScope === "Work"
         ? note.folder.startsWith("Work")
         : note.folder.startsWith("Personal"),
     );
-    tasks.show(
-      {
-        id: crypto.randomUUID(),
-        title:title.slice(0,400),
-        noteId: (source ?? notes.items[0])?.id ?? "",
-        ...(remote?{scope:scope==="Work"?"Work" as const:"Personal" as const}:{}),
-        due:dueAt===null?localDate():dueAt.slice(0,10),
-        time: "",
-        priority: "Normal",
-        done: false,
-      },
-      false,
-    );
+    return {
+      id: crypto.randomUUID(),
+      title:title.slice(0,400),
+      noteId: (source ?? notes.items[0])?.id ?? "",
+      ...(remote?{scope:targetScope==="Work"?"Work" as const:"Personal" as const}:{}),
+      due:dueAt===null?localDate():dueAt.slice(0,10),
+      time: "",
+      priority: "Normal",
+      done: false,
+    };
+  }
+  function newTask(){suggestTask("",null,scope);}
+  function suggestTask(title:string,dueAt:string|null,targetScope:Scope) {
+    tasks.show(buildTaskDraft(title,dueAt,targetScope), false);
   }
   function togglePreviewNotePin(note:Note){
-    const pinned=!note.pinned;notes.change({...note,pinned});
+    const pinned=!note.pinned;localNotes.change({...note,pinned});
     setPrefs(p=>({...p,pinnedNotePaths:pinned?[note.id,...p.pinnedNotePaths.filter(id=>id!==note.id)]:p.pinnedNotePaths.filter(id=>id!==note.id)}));
   }
   function taskPinId(task:Task) {
@@ -693,12 +771,13 @@ export function useLibrary(account: string | null) {
     scope,
     setScope,
     newNote,
-    newTask,suggestTask,
+    newTask,suggestTask,homeTaskEntry,
     taskScope,
     copyTask,toggleTask, togglePreviewNotePin, pinTask, taskPinned, taskPinId,
     openSource,
     backFromNote, clearNoteTrail, returning,
     previousNote: noteHistory.at(-1)?.draft,
+    recentEdits: account && edited.account===account ? edited.ids : [],
   };
 }
 export type Library = ReturnType<typeof useLibrary>;

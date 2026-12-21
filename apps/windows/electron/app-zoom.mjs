@@ -73,5 +73,5 @@ export function registerAppZoom({ contents, file, desktop, now = () => performan
     wheelAt = at;
     change(direction);
   });
-  return { apply };
+  return { apply, change };
 }

@@ -32,7 +32,7 @@ export function ChatSearch({ chat, account, jump }: { chat: PreviewChat; account
         onChange={event => { setQuery(event.target.value); setOpen(true); }} onFocus={() => setOpen(true)} />
       {query && <button type="button" className="jv-icon-btn jv-icon-btn--sm" aria-label="Clear search" onClick={() => { setQuery(""); field.current?.focus(); }}><X size={12} aria-hidden="true" /></button>}
     </label>
-    {shown && <div id="chat-search-results" className="jv-chatsearch__layer" role="region" aria-label="Conversation search results">
+    {shown && <div id="chat-search-results" className="jv-chatsearch__layer" role="region" aria-label="Conversation search results" data-control="skip">
       <div className="jv-chatsearch__filters">
         <select className="jv-select" aria-label="Source" value={source} onChange={event => setSource(event.target.value)}>
           <option value="">All sources</option>{Object.entries(sources).map(([id, name]) => <option key={id} value={id}>{name}</option>)}

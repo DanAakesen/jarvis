@@ -102,7 +102,7 @@ export function CalendarWidget({ account, today, view, setView, tasks, openCalen
   return <Widget flush busy={read.loading && !!read.data} sub={read.data ? todays.length + (todays.length === 1 ? " event today" : " events today") : undefined}
     fresh={read.error && read.data ? <Fresh state="stale">Not updated</Fresh> : read.data?.truncated ? <Fresh state="partial">Some events omitted</Fresh> : undefined}
     controls={<>
-      <div className="jv-seg" role="group" aria-label="Calendar view">{(["agenda", "week", "month"] as const).map(v =>
+      <div className="jv-seg" role="group" aria-label="Calendar view" data-control="choice">{(["agenda", "week", "month"] as const).map(v =>
         <button type="button" key={v} aria-pressed={v === view} onClick={() => change(v)}>{v[0].toUpperCase() + v.slice(1)}</button>)}</div>
       {view !== "agenda" && <><button type="button" className="jv-icon-btn jv-icon-btn--sm" aria-label={"Previous " + stepLabel} onClick={() => setOffset(offset - 1)}><CaretLeft size={14} aria-hidden="true" /></button>
         <button type="button" className="jv-icon-btn jv-icon-btn--sm" aria-label={"Next " + stepLabel} onClick={() => setOffset(offset + 1)}><CaretRight size={14} aria-hidden="true" /></button></>}
