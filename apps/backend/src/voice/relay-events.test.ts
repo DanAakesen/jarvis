@@ -6282,6 +6282,9 @@ describe('Windows Voice typed input in the live Realtime conversation', () => {
     const connect = (ledger: ReturnType<typeof pressLedger>, conversationId: string, logs?: string[]) =>
       startRelay(ledger.connect(conversationId), idle, logs, { headers: windowsHeaders });
     const rejected = (relay: Relay, reason: string) => receipts(relay).filter(r => r.status === 'rejected' && r.reason === reason);
+    // A failed call is over once the server has dropped its connection. The browser sees the close first, so a test that
+    // ends sooner makes app.close() drain the same connection and re-report its already handled storage failure.
+    const callOver = (relay: Relay) => until(() => relay.app.shutdownConnections.size === 0, 'call over');
 
     it('stores the press first, then dispatches it once and pins the stop in view with the stored id', async () => {
       const ledger = pressLedger();
@@ -6421,6 +6424,7 @@ describe('Windows Voice typed input in the live Realtime conversation', () => {
 
       speakReply(relay, 'resp_two', 'Here are your notes.');
       expect(await closed).toBe(1011);
+      await callOver(relay);
       expect(ledger.messages.map(m => m.role)).toEqual(['dan']);
     });
 
@@ -7102,6 +7106,7 @@ describe('Windows Voice typed input in the live Realtime conversation', () => {
         const closed = new Promise<number>(resolve => first.browser.once('close', code => resolve(code)));
         speakReply(first, 'resp_notes', 'Here are your notes.');
         expect(await closed).toBe(1011);
+        await callOver(first);
         await settle(liveSockets);
         // The press went to the model, so it is not recorded as never dispatched, and nothing in the call is run a second time.
         expect(ledger.state.marks).toBe(0);

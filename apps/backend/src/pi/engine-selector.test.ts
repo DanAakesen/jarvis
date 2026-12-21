@@ -31,6 +31,8 @@ function setup(options: {
   drafts?: boolean;
   // Models the receipt of a client submission ID: claimed first and recorded last, under the same lock as the message it names.
   submissions?: boolean;
+  // Holds a receipt lookup, so a test can change the running turn while a request waits for it.
+  beforeRead?: () => Promise<void>;
 } = {}) {
   const messages: ConversationMessage[] = [];
   const draft = { current: noStoredDraft, lock: Promise.resolve() };
@@ -40,7 +42,10 @@ function setup(options: {
   const store = {
     getSession: async (id: string) => ({ id, channel: 'chat', language: 'en', startedAt: new Date(), endedAt: null, ...(options.runtimeTest ? { runtimeTest: options.runtimeTest } : {}) }),
     ...(options.submissions ? {
-      readSubmission: async (owner: string, id: string) => receipts.get(`${owner}:${id}`) ?? null,
+      readSubmission: async (owner: string, id: string) => {
+        await options.beforeRead?.();
+        return receipts.get(`${owner}:${id}`) ?? null;
+      },
       // Like the SQL read: the owner's own receipt with its conversation's channel and the answer stored for its turn, nothing for a test.
       readSubmissionEvidence: async (owner: string, id: string) => {
         const receipt = receipts.get(`${owner}:${id}`);
@@ -761,6 +766,45 @@ describe('PI is the default engine on the chat turn', () => {
         expect(late.json()).toEqual(received({ kind: 'steer', messageId: '2', sourceTurnId: '1', turnId: '1' }));
         expect((await steer(app, { text: 'Add oat milk', submissionId: another })).json().code).toBe('no_active_turn');
         expect(sent(messages)).toEqual(['First request', 'Add oat milk']);
+      });
+
+      it('refuses a Steer whose receipt lookup outlived its turn against the turn running now and stores nothing', async () => {
+        const turns = sequence(2);
+        const looking = Promise.withResolvers<void>();
+        const lookup = Promise.withResolvers<void>();
+        const { app, turn, messages } = setup({ piAgent: turns.agent, submissions: true, beforeRead: async () => { looking.resolve(); await lookup.promise; } });
+        const first = turn({ text: 'First request' });
+        await turns.reached(0);
+        const late = steer(app, { text: 'Add oat milk', submissionId: id });
+        await looking.promise;
+        // The turn it was aimed at finishes and another starts while the lookup waits: the steer is judged against the turn running now.
+        turns.release(0);
+        await first;
+        const second = turn({ text: 'Second request' });
+        await turns.reached(1);
+        lookup.resolve();
+        const refused = await late;
+        expect([refused.statusCode, refused.json().code, refused.json().turnId]).toEqual([409, 'turn_mismatch', '3']);
+        turns.release(1);
+        await second;
+        expect(sent(messages)).toEqual(['First request', 'Second request']);
+      });
+
+      it('refuses a Steer whose receipt lookup outlived its turn when no turn is running any more, and stores nothing', async () => {
+        const running = gate();
+        const looking = Promise.withResolvers<void>();
+        const lookup = Promise.withResolvers<void>();
+        const { app, turn, messages } = setup({ piAgent: running.agent, submissions: true, beforeRead: async () => { looking.resolve(); await lookup.promise; } });
+        const first = turn({ text: 'First request' });
+        await running.entered;
+        const late = steer(app, { text: 'Add oat milk', submissionId: id });
+        await looking.promise;
+        running.finish();
+        await first;
+        lookup.resolve();
+        const refused = await late;
+        expect([refused.statusCode, refused.json().code]).toEqual([409, 'no_active_turn']);
+        expect(sent(messages)).toEqual(['First request']);
       });
 
       it('notes the stop in view once per stored message, so a retry of a lost Send or Steer can never pin a later stop for it', async () => {

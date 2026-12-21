@@ -1502,7 +1502,6 @@ return {
       if (!validId(sessionId)) return reply.code(400).send({ error: 'Invalid conversation session ID' });
       const text = request.body.text.trim();
       if (!text) return reply.code(400).send({ error: 'Message text cannot be empty' });
-      const activeTurn = activeTurns.get(sessionId);
       const owner = draftOwner(request);
       // Before any await: a stop that lands while this steer waits for an earlier write or is saved is not the one in view.
       const requestView = owner ? app.workContext?.acceptRequest(owner) : undefined;
@@ -1510,6 +1509,8 @@ return {
       const submission = submissionScope(request, request.body.submissionId);
       const priorSteer = await priorSubmission(submission, text, []);
       if (priorSteer) return reply.code(409).send(priorSteer);
+      // Read only after the receipt lookup: the turn can finish or be replaced while it waits, and nothing may await before the write is queued.
+      const activeTurn = activeTurns.get(sessionId);
       const steerSubmission = activeTurn?.runtimeTest ? undefined : submission;
       const target = request.headers['x-jarvis-turn-id'];
       const refusal = !activeTurn?.rootMessageId ? 'no_active_turn' as const
