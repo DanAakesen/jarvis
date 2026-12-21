@@ -1,0 +1,278 @@
+// Ticking a task in a note that has unsaved edits, on the real Notes page and the real widget note, against a fake vault that
+// completes tasks the way the backend does (a monthly task adds its next date, a reopen removes only the done date).
+// Needs the dev server: `npm run dev`, then `electron scripts/check-note-tick.cjs`. Nothing leaves this machine.
+const {app,BrowserWindow}=require('electron');
+const {mkdtempSync}=require('node:fs');
+const {tmpdir}=require('node:os');
+const {join}=require('node:path');
+app.setPath('userData',mkdtempSync(join(tmpdir(),'jarvis-note-tick-')));
+app.disableHardwareAcceleration();
+const deadline=setTimeout(()=>{console.error('Note tick check timed out');app.exit(1)},120000);
+void app.whenReady().then(async()=>{
+ const win=new BrowserWindow({width:1100,height:900,useContentSize:true,show:false,webPreferences:{offscreen:true,backgroundThrottling:false,sandbox:true,contextIsolation:true}});
+ const wc=win.webContents;
+ wc.setFrameRate(30);
+ wc.on('console-message',(_event,_level,message)=>{if(message.startsWith('note-tick:'))console.log(message)});
+ await win.loadURL("http://127.0.0.1:5178/scripts/check-hooks.html");
+ const result=await wc.executeJavaScript(String.raw`(async()=>{
+   const {React,createRoot}=window.testRenderer;
+   const h=React.createElement;
+   const {useLibrary}=await import("/src/library/useLibrary.ts");
+   const {NoteDetail}=await import("/src/library/NotesDesktop.tsx");
+   const {WidgetNotes}=await import("/src/library/WidgetLibrary.tsx");
+   const say=message=>console.log("note-tick: "+message);
+   const check=(value,message)=>{if(!value)throw Error(message);say("ok - "+message);};
+   const wait=async(predicate,message,ms=4000)=>{
+     for(let i=0;i<ms/20;i++){if(predicate())return;await new Promise(r=>setTimeout(r,20));}
+     throw Error("Timeout: "+(message||predicate));
+   };
+   const sha=async text=>[...new Uint8Array(await crypto.subtle.digest("SHA-256",new TextEncoder().encode(text)))].map(b=>b.toString(16).padStart(2,"0")).join("");
+   const PATH="Trips/Japan.md";
+   const rent="- [ ] Pay rent 🔁 every month 📅 2026-03-01", flights="- [ ] Book flights 📅 2026-02-01";
+   const original=["---","tags: [travel]","---","# Trips","","Plan the trip, see [[Hotel|Møller]].","",
+     "| Place | City | Country | Idea |","| --- | --- | --- | --- |",
+     "| Elbphilharmonie | Hamburg | Germany | Concert night |","| Louvre | Paris | France | Stay at [[Hotel\\|Møller]] |",
+     "",rent,flights,""].join("\n");
+   const today="2026-03-15";
+   const box=(line,to)=>line.replace(/^(\s*[-*]\s+\[)[ xX](\])/,"$1"+to+"$2");
+
+   // The vault: one note and the tasks read from its lines.
+   function makeVault(){
+     const v={file:original,rev:1,completes:[],saves:[]};
+     const title=text=>text.replace(/ (🔁|📅|✅|<!--).*$/u,"");
+     const record=async(line,text)=>{
+       const m=/^\s*[-*]\s+\[([ xX])\]\s+(.*)$/.exec(text);
+       if(!m)return null;
+       const due=/📅 (\d{4}-\d\d-\d\d)/.exec(m[2]);
+       return {id:PATH+"#"+line,path:PATH,line,text:title(m[2]),priority:"normal",version:await sha(text),done:m[1]!==" ",dueDate:due?due[1]:undefined};
+     };
+     v.tasks=async()=>{const rows=[];const lines=v.file.split("\n");for(let i=0;i<lines.length;i++){const row=await record(i+1,lines[i]);if(row)rows.push(row);}return rows;};
+     v.complete=async input=>{
+       v.completes.push(input);
+       const lines=v.file.split("\n");
+       const current=lines[input.line-1];
+       const known=current===undefined?null:await record(input.line,current);
+       if(!known||known.version!==input.version||known.text!==input.text||input.path!==PATH)throw Error("HTTP 409");
+       if(known.done===input.done)return {...known};
+       let next;
+       if(!current.includes("🔁"))lines[input.line-1]=box(current,input.done?"x":" ");
+       else if(input.done){
+         const open=current.replace(/📅 (\d{4})-(\d\d)-(\d\d)/,(_,y,m,d)=>"📅 "+(m==="12"?+y+1:y)+"-"+String(m==="12"?1:+m+1).padStart(2,"0")+"-"+d);
+         lines.splice(input.line-1,1,open,box(current,"x")+" ✅ "+today);next=open;
+       }else lines[input.line-1]=box(current," ").replace(/ ✅ \d{4}-\d\d-\d\d/,"");
+       v.file=lines.join("\n");v.rev++;
+       const at=input.done&&next?input.line+1:input.line;
+       const receipt=await record(at,v.file.split("\n")[at-1]);
+       return next?{...receipt,nextTask:await record(input.line,next)}:receipt;
+     };
+     return v;
+   }
+   const prefs={pinnedNotePaths:[],pinnedTaskIds:[],recentVisits:[],noteSort:"updated",taskSort:"due"};
+   function install(v){
+     let recovery={format:1,notes:[],tasks:[]};
+     window.jarvisWindow={
+       loadLibraryDrafts:async()=>({lease:"fixture",data:structuredClone(recovery)}),
+       storeLibraryDrafts:async(_,data)=>{recovery=structuredClone(data);},
+       onChatEvent:()=>()=>{},onVoiceEvent:()=>()=>{},
+       async workspace(op,input){
+         switch(op){
+           case "notes":return {notes:[{directory:"Trips",title:"Japan",path:PATH}],hasMore:false};
+           case "note":check(input.path===PATH,"the note path is the note's own");return {path:PATH,content:v.file,sha:"v"+v.rev};
+           case "saveNote":
+             if(input.sha!=="v"+v.rev)throw Error("HTTP 409");
+             v.file=input.content;v.rev++;v.saves.push(input.content);return {path:PATH,commit:"c"+v.rev};
+           case "noteTree":return {directories:["Trips"]};
+           case "tasks":return {items:await v.tasks()};
+           case "completeTask":return v.complete(input);
+           case "folderOrder":return {orders:[]};
+           case "preferences":return prefs;
+           case "preferenceOperations":return prefs;
+           default:throw Error("unexpected "+op);
+         }
+       }
+     };
+   }
+
+   // The real components, mounted with the real hook.
+   const mount=async kind=>{
+     const v=makeVault();install(v);
+     const host=document.createElement("div");
+     host.style.cssText="width:1000px;height:800px;position:relative";
+     document.body.append(host);
+     let l;
+     function Page(){
+       l=useLibrary("sample");
+       if(kind==="page")return l.notes.draft?h(NoteDetail,{library:l,note:l.notes.draft,existing:!!l.notes.anchor}):null;
+       return h(WidgetNotes,{library:l});
+     }
+     const root=createRoot(host);
+     root.render(h(Page));
+     await wait(()=>l&&!l.loading&&l.notes.items.length===1&&l.tasks.items.length===2,"library loaded");
+     await l.notes.open(PATH);
+     await wait(()=>l.notes.draft&&host.querySelector(".jv-note-editor"),"note drawn");
+     return {v,host,get l(){return l;},unmount:()=>{root.unmount();host.remove();}};
+   };
+   const pm=ctx=>ctx.host.querySelector(".jv-note-editor");
+   const text=ctx=>pm(ctx).textContent;
+   const cellOf=(ctx,word)=>[...pm(ctx).querySelectorAll("td,th")].find(c=>c.textContent.trim()===word);
+   const taskBox=(ctx,title,done)=>[...pm(ctx).querySelectorAll("li.jv-note-task")].find(li=>li.textContent.includes(title)&&(li.dataset.checked==="true")===done)?.querySelector(".jv-note-task__box");
+   // Real typing: the cursor goes to the end of a cell and the browser inserts the text, as a key press would.
+   function type(ctx,word,extra){
+     const cell=cellOf(ctx,word);check(cell,"the "+word+" cell is drawn");
+     pm(ctx).focus();
+     const node=[...cell.querySelectorAll("*"),cell].flatMap(el=>[...el.childNodes]).find(n=>n.nodeType===3&&n.textContent.includes(word));
+     getSelection().setBaseAndExtent(node,node.textContent.length,node,node.textContent.length);
+     document.dispatchEvent(new Event("selectionchange"));
+     document.execCommand("insertText",false,extra);
+   }
+   const key=(ctx,name,mods={})=>{pm(ctx).dispatchEvent(new KeyboardEvent("keydown",{key:name,bubbles:true,cancelable:true,...mods}));};
+   const tick=(ctx,title,done)=>{const b=taskBox(ctx,title,done);check(b,"the "+title+" box is drawn");pm(ctx).focus();b.dispatchEvent(new MouseEvent("mousedown",{bubbles:true,cancelable:true,button:0}));};
+   const settled=async(ctx,message)=>{await wait(()=>!ctx.l.saving&&!ctx.l.loading,message||"the write ended",6000);await new Promise(r=>setTimeout(r,60));};
+   const draft=ctx=>ctx.l.notes.draft.body;
+   const lines=s=>s.split("\n");
+
+   for(const kind of ["page","widget"]){
+     say("--- "+kind+" ---");
+     const ctx=await mount(kind);
+     // 1. The writer edits the table: Hamburg is renamed and a row is added below the Louvre row.
+     type(ctx,"Hamburg","-Altona");
+     await wait(()=>draft(ctx).includes("Hamburg-Altona"),"the edit reaches the draft");
+     check(ctx.l.notes.edits.has(PATH),"the note has unsaved edits");
+     const before=draft(ctx);
+     check(!taskBox(ctx,"Pay rent",true)&&taskBox(ctx,"Pay rent",false),"the monthly task is open");
+     if(kind==="page"){
+       check(ctx.host.textContent.includes("Tasks in this note")||ctx.host.querySelector('[aria-label="Tasks in this note"]'),"the task list is available while the note has edits");
+       check(/2 open tasks/.test(ctx.host.textContent),"the open-task count is available while the note has edits");
+     }
+     // 2. Tick the monthly task in the text, with the edits unsaved.
+     tick(ctx,"Pay rent",false);
+     await wait(()=>ctx.v.completes.length===1,"the vault was asked once");
+     await settled(ctx);
+     check(!ctx.l.error,"no problem is reported ("+ctx.l.error+")");
+     check(ctx.v.completes.length===1,"the vault completed the task exactly once");
+     check(ctx.v.completes[0].line===13&&ctx.v.completes[0].text==="Pay rent","the vault was asked for the task's own line");
+     check(ctx.v.saves.length===0,"no note write happened for the tick");
+     const vaultLines=lines(ctx.v.file);
+     check(vaultLines.includes("- [ ] Pay rent 🔁 every month 📅 2026-04-01"),"the vault added the next monthly date");
+     check(vaultLines.includes("- [x] Pay rent 🔁 every month 📅 2026-03-01 ✅ "+today),"the vault stamped the done date");
+     check(ctx.v.file.includes("| Elbphilharmonie | Hamburg |"),"the vault copy has no table edit yet");
+     const after=draft(ctx);
+     check(ctx.l.notes.edits.has(PATH),"the unsaved table edit is still pending");
+     check(after.includes("Hamburg-Altona"),"the edit is still in the note");
+     check(after.includes("- [ ] Pay rent 🔁 every month 📅 2026-04-01")&&after.includes("- [x] Pay rent 🔁 every month 📅 2026-03-01 ✅ "+today),"the note shows the vault's next date and done date");
+     check(ctx.l.notes.anchor.sha==="v"+ctx.v.rev,"Save will be made against the version the vault now has");
+     check(text(ctx).includes("Hamburg-Altona")&&taskBox(ctx,"Pay rent",true)&&taskBox(ctx,"Pay rent",false),"the editor shows the edit and both occurrences without reopening");
+     check(pm(ctx).contains(document.activeElement)||document.activeElement===pm(ctx),"the cursor is back in the note after the write");
+     if(kind==="page"){
+       check(/2 open tasks/.test(ctx.host.textContent),"the open-task count is still available after the tick");
+     }
+     // 3. Typing continues in the same place and undo only takes back typing, never the vault's tick.
+     await new Promise(r=>setTimeout(r,800));
+     type(ctx,"Hamburg-Altona","!");
+     await wait(()=>draft(ctx).includes("Hamburg-Altona!"),"typing continues after the tick");
+     key(ctx,"z",{ctrlKey:true});
+     await wait(()=>!draft(ctx).includes("Hamburg-Altona!"),"undo takes back the typing");
+     check(draft(ctx).includes("✅ "+today)&&draft(ctx).includes("Hamburg-Altona"),"undo leaves the vault's tick and the earlier edit");
+     key(ctx,"z",{ctrlKey:true});
+     await wait(()=>draft(ctx).includes("| Hamburg |"),"a second undo takes back the earlier typing");
+     check(draft(ctx).includes("- [ ] Pay rent 🔁 every month 📅 2026-04-01")&&draft(ctx).includes("✅ "+today),"undo never takes back the vault's tick");
+     key(ctx,"y",{ctrlKey:true});
+     await wait(()=>draft(ctx).includes("Hamburg-Altona"),"redo brings the typing back");
+     check(draft(ctx).includes("✅ "+today)&&ctx.l.notes.edits.has(PATH),"redo keeps the vault's tick and the pending edit");
+     // 4. Save writes the vault's file plus the table edit only, in a table iPhone reads.
+     ctx.l.saveNote();
+     await wait(()=>ctx.v.saves.length===1,"the note is saved");
+     await settled(ctx);
+     const saved=ctx.v.saves[0];
+     check(ctx.v.completes.length===1,"saving did not complete the task a second time");
+     check(lines(saved).filter(x=>x.startsWith("|")).length===4,"the table keeps its four rows");
+     check(saved.includes("| Elbphilharmonie | Hamburg-Altona | Germany | Concert night |"),"the edited cell is saved");
+     check(saved.includes("| Louvre | Paris | France | Stay at [[Hotel\\|Møller]] |"),"the escaped pipe is kept");
+     check(saved.includes("Plan the trip, see [[Hotel|Møller]].")&&saved.startsWith("---\ntags: [travel]\n---\n"),"wikilink and front matter are kept");
+     check(saved.includes(flights)&&saved.includes("- [ ] Pay rent 🔁 every month 📅 2026-04-01")&&saved.includes("✅ "+today),"the tasks are as the vault wrote them");
+     const expected=lines(vaultLines.join("\n").replace("| Hamburg |","| Hamburg-Altona |")).join("\n");
+     check(saved===expected,"the saved file is the vault's file with only the table edit added");
+     await wait(()=>!ctx.l.notes.edits.has(PATH),"the note is no longer pending");
+     // 5. Reopen: nothing is converted and the saved table is the same one.
+     ctx.l.notes.close();await ctx.l.notes.open(PATH);
+     await wait(()=>ctx.l.notes.draft&&pm(ctx)&&text(ctx).includes("Hamburg-Altona"),"the note reopens");
+     check(!ctx.l.notes.edits.has(PATH),"opening changed nothing");
+     check(taskBox(ctx,"Pay rent",true)&&taskBox(ctx,"Pay rent",false),"the reopened note shows both occurrences");
+     // 6. Reopen the done occurrence: the vault removes only its done date.
+     type(ctx,"Paris","!");
+     await wait(()=>draft(ctx).includes("Paris!"),"a second edit is typed");
+     tick(ctx,"Pay rent",true);
+     await wait(()=>ctx.v.completes.length===2,"the reopen reached the vault");
+     await settled(ctx);
+     check(!ctx.l.error,"no problem is reported on reopen ("+ctx.l.error+")");
+     const reopened=lines(ctx.v.file);
+     check(!reopened.some(x=>x.includes("✅")),"the done date is gone");
+     check(reopened.includes("- [ ] Pay rent 🔁 every month 📅 2026-04-01")&&reopened.includes("- [ ] Pay rent 🔁 every month 📅 2026-03-01"),"the next occurrence stays and the reopened one is open");
+     check(draft(ctx).includes("Paris!")&&!draft(ctx).includes("✅"),"the second edit is kept and no stale done date is left");
+     ctx.l.notes.discard();
+     ctx.unmount();
+   }
+
+   // A table row added above a task moves the task's line in the draft only: the vault must still be asked for its own line.
+   say("--- task movement ---");
+   {
+     const ctx=await mount("page");
+     const cell=cellOf(ctx,"Paris");
+     pm(ctx).focus();
+     const node=[...cell.querySelectorAll("*"),cell].flatMap(el=>[...el.childNodes]).find(n=>n.nodeType===3&&n.textContent.includes("Paris"));
+     getSelection().setBaseAndExtent(node,1,node,1);
+     document.dispatchEvent(new Event("selectionchange"));
+     key(ctx,"ArrowDown",{altKey:true,shiftKey:true});
+     await wait(()=>draft(ctx).split("\n").filter(x=>x.startsWith("|")).length===5,"a row is added to the table");
+     check(draft(ctx).split("\n").indexOf(flights)===ctx.l.notes.anchor.body.split("\n").indexOf(flights)+1,"the task moved down one line in the draft");
+     tick(ctx,"Book flights",false);
+     await wait(()=>ctx.v.completes.length===1,"the vault was asked");
+     await settled(ctx);
+     check(ctx.v.completes[0].line===14&&ctx.v.completes[0].text==="Book flights","the vault was asked for the task's own line, not the moved one");
+     check(ctx.v.file.includes("- [x] Book flights 📅 2026-02-01")&&!ctx.v.file.includes("✅ 2026-03-15\n- [x] Book"),"a plain task is only ticked");
+     check(draft(ctx).split("\n").filter(x=>x.startsWith("|")).length===5&&draft(ctx).includes("- [x] Book flights"),"the added row and the tick are both in the note");
+     check(!ctx.l.error,"no problem is reported ("+ctx.l.error+")");
+     ctx.l.saveNote();
+     await wait(()=>ctx.v.saves.length===1,"saved");await settled(ctx);
+     check(ctx.v.saves[0].includes("- [x] Book flights")&&lines(ctx.v.saves[0]).filter(x=>x.startsWith("|")).length===5,"the saved file has the new row and the tick");
+     ctx.unmount();
+   }
+
+   // A line the writer edited, a note the vault cannot match, and the list checkbox.
+   say("--- refusals and the list ---");
+   {
+     const ctx=await mount("page");
+     const li=taskBox(ctx,"Pay rent",false).closest("li");
+     const target=[...li.querySelectorAll("*")].flatMap(el=>[...el.childNodes]).find(n=>n.nodeType===3&&n.textContent.includes("Pay rent"));
+     pm(ctx).focus();
+     getSelection().setBaseAndExtent(target,"Pay rent".length,target,"Pay rent".length);
+     document.dispatchEvent(new Event("selectionchange"));
+     document.execCommand("insertText",false," soon");
+     await wait(()=>draft(ctx).includes("Pay rent soon 🔁"),"the task line is edited");
+     tick(ctx,"soon",false);
+     await new Promise(r=>setTimeout(r,200));
+     check(ctx.v.completes.length===0,"a repeating line the writer edited is never sent to the vault");
+     check(/Save the note|line/.test(ctx.l.error),"the writer is told what to do ("+ctx.l.error+")");
+     check(ctx.l.notes.edits.has(PATH)&&draft(ctx).includes("soon"),"the edit is still there");
+     ctx.l.notes.discard();
+     ctx.unmount();
+   }
+   {
+     const ctx=await mount("page");
+     type(ctx,"Hamburg","-Altona");
+     await wait(()=>draft(ctx).includes("Hamburg-Altona"),"edit");
+     const rows=ctx.host.querySelectorAll('[aria-label="Tasks in this note"] [role="checkbox"]');
+     check(rows.length===2,"the list shows both tasks while the note has edits");
+     [...rows].find(b=>/Pay rent/.test(b.getAttribute("aria-label"))).click();
+     await wait(()=>ctx.v.completes.length===1,"the list checkbox reached the vault");
+     await settled(ctx);
+     check(!ctx.l.error,"no problem is reported ("+ctx.l.error+")");
+     check(draft(ctx).includes("Hamburg-Altona")&&draft(ctx).includes("✅ "+today)&&ctx.l.notes.edits.has(PATH),"the list tick carries into the note and keeps the edit");
+     check(ctx.v.completes.length===1&&ctx.v.saves.length===0,"one write only");
+     ctx.unmount();
+   }
+   return "done";
+ })()`);
+ console.log('Note tick check passed:',result);
+ clearTimeout(deadline);app.exit(0);
+}).catch(e=>{console.error(e);app.exit(1)});

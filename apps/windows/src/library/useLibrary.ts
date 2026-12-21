@@ -7,6 +7,7 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { collectNotes } from "./useNoteSearch";
 import { movedPath } from "./note-menu.mjs";
 import { openMarkdown, editedMarkdown, createNotePath } from "../../shared/vault-note.mjs";
+import { fileLineOf, isRepeating, planTick, rebaseTick, sameTaskLine } from "./note-tasks.mjs";
 import { recordEdit, renameEdit } from "../control/workspace-control.mjs";
 
 type NotePosition = { scroll: number; start: number; end: number; focused: boolean };
@@ -157,6 +158,16 @@ function useCollection<T extends { id: string; title: string }>(
       list.map((entry) => (entry.id === item.id ? item : entry)),
     );
   }
+  /** Moves an open record to a newer saved version without losing what the owner typed: the draft is kept on top of it. */
+  function rebase(id: string, nextAnchor: T, nextDraft: T) {
+    const changed = Object.entries(nextDraft).some(([key, value]) => Reflect.get(nextAnchor, key) !== value);
+    if (changed) edits.current.set(id, { anchor: nextAnchor, draft: nextDraft, conflict: edits.current.get(id)?.conflict });
+    else edits.current.delete(id);
+    setItems((list) => list.map((item) => (item.id === id ? nextAnchor : item)));
+    if (current.current !== id) return;
+    setAnchor(nextAnchor);
+    setDraft(nextDraft);
+  }
   function finishTitle(previous: string) {
     if (!anchor || !draft) return;
     const title = draft.title.trim() || previous.trim() || anchor.title;
@@ -191,6 +202,7 @@ function useCollection<T extends { id: string; title: string }>(
     show,
     open,
     change,
+    rebase,
     finishTitle,
     create,
     close,
@@ -256,6 +268,8 @@ export function useLibrary(account: string | null) {
   const requestedNote=useRef<string|null>(null);
   const [loadError,setLoadError]=useState("");
   const [revision,setRevision]=useState(0);
+  // Counts the times the vault changed the open note by completing a task, so the editor takes the new text in place.
+  const [noteCarry,setNoteCarry]=useState(0);
   function refresh(){setRevision(n=>n+1);}
   const [prefs,setPrefs]=useState<Preferences>(()=>api?defaultPreferences:{...defaultPreferences,pinnedNotePaths:sampleNotes.filter(n=>n.pinned).map(n=>n.id)});
   const notePins=prefs.pinnedNotePaths;
@@ -325,6 +339,12 @@ export function useLibrary(account: string | null) {
     if(api)void preference({op:"visit",path:id,openedAt});
     else setPrefs(prev=>({...prev,recentVisits:[{path:id,openedAt},...prev.recentVisits.filter(v=>v.path!==id)].slice(0,50)}));
   }
+  async function readNote(id:string):Promise<Note>{
+    const data=await api!.workspace<{path:string;content:string;sha:string}>("note",{path:id});
+    if(data.path!==id||typeof data.content!=="string"||!data.sha)throw Error("The note version could not be verified.");
+    const parts=openMarkdown(data.content,id);
+    return {id:data.path,title:parts.title,body:parts.body,folder:id.split("/").slice(0,-1).join("/"),pinned:notePins.includes(id),parts,sha:data.sha};
+  }
   async function openNote(id:string){
     setError("");setConflict(null);
     if(!api){localNotes.open(id);visit(id);return;}
@@ -336,11 +356,8 @@ export function useLibrary(account: string | null) {
       return;
     }
     try{
-      const data=await api.workspace<{path:string;content:string;sha:string}>("note",{path:id});
+      const note=await readNote(id);
       if(attempt!==opening.current)return;
-      if(data.path!==id||typeof data.content!=="string"||!data.sha)throw Error("The note version could not be verified.");
-      const parts=openMarkdown(data.content,id);
-      const note:Note={id:data.path,title:parts.title,body:parts.body,folder:id.split("/").slice(0,-1).join("/"),pinned:notePins.includes(id),parts,sha:data.sha};
       localNotes.setItems(list=>list.some(n=>n.id===id)?list.map(n=>n.id===id?note:n):[note,...list]);
       localNotes.show(note,true);
       visit(id);
@@ -722,7 +739,55 @@ export function useLibrary(account: string | null) {
     tasks.show(copy,false);
     setError("");
   }
-  function toggleTask(id: string) {
+  /** The open note as saved and as it reads now. A task in it is matched to its line there, never by guessing. */
+  function noteInView(path:string){
+    const entry=localNotes.edits.get(path);
+    const shown=localNotes.selected()===path;
+    const saved=entry?entry.anchor:shown?localNotes.anchor:null;
+    const edited=entry?entry.draft:shown?localNotes.draft:null;
+    return {entry,saved:saved?.parts?saved:null,edited};
+  }
+  // The vault has changed a task line (a repeat adds the next date, a done date is written). The open note takes its version and
+  // keeps whatever the owner typed on top of it, so neither the task nor the edits are lost. Answers what to tell the owner.
+  async function carryTaskChange(path:string,entry:Pending<Note>|undefined,plan:{savedLine:number;editedLine:number}|null){
+    try{
+      const fresh=await readNote(path);
+      if(localNotes.edits.get(path)!==entry)return "The note changed while the task was saved. Reopen the note to see the task's new state.";
+      if(!entry||!plan){
+        localNotes.setItems(list=>list.map(n=>n.id===path?fresh:n));
+        if(localNotes.selected()===path){localNotes.show(fresh,true);setNoteCarry(n=>n+1);}
+        return "";
+      }
+      const next=rebaseTick({saved:entry.anchor,edited:entry.draft,fresh,...plan});
+      if(!next)return "The note was also changed elsewhere. Your edits are still here; Save will show both versions.";
+      localNotes.rebase(path,next.anchor,next.draft);
+      setNoteCarry(n=>n+1);
+      return "";
+    }catch{return "The task changed, but the note could not be reloaded. Reopen the note to see it.";}
+  }
+  function toggleTask(id: string) {tickTask(id);}
+  /**
+   * Ticking inside the open note. The vault completes and reopens the task, so a repeat continues and nothing is stamped by hand.
+   * Answers false when the tick is only a text change the note can take itself (a plain task the vault does not know yet), and true
+   * when it was handled here, so the editor changes nothing more.
+   */
+  function tickInNote(path:string,tick:{line:number;text:string;done:boolean}):boolean{
+    if(!api)return false;
+    const {entry,saved,edited}=noteInView(path);
+    if(!saved||!edited)return false;
+    const fileLine=fileLineOf(saved,edited,tick.line);
+    const task=fileLine>0?tasks.items.find(t=>t.noteId===path&&t.line===fileLine):undefined;
+    if(!task||!online()||entry?.conflict||entry?.queued){
+      if(!isRepeating(tick.text))return false;
+      setError("Save the note first, then tick the repeating task, so its next date is kept.");
+      return true;
+    }
+    if(task.done===tick.done){setError("The task list is out of date. It is refreshing; try again.");refresh();return true;}
+    tickTask(task.id,saved);
+    return true;
+  }
+  /** `seen` is the saved note a task was ticked in: the task must be on that very line in the vault. */
+  function tickTask(id: string, seen?: Note) {
     if(api&&!online()&&!localTasks.edits.has(id)){
       const task=tasks.items.find(t=>t.id===id);
       if(task)submitTask({anchor:task,draft:{...task,done:!task.done},complete:true});
@@ -734,8 +799,20 @@ export function useLibrary(account: string | null) {
     const done=!task.done;
     const message=done ? "Task completed" : "Task reopened";
     if(api){
+      // A note the owner has open reads from its own saved version, so the vault's change is carried into it afterwards.
+      const open=noteInView(task.noteId);
+      let plan:{savedLine:number;editedLine:number}|null=null;
+      if(open.entry&&open.saved){
+        if(open.entry.conflict||open.entry.queued||!open.edited){setError("Save or discard the note changes before marking this task complete or reopening it.");return;}
+        const planned=planTick(open.saved,open.edited,task.line);
+        if(planned.refused!==undefined){setError(planned.refused);return;}
+        plan=planned;
+      }
+      const base=open.entry?open.saved:seen??null;
       void write(async()=>{
         const owner=generation.current;
+        // The line the owner sees must be the line the vault's task record was read from.
+        if(base&&!(task.line&&task.version&&await sameTaskLine(base,task.line,task.version)))throw Error("HTTP 409");
         const receipt=await api.workspace<RemoteTask & {nextTask?:RemoteTask}>("completeTask",{
           path:task.noteId,line:task.line,text:task.title,version:task.version,done
         });
@@ -754,6 +831,8 @@ export function useLibrary(account: string | null) {
         // Reopening a completed repeat would leave the next occurrence in place.
         if(receipt.nextTask || receipt.id!==id || receipt.line!==task.line)notify(message);
         else notify(message,{task:{id,done,version:receipt.version}});
+        const problem=open.saved?await carryTaskChange(task.noteId,open.entry,plan):"";
+        if(problem&&owner===generation.current)setError(problem);
       });
       return;
     }
@@ -763,7 +842,7 @@ export function useLibrary(account: string | null) {
     notify(message,{task:{id,done,version:task.version}});
   }
   return {
-    account,remote,connected,queued,editsKept,error:error||loadError||recoveryError,loading,saving,revision,refresh:()=>{setError("");refresh();},directories,orders,createFolder,changeFolder,orderFolders,deleteRecord,deleteNote,noteConflict,stageConflictCopy,saveNote,saveTask,prefs,preference,visit,
+    account,remote,connected,queued,editsKept,error:error||loadError||recoveryError,loading,saving,revision,noteCarry,refresh:()=>{setError("");refresh();},directories,orders,createFolder,changeFolder,orderFolders,deleteRecord,deleteNote,noteConflict,stageConflictCopy,saveNote,saveTask,prefs,preference,visit,
     notes,
     tasks,
     folder,branches,setBranches,
@@ -773,7 +852,7 @@ export function useLibrary(account: string | null) {
     newNote,
     newTask,suggestTask,homeTaskEntry,
     taskScope,
-    copyTask,toggleTask, togglePreviewNotePin, pinTask, taskPinned, taskPinId,
+    copyTask,toggleTask,tickInNote, togglePreviewNotePin, pinTask, taskPinned, taskPinId,
     openSource,
     backFromNote, clearNoteTrail, returning,
     previousNote: noteHistory.at(-1)?.draft,

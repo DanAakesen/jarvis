@@ -220,6 +220,16 @@ function listItem(item, strips, S, gap) {
   return make(N.list_item, { src, gap, marker, k: indent ?? 0, task, n: /^\d/.test(marker) ? parseInt(marker, 10) : null }, kids.length ? kids : [emptyParagraph()]);
 }
 
+/** Where a table cell's text sits in the row's source, as offsets from the row start. */
+function cellSpan(cell, rs, S) {
+  const content = cell.children;
+  if (content.length) return [content[0].position.start.offset - rs, content[content.length - 1].position.end.offset - rs];
+  const cs = cell.position.start.offset;
+  const lead = S.source[cs] === "|" ? cs + 1 : cs;
+  const at = (S.source[lead] === " " ? lead + 1 : lead) - rs;
+  return [at, at];
+}
+
 function table(n, strips, S, base) {
   const rows = n.children;
   const width = rows[0]?.children.length ?? 0;
@@ -228,18 +238,13 @@ function table(n, strips, S, base) {
     const rs = row.position.start.offset;
     const kids = row.children.slice(0, width);
     const cells = kids.map((cell, ci) => {
-      const content = cell.children;
-      let from, to;
-      if (content.length) { from = content[0].position.start.offset - rs; to = content[content.length - 1].position.end.offset - rs; }
-      else {
-        const cs = cell.position.start.offset;
-        const lead = S.source[cs] === "|" ? cs + 1 : cs;
-        from = to = (S.source[lead] === " " ? lead + 1 : lead) - rs;
-      }
-      return make(ri === 0 ? N.table_header : N.table_cell, { src: S.source.slice(rs + from, rs + to), ci, from, to, align: n.align[ci] ?? null }, inlines(content, S, [], true));
+      const [from, to] = cellSpan(cell, rs, S);
+      return make(ri === 0 ? N.table_header : N.table_cell, { src: S.source.slice(rs + from, rs + to), ci, from, to, align: n.align[ci] ?? null }, inlines(cell.children, S, [], true));
     });
     while (cells.length < width) cells.push((ri === 0 ? N.table_header : N.table_cell).create({ ci: -1, align: n.align[cells.length] ?? null }));
-    return make(N.table_row, { src: S.source.slice(rs, row.position.end.offset), n: kids.length }, cells);
+    // Cells past the header's width (an unescaped | inside [[Note|alias]] makes one) are not drawn, but their text is kept so a rewritten row never drops it.
+    const extra = row.children.slice(width).map(cell => { const [from, to] = cellSpan(cell, rs, S); return S.source.slice(rs + from, rs + to); });
+    return make(N.table_row, { src: S.source.slice(rs, row.position.end.offset), n: kids.length, extra }, cells);
   });
   const between = S.source.slice(rows[0].position.end.offset, rows[1] ? rows[1].position.start.offset : n.position.end.offset);
   const divider = applyStrips(between, strips)?.replace(/^[ \t]*\r?\n/, "").replace(/\r?\n[ \t]*$/, "");

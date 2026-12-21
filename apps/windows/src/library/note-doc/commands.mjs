@@ -6,6 +6,7 @@ import { liftListItem, sinkListItem, splitListItem, wrapInList } from "prosemirr
 import { Selection, TextSelection } from "prosemirror-state";
 import { TableMap, addColumn, addRow, deleteColumn, deleteRow, deleteTable, goToNextCell, isInTable, selectedRect } from "prosemirror-tables";
 import { schema } from "./schema.mjs";
+import { serializeNote } from "./serialize.mjs";
 
 const { nodes: T, marks: M } = schema;
 
@@ -114,6 +115,24 @@ export function toggleTaskAt(state, pos) {
   const item = state.doc.nodeAt(pos);
   if (!item || item.type !== T.list_item || item.attrs.task == null) return null;
   return state.tr.setNodeMarkup(pos, null, { ...item.attrs, task: item.attrs.task === " " ? "x" : " " });
+}
+
+/**
+ * What a tick would do to the note text: the 0-based line of the body it lands on, that line before the tick and the state the
+ * tick gives it. The vault, which knows about repeats, is asked to make the change, so the tick is only worked out here, not applied.
+ * Answers null when the tick would not change exactly one line.
+ */
+export function tickTarget(state, pos) {
+  const tr = toggleTaskAt(state, pos);
+  if (!tr) return null;
+  const before = serializeNote(state.doc), after = serializeNote(tr.doc);
+  let head = 0;
+  while (head < before.length && head < after.length && before[head] === after[head]) head++;
+  let tail = 0;
+  while (tail < before.length - head && tail < after.length - head && before[before.length - 1 - tail] === after[after.length - 1 - tail]) tail++;
+  if (before.slice(head, before.length - tail).includes("\n") || after.slice(head, after.length - tail).includes("\n")) return null;
+  const line = before.slice(0, head).split("\n").length - 1;
+  return { tr, line, text: before.split("\n")[line], done: state.doc.nodeAt(pos).attrs.task === " " };
 }
 
 export const rule = (state, dispatch) => {

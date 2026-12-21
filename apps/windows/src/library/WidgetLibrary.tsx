@@ -125,7 +125,8 @@ function WidgetNote({ library, note, existing }: { library: Library; note: Note;
         {problem && <small role="status">{problem}</small>}
       </div>}
       <div className="body-field">
-        <NoteEditor value={note.body} notePath={library.remote ? anchor?.id : undefined} onChange={body => { setLinkError(""); notes.change({ ...note, body }); }} onOpenNote={openLink} onProblem={setLinkError} onReady={setEditor} />
+        <NoteEditor value={note.body} notePath={library.remote ? anchor?.id : undefined} carry={library.noteCarry} onChange={body => { setLinkError(""); notes.change({ ...note, body }); }} onOpenNote={openLink} onProblem={setLinkError} onReady={setEditor}
+          onTask={tick => library.tickInNote(note.id, tick)} />
       </div>
       {linkError && <p className="jv-faint" role="status">{linkError}</p>}
     </div>

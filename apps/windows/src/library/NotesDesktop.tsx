@@ -89,18 +89,10 @@ export function NoteDetail({ library, note, existing, pane, onFocusChange }: { l
   const pinned = library.remote ? library.prefs.pinnedNotePaths.includes(note.id) : note.pinned;
   const changed = existing && library.remote && (note.title !== anchor?.title || note.body !== anchor?.body || note.folder !== anchor?.folder);
   const unsaved = !existing || notes.edits.has(note.id);
-  // While the note has unsaved edits the text is the only task state: the boxes in it are edits that Save writes, and the list below would show the vault's older copy.
-  const tasks = unsaved ? [] : library.tasks.items.filter(task => task.noteId === note.id);
+  // The list is the vault's own record of the tasks in this note. Ticking one here or in the text goes the same way, see tickInNote.
+  const tasks = library.tasks.items.filter(task => task.noteId === note.id);
   const openTasks = tasks.filter(task => !task.done).length;
   const head = note.parts?.head.trim() ?? "";
-
-  // Ticking a task rewrites the note in the vault, so the open copy is read again once the library has caught up.
-  const ticked = useRef(false);
-  useEffect(() => {
-    if (!ticked.current) return;
-    ticked.current = false;
-    if (library.remote && existing && !notes.edits.has(note.id)) void notes.open(note.id);
-  }, [library.revision]);
 
   function submit() {
     if (!existing) {
@@ -182,12 +174,13 @@ export function NoteDetail({ library, note, existing, pane, onFocusChange }: { l
         {problem && <small role="status">{problem}</small>}
       </div>}
       <div className="body-field">
-        <NoteEditor value={note.body} notePath={library.remote ? anchor?.id : undefined} onChange={write} onOpenNote={openLink} onProblem={setLinkError} onReady={setEditor} />
+        <NoteEditor value={note.body} notePath={library.remote ? anchor?.id : undefined} carry={library.noteCarry} onChange={write} onOpenNote={openLink} onProblem={setLinkError} onReady={setEditor}
+          onTask={tick => library.tickInNote(note.id, tick)} />
       </div>
       {tasks.length > 0 && <section className="jv-doc" aria-label="Tasks in this note"><h3>Tasks</h3>
         {tasks.map(task => <div className="jv-doc__task" key={task.id} data-done={task.done}>
           <button type="button" className="jv-check" role="checkbox" aria-checked={task.done}
-            aria-label={(task.done ? "Reopen task: " : "Complete task: ") + task.title} onClick={() => { ticked.current = true; library.toggleTask(task.id); }}><Check weight="bold" aria-hidden="true" /></button>
+            aria-label={(task.done ? "Reopen task: " : "Complete task: ") + task.title} onClick={() => library.toggleTask(task.id)}><Check weight="bold" aria-hidden="true" /></button>
           <span>{task.title}</span><span className="jv-task__meta">{task.done ? "Done" : task.due ? formatDate(task.due) + (task.time ? " · " + task.time : "") : "No date"}</span></div>)}
       </section>}
       {properties && head && <pre className="jv-lib-props" aria-label="Properties">{head}</pre>}

@@ -77,6 +77,29 @@ test("deleting a row or a column keeps the cursor in the table, where the remove
   assert.equal(new Set(widths(table(serializeNote(last.doc)))).size, 1);
 });
 
+test("a row whose [[Note|alias]] pipe is not escaped keeps every cell when its columns change", () => {
+  const source = row => `Intro\n\n| Place | City | Country |\n| --- | --- | --- |\n${row}\n| Louvre | Paris | France |\n\nOutro\n`;
+  const row = "| Hotel | [[Hotel|Møller]] | DK | idea |";
+  const start = stateOf(source(row));
+  assert.equal(serializeNote(start.doc), source(row), "opening changes nothing");
+  for (const [name, command, expected] of [
+    ["column inserted at the end", edit.insertColumnAt(tablePos(start), 3), "| Hotel | [[Hotel | Møller]] |  | DK | idea |"],
+    ["column inserted in front", edit.insertColumnAt(tablePos(start), 0), "|  | Hotel | [[Hotel | Møller]] | DK | idea |"],
+  ]) {
+    const after = run(start, command);
+    const lines = table(serializeNote(after.doc));
+    assert.equal(lines[2], expected, name);
+    assert.equal(lines[3].split("|").map(cell => cell.trim()).filter(Boolean).length, 3, "the neighbouring row is rewritten as usual");
+  }
+  const removed = run(place(start, "City"), edit.removeColumn);
+  assert.equal(table(serializeNote(removed.doc))[2], "| Hotel | Møller]] | DK | idea |", "a removed column drops its own cell and nothing else");
+  const edited = start.apply(start.tr.insertText("Orly", find(start, "Paris"), find(start, "Paris") + 5));
+  assert.equal(serializeNote(edited.doc), source(row).replace("Paris", "Orly"), "an untouched ragged row stays as written when another row is edited");
+  const escaped = stateOf(source("| Hotel | [[Hotel\\|Møller]] | DK |"));
+  const widened = run(escaped, edit.insertColumnAt(tablePos(escaped), 3));
+  assert.equal(table(serializeNote(widened.doc))[2], "| Hotel | [[Hotel\\|Møller]] | DK |  |", "an escaped alias is one cell and stays escaped");
+});
+
 test("a vault file with front matter and a title round-trips through the editor, changing only the edited cell", () => {
   for (const eol of ["\n", "\r\n"]) {
     const file = ["---", "type: trip", "---", "# Trips", "", ...travel.split("\n"), "", "Notes below.", ""].join(eol);

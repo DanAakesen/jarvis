@@ -254,7 +254,7 @@ function rowText(row, ctx) {
     }
     return text;
   }
-  return "| " + cells.map(cell => cellText(cell, ctx)).join(" | ") + " |";
+  return "| " + [...cells.map(cell => cellText(cell, ctx)), ...a.extra].join(" | ") + " |";
 }
 
 function tableText(table, ctx) {

@@ -72,7 +72,7 @@ export const schema = new Schema({
       toDOM: node => ["pre", { class: "jv-raw", "data-kind": node.attrs.kind, title: "Markdown shown as written" }, 0],
     },
     table: { ...cells.table, attrs: { ...keep, div: { default: null } }, toDOM: () => ["table", { class: "jv-grid" }, ["tbody", 0]] },
-    table_row: { ...cells.table_row, attrs: { src: { default: null }, sig: { default: null }, n: { default: -1 } }, toDOM: () => ["tr", 0] },
+    table_row: { ...cells.table_row, attrs: { src: { default: null }, sig: { default: null }, n: { default: -1 }, extra: { default: [] } }, toDOM: () => ["tr", 0] },
     table_cell: cellSpec(cells.table_cell, "td"),
     table_header: cellSpec(cells.table_header, "th"),
     text: { group: "inline" },

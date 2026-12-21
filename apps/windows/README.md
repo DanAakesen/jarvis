@@ -113,7 +113,12 @@ In the widget, notes and tasks are edited in place (`src/library/WidgetLibrary.t
   block and `serialize.mjs` writes an untouched block back exactly, so front matter (kept by `shared/vault-note.mjs`),
   wikilinks, embeds, HTML, footnotes, reference links, escaped pipes and anything unknown are saved as they were; only
   edited blocks are written again, and a table in iPhone's form (`| a | b |`, `\|` for a pipe, `| --- |` divider). If a
-  note cannot be read back exactly, it opens as one block of plain text. Tests: `note-doc`, `note-editing`.
+  note cannot be read back exactly, it opens as one block of plain text. Ticking a task box in the text (or its row in
+  "Tasks in this note") asks the Vault to complete or reopen the task, like the Tasks list, so a repeating task adds its
+  next date and reopening removes only its done date; the change is merged into the open document in place and
+  unsaved table edits, the cursor and undo steps stay. A plain task whose line you edited is flipped as text, and a
+  repeating one asks you to save first. Tests: `note-doc`, `note-editing`, `note-tasks`; the manual Electron check
+  `scripts/check-note-tick.cjs` (needs `npm run dev`) drives the real page and widget note against a fake vault.
 - **Tasks** groups open tasks by date, filtered by Work and Personal or the search. A task opens inside the list with
   its date and time, priority, scope, source note, notes, delete and **Done**. **Add a task** is at the bottom.
 - Save with the Save button or Ctrl+Enter. Closing the widget, switching tabs and expanding the window preserve a draft.
