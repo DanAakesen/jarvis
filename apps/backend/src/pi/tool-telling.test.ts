@@ -65,6 +65,13 @@ describe('what Dan hears when the model wrote no answer', () => {
     expect(write).toMatchObject({ words: `Added event: Dentist. ${recoveryCopy.replyNotWritten.en}`, told: true, answered: false });
   });
 
+  it('never calls a blank readout an answer, so a blank can not reach the speaker as a verified result', () => {
+    const blank = evidence([receipt({ answer: '  ' })]);
+    expect(blank).toMatchObject({ told: false, answered: false });
+    expect(blank.words.trim()).not.toBe('');
+    expect(evidence([receipt({ answer: '' }), receipt({ answer: 'Nothing today.' })])).toEqual({ words: 'Nothing today.', told: true, answered: true });
+  });
+
   it('keeps a mixed turn whole: what worked, what did not, and what is unresolved', () => {
     const mixed = evidence([
       receipt({ answer: 'Found 2 notes.' }),
