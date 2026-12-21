@@ -130,15 +130,15 @@ button.jv-note { width: 100%; border-width: 0 0 1px; border-style: solid; border
 .jv-briefing { position: relative; container-type: inline-size; min-width: 0; min-height: 0; display: flex; border-radius: var(--jv-r-card); background: var(--surface); border: 1px solid var(--line); }
 .jv-widgets:not(.jv-widgets--free) .jv-briefing { grid-column: 1 / -1; }
 .is-editing .jv-briefing { background: var(--surface-sunken); }
-.jv-briefing__in { --jv-glint: color-mix(in srgb, var(--accent-ink) 40%, var(--ink)); flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; gap: var(--space-1); padding: clamp(4px, .8cqw, 8px) clamp(16px, 4.2cqw, 40px) clamp(10px, 1.4cqw, 14px); }
+.jv-briefing__in { --jv-glint: color-mix(in srgb, var(--accent-ink) 40%, var(--ink)); flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; gap: var(--space-1); padding: clamp(4px, .8cqw, 8px) var(--jv-pad) clamp(10px, 1.4cqw, 14px); }
 html[data-theme=light] .jv-briefing__in { --jv-glint: color-mix(in srgb, var(--accent-ink) 35%, var(--surface)); }
 .is-editing .jv-briefing__in { padding: var(--space-4); pointer-events: none; }
 .is-editing .jv-briefing__in > .jv-panel-tools, .is-editing .jv-briefing__in > .jv-widget__grip, .is-editing .jv-briefing__in > .jv-widget__size { pointer-events: auto; }
 .jv-briefing__stage { position: relative; flex: 1; min-height: 0; display: grid; align-content: safe center; overflow-y: auto; scrollbar-width: thin; }
 .jv-briefing__stage[data-follow] { cursor: pointer; }
 .jv-briefing__msg { grid-area: 1 / 1; min-width: 0; display: flex; flex-direction: column; gap: var(--space-2); padding-block: 2px; }
-.jv-briefing__lead { margin: 0; max-width: 28em; font: 500 clamp(20px, 1.6cqw + 12px, 32px) / 1.2 var(--font-sans); letter-spacing: -.012em; color: var(--ink); text-wrap: balance; overflow-wrap: anywhere; }
-.jv-briefing__body { margin: 0; max-width: 46em; font: 400 clamp(16px, .45cqw + 13px, 19px) / 1.55 var(--font-sans); color: var(--ink-muted); text-wrap: pretty; overflow-wrap: anywhere; white-space: pre-line; }
+.jv-briefing__lead { margin: 0; font: 500 clamp(20px, 1.6cqw + 12px, 32px) / 1.2 var(--font-sans); letter-spacing: -.012em; color: var(--ink); text-wrap: balance; overflow-wrap: anywhere; }
+.jv-briefing__body { margin: 0; max-width: 64em; font: 400 clamp(16px, .45cqw + 13px, 19px) / 1.55 var(--font-sans); color: var(--ink-muted); text-wrap: pretty; overflow-wrap: anywhere; white-space: pre-line; }
 .jv-briefing__mark { background: none; color: var(--accent-ink); }
 .jv-briefing__msg.is-entering { animation: jv-briefing-in calc(260ms * var(--jv-motion, 1)) var(--jv-ease, ease) both; }
 .jv-briefing__msg.is-leaving { z-index: 0; pointer-events: none; animation: jv-briefing-out calc(240ms * var(--jv-motion, 1)) var(--jv-ease, ease) both; }
