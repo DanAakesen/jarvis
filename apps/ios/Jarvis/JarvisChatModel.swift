@@ -2057,6 +2057,8 @@ final class JarvisChatModel: ObservableObject {
                             priorServerMessageIDs: [],
                             press: held
                         ),
+                        submission: submission,
+                        acceptedRevision: revision,
                         intent: intent
                     )
                     return
@@ -2168,20 +2170,30 @@ final class JarvisChatModel: ObservableObject {
     }
 
     /// A Steer whose answer never arrived may still have been stored: the server stores the message first. Only the
-    /// stored history can say, and it carries no identity of the Steer that was posted. A message with exactly this text,
-    /// newer than the reply it steered and not there before the post is therefore never taken as proof that this Steer
-    /// got through: the same words may come from another device or a deliberate repeat, and treating them as ours
-    /// would discard Dan's text. History that reaches back past the reply and holds none means nothing was stored.
-    /// In every case the text goes back to the owner whole and apart from any newer draft, with a notice that says what
-    /// is known, and is never sent again by itself: only the owner's explicit Send or Retry does that.
+    /// stored history can say. A stored message that carries this press's id for this conversation and turn proves it was
+    /// stored, and only that (see `settleSubmissionReceived`); the words alone never do. A message with exactly this
+    /// text, newer than the reply it steered and not there before the post, and no id of this press, is therefore never
+    /// taken as proof that this Steer got through: the same words may come from another device or a deliberate repeat,
+    /// and an older server names no press at all. History that reaches back past the reply and holds none means nothing
+    /// was stored. Unproven, the text goes back to the owner whole and apart from any newer draft, with a notice that says
+    /// what is known, and is never sent again by itself: only the owner's explicit Send or Retry does that.
     private func settleUnconfirmedSteer(
         _ posted: PostedSteer,
         error: any Error,
         request: PendingDispatchedSubmission,
+        submission: JarvisSharedChatDraft.Submission?,
+        acceptedRevision: Int?,
         intent: ChatSteeringContinuationPolicy.FollowUpIntent
     ) async {
         let page = await historyPageForDraftRefusal()
         guard isSessionValid, !Task.isCancelled else { return }
+        if let page, let receipt = request.press?.proof(in: page) {
+            await settleSubmissionReceived(
+                receipt, request: request, submission: submission, acceptedRevision: acceptedRevision,
+                registrationID: nil, steering: intent
+            )
+            return
+        }
         let outcome = ChatSteerEvidencePolicy.outcome(
             history: page,
             sessionID: posted.sessionID,
@@ -3495,7 +3507,8 @@ final class JarvisChatModel: ObservableObject {
                 sessionID: $0.sessionID,
                 text: $0.text,
                 submittedAttachmentIDs: $0.uploadedAttachmentIDs,
-                priorMessageIDs: $0.priorServerMessageIDs
+                priorMessageIDs: $0.priorServerMessageIDs,
+                press: $0.press
             )
         }
         let reconciliation = await ChatDispatchedSubmissionReconciler.reconcile(
@@ -3503,6 +3516,10 @@ final class JarvisChatModel: ObservableObject {
             fallbackSessionID: lifecycle.pendingSubmissionSessionID ?? sessionID,
             isSending: { self.lifecycle.isSending },
             isSuspended: { !self.isSessionValid || self.lifecycle.isObservationSuspended },
+            listActiveTurns: {
+                guard let client = self.client else { return nil }
+                return try? await client.listActiveTurns()
+            },
             reattachActiveTurn: { targetSessionID in
                 await self.reattachActiveTurnIfNeeded(preferredSessionID: targetSessionID)
             },
@@ -3514,6 +3531,27 @@ final class JarvisChatModel: ObservableObject {
         switch reconciliation {
         case .deferred:
             return
+        case .storedHere(let receipt):
+            // The server named this very press (the opening Send of a running turn, or a stored message with its id), in
+            // the conversation and turn it posted to. That proves the words are stored and nothing else: nothing is sent
+            // again, the unconfirmed notice goes, and the transcript shows the message. Whatever the owner has typed or
+            // attached since stays exactly where it is, and no new notice is made up.
+            guard let pending, case .storedHere? = pending.press?.verdict(for: receipt) else { return }
+            clearPendingSubmissionRecovery()
+            for attachment in pending.attachments { uploadedAttachmentIDs[attachment.id] = nil }
+            unconfirmedTurnID = nil
+            if ChatFollowingEffects(holdsFailedRequest: failedTurn != nil).mayReplaceNotice {
+                turnNotice = nil
+                actionError = nil
+            }
+            _ = await historyPageForDraftRefusal()
+            guard isSessionValid, !lifecycle.isObservationSuspended else { return }
+            if let turnID = receipt.turnID {
+                _ = await reattachActiveTurnIfNeeded(
+                    preferredSessionID: receipt.sessionID,
+                    exactTurn: ActiveChatTurn(sessionId: receipt.sessionID, messageId: turnID)
+                )
+            }
         case .reattached:
             let following = ChatFollowingEffects(
                 holdsFailedRequest: failedTurn != nil,
@@ -3523,10 +3561,10 @@ final class JarvisChatModel: ObservableObject {
             if following.releasesRecoveryFlag { clearPendingSubmissionRecovery() }
             if following.mayReplaceNotice { dismissTurnNotice() }
         case .activeTurnFound:
-            // The reply being followed may answer this request or be another device's turn: the active-turn list names no
-            // submission. Following it settles nothing, so the text goes back to its owner (the composer when untouched,
-            // otherwise apart) and is never sent again by itself. It rides on the action error, which outlives the reply's
-            // end, and Retry opens when the reply ends.
+            // The reply being followed may answer this request or be another device's turn: the active-turn list did not
+            // name this press (an older server names none at all). Following it settles nothing, so the text goes back to
+            // its owner (the composer when untouched, otherwise apart) and is never sent again by itself. It rides on the
+            // action error, which outlives the reply's end, and Retry opens when the reply ends.
             guard let pending else { return }
             clearPendingSubmissionRecovery()
             var failed = FailedTurn(
@@ -3543,9 +3581,9 @@ final class JarvisChatModel: ObservableObject {
                 placement: failed.restoredDraftRevision == nil ? .keptApart : .backInComposer
             ))
         case .sameWordsFound:
-            // The history carries no identity of the submission, so matching words never prove this device sent them:
-            // another device, or Dan repeating himself on purpose, writes the same words. The text goes back to its owner
-            // (the composer when untouched, otherwise apart with Retry) and is never sent again by itself.
+            // The history did not name this press, so matching words never prove this device sent them: another device,
+            // an older server that stores no ids, or Dan repeating himself on purpose writes the same words. The text goes
+            // back to its owner (the composer when untouched, otherwise apart with Retry) and is never sent again by itself.
             guard let pending else { return }
             clearPendingSubmissionRecovery()
             var failed = FailedTurn(
@@ -3712,7 +3750,10 @@ final class JarvisChatModel: ObservableObject {
     }
 
     @discardableResult
-    private func reattachActiveTurnIfNeeded(preferredSessionID: String? = nil) async -> ChatActiveTurnReattachOutcome {
+    private func reattachActiveTurnIfNeeded(
+        preferredSessionID: String? = nil,
+        exactTurn: ActiveChatTurn? = nil
+    ) async -> ChatActiveTurnReattachOutcome {
         guard let client, isSessionValid else { return .noActiveTurn }
         adoptSharedTurnRecovery()
         if lifecycle.isSending { return .attached }
@@ -3731,17 +3772,22 @@ final class JarvisChatModel: ObservableObject {
                 // The server replays this exact reply even if it finished while the app was away.
                 turn = remembered
             case .discoverActive(let excluded):
-                let active = try await client.listActiveTurns()
-                guard !Task.isCancelled, isSessionValid, !lifecycle.isObservationSuspended else {
-                    return .noActiveTurn
+                if let exactTurn {
+                    // The server named this exact turn as this press's own, so no other turn of the conversation will do.
+                    turn = excluded.contains(exactTurn) ? nil : exactTurn
+                } else {
+                    let active = try await client.listActiveTurns()
+                    guard !Task.isCancelled, isSessionValid, !lifecycle.isObservationSuspended else {
+                        return .noActiveTurn
+                    }
+                    let targetSessionID = preferredSessionID ?? lifecycle.pendingSubmissionSessionID ?? sessionID
+                    turn = ActiveChatTurnSelection.select(
+                        turns: active,
+                        forSessionID: targetSessionID,
+                        excluding: excluded,
+                        allowDifferentSessionFallback: false
+                    )
                 }
-                let targetSessionID = preferredSessionID ?? lifecycle.pendingSubmissionSessionID ?? sessionID
-                turn = ActiveChatTurnSelection.select(
-                    turns: active,
-                    forSessionID: targetSessionID,
-                    excluding: excluded,
-                    allowDifferentSessionFallback: false
-                )
             }
             guard let turn,
                   !Task.isCancelled,
@@ -3832,8 +3878,13 @@ final class JarvisChatModel: ObservableObject {
                 case .continueObserving(let accepted), .detachImmediately(let accepted):
                     rootTurn = accepted
                 }
-                inFlightDispatchedSubmission = nil
-                pendingDispatchedSubmission = nil
+                // Only this phone's own Send, or a message the server stored under the press this phone still holds, settles
+                // the held request. A followed turn of another device (even with the same words) never does.
+                let heldPress = pendingDispatchedSubmission?.press ?? inFlightDispatchedSubmission?.press
+                if onAccepted != nil || submissionRegistrationID != nil || heldPress?.proof(inUserEvent: message) != nil {
+                    inFlightDispatchedSubmission = nil
+                    pendingDispatchedSubmission = nil
+                }
                 // Persist remembered turn BEFORE ending pre-ack handoff so a waiting recreated model sees it immediately.
                 turnRecovery?.remember(rootTurn, epoch: sessionEpoch)
                 if let submissionRegistrationID {

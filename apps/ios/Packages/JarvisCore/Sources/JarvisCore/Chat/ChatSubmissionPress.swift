@@ -56,7 +56,7 @@ public struct ChatSubmissionID: Hashable, Sendable, Codable, CustomStringConvert
 /// them. `sourceTurnID` is the message itself for a Send, or the running turn's first message for a Steer. `turnID` is
 /// present only while that turn can still be followed.
 public struct ChatSubmissionReceipt: Equatable, Sendable {
-    public enum Kind: String, Equatable, Sendable {
+    public enum Kind: String, Equatable, Sendable, Codable {
         case turn
         case steer
     }
@@ -147,6 +147,67 @@ public struct ChatHeldPress: Equatable, Sendable {
     }
 }
 
+/// What the server's reads say about a held press without sending anything again. Each read is turned into the same
+/// receipt a `submission_received` answer carries and then judged by the one verdict above, so a stored message, the
+/// running turn's opening Send and the 409 answer can never disagree about what proves a press. Every id is compared
+/// case-insensitively (the phone may mint capitals and the server lowercases). A missing echo, another id, another
+/// conversation, another target or an older server proves nothing, and the request stays with its owner.
+extension ChatHeldPress {
+    /// The press's own message in a page of the owner's history: the same id, stored for the conversation and the turn
+    /// this press posted to. Words, the author's device and `own` are never looked at.
+    public func proof(in message: ChatHistoryMessage) -> ChatSubmissionReceipt? {
+        guard message.role == .dan, message.channel == .chat,
+              let echoed = message.submissionId, echoed == id,
+              let kind = message.submissionKind,
+              let sourceTurnID = message.sourceTurnId, !sourceTurnID.isEmpty
+        else { return nil }
+        return storedHere(
+            ChatSubmissionReceipt(
+                submissionID: id, kind: kind, sessionID: message.sessionId, messageID: message.id,
+                sourceTurnID: sourceTurnID
+            )
+        )
+    }
+
+    public func proof(in page: ChatHistoryPage) -> ChatSubmissionReceipt? {
+        for message in page.messages {
+            if let receipt = proof(in: message) { return receipt }
+        }
+        return nil
+    }
+
+    /// The press's own opening Send among the running turns. The list names only the press that opened a turn, so it
+    /// can prove a Send and never a Steer, and a turn another press opened is not this one even with the same words.
+    public func proof(in turns: [ActiveChatTurn]) -> ChatSubmissionReceipt? {
+        for turn in turns {
+            guard let echoed = turn.submissionId, echoed == id else { continue }
+            let receipt = ChatSubmissionReceipt(
+                submissionID: id, kind: .turn, sessionID: turn.sessionId, messageID: turn.messageId,
+                sourceTurnID: turn.messageId, turnID: turn.messageId
+            )
+            if let proven = storedHere(receipt) { return proven }
+        }
+        return nil
+    }
+
+    /// The press's own message arriving on a stream: the `user` event of its Send. A Steer is proven by its answer or
+    /// by the history, and a followed turn's event carries another press's id or none.
+    public func proof(inUserEvent message: ChatMessage) -> ChatSubmissionReceipt? {
+        guard message.role == .dan, let echoed = message.submissionId, echoed == id else { return nil }
+        return storedHere(
+            ChatSubmissionReceipt(
+                submissionID: id, kind: .turn, sessionID: message.sessionId, messageID: message.id,
+                sourceTurnID: message.id, turnID: message.id
+            )
+        )
+    }
+
+    private func storedHere(_ receipt: ChatSubmissionReceipt) -> ChatSubmissionReceipt? {
+        if case .storedHere(let proven) = verdict(for: receipt) { return proven }
+        return nil
+    }
+}
+
 /// A held press that went back into the composer, known by the composer's input session, how many edits it had seen and
 /// which attachments it held, and never by its words. Pressing Send again keeps the press's id only while the composer is
 /// exactly as the press left it; any edit, a replaced draft or different files make it a new press with its own id, so
@@ -169,10 +230,11 @@ public struct ChatPressClaim: Equatable, Sendable {
     }
 }
 
-/// What following a reply may change about a request Dan still holds. Following is observation of a conversation: the
-/// active-turn list names no submission, so the reply may be another device's turn with the same words, and a request
-/// held for its owner (an unconfirmed Send, a failed Steer, text kept apart) keeps its notice and its Retry. A request
-/// that dispatched while the lookup ran keeps its recovery, and only a recovery flag with no request behind it is released.
+/// What following a reply may change about a request Dan still holds. Following is observation of a conversation: a
+/// running turn may be another device's with the same words, and the list names only the press that opened it, so a
+/// request held for its owner (an unconfirmed Send, a failed Steer, text kept apart) keeps its notice and its Retry
+/// unless the server names that very press. A request that dispatched while the lookup ran keeps its recovery, and only a
+/// recovery flag with no request behind it is released.
 public struct ChatFollowingEffects: Equatable, Sendable {
     public let releasesRecoveryFlag: Bool
     public let mayReplaceNotice: Bool

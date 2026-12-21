@@ -115,10 +115,33 @@ public enum ChatConnectionState: Equatable, Sendable {
 public struct ActiveChatTurn: Codable, Equatable, Hashable, Sendable {
     public let sessionId: String
     public let messageId: String
+    /// The press that opened this turn, when the server names it (owner only, lowercase). It is never proof of a later
+    /// Steer, and a missing or unreadable value only means the server does not say.
+    public let submissionId: ChatSubmissionID?
 
-    public init(sessionId: String, messageId: String) {
+    private enum CodingKeys: String, CodingKey { case sessionId, messageId, submissionId }
+
+    public init(sessionId: String, messageId: String, submissionId: ChatSubmissionID? = nil) {
         self.sessionId = sessionId
         self.messageId = messageId
+        self.submissionId = submissionId
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        sessionId = try container.decode(String.self, forKey: .sessionId)
+        messageId = try container.decode(String.self, forKey: .messageId)
+        submissionId = try? container.decodeIfPresent(ChatSubmissionID.self, forKey: .submissionId)
+    }
+
+    /// A turn is the same turn however it was named, so the submission id is evidence about it and not part of it.
+    public static func == (lhs: ActiveChatTurn, rhs: ActiveChatTurn) -> Bool {
+        lhs.sessionId == rhs.sessionId && lhs.messageId == rhs.messageId
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(sessionId)
+        hasher.combine(messageId)
     }
 }
 
@@ -200,9 +223,15 @@ public struct ChatHistoryMessage: Codable, Equatable, Sendable {
     public let attachments: [ChatHistoryAttachment]
     public let blocks: [ChatBlock]
     public let nativeResults: [ChatNativeResult]
+    /// What the server stored about the press that wrote this message (owner only). Each field is read on its own and
+    /// an unreadable one is simply absent, so a newer value can never hide the message or its page.
+    public let submissionId: ChatSubmissionID?
+    public let submissionKind: ChatSubmissionReceipt.Kind?
+    public let sourceTurnId: String?
 
     private enum CodingKeys: String, CodingKey {
         case id, sessionId, channel, language, role, text, model, replyToTurnId, interrupted, voiceMinutes, at, toolCalls, attachments, blocks, nativeResults
+        case submissionId, submissionKind, sourceTurnId
     }
 
     public init(from decoder: Decoder) throws {
@@ -224,6 +253,10 @@ public struct ChatHistoryMessage: Codable, Equatable, Sendable {
         nativeResults = ChatNativeResult.decodeLossy(
             from: container, forKey: .nativeResults, role: role, blocks: blocks
         )
+        submissionId = try? container.decodeIfPresent(ChatSubmissionID.self, forKey: .submissionId)
+        submissionKind = (try? container.decodeIfPresent(String.self, forKey: .submissionKind))
+            .flatMap(ChatSubmissionReceipt.Kind.init(rawValue:))
+        sourceTurnId = try? container.decodeIfPresent(String.self, forKey: .sourceTurnId)
     }
 }
 
