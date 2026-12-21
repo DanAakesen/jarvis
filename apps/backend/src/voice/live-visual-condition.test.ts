@@ -3,9 +3,10 @@ import type { ReflexClassification, ReflexClassifier, ReflexTarget } from '../co
 import type { TurnScrollStopResult } from '../core/scroll-stop.js';
 import type { StopMotion } from '../core/work-context.js';
 import {
-  createVisualConditions, judgeWithClassifier,
+  confirmedStopClassifier, createVisualConditions, judgeWithClassifier,
   type ConditionJudge, type ModelObservation, type Verdict, type VisualSource, type VisualWatchRequest,
 } from './live-visual-condition.js';
+import type { LiveLifecycleEvent } from './live-webrtc.js';
 
 const motion = (motionId: string): StopMotion => ({ workspaceSessionId: 'ws-1', tabId: 'tab-1', motionId });
 const M1 = motion('m1');
@@ -28,9 +29,9 @@ function deferred<T>() {
  * The model stand-in. The judge is scripted by exact observation text, because a test has to say what each report means; the
  * module under test never reads a word of it.
  */
-function rig(options: { answers?: Record<string, Verdict | Promise<Verdict>>; max?: number; ttlMs?: number } = {}) {
-  const state = { sharing: new Set<VisualSource>(['screen', 'camera']), motion: M1 as StopMotion | null | undefined, now: 1_000 };
-  const calls: Array<{ words: string; observation: string; source: VisualSource; signal: AbortSignal }> = [];
+function rig(options: { answers?: Record<string, Verdict | Promise<Verdict>> } = {}) {
+  const state = { sharing: new Set<VisualSource>(['screen', 'camera']), motion: M1 as StopMotion | null | undefined };
+  const calls: Array<{ words: string; observation: string; source: VisualSource; action: string; signal: AbortSignal }> = [];
   const judge: ConditionJudge = {
     judge: async (input, signal) => {
       calls.push({ ...input, signal });
@@ -42,9 +43,7 @@ function rig(options: { answers?: Record<string, Verdict | Promise<Verdict>>; ma
   let ids = 0;
   const conditions = createVisualConditions({
     judge, reactions: { stopScroll, respond }, isSharing: (source) => state.sharing.has(source),
-    currentMotion: () => state.motion, now: () => state.now, newId: () => `w${++ids}`,
-  }, {
-    ...(options.ttlMs ? { ttlMs: options.ttlMs } : {}), ...(options.max ? { maxObservations: options.max } : {}),
+    currentMotion: () => state.motion, newId: () => `w${++ids}`,
   });
   const request = (overrides: Partial<VisualWatchRequest> = {}): VisualWatchRequest => ({
     source: 'screen', epoch, turnId: 'turn-1', words, action: { kind: 'stop_scroll', motion: M1 }, ...overrides,
@@ -78,8 +77,8 @@ describe('a visual condition for a Live share', () => {
     });
     expect(stopScroll).toHaveBeenCalledTimes(1);
     expect(stopScroll.mock.calls[0]![0]).toMatchObject({ id: watch.id, action: { kind: 'stop_scroll', motion: M1 } });
-    // The judge read Dan's words and the observation as two separate things, and the receipt keeps them apart.
-    expect(calls.at(-1)).toMatchObject({ words, observation: 'The Pricing heading is at the top of the page.', source: 'screen' });
+    // The judge read Dan's words, the armed action and the observation as separate things, and the receipt keeps them apart.
+    expect(calls.at(-1)).toMatchObject({ words, observation: 'The Pricing heading is at the top of the page.', source: 'screen', action: 'stop_scroll' });
     expect(result).toMatchObject({ evidence: { words, observation: { text: 'The Pricing heading is at the top of the page.' } } });
 
     // The watch is spent: a later report of the same page stops nothing.
@@ -100,7 +99,6 @@ describe('a visual condition for a Live share', () => {
       [report('another-watch', 'Pricing is on screen.'), 'wrong_watch'],
       [report(watch.id, 'Pricing is on screen.', { epoch: epoch - 1 }), 'stale_epoch'],
       [report(watch.id, 'Pricing is on screen.', { source: 'camera' }), 'no_watch'],
-      [report(watch.id, 'x'.repeat(601)), 'too_long'],
     ];
     for (const [observation, reason] of refused) expect(await conditions.observe(observation)).toEqual({ status: 'ignored', reason });
     expect(calls).toEqual([]);
@@ -119,13 +117,8 @@ describe('a visual condition for a Live share', () => {
     expect(stopScroll).not.toHaveBeenCalled();
   });
 
-  it('drops a delayed observation: one that outlived the watch, or whose scroll ended or was replaced', async () => {
+  it('drops a delayed observation: one whose scroll ended or was replaced, or ended while the judge answered', async () => {
     const met = { 'Pricing is on screen.': 'met' as const };
-    const late = rig({ ttlMs: 30_000, answers: met });
-    const expiring = late.arm();
-    late.state.now += 30_001;
-    expect(await late.conditions.observe(late.report(expiring.id, 'Pricing is on screen.'))).toEqual({ status: 'dropped', reason: 'expired' });
-
     const ended = rig({ answers: met });
     const watched = ended.arm();
     ended.state.motion = null;
@@ -138,7 +131,7 @@ describe('a visual condition for a Live share', () => {
     expect(await replaced.conditions.observe(replaced.report(replacedWatch.id, 'Pricing is on screen.'))).toEqual({ status: 'dropped', reason: 'scroll_changed' });
 
     // Each of those was refused before a judge was asked, so none cost a Decision call.
-    for (const { calls, stopScroll } of [late, ended, replaced]) {
+    for (const { calls, stopScroll } of [ended, replaced]) {
       expect(calls).toEqual([]);
       expect(stopScroll).not.toHaveBeenCalled();
     }
@@ -257,7 +250,7 @@ describe('a visual condition for a Live share', () => {
     expect(await conditions.observe(report(camera.id, 'x', { source: 'camera', epoch: epoch + 2 }))).toEqual({ status: 'ignored', reason: 'closed' });
   });
 
-  it('keeps waiting when the judge cannot say, bounds what a watch may cost, and judges one observation at a time', async () => {
+  it('keeps waiting when the judge cannot say, and judges one observation at a time', async () => {
     const throwing = vi.fn(async () => { throw new Error('Decision is down'); });
     const down = createVisualConditions({
       judge: { judge: throwing }, reactions: { stopScroll: vi.fn(), respond: vi.fn() }, isSharing: () => true,
@@ -266,12 +259,6 @@ describe('a visual condition for a Live share', () => {
     if (registration.status !== 'armed') throw new Error('not armed');
     expect(await down.observe({ watchId: registration.watch.id, source: 'screen', epoch, callId: 'a', text: 'Pricing' })).toEqual({ status: 'waiting', verdict: 'unavailable' });
     expect(down.active()).toEqual([registration.watch]);
-
-    const limited = rig({ max: 2 });
-    const bounded = limited.arm();
-    for (const text of ['one', 'two']) expect(await limited.conditions.observe(limited.report(bounded.id, text))).toMatchObject({ status: 'waiting' });
-    expect(await limited.conditions.observe(limited.report(bounded.id, 'three'))).toEqual({ status: 'dropped', reason: 'observation_limit' });
-    expect(limited.calls).toHaveLength(2);
 
     // Two reports arrive together; the second waits for the first and, when the first met, is never judged.
     const gate = deferred<Verdict>();
@@ -285,6 +272,94 @@ describe('a visual condition for a Live share', () => {
     expect(await two).toEqual({ status: 'dropped', reason: 'reacted' });
     expect(ordered.calls).toHaveLength(1);
     expect(ordered.stopScroll).toHaveBeenCalledTimes(1);
+  });
+
+  it('follows the scene for as long as the share lasts: no time limit, no cap on reports or their length, until the request is met', async () => {
+    const long = `A long page of plans and prices. ${'Feature row. '.repeat(400)}`;
+    const { conditions, arm, report, calls, stopScroll } = rig({ answers: { 'Pricing is on screen.': 'met' } });
+    const watch = arm();
+    // Far more reports than any plausible quota, one of them very long: each is judged, and the watch still waits.
+    for (let n = 0; n < 200; n += 1) {
+      expect(await conditions.observe(report(watch.id, n === 100 ? long : `Section ${n}.`))).toEqual({ status: 'waiting', verdict: 'not_met' });
+    }
+    expect(calls).toHaveLength(200);
+    expect(calls[100]!.observation).toBe(long.trim());
+    expect(conditions.active()).toEqual([watch]);
+    expect(stopScroll).not.toHaveBeenCalled();
+
+    expect(await conditions.observe(report(watch.id, 'Pricing is on screen.'))).toMatchObject({ status: 'met', reaction: { stop: { status: 'stopped' } } });
+    expect(stopScroll).toHaveBeenCalledTimes(1);
+  });
+
+  it('follows the transport\'s own events: a stopped or revoked share, a replaced or ended epoch and the end of the call each end the watch', async () => {
+    const live = (event: LiveLifecycleEvent) => event;
+    const slow = deferred<Verdict>();
+    const { conditions, arm, report, calls, stopScroll, state } = rig({ answers: { 'Pricing is on screen.': slow.promise } });
+    const watch = arm();
+    const pending = conditions.observe(report(watch.id, 'Pricing is on screen.'));
+    await vi.waitFor(() => expect(calls).toHaveLength(1));
+
+    // Events that say nothing about this share or epoch change nothing, whatever they are about.
+    conditions.lifecycle(live({ kind: 'share', epoch, source: 'camera', state: 'stopped' }));
+    conditions.lifecycle(live({ kind: 'share', epoch: epoch - 1, source: 'screen', state: 'revoked' }));
+    conditions.lifecycle(live({ kind: 'share', epoch, source: 'screen', state: 'started' }));
+    conditions.lifecycle(live({ kind: 'degraded', epoch }));
+    conditions.lifecycle(live({ kind: 'recovered', epoch }));
+    conditions.lifecycle(live({ kind: 'ended', epoch: epoch - 1, reason: 'peer_lost', reconnectable: true, closeSent: true, unfinishedCallIds: [], retainedCallIds: [] }));
+    expect(conditions.active()).toEqual([watch]);
+    expect(calls[0]!.signal.aborted).toBe(false);
+
+    // The device stopped the share while the judge was answering: its late verdict is dropped and nothing is stopped.
+    conditions.lifecycle(live({ kind: 'share', epoch, source: 'screen', state: 'stopped' }));
+    expect(calls[0]!.signal.aborted).toBe(true);
+    slow.resolve('met');
+    expect(await pending).toEqual({ status: 'dropped', reason: 'share_ended' });
+    expect(conditions.active()).toEqual([]);
+
+    // A revoked share ends the same way, and Dan sharing again in the same epoch is a new request, not the old one.
+    const revoked = arm({ turnId: 'turn-2' });
+    conditions.lifecycle(live({ kind: 'share', epoch, source: 'screen', state: 'revoked' }));
+    expect(await conditions.observe(report(revoked.id, 'Pricing is on screen.'))).toEqual({ status: 'ignored', reason: 'no_watch' });
+    const again = arm({ turnId: 'turn-3' });
+    expect(conditions.active()).toEqual([again]);
+
+    // A replacement ends the old epoch; the old epoch's watch and a late registration on it are refused, a request on the new epoch is not.
+    conditions.lifecycle(live({ kind: 'ended', epoch, reason: 'replaced', reconnectable: false, closeSent: true, unfinishedCallIds: [], retainedCallIds: [] }));
+    conditions.lifecycle(live({ kind: 'ready', epoch: epoch + 1, video: true, providerSessionId: 'provider-2' }));
+    expect(conditions.active()).toEqual([]);
+    expect(await conditions.observe(report(again.id, 'Pricing is on screen.'))).toEqual({ status: 'ignored', reason: 'no_watch' });
+    expect(conditions.register({ source: 'screen', epoch, turnId: 'turn-4', words, action: { kind: 'stop_scroll', motion: M1 } }))
+      .toEqual({ status: 'refused', reason: 'stale_epoch' });
+    const next = arm({ epoch: epoch + 1, turnId: 'turn-5' });
+    expect(conditions.active()).toEqual([next]);
+
+    // The call ends: nothing of its epoch survives, and the host closing the component refuses everything after.
+    conditions.lifecycle(live({ kind: 'ended', epoch: epoch + 1, reason: 'hangup', reconnectable: false, closeSent: true, unfinishedCallIds: [], retainedCallIds: [] }));
+    expect(conditions.active()).toEqual([]);
+    expect(conditions.register({ source: 'screen', epoch: epoch + 1, turnId: 'turn-6', words, action: { kind: 'stop_scroll', motion: M1 } }))
+      .toEqual({ status: 'refused', reason: 'stale_epoch' });
+    expect(conditions.end()).toBe(0);
+    expect(conditions.register({ source: 'screen', epoch: epoch + 2, turnId: 'turn-7', words, action: { kind: 'stop_scroll', motion: M1 } }))
+      .toEqual({ status: 'refused', reason: 'closed' });
+    expect(state.sharing.has('screen')).toBe(true);
+    expect(stopScroll).not.toHaveBeenCalled();
+  });
+
+  it('does not retry an uncertain or refused stop: the match is spent once, the receipt is handed back as it is, and a later report sends nothing', async () => {
+    const receipts: TurnScrollStopResult[] = [
+      { status: 'unconfirmed', outcomeUnknown: true, outcome: { stopped: false, wholeRequest: false, reply: 'Not confirmed.', note: 'unconfirmed' } },
+      { status: 'unconfirmed', outcomeUnknown: false, outcome: { stopped: false, wholeRequest: false, reply: 'Not confirmed.', note: 'unconfirmed' } },
+      { status: 'not_stopped', reason: 'tab_busy' },
+    ];
+    for (const receipt of receipts) {
+      const { conditions, arm, report, stopScroll } = rig({ answers: { 'Pricing is on screen.': 'met' } });
+      stopScroll.mockResolvedValue(receipt);
+      const watch = arm();
+      expect(await conditions.observe(report(watch.id, 'Pricing is on screen.'))).toMatchObject({ status: 'met', reaction: { action: 'stop_scroll', stop: receipt } });
+      expect(conditions.active()).toEqual([]);
+      expect(await conditions.observe(report(watch.id, 'Pricing is on screen.'))).toEqual({ status: 'ignored', reason: 'no_watch' });
+      expect(stopScroll).toHaveBeenCalledTimes(1);
+    }
   });
 
   it('spends the watch when the reaction fails, and reports the failure and the app\'s own receipt without claiming a stop', async () => {
@@ -310,9 +385,11 @@ describe('judging an observation with the Decision call the host already has', (
   const answer = (overrides: Partial<ReflexClassification> = {}): ReflexClassification => ({
     addressed: true, intent: 'other', confidence: 0.96, needsConfirmation: false, target, ...overrides,
   });
-  const input = { words, observation: 'Pricing is on screen.', source: 'screen' as const };
+  const input = { words, observation: 'Pricing is on screen.', source: 'screen' as const, action: 'stop_scroll' as const };
   const judgeOf = (classify: ReflexClassifier['classify']) =>
-    judgeWithClassifier({ classify }, { target, frame: ({ words: asked, observation }) => `Request: ${asked}\nReported: ${JSON.stringify(observation)}` });
+    judgeWithClassifier({ classify }, {
+      target, frame: ({ words: asked, observation, action }) => `Request: ${asked}\nThen: ${action}\nReported: ${JSON.stringify(observation)}`,
+    });
 
   it('says met only for an addressed, unambiguous, confident pick of its one target, and never for a missing, failed or thrown answer', async () => {
     const signal = new AbortController().signal;
@@ -335,7 +412,7 @@ describe('judging an observation with the Decision call the host already has', (
     const controller = new AbortController();
     await judgeOf(classify).judge(input, controller.signal);
     const [text, targets, signal] = classify.mock.calls[0]!;
-    expect(text).toBe(`Request: ${words}\nReported: "Pricing is on screen."`);
+    expect(text).toBe(`Request: ${words}\nThen: stop_scroll\nReported: "Pricing is on screen."`);
     expect(targets).toEqual([target]);
     expect(signal.aborted).toBe(false);
     controller.abort();
@@ -344,5 +421,19 @@ describe('judging an observation with the Decision call the host already has', (
     const none = vi.fn<ReflexClassifier['classify']>(async () => answer());
     expect(await judgeWithClassifier({ classify: none }, { target, frame: () => '  ' }).judge(input, new AbortController().signal)).toBe('unavailable');
     expect(none).not.toHaveBeenCalled();
+  });
+});
+
+describe('the stop after a confirmed match', () => {
+  it('offers the executor back the one target it asks about, makes no model call, and answers nothing for any other question', async () => {
+    const stop = { choice: 'browser_shared_scroll_stop', tool: {}, arguments: {} } as unknown as ReflexTarget;
+    const other = { ...stop, choice: 'other' } as unknown as ReflexTarget;
+    const signal = new AbortController().signal;
+    const classifier = confirmedStopClassifier();
+    expect(await classifier.classify('Scroll until Pricing, then stop.', [stop], signal)).toEqual({
+      addressed: true, intent: 'action', confidence: 1, needsConfirmation: false, target: stop,
+    });
+    expect(await classifier.classify('Scroll until Pricing, then stop.', [], signal)).toBeNull();
+    expect(await classifier.classify('Scroll until Pricing, then stop.', [stop, other], signal)).toBeNull();
   });
 });

@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   createLiveTransport,
   PROPOSED_LIVE_BOUNDS,
@@ -22,6 +22,7 @@ import {
 import { VOICE_TOOL_ASK_JARVIS, VOICE_TOOL_CONTROL_WINDOWS, VOICE_TOOL_NAVIGATE_JARVIS_UI, voiceToolIdentity, type VoiceToolExecutor, type VoiceToolRun, type VoiceToolSettlement } from './tool-contract.js';
 import { bindLiveGrantStops, liveWorkName, type LiveDeviceStoppedReport, type LiveGrantStopsOptions, type LiveStopLinkFactory, type LiveWorkName } from './live-device-stop.js';
 import { ToolRefusal } from '../core/tool-registry.js';
+import { createVisualConditions } from './live-visual-condition.js';
 
 /*
  * A fake Foundry peer and sideband on a fake clock. Nothing here is a capture: the event shapes are the documented ones (Microsoft
@@ -173,6 +174,8 @@ interface RigOptions {
   readonly dispatches?: boolean;
   /** The host turns on the quiet record of what the device shares (W4a). Absent: off, as every host is until Dan approves its text. */
   readonly shareContext?: boolean;
+  /** Called with every lifecycle event after the rig records it, as a host's own `onLifecycle` would be. */
+  readonly onLifecycle?: (event: LiveLifecycleEvent) => void;
 }
 
 /** What a held tool finishes with when a test says so: its output (and whether it is the whole answer as a visual), or no output at all. */
@@ -263,6 +266,7 @@ function rig(options: RigOptions = {}) {
       lifecycle.push(event);
       // What a consumer of the share events sees at the instant of each one: the event beside what the snapshot says is shared then.
       if (event.kind === 'share') shareSeen.push({ epoch: event.epoch, change: `${event.source}:${event.state}`, sharing: [...(view.snapshot?.().sharing ?? [])] });
+      options.onLifecycle?.(event);
     },
     onOrphan: id => orphans.push(id),
     onError: (_error, where) => { errors.push(where); },
@@ -2624,5 +2628,132 @@ describe('Foundry Live WebRTC transport broker: how a lookup the host asks for e
     expect(r.deviceOf('jarvis.live.work.finished').filter(frame => frame.callId === 'c_model')).toMatchObject([{ outcome: 'answered' }]);
     // The same output as a typed lookup has no model to recover it: it is the lookup's whole result, so it failed.
     expect(finishedOf(r)).toMatchObject([{ outcome: 'failed' }]);
+  });
+});
+
+describe('A standing visual condition follows the real transport\'s lifecycle (offline)', () => {
+  const words = 'Scroll down until you reach Pricing, then stop.';
+  const motion = { workspaceSessionId: 'ws-1', tabId: 'tab-1', motionId: 'm1' };
+  const pricing = 'Pricing is on screen.';
+  type Answers = Record<string, Promise<'met' | 'not_met'>>;
+
+  /** The real transport and its real record of what Dan shares; the judge and the reactions are stand-ins, so nothing reaches a model or a device. */
+  function standing(answers: Answers = {}) {
+    const signals: AbortSignal[] = [];
+    const stopScroll = vi.fn(async () => ({ status: 'not_stopped', reason: 'revoked' }) as const);
+    const respond = vi.fn(async () => ({ delivered: true }));
+    const conditions = createVisualConditions({
+      judge: { judge: async ({ observation }, signal) => { signals.push(signal); return (await answers[observation]) ?? (observation === pricing ? 'met' : 'not_met'); } },
+      reactions: { stopScroll, respond },
+      isSharing: source => r.transport.snapshot().sharing.includes(source),
+    });
+    const r = rig({ onLifecycle: event => conditions.lifecycle(event) });
+    const epoch = () => r.transport.snapshot().epoch!;
+    const arm = (source: LiveShareSource, turnId: string) => {
+      const registration = conditions.register({ source, epoch: epoch(), turnId, words, action: source === 'screen' ? { kind: 'stop_scroll', motion } : { kind: 'respond' } });
+      if (registration.status !== 'armed') throw new Error(`not armed: ${registration.reason}`);
+      return registration.watch;
+    };
+    let calls = 0;
+    const report = (watch: { id: string; source: LiveShareSource; epoch: number }, text = pricing) =>
+      ({ watchId: watch.id, source: watch.source, epoch: watch.epoch, callId: `call-${++calls}`, text });
+    const register = (source: LiveShareSource, at = epoch()) =>
+      conditions.register({ source, epoch: at, turnId: 'late', words, action: source === 'screen' ? { kind: 'stop_scroll', motion } : { kind: 'respond' } });
+    return { r, conditions, stopScroll, respond, signals, arm, report, register, epoch };
+  }
+
+  it('ends with Dan\'s stop of the share or the server\'s revoke, and what he shares again is a new request, never the old one', async () => {
+    const { r, conditions, stopScroll, arm, report, register } = standing();
+    await r.transport.connect({ sdp: AUDIO_VIDEO, share: 'screen' });
+    const first = arm('screen', 'turn-1');
+    expect(await conditions.observe(report(first, 'A hero banner.'))).toEqual({ status: 'waiting', verdict: 'not_met' });
+
+    r.control({ type: 'jarvis.live.share', source: 'screen', state: 'stopped' });
+    expect(conditions.active()).toEqual([]);
+    expect(await conditions.observe(report(first))).toEqual({ status: 'ignored', reason: 'no_watch' });
+    expect(register('screen')).toEqual({ status: 'refused', reason: 'not_sharing' });
+    expect(stopScroll).not.toHaveBeenCalled();
+
+    // Dan resumes the share in the same call and asks again: the new watch works, and is the only one.
+    r.control({ type: 'jarvis.live.share', source: 'screen', state: 'started' });
+    const second = arm('screen', 'turn-2');
+    expect(second.id).not.toBe(first.id);
+    r.transport.revokeShare('screen', 'dan_stopped_sharing');
+    expect(conditions.active()).toEqual([]);
+    expect(await conditions.observe(report(second))).toEqual({ status: 'ignored', reason: 'no_watch' });
+    expect(register('screen')).toEqual({ status: 'refused', reason: 'not_sharing' });
+    expect(stopScroll).not.toHaveBeenCalled();
+
+    // A new offer that declares the share again is a new consent, and a request on it reaches the stop path.
+    await r.transport.connect({ sdp: AUDIO_VIDEO, share: 'screen' });
+    const third = arm('screen', 'turn-3');
+    expect(await conditions.observe(report(third))).toMatchObject({ status: 'met', reaction: { action: 'stop_scroll', stop: { reason: 'revoked' } } });
+    expect(stopScroll).toHaveBeenCalledTimes(1);
+  });
+
+  it('ends one source and not the other: stopping the screen leaves a camera watch on the same epoch waiting', async () => {
+    const { r, conditions, respond, arm, report } = standing();
+    await r.transport.connect({ sdp: AUDIO_VIDEO, share: 'camera' });
+    const camera = arm('camera', 'turn-1');
+    r.control({ type: 'jarvis.live.share', source: 'screen', state: 'stopped' });
+    r.transport.revokeShare('screen');
+    expect(conditions.active()).toEqual([camera]);
+    expect(await conditions.observe(report(camera))).toMatchObject({ status: 'met', reaction: { action: 'respond', delivered: true } });
+    expect(respond).toHaveBeenCalledTimes(1);
+  });
+
+  it('ends when a new offer replaces the call: the old epoch\'s watch, its in-flight judgment and any late registration on it, but not a request on the new epoch', async () => {
+    let release!: (verdict: 'met' | 'not_met') => void;
+    const slow = new Promise<'met' | 'not_met'>(resolve => { release = resolve; });
+    const { r, conditions, stopScroll, signals, arm, report, register } = standing({ slow });
+    await r.transport.connect({ sdp: AUDIO_VIDEO, share: 'screen' });
+    const old = arm('screen', 'turn-1');
+    const oldEpoch = old.epoch;
+    const pending = conditions.observe(report(old, 'slow'));
+    await settle();
+    expect(signals).toHaveLength(1);
+
+    await r.transport.connect({ sdp: AUDIO_VIDEO, share: 'camera' });
+    expect(r.lifecycle.filter(event => event.kind === 'ended')).toMatchObject([{ epoch: oldEpoch, reason: 'replaced' }]);
+    expect(signals[0]!.aborted).toBe(true);
+    release('met');
+    expect(await pending).toEqual({ status: 'dropped', reason: 'epoch_ended' });
+    expect(conditions.active()).toEqual([]);
+    expect(stopScroll).not.toHaveBeenCalled();
+
+    // The old epoch cannot be armed again, the screen is no longer shared on the new one, and the camera request there is accepted.
+    expect(register('screen', oldEpoch)).toEqual({ status: 'refused', reason: 'stale_epoch' });
+    expect(register('screen')).toEqual({ status: 'refused', reason: 'not_sharing' });
+    const camera = arm('camera', 'turn-2');
+    expect(camera.epoch).toBe(oldEpoch + 1);
+    expect(conditions.active()).toEqual([camera]);
+  });
+
+  it.each([
+    ['Dan hangs up', (r: ReturnType<typeof rig>) => r.control({ type: 'jarvis.live.hangup' }), 'hangup'],
+    ['the host closes the transport', (r: ReturnType<typeof rig>) => r.transport.close(), 'transport_closed'],
+    ['the grant is revoked', (r: ReturnType<typeof rig>) => r.transport.revoke(), 'revoked'],
+  ] as const)('ends when %s: the watch and its in-flight judgment end, a late registration is refused, and the host closing the component refuses the rest', async (_name, endCall, reason) => {
+    let release!: (verdict: 'met' | 'not_met') => void;
+    const slow = new Promise<'met' | 'not_met'>(resolve => { release = resolve; });
+    const { r, conditions, stopScroll, signals, arm, report, register } = standing({ slow });
+    await r.transport.connect({ sdp: AUDIO_VIDEO, share: 'screen' });
+    const watch = arm('screen', 'turn-1');
+    const pending = conditions.observe(report(watch, 'slow'));
+    await settle();
+    expect(signals).toHaveLength(1);
+
+    endCall(r);
+    await settle();
+    expect(r.ended()).toMatchObject({ epoch: watch.epoch, reason });
+    expect(signals[0]!.aborted).toBe(true);
+    release('met');
+    expect(await pending).toEqual({ status: 'dropped', reason: 'epoch_ended' });
+    expect(conditions.active()).toEqual([]);
+    expect(register('screen', watch.epoch)).toEqual({ status: 'refused', reason: 'stale_epoch' });
+    expect(stopScroll).not.toHaveBeenCalled();
+
+    expect(conditions.end()).toBe(0);
+    expect(register('screen', watch.epoch + 1)).toEqual({ status: 'refused', reason: 'closed' });
   });
 });

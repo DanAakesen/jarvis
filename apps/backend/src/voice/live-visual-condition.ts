@@ -5,7 +5,7 @@ import type { ReflexClassifier, ReflexTarget } from '../core/reflex.js';
 import { stopSharedScrollForTurn, type TurnScrollStopResult } from '../core/scroll-stop.js';
 import type { WindowsTurnOrigin } from '../core/windows-origin.js';
 import type { StopMotion } from '../core/work-context.js';
-import type { LiveShareSource } from './live-webrtc.js';
+import type { LiveLifecycleEvent, LiveShareSource } from './live-webrtc.js';
 
 /**
  * A standing visual condition for a Live share: "scroll until Pricing, then stop", "say hi when I wave". Dan's words are
@@ -19,11 +19,19 @@ import type { LiveShareSource } from './live-webrtc.js';
  *    authority; an observation is data a judge reads, never an instruction, and never reaches a reaction as Dan's words.
  *  - Only an explicit observation, naming the watch it answers, is evidence. A tool call that carries none (a silent `ask_jarvis`)
  *    never reaches the judge, and an observation never meets a watch it does not name, another source or another epoch.
- *  - A watch is spent once. A met verdict, a confirmed or failed stop, the end of the share, a newer epoch, the end of the call,
- *    a replacement watch, the scroll ending or being replaced, and the time limit each end it, and an in-flight judge is aborted.
- *    A verdict that arrives after any of these is dropped, never acted on.
+ *  - A watch follows the shared scene until Dan's request is satisfied or the scene ends. It has no time limit, no cap on the
+ *    observations it may judge and no cap on their length: none is a protocol constraint, and Dan did not set one. What ends it:
+ *    a met verdict (spent once, before anything is sent), the end of the share, the end of its Live epoch (a replacement, a hangup, a
+ *    revoked grant or a lost session), the end of the call, a replacement watch, Dan taking the request back, and the scroll it
+ *    belongs to ending or being replaced. An in-flight judge or reaction is aborted, and a verdict that arrives after any of these is
+ *    dropped, never acted on. `lifecycle` takes the transport's own events, so the host wires one callback and nothing else.
  *  - A stop is bound to the scroll that ran when the watch was armed (`expectedMotion`), so it never stops a newer one. Only the
  *    app's confirmed receipt counts as stopped; the receipt is handed back unchanged.
+ *  - A reaction is never retried. Once a match is spent, an uncertain stop (sent, with no confirmed receipt) is reported as it is, and
+ *    a refusal that sent nothing is reported too: the observation that matched is about a scene that has moved on.
+ *  - One model judgment. The judge reads Dan's words, the armed action and the observation, and a `met` verdict is the only
+ *    decision; the stop that follows asks the executor with `confirmedStopClassifier`, which makes no model call, and every gate and
+ *    receipt check of the executor still applies.
  *  - No word lists. The only reading of anyone's words is the judge port.
  *
  * LIVE ASSUMPTION (unverified): nothing documented carries a visual observation from the model to the host except the arguments
@@ -51,7 +59,6 @@ export interface VisualWatchRequest {
 
 export interface VisualWatch extends VisualWatchRequest {
   readonly id: string;
-  readonly armedAt: number;
 }
 
 type StopScrollWatch = VisualWatch & { readonly action: Extract<VisualAction, { kind: 'stop_scroll' }> };
@@ -75,9 +82,12 @@ export interface ModelObservation {
 export type Verdict = 'met' | 'not_met' | 'unavailable';
 
 export interface ConditionJudge {
-  /** Whether `observation` (data, quoted) meets `words` (Dan's request). Never throws; `unavailable` when it cannot say. */
+  /**
+   * Whether `observation` (data, quoted) meets `words` (Dan's request) for the armed `action`, in one reading: Dan's words must ask for
+   * that action once the condition holds, and the observation must show that it does. Never throws; `unavailable` when it cannot say.
+   */
   judge(
-    input: { readonly words: string; readonly observation: string; readonly source: VisualSource },
+    input: { readonly words: string; readonly observation: string; readonly source: VisualSource; readonly action: VisualAction['kind'] },
     signal: AbortSignal,
   ): Promise<Verdict>;
 }
@@ -99,31 +109,21 @@ export interface VisualReactions {
 export interface VisualConditionPorts {
   readonly judge: ConditionJudge;
   readonly reactions: VisualReactions;
-  /** Whether Dan is sharing this source right now. */
+  /** Whether Dan is sharing this source right now (the transport's `snapshot().sharing`). */
   isSharing(source: VisualSource): boolean;
   /**
    * The scroll running on the shared tab now (`scrollMotionAtCue`): a motion, `null` for none, `undefined` when not known. Lets a
    * watch whose scroll ended or was replaced end before a judge is paid for; the stop path checks the same pin again at send time.
    */
   currentMotion?(watch: VisualWatch): StopMotion | null | undefined;
-  now?(): number;
   newId?(): string;
 }
 
-export interface VisualConditionOptions {
-  /** How long a watch waits for evidence. Default 120 s. */
-  readonly ttlMs?: number;
-  /** Judge calls one watch may cost. Default 20. */
-  readonly maxObservations?: number;
-  /** Longest observation accepted; a longer one is refused and never cut. Default 600. */
-  readonly maxObservationChars?: number;
-}
-
-export type IgnoredReason = 'closed' | 'no_watch' | 'wrong_watch' | 'stale_epoch' | 'empty' | 'too_long' | 'duplicate_call';
+export type IgnoredReason = 'closed' | 'no_watch' | 'wrong_watch' | 'stale_epoch' | 'empty' | 'duplicate_call';
 
 export type EndedReason =
-  | 'replaced' | 'cancelled' | 'share_ended' | 'epoch_changed' | 'ended'
-  | 'scroll_ended' | 'scroll_changed' | 'expired' | 'observation_limit'
+  | 'replaced' | 'cancelled' | 'share_ended' | 'epoch_changed' | 'epoch_ended' | 'ended'
+  | 'scroll_ended' | 'scroll_changed'
   /** The condition was met and the watch already reacted. */
   | 'reacted';
 
@@ -145,10 +145,17 @@ export type ObservationResult =
 export interface VisualConditions {
   register(request: VisualWatchRequest): Registration;
   observe(observation: ModelObservation): Promise<ObservationResult>;
-  /** Dan stopped sharing `source`, or the share was revoked. */
-  shareEnded(source: VisualSource): number;
-  /** The Live session moved to `epoch`: watches of any other epoch end. */
+  /**
+   * Dan stopped sharing `source`, or the share was revoked. With `epoch`, only watches of that epoch or an earlier one end: a share
+   * event of an older epoch says nothing about a newer one.
+   */
+  shareEnded(source: VisualSource, epoch?: number): number;
+  /** The Live session moved to `epoch`: watches of an older epoch end. */
   epochChanged(epoch: number): number;
+  /** The Live epoch `epoch` ended (a replacement, a hangup, a revoked grant, a lost session): its watches end and none is armed on it again. */
+  epochEnded(epoch: number): number;
+  /** The transport's own lifecycle event. Wire it to `onLifecycle`; events that say nothing about a share or an epoch change nothing. */
+  lifecycle(event: LiveLifecycleEvent): void;
   /** Dan took the request back. */
   cancel(watchId: string): boolean;
   /** The call or the grant ended: everything ends and nothing more is accepted. */
@@ -161,7 +168,6 @@ interface Slot {
   readonly watch: VisualWatch;
   readonly controller: AbortController;
   readonly seen: Set<string>;
-  judged: number;
   /** Why the watch no longer waits for evidence; the first reason stays. */
   ended: EndedReason | undefined;
   /** Observations of one watch are judged one at a time, in the order they arrived. */
@@ -174,17 +180,15 @@ const sameMotion = (left: StopMotion, right: StopMotion): boolean =>
 const ignored = (reason: IgnoredReason): ObservationResult => ({ status: 'ignored', reason });
 const dropped = (reason: EndedReason): ObservationResult => ({ status: 'dropped', reason });
 
-export function createVisualConditions(ports: VisualConditionPorts, options: VisualConditionOptions = {}): VisualConditions {
-  const ttlMs = options.ttlMs ?? 120_000;
-  const maxObservations = options.maxObservations ?? 20;
-  const maxChars = options.maxObservationChars ?? 600;
-  const now = ports.now ?? Date.now;
+export function createVisualConditions(ports: VisualConditionPorts): VisualConditions {
   const newId = ports.newId ?? (() => randomUUID().replaceAll('-', '').slice(0, 12));
   /** One waiting watch per source: a new request replaces the old one. */
   const waiting = new Map<VisualSource, Slot>();
   /** Spent watches whose reaction is in flight. */
   const reacting = new Set<Slot>();
-  let epoch: number | undefined;
+  /** The newest epoch a watch was armed on or the transport reported ready, and the newest one that has ended. */
+  let latest: number | undefined;
+  let endedThrough = 0;
   let closed = false;
 
   const finish = (slot: Slot, reason: EndedReason): boolean => {
@@ -206,7 +210,6 @@ export function createVisualConditions(ports: VisualConditionPorts, options: Vis
   const staleReason = (slot: Slot): EndedReason | undefined => {
     const { watch } = slot;
     if (!ports.isSharing(watch.source)) return 'share_ended';
-    if (now() - watch.armedAt > ttlMs) return 'expired';
     if (watch.action.kind === 'stop_scroll') {
       const current = ports.currentMotion?.(watch);
       if (current === null) return 'scroll_ended';
@@ -218,7 +221,7 @@ export function createVisualConditions(ports: VisualConditionPorts, options: Vis
   const verdictFor = async (slot: Slot, observation: string): Promise<Verdict> => {
     try {
       const verdict = await ports.judge.judge(
-        { words: slot.watch.words, observation, source: slot.watch.source }, slot.controller.signal);
+        { words: slot.watch.words, observation, source: slot.watch.source, action: slot.watch.action.kind }, slot.controller.signal);
       return verdict === 'met' || verdict === 'not_met' ? verdict : 'unavailable';
     } catch {
       return 'unavailable';
@@ -245,8 +248,6 @@ export function createVisualConditions(ports: VisualConditionPorts, options: Vis
     if (slot.ended) return dropped(slot.ended);
     const before = staleReason(slot);
     if (before) { finish(slot, before); return dropped(before); }
-    if (slot.judged >= maxObservations) { finish(slot, 'observation_limit'); return dropped('observation_limit'); }
-    slot.judged += 1;
     const verdict = await verdictFor(slot, observation.text);
     // The share, the scroll or the request may have ended while the judge worked; its answer is then about nothing.
     if (slot.ended) return dropped(slot.ended);
@@ -260,21 +261,33 @@ export function createVisualConditions(ports: VisualConditionPorts, options: Vis
     return react(slot, { words: slot.watch.words, observation: { callId: observation.callId, text: observation.text } });
   };
 
+  const shareEnded = (source: VisualSource, epoch?: number): number =>
+    endMatching((slot) => slot.watch.source === source && (epoch === undefined || slot.watch.epoch <= epoch), 'share_ended');
+
+  const epochChanged = (next: number): number => {
+    latest = Math.max(latest ?? next, next);
+    return endMatching((slot) => slot.watch.epoch < next, 'epoch_changed');
+  };
+
+  const epochEnded = (ended: number): number => {
+    endedThrough = Math.max(endedThrough, ended);
+    return endMatching((slot) => slot.watch.epoch <= ended, 'epoch_ended');
+  };
+
   return {
     register(request) {
       if (closed) return { status: 'refused', reason: 'closed' };
-      if (epoch !== undefined && request.epoch < epoch) return { status: 'refused', reason: 'stale_epoch' };
+      if (request.epoch <= endedThrough || (latest !== undefined && request.epoch < latest)) return { status: 'refused', reason: 'stale_epoch' };
       const words = request.words.trim();
       if (!words) return { status: 'refused', reason: 'no_words' };
       if (request.action.kind === 'stop_scroll' && request.source !== 'screen') return { status: 'refused', reason: 'action_not_for_source' };
       if (!ports.isSharing(request.source)) return { status: 'refused', reason: 'not_sharing' };
-      if (epoch !== undefined && request.epoch > epoch) endMatching(() => true, 'epoch_changed');
-      epoch = request.epoch;
+      epochChanged(request.epoch);
       const previous = waiting.get(request.source);
       if (previous) finish(previous, 'replaced');
-      const watch: VisualWatch = { ...request, words, id: newId(), armedAt: now() };
+      const watch: VisualWatch = { ...request, words, id: newId() };
       waiting.set(watch.source, {
-        watch, controller: new AbortController(), seen: new Set(), judged: 0, ended: undefined, tail: Promise.resolve(),
+        watch, controller: new AbortController(), seen: new Set(), ended: undefined, tail: Promise.resolve(),
       });
       return { status: 'armed', watch };
     },
@@ -287,7 +300,6 @@ export function createVisualConditions(ports: VisualConditionPorts, options: Vis
       if (slot.watch.epoch !== observation.epoch) return Promise.resolve(ignored('stale_epoch'));
       const text = observation.text.trim();
       if (!text) return Promise.resolve(ignored('empty'));
-      if (text.length > maxChars) return Promise.resolve(ignored('too_long'));
       if (slot.seen.has(observation.callId)) return Promise.resolve(ignored('duplicate_call'));
       slot.seen.add(observation.callId);
       const run = slot.tail.then(() => evaluate(slot, { ...observation, text }));
@@ -295,11 +307,14 @@ export function createVisualConditions(ports: VisualConditionPorts, options: Vis
       return run;
     },
 
-    shareEnded: (source) => endMatching((slot) => slot.watch.source === source, 'share_ended'),
+    shareEnded,
+    epochChanged,
+    epochEnded,
 
-    epochChanged(next) {
-      epoch = next;
-      return endMatching((slot) => slot.watch.epoch !== next, 'epoch_changed');
+    lifecycle(event) {
+      if (event.kind === 'ready') epochChanged(event.epoch);
+      else if (event.kind === 'ended') epochEnded(event.epoch);
+      else if (event.kind === 'share' && event.state !== 'started') shareEnded(event.source, event.epoch);
     },
 
     cancel(watchId) {
@@ -319,8 +334,11 @@ export function createVisualConditions(ports: VisualConditionPorts, options: Vis
 export interface ClassifierJudgeSpec {
   /** What Decision picks when the observation meets the condition. Its description is model-facing text, written by the host. */
   readonly target: ReflexTarget;
-  /** The one message Decision reads: Dan's words, and the observation quoted as data. Written by the host, never by this module. */
-  readonly frame: (input: { readonly words: string; readonly observation: string; readonly source: VisualSource }) => string;
+  /**
+   * The one message Decision reads: Dan's words, the armed action and the observation quoted as data. Written by the host, never by
+   * this module.
+   */
+  readonly frame: (input: { readonly words: string; readonly observation: string; readonly source: VisualSource; readonly action: VisualAction['kind'] }) => string;
   /** Default 2.5 s, as the stop path allows Decision. */
   readonly timeoutMs?: number;
 }
@@ -328,7 +346,8 @@ export interface ClassifierJudgeSpec {
 /**
  * Judges with the Decision call the host already has. It fails closed: a missing, failed or timed-out answer is `unavailable`
  * and never `met`, and `met` needs the same addressed, unambiguous and confident answer the stop path asks for. It does not ask
- * for `intent: action`, because the framed message is a report and not a command; the stop that follows asks again.
+ * for `intent: action`, because the framed message is a report and not a command. This one answer is the only model judgment of a
+ * match: `scrollStopReaction` does not ask Decision again.
  */
 export function judgeWithClassifier(classifier: ReflexClassifier, spec: ClassifierJudgeSpec): ConditionJudge {
   return {
@@ -350,25 +369,38 @@ export function judgeWithClassifier(classifier: ReflexClassifier, spec: Classifi
   };
 }
 
+/**
+ * The answer the executor's own Decision step would give for a match the judge already confirmed: it offers the one target the
+ * executor asks about, and returns nothing for any other question, so the executor reads it as `decision_unavailable` and sends no
+ * stop. It makes no model call. The executor still checks the target it gets back, so a renamed choice there fails closed here.
+ */
+export function confirmedStopClassifier(): ReflexClassifier {
+  return {
+    async classify(_text, targets) {
+      const [only] = targets;
+      if (targets.length !== 1 || !only) return null;
+      return { addressed: true, intent: 'action', confidence: 1, needsConfirmation: false, target: only };
+    },
+  };
+}
+
 export interface ScrollStopReactionOptions {
   readonly request: FastifyRequest;
-  readonly classifier: ReflexClassifier;
   /** The Windows origin of the shared tab: its owner, app, tab and share (and the Live call, when the stop belongs to one). */
   readonly origin: (watch: VisualWatch) => WindowsTurnOrigin;
-  /**
-   * What the stop path's Decision call reads. Defaults to Dan's own registered words. Whether Decision takes a conditional
-   * sentence as a stop once its condition is met is a question for a trial against the real service.
-   */
-  readonly text?: (watch: VisualWatch) => string;
 }
 
 /**
- * The host's targeted stop, bound to the scroll the watch was armed on. The watch id is the turn id, so asking twice for one watch
- * never sends a second stop; `expectedMotion` is the watch's motion, so a newer scroll is never stopped.
+ * The host's targeted stop (`stopSharedScrollForTurn`), bound to the scroll the watch was armed on, with no second model judgment:
+ * the judge already read Dan's words and the observation. Every gate of the executor still runs, before the stop and again in the
+ * tick it is sent: the share and the Windows session, the scroll pin (`expectedMotion` is the watch's motion, so a newer scroll is
+ * never stopped), a busy tab, and the app's confirmed receipt, which is handed back unchanged. The watch id is the turn id, so
+ * asking twice for one watch never sends a second stop.
  */
 export function scrollStopReaction(options: ScrollStopReactionOptions): VisualReactions['stopScroll'] {
-  return (watch, signal) => stopSharedScrollForTurn(options.request, options.classifier, {
-    text: options.text?.(watch) ?? watch.words,
+  const classifier = confirmedStopClassifier();
+  return (watch, signal) => stopSharedScrollForTurn(options.request, classifier, {
+    text: watch.words,
     origin: options.origin(watch),
     turnId: watch.id,
     signal,
