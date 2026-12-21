@@ -896,6 +896,171 @@ final class VoiceTypedInputTests: XCTestCase {
         input.reset()
         XCTAssertEqual(input, VoiceTypedInput())
     }
+
+    // MARK: History proof of a typed press
+
+    private func stored(
+        _ id: String, session: String = "12", role: String = "dan", text: String = "Hello", _ echo: [String: Any] = [:]
+    ) -> [String: Any] {
+        var fields: [String: Any] = [
+            "id": id, "sessionId": session, "channel": "voice", "language": "en", "role": role, "text": text,
+            "at": "2026-11-22T12:00:00Z", "interrupted": false, "toolCalls": [], "attachments": [],
+        ]
+        fields.merge(echo) { $1 }
+        return fields
+    }
+
+    private func voiceEcho(_ id: String, kind: String = "voice", source: String) -> [String: Any] {
+        ["submissionId": id, "submissionKind": kind, "sourceTurnId": source]
+    }
+
+    private func history(_ rows: [[String: Any]]) throws -> ChatHistoryPage {
+        try JSONDecoder().decode(ChatHistoryPage.self, from: JSONSerialization.data(withJSONObject: ["messages": rows]))
+    }
+
+    private func scope(_ session: String = "12", epoch: Int = 1) -> VoiceHeldPress.Scope? {
+        VoiceHeldPress.Scope(epoch: epoch, sessionID: session)
+    }
+
+    func testAStoredTypedVoiceMessageNamesItsPressByTheIDItWasSentUnderAndNothingMore() throws {
+        var input = typing()
+        let sent = try XCTUnwrap(input.submit(draft: "Hello", scope: scope()))
+        XCTAssertEqual(sent.clientMessageID, sent.clientMessageID.lowercased(), "The phone sends a lowercase UUID")
+        let press = sent.heldPress
+
+        for echoed in [sent.clientMessageID, sent.clientMessageID.uppercased()] {
+            let id = try XCTUnwrap(ChatSubmissionID(echoed))
+            // A standalone press is its own root; a correction that joined a running press names that press.
+            XCTAssertEqual(
+                press.receipt(in: try history([stored("88", voiceEcho(echoed, source: "88"))]), epoch: 1),
+                VoicePressReceipt(submissionID: id, sessionID: "12", messageID: "88", sourceTurnID: "88")
+            )
+            XCTAssertEqual(
+                press.receipt(in: try history([stored("91", voiceEcho(echoed, source: "70"))]), epoch: 1)?.sourceTurnID,
+                "70"
+            )
+        }
+
+        let rooted = VoiceHeldPress(clientMessageID: sent.clientMessageID, scope: scope(), knownRoot: "70")
+        XCTAssertNotNil(rooted.receipt(in: try history([stored("91", voiceEcho(sent.clientMessageID, source: "70"))]), epoch: 1))
+        XCTAssertNil(
+            rooted.receipt(in: try history([stored("91", voiceEcho(sent.clientMessageID, source: "71"))]), epoch: 1),
+            "A root that contradicts the one the press knows is not proof"
+        )
+
+        // A kind a newer server adds still decodes and never hides the page.
+        let future = try history([stored("88", voiceEcho(sent.clientMessageID, kind: "later", source: "88"))])
+        XCTAssertEqual(future.messages.first?.submissionKind, .other("later"))
+    }
+
+    func testNothingButTheOwnVoiceRowInTheOriginalConversationIsProofAndAnOldServerLeavesThePressRecoverable() throws {
+        var input = typing()
+        let sent = try XCTUnwrap(input.submit(draft: "Hello", scope: scope()))
+        let id = sent.clientMessageID
+        let another = UUID().uuidString.lowercased()
+        input.outcomeUnknown(id)
+
+        let nothing: [[String: Any]] = [
+            stored("89", voiceEcho(another, source: "89")),
+            stored("88"),
+            stored("88", session: "99", voiceEcho(id, source: "88")),
+            stored("88", role: "jarvis", voiceEcho(id, source: "88")),
+            stored("88", voiceEcho(id, kind: "turn", source: "88")),
+            stored("88", voiceEcho(id, kind: "steer", source: "70")),
+            stored("88", voiceEcho(id, kind: "later", source: "88")),
+            stored("88", ["submissionId": id, "sourceTurnId": "88"]),
+            stored("88", ["submissionId": id, "submissionKind": "voice"]),
+            stored("88", voiceEcho(id, source: "")),
+            stored("88", voiceEcho("not-an-id", source: "88")),
+        ]
+        for row in nothing {
+            let page = try history([row])
+            var probe = input
+            XCTAssertNil(sent.heldPress.receipt(in: page, epoch: 1), "\(row)")
+            XCTAssertTrue(probe.settle(history: page, epoch: 1).isEmpty, "\(row)")
+            XCTAssertEqual(probe.uncertaintyNotice, .unconfirmed, "\(row)")
+        }
+
+        let own = try history([stored("88", voiceEcho(id, source: "88"))])
+        XCTAssertNil(sent.heldPress.receipt(in: own, epoch: 2), "Another signed-in session")
+        let unscoped = VoiceHeldPress(clientMessageID: id, scope: nil)
+        XCTAssertNil(unscoped.receipt(in: own, epoch: 1), "A press made before a conversation was confirmed")
+    }
+
+    func testAMatchSettlesThatPressOnceAndNeverImpliesAnAnswerOrReplaysAnything() throws {
+        var input = typing()
+        input.receive(created("old"))
+        let first = try XCTUnwrap(input.submit(draft: "Hello", scope: scope()))
+        input.outcomeUnknown(first.clientMessageID)
+        let second = try XCTUnwrap(input.submit(draft: "Other", scope: scope()))
+        input.outcomeUnknown(second.clientMessageID)
+        input.connectionLost()
+        input.receive(ready)
+        XCTAssertEqual(input.uncertainSessionIDs(epoch: 1), ["12"])
+
+        let firstPage = try history([stored("88", voiceEcho(first.clientMessageID.uppercased(), source: "88"))])
+        XCTAssertEqual(input.settle(history: firstPage, epoch: 1), [.init(text: "Hello", messageID: "88")])
+        XCTAssertTrue(input.settle(history: firstPage, epoch: 1).isEmpty, "A press settles once")
+        XCTAssertEqual(input.uncertaintyNotice, .unconfirmed, "The other press is still unknown")
+        XCTAssertEqual(input.notice, .unconfirmed)
+
+        // Storage only: nothing is marked accepted, silenced or unanswered.
+        XCTAssertTrue(input.silencedResponses.isEmpty)
+        input.receive(.replyUnavailable(messageID: "88", reason: .timeout))
+        XCTAssertEqual(input.notice, .unconfirmed)
+
+        let secondPage = try history([stored("90", text: "Other", voiceEcho(second.clientMessageID, source: "90"))])
+        XCTAssertEqual(input.settle(history: secondPage, epoch: 1).map(\.text), ["Other"])
+        XCTAssertNil(input.notice)
+        XCTAssertNil(input.uncertaintyNotice)
+
+        // The same words typed again are a new intent with their own id, sent at once.
+        let again = try XCTUnwrap(input.submit(draft: "Hello", scope: scope()))
+        XCTAssertNotEqual(again.clientMessageID, first.clientMessageID)
+        XCTAssertNil(input.notice)
+    }
+
+    func testAnotherDevicesIdenticalWordsAreNotAMatchAndNothingIsResentByItself() throws {
+        var input = typing()
+        let lost = try XCTUnwrap(input.submit(draft: "Hello", scope: scope()))
+        input.connectionLost()
+        input.receive(ready)
+
+        let windows = try history([
+            stored("89", text: "Hello"),
+            stored("90", text: "Hello", voiceEcho(UUID().uuidString.lowercased(), source: "90")),
+        ])
+        XCTAssertTrue(input.settle(history: windows, epoch: 1).isEmpty)
+        XCTAssertEqual(input.uncertaintyNotice, .unconfirmed)
+        XCTAssertNil(input.submit(draft: "Hello", scope: scope()), "The first press only warns; nothing is resent")
+        XCTAssertEqual(input.notice, .mayBeSent)
+        let deliberate = try XCTUnwrap(input.submit(draft: "Hello", scope: scope()))
+        XCTAssertNotEqual(deliberate.clientMessageID, lost.clientMessageID, "A deliberate repeat has its own id")
+    }
+
+    func testAPressIsOnlySettledInTheConversationAndSessionItWasMadeIn() throws {
+        var input = typing()
+        let sent = try XCTUnwrap(input.submit(draft: "Hello", scope: scope("12", epoch: 1)))
+        input.outcomeUnknown(sent.clientMessageID)
+        // An explicit retry on the same connection is the same press, whatever the call says now.
+        let retry = try XCTUnwrap(input.submit(draft: "Hello", scope: scope("13", epoch: 2)))
+        XCTAssertEqual(retry, sent)
+        input.outcomeUnknown(retry.clientMessageID)
+        let nobody = try XCTUnwrap(input.submit(draft: "Nobody", scope: nil))
+        input.outcomeUnknown(nobody.clientMessageID)
+        input.connectionLost()
+        input.receive(ready)
+
+        XCTAssertEqual(input.uncertainSessionIDs(epoch: 1), ["12"])
+        XCTAssertEqual(input.uncertainSessionIDs(epoch: 2), [])
+
+        let own = stored("88", voiceEcho(sent.clientMessageID, source: "88"))
+        let reconnected = stored("88", session: "13", voiceEcho(sent.clientMessageID, source: "88"))
+        XCTAssertTrue(input.settle(history: try history([reconnected]), epoch: 1).isEmpty)
+        XCTAssertTrue(input.settle(history: try history([own]), epoch: 2).isEmpty, "Another account")
+        XCTAssertEqual(input.settle(history: try history([own]), epoch: 1).map(\.text), ["Hello"])
+        XCTAssertEqual(input.uncertaintyNotice, .unconfirmed, "A press without a conversation stays with its owner")
+    }
 }
 
 private actor TypedInputSocket: WebSocketTransport {

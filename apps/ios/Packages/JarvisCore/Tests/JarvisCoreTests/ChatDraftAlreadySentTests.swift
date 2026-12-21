@@ -760,6 +760,7 @@ final class ChatSubmissionPressTests: XCTestCase {
             storedRow("88", echo(send, "turn", source: "87")),
             storedRow("88", role: "jarvis", echo(send, "turn", source: "88")),
             storedRow("88", echo(send, "later", source: "88")),
+            storedRow("88", echo(send, "voice", source: "88")),
             storedRow("88", ["submissionId": send.id.rawValue, "submissionKind": "turn"]),
             storedRow("88", ["submissionId": "not-an-id", "submissionKind": "turn", "sourceTurnId": "88"]),
         ]

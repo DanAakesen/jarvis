@@ -158,7 +158,7 @@ extension ChatHeldPress {
     public func proof(in message: ChatHistoryMessage) -> ChatSubmissionReceipt? {
         guard message.role == .dan, message.channel == .chat,
               let echoed = message.submissionId, echoed == id,
-              let kind = message.submissionKind,
+              let kind = message.submissionKind?.chatKind,
               let sourceTurnID = message.sourceTurnId, !sourceTurnID.isEmpty
         else { return nil }
         return storedHere(

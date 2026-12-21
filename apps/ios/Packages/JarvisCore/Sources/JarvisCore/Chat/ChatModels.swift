@@ -207,6 +207,52 @@ public struct ChatHistoryAttachment: Codable, Equatable, Sendable {
     }
 }
 
+/// The kind of press the server stored a message for. Chat's two routes and a typed Voice press are told apart here and
+/// owned by their own receipts (`ChatSubmissionReceipt`, `VoicePressReceipt`); a kind a newer server adds decodes as
+/// `.other`, so it can never hide a message or its page.
+public enum ChatStoredSubmissionKind: Equatable, Sendable, Codable {
+    case turn
+    case steer
+    case voice
+    case other(String)
+
+    public init(wire: String) {
+        switch wire {
+        case "turn": self = .turn
+        case "steer": self = .steer
+        case "voice": self = .voice
+        default: self = .other(wire)
+        }
+    }
+
+    public var wire: String {
+        switch self {
+        case .turn: "turn"
+        case .steer: "steer"
+        case .voice: "voice"
+        case .other(let wire): wire
+        }
+    }
+
+    /// The Chat press kind, or nil for anything Chat does not own.
+    public var chatKind: ChatSubmissionReceipt.Kind? {
+        switch self {
+        case .turn: .turn
+        case .steer: .steer
+        case .voice, .other: nil
+        }
+    }
+
+    public init(from decoder: Decoder) throws {
+        self.init(wire: try decoder.singleValueContainer().decode(String.self))
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        try container.encode(wire)
+    }
+}
+
 public struct ChatHistoryMessage: Codable, Equatable, Sendable {
     public let id: String
     public let sessionId: String
@@ -226,7 +272,7 @@ public struct ChatHistoryMessage: Codable, Equatable, Sendable {
     /// What the server stored about the press that wrote this message (owner only). Each field is read on its own and
     /// an unreadable one is simply absent, so a newer value can never hide the message or its page.
     public let submissionId: ChatSubmissionID?
-    public let submissionKind: ChatSubmissionReceipt.Kind?
+    public let submissionKind: ChatStoredSubmissionKind?
     public let sourceTurnId: String?
 
     private enum CodingKeys: String, CodingKey {
@@ -255,7 +301,7 @@ public struct ChatHistoryMessage: Codable, Equatable, Sendable {
         )
         submissionId = try? container.decodeIfPresent(ChatSubmissionID.self, forKey: .submissionId)
         submissionKind = (try? container.decodeIfPresent(String.self, forKey: .submissionKind))
-            .flatMap(ChatSubmissionReceipt.Kind.init(rawValue:))
+            .map(ChatStoredSubmissionKind.init(wire:))
         sourceTurnId = try? container.decodeIfPresent(String.self, forKey: .sourceTurnId)
     }
 }

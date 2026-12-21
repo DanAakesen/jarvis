@@ -127,6 +127,8 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
     private(set) var typedInput = VoiceTypedInput()
     private(set) var typedOffered = false
     private var typedReceiptTask: Task<Void, Never>?
+    /// The read of the owner's History that settles a typed press a dropped connection left unknown.
+    private var typedHistoryTask: Task<Void, Never>?
     /// Names the latest Send, so a timer or a failure from an earlier one cannot cancel or settle a newer one.
     private var typedSendSerial = 0
     /// The words and the uncertainty a call that ended or failed leaves for Chat. Held in memory only, taken once by
@@ -137,6 +139,9 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
     var typedHandoffRevision: Int { typedHandoffInbox.revision }
     /// How long a sent message waits for the relay's receipt before the outcome is called unknown.
     private static let typedReceiptWait: Duration = .seconds(12)
+    /// How much of the owner's History one check reads: the newest page of at most this many conversations.
+    private static let typedHistoryPage = 50
+    private static let typedHistoryReads = 3
 
     init(screenshotConnectionLost: Bool = false) {
         self.screenshotConnectionLost = screenshotConnectionLost
@@ -982,8 +987,11 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
     /// Sends the draft into the live call once. It leaves the draft, the microphone, mute and screen context alone;
     /// the draft clears only when the relay confirms the message is saved. Nothing is ever sent a second time here.
     func sendTypedMessage() {
+        // The press is bound to the conversation the relay confirmed and the signed-in session it is made in, so
+        // the owner's History can later settle it for exactly that conversation. Without either it can only wait.
+        let scope = VoiceHeldPress.Scope(epoch: sessionHandoffEpoch, sessionID: voiceSessionID)
         guard offersTyping, let client = sessionClient,
-              let submission = typedInput.submit(draft: typedDraft.text) else { return }
+              let submission = typedInput.submit(draft: typedDraft.text, scope: scope) else { return }
         let generation = sessionGeneration
         let id = submission.clientMessageID
         typedSendSerial += 1
@@ -1038,6 +1046,38 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
         typedInput.connectionLost()
     }
 
+    /// After a reconnect the relay has forgotten the dropped presses, so the owner's History answers instead: it names
+    /// a typed press by the id it was sent under (kind `voice`), in the conversation it was made in. This only reads.
+    /// Nothing is sent again; a press History does not hold, or a server that cannot say, stays unconfirmed with its
+    /// draft, and an account or call that changed meanwhile is ignored.
+    private func confirmTypedPressesFromHistory() {
+        guard let httpClient, let epoch = sessionHandoffEpoch, epoch == typedHandoffInbox.currentEpoch else { return }
+        let sessionIDs = Array(typedInput.uncertainSessionIDs(epoch: epoch).prefix(Self.typedHistoryReads))
+        guard !sessionIDs.isEmpty else { return }
+        typedHistoryTask?.cancel()
+        let generation = sessionGeneration
+        typedHistoryTask = Task { [weak self] in
+            let chat = JarvisChatClient(client: httpClient)
+            for sessionID in sessionIDs {
+                let page = try? await chat.history(limit: Self.typedHistoryPage, sessionId: sessionID)
+                guard !Task.isCancelled, let self, self.sessionGeneration == generation,
+                      self.sessionHandoffEpoch == epoch, epoch == self.typedHandoffInbox.currentEpoch else { return }
+                guard let page else { continue }
+                for stored in self.typedInput.settle(history: page, epoch: epoch) {
+                    self.typedPressStored(stored.text)
+                }
+            }
+        }
+    }
+
+    /// The owner's History holds a press the call lost track of. The draft clears only while it is still exactly those
+    /// words, so a later edit stays. This proves storage only: no reply is silenced and no answer is implied.
+    private func typedPressStored(_ text: String) {
+        if typedDraft.text.trimmingCharacters(in: .whitespacesAndNewlines) == text {
+            _ = typedDraft.consume()
+        }
+    }
+
     /// True while typing was offered on this call but the connection is gone, so Send is off and the screen says why.
     var typedReconnecting: Bool {
         offersTyping && !typedInput.isAvailable
@@ -1048,6 +1088,8 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
     private func resetTypedInput() {
         typedReceiptTask?.cancel()
         typedReceiptTask = nil
+        typedHistoryTask?.cancel()
+        typedHistoryTask = nil
         typedSendSerial += 1
         if let epoch = sessionHandoffEpoch,
            let handoff = VoiceTypedHandoff(draft: typedDraft.text, notice: typedInput.uncertaintyNotice) {
@@ -1085,7 +1127,10 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
         if !typedInput.isSending { typedReceiptTask?.cancel() }
         if typedInput.isAvailable { typedOffered = true }
         switch message {
-        case .inputTextReady, .inputTextReceipt, .replyUnavailable:
+        case .inputTextReady:
+            // The relay forgot any press the dropped connection left unknown; the owner's History can still name it.
+            confirmTypedPressesFromHistory()
+        case .inputTextReceipt, .replyUnavailable:
             // The typed-input state already took these; they carry no audio, caption or session change.
             break
         case .transcriptionDelta, .assistantTranscriptDelta:

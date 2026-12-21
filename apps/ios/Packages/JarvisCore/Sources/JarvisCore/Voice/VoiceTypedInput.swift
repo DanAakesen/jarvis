@@ -9,6 +9,17 @@ public struct VoiceTypedInput: Equatable, Sendable {
     public struct Submission: Equatable, Sendable {
         public let clientMessageID: String
         public let text: String
+        /// Where the press was made, for matching it against the owner's History later. Nil when no conversation
+        /// was confirmed, and such a press can only stay with its owner.
+        public let scope: VoiceHeldPress.Scope?
+
+        public var heldPress: VoiceHeldPress { VoiceHeldPress(clientMessageID: clientMessageID, scope: scope) }
+    }
+
+    /// A press the owner's History holds. The words are stored; nothing says they were heard or answered.
+    public struct StoredPress: Equatable, Sendable {
+        public let text: String
+        public let messageID: String
     }
 
     public enum Notice: Equatable, Sendable {
@@ -85,8 +96,9 @@ public struct VoiceTypedInput: Equatable, Sendable {
     private var acceptedMessageID: String?
     private var seenResponseIDs = RecentIDs()
     private var silencedResponseIDs = RecentIDs()
-    /// Texts whose outcome was unknown when the connection dropped, oldest first. The relay forgot their ids.
-    private var droppedTexts: [String] = []
+    /// Presses whose outcome was unknown when the connection dropped, oldest first. The relay forgot their ids, but the
+    /// owner's History can still name them (`settle(history:epoch:)`).
+    private var droppedPresses: [Submission] = []
     private var warnedText: String?
 
     public init() {}
@@ -101,9 +113,11 @@ public struct VoiceTypedInput: Equatable, Sendable {
     /// The same text as an unconfirmed message on this connection reuses its id, and with it the replies that
     /// existed at the first press, so the relay answers from its own record instead of saving it twice. After a
     /// drop the relay has no record: the first press of that text only warns, and the second press sends it
-    /// under a new id. Any other text gets a new id.
+    /// under a new id. Any other text gets a new id. `scope` is where the press is made (the signed-in session and
+    /// the conversation the relay confirmed); a retry keeps the scope of the press it repeats.
     public mutating func submit(
         draft: String,
+        scope: VoiceHeldPress.Scope? = nil,
         makeID: () -> String = { UUID().uuidString.lowercased() }
     ) -> Submission? {
         let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -121,19 +135,21 @@ public struct VoiceTypedInput: Equatable, Sendable {
             notice = .tooLong
             return nil
         }
-        if droppedTexts.contains(text) {
+        if droppedPresses.contains(where: { $0.text == text }) {
             guard warnedText == text else {
                 warnedText = text
                 notice = .mayBeSent
                 return nil
             }
-            droppedTexts.removeAll { $0 == text }
+            droppedPresses.removeAll { $0.text == text }
         }
         warnedText = nil
         let earlier = unconfirmed.first { $0.submission.text == text }
         let id = earlier?.submission.clientMessageID ?? makeID()
         unconfirmed.removeAll { $0.submission.clientMessageID == id }
-        let submission = Submission(clientMessageID: id, text: text)
+        let submission = Submission(
+            clientMessageID: id, text: text, scope: earlier == nil ? scope : earlier?.submission.scope
+        )
         pending = Sent(
             submission: submission,
             earlierResponseIDs: earlier?.earlierResponseIDs ?? seenResponseIDs.all
@@ -195,7 +211,7 @@ public struct VoiceTypedInput: Equatable, Sendable {
         case .accepted(let messageID):
             acceptedMessageID = messageID
             // Only this text is settled; any other uncertain message keeps its warning.
-            droppedTexts.removeAll { $0 == sent.submission.text }
+            droppedPresses.removeAll { $0.text == sent.submission.text }
             if warnedText == sent.submission.text { warnedText = nil }
             if notice == .unconfirmed || notice == .mayBeSent || (notice == .confirming && pending == nil) { notice = nil }
             if interruptsResponse { silencedResponseIDs.formUnion(sent.earlierResponseIDs) }
@@ -219,10 +235,47 @@ public struct VoiceTypedInput: Equatable, Sendable {
     /// another accepted message does not settle it.
     public var uncertaintyNotice: Notice? {
         if notice == .mayBeSent || warnedText != nil { return .mayBeSent }
-        if pending != nil || !unconfirmed.isEmpty || !droppedTexts.isEmpty || notice == .unconfirmed {
+        if pending != nil || !unconfirmed.isEmpty || !droppedPresses.isEmpty || notice == .unconfirmed {
             return .unconfirmed
         }
         return nil
+    }
+
+    /// The conversations, for the signed-in session `epoch`, whose History can still settle a press with an unknown
+    /// outcome (oldest first, without repeats). A press made before a conversation was confirmed is not listed.
+    public func uncertainSessionIDs(epoch: Int) -> [String] {
+        var ids: [String] = []
+        for press in (droppedPresses + unconfirmed.map(\.submission)) {
+            guard let scope = press.scope, scope.epoch == epoch, !ids.contains(scope.sessionID) else { continue }
+            ids.append(scope.sessionID)
+        }
+        return ids
+    }
+
+    /// Settles every uncertain press that `page` (the owner's History of one conversation, read for `epoch`'s session)
+    /// proves was stored, each exactly once. Storage is all this says: it never marks a message accepted, silences a
+    /// reply or promises an answer, never resends anything, and touches no other press or notice. A page that proves
+    /// nothing, such as another conversation, another account, an older server without ids or the same words from
+    /// another device, changes nothing, and the press stays with its owner.
+    @discardableResult
+    public mutating func settle(history page: ChatHistoryPage, epoch: Int) -> [StoredPress] {
+        var stored: [StoredPress] = []
+        for press in (droppedPresses + unconfirmed.map(\.submission)) {
+            guard let receipt = press.heldPress.receipt(in: page, epoch: epoch) else { continue }
+            droppedPresses.removeAll { $0.clientMessageID == press.clientMessageID }
+            unconfirmed.removeAll { $0.submission.clientMessageID == press.clientMessageID }
+            stored.append(StoredPress(text: press.text, messageID: receipt.messageID))
+        }
+        guard !stored.isEmpty else { return [] }
+        if let warnedText, !droppedPresses.contains(where: { $0.text == warnedText }) { self.warnedText = nil }
+        if notice == .unconfirmed || notice == .mayBeSent {
+            if droppedPresses.isEmpty, unconfirmed.isEmpty {
+                notice = nil
+            } else if notice == .mayBeSent, warnedText == nil {
+                notice = .unconfirmed
+            }
+        }
+        return stored
     }
 
     public mutating func dismissNotice() {
@@ -231,13 +284,18 @@ public struct VoiceTypedInput: Equatable, Sendable {
     }
 
     /// A dropped socket ends the connection's typed input. A message still waiting for its receipt becomes
-    /// unconfirmed; the new connection must announce typing again and the owner must press Send again.
+    /// unconfirmed; the new connection must announce typing again and the owner must press Send again. The ids and
+    /// conversations of those presses are kept, so the owner's History can settle them without a resend.
     public mutating func connectionLost() {
-        let unknown = ([pending].compactMap { $0 } + unconfirmed).map(\.submission.text)
+        let unknown = [pending].compactMap { $0 }.map(\.submission) + unconfirmed.map(\.submission)
         if !unknown.isEmpty {
             notice = .unconfirmed
-            for text in unknown where !droppedTexts.contains(text) { droppedTexts.append(text) }
-            if droppedTexts.count > Self.unconfirmedLimit { droppedTexts.removeFirst(droppedTexts.count - Self.unconfirmedLimit) }
+            for press in unknown where !droppedPresses.contains(where: { $0.clientMessageID == press.clientMessageID }) {
+                droppedPresses.append(press)
+            }
+            if droppedPresses.count > Self.unconfirmedLimit {
+                droppedPresses.removeFirst(droppedPresses.count - Self.unconfirmedLimit)
+            }
         }
         warnedText = nil
         pending = nil
