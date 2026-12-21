@@ -55,6 +55,7 @@ import {
 } from './windows-origin.js';
 import { WorkspaceCommandBroker, workspaceCommandTool } from './workspace-commands.js';
 import { stopSharedScrollForTurn, type ScrollStopTurn } from './scroll-stop.js';
+import { createVisualConditions, scrollStopReaction, type ConditionJudge } from '../voice/live-visual-condition.js';
 import {
   activeScrollMotion, browserSharedTerminal, createJevReflexClassifier, createReflexTargets, findChatReflexReplay, maxDecisionChoices,
   maxDecisionRequestBytes, reflexTargets, reflexTurnNote, registerChatReflex, runReflexTurn, scrollMotionAtCue, spokenWebChoices,
@@ -4023,6 +4024,106 @@ describe('the real Windows Chat turn for a web destination', () => {
         expect(stopFrames(chat)).toEqual([]);
         expect(await liveStop(chat, { turnId })).toMatchObject({ status: 'stopped' });
         expect(stopFrames(chat)).toHaveLength(1);
+      });
+
+      describe('with a standing visual condition on the share', () => {
+        type Chat = Awaited<ReturnType<typeof scrollingLookupChat>>;
+        const words = 'Scroll down until you reach Pricing, then stop.';
+        const sees = (...reports: string[]): ConditionJudge => ({ judge: async ({ observation }) => (reports.includes(observation) ? 'met' : 'not_met') });
+
+        /** The real broker and the real targeted stop; only the model's reading of an observation is scripted. */
+        function watching(chat: Chat, judge: ConditionJudge, options: { knowsMotion?: boolean } = {}) {
+          const { request, origin } = voiceTurn(chat);
+          const stopScroll = vi.fn(scrollStopReaction({ request, classifier: stopWords, origin: () => origin }));
+          const conditions = createVisualConditions({
+            judge, isSharing: () => true,
+            ...(options.knowsMotion === false ? {} : { currentMotion: () => scrollMotionAtCue(request, origin) }),
+            reactions: { stopScroll, respond: async () => ({ delivered: false }) },
+          });
+          let calls = 0;
+          const arm = (turnId: string) => {
+            const registration = conditions.register({
+              source: 'screen', epoch: 1, turnId, words, action: { kind: 'stop_scroll', motion: activeScrollMotion(request, origin)! },
+            });
+            if (registration.status !== 'armed') throw new Error(`not armed: ${registration.reason}`);
+            return registration.watch;
+          };
+          const report = (watchId: string, text: string) => ({ watchId, source: 'screen' as const, epoch: 1, callId: `call-${++calls}`, text });
+          return { conditions, stopScroll, arm, report, request, origin };
+        }
+
+        it('stops the scroll it was armed on once, when the model reports Pricing, and not for a miss, an unrelated call or a repeat', async () => {
+          const chat = await scrollingLookupChat({ passage });
+          const { conditions, arm, report, stopScroll } = watching(chat, sees('The Pricing heading is at the top.'));
+          const watch = arm('turn-1');
+          expect(watch.action).toMatchObject({ motion: { motionId: chat.motionId } });
+
+          expect(await conditions.observe(report(watch.id, 'A hero banner and a sign-up form.'))).toEqual({ status: 'waiting', verdict: 'not_met' });
+          expect(await conditions.observe(report('not-this-watch', 'The Pricing heading is at the top.'))).toEqual({ status: 'ignored', reason: 'wrong_watch' });
+          expect(await conditions.observe(report(watch.id, '  '))).toEqual({ status: 'ignored', reason: 'empty' });
+          expect(stopFrames(chat)).toEqual([]);
+
+          const result = await conditions.observe(report(watch.id, 'The Pricing heading is at the top.'));
+          const stopId = stopFrames(chat)[0]!.id;
+          expect(result).toMatchObject({
+            status: 'met', evidence: { words },
+            reaction: { action: 'stop_scroll', scopedTo: { motionId: chat.motionId }, stop: { status: 'stopped', outcome: { stopped: true, stopId } } },
+          });
+          expect(chat.app.workContext.entries(chat.owner).filter(({ kind }) => kind === 'scroll_stop')).toMatchObject([{ motion: { motionId: chat.motionId }, stopId }]);
+
+          expect(await conditions.observe(report(watch.id, 'The Pricing heading is at the top.'))).toEqual({ status: 'ignored', reason: 'no_watch' });
+          expect(stopScroll).toHaveBeenCalledTimes(1);
+          expect(stopFrames(chat)).toHaveLength(1);
+        });
+
+        it('never lets a confirmed stop reach a restarted scroll, and stops the restart only for a watch armed on it', async () => {
+          const chat = await scrollingLookupChat({ passage });
+          const { conditions, arm, report, request, origin } = watching(chat, sees('Pricing is on screen.'));
+          const first = arm('turn-1');
+          expect(await conditions.observe(report(first.id, 'Pricing is on screen.'))).toMatchObject({ status: 'met', reaction: { stop: { status: 'stopped' } } });
+
+          await startScroll(chat);
+          const restarted = activeScrollMotion(request, origin)!;
+          expect(restarted.motionId).not.toBe(chat.motionId);
+          expect(await conditions.observe(report(first.id, 'Pricing is on screen.'))).toEqual({ status: 'ignored', reason: 'no_watch' });
+          expect(stopFrames(chat)).toHaveLength(1);
+
+          const second = arm('turn-2');
+          expect(await conditions.observe(report(second.id, 'Pricing is on screen.'))).toMatchObject({
+            status: 'met', reaction: { scopedTo: { motionId: restarted.motionId }, stop: { status: 'stopped', outcome: { motion: restarted } } },
+          });
+          expect(stopFrames(chat)).toHaveLength(2);
+        });
+
+        it('drops a late observation for a scroll that was replaced, and the real stop gate refuses one the module could not see', async () => {
+          for (const knowsMotion of [true, false]) {
+            const chat = await scrollingLookupChat({ passage });
+            const replacing: ConditionJudge = { judge: async () => { await startScroll(chat); return 'met'; } };
+            const { conditions, arm, report, stopScroll } = watching(chat, replacing, { knowsMotion });
+            const watch = arm('turn-1');
+            const result = await conditions.observe(report(watch.id, 'Pricing is on screen.'));
+            if (knowsMotion) {
+              expect(result).toEqual({ status: 'dropped', reason: 'scroll_changed' });
+              expect(stopScroll).not.toHaveBeenCalled();
+            } else {
+              expect(result).toMatchObject({ status: 'met', reaction: { stop: { status: 'not_stopped', reason: 'stale_motion' } } });
+            }
+            // Either way the newer scroll keeps running and nothing was recorded as stopped.
+            expect(stopFrames(chat)).toEqual([]);
+            expect(chat.app.workContext.entries(chat.owner)).toEqual([]);
+          }
+        });
+
+        it('sends no stop once the share is revoked, whether the module knows or only the stop path does', async () => {
+          const chat = await scrollingLookupChat({ passage });
+          const { conditions, arm, report } = watching(chat, sees('Pricing is on screen.'), { knowsMotion: false });
+          const watch = arm('turn-1');
+          chat.broker.windowsBrowser.revokeGrant(chat.grant);
+          expect(await conditions.observe(report(watch.id, 'Pricing is on screen.')))
+            .toMatchObject({ status: 'met', reaction: { stop: { status: 'not_stopped', reason: 'revoked' } } });
+          expect(stopFrames(chat)).toEqual([]);
+          expect(chat.app.workContext.entries(chat.owner)).toEqual([]);
+        });
       });
     });
   });
