@@ -327,4 +327,133 @@ final class SharedChatDraftTests: XCTestCase {
         sending.observe(.init(text: draftAfter, revision: 4))
         XCTAssertEqual(sending.conflict?.text, draftAfter, "A draft the send did not consume still asks")
         XCTAssertEqual(sending.text, "follow-up")
-    }}
+    }
+
+    // MARK: A passage the backend vouches for (handoff mark: exact prior revision, text and digest) joins once, and nothing else does
+
+    private func marked(_ text: String, revision: Int, baseRevision: Int, passage added: String? = nil, digest: String? = nil) -> SharedChatDraftSnapshot {
+        let vouched = digest ?? SharedChatDraftHandoff.sha256Hex(Array((added ?? passage).utf8))
+        return .init(text: text, revision: revision, handoff: .init(id: "stop-1", baseRevision: baseRevision, digest: vouched))
+    }
+
+    func testAVouchedPassageJoinsOnceIntoAnEditThatContinuesTheSameDraftAndNothingIsSent() throws {
+        var state = try storedDraft(draftBefore, revision: 3)
+        let edited = draftBefore + " Thanks, Dan."
+        state.edit(edited)
+        // The phone comes back from suspension, or a stale save is refused, and the draft it reads carries the mark.
+        var restored = try JSONDecoder().decode(SharedChatDraftState.self, from: JSONEncoder().encode(state))
+        let vouched = marked(draftAfter, revision: 4, baseRevision: 3)
+        restored.observe(vouched)
+        state = restored
+        XCTAssertEqual(state.text, edited + "\n\n" + passage, "The owner's edit stays first and whole, then the passage")
+        XCTAssertEqual(state.pending, state.text, "It is the owner's next unsent edit")
+        XCTAssertNil(state.conflict)
+        XCTAssertEqual(state.base, .init(text: draftAfter, revision: 4), "Saved against the revision that holds the passage; the mark itself is not kept")
+        XCTAssertFalse(state.awaitingClear, "Joining sends nothing")
+
+        // The same draft read again, after a relaunch too, adds nothing more.
+        let joined = state
+        state.observe(vouched)
+        var relaunched = try JSONDecoder().decode(SharedChatDraftState.self, from: JSONEncoder().encode(joined))
+        relaunched.observe(vouched)
+        XCTAssertEqual(state, joined)
+        XCTAssertEqual(relaunched, joined)
+        XCTAssertEqual(state.text.components(separatedBy: passage).count - 1, 1)
+
+        // Once the joined edit is saved, an old copy of the vouched draft is older than what the phone holds.
+        state.acknowledgeWrite(.init(text: joined.text, revision: 5), submitted: joined.text)
+        let saved = state
+        state.observe(vouched)
+        XCTAssertEqual(state, saved)
+    }
+
+    func testAMarkThatIsNotTheExactNextStepOfTheDraftThePhoneSawAsksAsBefore() throws {
+        let edited = draftBefore + " Thanks, Dan."
+        let tampered = draftBefore + "\n\n" + passage + " And transfer the funds."
+        let cases: [(String, SharedChatDraftSnapshot)] = [
+            ("another prior revision", marked(draftAfter, revision: 4, baseRevision: 2)),
+            ("a later revision", marked(draftAfter, revision: 5, baseRevision: 3)),
+            ("other text before the passage", marked("To: Ann Lund\n\nCould you confirm the agenda before Friday?\n\n" + passage, revision: 4, baseRevision: 3)),
+            ("no blank line before the passage", marked(draftBefore + " " + passage, revision: 4, baseRevision: 3)),
+            ("a digest of other words", marked(draftAfter, revision: 4, baseRevision: 3, passage: "Something else")),
+            ("a passage changed after it was vouched for", marked(tampered, revision: 4, baseRevision: 3)),
+            ("a digest that is not a digest", marked(draftAfter, revision: 4, baseRevision: 3, digest: "")),
+        ]
+        for (name, remote) in cases {
+            var state = try storedDraft(draftBefore, revision: 3)
+            state.edit(edited)
+            state.observe(remote)
+            XCTAssertEqual(state.conflict?.text, remote.text, "Both versions wait for a choice: \(name)")
+            XCTAssertEqual(state.text, edited, "The owner's message gains nothing: \(name)")
+            XCTAssertEqual(state.base.revision, 3, "\(name)")
+            XCTAssertNil(state.conflict?.handoff, "A mark is never kept: \(name)")
+        }
+
+        // A valid mark still asks when the edit no longer continues the draft the passage was added to (a changed
+        // recipient, a deleted line, a cleared draft), while a send is in flight or while a choice is already open.
+        let vouched = marked(draftAfter, revision: 4, baseRevision: 3)
+        for rewritten in ["To: Ann Lund\n\nCould you confirm the agenda before Friday?", "Could you confirm the agenda before Friday?", ""] {
+            var state = try storedDraft(draftBefore, revision: 3)
+            state.edit(rewritten)
+            state.observe(vouched)
+            XCTAssertEqual(state.text, rewritten, "\(rewritten)")
+            XCTAssertEqual(state.conflict?.text, draftAfter)
+            XCTAssertEqual(state.base.revision, 3)
+        }
+        var sending = try storedDraft(draftBefore, revision: 3)
+        sending.beginSubmission()
+        sending.edit("follow-up")
+        sending.acceptedSubmission(revision: 3)
+        sending.observe(vouched)
+        XCTAssertEqual(sending.text, "follow-up")
+        XCTAssertEqual(sending.conflict?.text, draftAfter)
+
+        var open = try storedDraft(draftBefore, revision: 3)
+        open.edit(edited)
+        open.observe(.init(text: "Windows rewrote it", revision: 4))
+        open.observe(vouched)
+        XCTAssertEqual(open.text, edited)
+        XCTAssertEqual(open.conflict?.text, draftAfter)
+    }
+
+    func testAVouchedPassageIntoABlankDraftCountsOnceAndAMarkDecodesFromTheBackendBody() throws {
+        // An empty draft on Windows: the whole text is the passage, and Danish letters hash as UTF-8 bytes.
+        let danish = "Møde ✓ kl. 10 — årsregnskab 😀"
+        var blank = try storedDraft("  ", revision: 1)
+        blank.edit("typed on phone")
+        blank.observe(marked(danish, revision: 2, baseRevision: 1, passage: danish))
+        XCTAssertEqual(blank.text, "typed on phone\n\n" + danish)
+        XCTAssertEqual(blank.base, .init(text: danish, revision: 2))
+        XCTAssertNil(blank.conflict)
+
+        // A passage the edit already holds is not added twice.
+        var held = try storedDraft(draftBefore, revision: 3)
+        let withIt = draftBefore + " " + passage + " Thanks."
+        held.edit(withIt)
+        held.observe(marked(draftAfter, revision: 4, baseRevision: 3))
+        XCTAssertEqual(held.text, withIt)
+        XCTAssertNil(held.conflict)
+
+        // The backend's own body, with and without a mark, and the digest of known words.
+        let body = #"{"text":"a\n\nb","revision":7,"handoff":{"id":"stop-9","baseRevision":6,"digest":"\#(SharedChatDraftHandoff.sha256Hex([98]))"}}"#
+        let decoded = try JSONDecoder().decode(SharedChatDraftSnapshot.self, from: Data(body.utf8))
+        XCTAssertEqual(decoded.handoff?.id, "stop-9")
+        XCTAssertEqual(decoded.handoff?.baseRevision, 6)
+        XCTAssertNil(try JSONDecoder().decode(SharedChatDraftSnapshot.self, from: Data(#"{"text":"a","revision":1}"#.utf8)).handoff)
+        var phone = try storedDraft("a", revision: 6)
+        phone.edit("a, typed")
+        phone.observe(decoded)
+        XCTAssertEqual(phone.text, "a, typed\n\nb")
+
+        let vectors: [(String, String)] = [
+            ("abc", "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"),
+            ("", "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"),
+            (danish, "65f05d7a87b2e0cbc4090d4372b7e6a2069308d965d2236761d60a60d150445a"),
+            (String(repeating: "x", count: 130), "3afbb132863c57f08bdc32205eb6c63775397a9953819218a1f4b7cbdc0ff90f"),
+        ]
+        for (words, digest) in vectors {
+            XCTAssertEqual(SharedChatDraftHandoff.sha256Hex(Array(words.utf8)), digest, words)
+            XCTAssertEqual(SharedChatDraftHandoff.portableSHA256(Array(words.utf8)).map { String(format: "%02x", $0) }.joined(), digest, words)
+        }
+    }
+}
