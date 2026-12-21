@@ -655,24 +655,103 @@ describe('PI voice turns', () => {
       await refused({ ...ask('A', 'c9'), phoneOrigin: phone }, 'no_running_turn');
     });
 
-    it('matches a Windows origin by who and where it is, not by its grant', async () => {
+    it('matches a Windows origin by who, where and which share, never by another share of the same tab', async () => {
       const origin = { surface: 'browser' as const, tabId: 'web-' + randomUUID(), clientId: randomUUID(), ownerId: 'owner' };
+      const share = randomUUID();
       const held = gate();
       const { turns } = setup(correctable(async function* (input) {
         await held.opened;
         input.continuation!.settle(input.continuation!.take(2), 'accepted');
         yield 'ok';
       }));
-      const a = turns.run({ ...turn, messageId: 'A', windowsOrigin: { ...origin, grant: randomUUID() } });
-      const grantless = turns.correct({ ...ask('A', 'c1'), windowsOrigin: origin });
-      const otherTab = turns.correct({ ...ask('A', 'c2'), windowsOrigin: { ...origin, tabId: 'web-' + randomUUID() } });
-      const otherClient = turns.correct({ ...ask('A', 'c3'), windowsOrigin: { ...origin, clientId: randomUUID() } });
-      const unbound = turns.correct({ ...ask('A', 'c4'), windowsScopeUnbound: { ownerId: 'owner' } });
-      expect([grantless, otherTab, otherClient, unbound].map(ticket => ticket.admission)).toEqual(['admitted', 'refused', 'refused', 'refused']);
+      const a = turns.run({ ...turn, messageId: 'A', windowsOrigin: { ...origin, grant: share } });
+      const sameShare = turns.correct({ ...ask('A', 'c1'), windowsOrigin: { ...origin, grant: share } });
+      const newShare = turns.correct({ ...ask('A', 'c2'), windowsOrigin: { ...origin, grant: randomUUID() } });
+      const noShare = turns.correct({ ...ask('A', 'c3'), windowsOrigin: origin });
+      const otherTab = turns.correct({ ...ask('A', 'c4'), windowsOrigin: { ...origin, grant: share, tabId: 'web-' + randomUUID() } });
+      const otherClient = turns.correct({ ...ask('A', 'c5'), windowsOrigin: { ...origin, grant: share, clientId: randomUUID() } });
+      const unbound = turns.correct({ ...ask('A', 'c6'), windowsScopeUnbound: { ownerId: 'owner' } });
+      expect([sameShare, newShare, noShare, otherTab, otherClient, unbound].map(ticket => ticket.admission))
+        .toEqual(['admitted', 'refused', 'refused', 'refused', 'refused', 'refused']);
       held.open();
       await a;
-      expect((await grantless.outcome).status).toBe('delivered');
-      expect(await otherTab.outcome).toMatchObject({ status: 'refused', reason: 'origin_mismatch' });
+      expect((await sameShare.outcome).status).toBe('delivered');
+      for (const ticket of [newShare, noShare, otherTab, otherClient, unbound]) {
+        expect(await ticket.outcome).toMatchObject({ status: 'refused', reason: 'origin_mismatch', text: 'make it Tuesday' });
+      }
+    });
+
+    it('never hands the receipt of one share to a resend from another, even after the turn is over', async () => {
+      const origin = { surface: 'browser' as const, tabId: 'web-' + randomUUID(), clientId: randomUUID(), ownerId: 'owner' };
+      const [oldShare, newShare] = [randomUUID(), randomUUID()];
+      const holds = { A: gate(), B: gate() };
+      const carried: string[] = [];
+      const { turns, logs } = setup(correctable(async function* (input) {
+        await holds[input.messageId as 'A' | 'B'].opened;
+        const items = input.continuation!.take(2);
+        carried.push(...items.map(item => `${input.messageId}:${item.text}`));
+        input.continuation!.settle(items, 'accepted');
+        yield 'ok';
+      }));
+      const a = turns.run({ ...turn, messageId: 'A', windowsOrigin: { ...origin, grant: oldShare } });
+      const first = turns.correct({ ...ask('A', 'C'), windowsOrigin: { ...origin, grant: oldShare } });
+      holds.A.open();
+      await a;
+      expect(await first.outcome).toMatchObject({ status: 'delivered', round: 2 });
+
+      // The same tab is shared again: a new grant is a new share, so it neither inherits that receipt nor is told it was delivered.
+      const resent = turns.correct({ ...ask('A', 'C'), windowsOrigin: { ...origin, grant: newShare } });
+      expect(resent.admission).toBe('refused');
+      expect(await resent.outcome).toEqual({ status: 'refused', reason: 'origin_mismatch', messageId: 'C', rootMessageId: 'A', text: 'make it Tuesday' });
+      const unshared = turns.correct({ ...ask('A', 'C'), windowsOrigin: origin });
+      expect(await unshared.outcome).toMatchObject({ status: 'refused', reason: 'origin_mismatch' });
+      // It is the same message with other words and another origin: the origin is judged first, so it is not told as a mere conflict either.
+      const edited = turns.correct({ ...ask('A', 'C', 'Wednesday'), windowsOrigin: { ...origin, grant: newShare } });
+      expect(await edited.outcome).toMatchObject({ status: 'refused', reason: 'origin_mismatch', text: 'Wednesday' });
+      // The share that admitted it still gets its own settled receipt, which the refused resends did not change.
+      const same = turns.correct({ ...ask('A', 'C'), windowsOrigin: { ...origin, grant: oldShare } });
+      expect(same).toMatchObject({ admission: 'duplicate', outcome: first.outcome });
+      expect(first.state()).toBe('delivered');
+
+      // The new share's own turn takes no correction that was made under the old one, whether it names the turn or reuses the message.
+      const b = turns.run({ ...turn, messageId: 'B', windowsOrigin: { ...origin, grant: newShare } });
+      const stale = turns.correct({ ...ask('B', 'D'), windowsOrigin: { ...origin, grant: oldShare } });
+      const reused = turns.correct({ ...ask('B', 'C'), windowsOrigin: { ...origin, grant: newShare } });
+      expect(await stale.outcome).toMatchObject({ status: 'refused', reason: 'origin_mismatch' });
+      expect(await reused.outcome).toMatchObject({ status: 'refused', reason: 'origin_mismatch' });
+      holds.B.open();
+      await b;
+      expect(carried).toEqual(['A:make it Tuesday']);
+      // No raw grant reaches what the caller sees or what is logged.
+      const seen = JSON.stringify([await first.outcome, await resent.outcome, await stale.outcome, logs]);
+      expect(seen).not.toContain(oldShare);
+      expect(seen).not.toContain(newShare);
+    });
+
+    it('names a Live correction by its Live grant and epoch, never by the call id', async () => {
+      const origin = { surface: 'browser' as const, tabId: 'web-' + randomUUID(), clientId: randomUUID(), ownerId: 'owner', grant: randomUUID() };
+      const live = { liveGrantId: randomUUID(), epoch: 3, callId: 'call-a' };
+      const held = gate();
+      const { turns } = setup(correctable(async function* (input) {
+        await held.opened;
+        input.continuation!.settle(input.continuation!.take(2), 'accepted');
+        yield 'ok';
+      }));
+      const a = turns.run({ ...turn, messageId: 'A', windowsOrigin: { ...origin, liveWork: live } });
+      // Another call of the same Live grant and epoch is the same share; another grant or epoch, or no Live name, is not.
+      const sameCall = turns.correct({ ...ask('A', 'c1'), windowsOrigin: { ...origin, liveWork: { ...live, callId: 'call-b' } } });
+      const newGrant = turns.correct({ ...ask('A', 'c2'), windowsOrigin: { ...origin, liveWork: { ...live, liveGrantId: randomUUID() } } });
+      const newEpoch = turns.correct({ ...ask('A', 'c3'), windowsOrigin: { ...origin, liveWork: { ...live, epoch: 4 } } });
+      const noLive = turns.correct({ ...ask('A', 'c4'), windowsOrigin: origin });
+      expect([sameCall, newGrant, newEpoch, noLive].map(ticket => ticket.admission)).toEqual(['admitted', 'refused', 'refused', 'refused']);
+      held.open();
+      await a;
+      expect((await sameCall.outcome).status).toBe('delivered');
+      for (const ticket of [newGrant, newEpoch, noLive]) expect(await ticket.outcome).toMatchObject({ status: 'refused', reason: 'origin_mismatch' });
+      // After the turn, a resend under another Live grant still gets no receipt.
+      const resent = turns.correct({ ...ask('A', 'c1'), windowsOrigin: { ...origin, liveWork: { ...live, liveGrantId: randomUUID() } } });
+      expect(await resent.outcome).toMatchObject({ status: 'refused', reason: 'origin_mismatch' });
+      expect(turns.correct({ ...ask('A', 'c1'), windowsOrigin: { ...origin, liveWork: live } }).admission).toBe('duplicate');
     });
 
     it('refuses a correction when the agent cannot take one, and gives the turn no hook', async () => {

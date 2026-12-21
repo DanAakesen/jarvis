@@ -2,7 +2,7 @@ import { mailNote, type MailSnapshot } from '../google/mail-selection.js';
 import { bindWindowsTurn, blockWindowsActionsForTurn, markWindowsScopeUnbound, releaseWindowsTurn, windowsTurnRequest, type WindowsTurnOrigin } from '../core/windows-origin.js';
 import { bindPhoneTurn, releasePhoneTurn, type PhoneTurnOrigin } from '../core/phone-origin.js';
 import type { FastifyRequest } from 'fastify';
-import { randomUUID } from 'node:crypto';
+import { createHmac, randomBytes, randomUUID } from 'node:crypto';
 import { failureCopy } from '@jarvis/contracts';
 import { PiGatewayError } from '../pi/errors.js';
 import { failureWords } from '../pi/tool-telling.js';
@@ -139,7 +139,11 @@ export interface PiVoiceCorrection {
   readonly rootMessageId: string;
   readonly sessionId: string;
   readonly text: string;
-  /** The origin of the correction. It has to be the origin of the turn it names; an omitted origin never matches one that is set. */
+  /**
+   * The origin of the correction. It has to be the origin of the turn it names, including a Windows tab's share grant; an omitted
+   * origin never matches one that is set, and a resend with another origin is refused even after its turn is over. A caller that
+   * regards two origins as the same (say a later revision of one share) resolves that itself and passes the turn's own origin.
+   */
   readonly voiceSurface?: 'carplay';
   readonly windowsOrigin?: WindowsTurnOrigin;
   readonly phoneOrigin?: PhoneTurnOrigin;
@@ -212,6 +216,8 @@ interface Correction {
   readonly item: PiContinuationItem;
   readonly rootMessageId: string;
   readonly sessionId: string;
+  /** The origin identity it was admitted under, so a resend from another origin never gets its receipt. */
+  readonly origin: string;
   readonly outcome: Promise<PiVoiceCorrectionOutcome>;
   state: PiVoiceCorrectionState;
   /** The follow-up round that carried it, set when it was last offered. */
@@ -220,13 +226,14 @@ interface Correction {
   settle(result: PiVoiceCorrectionResult): void;
 }
 
-function createCorrection(input: PiVoiceCorrection): Correction {
+function createCorrection(input: PiVoiceCorrection, origin: string): Correction {
   let resolve!: (outcome: PiVoiceCorrectionOutcome) => void;
   const outcome = new Promise<PiVoiceCorrectionOutcome>(done => { resolve = done; });
   const correction: Correction = {
     item: { id: input.messageId, text: input.text },
     rootMessageId: input.rootMessageId,
     sessionId: input.sessionId,
+    origin,
     outcome,
     state: 'held',
     round: 0,
@@ -239,15 +246,28 @@ function createCorrection(input: PiVoiceCorrection): Correction {
   return correction;
 }
 
-/** The origin a correction must share with the turn it names. Grants, live work and mail are the turn's own and are not compared. */
-function originKey(origin: Pick<PiVoiceTurn, 'voiceSurface' | 'windowsOrigin' | 'phoneOrigin' | 'windowsScopeUnbound'>): string {
-  const { windowsOrigin: windows, phoneOrigin: phone } = origin;
-  return JSON.stringify([
-    windows ? [windows.clientId, windows.ownerId, windows.surface, windows.tabId ?? null] : null,
-    phone ? [phone.ownerId, phone.ownerSessionId ?? null] : null,
-    origin.voiceSurface ?? null,
-    origin.windowsScopeUnbound?.ownerId ?? null,
-  ]);
+type OriginIdentity = (origin: Pick<PiVoiceTurn, 'voiceSurface' | 'windowsOrigin' | 'phoneOrigin' | 'windowsScopeUnbound'>) => string;
+
+/**
+ * The identity a correction must share with the turn it names: owner and session, the tab and its share grant, and for a Live call
+ * the Live grant and its epoch (never the call id, which every call has of its own). A new share of the same tab has a new grant,
+ * so it is a different origin and cannot reach, or be answered from, what an earlier share held. Mail is
+ * the turn's own captured authority and is not compared. The identity is a digest keyed with a secret that lives only in this
+ * connection's memory, so the grant is compared but never kept, logged or returned as it was received.
+ */
+function originIdentity(salt: Buffer): OriginIdentity {
+  return origin => {
+    const { windowsOrigin: windows, phoneOrigin: phone } = origin;
+    return createHmac('sha256', salt).update(JSON.stringify([
+      windows ? [
+        windows.clientId, windows.ownerId, windows.surface, windows.tabId ?? null, windows.grant ?? null,
+        windows.liveWork ? [windows.liveWork.liveGrantId, windows.liveWork.epoch] : null,
+      ] : null,
+      phone ? [phone.ownerId, phone.ownerSessionId ?? null] : null,
+      origin.voiceSurface ?? null,
+      origin.windowsScopeUnbound?.ownerId ?? null,
+    ])).digest('base64url');
+  };
 }
 
 /**
@@ -255,13 +275,13 @@ function originKey(origin: Pick<PiVoiceTurn, 'voiceSurface' | 'windowsOrigin' | 
  * request, then delivered only when the provider answered that request, unknown when that is unconfirmed, and too late when the
  * turn ends, is stopped or has no further request first. Nothing in it starts a turn or touches another turn.
  */
-function createCorrectionLane(turn: PiVoiceTurn) {
+function createCorrectionLane(turn: PiVoiceTurn, origin: string) {
   const corrections: Correction[] = [];
   let closed: PiVoiceCorrectionTooLate | undefined;
   const lane = {
     messageId: turn.messageId,
     sessionId: turn.sessionId,
-    origin: originKey(turn),
+    origin,
     add(correction: Correction) {
       if (closed) correction.settle({ status: 'too_late', reason: closed });
       else corrections.push(correction);
@@ -313,6 +333,7 @@ export function createPiVoiceTurns(options: PiVoiceTurnsOptions): PiVoiceTurns {
   const now = options.now ?? (() => performance.now());
   const deadlineMs = options.deadlineMs ?? PI_VOICE_TURN_DEADLINE_MS;
   const inFlight = new Map<AbortController, { delegationId: string | undefined; speaks: boolean; lane: CorrectionLane }>();
+  const identity = originIdentity(randomBytes(32));
   // Every admitted correction of this connection by its message id, so a resend gets the same answer after its turn is gone.
   const admitted = new Map<string, Correction>();
   let running = 0;
@@ -487,7 +508,7 @@ export function createPiVoiceTurns(options: PiVoiceTurnsOptions): PiVoiceTurns {
     // A spoken turn replaces the spoken turn before it; a Realtime tool turn is independent work that only an explicit stop ends.
     if (speakResult) for (const [other, entry] of inFlight) if (entry.speaks) other.abort(superseded);
     const controller = new AbortController();
-    const lane = createCorrectionLane(turn);
+    const lane = createCorrectionLane(turn, identity(turn));
     inFlight.set(controller, { delegationId: turn.delegationId, speaks: speakResult, lane });
     running += 1;
     options.busy(true);
@@ -529,8 +550,9 @@ export function createPiVoiceTurns(options: PiVoiceTurnsOptions): PiVoiceTurns {
     correct(input) {
       const ticket = (correction: Correction, admission: PiVoiceCorrectionTicket['admission']): PiVoiceCorrectionTicket =>
         ({ admission, outcome: correction.outcome, state: () => correction.state });
+      const origin = identity(input);
       const refuse = (reason: PiVoiceCorrectionRefusal) => {
-        const refused = createCorrection(input);
+        const refused = createCorrection(input, origin);
         refused.settle({ status: 'refused', reason });
         return ticket(refused, 'refused');
       };
@@ -539,6 +561,8 @@ export function createPiVoiceTurns(options: PiVoiceTurnsOptions): PiVoiceTurns {
       if (input.messageId === input.rootMessageId) return refuse('conflict');
       const earlier = admitted.get(input.messageId);
       if (earlier) {
+        // A resend from another origin, such as a new share of the same tab, never gets the receipt of the original, even once its turn is over.
+        if (earlier.origin !== origin) return refuse('origin_mismatch');
         const same = earlier.rootMessageId === input.rootMessageId && earlier.sessionId === input.sessionId &&
           earlier.item.text === input.text;
         return same ? ticket(earlier, 'duplicate') : refuse('conflict');
@@ -548,9 +572,9 @@ export function createPiVoiceTurns(options: PiVoiceTurnsOptions): PiVoiceTurns {
       if (!root) return refuse('no_running_turn');
       if (roots.length > 1) return refuse('ambiguous_root');
       if (root.lane.sessionId !== input.sessionId) return refuse('session_mismatch');
-      if (root.lane.origin !== originKey(input)) return refuse('origin_mismatch');
+      if (root.lane.origin !== origin) return refuse('origin_mismatch');
       if (options.agent.takesCorrections !== true) return refuse('unsupported');
-      const correction = createCorrection(input);
+      const correction = createCorrection(input, origin);
       admitted.set(input.messageId, correction);
       root.lane.add(correction);
       return ticket(correction, 'admitted');
