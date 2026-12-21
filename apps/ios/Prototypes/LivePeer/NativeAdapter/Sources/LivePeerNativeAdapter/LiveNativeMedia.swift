@@ -150,6 +150,7 @@ public final class LiveNativeMedia: LiveMedia {
     private var playbackEnabled = true
     private var tookAudio = false
     private var audioReleased = false
+    private var released = false
     private var audioTake = 0
     // Audio belongs to the newest call that took it. An older call closing late must not stop or hand back its audio.
     private static var latestAudioTake = 0
@@ -285,7 +286,11 @@ public final class LiveNativeMedia: LiveMedia {
     /// ends the call and then holds the peer until the host has heard the hangup, so the microphone never outlives the
     /// call's end. `close()` after it finds nothing left to release.
     public func releaseAudio() {
-        guard !closed, tookAudio else { return }
+        guard !closed else { return }
+        // The call is over for the session already. A peer held for the host to hear the hangup says nothing more: it fails or
+        // closes when the host closes the provider call, and a newer call that reuses the session must not end for it.
+        released = true
+        guard tookAudio else { return }
         tookAudio = false
         let newest = audioTake == Self.latestAudioTake
         // Only the newest call's release waits for the audio unit to stop, and that wait owns the bridge until it does.
@@ -415,7 +420,7 @@ public final class LiveNativeMedia: LiveMedia {
     // MARK: Events
 
     private func deliver(_ event: LiveNativeEvent) {
-        guard !closed else { return }
+        guard !closed, !released else { return }
         onEvent(event)
     }
 }

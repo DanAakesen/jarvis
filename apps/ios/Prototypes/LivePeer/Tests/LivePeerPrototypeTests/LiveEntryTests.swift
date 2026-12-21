@@ -195,6 +195,30 @@ final class LiveEntryTests: XCTestCase {
         XCTAssertFalse(rig.media.microphoneCalls.contains(true))
     }
 
+    func testAStartRightAfterEndingWhileTheFirstSocketIsStillOpeningGetsItsOwnSocketAndTheOldOneOnlyEnds() async {
+        let rig = EntryRig()
+        rig.nextSockets = [{ FakeLiveSocket(holdsConnect: true) }]
+        let first = rig.start()
+        let stuck = await rig.untilSocket()
+        await rig.until("the first socket is opening") { stuck.isConnecting }
+
+        rig.call.hangUp()
+        XCTAssertEqual(rig.session.phase, .ended)
+        let task = rig.start()
+        let socket = await rig.untilSocket(2)
+        await rig.untilSent(1, on: socket)
+        socket.push(HostFrames.ready())
+        await task.value
+        XCTAssertEqual(rig.session.phase, .live, "the retry is not held for a socket Dan already ended")
+
+        stuck.releaseConnect()
+        await first.value
+        await rig.until("the abandoned socket ended and closed") { stuck.closeCodes == [1000] }
+        XCTAssertEqual(stuck.sentTypes, ["jarvis.live.end"])
+        XCTAssertEqual(socket.sentTypes, ["jarvis.live.offer"])
+        XCTAssertEqual(rig.session.phase, .live, "the abandoned open changes nothing of the new call")
+    }
+
     // MARK: Refusals
 
     func testADeniedVideoOfferIsRetriedAudioOnlyOnTheSameSocketAndTheSameToken() async {
