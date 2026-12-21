@@ -1,5 +1,6 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
-import type { ConversationDraft, ConversationStore, DraftRemainder } from './conversation-store.js';
+import { draftHandoffDigest, draftHandoffPolicy } from './draft-handoff.js';
+import type { ConversationDraft, ConversationStore, DraftProvenance, DraftRemainder } from './conversation-store.js';
 
 export const draftRevisionSchema = { type: 'integer', minimum: 0, maximum: 2_147_483_646 } as const;
 /** The longest draft a client can save again with `PUT /conversation/draft`. The store itself has no limit. */
@@ -23,7 +24,8 @@ export function holdsPassage(draftText: string, passage: string): boolean {
  * What an append did. `added` is only ever this call's own write of the next revision (`draft`), with the passage starting at
  * `start` in its text, so it is the one outcome that may be claimed as made by the caller. `present` is a draft that already holds
  * the whole passage (typed, pasted or added earlier, by anyone) at `draft`'s revision: nothing was written and nothing about who
- * put it there is known. `refused` left the draft untouched.
+ * put it there is known (`draft.handoff` says it only when the store holds the provenance of exactly that revision). `refused`
+ * left the draft untouched.
  */
 export type DraftAppend =
   | { readonly outcome: 'added'; readonly draft: ConversationDraft; readonly start: number }
@@ -39,7 +41,9 @@ export type DraftAppend =
  * issued, so an authority that ends while the draft is being read is still honoured.
  *
  * The write is exact: it is `added` only when it really made the next revision, never when another device saved the same words
- * first, so a caller can attach provenance to an `added` and to nothing else.
+ * first, so a caller can attach provenance to an `added` and to nothing else. With `handoff` the store keeps that provenance (the
+ * stop, the passage digest and where the passage starts) in the same write that makes the revision, so it exists exactly as long
+ * as the revision does and needs no second step.
  *
  * With `expectedRevision` the text goes only into that exact version of the draft and a draft that moved on is never merged
  * into: a draft sent or edited since is left as it is and the text is not added, so nothing lands in the empty draft that
@@ -51,6 +55,7 @@ export async function appendPassageToChatDraft(
   text: string,
   permitted: () => boolean = () => true,
   expectedRevision?: number,
+  handoff?: { readonly id: string },
 ): Promise<DraftAppend> {
   const refused: DraftAppend = { outcome: 'refused' };
   if (!store?.readDraft || !store.writeDraft || !text) return refused;
@@ -62,10 +67,12 @@ export async function appendPassageToChatDraft(
     const blank = !draft.text.trim();
     const next = blank ? text : `${draft.text}${blockSeparator}${text}`;
     if (next.length > chatDraftTextLimit || !permitted()) return refused;
-    const written = await store.writeDraft(owner, next, draft.revision, { exact: true });
-    if (written.applied) {
-      return { outcome: 'added', draft: written.draft, start: blank ? 0 : draft.text.length + blockSeparator.length };
-    }
+    const start = blank ? 0 : draft.text.length + blockSeparator.length;
+    const written = await store.writeDraft(owner, next, draft.revision, {
+      exact: true,
+      ...(handoff ? { handoff: { id: handoff.id, digest: draftHandoffDigest(text), start } } : {}),
+    });
+    if (written.applied) return { outcome: 'added', draft: written.draft, start };
     draft = written.draft;
   }
   // A concurrent identical append that won the write already put the passage there.
@@ -83,19 +90,38 @@ export async function appendToChatDraft(
   return (await appendPassageToChatDraft(store, owner, text, permitted, expectedRevision)).outcome !== 'refused';
 }
 
-/** One owner's shared Chat draft as stored. The sent pair names the newest revision a message was accepted for. */
+/**
+ * One owner's shared Chat draft as stored. The sent pair names the newest revision a message was accepted for.
+ * `handoffRevision` is the revision the stored provenance was written with, kept after that revision is gone, and `handoff` is the
+ * provenance itself only while the draft is still that revision. `supersededRevision` is the one intermediate revision that was
+ * the sent revision plus an added passage and is no longer sendable, because the sent revision's words were accepted without it.
+ */
 export interface StoredDraft {
   readonly text: string;
   readonly revision: number;
   readonly sentRevision: number | null;
   readonly sentMessageId: string | null;
+  readonly handoff?: DraftProvenance;
+  readonly handoffRevision?: number;
+  readonly supersededRevision?: number;
 }
 
 export const noStoredDraft: StoredDraft = { text: '', revision: 0, sentRevision: null, sentMessageId: null };
 
 export type DraftSend =
-  /** Already accepted for this revision or a later one. `messageId` is set only for exactly this revision. */
-  | { readonly refused: { readonly sentRevision: number; readonly messageId?: string } }
+  /**
+   * Nothing was stored. `messageId` is set only when the message accepted for exactly this revision is known, `sentMessageId` names
+   * the message accepted for `sentRevision` when that is another revision. `currentRevision` is set only for a superseded
+   * composite, which is refused because `sentRevision` already holds its words (see `sendDraft`).
+   */
+  | {
+    readonly refused: {
+      readonly sentRevision: number;
+      readonly messageId?: string;
+      readonly sentMessageId?: string;
+      readonly currentRevision?: number;
+    };
+  }
   /** `null`: nothing to write. */
   | { readonly next: StoredDraft | null };
 
@@ -111,13 +137,32 @@ export type DraftSend =
  * revision is never reused, so every client sees a newer draft than the one that held the sent text), with the sent revision
  * recorded. `remainder` is a proof, not a search: it never looks for the sent words, and a draft it does not vouch for (edited,
  * typed back to the same words, written by anything else, or unknown to this process) stays whole as the older rule leaves it.
+ *
+ * The composite that revision was added to is then superseded, however the draft went on: the row keeps the one revision whose
+ * provenance proved it was the sent revision plus a passage (`handoffRevision === revision + 1`, whether the passage was cut or
+ * Dan edited on top of it first), and a later send of exactly that intermediate revision is refused, with the revision and the
+ * message that already hold its words, instead of sending them twice or recording the remaining passage as sent. It is refused
+ * by identity alone: the current draft, a new message (revision 0) and any other revision are never held back, and no text is
+ * compared. The opposite order needs no rule: a send of the composite first consumes the draft, and the older revision is then
+ * at or before the sent one.
  */
 export function sendDraft(current: StoredDraft, revision: number, messageId: string, remainder?: DraftRemainder): DraftSend {
   if (revision > 0 && current.sentRevision !== null && revision <= current.sentRevision) {
     return {
       refused: {
         sentRevision: current.sentRevision,
-        ...(revision === current.sentRevision && current.sentMessageId !== null ? { messageId: current.sentMessageId } : {}),
+        ...(current.sentMessageId === null ? {}
+          : revision === current.sentRevision ? { messageId: current.sentMessageId }
+          : { sentMessageId: current.sentMessageId }),
+      },
+    };
+  }
+  if (revision > 0 && current.sentRevision !== null && revision === current.supersededRevision && revision < current.revision) {
+    return {
+      refused: {
+        sentRevision: current.sentRevision,
+        currentRevision: current.revision,
+        ...(current.sentMessageId === null ? {} : { sentMessageId: current.sentMessageId }),
       },
     };
   }
@@ -125,22 +170,25 @@ export function sendDraft(current: StoredDraft, revision: number, messageId: str
   const records = revision > 0 && revision <= current.revision;
   if (!consumes && !records) return { next: null };
   const kept = !consumes && revision + 1 === current.revision ? remainder?.(current, revision) : undefined;
+  const supersedes = !consumes && current.handoffRevision === revision + 1;
+  const superseded = supersedes ? revision + 1 : current.supersededRevision;
   return {
     next: {
       text: consumes ? '' : kept ?? current.text,
       revision: consumes || kept !== undefined ? current.revision + 1 : current.revision,
       sentRevision: records ? revision : current.sentRevision,
       sentMessageId: records ? messageId : current.sentMessageId,
+      ...(superseded === undefined ? {} : { supersededRevision: superseded }),
     },
   };
 }
 
-/** The draft a Chat send names, with the proof (when this process holds one) that lets a send keep an added passage. */
+const handoffPolicy = (app: FastifyInstance) => app.draftHandoffs ?? draftHandoffPolicy;
+
+/** The draft a Chat send names, with the proof (read from the locked row, never kept in this process) that lets a send keep an added passage. */
 export function draftToSend(app: FastifyInstance, owner: string, revision: number) {
-  return {
-    owner, revision,
-    ...(app.draftHandoffs ? { remainder: ((draft, sent) => app.draftHandoffs.remainderAfterSend(owner, draft, sent)) as DraftRemainder } : {}),
-  };
+  const policy = handoffPolicy(app);
+  return { owner, revision, remainder: ((draft, sent) => policy.remainderAfterSend(draft, sent)) as DraftRemainder };
 }
 
 // Fastify normally coerces a JSON null to 0 or an empty string. Both are meaningful draft values.
@@ -162,7 +210,7 @@ export function registerConversationDraftRoutes(app: FastifyInstance): void {
     const owner = draftOwner(request);
     if (!owner) return reply.code(403).send({ error: 'Only the owner can read a chat draft.' });
     if (!app.conversationStore?.readDraft) return reply.code(503).send({ error: 'Chat draft storage unavailable.' });
-    return withHandoff(app, owner, await app.conversationStore.readDraft(owner));
+    return withHandoff(app, await app.conversationStore.readDraft(owner));
   });
   app.put<{ Body: { expectedRevision: number; text: string } }>('/conversation/draft', {
     preValidation: async (request, reply) => {
@@ -180,11 +228,11 @@ export function registerConversationDraftRoutes(app: FastifyInstance): void {
     if (!owner) return reply.code(403).send({ error: 'Only the owner can change a chat draft.' });
     if (!app.conversationStore?.writeDraft) return reply.code(503).send({ error: 'Chat draft storage unavailable.' });
     const result = await app.conversationStore.writeDraft(owner, request.body.text, request.body.expectedRevision);
-    return reply.code(result.applied ? 200 : 409).send(withHandoff(app, owner, result.draft));
+    return reply.code(result.applied ? 200 : 409).send(withHandoff(app, result.draft));
   });
 }
 
 /** The draft as a client reads it, with the handoff that made exactly this revision when the backend added a verified Windows passage to it. */
-function withHandoff(app: FastifyInstance, owner: string, draft: ConversationDraft) {
-  return app.draftHandoffs ? app.draftHandoffs.describe(owner, draft) : draft;
+function withHandoff(app: FastifyInstance, draft: ConversationDraft) {
+  return handoffPolicy(app).describe(draft);
 }

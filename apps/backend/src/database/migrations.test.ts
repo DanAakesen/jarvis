@@ -119,6 +119,14 @@ describe('committed SQL manifest', () => {
     expect(sql).not.toMatch(/\b(DELETE|TRUNCATE|UPDATE)\b/iu);
   });
 
+  it('refuses to roll back draft handoff and superseded-revision markers, the evidence of which revision held a passage and what was already sent', async () => {
+    const { sql } = await readDownMigration('0156_conversation_draft_handoff.sql');
+    expect(sql).toMatch(/IF EXISTS \(SELECT 1 FROM dbo\.conversation_drafts WHERE handoff_revision IS NOT NULL OR superseded_revision IS NOT NULL\)\s+THROW 51156/u);
+    expect(sql.indexOf('THROW')).toBeLessThan(sql.indexOf('DROP COLUMN'));
+    expect(sql).toContain('DROP COLUMN handoff_revision, handoff_id, handoff_start, handoff_digest, superseded_revision;');
+    expect(sql).not.toMatch(/\b(DELETE|TRUNCATE|UPDATE)\b/iu);
+  });
+
   it('refuses to roll back Chat receipts and sent-draft markers while any exist, and still rolls back an empty table', async () => {
     const receipts = (await readDownMigration('0153_conversation_submissions.sql')).sql;
     expect(receipts).toMatch(/IF EXISTS \(SELECT 1 FROM dbo\.conversation_submissions\)\s+THROW 51153/u);

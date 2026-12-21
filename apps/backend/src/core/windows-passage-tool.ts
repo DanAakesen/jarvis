@@ -1,5 +1,5 @@
 import { appendPassageToChatDraft, type DraftAppend } from './conversation-drafts.js';
-import { draftHandoffDigest } from './draft-handoff.js';
+import { draftHandoffDigest, draftHandoffPolicy } from './draft-handoff.js';
 import { readAttachedOwnerMessage } from './owner-message.js';
 import { ToolRefusal, type JarvisTool } from './tool-registry.js';
 import { windowsOriginForMessage } from './windows-origin.js';
@@ -73,15 +73,11 @@ export const addWindowsPassageToDraftTool: JarvisTool = {
       channel,
       deliver: async (text, permitted) => {
         characters = text.length;
-        appended = await appendPassageToChatDraft(store, owner, text, permitted, expectedRevision);
-        const digest = draftHandoffDigest(text);
-        if (appended.outcome === 'added') {
-          // Only this call's own exact write of the next revision is a verified passage; the marker rides on the revision it made.
-          server.draftHandoffs?.record(owner, { id: stopId, baseRevision: expectedRevision, digest }, appended.draft.revision, appended.start);
-        } else if (appended.outcome === 'present') {
-          // A replay is the same verified stop, still exactly the revision this process made it into. Words that are there for any other reason are only there.
-          const held = server.draftHandoffs?.passageOf(owner, appended.draft)?.handoff;
-          replayed = held?.id === stopId && held.digest === digest;
+        appended = await appendPassageToChatDraft(store, owner, text, permitted, expectedRevision, { id: stopId });
+        if (appended.outcome === 'present') {
+          // A replay is the same verified stop, still exactly the revision the store wrote it with. Words that are there for any other reason are only there.
+          const held = (server.draftHandoffs ?? draftHandoffPolicy).passageOf(appended.draft)?.handoff;
+          replayed = held?.id === stopId && held.digest === draftHandoffDigest(text);
         }
         return appended.outcome !== 'refused';
       },

@@ -12,17 +12,24 @@ import { createConversationStore } from './conversation-store.js';
 // A scripted SQL Server for the draft and message statements only: it answers the real store's own queries, serializes
 // transactions like the row lock does, and applies a transaction's changes at commit. A statement it does not know fails the test.
 const fake = vi.hoisted(() => {
-  interface Row { text: string; revision: number; sentRevision: number | null; sentMessageId: bigint | null }
+  // The handoff columns hold the provenance of the revision they were written with. Only an exact write carries them; every other
+  // write moves the revision on and leaves them behind, exactly as the real statements do.
+  interface Row {
+    text: string; revision: number; sentRevision: number | null; sentMessageId: bigint | null; supersededRevision: number | null;
+    handoff: { revision: number; id: string; start: number; digest: string } | null;
+  }
   interface Message { id: string; session_id: string; role: string; text: string; model: string | null; at: Date; metadata: string | null }
   const db = {
     row: undefined as Row | undefined,
     messages: [] as Message[],
-    commits: [] as Array<{ kind: 'put' | 'consume'; text: string; revision: number }>,
+    commits: [] as Array<{ kind: 'put' | 'consume'; text: string; revision: number; provenance?: boolean }>,
+    owners: new Set<unknown>(),
     afterRead: [] as Array<() => Promise<void>>,
     consumeGate: undefined as { reached: () => void; open: Promise<void> } | undefined,
     tail: Promise.resolve(),
     nextId: 1,
     reset() {
+      db.owners.clear();
       Object.assign(db, { row: undefined, messages: [], commits: [], afterRead: [], consumeGate: undefined, tail: Promise.resolve(), nextId: 1 });
     },
   };
@@ -30,17 +37,28 @@ const fake = vi.hoisted(() => {
 
   async function run(command: string, p: Params, transaction: FakeTransaction | undefined) {
     const stage = (change: () => void) => { if (transaction) transaction.staged.push(change); else change(); };
-    const recordset = (consume: boolean) => db.row ? [consume
-      ? { text: db.row.text, revision: db.row.revision, sentRevision: db.row.sentRevision,
-        sentMessageId: db.row.sentMessageId === null ? null : String(db.row.sentMessageId) }
-      : { text: db.row.text, revision: db.row.revision }] : [];
+    if (command.includes('dbo.conversation_drafts')) db.owners.add(p.owner);
+    const recordset = (consume: boolean) => {
+      const row = db.row;
+      if (!row) return [];
+      const read = {
+        text: row.text, revision: row.revision, handoffRevision: row.handoff?.revision ?? null, handoffId: row.handoff?.id ?? null,
+        handoffStart: row.handoff?.start ?? null, handoffDigest: row.handoff?.digest ?? null,
+      };
+      return [consume ? {
+        ...read, sentRevision: row.sentRevision, supersededRevision: row.supersededRevision,
+        sentMessageId: row.sentMessageId === null ? null : String(row.sentMessageId),
+      } : read];
+    };
     const draft = { text: p.text as string, revision: p.revision as number };
-    const consumed = () => ({ ...draft, sentRevision: p.sentRevision as number | null, sentMessageId: p.sentMessageId as bigint | null });
+    const provenance = () => ({ revision: draft.revision, id: p.handoffId as string, start: p.handoffStart as number, digest: p.handoffDigest as string });
+    const consumed = () => ({
+      ...draft, sentRevision: p.sentRevision as number | null, sentMessageId: p.sentMessageId as bigint | null,
+      supersededRevision: (p.supersededRevision ?? null) as number | null, handoff: db.row?.handoff ?? null,
+    });
     if (command.includes('sent_revision AS sentRevision')) return { recordset: recordset(true) };
-    if (command.startsWith('SELECT draft_text AS text, revision FROM dbo.conversation_drafts WITH (UPDLOCK, HOLDLOCK)')) {
-      return { recordset: recordset(false) };
-    }
-    if (command.startsWith('SELECT draft_text AS text, revision FROM dbo.conversation_drafts WHERE')) {
+    if (command.includes('FROM dbo.conversation_drafts WITH (UPDLOCK, HOLDLOCK)')) return { recordset: recordset(false) };
+    if (command.startsWith('SELECT draft_text AS text, revision, handoff_revision AS handoffRevision')) {
       const result = recordset(false);
       // Another device writes after this read and before whatever the caller does next.
       await db.afterRead.shift()?.();
@@ -56,12 +74,26 @@ const fake = vi.hoisted(() => {
       stage(() => { db.row = consumed(); db.commits.push({ kind: 'consume', ...draft }); });
       return { recordset: [] };
     }
+    if (command.startsWith('UPDATE dbo.conversation_drafts SET draft_text = @text, revision = @revision, handoff_revision = @revision,')) {
+      stage(() => { db.row = { ...db.row!, ...draft, handoff: provenance() }; db.commits.push({ kind: 'put', ...draft, provenance: true }); });
+      return { recordset: [] };
+    }
+    if (command.startsWith('INSERT dbo.conversation_drafts (owner_object_id, draft_text, revision, handoff_revision,')) {
+      stage(() => {
+        db.row = { ...draft, sentRevision: null, sentMessageId: null, supersededRevision: null, handoff: provenance() };
+        db.commits.push({ kind: 'put', ...draft, provenance: true });
+      });
+      return { recordset: [] };
+    }
     if (command.startsWith('UPDATE dbo.conversation_drafts SET draft_text = @text, revision = @revision WHERE')) {
       stage(() => { db.row = { ...db.row!, ...draft }; db.commits.push({ kind: 'put', ...draft }); });
       return { recordset: [] };
     }
     if (command.startsWith('INSERT dbo.conversation_drafts (owner_object_id, draft_text, revision) VALUES')) {
-      stage(() => { db.row = { ...draft, sentRevision: null, sentMessageId: null }; db.commits.push({ kind: 'put', ...draft }); });
+      stage(() => {
+        db.row = { ...draft, sentRevision: null, sentMessageId: null, supersededRevision: null, handoff: null };
+        db.commits.push({ kind: 'put', ...draft });
+      });
       return { recordset: [] };
     }
     if (command.startsWith('INSERT INTO dbo.messages')) {
@@ -186,14 +218,9 @@ function harness(route: Route) {
       : call('POST', '/conversation/sessions/7/steer', payload, { 'x-jarvis-turn-id': '1' }),
     sent: () => fake.db.messages.filter(message => message.role === 'dan').map(message => message.text),
     accepted: (text: string) => fake.db.messages.find(message => message.role === 'dan' && message.text === text)?.id,
-    // What the Windows passage tool does against the real store: one pinned exact write and, for the write it made, the handoff.
-    handOff: async (passage: string, pin: number, record = true) => {
-      const appended = await appendPassageToChatDraft(app.conversationStore, owner, passage, () => true, pin);
-      if (appended.outcome === 'added' && record) {
-        app.draftHandoffs.record(owner, { id: 'stop-1', baseRevision: pin, digest: draftHandoffDigest(passage) }, appended.draft.revision, appended.start);
-      }
-      return appended;
-    },
+    // What the Windows passage tool does against the real store: one pinned exact write that carries the stop in the same write.
+    handOff: (passage: string, pin: number, provenance = true) =>
+      appendPassageToChatDraft(app.conversationStore, owner, passage, () => true, pin, provenance ? { id: 'stop-1' } : undefined),
     status: route === 'steer' ? 202 : 200,
   };
 }
@@ -204,12 +231,15 @@ describe.each(routes)('a stopped passage added to the shared draft around a Send
     const first = await h.begin();
     expect((await h.put(A, 0)).statusCode).toBe(200);
     expect(await h.handOff(P, 1)).toMatchObject({ outcome: 'added', draft: { text: withP, revision: 2 } });
-    expect(await h.draft()).toMatchObject({ text: withP, revision: 2, handoff: { id: 'stop-1', baseRevision: 1 } });
+    expect(await h.draft()).toEqual({
+      text: withP, revision: 2, handoff: { id: 'stop-1', baseRevision: 1, digest: draftHandoffDigest(P) },
+    });
 
     expect((await h.send({ text: A, draftRevision: 1 })).statusCode).toBe(h.status);
     const accepted = h.accepted(A)!;
     // A newer revision than the one that held the sent text, with the passage alone and the sent revision recorded for any device.
-    expect(fake.db.row).toEqual({ text: P, revision: 3, sentRevision: 1, sentMessageId: BigInt(accepted) });
+    // The composite the passage made is on record as superseded, and the provenance it carried does not follow the new revision.
+    expect(fake.db.row).toMatchObject({ text: P, revision: 3, sentRevision: 1, sentMessageId: BigInt(accepted), supersededRevision: 2 });
     expect(await h.draft()).toEqual({ text: P, revision: 3 });
 
     // A response lost in flight: the same press again is the accepted message, not a second one.
@@ -266,8 +296,12 @@ describe.each(routes)('a stopped passage added to the shared draft around a Send
     const edited = `${withP} Also bring the invoice.`;
     expect((await h.put(edited, 2)).statusCode).toBe(200);
     expect((await h.send({ text: A, draftRevision: 1 })).statusCode).toBe(h.status);
-    expect(fake.db.row).toMatchObject({ text: edited, revision: 3, sentRevision: 1 });
+    expect(fake.db.row).toMatchObject({ text: edited, revision: 3, sentRevision: 1, supersededRevision: 2 });
     expect(await h.draft()).toEqual({ text: edited, revision: 3 });
+    expect(h.sent()).toEqual([...h.prefix, A]);
+    // Nothing was cut, but the composite Dan's other device may still show is not A's words plus a passage to send again.
+    const stale = await h.send({ text: withP, draftRevision: 2 });
+    expect([stale.statusCode, stale.json().reason, stale.json().currentRevision]).toEqual([409, 'superseded_composite', 3]);
     expect(h.sent()).toEqual([...h.prefix, A]);
     await h.end(first);
   });
@@ -301,15 +335,15 @@ describe.each(routes)('a stopped passage added to the shared draft around a Send
     await h.end(first);
   });
 
-  it('keeps the sent draft and the passage together, with the sent revision on record, when this process cannot vouch for the append', async () => {
+  it('keeps the sent draft and the passage together, with the sent revision on record, when the revision was written without provenance', async () => {
     const h = harness(route);
     const first = await h.begin();
     await h.put(A, 0);
-    // A restart, another replica or the moment between the write and its record: nothing says which revision held a passage.
+    // An older backend or a plain save: nothing says which revision held a passage, so nothing is cut and nothing is superseded.
     expect(await h.handOff(P, 1, false)).toMatchObject({ outcome: 'added', draft: { text: withP, revision: 2 } });
     expect(await h.draft()).toEqual({ text: withP, revision: 2 });
     expect((await h.send({ text: A, draftRevision: 1 })).statusCode).toBe(h.status);
-    expect(fake.db.row).toMatchObject({ text: withP, revision: 2, sentRevision: 1 });
+    expect(fake.db.row).toMatchObject({ text: withP, revision: 2, sentRevision: 1, supersededRevision: null, handoff: null });
     expect((await h.send({ text: A, draftRevision: 1 })).json().code).toBe('draft_already_sent');
     expect(h.sent()).toEqual([...h.prefix, A]);
     await h.end(first);
@@ -336,13 +370,118 @@ describe.each(routes)('a stopped passage added to the shared draft around a Send
   });
 });
 
+type Reply = Awaited<ReturnType<ReturnType<typeof harness>['send']>>;
+
+// The composite the passage made (A and the passage at revision 2) after A, sent at revision 1, took the passage out of the draft.
+describe.each(routes)('the composite of a sent draft and its passage, %s route', route => {
+  async function composite() {
+    const h = harness(route);
+    const first = await h.begin();
+    await h.put(A, 0);
+    await h.handOff(P, 1);
+    return { h, first };
+  }
+  // The send that goes first is held while its message is stored but not committed, so the other is certainly in flight behind it.
+  async function race(first: () => Promise<Reply>, second: () => Promise<Reply>) {
+    const reached = Promise.withResolvers<void>();
+    const open = Promise.withResolvers<void>();
+    fake.db.consumeGate = { reached: reached.resolve, open: open.promise };
+    const firstDone = first();
+    await reached.promise;
+    const secondDone = second();
+    await new Promise<void>(resolve => setImmediate(resolve));
+    open.resolve();
+    return Promise.all([firstDone, secondDone]);
+  }
+
+  it('is refused with the message that already holds A, by a process that never saw the append, and P is kept', async () => {
+    const { h, first } = await composite();
+    // The passage and the proof of it are one write: there is no later step for a crash or another replica to miss.
+    expect(fake.db.commits).toEqual([
+      { kind: 'put', text: A, revision: 1 },
+      { kind: 'put', text: withP, revision: 2, provenance: true },
+    ]);
+    expect(fake.db.row?.handoff).toEqual({ revision: 2, id: 'stop-1', start: A.length + 2, digest: draftHandoffDigest(P) });
+
+    const replica = harness('turns');
+    expect((await replica.send({ text: A, draftRevision: 1 })).statusCode).toBe(200);
+    const accepted = replica.accepted(A)!;
+    expect(fake.db.row).toMatchObject({ text: P, revision: 3, sentRevision: 1, supersededRevision: 2 });
+
+    const stale = await h.send({ text: withP, draftRevision: 2 });
+    expect(stale.statusCode).toBe(409);
+    expect(stale.json()).toMatchObject({
+      code: 'draft_already_sent', reason: 'superseded_composite', draftRevision: 2, sentRevision: 1, sentMessageId: accepted, currentRevision: 3,
+    });
+    // No receipt for the refused request: it was not stored, so it has no message, session or turn of its own.
+    for (const receipt of ['messageId', 'sessionId', 'turnId']) expect(stale.json()).not.toHaveProperty(receipt);
+    expect(h.sent()).toEqual([...h.prefix, A]);
+    expect(await h.draft()).toEqual({ text: P, revision: 3 });
+    expect(kinds()).toEqual(['put', 'put', 'consume']);
+    expect([...fake.db.owners]).toEqual([owner]);
+    await h.end(first);
+  });
+
+  it('never holds back a new message, edit B or the current draft, and still refuses the old composite after them', async () => {
+    const { h, first } = await composite();
+    expect((await h.send({ text: A, draftRevision: 1 })).statusCode).toBe(h.status);
+    const b = `${P} Also bring the invoice.`;
+    expect((await h.put(b, 3)).json()).toEqual({ text: b, revision: 4 });
+    // No draft revision: a new message, whatever its words.
+    expect((await h.send({ text: withP })).statusCode).toBe(h.status);
+    expect(fake.db.row).toMatchObject({ text: b, revision: 4, sentRevision: 1, supersededRevision: 2 });
+    const stale = await h.send({ text: withP, draftRevision: 2 });
+    expect([stale.statusCode, stale.json().reason, stale.json().currentRevision]).toEqual([409, 'superseded_composite', 4]);
+    // The current draft is Dan's own and is sent as he sees it.
+    expect((await h.send({ text: b, draftRevision: 4 })).statusCode).toBe(h.status);
+    expect(fake.db.row).toMatchObject({ text: '', revision: 5, sentRevision: 4 });
+    expect(h.sent()).toEqual([...h.prefix, A, withP, b]);
+    // After a later send the old composite is simply older than something sent: no reason, and the newest sent message is named.
+    const late = await h.send({ text: withP, draftRevision: 2 });
+    expect(late.json()).toMatchObject({ code: 'draft_already_sent', sentRevision: 4, sentMessageId: h.accepted(b) });
+    expect(late.json()).not.toHaveProperty('reason');
+    expect(h.sent()).toEqual([...h.prefix, A, withP, b]);
+    await h.end(first);
+  });
+
+  it('keeps one message when A is sent first and the composite is in flight, and a retry of A still finds A', async () => {
+    const { h, first } = await composite();
+    const replica = harness('turns');
+    const [a, stale] = await race(() => replica.send({ text: A, draftRevision: 1 }), () => h.send({ text: withP, draftRevision: 2 }));
+    expect(a.statusCode).toBe(200);
+    expect(stale.json()).toMatchObject({ code: 'draft_already_sent', reason: 'superseded_composite', sentRevision: 1, sentMessageId: h.accepted(A) });
+    expect(h.sent()).toEqual([...h.prefix, A]);
+    expect(fake.db.row).toMatchObject({ text: P, revision: 3, sentRevision: 1 });
+    // A's own response was lost: the same press again is A's message, not a second one.
+    const retry = await replica.send({ text: A, draftRevision: 1 });
+    expect(retry.json()).toMatchObject({ code: 'draft_already_sent', sentRevision: 1, messageId: h.accepted(A) });
+    expect(retry.json()).not.toHaveProperty('reason');
+    expect(h.sent()).toEqual([...h.prefix, A]);
+    await h.end(first);
+  });
+
+  it('keeps one message when the composite wins on another device, and tells A which message holds it', async () => {
+    const { h, first } = await composite();
+    const replica = harness('turns');
+    const [composed, a] = await race(() => h.send({ text: withP, draftRevision: 2 }), () => replica.send({ text: A, draftRevision: 1 }));
+    expect(composed.statusCode).toBe(h.status);
+    expect(a.statusCode).toBe(409);
+    expect(a.json()).toMatchObject({ code: 'draft_already_sent', draftRevision: 1, sentRevision: 2, sentMessageId: h.accepted(withP) });
+    for (const field of ['reason', 'messageId']) expect(a.json()).not.toHaveProperty(field);
+    expect(h.sent()).toEqual([...h.prefix, withP]);
+    expect(fake.db.row).toMatchObject({ text: '', revision: 3, sentRevision: 2, supersededRevision: null });
+    expect(kinds()).toEqual(['put', 'put', 'consume']);
+    await h.end(first);
+  });
+});
+
 describe('Send paths around a passage that never reach the cut', () => {
   it('never cuts or consumes for a client that sends no draft revision', async () => {
     const h = harness('turns');
     await h.put(A, 0);
     await h.handOff(P, 1);
     expect((await h.send({ text: A })).statusCode).toBe(200);
-    expect(fake.db.row).toEqual({ text: withP, revision: 2, sentRevision: null, sentMessageId: null });
+    expect(fake.db.row).toMatchObject({ text: withP, revision: 2, sentRevision: null, sentMessageId: null, supersededRevision: null });
     expect(kinds()).toEqual(['put', 'put']);
     expect(h.sent()).toEqual([A]);
   });
@@ -357,7 +496,7 @@ describe('Send paths around a passage that never reach the cut', () => {
       headers: { authorization: 'Bearer a.b.c', 'content-type': 'application/json' },
     });
     expect([busy.statusCode, busy.json().code]).toEqual([409, 'chat_turn_active']);
-    expect(fake.db.row).toEqual({ text: withP, revision: 2, sentRevision: null, sentMessageId: null });
+    expect(fake.db.row).toMatchObject({ text: withP, revision: 2, sentRevision: null, sentMessageId: null, supersededRevision: null });
     expect(kinds()).toEqual(['put', 'put']);
     // The same draft, steered: accepted once, and the passage is kept once.
     expect((await h.send({ text: A, draftRevision: 1 })).statusCode).toBe(202);

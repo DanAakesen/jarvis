@@ -121,18 +121,33 @@ export interface ConversationSearchInput {
   readonly limit: number;
 }
 
+/**
+ * What the draft row records about one revision made by adding a verified Windows passage: the stop it came from, the SHA-256 (hex)
+ * of the passage and where the passage starts in the text. It is written in the same statement that makes the revision.
+ */
+export interface DraftProvenance {
+  readonly id: string;
+  readonly digest: string;
+  readonly start: number;
+}
+
 export interface ConversationDraft {
   readonly text: string;
   readonly revision: number;
+  /** Set by the store only when the provenance was written together with exactly this revision; any later write ends it. */
+  readonly handoff?: DraftProvenance;
 }
 
 /**
  * `exact` makes `applied` mean that this very call wrote revision `expectedRevision + 1`. Without it a write of the words already
  * stored is also reported applied (a retried PUT cannot tell its own write from another device's), which is right for a client
  * saving its own draft and wrong for a caller that must know it made the revision, such as the stopped-passage handoff.
+ * `handoff` is honoured only with `exact`, and is stored with the revision this call made, in the same statement. A store that
+ * cannot keep it simply makes no claim.
  */
 export interface DraftWriteOptions {
   readonly exact?: boolean;
+  readonly handoff?: DraftProvenance;
 }
 
 /** What stays in the draft when a send of `sentRevision` commits after that revision was already added to; `undefined` cuts nothing. */
@@ -384,19 +399,34 @@ export class ConversationSubmissionJoinError extends Error {
 /**
  * `addMessage` stored nothing: a message was already accepted for this draft revision or a later one. `messageId` and
  * `sessionId` are set only when it was exactly this revision, so the sender can tell its own accepted copy from a newer send.
+ *
+ * `sentMessageId` and `sentSessionId` name the message accepted for `sentRevision` when that is a different revision from the
+ * one refused. `currentRevision` is set only for a superseded composite: the refused revision was a passage added to a revision
+ * that was sent (`sentRevision`), so sending it again would send that text twice. The draft is now at `currentRevision`.
  */
 export class ConversationDraftAlreadySentError extends Error {
   readonly draftRevision: number;
   readonly sentRevision: number;
   readonly messageId: string | undefined;
   readonly sessionId: string | undefined;
+  readonly sentMessageId: string | undefined;
+  readonly sentSessionId: string | undefined;
+  readonly currentRevision: number | undefined;
 
-  constructor(draftRevision: number, sentRevision: number, accepted?: { messageId: string; sessionId?: string }) {
+  constructor(
+    draftRevision: number,
+    sentRevision: number,
+    accepted?: { messageId: string; sessionId?: string },
+    evidence: { sent?: { messageId: string; sessionId?: string }; currentRevision?: number } = {},
+  ) {
     super('This draft was already sent. Nothing new was sent.');
     this.name = 'ConversationDraftAlreadySentError';
     this.draftRevision = draftRevision;
     this.sentRevision = sentRevision;
     this.messageId = accepted?.messageId;
     this.sessionId = accepted?.sessionId;
+    this.sentMessageId = evidence.sent?.messageId;
+    this.sentSessionId = evidence.sent?.sessionId;
+    this.currentRevision = evidence.currentRevision;
   }
 }
