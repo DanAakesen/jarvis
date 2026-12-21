@@ -26,6 +26,7 @@ import {
   microsoftDecisionModel, microsoftDecisionVersion, type DecisionProviderId,
 } from './decision-provider.js';
 import { identityCompositionRevision, identityContract } from './identity-composition.js';
+import { defaultHomeBriefingInstruction, homeBriefingFixed, homeBriefingFixedFor, homeBriefingInstructionLimit } from '../home/instructions.js';
 
 export interface RoleModelSettings<T extends string = ReasoningEffort> {
   model: string;
@@ -78,9 +79,14 @@ export interface Settings {
   presentation: {
     showWork: boolean;
   };
+  /** The calendar Daily brief at /home/brief. The Home briefing that PI writes is `homeBriefing`. */
   homeBrief: {
     instruction: string;
     maxVisibleLines: number;
+  };
+  /** The Home briefing, the Lock Screen and the widgets. An unsaved value reads as the default; a saved one, even empty, replaces it. */
+  homeBriefing: {
+    instruction: string;
   };
   decisions: {
     /** Which service scores decisions: Jev (Typesafe) or Microsoft-Decision-1.1 (Foundry). */
@@ -224,6 +230,7 @@ export const defaultSettings: Settings = {
     instruction: 'Give a concise, useful brief of my day. Prioritise time-sensitive commitments and helpful connections in the available data. Be specific and honest about missing or stale sources.',
     maxVisibleLines: 3,
   },
+  homeBriefing: { instruction: defaultHomeBriefingInstruction },
   decisions: { provider: defaultDecisionProvider },
   appearance: { theme: appearanceDefaults.theme },
   jarvis: { model: defaultRoleModels.chat, reasoning: 'none' },
@@ -286,6 +293,8 @@ export const settingsOptions = {
   projectVisibilities: ['private', 'public'],
   projectAgents: ['codex', 'copilot'],
   projectPolicies: ['deliver_pr', 'complete_without_deployment'],
+  /** Read-only: the fixed Home rules that stay beside the editable Home briefing instruction. */
+  homeBriefingFixed,
 } as const;
 
 export const xWatchlistStoreKey = 'x_watchlist.watches';
@@ -296,6 +305,7 @@ const settingKeys = {
   aboutMe: { text: 'profile.about_me', interview: 'profile.interview' },
   presentation: { showWork: 'presentation.show_work' },
   homeBrief: { instruction: 'homeBrief.instruction', maxVisibleLines: 'homeBrief.maxVisibleLines' },
+  homeBriefing: { instruction: 'homeBriefing.instruction' },
   decisions: { provider: 'decisions.provider' },
   appearance: Object.fromEntries(Object.keys(appearanceFieldRegistry).map(key =>
     [key, `appearance.${key}`])) as Record<keyof AppearancePreferences, string>,
@@ -370,8 +380,8 @@ function isOption(value: unknown, options: readonly string[]): value is string {
   return typeof value === 'string' && options.includes(value);
 }
 
-function validInstruction(value: unknown): value is string {
-  return typeof value === 'string' && value.length <= 2_000 &&
+function validInstruction(value: unknown, limit = 2_000): value is string {
+  return typeof value === 'string' && value.length <= limit &&
     ![...value].some((character) => {
       const code = character.charCodeAt(0);
       return code < 0x20 && character !== '\n' && character !== '\r' && character !== '\t';
@@ -399,6 +409,7 @@ function validSetting(
     if (key === 'instruction') return validInstruction(value);
     if (key === 'maxVisibleLines') return typeof value === 'number' && Number.isInteger(value) && value >= 1 && value <= 6;
   }
+  if (area === 'homeBriefing') return key === 'instruction' && validInstruction(value, homeBriefingInstructionLimit);
   if (area === 'presentation') return key === 'showWork' && typeof value === 'boolean';
   if (area === 'decisions') return key === 'provider' && isOption(value, settingsOptions.decisionProviders);
   if (area === 'appearance') return isAppearanceFieldValue(key, value);
@@ -566,6 +577,10 @@ const settingsPatchSchema = {
             maxVisibleLines: { type: 'integer', minimum: 1, maximum: 6 },
           },
         },
+        homeBriefing: {
+          type: 'object', minProperties: 1, additionalProperties: true,
+          properties: { instruction: { type: 'string', maxLength: homeBriefingInstructionLimit } },
+        },
         presentation: {
           type: 'object', minProperties: 1, additionalProperties: true,
           properties: { showWork: { type: 'boolean' } },
@@ -694,6 +709,7 @@ const modelFieldRoles: Record<string, ModelRole> = {
 };
 
 const settingFieldDescriptions: Readonly<Record<string, string>> = {
+  'homeBriefing.instruction': 'The owner\'s wording for the Home briefing on Home, the Lock Screen and widgets: voice, what to share and what to leave out. Not the calendar Daily brief (homeBrief.instruction). An empty value is kept as saved and nothing replaces it. Each Home path keeps its own fixed rules beside it. They are listed read-only in options.homeBriefingFixed (read with area homeBriefing), with what the code checks and a notice when a credential-like saved instruction is not sent.',
   'calendar.workMirrorEmail': 'Owner work email address for the work calendar mirror (empty string disables it). Invites this address to eligible personal primary-calendar events so the work calendar shows busy; never reads the work calendar or work mail. First save or change triggers a bounded backfill sending invitations for up to 100 upcoming eligible events per pass (also notifying any other guests on those events).',
   'calendar.workMirrorPrivate': 'When true (default), marks newly mirrored personal events private (visibility: "private") unless the event already has an explicit visibility.',
   'calendar.eventAlerts': 'When true, Jarvis sends an iPhone push notification shortly before upcoming calendar events (default false). Not email and unrelated to calendar.workMirrorEmail.',
@@ -1211,6 +1227,7 @@ export function settingsOptionsForCatalogue(
   };
   return {
     ...settingsOptions,
+    homeBriefingFixed: homeBriefingFixedFor(current?.homeBriefing.instruction),
     ...(!catalogue.codex && catalogue.codexReasonCode
       ? { codexSource: { status: 'unavailable', reason: catalogue.codexReasonCode } as const }
       : {}),

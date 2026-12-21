@@ -625,6 +625,41 @@ describe('PI situational state', () => {
     expect(failed.state?.summaryRefIds).toEqual([]);
   });
 
+  it('keeps the latest text a source reported in this process only, bounded, and never in the PI context', async () => {
+    const { service, store, proactive } = setup();
+    const observedAt = at.toISOString();
+    const fact = (ref: string, text: string, kind: 'health' | 'mail' | 'location' = 'health') =>
+      ({ ref, identity: ref, kind, label: `${kind} · ${ref}`, text, observedAt });
+    const observe = (source: 'health' | 'mail' | 'location', facts: ReturnType<typeof fact>[]) =>
+      service.observe(source, { source, state: 'ok', reason: null, observedAt, facts }, signal());
+    await observe('health', [
+      fact('progress', 'Squat up five kilos since June.' + ' x'.repeat(400)),
+      fact('private', 'githubApiTokenValue=fixture-secret'),
+    ]);
+    await observe('mail', [fact('message', 'A confirmation subject', 'mail')]);
+    await observe('location', [fact('device', 'Home address text', 'location')]);
+    const view = await service.read(signal());
+    const refs = new Map(view.state!.refs.map(ref => [ref.identity, ref]));
+    const progress = view.observed!.get(refs.get('progress')!.id)!;
+    expect(progress.materialHash).toBe(refs.get('progress')!.materialHash);
+    expect(Array.from(progress.text!).length).toBe(500);
+    // A credential-like fact is known and withheld, so it is not mistaken for text that has not arrived.
+    expect(view.observed!.get(refs.get('private')!.id)).toMatchObject({ text: null });
+    expect(view.observed!.has(refs.get('message')!.id)).toBe(false);
+    expect(view.observed!.has(refs.get('device')!.id)).toBe(false);
+    const { text } = await service.context(signal());
+    expect(text).not.toContain('Squat up five');
+    expect(JSON.stringify(store.records.get(owner))).not.toContain('Squat up five');
+
+    // The next accepted observation replaces the text wholesale, and a disabled source keeps none.
+    await observe('health', [fact('progress', 'Squat up six kilos.')]);
+    const next = await service.read(signal());
+    expect([...next.observed!.values()].map(entry => entry.text)).toEqual(['Squat up six kilos.']);
+    await proactive.settings.patch({ sources: { health: false } });
+    await observe('health', [fact('progress', 'Disabled.')]);
+    expect([...(await service.read(signal())).observed!.values()]).toEqual([]);
+  });
+
   it('refreshes one source observation and invalidates only facts tied to changed evidence', async () => {
     const { service, store } = setup();
     const first = await service.read(signal());

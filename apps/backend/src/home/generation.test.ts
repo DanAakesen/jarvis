@@ -41,7 +41,7 @@ async function fixture(start = '2026-12-19T05:30:00Z') {
   };
   const generators: ReturnType<typeof createHomeGenerator>[] = [];
   const briefing = createHomeBriefing({
-    store, situation, settings: () => proactive.settings.read(), preference: async () => 'Use short sentences.', now,
+    store, situation, settings: () => proactive.settings.read(), instruction: async () => 'Use short sentences.', now,
     budget: async () => (await generators[0]?.admission(at)) ?? 'unavailable',
     onRequested: () => generators[0]?.wake(),
   });
@@ -423,6 +423,37 @@ it('orders run states: pause over budget, a running run over its own reservation
   expect(await reader.status(signal)).toMatchObject({ run: 'unavailable', assessment: 'ready', spentDkk: null });
   read.mockRestore();
   expect(await reader.status(signal)).toMatchObject({ run: 'idle', spentDkk: 0.02 });
+});
+
+it('briefs on a day with health data and nothing due, and reads a restart that has not yet seen the text as unavailable, not quiet', async () => {
+  const f = await fixture();
+  await f.observe('');
+  const observedAt = '2026-12-19T05:30:00Z';
+  await f.situation.observe('health', { source: 'health', state: 'ok', reason: null, observedAt, facts: [
+    { ref: 'health:training', identity: 'health:training', kind: 'health', label: 'training · progress', text: 'Squat up five kilos since June.', observedAt }] }, signal);
+  const ref = (await f.situation.read(signal)).state!.refs.find(r => r.source === 'health')!;
+  const item = { ...f.item, headline: 'Your squat keeps climbing', body: 'The progress since June is steady. Keep the next session light?',
+    highlights: ['squat'], category: 'status', refIds: [ref.id] };
+  f.model.complete.mockImplementationOnce(async () => ({
+    text: JSON.stringify({ items: [{ ...item, expiresAt: '2026-12-19T11:30:00Z' }] }), dispatch: 'sent', usage: { inputTokens: 5000, outputTokens: 500, costDkk: 0.02 },
+  }));
+
+  // A process that has just started has the refs but not the text, so it neither guesses nor claims the day is quiet.
+  const cold = createHomeBriefing({
+    store: f.store, situation: { read: async s => ({ ...(await f.situation.read(s)), observed: new Map() }) },
+    settings: () => f.proactive.settings.read(), instruction: async () => '', budget: async () => 'ok', now: () => new Date(observedAt),
+  });
+  const waiting = createHomeGenerator({ briefing: cold, store: f.spendStore, model: f.model, now: () => new Date(observedAt) });
+  expect(await waiting.status(signal)).toMatchObject({ run: 'unavailable', assessment: 'never' });
+  expect((await waiting.tick()).result).toBe('skipped');
+  expect(f.model.complete).not.toHaveBeenCalled();
+
+  const generator = f.generator();
+  expect(await generator.status(signal)).toMatchObject({ run: 'idle' });
+  expect(await generator.tick()).toEqual({ result: 'published', trigger: 'never' });
+  expect(JSON.parse(f.model.complete.mock.calls[0]![0]).candidates).toEqual([
+    expect.objectContaining({ source: 'health', evidence: 'Squat up five kilos since June.' })]);
+  expect((await f.briefing.read(signal)).items).toMatchObject([{ headline: 'Your squat keeps climbing' }]);
 });
 
 it('charges nothing and releases the hold when no request left the process', async () => {
