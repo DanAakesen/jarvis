@@ -119,6 +119,8 @@ Start hands-free Voice from any native Schedule, Notes or Tasks tab. Use the pho
 
 Start dictation and Voice on the first press, recover the route when it drops, and keep listening, speaking and reconnect states truthful. Chat and Voice use the same PI results as iPhone. A reply notification should open its exact conversation/message without dropping a draft or interrupting active Voice. Physical Watch acceptance is separate from Apple build and JarvisCore tests.
 
+Home opens on a glance of the day: the time, the date, the Watch's own battery, a short briefing, today's steps and the tasks still open. It is built only from the snapshots the iPhone already sends (the Home brief's first sentence, the agenda, the step series, the task count) and the Watch's own clock and battery: no greeting is written, no model is called and nothing is filled in when a snapshot is missing, from another day or after a sign-out. Always On hides the briefing and keeps the counts. A completed-today task count is not in the iPhone's snapshots, so the glance cannot show task progress, only what is still open. Where each part of the glance leads is a proposal until Dan decides.
+
 ## Success criteria
 
 - The current daily core succeeds in order in Chat and Voice, with matching tool outcomes, no duplicate effects and no approval on a PI action other than DELETE and the exceptions in [Standing rules](#standing-rules). A complete reply or a truthful partial-result receipt reaches Dan once.

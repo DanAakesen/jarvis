@@ -38,6 +38,26 @@ public enum WatchDesignMetrics {
     public static let iconSmall = 12.0
     public static let icon = 15.0
 
+    // MARK: Glance
+
+    /// The glance at the top of Home: the large time over the orb, the briefing, then the steps and the tasks.
+    public static let glanceOrb = 130.0
+    /// The time's box; the orb is centred on it and may be larger.
+    public static let glanceTimeHeight = 70.0
+    public static let glanceOrbOpacity = 0.9
+    /// Always On: the orb is a still and this much of its strength.
+    public static let glanceOrbDimmedOpacity = 0.35
+    public static let glanceGraphHeight = 34.0
+    public static let glanceGraphLine = 1.5
+    /// The cumulative graph's fill under the line, as a share of the accent.
+    public static let glanceGraphFill = 0.2
+    public static let glanceGraphDot = 5.0
+    public static let glanceRing = 32.0
+    public static let glanceRingLine = 2.5
+    /// The thin line between the steps and the tasks.
+    public static let glanceDividerHeight = 38.0
+    public static let glanceBriefingLines = 2
+
     // MARK: Home rows
 
     public static let timeColumn = 36.0
@@ -76,6 +96,8 @@ public enum WatchDesignMetrics {
     /// the Watch design adds (a headline, row titles, a reply) sit here beside them.
     public enum TextRole: CaseIterable, Sendable {
         case number, headline, rowTitle, body, reply, bubble, state, pill, label, time, caption, small
+        /// The glance's large time and its task count.
+        case glanceTime, glanceCount
 
         public var style: JarvisTypeStyle {
             switch self {
@@ -91,6 +113,9 @@ public enum WatchDesignMetrics {
             case .pill: .init(size: 14.5, lineHeight: 18, weight: .semibold, tracking: 0, isMono: false, isNumeral: false)
             case .label: .init(size: 11.5, lineHeight: 14, weight: .semibold, tracking: 0, isMono: false, isNumeral: false)
             case .time: .init(size: 12.5, lineHeight: 16, weight: .medium, tracking: 0, isMono: false, isNumeral: true)
+            // Geist ships Regular as its lightest weight, so the approved picture's thin time is drawn in Regular.
+            case .glanceTime: .init(size: 58, lineHeight: 62, weight: .regular, tracking: -0.02, isMono: false, isNumeral: true)
+            case .glanceCount: .init(size: 26, lineHeight: 28, weight: .semibold, tracking: -0.01, isMono: false, isNumeral: true)
             }
         }
     }

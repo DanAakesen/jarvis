@@ -1,8 +1,9 @@
 import JarvisCore
 import SwiftUI
 
-/// Home: one scroll with the next event, the rest of today, tasks, this week's training, recent notes and the
-/// pages. The round chat button sits top left in the toolbar; the system draws the time top right. Everything shown
+/// Home: the glance, then one scroll with the next event, the rest of today, tasks, this week's training, recent
+/// notes and the pages. The glance (`WatchGlanceView`) is the top of the page and the rest scrolls beneath it. The
+/// round chat button sits top left in the toolbar; the system draws the time top right. Everything shown
 /// comes from the dashboard and health snapshots the iPhone already sends; a part the snapshot does not carry is
 /// left out, never filled in.
 struct WatchHomeView: View {
@@ -34,6 +35,8 @@ struct WatchHomeView: View {
             ScrollViewReader { proxy in
                 ScrollView {
                     VStack(alignment: .leading, spacing: CGFloat(WatchDesignMetrics.gap)) {
+                        WatchGlanceView(health: connection.snapshot, dashboard: displayedDashboard,
+                                        isSignedOut: glanceSignedOut, voiceActive: voiceActive)
                         if let state = blockingState {
                             state
                         } else {
@@ -283,6 +286,14 @@ struct WatchHomeView: View {
         }
         if let error = connection.dashboardError { return WatchStateView.failed(error, retry: retry) }
         return WatchStateView.loading("Loading today")
+    }
+
+    /// The glance leaves its personal parts out while signed out, including in the `signedout` fixture state.
+    private var glanceSignedOut: Bool {
+        #if DEBUG
+        if Self.forcedStateName == "signedout" { return true }
+        #endif
+        return connection.isSignedOut
     }
 
     private var displayedDashboard: WatchDashboardSnapshot? {
