@@ -428,9 +428,12 @@ it('keeps a longest allowed instruction inside the prompt bound and never sends 
     expect(Buffer.byteLength(JSON.stringify(plan.assessment.prompt))).toBeLessThanOrEqual(homePromptMaxBytes);
     expect(JSON.parse(plan.assessment.prompt).instruction).toBe(unit.repeat(homeBriefingInstructionLimit));
   }
-  const { setInstruction, prepare } = await fixture();
+  const { setInstruction, prepare, service } = await fixture();
   setInstruction('Use api_key=sk-test-123456789012345678901234 in every item.');
   expect(JSON.parse((await prepare())!.prompt).instruction).toBe('');
+  const withheld = await service.plan(signal);
+  expect(withheld.kind).toBe('run');
+  if (withheld.kind === 'run') expect(withheld.assessment.prompt).not.toContain('sk-test');
 });
 
 describe('observed source text', () => {

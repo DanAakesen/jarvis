@@ -5,7 +5,7 @@ import {
   type HomeBriefingFeedback, type HomeBriefingItem, type HomeBriefingRef, type HomeBriefingRefresh,
 } from '@jarvis/contracts';
 import { BriefingEvidence, containsIdentifier } from './briefing-evidence.js';
-import { homeBriefingInstructionLimit } from './instructions.js';
+import { homeInstructionForModel } from './instructions.js';
 import { hasCredentialMarker } from '../core/memory-policy.js';
 import { retainsObservedText, type PiSituationService, type PiSituationView } from '../pi/situation.js';
 import { copiesSubject, normalizeEvidence } from '../proactive/evidence-policy.js';
@@ -166,8 +166,8 @@ const expiryLead = 30 * 60_000;
 const oppositeScope = (settings: ProactiveSettings) =>
   settings.suggestionScope === 'all' ? undefined : settings.suggestionScope === 'personal' ? 'work' : 'personal';
 
-/** The saved instruction as the model reads it. A credential marker is never sent. The text is otherwise passed through unchanged. */
-const instructionData = (saved: string) => hasCredentialMarker(saved) ? '' : saved.slice(0, homeBriefingInstructionLimit);
+/** The saved instruction as the model reads it. The one rule for both paths is `homeInstructionForModel`. */
+const instructionData = (saved: string) => homeInstructionForModel(saved).text;
 
 // The text-independent checks a ref must pass before an item may cite it or the generator may offer it.
 function refUsable(view: PiSituationView, settings: ProactiveSettings, ref: NonNullable<PiSituationView['state']>['refs'][number], at: number) {

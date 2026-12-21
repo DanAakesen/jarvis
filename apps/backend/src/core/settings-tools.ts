@@ -192,7 +192,7 @@ const updateSettingsReceipt: ToolReceipt = {
 
 export const getSettingsTool: JarvisTool = {
   name: 'get_settings',
-  description: 'Read non-secret settings and valid options before updates. Use the calendar area for work calendar mirror (calendar.workMirrorEmail, calendar.workMirrorPrivate) and phone event alerts (calendar.eventAlerts). Use the aboutMe or identity area in an owner turn for recent profile changes and their sources. The location area reports only the last passive approximate observation and its time. Use get_current_location for the current position.',
+  description: 'Read non-secret settings and valid options before updates. Use the calendar area for work calendar mirror (calendar.workMirrorEmail, calendar.workMirrorPrivate) and phone event alerts (calendar.eventAlerts). Use the aboutMe or identity area in an owner turn for recent profile changes and their sources. The location area reports only the last passive approximate observation and its time. The read-only Home briefing rules and the notice about a withheld instruction come with the homeBriefing area, not the all-areas read. Use get_current_location for the current position.',
   inputSchema: getSettingsSchema,
   sensitive: true,
   async execute(input, request, signal) {
@@ -220,7 +220,11 @@ export const getSettingsTool: JarvisTool = {
       homeBriefing: ['homeBriefingFixed'],
       decisions: ['decisionProviders', 'decisionProviderModels'],
     } as const;
-    if (area === undefined) return { settings, options, fields };
+    if (area === undefined) {
+      // The read-only Home briefing rules are long and come with area homeBriefing; keeping them out holds the all-areas read under the call_tool size limit.
+      const rest = Object.fromEntries(Object.entries(options).filter(([key]) => key !== 'homeBriefingFixed'));
+      return { settings, options: rest, fields };
+    }
     if (typeof area !== 'string' || !Object.hasOwn(optionKeys, area)) {
       throw new ToolRefusal(`Invalid area. Valid values: ${Object.keys(optionKeys).join(', ')}.`);
     }

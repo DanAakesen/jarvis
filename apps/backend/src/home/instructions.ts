@@ -1,9 +1,12 @@
+import { hasCredentialMarker } from '../core/memory-policy.js';
+
 /**
  * The instructions behind Home. The Home briefing instruction is the one wording Dan reads and edits (Settings →
  * Instructions → Home briefing). It is separate from the calendar Daily brief (`homeBrief.instruction`), which writes
  * the day summary at /home/brief. The fixed rules below stay beside it. The independent Home generator and the PI
  * review both compose their prompts from these lines, and the same lines reach the clients read-only through
- * `options.homeBriefingFixed`, so nothing that steers Home is hidden.
+ * `options.homeBriefingFixed`, so nothing that steers Home is hidden. The same block says which rules the code checks
+ * and that a credential-like saved instruction is not sent.
  */
 export const homeBriefingInstructionLimit = 2_000;
 
@@ -33,7 +36,7 @@ const privacy: readonly Line[] = [
   { text: 'Keep sensitive health and financial details out of headlines and highlights.' },
   { text: 'Drop corrected, completed, stale or already covered items, and never repeat items in prior that were dismissed or marked wrong.' },
   { text: 'Make no assumptions about time or health from missing data.', only: 'review' },
-  { text: 'Items that break these rules, or fall outside the person\'s source, category and scope settings, are dropped before they are shown.' },
+  { text: 'Items that fall outside the person\'s source, category and scope settings are dropped before they are shown.' },
 ];
 
 const used = (lines: readonly Line[], path: HomePath) => lines.filter(line => !line.only || line.only === path).map(line => line.text);
@@ -49,8 +52,51 @@ const where: Readonly<Record<HomePath, string>> = {
 };
 const shown = (lines: readonly Line[]) => lines.map(line => (line.only ? where[line.only] : '') + line.text);
 
-/** Every fixed rule, once, split into format and privacy, for the read-only block in Settings. */
+/**
+ * What the code verifies before an item is shown (`stampsFor` and the item schema in `briefing.ts`), on both paths. It
+ * lists only checks that exist. The last line says plainly that the other rules above are instructions to the model.
+ */
+const checks: readonly string[] = [
+  'Each item cites 1 to 4 pieces of evidence that are fresh, verified and allowed by your source, category and scope settings.',
+  'The item count, lengths, highlights, scope, category and 24-hour expiry follow the format rules above.',
+  'Passwords, keys, tokens, links, markup and email addresses are rejected anywhere in an item.',
+  'Copied mail subjects and text, and internal ids, are rejected.',
+  'Money amounts are rejected in headlines and highlights, but not in the body.',
+  'Numbers are rejected in the headlines and highlights of health and nutrition items.',
+  'A changed source retires its item, and a dismissed item does not return.',
+  'The other rules above are instructions to the model and are not all checked in code. That includes what counts as sensitive health or financial detail, and what is corrected, completed or already covered.',
+];
+
+const instructionUse =
+  'A saved instruction that looks like it holds a password, secret, key or token is never sent to the model. Home then follows the fixed rules alone.';
+const heldNotice =
+  'Not sent. Your saved instruction looks like it holds a password, secret, key or token, so Home ignores it and follows the fixed rules alone. Remove that wording and save again.';
+
+/**
+ * The saved instruction as the model reads it, for both Home paths. A credential marker is never sent, and the text is
+ * otherwise passed through unchanged. `held` is true when a saved instruction was withheld, so Settings can say so.
+ */
+export function homeInstructionForModel(saved: string): { text: string; held: boolean } {
+  const held = hasCredentialMarker(saved);
+  return { text: held ? '' : saved.slice(0, homeBriefingInstructionLimit), held };
+}
+
+/**
+ * Every fixed rule, once, for the read-only block in Settings: `format` and `privacy` are the lines both prompts carry,
+ * `checks` and `instruction` explain what the code verifies and how the saved instruction is used, and `notice` is empty
+ * unless the saved instruction is being withheld.
+ */
 export const homeBriefingFixed = Object.freeze({
   format: Object.freeze([intro, ...shown(format)]),
   privacy: Object.freeze(shown(privacy)),
+  checks: Object.freeze([...checks]),
+  instruction: Object.freeze([instructionUse]),
+  notice: Object.freeze([] as string[]),
 });
+
+/** The block for one reading: the same lines plus, when the current saved instruction is withheld, a notice that never repeats its text. */
+export function homeBriefingFixedFor(saved?: string): typeof homeBriefingFixed {
+  return saved !== undefined && homeInstructionForModel(saved).held
+    ? Object.freeze({ ...homeBriefingFixed, notice: Object.freeze([heldNotice]) })
+    : homeBriefingFixed;
+}

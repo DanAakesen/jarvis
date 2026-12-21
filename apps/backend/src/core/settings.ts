@@ -26,7 +26,7 @@ import {
   microsoftDecisionModel, microsoftDecisionVersion, type DecisionProviderId,
 } from './decision-provider.js';
 import { identityCompositionRevision, identityContract } from './identity-composition.js';
-import { defaultHomeBriefingInstruction, homeBriefingFixed, homeBriefingInstructionLimit } from '../home/instructions.js';
+import { defaultHomeBriefingInstruction, homeBriefingFixed, homeBriefingFixedFor, homeBriefingInstructionLimit } from '../home/instructions.js';
 
 export interface RoleModelSettings<T extends string = ReasoningEffort> {
   model: string;
@@ -709,7 +709,7 @@ const modelFieldRoles: Record<string, ModelRole> = {
 };
 
 const settingFieldDescriptions: Readonly<Record<string, string>> = {
-  'homeBriefing.instruction': 'The owner\'s wording for the Home briefing on Home, the Lock Screen and widgets: voice, what to share and what to leave out. Not the calendar Daily brief (homeBrief.instruction). An empty value is kept as saved and nothing replaces it. The fixed format and privacy rules stay beside it and are listed read-only in options.homeBriefingFixed.',
+  'homeBriefing.instruction': 'The owner\'s wording for the Home briefing on Home, the Lock Screen and widgets: voice, what to share and what to leave out. Not the calendar Daily brief (homeBrief.instruction). An empty value is kept as saved and nothing replaces it. The fixed format and privacy rules stay beside it, with what the code checks and a notice when a credential-like saved instruction is not sent, and are listed read-only in options.homeBriefingFixed.',
   'calendar.workMirrorEmail': 'Owner work email address for the work calendar mirror (empty string disables it). Invites this address to eligible personal primary-calendar events so the work calendar shows busy; never reads the work calendar or work mail. First save or change triggers a bounded backfill sending invitations for up to 100 upcoming eligible events per pass (also notifying any other guests on those events).',
   'calendar.workMirrorPrivate': 'When true (default), marks newly mirrored personal events private (visibility: "private") unless the event already has an explicit visibility.',
   'calendar.eventAlerts': 'When true, Jarvis sends an iPhone push notification shortly before upcoming calendar events (default false). Not email and unrelated to calendar.workMirrorEmail.',
@@ -1227,6 +1227,7 @@ export function settingsOptionsForCatalogue(
   };
   return {
     ...settingsOptions,
+    homeBriefingFixed: homeBriefingFixedFor(current?.homeBriefing.instruction),
     ...(!catalogue.codex && catalogue.codexReasonCode
       ? { codexSource: { status: 'unavailable', reason: catalogue.codexReasonCode } as const }
       : {}),
