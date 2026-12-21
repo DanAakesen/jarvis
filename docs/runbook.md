@@ -64,6 +64,8 @@ If an unhealthy revision is serving and the known-good revision is compatible, u
 
 **Task reminder snoozes** ([migration 0143](../db/migrations/0143_reminder_actions.sql)). Keep the schema in place. Older workers skip automatic reminders in the `snoozed` state. Roll forward promptly to a compatible worker. If the rollback lasts beyond 24 hours after the task deadline, the worker marks the snooze expired on roll-forward. The reminder never fires even though the owner received `moved`.
 
+**GPT-Live 1.2 usage** ([migration 0158](../db/migrations/0158_live_voice_calls.sql)). Keep the table in place: its rows are the only record of the seconds the provider reported and of whether each session was confirmed closed, and the down script refuses (error 51158) while any exists. A revision from before 0158 ignores the table and records no Live calls, so those calls are missing from the Usage report until you roll forward. Rolling forward needs nothing else: the new revision applies any pending migration before it listens.
+
 ### Coding runner rollout and rollback
 
 [Runner deploy](../.github/workflows/runner-deploy.yml) ensures the private `runner-metadata` container via ARM, grants container-scoped `Storage Blob Data Contributor` on that container, verifies every runner agent's probe `codex_models_digest` matches the built image's `/opt/cli/codex-models.json`, and publishes `runner-metadata/codex-models.json` with a bounded 180-second retry for newly granted RBAC propagation. Publication does not depend on whether `Deploy` or `Runner deploy` runs first, and the backend uses no static Codex model fallback and does not cache failed metadata reads.
