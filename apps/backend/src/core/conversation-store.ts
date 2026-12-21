@@ -134,11 +134,22 @@ export interface DraftProvenance {
 }
 
 /**
- * The unbroken run of passages the backend added with consecutive exact writes, ending at the revision this provenance describes:
- * one entry per accepted passage, oldest first. An ordinary edit ends the run, so the next passage begins a new one. The run is
- * kept as a list so a run of any length has evidence for every boundary.
+ * The passages the backend added with consecutive exact writes, ending at the revision this provenance describes: one entry per
+ * accepted passage, oldest first, so a run of any length has evidence for every boundary. A revision the backend did not write
+ * (Dan's own edit) is a jump in the revisions, and the entries on either side of it are separate chains: the newest chain is the
+ * one the draft text can still be checked against, and the chains before it stay as evidence of which revisions were composites
+ * (the store keeps only the most recent ones, never the text).
  */
 export type DraftRun = readonly DraftRunPassage[];
+
+/**
+ * The revisions one chain of passages covers: the text of revision `base` is the start of every later revision up to `last`, because
+ * each of those revisions is the one before it plus one passage the backend added.
+ */
+export interface DraftSpan {
+  readonly base: number;
+  readonly last: number;
+}
 
 /**
  * The evidence for one accepted boundary: `revision` is the revision that passage made, `start` is where it starts in the text

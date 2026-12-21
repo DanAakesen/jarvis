@@ -8,13 +8,16 @@ import {
   type DraftRun,
   type DraftWriteOptions,
 } from '../core/conversation-store.js';
-import { draftHandoffDigest, draftHandoffPolicy, parseDraftRun, serializeDraftRun } from '../core/draft-handoff.js';
+import { draftHandoffDigest, draftHandoffPolicy, parseDraftRun, serializeDraftRun, spansOf, splitRun } from '../core/draft-handoff.js';
 import { databaseReadRequest } from './wake-retry.js';
 
 const emptyDraft: ConversationDraft = { text: '', revision: 0 };
 
 /** Longest stop id the provenance column holds. A longer one is left out, which reads as "no claim", never as a wrong one. */
 const handoffIdLimit = 200;
+
+/** How many entries of chains before the newest one a stored run keeps, so the column stays small however long Dan edits and adds. */
+const draftRunHistory = 32;
 
 const draftColumns = `draft_text AS text, revision, handoff_revision AS handoffRevision, handoff_id AS handoffId,
   handoff_start AS handoffStart, handoff_digest AS handoffDigest, handoff_run AS handoffRun`;
@@ -61,15 +64,23 @@ function validProvenance(handoff: DraftProvenance | undefined, text: string): ha
 }
 
 /**
- * The run that ends at the revision about to be written, from the locked row it follows. The passage continues the previous run
+ * The run that ends at the revision about to be written, from the locked row it follows. The passage continues the newest chain
  * only when that row was itself a verified handoff revision and the new text is exactly its text, a blank line and the new passage
- * (so nothing was edited in between); otherwise it starts a run of its own. A previous passage an older backend wrote, which has
- * no run, is the first entry. The new entry's digest is worked out from the locked text, never taken from the caller.
+ * (so nothing was edited in between); then the chain is carried over, verified, with the chains before it. Otherwise it starts a
+ * chain of its own: the revisions in between (Dan's edit, or a send) are the jump that separates it, and the stored entries stay
+ * in front of it as the evidence of which of their revisions were composites. An entry for the revision just before is dropped,
+ * so a chain is never joined to a write that is not the text before it plus a passage. A passage an older backend wrote, which
+ * has no run, is the first entry. The new entry's digest is worked out from the locked text, never taken from the caller.
+ * The chains before the newest keep their latest `draftRunHistory` entries, the oldest go first, and nothing about them is text.
  */
-function runAfterAppend(previous: ConversationDraft, revision: number, text: string, start: number): DraftRun {
+function runAfterAppend(previous: ConversationDraft, stored: DraftRun | undefined, revision: number, text: string, start: number): DraftRun {
+  const added = { revision, start, digest: draftHandoffDigest(text.slice(start)) };
+  const known = stored ?? [];
   const carried = draftHandoffPolicy.verifiedRun(previous);
-  const continues = carried !== undefined && start === previous.text.length + 2 && text.startsWith(`${previous.text}\n\n`);
-  return [...(continues ? carried : []), { revision, start, digest: draftHandoffDigest(text.slice(start)) }];
+  if (carried !== undefined && start === previous.text.length + 2 && text.startsWith(`${previous.text}\n\n`)) {
+    return [...splitRun(known).earlier.slice(-draftRunHistory), ...carried, added];
+  }
+  return [...known.filter(item => item.revision < revision - 1).slice(-draftRunHistory), added];
 }
 
 export async function readDraft(pool: sql.ConnectionPool, owner: string): Promise<ConversationDraft> {
@@ -99,7 +110,7 @@ async function changeDraft(transaction: sql.Transaction, owner: string, text: st
   if (handoff) {
     // The provenance goes in with the revision it describes, so there is no moment, crash or replica in which one exists without the other.
     // So does the run: it is worked out here from the row this transaction holds, never taken from the caller.
-    const run = runAfterAppend(previous, revision, text, handoff.start);
+    const run = runAfterAppend(previous, row ? runOf(row) : undefined, revision, text, handoff.start);
     write.input('handoffId', sql.NVarChar(handoffIdLimit), handoff.id).input('handoffStart', sql.Int, handoff.start)
       .input('handoffDigest', sql.Char(64), handoff.digest).input('handoffRun', sql.NVarChar(sql.MAX), serializeDraftRun(run));
     if (row) {
@@ -141,14 +152,17 @@ interface ConsumeRow extends DraftRow {
 }
 
 function storedOf(row: ConsumeRow): StoredDraft {
-  const first = runOf(row)?.[0];
+  const spans = spansOf(runOf(row) ?? []);
+  const newest = spans[spans.length - 1];
   return {
     ...draftOf(row),
     sentRevision: row.sentRevision,
     sentMessageId: row.sentMessageId,
     ...(row.handoffRevision === null ? {} : {
       handoffRevision: row.handoffRevision,
-      handoffBase: Math.min((first?.revision ?? row.handoffRevision) - 1, row.handoffRevision - 1),
+      // Without a run (an older backend wrote the handoff) only the revision before the passage is known.
+      handoffBase: newest?.base ?? (row.handoffStart === 0 ? row.handoffRevision : row.handoffRevision - 1),
+      ...(spans.length > 1 ? { earlierHandoffs: spans.slice(0, -1) } : {}),
     }),
     ...(row.supersededRevision === null ? {} : { supersededRevision: row.supersededRevision }),
   };

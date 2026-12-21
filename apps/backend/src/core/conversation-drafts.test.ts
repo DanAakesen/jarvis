@@ -215,6 +215,49 @@ it('refuses every intermediate composite of an unbroken run of passages once the
   });
 });
 
+it('refuses the composites of a chain before Dan\'s own edit, and only those, next to the chain after it', () => {
+  // A at 1, P at 2, Dan's edit B at 3, Q at 4: the chain before the edit covers 1 to 2, the one after it 3 to 4.
+  const draft = {
+    text: 'B\n\nQ', revision: 4, sentRevision: null, sentMessageId: null,
+    handoffRevision: 4, handoffBase: 3, earlierHandoffs: [{ base: 1, last: 2 }],
+  };
+  const proof = (_draft: unknown, sent: number) => (sent === 3 ? 'Q' : undefined);
+  // A is accepted late: the draft stays whole, and A with P (2) is superseded even though the latest run does not reach back to it.
+  const late = sendDraft(draft, 1, '9', proof) as { next: typeof draft };
+  expect(late.next).toEqual({ text: 'B\n\nQ', revision: 4, sentRevision: 1, sentMessageId: '9', supersededRevision: 2 });
+  const after = { ...late.next, handoffRevision: 4, handoffBase: 3, earlierHandoffs: [{ base: 1, last: 2 }] };
+  expect(sendDraft(after, 2, '10', proof)).toEqual({ refused: { sentRevision: 1, sentMessageId: '9', currentRevision: 4 } });
+  // Dan's edit (3) and the draft (4) are not held back, and the edit still cuts what was added after it.
+  expect(sendDraft(after, 4, '10', proof)).toMatchObject({ next: { text: '', revision: 5, sentRevision: 4 } });
+  expect(sendDraft(after, 3, '10', proof)).toEqual({
+    next: { text: 'Q', revision: 5, sentRevision: 3, sentMessageId: '10', supersededRevision: 4 },
+  });
+});
+
+it('moves a composite it cannot cut to a new revision, keeping its whole text, so an in-flight request for the old one is refused', () => {
+  // The send of A at 1 is accepted, and the draft is the composite at 2, but nothing vouches for where P starts.
+  const draft = { text: 'A\n\nP', revision: 2, sentRevision: null, sentMessageId: null, handoffRevision: 2, handoffBase: 1 };
+  const bumped = sendDraft(draft, 1, '9', () => undefined) as { next: typeof draft };
+  expect(bumped.next).toEqual({ text: 'A\n\nP', revision: 3, sentRevision: 1, sentMessageId: '9', supersededRevision: 2 });
+  // The composite that was in flight is now an older, superseded revision: refused, never sent as a second copy of A.
+  const after = { ...bumped.next, handoffRevision: 2, handoffBase: 1 };
+  expect(sendDraft(after, 2, '10', () => undefined)).toEqual({ refused: { sentRevision: 1, sentMessageId: '9', currentRevision: 3 } });
+  // The whole text is still what the draft sends, at the revision it is at now.
+  expect(sendDraft(after, 3, '10', () => undefined)).toMatchObject({ next: { text: '', revision: 4, sentRevision: 3 } });
+  // The same for a chain of several passages: the draft is the last revision of the chain whichever revision inside it was sent.
+  const middle = { text: 'A\n\nP\n\nQ', revision: 3, sentRevision: null, sentMessageId: null, handoffRevision: 3, handoffBase: 1 };
+  expect(sendDraft(middle, 1, '9', () => undefined)).toEqual({
+    next: { text: 'A\n\nP\n\nQ', revision: 4, sentRevision: 1, sentMessageId: '9', supersededRevision: 3 },
+  });
+  // A draft that already moved past the chain's last revision keeps its revision, and a sent revision outside every chain changes nothing.
+  expect(sendDraft({ ...draft, revision: 3 }, 1, '9', () => undefined)).toEqual({
+    next: { text: 'A\n\nP', revision: 3, sentRevision: 1, sentMessageId: '9', supersededRevision: 2 },
+  });
+  expect(sendDraft({ ...draft, handoffBase: 2 }, 1, '9', () => undefined)).toEqual({
+    next: { text: 'A\n\nP', revision: 2, sentRevision: 1, sentMessageId: '9' },
+  });
+});
+
 it('serves private draft text only to its owner and returns the winning revision on conflict', async () => {
   const app = Fastify();
   const owner = '680ff741-4f3c-4a0f-84f4-d77304ff5fbe';

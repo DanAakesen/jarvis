@@ -1,6 +1,6 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { draftHandoffDigest, draftHandoffPolicy } from './draft-handoff.js';
-import type { ConversationDraft, ConversationStore, DraftProvenance, DraftRemainder } from './conversation-store.js';
+import type { ConversationDraft, ConversationStore, DraftProvenance, DraftRemainder, DraftSpan } from './conversation-store.js';
 
 export const draftRevisionSchema = { type: 'integer', minimum: 0, maximum: 2_147_483_646 } as const;
 /** The longest draft a client can save again with `PUT /conversation/draft`. The store itself has no limit. */
@@ -93,9 +93,10 @@ export async function appendToChatDraft(
 /**
  * One owner's shared Chat draft as stored. The sent pair names the newest revision a message was accepted for.
  * `handoffRevision` is the revision the stored provenance was written with, kept after that revision is gone, and `handoff` is the
- * provenance itself only while the draft is still that revision. `handoffBase` is the revision the first passage of the run that
- * ended at `handoffRevision` was added to. `supersededRevision` is the last revision of the composites (the sent revision plus the
- * passages added to it) that are no longer sendable, because the sent revision's words were accepted without them.
+ * provenance itself only while the draft is still that revision. `handoffBase` is the revision the first passage of the chain that
+ * ended at `handoffRevision` was added to, and `earlierHandoffs` are the chains before it, separated from it by revisions Dan edited.
+ * `supersededRevision` is the last revision of the composites (the sent revision plus the passages added to it) that are no longer
+ * sendable, because the sent revision's words were accepted without them.
  */
 export interface StoredDraft {
   readonly text: string;
@@ -105,6 +106,7 @@ export interface StoredDraft {
   readonly handoff?: DraftProvenance;
   readonly handoffRevision?: number;
   readonly handoffBase?: number;
+  readonly earlierHandoffs?: readonly DraftSpan[];
   readonly supersededRevision?: number;
 }
 
@@ -142,13 +144,18 @@ export type DraftSend =
  * (edited, typed back to the same words, written by anything else, or unknown to this process) stays whole as the older rule
  * leaves it.
  *
- * The composites that revision was added to are then superseded, however the draft went on: the row keeps the run of revisions
- * whose provenance proved each was the previous one plus a passage (`handoffBase` to `handoffRevision`, whether the passages
- * were cut or Dan edited on top of them first). A later send of exactly one of those intermediate revisions, which is after the
- * sent one and before the current draft, is refused with the revision and the message that already hold its words, instead of
- * sending them twice or recording what remains as sent. It is refused by identity alone: the current draft, a new message
- * (revision 0) and any revision outside that run are never held back, and no text is compared. The opposite order needs no rule:
+ * The composites that revision was added to are then superseded, however the draft went on: the row keeps the chains of revisions
+ * whose provenance proved each was the previous one plus a passage (a `handoffBase` to `handoffRevision` span for the newest chain,
+ * and `earlierHandoffs` for the chains before the revisions Dan edited, whether the passages were cut or Dan edited on top of
+ * them first). A later send of exactly one of those intermediate revisions, which is after the sent one and before the current
+ * draft, is refused with the revision and the message that already hold its words, instead of sending them twice or recording
+ * what remains as sent. It is refused by identity alone: the current draft, a new message (revision 0), Dan's own edits between
+ * the chains and any revision outside every span are never held back, and no text is compared. The opposite order needs no rule:
  * a send of a composite first leaves only what came after it, and the older revisions are then at or before the sent one.
+ *
+ * When the sent revision is proven to be inside a span but nothing can be cut (the stored run no longer describes the text), the
+ * current draft is itself such a composite. Its text is kept whole, never guessed at, but it moves to a new revision, so that a
+ * request still in flight for the revision it was at is refused as a superseded composite instead of sending the same words twice.
  */
 export function sendDraft(current: StoredDraft, revision: number, messageId: string, remainder?: DraftRemainder): DraftSend {
   if (revision > 0 && current.sentRevision !== null && revision <= current.sentRevision) {
@@ -175,14 +182,18 @@ export function sendDraft(current: StoredDraft, revision: number, messageId: str
   const records = revision > 0 && revision <= current.revision;
   if (!consumes && !records) return { next: null };
   const kept = consumes ? undefined : remainder?.(current, revision);
-  const handoffBase = current.handoffBase ?? (current.handoffRevision === undefined ? undefined : current.handoffRevision - 1);
-  const supersedes = !consumes && current.handoffRevision !== undefined && handoffBase !== undefined
-    && handoffBase <= revision && revision < current.handoffRevision;
-  const superseded = supersedes ? current.handoffRevision : current.supersededRevision;
+  const newest = current.handoffRevision === undefined
+    ? []
+    : [{ base: current.handoffBase ?? current.handoffRevision - 1, last: current.handoffRevision }];
+  const span = consumes ? undefined
+    : [...(current.earlierHandoffs ?? []), ...newest].find(({ base, last }) => base <= revision && revision < last);
+  const superseded = span?.last ?? current.supersededRevision;
+  // A composite the stored run cannot cut stays whole, but not at the revision a request may still be in flight for.
+  const moves = kept !== undefined || span?.last === current.revision;
   return {
     next: {
       text: consumes ? '' : kept ?? current.text,
-      revision: consumes || kept !== undefined ? current.revision + 1 : current.revision,
+      revision: consumes || moves ? current.revision + 1 : current.revision,
       sentRevision: records ? revision : current.sentRevision,
       sentMessageId: records ? messageId : current.sentMessageId,
       ...(superseded === undefined ? {} : { supersededRevision: superseded }),

@@ -625,20 +625,114 @@ describe.each(routes)('two stopped passages added before the sent draft is accep
     await again.h.end(again.first);
   });
 
-  it('starts a new run after Dan\'s own edit, which is kept whole, and never cuts across it', async () => {
+  // A at 1, P at 2, Dan's own edit B at 3 and then Q at 4: the passages before and after his edit are two chains of one row, and the
+  // edit is a revision the backend never wrote, so it is the gap between them.
+  async function editedBetween() {
     const h = harness(route);
     const first = await h.begin();
     await h.put(A, 0);
     await h.handOff(P, 1, true, 'stop-1');
-    const edited = `${withP} Also bring the invoice.`;
-    expect((await h.put(edited, 2)).statusCode).toBe(200);
+    const b = `${withP} Also bring the invoice.`;
+    expect((await h.put(b, 2)).statusCode).toBe(200);
     expect(await h.handOff(Q, 3, true, 'stop-2')).toMatchObject({ outcome: 'added', draft: { revision: 4 } });
-    const text = `${edited}\n\n${Q}`;
-    // The edit broke the chain: the run starts again at the passage added after it, and nothing before the edit is in it.
-    expect(storedRun()).toEqual([entry(4, edited.length + 2, Q)]);
+    return { h, first, b, text: `${b}\n\n${Q}`, marker: { id: 'stop-2', baseRevision: 3, digest: draftHandoffDigest(Q) } };
+  }
+
+  it('keeps the chain before Dan\'s own edit next to the one after it, never cuts across the edit and keeps the edited draft whole', async () => {
+    const { h, first, b, text, marker } = await editedBetween();
+    // The edit broke the chain: the run after it starts again at Q, and the chain before it stays as the evidence for its revisions.
+    expect(storedRun()).toEqual([entry(2, A.length + 2, P), entry(4, b.length + 2, Q)]);
     expect((await h.send({ text: A, draftRevision: 1 })).statusCode).toBe(h.status);
-    expect(fake.db.row).toMatchObject({ text, revision: 4, sentRevision: 1, supersededRevision: null });
-    expect(await h.draft()).toEqual({ text, revision: 4, handoff: { id: 'stop-2', baseRevision: 3, digest: draftHandoffDigest(Q) } });
+    expect(fake.db.row).toMatchObject({ text, revision: 4, sentRevision: 1, supersededRevision: 2 });
+    expect(await h.draft()).toEqual({ text, revision: 4, handoff: marker });
+    await h.end(first);
+  });
+
+  it('refuses the old A with P once A was accepted late, on every process, and keeps Dan\'s whole edited draft at its own revision', async () => {
+    const { h, first, text, marker } = await editedBetween();
+    const other = replica();
+    expect((await other.send({ text: A, draftRevision: 1 })).statusCode).toBe(200);
+    const accepted = other.accepted(A)!;
+    expect(fake.db.row).toMatchObject({ text, revision: 4, sentRevision: 1, sentMessageId: BigInt(accepted), supersededRevision: 2 });
+    // The old A with P arrives under another press, on the process that held it and on one started after a restart.
+    for (const process of [h, replica(), replica()]) {
+      const stale = await process.send({ text: withP, draftRevision: 2 });
+      expect(stale.statusCode).toBe(409);
+      expect(stale.json()).toMatchObject(superseded(2, 1, accepted, 4));
+      for (const receipt of ['messageId', 'sessionId', 'turnId']) expect(stale.json()).not.toHaveProperty(receipt);
+    }
+    // The draft Dan edited is not the refused revision: it is untouched, still marked as what it is, and still his to send.
+    expect(await h.draft()).toEqual({ text, revision: 4, handoff: marker });
+    expect(h.sent()).toEqual([...h.prefix, A]);
+    expect(kinds()).toEqual(['put', 'put', 'put', 'put', 'consume']);
+    expect((await h.send({ text, draftRevision: 4 })).statusCode).toBe(h.status);
+    expect(h.sent()).toEqual([...h.prefix, A, text]);
+    await h.end(first);
+  });
+
+  it('does not hold back Dan\'s edit, which cuts Q when it is sent late, and still refuses the old A with P after it', async () => {
+    const { h, first, b } = await editedBetween();
+    const other = replica();
+    await other.send({ text: A, draftRevision: 1 });
+    // His edit is the revision Q was added to, so Q is what stays, and nothing about it is guessed from the words.
+    expect((await h.send({ text: b, draftRevision: 3 })).statusCode).toBe(h.status);
+    expect(fake.db.row).toMatchObject({ text: Q, revision: 5, sentRevision: 3, supersededRevision: 4 });
+    expect(h.sent()).toEqual([...h.prefix, A, b]);
+    // The old A with P is older than the edit that was sent now, so it is refused the plain way with the message that holds the edit.
+    const stale = await h.send({ text: withP, draftRevision: 2 });
+    expect(stale.json()).toMatchObject({ code: 'draft_already_sent', draftRevision: 2, sentRevision: 3, sentMessageId: h.accepted(b) });
+    expect(stale.json()).not.toHaveProperty('reason');
+    expect(h.sent()).toEqual([...h.prefix, A, b]);
+    await h.end(first);
+  });
+
+  it('keeps one message when A and the old A with P are in flight together across Dan\'s edit, whichever commits first', async () => {
+    const first = await editedBetween();
+    const [a, stale] = await race(
+      () => replica().send({ text: A, draftRevision: 1 }),
+      () => first.h.send({ text: withP, draftRevision: 2 }),
+    );
+    expect(a.statusCode).toBe(200);
+    expect(stale.json()).toMatchObject({ code: 'draft_already_sent', reason: 'superseded_composite', sentRevision: 1, currentRevision: 4 });
+    expect(first.h.sent()).toEqual([...first.h.prefix, A]);
+    expect(fake.db.row).toMatchObject({ text: first.text, revision: 4, sentRevision: 1 });
+    await first.h.end(first.first);
+
+    // The opposite commit order: A with P is accepted first, and A is then older than what was sent. Dan's edit stays as it is.
+    fake.db.reset();
+    const again = await editedBetween();
+    const [composed, late] = await race(
+      () => again.h.send({ text: withP, draftRevision: 2 }),
+      () => replica().send({ text: A, draftRevision: 1 }),
+    );
+    expect(composed.statusCode).toBe(again.h.status);
+    const accepted = again.h.accepted(withP);
+    expect(late.json()).toMatchObject({ code: 'draft_already_sent', sentRevision: 2, sentMessageId: accepted });
+    expect(late.json()).not.toHaveProperty('reason');
+    expect(again.h.sent()).toEqual([...again.h.prefix, withP]);
+    expect(fake.db.row).toMatchObject({ text: again.text, revision: 4, sentRevision: 2 });
+    await again.h.end(again.first);
+  });
+
+  it('keeps refusing the old A with P when more passages follow Dan\'s edit, and still cuts exactly those passages at his edit', async () => {
+    const { h, first, b, text } = await editedBetween();
+    expect(await h.handOff(R, 4, true, 'stop-3')).toMatchObject({ outcome: 'added', draft: { text: `${text}\n\n${R}`, revision: 5 } });
+    // The chain after the edit grows by one entry and the chain before it is carried along untouched.
+    expect(storedRun()).toEqual([entry(2, A.length + 2, P), entry(4, b.length + 2, Q), entry(5, text.length + 2, R)]);
+    const other = replica();
+    expect((await other.send({ text: A, draftRevision: 1 })).statusCode).toBe(200);
+    const accepted = other.accepted(A)!;
+    expect(fake.db.row).toMatchObject({ text: `${text}\n\n${R}`, revision: 5, sentRevision: 1, sentMessageId: BigInt(accepted), supersededRevision: 2 });
+    for (const process of [h, replica()]) {
+      const stale = await process.send({ text: withP, draftRevision: 2 });
+      expect(stale.statusCode).toBe(409);
+      expect(stale.json()).toMatchObject(superseded(2, 1, accepted, 5));
+    }
+    expect(h.sent()).toEqual([...h.prefix, A]);
+    // His edit is the revision Q and R were added to: sent late, it leaves exactly Q and R, which were never part of it.
+    expect((await h.send({ text: b, draftRevision: 3 })).statusCode).toBe(h.status);
+    expect(fake.db.row).toMatchObject({ text: QR, revision: 6, sentRevision: 3, supersededRevision: 5 });
+    expect(h.sent()).toEqual([...h.prefix, A, b]);
     await h.end(first);
   });
 
@@ -739,7 +833,7 @@ describe.each(routes)('two stopped passages added before the sent draft is accep
     await h.end(first);
   });
 
-  it('cuts nothing from a run it cannot verify, whether it was edited by hand or cut short', async () => {
+  it('cuts nothing from a run it cannot verify, keeps the whole draft at a newer revision and refuses the old composites', async () => {
     const { h, first } = await passages();
     await h.handOff(R, 3, true, 'stop-3');
     const run = JSON.parse(fake.db.row!.run!) as Array<{ revision: number; start: number; digest: string }>;
@@ -747,7 +841,17 @@ describe.each(routes)('two stopped passages added before the sent draft is accep
     fake.db.row = { ...fake.db.row!, run: JSON.stringify([run[0], { ...run[1]!, digest: draftHandoffDigest('Other.') }, run[2]]) };
     const other = replica();
     expect((await other.send({ text: withP, draftRevision: 2 })).statusCode).toBe(200);
-    expect(fake.db.row).toMatchObject({ text: withPQR, revision: 4, sentRevision: 2 });
+    const accepted = other.accepted(withP)!;
+    // Nothing is cut, because no boundary can be proven. The text stays whole, but not at the revision the old composite was sent
+    // from: the draft moves on, so the old A with P and Q and R in flight cannot be accepted as it stands.
+    expect(fake.db.row).toMatchObject({ text: withPQR, revision: 5, sentRevision: 2, sentMessageId: BigInt(accepted), supersededRevision: 4 });
+    expect(await h.draft()).toEqual({ text: withPQR, revision: 5 });
+    for (const [text, revision] of [[withPQ, 3], [withPQR, 4]] as const) {
+      const stale = await h.send({ text, draftRevision: revision });
+      expect(stale.statusCode).toBe(409);
+      expect(stale.json()).toMatchObject(superseded(revision, 2, accepted, 5));
+    }
+    expect(h.sent()).toEqual([...h.prefix, withP]);
     await h.end(first);
   });
 
@@ -859,7 +963,7 @@ describe('the exact draft write', () => {
     expect(kinds()).toEqual(['put', 'put', 'put']);
   });
 
-  it('starts a run of its own when an exact write carrying provenance is not the draft before it plus a passage', async () => {
+  it('starts a chain of its own when an exact write carrying provenance is not the draft before it plus a passage', async () => {
     const store = createConversationStore(pool());
     const write = (text: string, expected: number, start: number) =>
       store.writeDraft!(owner, text, expected, { exact: true, handoff: { id: 'stop-1', digest: draftHandoffDigest(text.slice(start)), start } });
@@ -867,14 +971,39 @@ describe('the exact draft write', () => {
     expect(storedRun()).toEqual([entry(1, A.length + 2, P)]);
     await write(`${withP}\n\n${Q}`, 1, withP.length + 2);
     expect(storedRun()).toEqual([entry(1, A.length + 2, P), entry(2, withP.length + 2, Q)]);
-    // The right length at the right place, but not the words of the draft before it: nothing carries over.
+    // The right length at the right place, but not the words of the draft before it: nothing carries over, so the entry for
+    // revision 2 is gone and revision 3 is not joined to anything. The chain before stays as the evidence it was.
     const retyped = `${'x'.repeat(withPQ.length)}\n\n${R}`;
     await write(retyped, 2, withPQ.length + 2);
-    expect(storedRun()).toEqual([entry(3, withPQ.length + 2, R)]);
+    expect(storedRun()).toEqual([entry(1, A.length + 2, P), entry(3, withPQ.length + 2, R)]);
     // The words of the draft before it, but the passage is not what follows them directly: nothing carries over either.
     const apart = `${retyped}\n\nIn between.\n\n${Q}`;
     const start = apart.length - Q.length;
     await write(apart, 3, start);
-    expect(storedRun()).toEqual([entry(4, start, Q)]);
+    expect(storedRun()).toEqual([entry(1, A.length + 2, P), entry(4, start, Q)]);
+  });
+
+  it('keeps the earlier chains of a long editing session bounded, dropping the oldest and keeping revisions strictly increasing', async () => {
+    const store = createConversationStore(pool());
+    const write = (text: string, expected: number, start: number) =>
+      store.writeDraft!(owner, text, expected, { exact: true, handoff: { id: 'stop-1', digest: draftHandoffDigest(text.slice(start)), start } });
+    let text = '';
+    let revision = 0;
+    for (let round = 0; round < 40; round += 1) {
+      text = `${text}${text === '' ? '' : '\n\n'}Passage ${round}.`;
+      const start = text.length - `Passage ${round}.`.length;
+      await write(text, revision, start);
+      revision += 1;
+      // Dan's own edit between the passages.
+      text = `${text} Edited ${round}.`;
+      expect((await store.writeDraft!(owner, text, revision)).applied).toBe(true);
+      revision += 1;
+    }
+    const run = storedRun();
+    expect(run.length).toBeLessThanOrEqual(33);
+    expect(run[0]?.revision).toBeGreaterThan(1);
+    expect(run.at(-1)?.revision).toBe(revision - 1);
+    expect(run.map(item => item.revision)).toEqual([...run.map(item => item.revision)].sort((a, b) => a - b));
+    expect(new Set(run.map(item => item.revision)).size).toBe(run.length);
   });
 });

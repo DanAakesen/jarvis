@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { ConversationDraft } from './conversation-store.js';
-import { draftHandoffDigest, DraftHandoffs, parseDraftRun, serializeDraftRun } from './draft-handoff.js';
+import { draftHandoffDigest, DraftHandoffs, parseDraftRun, serializeDraftRun, spansOf, splitRun } from './draft-handoff.js';
 
 const passage = 'The passage.';
 const digest = draftHandoffDigest(passage);
@@ -152,7 +152,7 @@ describe('DraftHandoffs', () => {
       expect(parseDraftRun(JSON.stringify([{ ...run[0], extra: 'x' }]))).toEqual([run[0]]);
     });
 
-    it('treats anything else as no run: bad JSON, another shape, a gap, a repeat or a boundary closer than a blank line', () => {
+    it('treats anything else as no run: bad JSON, another shape, a repeat, a revision that goes back or a boundary closer than a blank line', () => {
       const bad: Array<string | null> = [
         null, '', 'not json', '{}', '[]', '"x"', '[1]', '[null]',
         JSON.stringify([{ revision: 0, start: 0, digest: digests[0] }]),
@@ -160,8 +160,8 @@ describe('DraftHandoffs', () => {
         JSON.stringify([{ revision: 3, start: -1, digest: digests[0] }]),
         JSON.stringify([{ revision: 3, start: 4, digest: 'abc' }]),
         JSON.stringify([{ revision: '3', start: 4, digest: digests[0] }]),
-        JSON.stringify([entry(3, 4), entry(5, 9, 1)]),
         JSON.stringify([entry(3, 4), entry(3, 9, 1)]),
+        JSON.stringify([entry(5, 4), entry(3, 9, 1)]),
         JSON.stringify([entry(3, 4), entry(4, 5, 1)]),
         JSON.stringify([entry(3, 4), entry(4, 4, 1)]),
         JSON.stringify([entry(3, 4), { revision: 4, start: 9 }]),
@@ -169,6 +169,54 @@ describe('DraftHandoffs', () => {
       for (const stored of bad) expect(parseDraftRun(stored)).toBeUndefined();
       // The shortest legal gap, a blank line, is a boundary.
       expect(parseDraftRun(JSON.stringify([entry(3, 4), entry(4, 6, 1)]))).toHaveLength(2);
+    });
+
+    it('reads a jump in the revisions as Dan\'s edit and links nothing across it', () => {
+      // A revision between the two entries is not one the backend wrote, and where the later passage starts is then unrelated.
+      expect(parseDraftRun(JSON.stringify([entry(3, 40), entry(5, 9, 1)]))).toEqual([entry(3, 40), entry(5, 9, 1)]);
+      expect(parseDraftRun(JSON.stringify([entry(3, 4), entry(5, 4, 1), entry(6, 4, 2)]))).toBeUndefined();
+    });
+
+    it('splits a run at every jump and names the revisions each chain covers, oldest first', () => {
+      const run = [entry(2, 6, 0), entry(3, 12, 1), entry(6, 30, 2), entry(9, 0, 0), entry(10, 8, 1)];
+      expect(splitRun(run)).toEqual({ earlier: run.slice(0, 3), chain: run.slice(3) });
+      expect(splitRun(run.slice(0, 3))).toEqual({ earlier: run.slice(0, 2), chain: run.slice(2, 3) });
+      expect(splitRun(run.slice(0, 2))).toEqual({ earlier: [], chain: run.slice(0, 2) });
+      expect(splitRun([])).toEqual({ earlier: [], chain: [] });
+      // `base` is the revision the first passage was added to. A passage that is the whole draft was added to nothing.
+      expect(spansOf(run)).toEqual([{ base: 1, last: 3 }, { base: 5, last: 6 }, { base: 9, last: 10 }]);
+      expect(spansOf([entry(2, 0)])).toEqual([{ base: 2, last: 2 }]);
+      expect(spansOf([])).toEqual([]);
+    });
+  });
+
+  describe('for passages with Dan\'s own edit between them', () => {
+    const edited = 'Anna, see you at 5 and also bring the invoice';
+    const second = 'The second passage.';
+    const body = `${edited}\n\n${second}`;
+    const secondStart = edited.length + 2;
+    const entries = [
+      { revision: 2, start, digest },
+      { revision: 4, start: secondStart, digest: draftHandoffDigest(second) },
+    ];
+    const draft = (run: typeof entries | null = entries): ConversationDraft => ({
+      text: body, revision: 4, handoff: { id: 'stop-2', digest: draftHandoffDigest(second), start: secondStart, ...(run ? { run } : {}) },
+    });
+
+    it('reads only the chain after the edit as text, and never believes the earlier one against the words that replaced it', () => {
+      const handoffs = new DraftHandoffs();
+      expect(handoffs.verifiedRun(draft())).toEqual([entries[1]]);
+      // Only the revision before the passage, the one Dan's edit made, names a text the draft still contains.
+      expect(handoffs.remainderAfterSend(draft(), 3)).toBe(second);
+      for (const sent of [1, 2, 4]) expect(handoffs.remainderAfterSend(draft(), sent)).toBeUndefined();
+      // The chain before the edit stays in the stored run as the evidence of which of its revisions were composites.
+      expect(spansOf(entries)).toEqual([{ base: 1, last: 2 }, { base: 3, last: 4 }]);
+    });
+
+    it('gives the same answer whether the run before the edit is missing or no longer fits anything', () => {
+      const handoffs = new DraftHandoffs();
+      expect(handoffs.remainderAfterSend(draft(null), 3)).toBe(second);
+      expect(handoffs.remainderAfterSend(draft([{ ...entries[0]!, digest: draftHandoffDigest('Other.') }, entries[1]!]), 3)).toBe(second);
     });
   });
 });
