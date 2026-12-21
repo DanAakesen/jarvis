@@ -136,6 +136,14 @@ describe('committed SQL manifest', () => {
     expect(sql).not.toMatch(/\b(DELETE|TRUNCATE|UPDATE)\b/iu);
   });
 
+  it('refuses to roll back GPT-Live call rows, the only record of provider-reported seconds and of whether the provider confirmed each close', async () => {
+    const { sql } = await readDownMigration('0158_live_voice_calls.sql');
+    expect(sql).toMatch(/IF EXISTS \(SELECT 1 FROM dbo\.live_voice_calls\)\s+THROW 51158/u);
+    expect(sql.indexOf('THROW')).toBeLessThan(sql.indexOf('DROP INDEX'));
+    expect(sql.indexOf('DROP INDEX')).toBeLessThan(sql.indexOf('DROP TABLE dbo.live_voice_calls;'));
+    expect(sql).not.toMatch(/\b(DELETE|TRUNCATE|UPDATE)\b/iu);
+  });
+
   it('refuses to roll back Chat receipts and sent-draft markers while any exist, and still rolls back an empty table', async () => {
     const receipts = (await readDownMigration('0153_conversation_submissions.sql')).sql;
     expect(receipts).toMatch(/IF EXISTS \(SELECT 1 FROM dbo\.conversation_submissions\)\s+THROW 51153/u);
