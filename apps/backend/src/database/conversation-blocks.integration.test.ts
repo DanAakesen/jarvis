@@ -1068,6 +1068,11 @@ describe('one shared draft sent from Windows and iPhone, on SQL Server', () => {
       expect(await row(sendable)).toEqual({ text: '', revision: 5, sentRevision: 4, sentMessageId: '41' });
 
       const down = await readDownMigration(wanted[1]!);
+      // A sent marker is the evidence that the draft was already accepted: the rollback refuses and leaves it, the columns and the ledger as they were.
+      await expect(revertMigration(connection, migrations, down)).rejects.toThrow(/Sent draft markers exist/u);
+      expect(await guardColumns()).toEqual(['sent_message_id', 'sent_revision']);
+      expect(await row(sendable)).toEqual({ text: '', revision: 5, sentRevision: 4, sentMessageId: '41' });
+      await connection.request().query('UPDATE dbo.conversation_drafts SET sent_revision = NULL, sent_message_id = NULL');
       expect(await revertMigration(connection, migrations, down)).toBe(wanted[1]);
       expect(await guardColumns()).toEqual([]);
       const kept = await connection.request().input('owner', sql.UniqueIdentifier, typing)
@@ -1618,6 +1623,12 @@ describe('one Send, Steer or typed Voice press, named by its client ID, on SQL S
       await expect(insert(randomUUID(), randomUUID(), 'edit')).rejects.toThrow(/CK_conversation_submissions_kind/u);
       await insert(randomUUID(), id, 'turn');
 
+      // The receipts are the duplicate-write evidence: the rollback refuses and leaves the table, its keys and its rows as they were.
+      const receipts = async () => (await connection.request().query<{ count: number }>('SELECT COUNT(*) AS count FROM dbo.conversation_submissions')).recordset[0]?.count;
+      await expect(revertMigration(connection, migrations, await readDownMigration(receipt))).rejects.toThrow(/Chat submission receipts exist/u);
+      expect(await receipts()).toBe(2);
+      expect(await keys()).toHaveLength(2);
+      await connection.request().query('DELETE dbo.conversation_submissions');
       expect(await revertMigration(connection, migrations, await readDownMigration(receipt))).toBe(receipt);
       expect(await keys()).toEqual([]);
       expect(await applyMigrations(connection, migrations)).toEqual([receipt]);
@@ -1672,5 +1683,74 @@ describe('one Send, Steer or typed Voice press, named by its client ID, on SQL S
       await connection.close();
       await administrator.request().batch(`ALTER DATABASE [${small}] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [${small}];`);
     }
+  });
+
+  it('rolls the Chat migrations back newest first: each refuses while its evidence exists and an unused schema reverses cleanly', async () => {
+    const order = ['0112_conversation_drafts.sql', '0152_conversation_draft_sent.sql', '0153_conversation_submissions.sql', '0154_conversation_voice_press.sql'];
+    const migrations = (await readMigrations()).filter(migration => order.includes(migration.name));
+    expect(migrations.map(migration => migration.name)).toEqual(order);
+    // Newest first: what each down script protects, how to see it, and how an operator clears it after retaining a copy.
+    const guards = [
+      { name: order[3]!, refusal: /Typed Voice press receipts exist/u, evidence: `SELECT kind AS item FROM dbo.conversation_submissions WHERE kind = 'voice'`, expected: ['voice'], clear: `DELETE dbo.conversation_submissions WHERE kind = 'voice'` },
+      { name: order[2]!, refusal: /Chat submission receipts exist/u, evidence: 'SELECT kind AS item FROM dbo.conversation_submissions', expected: ['turn'], clear: 'DELETE dbo.conversation_submissions' },
+      { name: order[1]!, refusal: /Sent draft markers exist/u, evidence: `SELECT CONCAT(sent_revision, ':', sent_message_id) AS item FROM dbo.conversation_drafts WHERE sent_message_id IS NOT NULL`, expected: ['4:41'], clear: 'UPDATE dbo.conversation_drafts SET sent_revision = NULL, sent_message_id = NULL' },
+    ];
+    const inDatabase = async (body: (connection: sql.ConnectionPool) => Promise<void>) => {
+      const small = `jarvis_ci_${randomUUID().replaceAll('-', '')}`;
+      await administrator.request().batch(`CREATE DATABASE [${small}];`);
+      const connection = new sql.ConnectionPool({ ...configuration, database: small });
+      try {
+        await connection.connect();
+        await body(connection);
+      } finally {
+        await connection.close();
+        await administrator.request().batch(`ALTER DATABASE [${small}] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [${small}];`);
+      }
+    };
+    const ledger = async (connection: sql.ConnectionPool) => (await connection.request().query<{ name: string }>('SELECT name FROM dbo.schema_migrations ORDER BY name')).recordset.map(row => row.name);
+    const items = async (connection: sql.ConnectionPool, query: string) => (await connection.request().query<{ item: string }>(query)).recordset.map(row => row.item);
+    const revert = async (connection: sql.ConnectionPool, name: string) => revertMigration(connection, migrations, await readDownMigration(name));
+    const objects = async (connection: sql.ConnectionPool) => (await connection.request().query<{ receipts: number | null; sentRevision: number | null }>(
+      `SELECT OBJECT_ID(N'dbo.conversation_submissions', N'U') AS receipts, COL_LENGTH(N'dbo.conversation_drafts', N'sent_revision') AS sentRevision`)).recordset[0];
+
+    await inDatabase(async connection => {
+      expect(await applyMigrations(connection, migrations)).toEqual(order);
+      const insertReceipt = (kind: string) => connection.request().input('owner', sql.UniqueIdentifier, owner).input('id', sql.UniqueIdentifier, randomUUID()).input('kind', sql.VarChar(8), kind)
+        .query(`INSERT dbo.conversation_submissions (owner_object_id, submission_id, payload_hash, kind, session_id, message_id, turn_message_id)
+          VALUES (@owner, @id, REPLICATE('a', 64), @kind, 1, 2, 2)`);
+      await insertReceipt('turn');
+      await insertReceipt('voice');
+      await connection.request().query(`INSERT dbo.conversation_drafts (owner_object_id, revision, draft_text, sent_revision, sent_message_id)
+        VALUES (NEWID(), 5, N'', 4, 41), (NEWID(), 2, N'still typing', NULL, NULL)`);
+
+      // Only the newest migration can be reverted, so the older guards are never reached around it.
+      await expect(revert(connection, order[2]!)).rejects.toThrow(/Only the latest applied database migration can be reverted/u);
+
+      for (const [index, guard] of guards.entries()) {
+        const applied = order.slice(0, order.length - index);
+        expect(await ledger(connection)).toEqual(applied);
+        expect(await items(connection, guard.evidence)).toEqual(guard.expected);
+        await expect(revert(connection, guard.name)).rejects.toThrow(guard.refusal);
+        // The refusal rolled back with the ledger: the evidence, the schema and the history are exactly as they were.
+        expect(await items(connection, guard.evidence)).toEqual(guard.expected);
+        expect(await ledger(connection)).toEqual(applied);
+        await connection.request().batch(guard.clear);
+        expect(await revert(connection, guard.name)).toBe(guard.name);
+      }
+      expect(await ledger(connection)).toEqual([order[0]]);
+      expect(await objects(connection)).toEqual({ receipts: null, sentRevision: null });
+      expect(await items(connection, `SELECT draft_text AS item FROM dbo.conversation_drafts WHERE draft_text <> N'' ORDER BY draft_text`)).toEqual(['still typing']);
+      expect(await applyMigrations(connection, migrations)).toEqual(order.slice(1));
+    });
+
+    // A schema nobody has used reverses cleanly, newest first, and applies again.
+    await inDatabase(async connection => {
+      expect(await applyMigrations(connection, migrations)).toEqual(order);
+      for (const guard of guards) expect(await revert(connection, guard.name)).toBe(guard.name);
+      expect(await ledger(connection)).toEqual([order[0]]);
+      expect(await objects(connection)).toEqual({ receipts: null, sentRevision: null });
+      expect(await applyMigrations(connection, migrations)).toEqual(order.slice(1));
+      expect(await objects(connection)).toEqual({ receipts: expect.any(Number), sentRevision: 4 });
+    });
   });
 });
