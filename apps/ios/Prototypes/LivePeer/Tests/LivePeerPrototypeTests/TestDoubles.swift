@@ -16,6 +16,8 @@ final class FakeMedia: LiveMedia {
     private(set) var microphoneCalls: [Bool] = []
     private(set) var isPlaybackEnabled = true
     private(set) var attached: LiveShareSource?
+    /// Runs inside `attachVideo`, where the native adapter reports a capture that cannot start.
+    var onAttach: ((LiveShareSource) -> Void)?
     private(set) var isClosed = false
     private(set) var isAudioReleased = false
     /// While set, `makeOffer` waits for `releaseOffer()`: the window in which Dan can end a call that has no offer yet.
@@ -57,7 +59,10 @@ final class FakeMedia: LiveMedia {
 
     func setMicrophoneEnabled(_ enabled: Bool) { microphoneCalls.append(enabled) }
     func setRemotePlaybackEnabled(_ enabled: Bool) { isPlaybackEnabled = enabled }
-    func attachVideo(_ source: LiveShareSource) { attached = source }
+    func attachVideo(_ source: LiveShareSource) {
+        attached = source
+        onAttach?(source)
+    }
     func detachVideo() { attached = nil }
     func releaseAudio() { isAudioReleased = true }
     func close() {

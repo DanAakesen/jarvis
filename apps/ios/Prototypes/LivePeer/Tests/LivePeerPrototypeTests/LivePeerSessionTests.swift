@@ -328,6 +328,108 @@ final class LivePeerSessionTests: XCTestCase {
         XCTAssertNil(rig.session.activeShare)
     }
 
+    func testACaptureThatFailsWhileAttachingLeavesNoShareBehind() async {
+        let rig = await Rig.live(video: true, offerVideo: true)
+        // What the native adapter does for a camera it cannot open: it reports the failure from inside the attach.
+        rig.media.onAttach = { [unowned rig] source in rig.session.stopShare(source) }
+        rig.session.startShare(.camera)
+        rig.answerLastControl(#"{"status":"applied","stoppedCallIds":[]}"#)
+
+        XCTAssertNil(rig.session.activeShare)
+        XCTAssertNil(rig.media.attached)
+        XCTAssertEqual(rig.broker.sent.last?.control, .share(.camera, started: false))
+        XCTAssertEqual(rig.events.last, .releaseShare(.camera))
+        XCTAssertEqual(rig.session.phase, .live)
+    }
+
+    // MARK: Video state
+
+    /// Follows a rig the way the app model does: the session's events in order, then what the session is sending.
+    @MainActor
+    private struct VideoView {
+        var state = LiveVideoState()
+        private var seen = 0
+
+        mutating func update(_ rig: Rig) {
+            rig.events.dropFirst(seen).forEach { state.apply($0) }
+            seen = rig.events.count
+            state.sending(rig.session.activeShare)
+        }
+    }
+
+    func testAShareIsOnOnlyWhenTheHostApprovedItAndEndedByTheHostWhenItIsWithdrawn() async {
+        let rig = await Rig.live(video: true, offerVideo: true)
+        var view = VideoView()
+        view.state.requested(.camera)
+        XCTAssertEqual(view.state.camera, .preparing)
+        view.state.asked(.camera)
+        rig.session.startShare(.camera)
+        view.update(rig)
+        XCTAssertEqual(view.state.camera, .starting)
+
+        rig.answerLastControl(#"{"status":"applied","stoppedCallIds":[]}"#)
+        view.update(rig)
+        XCTAssertEqual(view.state.camera, .on)
+
+        rig.receive("share.revoke", #""source":"camera","reason":"revoked""#)
+        view.update(rig)
+        XCTAssertEqual(view.state.camera, .problem(.endedByHost))
+        XCTAssertNil(view.state.busySource)
+    }
+
+    func testARefusedShareSaysWhyAndALateRefusalOfACancelledShareSaysNothing() async {
+        let rig = await Rig.live(video: true, offerVideo: true)
+        var view = VideoView()
+        view.state.requested(.screen)
+        view.state.asked(.screen)
+        rig.session.startShare(.screen)
+        rig.answerLastControl(#"{"status":"rejected","reason":"video_not_permitted"}"#)
+        view.update(rig)
+        XCTAssertEqual(view.state.screen, .problem(.notAllowed))
+
+        let audioOnly = await Rig.live(video: false)
+        var noVideo = VideoView()
+        noVideo.state.requested(.camera)
+        noVideo.state.asked(.camera)
+        audioOnly.session.startShare(.camera)
+        audioOnly.answerLastControl(#"{"status":"rejected","reason":"video_not_negotiated"}"#)
+        noVideo.update(audioOnly)
+        XCTAssertEqual(noVideo.state.camera, .problem(.noVideo))
+
+        var cancelled = LiveVideoState()
+        cancelled.requested(.camera)
+        cancelled.stopped(.camera)
+        cancelled.apply(.shareRefused(.camera, .videoNotPermitted))
+        XCTAssertEqual(cancelled.camera, .off)
+    }
+
+    func testDanSwitchingOrStoppingASourceIsNeverAProblemAndACaptureFailureIs() async {
+        let rig = await Rig.live(video: true, offerVideo: true)
+        var view = VideoView()
+        rig.session.startShare(.camera)
+        rig.answerLastControl(#"{"status":"applied","stoppedCallIds":[]}"#)
+        view.state.requested(.camera)
+        view.update(rig)
+        XCTAssertEqual(view.state.camera, .on)
+
+        // Dan asks for the screen: the camera ends at once, and its release is his doing, not the host's.
+        view.state.requested(.screen)
+        rig.session.stopShare(.camera)
+        view.update(rig)
+        XCTAssertEqual(view.state.camera, .off)
+        XCTAssertEqual(view.state.busySource, .screen)
+
+        // The native capture says the screen could not start; the session's release that follows keeps the reason.
+        view.state.asked(.screen)
+        view.state.captureFailed(.screen)
+        view.state.apply(.releaseShare(.screen))
+        XCTAssertEqual(view.state.screen, .problem(.captureFailed))
+
+        view.state.requested(.screen)
+        view.state.apply(.ended(LiveEnd(reason: .hangup, reconnectable: false), handoff: nil))
+        XCTAssertEqual(view.state, LiveVideoState())
+    }
+
     // MARK: Disconnect, late events and the draft
 
     func testTheDraftIsOfferedOnceAtTheActualEndAndLeavesOnlyOnConfirmation() async throws {

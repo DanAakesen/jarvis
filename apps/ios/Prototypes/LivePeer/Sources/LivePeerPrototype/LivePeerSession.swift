@@ -1338,8 +1338,9 @@ public final class LivePeerSession {
         guard let request else { return }
         switch (request, result) {
         case let (.share(source), .applied):
-            media?.attachVideo(source)
+            // Set first: a capture that fails inside `attachVideo` stops this share, and that stop must find it active.
             activeShare = source
+            media?.attachVideo(source)
         case let (.share(source), .rejected(reason)):
             onEvent(.shareRefused(source, reason))
         case let (.stop(target, tracked), result):
