@@ -46,9 +46,14 @@ public struct ChatMessage: Codable, Equatable, Sendable {
     public let blocks: [ChatBlock]
     /// Optional server-attached native navigation/context links bound to confirmed blocks on this reply.
     public let nativeResults: [ChatNativeResult]
+    /// The press id the server stored this message under, when it echoes one. An older backend sends none, and a
+    /// malformed echo is read as none: a stored message is never dropped for it.
+    public let submissionId: ChatSubmissionID?
+    /// The running turn's first message, on the message a Steer stored.
+    public let sourceTurnId: String?
 
     private enum CodingKeys: String, CodingKey {
-        case id, sessionId, role, text, model, at, blocks, nativeResults
+        case id, sessionId, role, text, model, at, blocks, nativeResults, submissionId, sourceTurnId
     }
 
     public init(from decoder: Decoder) throws {
@@ -59,6 +64,8 @@ public struct ChatMessage: Codable, Equatable, Sendable {
         text = try container.decode(String.self, forKey: .text)
         model = try container.decodeIfPresent(String.self, forKey: .model)
         at = try container.decode(String.self, forKey: .at)
+        submissionId = try? container.decodeIfPresent(ChatSubmissionID.self, forKey: .submissionId)
+        sourceTurnId = try? container.decodeIfPresent(String.self, forKey: .sourceTurnId)
         blocks = ChatBlock.decodeLossy(from: container, forKey: .blocks)
         nativeResults = ChatNativeResult.decodeLossy(
             from: container, forKey: .nativeResults, role: role, blocks: blocks
@@ -351,6 +358,11 @@ public enum JarvisChatClientError: Error, Equatable, Sendable {
     /// A Steer the server refused because the reply is still unwinding an acknowledged stop (HTTP 409, code
     /// `turn_stopping`). Nothing was stored and the draft revision was not used, so the text is still the owner's.
     case turnStopping
+    /// The server had already stored this exact press (HTTP 409, code `submission_received`). It proves storage only.
+    case submissionReceived(ChatSubmissionReceipt)
+    /// The server holds this press's id for different words or files (HTTP 409, code `submission_conflict`). It says
+    /// nothing about what was stored, so the request stays with its owner.
+    case submissionConflict(ChatSubmissionID)
     case invalidTextLength
     case tooManyAttachments
     case invalidAttachmentIDs
@@ -371,6 +383,16 @@ public enum JarvisChatClientError: Error, Equatable, Sendable {
     public var draftRefusal: DraftAlreadySent? {
         guard case let .draftAlreadySent(refusal) = self else { return nil }
         return refusal
+    }
+
+    public var submissionReceipt: ChatSubmissionReceipt? {
+        guard case let .submissionReceived(receipt) = self else { return nil }
+        return receipt
+    }
+
+    public var isSubmissionConflict: Bool {
+        if case .submissionConflict = self { return true }
+        return false
     }
 }
 

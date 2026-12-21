@@ -58,6 +58,12 @@ public struct ChatTurnObservationCoordinator: Equatable, Sendable {
         /// stored for this request. It is not a busy turn and is never replayed or queued: the stored message decides
         /// whether this text was sent (`ChatDraftAlreadySentPolicy`), and otherwise the text stays with the owner.
         case draftAlreadySent(DraftAlreadySent)
+        /// The server had already stored this exact press (`submission_received`). Whether it is this phone's press is
+        /// decided against the press itself (`ChatHeldPress.verdict`); either way it is never replayed or queued.
+        case submissionReceived(ChatSubmissionReceipt)
+        /// The server holds the press's id for different words or files (`submission_conflict`). Nothing is proven, the
+        /// request stays with its owner and is never replayed.
+        case submissionConflict
         /// The submission was cancelled before `POST /turns` was ever dispatched (for example when the background
         /// handoff lease expired during attachment upload, initial session creation, or visual frame upload).
         /// Definitely not dispatched: restore untouched draft/attachments and keep explicit retry state without
@@ -255,6 +261,15 @@ public struct ChatTurnObservationCoordinator: Equatable, Sendable {
         // publishes the retry for the model that is active again instead of settling here.
         if !taskCancelled, !isObservationSuspended, let refusal = (error as? JarvisChatClientError)?.draftRefusal {
             return .draftAlreadySent(refusal)
+        }
+        // The same holds for the server's answer about a press it already holds: it is definite, so it is settled where
+        // it arrives, and never replayed.
+        if !taskCancelled, !isObservationSuspended, let chatError = error as? JarvisChatClientError {
+            switch chatError {
+            case let .submissionReceived(receipt): return .submissionReceived(receipt)
+            case .submissionConflict: return .submissionConflict
+            default: break
+            }
         }
 
         switch ending {

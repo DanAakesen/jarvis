@@ -350,6 +350,7 @@ final class ChatDraftAlreadySentTests: XCTestCase {
             (.steerStopping, .backInComposer), (.steerStoppingApart, .keptApart),
             (.sendSameWords, .backInComposer), (.sendSameWordsApart, .keptApart),
             (.sendActiveReply, .backInComposer), (.sendActiveReplyApart, .keptApart),
+            (.submissionUnproven, .backInComposer), (.submissionUnprovenApart, .keptApart),
         ]
         for (key, placement) in lostRequest {
             let text = JarvisChatLocalization.string(key, language: .en)
@@ -413,6 +414,381 @@ final class ChatDraftAlreadySentTests: XCTestCase {
             .failedBeforeAcceptance
         )
     }
+}
+
+/// A press of Send or Steer carries its own id. The server names a press it already stored, and the phone takes that as
+/// proof of storage only when the id, the conversation and the route it really posted to all agree; every other answer
+/// keeps the words with their owner and sends nothing again.
+final class ChatSubmissionPressTests: XCTestCase {
+    private let id = ChatSubmissionID("2f1c1f0e-5a53-4d6c-9b8e-0c5d3f6a7b19")!
+
+    private func json(_ fields: [String: Any]) -> HTTPResponse {
+        HTTPResponse(statusCode: 409, body: (try? JSONSerialization.data(withJSONObject: fields)) ?? Data())
+    }
+
+    private func stored(
+        id: String? = nil, kind: String = "turn", session: String = "12", message: String = "88", source: String? = nil,
+        turn: String? = nil
+    ) -> [String: Any] {
+        var fields: [String: Any] = [
+            "error": "Already stored.", "code": "submission_received", "submissionId": id ?? self.id.rawValue.uppercased(),
+            "kind": kind, "sessionId": session, "messageId": message, "sourceTurnId": source ?? message,
+        ]
+        fields["turnId"] = turn
+        return fields
+    }
+
+    private func sentBody(_ request: HTTPRequest) throws -> [String: Any] {
+        try XCTUnwrap(JSONSerialization.jsonObject(with: try XCTUnwrap(request.body)) as? [String: Any])
+    }
+
+    func testBothRoutesCarryTheIDOfTheirPressAndOmitItWhenThereIsNone() async throws {
+        let busy = HTTPResponse(statusCode: 409, body: Data(#"{"error":"Busy.","code":"chat_turn_active"}"#.utf8))
+        let transport = ScriptedTransport(Array(repeating: .success(busy), count: 4))
+        let client = try pressChat(transport)
+        _ = try? await client.sendTurn(sessionId: "12", text: "Ready", submissionId: id)
+        _ = try? await client.sendTurn(sessionId: "12", text: "Ready")
+        _ = try? await client.steerTurn(sessionId: "12", text: "Ready", turnId: "60", submissionId: id)
+        _ = try? await client.steerTurn(sessionId: "12", text: "Ready", turnId: "60")
+        let sent = try await transport.requests().map { try sentBody($0) }
+        XCTAssertEqual(sent.map { $0["submissionId"] as? String }, [id.rawValue, nil, id.rawValue, nil])
+    }
+
+    func testAPressTheServerAlreadyStoredIsNamedOnBothRoutesAndNeverSentAgain() async throws {
+        let turnReceipt = ChatSubmissionReceipt(
+            submissionID: id, kind: .turn, sessionID: "12", messageID: "88", sourceTurnID: "88", turnID: "88"
+        )
+        let steerReceipt = ChatSubmissionReceipt(
+            submissionID: id, kind: .steer, sessionID: "12", messageID: "90", sourceTurnID: "60", turnID: "60"
+        )
+        func received(
+            _ transport: ScriptedTransport, steering: Bool, file: StaticString = #filePath, line: UInt = #line
+        ) async throws -> JarvisChatClientError? {
+            do {
+                if steering {
+                    _ = try await pressChat(transport).steerTurn(sessionId: "12", text: "Ready", turnId: "60", submissionId: id)
+                } else {
+                    _ = try await pressChat(transport).sendTurn(sessionId: "12", text: "Ready", submissionId: id)
+                }
+                XCTFail("A press that was stored must not start anything", file: file, line: line)
+                return nil
+            } catch {
+                return error as? JarvisChatClientError
+            }
+        }
+
+        // The id comes back in either case and is read case-insensitively; the turn id is optional.
+        let sendTransport = ScriptedTransport([.success(json(stored(turn: "88")))])
+        let sendAnswer = try await received(sendTransport, steering: false)
+        XCTAssertEqual(sendAnswer, .submissionReceived(turnReceipt))
+        let steerTransport = ScriptedTransport([.success(json(stored(kind: "steer", message: "90", source: "60", turn: "60")))])
+        let steerAnswer = try await received(steerTransport, steering: true)
+        XCTAssertEqual(steerAnswer, .submissionReceived(steerReceipt))
+        let finished = ScriptedTransport([.success(json(stored()))])
+        let finishedAnswer = try await received(finished, steering: false)
+        XCTAssertEqual(finishedAnswer, .submissionReceived(ChatSubmissionReceipt(
+            submissionID: id, kind: .turn, sessionID: "12", messageID: "88", sourceTurnID: "88"
+        )))
+        for transport in [sendTransport, steerTransport, finished] {
+            let count = await transport.requests().count
+            XCTAssertEqual(count, 1, "An answer about a stored press is never replayed")
+        }
+
+        // The same words under another id are another press, and the server says so.
+        let conflict = json(["error": "Different words.", "code": "submission_conflict", "submissionId": id.rawValue.uppercased()])
+        let conflictedSend = try await received(ScriptedTransport([.success(conflict)]), steering: false)
+        let conflictedSteer = try await received(ScriptedTransport([.success(conflict)]), steering: true)
+        XCTAssertEqual(conflictedSend, .submissionConflict(id))
+        XCTAssertEqual(conflictedSteer, .submissionConflict(id))
+    }
+
+    func testALostAnswerIsRetriedWithTheSameIDOnTheSameOrTheOtherRoute() async throws {
+        // A Steer whose answer was lost is retried as a Send of the same press: the server may have stored it as a Steer,
+        // and says so, so that the retry never stores the words a second time.
+        let lostSteer = ScriptedTransport([
+            .failure(JarvisClientError.networkFailure),
+            .success(json(stored(kind: "steer", message: "90", source: "60", turn: "60"))),
+        ])
+        let client = try pressChat(lostSteer)
+        do {
+            _ = try await client.steerTurn(sessionId: "12", text: "Ready", turnId: "60", submissionId: id)
+            XCTFail("A lost answer is not an answer")
+        } catch {}
+        do {
+            _ = try await client.sendTurn(sessionId: "12", text: "Ready", submissionId: id)
+            XCTFail("A press the server stored must not start a turn")
+        } catch {
+            XCTAssertEqual(
+                error as? JarvisChatClientError,
+                .submissionReceived(ChatSubmissionReceipt(
+                    submissionID: id, kind: .steer, sessionID: "12", messageID: "90", sourceTurnID: "60", turnID: "60"
+                ))
+            )
+        }
+        let requests = await lostSteer.requests()
+        XCTAssertEqual(requests.map { $0.url.lastPathComponent }, ["steer", "turns"])
+        let sent = try requests.map { try sentBody($0) }
+        XCTAssertEqual(sent.map { $0["submissionId"] as? String }, [id.rawValue, id.rawValue])
+
+        // A Send whose answer was lost and is pressed again comes back as the stored message.
+        let lostSend = ScriptedTransport([.failure(JarvisClientError.networkFailure), .success(json(stored(turn: "88")))])
+        let again = try pressChat(lostSend)
+        do { _ = try await again.sendTurn(sessionId: "12", text: "Ready", submissionId: id) } catch {}
+        do {
+            _ = try await again.sendTurn(sessionId: "12", text: "Ready", submissionId: id)
+            XCTFail("A press the server stored must not start a turn")
+        } catch {
+            XCTAssertEqual((error as? JarvisChatClientError)?.submissionReceipt?.messageID, "88")
+        }
+    }
+
+    func testAnAnswerThatDoesNotProveThePressKeepsTheOldMeaningOfTheConflict() async throws {
+        let otherID = ChatSubmissionID.mint().rawValue
+        let unrecognised: [[String: Any]] = [
+            stored(id: otherID),
+            stored(id: "urn:uuid:" + id.rawValue),
+            stored(kind: "other"),
+            stored(kind: "turn", message: "88", source: "89"),
+            stored(kind: "turn", message: "88", turn: "89"),
+            stored(kind: "steer", message: "90", source: "60", turn: "61"),
+            stored(message: "0"),
+            stored(session: "x"),
+            ["code": "submission_received", "submissionId": id.rawValue],
+            ["code": "submission_conflict", "submissionId": otherID],
+            ["code": "submission_conflict"],
+            ["code": "submission_received", "submissionId": id.rawValue, "pad": String(repeating: "x", count: 17_000)],
+        ]
+        for fields in unrecognised {
+            let answer = json(fields)
+            let sendTransport = ScriptedTransport([.success(answer)])
+            do {
+                _ = try await pressChat(sendTransport).sendTurn(sessionId: "12", text: "Ready", submissionId: id)
+                XCTFail("A 409 must not open a turn")
+            } catch {
+                XCTAssertEqual(error as? JarvisClientError, .httpStatus(409), String(decoding: answer.body.prefix(200), as: UTF8.self))
+            }
+            let steered = try await pressChat(ScriptedTransport([.success(answer)]))
+                .steerTurn(sessionId: "12", text: "Ready", turnId: "60", submissionId: id)
+            XCTAssertNil(steered, "A conflict that proves nothing still means no turn to steer")
+        }
+
+        // A press sent without an id is never matched, whatever the server names.
+        do {
+            _ = try await pressChat(ScriptedTransport([.success(json(stored()))])).sendTurn(sessionId: "12", text: "Ready")
+            XCTFail("A 409 must not open a turn")
+        } catch {
+            XCTAssertEqual(error as? JarvisClientError, .httpStatus(409))
+        }
+
+        // An older server knows no id: its refusals mean what they always meant, with or without one sent.
+        let stopping = json(["error": "Stopping.", "code": "turn_stopping"])
+        do {
+            _ = try await pressChat(ScriptedTransport([.success(stopping)]))
+                .steerTurn(sessionId: "12", text: "Ready", turnId: "60", submissionId: id)
+            XCTFail("A stopping reply takes no steering")
+        } catch {
+            XCTAssertEqual(error as? JarvisChatClientError, .turnStopping)
+        }
+        let sentRevision = json(["error": "Sent.", "code": "draft_already_sent", "draftRevision": 4, "sentRevision": 4, "messageId": "88"])
+        do {
+            _ = try await pressChat(ScriptedTransport([.success(sentRevision)]))
+                .sendTurn(sessionId: "12", text: "Ready", draftRevision: 4, submissionId: id)
+            XCTFail("A sent revision must not open a turn")
+        } catch {
+            let refusal = (error as? JarvisChatClientError)?.draftRefusal
+            XCTAssertEqual(refusal?.sentRevision, 4)
+            XCTAssertEqual(refusal?.messageId, "88")
+        }
+
+        // The press is read before the revision, so a stored press is named even when its revision was sent too.
+        var both = stored(turn: "88")
+        both["draftRevision"] = 4
+        both["sentRevision"] = 4
+        do {
+            _ = try await pressChat(ScriptedTransport([.success(json(both))]))
+                .sendTurn(sessionId: "12", text: "Ready", draftRevision: 4, submissionId: id)
+            XCTFail("A stored press must not open a turn")
+        } catch {
+            XCTAssertEqual((error as? JarvisChatClientError)?.submissionReceipt?.messageID, "88")
+        }
+    }
+
+    func testTheEchoOfAStoredPressIsReadLeniently() throws {
+        func message(_ extra: [String: Any]) throws -> ChatMessage {
+            var fields: [String: Any] = ["id": "88", "sessionId": "12", "role": "dan", "text": "Ready", "at": "2026-11-22T12:00:00Z"]
+            fields.merge(extra) { $1 }
+            return try JSONDecoder().decode(ChatMessage.self, from: JSONSerialization.data(withJSONObject: fields))
+        }
+        let echoed = try message(["submissionId": id.rawValue.uppercased(), "sourceTurnId": "60"])
+        XCTAssertEqual(echoed.submissionId, id)
+        XCTAssertEqual(echoed.sourceTurnId, "60")
+        // An older server sends none, and a malformed echo is none: the stored message is never dropped for it.
+        let older = try message([:])
+        XCTAssertNil(older.submissionId)
+        XCTAssertNil(older.sourceTurnId)
+        let echoes: [Any] = ["not-an-id", "urn:uuid:" + id.rawValue, 7, ["x": 1]]
+        for bad in echoes {
+            let malformed = try message(["submissionId": bad])
+            XCTAssertNil(malformed.submissionId)
+            XCTAssertEqual(malformed.text, "Ready")
+        }
+    }
+
+    func testAReceiptProvesStorageOnlyForAPressThatReallyPostedThereUnderItsOwnID() {
+        func receipt(
+            _ submission: ChatSubmissionID? = nil, kind: ChatSubmissionReceipt.Kind = .turn, session: String = "12",
+            message: String = "88", source: String = "88", turn: String? = nil
+        ) -> ChatSubmissionReceipt {
+            ChatSubmissionReceipt(
+                submissionID: submission ?? id, kind: kind, sessionID: session, messageID: message, sourceTurnID: source, turnID: turn
+            )
+        }
+        func isProof(_ press: ChatHeldPress, _ receipt: ChatSubmissionReceipt) -> Bool {
+            press.verdict(for: receipt) == .storedHere(receipt)
+        }
+        // The id is minted by the press, so the press under test takes it from there.
+        func press(_ attempts: ChatHeldPress.Attempt...) -> ChatHeldPress {
+            attempts.reduce(ChatHeldPress.begin()) { $0.posted($1) }
+        }
+
+        let send = press(.init(kind: .turn, sessionID: "12"))
+        func own(_ r: ChatSubmissionReceipt, of press: ChatHeldPress) -> ChatSubmissionReceipt {
+            ChatSubmissionReceipt(
+                submissionID: press.id, kind: r.kind, sessionID: r.sessionID, messageID: r.messageID,
+                sourceTurnID: r.sourceTurnID, turnID: r.turnID
+            )
+        }
+        XCTAssertTrue(isProof(send, own(receipt(turn: "88"), of: send)))
+        XCTAssertTrue(isProof(send, own(receipt(), of: send)), "The turn id is present only while the turn can be followed")
+        // Another press, another conversation, another route, or an answer that contradicts itself proves nothing.
+        XCTAssertFalse(isProof(send, receipt()))
+        XCTAssertFalse(isProof(send, own(receipt(session: "99"), of: send)))
+        XCTAssertFalse(isProof(send, own(receipt(kind: .steer, message: "90", source: "60", turn: "60"), of: send)))
+        XCTAssertFalse(isProof(send, own(receipt(message: "88", source: "89"), of: send)))
+        XCTAssertFalse(isProof(send, own(receipt(turn: "89"), of: send)))
+        let blank = ChatHeldPress.begin()
+        XCTAssertFalse(isProof(blank, own(receipt(), of: blank)), "A press that posted nothing owns no stored message")
+
+        // A Steer is stored against the turn it was aimed at, and a press that never knew its turn cannot claim one.
+        let steer = press(.init(kind: .steer, sessionID: "12", targetTurnID: "60"))
+        XCTAssertTrue(isProof(steer, own(receipt(kind: .steer, message: "90", source: "60", turn: "60"), of: steer)))
+        XCTAssertFalse(isProof(steer, own(receipt(kind: .steer, message: "90", source: "61", turn: "61"), of: steer)))
+        XCTAssertFalse(isProof(steer, own(receipt(kind: .turn, message: "88", source: "88"), of: steer)))
+        let blind = press(.init(kind: .steer, sessionID: "12"))
+        XCTAssertFalse(isProof(blind, own(receipt(kind: .steer, message: "90", source: "60"), of: blind)))
+
+        // A Steer whose answer was lost and was then sent as a Send may have been stored either way.
+        let both = press(.init(kind: .steer, sessionID: "12", targetTurnID: "60"), .init(kind: .turn, sessionID: "12"))
+        XCTAssertTrue(isProof(both, own(receipt(kind: .steer, message: "90", source: "60"), of: both)))
+        XCTAssertTrue(isProof(both, own(receipt(), of: both)))
+        XCTAssertEqual(both.posted(.init(kind: .turn, sessionID: "12")).attempts.count, 2)
+
+        // A new press is a new id, even for the same words, and an unproven press tells its owner where the words are.
+        XCTAssertNotEqual(ChatHeldPress.begin().id, ChatHeldPress.begin().id)
+        XCTAssertEqual(ChatHeldPress.unprovenCopyKey(placement: .backInComposer), .submissionUnproven)
+        XCTAssertEqual(ChatHeldPress.unprovenCopyKey(placement: .keptApart), .submissionUnprovenApart)
+    }
+
+    func testAHeldPressKeepsItsIDOnlyWhileTheComposerIsExactlyAsItLeftIt() {
+        var composer = ComposerDraft(text: "Ready")
+        let press = ChatHeldPress.begin()
+        _ = composer.consume()
+        XCTAssertTrue(composer.restore("Ready", revision: composer.revision))
+        let files = [UUID()]
+        let claim = ChatPressClaim(press: press, composer: composer, attachmentIDs: files)
+        XCTAssertTrue(claim.holds(composer: composer, attachmentIDs: files))
+
+        // Typing again, even back to the same words, is another press, and so is a different set of files.
+        var edited = composer
+        edited.replace(with: "Ready now")
+        XCTAssertFalse(claim.holds(composer: edited, attachmentIDs: files))
+        edited.replace(with: "Ready")
+        XCTAssertFalse(claim.holds(composer: edited, attachmentIDs: files))
+        XCTAssertFalse(claim.holds(composer: composer, attachmentIDs: []))
+        XCTAssertFalse(claim.holds(composer: composer, attachmentIDs: files + [UUID()]))
+        // A draft that was sent and typed again is a new input session.
+        var next = composer
+        _ = next.consume()
+        next.replace(with: "Ready")
+        XCTAssertFalse(claim.holds(composer: next, attachmentIDs: files))
+    }
+
+    func testASubmissionIDIsOnlyEverTheCanonicalShapeTheServerAccepts() throws {
+        XCTAssertEqual(ChatSubmissionID(id.rawValue.uppercased()), id)
+        XCTAssertEqual(ChatSubmissionID(id.rawValue.uppercased())?.rawValue, id.rawValue)
+        let bad = [
+            "", "urn:uuid:" + id.rawValue, id.rawValue + "\n", " " + id.rawValue,
+            id.rawValue.replacingOccurrences(of: "-", with: ""),
+            String(id.rawValue.dropLast()) + "g",
+            "{" + id.rawValue + "}",
+            "\u{FF12}" + id.rawValue.dropFirst(),
+        ]
+        for text in bad { XCTAssertNil(ChatSubmissionID(text), text) }
+        XCTAssertNotEqual(ChatSubmissionID.mint(), ChatSubmissionID.mint())
+        XCTAssertTrue(id.matches(id.rawValue.uppercased()))
+        XCTAssertFalse(id.matches(nil))
+        XCTAssertFalse(id.matches("urn:uuid:" + id.rawValue))
+        XCTAssertFalse(id.matches(ChatSubmissionID.mint().rawValue))
+
+        let encoded = try JSONEncoder().encode([id])
+        XCTAssertEqual(try JSONDecoder().decode([ChatSubmissionID].self, from: encoded), [id])
+        XCTAssertThrowsError(try JSONDecoder().decode([ChatSubmissionID].self, from: Data(#"["nope"]"#.utf8)))
+    }
+
+    func testTheCoordinatorSettlesAnAnswerAboutAStoredPressInTheForegroundOnly() {
+        let receipt = ChatSubmissionReceipt(submissionID: id, kind: .turn, sessionID: "12", messageID: "88", sourceTurnID: "88")
+        for (error, action) in [
+            (JarvisChatClientError.submissionReceived(receipt), ChatTurnObservationCoordinator.SubmissionFailureAction.submissionReceived(receipt)),
+            (.submissionConflict(id), .submissionConflict),
+        ] {
+            var foreground = ChatTurnObservationCoordinator()
+            let token = foreground.beginSubmission(sessionID: "12")
+            foreground.markSubmissionDispatched(sessionID: "12", token: token)
+            XCTAssertEqual(foreground.recordSubmissionFailure(error: error, taskCancelled: false, token: token), action)
+            XCTAssertFalse(foreground.pendingSubmissionRecovery, "A definite answer is not an ambiguous drop")
+
+            var away = ChatTurnObservationCoordinator()
+            let awayToken = away.beginSubmission(sessionID: "12")
+            away.markSubmissionDispatched(sessionID: "12", token: awayToken)
+            _ = away.suspendObservation()
+            XCTAssertEqual(
+                away.recordSubmissionFailure(error: error, taskCancelled: false, token: awayToken), .failedBeforeAcceptance
+            )
+
+            var cancelled = ChatTurnObservationCoordinator()
+            let cancelledToken = cancelled.beginSubmission(sessionID: "12")
+            cancelled.markSubmissionDispatched(sessionID: "12", token: cancelledToken)
+            XCTAssertEqual(
+                cancelled.recordSubmissionFailure(error: error, taskCancelled: true, token: cancelledToken),
+                .deferRecoveryUntilActive(sessionID: "12")
+            )
+        }
+    }
+}
+
+private func pressChat(_ transport: ScriptedTransport) throws -> JarvisChatClient {
+    JarvisChatClient(client: try JarvisClient(
+        configuration: JarvisClientConfiguration(baseURL: URL(string: "https://api.example.invalid/api")!),
+        transport: transport,
+        tokenStore: FixtureTokenStore(),
+        accessTokenProvider: FixtureTokenProvider()
+    ))
+}
+
+/// Answers in order, and can lose an answer the way a dropped connection does.
+private actor ScriptedTransport: HTTPTransport {
+    private var script: [Result<HTTPResponse, any Error>]
+    private var recorded: [HTTPRequest] = []
+
+    init(_ script: [Result<HTTPResponse, any Error>]) { self.script = script }
+
+    func send(_ request: HTTPRequest) async throws -> HTTPResponse {
+        recorded.append(request)
+        guard !script.isEmpty else { return HTTPResponse(statusCode: 500) }
+        return try script.removeFirst().get()
+    }
+
+    func requests() -> [HTTPRequest] { recorded }
 }
 
 private actor AnswerTransport: HTTPTransport {

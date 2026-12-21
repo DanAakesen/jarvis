@@ -1848,6 +1848,114 @@ final class ChatTurnObservationCoordinatorTests: XCTestCase {
     }
 
     @MainActor
+    func testWatchingAnotherDevicesTurnNeverSettlesOrClearsARequestThisPhoneStillHolds() async throws {
+        // This phone's Send dropped before any answer, and Windows started its own turn in the same conversation.
+        var coordinator = ChatTurnObservationCoordinator()
+        let token = coordinator.beginSubmission(sessionID: "12")
+        coordinator.markSubmissionDispatched(sessionID: "12", token: token)
+        XCTAssertEqual(
+            coordinator.recordSubmissionFailure(error: JarvisClientError.networkFailure, taskCancelled: false, token: token),
+            .verifyDispatchedSubmission(sessionID: "12")
+        )
+        XCTAssertTrue(coordinator.finishObservation(token: token))
+
+        // Discovery names no submission, so it offers the other device's turn for the conversation. Watching it is allowed;
+        // it is the only thing the lookup can decide, and it releases the lifecycle's flag, so the request itself must
+        // outlive it in the model.
+        let windowsTurn = ActiveChatTurn(sessionId: "12", messageId: "windows-turn")
+        XCTAssertEqual(coordinator.beginActiveTurnLookup(), .discoverActive(excluding: []))
+        XCTAssertEqual(
+            ActiveChatTurnSelection.select(turns: [windowsTurn], forSessionID: "12"),
+            windowsTurn
+        )
+        XCTAssertNotNil(coordinator.beginReattach(turn: windowsTurn))
+        XCTAssertFalse(coordinator.pendingSubmissionRecovery)
+
+        // Whatever the history holds, even this phone's own words under another device's row, a followed reply is never
+        // proof of the request: it is reported as a reply that was found, and the history is not even read.
+        let words = "Yes, book it"
+        let lost = PendingDispatchedSubmissionDescriptor(
+            sessionID: "12", text: words, submittedAttachmentIDs: [], priorMessageIDs: ["10"]
+        )
+        let sameWordsPage = try JSONDecoder().decode(
+            ChatHistoryPage.self,
+            from: JSONSerialization.data(withJSONObject: [
+                "messages": [[
+                    "id": "windows-turn", "sessionId": "12", "channel": "chat", "language": "en", "role": "dan",
+                    "text": words, "at": "2026-11-22T12:00:00Z", "interrupted": false, "toolCalls": [], "attachments": [],
+                ]],
+            ])
+        )
+        var historyReads = 0
+        func reconcile(
+            _ pending: PendingDispatchedSubmissionDescriptor?,
+            outcome: ChatActiveTurnReattachOutcome,
+            sending: Bool = false
+        ) async -> ChatDispatchedSubmissionReconciliation {
+            await ChatDispatchedSubmissionReconciler.reconcile(
+                pending: pending,
+                fallbackSessionID: "12",
+                isSending: { sending },
+                isSuspended: { false },
+                reattachActiveTurn: { _ in outcome },
+                fetchSessionHistoryPage: { _, _ in
+                    historyReads += 1
+                    return sameWordsPage
+                }
+            )
+        }
+        let waiting = await reconcile(lost, outcome: .attached)
+        XCTAssertEqual(waiting, .activeTurnFound)
+        XCTAssertEqual(historyReads, 0)
+
+        // The race between a lookup that is still running and a Send that starts meanwhile: the lookup answers busy, and
+        // only a phone that is sending by the time it settles is following. With nothing pending when it began, that is
+        // only following, and anything dispatched since keeps its recovery through the effects below.
+        let lookupStillRunning = await reconcile(nil, outcome: .busy)
+        XCTAssertEqual(lookupStillRunning, .deferred)
+        let sendStartedMeanwhile = await reconcile(nil, outcome: .busy, sending: true)
+        XCTAssertEqual(sendStartedMeanwhile, .reattached)
+
+        // Following settles nothing that is held: a request dispatched during the lookup keeps its recovery, and a
+        // request kept for its owner keeps its notice and its Retry. Only a recovery flag with nothing behind it goes.
+        let held = ChatFollowingEffects(holdsFailedRequest: true, holdsPendingRequest: true)
+        XCTAssertFalse(held.releasesRecoveryFlag)
+        XCTAssertFalse(held.mayReplaceNotice)
+        let idle = ChatFollowingEffects(holdsFailedRequest: false, holdsPendingRequest: false)
+        XCTAssertTrue(idle.releasesRecoveryFlag)
+        XCTAssertTrue(idle.mayReplaceNotice)
+        XCTAssertFalse(ChatFollowingEffects(holdsFailedRequest: false, holdsPendingRequest: true).releasesRecoveryFlag)
+        XCTAssertFalse(ChatFollowingEffects(holdsFailedRequest: true).mayReplaceNotice)
+    }
+
+    func testAnAcknowledgedTurnIsFoundAgainByItsOwnIdentityBeforeAnythingIsChosenByConversation() {
+        // This phone's own request was acknowledged, so the exact turn is remembered; Windows then started another turn in
+        // the same conversation. The remembered turn is looked up first and discovery by conversation is never consulted.
+        var coordinator = ChatTurnObservationCoordinator()
+        let token = coordinator.beginSubmission(sessionID: "12")
+        let own = ActiveChatTurn(sessionId: "12", messageId: "42")
+        let windowsTurn = ActiveChatTurn(sessionId: "12", messageId: "46")
+        XCTAssertEqual(coordinator.recordUserAcknowledgement(turn: own, token: token), .continueObserving(own))
+        _ = coordinator.suspendObservation()
+        XCTAssertTrue(coordinator.finishObservation(token: token))
+        coordinator.resumeObservation()
+        XCTAssertEqual(coordinator.beginActiveTurnLookup(), .remembered(own))
+        coordinator.endActiveTurnLookup()
+
+        // Only a turn the server no longer knows sends the lookup to the conversation, where any turn of it will do.
+        let reattach = coordinator.beginReattach(turn: own)!
+        _ = coordinator.recordReattachFailure(
+            error: JarvisChatClientError.turnNotFound, taskCancelled: false, token: reattach
+        )
+        XCTAssertTrue(coordinator.finishObservation(token: reattach))
+        XCTAssertEqual(coordinator.beginActiveTurnLookup(), .discoverActive(excluding: [own]))
+        XCTAssertEqual(
+            ActiveChatTurnSelection.select(turns: [own, windowsTurn], forSessionID: "12", excluding: [own]),
+            windowsTurn
+        )
+    }
+
+    @MainActor
     func testDispatchedSubmissionRequiresExactAttachmentIDsAndPagesSessionHistoryPastFiftyRows() async throws {
         func makeAttachment(_ id: String) -> [String: Any] {
             [
