@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { createTypedClient, type TypedClient } from './live-typed-client.testkit.js';
 import { startFakeFoundry, until, fakeTrialSessionConfig, manualClock, type FakeFoundryService, type ManualClock, FAKE_API_KEY, FAKE_API_KEY_HEADER } from './live-foundry-fake.testkit.js';
 import { createLiveFoundryTrialPorts } from './live-foundry-trial.js';
-import { answeredFromTransport, createLiveTypedInput, type LiveTypedBinding, type LiveTypedInput, type LiveTypedStoredReply, type LiveTypedStoreResult } from './live-typed-input.js';
+import { answeredFromTransport, createLiveTypedInput, type LiveTypedBinding, type LiveTypedInput, type LiveTypedOutcome, type LiveTypedStoredReply, type LiveTypedStoreResult } from './live-typed-input.js';
 import { createLiveTransport, PROPOSED_LIVE_BOUNDS, type LiveTransport } from './live-webrtc.js';
 import { voiceToolIdentity, type VoiceToolExecutor, type VoiceToolRun, type VoiceToolSettlement } from './tool-contract.js';
 
@@ -27,6 +27,10 @@ const clone = (frame: Frame): Frame => JSON.parse(JSON.stringify(frame)) as Fram
 // A short real window for a frame that should NOT arrive: only a real socket makes this necessary.
 const quiet = () => new Promise<void>(resolve => setTimeout(resolve, 25));
 const BINDING = (epoch: number): LiveTypedBinding => ({ jarvisSessionId: 'js-1', epoch, grantId: 'grant-1' });
+// One transcript fragment of the provider's, shaped as Learn documents it: the model's own speech, or Dan's.
+const transcript = (side: 'model' | 'dan', delta: string): Frame => ({
+  type: side === 'model' ? 'session.output_transcript.delta' : 'session.input_transcript.delta', delta, start_ms: 0, end_ms: 400,
+});
 
 type Outcome = 'ok' | 'failed' | 'timeout' | 'cancelled' | 'superseded';
 
@@ -62,6 +66,8 @@ interface Rig {
   readonly hostFrames: Array<{ frame: Frame; binding: LiveTypedBinding }>;
   readonly closes: Array<[number, string]>;
   readonly errors: unknown[];
+  /** What the host would record about each stored answer's spoken append, in order (`onOutcome`). */
+  readonly outcomes: LiveTypedOutcome[];
   /** What the broker itself reported (`source: message`), apart from the host's own errors. */
   readonly brokerErrors: string[];
   readonly log: string[];
@@ -108,6 +114,7 @@ async function createRig(options: RigOptions = {}): Promise<Rig> {
   const hostFrames: Rig['hostFrames'] = [];
   const closes: Array<[number, string]> = [];
   const errors: unknown[] = [];
+  const outcomes: LiveTypedOutcome[] = [];
   const brokerErrors: string[] = [];
   const log: string[] = [];
   const abort = new AbortController();
@@ -140,7 +147,13 @@ async function createRig(options: RigOptions = {}): Promise<Rig> {
   const transport = createLiveTransport({
     grant: { jarvisSessionId: 'js-1', grantId: 'grant-1', deviceInstanceId: 'dev-1', origin: 'iphone', video: [] },
     session: ports.session,
-    sideband: ports.sideband,
+    // The host's own wrapper: every provider event is also read by the typed input, before the broker sees it.
+    sideband: {
+      attach: (sessionId, handlers, signal) => ports.sideband.attach(sessionId, {
+        ...handlers,
+        event: event => { holder.host?.providerEvent(event); handlers.event(event); },
+      }, signal),
+    },
     clock,
     bounds: PROPOSED_LIVE_BOUNDS,
     sessionConfig: fakeTrialSessionConfig(),
@@ -190,6 +203,7 @@ async function createRig(options: RigOptions = {}): Promise<Rig> {
     },
     close: (code, reason) => { closes.push([code, reason]); },
     onError: error => { errors.push(error); },
+    onOutcome: outcome => { outcomes.push(outcome); },
     answered: { ...answered, speak: (content, eventId) => { log.push('speak'); return answered.speak(content, eventId); } },
   });
   holder.host = host;
@@ -204,7 +218,7 @@ async function createRig(options: RigOptions = {}): Promise<Rig> {
   const sid = () => [...service.sessionIds()].reverse().find(id => service.attached(id)) ?? service.sessionIds().at(-1)!;
   const control = (frame: Frame) => transport.fromClient({ jarvisSessionId: 'js-1', grantId: 'grant-1', epoch: transport.snapshot().epoch ?? 0, ...frame });
   return {
-    service, transport, host, clock, saved, persistIds, stored, conversation, started, cancelled, toClient, hostFrames, closes, errors, brokerErrors, log,
+    service, transport, host, clock, saved, persistIds, stored, conversation, started, cancelled, toClient, hostFrames, closes, errors, outcomes, brokerErrors, log,
     release: { open: () => open() },
     releaseStore: { open: () => openStore() },
     sid,
@@ -338,6 +352,84 @@ describe('typed handoff wired to the real broker (offline, loopback)', () => {
     expect(rig.host.snapshot().turns[0]).toMatchObject({ reply: 'stored', handoff: 'refused', speech: 'none' });
     expect(rig.conversation).toEqual(['Is it open?', 'Yes, until nine.']);
     expect(rig.toClient.some(frame => frame.type === UNAVAILABLE)).toBe(false);
+    // Foundry's own code is kept for the host's log, and a refused append is never watched for speech.
+    rig.service.emit(rig.sid(), transcript('model', 'Anything else?'));
+    rig.service.emit(rig.sid(), transcript('dan', 'No.'));
+    await quiet();
+    expect(rig.host.snapshot().turns[0]).toMatchObject({ handoff: 'refused', speech: 'none' });
+    expect(rig.outcomes).toEqual([
+      { kind: 'handoff', epoch: 1, state: 'sent' },
+      { kind: 'handoff', epoch: 1, state: 'refused', code: 'invalid_request' },
+    ]);
+  });
+
+  it('Dan\'s typed answer reaches Live as one null-delegation commentary, and a model that stays silent after Foundry accepted it is recorded as such', async () => {
+    const rig = await createRig();
+    await rig.connect();
+    // The model has spoken once on this call, so its speech does reach the sideband.
+    rig.service.emit(rig.sid(), transcript('model', 'Hello Dan.'));
+    rig.host.receive(input(1, 'Only the red one.'));
+    await until(() => rig.typedStarted(1), 'the typed turn');
+    rig.finish('typed_message-1', 'Red it is.');
+    await until(() => rig.appended().length === 1, 'the answer');
+    // Exactly the frame Dan's real call sent: session-level context with no delegation, and nothing that asks Live for a response.
+    expect(rig.appended()).toEqual([{ type: 'session.commentary.append', event_id: 'say-1', delegation_id: null, content: 'Red it is.' }]);
+    rig.service.emit(rig.sid(), { type: 'session.commentary.appended', client_event_id: 'say-1' });
+    await until(() => rig.host.snapshot().turns[0]?.handoff === 'acknowledged', 'the acknowledgement');
+    expect(rig.host.snapshot().turns[0]).toMatchObject({ handoff: 'acknowledged', speech: 'unknown' });
+
+    // Blank fragments are no speech from either side; then Dan speaks and the model has said nothing since the acknowledgement.
+    rig.service.emit(rig.sid(), transcript('model', '  '));
+    rig.service.emit(rig.sid(), transcript('dan', 'Wait, I meant the blue one.'));
+    await until(() => rig.host.snapshot().turns[0]?.speech !== 'unknown', 'the evidence');
+    expect(rig.host.snapshot().turns[0]).toMatchObject({ handoff: 'acknowledged', speech: 'no_model_speech_seen', speechWhy: 'dan_spoke_first' });
+    expect(rig.outcomes).toEqual([
+      { kind: 'handoff', epoch: 1, state: 'sent' },
+      { kind: 'handoff', epoch: 1, state: 'acknowledged' },
+      { kind: 'speech', epoch: 1, evidence: 'no_model_speech_seen', why: 'dan_spoke_first' },
+    ]);
+    // One Jarvis turn, one append, no response or item request of the host's own: nothing ran twice.
+    expect(rig.started.filter(entry => entry.typed)).toHaveLength(1);
+    expect(rig.fromFoundry().filter(frame => frame.type === 'response.create' || frame.type === 'response.item.create' || frame.type === 'session.thinking.append')).toEqual([]);
+    expect(rig.stored).toHaveLength(1);
+  });
+
+  it('model speech after the acknowledgement is recorded as seen once, and speech before it, or later, changes nothing', async () => {
+    const rig = await createRig();
+    await rig.connect();
+    rig.host.receive(input(1, 'Is it open?'));
+    await until(() => rig.typedStarted(1), 'the typed turn');
+    rig.finish('typed_message-1', 'Yes, until nine.');
+    await until(() => rig.appended().length === 1, 'the answer');
+    // Speech that arrived before the acknowledgement is not this append's.
+    rig.service.emit(rig.sid(), transcript('model', 'Earlier words.'));
+    rig.service.emit(rig.sid(), { type: 'session.commentary.appended', client_event_id: 'say-1' });
+    await until(() => rig.host.snapshot().turns[0]?.handoff === 'acknowledged', 'the acknowledgement');
+    expect(rig.host.snapshot().turns[0]).toMatchObject({ speech: 'unknown' });
+
+    rig.service.emit(rig.sid(), transcript('model', 'Until nine.'));
+    await until(() => rig.host.snapshot().turns[0]?.speech === 'model_speech_seen', 'the evidence');
+    rig.service.emit(rig.sid(), transcript('dan', 'Thanks.'));
+    rig.service.emit(rig.sid(), transcript('model', 'You are welcome.'));
+    await quiet();
+    expect(rig.host.snapshot().turns[0]).toMatchObject({ handoff: 'acknowledged', speech: 'model_speech_seen' });
+    expect(rig.host.snapshot().turns[0]).not.toHaveProperty('speechWhy');
+    expect(rig.outcomes.filter(outcome => outcome.kind === 'speech')).toEqual([{ kind: 'speech', epoch: 1, evidence: 'model_speech_seen' }]);
+  });
+
+  it('a call that ends after the acknowledgement with no model speech on the whole call is unobservable, never silence', async () => {
+    const rig = await createRig();
+    await rig.connect();
+    rig.host.receive(input(1, 'Is it open?'));
+    await until(() => rig.typedStarted(1), 'the typed turn');
+    rig.finish('typed_message-1', 'Yes, until nine.');
+    await until(() => rig.appended().length === 1, 'the answer');
+    rig.service.emit(rig.sid(), { type: 'session.commentary.appended', client_event_id: 'say-1' });
+    await until(() => rig.host.snapshot().turns[0]?.handoff === 'acknowledged', 'the acknowledgement');
+
+    expect(rig.hangup()).toMatchObject({ status: 'applied' });
+    await until(() => rig.host.snapshot().turns[0]?.speech !== 'unknown', 'the end to be recorded');
+    expect(rig.host.snapshot().turns[0]).toMatchObject({ handoff: 'acknowledged', speech: 'unobservable', speechWhy: 'session_ended' });
   });
 
   it('a spoken follow-up that arrives while the typed turn runs waits for it on the one lane', async () => {

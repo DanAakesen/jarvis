@@ -135,6 +135,7 @@ const liveEntryEvents = new Set([
   'voice.live_entry.close_failed', 'voice.live_entry.conversation_end_failed', 'voice.live_entry.typed_saved',
   'voice.live_entry.typed_refused', 'voice.live_entry.typed_answer', 'voice.live_entry.device_stop',
   'voice.live_entry.typed_undispatched', 'voice.live_entry.typed_undispatched_failed', 'voice.live_entry.typed_stop',
+  'voice.live_entry.typed_handoff', 'voice.live_entry.typed_speech',
 ]);
 
 const events = new Set([

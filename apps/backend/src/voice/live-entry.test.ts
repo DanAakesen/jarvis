@@ -1595,6 +1595,31 @@ describe('Live entry: the one Jarvis answer to a typed press', () => {
     expect(harness.store.messages.filter(message => message.role === 'jarvis')).toEqual([expect.objectContaining({ sourceItemId: 'typed-answer:1', text: 'Your next meeting is at ten.' })]);
     expect(harness.logs.filter(line => line.includes('"msg":"voice.live_entry.typed_answer"') && line.includes('"outcome":"stored"'))).toHaveLength(1);
   });
+
+  it('the log records what Foundry did with the spoken append and whether the model spoke after it, without ever claiming it was heard or logging any text', async () => {
+    const harness = await startHarness();
+    const { call, callId } = await answered(harness);
+    // The model has spoken on this call, so a later silence is evidence rather than a blind spot.
+    harness.service.emit(call.sessionId, { type: 'session.output_transcript.delta', delta: 'Let me check that.', start_ms: 0, end_ms: 900 });
+    harness.held.get(callId)!('Your next meeting is at ten.');
+    await until(() => commentary(harness, call.sessionId).length === 1, 'the answer written to Foundry');
+    expect(commentary(harness, call.sessionId)).toEqual([expect.objectContaining({ delegation_id: null, content: 'Your next meeting is at ten.' })]);
+    expect(harness.logs.filter(line => line.includes('"msg":"voice.live_entry.typed_handoff"') && line.includes('"outcome":"sent"'))).toHaveLength(1);
+    expect(harness.logged('voice.live_entry.typed_speech')).toBe(0);
+
+    harness.service.emit(call.sessionId, { type: 'session.commentary.appended', client_event_id: commentary(harness, call.sessionId)[0]!.event_id });
+    await until(() => harness.logs.some(line => line.includes('"msg":"voice.live_entry.typed_handoff"') && line.includes('"outcome":"acknowledged"')), 'the acknowledgement to be logged');
+    harness.service.emit(call.sessionId, { type: 'session.input_transcript.delta', delta: 'Never mind that.', start_ms: 2_000, end_ms: 2_600 });
+    await until(() => harness.logged('voice.live_entry.typed_speech') === 1, 'the speech evidence to be logged');
+
+    expect(harness.logs.filter(line => line.includes('"msg":"voice.live_entry.typed_speech"') && line.includes('"outcome":"no_model_speech_seen"') && line.includes('"why":"dan_spoke_first"'))).toHaveLength(1);
+    const typedLines = harness.logs.filter(line => /"msg":"voice\.live_entry\.typed_(handoff|speech)"/.test(line)).join('\n');
+    expect(typedLines).not.toMatch(/meeting is at ten|Never mind|Let me check/);
+    expect(typedLines).not.toMatch(/heard/i);
+    // Nothing the host sends changed: the one null-delegation commentary is still the only extra frame for this answer.
+    expect(commentary(harness, call.sessionId)).toHaveLength(1);
+    expect(harness.store.messages.filter(message => message.role === 'jarvis')).toHaveLength(1);
+  });
 });
 
 describe('Live entry: Dan stops just the typed lookup, and only that dispatched turn is cancelled', () => {

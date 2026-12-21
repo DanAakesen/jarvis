@@ -831,17 +831,20 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
           };
         }
         const { observeProvider, ...transportBindings } = bindings;
-        const sideband: LiveSidebandPort = observeProvider
-          ? {
-            attach: (sessionId, handlers, signal) => options.ports.sideband.attach(sessionId, {
-              ...handlers,
-              event: event => {
+        // Every provider event also reaches the typed input, which reads only transcript fragments, so a stored answer's spoken append
+        // can be measured whether or not the trial supplied `observeProvider`. Nothing it does changes what the transport sees.
+        const sideband: LiveSidebandPort = {
+          attach: (sessionId, handlers, signal) => options.ports.sideband.attach(sessionId, {
+            ...handlers,
+            event: event => {
+              if (observeProvider) {
                 try { observeProvider(event); } catch (error) { log.warn({ where: 'observe', failure: safeFailure(error) }, 'voice.live_entry.error'); }
-                handlers.event(event);
-              },
-            }, signal),
-          }
-          : options.ports.sideband;
+              }
+              try { typed?.providerEvent(event); } catch (error) { log.warn({ where: 'typed_observe', failure: safeFailure(error) }, 'voice.live_entry.error'); }
+              handlers.event(event);
+            },
+          }, signal),
+        };
         const created: LiveTransport = createLiveTransport({
           ...transportBindings,
           ...(bindings.stopRunningWork ? { stopRunningWork: guardTypedStop(bindings.stopRunningWork) } : {}),
@@ -915,6 +918,21 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
           close: (code, reason) => { finish('typed', { code, reason }); },
           bindContext: options.bindContext ?? refuseWindowsContext,
           ...(typedMode === 'answered' ? { answered } : {}),
+          // What happened to a stored answer's spoken append, and what the provider's transcript showed after it: fixed words and the
+          // epoch only, never the text. It records and changes nothing, so a missing row means nothing was observed.
+          onOutcome: outcome => {
+            if (outcome.kind === 'handoff') {
+              log.info(
+                { outcome: outcome.state, ...(outcome.why ? { why: outcome.why } : {}), ...(outcome.code ? { reason: outcome.code } : {}), epoch: outcome.epoch },
+                'voice.live_entry.typed_handoff',
+              );
+            } else {
+              log.info(
+                { outcome: outcome.evidence, ...(outcome.why ? { why: outcome.why } : {}), epoch: outcome.epoch },
+                'voice.live_entry.typed_speech',
+              );
+            }
+          },
           onError: error => { log.warn({ failure: safeFailure(error) }, 'voice.live_entry.typed_error'); },
         });
         await connect(sdp);
