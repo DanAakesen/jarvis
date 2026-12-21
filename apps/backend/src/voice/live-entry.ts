@@ -202,7 +202,8 @@ import { VOICE_TOOL_ASK_JARVIS, type VoiceToolIdentity } from './tool-contract.j
  * keeps frames it already received after a Stop or a switch, so a host may also set the transport's `shareContext` (passed through
  * the bindings; no host sets it until Dan approves the record's text, W4a): one quiet factual record per change, never an instruction.
  * What the model perceives in the video, and whether it acts on it, are Foundry's and cannot be observed here: the backend never
- * receives a frame, and a call with no spoken request stays `uncorrelated` ("please repeat"), never a stop, whatever is shared.
+ * receives a frame, and an `ask_jarvis` call with no spoken request stays `uncorrelated` ("please repeat"), never a stop, whatever is
+ * shared. The shared-view tool `report_observation` needs no spoken words, and a call it makes still carries no authority.
  *
  * Assumptions, all unverified against a real service: L1 one active Live entry per owner is enough (a second socket replaces the
  * first); L2 a client that lost its socket sends a return offer once and never falls back to a new call unasked (a socket lost before

@@ -4976,12 +4976,19 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
     readonly usageStore?: UsageStore;
     /** What the app's Settings store holds, read at each offer; left out, the app has no store. */
     readonly settingsStore?: SettingsStore;
+    /** Collects the app's own log lines (otherwise the log is silent). */
+    readonly logs?: string[];
+    /** The iPhone offers a video section and starts sharing its camera on the offer. */
+    readonly shareCamera?: boolean;
   } = {}) {
     const service = await startFakeFoundry();
     const store = createFakeStore();
     const provider = simulatedProvider();
     const { auth, ownerSessions } = createAuth();
-    const app = buildApp(config, createLogger({ logLevel: 'silent' }), {
+    const { logs } = options;
+    const app = buildApp(config, logs
+      ? createLogger({ logLevel: 'info' }, undefined, new Writable({ write(chunk: Buffer, _encoding, done) { logs.push(chunk.toString()); done(); } }))
+      : createLogger({ logLevel: 'silent' }), {
       auth,
       ownerSessions,
       conversationStore: store.store,
@@ -5015,7 +5022,7 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
 
     // The authenticated device enters and the call is up: the real app minted the grant from the owner-session socket.
     await device.waitFor(() => device.state() === 'entry', 'the entry frame');
-    device.offer(offerSdp(1));
+    device.offer(options.shareCamera ? offerSdp(1, ['audio', 'video', 'application']) : offerSdp(1), options.shareCamera ? { share: 'camera' } : undefined);
     await device.waitFor(() => device.state() === 'live', 'jarvis.live.ready');
     const sessionId = service.sessionIds().at(-1)!;
     await until(() => service.attached(sessionId), 'the sideband');
@@ -5260,6 +5267,52 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
       expect(JSON.parse(String((output!.item as { output: unknown }).output))).toMatchObject({ ok: false, status: 'not_recorded', reason: 'not_sharing' });
       expect(frames.some(frame => frame.type === 'response.create')).toBe(true);
       expect(provider.runs).toEqual([]);
+    });
+
+    // The next live test of "Jarvis notices what I share while I stay silent" reads these rows. REAL: the trial wiring, the transport's share lifecycle
+    // and the tools. SIMULATED: every provider frame. The log carries stages and counts, never a word of Dan's, an observation or the model's text.
+    it('logs the share, an unprompted delegation, the observation, the model\'s speech and a refused stale report as stages, with no content', async () => {
+      const logs: string[] = [];
+      const { service, device, sessionId } = await startTrialCall({ logs, shareCamera: true });
+      const stages = () => logs.filter(line => line.includes('"msg":"voice.live_entry.shared_view"')).map(line => JSON.parse(line) as Record<string, unknown>);
+      const delegate = (n: number, name: string, args: Record<string, unknown>, offset_ms: number) => {
+        service.emit(sessionId, { type: 'session.delegation.created', offset_ms, delegation: { id: `delegation-${n}`, type: 'delegation', target: 'responses', response_id: `resp_${n}` } });
+        service.emit(sessionId, { type: 'response.event', delegation_id: `delegation-${n}`, event: { type: 'response.output_item.done', item: { type: 'function_call', call_id: `call-${n}`, name, arguments: JSON.stringify(args) } } });
+        service.emit(sessionId, { type: 'response.event', delegation_id: `delegation-${n}`, event: { type: 'response.completed' } });
+        return until(() => service.received(sessionId).some(frame => frame.type === 'response.item.create' && (frame.item as { call_id?: string }).call_id === `call-${n}`), `the answer to call-${n}`);
+      };
+      const report = (n: number, offset_ms: number) => delegate(n, LIVE_TOOL_REPORT_OBSERVATION, { source: 'camera', observation: `PRIVATE-OBSERVATION-${n}` }, offset_ms);
+      expect(stages()).toEqual([expect.objectContaining({ stage: 'share', source: 'camera', state: 'started', epoch: 1 })]);
+
+      // The model delegates with nothing from Dan, reports what it sees, and then speaks.
+      await report(1, 4_000);
+      service.emit(sessionId, { type: 'session.output_transcript.delta', delta: 'PRIVATE-SPEECH', start_ms: 4_500, end_ms: 5_000 });
+      await until(() => stages().some(row => row.stage === 'spoke'), 'the model speech to be seen');
+      expect(stages().slice(1)).toEqual([
+        expect.objectContaining({ stage: 'delegation', target: 'responses', sharing: 'camera', inputFragments: 0 }),
+        expect.objectContaining({ stage: 'call', tool: LIVE_TOOL_REPORT_OBSERVATION, sharing: 'camera', inputFragments: 0 }),
+        expect.objectContaining({ stage: 'result', tool: LIVE_TOOL_REPORT_OBSERVATION, source: 'camera', status: 'noted', epoch: 1 }),
+        expect.objectContaining({ stage: 'spoke', after: LIVE_TOOL_REPORT_OBSERVATION }),
+      ]);
+      expect(stages().find(row => row.stage === 'delegation')).not.toHaveProperty('sinceInputMs');
+
+      // A delegation after Dan spoke says so in numbers; the words themselves are not logged.
+      service.emit(sessionId, { type: 'session.input_transcript.delta', delta: 'PRIVATE-WORDS', start_ms: 6_000, end_ms: 6_400 });
+      service.emit(sessionId, { type: 'session.delegation.created', offset_ms: 6_900, delegation: { id: 'delegation-2', type: 'delegation', target: 'responses', response_id: 'resp_2' } });
+      await until(() => stages().filter(row => row.stage === 'delegation').length === 2, 'the second delegation');
+      expect(stages().filter(row => row.stage === 'delegation')[1]).toMatchObject({ inputFragments: 1, sinceInputMs: 500 });
+
+      // Dan stops sharing: the old source is over, and a report about it afterwards is refused as such.
+      const stop = device.control('jarvis.live.share', { source: 'camera', state: 'stopped' });
+      await device.waitFor(() => device.results.has(stop), 'the share stop result');
+      await report(3, 8_000);
+      const rows = stages();
+      expect(rows).toContainEqual(expect.objectContaining({ stage: 'share', source: 'camera', state: 'stopped', epoch: 1 }));
+      expect(rows.filter(row => row.stage === 'call').at(-1)).toMatchObject({ sharing: 'none' });
+      expect(rows.filter(row => row.stage === 'result').at(-1)).toMatchObject({ status: 'not_recorded', reason: 'not_sharing', source: 'camera' });
+
+      const everything = logs.join('\n');
+      for (const secret of ['PRIVATE-OBSERVATION', 'PRIVATE-SPEECH', 'PRIVATE-WORDS', 'delegation-1', 'call-1', 'resp_1', sessionId]) expect(everything).not.toContain(secret);
     });
   });
 

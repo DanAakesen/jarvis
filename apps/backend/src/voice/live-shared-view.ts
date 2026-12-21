@@ -34,9 +34,12 @@ import type { VoiceToolOutput } from './tool-contract.js';
  *    through the one stop path the app has (`scrollStopReaction`). No second model judgment, no retry of an uncertain stop.
  *
  * LIVE ASSUMPTIONS (unverified offline; see docs/architecture.md): the tools are the backend Responses delegation's (a `client`
- * delegation carries no tool call), so the model that calls them must be the one that can see the share; and a call to
- * `report_observation` starts a continuation (`response.create`) on its own, which is what lets Jarvis speak without a new utterance
- * from Dan.
+ * delegation carries no tool call), and the documented contract offers a Live session no tool field of its own, so only a delegation
+ * can reach them. Where the model that calls them gets the shared video is undocumented: the contract describes audio input only, the
+ * backend never receives a frame, and nothing says Live delegates by itself with no speech from Dan. A call to `report_observation`
+ * starts a continuation (`response.create`) on its own, which is what lets Jarvis speak without a new utterance from Dan. The
+ * instruction text is sent to both the Live model and the backend model (`live-entry-trial.ts`); a live test reads the stages that
+ * `live-share-diagnostics.ts` logs to tell which of these steps a call reached.
  */
 
 export const LIVE_TOOL_WATCH_FOR_CHANGE = 'watch_for_change';
