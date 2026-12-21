@@ -110,10 +110,10 @@ export function useLiveTrialVoice(owner:string|null,callbacks:Callbacks,realtime
   useEffect(()=>{
     if(!controller||!live)return;
     const off=live.onEvent(controller.control.receive),offMedia=api?.onMediaStop(()=>controller.control.stop());
-    // The page's own share ending (Dan, the picker or the OS) is the video ending; a feed Dan picks later resumes a video he stopped.
+    // The page's own share ending (Dan, the picker or the OS) is the video ending; a feed Dan picks later resumes a video he stopped, or, on a call whose host reserved video, starts the one he chooses.
     const offFeeds=watchFeeds(event=>{
       if(event.type==="gone")controller.control.videoEnded(event.feed);
-      else void controller.control.resumeVideo(event.feed);
+      else void controller.control.startVideo(event.feed);
     });
     return ()=>{
       off();offMedia?.();offFeeds();controller.unwatch();

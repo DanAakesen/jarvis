@@ -76,6 +76,10 @@
 // `started` in the same epoch resumes it; `live.share.revoke` stops capture, is answered with `stopped` and never with `started`, and only a NEW call (a fresh offer) shares again. A legacy host (no `shares`) gets the audio-only offer and Dan is told so. A video share is no grant of the
 // browser: a tab is named only by a host that advertised `windowsContext` and `windowsUnshare`, and the merged host advertises no `windowsUnshare`. REAL on 2b0cd93e3: the host's own entry, offer and video negotiation checks and its refusal of `started` for a source it did not permit (with its own revoke frame).
 // SIMULATED: the fake peer and synthetic tracks (no capture, ICE or DTLS), and the revoke frame in the revoke case (the host has no caller for `revokeShare`). Whether the model perceives the video is Foundry's and never proven here.
+// Video chosen mid-call (backend 5a0e48aaa, the second to last describe; runs only against a host whose entry advertises `reserveVideo`, the runner sets LIVE_CLIENT_RESERVE=1 for it): the client asks for the reservation (`reserveVideo: true` on the offer, with a send-only video section that
+// carries NO track, beside any `share`) only when the entry advertised it, and never otherwise. The host then takes `started` for either source on a call whose video it negotiated; the device announces `started` FIRST and attaches the capture only after the host applied it,
+// Stop detaches it, and the other source is chosen next. On a reserve host the existing assertions about the offer carry `reserveVideo: true`, and the tests that prove the unreserved call run on a bent entry that leaves the key out. REAL: the host's reservation, `started`, refusal and revoke.
+// SIMULATED: the fake peer (an unused send-only section and `replaceTrack` are not proven to be accepted by a real Foundry call).
 import { voiceInputTextReadySchema, voiceInputTextReceiptSchema, voiceInputTextSchema, voiceReplyUnavailableSchema } from '@jarvis/contracts';
 import { describe, expect, it, vi } from 'vitest';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -151,13 +155,16 @@ const hostStrict = process.env.LIVE_CLIENT_STRICT === '1';
 // `hostVideo` is `shares: ['camera', 'screen']` in the entry frame (the merged host 2b0cd93e3): an offer may declare what Dan shares. The hosts before it say nothing, and a client that declared a share to one would send a key it never read.
 const hostVideo = process.env.LIVE_CLIENT_SHARES === '1';
 const hostShareKinds = hostVideo ? ['camera', 'screen'] : undefined;
+// `hostReserve` is `reserveVideo: true` in the entry frame (backend 5a0e48aaa, not on main yet): the offer may reserve its video section and Dan may choose camera or screen after the call began. Only a host that says so is ever sent the key.
+const hostReserve = process.env.LIVE_CLIENT_RESERVE === '1';
+const reserveKey = hostReserve ? { reserveVideo: true as const } : {};
 const id = (n: number) => typedId(500 + n);
 const BAD_SDP = 'v=0\r\no=- 9 1 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n';
 
 // The rig between the Windows transport and the host: it hands the transport a real WebSocket (connectVoiceWebSocket, as main does), records every frame in both
 // directions, and can drop one inbound frame type, inject a frame as if the host sent it, forge a frame as if a hostile renderer wrote it, or close the socket.
 // `hostEntry` bends the one entry frame the host sends: SIMULATED, a flag set to `undefined` is an older host that does not advertise it and one set to `true` a host that says it does.
-type HostEntry = { windowsContext?: unknown; windowsUnshare?: unknown; shares?: unknown };
+type HostEntry = { windowsContext?: unknown; windowsUnshare?: unknown; shares?: unknown; reserveVideo?: unknown };
 function makeTap(port: number, hostEntry?: HostEntry) {
   const sent: Frame[] = [];
   const received: Frame[] = [];
@@ -180,7 +187,7 @@ function makeTap(port: number, hostEntry?: HostEntry) {
       const bent = hostEntry !== undefined && frame.type === 'jarvis.live.entry';
       if (bent) {
         frame = { ...frame };
-        for (const flag of ['windowsContext', 'windowsUnshare', 'shares'] as const) {
+        for (const flag of ['windowsContext', 'windowsUnshare', 'shares', 'reserveVideo'] as const) {
           if (!(flag in hostEntry)) continue;
           if (hostEntry[flag] === undefined) delete frame[flag];
           else frame[flag] = hostEntry[flag];
@@ -367,7 +374,7 @@ describe('Windows Live client: enter, ready and the immediate hangup', () => {
     expect(grant.origin).toBe('windows');
     // The main process authenticates: the owner session token and the Windows scope go on the socket, and nowhere else.
     expect(w.tap.connects).toEqual([{ url: 'wss://jarvis.test/voice/live', protocols: ['jarvis.voice.v2', `jarvis.auth.${windowsToken}`], headers: { 'x-jarvis-voice-scope': 'windows' } }]);
-    expect(w.tap.received[0]).toEqual({ type: 'jarvis.live.entry', experimental: true, scope: 'windows', maxSdpChars: 65536, ...(hostAdvertises ? { windowsContext: true } : {}), ...(hostUnshare ? { windowsUnshare: true } : {}), ...(hostVideo ? { shares: hostShareKinds } : {}) });
+    expect(w.tap.received[0]).toEqual({ type: 'jarvis.live.entry', experimental: true, scope: 'windows', maxSdpChars: 65536, ...(hostAdvertises ? { windowsContext: true } : {}), ...(hostUnshare ? { windowsUnshare: true } : {}), ...(hostVideo ? { shares: hostShareKinds } : {}), ...reserveKey });
     expect(w.tap.sent).toEqual([{ type: 'jarvis.live.offer', sdp: expect.stringContaining('v=0') }]);
     expect(w.peer.answers).toEqual([expect.stringContaining('v=0')]);
     expect(w.transport.state()).toMatchObject({ phase: 'live', bound: true, staleDropped: 0 });
@@ -410,7 +417,7 @@ describe('Windows Live client: enter, ready and the immediate hangup', () => {
 describe('Windows Live client: End before any stamped frame', () => {
   it('End after the entry and before the offer is one unstamped frame: nothing is minted, no stamped control is sent', async () => {
     const w = await world();
-    expect(await w.transport.start()).toEqual({ status: 'entry', windowsContext: hostAdvertises, windowsUnshare: hostUnshare, shares: hostShareKinds });
+    expect(await w.transport.start()).toEqual({ status: 'entry', windowsContext: hostAdvertises, windowsUnshare: hostUnshare, shares: hostShareKinds, ...reserveKey });
     // No binding yet: a control is refused locally and sends nothing.
     expect(await w.transport.stop({ kind: 'speech' })).toEqual({ status: 'rejected', reason: 'not_live', local: true });
     expect(w.tap.sent).toEqual([]);
@@ -2356,19 +2363,20 @@ function renderer(c: Chain, options: { candidate?: boolean; hold?: boolean; gath
     iceGatheringState = options.gather ? 'gathering' : 'complete';
     localDescription: { sdp: string } | null = null;
     ontrack: unknown = null;
-    transceivers: Array<{ track: Track; init: Frame }> = [];
+    transceivers: Array<{ track?: Track; kind?: string; init: Frame }> = [];
     channels: string[] = [];
     remote: Frame[] = [];
     closed = 0;
     constructor(readonly config: Frame) { pcs.push(this); }
-    addTransceiver(track: Track, init: Frame) {
-      this.transceivers.push({ track, init });
-      return { sender: { replaceTrack: async (next: Track | null) => { replaced.push(next); } } };
+    // A track makes a transceiver that carries it; a kind alone (`"video"`) is a reserved section with nothing on it, which Dan fills later with `replaceTrack`.
+    addTransceiver(source: Track | string, init: Frame) {
+      this.transceivers.push(typeof source === 'string' ? { kind: source, init } : { track: source, init });
+      return { sender: { replaceTrack: async (next: Track | null) => { c.w.tap.order.push(next ? 'capture.attach' : 'capture.detach'); replaced.push(next); } } };
     }
     createDataChannel(label: string) { this.channels.push(label); return { close() {} }; }
     createOffer() {
       // A real offer has a video section exactly when a video transceiver was added, as the host reads it.
-      const kinds = ['audio', ...(this.transceivers.some(({ track }) => track.kind === 'video') ? ['video'] : []), 'application'];
+      const kinds = ['audio', ...(this.transceivers.some(({ track, kind }) => (track?.kind ?? kind) === 'video') ? ['video'] : []), 'application'];
       const description = () => ({ type: 'offer', sdp: offerSdp(++counts.versions, kinds) });
       return options.hold ? new Promise(resolve => { held.offer = () => resolve(description()); }) : Promise.resolve(description());
     }
@@ -2420,6 +2428,8 @@ function renderer(c: Chain, options: { candidate?: boolean; hold?: boolean; gath
     note: () => (patches.filter(values => 'liveNote' in values).at(-1)?.liveNote ?? null) as string | null,
     /** The video row as the page last drew it: its source, label and state, or nothing. */
     share: () => (patches.filter(values => 'liveShare' in values).at(-1)?.liveShare ?? null) as { source: string; label: string; state: string } | null,
+    /** What Dan may still choose mid-call as the page last drew it, or nothing when the call reserved no video. */
+    choices: () => (patches.filter(values => 'liveVideo' in values).at(-1)?.liveVideo ?? null) as string[] | null,
     stopped: () => streams.every(opened => opened.track.stops > 0),
     offers: () => c.w.tap.sent.filter(frame => frame.type === 'jarvis.live.offer'),
   };
@@ -2436,7 +2446,8 @@ describe('Windows Live trial: the shared Voice controls and the renderer peer', 
     await until(() => r.voiceText() === 'ready', 'typed ready on the page');
     expect({ microphones: r.streams.length, peers: r.pcs.length, offers: r.offers().length, answered: r.pcs[0].remote.length }).toEqual({ microphones: 1, peers: 1, offers: 1, answered: 1 });
     expect(r.pcs[0]).toMatchObject({ config: {}, channels: ['oai-events'], closed: 0 });
-    expect(r.pcs[0].transceivers).toEqual([{ track: r.streams[0]!.track, init: { direction: 'sendrecv', streams: [r.streams[0]] } }]);
+    // A host that reserves video gets the video section of the offer with nothing on it: no capture exists until Dan chooses one.
+    expect(r.pcs[0].transceivers).toEqual([{ track: r.streams[0]!.track, init: { direction: 'sendrecv', streams: [r.streams[0]] } }, ...(hostReserve ? [{ kind: 'video', init: { direction: 'sendonly' } }] : [])]);
     expect(r.errors).toEqual([]);
 
     // The microphone is the only mute. With it muted while Jarvis's voice arrives, a typed Send still reaches the same call as ONE input_text frame (the controller never reads the mute) and nothing is
@@ -3023,7 +3034,7 @@ describe('Windows Live client: the shared tab on the first offer is the host\'s 
     ['says both', advertising, true, true],
   ])('the entry frame of a host that %s is read once, and a tab is shared only when it says both', async (_name, hostEntry, context, unshare) => {
     const w = await world({}, undefined, undefined, hostEntry);
-    expect(await w.transport.start()).toEqual({ status: 'entry', windowsContext: context, windowsUnshare: unshare, shares: hostShareKinds });
+    expect(await w.transport.start()).toEqual({ status: 'entry', windowsContext: context, windowsUnshare: unshare, shares: hostShareKinds, ...reserveKey });
     // A host that does not say it takes the page refuses a context here, before the wire, and one that cannot take the share back refuses a grant: it never sees a key it may end the call for.
     if (!context) {
       await expect(w.transport.offer(offerSdp(1), sharedOf(windowsClient))).rejects.toThrow(liveRefusals.noContext);
@@ -3267,7 +3278,7 @@ describe('Windows Live client: continuous video the host does not take, or the c
     ['a screen declared with no video section', ['camera', 'screen'], BAD_SDP, 'screen', 'offer_refused'],
     ['a video section with no declaration', ['camera', 'screen'], videoSdp, undefined, 'offer_refused'],
   ])('%s: the call is refused before the wire, nothing is offered and the device is closed once', async (_name, shares, sdp, share, reason) => {
-    const w = await world({}, undefined, undefined, { shares });
+    const w = await world({}, undefined, undefined, { shares, reserveVideo: undefined });
     w.state.sdp = () => ({ sdp, ...(share ? { share } : {}) });
     w.trial.arm();
     expect(await w.trial.start()).toEqual({ status: 'refused', reason });
@@ -3285,7 +3296,7 @@ describe('Windows Live client: continuous video the host does not take, or the c
     expect(r.offers()).toEqual([{ type: 'jarvis.live.offer', sdp: expect.stringContaining('v=0') }]);
     expect(Object.keys(r.offers()[0]!)).toEqual(['type', 'sdp']);
     expect(r.offers()[0]!.sdp).not.toContain('m=video');
-    expect(r.pcs[0].transceivers.map(({ track }) => track.kind)).toEqual(['audio']);
+    expect(r.pcs[0].transceivers.map(({ track, kind }) => track?.kind ?? kind)).toEqual(['audio']);
     expect(r.share()).toBeNull();
     expect(r.note()).toBe(liveMessages.videoUnavailable);
     expect(await c.live.state()).toMatchObject({ mode: 'live' });
@@ -3303,13 +3314,15 @@ describe.skipIf(!hostVideo)('Windows Live client: continuous video against the r
   const shares = (w: World) => w.tap.sent.filter(frame => frame.type === 'jarvis.live.share');
   const results = (w: World) => w.tap.received.filter(frame => frame.type === 'jarvis.live.control.result');
   const ready = async (r: ReturnType<typeof renderer>) => { expect(await r.controller.start()).toBe('live'); await until(() => r.voiceText() === 'ready', 'typed ready on the page'); };
+  // A call that reserved no video: on a host that advertises the reservation the entry is bent so the client never asks for it, which is the unreserved call exactly as before.
+  const unreserved = hostReserve ? { entry: { reserveVideo: undefined } } : {};
 
   it('the screen Dan selected before the press is in the one offer with its declaration, the host negotiates it, and the row says it runs until the call ends and the capture stops', async () => {
     const c = await chain();
     const r = renderer(c, { video: 'screen' });
     await ready(r);
-    expect(r.offers()).toEqual([{ type: 'jarvis.live.offer', sdp: expect.stringContaining('m=video 9 '), share: 'screen' }]);
-    expect(r.pcs[0].transceivers.map(({ track, init }) => [track.kind, init.direction])).toEqual([['audio', 'sendrecv'], ['video', 'sendonly']]);
+    expect(r.offers()).toEqual([{ type: 'jarvis.live.offer', sdp: expect.stringContaining('m=video 9 '), share: 'screen', ...reserveKey }]);
+    expect(r.pcs[0].transceivers.map(({ track, init }) => [track!.kind, init.direction])).toEqual([['audio', 'sendrecv'], ['video', 'sendonly']]);
     expect(r.share()).toEqual({ source: 'screen', label: 'Shared screen', state: 'running' });
     expect(r.errors).toEqual([]);
     expectNoAuthority(c.w, r.patches, r.errors, c.seen);
@@ -3326,7 +3339,7 @@ describe.skipIf(!hostVideo)('Windows Live client: continuous video against the r
     const c = await chain();
     const camera = renderer(c, { video: 'camera' });
     await ready(camera);
-    expect(camera.offers()).toEqual([{ type: 'jarvis.live.offer', sdp: expect.stringContaining('m=video 9 '), share: 'camera' }]);
+    expect(camera.offers()).toEqual([{ type: 'jarvis.live.offer', sdp: expect.stringContaining('m=video 9 '), share: 'camera', ...reserveKey }]);
     expect(camera.share()).toEqual({ source: 'camera', label: 'Camera', state: 'running' });
     camera.controller.stop();
     await quiet();
@@ -3334,14 +3347,15 @@ describe.skipIf(!hostVideo)('Windows Live client: continuous video against the r
     const ended = renderer(c, { video: 'screen' });
     ended.selected.feed!.track.stop();
     await ready(ended);
-    expect(ended.offers().at(-1)).toEqual({ type: 'jarvis.live.offer', sdp: expect.not.stringContaining('m=video') });
+    // A feed that is not live is no video: on a host that reserves video the offer still keeps its empty video section, on any other it is the audio offer.
+    expect(ended.offers().at(-1)).toEqual({ type: 'jarvis.live.offer', sdp: hostReserve ? expect.stringContaining('m=video 9 ') : expect.not.stringContaining('m=video'), ...reserveKey });
     expect(ended.share()).toBeNull();
     ended.controller.stop();
     await quiet();
   }, TEST_MS);
 
   it('Dan\'s Stop ends the capture on this PC before the host is told, the call stays, a feed of another source resumes nothing, and a new capture of the same screen resumes in the same epoch', async () => {
-    const c = await chain();
+    const c = await chain(unreserved);
     const { w } = c;
     const r = renderer(c, { video: 'screen' });
     await ready(r);
@@ -3364,14 +3378,14 @@ describe.skipIf(!hostVideo)('Windows Live client: continuous video against the r
 
     // A camera is not the screen the call declared: it is stopped, nothing is sent and the row stays stopped.
     const wrong = r.makeFeed('camera');
-    await r.controller.resumeVideo(wrong);
+    await r.controller.startVideo(wrong);
     expect(wrong.stops).toBe(1);
     expect(shares(w)).toHaveLength(1);
     expect(r.share()!.state).toBe('stopped');
     expect(r.note()).toBe(liveMessages.videoSource);
 
     const next = r.makeFeed('screen');
-    await r.controller.resumeVideo(next);
+    await r.controller.startVideo(next);
     expect(r.share()).toEqual({ source: 'screen', label: 'Shared screen', state: 'running' });
     expect(r.replaced).toEqual([null, next.track]);
     expect(shares(w).map(frame => [frame.source, frame.state, frame.epoch])).toEqual([['screen', 'stopped', 1], ['screen', 'started', 1]]);
@@ -3450,7 +3464,7 @@ describe.skipIf(!hostVideo)('Windows Live client: continuous video against the r
   }, TEST_MS);
 
   it('the host withdraws consent for the screen: the capture stops at once, the host is answered with `stopped` and never `started`, the call stays, and only a new call that declares the screen shares again', async () => {
-    const c = await chain();
+    const c = await chain(unreserved);
     const { w } = c;
     const r = renderer(c, { video: 'screen' });
     await ready(r);
@@ -3467,7 +3481,7 @@ describe.skipIf(!hostVideo)('Windows Live client: continuous video against the r
     expect(shares(w)).toEqual([expect.objectContaining({ source: 'screen', state: 'stopped', epoch: 1 })]);
 
     // Dan's feed after the revoke is no resume, and the transport refuses a `started` for a revoked source before the wire.
-    await r.controller.resumeVideo(r.makeFeed('screen'));
+    await r.controller.startVideo(r.makeFeed('screen'));
     expect(await c.live.share('screen', 'started')).toEqual({ status: 'rejected', reason: 'revoked', local: true });
     expect(shares(w).filter(frame => frame.state === 'started')).toEqual([]);
     expect(r.share()!.state).toBe('revoked');
@@ -3489,7 +3503,7 @@ describe.skipIf(!hostVideo)('Windows Live client: continuous video against the r
   }, TEST_MS);
 
   it('a `started` the host does not permit is refused by the host, which tells the device to drop it: the revoke reaches the controller, which acknowledges it and never resumes', async () => {
-    const c = await chain();
+    const c = await chain(unreserved);
     const { w } = c;
     const r = renderer(c, { video: 'screen' });
     await ready(r);
@@ -3504,6 +3518,190 @@ describe.skipIf(!hostVideo)('Windows Live client: continuous video against the r
     expect(r.counts.ended).toBe(0);
     r.controller.stop();
     await quiet();
+  }, TEST_MS);
+});
+
+// Backend `5a0e48aaa`: a host whose entry advertises `reserveVideo` takes an offer that keeps a send-only video section with no capture, and then lets Dan choose camera or screen at any moment of the call. SIMULATED: the capture (fake tracks), the peer connection
+// (`FakePc`) and the host's own revoke frame, as above; the host, the transport, the owner service and the controller are real. The device announces `started` and the host applies it BEFORE a capture is attached, so nothing leaves this PC unchosen. Never proven here: that the
+// real Foundry call accepts an unused send-only video section or a swapped track, a real capture, and whether the model perceives it.
+describe.skipIf(!hostReserve)('Windows Live client: video chosen in the middle of a call, against the real host that reserves it', () => {
+  const shares = (w: World) => w.tap.sent.filter(frame => frame.type === 'jarvis.live.share');
+  const results = (w: World) => w.tap.received.filter(frame => frame.type === 'jarvis.live.control.result');
+  const ready = async (r: ReturnType<typeof renderer>) => { expect(await r.controller.start()).toBe('live'); await until(() => r.voiceText() === 'ready', 'typed ready on the page'); };
+  const sent = (w: World) => shares(w).map(frame => [frame.source, frame.state]);
+
+  it('with no picture chosen the one offer keeps an empty video section and says so, the host negotiates it, and nothing is captured or sent until Dan chooses', async () => {
+    const c = await chain();
+    const r = renderer(c);
+    await ready(r);
+    expect(r.offers()).toEqual([{ type: 'jarvis.live.offer', sdp: expect.stringContaining('m=video 9 '), reserveVideo: true }]);
+    expect(r.pcs[0].transceivers).toEqual([{ track: r.streams[0]!.track, init: { direction: 'sendrecv', streams: [r.streams[0]] } }, { kind: 'video', init: { direction: 'sendonly' } }]);
+    expect(r.share()).toBeNull();
+    expect(r.choices()).toEqual(['camera', 'screen']);
+    expect({ microphones: r.streams.length, peers: r.pcs.length, captures: r.replaced.length, shares: shares(c.w).length }).toEqual({ microphones: 1, peers: 1, captures: 0, shares: 0 });
+    expect(r.errors).toEqual([]);
+    expectNoAuthority(c.w, r.patches, r.errors, c.seen);
+    r.controller.stop();
+    await quiet();
+  }, TEST_MS);
+
+  it('Dan chooses the camera: the host is told first and applies it, only then is the capture attached; Stop detaches and ends it before the host is told; the screen can be chosen next in the same call', async () => {
+    const c = await chain();
+    const { w } = c;
+    const r = renderer(c);
+    await ready(r);
+
+    const camera = r.makeFeed('camera');
+    await r.controller.startVideo(camera);
+    expect(r.share()).toEqual({ source: 'camera', label: 'Camera', state: 'running' });
+    expect(sent(w)).toEqual([['camera', 'started']]);
+    expect(w.tap.order.indexOf('frame:jarvis.live.share')).toBeLessThan(w.tap.order.indexOf('capture.attach'));
+    expect(r.replaced).toEqual([camera.track]);
+    await until(() => results(w).length === 1, 'the start result');
+    expect(results(w)[0]!.result).toMatchObject({ status: 'applied' });
+    expect(w.tap.sent.filter(frame => frame.type === 'jarvis.live.offer')).toHaveLength(1);
+
+    await r.controller.stopVideo();
+    expect(camera.track.readyState).toBe('ended');
+    expect(r.replaced).toEqual([camera.track, null]);
+    expect(w.tap.order.indexOf('capture.stop')).toBeLessThan(w.tap.order.lastIndexOf('frame:jarvis.live.share'));
+    expect(r.share()).toEqual({ source: 'camera', label: 'Camera', state: 'stopped' });
+    expect(r.choices()).toEqual(['camera', 'screen']);
+    expect(await c.live.state()).toMatchObject({ mode: 'live' });
+    expect(r.counts.ended).toBe(0);
+
+    const screen = r.makeFeed('screen');
+    await r.controller.startVideo(screen);
+    expect(r.share()).toEqual({ source: 'screen', label: 'Shared screen', state: 'running' });
+    expect(sent(w)).toEqual([['camera', 'started'], ['camera', 'stopped'], ['screen', 'started']]);
+    expect(r.replaced).toEqual([camera.track, null, screen.track]);
+    await until(() => results(w).length === 3, 'every result');
+    expect(results(w).map(frame => (frame.result as Frame).status)).toEqual(['applied', 'applied', 'applied']);
+    expect(w.tap.sent.filter(frame => frame.type === 'jarvis.live.offer')).toHaveLength(1);
+    expect(r.errors).toEqual([]);
+    expectNoAuthority(c.w, r.patches, r.errors, c.seen);
+
+    // The video is no grant of the browser or of any control: nothing but the share frames was written for it.
+    expect(w.tap.sent.filter(frame => String(frame.type).startsWith('jarvis.live.windows'))).toEqual([]);
+    r.controller.stop();
+    await quiet();
+    expect(screen.track.readyState).toBe('ended');
+    expect(r.counts.ended).toBe(1);
+  }, TEST_MS);
+
+  it('the screen Dan selected before the press and a choice after a Stop of it share one offer: either source can be chosen after the Stop, since the host reserved both', async () => {
+    const c = await chain();
+    const r = renderer(c, { video: 'screen' });
+    await ready(r);
+    expect(r.share()).toEqual({ source: 'screen', label: 'Shared screen', state: 'running' });
+    expect(r.choices()).toEqual(['camera', 'screen']);
+    await r.controller.stopVideo();
+    const camera = r.makeFeed('camera');
+    await r.controller.startVideo(camera);
+    expect(r.share()).toEqual({ source: 'camera', label: 'Camera', state: 'running' });
+    expect(sent(c.w)).toEqual([['screen', 'stopped'], ['camera', 'started']]);
+    expect(r.offers()).toHaveLength(1);
+    r.controller.stop();
+    await quiet();
+  }, TEST_MS);
+
+  it('a choice made twice at once starts one capture; a feed that ends, or a call that ends, while the host is being asked attaches nothing and stops the capture', async () => {
+    const c = await chain();
+    const { w } = c;
+    const r = renderer(c);
+    await ready(r);
+
+    const first = r.makeFeed('camera');
+    const second = r.makeFeed('screen');
+    const starting = r.controller.startVideo(first);
+    await r.controller.startVideo(second);
+    await starting;
+    expect(second.stops).toBe(0);
+    expect(r.share()).toEqual({ source: 'camera', label: 'Camera', state: 'running' });
+    expect(sent(w)).toEqual([['camera', 'started']]);
+    expect(r.replaced).toEqual([first.track]);
+    await r.controller.stopVideo();
+
+    const gone = r.makeFeed('screen');
+    const choosing = r.controller.startVideo(gone);
+    r.controller.videoEnded(gone);
+    await choosing;
+    expect(gone.stops).toBeGreaterThan(0);
+    expect(r.replaced).toEqual([first.track, null]);
+    // The host applied the start before the feed ended, so it is told the capture it will never get.
+    await until(() => sent(w).length === 4, 'the stop of the choice that ended');
+    expect(sent(w)).toEqual([['camera', 'started'], ['camera', 'stopped'], ['screen', 'started'], ['screen', 'stopped']]);
+    expect(r.share()).toEqual({ source: 'camera', label: 'Camera', state: 'stopped' });
+
+    const last = r.makeFeed('camera');
+    const pending = r.controller.startVideo(last);
+    r.controller.stop();
+    await pending;
+    await quiet();
+    expect(last.stops).toBeGreaterThan(0);
+    expect(last.track.readyState).toBe('ended');
+    expect(r.replaced).toEqual([first.track, null, null]);
+    expect(r.errors).toEqual([]);
+  }, TEST_MS);
+
+  it('the host withdraws a reserved source: it is no longer offered, nothing is attached for it, and a running one stops at once and is acknowledged', async () => {
+    const c = await chain();
+    const { w } = c;
+    const r = renderer(c);
+    await ready(r);
+    const grant = w.harness.binds.at(-1)!.grant;
+    const revoke = (source: string) => w.tap.inject({ type: 'jarvis.live.share.revoke', source, reason: 'dan_stopped_sharing', jarvisSessionId: grant.jarvisSessionId, grantId: grant.grantId, epoch: 1 });
+
+    revoke('camera');
+    await until(() => r.choices()?.join() === 'screen', 'the camera to be withdrawn');
+    await until(() => sent(w).length === 1, 'the acknowledgement');
+    expect(sent(w)).toEqual([['camera', 'stopped']]);
+    const refused = r.makeFeed('camera');
+    await r.controller.startVideo(refused);
+    expect(refused.stops).toBe(1);
+    expect(r.note()).toBe(liveMessages.videoRevoked);
+    expect(r.replaced).toEqual([]);
+    expect(sent(w).filter(([, state]) => state === 'started')).toEqual([]);
+
+    const screen = r.makeFeed('screen');
+    await r.controller.startVideo(screen);
+    expect(r.share()!.state).toBe('running');
+    revoke('screen');
+    await until(() => r.share()?.state === 'revoked', 'the screen to be revoked on the page');
+    expect(screen.track.readyState).toBe('ended');
+    expect(r.note()).toBe(liveMessages.videoRevoked);
+    expect(r.choices()).toEqual([]);
+    expect(await c.live.state()).toMatchObject({ mode: 'live' });
+    expect(r.counts.ended).toBe(0);
+    r.controller.stop();
+    await quiet();
+  }, TEST_MS);
+
+  it('a host that does not advertise the reservation gets the plain audio offer with no new key, and Dan can choose nothing in the call', async () => {
+    const c = await chain({ entry: { reserveVideo: undefined } });
+    const r = renderer(c);
+    await ready(r);
+    expect(Object.keys(r.offers()[0]!)).toEqual(['type', 'sdp']);
+    expect(r.offers()[0]!.sdp).not.toContain('m=video');
+    expect(r.pcs[0].transceivers.map(({ track, kind }) => track?.kind ?? kind)).toEqual(['audio']);
+    expect(r.choices()).toBeNull();
+    const camera = r.makeFeed('camera');
+    await r.controller.startVideo(camera);
+    expect(camera.stops).toBe(0);
+    expect(shares(c.w)).toEqual([]);
+    expect(r.replaced).toEqual([]);
+    expect(await c.live.state()).toMatchObject({ mode: 'live' });
+    r.controller.stop();
+    await quiet();
+  }, TEST_MS);
+
+  it('a reservation without a video section is never sent: the start is refused and the host sees no offer', async () => {
+    const w = await world();
+    w.state.sdp = () => ({ sdp: offerSdp(++w.state.versions), reserveVideo: true });
+    w.trial.arm();
+    expect(await w.trial.start()).toEqual({ status: 'refused', reason: 'offer_refused' });
+    expect(w.tap.sent.filter(frame => frame.type === 'jarvis.live.offer')).toEqual([]);
+    expect(await w.trial.stop()).toMatchObject({ status: 'idle' });
   }, TEST_MS);
 });
 
@@ -3538,7 +3736,7 @@ describe.skipIf(!hostVideo || !hostAdvertises || hostUnshare)('Windows Live clie
 describe('Windows Live client: a video share never carries a tab grant to a host that cannot take it back', () => {
   const video = ['audio', 'video', 'application'];
   it.each(['screen', 'camera'] as const)('a %s offer with a grant is refused before the wire when the entry says `windowsContext` and `shares` but no `windowsUnshare`', async source => {
-    const w = await world({}, undefined, undefined, { windowsContext: true, windowsUnshare: undefined, shares: ['camera', 'screen'] });
+    const w = await world({}, undefined, undefined, { windowsContext: true, windowsUnshare: undefined, shares: ['camera', 'screen'], reserveVideo: undefined });
     expect(await w.transport.start()).toEqual({ status: 'entry', windowsContext: true, windowsUnshare: false, shares: ['camera', 'screen'] });
     await expect(w.transport.offer(offerSdp(1, video), sharedOf(windowsClient), source)).rejects.toThrow(liveRefusals.noShare);
     expect(w.tap.sent).toEqual([]);

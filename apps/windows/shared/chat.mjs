@@ -33,12 +33,14 @@ export const initialChat = {
   answers: {},
   // Optional Live only (shared/live-voice.mjs): `liveCall` is true while a Live call is running (the stop controls show only then), `liveWork` is the work this call announced, as lines (`running` or
   // `unknown` outcome, whether one stop may name it, the last stop asked of it) and `liveNote` the one note under the stop controls. All stay empty on every other call, and a line leaves only
-  // on the host's own finish: a stop result is never a removal. `liveShare` is the Live call's continuous video (merged host `2b0cd93e3`), null when the call declared none: its source, the feed's label and
-  // `running`, `stopped` (Dan stopped it: the capture ended on this PC and the call goes on) or `revoked` (the host withdrew consent: only a new call shares again).
+  // on the host's own finish: a stop result is never a removal. `liveShare` is the Live call's continuous video (merged host `2b0cd93e3`), null when nothing is shared now: its source, the feed's label and
+  // `running`, `stopped` (Dan stopped it: the capture ended on this PC and the call goes on) or `revoked` (the host withdrew consent: only a new call shares again). `liveVideo` is the sources Dan may still choose
+  // mid-call (camera, screen): only a call whose host advertised `reserveVideo` (backend `5a0e48aaa`) and negotiated the video has it; null on every other call, where nothing can be chosen after the offer.
   liveCall: false,
   liveWork: /** @type {LiveWorkRow[]} */ ([]),
   liveNote: /** @type {string|null} */ (null),
   liveShare: /** @type {LiveShareState|null} */ (null),
+  liveVideo: /** @type {("camera"|"screen")[]|null} */ (null),
   request: 0,
   input: "typing",
   transcript: "",

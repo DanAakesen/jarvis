@@ -74,9 +74,9 @@ export function registerLiveTrial({ ipcMain, owns, send, origin, owner, takeMedi
     send("owner:live-peer", { id, op, ...(sdp === undefined ? {} : { sdp }), ...(extra ?? {}) });
     return answered;
   }
-  // The offer is asked with the sources the host takes (`shares`) and the answer is applied with whether the host negotiated the video, so the renderer holds a video track only for a host that takes it.
+  // The offer is asked with the sources the host takes (`shares`) and whether it reserves a video section for Dan's later choice (`reserveVideo`), and the answer is applied with whether the host negotiated the video, so the renderer holds a video track only for a host that takes it.
   const peer = {
-    createOffer: ({ shares } = {}) => ask("offer", undefined, { shares: Array.isArray(shares) ? shares.filter(source => source === "camera" || source === "screen") : [] }),
+    createOffer: ({ shares, reserveVideo } = {}) => ask("offer", undefined, { shares: Array.isArray(shares) ? shares.filter(source => source === "camera" || source === "screen") : [], ...(reserveVideo === true ? { reserveVideo: true } : {}) }),
     applyAnswer: (sdp, { video } = {}) => ask("answer", sdp, { video: video === true }),
     close: () => { send("owner:live-peer", { id: ++requests, op: "close" }); },
   };
@@ -108,8 +108,8 @@ export function registerLiveTrial({ ipcMain, owns, send, origin, owner, takeMedi
     if (!held) return;
     waiting.delete(result.id);
     held.cancel();
-    if (result.ok !== true || (held.op === "offer" && (typeof result.sdp !== "string" || (result.share !== undefined && result.share !== "camera" && result.share !== "screen")))) held.reject(new Error(trialRefusals.peer));
-    else held.resolve(held.op === "offer" ? { sdp: result.sdp, ...(result.share === undefined ? {} : { share: result.share }) } : undefined);
+    if (result.ok !== true || (held.op === "offer" && (typeof result.sdp !== "string" || (result.share !== undefined && result.share !== "camera" && result.share !== "screen") || (result.reserveVideo !== undefined && result.reserveVideo !== true)))) held.reject(new Error(trialRefusals.peer));
+    else held.resolve(held.op === "offer" ? { sdp: result.sdp, ...(result.share === undefined ? {} : { share: result.share }), ...(result.reserveVideo === true ? { reserveVideo: true } : {}) } : undefined);
   });
 
   handle("start", async () => {

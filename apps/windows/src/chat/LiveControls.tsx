@@ -37,17 +37,29 @@ export function liveBarWords(chat: PreviewChat) {
   return { running: running > 0 ? `${running} running` : null, note: chat.state.liveNote };
 }
 
-/** The call's continuous video, as the controller reports it (shared/live-voice.mjs): sharing now with its one Stop, stopped by Dan (the call goes on; choosing the same source again resumes it), or ended by Jarvis (only a new Live call shares again). */
+/** The call's continuous video, as the controller reports it (shared/live-voice.mjs): sharing now with its one Stop, stopped by Dan (the call goes on), or ended by Jarvis (only a new Live call shares again).
+    On a call whose host reserved video (`liveVideo`) Dan may choose camera or screen while it is not shared; on any other call only the same source resumes. */
 function LiveVideo({ chat }: { chat: PreviewChat }) {
   const controls = chat.liveControls;
   const share = chat.state.liveShare;
-  if (!controls || !share) return null;
+  const choices = chat.state.liveVideo as ("camera" | "screen")[] | null;
+  if (!controls) return null;
+  const choose = choices && choices.length > 0 ? "Choose " + choices.join(" or ") : null;
+  if (!share) {
+    return choose ? <ul className="jv-livework__list" aria-label="Live video">
+      <li className="jv-livework__row" data-phase="off">
+        <span className="jv-livework__tool jv-trunc">Video</span>
+        <span className="jv-livework__state">Not shared</span>
+        <span className="jv-livework__kind">{choose}</span>
+      </li>
+    </ul> : null;
+  }
   const what = share.source === "camera" ? "camera" : "screen";
   return <ul className="jv-livework__list" aria-label="Live video">
     <li className="jv-livework__row" data-phase={share.state}>
       <span className="jv-livework__tool jv-trunc" title={share.label}>{"Video · " + share.label}</span>
       <span className="jv-livework__state">{share.state === "running" ? "Sharing " + what : share.state === "stopped" ? "Stopped" : "Ended by Jarvis"}</span>
-      {share.state === "stopped" && <span className="jv-livework__kind">Choose the same source to resume</span>}
+      {share.state === "stopped" && <span className="jv-livework__kind">{choose ? choose + " to share again" : "Choose the same source to resume"}</span>}
       {share.state === "running" && <IconButton className="jv-livework__stop" label="Stop video" onClick={() => { void controls.stopVideo(); }}><Stop size={14} /></IconButton>}
     </li>
   </ul>;

@@ -369,7 +369,7 @@ test("Interactive Chat wiring enforces Voice safety, zero duplicate hosts/insigh
   assert.match(chatView, /const voiceDocked = full && !interactive && state\.voice;/);
   assert.match(chatView, /\{!interactive&&<VoiceDock\b/);
   assert.match(chatView, /\{voiceDocked&&dock\.mode!=="expanded"&&captions&&state\.transcript&&<div className="voice-live-caption">/);
-  assert.match(chatView, /\{chat\.live&&state\.voice&&<VoiceSharing slot=\{shareSlot\} preview=\{previewSlot\} live=\{state\.liveCall\?state\.liveShare\?\.state\?\?"off":null\}\/>\}/);
+  assert.match(chatView, /\{chat\.live&&state\.voice&&<VoiceSharing slot=\{shareSlot\} preview=\{previewSlot\} live=\{state\.liveCall\?state\.liveShare\?\.state\?\?"off":null\} choices=\{state\.liveCall\?state\.liveVideo:null\}\/>\}/);
   assert.match(chatView, /className=\{"jv-ic-voice"\+\(interactiveBrowserOpen\?" is-browser":""\)\}/);
   assert.match(css, /\.jv \.jv-dock > \.jv-ic-voice\.is-browser\s*\{[^}]*height:\s*58px;/);
   // 3) Real filament orb mark beside Jarvis headings and active live commentary beat.

@@ -24,8 +24,8 @@ ipcRenderer.on("owner:live-peer", async (_event, request) => {
     if (!media) throw new Error("No media peer.");
     if (request.op === "offer") {
       const shares = Array.isArray(request.shares) ? request.shares.filter(source => source === "camera" || source === "screen") : [];
-      const made = await media.createOffer({ shares });
-      const offer = typeof made === "string" ? { sdp: made } : { sdp: made?.sdp, share: made?.share };
+      const made = await media.createOffer({ shares, ...(request.reserveVideo === true ? { reserveVideo: true } : {}) });
+      const offer = typeof made === "string" ? { sdp: made } : { sdp: made?.sdp, share: made?.share, ...(made?.reserveVideo === true ? { reserveVideo: true } : {}) };
       ipcRenderer.send("owner:live-peer-result", { id: request.id, ok: true, ...offer });
     } else { await media.applyAnswer(request.sdp, { video: request.video === true }); ipcRenderer.send("owner:live-peer-result", { id: request.id, ok: true }); }
   } catch {

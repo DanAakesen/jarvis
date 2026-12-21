@@ -16,11 +16,12 @@
 // microphone stays disabled, one typed message goes to the same call, and the synthetic playback is neither paused, detached nor restarted. Then the Usage page: Jarvis estimates → the Live voice panel
 // is drawn for each shared fixture case (tests/fixtures/live-usage.fixtures.json, served unchanged at its own period; only the page's first, unasserted read at its default period has the period set), and a call with no end seen shows an unknown provider duration and an unknown charge, never 0.
 // Last, two more Live calls are ended from the call bar with Usage open: Jarvis estimates read again after End and show the provider's later answer, a read still in flight at End never replaces it and the report read before End is not shown on opening again; and with a stale Azure bill (one 429) there is exactly one refresh warning, with Refresh, that End neither repeats nor answers again and that is not told a second time on returning to Azure.
+// A call whose Live start result names reserved video (the host's `reserveVideo`, negotiated) shows one "Video · Not shared · Choose camera or screen" row and nothing is captured; a call that reserved nothing shows no video row.
 // Not covered: a real peer, host or device, audible audio, real Live usage from a host, production ids and the light theme. Build first (vite build) and run with Electron: npx electron scripts/check-live-controls.cjs
 const {run}=require("./chat-harness.cjs");
 const fixtureCases=require("../tests/fixtures/live-usage.fixtures.json").cases;
 
-const live={starts:0,stops:0,settles:0,running:false,controls:[],staged:[],next:[],texts:[],textResult:{status:"unconfirmed"}};
+const live={starts:0,stops:0,settles:0,running:false,reserved:false,controls:[],staged:[],next:[],texts:[],textResult:{status:"unconfirmed"}};
 // The report `usage` answers, by fixture case name; null until the Usage step, so nothing earlier reads it. `hold` keeps the next read unanswered until `held` is run.
 const usageState={name:null,reads:[],hold:false,held:[]};
 // The Azure bill `azureBill` answers: unavailable, or a bill whose last refresh failed (one stale part, as Azure reports a 429).
@@ -221,7 +222,7 @@ run({name:"live-controls",native:true,live:true,timeout:600000,workspace:(op,inp
   }
   return undefined;
 },handlers:()=>({
-  "owner:live-start":()=>{live.starts++;live.running=true;return {status:"started",mode:"live"};},
+  "owner:live-start":()=>{live.starts++;live.running=true;return live.reserved?{status:"started",mode:"live",video:true,reserved:["camera","screen"]}:{status:"started",mode:"live"};},
   "owner:live-state":()=>({mode:live.running?"live":"idle"}),
   "owner:live-stop":()=>{live.stops++;live.running=false;return {};},
   "owner:live-control":request=>{live.controls.push(request);return live.next.length?live.next.shift():{status:"nothing_running"};},
@@ -579,6 +580,28 @@ run({name:"live-controls",native:true,live:true,timeout:600000,workspace:(op,inp
       if(live.running)await p("click","End voice and return to typing",dockControls).catch(()=>false);
       await wc.executeJavaScript("window.__media.restore()").catch(()=>false);
     }
+  });
+
+  await step("a Live call whose host reserved video: Dan may choose camera or screen, and an ordinary call offers no video row",async()=>{
+    const videoRow=()=>wc.executeJavaScript("[...document.querySelectorAll('[aria-label=\"Live video\"] .jv-livework__row')].map(r=>r.innerText.replace(/\\s+/g,' ').trim())");
+    live.reserved=true;
+    try{
+      await p("type","");
+      await press("Start a Live call",".jv-dock");
+      await until(async()=>await wc.executeJavaScript("!!document.querySelector('.jv-ic-voice-controls')"),"the reserved Live call");
+      await expect("the call that reserved video shows one Video row that says Not shared and what Dan may choose, and nothing is captured",videoRow,s=>s.length===1&&/^Video\s*Not shared\s*Choose camera or screen$/.test(s[0].replace(/ ?· ?/g," ")));
+      await press("End voice and return to typing",dockControls);
+      await expect("End removes the row",async()=>({rows:await videoRow(),left:await wc.executeJavaScript("document.querySelectorAll('.jv-livework,.jv-ic-voice-controls').length")}),s=>s.rows.length===0&&s.left===0);
+    }finally{
+      live.reserved=false;
+      if(live.running)await p("click","End voice and return to typing",dockControls).catch(()=>false);
+    }
+    await p("type","");
+    await press("Start a Live call",".jv-dock");
+    await until(async()=>await wc.executeJavaScript("!!document.querySelector('.jv-ic-voice-controls')"),"the ordinary Live call");
+    await is("a call whose host reserved nothing has no video row",{rows:await videoRow()},s=>s.rows.length===0);
+    await press("End voice and return to typing",dockControls);
+    await expect("the ordinary call ends",async()=>live.running,s=>s===false);
   });
 
   await step("Usage: the Jarvis estimates view and its Live voice panel",async()=>{
