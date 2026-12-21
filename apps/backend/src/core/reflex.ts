@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash, randomUUID } from 'node:crypto';
 import type { FastifyRequest } from 'fastify';
 import { workspaceSettingsSections, type JarvisToolCallStatus, type WorkspaceSnapshot } from '@jarvis/contracts';
@@ -12,7 +13,8 @@ import {
   stopSharedBrowserContinuousScroll,
   type BrowserActionOutcome,
 } from './browser-agent.js';
-import type { SharedTabScrollState } from './windows-browser.js';
+import { BrowserTabBusyRefusal, type SharedTabScrollState } from './windows-browser.js';
+import { describeStopEvidence, type StopEvidence, type StopMotion } from './work-context.js';
 import {
   buildSpokenDomainTokenPlan,
   listWindowsWebDestinations,
@@ -3414,6 +3416,7 @@ export function createReflexTargets(
                   if (!activeOrigin?.tabId || !activeOrigin.grant) {
                     throw new ToolRefusal('This turn has no shared internal browser tab to stop scrolling.');
                   }
+                  assertScrollStopStillMeant(req, activeOrigin, activeOrigin.tabId);
                   const stopped = await stopSharedBrowserContinuousScroll(req, activeOrigin, sig);
                   if (!stopped) {
                     throw new ToolRefusal('The shared internal browser tab does not currently support continuous scrolling or has no current page snapshot.');
@@ -4089,6 +4092,34 @@ export interface WindowsVoiceFastPathOptions {
   readonly turnLedger?: WindowsAppDecisionTurnLedger;
   readonly precomputedTargets?: readonly ReflexTarget[];
   readonly timingHooks?: WindowsVoiceControlTimingHooks;
+  /**
+   * The scroll Dan meant, as the transport saw it when he began to speak (`scrollMotionAtCue`): the `StopMotion` that ran, `null` when
+   * none ran (any scroll found later is newer), left out when unknown (the scroll running when the stop is sent is stopped, as before).
+   * Only the shared-tab stop reads it. It is checked again in the tick the stop is sent, so a newer scroll is never stopped, and a
+   * stop for one that ended, lost its share or lost its Windows app is refused with its own reply, even for a target built earlier.
+   */
+  readonly expectedMotion?: StopMotion | null;
+}
+
+/** The cue the Voice transport named for this turn, read by the shared-tab stop when it runs, wherever its target was built. */
+const scrollStopCue = new AsyncLocalStorage<{ readonly expectedMotion: StopMotion | null } | undefined>();
+
+/**
+ * Refuses the shared-tab stop of a Voice turn that named what Dan meant when the scroll he meant can no longer be stopped. It runs in the
+ * same tick the stop is sent. The refusal is the turn's own reply, so the turn ends and nothing falls through to a fresh, unpinned stop.
+ */
+function assertScrollStopStillMeant(request: FastifyRequest, origin: WindowsTurnOrigin, tabId: string): void {
+  const cue = scrollStopCue.getStore();
+  if (!cue) return;
+  const broker = request.server.workspaceCommands;
+  const unreachable = broker?.windowsBrowserTabUnreachable?.(origin);
+  if (unreachable === 'revoked') throw new ToolRefusal('Sharing that tab has ended, so nothing was stopped.');
+  if (unreachable) throw new ToolRefusal('The Windows app that shared that tab is no longer connected, so nothing was stopped.');
+  const block = motionPinBlock(broker?.windowsBrowserScrollState?.(origin, tabId), cue.expectedMotion);
+  if (block === 'stale_motion') {
+    throw new ToolRefusal('The scroll changed since you spoke: a newer one is running, so it was left alone and nothing was stopped.');
+  }
+  if (block === 'not_running') throw new ToolRefusal('The scroll changed since you spoke: it had already ended, so nothing was stopped.');
 }
 
 /**
@@ -4109,7 +4140,8 @@ export function startWindowsVoiceFastPath(
   const turnRequest = windowsTurnRequest(request, origin);
   const source: 'voice-partial' | 'voice-final' = options.mode === 'partial' ? 'voice-partial' : 'voice-final';
   let dispatchStarted = false;
-  const run = windowsTurn.run(origin, () => runReflexTurn(turnRequest, classifier, text, messageId, signal, {
+  const cue = options.expectedMotion === undefined ? undefined : { expectedMotion: options.expectedMotion };
+  const run = windowsTurn.run(origin, () => scrollStopCue.run(cue, () => runReflexTurn(turnRequest, classifier, text, messageId, signal, {
     source,
     budgetMs: windowsReflexBudgetMs,
     rawText: text,
@@ -4118,7 +4150,7 @@ export function startWindowsVoiceFastPath(
     ...(options.turnLedger !== undefined ? { turnLedger: options.turnLedger } : {}),
     ...(options.precomputedTargets !== undefined ? { precomputedTargets: options.precomputedTargets } : {}),
     ...(options.timingHooks !== undefined ? { timingHooks: options.timingHooks } : {}),
-  }));
+  })));
   return run.then(
     (action) => {
       if (action === null && dispatchStarted) {
@@ -4291,12 +4323,87 @@ export interface ActiveScrollStopOutcome {
   readonly wholeRequest: boolean;
   readonly reply: string;
   readonly note: string;
+  /** The shared tab, the motion and stop command the stop ended, and where the page said it came to rest; each absent when not known. */
+  readonly tabId?: string;
+  readonly motion?: StopMotion;
+  readonly stopId?: string;
+  readonly evidence?: StopEvidence;
 }
 
 /**
- * Promptly checks an active-turn utterance (Chat /steer or Voice non-delegated barge-in) and stops active
- * continuous scrolling on the exact same shared Windows internal browser tab without waiting for PI or re-inspecting.
- * Zero-cost no-op unless continuous scrolling is currently active on this exact (owner, session, tabId, grant).
+ * Why a stop ended no scroll. Nothing was sent to the page unless the reason says the app answered, and the scroll Dan meant,
+ * if it still runs, is untouched. Every reason is safe to repeat except `refused`, which a repeat will not change.
+ */
+export type ScrollStopRefusal =
+  /** No continuous scroll runs on this exact shared tab, or the tab is not one this owner shares. */
+  | 'not_running'
+  /** The scroll the caller named has ended or been replaced by a newer one; the newer one was not stopped. */
+  | 'stale_motion'
+  /** Decision did not take the words as a stop of this scroll. */
+  | 'not_addressed'
+  /** Decision failed or timed out, so no stop was chosen. */
+  | 'decision_unavailable'
+  /** The share ended. */
+  | 'revoked'
+  /** The Windows app that owned the tab is no longer connected. */
+  | 'session_gone'
+  /** Another operation holds the tab; it was not interrupted. */
+  | 'tab_busy'
+  /** The app or the broker answered that it would not stop it. */
+  | 'refused';
+
+/**
+ * `stopped` only on the app's confirmed receipt. `unconfirmed` is a stop that was asked for and not confirmed: with `outcomeUnknown`
+ * it may have taken effect, so it is not claimed and not blindly repeated; without it the app answered that nothing stopped.
+ */
+export type ScrollStopResult =
+  | { readonly status: 'stopped'; readonly outcome: ActiveScrollStopOutcome }
+  | { readonly status: 'unconfirmed'; readonly outcome: ActiveScrollStopOutcome; readonly outcomeUnknown: boolean }
+  | { readonly status: 'not_stopped'; readonly reason: ScrollStopRefusal };
+
+const sameMotion = (left: StopMotion | undefined, right: StopMotion | null): boolean =>
+  left !== undefined && right !== null &&
+  left.workspaceSessionId === right.workspaceSessionId && left.tabId === right.tabId && left.motionId === right.motionId;
+
+/**
+ * Whether the scroll a caller named is still the one a stop would end, read from the broker's current state. `expected` is the cue:
+ * a motion, `null` for none at the cue (any scroll now is newer), or `undefined` when the caller named nothing and nothing is pinned.
+ */
+function motionPinBlock(
+  state: SharedTabScrollState | undefined,
+  expected: StopMotion | null | undefined,
+): 'not_running' | 'stale_motion' | undefined {
+  if (expected === undefined) return undefined;
+  if (state?.continuousScrollActive) return sameMotion(state.motion, expected) ? undefined : 'stale_motion';
+  return expected === null ? undefined : 'not_running';
+}
+
+/**
+ * What a transport knows of the shared tab's scroll when Dan begins to speak, to pass on as `expectedMotion`: the scroll running,
+ * `null` when none runs (a scroll found later is a newer one and is never stopped), `undefined` when this origin has no shared tab
+ * or the broker holds no state for it, or a scroll runs that the broker has not yet named (the scroll running when the stop is sent is stopped).
+ */
+export function scrollMotionAtCue(request: FastifyRequest, origin: WindowsTurnOrigin): StopMotion | null | undefined {
+  const effectiveOrigin = effectiveSharedTabOrigin(request, origin);
+  if (!effectiveOrigin?.tabId || effectiveOrigin.ownerId !== request.principal?.objectId) return undefined;
+  const known = request.server.workspaceCommands?.windowsBrowserScrollState?.(effectiveOrigin, effectiveOrigin.tabId);
+  if (!known) return undefined;
+  return known.continuousScrollActive ? known.motion : null;
+}
+
+/**
+ * The continuous scroll running on this exact shared tab right now, or `undefined`. A caller that must also tell "none" from "not
+ * known" uses `scrollMotionAtCue`.
+ */
+export function activeScrollMotion(request: FastifyRequest, origin: WindowsTurnOrigin): StopMotion | undefined {
+  return scrollMotionAtCue(request, origin) ?? undefined;
+}
+
+/**
+ * Promptly checks an active-turn utterance (Chat /steer) and stops active continuous scrolling on the exact same shared
+ * Windows internal browser tab without waiting for PI or re-inspecting. Zero-cost no-op unless continuous scrolling is
+ * currently active on this exact (owner, session, tabId, grant). A Chat turn needs only whether a stop happened; `null` is
+ * every case where nothing was stopped and nothing is unconfirmed.
  */
 export async function tryStopActiveWindowsContinuousScroll(
   request: FastifyRequest,
@@ -4306,18 +4413,46 @@ export async function tryStopActiveWindowsContinuousScroll(
   signal: AbortSignal,
   options?: { readonly timingHooks?: WindowsVoiceControlTimingHooks },
 ): Promise<ActiveScrollStopOutcome | null> {
+  const result = await resolveActiveScrollStop(request, classifier, text, origin, signal, options);
+  return result.status === 'not_stopped' ? null : result.outcome;
+}
+
+/**
+ * The same targeted stop with every outcome named, for a caller that must tell Dan or its own model what happened (the Live
+ * adapter while ask_jarvis is busy). One Decision call against exactly one target, no PI, no inspect, and no other work cancelled.
+ * With `expectedMotion` the stop is bound to the scroll Dan meant: it is checked before Decision is asked and again in the same
+ * tick the stop is sent, so a newer scroll is never stopped. `null` means none ran when he began to speak, so any scroll found is
+ * newer and nothing is stopped. Sharing and the Windows session are checked at both points too.
+ */
+export async function resolveActiveScrollStop(
+  request: FastifyRequest,
+  classifier: ReflexClassifier,
+  text: string,
+  origin: WindowsTurnOrigin,
+  signal: AbortSignal,
+  options?: { readonly timingHooks?: WindowsVoiceControlTimingHooks; readonly expectedMotion?: StopMotion | null },
+): Promise<ScrollStopResult> {
+  const notStopped = (reason: ScrollStopRefusal): ScrollStopResult => ({ status: 'not_stopped', reason });
   const trimmed = text.trim();
   const effectiveOrigin = effectiveSharedTabOrigin(request, origin);
-  if (!trimmed || !effectiveOrigin?.tabId || !effectiveOrigin.grant) return null;
-  if (effectiveOrigin.ownerId !== request.principal?.objectId) return null;
+  if (!effectiveOrigin?.tabId || !effectiveOrigin.grant) return notStopped('not_running');
+  if (!trimmed) return notStopped('not_addressed');
+  if (effectiveOrigin.ownerId !== request.principal?.objectId) return notStopped('not_running');
   const broker = request.server.workspaceCommands;
-  if (!broker) return null;
-  const known = broker.windowsBrowserScrollState?.(effectiveOrigin, effectiveOrigin.tabId);
-  if (!known?.supportsContinuousScroll || !known.continuousScrollActive || !known.snapshotId) {
-    return null;
-  }
+  if (!broker) return notStopped('not_running');
+  const tabId = effectiveOrigin.tabId;
+  const expectedMotion = options?.expectedMotion;
+  const gate = (): ScrollStopRefusal | SharedTabScrollState => {
+    const unreachable = broker.windowsBrowserTabUnreachable?.(effectiveOrigin);
+    if (unreachable) return unreachable;
+    const state = broker.windowsBrowserScrollState?.(effectiveOrigin, tabId);
+    if (!state?.supportsContinuousScroll || !state.continuousScrollActive || !state.snapshotId) return 'not_running';
+    return motionPinBlock(state, expectedMotion) ?? state;
+  };
+  const known = gate();
+  if (typeof known === 'string') return notStopped(known);
   const browserDo = request.server.jarvisTools.get('browser_do');
-  if (!browserDo?.reflexSafe) return null;
+  if (!browserDo?.reflexSafe) return notStopped('not_running');
   const stopScope = 'stop continuous scrolling on the shared internal browser tab';
   const stopTarget: ReflexTarget = {
     choice: 'browser_shared_scroll_stop',
@@ -4336,45 +4471,63 @@ export async function tryStopActiveWindowsContinuousScroll(
     });
   } catch {
     options?.timingHooks?.onDecisionUnavailable?.();
-    return null;
+    return notStopped('decision_unavailable');
   } finally {
     if (!signal.aborted) options?.timingHooks?.onDecisionEnd?.(options.timingHooks.now());
   }
   if (!classification || isJevFailure(classification)) {
     options?.timingHooks?.onDecisionUnavailable?.();
-    return null;
+    return notStopped('decision_unavailable');
   }
   if (!classification.addressed ||
       classification.intent !== 'action' ||
       classification.needsConfirmation ||
       classification.confidence < reflexAddressedThreshold ||
       classification.target?.choice !== 'browser_shared_scroll_stop') {
-    return null;
+    return notStopped('not_addressed');
   }
   const wholeRequest = classification.wholeRequest === true;
+  // Decision took up to 2.5 s: the share, the session and the scroll are read again, and the stop is sent in this same tick.
+  const due = gate();
+  if (typeof due === 'string') return notStopped(due);
   try {
     options?.timingHooks?.onDispatchStart?.(options.timingHooks.now());
     const stopped = await stopSharedBrowserContinuousScroll(request, effectiveOrigin, signal);
-    if (!stopped) return null;
+    if (!stopped) return notStopped('not_running');
     if (!signal.aborted) options?.timingHooks?.onReceipt?.(options.timingHooks.now());
+    const where = describeStopEvidence(stopped.stopEvidence);
     return {
-      stopped: true,
-      wholeRequest,
-      reply: browserActionOutcomeReplies.continuous_scroll_stopped,
-      note: 'Fast path already stopped continuous scrolling on the shared internal browser tab (confirmed). Do not repeat browser_do to stop scrolling.',
+      status: 'stopped',
+      outcome: {
+        stopped: true,
+        wholeRequest,
+        reply: browserActionOutcomeReplies.continuous_scroll_stopped,
+        note: 'Fast path already stopped continuous scrolling on the shared internal browser tab (confirmed)' +
+          `${where ? `, ${where}` : ''}. Do not repeat browser_do to stop scrolling.`,
+        tabId: stopped.tabId,
+        ...(stopped.stopMotion ? { motion: stopped.stopMotion } : {}),
+        ...(stopped.stopId ? { stopId: stopped.stopId } : {}),
+        ...(stopped.stopEvidence ? { evidence: stopped.stopEvidence } : {}),
+      },
     };
   } catch (error) {
-    if (error instanceof ToolFailure) {
-      if (!error.outcomeUnknown && !signal.aborted) {
-        options?.timingHooks?.onReceipt?.(options.timingHooks.now());
-      }
-      return {
+    if (error instanceof BrowserTabBusyRefusal) return notStopped('tab_busy');
+    if (error instanceof ToolRefusal) {
+      return notStopped(broker.windowsBrowserTabUnreachable?.(effectiveOrigin) ?? 'refused');
+    }
+    const outcomeUnknown = !(error instanceof ToolFailure) || error.outcomeUnknown;
+    if (error instanceof ToolFailure && !error.outcomeUnknown && !signal.aborted) {
+      options?.timingHooks?.onReceipt?.(options.timingHooks.now());
+    }
+    return {
+      status: 'unconfirmed',
+      outcomeUnknown,
+      outcome: {
         stopped: false,
         wholeRequest,
         reply: browserActionOutcomeReplies.acted_unverified,
         note: 'Fast path attempted to stop continuous scrolling on the shared internal browser tab, but confirmation failed; do not claim it stopped or blindly repeat browser_do.',
-      };
-    }
-    return null;
+      },
+    };
   }
 }

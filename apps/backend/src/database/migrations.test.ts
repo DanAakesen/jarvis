@@ -111,6 +111,31 @@ describe('committed SQL manifest', () => {
     expect(sql.indexOf('THROW')).toBeLessThan(sql.indexOf('DROP CONSTRAINT'));
   });
 
+  it('refuses to roll back an undispatched typed Voice press marker, the only record that it was never handed to the model', async () => {
+    const { sql } = await readDownMigration('0155_conversation_voice_press_undispatched.sql');
+    expect(sql).toMatch(/IF EXISTS \(SELECT 1 FROM dbo\.conversation_submissions WHERE undispatched_at IS NOT NULL\)\s+THROW 51155/u);
+    expect(sql.indexOf('THROW')).toBeLessThan(sql.indexOf('DROP COLUMN'));
+    expect(sql).toContain('DROP COLUMN undispatched_at;');
+    expect(sql).not.toMatch(/\b(DELETE|TRUNCATE|UPDATE)\b/iu);
+  });
+
+  it('refuses to roll back draft handoff and superseded-revision markers, the evidence of which revision held a passage and what was already sent', async () => {
+    const { sql } = await readDownMigration('0156_conversation_draft_handoff.sql');
+    expect(sql).toMatch(/IF EXISTS \(SELECT 1 FROM dbo\.conversation_drafts WHERE handoff_revision IS NOT NULL OR superseded_revision IS NOT NULL\)\s+THROW 51156/u);
+    expect(sql.indexOf('THROW')).toBeLessThan(sql.indexOf('DROP COLUMN'));
+    expect(sql).toContain('DROP COLUMN handoff_revision, handoff_id, handoff_start, handoff_digest, superseded_revision;');
+    expect(sql).not.toMatch(/\b(DELETE|TRUNCATE|UPDATE)\b/iu);
+  });
+
+  it('refuses to roll back draft handoff runs, the evidence that lets a Send leave every stopped passage and refuse the stale composites', async () => {
+    const { sql } = await readDownMigration('0157_conversation_draft_handoff_run.sql');
+    expect(sql).toMatch(/IF EXISTS \(SELECT 1 FROM dbo\.conversation_drafts WHERE handoff_run IS NOT NULL\)\s+THROW 51157/u);
+    expect(sql.indexOf('THROW')).toBeLessThan(sql.indexOf('DROP CONSTRAINT'));
+    expect(sql.indexOf('DROP CONSTRAINT CK_conversation_drafts_handoff_run;')).toBeLessThan(sql.indexOf('DROP COLUMN'));
+    expect(sql).toContain('DROP COLUMN handoff_run;');
+    expect(sql).not.toMatch(/\b(DELETE|TRUNCATE|UPDATE)\b/iu);
+  });
+
   it('refuses to roll back Chat receipts and sent-draft markers while any exist, and still rolls back an empty table', async () => {
     const receipts = (await readDownMigration('0153_conversation_submissions.sql')).sql;
     expect(receipts).toMatch(/IF EXISTS \(SELECT 1 FROM dbo\.conversation_submissions\)\s+THROW 51153/u);

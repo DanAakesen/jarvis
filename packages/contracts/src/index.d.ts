@@ -2173,3 +2173,102 @@ export interface VoiceReplyUnavailable {
   reason: VoiceReplyUnavailableReason;
 }
 export declare const voiceReplyUnavailableSchema: ZodType<VoiceReplyUnavailable>;
+export interface VoiceControlReady {
+  type: 'jarvis.voice.control.ready';
+  workStop: true;
+  joins?: true;
+}
+export declare const voiceControlReadySchema: ZodType<VoiceControlReady>;
+export declare function voiceInputTextSchemaFor(
+  control?: Pick<VoiceControlReady, 'joins'>,
+  options?: { iphone?: boolean },
+): ZodType<VoiceInputText & { joins?: string }>;
+export interface VoiceWorkActive {
+  type: 'jarvis.voice.work.active';
+  work: Array<{ callId: string; responseId: string }>;
+}
+export interface VoiceWorkStop {
+  type: 'jarvis.voice.work.stop';
+  callId: string;
+  responseId?: string;
+}
+export type VoiceWorkStopStatus = 'stopped' | 'not_running' | 'rejected';
+export type VoiceWorkStopRejectionReason = 'invalid' | 'not_ready';
+export declare const voiceWorkStopStatuses: readonly VoiceWorkStopStatus[];
+export declare const voiceWorkStopRejectionReasons: readonly VoiceWorkStopRejectionReason[];
+export type VoiceWorkStopResult =
+  | { type: 'jarvis.voice.work.stop.result'; status: 'stopped' | 'not_running'; callId: string; responseId?: string }
+  | { type: 'jarvis.voice.work.stop.result'; status: 'rejected'; reason: 'not_ready'; callId: string; responseId?: string }
+  | { type: 'jarvis.voice.work.stop.result'; status: 'rejected'; reason: 'invalid' };
+export declare const voiceWorkActiveSchema: ZodType<VoiceWorkActive>;
+export declare const voiceWorkStopSchema: ZodType<VoiceWorkStop>;
+export declare const voiceWorkStopResultSchema: ZodType<VoiceWorkStopResult>;
+
+/** Device receipt evidence for a Windows scroll motion. Field meanings are in `windows-device-receipt.js`. */
+export interface WindowsDocumentSource { documentId: string; revision: string }
+export interface WindowsStoppedPassage {
+  motionId: string;
+  tabId: string;
+  load: string;
+  anchor: { id: string };
+  digest: string;
+  source?: WindowsDocumentSource;
+}
+export interface WindowsScrollStartReceipt {
+  sessionId: string;
+  tabId: string;
+  success: true;
+  result: { acted: true; action: 'scroll'; scrollState: 'running' };
+}
+export interface WindowsScrollStopReceipt {
+  sessionId: string;
+  tabId: string;
+  success: true;
+  result: { acted: true; action: 'scroll'; scrollState: 'stopped'; stoppedPassage?: WindowsStoppedPassage };
+}
+/** What the server hands the original Windows session to read a stopped passage again. No address, no text. */
+export interface WindowsPassageReference {
+  sessionId: string;
+  stopId: string;
+  motionId: string;
+  tabId: string;
+  load: string;
+  anchor: { id: string };
+  digest: string;
+  source?: WindowsDocumentSource;
+}
+export type WindowsPassageResolution = { status: 'resolved'; text: string } | { status: 'unavailable' };
+/** The owner's request to carry a stopped passage out of Windows: a `windows-browser` frame answered by one receipt. */
+export interface WindowsPassageRequest {
+  id: string;
+  kind: 'passage';
+  tabId: string;
+  expiresAt: number;
+  grant: string;
+  reference: Omit<WindowsPassageReference, 'source'>;
+}
+export interface WindowsPassageReceipt {
+  sessionId: string;
+  tabId: string;
+  success: true;
+  result: WindowsPassageResolution;
+}
+export type WindowsSourcePassage = {
+  status: 'resolved';
+  source: WindowsDocumentSource;
+  anchor: { id: string };
+  text: string;
+};
+export declare const WINDOWS_PASSAGE_TEXT_LIMIT: 4000;
+export declare const windowsStoppedPassageSchema: ZodType<WindowsStoppedPassage>;
+export declare const windowsScrollStartReceiptSchema: ZodType<WindowsScrollStartReceipt>;
+export declare const windowsScrollStopReceiptSchema: ZodType<WindowsScrollStopReceipt>;
+export declare const windowsPassageReferenceSchema: ZodType<WindowsPassageReference>;
+export declare const windowsPassageResolutionSchema: ZodType<WindowsPassageResolution>;
+export declare const windowsPassageRequestSchema: ZodType<WindowsPassageRequest>;
+export declare const windowsPassageReceiptSchema: ZodType<WindowsPassageReceipt>;
+export declare const windowsSourcePassageSchema: ZodType<WindowsSourcePassage>;
+export declare function readWindowsStoppedPassage(
+  value: unknown,
+  expected: { sessionId: string; stopId: string; tabId: string; motionId?: string; source?: WindowsDocumentSource },
+): WindowsPassageReference | undefined;

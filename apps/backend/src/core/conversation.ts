@@ -2,7 +2,7 @@ import { chatAgentFailureReasons, chatAgentInvocationReasons } from '../system-s
 import { presentNutritionList } from './food-presentation.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { RecoverableChat } from './recoverable-chat.js';
-import { draftOwner, draftRevisionSchema, registerConversationDraftRoutes, rejectCoercedDraftRevision } from './conversation-drafts.js';
+import { draftOwner, draftRevisionSchema, draftToSend, registerConversationDraftRoutes, rejectCoercedDraftRevision } from './conversation-drafts.js';
 import { registerSseShutdown } from './sse.js';
 import { briefingTurn, BriefingTurnError, type BriefingTurn } from '../home/briefing.js';
 import { homeBriefingRefSchema, type HomeBriefingRef, mailSelectionSchema, type MailSelection } from '@jarvis/contracts';
@@ -21,7 +21,7 @@ import type {
 } from './conversation-store.js';
 import { ConversationDraftAlreadySentError, ConversationSubmissionConflictError, ConversationSubmissionReceivedError,
   InvalidConversationAttachmentsError } from './conversation-store.js';
-import { decideSubmission, submissionIdSchema, submissionKey, submissionPayloadHash,
+import { decideSubmission, decideSubmissionLookup, submissionIdSchema, submissionKey, submissionPayloadHash,
   type SubmissionDecision, type SubmissionKind } from './conversation-submissions.js';
 import { ToolRefusal, type JarvisTool } from './tool-registry.js';
 import { attachmentListReadout, conversationSearchReadout } from './conversation-readout.js';
@@ -268,6 +268,10 @@ const steerConflictResponse = {
     kind: { type: 'string', enum: ['turn', 'steer'] },
     draftRevision: draftRevisionSchema,
     sentRevision: draftRevisionSchema,
+    sentMessageId: idSchema,
+    sentSessionId: idSchema,
+    currentRevision: draftRevisionSchema,
+    reason: { type: 'string', enum: ['superseded_composite'] },
     own: { type: 'boolean' },
   },
   required: ['error'],
@@ -308,6 +312,7 @@ const historySchema = {
           pushDelivery: { type: 'string', enum: ['abandoned'] },
           submissionId: { type: 'string', format: 'uuid' },
           submissionKind: { type: 'string', enum: ['turn', 'steer', 'voice'] },
+          submissionDispatch: { type: 'string', enum: ['undispatched'] },
           sourceTurnId: idSchema,
           interrupted: { type: 'boolean' },
           voiceMinutes: { type: ['number', 'null'], minimum: 0 },
@@ -385,7 +390,16 @@ function logChatLatency(
   }, 'chat.latency');
 }
 
-export function createConversationModule(frameStore?: FrameStore): BackendModule {
+export interface ConversationModuleOptions {
+  /**
+   * Offline trial, off by default. A Chat turn also receives a facts-only note of what the owner's other conversation sessions
+   * recently established (where scrolling stopped, what Jarvis answered, in message order). That changes what PI sees and departs
+   * from the session-scoped fast-path memory, so it needs Dan's approval before it is switched on.
+   */
+  readonly crossSessionWorkContext?: boolean;
+}
+
+export function createConversationModule(frameStore?: FrameStore, moduleOptions: ConversationModuleOptions = {}): BackendModule {
 return {
   id: 'conversation',
   tools: [conversationSearchTool, attachmentListTool, attachmentReadTool, showInChatTool],
@@ -408,6 +422,10 @@ return {
       ...(error.messageId === undefined ? {} : { messageId: error.messageId }),
       ...(error.sessionId === undefined ? {} : { sessionId: error.sessionId }),
       ...(error.messageId !== undefined && recoverableTurns.has(error.messageId) ? { turnId: error.messageId } : {}),
+      ...(error.sentMessageId === undefined ? {} : { sentMessageId: error.sentMessageId }),
+      ...(error.sentSessionId === undefined ? {} : { sentSessionId: error.sentSessionId }),
+      // The refused revision was the sent one plus a passage, so only `sentMessageId` holds its words, and the draft moved on.
+      ...(error.currentRevision === undefined ? {} : { reason: 'superseded_composite' as const, currentRevision: error.currentRevision }),
     });
     // A client's ID for one Send or Steer counts only for the owner, on a store that keeps receipts. It is echoed so a client can tell
     // an upgraded backend from an older one that ignores the field.
@@ -700,6 +718,9 @@ return {
         response: { 400: errorResponse, 404: errorResponse, 503: errorResponse },
       },
     }, async (request, reply) => {
+      // Before any await: a stop that lands while this request looks things up or is saved is not the one Dan had in view.
+      const requestOwner = draftOwner(request);
+      const requestView = requestOwner ? app.workContext?.acceptRequest(requestOwner) : undefined;
       const turnStartedAt = performance.now();
       const store = app.conversationStore;
       const submission = submissionScope(request, request.body.submissionId);
@@ -844,7 +865,7 @@ return {
           text,
           model: null,
           ...(owner && request.body.draftRevision !== undefined && !session.runtimeTest
-            ? { draft: { owner, revision: request.body.draftRevision } } : {}),
+            ? { draft: draftToSend(app, owner, request.body.draftRevision) } : {}),
           ...submissionInput(turnSubmission, 'turn', text, attachmentIds),
           ...(sourceItemId === undefined ? {} : { sourceItemId }),
           ...(visualContext ? { visualContext: persistedVisualContext(visualContext) } : {}),
@@ -871,6 +892,7 @@ return {
         throw error;
       }
       activeTurn.rootMessageId = userMessage.id;
+      if (owner && requestView) app.workContext?.noteRequest(owner, userMessage.id, requestView);
       activeTurn.consumedThrough = userMessage.id;
       let agentVisualContext = visualContext;
       let visualResult: ConversationVisualResult | undefined;
@@ -943,9 +965,14 @@ return {
           // authenticated Windows turns when a Windows app or shared-browser control action is needed.
           // A turn a targeted fast path (such as active continuous-scroll stop on /steer) answered without PI is reported once now.
           const earlierAnswer = piRequested ? takeFastPathAnswer(request.principal!.objectId, 'chat', sessionId) : undefined;
+          // Offline trial: facts other conversation sessions established, for the first round only.
+          const otherSessionWork = piRequested && moduleOptions.crossSessionWorkContext === true
+            ? app.workContext?.noteFor(request.principal!.objectId, sessionId,
+              workspaceSessionId => app.workspaceCommands?.windowsBrowserSessionLive(request.principal!.objectId, workspaceSessionId) === true)
+            : undefined;
           let turnMessageId = userMessage.id;
           let turnText = text;
-          let turnFastPathNote: string | undefined = earlierAnswer;
+          let turnFastPathNote: string | undefined = [earlierAnswer, otherSessionWork].filter(Boolean).join('\n') || undefined;
           let turnFastPathReply: string | undefined;
           let turnFastPathAnswer: string | undefined;
           let isSteering = false;
@@ -1275,7 +1302,9 @@ return {
             }
             if (nextFollowUp) {
               activeTurn.phase = 'model';
-              const rawPartialBlocks = app.chatBlocks.take(sessionId);
+              const partialTaken = app.chatBlocks.takeFor(sessionId, turnMessageId);
+              if (partialTaken.late > 0) request.log.warn({ late: partialTaken.late }, 'conversation.late_block_rejected');
+              const rawPartialBlocks = partialTaken.blocks;
               const finalizedPartial = app.nativeResults?.finalizeChatReply({
                 app,
                 ownerId: app.ownerObjectId,
@@ -1296,6 +1325,11 @@ return {
                 })
                 : null;
               if (partialMessage) yield streamEvent(interrupted ? 'interrupted' : 'continued', partialMessage);
+              if (partialMessage && !interrupted && piRequested && turnFastPathReply === undefined) {
+                app.workContext?.recordReply(request.principal!.objectId, {
+                  sessionId, channel: 'chat', revision: turnMessageId, chainId: userMessage.id, text: partial,
+                });
+              }
               activeTurn.consumedThrough = nextFollowUp.message.id;
               turnMessageId = nextFollowUp.message.id;
               turnText = nextFollowUp.message.text;
@@ -1310,7 +1344,9 @@ return {
             if (interrupted) {
               throw new Error('Chat turn was interrupted without a steering message');
             }
-            const rawReplyBlocks = app.chatBlocks.take(sessionId);
+            const replyTaken = app.chatBlocks.takeFor(sessionId, turnMessageId);
+            if (replyTaken.late > 0) request.log.warn({ late: replyTaken.late }, 'conversation.late_block_rejected');
+            const rawReplyBlocks = replyTaken.blocks;
             const finalizedReply = app.nativeResults?.finalizeChatReply({
               app,
               ownerId: app.ownerObjectId,
@@ -1339,6 +1375,11 @@ return {
               } : {}),
             });
             if (!assistantMessage) throw new Error('Chat session ended');
+            if (piRequested && !receiptFailure && turnFastPathReply === undefined) {
+              app.workContext?.recordReply(request.principal!.objectId, {
+                sessionId, channel: 'chat', revision: turnMessageId, chainId: userMessage.id, text: partial,
+              });
+            }
             if (receiptFailure) request.log.warn({ failure: receiptFailure.message }, 'conversation.reply_failed');
             publishActivity(receiptFailure ? 'failed' : 'ended');
             try {
@@ -1462,6 +1503,8 @@ return {
       const text = request.body.text.trim();
       if (!text) return reply.code(400).send({ error: 'Message text cannot be empty' });
       const owner = draftOwner(request);
+      // Before any await: a stop that lands while this steer waits for an earlier write or is saved is not the one in view.
+      const requestView = owner ? app.workContext?.acceptRequest(owner) : undefined;
       if (request.body.draftRevision !== undefined && !owner) return reply.code(403).send({ error: 'Only the owner can send a draft.' });
       const submission = submissionScope(request, request.body.submissionId);
       const priorSteer = await priorSubmission(submission, text, []);
@@ -1491,10 +1534,12 @@ return {
       const write = activeTurn.steeringWrites.then(async () => {
         const saved = await store.addMessage({ sessionId, role: 'dan', text, model: null,
           ...(owner && request.body.draftRevision !== undefined && !activeTurn.runtimeTest
-            ? { draft: { owner, revision: request.body.draftRevision } } : {}),
+            ? { draft: draftToSend(app, owner, request.body.draftRevision) } : {}),
           ...submissionInput(steerSubmission, 'steer', text, [], activeTurn.rootMessageId),
         });
         if (!saved) return null;
+        // Pin the stop in view before this steer's own stop attempt, which records a newer one against saved.id.
+        if (owner && requestView) app.workContext?.noteRequest(owner, saved.id, requestView);
         const handled = await app.ownerInteractions?.resolveFoodEstimateReply?.(
           saved, approvalDeciderFor(request), AbortSignal.timeout(10_000),
         );
@@ -1510,6 +1555,15 @@ return {
               )
               : null;
             if (stopOutcome) {
+              if (stopOutcome.stopped && request.principal) {
+                // Evidence for later turns: which motion stopped, where the page said it rested, and which message stopped it.
+                app.workContext?.recordScrollStop(request.principal.objectId, {
+                  sessionId, channel: 'chat', revision: saved.id, chainId: activeTurn.rootMessageId,
+                  ...(stopOutcome.motion ? { motion: stopOutcome.motion } : {}),
+                  ...(stopOutcome.stopId ? { stopId: stopOutcome.stopId } : {}),
+                  ...(stopOutcome.evidence ? { evidence: stopOutcome.evidence } : {}),
+                });
+              }
               activeTurn.pendingFollowUps.push({
                 message: saved,
                 ...(stopOutcome.wholeRequest ? { fastPathReply: stopOutcome.reply } : {}),
@@ -1717,6 +1771,97 @@ return {
       });
       if (!message) return reply.code(404).send({ error: 'Conversation session not found' });
       return reply.code(201).send(message);
+    });
+
+    // One press by its client-minted ID, for its owner only: what was stored, in which conversation, and whether a Jarvis answer or an
+    // explicit non-dispatch is stored for it. It answers from stored rows alone, so it is the same after a restart and for a receipt
+    // far older than the History page a client holds. Every case without the owner's own receipt is one and the same answer.
+    const submissionLookupFailure = (code: 'submission_unknown' | 'submission_conflict' | 'submission_lookup_unavailable', id: string) => ({
+      error: code === 'submission_unknown'
+        ? 'No saved message was found for this ID. That does not show whether it was sent.'
+        : code === 'submission_conflict'
+          ? 'This ID belongs to a different message than the one described. Nothing was changed.'
+          : 'Looking up a saved message is unavailable. Nothing was changed.',
+      code,
+      submissionId: id,
+    });
+    const lookupFailureSchema = {
+      type: 'object',
+      properties: { error: { type: 'string' }, code: { type: 'string' }, submissionId: { type: 'string' } },
+      required: ['error', 'code', 'submissionId'],
+      additionalProperties: false,
+    };
+    app.get<{
+      Params: { submissionId: string };
+      Querystring: { sessionId?: string; channel?: ConversationChannel; kind?: SubmissionKind; sourceTurnId?: string };
+    }>('/conversation/submissions/:submissionId', {
+      schema: {
+        params: {
+          type: 'object',
+          properties: { submissionId: submissionIdSchema },
+          required: ['submissionId'],
+        },
+        querystring: {
+          type: 'object',
+          properties: {
+            sessionId: idSchema,
+            channel: { type: 'string', enum: searchSourceValues },
+            kind: { type: 'string', enum: ['turn', 'steer', 'voice'] },
+            sourceTurnId: idSchema,
+          },
+          additionalProperties: false,
+        },
+        response: {
+          200: {
+            type: 'object',
+            properties: {
+              submissionId: { type: 'string' },
+              kind: { type: 'string', enum: ['turn', 'steer', 'voice'] },
+              channel: { type: 'string', enum: searchSourceValues },
+              sessionId: { type: 'string' },
+              messageId: { type: 'string' },
+              sourceTurnId: { type: 'string' },
+              answerMessageId: { type: 'string' },
+              dispatch: { type: 'string', enum: ['undispatched'] },
+            },
+            required: ['submissionId', 'kind', 'channel', 'sessionId', 'messageId', 'sourceTurnId'],
+            additionalProperties: false,
+          },
+          400: errorResponse,
+          404: lookupFailureSchema,
+          409: lookupFailureSchema,
+          503: lookupFailureSchema,
+        },
+      },
+    }, async (request, reply) => {
+      reply.header('Cache-Control', 'no-store');
+      const { submissionId } = request.params;
+      const { sessionId, channel, kind, sourceTurnId } = request.query;
+      if (sessionId !== undefined && !validId(sessionId) || sourceTurnId !== undefined && !validId(sourceTurnId)) {
+        return reply.code(400).send({ error: 'Invalid press description.' });
+      }
+      // Another principal can hold no receipt of its own, and must not learn whether the owner has one.
+      const owner = draftOwner(request);
+      if (!owner) return reply.code(404).send(submissionLookupFailure('submission_unknown', submissionId));
+      if (!app.conversationStore?.readSubmissionEvidence) {
+        return reply.code(503).send(submissionLookupFailure('submission_lookup_unavailable', submissionId));
+      }
+      const lookup = decideSubmissionLookup(
+        await app.conversationStore.readSubmissionEvidence(owner.toLowerCase(), submissionKey(submissionId)),
+        {
+          ...(sessionId === undefined ? {} : { sessionId }), ...(channel === undefined ? {} : { channel }),
+          ...(kind === undefined ? {} : { kind }), ...(sourceTurnId === undefined ? {} : { sourceTurnId }),
+        },
+      );
+      if ('unknown' in lookup) return reply.code(404).send(submissionLookupFailure('submission_unknown', submissionId));
+      if ('conflict' in lookup) return reply.code(409).send(submissionLookupFailure('submission_conflict', submissionId));
+      const { found } = lookup;
+      return {
+        submissionId, kind: found.kind, channel: found.channel, sessionId: found.sessionId, messageId: found.messageId,
+        sourceTurnId: found.turnId,
+        ...(found.answerMessageId === undefined ? {} : { answerMessageId: found.answerMessageId }),
+        ...(found.undispatched ? { dispatch: 'undispatched' as const } : {}),
+      };
     });
 
     app.get<{ Querystring: { before?: string; limit?: number; sessionId?: string; sourceMessageId?: string } }>('/conversation/history', {

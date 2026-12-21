@@ -25,7 +25,7 @@ import type { PiActionCertainty, PiActionReceiptStore } from '../database/pi-act
 import { isBrainOnlyTool } from './brain/policy.js';
 import { safeActionConfirmation } from './brain/comms.js';
 import { persistedDraftWrite } from '../ui-navigation/draft-write-bindings.js';
-import { boundedConfirmation, classifyResultStatus, hasNoChangeFlag, receiptOutcome, unconfirmedOutcome } from './action-outcome.js';
+import { boundedConfirmation, classifyResult, classifyResultStatus, hasNoChangeFlag, receiptOutcome, unconfirmedOutcome } from './action-outcome.js';
 import { failedText, intentOf, isRecord, type ToolReceipt } from '../core/tool-receipt.js';
 import { toldBy, unresolvedReceipt } from './tool-telling.js';
 
@@ -184,7 +184,7 @@ function classifyWriteOutcome(
   ) {
     return { changed: false, outcomeUnknown: false };
   }
-  const category = classifyResultStatus(result.status);
+  const category = classifyResult(result);
   if (category === 'partial' || category === 'unverified') return { changed: false, outcomeUnknown: true };
   if (
     category === 'unchanged' || category === 'requested_or_queued' ||

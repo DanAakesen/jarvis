@@ -1,13 +1,21 @@
 import { randomUUID } from 'node:crypto';
 import type { FastifyBaseLogger, FastifyInstance } from 'fastify';
+import { readWindowsStoppedPassage, windowsPassageRequestSchema, type WindowsPassageReference } from '@jarvis/contracts';
 import { ToolFailure, ToolRefusal } from './tool-registry.js';
 import type { BrowserActionInput } from './browser-agent.js';
 import { assertWindowsActionsAllowed } from './windows-origin.js';
+import { readStoppedPassage, type StopEvidence, type StopMotion } from './work-context.js';
+import { acceptResolvedPassage, type PassageRead, type StoppedPassageText } from './windows-passage.js';
+
+/** Another operation holds this tab (or the internal browser is full): nothing was sent and the other operation was not touched. */
+export class BrowserTabBusyRefusal extends ToolRefusal {}
 
 export type WindowsBrowserRequest =
   | { kind: 'open'; tabId: string; url: string; create: boolean }
   | { kind: 'inspect'; tabId: string }
-  | { kind: 'act'; tabId: string; input: BrowserActionInput };
+  | { kind: 'act'; tabId: string; input: BrowserActionInput }
+  /** Asks the Windows app for the text of a passage a stop came to rest on; it answers only after rechecking share, tab, load, anchor and digest. */
+  | { kind: 'passage'; tabId: string; reference: Omit<WindowsPassageReference, 'source'> };
 export type WindowsBrowserFrame = WindowsBrowserRequest & { id: string; expiresAt: number; grant?: string };
 type Sender = (frame: WindowsBrowserFrame | { id: string; kind: 'cancel' }) => boolean;
 type Pending = {
@@ -20,14 +28,18 @@ type Pending = {
   settle: (success: boolean, value?: unknown, ended?: Ended) => void;
   cancel: () => void;
 };
+/** One shared read of a stopped passage: how many callers wait for it, the signal that ends the app's work, and its one answer. */
+type PassageReadInFlight = { waiters: number; controller: AbortController; answer: Promise<StoppedPassageText> };
 export interface SharedTabScrollState {
   readonly supportsContinuousScroll: boolean;
   readonly snapshotId: string;
   readonly url: string;
   readonly lastScrollDirection?: 'up' | 'down';
   readonly continuousScrollActive: boolean;
+  /** The running continuous scroll a stop would end, named by the broker: its session, tab and start operation. Absent until the start receipt is recorded. */
+  readonly motion?: StopMotion;
 }
-type StoredScrollState = SharedTabScrollState & {
+type StoredScrollState = Omit<SharedTabScrollState, 'motion'> & {
   owner: string;
   session: string;
   tabId: string;
@@ -37,6 +49,35 @@ type StoredScrollState = SharedTabScrollState & {
   lastContinuousStartOpId?: string | undefined;
   continuousScrollStartedAtMs?: number | undefined;
 };
+
+/**
+ * A continuous scroll the broker saw end, whoever asked for it: its motion, the stop command that ended it, and the page evidence the
+ * app reported for it, checked against those ids. The page address and text never travel here.
+ */
+export interface ObservedScrollStop {
+  readonly owner: string;
+  readonly motion: StopMotion;
+  readonly stopId: string;
+  readonly evidence?: StopEvidence;
+}
+
+/** What the broker keeps of the latest confirmed stop on a tab while that page stands: its ids, the evidence and the share it was accepted under. */
+interface ConfirmedStop {
+  readonly owner: string;
+  readonly session: string;
+  readonly tabId: string;
+  readonly grant: string;
+  readonly motionId: string;
+  readonly stopId: string;
+  readonly evidence?: StopEvidence;
+}
+
+/** One confirmed stop the owner can later ask to carry out of Windows: the share it was made under and what its receipt named. */
+export interface StoppedPassage {
+  readonly stopId: string;
+  readonly grant: string;
+  readonly reference: WindowsPassageReference;
+}
 
 /** How an operation ended without its receipt, for the bounded diagnostic line. */
 type Ended = 'receipt' | 'timeout' | 'cancelled' | 'revoked' | 'disconnected';
@@ -69,6 +110,12 @@ const receiptReasons = new Map<string, string>([
 const maxRevokedGrants = 256;
 /** Bounded per-(owner, session, tabId, grant) shared-tab scroll capability and snapshot cache. */
 const maxScrollStates = 64;
+/**
+ * Confirmed stops that named a passage, per owner. Only a provisional memory ceiling, far above what one person stops in a
+ * session, not a product rule: past it that owner's own oldest stop is forgotten first, never another owner's, and a
+ * forgotten stop reads as unavailable with a new share offered, never as another passage.
+ */
+const maxStoppedPassagesPerOwner = 64;
 /** Bounded set of continuous-scroll operation IDs already ended by client notification (handles start-receipt race). */
 const maxEndedScrollOps = 64;
 /** Upper bound on assumed active continuous scroll matching the desktop's bounded 24-hour continuous watcher for lost notifications. */
@@ -118,6 +165,22 @@ export class WindowsBrowserChannel {
   private readonly pending = new Map<string, Pending>();
   private readonly revoked = new Set<string>();
   private readonly scrollStates = new Map<string, StoredScrollState>();
+  /**
+   * The latest confirmed stop per (owner, session, tab), as ids and the page evidence only (never page text), kept only while
+   * nothing has moved or changed that page since: a newer stop, a page act, a reopened or changed page, a revoked share and a
+   * closed session each remove it, and a tab holds one record. It answers "is Dan still where he stopped", never a handoff.
+   */
+  private readonly confirmedStops = new Map<string, ConfirmedStop>();
+  /**
+   * By owner (lower case), then by stop id, oldest first, so one owner's stops can never push out another's. A record outlives
+   * the share, the page and the session it was made in on purpose: it holds no address and no text, only what the receipt
+   * named, and the fallbacks after a revocation or a reload need exactly that. Whether the old share or session may still be
+   * read is decided per request, never by keeping or dropping the record. A record remembers that its share ended, so the stop
+   * stays ended after `revoked` has forgotten the grant.
+   */
+  private readonly stoppedPassages = new Map<string, Map<string, StoppedPassage & { ended: boolean }>>();
+  /** Passage reads the app is answering right now, by owner, session, grant and stop; gone the moment the app has answered. */
+  private readonly passageReads = new Map<string, PassageReadInFlight>();
   private readonly endedScrollOps = new Set<string>();
   private readonly now: () => number;
   private readonly continuousScrollMaxMs: number;
@@ -128,6 +191,12 @@ export class WindowsBrowserChannel {
    * and how long it took; never an address, tab, grant, page content or free text (#2553, #2563).
    */
   log?: Pick<FastifyBaseLogger, 'info'>;
+  /**
+   * Called once for each confirmed continuous-scroll stop of a motion this broker named, however the stop was asked for (Chat, Voice or
+   * a PI tool call), before the motion is cleared. A scroll that already ended, a stop for a session that closed, and a repeated stop
+   * name no motion and are never reported. It cannot change how the stop settles.
+   */
+  onScrollStopped?: (stop: ObservedScrollStop) => void;
 
   constructor(options?: {
     readonly now?: () => number;
@@ -177,7 +246,35 @@ export class WindowsBrowserChannel {
     return this.endedScrollOps.has(this.endedScrollOpKey(owner, session, tabId, grant, opId));
   }
 
+  private confirmedStopKey(owner: string, session: string, tabId: string): string {
+    return `${owner.toLowerCase()}\u0000${session}\u0000${tabId}`;
+  }
+
+  private forgetConfirmedStop(owner: string, session: string, tabId: string): void {
+    this.confirmedStops.delete(this.confirmedStopKey(owner, session, tabId));
+  }
+
+  private rememberConfirmedStop(record: ConfirmedStop): void {
+    const key = this.confirmedStopKey(record.owner, record.session, record.tabId);
+    this.confirmedStops.delete(key);
+    this.confirmedStops.set(key, record);
+  }
+
+  /**
+   * The ids and page evidence of the stop that ended `motionId` on this tab under this share, when the broker still holds them.
+   * Never the share itself, and `undefined` for another motion, another share or a stop that was since superseded.
+   */
+  confirmedStop(
+    owner: string, session: string, tabId: string, grant: string | undefined, motionId: string,
+  ): { readonly stopId: string; readonly evidence?: StopEvidence } | undefined {
+    if (!grant || this.revoked.has(grant)) return undefined;
+    const record = this.confirmedStops.get(this.confirmedStopKey(owner, session, tabId));
+    if (!record || record.grant !== grant || record.motionId !== motionId) return undefined;
+    return { stopId: record.stopId, ...(record.evidence ? { evidence: record.evidence } : {}) };
+  }
+
   private clearScrollState(owner: string, session: string, tabId: string, grant?: string): void {
+    this.forgetConfirmedStop(owner, session, tabId);
     if (grant) {
       this.scrollStates.delete(this.scrollStateKey(owner, session, tabId, grant));
       return;
@@ -218,6 +315,8 @@ export class WindowsBrowserChannel {
       url: entry.url,
       ...(directionFresh && entry.lastScrollDirection ? { lastScrollDirection: entry.lastScrollDirection } : {}),
       continuousScrollActive,
+      ...(continuousScrollActive && entry.activeScrollOpId
+        ? { motion: { workspaceSessionId: entry.session, tabId: entry.tabId, motionId: entry.activeScrollOpId } } : {}),
     };
   }
 
@@ -263,6 +362,46 @@ export class WindowsBrowserChannel {
     }
   }
 
+  /**
+   * Keeps what a confirmed stop's receipt said about the passage it stopped on, so the owner can later ask for that exact
+   * stop. It is read, never trusted: the passage must name this session, tab and the motion this server started, and
+   * anything else (no passage, an old app, another tab or motion, a malformed one) records nothing and leaves the stop
+   * confirmed. Runs once per stop, when the receipt settles it, so a replayed or late receipt can neither add nor rewrite one.
+   * The server holds no document source yet, so a source the app claims is dropped.
+   */
+  private recordStoppedPassage(owner: string, session: string, tabId: string, grant: string, stopId: string, claimed: unknown): void {
+    if (claimed === undefined) return;
+    const motionId = this.scrollStates.get(this.scrollStateKey(owner, session, tabId, grant))?.lastContinuousStartOpId;
+    if (!motionId) return;
+    const reference = readWindowsStoppedPassage(claimed, { sessionId: session, stopId, tabId, motionId });
+    if (!reference) return;
+    const key = owner.toLowerCase();
+    const mine = this.stoppedPassages.get(key) ?? new Map();
+    this.stoppedPassages.set(key, mine);
+    mine.set(stopId, { stopId, grant, reference, ended: false });
+    while (mine.size > maxStoppedPassagesPerOwner) mine.delete(mine.keys().next().value!);
+  }
+
+  /** The stop the owner named, or nothing: another owner's, an unconfirmed one and a forgotten one are all unknown. */
+  stoppedPassage(owner: string, stopId: string): StoppedPassage | undefined {
+    const record = this.stoppedPassages.get(owner.toLowerCase())?.get(stopId);
+    if (!record) return undefined;
+    const { grant, reference } = record;
+    return { stopId, grant, reference };
+  }
+
+  /**
+   * The newest confirmed stop that named a passage on this tab under this share. The stop's own caller never sees the stop
+   * id the app answered, so this is how it learns which stop to name later; a stop the owner chose earlier stays reachable by its id.
+   */
+  latestStoppedPassage(owner: string, session: string, tabId: string, grant: string): StoppedPassage | undefined {
+    let latest: StoppedPassage | undefined;
+    for (const record of this.stoppedPassages.get(owner.toLowerCase())?.values() ?? []) {
+      if (record.grant === grant && record.reference.sessionId === session && record.reference.tabId === tabId) latest = record;
+    }
+    return latest && { stopId: latest.stopId, grant: latest.grant, reference: latest.reference };
+  }
+
   private recordContinuousStartReceipt(
     owner: string,
     session: string,
@@ -274,6 +413,8 @@ export class WindowsBrowserChannel {
     if (this.revoked.has(grant)) return;
     const connection = this.connections.get(session);
     if (connection?.owner !== owner) return;
+    // A new motion leaves the page the last stop came to rest on.
+    this.forgetConfirmedStop(owner, session, tabId);
     const key = this.scrollStateKey(owner, session, tabId, grant);
     const existing = this.scrollStates.get(key);
     if (!existing) return;
@@ -300,6 +441,7 @@ export class WindowsBrowserChannel {
     if (!grant || this.revoked.has(grant)) return;
     const connection = this.connections.get(session);
     if (connection?.owner !== owner) return;
+    if (update.mode !== 'stop') this.forgetConfirmedStop(owner, session, tabId);
     const key = this.scrollStateKey(owner, session, tabId, grant);
     const existing = this.scrollStates.get(key);
     if (!existing) return;
@@ -353,6 +495,7 @@ export class WindowsBrowserChannel {
 
   recordNonScrollAct(owner: string, session: string, tabId: string, grant: string | undefined): void {
     if (!grant || this.revoked.has(grant)) return;
+    this.forgetConfirmedStop(owner, session, tabId);
     const key = this.scrollStateKey(owner, session, tabId, grant);
     const existing = this.scrollStates.get(key);
     if (!existing) return;
@@ -420,8 +563,12 @@ export class WindowsBrowserChannel {
     this.revoked.delete(grant);
     this.revoked.add(grant);
     while (this.revoked.size > maxRevokedGrants) this.revoked.delete(this.revoked.values().next().value!);
+    for (const mine of this.stoppedPassages.values()) for (const record of mine.values()) if (record.grant === grant) record.ended = true;
     for (const [key, entry] of this.scrollStates) {
       if (entry.grant === grant) this.scrollStates.delete(key);
+    }
+    for (const [key, record] of this.confirmedStops) {
+      if (record.grant === grant) this.confirmedStops.delete(key);
     }
     for (const key of this.endedScrollOps) {
       if (key.includes(`\u0000${grant}\u0000`)) this.endedScrollOps.delete(key);
@@ -430,7 +577,9 @@ export class WindowsBrowserChannel {
   }
 
   isRevoked(grant: string): boolean {
-    return this.revoked.has(grant);
+    if (this.revoked.has(grant)) return true;
+    for (const mine of this.stoppedPassages.values()) for (const record of mine.values()) if (record.grant === grant && record.ended) return true;
+    return false;
   }
 
   hasPendingForSession(session: string): boolean {
@@ -440,12 +589,20 @@ export class WindowsBrowserChannel {
     return false;
   }
 
+  /** Whether this owner's Windows app is still connected on this workspace session. */
+  hasSession(owner: string, session: string): boolean {
+    return this.connections.get(session)?.owner === owner;
+  }
+
   connect(owner: string, session: string, send: Sender): () => void {
     this.connections.set(session, { owner, send });
     return () => {
       this.connections.delete(session);
       for (const [key, entry] of this.scrollStates) {
         if (entry.session === session) this.scrollStates.delete(key);
+      }
+      for (const [key, record] of this.confirmedStops) {
+        if (record.session === session) this.confirmedStops.delete(key);
       }
       for (const key of this.endedScrollOps) {
         if (key.includes(`\u0000${session}\u0000`)) this.endedScrollOps.delete(key);
@@ -457,15 +614,15 @@ export class WindowsBrowserChannel {
   async request(owner: string, session: string, request: WindowsBrowserRequest, signal: AbortSignal, grant?: string): Promise<unknown> {
     assertWindowsActionsAllowed(owner);
     signal.throwIfAborted();
-    if (grant && this.revoked.has(grant)) {
+    if (grant && this.isRevoked(grant)) {
       throw new ToolRefusal('Sharing ended for this tab. Ask Dan to share the tab again.');
     }
     const connection = this.connections.get(session);
     if (connection?.owner !== owner) throw new ToolRefusal('The originating internal browser is disconnected.');
-    if (this.pending.size >= 16) throw new ToolRefusal('The internal browser is busy.');
+    if (this.pending.size >= 16) throw new BrowserTabBusyRefusal('The internal browser is busy.');
     for (const existing of this.pending.values()) {
       if (existing.session === session && existing.tabId === request.tabId) {
-        throw new ToolRefusal(existing.kind === 'open'
+        throw new BrowserTabBusyRefusal(existing.kind === 'open'
           ? 'This internal browser tab is still loading. Wait for navigation to finish before starting another action.'
           : 'This internal browser tab is busy with another operation. Wait for it to finish and try again.');
       }
@@ -487,6 +644,10 @@ export class WindowsBrowserChannel {
       request.input.mode === 'stop';
     const id = randomUUID();
     const expiresAt = Date.now() + 10_000;
+    // A passage request is only ever for a stop made under a share, and never carries an address, text or document source.
+    if (request.kind === 'passage' && !(grant && windowsPassageRequestSchema.safeParse({ ...request, id, expiresAt, grant }).success)) {
+      throw new ToolRefusal('That passage cannot be read again.');
+    }
     const startedAt = performance.now();
     return new Promise((resolve, reject) => {
       let sent = false;
@@ -525,7 +686,23 @@ export class WindowsBrowserChannel {
           valueRecord.action === 'scroll' &&
           valueRecord.scrollState === 'stopped'
         ) {
+          const running = this.scrollState(owner, session, request.tabId, grant);
+          // The stop clears the motion it ends, so the passage is read against it first.
+          this.recordStoppedPassage(owner, session, request.tabId, grant, id, valueRecord.stoppedPassage);
           this.recordScrollAct(owner, session, request.tabId, grant, { mode: 'stop', scrollState: 'stopped' });
+          if (running?.motion) {
+            // The stop is accepted whatever the app reported: its evidence is checked against the ids the broker named, and a
+            // stop whose evidence is missing or wrong is still recorded, claiming no passage.
+            const { motionId } = running.motion;
+            const evidence = readStoppedPassage(valueRecord.stoppedPassage, { tabId: request.tabId, motionId, stopId: id });
+            this.rememberConfirmedStop({
+              owner, session, tabId: request.tabId, grant, motionId, stopId: id,
+              ...(evidence ? { evidence } : {}),
+            });
+            try {
+              this.onScrollStopped?.({ owner, motion: running.motion, stopId: id, ...(evidence ? { evidence } : {}) });
+            } catch { /* An observer never changes how the stop settled. */ }
+          }
         }
         this.log?.info({
           kind: request.kind,
@@ -549,6 +726,8 @@ export class WindowsBrowserChannel {
               'The internal browser did not confirm the page action; it may already have taken effect. Check the page before repeating it.',
               { outcomeUnknown: true },
             ));
+          } else if (request.kind === 'passage') {
+            reject(new ToolFailure('The internal browser did not return the passage.'));
           } else {
             reject(new ToolFailure('The internal browser did not return the page snapshot.'));
           }
@@ -557,7 +736,7 @@ export class WindowsBrowserChannel {
       const revoke = () => {
         if (!this.pending.has(id)) return;
         // A read simply stops; an open or action already sent may have taken effect, so its outcome stays unknown.
-        settle(false, request.kind === 'inspect' ? { reason: 'sharing_ended' } : undefined, 'revoked');
+        settle(false, request.kind === 'inspect' || request.kind === 'passage' ? { reason: 'sharing_ended' } : undefined, 'revoked');
         try { connection.send({ id, kind: 'cancel' }); } catch { /* The disconnected client also drops its pending work. */ }
       };
       this.pending.set(id, {
@@ -583,6 +762,79 @@ export class WindowsBrowserChannel {
     if (!call || call.owner !== owner || call.session !== session || call.tabId !== tabId) return false;
     call.settle(success, value);
     return true;
+  }
+
+  /**
+   * One read of a stopped passage through the Windows session that made the stop, under the share the stop was made under. The
+   * session is the reference's own: another session, a later share of the tab or a revoked grant never reaches the app. What
+   * comes back is the text only when it hashes to the digest the stop receipt named; every other outcome (a refusal, a timeout, a
+   * receipt that says anything else, an app that does not know the request) is `unavailable`, never an error with a reason. An
+   * abort of the caller's own signal is the one thing that is thrown.
+   *
+   * Identical requests that are in flight at the same moment, for the same owner, session, grant and stop (and so the same
+   * tab, load, anchor and digest), share one frame to the app, so an ask the owner repeats does not find the tab busy and
+   * does not come back as a share to renew. Each caller still decides for itself: its own signal, its own revocation check
+   * (whatever the shared read returns, a share that has ended since gets nothing) and, as the caller, its own delivery. The
+   * read lives only while the app is answering it and keeps nothing, so a later ask is a new read. A tab busy with anything
+   * else, or a browser at its limit, answers `in_progress` and sends nothing: the share stands, ask again shortly.
+   */
+  async readPassage(owner: string, grant: string, reference: WindowsPassageReference, signal: AbortSignal): Promise<PassageRead> {
+    signal.throwIfAborted();
+    try { assertWindowsActionsAllowed(owner); } catch { return { status: 'unavailable' }; }
+    if (this.isRevoked(grant)) return { status: 'unavailable' };
+    const { sessionId, stopId, motionId, tabId, load, anchor, digest } = reference;
+    const key = JSON.stringify([owner, sessionId, grant, stopId, motionId, tabId, load, anchor.id, digest]);
+    let read = this.passageReads.get(key);
+    if (!read) {
+      const reachable = this.connections.get(sessionId)?.owner === owner;
+      if (reachable && (this.pending.size >= 16 || this.tabBusy(sessionId, tabId))) return { status: 'in_progress' };
+      read = this.startPassageRead(key, owner, grant, reference);
+    }
+    return this.joinPassageRead(read, key, grant, signal);
+  }
+
+  private tabBusy(session: string, tabId: string): boolean {
+    for (const call of this.pending.values()) if (call.session === session && call.tabId === tabId) return true;
+    return false;
+  }
+
+  private startPassageRead(key: string, owner: string, grant: string, reference: WindowsPassageReference): PassageReadInFlight {
+    const { sessionId, stopId, motionId, tabId, load, anchor, digest } = reference;
+    const controller = new AbortController();
+    const answer = this.request(owner, sessionId, {
+      kind: 'passage', tabId, reference: { sessionId, stopId, motionId, tabId, load, anchor: { id: anchor.id }, digest },
+    }, controller.signal, grant)
+      .then((received): StoppedPassageText => acceptResolvedPassage(reference, received), (): StoppedPassageText => ({ status: 'unavailable' }))
+      // Forgotten before anyone waiting hears the answer, so nothing is ever served from it afterwards.
+      .finally(() => { if (this.passageReads.get(key)?.controller === controller) this.passageReads.delete(key); });
+    const read = { waiters: 0, controller, answer };
+    this.passageReads.set(key, read);
+    return read;
+  }
+
+  private joinPassageRead(read: PassageReadInFlight, key: string, grant: string, signal: AbortSignal): Promise<StoppedPassageText> {
+    read.waiters += 1;
+    return new Promise((resolve, reject) => {
+      const leave = () => {
+        signal.removeEventListener('abort', onAbort);
+        read.waiters -= 1;
+      };
+      const onAbort = () => {
+        leave();
+        // The read goes on for whoever still waits for it; the last one to leave ends it and the app is told.
+        if (read.waiters === 0) {
+          if (this.passageReads.get(key) === read) this.passageReads.delete(key);
+          read.controller.abort(signal.reason);
+        }
+        reject(signal.reason);
+      };
+      signal.addEventListener('abort', onAbort, { once: true });
+      void read.answer.then(found => {
+        if (signal.aborted) return;
+        leave();
+        resolve(this.isRevoked(grant) ? { status: 'unavailable' } : found);
+      });
+    });
   }
 }
 

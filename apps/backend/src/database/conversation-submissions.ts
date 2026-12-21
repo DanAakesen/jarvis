@@ -1,6 +1,6 @@
 import sql from 'mssql';
 import {
-  decideSubmission, decideVoiceJoin, typedAnswerSourceItemId, type SubmissionReceipt,
+  decideSubmission, decideVoiceJoin, typedAnswerSourceItemId, type SubmissionEvidence, type SubmissionReceipt,
 } from '../core/conversation-submissions.js';
 import {
   ConversationSubmissionConflictError,
@@ -13,7 +13,8 @@ import { databaseReadRequest } from './wake-retry.js';
 type Submission = NonNullable<Parameters<ConversationStore['addMessage']>[0]['submission']>;
 
 const receiptColumns = `kind, payload_hash AS payloadHash, CONVERT(varchar(20), session_id) AS sessionId,
-  CONVERT(varchar(20), message_id) AS messageId, CONVERT(varchar(20), turn_message_id) AS turnId`;
+  CONVERT(varchar(20), message_id) AS messageId, CONVERT(varchar(20), turn_message_id) AS turnId,
+  CAST(CASE WHEN undispatched_at IS NULL THEN 0 ELSE 1 END AS bit) AS undispatched`;
 
 export async function readSubmission(pool: sql.ConnectionPool, owner: string, id: string): Promise<SubmissionReceipt | null> {
   const result = await databaseReadRequest(pool)
@@ -39,6 +40,36 @@ export async function lockOwnerReceipts(transaction: sql.Transaction, owner: str
         @LockOwner='Transaction', @LockTimeout=5000;
       IF @lockResult < 0 THROW 51002, 'Conversation receipts unavailable', 1;
       SELECT @lockResult AS lock_result;`);
+}
+
+/**
+ * One owner's receipt by its ID with the channel of the conversation it lives in and the ID of the Jarvis answer stored for its turn,
+ * in one read, however old the receipt is. A runtime-test conversation is never reported. The answer is found by its own link and
+ * never by comparing words: a typed Voice press by the `typed-answer:` key of its own message (a correction has none), and a Chat
+ * turn or steer by the `replyToTurnId` the reply was stored with, so a reply stored before that link existed is simply not found.
+ */
+export async function readSubmissionEvidence(pool: sql.ConnectionPool, owner: string, id: string): Promise<SubmissionEvidence | null> {
+  const result = await databaseReadRequest(pool)
+    .input('owner', sql.UniqueIdentifier, owner).input('id', sql.UniqueIdentifier, id)
+    .input('answerPrefix', sql.NVarChar(32), typedAnswerSourceItemId(''))
+    .query<SubmissionEvidence & { answerMessageId: string | null }>(`SELECT r.kind, CONVERT(varchar(20), r.session_id) AS sessionId,
+        s.channel, CONVERT(varchar(20), r.message_id) AS messageId, CONVERT(varchar(20), r.turn_message_id) AS turnId,
+        CAST(CASE WHEN r.undispatched_at IS NULL THEN 0 ELSE 1 END AS bit) AS undispatched,
+        CONVERT(varchar(20), COALESCE(voiceAnswer.id, chatAnswer.id)) AS answerMessageId
+      FROM dbo.conversation_submissions AS r
+      INNER JOIN dbo.jarvis_sessions AS s ON s.id = r.session_id
+      OUTER APPLY (SELECT TOP (1) m.id FROM dbo.messages AS m
+        WHERE r.kind = N'voice' AND r.turn_message_id = r.message_id AND m.jarvis_session_id = r.session_id AND m.role = N'jarvis'
+          AND m.source_item_id = @answerPrefix + CONVERT(nvarchar(20), r.turn_message_id) ORDER BY m.id) AS voiceAnswer
+      OUTER APPLY (SELECT TOP (1) m.id FROM dbo.messages AS m
+        WHERE r.kind <> N'voice' AND m.jarvis_session_id = r.session_id AND m.role = N'jarvis' AND m.id > r.turn_message_id
+          AND JSON_VALUE(m.metadata, N'$.replyToTurnId') = CONVERT(nvarchar(20), r.turn_message_id) ORDER BY m.id) AS chatAnswer
+      WHERE r.owner_object_id = @owner AND r.submission_id = @id
+        AND NOT EXISTS (SELECT 1 FROM dbo.session_runtime_tests AS t WHERE t.jarvis_session_id = r.session_id)`);
+  const row = result.recordset[0];
+  if (!row) return null;
+  const { answerMessageId, undispatched, ...stored } = row;
+  return { ...stored, ...(undispatched ? { undispatched: true } : {}), ...(answerMessageId ? { answerMessageId } : {}) };
 }
 
 /**

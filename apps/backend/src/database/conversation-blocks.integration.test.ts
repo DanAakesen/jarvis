@@ -6,8 +6,9 @@ import { loadConfig } from '../config.js';
 import type { ConversationAgent } from '../core/chat-agent.js';
 import { createConversationModule } from '../core/conversation.js';
 import { submissionPayloadHash } from '../core/conversation-submissions.js';
-import { ConversationSubmissionReceivedError } from '../core/conversation-store.js';
-import { readVoicePress, saveTypedAnswer, saveVoicePress, voicePressContext, type VoicePress } from '../core/voice-press.js';
+import { ConversationSubmissionReceivedError, type DraftWriteOptions } from '../core/conversation-store.js';
+import { draftHandoffDigest, draftHandoffPolicy } from '../core/draft-handoff.js';
+import { markVoicePressUndispatched, readVoicePress, saveTypedAnswer, saveVoicePress, voicePressContext, type VoicePress } from '../core/voice-press.js';
 import { loadDatabaseConfig } from './config.js';
 import { consumeDraft } from './conversation-drafts.js';
 import { applyMigrations, readDownMigration, readMigrations, revertMigration } from './migrations.js';
@@ -1061,10 +1062,9 @@ describe('one shared draft sent from Windows and iPhone, on SQL Server', () => {
       expect(await guardColumns()).toEqual(['sent_message_id', 'sent_revision']);
       // Existing drafts keep their text and revision and refuse nothing.
       expect(await row(typing)).toEqual({ text: 'typed before the upgrade', revision: 2, sentRevision: null, sentMessageId: null });
-      const transaction = new sql.Transaction(connection);
-      await transaction.begin(sql.ISOLATION_LEVEL.SERIALIZABLE);
-      await consumeDraft(transaction, { owner: sendable, revision: 4 }, '41');
-      await transaction.commit();
+      // consumeDraft also reads the 0156 columns, so this schema step records the send the way 0152 did.
+      await connection.request().input('owner', sql.UniqueIdentifier, sendable)
+        .query("UPDATE dbo.conversation_drafts SET draft_text = N'', sent_revision = revision, sent_message_id = 41, revision = revision + 1 WHERE owner_object_id = @owner");
       expect(await row(sendable)).toEqual({ text: '', revision: 5, sentRevision: 4, sentMessageId: '41' });
 
       const down = await readDownMigration(wanted[1]!);
@@ -1164,6 +1164,30 @@ describe('one Send, Steer or typed Voice press, named by its client ID, on SQL S
     return { press: root, messageId: saved.message.id };
   };
   const idOf = (result: unknown) => (result as { message: { id: string } }).message.id;
+  const mark = (store: typeof windows, sessionId: string, requestMessageId: string, who = owner) =>
+    markVoicePressUndispatched(store, { owner: who, sessionId, requestMessageId });
+  const markedAt = async (messageId: string) => (await control.request().input('messageId', sql.BigInt, BigInt(messageId))
+    .query<{ at: Date | null }>('SELECT undispatched_at AS at FROM dbo.conversation_submissions WHERE message_id = @messageId')).recordset.map(row => row.at);
+  // What History says of each Dan message's dispatch; a missing field is told apart from a present one.
+  const dispatchOf = async (app: Replica, sessionId: string) => Object.fromEntries(((await app.inject({ method: 'GET', url: `/conversation/history?sessionId=${sessionId}`, headers }))
+    .json<{ messages: Array<Record<string, unknown>> }>().messages)
+    .filter(message => message.role === 'dan')
+    .map(message => [message.id as string, 'submissionDispatch' in message ? message.submissionDispatch : 'absent']));
+  // The owner's receipt lock, taken the way the store takes it and kept by another connection, so a store waits its own 5 seconds and gives up.
+  const holdOwnerLock = async (who: string) => {
+    const holder = new sql.Transaction(control);
+    await holder.begin();
+    let held = true;
+    const release = async () => { if (held) { held = false; await holder.rollback(); } };
+    try {
+      const granted = await holder.request().input('owner', sql.UniqueIdentifier, who).query<{ granted: number }>(`DECLARE @lockResult int;
+        DECLARE @resource nvarchar(255) = CONCAT(N'jarvis.conversation-receipts:', LOWER(CONVERT(nvarchar(36), @owner)));
+        EXEC @lockResult = sys.sp_getapplock @Resource=@resource, @LockMode='Exclusive', @LockOwner='Transaction', @LockTimeout=0;
+        SELECT @lockResult AS granted;`);
+      if (granted.recordset[0]!.granted < 0) throw new Error('The owner receipt lock was not granted');
+    } catch (error) { await release(); throw error; }
+    return release;
+  };
   const typedAnswers = async (sessionId: string, messageId: string) => (await control.request()
     .input('sessionId', sql.BigInt, BigInt(sessionId)).input('key', sql.NVarChar(128), `typed-answer:${messageId}`)
     .query<{ id: string; text: string }>(`SELECT CONVERT(varchar(20), id) AS id, text FROM dbo.messages
@@ -1666,6 +1690,859 @@ describe('one Send, Steer or typed Voice press, named by its client ID, on SQL S
     expect([(await danMessages(retry.text)).length, (await danMessages(typed)).length, (await typedAnswers(session.id, root)).length, idle.roots()]).toEqual([1, 1, 1, [typed]]);
   });
 
+  it('records once that a stored press was never handed to the model, for its first writer only, apart from answers and corrections', async () => {
+    const [session, other, chatSession] = await Promise.all([windows.createSession(voice), windows.createSession(voice), windows.createSession(chat)]);
+    const idle = agentFor(false);
+    const phoneApp = replica(phonePool, idle.agent);
+    const label = randomUUID();
+    const first = press(session.id, `Add oat milk ${label}`);
+    const rootId = idOf(await saveVoicePress(windows, first));
+    const saved = { messageId: rootId, sessionId: session.id, turnId: rootId };
+    const answer = (requestMessageId: string) => saveTypedAnswer(phone, { owner, sessionId: session.id, requestMessageId, text: 'Done.', model: 'm' });
+    const chatText = `Chat Send ${label}`;
+    const chatSend = await windows.addMessage({ sessionId: chatSession.id, role: 'dan', text: chatText, model: null,
+      submission: { owner, id: randomUUID(), kind: 'turn', payloadHash: submissionPayloadHash(chatText) } });
+
+    // Unmarked is unknown: neither History nor a replay says anything about the dispatch, exactly what a server without 0155 answers.
+    expect(await dispatchOf(phoneApp, session.id)).toEqual({ [rootId]: 'absent' });
+    expect(await readVoicePress(phone, first)).toEqual({ status: 'saved', saved });
+    expect(await markedAt(rootId)).toEqual([null]);
+
+    // The receipt is the only authority: another owner, another conversation, a Chat Send and a message without a receipt are never marked.
+    const refused = { status: 'unavailable', reason: 'no_press' };
+    expect(await mark(phone, session.id, rootId, randomUUID())).toEqual(refused);
+    expect(await mark(phone, other.id, rootId)).toEqual(refused);
+    expect(await mark(phone, chatSession.id, chatSend!.id)).toEqual(refused);
+    expect(await mark(phone, session.id, '999999999999')).toEqual(refused);
+    expect([await markedAt(rootId), await markedAt(chatSend!.id)]).toEqual([[null], [null]]);
+
+    // The first writer records it once; every later writer, on either replica and with any spelling of the owner, finds it and writes nothing.
+    expect(await mark(windows, session.id, rootId)).toEqual({ status: 'stored' });
+    const [at] = await markedAt(rootId);
+    expect(at).toBeInstanceOf(Date);
+    expect(await mark(phone, session.id, rootId)).toEqual({ status: 'existing' });
+    expect(await mark(windows, session.id, rootId, owner.toUpperCase())).toEqual({ status: 'existing' });
+    expect(await markedAt(rootId)).toEqual([at]);
+
+    // A replay and History then carry it, and it is evidence only: nothing was stored, answered or dispatched.
+    const marked = { ...saved, dispatch: 'undispatched' };
+    expect(await readVoicePress(phone, first)).toEqual({ status: 'saved', saved: marked });
+    expect(await saveVoicePress(phone, first)).toEqual({ status: 'saved', saved: marked });
+    expect(await dispatchOf(phoneApp, session.id)).toEqual({ [rootId]: 'undispatched' });
+    expect([await counts(session.id), idle.calls]).toEqual([{ dan: 1, jarvis: 0, receipts: 1 }, []]);
+
+    // A later answer is still stored once and the evidence stays as it was: a repeat finds it, never an `answered` refusal.
+    expect(await answer(rootId)).toMatchObject({ status: 'stored' });
+    expect(await mark(windows, session.id, rootId)).toEqual({ status: 'existing' });
+    expect([await markedAt(rootId), await dispatchOf(phoneApp, session.id), (await counts(session.id)).jarvis]).toEqual([[at], { [rootId]: 'undispatched' }, 1]);
+
+    // A press that was answered first was dispatched: nothing is written, and History and a replay stay silent about it.
+    const second = press(session.id, `Add bread ${label}`);
+    const secondId = idOf(await saveVoicePress(windows, second));
+    expect(await answer(secondId)).toMatchObject({ status: 'stored' });
+    expect(await mark(windows, session.id, secondId)).toEqual({ status: 'unavailable', reason: 'answered' });
+    expect(await markedAt(secondId)).toEqual([null]);
+    expect(await readVoicePress(phone, second)).toEqual({ status: 'saved', saved: { messageId: secondId, sessionId: session.id, turnId: secondId } });
+    expect((await dispatchOf(phoneApp, session.id))[secondId]).toBe('absent');
+
+    // A correction is marked on its own receipt: it never marks the press it joined, and that press's answer never blocks it.
+    const third = await storeRoot(session.id, `Add butter ${label}`);
+    const [c1, c2] = [press(session.id, `Salted ${label}`, { joins: third.messageId }), press(session.id, `Unsalted ${label}`, { joins: third.messageId })];
+    const [c1Id, c2Id] = [idOf(await saveVoicePress(windows, c1)), idOf(await saveVoicePress(windows, c2))];
+    expect(await mark(windows, session.id, c1Id)).toEqual({ status: 'stored' });
+    expect([await markedAt(third.messageId), await markedAt(c1Id), await markedAt(c2Id)]).toEqual([[null], [expect.any(Date)], [null]]);
+    expect(await answer(third.messageId)).toMatchObject({ status: 'stored' });
+    expect(await mark(windows, session.id, c2Id)).toEqual({ status: 'stored' });
+    expect(await mark(windows, session.id, third.messageId)).toEqual({ status: 'unavailable', reason: 'answered' });
+    expect(await readVoicePress(phone, c2)).toEqual({ status: 'saved', saved: { messageId: c2Id, sessionId: session.id, turnId: third.messageId, dispatch: 'undispatched' } });
+    expect(await dispatchOf(phoneApp, session.id)).toMatchObject({ [third.messageId]: 'absent', [c1Id]: 'undispatched', [c2Id]: 'undispatched' });
+    expect(idle.calls).toEqual([]);
+  });
+
+  it('runs marks, answers, replays, corrections and Chat Sends of one owner together without a deadlock, with one marker and one answer', async () => {
+    const [session, chatSession] = await Promise.all([windows.createSession(voice), windows.createSession(chat)]);
+    const chatSend = (store: typeof windows, text: string) => store.addMessage({ sessionId: chatSession.id, role: 'dan', text, model: null,
+      submission: { owner, id: randomUUID(), kind: 'turn', payloadHash: submissionPayloadHash(text) } });
+    const rounds = 20;
+    for (let round = 0; round < rounds; round += 1) {
+      const label = randomUUID();
+      const { press: root, messageId } = await storeRoot(session.id, `Root ${label}`);
+      const answer = (text: string) => ({ owner, sessionId: session.id, requestMessageId: messageId, text, model: 'm' });
+      const settled = await Promise.allSettled([
+        mark(windows, session.id, messageId),
+        mark(phone, session.id, messageId),
+        saveTypedAnswer(windows, answer('Answer one.')),
+        saveTypedAnswer(phone, answer('Answer two.')),
+        saveVoicePress(phone, root),
+        saveVoicePress(windows, press(session.id, `Correction ${label}`, { joins: messageId })),
+        chatSend(windows, `Chat Send ${label}`),
+        chatSend(phone, `Chat Send two ${label}`),
+      ]);
+      // A deadlock victim or a lock timeout would show here as a rejection.
+      expect(settled.filter(item => item.status === 'rejected')).toEqual([]);
+      const [markOne, markTwo, answerOne, answerTwo, replay] = settled.map(item => (item as PromiseFulfilledResult<{ status: string; reason?: string }>).value);
+      expect([answerOne!.status, answerTwo!.status].sort()).toEqual(['existing', 'stored']);
+      expect(replay!.status).toBe('saved');
+      // Both marks came first (one writes, the other finds it) or the answer did (neither writes): never two markers, never a mark over an answer.
+      const outcome = [markOne!, markTwo!].map(item => item.reason ?? item.status).sort();
+      expect([['existing', 'stored'], ['answered', 'answered']]).toContainEqual(outcome);
+      expect((await markedAt(messageId)).map(at => at !== null)).toEqual([outcome.includes('stored')]);
+      expect(await typedAnswers(session.id, messageId)).toHaveLength(1);
+    }
+    expect((await counts(session.id)).jarvis).toBe(rounds);
+  });
+
+  it('marks nothing while the owner receipt lock is unavailable, keeps the press unmarked, writes once on an explicit retry and never holds another owner', async () => {
+    const [session, other] = await Promise.all([windows.createSession(voice), windows.createSession(voice)]);
+    const idle = agentFor(false);
+    const phoneApp = replica(phonePool, idle.agent);
+    const label = randomUUID();
+    const { messageId } = await storeRoot(session.id, `Root ${label}`);
+    const stranger = randomUUID();
+    const snapshot = async () => ({ counts: await counts(session.id), marks: await markedAt(messageId), history: await dispatchOf(phoneApp, session.id) });
+    const before = await snapshot();
+    expect(before).toEqual({ counts: { dan: 1, jarvis: 0, receipts: 1 }, marks: [null], history: { [messageId]: 'absent' } });
+
+    const release = await holdOwnerLock(owner);
+    try {
+      // Another owner has its own lock: its press is stored and marked while this owner's lock is held.
+      const strangerId = idOf(await saveVoicePress(phone, press(other.id, `Stranger ${label}`, { owner: stranger })));
+      expect(await mark(phone, other.id, strangerId, stranger)).toEqual({ status: 'stored' });
+
+      await expect(mark(windows, session.id, messageId)).rejects.toMatchObject({ number: 51002, message: 'Conversation receipts unavailable' });
+      // No marker, message or receipt was written, and History says nothing about the press.
+      expect(await snapshot()).toEqual(before);
+    } finally { await release(); }
+
+    // Nothing retried by itself: only the owner's own explicit retry marks, and it marks once.
+    expect(await markedAt(messageId)).toEqual([null]);
+    expect(await mark(windows, session.id, messageId)).toEqual({ status: 'stored' });
+    expect(await mark(phone, session.id, messageId)).toEqual({ status: 'existing' });
+    expect(await dispatchOf(phoneApp, session.id)).toMatchObject({ [messageId]: 'undispatched' });
+    expect(idle.calls).toEqual([]);
+  });
+
+  // A is a draft a device sent; A+P is the draft the backend made from it by adding a verified Windows passage P, so the passage is written
+  // as an exact write that carries its provenance. The draft's owner is the fixed owner, so the real routes can send it.
+  const passageDraft = async (label: string) => {
+    const base = await saveDraft(`Oat milk ${label}`);
+    const passage = `Stopped at the oat milk shelf ${label}`;
+    const composite = `${base.text}\n\n${passage}`;
+    const made = await windows.writeDraft!(owner, composite, base.revision, {
+      exact: true, handoff: { id: `stop-${label}`, digest: draftHandoffDigest(passage), start: base.text.length + 2 },
+    });
+    expect(made).toMatchObject({ applied: true, draft: { text: composite, revision: base.revision + 1 } });
+    return { text: base.text, revision: base.revision, passage, composite };
+  };
+  const draftState = async () => (await control.request().input('owner', sql.UniqueIdentifier, owner)
+    .query<{ text: string; revision: number; sentRevision: number | null; sentMessageId: string | null; superseded: number | null }>(
+      `SELECT draft_text AS text, revision, sent_revision AS sentRevision, CONVERT(varchar(20), sent_message_id) AS sentMessageId,
+        superseded_revision AS superseded FROM dbo.conversation_drafts WHERE owner_object_id = @owner`)).recordset[0];
+  // The draft row, held the way the owner's Send holds it, so that both Sends are inside SQL Server, queued on it in a known order.
+  const holdDraft = (transaction: sql.Transaction) => transaction.request().input('owner', sql.UniqueIdentifier, owner)
+    .query('UPDATE dbo.conversation_drafts SET revision = revision WHERE owner_object_id = @owner');
+  const handoffColumns = async (who: string) => {
+    const row = (await control.request().input('owner', sql.UniqueIdentifier, who)
+      .query<{ revision: number; handoffRevision: number | null; handoffId: string | null; handoffStart: number | null; handoffDigest: string | null; handoffRun: string | null }>(
+        `SELECT revision, handoff_revision AS handoffRevision, handoff_id AS handoffId, handoff_start AS handoffStart, handoff_digest AS handoffDigest,
+          handoff_run AS handoffRun FROM dbo.conversation_drafts WHERE owner_object_id = @owner`)).recordset[0]!;
+    return { ...row, handoffRun: row.handoffRun === null ? null : JSON.parse(row.handoffRun) as Array<{ revision: number; start: number; digest: string }> };
+  };
+
+  it('keeps a Windows passage claim in the draft row for every process and replica, and ends it with any other write', async () => {
+    const label = randomUUID();
+    const passage = `Stopped at the oat milk shelf ${label}`;
+    const digest = draftHandoffDigest(passage);
+    const handoff = (start: number) => ({ id: `stop-${label}`, digest, start });
+    // The draft the store hands back carries the run of passages that ends at its revision, worked out in the same statement as the revision.
+    const claimed = (revision: number, start: number) => ({ ...handoff(start), run: [{ revision, start, digest }] });
+    const restarted = new sql.ConnectionPool({ ...configuration, database });
+    await restarted.connect();
+    try {
+      const fresh = createConversationStore(restarted);
+      // The first write of an owner is an INSERT: the claim and its run go in with the revision they describe.
+      const who = randomUUID();
+      expect(await windows.writeDraft!(who, passage, 0, { exact: true, handoff: handoff(0) })).toEqual({ applied: true, draft: { text: passage, revision: 1, handoff: claimed(1, 0) } });
+      for (const store of [phone, fresh]) expect(await store.readDraft!(who)).toEqual({ text: passage, revision: 1, handoff: claimed(1, 0) });
+      expect(await handoffColumns(who)).toEqual({ revision: 1, handoffRevision: 1, handoffId: `stop-${label}`, handoffStart: 0, handoffDigest: digest, handoffRun: [{ revision: 1, start: 0, digest }] });
+
+      // An ordinary save leaves the old columns behind, where they can never match the new revision, so a process that never saw the passage reads no claim.
+      const typed = `Oat milk ${label}`;
+      expect((await windows.writeDraft!(who, typed, 1)).draft).toEqual({ text: typed, revision: 2 });
+      expect(await fresh.readDraft!(who)).toEqual({ text: typed, revision: 2 });
+      expect(await handoffColumns(who)).toMatchObject({ revision: 2, handoffRevision: 1 });
+
+      // Adding a passage to an existing draft is an UPDATE: the claim is written in the same statement as the revision it describes. Dan's edit
+      // ended the earlier run, so this passage starts one of its own, behind the earlier chain that stays in the row as evidence of its revisions.
+      const composite = `${typed}\n\n${passage}`;
+      const run = [{ revision: 1, start: 0, digest }, { revision: 3, start: typed.length + 2, digest }];
+      const claim = { text: composite, revision: 3, handoff: { ...handoff(typed.length + 2), run } };
+      expect(await phone.writeDraft!(who, composite, 2, { exact: true, handoff: handoff(typed.length + 2) })).toEqual({ applied: true, draft: claim });
+      for (const store of [windows, fresh]) expect(await store.readDraft!(who)).toEqual(claim);
+      expect(await handoffColumns(who)).toEqual({
+        revision: 3, handoffRevision: 3, handoffId: `stop-${label}`, handoffStart: typed.length + 2, handoffDigest: digest, handoffRun: run,
+      });
+      expect((await fresh.writeDraft!(who, `${composite} and more`, 3)).draft).toEqual({ text: `${composite} and more`, revision: 4 });
+      expect(await windows.readDraft!(who)).toEqual({ text: `${composite} and more`, revision: 4 });
+      expect(await handoffColumns(who)).toMatchObject({ revision: 4, handoffRevision: 3 });
+
+      // A claim the store cannot vouch for is no claim: the words are still saved, and nothing is rejected.
+      const unproven: Array<[string, DraftWriteOptions]> = [
+        ['an id that does not fit the column', { exact: true, handoff: { ...handoff(0), id: 'x'.repeat(201) } }],
+        ['an empty id', { exact: true, handoff: { ...handoff(0), id: '' } }],
+        ['a digest that is not SHA-256 hex', { exact: true, handoff: { ...handoff(0), digest: 'Z'.repeat(64) } }],
+        ['a start beyond the text', { exact: true, handoff: handoff(passage.length + 1) }],
+        ['a negative start', { exact: true, handoff: handoff(-1) }],
+        ['a write that is not exact', { handoff: handoff(0) }],
+      ];
+      for (const [, options] of unproven) {
+        const other = randomUUID();
+        expect(await windows.writeDraft!(other, passage, 0, options)).toEqual({ applied: true, draft: { text: passage, revision: 1 } });
+        expect(await handoffColumns(other)).toMatchObject({ revision: 1, handoffRevision: null, handoffId: null, handoffStart: null, handoffDigest: null, handoffRun: null });
+      }
+
+      // A backend that restarted, on a pool of its own, tells the client the same thing through the real route.
+      const made = await passageDraft(label);
+      const read = await replica(restarted, agentFor(false).agent).inject({ method: 'GET', url: '/conversation/draft', headers });
+      expect(read.json()).toEqual({ text: made.composite, revision: made.revision + 1, handoff: { id: `stop-${label}`, baseRevision: made.revision, digest } });
+      await windows.writeDraft!(owner, `${made.composite} and more`, made.revision + 1);
+      expect((await replica(restarted, agentFor(false).agent).inject({ method: 'GET', url: '/conversation/draft', headers })).json())
+        .toEqual({ text: `${made.composite} and more`, revision: made.revision + 2 });
+    } finally { await restarted.close(); }
+  });
+
+  const circuits = [
+    { a: 'phone', first: 'A' }, { a: 'phone', first: 'A+P' }, { a: 'windows', first: 'A' }, { a: 'windows', first: 'A+P' },
+  ] as const;
+  it.each(circuits)('sends one of A and A+P once, whichever commits first, when $a sends A and the other device sends A+P ($first first)', async ({ a, first }) => {
+    const [held, idle] = [agentFor(true), agentFor(false)];
+    const [windowsApp, phoneApp] = [replica(windowsPool, held.agent), replica(phonePool, idle.agent)];
+    const session = await windows.createSession(chat);
+    const label = randomUUID();
+    const { running, rootId } = await startRoot(windowsApp, held, session.id, `Morning plan ${label}`);
+    const { text, revision, passage, composite } = await passageDraft(label);
+    const [idA, idC] = [randomUUID(), randomUUID()];
+    const bodies = { A: { text, draftRevision: revision, submissionId: idA }, composite: { text: composite, draftRevision: revision + 1, submissionId: idC } };
+    // The Windows device steers the turn its replica runs; the iPhone sends from a replica that runs none.
+    const [windowsBody, phoneBody] = a === 'windows' ? [bodies.A, bodies.composite] : [bodies.composite, bodies.A];
+    const firstDevice = (first === 'A') === (a === 'windows') ? 'Windows first' : 'iPhone first';
+    const result = await raceBehind(holdDraft, firstDevice, {
+      windows: () => steer(windowsApp, session.id, windowsBody, rootId),
+      phone: () => post(phoneApp, session.id, phoneBody),
+    });
+    const answerOf = (body: typeof windowsBody) => body === windowsBody ? result.windows : result.phone;
+    const [won, lost] = first === 'A' ? [bodies.A, bodies.composite] : [bodies.composite, bodies.A];
+    expect(answerOf(won).statusCode).toBe(won === windowsBody ? 202 : 200);
+    const [stored, ...extra] = await danMessages(won.text) as [DanRow, ...DanRow[]];
+    expect(extra).toEqual([]);
+    const refused = answerOf(lost);
+    expect(refused.statusCode).toBe(409);
+    // Nothing of the refused Send was stored, and its ID is still unused.
+    expect([await danMessages(lost.text), await receipts(lost.submissionId)]).toEqual([[], []]);
+    for (const absent of ['messageId', 'turnId', 'sessionId']) expect(refused.json()).not.toHaveProperty(absent);
+    if (first === 'A') {
+      // A went first, so A+P can never be sent: the words it carries are in A's message and the passage is still the draft.
+      expect(refused.json()).toMatchObject({
+        code: 'draft_already_sent', reason: 'superseded_composite', draftRevision: revision + 1, sentRevision: revision,
+        currentRevision: revision + 2, sentMessageId: stored.id, sentSessionId: session.id,
+      });
+      expect(await draftState()).toEqual({ text: passage, revision: revision + 2, sentRevision: revision, sentMessageId: stored.id, superseded: revision + 1 });
+      // The passage survived the Send of the older revision, and is sent once on its own.
+      const rest = await post(phoneApp, session.id, { text: passage, draftRevision: revision + 2, submissionId: randomUUID() });
+      expect(rest.statusCode).toBe(200);
+      expect(await danMessages(passage)).toHaveLength(1);
+      expect(await draftState()).toMatchObject({ text: '', revision: revision + 3, sentRevision: revision + 2, superseded: revision + 1 });
+    } else {
+      // A+P went first, so A is already inside it: A is refused as older, with the message that holds its words.
+      expect(refused.json()).toMatchObject({ code: 'draft_already_sent', draftRevision: revision, sentRevision: revision + 1, sentMessageId: stored.id, sentSessionId: session.id });
+      for (const absent of ['reason', 'currentRevision']) expect(refused.json()).not.toHaveProperty(absent);
+      const after = await draftState();
+      expect(after).toMatchObject({ text: '', revision: revision + 2, sentRevision: revision + 1, sentMessageId: stored.id });
+      // A marker left by an earlier Send names an older revision, which never comes back.
+      expect(after?.superseded ?? 0).toBeLessThan(revision);
+    }
+    held.finish();
+    expect((await running).statusCode).toBe(200);
+    // The refused Send never reached an agent.
+    expect([...held.calls, ...idle.calls].map(call => call.text)).not.toContain(lost.text);
+  });
+
+  it('keeps Dan\'s edit B on top of A+P when A commits late, and refuses A+P for good, on a retry too', async () => {
+    const idle = agentFor(false);
+    const app = replica(phonePool, idle.agent);
+    const session = await windows.createSession(chat);
+    const label = randomUUID();
+    const { text, revision, composite } = await passageDraft(label);
+    const edit = (await windows.writeDraft!(owner, `${composite}\n\nB ${label}`, revision + 1)).draft;
+    expect(edit).toEqual({ text: `${composite}\n\nB ${label}`, revision: revision + 2 });
+    expect((await post(app, session.id, { text, draftRevision: revision, submissionId: randomUUID() })).statusCode).toBe(200);
+    const [stored] = await danMessages(text) as [DanRow];
+    // B is the current draft, and only the intermediate revision A+P is out of reach.
+    expect(await draftState()).toEqual({ text: edit.text, revision: revision + 2, sentRevision: revision, sentMessageId: stored.id, superseded: revision + 1 });
+    for (const id of [randomUUID(), randomUUID()]) {
+      const refused = await post(app, session.id, { text: composite, draftRevision: revision + 1, submissionId: id });
+      expect(refused.statusCode).toBe(409);
+      expect(refused.json()).toMatchObject({
+        code: 'draft_already_sent', reason: 'superseded_composite', draftRevision: revision + 1, sentRevision: revision, currentRevision: revision + 2, sentMessageId: stored.id,
+      });
+      for (const absent of ['messageId', 'turnId']) expect(refused.json()).not.toHaveProperty(absent);
+      expect(await receipts(id)).toEqual([]);
+    }
+    expect(await danMessages(composite)).toEqual([]);
+    expect((await post(app, session.id, { text: edit.text, draftRevision: edit.revision, submissionId: randomUUID() })).statusCode).toBe(200);
+    expect(await danMessages(edit.text)).toHaveLength(1);
+    expect(await draftState()).toMatchObject({ text: '', revision: revision + 3, sentRevision: revision + 2, superseded: revision + 1 });
+  });
+
+  it('keeps one A and Dan\'s B+Q when A commits late after his edit B and a second passage Q, and refuses A+P with a new ID on both routes', async () => {
+    const [held, idle] = [agentFor(true), agentFor(false)];
+    const [windowsApp, phoneApp] = [replica(windowsPool, held.agent), replica(phonePool, idle.agent)];
+    const session = await windows.createSession(chat);
+    const label = randomUUID();
+    const { running, rootId } = await startRoot(windowsApp, held, session.id, `Morning plan ${label}`);
+    // A at r, A+P at r+1, Dan's edit B at r+2 and B+Q at r+3: the second passage starts a chain after his edit.
+    const { text, revision, composite } = await passageDraft(label);
+    const edit = `${composite}\n\nB ${label}`;
+    expect((await windows.writeDraft!(owner, edit, revision + 1)).draft).toEqual({ text: edit, revision: revision + 2 });
+    const second = `Q stopped at the shelf ${label}`;
+    const both = `${edit}\n\n${second}`;
+    expect(await windows.writeDraft!(owner, both, revision + 2, {
+      exact: true, handoff: { id: `stop-Q-${label}`, digest: draftHandoffDigest(second), start: edit.length + 2 },
+    })).toMatchObject({ applied: true, draft: { text: both, revision: revision + 3 } });
+    // The first chain stays in the row as the revisions it made, in front of the chain after Dan's edit (older drafts' entries may come before both).
+    expect((await handoffColumns(owner)).handoffRun?.map(entry => entry.revision).slice(-2)).toEqual([revision + 1, revision + 3]);
+
+    expect((await post(phoneApp, session.id, { text, draftRevision: revision, submissionId: randomUUID() })).statusCode).toBe(200);
+    const [stored, ...extra] = await danMessages(text) as [DanRow, ...DanRow[]];
+    expect(extra).toEqual([]);
+    expect(await draftState()).toEqual({ text: both, revision: revision + 3, sentRevision: revision, sentMessageId: stored.id, superseded: revision + 1 });
+
+    for (const via of ['turns', 'steer'] as const) {
+      const id = randomUUID();
+      const body = { text: composite, draftRevision: revision + 1, submissionId: id };
+      const refused = via === 'turns' ? await post(phoneApp, session.id, body) : await steer(windowsApp, session.id, body, rootId);
+      expect(refused.statusCode).toBe(409);
+      expect(refused.json()).toMatchObject({
+        code: 'draft_already_sent', reason: 'superseded_composite', draftRevision: revision + 1, sentRevision: revision, currentRevision: revision + 3, sentMessageId: stored.id,
+      });
+      for (const absent of ['messageId', 'turnId', 'sessionId']) expect(refused.json()).not.toHaveProperty(absent);
+      expect(await receipts(id)).toEqual([]);
+    }
+    expect(await danMessages(composite)).toEqual([]);
+    expect(await danMessages(text)).toHaveLength(1);
+    expect(await draftState()).toEqual({ text: both, revision: revision + 3, sentRevision: revision, sentMessageId: stored.id, superseded: revision + 1 });
+
+    // B+Q and a later edit are ordinary Sends: the marker of the refused composite never holds them back.
+    expect((await post(phoneApp, session.id, { text: both, draftRevision: revision + 3, submissionId: randomUUID() })).statusCode).toBe(200);
+    expect(await danMessages(both)).toHaveLength(1);
+    const next = (await windows.writeDraft!(owner, `Next ${label}`, revision + 4)).draft;
+    expect((await post(phoneApp, session.id, { text: next.text, draftRevision: next.revision, submissionId: randomUUID() })).statusCode).toBe(200);
+    expect(await danMessages(next.text)).toHaveLength(1);
+    held.finish();
+    expect((await running).statusCode).toBe(200);
+    expect([...held.calls, ...idle.calls].map(call => call.text)).not.toContain(composite);
+  });
+
+  it('keeps one of A and A+P when both race an edit of the same draft, without a deadlock, a 500 or a second message', async () => {
+    const [windowsApp, phoneApp] = [replica(windowsPool, agentFor(false).agent), replica(phonePool, agentFor(false).agent)];
+    const editor = createConversationStore(control);
+    const session = await windows.createSession(chat);
+    for (let round = 0; round < 4; round += 1) {
+      const label = randomUUID();
+      const { text, revision, passage, composite } = await passageDraft(label);
+      const [idA, idC] = [randomUUID(), randomUUID()];
+      // A deadlock victim or a lock timeout would show here as a rejection or a 500.
+      const [a, c, edit] = await Promise.all([
+        post(phoneApp, session.id, { text, draftRevision: revision, submissionId: idA }),
+        post(windowsApp, session.id, { text: composite, draftRevision: revision + 1, submissionId: idC }),
+        editor.writeDraft!(owner, `${composite} edit ${label}`, revision + 1),
+      ]);
+      const [aWon, cWon] = [a.statusCode === 200, c.statusCode === 200];
+      expect([aWon, cWon].filter(Boolean)).toHaveLength(1);
+      const lost = aWon ? c : a;
+      expect(lost.statusCode).toBe(409);
+      expect(lost.json()).toMatchObject({ code: 'draft_already_sent' });
+      expect([(await danMessages(text)).length, (await danMessages(composite)).length]).toEqual(aWon ? [1, 0] : [0, 1]);
+      expect(await receipts(aWon ? idC : idA)).toEqual([]);
+      const row = await draftState();
+      expect(row).toMatchObject({ revision: revision + 2, sentRevision: aWon ? revision : revision + 1 });
+      // The passage is kept, or an edit made on top of it is, whichever Send came last; a refused edit is told so, never lost silently.
+      if (aWon) expect(row).toMatchObject({ text: edit.applied ? edit.draft.text : passage, superseded: revision + 1 });
+      else expect(row?.text).toBe(edit.applied ? edit.draft.text : '');
+    }
+  });
+
+  // A, then the passages P, Q and R added one after another as exact writes that carry their provenance: the revisions are r, r+1, r+2 and r+3.
+  const runDraft = async (store: typeof windows, label: string, count = 3) => {
+    const current = (await store.readDraft!(owner)).revision;
+    const first = (await store.writeDraft!(owner, `Oat milk ${label}`, current)).draft;
+    const [texts, revisions, passages] = [[first.text], [first.revision], [] as string[]];
+    for (const name of ['P', 'Q', 'R'].slice(0, count)) {
+      const passage = `${name} stopped at the shelf ${label}`;
+      const before = texts.at(-1)!;
+      const made = await store.writeDraft!(owner, `${before}\n\n${passage}`, revisions.at(-1)!, {
+        exact: true, handoff: { id: `stop-${name}-${label}`, digest: draftHandoffDigest(passage), start: before.length + 2 },
+      });
+      expect(made).toMatchObject({ applied: true, draft: { revision: revisions.at(-1)! + 1 } });
+      texts.push(`${before}\n\n${passage}`);
+      revisions.push(revisions.at(-1)! + 1);
+      passages.push(passage);
+    }
+    return { texts, revisions, passages };
+  };
+  const lates = [{ through: 'A', sent: 0 }, { through: 'A+P', sent: 1 }, { through: 'A+P+Q', sent: 2 }] as const;
+  it.each(lates)('keeps the passages after $through when its Send commits late, refuses the composites it covers on both routes after a restart, and sends the rest once', async ({ sent }) => {
+    const [held, idle] = [agentFor(true), agentFor(false)];
+    const windowsApp = replica(windowsPool, held.agent);
+    const session = await windows.createSession(chat);
+    const label = randomUUID();
+    const { running, rootId } = await startRoot(windowsApp, held, session.id, `Morning plan ${label}`);
+    // The passages are added by a process that is gone before the Send commits: only the row can tell the next one what they were.
+    const writer = new sql.ConnectionPool({ ...configuration, database });
+    await writer.connect();
+    const { texts, revisions, passages } = await runDraft(createConversationStore(writer), label).finally(() => writer.close());
+    const last = revisions.at(-1)!;
+    const run = (await handoffColumns(owner)).handoffRun;
+    // The row also holds the chains of drafts before this one, as evidence; the newest chain is the passages just added.
+    expect(run?.map(entry => entry.revision).slice(-(revisions.length - 1))).toEqual(revisions.slice(1));
+    const restarted = new sql.ConnectionPool({ ...configuration, database });
+    await restarted.connect();
+    try {
+      const restartedApp = replica(restarted, idle.agent);
+      const bodies = texts.map((text, index) => ({ text, draftRevision: revisions[index]!, submissionId: randomUUID() }));
+      expect((await post(restartedApp, session.id, bodies[sent]!)).statusCode).toBe(200);
+      const [stored, ...extra] = await danMessages(texts[sent]!) as [DanRow, ...DanRow[]];
+      expect(extra).toEqual([]);
+
+      // What was not sent stays, at a revision of its own; the composites that contained the sent words can never be sent.
+      const rest = passages.slice(sent).join('\n\n');
+      expect(await draftState()).toEqual({ text: rest, revision: last + 1, sentRevision: revisions[sent], sentMessageId: stored.id, superseded: last });
+      expect((await restartedApp.inject({ method: 'GET', url: '/conversation/draft', headers })).json()).toEqual({ text: rest, revision: last + 1 });
+      for (const index of texts.keys()) {
+        if (index === sent) continue;
+        for (const via of ['turns', 'steer'] as const) {
+          const id = randomUUID();
+          const body = { ...bodies[index]!, submissionId: id };
+          const refused = via === 'turns' ? await post(restartedApp, session.id, body) : await steer(windowsApp, session.id, body, rootId);
+          expect(refused.statusCode).toBe(409);
+          for (const absent of ['messageId', 'turnId', 'sessionId']) expect(refused.json()).not.toHaveProperty(absent);
+          expect(await receipts(id)).toEqual([]);
+          if (index > sent) {
+            expect(refused.json()).toMatchObject({
+              code: 'draft_already_sent', reason: 'superseded_composite', draftRevision: revisions[index], sentRevision: revisions[sent],
+              currentRevision: last + 1, sentMessageId: stored.id,
+            });
+          } else {
+            expect(refused.json()).toMatchObject({ code: 'draft_already_sent', draftRevision: revisions[index], sentRevision: revisions[sent], sentMessageId: stored.id });
+            for (const absent of ['reason', 'currentRevision']) expect(refused.json()).not.toHaveProperty(absent);
+          }
+          // Nothing of a refused Send was stored, and nothing of it ran.
+          if (index !== sent) expect(await danMessages(texts[index]!)).toEqual([]);
+        }
+      }
+
+      // The rest is sent once, at the revision after the last passage, and never twice.
+      const restId = randomUUID();
+      expect((await post(restartedApp, session.id, { text: rest, draftRevision: last + 1, submissionId: restId })).statusCode).toBe(200);
+      expect(await danMessages(rest)).toHaveLength(1);
+      const again = await steer(windowsApp, session.id, { text: rest, draftRevision: last + 1, submissionId: randomUUID() }, rootId);
+      expect(again.statusCode).toBe(409);
+      expect(again.json()).toMatchObject({ code: 'draft_already_sent', draftRevision: last + 1, sentRevision: last + 1 });
+      expect(await danMessages(rest)).toHaveLength(1);
+      expect(await draftState()).toMatchObject({ text: '', revision: last + 2, sentRevision: last + 1, superseded: last });
+      held.finish();
+      expect((await running).statusCode).toBe(200);
+      const texted = [...held.calls, ...idle.calls].map(call => call.text);
+      for (const index of texts.keys()) if (index !== sent) expect(texted).not.toContain(texts[index]);
+    } finally { await restarted.close(); }
+  });
+
+  it('runs late Sends, a passage added behind them, Dan\'s typed Voice presses and their markers of one owner together without a deadlock, a 500 or a lost passage', async () => {
+    const [windowsApp, phoneApp] = [replica(windowsPool, agentFor(false).agent), replica(phonePool, agentFor(false).agent)];
+    const [session, voiceSession] = await Promise.all([windows.createSession(chat), windows.createSession(voice)]);
+    const editor = createConversationStore(control);
+    for (let round = 0; round < 4; round += 1) {
+      const label = randomUUID();
+      const { texts, revisions, passages } = await runDraft(windows, label, 1);
+      const next = `Q stopped at the shelf ${label}`;
+      const root = press(voiceSession.id, `Add oat milk ${label}`);
+      const saved = await saveVoicePress(windows, root);
+      if (saved.status !== 'stored') throw new Error(`The press was not stored: ${saved.status}`);
+      const settled = await Promise.allSettled([
+        post(phoneApp, session.id, { text: texts[0]!, draftRevision: revisions[0]!, submissionId: randomUUID() }),
+        post(windowsApp, session.id, { text: texts[1]!, draftRevision: revisions[1]!, submissionId: randomUUID() }),
+        editor.writeDraft!(owner, `${texts[1]}\n\n${next}`, revisions[1]!, { exact: true, handoff: { id: `stop-Q-${label}`, digest: draftHandoffDigest(next), start: texts[1]!.length + 2 } }),
+        mark(windows, voiceSession.id, saved.message.id),
+        saveVoicePress(phone, press(voiceSession.id, `Another press ${label}`)),
+        mark(phone, voiceSession.id, saved.message.id),
+      ]);
+      // A deadlock victim or a lock timeout would show here as a rejection or a 500.
+      expect(settled.filter(item => item.status === 'rejected')).toEqual([]);
+      const [a, composite, added] = settled.map(item => (item as PromiseFulfilledResult<unknown>).value) as [Awaited<ReturnType<typeof post>>, Awaited<ReturnType<typeof post>>, { applied: boolean }];
+      expect([a.statusCode, composite.statusCode].sort()).toEqual([200, 409]);
+      expect((a.statusCode === 409 ? a : composite).json()).toMatchObject({ code: 'draft_already_sent' });
+      const state = await draftState();
+      // Whichever Send came first, the passage added behind them is still in the draft, and P is in the sent words or in the draft, never both and never neither.
+      const sentText = a.statusCode === 200 ? texts[0]! : texts[1]!;
+      expect(await danMessages(sentText)).toHaveLength(1);
+      expect(await danMessages(a.statusCode === 200 ? texts[1]! : texts[0]!)).toEqual([]);
+      if (added.applied) expect(state?.text).toContain(next);
+      expect((state?.text ?? '').includes(passages[0]!) !== (sentText === texts[1])).toBe(true);
+      expect(await markedAt(saved.message.id)).toHaveLength(1);
+    }
+  });
+
+  // The lookup reads stored rows only. Rows are written straight into SQL only where the store cannot write them: a Jarvis message in another conversation, a partial or visual-only message.
+  const read = (app: Replica, id: string, query = '') => app.inject({ method: 'GET', url: `/conversation/submissions/${id}${query}`, headers });
+  const rawJarvis = (sessionId: string, row: { text: string; key?: string; replyTo?: string; interrupted?: boolean }) => control.request()
+    .input('sessionId', sql.BigInt, BigInt(sessionId)).input('text', sql.NVarChar(sql.MAX), row.text).input('key', sql.NVarChar(128), row.key ?? null)
+    .input('interrupted', sql.Bit, row.interrupted === true)
+    .input('metadata', sql.NVarChar(sql.MAX), row.replyTo === undefined ? null : JSON.stringify({ replyToTurnId: row.replyTo }))
+    .query(`INSERT INTO dbo.messages (jarvis_session_id, role, text, interrupted, source_item_id, metadata)
+      VALUES (@sessionId, N'jarvis', @text, @interrupted, @key, @metadata)`);
+  const history = (sessionId: string, count: number) => control.request().input('sessionId', sql.BigInt, BigInt(sessionId)).input('count', sql.Int, count)
+    .query(`WITH numbers AS (SELECT TOP (@count) ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) AS n FROM sys.all_columns AS a CROSS JOIN sys.all_columns AS b)
+      INSERT INTO dbo.messages (jarvis_session_id, role, text, model, metadata)
+      SELECT @sessionId, CASE WHEN n % 2 = 0 THEN N'jarvis' ELSE N'dan' END, CONCAT(N'Later ', n), NULL,
+        CASE WHEN n % 2 = 0 THEN CONCAT(N'{"replyToTurnId":"', n + 900000000, N'"}') END FROM numbers`);
+
+  it('names one press by its ID through the real lookup route after more than 200 later messages and a restart, and only a final reply that carries its own link', async () => {
+    const label = randomUUID();
+    const [chatSession, otherChat, voiceSession, otherVoice] = await Promise.all([windows.createSession(chat), windows.createSession(chat), windows.createSession(voice), windows.createSession(voice)]);
+    const idle = agentFor(false);
+    const chatPress = async (text: string, kind: 'turn' | 'steer', turnId?: string) => {
+      const id = randomUUID();
+      const message = await windows.addMessage({ sessionId: chatSession.id, role: 'dan', text, model: null,
+        submission: { owner, id, kind, payloadHash: submissionPayloadHash(text), ...(turnId === undefined ? {} : { turnId }) } });
+      return { id, messageId: message!.id };
+    };
+    const reply = async (replyToTurnId: string) => (await windows.addMessage({ sessionId: chatSession.id, role: 'jarvis', text: `Reply ${label}`, model: 'm', replyToTurnId }))!.id;
+    const answer = async (rootMessageId: string, text = `Spoken ${label}`) => idOf(await saveTypedAnswer(windows, { owner, sessionId: voiceSession.id, requestMessageId: rootMessageId, text, model: 'm' }));
+    const app = replica(windowsPool, idle.agent);
+    const answerOf = async (id: string) => (await read(app, id)).json<{ answerMessageId?: string }>().answerMessageId;
+
+    // Chat: a turn is answered by the final reply that names it, and its steer shares that answer.
+    const answered = await chatPress(`Chat ${label}`, 'turn');
+    const finalReply = await reply(answered.messageId);
+    const steered = await chatPress(`Steer ${label}`, 'steer', answered.messageId);
+    // A press whose own reply never completed: a stopped or partial reply, a later reply to another turn and a reply stored in another conversation name nothing.
+    const lonely = await chatPress(`Lonely ${label}`, 'turn');
+    await windows.addMessage({ sessionId: chatSession.id, role: 'jarvis', text: 'Partial', model: 'm', interrupted: true });
+    await reply(answered.messageId);
+    await rawJarvis(otherChat.id, { text: 'Elsewhere', replyTo: lonely.messageId });
+    expect(await answerOf(lonely.id)).toBeUndefined();
+    expect(await answerOf(answered.id)).toBe(finalReply);
+    expect(await answerOf(steered.id)).toBe(finalReply);
+
+    // Voice: stored only, answered, never dispatched, and never dispatched followed by a real answer.
+    const stored = await storeRoot(voiceSession.id, `Stored ${label}`);
+    const spoken = await storeRoot(voiceSession.id, `Spoken ${label}`);
+    // A correction can only join a turn that is not answered yet; the root's answer then names nothing for it.
+    const joined = press(voiceSession.id, `Correct it ${label}`, { joins: spoken.messageId });
+    const correction = idOf(await saveVoicePress(windows, joined));
+    const spokenAnswer = await answer(spoken.messageId);
+    expect(await mark(windows, voiceSession.id, spoken.messageId)).toEqual({ status: 'unavailable', reason: 'answered' });
+    const dropped = await storeRoot(voiceSession.id, `Dropped ${label}`);
+    expect(await mark(windows, voiceSession.id, dropped.messageId)).toEqual({ status: 'stored' });
+    const followed = await storeRoot(voiceSession.id, `Followed ${label}`);
+    expect(await mark(windows, voiceSession.id, followed.messageId)).toEqual({ status: 'stored' });
+    const followedAnswer = await answer(followed.messageId);
+
+    // An unlinked partial transcript, a visual-only message and a message with the right key in another conversation are not its answer;
+    // only the genuine final reply, stored under the exact key in this conversation, is. A partial saved under that key itself cannot be told apart in SQL,
+    // so that case stays with the relay.
+    const partial = await storeRoot(voiceSession.id, `Partial ${label}`);
+    await rawJarvis(voiceSession.id, { text: 'Add bre', key: `transcript:${label}`, interrupted: true });
+    await rawJarvis(voiceSession.id, { text: 'The page', key: `html-delivery:${label}` });
+    await rawJarvis(otherVoice.id, { text: 'Added.', key: `typed-answer:${partial.messageId}` });
+    expect(await answerOf(partial.press.id)).toBeUndefined();
+    const genuine = await answer(partial.messageId, `Added ${label}`);
+    expect(await answerOf(partial.press.id)).toBe(genuine);
+
+    // Well beyond any History page, so each press is an older entry.
+    await Promise.all([history(chatSession.id, 600), history(voiceSession.id, 600)]);
+
+    const fields = (kind: string, channel: string, sessionId: string, messageId: string, extra: Record<string, unknown> = {}) =>
+      ({ kind, channel, sessionId, messageId, sourceTurnId: messageId, ...extra });
+    const expected: Array<[string, string, Record<string, unknown>]> = [
+      ['chat turn with its reply', answered.id, fields('turn', 'chat', chatSession.id, answered.messageId, { answerMessageId: finalReply })],
+      ['chat steer', steered.id, fields('steer', 'chat', chatSession.id, steered.messageId, { sourceTurnId: answered.messageId, answerMessageId: finalReply })],
+      ['chat turn without its reply', lonely.id, fields('turn', 'chat', chatSession.id, lonely.messageId)],
+      ['voice stored only', stored.press.id, fields('voice', 'voice', voiceSession.id, stored.messageId)],
+      ['voice answered', spoken.press.id, fields('voice', 'voice', voiceSession.id, spoken.messageId, { answerMessageId: spokenAnswer })],
+      ['voice correction', joined.id, fields('voice', 'voice', voiceSession.id, correction, { sourceTurnId: spoken.messageId })],
+      ['voice never dispatched', dropped.press.id, fields('voice', 'voice', voiceSession.id, dropped.messageId, { dispatch: 'undispatched' })],
+      ['voice never dispatched, then answered', followed.press.id, fields('voice', 'voice', voiceSession.id, followed.messageId, { dispatch: 'undispatched', answerMessageId: followedAnswer })],
+      ['voice partial, then the final reply', partial.press.id, fields('voice', 'voice', voiceSession.id, partial.messageId, { answerMessageId: genuine })],
+    ];
+    const restarted = new sql.ConnectionPool({ ...configuration, database });
+    await restarted.connect();
+    try {
+      const back = replica(restarted, idle.agent);
+      for (const lookup of [app, back]) {
+        const seen = await Promise.all(expected.map(async ([name, id]) => [name, (await read(lookup, id)).json()] as const));
+        expect(seen).toEqual(expected.map(([name, id, body]) => [name, { submissionId: id, ...body }]));
+      }
+      expect(await Promise.all([[chatSession.id, answered.messageId], [voiceSession.id, stored.messageId]].map(async ([id, oldest]) => (await control.request()
+        .input('sessionId', sql.BigInt, BigInt(id!)).input('oldest', sql.BigInt, BigInt(oldest!))
+        .query<{ later: number }>('SELECT COUNT(*) AS later FROM dbo.messages WHERE jarvis_session_id = @sessionId AND id > @oldest')).recordset[0]!.later > 200))).toEqual([true, true]);
+    } finally { await restarted.close(); }
+    expect(idle.calls).toEqual([]);
+  });
+
+  it('answers while a save waits on the owner receipt lock, keeps other owners and test conversations out, and refuses a press described as another', async () => {
+    const label = randomUUID();
+    const [session, other, testSession] = await Promise.all([windows.createSession(voice), windows.createSession(voice), windows.createSession(chat)]);
+    const idle = agentFor(false);
+    const app = replica(windowsPool, idle.agent);
+    const stranger = replica(windowsPool, idle.agent, randomUUID());
+    const known = await storeRoot(session.id, `Known ${label}`);
+    const unknownBody = (await read(app, randomUUID())).json();
+    expect(unknownBody).toMatchObject({ code: 'submission_unknown' });
+
+    // The read takes no lock of its own: it answers while a writer of the owner holds the receipt lock and another save waits behind it.
+    const waiting = press(session.id, `Waiting ${label}`);
+    const release = await holdOwnerLock(owner);
+    const pending = saveVoicePress(phone, waiting);
+    let finished = false;
+    void pending.then(() => { finished = true; }, () => { finished = true; });
+    try {
+      await new Promise(resolve => setTimeout(resolve, 400));
+      expect(finished).toBe(false);
+      const [found, missing] = await Promise.all([read(app, known.press.id), read(app, waiting.id)]);
+      expect([found.statusCode, missing.statusCode]).toEqual([200, 404]);
+      expect(found.headers['cache-control']).toBe('no-store');
+      expect(missing.json()).toEqual({ ...unknownBody, submissionId: waiting.id });
+    } finally { await release(); }
+    const saved = await pending;
+    expect(saved).toMatchObject({ status: 'stored' });
+    expect((await read(app, waiting.id.toUpperCase())).json()).toEqual({
+      submissionId: waiting.id.toUpperCase(), kind: 'voice', channel: 'voice', sessionId: session.id, messageId: idOf(saved), sourceTurnId: idOf(saved),
+    });
+
+    // Another principal, another owner's receipt and a runtime-test conversation answer exactly as an ID that was never used.
+    const foreign = randomUUID();
+    const otherOwner = randomUUID();
+    await phone.addMessage({ sessionId: other.id, role: 'dan', text: `Theirs ${label}`, model: null,
+      submission: { owner: otherOwner, id: foreign, kind: 'turn', payloadHash: submissionPayloadHash(`Theirs ${label}`) } });
+    const testId = randomUUID();
+    await windows.addMessage({ sessionId: testSession.id, role: 'dan', text: `Test ${label}`, model: null,
+      submission: { owner, id: testId, kind: 'turn', payloadHash: submissionPayloadHash(`Test ${label}`) } });
+    expect((await read(app, testId)).statusCode).toBe(200);
+    await control.request().input('sessionId', sql.BigInt, BigInt(testSession.id)).input('owner', sql.UniqueIdentifier, owner)
+      .query(`INSERT INTO dbo.session_runtime_tests (jarvis_session_id, owner_object_id, runtime_test) VALUES (@sessionId, @owner, N'current')`);
+    for (const [name, lookup, id] of [['another principal', stranger, known.press.id], ['another owner', app, foreign], ['a test conversation', app, testId]] as const) {
+      const refused = await read(lookup, id);
+      expect([name, refused.statusCode, refused.json()]).toEqual([name, 404, { ...unknownBody, submissionId: id }]);
+    }
+
+    // A press described as another one is a conflict that carries nothing stored, and an invalid ID or description is refused before any read.
+    for (const query of [`?sessionId=${other.id}`, '?channel=chat', '?kind=turn', `?sourceTurnId=${BigInt(known.messageId) + 1n}`]) {
+      const refused = await read(app, known.press.id, query);
+      expect([query, refused.statusCode, refused.json()]).toEqual([query, 409, expect.objectContaining({ code: 'submission_conflict', submissionId: known.press.id })]);
+      expect(Object.keys(refused.json()).sort()).toEqual(['code', 'error', 'submissionId']);
+    }
+    expect((await read(app, known.press.id, `?sessionId=${session.id}&channel=voice&kind=voice&sourceTurnId=${known.messageId}`)).statusCode).toBe(200);
+    expect((await read(app, 'not-an-id')).statusCode).toBe(400);
+    expect((await read(app, known.press.id, '?sessionId=abc')).statusCode).toBe(400);
+    expect(idle.calls).toEqual([]);
+  });
+
+  it('adds the draft handoff columns to existing drafts, claims nothing for them and refuses to roll back while a marker exists', async () => {
+    const wanted = ['0112_conversation_drafts.sql', '0152_conversation_draft_sent.sql', '0156_conversation_draft_handoff.sql'];
+    const small = `jarvis_ci_${randomUUID().replaceAll('-', '')}`;
+    await administrator.request().batch(`CREATE DATABASE [${small}];`);
+    const connection = new sql.ConnectionPool({ ...configuration, database: small });
+    try {
+      await connection.connect();
+      const migrations = (await readMigrations()).filter(migration => wanted.includes(migration.name));
+      expect(migrations.map(migration => migration.name)).toEqual(wanted);
+      expect(await applyMigrations(connection, migrations.slice(0, 2))).toEqual(wanted.slice(0, 2));
+      const [typing, sent] = [randomUUID(), randomUUID()];
+      for (const [who, revision, text, sentRevision, sentMessageId] of [[typing, 2, 'typed before the upgrade', null, null], [sent, 5, '', 4, 41]] as const) {
+        await connection.request().input('owner', sql.UniqueIdentifier, who).input('revision', sql.Int, revision).input('text', sql.NVarChar(sql.MAX), text)
+          .input('sentRevision', sql.Int, sentRevision).input('sentMessageId', sql.BigInt, sentMessageId)
+          .query('INSERT dbo.conversation_drafts (owner_object_id, revision, draft_text, sent_revision, sent_message_id) VALUES (@owner, @revision, @text, @sentRevision, @sentMessageId)');
+      }
+      const row = async (who: string) => (await connection.request().input('owner', sql.UniqueIdentifier, who)
+        .query<{ text: string; revision: number; sentRevision: number | null; sentMessageId: string | null; handoff: number | null; superseded: number | null }>(
+          `SELECT draft_text AS text, revision, sent_revision AS sentRevision, CONVERT(varchar(20), sent_message_id) AS sentMessageId,
+            handoff_revision AS handoff, superseded_revision AS superseded FROM dbo.conversation_drafts WHERE owner_object_id = @owner`)).recordset[0];
+      const columns = async () => (await connection.request().query<{ name: string; type: string; length: number; nullable: boolean }>(
+        `SELECT name, TYPE_NAME(system_type_id) AS type, max_length AS length, is_nullable AS nullable FROM sys.columns
+        WHERE object_id = OBJECT_ID(N'dbo.conversation_drafts') AND name IN (N'handoff_revision', N'handoff_id', N'handoff_start', N'handoff_digest', N'superseded_revision')
+        ORDER BY name`)).recordset;
+      const clear = () => connection.request().query(
+        'UPDATE dbo.conversation_drafts SET handoff_revision = NULL, handoff_id = NULL, handoff_start = NULL, handoff_digest = NULL, superseded_revision = NULL');
+
+      expect(await applyMigrations(connection, migrations)).toEqual([wanted[2]]);
+      expect(await columns()).toEqual([
+        { name: 'handoff_digest', type: 'char', length: 64, nullable: true },
+        { name: 'handoff_id', type: 'nvarchar', length: 400, nullable: true },
+        { name: 'handoff_revision', type: 'int', length: 4, nullable: true },
+        { name: 'handoff_start', type: 'int', length: 4, nullable: true },
+        { name: 'superseded_revision', type: 'int', length: 4, nullable: true },
+      ]);
+      // Drafts written before the upgrade keep their words, revision and sent marker and claim nothing. Only this migration is applied here, so the
+      // rows are read as they are; the backend that reads them needs the run column of the next migration too.
+      expect(await row(typing)).toEqual({ text: 'typed before the upgrade', revision: 2, sentRevision: null, sentMessageId: null, handoff: null, superseded: null });
+      expect(await row(sent)).toEqual({ text: '', revision: 5, sentRevision: 4, sentMessageId: '41', handoff: null, superseded: null });
+
+      const down = await readDownMigration(wanted[2]!);
+      // Either marker is the evidence that a composite revision was already sent without its passage: the rollback refuses and changes nothing.
+      for (const marker of [`handoff_revision = 3, handoff_id = N'stop-1', handoff_start = 0, handoff_digest = REPLICATE('b', 64)`, 'superseded_revision = 2']) {
+        await connection.request().input('owner', sql.UniqueIdentifier, typing).query(`UPDATE dbo.conversation_drafts SET ${marker} WHERE owner_object_id = @owner`);
+        await expect(revertMigration(connection, migrations, down)).rejects.toThrow(/Draft handoff or superseded-revision markers exist/u);
+        expect(await columns()).toHaveLength(5);
+        expect((await row(typing))).toMatchObject({ handoff: marker.startsWith('handoff') ? 3 : null, superseded: marker.startsWith('handoff') ? null : 2 });
+        expect((await connection.request().query<{ name: string }>('SELECT name FROM dbo.schema_migrations ORDER BY name')).recordset.map(item => item.name)).toEqual(wanted);
+        await clear();
+      }
+      expect(await revertMigration(connection, migrations, down)).toBe(wanted[2]);
+      expect(await columns()).toEqual([]);
+      const kept = await connection.request().query<{ revision: number; sentRevision: number | null }>(
+        'SELECT revision, sent_revision AS sentRevision FROM dbo.conversation_drafts ORDER BY revision');
+      expect(kept.recordset).toEqual([{ revision: 2, sentRevision: null }, { revision: 5, sentRevision: 4 }]);
+      expect(await applyMigrations(connection, migrations)).toEqual([wanted[2]]);
+      expect(await row(typing)).toMatchObject({ revision: 2, handoff: null, superseded: null });
+    } finally {
+      await connection.close();
+      await administrator.request().batch(`ALTER DATABASE [${small}] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [${small}];`);
+    }
+  });
+
+  it('adds the nullable draft handoff run after the handoff columns, keeps older drafts readable and sendable, and stores only a JSON array', async () => {
+    const wanted = ['0112_conversation_drafts.sql', '0152_conversation_draft_sent.sql', '0156_conversation_draft_handoff.sql', '0157_conversation_draft_handoff_run.sql'];
+    const small = `jarvis_ci_${randomUUID().replaceAll('-', '')}`;
+    await administrator.request().batch(`CREATE DATABASE [${small}];`);
+    const connection = new sql.ConnectionPool({ ...configuration, database: small });
+    try {
+      await connection.connect();
+      const migrations = (await readMigrations()).filter(migration => wanted.includes(migration.name));
+      expect(migrations.map(migration => migration.name)).toEqual(wanted);
+      expect(await applyMigrations(connection, migrations.slice(0, 3))).toEqual(wanted.slice(0, 3));
+      // The drafts of a deployment that has the handoff columns and not yet the run: one Dan was typing, and one holding a stopped passage.
+      const label = randomUUID();
+      const [base, passage] = [`Oat milk ${label}`, `Stopped at the oat milk shelf ${label}`];
+      const composite = `${base}\n\n${passage}`;
+      const digest = draftHandoffDigest(passage);
+      const [typing, claimed] = [randomUUID(), randomUUID()];
+      await connection.request().input('owner', sql.UniqueIdentifier, typing)
+        .query(`INSERT dbo.conversation_drafts (owner_object_id, revision, draft_text) VALUES (@owner, 2, N'typed before the upgrade')`);
+      await connection.request().input('owner', sql.UniqueIdentifier, claimed).input('text', sql.NVarChar(sql.MAX), composite)
+        .input('id', sql.NVarChar(200), `stop-${label}`).input('start', sql.Int, base.length + 2).input('digest', sql.Char(64), digest)
+        .query(`INSERT dbo.conversation_drafts (owner_object_id, revision, draft_text, handoff_revision, handoff_id, handoff_start, handoff_digest)
+          VALUES (@owner, 4, @text, 4, @id, @start, @digest)`);
+      const runOf = async (who: string) => (await connection.request().input('owner', sql.UniqueIdentifier, who)
+        .query<{ run: string | null }>('SELECT handoff_run AS run FROM dbo.conversation_drafts WHERE owner_object_id = @owner')).recordset[0]?.run;
+      const setRun = (who: string, run: string | null) => connection.request().input('owner', sql.UniqueIdentifier, who).input('run', sql.NVarChar(sql.MAX), run)
+        .query('UPDATE dbo.conversation_drafts SET handoff_run = @run WHERE owner_object_id = @owner');
+      const column = async () => (await connection.request().query<{ type: string; length: number; nullable: boolean }>(
+        `SELECT TYPE_NAME(system_type_id) AS type, max_length AS length, is_nullable AS nullable FROM sys.columns
+        WHERE object_id = OBJECT_ID(N'dbo.conversation_drafts') AND name = N'handoff_run'`)).recordset;
+      const constraints = async () => (await connection.request().query<{ definition: string }>(
+        `SELECT definition FROM sys.check_constraints WHERE parent_object_id = OBJECT_ID(N'dbo.conversation_drafts') AND name = N'CK_conversation_drafts_handoff_run'`)).recordset;
+      const ledger = async () => (await connection.request().query<{ name: string }>('SELECT name FROM dbo.schema_migrations ORDER BY name')).recordset.map(item => item.name);
+      const consume = async (who: string, revision: number, messageId: string) => {
+        const transaction = new sql.Transaction(connection);
+        await transaction.begin(sql.ISOLATION_LEVEL.SERIALIZABLE);
+        try {
+          await consumeDraft(transaction, { owner: who, revision, remainder: (draft, sent) => draftHandoffPolicy.remainderAfterSend(draft, sent) }, messageId);
+          await transaction.commit();
+        } catch (error) { await transaction.rollback(); throw error; }
+      };
+      const row = async (who: string) => (await connection.request().input('owner', sql.UniqueIdentifier, who)
+        .query<{ text: string; revision: number; sentRevision: number | null; sentMessageId: string | null; superseded: number | null; handoff: number | null }>(
+          `SELECT draft_text AS text, revision, sent_revision AS sentRevision, CONVERT(varchar(20), sent_message_id) AS sentMessageId,
+            superseded_revision AS superseded, handoff_revision AS handoff FROM dbo.conversation_drafts WHERE owner_object_id = @owner`)).recordset[0];
+
+      expect(await applyMigrations(connection, migrations)).toEqual([wanted[3]]);
+      expect(await column()).toEqual([{ type: 'nvarchar', length: -1, nullable: true }]);
+      expect(await constraints()).toEqual([{ definition: expect.stringMatching(/isjson/iu) }]);
+      expect([await runOf(typing), await runOf(claimed)]).toEqual([null, null]);
+
+      // Nothing was rewritten: the backend reads both drafts as before, and a passage from before the upgrade is a run of one.
+      const store = createConversationStore(connection);
+      expect(await store.readDraft!(typing)).toEqual({ text: 'typed before the upgrade', revision: 2 });
+      expect(await store.readDraft!(claimed)).toEqual({ text: composite, revision: 4, handoff: { id: `stop-${label}`, digest, start: base.length + 2 } });
+      await consume(typing, 2, '42');
+      expect(await row(typing)).toEqual({ text: '', revision: 3, sentRevision: 2, sentMessageId: '42', superseded: null, handoff: null });
+      // The revision before the passage is sent late: the passage stays at a new revision and the composite is superseded, with no run column written.
+      await consume(claimed, 3, '43');
+      expect(await row(claimed)).toEqual({ text: passage, revision: 5, sentRevision: 3, sentMessageId: '43', superseded: 4, handoff: 4 });
+      expect(await runOf(claimed)).toBeNull();
+
+      // The column holds a JSON array or nothing: an object, a scalar, the word null, broken JSON and an empty string are all refused, and the row is unchanged.
+      const entry = `[{"revision":3,"start":0,"digest":"${'b'.repeat(64)}"}]`;
+      for (const accepted of [entry, '[]', null]) {
+        await setRun(typing, accepted);
+        expect(await runOf(typing)).toBe(accepted);
+      }
+      await setRun(typing, entry);
+      for (const refused of ['{"revision":3,"start":0}', '"text"', '7', 'null', '[{"revision":3', '']) {
+        await expect(setRun(typing, refused)).rejects.toThrow(/CK_conversation_drafts_handoff_run/u);
+        expect(await runOf(typing)).toBe(entry);
+      }
+
+      // The rollback refuses while any run exists, with its own error number, and changes nothing.
+      const down = await readDownMigration(wanted[3]!);
+      const refusal = async (name: string) => {
+        const error = await revertMigration(connection, migrations, await readDownMigration(name)).then(() => undefined, (failure: unknown) => failure as { number?: number; message?: string });
+        return { number: error?.number, message: error?.message };
+      };
+      expect(await refusal(wanted[3]!)).toEqual({ number: 51157, message: expect.stringMatching(/Draft handoff runs exist/u) });
+      expect(await column()).toHaveLength(1);
+      expect(await constraints()).toHaveLength(1);
+      expect(await runOf(typing)).toBe(entry);
+      expect(await ledger()).toEqual(wanted);
+      await setRun(typing, null);
+      // The markers of the migration below are not this migration's evidence: reversing the run column leaves them, and then that migration refuses.
+      expect(await revertMigration(connection, migrations, down)).toBe(wanted[3]);
+      expect(await column()).toEqual([]);
+      expect(await constraints()).toEqual([]);
+      expect(await ledger()).toEqual(wanted.slice(0, 3));
+      expect(await row(claimed)).toMatchObject({ revision: 5, superseded: 4, handoff: 4 });
+      expect(await refusal(wanted[2]!)).toEqual({ number: 51156, message: expect.stringMatching(/Draft handoff or superseded-revision markers exist/u) });
+      expect(await applyMigrations(connection, migrations)).toEqual([wanted[3]]);
+      expect(await row(claimed)).toMatchObject({ revision: 5, superseded: 4, handoff: 4 });
+      expect(await runOf(claimed)).toBeNull();
+    } finally {
+      await connection.close();
+      await administrator.request().batch(`ALTER DATABASE [${small}] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [${small}];`);
+    }
+  });
+
+  it('adds the nullable undispatched marker right after the typed Voice press kind, keeps saved receipts unmarked and still accepts writes that do not know it', async () => {
+    const [receipt, voicePress, marker] = ['0153_conversation_submissions.sql', '0154_conversation_voice_press.sql', '0155_conversation_voice_press_undispatched.sql'];
+    const names = (await readMigrations()).map(migration => migration.name);
+    expect(names.indexOf(marker)).toBe(names.indexOf(voicePress) + 1);
+    const small = `jarvis_ci_${randomUUID().replaceAll('-', '')}`;
+    await administrator.request().batch(`CREATE DATABASE [${small}];`);
+    const connection = new sql.ConnectionPool({ ...configuration, database: small });
+    try {
+      await connection.connect();
+      const migrations = (await readMigrations()).filter(migration => [receipt, voicePress, marker].includes(migration.name));
+      const insert = () => connection.request().input('owner', sql.UniqueIdentifier, owner).input('id', sql.UniqueIdentifier, randomUUID())
+        .query(`INSERT dbo.conversation_submissions (owner_object_id, submission_id, payload_hash, kind, session_id, message_id, turn_message_id)
+          VALUES (@owner, @id, REPLICATE('a', 64), N'voice', 1, 2, 2)`);
+      const markers = async () => (await connection.request().query<{ at: Date | null }>('SELECT undispatched_at AS at FROM dbo.conversation_submissions')).recordset.map(row => row.at);
+
+      expect(await applyMigrations(connection, migrations.slice(0, 2))).toEqual([receipt, voicePress]);
+      await insert();
+      expect(await applyMigrations(connection, migrations)).toEqual([marker]);
+      const column = (await connection.request().query<{ nullable: boolean; type: string; scale: number }>(
+        `SELECT is_nullable AS nullable, TYPE_NAME(system_type_id) AS type, scale FROM sys.columns
+        WHERE object_id = OBJECT_ID(N'dbo.conversation_submissions') AND name = N'undispatched_at'`)).recordset;
+      expect(column).toEqual([{ nullable: true, type: 'datetime2', scale: 3 }]);
+      // A press saved before the column existed, and one written by a server that does not name it, read as unknown.
+      await insert();
+      expect(await markers()).toEqual([null, null]);
+    } finally {
+      await connection.close();
+      await administrator.request().batch(`ALTER DATABASE [${small}] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [${small}];`);
+    }
+  });
+
   it('adds the receipt table right after the sent-revision guard, keeps its keys and rolls back to nothing', async () => {
     const [guard, receipt] = ['0152_conversation_draft_sent.sql', '0153_conversation_submissions.sql'];
     const names = (await readMigrations()).map(migration => migration.name);
@@ -1760,11 +2637,14 @@ describe('one Send, Steer or typed Voice press, named by its client ID, on SQL S
   });
 
   it('rolls the Chat migrations back newest first: each refuses while its evidence exists and an unused schema reverses cleanly', async () => {
-    const order = ['0112_conversation_drafts.sql', '0152_conversation_draft_sent.sql', '0153_conversation_submissions.sql', '0154_conversation_voice_press.sql'];
+    const order = ['0112_conversation_drafts.sql', '0152_conversation_draft_sent.sql', '0153_conversation_submissions.sql', '0154_conversation_voice_press.sql', '0155_conversation_voice_press_undispatched.sql', '0156_conversation_draft_handoff.sql', '0157_conversation_draft_handoff_run.sql'];
     const migrations = (await readMigrations()).filter(migration => order.includes(migration.name));
     expect(migrations.map(migration => migration.name)).toEqual(order);
     // Newest first: what each down script protects, how to see it, and how an operator clears it after retaining a copy.
     const guards = [
+      { name: order[6]!, refusal: /Draft handoff runs exist/u, evidence: `SELECT CONCAT(handoff_revision, ':', JSON_VALUE(handoff_run, '$[0].revision')) AS item FROM dbo.conversation_drafts WHERE handoff_run IS NOT NULL`, expected: ['3:3'], clear: 'UPDATE dbo.conversation_drafts SET handoff_run = NULL' },
+      { name: order[5]!, refusal: /Draft handoff or superseded-revision markers exist/u, evidence: `SELECT CONCAT(handoff_revision, ':', handoff_id, ':', superseded_revision) AS item FROM dbo.conversation_drafts WHERE handoff_revision IS NOT NULL OR superseded_revision IS NOT NULL`, expected: ['3:stop-1:4'], clear: 'UPDATE dbo.conversation_drafts SET handoff_revision = NULL, handoff_id = NULL, handoff_start = NULL, handoff_digest = NULL, superseded_revision = NULL' },
+      { name: order[4]!, refusal: /Undispatched Voice press markers exist/u, evidence: 'SELECT kind AS item FROM dbo.conversation_submissions WHERE undispatched_at IS NOT NULL', expected: ['voice'], clear: 'UPDATE dbo.conversation_submissions SET undispatched_at = NULL' },
       { name: order[3]!, refusal: /Typed Voice press receipts exist/u, evidence: `SELECT kind AS item FROM dbo.conversation_submissions WHERE kind = 'voice'`, expected: ['voice'], clear: `DELETE dbo.conversation_submissions WHERE kind = 'voice'` },
       { name: order[2]!, refusal: /Chat submission receipts exist/u, evidence: 'SELECT kind AS item FROM dbo.conversation_submissions', expected: ['turn'], clear: 'DELETE dbo.conversation_submissions' },
       { name: order[1]!, refusal: /Sent draft markers exist/u, evidence: `SELECT CONCAT(sent_revision, ':', sent_message_id) AS item FROM dbo.conversation_drafts WHERE sent_message_id IS NOT NULL`, expected: ['4:41'], clear: 'UPDATE dbo.conversation_drafts SET sent_revision = NULL, sent_message_id = NULL' },
@@ -1784,8 +2664,9 @@ describe('one Send, Steer or typed Voice press, named by its client ID, on SQL S
     const ledger = async (connection: sql.ConnectionPool) => (await connection.request().query<{ name: string }>('SELECT name FROM dbo.schema_migrations ORDER BY name')).recordset.map(row => row.name);
     const items = async (connection: sql.ConnectionPool, query: string) => (await connection.request().query<{ item: string }>(query)).recordset.map(row => row.item);
     const revert = async (connection: sql.ConnectionPool, name: string) => revertMigration(connection, migrations, await readDownMigration(name));
-    const objects = async (connection: sql.ConnectionPool) => (await connection.request().query<{ receipts: number | null; sentRevision: number | null }>(
-      `SELECT OBJECT_ID(N'dbo.conversation_submissions', N'U') AS receipts, COL_LENGTH(N'dbo.conversation_drafts', N'sent_revision') AS sentRevision`)).recordset[0];
+    const objects = async (connection: sql.ConnectionPool) => (await connection.request().query<{ receipts: number | null; sentRevision: number | null; handoff: number | null; handoffRun: number | null }>(
+      `SELECT OBJECT_ID(N'dbo.conversation_submissions', N'U') AS receipts, COL_LENGTH(N'dbo.conversation_drafts', N'sent_revision') AS sentRevision,
+        COL_LENGTH(N'dbo.conversation_drafts', N'handoff_revision') AS handoff, COL_LENGTH(N'dbo.conversation_drafts', N'handoff_run') AS handoffRun`)).recordset[0];
 
     await inDatabase(async connection => {
       expect(await applyMigrations(connection, migrations)).toEqual(order);
@@ -1794,8 +2675,11 @@ describe('one Send, Steer or typed Voice press, named by its client ID, on SQL S
           VALUES (@owner, @id, REPLICATE('a', 64), @kind, 1, 2, 2)`);
       await insertReceipt('turn');
       await insertReceipt('voice');
+      await connection.request().query(`UPDATE dbo.conversation_submissions SET undispatched_at = SYSUTCDATETIME() WHERE kind = N'voice'`);
       await connection.request().query(`INSERT dbo.conversation_drafts (owner_object_id, revision, draft_text, sent_revision, sent_message_id)
         VALUES (NEWID(), 5, N'', 4, 41), (NEWID(), 2, N'still typing', NULL, NULL)`);
+      await connection.request().query(`UPDATE dbo.conversation_drafts SET handoff_revision = 3, handoff_id = N'stop-1', handoff_start = 0,
+        handoff_digest = REPLICATE('b', 64), superseded_revision = 4, handoff_run = N'[{"revision":3,"start":0,"digest":"' + REPLICATE('b', 64) + N'"}]' WHERE sent_message_id = 41`);
 
       // Only the newest migration can be reverted, so the older guards are never reached around it.
       await expect(revert(connection, order[2]!)).rejects.toThrow(/Only the latest applied database migration can be reverted/u);
@@ -1812,7 +2696,7 @@ describe('one Send, Steer or typed Voice press, named by its client ID, on SQL S
         expect(await revert(connection, guard.name)).toBe(guard.name);
       }
       expect(await ledger(connection)).toEqual([order[0]]);
-      expect(await objects(connection)).toEqual({ receipts: null, sentRevision: null });
+      expect(await objects(connection)).toEqual({ receipts: null, sentRevision: null, handoff: null, handoffRun: null });
       expect(await items(connection, `SELECT draft_text AS item FROM dbo.conversation_drafts WHERE draft_text <> N'' ORDER BY draft_text`)).toEqual(['still typing']);
       expect(await applyMigrations(connection, migrations)).toEqual(order.slice(1));
     });
@@ -1822,9 +2706,9 @@ describe('one Send, Steer or typed Voice press, named by its client ID, on SQL S
       expect(await applyMigrations(connection, migrations)).toEqual(order);
       for (const guard of guards) expect(await revert(connection, guard.name)).toBe(guard.name);
       expect(await ledger(connection)).toEqual([order[0]]);
-      expect(await objects(connection)).toEqual({ receipts: null, sentRevision: null });
+      expect(await objects(connection)).toEqual({ receipts: null, sentRevision: null, handoff: null, handoffRun: null });
       expect(await applyMigrations(connection, migrations)).toEqual(order.slice(1));
-      expect(await objects(connection)).toEqual({ receipts: expect.any(Number), sentRevision: 4 });
+      expect(await objects(connection)).toEqual({ receipts: expect.any(Number), sentRevision: 4, handoff: 4, handoffRun: -1 });
     });
   });
 });

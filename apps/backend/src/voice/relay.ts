@@ -1,5 +1,5 @@
-import { briefingTurn, type BriefingTurn } from '../home/briefing.js';
-import { homeBriefingRefSchema, type HomeBriefingRef, mailSelectionSchema, voiceInputTextMaxChars } from '@jarvis/contracts';
+import { briefingTurn } from '../home/briefing.js';
+import { homeBriefingRefSchema, type HomeBriefingRef, type HomeBriefingVoiceStatus, mailSelectionSchema, voiceInputTextMaxChars } from '@jarvis/contracts';
 import type { MailSnapshot } from '../google/mail-selection.js';
 import { WindowsVoiceVision } from './windows-vision.js';
 import {
@@ -7,12 +7,20 @@ import {
   WINDOWS_VOICE_CONTROL_TIMING_VERSION,
 } from './windows-control-timing.js';
 import { IphoneVoiceVision, type VoiceFrameCaptioner } from './iphone-vision.js';
-import { isWindowsClientId, withVoiceTab, type WindowsTurnOrigin } from '../core/windows-origin.js';
+import {
+  isWindowsClientId,
+  isWindowsOriginInput,
+  withVoiceTab,
+  type WindowsOriginInput,
+  type WindowsTurnOrigin,
+} from '../core/windows-origin.js';
+import type { RequestView, StopMotion } from '../core/work-context.js';
 import { createHash, randomUUID } from 'node:crypto';
 import type { FastifyBaseLogger } from 'fastify';
 import WebSocket, { type RawData } from 'ws';
 import type { BackendModule } from '../modules.js';
 import type { ConversationMessage } from '../core/conversation-store.js';
+import { markVoicePressUndispatched, saveTypedAnswer, saveVoicePress, voicePressContext, type VoicePressSave } from '../core/voice-press.js';
 import type { VisionWatchService } from '../vision/watch.js';
 import { createVoiceDiagnostics, VOICE_STARTUP_CLOSE_CODE } from './diagnostics.js';
 import { createVoiceCredentialCache } from './credential-cache.js';
@@ -29,12 +37,10 @@ import {
 import { isVoiceSettingsScope, uiNavigationCancelReasons, type UiNavigationCancelReason } from '@jarvis/contracts';
 import { createPiVoiceTurns, type PiVoiceAgent } from './pi-voice.js';
 import type { OwnerGreetingContinuity, SpokenGreetingBrief } from '../pi/greeting-continuity.js';
-import { executeUiNavigationToolRequest } from '../ui-navigation/tool.js';
-import {
-  rememberFastPathAnswer,
-  startWindowsVoiceFastPath,
-  takeFastPathAnswer,
-} from '../core/reflex.js';
+import { isVoiceServerToolName, refuseVoiceToolCall, voiceToolIdentity, voiceToolIdentityMatches } from './tool-contract.js';
+import { scrollMotionAtCue } from '../core/reflex.js';
+import { createVoiceCorrections } from './correction.js';
+import { createVoiceToolExecutor } from './tool-execution.js';
 import {
   buildRealtimeSessionMutableUpdate,
   buildRealtimeSessionUpdate,
@@ -100,7 +106,7 @@ type ActivityReason =
   | 'response_started' | 'response_completed' | 'pi_started' | 'pi_finished'
   | 'tool_started' | 'tool_settled' | 'announcement_sent' | 'output_audio'
   | 'microphone_active' | 'speech_started' | 'speech_stopped' | 'typed_input'
-  | 'session_ended' | 'session_failed' | 'session_reconnecting';
+  | 'session_ended' | 'session_failed' | 'session_reconnecting' | 'work_stopped';
 
 interface InputGroup {
   readonly id: string;
@@ -109,6 +115,13 @@ interface InputGroup {
   readonly carPlay: boolean;
   readonly windowsOrigin?: WindowsTurnOrigin;
   readonly mail?: MailSnapshot;
+  /** The owner's work context as it stood when this spoken turn began, bound to its message at first persistence and never retaken. */
+  readonly requestView?: RequestView;
+  /**
+   * The scroll on this turn's shared tab when its speech began (`scrollMotionAtCue`): a motion, `null` when the tab was known idle,
+   * left out when unknown. Set once where the group is made and never refreshed, so a duplicate speech callback keeps the first cue.
+   */
+  expectedMotion?: StopMotion | null;
   readonly briefing?: { ref: HomeBriefingRef; origin: unknown; bound: Promise<boolean> };
   text: string;
   lastDeltaAt: number;
@@ -132,6 +145,8 @@ interface InputGroup {
   persisted?: ConversationMessage;
   persistence?: Promise<ConversationMessage>;
   answered?: boolean;
+  /** A typed press's one stored answer has been written or found: any later reply of this press is its own message. */
+  answerSaved?: boolean;
   /** Waiting for the response.create that answers this group: a provider-started response must not take it. */
   claimed?: boolean;
   nextEventSequence: number;
@@ -143,6 +158,8 @@ interface ResponseBinding {
   readonly epoch: number;
   readonly kind: 'owner_turn' | 'tool_resume' | 'announcement';
   cancelled: boolean;
+  /** A resume only: results that were already in the conversation when it was created, and so were in front of the model. */
+  covers?: readonly ActiveToolBatch[];
 }
 
 interface PendingToolCallSlot {
@@ -155,9 +172,13 @@ interface PendingToolCallSlot {
 interface ActiveToolBatch {
   readonly responseId: string;
   readonly owner: InputGroup;
+  /** The barge-in epoch of the response that made the calls; older than the current one once Dan has cut the audio since. */
   readonly epoch: number;
+  /** Ends the batch: a stop that names its lookup, a superseding control, revocation or the session. Cutting the audio never aborts a lookup or draft. */
   readonly controller: AbortController;
   readonly slots: PendingToolCallSlot[];
+  /** When its outputs were all in the conversation, on the clock of resume creates (see `resultClock`). */
+  outputsAt?: number;
 }
 
 interface VoiceHistoryEntry {
@@ -183,6 +204,10 @@ interface OutputGroup {
   requestedText: string;
   /** The text the store holds for this group. */
   storedText?: string;
+  /** The press already had its answer: that stored message stands, and this reply never overwrites it. */
+  adopted?: boolean;
+  /** The provider ended this reply with `response.done` completed and no tool call: the only proof it is a finished answer. */
+  finalReply?: boolean;
   /** The tail of this group's write chain: writes of one group run in request order and always store the latest text. */
   persisting?: Promise<void>;
   lastPersistedAt: number;
@@ -225,6 +250,52 @@ export interface VoiceRelayOptions {
    * `/openai/v1/realtime` endpoint; any other upstream leaves it off and learns the echo from its first response.
    */
   readonly metadataEchoVerified?: boolean;
+  /**
+   * Lets a host that owns the call's controls (the Windows app, the iPhone, Live) cut the audio or stop one piece of independent
+   * work. Told when a call's session exists and given the way back in; it must unregister when the call ends. Unset, nothing
+   * outside the relay can stop a lookup, and only the session ending or its own authorization ending does.
+   */
+  readonly workControl?: VoiceWorkControlHost;
+  /**
+   * Lets a typed Send name the running lookup it corrects (`joins`) and advertises that on `control.ready`. Default false, and no
+   * production host sets it: the running turn can take a correction only at a follow-up request, which a managed Voice tool call
+   * has none of, so every correction would end `too_late`. A client must never be told to offer it until a turn that consumes
+   * one is verified.
+   */
+  readonly typedCorrections?: boolean;
+}
+
+/**
+ * One piece of independent work, named by the identifiers the relay and the client already share (the execution boundary's
+ * `VoiceToolIdentity`). Every field that is supplied must name the same lookup: a call that belongs to another response, or a
+ * delegation that is not the call's own, matches nothing, and a target with no field at all matches nothing.
+ */
+export interface VoiceWorkTarget {
+  /** The Realtime function call; for a lookup or draft this is also its delegation ID. Names exactly one lookup. */
+  readonly callId?: string;
+  /** The response that made the call. On its own it names every lookup that response made. */
+  readonly responseId?: string;
+  readonly delegationId?: string;
+}
+
+export interface VoiceWorkControl {
+  /** Lookups and drafts Jarvis is still working on, or has answered and not yet spoken, with the identifiers a stop can name. */
+  readonly activeWork: () => readonly VoiceWorkTarget[];
+  /**
+   * Stops the lookups and drafts the target names, or all of them, and returns how many it stopped (work that has already
+   * answered and waits to be spoken counts). Each stopped call gets its one tool output with the effect reported as uncertain
+   * once a dispatch may have happened, and what a lookup already wrote stays as it was written. Anything else keeps running. A
+   * Windows control, a scroll or the audio is never stopped here: Dan's own stop of a motion and cutting the sound are separate.
+   */
+  readonly stopWork: (target: VoiceWorkTarget | 'all') => number;
+}
+
+export interface VoiceWorkControlHost {
+  /**
+   * `owner` is the authenticated owner of the call, as the relay resolved it: a host verifies that the caller of a stop is that
+   * owner and addresses the call by its session ID, never by an identifier the client alone supplies.
+   */
+  readonly register: (sessionId: string, control: VoiceWorkControl, owner: { readonly ownerId: string }) => () => void;
 }
 
 /** Time source for waits and timers in the voice relay. Tests supply one they advance by hand. */
@@ -269,6 +340,8 @@ interface CreateFlight {
   onAbandon?: () => void;
   /** The provider started a response of its own while this create was unanswered: the cause of a refusal. */
   providerResponseSeen?: boolean;
+  /** A resume only: the results already in the conversation when it was sent, on the clock of `scheduleSingleToolResume`. */
+  resultsInView?: number;
 }
 
 type SendResponseCreate = (flight: CreateFlight) => boolean;
@@ -365,6 +438,8 @@ function registerVoiceRoute(
   windowsControlTimingEnabled = false,
   transcriptionModel?: string,
   metadataEchoVerified = false,
+  workControl?: VoiceRelayOptions['workControl'],
+  typedCorrections = false,
 ): void {
   app.get('/voice', { websocket: true }, (browser, request) => {
     const controller = new AbortController();
@@ -461,6 +536,8 @@ function registerVoiceRoute(
     let sessionId: string | undefined;
     let carPlay = false;
     let windowsOrigin: WindowsTurnOrigin | undefined;
+    // The origin exactly as the client named it (it carries the app session the resolved origin drops), for the press's one context.
+    let windowsOriginInput: WindowsOriginInput | undefined;
     let mail: MailSnapshot | undefined;
     let mailSession: string | undefined;
     function updateMail(value: unknown, origin: unknown, same: boolean) {
@@ -495,7 +572,14 @@ function registerVoiceRoute(
     let microphoneMuted = true;
     let piBusy = false;
     let bargeInEpoch = 0;
-    let activeToolBatch: ActiveToolBatch | undefined;
+    // Independent lookups and drafts keep running while Dan cuts the audio; only a stop that names them, an authorization that
+    // ends or the session ends them. How many run at once is not limited here.
+    const activeToolBatches = new Set<ActiveToolBatch>();
+    // Batches whose tool output went to the provider but whose spoken answer has not been requested yet. Cutting the audio
+    // leaves them here, so a result Dan talked over is spoken at the next quiet moment and never lost.
+    let owedResumes: ActiveToolBatch[] = [];
+    // Counts the batches whose outputs reached the conversation, so a resume knows which results it had in front of it.
+    let resultClock = 0;
     const runningTools = new Set<string>();
     let finalization: Promise<void> | undefined;
     let latestProactiveContext: string | undefined;
@@ -570,10 +654,6 @@ function registerVoiceRoute(
     const toolTasks = new Set<Promise<void>>();
     const seenProviderEventIds = new Set<string>();
     const handledToolCalls = new Set<string>();
-    // One spoken utterance runs PI at most once, even when a resumed response brings a new call ID.
-    const piStartedGroupIds = new Set<string>();
-    // Same for Windows control: one spoken utterance reaches the Windows app at most once, keyed by the stable utterance group.
-    const windowsStartedGroups = new Map<string, { state: 'in_flight' | 'settled'; uncertain: boolean; status?: string }>();
     const settledToolCallIds = new Set<string>();
     let persistedOutputGroups = 0;
     let persistenceFailed = false;
@@ -585,6 +665,7 @@ function registerVoiceRoute(
       allowWallClockFallback,
     });
     let unregisterVisionVoice: (() => void) | undefined;
+    let unregisterWorkControl: (() => void) | undefined;
     let activityFinished = false;
     let lastActivityPublishAt: number | undefined;
     let activityState: 'listening' | 'thinking' | 'speaking' | 'interrupted' | 'reconnecting' | null = null;
@@ -671,7 +752,7 @@ function registerVoiceRoute(
         ...(lastActivityPublishAt === undefined ? {} : { sinceLastMs: Math.round(publishedAt - lastActivityPublishAt) }),
         outputActive: activeOutput !== undefined,
         piBusy,
-        toolBusy: activeToolBatch !== undefined,
+        toolBusy: activeToolBatches.size > 0,
         language,
       }, 'voice.activity_published');
       lastActivityPublishAt = publishedAt;
@@ -684,7 +765,7 @@ function registerVoiceRoute(
     const refreshActivity = (reason: ActivityReason) => {
       if (!providerReady || !termination.isActive || controller.signal.aborted) return;
       if (activeOutput?.hasAudio) publishActivity('speaking', reason);
-      else if (activeOutput || piBusy || activeToolBatch !== undefined) publishActivity('thinking', reason);
+      else if (activeOutput || piBusy || activeToolBatches.size > 0) publishActivity('thinking', reason);
       else if (microphoneActive || activityState !== null) publishActivity('listening', reason);
     };
 
@@ -698,9 +779,14 @@ function registerVoiceRoute(
       browser.send(serialized, (error) => callback?.(error));
     };
 
+    // A frame to the client, never a tool result: its `status` is the wire contract's own word for the Home briefing step.
+    const sendBriefingStatus = (status: HomeBriefingVoiceStatus['status']) => {
+      sendClient({ type: 'jarvis.voice.home_briefing', status });
+    };
+
     const rejectBriefing = (status: 'stale' | 'unavailable') => {
       if (!termination.isActive) return;
-      sendClient({ type: 'jarvis.voice.home_briefing', status });
+      sendBriefingStatus(status);
       closeSession(1008, 'Home briefing unavailable', false);
     };
 
@@ -1046,9 +1132,11 @@ function registerVoiceRoute(
     const flushNextResponseCreate = (): void => {
       while (!activeResponseId && !createInFlight && !controller.signal.aborted && termination.isActive && providerReady) {
         const next = pendingResponseCreates.shift();
-        if (!next) return;
+        if (!next) break;
         dispatchResponseCreate(next);
       }
+      // The queue is empty and the provider is idle: a result parked behind Dan's newer turn may be spoken now if he is quiet.
+      if (owedResumes.some(batch => batch.epoch !== bargeInEpoch)) requestToolResume();
     };
 
     const serializePersistence = <T>(operation: () => Promise<T>): Promise<T> => {
@@ -1087,9 +1175,10 @@ function registerVoiceRoute(
       pendingAnnouncementTimer = undefined;
     };
 
-    const finishOutputGroup = (group: OutputGroup, terminal: 'completed' | 'cancelled' = 'completed') => {
+    const finishOutputGroup = (group: OutputGroup, terminal: 'completed' | 'cancelled' = 'completed', finalReply = false) => {
       if (group.completed) return;
       group.completed = true;
+      if (terminal === 'completed' && finalReply) group.finalReply = true;
       if (group.providerResponseId) {
         if (completedOutputResponseIds.size >= MAX_PROVIDER_EVENT_IDS) {
           const oldest = completedOutputResponseIds.values().next().value;
@@ -1134,6 +1223,8 @@ function registerVoiceRoute(
 
     // Every output write in flight, so session end stores them before it closes the session.
     const pendingOutputWrites = new Set<Promise<void>>();
+    // Every typed press save in flight, with the never-dispatched record it may owe, so session end waits for both.
+    const pendingPressWrites = new Set<Promise<void>>();
 
     const persistOutput = (group: OutputGroup): Promise<void> => {
       if (!group.text.trim() || group.requestedText === group.text) return group.persisting ?? Promise.resolve();
@@ -1143,7 +1234,7 @@ function registerVoiceRoute(
         .then(() => serializePersistence(async () => {
           // Read at write time: a write queued behind an older one stores the newest text and never reverts it.
           const text = group.text;
-          if (group.storedText === text) return;
+          if (group.storedText === text || group.adopted) return;
           if (!sessionId) throw new Error('Voice session was not created');
           if (group.messageId && store.updateMessage) {
             const updated = await store.updateMessage({
@@ -1157,7 +1248,27 @@ function registerVoiceRoute(
             if (persistedOutputGroups >= MAX_TRANSCRIPTS_PER_SESSION) {
               throw new Error('Voice transcript limit reached');
             }
-            const message = await store.addMessage({
+            const press = group.answers;
+            // A typed press has one stored answer, derived from its stored message: a second write for it, from a retry or another
+            // adapter, finds that answer instead of adding one. Only a reply the provider ended as completed with no tool call can be
+            // it: a spoken preamble before a lookup, a partial one, a cancelled or disconnected one and a wall-clock close are earlier
+            // output and are stored as their own messages. Any later reply of the same press (a spoken lookup result) is its own
+            // message. A store that cannot derive it (no such method) keeps the relay's own write.
+            const pressAnswer = group.finalReply && press?.typed && press.persisted && !press.answerSaved && group.announcementSource === null
+              ? await saveTypedAnswer(store, {
+                owner: ownerObjectId,
+                sessionId,
+                requestMessageId: press.persisted.id,
+                text,
+                model: GPT_REALTIME_DEPLOYMENT,
+                language,
+              })
+              : undefined;
+            if (pressAnswer?.status === 'unavailable' && pressAnswer.reason !== 'no_store') {
+              throw new Error('Voice answer was refused for this press');
+            }
+            const stored = pressAnswer && pressAnswer.status !== 'unavailable' ? pressAnswer : undefined;
+            const message = stored?.message ?? await store.addMessage({
               sessionId,
               role: 'jarvis',
               text,
@@ -1165,6 +1276,13 @@ function registerVoiceRoute(
               sourceItemId: group.id,
             });
             if (!message) throw new Error('Voice transcript was not stored');
+            if (stored && press) press.answerSaved = true;
+            if (stored?.status === 'existing') {
+              group.adopted = true;
+              group.messageId = message.id;
+              group.storedText = message.text;
+              return;
+            }
             persistedOutputGroups += 1;
             group.messageId = message.id;
           }
@@ -1286,7 +1404,7 @@ function registerVoiceRoute(
         language,
         carPlay: () => carPlay,
         signal: controller.signal,
-        canSpeak: () => providerReady && !piBusy && activeToolBatch === undefined &&
+        canSpeak: () => providerReady && !piBusy && activeToolBatches.size === 0 &&
           !activeOutput && !activeResponseId && pendingAnnouncementSource === null &&
           !(statusAnnouncer?.hasPending() ?? false) && !currentInput && !latestInput && termination.isActive &&
           !unansweredInputQueue.some(group => group.typed),
@@ -1346,11 +1464,14 @@ function registerVoiceRoute(
       },
     });
 
+    const corrections = createVoiceCorrections({ app, ownerId: ownerObjectId, ownerSessionId, voiceScope, piTurns });
+
     const requestGracefulEnd = (reason: string, notifyClient = true) => {
       if (!termination.isActive) return;
       for (const grant of windowsGrants) revokeWindowsGrant(grant);
-      activeToolBatch?.controller.abort();
-      activeToolBatch = undefined;
+      for (const batch of activeToolBatches) batch.controller.abort();
+      activeToolBatches.clear();
+      owedResumes = [];
       piTurns.cancel();
       clearPendingAnnouncementWait();
       startupGreeting.cancelPendingSend();
@@ -1421,7 +1542,7 @@ function registerVoiceRoute(
     const hasInFlightAssistantWork = (): boolean =>
       activeOutput !== undefined ||
       activeResponseId !== undefined ||
-      activeToolBatch !== undefined ||
+      activeToolBatches.size > 0 ||
       piBusy ||
       pendingAnnouncementSource !== null ||
       createInFlight !== undefined ||
@@ -1448,9 +1569,11 @@ function registerVoiceRoute(
     // turn is still owed its reply. A client that says its own capture is paused right now (Maps speech, a system
     // interruption; not a mute) is streaming no more speech, so open speech does not hold that one Send. The claim is
     // read per frame and kept nowhere, so it cannot go stale or outlive a reconnect.
+    // A typed press being saved is a turn already owed its reply, before its group exists: nothing else waits behind it as idle.
+    let typedPressSaving = false;
     const ownerInputBusyReason = (captureSuspended = false): 'mic_input' | 'unanswered_turn' | undefined =>
       !captureSuspended && speechIsLive() ? 'mic_input' :
-      unansweredInputQueue.some(group =>
+      typedPressSaving || unansweredInputQueue.some(group =>
         !group.boundToResponse && (group.typed === true || spokenTurnRelease(group) === undefined)) ? 'unanswered_turn' :
       undefined;
 
@@ -1464,11 +1587,19 @@ function registerVoiceRoute(
       if (handledToolCalls.size >= MAX_TRANSCRIPTS_PER_SESSION) {
         closeSession(1008, 'Too many voice turns');
       }
+      // The view is taken here, where the spoken turn begins and before it awaits anything (transcription, the persistence queue,
+      // its own save), so a stop that lands while it is being saved is never taken for one it had in view. The scroll on the shared tab
+      // is read at the same moment and kept for this turn alone: a stop Dan asks for answers to that scroll, never to a newer one.
+      // Left out when unknown; a duplicate speech_started never replaces it.
+      const requestView = app.workContext?.acceptRequest(ownerObjectId);
+      const expectedMotion = windowsOrigin ? scrollMotionAtCue(request, windowsOrigin) : undefined;
       const group: InputGroup = {
         carPlay,
         createdEpoch: bargeInEpoch,
         ...(windowsOrigin ? { windowsOrigin } : {}),
         ...(mail ? {mail} : {}),
+        ...(requestView ? { requestView } : {}),
+        ...(expectedMotion !== undefined ? { expectedMotion } : {}),
         ...(pendingBriefing ? { briefing: pendingBriefing } : {}),
         ...(providerItemId ? { providerItemId } : {}),
         id: `input_${randomUUID().replaceAll('-', '')}`,
@@ -1531,6 +1662,10 @@ function registerVoiceRoute(
           sourceItemId: group.id,
         }));
         if (!message) throw new Error('Voice owner message was not stored');
+        // The view taken when this turn began is bound to this message at its first storage, before any tool call can resolve a stop
+        // for it. The group's memoised persistence means a retry never binds again, a later message never reuses it, and a turn with
+        // no view stays unknown.
+        if (group.requestView) app.workContext?.noteRequest(ownerObjectId, message.id, group.requestView);
         group.persisted = message;
         app.nowEventHub.publish({ type: 'refresh' });
         return message;
@@ -1919,8 +2054,37 @@ function registerVoiceRoute(
       return true;
     };
 
-    // Owner input (speech or typed text) cancels the assistant's response, announcements and tool work.
-    const interruptActiveWork = (reason: 'speech_started' | 'typed_input'): void => {
+    // A lookup or draft that has already started outlives the audio, whatever else its response called: a Windows control or
+    // navigation is refused next to a lookup and never dispatched with it, so a dispatched lookup is the only thing the batch
+    // can still be doing. A control that acts on the screen is tied to what Dan was looking at when he spoke, and a request
+    // still waiting for its transcript was never confirmed, so both stop when he talks over Jarvis.
+    const survivesPlaybackInterrupt = (batch: ActiveToolBatch): boolean =>
+      batch.slots.some(slot => slot.dispatched && slot.entry.name === VOICE_TOOL_ASK_JARVIS);
+
+    // Work Dan can interrupt by speaking or typing: what is playing, queued or being created, and any control batch. A lookup or
+    // draft is not part of it.
+    const hasAudioWorkAhead = (): boolean =>
+      activeOutput !== undefined ||
+      activeResponseId !== undefined ||
+      pendingAnnouncementSource !== null ||
+      createInFlight !== undefined ||
+      pendingResponseCreates.length > 0 ||
+      pendingToolResumeOwner !== undefined ||
+      [...activeToolBatches].some(batch => !survivesPlaybackInterrupt(batch));
+
+    // A resume send keeps the batches it is speaking for, so a create that Dan cut before its response existed gives them back.
+    const resumeSends = new WeakMap<SendResponseCreate, { taken: ActiveToolBatch[] | undefined }>();
+    const restoreResume = (send: SendResponseCreate): void => {
+      const state = resumeSends.get(send);
+      if (!state?.taken) return;
+      const taken = state.taken.filter(batch => !batch.controller.signal.aborted);
+      state.taken = undefined;
+      owedResumes = [...taken, ...owedResumes.filter(batch => !taken.includes(batch))];
+    };
+
+    // Dan speaking or typing over Jarvis cuts the audio: what is playing, queued or being created. It does not end a lookup or
+    // draft, which keeps running; its result is spoken once the conversation is quiet again (see requestToolResume).
+    const interruptPlayback = (reason: 'speech_started' | 'typed_input'): void => {
       for (const binding of responseBindings.values()) {
         binding.cancelled = true;
       }
@@ -1936,19 +2100,18 @@ function registerVoiceRoute(
       pendingAnnouncementSource = null;
       pendingResponseCreates.length = 0;
       // A create already on the wire cannot be recalled: its response is cancelled the moment it is created.
-      if (createInFlight) createInFlight.stale = true;
+      if (createInFlight) {
+        createInFlight.stale = true;
+        restoreResume(createInFlight.send);
+      }
       pendingToolResponseCallId = null;
       pendingToolResumeOwner = undefined;
       pendingToolResumeEpoch = undefined;
-      const interruptedTool = activeToolBatch !== undefined || piBusy;
-      if (activeToolBatch) {
-        const batch = activeToolBatch;
-        activeToolBatch = undefined;
-        windowsControlTiming.supersedeActive();
-        piTurns.cancel();
-        settleSupersededToolBatch(batch);
-      } else if (piBusy) {
-        piTurns.cancel();
+      let stoppedControl = false;
+      for (const batch of [...activeToolBatches]) {
+        if (survivesPlaybackInterrupt(batch)) continue;
+        stoppedControl = true;
+        stopBatch(batch);
       }
       const queuedPlayback = playbackSpans.filter(span => span.until + PLAYBACK_TAIL_GRACE_MS > clock.now());
       playbackSpans.length = 0;
@@ -1961,19 +2124,43 @@ function registerVoiceRoute(
         sendUpstream({ type: 'response.cancel' });
         armCancelledTerminalWatchdog(activeResponseId);
       }
-      if (cancelledOutput || interruptedPlayback || activeResponseId || createInFlight || interruptedTool) {
+      if (cancelledOutput || interruptedPlayback || activeResponseId || createInFlight || stoppedControl) {
         publishActivity('interrupted', reason);
       }
     };
 
-    // Typed owner text (Windows and iPhone scopes): one accepted turn per client message ID for this connection.
-    const typedTurns = new Map<string, { hash: string; messageId?: string }>();
+    // Typed owner text (Windows and iPhone scopes): one accepted turn per client message ID for this connection. `origin` and `mail` are
+    // the pieces of the press's context (as `voicePressContext` shapes them) that the press was stored with.
+    const typedTurns = new Map<string, { hash: string; messageId?: string; joins?: string; origin?: string; mail?: string }>();
+    // IDs whose last attempt on this call ended without a stored outcome (refused, conflicting, unavailable or lost). The same ID again
+    // is a retry reconciling an old receipt, which never cuts the sound of a newer response: only an attempt that stores the press does.
+    const unsettledPresses = new Set<string>();
     const TYPED_UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u;
     const TYPED_EVENT_KEYS = new Set([
       'type', 'clientMessageId', 'text', 'windowsOrigin', 'windowsTabGrant', 'mailSelection', 'microphoneSuspended',
+      ...(typedCorrections ? ['joins'] : []),
     ]);
     // The iPhone has no Windows origin, tab grant or Mail selection to bind, so any of them is an invalid frame.
-    const IPHONE_TYPED_EVENT_KEYS = new Set(['type', 'clientMessageId', 'text', 'microphoneSuspended']);
+    const IPHONE_TYPED_EVENT_KEYS = new Set(['type', 'clientMessageId', 'text', 'microphoneSuspended', ...(typedCorrections ? ['joins'] : [])]);
+    // `joins` is the stored message ID of the running lookup the owner chose to correct. It is never filled in by the relay.
+    const TYPED_JOINS_PATTERN = /^[1-9]\d{0,18}$/u;
+    const contextPiece = (context: ReturnType<typeof voicePressContext>, key: 'windowsOrigin' | 'mailSelection'): string | undefined =>
+      context?.[key] === undefined ? undefined : JSON.stringify(context[key]);
+    // A retry of a known ID that names the context again must name the one the press was stored with: the text hash alone does not
+    // identify a press, and the store refuses the same change as a payload conflict across connections. A retry that names none
+    // asserts nothing and is the same press.
+    const retryChangesContext = (event: Record<string, unknown>, known: { origin?: string; mail?: string }): boolean => {
+      if (event.windowsOrigin !== undefined) {
+        const origin = isWindowsOriginInput(event.windowsOrigin) ? event.windowsOrigin : undefined;
+        if (!origin || contextPiece(voicePressContext({ windowsOrigin: origin }), 'windowsOrigin') !== known.origin) return true;
+      }
+      if (event.mailSelection === null) return known.mail !== undefined;
+      if (event.mailSelection !== undefined) {
+        const parsed = mailSelectionSchema.safeParse(event.mailSelection);
+        if (!parsed.success || contextPiece(voicePressContext({ mailSelection: parsed.data }), 'mailSelection') !== known.mail) return true;
+      }
+      return false;
+    };
     const typedInputAllowed = (voiceScope === 'windows' || voiceScope === 'iphone') && !optedIn;
     // True once an accepted typed turn carried the binding; the first audio then must not bind again.
     let typedBound = false;
@@ -2010,7 +2197,8 @@ function registerVoiceRoute(
       if (
         typeof rawText !== 'string' || rawText.length > voiceInputTextMaxChars || /\p{Surrogate}/u.test(rawText) ||
         !rawText.trim() || !Object.keys(event).every(key => allowedKeys.has(key)) ||
-        (event.microphoneSuspended !== undefined && typeof event.microphoneSuspended !== 'boolean')
+        (event.microphoneSuspended !== undefined && typeof event.microphoneSuspended !== 'boolean') ||
+        (event.joins !== undefined && !(typeof event.joins === 'string' && TYPED_JOINS_PATTERN.test(event.joins)))
       ) {
         if (awaitingReceipt) {
           closeSession(1008, 'Invalid voice event');
@@ -2020,9 +2208,11 @@ function registerVoiceRoute(
       }
       const text = rawText.trim();
       const hash = createHash('sha256').update(text).digest('hex');
+      const joins = typeof event.joins === 'string' ? event.joins : undefined;
       const known = typedTurns.get(clientMessageId);
       if (known) {
-        if (known.hash !== hash) {
+        // A retry that names another lookup, or that adds or drops the lookup its ID was first sent with, is not the same press.
+        if (known.hash !== hash || retryChangesContext(event, known) || known.joins !== joins) {
           // While the first turn is still being saved its receipt is pending for this id; a rejection under the
           // same id could be taken for that receipt, so the outcome is left unknown by closing the call.
           if (known.messageId === undefined) {
@@ -2081,6 +2271,7 @@ function registerVoiceRoute(
           return;
         }
         windowsOrigin = bound;
+        windowsOriginInput = isWindowsOriginInput(event.windowsOrigin) ? event.windowsOrigin : undefined;
         if (windowsOrigin.grant) windowsGrants.add(windowsOrigin.grant);
         typedBound = true;
         if (event.mailSelection !== undefined && !updateMail(event.mailSelection, event.windowsOrigin, false)) {
@@ -2090,60 +2281,139 @@ function registerVoiceRoute(
         syncRealtimeSessionConfig();
       }
 
-      typedTurns.set(clientMessageId, { hash });
+      // The server's view of the owner's stops is taken here, at acceptance: after every gate that can refuse the frame, before the
+      // cut, the persistence queue or anything else this press awaits, and kept for this request alone. It is bound to the stored
+      // message only where this attempt stores it.
+      const requestView = app.workContext?.acceptRequest(ownerObjectId);
+      // The scroll on the shared tab is read at this same moment, before anything this press awaits.
+      const motionAtAcceptance = windowsOrigin ? scrollMotionAtCue(request, windowsOrigin) : undefined;
       // Whatever spoken turn is still queued here is one the gate released (nothing was heard, or the provider has gone
-      // quiet): drop it so no later provider reply is taken for an answer to it.
+      // quiet): drop it so no later provider reply is taken for an answer to it. The cut follows with it: a new Send stops the
+      // sound at once and never waits for storage, while a retry of an ID that earlier ended without a stored outcome only
+      // reconciles an old receipt and cuts nothing unless this attempt is the one that stores the press.
       const released = { no_speech: 0, provider_quiet: 0 };
-      for (const abandoned of unansweredInputQueue.splice(0)) {
-        const why = spokenTurnRelease(abandoned);
-        if (why) released[why] += 1;
-        abandoned.boundToResponse = true;
-      }
-      if (assistantWork || (canInterruptActiveResponse() && playbackLive())) interruptActiveWork('typed_input');
-      // Speech that was not open (stopped, muted or never real) but commits later still belongs to the new epoch.
-      if (currentInput && !currentInput.committed && !currentInput.boundToResponse) currentInput.createdEpoch = bargeInEpoch;
-      startupGreeting.cancelPendingSend();
-      startupGreeting.onOwnerInput();
-      const group: InputGroup = {
-        carPlay,
-        createdEpoch: bargeInEpoch,
-        ...(windowsOrigin ? { windowsOrigin } : {}),
-        ...(mail ? { mail } : {}),
-        id: `input_${randomUUID().replaceAll('-', '')}`,
-        text,
-        lastDeltaAt: clock.now(),
-        completedSent: true,
-        committed: true,
-        transcriptionFinalized: true,
-        transcriptionFailed: false,
-        transcriptionWaiters: [],
-        boundToResponse: false,
-        locked: false,
-        typed: true,
-        nextEventSequence: 0,
+      const abandonedAtPress = [...unansweredInputQueue];
+      const cutForPress = (): void => {
+        for (const abandoned of abandonedAtPress) {
+          const index = unansweredInputQueue.indexOf(abandoned);
+          if (index < 0) continue;
+          unansweredInputQueue.splice(index, 1);
+          const why = spokenTurnRelease(abandoned);
+          if (why) released[why] += 1;
+          abandoned.boundToResponse = true;
+        }
+        if (hasAudioWorkAhead() || (canInterruptActiveResponse() && playbackLive())) interruptPlayback('typed_input');
+        // Speech that was not open (stopped, muted or never real) but commits later still belongs to the new epoch.
+        if (currentInput && !currentInput.committed && !currentInput.boundToResponse) currentInput.createdEpoch = bargeInEpoch;
+        startupGreeting.cancelPendingSend();
+        startupGreeting.onOwnerInput();
       };
-      latestInput = group;
-      enqueueUnansweredInput(group);
-      recordVoiceHistory('dan', group.id, text);
-      limits.touch();
-      const [itemCreate, responseCreate] = buildTypedOwnerTextEvents(text);
-      // The item joins the conversation now so a later spoken turn is aware of it even if the reply is superseded;
-      // the response waits for any cancelled response to finish.
-      if (!sendUpstream(itemCreate!)) return;
-      group.claimed = true;
-      enqueueResponseCreate((flight) => {
-        flight.owner = group;
-        return sendUpstream(tagResponseCreate(responseCreate!, flight));
+      const reconciling = unsettledPresses.has(clientMessageId);
+      if (!reconciling) cutForPress();
+      // Stopping the sound above never waits for storage. What follows is the press itself: the confirmed owner and this
+      // conversation, resolved once here, with the same client message ID and the words and the stable context that give them meaning.
+      // The origin and Mail selection are the ones this frame was authorized with; a later change to either never edits this press.
+      const pressSessionId = sessionId;
+      const originAtPress = windowsOrigin;
+      const originInputAtPress = windowsOriginInput;
+      const mailAtPress = mail;
+      // A correction is bound here, at acceptance, to the one advertised lookup its root started and to the origin this connection resolves
+      // now; storage may take a while, and `correctStoredPress` offers the words only if all of it still holds.
+      const correction = joins === undefined ? undefined : {
+        binding: corrections.bind(joins, (callId, responseId) => announcedTargets.has(targetKey(callId, responseId))),
+        windowsOriginAtPress: resolveDispatchWindowsOrigin(originAtPress),
+      };
+      const groupId = `input_${randomUUID().replaceAll('-', '')}`;
+      const pressContext = voicePressContext({
+        ...(originInputAtPress ? { windowsOrigin: originInputAtPress } : {}),
+        ...(mailAtPress ? { mailSelection: mailAtPress.selection } : {}),
       });
-      log.info({
-        outcome: 'accepted', textLength: text.length, channel: 'voice', scope: voiceScope, language,
-        ...(released.no_speech > 0 ? { releasedNoSpeech: released.no_speech } : {}),
-        ...(released.provider_quiet > 0 ? { releasedProviderQuiet: released.provider_quiet } : {}),
-        ...(stalledSpeech ? { releasedStalledSpeech: true } : {}),
-        ...(suspendedSpeech ? { releasedSuspendedSpeech: true } : {}),
-      }, 'voice.typed_input');
-      persistOwnerGroup(group, 'typed_input').then((message) => {
+      const originPiece = contextPiece(pressContext, 'windowsOrigin');
+      const mailPiece = contextPiece(pressContext, 'mailSelection');
+      typedTurns.set(clientMessageId, {
+        hash,
+        ...(joins === undefined ? {} : { joins }),
+        ...(originPiece === undefined ? {} : { origin: originPiece }),
+        ...(mailPiece === undefined ? {} : { mail: mailPiece }),
+      });
+      const press = {
+        owner: ownerObjectId,
+        id: clientMessageId,
+        sessionId: pressSessionId,
+        text,
+        ...(pressContext ? { context: pressContext } : {}),
+        ...(joins === undefined ? {} : { joins }),
+        sourceItemId: groupId,
+      };
+      const pressFailed = (outcome: 'conflict' | 'unavailable', failure?: unknown): void => {
+        // The draft is kept and nothing is sent to the model: no retry here, no independent dispatch and no success is claimed.
+        // What storage holds for this ID is not known, so the same ID again reconciles it before it may cut anything.
+        typedTurns.delete(clientMessageId);
+        unsettledPresses.add(clientMessageId);
+        if (unsettledPresses.size > MAX_TRANSCRIPTS_PER_SESSION) unsettledPresses.delete(unsettledPresses.values().next().value!);
+        if (failure !== undefined) log.warn({ failure: safeFailure(failure), language }, 'voice.typed_press_unsaved');
+        receipt(outcome);
+      };
+      const dispatchStoredPress = (message: ConversationMessage): void => {
+        unsettledPresses.delete(clientMessageId);
+        if (reconciling) cutForPress();
+        // A retry after an earlier attempt of this ID ended without a stored outcome cannot say what scrolled at Dan's first press: unknown.
+        const expectedMotion = reconciling ? undefined : motionAtAcceptance;
+        const group: InputGroup = {
+          carPlay,
+          createdEpoch: bargeInEpoch,
+          ...(originAtPress ? { windowsOrigin: originAtPress } : {}),
+          ...(mailAtPress ? { mail: mailAtPress } : {}),
+          ...(expectedMotion !== undefined ? { expectedMotion } : {}),
+          id: groupId,
+          text,
+          lastDeltaAt: clock.now(),
+          completedSent: true,
+          committed: true,
+          transcriptionFinalized: true,
+          transcriptionFailed: false,
+          transcriptionWaiters: [],
+          boundToResponse: false,
+          locked: true,
+          typed: true,
+          persisted: message,
+          persistence: Promise.resolve(message),
+          nextEventSequence: 0,
+        };
+        // The stop in view is bound here, once, where this attempt stored the press and before anything can act on it, to the view
+        // taken when the press was accepted and never one taken after storage. A press found already saved, or that failed or was
+        // refused, never reaches this function, so it binds nothing and stays unknown.
+        if (requestView) app.workContext?.noteRequest(ownerObjectId, message.id, requestView);
+        latestInput = group;
+        enqueueUnansweredInput(group);
+        recordVoiceHistory('dan', group.id, text);
+        limits.touch();
+        const [itemCreate, responseCreate] = buildTypedOwnerTextEvents(text);
+        // The item joins the conversation now so a later spoken turn is aware of it even if the reply is superseded;
+        // the response waits for any cancelled response to finish.
+        const sent = sendUpstream(itemCreate!);
+        if (sent) {
+          group.claimed = true;
+          enqueueResponseCreate((flight) => {
+            flight.owner = group;
+            return sendUpstream(tagResponseCreate(responseCreate!, flight));
+          });
+        } else {
+          // The turn is stored and will be shown, but the provider never received it: no reply is coming.
+          group.boundToResponse = true;
+          const index = unansweredInputQueue.indexOf(group);
+          if (index >= 0) unansweredInputQueue.splice(index, 1);
+          group.replyUnavailable = { reason: 'timeout', sent: false };
+        }
+        log.info({
+          outcome: 'accepted', textLength: text.length, channel: 'voice', scope: voiceScope, language,
+          ...(released.no_speech > 0 ? { releasedNoSpeech: released.no_speech } : {}),
+          ...(released.provider_quiet > 0 ? { releasedProviderQuiet: released.provider_quiet } : {}),
+          ...(stalledSpeech ? { releasedStalledSpeech: true } : {}),
+          ...(suspendedSpeech ? { releasedSuspendedSpeech: true } : {}),
+        }, 'voice.typed_input');
         typedTurns.get(clientMessageId)!.messageId = message.id;
+        app.nowEventHub.publish({ type: 'refresh' });
         sendClient({
           type: 'jarvis.voice.input_text.receipt',
           clientMessageId: rawId,
@@ -2152,9 +2422,123 @@ function registerVoiceRoute(
         });
         group.receiptMessageId = message.id;
         flushReplyUnavailable(group);
-      }, () => {
-        closeSession(1011, 'Voice turn could not be saved');
-      });
+      };
+      /**
+       * The one case the relay can prove a newly stored press was never handed to the model: the call had ended when the save finished, so
+       * `dispatchStoredPress` and `sendUpstream` were not attempted. This attempt is the first writer, which is why it may record it. Nothing is
+       * told to the device (the connection is gone) and nothing is sent or retried. Every failure leaves the press unknown, which a
+       * replay and History report as no evidence; it never becomes a close, a retry or a claim that the press was or was not heard.
+       */
+      const recordNeverDispatched = (message: ConversationMessage): Promise<void> =>
+        serializePersistence(() => markVoicePressUndispatched(store, {
+          owner: ownerObjectId, sessionId: message.sessionId, requestMessageId: message.id,
+        })).then(
+          (result) => log.info({
+            outcome: result.status === 'unavailable' ? result.reason : result.status, language,
+          }, 'voice.typed_press_undispatched'),
+          () => log.warn({ outcome: 'unrecorded', language }, 'voice.typed_press_undispatched'),
+        );
+      /**
+       * A stored correction is Dan's words about a lookup that is still running; it is never a new turn. Nothing is sent to the model, no
+       * response is created and nothing is spoken for it. The receipt says the words are stored, the same fact as for any press, and no
+       * more: whether the lookup took them is decided later by the consumer and is never waited on here, so the sound of an answer
+       * and Stop are untouched by it. The words stay in History whatever that outcome is.
+       */
+      const correctStoredPress = (
+        message: ConversationMessage,
+        bound: NonNullable<typeof correction>,
+      ): void => {
+        unsettledPresses.delete(clientMessageId);
+        if (reconciling) cutForPress();
+        try {
+          // Only this first stored attempt reaches here, and `correct` itself takes each message once. A refusal here is the relay's own
+          // (what the press was bound to has changed, or nothing was advertised); it is never a reason to say the press was not dispatched.
+          const attempt = 'refused' in bound.binding
+            ? { refused: bound.binding.refused }
+            : corrections.correct({
+              messageId: message.id,
+              slot: bound.binding.slot,
+              advertised: (callId, responseId) => announcedTargets.has(targetKey(callId, responseId)),
+              sessionId: pressSessionId,
+              currentSessionId: sessionId,
+              text,
+              windowsOriginAtPress: bound.windowsOriginAtPress,
+              windowsOrigin: resolveDispatchWindowsOrigin(originAtPress),
+              carPlay,
+              mail: mailAtPress,
+            });
+          if ('refused' in attempt) {
+            log.info({ admission: 'refused', outcome: 'refused', reason: attempt.refused, language }, 'voice.typed_correction');
+          } else {
+            const { ticket } = attempt;
+            log.info({ admission: ticket.admission, language }, 'voice.typed_correction');
+            void ticket.outcome.then(
+              (outcome) => log.info({
+                outcome: outcome.status,
+                ...('reason' in outcome ? { reason: outcome.reason } : {}),
+                ...('round' in outcome ? { round: outcome.round } : {}),
+                language,
+              }, 'voice.typed_correction'),
+              () => log.warn({ outcome: 'unknown', language }, 'voice.typed_correction'),
+            );
+          }
+        } catch (error) {
+          log.warn({ failure: safeFailure(error), outcome: 'unknown', language }, 'voice.typed_correction');
+        }
+        log.info({ outcome: 'accepted', textLength: text.length, channel: 'voice', scope: voiceScope, language }, 'voice.typed_input');
+        typedTurns.get(clientMessageId)!.messageId = message.id;
+        app.nowEventHub.publish({ type: 'refresh' });
+        sendClient({
+          type: 'jarvis.voice.input_text.receipt',
+          clientMessageId: rawId,
+          status: 'accepted',
+          messageId: message.id,
+        });
+      };
+      const settlePress = (saved: VoicePressSave): Promise<void> | void => {
+        // A `sendUpstream` that returned false, a socket that failed later, a `saved` replay, a save that threw (the commit may have
+        // happened) and a reply that never came are none of this case: they are not marked. A correction is never handed to the model
+        // by design, so it is not marked either.
+        if (controller.signal.aborted || !termination.isActive) {
+          return saved.status === 'stored' && joins === undefined ? recordNeverDispatched(saved.message) : undefined;
+        }
+        if (saved.status === 'stored') return correction === undefined ? dispatchStoredPress(saved.message) : correctStoredPress(saved.message, correction);
+        if (saved.status === 'saved') {
+          // The press is already stored (a lost ack, or a retry on another connection of this conversation). Storage is the only
+          // thing that is known: the stored ids are echoed, and nothing is sent upstream, because whether the model heard or
+          // answered it is not something the store can say. It cuts nothing and binds no view: it is a receipt, not a new request.
+          unsettledPresses.delete(clientMessageId);
+          const known = typedTurns.get(clientMessageId);
+          if (known) known.messageId = saved.saved.messageId;
+          sendClient({
+            type: 'jarvis.voice.input_text.receipt',
+            clientMessageId: rawId,
+            status: 'accepted',
+            messageId: saved.saved.messageId,
+          });
+          log.info({ outcome: 'already_saved', channel: 'voice', scope: voiceScope, language }, 'voice.typed_input');
+          return;
+        }
+        // A correction that named a lookup the store does not back (not this owner's unanswered press here) stores nothing and frees the ID.
+        pressFailed(saved.status === 'conflict' || saved.status === 'join_refused' ? 'conflict' : 'unavailable');
+      };
+      typedPressSaving = true;
+      const pressWrite = (async () => {
+        try {
+          // The press is committed before any model or tool effect, in order behind every earlier write of this conversation, and
+          // only its own `stored` outcome may dispatch. A call that ends first still finishes the save, and a `stored` one is then
+          // recorded as never dispatched; the end waits for both.
+          await settlePress(await serializePersistence(() => saveVoicePress(store, press)));
+        } catch (error) {
+          if (controller.signal.aborted || !termination.isActive) return;
+          pressFailed('unavailable', error);
+        } finally {
+          typedPressSaving = false;
+        }
+      })();
+      pendingPressWrites.add(pressWrite);
+      const settled = () => { pendingPressWrites.delete(pressWrite); };
+      void pressWrite.then(settled, settled);
     };
 
     const sendFunctionCallOutputOnce = (
@@ -2198,12 +2582,143 @@ function registerVoiceRoute(
       }
     };
 
-    const scheduleSingleToolResume = (batch: ActiveToolBatch, primaryCallId: string): void => {
-      if (controller.signal.aborted || !termination.isActive || !providerReady || batch.epoch !== bargeInEpoch) {
+    // The lookups a device may name in `jarvis.voice.work.stop`: the ones running in this call, announced whenever that set changes.
+    // Only a Windows or iPhone call may send the stop, so only those are told. An older relay never sends this frame, which is how a
+    // device knows it has no id to name.
+    const workStopAllowed = (voiceScope === 'windows' || voiceScope === 'iphone') && !optedIn;
+    let announcedWork = '[]';
+    // The lookups the device was last told about: only one of these is a target a typed correction may name.
+    let announcedTargets = new Set<string>();
+    const targetKey = (callId: string, responseId: string): string => `${callId}\0${responseId}`;
+    const publishWork = (): void => {
+      if (!workStopAllowed || !providerReady || controller.signal.aborted || !termination.isActive) return;
+      const work = [...activeToolBatches].flatMap(batch => batch.slots
+        .filter(slot => slot.entry.name === VOICE_TOOL_ASK_JARVIS && !slot.settled)
+        .map(slot => ({ callId: slot.entry.callId, responseId: batch.responseId })));
+      const signature = JSON.stringify(work);
+      if (signature === announcedWork) return;
+      announcedWork = signature;
+      announcedTargets = new Set(work.map(entry => targetKey(entry.callId, entry.responseId)));
+      sendClient({ type: 'jarvis.voice.work.active', work });
+    };
+
+    /** Ends one batch: its calls get their one tool output, its PI turns stop and nothing is spoken for it. */
+    const stopBatch = (batch: ActiveToolBatch): void => {
+      activeToolBatches.delete(batch);
+      if (batch.slots.some(slot => slot.entry.name === VOICE_TOOL_CONTROL_WINDOWS)) windowsControlTiming.supersedeActive();
+      for (const slot of batch.slots) {
+        if (slot.entry.name === VOICE_TOOL_ASK_JARVIS) piTurns.cancel(slot.entry.callId);
+      }
+      settleSupersededToolBatch(batch);
+      publishWork();
+    };
+
+    /**
+     * Stops the lookups and drafts a target names, or all of them. A lookup matches only when every field the target supplies
+     * names it (its call, the response that made it, its delegation, which for a Realtime call is the call itself), so a stale or
+     * mismatched identifier stops nothing and an empty target stops nothing. The siblings a lookup's response made go with it:
+     * they cannot run next to it, and each gets its one output. A Windows control, a scroll or the audio is not work this stops.
+     * A batch that has already answered and waits to be spoken is dropped from the queue instead. A resume already being created
+     * or spoken can be cut as audio but not stopped as work, because its result is already in the conversation.
+     */
+    const stopWork = (target: VoiceWorkTarget | 'all'): number => {
+      if (target !== 'all' && target.callId === undefined && target.responseId === undefined && target.delegationId === undefined) return 0;
+      const names = (batch: ActiveToolBatch, slot: PendingToolCallSlot): boolean => target === 'all' ||
+        ((target.callId === undefined || slot.entry.callId === target.callId) &&
+          (target.responseId === undefined || (batch.responseId === target.responseId && (slot.entry.responseId ?? batch.responseId) === target.responseId)) &&
+          (target.delegationId === undefined || slot.entry.callId === target.delegationId));
+      const matches = (batch: ActiveToolBatch): boolean =>
+        batch.slots.some(slot => slot.entry.name === VOICE_TOOL_ASK_JARVIS && names(batch, slot));
+      const stopped = new Set<ActiveToolBatch>();
+      for (const batch of [...activeToolBatches]) {
+        if (!matches(batch)) continue;
+        stopped.add(batch);
+        stopBatch(batch);
+      }
+      for (const batch of owedResumes) if (matches(batch)) stopped.add(batch);
+      owedResumes = owedResumes.filter(batch => !stopped.has(batch));
+      if (stopped.size > 0) {
+        log.info({ stopped: stopped.size, channel: 'voice', language }, 'voice.work_stopped');
+        refreshActivity('work_stopped');
+      }
+      return stopped.size;
+    };
+
+    const activeWork = (): VoiceWorkTarget[] =>
+      [...new Set([...activeToolBatches, ...owedResumes])].flatMap(batch => batch.slots
+        .filter(slot => slot.entry.name === VOICE_TOOL_ASK_JARVIS)
+        .map(slot => ({ callId: slot.entry.callId, responseId: batch.responseId, delegationId: slot.entry.callId })));
+
+    /**
+     * A device's stop of one lookup: `{ type: 'jarvis.voice.work.stop', callId, responseId? }` with the ids it was sent in
+     * `jarvis.voice.work.active`. It is this connection's own `stopWork`, so the owner and conversation are the ones this call was
+     * authenticated and created with, and the device supplies neither. It is only the lookup: it cuts no audio, stops no scroll,
+     * sends no Windows control and corrects no message. An id that names nothing running (finished, already stopped, another
+     * call's) stops nothing and is told so; nothing is retried.
+     */
+    const receiveWorkStop = (event: Record<string, unknown>): void => {
+      if (!workStopAllowed) {
+        closeSession(1008, 'Unsupported voice event');
         return;
       }
-      enqueueResponseCreate((flight) => {
-        if (batch.epoch !== bargeInEpoch) return false;
+      const answer = (
+        status: 'stopped' | 'not_running' | 'rejected',
+        ids: { callId?: string; responseId?: string },
+        reason?: 'invalid' | 'not_ready',
+      ): void => sendClient({ type: 'jarvis.voice.work.stop.result', status, ...ids, ...(reason ? { reason } : {}) });
+      const { callId, responseId } = event;
+      if (
+        !Object.keys(event).every(key => key === 'type' || key === 'callId' || key === 'responseId') ||
+        typeof callId !== 'string' || !VALID_ITEM_PATTERN.test(callId) ||
+        (responseId !== undefined && !(typeof responseId === 'string' && VALID_ITEM_PATTERN.test(responseId)))
+      ) {
+        answer('rejected', {}, 'invalid');
+        return;
+      }
+      const ids = { callId, ...(responseId === undefined ? {} : { responseId }) };
+      if (!providerReady || !sessionId) {
+        answer('rejected', ids, 'not_ready');
+        return;
+      }
+      const stopped = stopWork(ids) > 0;
+      log.info({ outcome: stopped ? 'stopped' : 'not_running', channel: 'voice', scope: voiceScope, language }, 'voice.work_stop_request');
+      answer(stopped ? 'stopped' : 'not_running', ids);
+    };
+
+    // Nothing Jarvis would be talking over: Dan is not speaking, no turn waits for its reply and no response or create is ahead.
+    const resumeQuiet = (): boolean =>
+      ownerInputBusyReason() === undefined && activeResponseId === undefined && createInFlight === undefined &&
+      pendingResponseCreates.length === 0 && pendingToolResumeOwner === undefined && pendingAnnouncementSource === null &&
+      activeOutput === undefined;
+
+    // Asks the provider to speak the results already in the conversation. A result from before Dan cut the audio waits
+    // for a quiet moment, so it never answers in place of his newer turn; one from the current turn follows the response ahead of it.
+    const requestToolResume = (): void => {
+      if (controller.signal.aborted || !termination.isActive || !providerReady) return;
+      owedResumes = owedResumes.filter(batch => !batch.controller.signal.aborted);
+      if (owedResumes.length === 0) return;
+      if (pendingResponseCreates.some(send => {
+        const state = resumeSends.get(send);
+        return state !== undefined && state.taken === undefined;
+      })) return;
+      if (owedResumes.some(batch => batch.epoch !== bargeInEpoch) && !resumeQuiet()) return;
+      enqueueResponseCreate(makeResumeSend());
+    };
+
+    const makeResumeSend = (): SendResponseCreate => {
+      const state: { taken: ActiveToolBatch[] | undefined } = { taken: undefined };
+      const send: SendResponseCreate = (flight) => {
+        if (state.taken === undefined) {
+          // One response speaks every result owed to the same turn; another turn's result gets its own, bound to its own turn.
+          owedResumes = owedResumes.filter(batch => !batch.controller.signal.aborted);
+          const owner = owedResumes[0]?.owner;
+          const taken = owedResumes.filter(batch => batch.owner === owner);
+          state.taken = taken;
+          owedResumes = owedResumes.filter(batch => !taken.includes(batch));
+        }
+        const lead = state.taken.find(batch => !batch.controller.signal.aborted);
+        if (!lead) return false;
+        const primaryCallId = lead.slots[0]!.entry.callId;
         // Armed when the create goes out, so an earlier in-flight create cannot claim this resume's owner.
         const clearResume = () => {
           if (pendingToolResponseCallId !== primaryCallId) return;
@@ -2212,24 +2727,65 @@ function registerVoiceRoute(
           pendingToolResumeEpoch = undefined;
         };
         pendingToolResponseCallId = primaryCallId;
-        pendingToolResumeOwner = batch.owner;
-        pendingToolResumeEpoch = batch.epoch;
+        pendingToolResumeOwner = lead.owner;
+        // Spoken now, in the conversation as it stands, so it carries the current epoch; cutting the audio later still cancels it.
+        pendingToolResumeEpoch = bargeInEpoch;
         flight.onAbandon = clearResume;
+        flight.resultsInView = resultClock;
         const sent = sendUpstream(tagResponseCreate({
           type: 'response.create',
           response: { output_modalities: ['audio'] },
         }, flight));
         if (!sent) clearResume();
+        else if (owedResumes.length > 0) requestToolResume();
         return sent;
-      });
+      };
+      resumeSends.set(send, state);
+      return send;
     };
+
+    // The result is already in the conversation as a tool output; this is only the request to speak it.
+    const scheduleSingleToolResume = (batch: ActiveToolBatch): void => {
+      if (controller.signal.aborted || !termination.isActive || !providerReady || batch.controller.signal.aborted) return;
+      if (!owedResumes.includes(batch)) {
+        batch.outputsAt = (resultClock += 1);
+        owedResumes.push(batch);
+      }
+      requestToolResume();
+    };
+
+    // Validity of the exact job the batch was authorized for: the live connection, not aborted and not stopped. It ends with
+    // revocation, a newer turn superseding the batch, an explicit stop or the session ending, never with Dan cutting the audio.
+    // Whether the answer may be spoken is a separate question, answered by the audio epoch when the resume is requested.
+    const toolBatchIsCurrent = (batch: ActiveToolBatch, signal: AbortSignal): boolean =>
+      !signal.aborted && !batch.controller.signal.aborted && !controller.signal.aborted && termination.isActive;
+
+    const toolExecutor = createVoiceToolExecutor({
+      app,
+      request,
+      log,
+      clock,
+      language,
+      sessionSignal: controller.signal,
+      ownerId: ownerObjectId,
+      ownerSessionId,
+      uiNavSessionId,
+      voiceScope,
+      piTurns,
+      windowsControlTiming,
+      iphoneVision,
+      captureWindowsScreen: (captureSignal, question) => windowsVision.capture(sendClient, captureSignal, question),
+      getActiveUiNavSession,
+      emitToolState,
+      refreshProactiveContext,
+      formatVoiceConversationContext,
+    });
 
     const runCompletedToolBatch = async (
       batch: ActiveToolBatch,
       signal: AbortSignal,
     ): Promise<void> => {
-      if (signal.aborted || controller.signal.aborted || !termination.isActive || batch.epoch !== bargeInEpoch) return;
-      const primaryCallId = batch.slots[0]!.entry.callId;
+      if (!toolBatchIsCurrent(batch, signal)) return;
       const validSlots = batch.slots.filter(slot => slot.entry.valid);
       const windowsSlots = validSlots.filter(slot => slot.entry.name === VOICE_TOOL_CONTROL_WINDOWS);
       const uiNavSlots = validSlots.filter(slot => slot.entry.name === VOICE_TOOL_NAVIGATE_JARVIS_UI);
@@ -2238,7 +2794,9 @@ function registerVoiceRoute(
       const allUiNavSlots = batch.slots.filter(slot => slot.entry.name === VOICE_TOOL_NAVIGATE_JARVIS_UI);
       const allPiSlots = batch.slots.filter(slot => slot.entry.name === VOICE_TOOL_ASK_JARVIS);
 
-      // Enforce one execution owner and at most one tool call per utterance across Windows control, Jarvis UI navigation, and PI.
+      // One tool call per response batch, never mixed with another tool kind or a second call of its own kind. The executor adds
+      // the per-utterance rules: one tool kind owns an utterance, and PI and Windows control run at most once per utterance
+      // (navigation may repeat).
       const mixedOrMultipleControl = windowsSlots.length > 1 ||
         uiNavSlots.length > 1 ||
         piSlots.length > 1 ||
@@ -2257,46 +2815,31 @@ function registerVoiceRoute(
             message: 'Cannot execute mixed or multiple tool actions in one utterance. Ask for one action at a time.',
           });
         }
-        scheduleSingleToolResume(batch, primaryCallId);
+        scheduleSingleToolResume(batch);
         return;
       }
 
       const ownerGroup = batch.owner;
       const boundOrigin = ownerGroup.windowsOrigin ?? windowsOrigin;
       const dispatchOrigin = resolveDispatchWindowsOrigin(boundOrigin);
-      const owner = request.principal!.objectId;
+      const briefing = ownerGroup.briefing;
       let silentVisualAnswer = false;
 
       for (const slot of batch.slots) {
-        if (signal.aborted || controller.signal.aborted || !termination.isActive || batch.epoch !== bargeInEpoch) {
-          return;
-        }
+        if (!toolBatchIsCurrent(batch, signal)) return;
         const call = slot.entry;
         if (!call.valid || !call.requestText) {
-          sendFunctionCallOutputOnce(slot, {
-            ok: false,
-            status: 'invalid_arguments',
-            error: `Invalid arguments for voice tool: ${call.name}`,
-          });
+          sendFunctionCallOutputOnce(slot, refuseVoiceToolCall(call, 'invalid_arguments').output);
           continue;
         }
-        if (
-          call.name !== VOICE_TOOL_CONTROL_WINDOWS &&
-          call.name !== VOICE_TOOL_ASK_JARVIS &&
-          call.name !== VOICE_TOOL_NAVIGATE_JARVIS_UI
-        ) {
-          sendFunctionCallOutputOnce(slot, {
-            ok: false,
-            error: `Unsupported voice tool: ${call.name}`,
-          });
+        if (!isVoiceServerToolName(call.name)) {
+          sendFunctionCallOutputOnce(slot, refuseVoiceToolCall(call, 'unsupported_tool').output);
           continue;
         }
 
         // Wait briefly for final owner ASR transcription if it lags behind response.done; never act on partial text or paraphrase.
         const hasFinalSpeech = await waitForFinalTranscription(ownerGroup, signal);
-        if (signal.aborted || controller.signal.aborted || !termination.isActive || batch.epoch !== bargeInEpoch) {
-          return;
-        }
+        if (!toolBatchIsCurrent(batch, signal)) return;
         const actualSpeech = hasFinalSpeech ? ownerGroup.text.trim() : '';
         if (ownerGroup.briefing && (!actualSpeech || !dispatchOrigin)) return rejectBriefing('unavailable');
         if (ownerGroup.mail && (!dispatchOrigin || !ownerGroup.mail.active())) {
@@ -2322,308 +2865,75 @@ function registerVoiceRoute(
           continue;
         }
         const message = await persistOwnerGroup(ownerGroup, 'tool_call');
-        if (signal.aborted || controller.signal.aborted || !termination.isActive || batch.epoch !== bargeInEpoch) {
-          return;
-        }
+        if (!toolBatchIsCurrent(batch, signal)) return;
 
-        if (call.name === VOICE_TOOL_NAVIGATE_JARVIS_UI) {
-          const activeUiSession = getActiveUiNavSession();
-          if (!activeUiSession) {
-            sendFunctionCallOutputOnce(slot, {
-              ok: false,
-              outcome: 'unsupported',
-              saved: false,
-              message: 'Contextual UI navigation is not enabled on this Jarvis client session. Nothing was changed.',
-            });
-            continue;
-          }
-          emitToolState('started', call.callId);
-          slot.dispatched = true;
-          slot.effectSent = true;
-          maiCounters.dispatches += 1;
-          try {
-            const navResult = await executeUiNavigationToolRequest({
-              app,
-              ownerId: owner,
-              sessionId: uiNavSessionId,
-              turnId: ownerGroup.id,
-              bindingToken: activeUiSession.bindingToken,
-              deviceInstanceId: activeUiSession.deviceInstanceId,
-              ...(ownerSessionId ? { ownerSessionId } : {}),
-              rawInput: { request: actualSpeech },
-              signal,
-              decisionProvider: app.uiNavigationDecisionProvider,
-            });
-            if (signal.aborted || controller.signal.aborted || !termination.isActive || batch.epoch !== bargeInEpoch) {
-              return;
-            }
-            sendFunctionCallOutputOnce(slot, {
-              ...navResult,
-              ...(navResult.outcome === 'unverified' ? { outcomeUnknown: true, doNotRetry: true } : {}),
-            });
-          } finally {
-            app.uiNavigation.clearPinnedSnapshot(owner, ownerGroup.id);
-            emitToolState('finished', call.callId);
-          }
-          continue;
-        }
-
-        if (call.name === VOICE_TOOL_CONTROL_WINDOWS) {
-          const claim = app.uiNavigation.claimTurnExecution(owner, ownerGroup.id, 'control_windows');
-          if (!claim.allowed) {
-            sendFunctionCallOutputOnce(slot, {
-              ok: false,
-              status: 'refused_ambiguous',
-              message: `Skipped Windows control because this turn is already owned by ${claim.existingOwner}.`,
-            });
-            continue;
-          }
-          if (!dispatchOrigin) {
-            log.info({ callId: call.callId, outcome: 'unbound_surface', language }, 'voice.control_windows_denied');
-            sendFunctionCallOutputOnce(slot, {
-              ok: false,
-              status: 'unavailable',
-              message: 'Windows control is only available on an authenticated Windows session.',
-            });
-            continue;
-          }
-          if (!app.reflexClassifier) {
-            sendFunctionCallOutputOnce(slot, {
-              ok: false,
-              status: 'unavailable',
-              message: 'Windows control is not configured on this backend.',
-            });
-            continue;
-          }
-          const startedAt = clock.now();
-          // Consumed before the first await: a resumed response carries a new call ID but the same spoken utterance, so the
-          // second slot must never reach the Windows app again, whatever the first one is doing or did.
-          const earlierWindowsRun = windowsStartedGroups.get(ownerGroup.id);
-          if (earlierWindowsRun) {
-            const maybeDone = earlierWindowsRun.state === 'in_flight' || earlierWindowsRun.uncertain;
-            sendFunctionCallOutputOnce(slot, {
-              ok: false,
-              status: 'already_executed',
-              doNotRetry: true,
-              ...(maybeDone ? { outcomeUnknown: true } : {}),
-              ...(earlierWindowsRun.status ? { earlierStatus: earlierWindowsRun.status } : {}),
-              message: maybeDone
-                ? 'Jarvis already sent that spoken Windows request and it may or may not have completed. Do not run it again; check Windows before trying again.'
-                : 'Jarvis already handled that spoken Windows request. Do not run it again; report the earlier result or ask Dan to repeat.',
-            });
-            continue;
-          }
-          const windowsRun: { state: 'in_flight' | 'settled'; uncertain: boolean; status?: string } = { state: 'in_flight', uncertain: false };
-          windowsStartedGroups.set(ownerGroup.id, windowsRun);
-          const timingAttempt = windowsControlTiming.beginAttempt(ownerGroup.id, { quietShortened: false });
-          emitToolState('started', call.callId);
-          slot.dispatched = true;
-          slot.effectSent = true;
-          maiCounters.dispatches += 1;
-          try {
-            const fastPath = await startWindowsVoiceFastPath(
-              request,
-              app.reflexClassifier,
-              actualSpeech,
-              message.id,
-              dispatchOrigin,
-              signal,
-              {
-                mode: 'final',
-                turnId: ownerGroup.id,
-                turnLedger: app.windowsAppTurnLedger,
-                ...(timingAttempt ? { timingHooks: timingAttempt.hooks } : {}),
-              },
-            );
-            if (signal.aborted || controller.signal.aborted || !termination.isActive || batch.epoch !== bargeInEpoch) {
-              timingAttempt?.finish({ kind: 'cancelled' }, { emitToClient: false });
-              return;
-            }
-            timingAttempt?.finish({ kind: 'fast_path', fastPath });
-            if (fastPath?.answerNote) {
-              rememberFastPathAnswer(owner, 'voice', message.sessionId, fastPath.answerNote);
-            }
-            log.info({
-              channel: 'voice',
-              callId: call.callId,
-              outcome: fastPath?.reply || fastPath?.terminalStatus === 'completed' ? 'answered' : 'no_action',
-              ...(fastPath?.terminalStatus ? { terminalStatus: fastPath.terminalStatus } : {}),
-              transcriptToDoneMs: Math.round(clock.now() - startedAt),
-            }, 'voice.fast_path_turn');
-            // One-shot: report the actual Jev/Windows outcome back to GPT-Realtime 2.1 with NO automatic PI retry.
-            const uncertainEffect = fastPath?.terminalStatus === 'unverified' || fastPath?.uncertainEffect === true;
-            windowsRun.state = 'settled';
-            windowsRun.uncertain = uncertainEffect;
-            windowsRun.status = fastPath?.terminalStatus ?? 'no_action';
-            sendFunctionCallOutputOnce(slot, {
-              ok: fastPath?.terminalStatus === 'completed',
-              status: fastPath?.terminalStatus ?? 'no_action',
-              ...(uncertainEffect ? { uncertainEffect: true, outcomeUnknown: true, doNotRetry: true } : {}),
-              message: fastPath?.reply ?? (
-                fastPath?.terminalStatus === 'completed'
-                  ? 'Done.'
-                  : uncertainEffect
-                    ? 'The Windows action may or may not have completed. Do not retry automatically; check Windows before trying again.'
-                    : 'That Windows action could not be completed.'
-              ),
-              ...(fastPath?.note ? { note: fastPath.note } : {}),
-            });
-          } finally {
-            emitToolState('finished', call.callId);
-          }
-          continue;
-        }
-
-        // VOICE_TOOL_ASK_JARVIS — direct PI path (zero Jev) using Dan's actual spoken words plus bounded preceding Voice context.
-        const piClaim = app.uiNavigation.claimTurnExecution(owner, ownerGroup.id, 'ask_jarvis');
-        if (!piClaim.allowed) {
-          sendFunctionCallOutputOnce(slot, {
-            ok: false,
-            status: 'refused_ambiguous',
-            message: `Skipped ask_jarvis because this turn is already owned by ${piClaim.existingOwner}.`,
-          });
-          continue;
-        }
-        if (piStartedGroupIds.has(ownerGroup.id)) {
-          sendFunctionCallOutputOnce(slot, {
-            ok: false,
-            status: 'already_executed',
-            doNotRetry: true,
-            message: 'Jarvis already handled that spoken request. Do not run it again; report the earlier result or ask Dan to repeat.',
-          });
-          continue;
-        }
-        let uiNavigationContext: string | undefined;
-        let draftCommitToken: string | undefined;
-        let draftCommitSettled = false;
-        let piRunStarted = false;
-        const activeUiSession = getActiveUiNavSession();
-        if (activeUiSession) {
-          if (app.uiNavigation.shouldGateDraftSave(owner, uiNavSessionId, actualSpeech)) {
-            const prepared = app.uiNavigation.preparePiDraftSave(owner, uiNavSessionId, {
-              turnId: ownerGroup.id,
-              bindingToken: activeUiSession.bindingToken,
-            });
-            if (prepared.status !== 'ready_for_pi') {
-              app.uiNavigation.clearPinnedSnapshot(owner, ownerGroup.id);
-              sendFunctionCallOutputOnce(slot, {
-                ok: false,
-                outcome: prepared.status,
-                saved: false,
-                reason: prepared.reason,
-                message: prepared.message,
-                ...(prepared.status === 'duplicate_write_blocked' ? { doNotRetry: true } : {}),
-              });
-              continue;
-            }
-            draftCommitToken = prepared.commitToken;
-            uiNavigationContext = prepared.piContextNote;
-          } else {
-            uiNavigationContext = app.uiNavigation.buildPiUiContextNote(owner, uiNavSessionId);
-          }
-        }
-        // Consumed before the first await below, so a concurrent resumed response of the same utterance cannot start PI twice.
-        piStartedGroupIds.add(ownerGroup.id);
-        try {
-          const startedAt = clock.now();
-          const proactivePromise = refreshProactiveContext();
-          void proactivePromise.catch(() => {});
-          const captureSignal = AbortSignal.any([signal, controller.signal]);
-          const iphoneCapture = !dispatchOrigin && iphoneVision
-            ? await iphoneVision.capture(ownerGroup.id, actualSpeech, captureSignal, { typed: ownerGroup.typed === true })
-            : undefined;
-          const windowsCapture = dispatchOrigin
-            ? await windowsVision.capture(sendClient, captureSignal, actualSpeech)
-            : undefined;
-          const visualContext = dispatchOrigin ? windowsCapture : iphoneCapture?.context;
-          const turnProactiveContext = await proactivePromise;
-          if (signal.aborted || controller.signal.aborted || !termination.isActive || batch.epoch !== bargeInEpoch) {
-            return;
-          }
-          let homeBriefing: BriefingTurn | undefined;
-          if (ownerGroup.briefing) {
-            const { ref, origin, bound } = ownerGroup.briefing;
-            if (!await bound || signal.aborted) return;
-            const item = await app.homeBriefing?.resolve(ref, AbortSignal.any([captureSignal, AbortSignal.timeout(5000)]))
-              .catch(() => undefined);
-            if (captureSignal.aborted || !termination.isActive || batch.epoch !== bargeInEpoch) return;
-            if (!app.homeBriefing || !dispatchOrigin || !app.workspaceCommands.resolveWindowsContextUpdate(dispatchOrigin, origin) ||
-                !item || item === 'unavailable') return rejectBriefing('unavailable');
-            if (item === 'stale') return rejectBriefing('stale');
-            homeBriefing = briefingTurn(ref, app.homeBriefing, () => termination.isActive && batch.epoch === bargeInEpoch &&
-              !!app.workspaceCommands.resolveWindowsContextUpdate(dispatchOrigin, origin), rejectBriefing);
-            requireBriefingTurn = false;
-            syncRealtimeSessionConfig();
-          }
-          iphoneCapture?.commit();
-          const earlierAnswer = takeFastPathAnswer(owner, 'voice', message.sessionId);
-          const screenNote = dispatchOrigin ? app.workspaceCommands.windowsScreen(dispatchOrigin) : undefined;
-          const voiceConversationContext = formatVoiceConversationContext(ownerGroup.id);
-          // The owner session of this connection is the same one its iPhone's workspace stream uses, so it names the phone that asked.
-          const phoneOrigin = !dispatchOrigin && voiceScope !== 'windows' && !ownerGroup.carPlay
-            ? app.workspaceCommands.phoneVoiceOrigin(owner, ownerSessionId, voiceScope === 'iphone') : undefined;
-          slot.dispatched = true;
-          slot.effectSent = true;
-          maiCounters.dispatches += 1;
-          piRunStarted = true;
-          const result = await piTurns.run({
-            ...(visualContext ? { visualContext } : {}),
+        // The identity this slot was issued under. A Realtime call carries its call id and response id and no outer delegation id.
+        const issuedIdentity = voiceToolIdentity({ callId: call.callId, responseId: call.responseId ?? batch.responseId });
+        // The lookup is held while it runs, with the Mail selection it started with: a typed correction is checked against it.
+        const untrackCorrections = call.name === VOICE_TOOL_ASK_JARVIS
+          ? corrections.track({
+            rootMessageId: message.id,
+            callId: call.callId,
+            responseId: batch.responseId,
+            sessionId: message.sessionId,
+            mail: ownerGroup.mail,
+          })
+          : undefined;
+        const settlement = await toolExecutor.execute({
+          request: {
+            tool: call.name,
+            ...issuedIdentity,
+            turnId: ownerGroup.id,
             text: actualSpeech,
             messageId: message.id,
             sessionId: message.sessionId,
-            delegationId: call.callId,
-            ...(ownerGroup.carPlay ? { voiceSurface: 'carplay' as const } : {}),
-            ...(dispatchOrigin ? { windowsOrigin: dispatchOrigin, windowsOwnerRequest: request } : {}),
-            ...(homeBriefing ? { homeBriefing } : {}),
-            ...(ownerGroup.mail ? {mail:ownerGroup.mail} : {}),
-            ...(!dispatchOrigin && voiceScope === 'windows' ? { windowsScopeUnbound: { ownerId: owner } } : {}),
-            ...(phoneOrigin ? { phoneOrigin } : {}),
-            ...(screenNote ? { windowsScreen: screenNote } : {}),
-            ...(uiNavigationContext ? { uiNavigationContext } : {}),
-            ...(earlierAnswer ? { fastPath: { note: earlierAnswer } } : {}),
-            ...(turnProactiveContext ? { proactiveContext: turnProactiveContext } : {}),
-            ...(voiceConversationContext ? { voiceConversationContext } : {}),
-            startedAt,
-          });
-          let draftCommitOutcome: 'committed' | 'not_saved' | 'uncertain' | 'failed_before_write' | undefined;
-          if (draftCommitToken) {
-            draftCommitSettled = true;
-            draftCommitOutcome = app.uiNavigation.settlePiDraftSaveFromReceipts(
-              draftCommitToken,
-              result.writeReceipts ?? [],
-              { turnCompleted: result.outcome === 'ok' },
-            );
-          }
-          if (signal.aborted || controller.signal.aborted || !termination.isActive || batch.epoch !== bargeInEpoch) {
-            return;
-          }
-          // A verified read the model never wrote up is handed over as the ordinary answer it is: the gateway says so with
-          // `answeredFromResult` (any tool; a complete, confirmed, read-only turn, so no write and nothing partial or unverified), and
-          // wrapping it as a failure would make the model hedge a correct answer. It also needs words, no write receipt and no draft
-          // save in the turn at all, whatever its outcome. Nothing in the result names the recovery: provenance stays in
-          // `answeredFromResult` and the turn's own log and health record, which keep failed or timeout. A cancelled or superseded
-          // turn never carries the flag, and every other failure goes out as a failure with its words as they are.
-          const recovered = (result.outcome === 'failed' || result.outcome === 'timeout') && result.answeredFromResult === true &&
-            (result.reply ?? '').trim() !== '' && draftCommitOutcome === undefined && !result.writeReceipts?.length;
-          sendFunctionCallOutputOnce(slot, {
-            ok: result.outcome === 'ok' || recovered,
-            outcome: recovered ? 'ok' : result.outcome,
-            ...(result.visualShown ? { visual: 'shown' } : { answer: result.reply }),
-            ...(draftCommitOutcome ? { draftCommitOutcome } : {}),
-            ...(draftCommitOutcome === 'uncertain' ? { uncertainEffect: true, doNotRetry: true } : {}),
-          });
-          if (result.visualShown && result.outcome === 'ok' && batch.slots.length === 1) silentVisualAnswer = true;
-        } finally {
-          if (draftCommitToken && !draftCommitSettled) {
-            // Once PI has started, a write may have been dispatched, so an interrupted turn stays uncertain and is never retried blindly.
-            app.uiNavigation.settlePiDraftSave(draftCommitToken, piRunStarted ? 'uncertain' : 'failed_before_write');
-          }
-          app.uiNavigation.clearPinnedSnapshot(owner, ownerGroup.id);
-        }
+            carPlay: ownerGroup.carPlay,
+            typed: ownerGroup.typed === true,
+            ...(ownerGroup.mail ? { mail: ownerGroup.mail } : {}),
+            ...(dispatchOrigin ? { windowsOrigin: dispatchOrigin } : {}),
+            ...(dispatchOrigin && ownerGroup.expectedMotion !== undefined ? { expectedMotion: ownerGroup.expectedMotion } : {}),
+          },
+          signal,
+          isCurrent: () => toolBatchIsCurrent(batch, signal),
+          dispatched: () => {
+            slot.dispatched = true;
+            slot.effectSent = true;
+            maiCounters.dispatches += 1;
+          },
+          ...(briefing ? {
+            resolveBriefing: async (captureSignal: AbortSignal) => {
+              const { ref, origin, bound } = briefing;
+              if (!await bound || signal.aborted) return 'abandon' as const;
+              const item = await app.homeBriefing?.resolve(ref, AbortSignal.any([captureSignal, AbortSignal.timeout(5000)]))
+                .catch(() => undefined);
+              if (captureSignal.aborted || !toolBatchIsCurrent(batch, signal)) return 'abandon' as const;
+              if (!app.homeBriefing || !dispatchOrigin || !app.workspaceCommands.resolveWindowsContextUpdate(dispatchOrigin, origin) ||
+                  !item || item === 'unavailable') {
+                rejectBriefing('unavailable');
+                return 'abandon' as const;
+              }
+              if (item === 'stale') {
+                rejectBriefing('stale');
+                return 'abandon' as const;
+              }
+              const turn = briefingTurn(ref, app.homeBriefing, () => toolBatchIsCurrent(batch, signal) &&
+                !!app.workspaceCommands.resolveWindowsContextUpdate(dispatchOrigin, origin), rejectBriefing);
+              requireBriefingTurn = false;
+              syncRealtimeSessionConfig();
+              return turn;
+            },
+          } : {}),
+        }).finally(() => untrackCorrections?.());
+        if (settlement.kind === 'abandoned') return;
+        // A result for any other call, response or delegation is never handed to this slot: it fails like any tool error and
+        // each unanswered slot gets the generic failure under its own call id.
+        if (!voiceToolIdentityMatches(settlement.identity, issuedIdentity)) throw new Error('voice_tool_identity_mismatch');
+        sendFunctionCallOutputOnce(slot, settlement.output);
+        // A visual on Dan's screen was the whole answer: the result is handed over but Realtime is not asked to speak.
+        if (settlement.visualAnswer && batch.slots.length === 1) silentVisualAnswer = true;
       }
 
-      // A visual on Dan's screen was the whole answer: Realtime gets the result but is not asked to speak.
-      if (!silentVisualAnswer) scheduleSingleToolResume(batch, primaryCallId);
+      if (!silentVisualAnswer) scheduleSingleToolResume(batch);
     };
 
     const dispatchCompletedResponseToolCalls = (event: Record<string, unknown>): void => {
@@ -2695,10 +3005,11 @@ function registerVoiceRoute(
         return;
       }
 
-      if (activeToolBatch) {
-        windowsControlTiming.supersedeActive();
-        piTurns.cancel();
-        settleSupersededToolBatch(activeToolBatch);
+      // Only work that cannot outlive Dan's audio is superseded here (Windows control, UI navigation, a lookup not yet started). A
+      // lookup or draft keeps running next to the new turn, however many there are: only a stop that names it, its authorization
+      // ending or the session ending stops it.
+      for (const earlier of [...activeToolBatches]) {
+        if (!survivesPlaybackInterrupt(earlier)) stopBatch(earlier);
       }
 
       const batchController = new AbortController();
@@ -2709,13 +3020,14 @@ function registerVoiceRoute(
         controller: batchController,
         slots: freshCalls.map(entry => ({ entry, dispatched: false, effectSent: false, settled: false })),
       };
-      activeToolBatch = batch;
+      activeToolBatches.add(batch);
       refreshActivity('tool_started');
+      publishWork();
       const work = runCompletedToolBatch(
         batch,
         AbortSignal.any([controller.signal, batchController.signal]),
       ).catch((error: unknown) => {
-        if (controller.signal.aborted || batchController.signal.aborted || batch.epoch !== bargeInEpoch) return;
+        if (controller.signal.aborted || batchController.signal.aborted) return;
         log.warn({ responseId: batch.responseId, failure: safeFailure(error), language }, 'voice.tool_failed');
         for (const slot of batch.slots) {
           sendFunctionCallOutputOnce(slot, {
@@ -2723,14 +3035,14 @@ function registerVoiceRoute(
             error: 'That request could not be completed right now.',
           });
         }
-        scheduleSingleToolResume(batch, batch.slots[0]!.entry.callId);
+        scheduleSingleToolResume(batch);
       });
       toolTasks.add(work);
       void work.finally(() => {
         toolTasks.delete(work);
-        if (activeToolBatch === batch) {
-          activeToolBatch = undefined;
+        if (activeToolBatches.delete(batch)) {
           refreshActivity('tool_settled');
+          publishWork();
         }
       });
     };
@@ -2800,11 +3112,17 @@ function registerVoiceRoute(
               acceptsMicrophoneSuspended: true,
             });
           }
+          if (workStopAllowed) {
+            sendClient({ type: 'jarvis.voice.control.ready', workStop: true, ...(typedCorrections ? { joins: true } : {}) });
+          }
           if (sessionId && statusAnnouncer) {
             unregisterVisionVoice = visionWatch?.registerVoice(
               sessionId,
               (text) => statusAnnouncer?.announce(text) ?? false,
             );
+          }
+          if (sessionId && workControl) {
+            unregisterWorkControl = workControl.register(sessionId, { activeWork, stopWork }, { ownerId: ownerObjectId });
           }
           const flushedStatus = statusAnnouncer?.flush() ?? false;
           if (optedIn) {
@@ -2834,7 +3152,7 @@ function registerVoiceRoute(
       if (type === 'input_audio_buffer.speech_started') {
         const allowInterrupt = canInterruptActiveResponse();
         if (allowInterrupt) {
-          interruptActiveWork('speech_started');
+          interruptPlayback('speech_started');
         } else {
           startupGreeting.cancelPendingSend();
           if (!hasInFlightAssistantWork()) {
@@ -2999,12 +3317,15 @@ function registerVoiceRoute(
             const resumeEpoch = pendingToolResumeEpoch ?? bargeInEpoch;
             pendingToolResumeOwner = undefined;
             pendingToolResumeEpoch = undefined;
+            const inView = flight?.resultsInView;
+            const covers = inView === undefined ? [] : owedResumes.filter(batch => batch.outputsAt !== undefined && batch.outputsAt <= inView);
             recordResponseBinding({
               responseId,
               owner: resumeOwner,
               epoch: resumeEpoch,
               kind: 'tool_resume',
               cancelled: resumeEpoch !== bargeInEpoch,
+              ...(covers.length > 0 ? { covers } : {}),
             });
           } else if (!providerInitiated && pendingAnnouncementSource !== null) {
             if (unansweredInputQueue.length > 0) {
@@ -3065,7 +3386,10 @@ function registerVoiceRoute(
           delta: event.delta,
           eventId: eventId ?? `${group.id}:${group.nextEventSequence++}`,
         });
-        if (group.text.trim() && clock.now() - group.lastPersistedAt >= OUTPUT_PERSIST_BOUND_MS) {
+        // A typed press's answer is written once, when the provider ends the reply: a partial text stored first would be a second
+        // message for it or a finished answer that never finished. A reply cut or lost before then is stored as it ends.
+        const mayBePressAnswer = group.answers?.typed === true && !group.answers.answerSaved && group.announcementSource === null;
+        if (!mayBePressAnswer && group.text.trim() && clock.now() - group.lastPersistedAt >= OUTPUT_PERSIST_BOUND_MS) {
           group.lastPersistedAt = clock.now();
           void persistOutput(group);
         }
@@ -3165,12 +3489,20 @@ function registerVoiceRoute(
         const staleOrCancelledDone = Boolean(
           doneBinding && (doneBinding.cancelled || doneBinding.epoch !== bargeInEpoch),
         );
+        const spokeAudio = activeOutput !== undefined && activeOutput.hasAudio &&
+          (!doneResponseId || !activeOutput.providerResponseId || activeOutput.providerResponseId === doneResponseId);
         if (!doneResponseId || doneResponseId === activeResponseId) {
           activeResponseId = undefined;
           responseCancelSentForId = undefined;
         }
         if (activeOutput && (!doneResponseId || !activeOutput.providerResponseId || activeOutput.providerResponseId === doneResponseId)) {
-          finishOutputGroup(activeOutput, staleOrCancelledDone ? 'cancelled' : terminal);
+          // Only this event proves a finished answer: completed, current, and ended without a tool call (a spoken preamble before a
+          // lookup ends with one). A cancel, a stale response, a close or a timer never does.
+          finishOutputGroup(
+            activeOutput,
+            staleOrCancelledDone ? 'cancelled' : terminal,
+            terminal === 'completed' && !staleOrCancelledDone && extractCompletedResponseFunctionCalls(event).calls.length === 0,
+          );
           if (terminal === 'completed' && !staleOrCancelledDone) {
             app.systemStatusReader.recordEvidence('foundry.voice', {
               status: 'ok',
@@ -3183,6 +3515,17 @@ function registerVoiceRoute(
                 outcome: 'ok',
               },
             });
+          }
+        }
+        // A resume that was created with other results already in front of the model, and finished speaking without calling a tool,
+        // is the one spoken answer those results are owed: a second resume for them would say it again. Only that evidence is
+        // used. The provider does not say which results a reply mentioned, so nothing here reads the words.
+        if (terminal === 'completed' && !staleOrCancelledDone && spokeAudio && doneBinding?.covers &&
+            extractCompletedResponseFunctionCalls(event).calls.length === 0) {
+          const covered = doneBinding.covers.filter(batch => owedResumes.includes(batch));
+          if (covered.length > 0) {
+            owedResumes = owedResumes.filter(batch => !covered.includes(batch));
+            log.info({ covered: covered.length, channel: 'voice', language }, 'voice.resume_covered');
           }
         }
         dispatchCompletedResponseToolCalls(event);
@@ -3256,6 +3599,7 @@ function registerVoiceRoute(
         }
         await sessionReady;
         await Promise.allSettled([...toolTasks, ...maiUsageTasks]);
+        await Promise.allSettled([...pendingPressWrites]);
         const open = currentInput;
         if (open && !open.committed && !open.transcriptionFailed &&
             open.text.trim() && !open.persisted && !open.persistence) {
@@ -3286,8 +3630,9 @@ function registerVoiceRoute(
       pendingToolResponseCallId = null;
       pendingToolResumeOwner = undefined;
       pendingToolResumeEpoch = undefined;
-      activeToolBatch?.controller.abort();
-      activeToolBatch = undefined;
+      for (const batch of activeToolBatches) batch.controller.abort();
+      activeToolBatches.clear();
+      owedResumes = [];
       uiNavBindingToken = undefined;
       uiNavDeviceInstanceId = undefined;
       detachUiNavConnection?.();
@@ -3301,6 +3646,8 @@ function registerVoiceRoute(
       windowsControlTiming.close();
       unregisterVisionVoice?.();
       unregisterVisionVoice = undefined;
+      unregisterWorkControl?.();
+      unregisterWorkControl = undefined;
       unsubscribeProactiveContext?.();
       unsubscribeProactiveContext = undefined;
       if (activeOutput) {
@@ -3390,7 +3737,7 @@ function registerVoiceRoute(
     const statusAnnouncer = createVoiceStatusAnnouncer({
       taskEvents: app.eventHub,
       nowEvents: app.nowEventHub,
-      canSpeak: () => providerReady && termination.isActive && !piBusy && activeToolBatch === undefined &&
+      canSpeak: () => providerReady && termination.isActive && !piBusy && activeToolBatches.size === 0 &&
         !activeOutput && !activeResponseId && pendingAnnouncementSource === null &&
         !unansweredInputQueue.some(group => group.typed) &&
         browser.readyState === WebSocket.OPEN && upstream?.readyState === WebSocket.OPEN,
@@ -3402,7 +3749,9 @@ function registerVoiceRoute(
 
     const limitTimer = setInterval(() => {
       if (termination.isEnding) return;
-      const reason: SessionEndReason | undefined = limits.due(piBusy || activeToolBatch !== undefined);
+      // Backstop for a result parked behind Dan's newer turn when nothing else (a response end, a flushed send) woke the queue.
+      if (owedResumes.some(batch => batch.epoch !== bargeInEpoch)) requestToolResume();
+      const reason: SessionEndReason | undefined = limits.due(piBusy || activeToolBatches.size > 0);
       if (reason) {
         diagnostics.endReason(reason);
         requestGracefulEnd('Voice session time limit reached');
@@ -3483,6 +3832,7 @@ function registerVoiceRoute(
             closeSession(1008, 'Windows workspace connection changed'); return;
           }
           windowsOrigin = bound;
+          windowsOriginInput = isWindowsOriginInput(event.windowsOrigin) ? event.windowsOrigin : undefined;
           if (windowsOrigin.grant) windowsGrants.add(windowsOrigin.grant);
         }
         if (firstAudio && optedIn) {
@@ -3492,7 +3842,7 @@ function registerVoiceRoute(
             .then(item => {
               if (!termination.isActive) return false;
               if (typeof item === 'string') { rejectBriefing(item); return false; }
-              sendClient({ type: 'jarvis.voice.home_briefing', status: 'bound' });
+              sendBriefingStatus('bound');
               return true;
             }).catch(() => { rejectBriefing('unavailable'); return false; });
           pendingBriefing = { ref: ref.data, origin: event.windowsOrigin, bound };
@@ -3544,6 +3894,10 @@ function registerVoiceRoute(
       }
       if (event.type === 'jarvis.voice.input_text') {
         receiveTypedInput(event);
+        return;
+      }
+      if (event.type === 'jarvis.voice.work.stop') {
+        receiveWorkStop(event);
         return;
       }
       if (receiveUiNavigationClientEvent(event)) return;
@@ -3608,6 +3962,7 @@ function registerVoiceRoute(
       if (current.grant && !(next.grant === current.grant && next.tabId === current.tabId)) revokeWindowsGrant(current.grant);
       if (next.grant) windowsGrants.add(next.grant);
       windowsOrigin = next;
+      windowsOriginInput = isWindowsOriginInput(event.windowsOrigin) ? event.windowsOrigin : windowsOriginInput;
       answer(true, next.grant ? 'shared' : 'unshared');
     }
 
@@ -3714,6 +4069,8 @@ export function createVoiceRelayModule(options: VoiceRelayOptions): BackendModul
         options.windowsControlTimingEnabled,
         options.transcriptionModel,
         options.metadataEchoVerified === true,
+        options.workControl,
+        options.typedCorrections === true,
       );
     },
   };
