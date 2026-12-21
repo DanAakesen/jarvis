@@ -563,21 +563,24 @@ final class SharedChatDraftTests: XCTestCase {
 
     /// The backend's draft rules reduced to what a phone can observe: a compare-and-set save, a send that consumes the
     /// draft it names, and a stopped passage added to the draft (pinned to the revision Windows saw, or to none). The
-    /// handoff mark names exactly the revision the append made and lives in memory only. A send keeps only the passage
-    /// when that mark proves the stored draft is the sent revision plus the passage, and otherwise leaves the draft as
-    /// it is. Every read, save and message is counted.
+    /// handoff mark names exactly the revision the append made and lives in memory only. The row also keeps where the
+    /// unbroken run of passages began, so a send of that start keeps every passage added after it (alone, with the sent
+    /// draft gone) when the stored provenance proves it, and otherwise leaves the draft as it is. Every read, save and
+    /// message is counted.
     private final class DraftServer {
         private(set) var text: String
         private(set) var revision: Int
         private var mark: (revision: Int, base: Int, passage: String)?
+        /// The revision the first passage of the unbroken run was added to, and the passages in order. A save ends it.
+        private var run: (start: Int, passages: [String])?
         private(set) var reads = 0
         private(set) var saves = 0
         private(set) var appliedSaves = 0
         private(set) var sent: [String] = []
-        /// The newest draft revision a send consumed, and the composite revision that send left behind (the backend keeps
+        /// The newest draft revision a send consumed, and the composite revisions that send left behind (the backend keeps
         /// both in memory, like the mark).
         private var sentRevision = 0
-        private var supersededRevision: Int?
+        private var supersededRevisions: ClosedRange<Int>?
 
         enum Outcome: Equatable {
             case stored
@@ -607,6 +610,7 @@ final class SharedChatDraftTests: XCTestCase {
             text = saved
             revision += 1
             mark = nil
+            run = nil
             appliedSaves += 1
             return (true, view())
         }
@@ -614,6 +618,11 @@ final class SharedChatDraftTests: XCTestCase {
         @discardableResult
         func addPassage(_ passage: String, pinnedTo pinned: Int? = nil) -> Bool {
             if let pinned, pinned != revision { return false }
+            if run != nil, mark?.revision == revision {
+                run?.passages.append(passage)
+            } else {
+                run = (revision, [passage])
+            }
             mark = (revision + 1, revision, passage)
             text = text.isEmpty ? passage : text + "\n\n" + passage
             revision += 1
@@ -621,14 +630,14 @@ final class SharedChatDraftTests: XCTestCase {
         }
 
         /// A send that names a draft revision, the way the backend answers it: an older or equal revision than the newest
-        /// consumed one is refused, the composite that a proven send left behind is refused with the revision that remains
-        /// (`knowsComposites: false` is an older replica that accepts it again), and anything else is stored.
+        /// consumed one is refused, every composite that a proven send left behind is refused with the revision that
+        /// remains (`knowsComposites: false` is an older replica that accepts it again), and anything else is stored.
         @discardableResult
         func send(_ message: String, namingDraft draftRevision: Int?, proving: Bool = true, knowsComposites: Bool = true) -> Outcome {
             if let draftRevision {
                 if draftRevision <= sentRevision { return .alreadySent(draftRevision: draftRevision, sentRevision: sentRevision) }
-                if knowsComposites, draftRevision == supersededRevision, draftRevision < revision {
-                    return .supersededComposite(draftRevision: draftRevision, sentRevision: draftRevision - 1, currentRevision: revision)
+                if knowsComposites, supersededRevisions?.contains(draftRevision) == true, draftRevision < revision {
+                    return .supersededComposite(draftRevision: draftRevision, sentRevision: sentRevision, currentRevision: revision)
                 }
             }
             sent.append(message)
@@ -638,11 +647,14 @@ final class SharedChatDraftTests: XCTestCase {
                 text = ""
                 revision += 1
                 mark = nil
-            } else if proving, let proof = mark, proof.revision == revision, proof.base == draftRevision, revision == draftRevision + 1 {
-                text = proof.passage
+                run = nil
+            } else if proving, let proof = mark, proof.revision == revision, let passages = run,
+                      passages.start == draftRevision, revision == draftRevision + passages.passages.count {
+                text = passages.passages.joined(separator: "\n\n")
+                supersededRevisions = (draftRevision + 1)...revision
                 revision += 1
                 mark = nil
-                supersededRevision = proof.revision
+                run = nil
             }
             return .stored
         }
@@ -1096,6 +1108,100 @@ final class SharedChatDraftTests: XCTestCase {
             XCTAssertEqual(phone.server.text, other + "\n\n" + passage, "\(answer)")
             XCTAssertEqual(phone.server.appliedSaves, 1, "\(answer)")
             XCTAssertEqual(phone.server.sent, [draftBefore], "\(answer)")
+        }
+    }
+
+    // MARK: Two passages (P, then Q from another device) added before A is sent elsewhere
+
+    private let secondPassage = "Section 5: the vote is held on Thursday."
+    private var bothPassages: String { passage + "\n\n" + secondPassage }
+    private var draftWithBothPassages: String { draftBefore + "\n\n" + bothPassages }
+
+    /// The phone read the draft with both passages added (revision 5, whose mark names revision 4 while A is revision 3),
+    /// pressed Send, and another device sent A first. The backend keeps P and Q and refuses the composite of all three by
+    /// its reason alone, naming the message that holds A. Another device may then edit the draft that remains.
+    private func sendBothPassagesAfterTheEarlierDraftWasSent(
+        typing next: [String] = [], editedElsewhere: String? = nil, answer: CompositeAnswer
+    ) -> Phone {
+        let server = DraftServer(text: draftBefore, revision: 3)
+        let phone = Phone(server)
+        XCTAssertTrue(server.addPassage(passage, pinnedTo: 3))
+        XCTAssertTrue(server.addPassage(secondPassage, pinnedTo: 4))
+        phone.refresh()
+        XCTAssertEqual(phone.state.text, draftWithBothPassages)
+        let ticket = phone.press()
+        let revision = phone.revision(for: ticket)
+        XCTAssertEqual(revision, 5)
+        XCTAssertEqual(
+            phone.evidence, ChatSentDraftEvidence(revision: 5, savedText: draftWithBothPassages, passageBaseRevision: 4)
+        )
+        let stale = server.read()
+        for text in next { phone.type(text) }
+        XCTAssertEqual(server.send(draftBefore, namingDraft: 3), .stored, "Another device sent the earlier draft first")
+        XCTAssertEqual(server.text, bothPassages, "Only the passages remain, with the sent draft gone")
+        if let editedElsewhere { _ = server.save(editedElsewhere, expected: server.revision) }
+        let outcome = server.send(ticket.text, namingDraft: revision)
+        XCTAssertEqual(outcome, .supersededComposite(draftRevision: 5, sentRevision: 3, currentRevision: server.revision))
+        switch (answer, outcome) {
+        case let (.refusalSeen, .supersededComposite(draft, sent, current)):
+            let refusal = DraftAlreadySent(draftRevision: draft, sentRevision: sent, currentRevision: current)
+            XCTAssertEqual(
+                ChatDraftAlreadySentPolicy.outcome(for: refusal, submittedText: ticket.text, sentDraft: phone.evidence, history: nil),
+                .supersededComposite(provenSplit: true),
+                "The mark names revision 4 and A is revision 3: the gap does not make the composite sent"
+            )
+            phone.finish(draftRevision: revision, received: true, supersededBy: current)
+        case (.rebuiltBeforeAnswer, _):
+            phone.rebuild()
+        default:
+            phone.finish(draftRevision: revision, received: false)
+        }
+        let beforeTheStaleRead = phone.state
+        phone.read(stale)
+        if answer == .refusalSeen {
+            XCTAssertEqual(phone.state, beforeTheStaleRead, "A read older than what the refusal named changes nothing")
+        }
+        phone.settle()
+        XCTAssertEqual(server.sent, [draftBefore], "A went out once and neither composite was ever stored or posted again")
+        if answer == .refusalSeen {
+            XCTAssertFalse(
+                phone.shown.dropFirst().contains { $0.contains(draftBefore) },
+                "A refused composite is never put back in the box: \(phone.shown)"
+            )
+        }
+        return phone
+    }
+
+    func testARefusedCompositeOfTwoPassagesLeavesBothInTheDraftAndIsNeverStagedOrSentAgain() {
+        for answer in [CompositeAnswer.refusalSeen, .answerLost] {
+            let phone = sendBothPassagesAfterTheEarlierDraftWasSent(answer: answer)
+            XCTAssertEqual(phone.state.text, bothPassages, "\(answer)")
+            XCTAssertEqual(phone.editor, bothPassages, "\(answer)")
+            XCTAssertNil(phone.state.pending, "\(answer)")
+            XCTAssertNil(phone.state.conflict, "\(answer)")
+            XCTAssertEqual(phone.server.saves, 0, "\(answer): nothing the phone does overwrites what the server keeps")
+        }
+    }
+
+    func testAnEditMadeElsewhereAfterTheRefusedCompositeAndANewDraftHereBothSurvive() throws {
+        let edited = bothPassages + "\n\nR: Bring the budget table."
+        for answer in [CompositeAnswer.refusalSeen, .answerLost] {
+            let quiet = sendBothPassagesAfterTheEarlierDraftWasSent(editedElsewhere: edited, answer: answer)
+            XCTAssertEqual(quiet.state.text, edited, "\(answer): the unrelated edit is kept with the passages")
+            XCTAssertEqual(quiet.editor, edited, "\(answer)")
+            XCTAssertNil(quiet.state.conflict, "\(answer)")
+            XCTAssertEqual(quiet.server.saves, 1, "\(answer): only the other device's own save")
+        }
+        for answer in [CompositeAnswer.refusalSeen, .answerLost, .rebuiltBeforeAnswer] {
+            let typed = sendBothPassagesAfterTheEarlierDraftWasSent(typing: [other], editedElsewhere: edited, answer: answer)
+            XCTAssertEqual(typed.state.text, other, "\(answer)")
+            XCTAssertEqual(typed.state.conflict?.text, edited, "\(answer)")
+            let preview = try XCTUnwrap(typed.state.mergePreview, "\(answer)")
+            XCTAssertEqual(preview.text, other + "\n\n" + edited, "The kept draft once, after the owner's new one")
+            XCTAssertTrue(typed.merge(preview))
+            typed.settle()
+            XCTAssertEqual(typed.server.text, other + "\n\n" + edited, "\(answer)")
+            XCTAssertEqual(typed.server.sent, [draftBefore], "\(answer)")
         }
     }
 

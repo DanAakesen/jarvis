@@ -199,7 +199,23 @@ final class ChatDraftAlreadySentTests: XCTestCase {
         XCTAssertEqual(outcome(attachments: ["5"], evidence: saw), unproven)
         XCTAssertEqual(outcome(frame: true, evidence: saw), unproven)
         let sentFirstElsewhere = DraftAlreadySent(draftRevision: 5, sentRevision: 3, sessionId: "12", currentRevision: 6)
-        XCTAssertEqual(outcome(evidence: saw, refusal: sentFirstElsewhere), unproven, "The mark must name the revision sent first")
+        let sawBoth = ChatSentDraftEvidence(revision: 5, savedText: "A\n\nP\n\nQ", passageBaseRevision: 4)
+
+        // Two passages added one after another: the mark this device read names the latest (4) while the message that
+        // holds A is at 3. The gap between the revisions decides nothing, the refusal's reason and this exact revision do.
+        XCTAssertEqual(
+            outcome("A\n\nP\n\nQ", evidence: sawBoth, refusal: sentFirstElsewhere), .supersededComposite(provenSplit: true)
+        )
+        XCTAssertEqual(
+            outcome("A\n\nP\n\nQ", evidence: .init(revision: 5, savedText: "A\n\nP\n\nQ", passageBaseRevision: nil), refusal: sentFirstElsewhere),
+            unproven, "Without the mark this device cannot tell the passages from words it typed"
+        )
+        XCTAssertEqual(outcome("A\n\nP\n\nQ and more", evidence: sawBoth, refusal: sentFirstElsewhere), unproven)
+        XCTAssertEqual(outcome("A\n\nP\n\nQ", attachments: ["5"], evidence: sawBoth, refusal: sentFirstElsewhere), unproven)
+        XCTAssertEqual(
+            outcome("A\n\nP\n\nQ", evidence: .init(revision: 4, savedText: "A\n\nP\n\nQ", passageBaseRevision: 4), refusal: sentFirstElsewhere),
+            unproven, "Another revision than the one the refusal names"
+        )
     }
 
     func testSupersededCompositeCopyIsPlainAndSaysWhereTheTextWent() {

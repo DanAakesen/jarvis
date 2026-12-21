@@ -37,10 +37,11 @@ public enum ChatDraftAlreadySentOutcome: Equatable, Sendable {
     /// Nothing was stored for this request. The text goes back to the owner, who decides whether to send it again.
     case keepForOwner(ChatDraftKeepReason)
     /// The server refused a composite: the draft it was made from was sent first, so the earlier message went out once and
-    /// only the passage added to it is still unsent. Nothing was stored for this request and it is never sent as it stands.
-    /// With `provenSplit` this device saw that exact composite and its handoff mark, the refusal names the draft the mark
-    /// names, and this request was that composite word for word with no files, so the earlier message is the sent part
-    /// and the passage stays in the shared draft: nothing is kept. Without it nothing proves what this text holds, so it
+    /// only the passage or passages added to it are still unsent. Nothing was stored for this request and it is never sent
+    /// as it stands. With `provenSplit` this device saw that exact composite and its handoff mark, the refusal names a
+    /// sent revision at or below the one the mark was made from (one passage, or several that were added one after
+    /// another), and this request was that composite word for word with no files, so the earlier message is the sent part
+    /// and the passages stay in the shared draft: nothing is kept. Without it nothing proves what this text holds, so it
     /// is kept whole and apart for the owner. Either way it is never settled as sent, and the draft is read again.
     case supersededComposite(provenSplit: Bool)
 }
@@ -73,11 +74,15 @@ public enum ChatDraftAlreadySentPolicy {
         history: ChatHistoryPage?
     ) -> ChatDraftAlreadySentOutcome {
         if refusal.isSupersededComposite {
+            // The reason alone says this revision was not sent and that `sentRevision` holds its earlier part, so the gap
+            // between the two never matters: with two passages the mark this device read (the latest passage's) names a
+            // revision above the one sent. This device only has to show that it sent exactly this revision, word for
+            // word, as one the backend built from passages, and that the sent revision is not above that mark.
             let trimmed = { (text: String) in text.trimmingCharacters(in: .whitespacesAndNewlines) }
             let proven = submittedAttachmentIDs.isEmpty && !carriesFrame
-                && refusal.draftRevision == refusal.sentRevision + 1
+                && refusal.sentRevision < refusal.draftRevision
                 && sentDraft?.revision == refusal.draftRevision
-                && sentDraft?.passageBaseRevision == refusal.sentRevision
+                && sentDraft?.passageBaseRevision.map { $0 >= refusal.sentRevision } == true
                 && sentDraft.map { trimmed($0.savedText) == trimmed(submittedText) } == true
             return .supersededComposite(provenSplit: proven)
         }
