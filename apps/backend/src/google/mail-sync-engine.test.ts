@@ -214,4 +214,67 @@ describe('mail sync engine', () => {
     expect(await sync.run(foreign)).toBe('wait');
     expect(await sync.describe(foreign)).toMatchObject({ error: 'account_changed', counts: { threads: 0 } });
   });
+
+  it('keeps every readable message when one body is damaged, marks only lossy damage unavailable and never retries it', async () => {
+    const skipped: string[] = [];
+    const { gmail, store, sync, build, settle } = setup({ onSkip: (_a, id, code) => skipped.push(`${id}:${code}`) });
+    gmail.fill(3);
+    gmail.send('alt', { text: 'cut plain', html: '<p>whole html</p>', damage: 'text' });
+    gmail.send('lost', { damage: 'both', html: '<p>cut</p>' });
+    gmail.send('part', { text: 'first half', damage: 'second' });
+    gmail.send('mixed', { text: 'fine' });
+    gmail.send('mixed', { text: 'cut', damage: 'text' });
+    await sync.ensure(account);
+    expect(await settle()).toBe('idle');
+    expect(skipped).toEqual([]);
+    const read = async (id: string) => (await store.thread(account, id))!.messages;
+    const [alt] = await read('alt');
+    expect(alt).toMatchObject({ state: 'ready', message: { contentGap: { status: 'alternative' } } });
+    expect(alt!.message.text).toContain('whole html');
+    const [lost] = await read('lost');
+    expect(lost).toMatchObject({ state: 'unavailable', message: { text: '', contentGap: { status: 'unavailable' } } });
+    expect(lost!.message.from.email).toBe('friend@example.org');
+    const [part] = await read('part');
+    expect(part).toMatchObject({ state: 'unavailable', message: { text: 'first half', contentGap: { status: 'partial' } } });
+    expect((await read('mixed')).map(m => m.state)).toEqual(['ready', 'unavailable']);
+    expect((await sync.describe(account)).counts).toMatchObject({ threads: 7, bodiesUnavailable: 3 });
+
+    // The same Gmail revision is never read again: not by later sweeps, not by a restart, not while other threads change.
+    sync.stop();
+    gmail.fill(1, 'new');
+    gmail.reset();
+    const restarted = build();
+    await restarted.resume();
+    for (let i = 0; i < 5; i++) {
+      await restarted.run(account, { force: true });
+      gmail.relabel(`t000${i % 3}`, ['STARRED']);
+      await settle(restarted, { force: true });
+    }
+    for (const id of ['lost', 'part', 'mixed', 'alt']) expect(gmail.calls.filter(c => c === `threads/${id}` || c.startsWith('messages')), id).toEqual([]);
+    expect((await sync.describe(account)).counts.bodiesUnavailable).toBe(3);
+    restarted.stop();
+
+    // A new revision of the message is read once, and a fixed body becomes ready.
+    gmail.threads.get('lost')![0]!.damage = undefined;
+    gmail.relabel('lost', ['STARRED']);
+    gmail.reset();
+    const again = build();
+    await again.resume();
+    await settle(again, { force: true });
+    expect(gmail.calls.filter(c => c.startsWith('messages') || c === 'threads/lost').length).toBeGreaterThan(0);
+    expect((await read('lost'))[0]!.state).toBe('ready');
+  });
+
+  it('does not store a body as unavailable when Gmail fails while reading it, so a later sweep reads it', async () => {
+    const { gmail, store, sync, clock } = setup();
+    gmail.send('t1', { text: 'later' });
+    await sync.ensure(account);
+    gmail.fail(() => new GoogleApiError('uncertain'));
+    expect(await sync.run(account, { force: true })).toBe('wait');
+    expect(await store.thread(account, 't1')).toBeUndefined();
+    gmail.fail(undefined);
+    clock.now += 10 * 60_000;
+    for (let i = 0; i < 20 && (await sync.run(account)) === 'more'; i++);
+    expect((await store.thread(account, 't1'))!.messages[0]).toMatchObject({ state: 'ready' });
+  });
 });

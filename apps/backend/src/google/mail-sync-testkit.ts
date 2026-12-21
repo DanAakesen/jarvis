@@ -5,8 +5,12 @@ import { GoogleApiError, type GoogleApiClient } from './api-client.js';
 export interface FakeMessage {
   id: string; threadId: string; labels: string[]; at: number; historyId: number;
   from: string; to: string; subject: string; text: string; file?: { name: string; data: string };
+  /** An HTML alternative of the same message. */
+  html?: string;
+  /** Which body part Gmail returns cut short (its declared size no longer matches its bytes). */
+  damage?: 'text' | 'html' | 'both' | 'second';
 }
-const encoded = (data: string) => ({ data: Buffer.from(data).toString('base64url'), size: Buffer.byteLength(data) });
+const encoded = (data: string, short = false) => ({ data: Buffer.from(data).toString('base64url'), size: Buffer.byteLength(data) + (short ? 7 : 0) });
 
 export function fakeGmail(email = 'owner@example.org') {
   const threads = new Map<string, FakeMessage[]>();
@@ -24,9 +28,13 @@ export function fakeGmail(email = 'owner@example.org') {
   function render(m: FakeMessage, full: boolean) {
     const headers = [{ name: 'From', value: m.from }, { name: 'To', value: m.to }, { name: 'Subject', value: m.subject }, { name: 'Message-Id', value: `<${m.id}@example.org>` }];
     const base = { id: m.id, threadId: m.threadId, historyId: String(m.historyId), labelIds: [...m.labels], internalDate: String(m.at), snippet: m.text.slice(0, 80) };
-    const mimeType = m.file ? 'multipart/mixed' : 'multipart/alternative';
+    const mimeType = m.file || m.damage === 'second' ? 'multipart/mixed' : 'multipart/alternative';
     if (!full) return { ...base, payload: { mimeType, headers } };
-    const parts = [{ mimeType: 'text/plain', body: encoded(m.text) }, ...(m.file ? [{ filename: m.file.name, mimeType: 'application/pdf', body: encoded(m.file.data) }] : [])];
+    const cut = (kind: 'text' | 'html') => m.damage === kind || m.damage === 'both';
+    const parts = [{ mimeType: 'text/plain', body: encoded(m.text, cut('text')) },
+      ...(m.html ? [{ mimeType: 'text/html', body: encoded(m.html, cut('html')) }] : []),
+      ...(m.damage === 'second' ? [{ mimeType: 'text/html', body: encoded('<p>second half</p>', true) }] : []),
+      ...(m.file ? [{ filename: m.file.name, mimeType: 'application/pdf', body: encoded(m.file.data) }] : [])];
     return { ...base, payload: { mimeType, headers, parts } };
   }
   const listed = (labelId: string | null) => [...threads.entries()]

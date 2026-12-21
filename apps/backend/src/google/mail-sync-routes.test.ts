@@ -208,6 +208,19 @@ describe('Mail mirror routes', () => {
     expect(await app.mailSync!.accounts.ownsAccount(owner, account)).toBe(true);
   });
 
+  it('serves a thread with a damaged body: the readable messages stay, bodyStates agree with contentGap and the mirror says why', async () => {
+    const { app, gmail, settle } = await setup();
+    gmail.send('t1', { text: 'whole first message' });
+    gmail.send('t1', { text: 'cut', damage: 'text' });
+    gmail.send('t1', { text: 'plain', html: '<p>rich</p>', damage: 'text' });
+    await settle();
+    const detail = mailSyncDetailSchema.parse((await app.inject({ url: '/mail/sync/threads/t1', headers })).json());
+    expect(detail.bodyStates.map(s => s.state)).toEqual(['ready', 'unavailable', 'ready']);
+    expect(detail.messages.map(m => m.contentGap?.status)).toEqual([undefined, 'unavailable', 'alternative']);
+    expect(detail.messages[0]!.text).toBe('whole first message');
+    expect(detail.messages[1]!.from.email).toBe('friend@example.org');
+  });
+
   it('keeps the mirror cursor opaque and valid for the strict schemas, and reports one list snapshot on every page', async () => {
     const { app, gmail, settle, mirror } = await setup();
     gmail.fill(10);

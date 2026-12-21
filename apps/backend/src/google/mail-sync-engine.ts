@@ -3,7 +3,7 @@ import { z } from 'zod';
 import { mailIdSchema, type MailMessage, type MailSyncState } from '@jarvis/contracts';
 import type { GmailSession, GoogleApiClient } from './api-client.js';
 import { message, readThread, summarize, matchesView, labels as readLabels } from './mail-read.js';
-import { envelope, readMessage, type RawMessage } from './mail-mime.js';
+import { bodyState, envelope, readMessage, type RawMessage } from './mail-mime.js';
 import { needsReply, replyCandidate } from './mail-needs-reply.js';
 import { bindMailbox, check, cursor, fault, MailFault, OwnLimit, resume, type Mailbox } from './mail-session.js';
 import { quotaUnits, createLimiter, type createCooldown, type Quota } from './mail-throttle.js';
@@ -175,10 +175,10 @@ export function createMailSync(options: MailSyncOptions) {
       let body: MailMessage;
       let state: MirrorMessage['state'];
       if (raw) {
-        try { body = await readMessage(box, raw); state = 'ready'; }
+        try { body = await readMessage(box, raw); state = bodyState(body); }
         catch (error) {
           if (!(error instanceof MailFault) || error instanceof OwnLimit || !unreadable.has(error.reason)) throw error;
-          body = { ...envelope(raw, box), text: '', attachments: [] };
+          body = { ...envelope(raw, box), text: '', attachments: [], contentGap: { status: 'unavailable', parts: [{ part: 'text', reason: 'invalid' }] } };
           state = 'unavailable';
         }
       } else { body = { ...old!.message, ...envelope(entry, box) }; state = old!.state; }
