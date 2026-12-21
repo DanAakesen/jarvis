@@ -703,6 +703,9 @@ return {
         response: { 400: errorResponse, 404: errorResponse, 503: errorResponse },
       },
     }, async (request, reply) => {
+      // Before any await: a stop that lands while this request looks things up or is saved is not the one Dan had in view.
+      const requestOwner = draftOwner(request);
+      const requestView = requestOwner ? app.workContext?.acceptRequest(requestOwner) : undefined;
       const turnStartedAt = performance.now();
       const store = app.conversationStore;
       const submission = submissionScope(request, request.body.submissionId);
@@ -874,7 +877,7 @@ return {
         throw error;
       }
       activeTurn.rootMessageId = userMessage.id;
-      if (owner) app.workContext?.noteRequest(owner, userMessage.id);
+      if (owner && requestView) app.workContext?.noteRequest(owner, userMessage.id, requestView);
       activeTurn.consumedThrough = userMessage.id;
       let agentVisualContext = visualContext;
       let visualResult: ConversationVisualResult | undefined;
@@ -1470,6 +1473,8 @@ return {
       if (!text) return reply.code(400).send({ error: 'Message text cannot be empty' });
       const activeTurn = activeTurns.get(sessionId);
       const owner = draftOwner(request);
+      // Before any await: a stop that lands while this steer waits for an earlier write or is saved is not the one in view.
+      const requestView = owner ? app.workContext?.acceptRequest(owner) : undefined;
       if (request.body.draftRevision !== undefined && !owner) return reply.code(403).send({ error: 'Only the owner can send a draft.' });
       const submission = submissionScope(request, request.body.submissionId);
       const priorSteer = await priorSubmission(submission, text, []);
@@ -1502,7 +1507,7 @@ return {
         });
         if (!saved) return null;
         // Pin the stop in view before this steer's own stop attempt, which records a newer one against saved.id.
-        if (owner) app.workContext?.noteRequest(owner, saved.id);
+        if (owner && requestView) app.workContext?.noteRequest(owner, saved.id, requestView);
         const handled = await app.ownerInteractions?.resolveFoodEstimateReply?.(
           saved, approvalDeciderFor(request), AbortSignal.timeout(10_000),
         );

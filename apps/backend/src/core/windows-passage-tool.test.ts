@@ -149,13 +149,13 @@ async function setup(options: { readonly draft?: { readonly text: string; readon
 
   /**
    * One call through the real dispatcher, the way the chat model makes it. A null header is left out. The first call for a message
-   * notes the stop in view first, as the conversation route does when it stores Dan's message, unless `stored` is false.
+   * notes the stop in view first, as the conversation route does when it accepts and stores Dan's message, unless `stored` is false.
    */
   const call = async (headers: Record<string, string | null> = {}, payload: Record<string, unknown> = {}, { stored = true } = {}) => {
     const merged = {
       authorization: `Bearer ${piAuth.dispatch.token}`, 'content-type': 'application/json', 'x-jarvis-pi': 'turn', 'x-jarvis-message-id': messageId, ...headers,
     };
-    if (stored && merged['x-jarvis-message-id']) app.workContext.noteRequest(owner, merged['x-jarvis-message-id']);
+    if (stored && merged['x-jarvis-message-id']) app.workContext.noteRequest(owner, merged['x-jarvis-message-id'], app.workContext.acceptRequest(owner));
     const response = await app.inject({
       method: 'POST',
       url: '/tools/add_windows_passage_to_draft',
@@ -340,16 +340,21 @@ describe('add_windows_passage_to_draft through the tool route', () => {
     });
 
     describe('when another stop lands between the request and the tool call', () => {
-      /** Dan stopped on `h.stop` (M1) and asked; a second tab then stops on `second` (M2) before the tool runs. */
-      const askThenAnotherTabStops = async () => {
+      /**
+       * Dan stopped on `h.stop` (M1) and asked; a second tab then stops on `second` (M2) before the tool runs. With `whileSaving`, M2
+       * lands after the request was accepted and before its message is stored, as when the write is held.
+       */
+      const askThenAnotherTabStops = async ({ whileSaving = false } = {}) => {
         const h = await setup({ draft: { text: 'To: Anna\n\nSee you at 5, and', revision: 4 } });
-        h.app.workContext.noteRequest(owner, messageId);
+        const view = h.app.workContext.acceptRequest(owner);
+        if (!whileSaving) h.app.workContext.noteRequest(owner, messageId, view);
         const m2 = await h.stopOnPassage({ text: second, tab: h.shareTab() });
+        if (whileSaving) h.app.workContext.noteRequest(owner, messageId, view);
         return { h, m2 };
       };
 
-      it('still carries the passage that was in view when Dan asked, never the later stop, with his recipient and edits kept', async () => {
-        const { h, m2 } = await askThenAnotherTabStops();
+      it.each([false, true])('still carries the passage that was in view when Dan asked, never the later stop, with his recipient and edits kept (stop landed while saving: %s)', async (whileSaving) => {
+        const { h, m2 } = await askThenAnotherTabStops({ whileSaving });
         const answer = await h.call();
         expect(answer.body.result).toMatchObject({ delivered: true, added: true });
         expect(h.draft).toEqual({ text: `To: Anna\n\nSee you at 5, and\n\n${passageText}`, revision: 5 });
@@ -396,10 +401,12 @@ describe('add_windows_passage_to_draft through the tool route', () => {
         }
       });
 
-      it('adds nothing when no stop was in view when Dan asked, and a stop that lands afterwards is not taken for it', async () => {
+      it.each([false, true])('adds nothing when no stop was in view when Dan asked, and a stop that lands afterwards is not taken for it (stop landed while saving: %s)', async (whileSaving) => {
         const h = await setup({ draft: { text: 'To: Anna', revision: 2 }, stopped: false });
-        h.app.workContext.noteRequest(owner, messageId);
+        const view = h.app.workContext.acceptRequest(owner);
+        if (!whileSaving) h.app.workContext.noteRequest(owner, messageId, view);
         await h.stopOnPassage({ text: second });
+        if (whileSaving) h.app.workContext.noteRequest(owner, messageId, view);
         const answer = await h.call();
         expect(answer.body.outcome).toBe('refused');
         nothingAsked(h, second);
@@ -426,11 +433,12 @@ describe('add_windows_passage_to_draft through the tool route', () => {
 
       it('adds nothing for a message whose pin was pushed out by 256 others, even when it is stored again after a later stop', async () => {
         const h = await setup(withDraft);
-        h.app.workContext.noteRequest(owner, messageId);
-        for (let id = 7100; id <= 7100 + 256; id += 1) h.app.workContext.noteRequest(owner, String(id));
+        const pin = (id: string) => h.app.workContext.noteRequest(owner, id, h.app.workContext.acceptRequest(owner));
+        pin(messageId);
+        for (let id = 7100; id <= 7100 + 256; id += 1) pin(String(id));
         await h.stopOnPassage({ text: second, tab: h.shareTab() });
         // The duplicate persistence of the same message, after the later stop, must not pin that stop for it.
-        h.app.workContext.noteRequest(owner, messageId);
+        pin(messageId);
         const answer = await h.call({}, {}, { stored: false });
         expect(answer.body.result).toMatchObject({ delivered: false, stopUnknown: true });
         unknown(h);

@@ -16,6 +16,7 @@ import {
   type SubmissionReceipt,
 } from './conversation-submissions.js';
 import { readVoicePress, saveTypedAnswer, saveVoicePress, voicePressPayloadHash, type VoicePress } from './voice-press.js';
+import { WorkContext } from './work-context.js';
 
 describe('client submission identity', () => {
   it('hashes the words and attachments of one press, not the order or case of its attachment IDs', () => {
@@ -192,5 +193,62 @@ describe('typed Voice press persistence', () => {
     for (const bad of [{ owner: 'not-a-uuid' }, { id: 'x' }, { sessionId: '0' }, { text: '  ' }, { joins: 'abc' }]) {
       await expect(saveVoicePress(store, press(bad))).rejects.toThrow('Invalid voice press');
     }
+  });
+
+  describe('the stop in view when a typed press was accepted', () => {
+    const stopOn = (context: WorkContext, owner: string, motionId: string) =>
+      context.recordScrollStop(owner, { motion: { workspaceSessionId: 'ws-1', tabId: 'web-1', motionId }, stopId: `stop-${motionId}` });
+    // The order a transport follows: take the view first, save, and bind it only when this attempt stored the message.
+    const attempt = async (context: WorkContext, store: Pick<ConversationStore, 'addMessage'>, voice: VoicePress) => {
+      const view = context.acceptRequest(voice.owner);
+      const saved = await saveVoicePress(store, voice);
+      return { saved, pin: saved.status === 'stored' ? context.noteRequest(voice.owner, saved.message.id, view) : undefined };
+    };
+    const meant = (context: WorkContext, owner: string, messageId: string, mayStopItself = false) => {
+      const requested = context.stopForRequest(owner, messageId, { mayStopItself });
+      return requested.kind === 'stop' ? requested.entry.stopId : requested.kind;
+    };
+
+    it('keeps the stop that was in view, or that there was none, while the write is held, for the attempt that stored the press only', async () => {
+      const { store } = memoryStore();
+      const context = new WorkContext();
+      const released = Promise.withResolvers<void>();
+      const entered = Promise.withResolvers<void>();
+      const held: Pick<ConversationStore, 'addMessage'> = {
+        addMessage: async input => { entered.resolve(); await released.promise; return store.addMessage(input); },
+      };
+      stopOn(context, OWNER, 'm1');
+      const storing = attempt(context, held, press());
+      await entered.promise;
+      stopOn(context, OWNER, 'm2');
+      released.resolve();
+      expect(await storing).toMatchObject({ saved: { status: 'stored', message: { id: '1' } }, pin: 'pinned' });
+      expect(meant(context, OWNER, '1')).toBe('stop-m1');
+      expect(meant(context, OWNER, '1', true)).toBe('moved');
+
+      // A reconnect, another replica, a changed payload and a refused join stored nothing, so none of them binds or moves anything.
+      expect((await attempt(context, store, press({ id: PRESS_ID.toUpperCase() }))).pin).toBeUndefined();
+      expect(await attempt(context, store, press({ text: 'Add soy milk' }))).toMatchObject({ saved: { status: 'conflict' } });
+      expect(await attempt(context, store, press({ id: CORRECTION_ID, joins: '9' }))).toMatchObject({ saved: { status: 'join_refused' } });
+      expect(meant(context, OWNER, '1')).toBe('stop-m1');
+
+      // No stop was in view for this owner when the press arrived: the stop that lands while it is saved is not taken for it.
+      const quiet = Promise.withResolvers<void>();
+      const reached = Promise.withResolvers<void>();
+      const slow: Pick<ConversationStore, 'addMessage'> = {
+        addMessage: async input => { reached.resolve(); await quiet.promise; return store.addMessage(input); },
+      };
+      const other = attempt(context, slow, press({ owner: OTHER_OWNER }));
+      await reached.promise;
+      stopOn(context, OTHER_OWNER, 'm3');
+      quiet.resolve();
+      const stored = await other;
+      expect(stored).toMatchObject({ saved: { status: 'stored' }, pin: 'pinned' });
+      if (stored.saved.status !== 'stored') throw new Error('expected a stored press');
+      expect(meant(context, OTHER_OWNER, stored.saved.message.id)).toBe('none');
+      expect(meant(context, OTHER_OWNER, stored.saved.message.id, true)).toBe('none');
+      // One owner's stop is never another owner's: the first owner's message still means its own stop.
+      expect(meant(context, OWNER, '1')).toBe('stop-m1');
+    });
   });
 });

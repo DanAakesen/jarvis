@@ -3426,7 +3426,7 @@ describe('the real Windows Chat turn for a web destination', () => {
       const recorded = vi.spyOn(chat.app.workContext, 'recordScrollStop');
       await stopWhileLookupRuns(chat);
       const [root, steered] = chat.messages.filter(({ role }) => role === 'dan');
-      expect(noted.mock.calls).toEqual([[chat.owner, root!.id], [chat.owner, steered!.id]]);
+      expect(noted.mock.calls).toEqual([[chat.owner, root!.id, expect.anything()], [chat.owner, steered!.id, expect.anything()]]);
       // The steer is anchored before the stop its own message causes is recorded.
       expect(noted.mock.invocationCallOrder[1]).toBeLessThan(recorded.mock.invocationCallOrder[0]!);
       const earlier = chat.app.workContext.latestScrollStop(chat.owner)!;
