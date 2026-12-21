@@ -8,6 +8,10 @@ export const MiB = 1024 * 1024;
 export class MailFault extends Error {
   constructor(readonly code: number, readonly reason: string, readonly unknown = false, readonly retryAfterSeconds = throttleSeconds) { super(reason); }
 }
+/** What Gmail returned for one message or part cannot be proven complete. It comes back the same on every retry, so 422, never 503. */
+export class DamagedContent extends MailFault {
+  constructor(reason: 'incomplete_content' | 'invalid_content' | 'unsupported_encoding' | 'invalid_sender') { super(422, reason); }
+}
 /** One of our own limits, not Gmail's: it must never pause Mail or Home reads for the account. */
 export class OwnLimit extends MailFault {
   constructor(retryAfterSeconds: number) { super(429, 'throttled', false, retryAfterSeconds); }

@@ -67,13 +67,15 @@ export async function verifySelection(request: FastifyRequest, bound: BoundMail,
   } catch { throw new ToolRefusal(staleMail); }
 }
 export async function selectedContent(selected: SelectedMail, offset: number) {
-  const {mail,gaps} = await (selected.reads ? selected.reads.read(selected.box,selected.raw) : readableMessage(selected.box,selected.raw));
+  const {mail} = await (selected.reads ? selected.reads.read(selected.box,selected.raw) : readableMessage(selected.box,selected.raw));
   if (!selected.active()) throw new ToolRefusal(staleMail);
   const end = offset + 6000;
-  const contentWarnings = gapNotes(gaps);
+  const contentWarnings = gapNotes(mail);
   return { untrusted:true, id:mail.messageId,threadId:mail.threadId,subject:mail.subject,from:mail.from,
     receivedDateTime:mail.at,body:mail.text.slice(offset,end),bodyTruncated:mail.text.length > end,
     nextBodyOffset:mail.text.length > end ? end : null, attachments:mail.attachments,
+    // The verified text of a body that is not whole is still shown, but marked so it is never treated as the full message.
+    ...(mail.contentGap ? {contentGap:mail.contentGap} : {}),
     ...(contentWarnings.length ? {contentWarnings} : {}),
     sourceLink:'https://mail.google.com/mail/u/?authuser=' + encodeURIComponent(selected.box.email) + '#all/' + mail.threadId };
 }

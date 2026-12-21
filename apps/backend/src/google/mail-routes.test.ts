@@ -8,7 +8,7 @@ import { createMailModule } from './mail-routes.js';
 import { type Job, type MailStore, type Operation } from './mail-store.js';
 import { dispatch, getDraft, saveDraft } from './mail-drafts.js';
 import { digest, MiB, openMailbox } from './mail-session.js';
-import { buildMime, envelope, inertHtml } from './mail-mime.js';
+import { buildMime, envelope, gmailMessage, inertHtml, readMessage } from './mail-mime.js';
 import { changes, matchesView } from './mail-read.js';
 import { selectedDraft, sendSelected, verifySelection } from './mail-selection.js';
 import type { ReplySuggestionPorts } from './mail-reply-suggestion.js';
@@ -215,6 +215,22 @@ describe('owner Mail', () => {
     expect((await app.inject({url:'/mail/threads/t1?messageId=other',headers})).statusCode).toBe(404);
     expect(inertHtml('<svg><script>alert()</script></svg><a href="javascript:x"><b>Safe</b></a><style>url(x)</style>'))
       .toEqual({html:'<b>Safe</b>',text:'Safe'});
+  });
+  it('uses the same message\'s whole alternative, and otherwise names exactly what is missing',async () => {
+    const {box} = await setup();
+    const truncated = (value: string) => ({...encoded(value),size:Buffer.byteLength(value) + 5});
+    const read = (parts: unknown[],mimeType = 'multipart/alternative') =>
+      readMessage(box,gmailMessage.parse({...mail('m9'),payload:{...mail().payload,mimeType,parts}}));
+    const whole = {mimeType:'text/html',body:encoded('<p>Hello</p>')};
+    const fromHtml = await read([{mimeType:'text/plain',body:truncated('Hello')},whole]);
+    expect(fromHtml).toMatchObject({text:'Hello',html:'<p>Hello</p>',contentGap:{status:'alternative',parts:[{part:'text',reason:'incomplete'}]}});
+    const piece = await read([{mimeType:'text/plain',body:encoded('First')},{mimeType:'text/html',body:truncated('<p>Second</p>')}],'multipart/mixed');
+    expect(piece).toMatchObject({text:'First',contentGap:{status:'partial',parts:[{part:'html',reason:'incomplete'}]}});
+    const none = await read([{mimeType:'text/plain',body:truncated('Hello')},{mimeType:'text/html',body:{data:'***',size:3}}]);
+    expect(none).toMatchObject({text:'',from:{email:'friend@example.org'},contentGap:{status:'unavailable',
+      parts:[{part:'text',reason:'incomplete'},{part:'html',reason:'invalid'}]}});
+    expect(none).not.toHaveProperty('html');
+    expect(none.attachments).toEqual([]);
   });
   it('uses the profile cursor before reads and resets expired history without accepting another account',async () => {
     const {box,call} = await setup();
@@ -425,26 +441,23 @@ describe('reply suggestion', () => {
     for (const secret of ['Dinner','friend@example.org','Thanks, I will come back',body.expectedRevision]) expect(logged).not.toContain(secret);
   });
 
-  it('suggests from the readable text of a message with a damaged part and tells the model about the gap',async () => {
-    const {post,model,call} = await suggestion();
+  it('refuses a suggestion or a forward from a body that could not be read, and still allows a plain reply',async () => {
+    const {post,model,call,app} = await suggestion();
     const original = call.getMockImplementation()!;
-    const partial = (parts: unknown[]) => call.mockImplementation(async (path,options) => {
-      if (String(path).split('?')[0] !== '/messages/m1') return original(path,options);
-      const message = mail();
-      return {...message,payload:{...message.payload,parts}};
+    call.mockImplementation(async (path,options) => {
+      if (path.split('?')[0] !== '/messages/m1') return original(path,options);
+      const damaged = mail();
+      damaged.payload.parts[0]!.body.size += 7;
+      return damaged;
     });
-    partial([{mimeType:'text/plain',body:encoded('Can we have dinner on Friday?')},{mimeType:'text/html',body:{data:'***',size:3}}]);
-    const result = await post();
-    expect(result.statusCode).toBe(200);
-    const prompt = model.mock.calls[0]![0];
-    expect(prompt.user).toContain('Can we have dinner on Friday?');
-    expect(prompt.user).toContain('Part of the message text is damaged or incomplete.');
-    const damagedPlain = await suggestion();
-    const fallback = damagedPlain.call.getMockImplementation()!;
-    damagedPlain.call.mockImplementation(async (path,options) => String(path).split('?')[0] === '/messages/m1'
-      ? {...mail(),payload:{...mail().payload,parts:[{mimeType:'text/plain',body:{data:'***',size:3}}]}} : fallback(path,options));
-    expect((await damagedPlain.post()).statusCode).toBe(503);
-    expect(damagedPlain.model).not.toHaveBeenCalled();
+    const refused = await post();
+    expect(refused.statusCode).toBe(422);
+    expect(refused.json()).toEqual({error:'incomplete_content',message:'incomplete content',retryable:false});
+    expect(model).not.toHaveBeenCalled();
+    const draft = (mode: string) => app.inject({method:'POST',url:'/mail/drafts',headers:{...headers,'idempotency-key':randomUUID()},
+      payload:{mode,messageId:'m1'}});
+    expect((await draft('forward')).statusCode).toBe(422);
+    expect((await draft('reply')).statusCode).toBe(200);
   });
 
   it('fetches a body part once when the same message is suggested twice',async () => {

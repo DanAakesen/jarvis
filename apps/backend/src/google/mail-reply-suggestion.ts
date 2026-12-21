@@ -3,9 +3,9 @@ import { z } from 'zod';
 import { mailReplySuggestionSchema, type MailReplySuggestion, type MailReplySuggestionRequest } from '@jarvis/contracts';
 import type { ApprovalModelPort } from '../core/approval-interpreter.js';
 import { envelope } from './mail-mime.js';
-import { gapNotes, readableMessage, unreadable, type MailReads } from './mail-readable.js';
+import { incomplete, readableMessage, type MailReads } from './mail-readable.js';
 import { message } from './mail-read.js';
-import { check, MailFault, ModelLimit, type Mailbox } from './mail-session.js';
+import { check, DamagedContent, MailFault, ModelLimit, type Mailbox } from './mail-session.js';
 
 export interface ReplySuggestionPorts {
   /** One tool-free JSON completion on the existing Foundry transport. It records its own usage. */
@@ -50,10 +50,9 @@ export function createReplySuggester(ports: ReplySuggestionPorts, now: () => num
       const mail = envelope(raw, box);
       check(mail.revision === request.expectedRevision, 409, 'stale_selection');
       const read = await (reads ? reads.read(box, raw) : readableMessage(box, raw));
-      // Nothing readable is left to answer, so refuse rather than reply to an empty email.
-      check(!unreadable(read), 503, 'unavailable');
       const content = read.mail;
-      const contentWarnings = gapNotes(read.gaps);
+      // A suggestion written from part of the email would answer a message nobody read.
+      if (incomplete(content)) throw new DamagedContent('incomplete_content');
       const nonce = randomBytes(8).toString('hex');
       const owner = await ports.ownerContext?.(signal).catch(() => '') ?? '';
       const prompt = {
@@ -61,7 +60,6 @@ export function createReplySuggester(ports: ReplySuggestionPorts, now: () => num
         user: `email_${nonce}: ${JSON.stringify({
           from: mail.from, to: mail.to, cc: mail.cc, date: mail.at, subject: mail.subject,
           body: content.text.replaceAll(nonce, '').slice(0, maxEmailChars),
-          ...(contentWarnings.length ? { contentWarnings } : {}),
         })}`,
       };
       // The check and the start are one synchronous step, so concurrent requests cannot all pass before any starts.

@@ -1,7 +1,7 @@
 import { ZodError } from 'zod';
 import { GoogleApiError } from './api-client.js';
 import { envelope, header, type RawMessage } from './mail-mime.js';
-import { readableMessage, unreadable, type ReadableMail } from './mail-readable.js';
+import { incomplete, readableMessage, type ReadableMail } from './mail-readable.js';
 import { MailFault, type Mailbox } from './mail-session.js';
 
 // Needs reply is a quiet, model-free list. A thread qualifies only with positive evidence that the latest
@@ -147,7 +147,11 @@ export async function needsReply(box: Mailbox, entries: RawMessage[], own: Reado
   }
   try {
     const read = await (options.read ?? readableMessage)(box, raw);
-    if (unreadable(read)) options.onUnreadable?.();
+    // Part of the message is missing, so the question may be in the part nobody could read: never a candidate.
+    if (incomplete(read.mail)) {
+      options.onUnreadable?.();
+      return false;
+    }
     return asksReader(read.mail.subject, sentText(read), transactionalSender.test(read.mail.from.email.split('@')[0]!));
   } catch (error) {
     // Content that cannot be read as text is never evidence.
