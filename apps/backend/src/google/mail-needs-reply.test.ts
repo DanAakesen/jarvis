@@ -1,4 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
+import { ZodError } from 'zod';
+import { GoogleApiError } from './api-client.js';
 import { asksReader, needsReply, ownText, replyCandidate } from './mail-needs-reply.js';
 import type { RawMessage } from './mail-mime.js';
 import type { Mailbox } from './mail-session.js';
@@ -137,5 +139,40 @@ describe('thread candidates', () => {
     expect(load).not.toHaveBeenCalled();
     expect(await needsReply(box, [raw('m1', ask)], own, load)).toBe(true);
     expect(load).toHaveBeenCalledTimes(1);
+  });
+
+  describe('with an unreadable part', () => {
+    const inline = (text: string, size = Buffer.byteLength(text)) => ({ data:Buffer.from(text).toString('base64url'), size });
+    const parts = (...p: [string, ReturnType<typeof inline>][]) => {
+      const message = raw('m1');
+      return { ...message, payload:{ ...message.payload, mimeType:'multipart/alternative',
+        parts:p.map(([mimeType, body]) => ({ mimeType, body })) } } as unknown as RawMessage;
+    };
+    const bad = { data:'***', size:3 };
+    const html = (text: string) => inline(`<p>${text}</p>`);
+
+    it('still sees the ask in the readable part and never counts the damaged one as evidence', async () => {
+      const unreadable = vi.fn();
+      expect(await needsReply(box, [raw('m1')], own, async () => parts(['text/plain', inline(ask.body)], ['text/html', bad]), { onUnreadable:unreadable })).toBe(true);
+      expect(await needs(parts(['text/plain', bad], ['text/html', html(ask.body)]), [raw('m1')])).toBe(true);
+      expect(unreadable).not.toHaveBeenCalled();
+    });
+
+    it('does not let quoted HTML text replace a readable plain part', async () => {
+      const quoted = html('Thanks, done.<blockquote>Can you send me the contract before Friday?</blockquote>');
+      expect(await needs(parts(['text/plain', inline('Thanks, done.\n\n> Can you send me the contract before Friday?')], ['text/html', quoted]), [raw('m1')])).toBe(false);
+    });
+
+    it('reports a message with nothing readable and keeps the rest of the page alive', async () => {
+      const unreadable = vi.fn();
+      const options = { onUnreadable:unreadable };
+      expect(await needsReply(box, [raw('m1')], own, async () => parts(['text/plain', bad], ['text/html', inline('x', 9)]), options)).toBe(false);
+      expect(await needsReply(box, [raw('m1')], own, async () => { throw new ZodError([]); }, options)).toBe(false);
+      expect(unreadable).toHaveBeenCalledTimes(2);
+    });
+
+    it('still fails the page for a throttle, so the owner is not told nothing needs a reply', async () => {
+      await expect(needsReply(box, [raw('m1')], own, async () => { throw new GoogleApiError('throttled', 429); })).rejects.toMatchObject({ kind:'throttled' });
+    });
   });
 });

@@ -11,6 +11,7 @@ CREATE TABLE dbo.mail_sync_state (
   sweep int NOT NULL,
   streams_json nvarchar(max) NOT NULL CHECK(ISJSON(streams_json)=1),
   pending_json nvarchar(max) NOT NULL CHECK(ISJSON(pending_json)=1),
+  skipped_json nvarchar(max) NOT NULL CHECK(ISJSON(skipped_json)=1),
   recent_ready bit NOT NULL,
   history_complete bit NOT NULL,
   recovering bit NOT NULL,

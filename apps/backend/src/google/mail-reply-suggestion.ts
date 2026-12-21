@@ -2,7 +2,8 @@ import { randomBytes } from 'node:crypto';
 import { z } from 'zod';
 import { mailReplySuggestionSchema, type MailReplySuggestion, type MailReplySuggestionRequest } from '@jarvis/contracts';
 import type { ApprovalModelPort } from '../core/approval-interpreter.js';
-import { readMessage, envelope } from './mail-mime.js';
+import { envelope } from './mail-mime.js';
+import { incomplete, readableMessage, type MailReads } from './mail-readable.js';
 import { message } from './mail-read.js';
 import { check, DamagedContent, MailFault, ModelLimit, type Mailbox } from './mail-session.js';
 
@@ -26,7 +27,7 @@ const system = [
 const outputSchema = z.strictObject({ text: z.string() });
 
 /** Gives up to eight suggestions a minute so a stuck client cannot spend model budget in a loop. */
-export function createReplySuggester(ports: ReplySuggestionPorts, now: () => number = Date.now) {
+export function createReplySuggester(ports: ReplySuggestionPorts, now: () => number = Date.now, reads?: MailReads) {
   const starts: number[] = [];
   function full() {
     const at = now();
@@ -48,9 +49,10 @@ export function createReplySuggester(ports: ReplySuggestionPorts, now: () => num
       check(!raw.labelIds.includes('DRAFT'), 400, 'invalid_request');
       const mail = envelope(raw, box);
       check(mail.revision === request.expectedRevision, 409, 'stale_selection');
-      const content = await readMessage(box, raw);
+      const read = await (reads ? reads.read(box, raw) : readableMessage(box, raw));
+      const content = read.mail;
       // A suggestion written from part of the email would answer a message nobody read.
-      if (content.contentGap && content.contentGap.status !== 'alternative') throw new DamagedContent('incomplete_content');
+      if (incomplete(content)) throw new DamagedContent('incomplete_content');
       const nonce = randomBytes(8).toString('hex');
       const owner = await ports.ownerContext?.(signal).catch(() => '') ?? '';
       const prompt = {

@@ -132,6 +132,33 @@ describe('Mail mirror routes', () => {
     expect(done.json().error).toBe('missing');
   });
 
+  it('never calls an unreadable or not yet re-read thread missing, and says the listing is not complete while one is left out', async () => {
+    const { app, gmail, store, settle } = await setup();
+    gmail.fill(3);
+    gmail.send('broken');
+    gmail.corrupt('broken');
+    await settle();
+    gmail.reset();
+    const unreadable = await app.inject({ url: '/mail/sync/threads/broken', headers });
+    expect(unreadable.statusCode).toBe(404);
+    expect(unreadable.json().error).toBe('not_synced');
+    expect((await app.inject({ url: '/mail/sync/threads/unknown', headers })).json().error).toBe('missing');
+    const page = mailSyncPageSchema.parse((await app.inject({ url: '/mail/sync/threads?folder=inbox&limit=10', headers })).json());
+    expect(page).toMatchObject({ complete: false, stale: false });
+    expect(page.items.map(t => t.threadId)).not.toContain('broken');
+
+    // A thread the history named but the mirror has not re-read yet is not final either.
+    await store.patch(account, { skipped: [], pending: ['later'] });
+    expect((await app.inject({ url: '/mail/sync/threads/later', headers })).json().error).toBe('not_synced');
+    expect(mailSyncPageSchema.parse((await app.inject({ url: '/mail/sync/threads?folder=inbox&limit=10', headers })).json()).complete).toBe(false);
+
+    // Once nothing is left out, "missing" and "complete" hold again.
+    await store.patch(account, { pending: [] });
+    expect((await app.inject({ url: '/mail/sync/threads/later', headers })).json().error).toBe('missing');
+    expect(mailSyncPageSchema.parse((await app.inject({ url: '/mail/sync/threads?folder=inbox&limit=10', headers })).json()).complete).toBe(true);
+    expect(gmail.count()).toBe(0);
+  });
+
   it('lists what changed since a cursor, and asks for a reset when the cursor is stale or foreign', async () => {
     const { app, gmail, settle, mirror } = await setup();
     gmail.fill(5);

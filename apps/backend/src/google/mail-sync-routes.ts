@@ -9,7 +9,7 @@ import { message } from './mail-read.js';
 import { bytes, parts } from './mail-mime.js';
 import type { createCooldown, Quota } from './mail-throttle.js';
 import type { MailStore } from './mail-store.js';
-import { createMailSync, attachmentLimit, readSyncCursor, syncCursor, type MailSync, type MailSyncOptions } from './mail-sync-engine.js';
+import { createMailSync, attachmentLimit, maxSkipped, readSyncCursor, syncCursor, type MailSync, type MailSyncOptions } from './mail-sync-engine.js';
 import { folderQuery } from './mail-sync-query.js';
 import type { MailSyncPort } from './mail-sync-port.js';
 import type { MailSyncStore, ThreadPage } from './mail-sync-types.js';
@@ -88,13 +88,21 @@ export function createMailSyncModule(options: MailSyncModuleOptions): { module: 
     }
     return { items: page.items, nextCursor: page.next ? encodePage(account, scope, snapshot, page.next) : null,
       syncCursor: syncCursor(account, snapshot.generation, snapshot.seq), stale, fetchedAt: current.lastSyncedAt ?? new Date().toISOString(),
-      source: 'mirror', complete: current.historyComplete && !stale && !unsupported.length && answerable, unsupported };
+      source: 'mirror', complete: current.historyComplete && !stale && !unsupported.length && answerable && !stored.skipped.length && !stored.pending.length, unsupported };
   };
   const readDetail = async (sync: MailSync, account: string, id: string, focus?: string): Promise<MailSyncDetail> => {
     await sync.ensure(account);
     const thread = await store.thread(account, id);
-    // Not mirrored yet is not the same as gone: the client may read this thread from Gmail through /mail/threads/:id.
-    if (!thread) throw new MailFault(404, (await sync.describe(account)).historyComplete ? 'missing' : 'not_synced');
+    if (!thread) {
+      // Not mirrored is not the same as gone. "missing" is final only when the mirror is whole and current and holds no reason to lack this thread:
+      // a thread Gmail has but the mirror could not read (skipped) or has not re-read yet (pending) is answered "not_synced", so the client reads Gmail,
+      // which reports the real damage. A full skipped list can no longer vouch for anything absent.
+      const current = await sync.describe(account);
+      const stored = await store.state(account);
+      const proven = current.historyComplete && current.recentReady && current.phase === 'idle' && !!stored
+        && stored.skipped.length < maxSkipped && !stored.skipped.includes(id) && !stored.pending.includes(id);
+      throw new MailFault(404, proven ? 'missing' : 'not_synced');
+    }
     check(!focus || thread.messages.some(m => m.messageId === focus), 404, 'missing');
     const detail: MailDetail = { thread: thread.summary, messages: thread.messages.map(m => m.message) };
     return { ...detail, source: 'mirror', fetchedAt: (await sync.describe(account)).lastSyncedAt ?? new Date().toISOString(),

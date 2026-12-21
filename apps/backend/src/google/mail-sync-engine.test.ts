@@ -205,10 +205,43 @@ describe('mail sync engine', () => {
     expect(skipped).toEqual([]);
     expect((await sync.describe(account)).counts.threads).toBe(5);
     const opened = (await store.thread(account, 'weird'))!;
-    expect(opened.summary.from).toEqual({ unknown: true, name: 'not an address at all' });
-    expect(opened.messages[0]!.message.from).toEqual({ unknown: true, name: 'not an address at all' });
+    expect(opened.summary.from).toEqual({ email: '', unknown: true, name: 'not an address at all' });
+    expect(opened.messages[0]!.message.from).toEqual({ email: '', unknown: true, name: 'not an address at all' });
     expect(opened.messages[0]!.message.text).toContain('Body of');
     expect(opened.needsReply).toBe(false);
+  });
+
+  it('remembers a thread it could not read, reads it again only when Gmail reports a change, and forgets it once it reads', async () => {
+    const skipped: string[] = [];
+    const { gmail, store, sync, settle } = setup({ onSkip: (_a, id, code) => skipped.push(`${id}:${code}`) });
+    gmail.fill(3);
+    gmail.send('broken');
+    gmail.corrupt('broken');
+    await sync.ensure(account);
+    expect(await settle()).toBe('idle');
+    expect(skipped).toHaveLength(1);
+    expect((await store.state(account))!.skipped).toEqual(['broken']);
+    expect(await store.thread(account, 'broken')).toBeUndefined();
+
+    // Later polls and a Refresh of recent mail do not read it again.
+    gmail.reset();
+    await sync.refresh(account, 'recent');
+    await settle(sync, { force: true });
+    expect(gmail.calls).not.toContain('threads/broken');
+    expect(skipped).toHaveLength(1);
+
+    // A change Gmail reports for it is one read; still unreadable stays remembered, readable clears it.
+    gmail.relabel('broken', ['Label_1']);
+    await sync.refresh(account, 'changes');
+    await settle(sync, { force: true });
+    expect(gmail.calls.filter(c => c === 'threads/broken')).toHaveLength(1);
+    expect((await store.state(account))!.skipped).toEqual(['broken']);
+    gmail.mend('broken');
+    gmail.relabel('broken', [], ['Label_1']);
+    await sync.refresh(account, 'changes');
+    await settle(sync, { force: true });
+    expect((await store.state(account))!.skipped).toEqual([]);
+    expect((await store.thread(account, 'broken'))!.messages).toHaveLength(1);
   });
 
   it('keeps accounts apart: a mirror for another mailbox is rejected and nothing is read for it', async () => {

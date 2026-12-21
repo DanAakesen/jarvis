@@ -27,6 +27,12 @@ export interface SyncState {
   streams: Record<StreamName, StreamProgress>;
   /** Threads a history read named that are not yet re-read. */
   pending: string[];
+  /**
+   * Threads Gmail has that could not be read as mail (a thread-level fault, not a damaged message) and are therefore not mirrored.
+   * A listing that omits them is not complete, and a missing thread among them is "unreadable for now", never final "missing".
+   * Bounded to `maxSkipped`; a thread is retried only when Gmail reports a change for it or a full re-list runs.
+   */
+  skipped: string[];
   recentReady: boolean;
   historyComplete: boolean;
   /** Gmail history expired and the mirror is being re-listed against the current mailbox. */

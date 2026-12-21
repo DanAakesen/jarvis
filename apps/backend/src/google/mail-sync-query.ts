@@ -1,4 +1,4 @@
-import type { MailMessage, MailThread, MailThreadsQuery } from '@jarvis/contracts';
+import type { MailAddress, MailMessage, MailThread, MailThreadsQuery, MailUnknownSender } from '@jarvis/contracts';
 import type { MirrorMessage, ThreadQuery, Token, TokenKind } from './mail-sync-types.js';
 
 const maxToken = 48;
@@ -22,8 +22,8 @@ export function tokensFor(thread: MailThread, messages: readonly MailMessage[]):
       if (also && kind !== 'x' && sets.x.size < textTokens * 2) sets.x.add(v);
     }
   };
-  const address = (kind: 'f' | 't', a: { email: string; name?: string } | { unknown: true; name?: string }) => {
-    if (!('email' in a)) return add(kind, words(a.name ?? '')); // an unknown sender has no address, only display text
+  const address = (kind: 'f' | 't', a: MailAddress | MailUnknownSender) => {
+    if ('unknown' in a) return add(kind, words(a.name ?? '')); // an unknown sender has no address, only display text
     const email = a.email.toLowerCase();
     if (email.length <= 64) add(kind, [email]);
     add(kind, words(email + ' ' + (a.name ?? '')));

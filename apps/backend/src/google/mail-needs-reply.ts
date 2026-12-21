@@ -1,5 +1,7 @@
-import type { MailMessage } from '@jarvis/contracts';
-import { envelope, header, parts, readMessage, verified, type RawMessage } from './mail-mime.js';
+import { ZodError } from 'zod';
+import { GoogleApiError } from './api-client.js';
+import { envelope, header, verified, type RawMessage } from './mail-mime.js';
+import { incomplete, readableMessage, type ReadableMail } from './mail-readable.js';
 import { MailFault, type Mailbox } from './mail-session.js';
 
 // Needs reply is a quiet, model-free list. A thread qualifies only with positive evidence that the latest
@@ -117,23 +119,51 @@ export function asksReader(subject: string, text: string, formalSender = false):
 }
 
 /** Text of a message without earlier quoted messages, for an HTML-only message too. */
-function sentText(raw: RawMessage, message: MailMessage) {
-  return parts(raw).bodies.some(part => part.mimeType?.toLowerCase() === 'text/plain') || !message.html ? message.text : htmlText(message.html);
+function sentText({ mail, plain }: ReadableMail) {
+  return plain || !mail.html ? mail.text : htmlText(mail.html);
 }
 
-/** A bounded, deterministic check on the latest incoming message. `load` reads that one message in full. */
+export interface NeedsReplyOptions {
+  /** Shared reader; defaults to an uncached tolerant read of the message. */
+  read?: (box: Mailbox, raw: RawMessage) => Promise<ReadableMail>;
+  /** Called when the candidate could not be judged because its content is unreadable. */
+  onUnreadable?: () => void;
+}
+
+/** A failure that repeating the read cannot fix (oversize or a malformed payload), as opposed to throttling, permission or a transient failure. */
+const damaged = (error: unknown) => error instanceof ZodError ||
+  (error instanceof GoogleApiError && (error.reason === 'too-large' || error.statusCode === 413));
+
+/**
+ * A bounded, deterministic check on the latest incoming message. `load` reads that one message in full.
+ * Readable text decides even when another part is damaged; a message with no readable evidence is never a candidate,
+ * and one damaged message never fails the thread page.
+ */
 export async function needsReply(box: Mailbox, entries: RawMessage[], own: ReadonlySet<string>,
-  load: (id: string) => Promise<RawMessage>): Promise<boolean> {
+  load: (id: string) => Promise<RawMessage>, options: NeedsReplyOptions = {}): Promise<boolean> {
   const last = replyCandidate(box, entries, own);
   if (!last) return false;
-  const raw = await load(last.id);
+  let raw: RawMessage;
+  try { raw = await load(last.id); }
+  catch (error) {
+    if (!damaged(error)) throw error;
+    options.onUnreadable?.();
+    return false;
+  }
   try {
-    const message = await readMessage(box, raw);
-    if (message.contentGap && message.contentGap.status !== 'alternative' || !verified(message.from)) return false;
-    return asksReader(message.subject, sentText(raw, message), transactionalSender.test(message.from.email.split('@')[0]!));
+    const read = await (options.read ?? readableMessage)(box, raw);
+    // Part of the message is missing, so the question may be in the part nobody could read: never a candidate.
+    if (incomplete(read.mail)) {
+      options.onUnreadable?.();
+      return false;
+    }
+    // An unknown sender is never a reply candidate.
+    if (!verified(read.mail.from)) return false;
+    return asksReader(read.mail.subject, sentText(read), transactionalSender.test(read.mail.from.email.split('@')[0]!));
   } catch (error) {
     // Content that cannot be read as text is never evidence.
-    if (error instanceof MailFault) return false;
-    throw error;
+    if (!damaged(error) && !(error instanceof MailFault)) throw error;
+    options.onUnreadable?.();
+    return false;
   }
 }

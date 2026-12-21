@@ -4,7 +4,7 @@ import type { ChangeRead, Counts, DraftRow, KnownThread, MailSyncStore, MirrorMe
 
 interface StateRow {
   stage: SyncState['stage']; history_id: string | null; generation: number; seq: number | string; floor_seq: number | string; sweep: number;
-  streams_json: string; pending_json: string; recent_ready: boolean; history_complete: boolean; recovering: boolean; last_synced_at: Date | null;
+  streams_json: string; pending_json: string; skipped_json: string; recent_ready: boolean; history_complete: boolean; recovering: boolean; last_synced_at: Date | null;
   next_attempt_at: Date | null; failures: number; error: string | null; labels_at: Date | null;
   notify_state: SyncState['notifyState']; notify_expires_at: Date | null;
 }
@@ -13,6 +13,7 @@ const date = (value: string | null) => value ? new Date(value) : null;
 const toState = (r: StateRow): SyncState => ({
   stage: r.stage, historyId: r.history_id, generation: r.generation, seq: Number(r.seq), floorSeq: Number(r.floor_seq), sweep: r.sweep,
   streams: JSON.parse(r.streams_json) as SyncState['streams'], pending: JSON.parse(r.pending_json) as string[],
+  skipped: JSON.parse(r.skipped_json) as string[],
   recentReady: r.recent_ready, historyComplete: r.history_complete, recovering: r.recovering, lastSyncedAt: iso(r.last_synced_at), nextAttemptAt: iso(r.next_attempt_at),
   failures: r.failures, error: r.error, labelsAt: iso(r.labels_at), notifyState: r.notify_state, notifyExpiresAt: iso(r.notify_expires_at),
 });
@@ -25,6 +26,7 @@ const columns: Partial<Record<keyof SyncState, Column>> = {
   sweep: { column: 'sweep', type: () => sql.Int, value: s => s.sweep },
   streams: { column: 'streams_json', type: () => sql.NVarChar(sql.MAX), value: s => JSON.stringify(s.streams) },
   pending: { column: 'pending_json', type: () => sql.NVarChar(sql.MAX), value: s => JSON.stringify(s.pending) },
+  skipped: { column: 'skipped_json', type: () => sql.NVarChar(sql.MAX), value: s => JSON.stringify(s.skipped) },
   recentReady: { column: 'recent_ready', type: () => sql.Bit, value: s => s.recentReady },
   historyComplete: { column: 'history_complete', type: () => sql.Bit, value: s => s.historyComplete },
   recovering: { column: 'recovering', type: () => sql.Bit, value: s => s.recovering },

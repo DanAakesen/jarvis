@@ -556,6 +556,18 @@ describe('reply suggestion', () => {
     expect((await draft('reply')).statusCode).toBe(200);
   });
 
+  it('fetches a body part once when the same message is suggested twice',async () => {
+    const {post,model,call} = await suggestion();
+    const original = call.getMockImplementation()!;
+    call.mockImplementation(async (path,options) => String(path).includes('/attachments/')
+      ? {data:Buffer.from('Dinner on Friday?').toString('base64url')} : String(path).split('?')[0] === '/messages/m1'
+        ? {...mail(),payload:{...mail().payload,parts:[{mimeType:'text/plain',body:{attachmentId:'big',size:17}}]}} : original(path,options));
+    expect((await post()).statusCode).toBe(200);
+    expect((await post(undefined,randomUUID())).statusCode).toBe(200);
+    expect(model).toHaveBeenCalledTimes(2);
+    expect(call.mock.calls.filter(([path]) => String(path).includes('/attachments/'))).toHaveLength(1);
+  });
+
   it('replays one key without another model turn and rejects a reused key for another request',async () => {
     const {post,model,body} = await suggestion();
     const key = randomUUID();

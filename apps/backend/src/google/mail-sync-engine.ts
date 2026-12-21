@@ -53,6 +53,8 @@ const minForced = 10_000;
 const revalidateBatch = 20;
 const minRevalidate = 60_000;
 const changeKeep = 10_000;
+/** Most skipped (unreadable) threads remembered per mailbox; beyond it the mirror can no longer prove any absent thread missing. */
+export const maxSkipped = 500;
 const attachmentBudget = 512 * 1024 * 1024;
 const historyTypes = ['messageAdded', 'messageDeleted', 'labelAdded', 'labelRemoved'];
 // Reasons readMessage and the thread reader use for mail that cannot be read, as opposed to a Gmail or network failure.
@@ -61,7 +63,7 @@ const unreadable = new Set(['too_large', 'unsupported_encoding', 'incomplete_con
 const stream = (): StreamProgress => ({ pageToken: null, done: false, count: 0 });
 export const freshState = (): SyncState => ({
   stage: 'recent', historyId: null, generation: 1, seq: 0, floorSeq: 0, sweep: 1,
-  streams: { all: stream(), spam: stream(), trash: stream(), drafts: stream() }, pending: [],
+  streams: { all: stream(), spam: stream(), trash: stream(), drafts: stream() }, pending: [], skipped: [],
   recentReady: false, historyComplete: false, recovering: false, lastSyncedAt: null, nextAttemptAt: null, failures: 0, error: null,
   labelsAt: null, notifyState: 'off', notifyExpiresAt: null,
 });
@@ -112,7 +114,14 @@ export function createMailSync(options: MailSyncOptions) {
   const stopper = new AbortController();
   const stamp = (ms: number) => new Date(ms).toISOString();
 
-  interface Context { drafts: boolean; changed: number; recentOnly: boolean; revalidate?: boolean }
+  interface Context { drafts: boolean; changed: number; recentOnly: boolean; revalidate?: boolean; skipped: Set<string>; skipDirty: boolean }
+
+  /** Persists the skipped set. Called after each batch, also when the batch failed, so a skip is never lost once its thread left `pending`. */
+  async function flushSkips(account: string, ctx: Context) {
+    if (!ctx.skipDirty) return;
+    ctx.skipDirty = false;
+    await store.patch(account, { skipped: [...ctx.skipped] });
+  }
 
   async function aliases(box: Mailbox): Promise<ReadonlySet<string>> {
     const cached = aliasCache.get(box.accountId);
@@ -135,8 +144,13 @@ export function createMailSync(options: MailSyncOptions) {
   async function syncThread(box: Mailbox, account: string, id: string, known: KnownThread | undefined, ctx: Context, sweep: number) {
     try {
       await readAndStore(box, account, id, known, ctx, sweep);
+      if (ctx.skipped.delete(id)) ctx.skipDirty = true;
     } catch (error) {
       if (!poisoned(error)) throw error;
+      ctx.skipped.delete(id);
+      ctx.skipped.add(id);
+      if (ctx.skipped.size > maxSkipped) ctx.skipped.delete(ctx.skipped.values().next().value!);
+      ctx.skipDirty = true;
       options.onSkip?.(account, id, error instanceof MailFault ? error.reason : 'invalid');
     }
   }
@@ -211,7 +225,7 @@ export function createMailSync(options: MailSyncOptions) {
 
   async function recover(box: Mailbox, account: string, state: SyncState): Promise<SyncState> {
     return store.patch(account, { sweep: state.sweep + 1, recovering: true, historyComplete: false, stage: 'history', historyId: resume(box.accountId, box.syncCursor),
-      streams: { all: stream(), spam: stream(), trash: stream(), drafts: stream() }, pending: [] });
+      streams: { all: stream(), spam: stream(), trash: stream(), drafts: stream() }, pending: [], skipped: [] });
   }
 
   async function incremental(box: Mailbox, account: string, state: SyncState): Promise<SyncState> {
@@ -249,9 +263,11 @@ export function createMailSync(options: MailSyncOptions) {
     try {
       await settledMap(ids, async id => { await syncThread(box, account, id, knownThreads.get(id), ctx, state.sweep); done.add(id); });
     } catch (error) {
+      await flushSkips(account, ctx);
       await store.patch(account, { pending: state.pending.filter(id => !done.has(id)) });
       throw error;
     }
+    await flushSkips(account, ctx);
     return store.patch(account, { pending: state.pending.filter(id => !done.has(id)) });
   }
 
@@ -265,9 +281,11 @@ export function createMailSync(options: MailSyncOptions) {
     const knownThreads = await store.known(account, rows.map(r => r.id));
     const unchanged = rows.filter(r => typeof r.historyId === 'string' && knownThreads.get(r.id)?.historyId === r.historyId).map(r => r.id);
     await store.stamp(account, unchanged, state.sweep);
-    const skip = new Set(unchanged);
+    // A skipped thread is read again when Gmail's history reports a change for it or a full re-list starts over, never on every listing.
+    const skip = new Set([...unchanged, ...rows.filter(r => ctx.skipped.has(r.id)).map(r => r.id)]);
     const todo = rows.filter(r => !skip.has(r.id));
-    await settledMap(todo, r => syncThread(box, account, r.id, knownThreads.get(r.id), ctx, state.sweep));
+    try { await settledMap(todo, r => syncThread(box, account, r.id, knownThreads.get(r.id), ctx, state.sweep)); }
+    finally { await flushSkips(account, ctx); }
     return { next: typeof result.nextPageToken === 'string' ? result.nextPageToken : null, count: rows.length };
   }
 
@@ -322,16 +340,18 @@ export function createMailSync(options: MailSyncOptions) {
     const knownThreads = await store.known(account, ids);
     ctx.revalidate = true;
     try { await settledMap(ids, id => syncThread(box, account, id, knownThreads.get(id), ctx, state.sweep)); }
-    finally { ctx.revalidate = false; }
+    finally { ctx.revalidate = false; await flushSkips(account, ctx); }
   }
 
   async function burst(box: Mailbox, account: string, start: SyncState, scope: RefreshScope | 'poll', only: boolean): Promise<SyncState> {
     let state = start;
-    const ctx: Context = { drafts: false, changed: 0, recentOnly: false };
+    const ctx: Context = { drafts: false, changed: 0, recentOnly: false, skipped: new Set(start.skipped), skipDirty: false };
     const deadline = now() + slice;
     if (scope === 'full') state = await recover(box, account, state);
     else if (!state.historyId) state = await store.patch(account, { historyId: resume(box.accountId, box.syncCursor) });
     else if (scope !== 'poll' || now() - (lastChecked.get(account) ?? 0) >= 5000) state = await incremental(box, account, state);
+    // A re-list (requested, or forced by expired history) starts from an empty skipped set and re-finds what is still unreadable.
+    ctx.skipped = new Set(state.skipped);
     if (scope === 'recent' && !only) await list(box, account, state, 'all', null, ctx);
     if (scope === 'bodies') await revalidate(box, account, state, ctx);
     for (;;) {

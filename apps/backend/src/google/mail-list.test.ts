@@ -414,6 +414,32 @@ it('lists only threads whose latest incoming mail personally asks the owner, in 
   expect(calls.some(url => url.pathname.includes('/modify'))).toBe(false);
 });
 
+it('keeps the Needs reply page alive when one thread has an unreadable message and still lists the readable asks beside it',async () => {
+  const {state,page,info} = await fixture(3);
+  const data = (text: string) => ({data:Buffer.from(text).toString('base64url'),size:Buffer.byteLength(text)});
+  const bad = {data:'***',size:3};
+  const ask = 'Hi Dan,\nCan you send me the signed contract before Friday?';
+  const mail = (id: string,parts: unknown[]) => ({id:'m' + id,threadId:id,historyId:'1',internalDate:'1000',snippet:'',labelIds:['INBOX'],
+    payload:{mimeType:'multipart/alternative',parts,headers:[{name:'From',value:'Maria <maria@firma.example>'},{name:'To',value:email},{name:'Subject',value:'Contract'}]}});
+  const threads: Record<string,ReturnType<typeof mail>> = {
+    t0:mail('t0',[{mimeType:'text/plain',body:data(ask)},{mimeType:'text/html',body:bad}]),
+    t1:mail('t1',[{mimeType:'text/plain',body:bad},{mimeType:'text/html',body:bad}]),
+    t2:mail('t2',[{mimeType:'text/plain',body:data(ask)}]),
+  };
+  state.intercept = async path => {
+    const id = /^\/threads\/(t\d)$/u.exec(path)?.[1];
+    if (id) return Response.json({id,historyId:'2',messages:[threads[id]]});
+    const single = /^\/messages\/m(t\d)$/u.exec(path);
+    if (single) return Response.json(threads[single[1]!]);
+    if (path === '/settings/sendAs') return Response.json({sendAs:[{sendAsEmail:email,isPrimary:true}]});
+    return undefined;
+  };
+  const result = await page('/mail/threads?folder=needs_reply');
+  expect(result.statusCode).toBe(200);
+  expect(mailPageSchema.parse(result.json()).items.map(item => item.threadId)).toEqual(['t0','t2']);
+  expect(info).toHaveBeenLastCalledWith(expect.objectContaining({unreadable:1,reason:'ok'}),'mail.list');
+});
+
 it('stops starting detail reads when a thread disappears even without history IDs',async () => {
   const {state,calls,page} = await fixture(30);
   for (const item of state.rows) item.historyId = undefined;

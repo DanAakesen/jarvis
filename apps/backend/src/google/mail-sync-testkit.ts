@@ -21,6 +21,7 @@ export function fakeGmail(email = 'owner@example.org') {
   let clock = 1_700_000_000_000;
   let expired = false;
   let failure: (() => unknown) | undefined;
+  const corrupt = new Set<string>();
   const labels = [{ id: 'INBOX', name: 'INBOX', type: 'system' }, { id: 'SENT', name: 'SENT', type: 'system' }, { id: 'Label_1', name: 'Receipts', type: 'user' }];
 
   const bump = (type: typeof log[number]['type'], threadId: string) => { log.push({ id: ++history, type, threadId }); return history; };
@@ -65,6 +66,8 @@ export function fakeGmail(email = 'owner@example.org') {
         }
         const messages = threads.get(id);
         if (!messages) throw new GoogleApiError('not-found');
+        // A thread whose payload cannot be read as mail at all (not one damaged body), which the engine skips.
+        if (corrupt.has(id)) return { id, historyId: String(lastHistory(messages)), messages: [] };
         return { id, historyId: String(lastHistory(messages)), messages: messages.map(m => render(m, full)) };
       }
       case 'messages': {
@@ -116,6 +119,9 @@ export function fakeGmail(email = 'owner@example.org') {
     /** The next history read fails the way Gmail answers an expired start id. */
     expireHistory(on = true) { expired = on; },
     fail(make: (() => unknown) | undefined) { failure = make; },
+    /** Gmail returns this thread with a payload that cannot be read as mail, until `mend`. */
+    corrupt(threadId: string) { corrupt.add(threadId); },
+    mend(threadId: string) { corrupt.delete(threadId); },
     /** History moves without any change the engine could name, as when the log is simply long. */
     skip(by = 1) { history += by; },
   };

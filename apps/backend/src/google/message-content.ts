@@ -1,5 +1,5 @@
 import { defaultTreeAdapter, parse, type DefaultTreeAdapterMap } from 'parse5';
-import type { GoogleApiClient } from './api-client.js';
+import { GoogleApiError, type GoogleApiClient } from './api-client.js';
 
 const maxBodyCharacters = 6000;
 const maxEncodedCharacters = 1_000_000;
@@ -70,20 +70,23 @@ export async function gmailMessageContent(
     }
     const headers = Array.isArray(part.headers) ? part.headers.map(object) : [];
     const contentType = headers.find((header) => typeof header?.name === 'string' && header.name.toLowerCase() === 'content-type')?.value;
-    const charset = typeof contentType === 'string' ? /charset\s*=\s*["']?([^\s;"']+)/iu.exec(contentType)?.[1]?.toLowerCase() : undefined;
-    if (charset && !['utf-8', 'utf8', 'us-ascii'].includes(charset)) {
-      warnings.add('Text-body encoding is unsupported; only UTF-8 and ASCII are supported.');
-      continue;
-    }
+    const charset = typeof contentType === 'string' ? /charset\s*=\s*["']?([^\s;"']+)/iu.exec(contentType)?.[1] : undefined;
     let body = object(part.body);
     if (body?.data === undefined && typeof body?.attachmentId === 'string' && body.attachmentId) {
       if (++fetched > 4 || typeof body.size === 'number' && body.size > 750_000) {
         warnings.add('Text-body retrieval exceeds the supported size or request limit.');
         continue;
       }
-      body = await google.request('gmail',
-        `/users/me/messages/${encodeURIComponent(messageId)}/attachments/${encodeURIComponent(body.attachmentId)}`,
-        { signal });
+      try {
+        body = await google.request('gmail',
+          `/users/me/messages/${encodeURIComponent(messageId)}/attachments/${encodeURIComponent(body.attachmentId)}`,
+          { signal });
+      } catch (error) {
+        // A part that can never be fetched is a gap in this message, not a failure of the whole read.
+        if (!(error instanceof GoogleApiError && (error.reason === 'too-large' || error.statusCode === 413 || error.kind === 'not-found'))) throw error;
+        warnings.add('Text-body retrieval exceeds the supported size or request limit.');
+        continue;
+      }
     }
     const data = body?.data;
     if (typeof data !== 'string' || data.length > maxEncodedCharacters ||
@@ -92,8 +95,9 @@ export async function gmailMessageContent(
       continue;
     }
     let decoded: string;
-    try { decoded = new TextDecoder('utf-8', { fatal: true }).decode(Buffer.from(data, 'base64url')); }
-    catch { warnings.add('Text-body encoding is unsupported; only UTF-8 is supported.'); continue; }
+    // Any charset the platform knows decodes, so legacy Danish mail (ISO-8859-1, Windows-1252) reads like it does in Mail.
+    try { decoded = new TextDecoder(charset ?? 'utf-8', { fatal: true }).decode(Buffer.from(data, 'base64url')); }
+    catch { warnings.add('Text-body encoding is unsupported or damaged.'); continue; }
     (part.mimeType === 'text/plain' ? plain : html).push(decoded);
   }
   const plainBody = plain.map((text) => text.replace(/(?:\u00ad|\u034f|\u200b|\u2060|\ufeff)/gu, '')).join('\n').trim();
