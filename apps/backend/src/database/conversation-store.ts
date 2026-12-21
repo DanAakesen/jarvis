@@ -8,7 +8,7 @@ import { databaseReadRequest } from './wake-retry.js';
 import { defaultProactiveSettings } from '../proactive/store.js';
 import { effectiveDailyOutreachLimit } from '../proactive/preferences.js';
 import { consumeDraft, readDraft, writeDraft } from './conversation-drafts.js';
-import { claimSubmission, lockMessageReceipt, lockTypedAnswer, readSubmission, recordSubmission } from './conversation-submissions.js';
+import { claimSubmission, lockMessageReceipt, lockOwnerReceipts, lockTypedAnswer, readSubmission, recordSubmission } from './conversation-submissions.js';
 import { decideTypedAnswer, typedAnswerSourceItemId, type SubmissionKind } from '../core/conversation-submissions.js';
 import type {
   ConversationChannel,
@@ -251,6 +251,7 @@ async function addTypedAnswer(
   const transaction = new sql.Transaction(pool);
   await transaction.begin(sql.ISOLATION_LEVEL.SERIALIZABLE);
   try {
+    await lockOwnerReceipts(transaction, input.owner);
     const refusal = decideTypedAnswer(await lockMessageReceipt(transaction, input.owner, input.requestMessageId), input.sessionId);
     if (refusal) {
       await transaction.commit();
