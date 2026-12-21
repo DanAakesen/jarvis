@@ -21,16 +21,16 @@ and when this file no longer matches the registry.
 
 | What | Count |
 | --- | ---: |
-| Registered tools | 176 |
-| Visible to chat and voice | 161 |
+| Registered tools | 177 |
+| Visible to chat and voice | 162 |
 | Visible only in an activation turn (situation tools) | 4 |
 | Visible only to a background wake | 5 |
 | Legacy confirmation endpoints (HTTP only, not advertised) | 6 |
-| Static contract ok | 176 |
-| Discoverable, top 3 | 170 |
+| Static contract ok | 177 |
+| Discoverable, top 3 | 171 |
 | Discoverable, listed (callable by name) | 0 |
 | Callable: ok | 167 |
-| Callable: refusal | 1 |
+| Callable: refusal | 2 |
 | Callable: failure (typed) | 0 |
 | Callable: requiresExternal | 0 |
 | Callable: not advertised (legacy) | 6 |
@@ -65,6 +65,7 @@ Schemas above the ceiling, each with a ratchet (they may not grow):
 
 | Tool | Group | Visible to | Effect | Static | Discoverable | Callable | Schema tokens | Notes |
 | --- | --- | --- | --- | --- | --- | --- | ---: | --- |
+| `add_windows_passage_to_draft` | core | chat and voice | action | ok | "add the passage I stopped at on Windows to my draft" (en, #1) | refusal | 16 | "Chat draft storage is unavailable. Nothing changed." |
 | `apple_maps` | core | chat and voice | read | ok | "find a coffee shop near me" (en, #1) | ok | 536 |  |
 | `archive_project` | factory | chat and voice | action | ok | "Archive the active Software Factory project requested by the owner wi…" (derived, #1) | ok | 41 |  |
 | `attachment_list` | core | chat and voice | unclassified | ok | "List files Dan sent in conversation history" (derived, #1) | ok | 16 |  |

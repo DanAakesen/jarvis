@@ -1,6 +1,7 @@
 import type { RuntimeTest } from './runtime-session.js';
 import type { ChatBlock, NativeResult } from '@jarvis/contracts';
 import type { VisualContext } from './visual-context.js';
+import type { SubmissionKind, SubmissionReceipt } from './conversation-submissions.js';
 
 export type ConversationChannel = 'chat' | 'voice' | 'phone';
 export type ConversationLanguage = 'da' | 'en';
@@ -83,6 +84,13 @@ export interface ConversationHistoryMessage extends ConversationMessage {
   readonly attachments: readonly ConversationAttachmentReference[];
   /** Present when every push delivery row for this Jarvis message ended in a terminal failure without delivery. */
   readonly pushDelivery?: 'abandoned';
+  /**
+   * Proof that this stored owner message answers one client submission, read from the receipt written in the message's own transaction.
+   * Only for the owner's own Send or Steer that carried a submission ID; `sourceTurnId` is the turn it belongs to (its own id for a turn).
+   */
+  readonly submissionId?: string;
+  readonly submissionKind?: SubmissionKind;
+  readonly sourceTurnId?: string;
 }
 
 export interface ConversationSteeringMessage {
@@ -111,6 +119,8 @@ export interface ConversationDraft {
 export interface ConversationStore {
   readDraft?(owner: string): Promise<ConversationDraft>;
   writeDraft?(owner: string, text: string, expectedRevision: number): Promise<{ applied: boolean; draft: ConversationDraft }>;
+  /** What was accepted for a client submission ID, read without a lock; `addMessage` decides under the key's lock. */
+  readSubmission?(owner: string, submissionId: string): Promise<SubmissionReceipt | null>;
   initialize?(): Promise<void>;
   createSession(input: {
     readonly channel: ConversationChannel;
@@ -142,8 +152,24 @@ export interface ConversationStore {
     nativeResult?: NativeResult,
   ): Promise<boolean>;
   addMessage(input: {
-    /** Only an explicit send from the shared composer may consume its last observed revision. */
+    /**
+     * Only an explicit send from the shared composer may consume its last observed revision. The same transaction records the
+     * revision as sent, and refuses with `ConversationDraftAlreadySentError` when it, or a later one, already was.
+     */
     readonly draft?: { readonly owner: string; readonly revision: number };
+    /**
+     * The client's ID for this one Send or Steer. The same transaction that stores the message records the receipt, so exactly one
+     * message exists for the ID. Checked before anything is stored: an ID already accepted with the same payload throws
+     * `ConversationSubmissionReceivedError`, with different words or attachments `ConversationSubmissionConflictError`. `turnId`
+     * is the running turn a steer joins; a turn is its own.
+     */
+    readonly submission?: {
+      readonly owner: string;
+      readonly id: string;
+      readonly kind: SubmissionKind;
+      readonly payloadHash: string;
+      readonly turnId?: string;
+    };
     /** Cancels an uncommitted plain-text write; already committed messages remain history. */
     readonly signal?: AbortSignal;
     readonly sessionId: string;
@@ -242,6 +268,8 @@ export interface ConversationStore {
     readonly before?: string;
     /** UI feed only; internal context/source reads retain global history. */
     readonly excludeRuntimeTests?: boolean;
+    /** The owner's object ID. Only then are the owner's submission receipts attached to their messages; any other caller gets none. */
+    readonly submissionOwner?: string;
   }): Promise<ConversationHistoryPage>;
   searchMessages?(
     input: ConversationSearchInput,
@@ -258,5 +286,43 @@ export class InvalidConversationAttachmentsError extends Error {
   constructor() {
     super('One or more attachments are unavailable.');
     this.name = 'InvalidConversationAttachmentsError';
+  }
+}
+
+/**
+ * `addMessage` stored nothing: the submission ID was already accepted with this payload, and `receipt` is what was stored.
+ */
+export class ConversationSubmissionReceivedError extends Error {
+  constructor(readonly receipt: SubmissionReceipt) {
+    super('This message was already received. Nothing new was sent.');
+    this.name = 'ConversationSubmissionReceivedError';
+  }
+}
+
+/** `addMessage` stored nothing: the submission ID was already accepted with different words or attachments. */
+export class ConversationSubmissionConflictError extends Error {
+  constructor() {
+    super('This submission ID was already used for different words. Nothing new was sent.');
+    this.name = 'ConversationSubmissionConflictError';
+  }
+}
+
+/**
+ * `addMessage` stored nothing: a message was already accepted for this draft revision or a later one. `messageId` and
+ * `sessionId` are set only when it was exactly this revision, so the sender can tell its own accepted copy from a newer send.
+ */
+export class ConversationDraftAlreadySentError extends Error {
+  readonly draftRevision: number;
+  readonly sentRevision: number;
+  readonly messageId: string | undefined;
+  readonly sessionId: string | undefined;
+
+  constructor(draftRevision: number, sentRevision: number, accepted?: { messageId: string; sessionId?: string }) {
+    super('This draft was already sent. Nothing new was sent.');
+    this.name = 'ConversationDraftAlreadySentError';
+    this.draftRevision = draftRevision;
+    this.sentRevision = sentRevision;
+    this.messageId = accepted?.messageId;
+    this.sessionId = accepted?.sessionId;
   }
 }

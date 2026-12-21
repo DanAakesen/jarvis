@@ -1,7 +1,89 @@
 import Fastify from 'fastify';
 import { expect, it, vi } from 'vitest';
-import { registerConversationDraftRoutes } from './conversation-drafts.js';
+import { appendToChatDraft, registerConversationDraftRoutes } from './conversation-drafts.js';
 import type { ConversationStore } from './conversation-store.js';
+
+it('appends a passage to the shared draft without sending, overwriting or duplicating', async () => {
+  const owner = 'owner';
+  const draft = { text: 'To: Bo Bruun\n\nCould you confirm?', revision: 3 };
+  const writeDraft = vi.fn(async (_owner: string, text: string, expectedRevision: number) => {
+    if (expectedRevision !== draft.revision) return { applied: false, draft: { ...draft } };
+    Object.assign(draft, { text, revision: expectedRevision + 1 });
+    return { applied: true, draft: { ...draft } };
+  });
+  const store = { readDraft: vi.fn(async () => ({ ...draft })), writeDraft };
+  expect(await appendToChatDraft(store, owner, 'Item 120.')).toBe(true);
+  expect(draft).toEqual({ text: 'To: Bo Bruun\n\nCould you confirm?\n\nItem 120.', revision: 4 });
+  // Already there: nothing is written again.
+  expect(await appendToChatDraft(store, owner, 'Item 120.')).toBe(true);
+  expect(writeDraft).toHaveBeenCalledTimes(1);
+  // A change from another device between the read and the write is kept, and the passage still lands.
+  store.readDraft.mockImplementationOnce(async () => {
+    const seen = { ...draft };
+    Object.assign(draft, { text: `${draft.text}\n\nSent from the phone.`, revision: draft.revision + 1 });
+    return seen;
+  });
+  expect(await appendToChatDraft(store, owner, 'Item 121.')).toBe(true);
+  expect(draft.text).toBe('To: Bo Bruun\n\nCould you confirm?\n\nItem 120.\n\nSent from the phone.\n\nItem 121.');
+  // An empty draft takes the passage alone.
+  Object.assign(draft, { text: ' \n', revision: 9 });
+  expect(await appendToChatDraft(store, owner, 'Item 122.')).toBe(true);
+  expect(draft.text).toBe('Item 122.');
+});
+
+it('leaves the shared draft alone when the passage is not permitted, does not fit, keeps moving, or there is no store', async () => {
+  const draft = { text: 'x'.repeat(19_990), revision: 3 };
+  const writeDraft = vi.fn(async () => ({ applied: true, draft }));
+  const store = { readDraft: vi.fn(async () => ({ ...draft })), writeDraft };
+  expect(await appendToChatDraft(store, 'owner', 'Item 120.')).toBe(false);
+  expect(await appendToChatDraft(store, 'owner', '')).toBe(false);
+  expect(await appendToChatDraft({ ...store, readDraft: async () => ({ text: '', revision: 1 }) }, 'owner', 'Item 120.', () => false)).toBe(false);
+  expect(await appendToChatDraft(undefined, 'owner', 'Item 120.')).toBe(false);
+  expect(writeDraft).not.toHaveBeenCalled();
+  // A draft that changes on every attempt ends the handoff as not delivered, after a few tries.
+  let revision = 0;
+  const moving = {
+    readDraft: async () => ({ text: '', revision }),
+    writeDraft: vi.fn(async () => ({ applied: false, draft: { text: '', revision: ++revision } })),
+  };
+  expect(await appendToChatDraft(moving, 'owner', 'Item 120.')).toBe(false);
+  expect(moving.writeDraft).toHaveBeenCalledTimes(3);
+});
+
+it('delivers into the exact draft revision it was asked for and never merges into a draft that moved on', async () => {
+  const draft = { text: 'To: Bo Bruun\n\nCould you confirm?', revision: 3 };
+  const writeDraft = vi.fn(async (_owner: string, text: string, expectedRevision: number) => {
+    if (expectedRevision !== draft.revision) return { applied: false, draft: { ...draft } };
+    Object.assign(draft, { text, revision: expectedRevision + 1 });
+    return { applied: true, draft: { ...draft } };
+  });
+  const store = { readDraft: vi.fn(async () => ({ ...draft })), writeDraft };
+  // Typed or sent on another device since the expected revision: the draft is left as it is.
+  expect(await appendToChatDraft(store, 'owner', 'Item 120.', () => true, 2)).toBe(false);
+  Object.assign(draft, { text: '', revision: 4 });
+  expect(await appendToChatDraft(store, 'owner', 'Item 120.', () => true, 3)).toBe(false);
+  expect(writeDraft).not.toHaveBeenCalled();
+  expect(draft).toEqual({ text: '', revision: 4 });
+  // The race between the read and the write is not retried either.
+  store.readDraft.mockImplementationOnce(async () => {
+    const seen = { ...draft };
+    Object.assign(draft, { text: 'Typed meanwhile', revision: 5 });
+    return seen;
+  });
+  expect(await appendToChatDraft(store, 'owner', 'Item 120.', () => true, 4)).toBe(false);
+  expect(writeDraft).toHaveBeenCalledTimes(1);
+  expect(draft).toEqual({ text: 'Typed meanwhile', revision: 5 });
+  // The exact revision takes it once, and a repeat finds it already there.
+  expect(await appendToChatDraft(store, 'owner', 'Item 120.', () => true, 5)).toBe(true);
+  expect(await appendToChatDraft(store, 'owner', 'Item 120.', () => true, 6)).toBe(true);
+  expect(draft).toEqual({ text: 'Typed meanwhile\n\nItem 120.', revision: 6 });
+  expect(writeDraft).toHaveBeenCalledTimes(2);
+  // An identical append that lost the write to this one finds the text already there and adds nothing.
+  store.readDraft.mockImplementationOnce(async () => ({ text: 'Typed meanwhile', revision: 5 }));
+  expect(await appendToChatDraft(store, 'owner', 'Item 120.', () => true, 5)).toBe(true);
+  expect(writeDraft).toHaveBeenCalledTimes(3);
+  expect(draft).toEqual({ text: 'Typed meanwhile\n\nItem 120.', revision: 6 });
+});
 
 it('serves private draft text only to its owner and returns the winning revision on conflict', async () => {
   const app = Fastify();
