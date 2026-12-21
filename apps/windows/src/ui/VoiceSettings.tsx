@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "
 import { ArrowClockwise, ArrowsClockwise, Check, Desktop, WarningCircle } from "@phosphor-icons/react";
 import { Loading } from "../design/Loading";
 import { Range, Row, Section, Toggle } from "../settings/parts";
-import { voiceModels } from "../chat/voice-model";
+import { voiceModelMessages, voiceModels } from "../chat/voice-model";
 import type { settingsDraft } from "./settingsDraft";
 import {
   setDevicePreferences,
@@ -490,7 +490,7 @@ export function VoiceServerSettings({
     <div className="jv-setsec" data-voice-settings="ready">
       <Section title={title} className="voice-settings">
         {state.voiceModel === undefined ? (
-          <Row plain label="Voice model" help="This server does not offer a choice. Calls use Realtime 2.1.">
+          <Row plain label="Voice model" help={voiceModelMessages.realtimeOnly}>
             <span>{formatVoiceModel("realtime")}</span>
           </Row>
         ) : (

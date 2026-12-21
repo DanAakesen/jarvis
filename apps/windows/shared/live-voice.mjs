@@ -23,6 +23,8 @@ export const liveMessages = Object.freeze({
   unavailable: "Live is not available right now. You can use Voice instead.",
   ending: "Live is still ending the last call. Try again in a moment.",
   ended: "The Live call ended unexpectedly.",
+  // Another device started its own Live call, which the server allows once per person. A calm notice, never an error.
+  replaced: "Live moved to your other device, so this call ended here.",
   confirm: "Could not confirm the end of voice.",
   route: "Live could not find a route to Jarvis. Check the network and try again.",
   microphone: "Live needs the microphone.",
@@ -79,7 +81,7 @@ const deliberateEnd = new Set(["end", "hangup", "reset", "signed_out"]);
 const WORK_LIMIT = 128;
 const NOTE_MS = 10_000;
 const windowsContextReason = "windows_context_unavailable";
-const idle = Object.freeze({ voice: false, input: "typing", muted: false, voicePhase: "idle", voiceWork: null, voiceText: null, voiceSend: null, micWait: false, transcript: "", liveCall: false, liveWork: Object.freeze([]), liveNote: null, liveShare: null });
+const idle = Object.freeze({ voice: false, input: "typing", muted: false, voicePhase: "idle", voiceWork: null, voiceText: null, voiceNote: null, voiceSend: null, micWait: false, transcript: "", liveCall: false, liveWork: Object.freeze([]), liveNote: null, liveShare: null });
 
 const plural = (count, word) => `${count} ${word}${count === 1 ? "" : "s"}`;
 /** The host's answer to a stop in the words of what it said, never of what happened. */
@@ -219,6 +221,7 @@ export function createLivePeer({ RTCPeerConnection, stream, onRemote, after, gat
  * @property {(notice: {messageId: string, reason: "timeout" | "ambiguous"}) => void} [unavailable]
  * @property {(found: {messageId: string, answerMessageId: string, sessionId: string}) => void} [answered] main's exact lookup located the answer of a press called ambiguous: its ids, to be found in the original History
  * @property {() => void} [began]
+ * @property {(text: string) => void} [replaced] another device took the account's one Live call (`live.ended` with reason `replaced`): said once, as a notice and not as an error; without it the same words go to `error`
  * @property {(tab: {id: string, title: string} | null) => void} [shared] the tab the Live call took, for the visible "Sharing" row: given only once the host accepted the offer that named it, and `null` when the call is over
  */
 
@@ -292,7 +295,11 @@ export function createLiveVoice({ live, prepareMicrophone, openMicrophone, creat
     const state = await live.state().catch(() => null);
     if (run !== mine || state?.mode === "live") return;
     teardown(mine);
-    if (!deliberateEnd.has(reason)) callbacks.error(reason === "unshare_failed" ? liveMessages.unshare : liveMessages.ended);
+    if (reason === "replaced") {
+      // The calm channel when the page has one; the same words in the error slot otherwise, so the call never ends silently.
+      if (callbacks.replaced) callbacks.replaced(liveMessages.replaced);
+      else callbacks.error(liveMessages.replaced);
+    } else if (!deliberateEnd.has(reason)) callbacks.error(reason === "unshare_failed" ? liveMessages.unshare : liveMessages.ended);
     callbacks.ended();
     void settle();
   }
@@ -302,7 +309,7 @@ export function createLiveVoice({ live, prepareMicrophone, openMicrophone, creat
     const mine = run = { stream: null, peer: null, live: false, ready: false, between: false, endedEarly: undefined, work: new Map(), feed: null, share: null, revoked: new Set() };
     callbacks.error("");
     callbacks.began?.();
-    callbacks.patch({ voice: true, input: "voice", voicePhase: "idle", voiceWork: null, voiceText: "connecting", muted: false, transcript: "", speaker: "user", liveWork: idle.liveWork, liveNote: null, liveShare: null });
+    callbacks.patch({ voice: true, input: "voice", voicePhase: "idle", voiceWork: null, voiceText: "connecting", voiceNote: null, muted: false, transcript: "", speaker: "user", liveWork: idle.liveWork, liveNote: null, liveShare: null });
     callbacks.status("Opening microphone…");
     try {
       await leaving;

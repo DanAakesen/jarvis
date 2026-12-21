@@ -24,18 +24,24 @@ export const voiceModelMessages = Object.freeze({
   noLiveHost: "This device uses Live 1.2, but this Windows app cannot start Live. Nothing started. Choose Realtime 2.1 in Settings → Voice.",
   briefing: "Live 1.2 cannot open a briefing yet. Nothing started. Choose Realtime 2.1 in Settings → Voice, or ask in Chat.",
   unavailable: "Live 1.2 is not available right now. Nothing started. Choose Realtime 2.1 in Settings → Voice to talk meanwhile.",
+  // A server that offers no Voice model choice (for example after a rollback) leaves Realtime 2.1 as the only one: the page and the call say so, and the saved choice is not touched.
+  realtimeOnly: "This server offers no Voice model choice right now. Realtime 2.1 is the available choice, and your saved choice is not changed.",
 });
 
-export type VoiceStartPlan = { route: "realtime" } | { route: "live" } | { route: "refuse"; message: string };
+/** Shown beside the call's status while Realtime 2.1 runs because it is the only choice the server offers. */
+export const voiceModelCallNote = "Realtime 2.1 (available choice)";
+
+export type VoiceStartPlan = { route: "realtime"; note?: string } | { route: "live" } | { route: "refuse"; message: string };
 
 /**
- * What one Voice press does. Realtime 2.1 is the default and the answer for a server that offers no choice. Live starts only when this device chose it, once. A press never
- * changes provider on its own: when the choice cannot be read, Live is not reachable from this build or the press carries a briefing Live has no way to take, nothing starts and
- * the message says why.
+ * What one Voice press does. Realtime 2.1 is the default and the answer for a server that offers no choice; there the call is labelled as the available choice, so Dan can see which
+ * model is starting. Live starts only when this device chose it, once. A press never changes provider on its own: when the choice cannot be read, Live is not reachable from this build
+ * or the press carries a briefing Live has no way to take, nothing starts and the message says why.
  */
 export function planVoiceStart(choice: VoiceModelChoice | null, press: { liveHost: boolean; briefing: boolean }): VoiceStartPlan {
   if (!choice) return { route: "refuse", message: voiceModelMessages.unknown };
-  if (!choice.offered || choice.model === "realtime") return { route: "realtime" };
+  if (!choice.offered) return { route: "realtime", note: voiceModelCallNote };
+  if (choice.model === "realtime") return { route: "realtime" };
   if (!press.liveHost) return { route: "refuse", message: voiceModelMessages.noLiveHost };
   if (press.briefing) return { route: "refuse", message: voiceModelMessages.briefing };
   if (!choice.liveAvailable) return { route: "refuse", message: voiceModelMessages.unavailable };
@@ -54,7 +60,7 @@ export function createVoicePress(run: {
   choice: () => Promise<VoiceModelChoice | null>;
   liveHost: () => boolean;
   liveActive: () => boolean;
-  realtime: (briefing?: HomeBriefingRef) => Promise<void>;
+  realtime: (briefing?: HomeBriefingRef, note?: string) => Promise<void>;
   live: () => Promise<void>;
   refuse: (message: string) => void;
 }) {
@@ -69,7 +75,7 @@ export function createVoicePress(run: {
       if (mine !== epoch) return;
       if (plan.route === "refuse") run.refuse(plan.message);
       else if (plan.route === "live") await run.live();
-      else await run.realtime(briefing);
+      else await run.realtime(briefing, plan.note);
     } finally {
       if (mine === epoch) starting = false;
     }

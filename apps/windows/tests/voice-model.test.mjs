@@ -4,6 +4,7 @@ import {
   createVoiceModelStore,
   createVoicePress,
   planVoiceStart,
+  voiceModelCallNote,
   voiceModelChoice,
   voiceModelMessages,
 } from "../src/chat/voice-model.ts";
@@ -36,12 +37,15 @@ const olderServer = { ...olderRest, options: olderOptions };
 
 const host = { liveHost: true, briefing: false };
 
-test("Realtime 2.1 is the default and the answer wherever the server offers no choice", () => {
+test("Realtime 2.1 is the default; where the server offers no choice it is named as the available choice, and an explicit Realtime choice carries no label", () => {
   assert.deepEqual(voiceModelChoice(olderServer), { offered: false });
-  assert.deepEqual(planVoiceStart({ offered: false }, host), { route: "realtime" });
+  assert.deepEqual(planVoiceStart({ offered: false }, host), { route: "realtime", note: voiceModelCallNote });
+  assert.match(voiceModelCallNote, /^Realtime 2\.1 \(available choice\)$/);
+  assert.match(voiceModelMessages.realtimeOnly, /Realtime 2\.1 is the available choice, and your saved choice is not changed/);
   assert.deepEqual(planVoiceStart(voiceModelChoice(profile("realtime")), host), { route: "realtime" });
   // Realtime still works in a build that has no Live and carries a briefing.
   assert.deepEqual(planVoiceStart(voiceModelChoice(profile("realtime")), { liveHost: false, briefing: true }), { route: "realtime" });
+  assert.deepEqual(planVoiceStart({ offered: false }, { liveHost: false, briefing: true }), { route: "realtime", note: voiceModelCallNote });
 });
 
 test("Live starts only when this device chose it and it is available; every other case names the reason and starts nothing", () => {
@@ -170,7 +174,7 @@ function pressWith(choice, overrides = {}) {
     choice: async () => { await gate; return choice; },
     liveHost: () => true,
     liveActive: () => false,
-    realtime: async briefing => { calls.push(["realtime", briefing?.id]); },
+    realtime: async (briefing, note) => { calls.push(note ? ["realtime", briefing?.id, note] : ["realtime", briefing?.id]); },
     live: async () => { calls.push(["live"]); },
     refuse: message => { calls.push(["refuse", message]); },
     ...overrides,
@@ -198,6 +202,12 @@ test("The standard press starts Realtime or Live from the choice and carries a b
   live.release();
   await live.press.start({ id: "brief", revision: "r1" });
   assert.deepEqual(live.calls, [["refuse", voiceModelMessages.briefing]]);
+
+  // A server with no choice (a rollback to the legacy version) still starts Realtime, and the call is named as the available choice.
+  const legacy = pressWith({ offered: false });
+  legacy.release();
+  await legacy.press.start({ id: "brief", revision: "r1" });
+  assert.deepEqual(legacy.calls, [["realtime", "brief", voiceModelCallNote]]);
 });
 
 test("Unavailable Live and an unreadable choice start nothing, and a call that is already running is left alone", async () => {
@@ -226,4 +236,90 @@ test("End while the press is still choosing means nothing starts afterwards, and
   assert.deepEqual(calls, []);
   await press.start();
   assert.deepEqual(calls, [["live"]]);
+});
+
+test("A Settings change or a rolled-back server never starts, ends or swaps a running call; only the next press reads the new answer", async () => {
+  let active = false;
+  const calls = [];
+  const { store, reader } = storeWith([profile("live"), legacyRefusal]);
+  store.bind("dan", reader);
+  const press = createVoicePress({
+    choice: () => store.resolve(),
+    liveHost: () => true,
+    liveActive: () => active,
+    realtime: async (_briefing, note) => { calls.push(note ?? "realtime"); },
+    live: async () => { active = true; calls.push("live"); },
+    refuse: message => { calls.push(message); },
+  });
+  await press.start();
+  assert.deepEqual(calls, ["live"]);
+  // Dan saves Realtime and then the server rolls back to a version with no choice: the Live call is untouched, and a press while it runs is ignored before any read.
+  store.publish("dan", profile("realtime"));
+  store.publish("dan", olderServer);
+  await press.start();
+  assert.deepEqual(calls, ["live"]);
+  // After the call ends, the next press reads the legacy refusal and says which model starts.
+  active = false;
+  await press.start();
+  assert.deepEqual(calls, ["live", voiceModelCallNote]);
+});
+
+test("A Live start that fails is never retried on Realtime, and the next press starts normally", async () => {
+  const seen = [];
+  let failing = true;
+  const { press, release } = pressWith(voiceModelChoice(profile("live")), {
+    live: async () => { seen.push("live"); if (failing) { failing = false; throw new Error("Live could not start this call."); } },
+    realtime: async () => { seen.push("realtime"); },
+    refuse: message => { seen.push(message); },
+  });
+  release();
+  await assert.rejects(press.start(), /Live could not start this call/);
+  assert.deepEqual(seen, ["live"]);
+  await press.start();
+  assert.deepEqual(seen, ["live", "live"]);
+});
+
+// The Live controller with the host faked: an end the server calls `replaced` (another device took the account's one Live call) is a plain notice, any other unexpected end stays an error.
+async function liveCallThatEnds(reason, { withNotice = true } = {}) {
+  const { createLiveVoice } = await import("../shared/live-voice.mjs");
+  const log = { errors: [], notices: [], ended: 0, patches: [] };
+  const live = {
+    providePeer() {},
+    start: async () => ({ status: "started", mode: "live" }),
+    state: async () => ({ mode: "idle" }),
+    stop: async () => {},
+    settleFromHistory: async () => ({ verdicts: [], answers: [] }),
+  };
+  const control = createLiveVoice({
+    live,
+    prepareMicrophone: async () => null,
+    openMicrophone: async () => ({ getTracks: () => [] }),
+    createPeer: () => ({ close() {} }),
+    video: { current: () => null },
+    callbacks: {
+      patch: values => log.patches.push(values), status() {}, error: text => { if (text) log.errors.push(text); }, ended: () => { log.ended++; },
+      ...(withNotice ? { replaced: text => log.notices.push(text) } : {}),
+    },
+  });
+  assert.equal(await control.start(), "live");
+  control.receive({ type: "live.ended", reason });
+  await new Promise(resolve => setTimeout(resolve, 0));
+  return log;
+}
+
+test("When another device takes the one Live call, this call ends with a plain notice and not an error; other unexpected ends stay errors", async () => {
+  const { liveMessages } = await import("../shared/live-voice.mjs");
+  const replaced = await liveCallThatEnds("replaced");
+  assert.deepEqual({ errors: replaced.errors, notices: replaced.notices, ended: replaced.ended }, { errors: [], notices: [liveMessages.replaced], ended: 1 });
+  assert.equal(replaced.patches.at(-1).voice, false);
+  // Without a notice channel the same words reach the error slot: the call never ends silently.
+  assert.deepEqual((await liveCallThatEnds("replaced", { withNotice: false })).errors, [liveMessages.replaced]);
+  for (const reason of ["disconnected", "server_error"]) {
+    const other = await liveCallThatEnds(reason);
+    assert.deepEqual({ errors: other.errors, notices: other.notices, ended: other.ended }, { errors: [liveMessages.ended], notices: [], ended: 1 }, reason);
+  }
+  for (const reason of ["end", "hangup", "signed_out"]) {
+    const deliberate = await liveCallThatEnds(reason);
+    assert.deepEqual({ errors: deliberate.errors, notices: deliberate.notices, ended: deliberate.ended }, { errors: [], notices: [], ended: 1 }, reason);
+  }
 });

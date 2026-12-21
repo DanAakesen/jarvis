@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "reac
 import { devicePreferences, subscribeDevicePreferences } from "../ui/device-preferences";
 import { createLivePeer, createLiveVoice, liveMessages } from "../../shared/live-voice.mjs";
 import { currentFeed, watchFeeds } from "./live-video";
+import { notify } from "../design/Feedback";
 import { createVoicePress, voiceModelMessages, voiceModels } from "./voice-model";
 import type { useDesktopVoice } from "./useDesktopVoice";
 
@@ -17,8 +18,8 @@ const after=(ms:number,run:()=>void)=>{const timer=window.setTimeout(run,ms);ret
 
 /**
  * The shared Voice controls, with Live 1.2 as the device's own choice beside Realtime 2.1. The usual Voice press (`start`, also the wake word) reads the Voice model this device chose
- * in Settings → Voice (the server's per-device profile, read fresh on every press, `voice-model.ts`) and starts exactly that one: Realtime 2.1 by default and for an older server that
- * answers the read with the legacy unsupported-version refusal, Live only when chosen, once. It never changes provider on its own: a choice that cannot be read, a build with no Live, a Live
+ * in Settings → Voice (the server's per-device profile, read fresh on every press, `voice-model.ts`) and starts exactly that one: Realtime 2.1 by default, and for an older server (or one rolled
+ * back) that answers the read with the legacy unsupported-version refusal, where the call is labelled "Realtime 2.1 (available choice)" and the saved choice is left alone; Live only when chosen, once. It never changes provider on its own: a choice that cannot be read, a build with no Live, a Live
  * the server says is unavailable and a press that carries a briefing Live cannot take all stop with a plain message and start nothing. Changing the setting never starts or ends a call;
  * it applies from the next press. `window.jarvisLive` exists only in the private
  * preview package (built with --live-preview) or an unpackaged run that opts in (electron/live-trial-preload.cjs); without it the Realtime controls are unchanged. Where the server does not
@@ -39,7 +40,7 @@ export function useLiveTrialVoice(owner:string|null,callbacks:Callbacks,realtime
     choice:()=>voiceModels.resolve(),
     liveHost:()=>!!controllerRef.current,
     liveActive:()=>!!controllerRef.current?.control.active(),
-    realtime:briefing=>shipped.current.start(briefing),
+    realtime:(briefing,note)=>shipped.current.start(briefing,note),
     live:async()=>{
       const host=controllerRef.current;
       if(!host)return;
@@ -97,6 +98,8 @@ export function useLiveTrialVoice(owner:string|null,callbacks:Callbacks,realtime
       callbacks:{
         patch:values=>sink.current.patch(values),status:text=>sink.current.status(text),
         error:text=>sink.current.error(standard.current&&text===liveMessages.unavailable?voiceModelMessages.unavailable:text),ended:()=>sink.current.ended(),
+        // Another device took the one Live call this account may hold: said once as a plain notice, not as an error.
+        replaced:text=>notify(text),
         late:receipt=>sink.current.late?.(receipt),unavailable:notice=>sink.current.unavailable?.(notice),answered:found=>sink.current.answered?.(found),
         began:()=>{ended.current.clear();sink.current.began?.();},
         shared:tab=>setSharedTab(tab&&!ended.current.has(tab.id)?tab:null)

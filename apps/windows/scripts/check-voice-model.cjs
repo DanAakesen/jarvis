@@ -3,10 +3,12 @@
 // Voice settings answer what this script says, the owner:live-* channels answer what this script says, no host, no relay, no account, no network, no paid call. The microphone is an
 // oscillator stream that is never played. It proves, on the rendered page and the calls that reach main:
 //  - an older server (it refuses the version 3 voice read with its legacy unsupported-version error) keeps Voice on Realtime 2.1 and the one explicit Live entry, also when it appears mid-session;
+//    the call it starts is labelled "Realtime 2.1 (available choice)", nothing is saved and the label leaves with the call;
 //  - a device set to Live: the usual Voice button starts exactly one Live call (no Realtime start, no second start, one microphone start even for a double press), the standalone Live
 //    entry is gone, and End ends that call once;
 //  - every press reads the device's Voice model again (fresh, version 3, Windows scope): switching the model between presses, without relaunching, applies from the next press;
 //  - the device switched back to Realtime 2.1 and the app relaunched: the same Voice button starts exactly one Realtime call and never opens Live;
+//  - a server that rolls back mid-call leaves the running Live call alone, and another device taking the one Live call ends it with a plain notice, never a connection problem;
 //  - a read that cannot be confirmed (missing route, server error, offline, no answer, malformed answer) starts nothing and never falls back to either provider; the next press recovers;
 //  - a device set to Live whose server says Live is unavailable, and a Live host that refuses the start: nothing starts, no silent fallback to Realtime, and the page says so and where to change it.
 // Not covered: the Settings control itself (scripts/check-voice-settings.cjs), a real host, a real packaged app, audible audio. Build first (vite build) and run: npx electron scripts/check-voice-model.cjs
@@ -14,7 +16,7 @@ const {run}=require("./chat-harness.cjs");
 
 const REV="1".repeat(64);
 const LEGACY="version must be 1 or 2, and version 2 requires scope=windows";
-const server={model:"live",liveAvailable:true,mode:"offered",inputs:[]};
+const server={model:"live",liveAvailable:true,mode:"offered",inputs:[],saves:0};
 const profile=()=>{
   const base={scope:"windows",revision:REV,voice:"marin",turnDetectionEagerness:"medium",startupGreetingEnabled:true,noiseReduction:"near_field",interruptResponse:true,speed:1,englishStyle:"natural",
     options:{voices:["marin","cedar"],turnDetectionEagerness:["auto","medium"],noiseReduction:["near_field","off"],speed:{min:0.25,max:1.5,step:0.05},interruptResponse:true,englishStyle:["natural","british_masculine"]},appliesTo:"next_session"};
@@ -36,6 +38,7 @@ const live={starts:0,stops:0,refuse:false};
 
 run({name:"voice-model",native:true,live:true,timeout:300000,workspace:(op,input)=>{
   if(op==="voiceSettings"){server.inputs.push(input);return input?.version===3?answer():{refused:{status:404}};}
+  if(op==="saveVoiceSettings"){server.saves++;return {refused:{status:500}};}
   return undefined;
 },handlers:()=>({
   "owner:live-start":()=>{live.starts++;if(live.refuse)return {status:"refused",unavailable:true};live.running=true;return {status:"started",mode:"live"};},
@@ -73,8 +76,11 @@ run({name:"voice-model",native:true,live:true,timeout:300000,workspace:(op,input
     await pressVoice();
     await expect("Voice on that server starts Realtime 2.1 once and never opens Live",async()=>counts(),c=>c.realtime===1&&c.live===0,8000);
     await is("the older server's refusal was asked for the Windows scope at version 3, fresh, and nothing else was tried",server.inputs.at(-1),i=>i?.version===3&&i?.fresh===true);
+    await expect("the call says which model started: Realtime 2.1 as the available choice, never an unlabelled Realtime",async()=>wc.executeJavaScript("document.body.innerText"),t=>/Realtime 2\.1 \(available choice\)/.test(t),8000);
+    await is("pressing Voice saved nothing, so the server's own choice is not overwritten",server.saves,n=>n===0);
     await press("End voice and return to typing");
     await expect("End ends the Realtime call",async()=>calls.stop,n=>n>=1);
+    await expect("the label leaves with the call",async()=>wc.executeJavaScript("document.body.innerText"),t=>!/Realtime 2\.1 \(available choice\)/.test(t),8000);
   });
 
   await step("device set to Live: the usual Voice button starts one Live call",async()=>{
@@ -90,6 +96,25 @@ run({name:"voice-model",native:true,live:true,timeout:300000,workspace:(op,input
     await is("one press is one Live start, one microphone start and no Realtime start, even when the click lands twice",{c:counts(),mic:await p("mic")},s=>s.c.live===before.live+1&&s.c.realtime===before.realtime&&s.mic===1);
     await press("End voice and return to typing",".jv-dock .jv-ic-voice-controls");
     await expect("End ends that one Live call and the page returns to typing with the Voice button",async()=>({c:counts(),d:await dock()}),s=>s.c.stops===before.stops+1&&!s.d.liveCall&&s.d.voice&&s.d.entry===0);
+  });
+
+  await step("a rolled-back server never touches a running Live call, and another device taking the one Live call ends it with a notice, not an error",async()=>{
+    server.mode="offered";server.model="live";server.liveAvailable=true;
+    const before=counts();
+    await openFresh();
+    await pressVoice();
+    await until(async()=>live.starts===before.live+1&&(await dock()).liveCall,"the Live call");
+    send({type:"jarvis.voice.input_text.ready",maxChars:4000});
+    // The server now answers like the older version. A running call is not read again, ended or swapped: Live is still the call, and Realtime is never started.
+    server.mode="legacy";
+    await sleep(800);
+    await is("the call stays Live and nothing was stopped or started",{c:counts(),d:await dock()},s=>s.c.live===before.live+1&&s.c.stops===before.stops&&s.c.realtime===before.realtime&&s.d.liveCall);
+    live.running=false;
+    send({type:"live.ended",reason:"replaced"});
+    await expect("the page says where the call went, in plain words",async()=>wc.executeJavaScript("document.body.innerText"),t=>/Live moved to your other device, so this call ended here\./.test(t),8000);
+    await is("that is not a connection problem",await p("alert"),a=>!a.some(t=>/Live moved|Connection problem/.test(t)));
+    await expect("the page is back to typing and the Voice button, with no Realtime start in the call's place",async()=>({c:counts(),d:await dock()}),s=>!s.d.liveCall&&s.d.voice&&s.c.realtime===before.realtime);
+    server.mode="offered";
   });
 
   await step("device switched back to Realtime and relaunched",async()=>{

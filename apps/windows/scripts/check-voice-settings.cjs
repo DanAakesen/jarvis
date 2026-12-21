@@ -539,9 +539,10 @@ void app.whenReady().then(async () => {
     if (voiceReads.slice(readsBeforeLegacy).map(r => r.version).join() !== "3,2,1") {
       throw Error("The legacy refusal did not step down through v2 to exactly one v1 read: " + JSON.stringify(voiceReads.slice(readsBeforeLegacy)));
     }
-    if (!find('[data-voice-settings="ready"]')?.textContent?.includes("This server does not offer a choice. Calls use Realtime 2.1.")) {
-      throw Error("An older server must say it offers no Voice model choice");
+    if (!find('[data-voice-settings="ready"]')?.textContent?.includes("This server offers no Voice model choice right now. Realtime 2.1 is the available choice, and your saved choice is not changed.")) {
+      throw Error("An older server must say Realtime 2.1 is the available choice and that the saved choice is not changed");
     }
+    if (find('[data-voice-settings="ready"] [aria-label="Voice model"]')) throw Error("An older server must not offer a Voice model control");
 
     // 8c. A different 400 (even about the version) is a failure: no step-down, an honest unavailable state.
     voiceReadMode = "other-400";

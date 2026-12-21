@@ -261,6 +261,15 @@ test("English delivery exists only when the server reports it, and a save names 
   const unoffered = buildVoiceSavePayload({ ...v2State, options: { ...v2State.options, englishStyle: ["natural"] } },
     stageVoiceField(v2State, {}, "englishStyle", "british_masculine"));
   assert.equal(unoffered.payload, undefined);
+
+  // A server that offers no Voice model (a rollback to v1/v2) is never sent a model: no save can overwrite the choice it still stores for this device.
+  for (const [legacy, other] of [[fullState, { voice: "cedar" }], [v2State, { englishStyle: "natural" }], [v2State, { startupGreetingEnabled: false }]]) {
+    const sent = buildVoiceSavePayload(legacy, other).payload;
+    assert.ok(sent);
+    assert.equal("voiceModel" in sent, false);
+    assert.notEqual(sent.version, 3);
+  }
+  assert.equal(buildVoiceSavePayload(v2State, { voiceModel: "live" }).payload, undefined);
 });
 
 test("English delivery resets to the default only through an explicit staged null, and the receipt is the resolved default", () => {
