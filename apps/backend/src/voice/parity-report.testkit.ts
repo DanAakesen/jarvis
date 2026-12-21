@@ -3,9 +3,10 @@ import { failureCopy } from '@jarvis/contracts';
 import { chatSteeringNote, voiceChannelNote } from '../pi/prompt.js';
 import { messageRefs } from './parity-memory-store.testkit.js';
 import { OWNER_CONTEXT_ALOUD } from '../core/owner-context-aloud.js';
-import type { ChatTurn, ParityWorld, VoiceCall } from './parity-world.testkit.js';
+import type { ChatTurn, LiveCall, ParityWorld, VoiceCall } from './parity-world.testkit.js';
 
-export type Channel = 'chat' | 'voice';
+/** `live` is the opt-in Live trial entry: the same spoken turns through the same PI gateway and tool door, with GPT-Live as the provider. */
+export type Channel = 'chat' | 'voice' | 'live';
 
 const collapse = (text: string) => text.replace(/\s+/gu, ' ').trim();
 const without = (record: Record<string, unknown>, ...keys: string[]): Record<string, unknown> =>
@@ -127,7 +128,7 @@ function mergeSpokenReplies(stored: readonly StoredFact[]): StoredFact[] {
 
 function commonFacts(world: ParityWorld, channel: Channel, ignoredIn: ReadonlySet<string>, options: ObserveOptions): Omit<Observation, 'turns' | 'commentary' | 'unansweredSpeech'> {
   const facts = commonFactsOf(world, channel, ignoredIn, options);
-  return channel === 'voice' ? { ...facts, stored: mergeSpokenReplies(facts.stored) } : facts;
+  return channel === 'chat' ? facts : { ...facts, stored: mergeSpokenReplies(facts.stored) };
 }
 
 function commonFactsOf(world: ParityWorld, channel: Channel, ignoredIn: ReadonlySet<string>, options: ObserveOptions): Omit<Observation, 'turns' | 'commentary' | 'unansweredSpeech'> {
@@ -214,6 +215,22 @@ export function observeChat(world: ParityWorld, turns: readonly ChatTurn[], opti
   return { ...commonFacts(world, 'chat', new Set(), options), turns: experience, unansweredSpeech: [], commentary: { parts: 0, maxBytes: 0 } };
 }
 
+/**
+ * What a spoken turn gave Dan, from the turn's outcome and the words handed to the speaking model. The same rule for ordinary Voice and
+ * for Live, because both hand the model the one `ask_jarvis` result.
+ */
+function spokenExperience(outcome: string, answeredFromResult: boolean, rest: string, progress: string[]): TurnExperience {
+  if (outcome === 'ok') return { kind: 'reply', reply: rest, failure: null, failureCode: null, progress };
+  // The words are the verified result of a read the model never wrote up, the same as Chat's incomplete reply.
+  if (outcome === 'failed' && answeredFromResult) return { kind: 'receipt', reply: rest, failure: null, failureCode: null, progress };
+  // Verified words ahead of the closing sentence are a read told from its result; the sentence alone is a failure, as in Chat.
+  if (rest.endsWith(failureCopy.reply_not_written.voice) && rest !== failureCopy.reply_not_written.voice && (outcome === 'failed' || outcome === 'timeout')) {
+    return { kind: 'receipt', reply: rest, failure: null, failureCode: null, progress };
+  }
+  if (outcome === 'failed' || outcome === 'timeout') return { kind: 'failure', reply: null, failure: rest, failureCode: null, progress };
+  return { kind: 'silence', reply: null, failure: null, failureCode: null, progress };
+}
+
 export function observeVoice(world: ParityWorld, calls: readonly VoiceCall[], options: ObserveOptions = {}): Observation {
   const commentary = calls.flatMap(call => call.commentary());
   const delegations = calls.flatMap(call => call.delegations());
@@ -226,16 +243,7 @@ export function observeVoice(world: ParityWorld, calls: readonly VoiceCall[], op
     const note = voiceTaps[index]?.chunks.find((chunk): chunk is { type: 'acknowledgment' | 'commentary'; text: string } => typeof chunk !== 'string' && chunk.type === 'acknowledgment')?.text;
     const progress = note && spoken.startsWith(collapse(note)) ? [collapse(note)] : [];
     const rest = progress.length > 0 ? spoken.slice(progress[0]!.length).trim() : spoken;
-    const outcome = outcomes[index] ?? 'none';
-    if (outcome === 'ok') return { kind: 'reply', reply: rest, failure: null, failureCode: null, progress };
-    // The words are the verified result of a read the model never wrote up, the same as Chat's incomplete reply.
-    if (outcome === 'failed' && answeredFromResult[index]) return { kind: 'receipt', reply: rest, failure: null, failureCode: null, progress };
-    // Verified words ahead of the closing sentence are a read told from its result; the sentence alone is a failure, as in Chat.
-    if (rest.endsWith(failureCopy.reply_not_written.voice) && rest !== failureCopy.reply_not_written.voice && (outcome === 'failed' || outcome === 'timeout')) {
-      return { kind: 'receipt', reply: rest, failure: null, failureCode: null, progress };
-    }
-    if (outcome === 'failed' || outcome === 'timeout') return { kind: 'failure', reply: null, failure: rest, failureCode: null, progress };
-    return { kind: 'silence', reply: null, failure: null, failureCode: null, progress };
+    return spokenExperience(outcomes[index] ?? 'none', answeredFromResult[index] === true, rest, progress);
   });
   // A turn that gave no answer still leaves what was spoken for it (a progress note, a failure) as one or more stored transcripts.
   const ignored = new Set<string>();
@@ -266,6 +274,28 @@ export function observeVoice(world: ParityWorld, calls: readonly VoiceCall[], op
   return { ...commonFacts(world, 'voice', ignored, options), turns: experience, unansweredSpeech, commentary: { parts: bytes.length, maxBytes: Math.max(0, ...bytes) } };
 }
 
+/**
+ * The same observation for a Live trial call. What Dan hears is what the speaking model makes of the `ask_jarvis` result, so the words
+ * observed are the result's `answer` (or the `message` of a refused call); the progress notes are the `session.commentary.append` frames.
+ */
+export function observeLive(world: ParityWorld, calls: readonly LiveCall[], options: ObserveOptions = {}): Observation {
+  const outputs = calls.flatMap(call => call.outputs());
+  const commentary = calls.flatMap(call => call.commentary());
+  const turnLogs = world.logs.filter(record => record.msg === 'voice.pi_turn');
+  const experience = calls.flatMap(call => call.delegations()).map((delegation, index): TurnExperience => {
+    const output = outputs.find(entry => entry.delegationId === delegation)?.output;
+    const progress = commentary.filter(part => part.delegationId === delegation).map(part => collapse(part.content));
+    if (output === undefined) return { kind: 'silence', reply: null, failure: null, failureCode: null, progress };
+    const words = collapse(String(output.answer ?? output.message ?? ''));
+    return spokenExperience(String(turnLogs[index]?.outcome ?? 'none'), turnLogs[index]?.answeredFromResult === true, words, progress);
+  });
+  const bytes = commentary.map(part => Buffer.byteLength(part.content));
+  return {
+    ...commonFacts(world, 'live', new Set(), options), turns: experience, unansweredSpeech: [],
+    commentary: { parts: bytes.length, maxBytes: Math.max(0, ...bytes) },
+  };
+}
+
 /** A facet whose two sides are allowed, and required, to differ; `holds` says exactly how. */
 export interface IntentionalRule {
   readonly why: string;
@@ -288,7 +318,7 @@ const answered = (observation: Observation) => observation.turns.filter(turn =>
 function storedReplies(observation: Observation): string[] {
   return observation.stored.filter(message => message.role === 'jarvis').map((message, index) => {
     const text = collapse(message.text);
-    const note = observation.channel === 'voice' ? answered(observation)[index]?.progress[0] : undefined;
+    const note = observation.channel !== 'chat' ? answered(observation)[index]?.progress[0] : undefined;
     return note !== undefined && text.startsWith(note) ? text.slice(note.length).trim() : text;
   });
 }
@@ -438,8 +468,86 @@ export const channelDifferences: Rules = {
   },
 };
 
-export function compare(chat: Observation, voice: Observation, scenario: Rules = {}, extra: Record<string, { chat: unknown; voice: unknown }> = {}): FacetRow[] {
-  const rules = { ...channelDifferences, ...scenario };
+/**
+ * What Live stores is PI's confirmed answer, once per answered turn (`live-entry-trial.ts`), never the speech GPT-Live makes of it. A turn that
+ * did not answer (a failure, one stopped or replaced, or a verified read PI never wrote up, which the executor settles as `failed`) stores no
+ * Jarvis message on Live, while Voice stores whatever the provider spoke. So the Live side is always the Voice side with some answers absent.
+ */
+const liveStoresAnswersOnly = (voice: readonly string[], live: readonly string[]): boolean =>
+  live.length <= voice.length && live.every(text => voice.includes(text));
+
+/**
+ * Voice (left) against Live (right), as of the Live trial entry in this tree. Every rule that is not `allowed` must hold as a difference, and every
+ * rule that is `allowed` also lets the two sides be equal, so a gap that closes is noticed here rather than silently passing: change the rule
+ * when that happens. A KNOWN GAP is something Dan has on ordinary Voice and does not have on Live; an INTENTIONAL difference is how the entry works.
+ *
+ * Typed Send, Live vision, screen capture and the Windows origin are not facets of these scenarios (see the note at the head of the Live
+ * scenarios in `chat-voice-parity.test.ts`), so they are not rules here.
+ */
+export const liveDifferences: Rules = {
+  'assistant messages stored: text (spoken progress note removed)': {
+    why: 'KNOWN GAP (Live): Live stores PI\'s confirmed answer, so a turn that did not answer (a failure, or a verified read PI never wrote up) has no stored reply on Live, while Voice stores what the provider spoke for it',
+    allowed: true, holds: ((voice: string[], live: string[]) => liveStoresAnswersOnly(voice, live)) as never,
+  },
+  'assistant messages stored: start with the spoken progress note': {
+    why: 'INTENTIONAL: a Live message is PI\'s own answer, so it never begins with a progress note GPT-Live spoke; Voice\'s stored transcript can',
+    allowed: true, holds: ((voice: boolean[], live: boolean[]) => live.length <= voice.length && live.every(value => !value)) as never,
+  },
+  'assistant stored model': {
+    why: 'INTENTIONAL: Live stores PI\'s answer (model pi, as Chat does) and is never given a provider model; Voice stores GPT-Realtime 2.1\'s transcript',
+    allowed: true, holds: ((voice: string[], live: string[]) => live.length <= voice.length && live.every(value => value === 'pi') && voice.every(value => value === 'gpt-realtime-2.1')) as never,
+  },
+  'stored reply push queued': {
+    why: 'neither queues a reply push: Dan is on the call, so the answer is delivered live (an answer Live did not store has no push either)',
+    allowed: true, holds: ((voice: boolean[], live: boolean[]) => live.length <= voice.length && live.every(value => !value) && voice.every(value => !value)) as never,
+  },
+  'stored order and refs': {
+    why: 'KNOWN GAP (Live): an answer Live did not store is absent, so later refs shift; every Live answer still follows the Dan message it answers',
+    allowed: true, holds: ((voice: string[], live: string[]) =>
+      live.length <= voice.length && live.filter(ref => ref.startsWith('dan#')).join() === voice.filter(ref => ref.startsWith('dan#')).join() &&
+      live.every((ref, index) => !ref.startsWith('jarvis#') || live[index - 1]?.startsWith('dan#'))) as never,
+  },
+  'stored session channel': {
+    why: 'a Live answer is stored in the call\'s voice session, as Voice\'s is (an answer Live did not store is absent)',
+    allowed: true, holds: ((voice: string[], live: string[]) => live.length <= voice.length && live.every(value => value === 'voice')) as never,
+  },
+  'stored interrupted flags': {
+    why: 'KNOWN GAP (Live): no provider signal says what was heard, so a Live answer is never marked interrupted; Voice marks a reply Dan cut off',
+    allowed: true, holds: ((voice: boolean[], live: boolean[]) => live.length <= voice.length && live.every(value => !value)) as never,
+  },
+  'speech stored for turns that gave no answer': {
+    why: 'KNOWN GAP (Live): the failure GPT-Live speaks for a turn that gave no answer is the provider\'s speech, which Live never stores',
+    allowed: true, holds: ((_voice: string[], live: string[]) => live.length === 0) as never,
+  },
+  'PI input carries the persona block': {
+    why: 'KNOWN GAP (Live): no warm-up is made when a Live call opens, so the first turn carries the block, as in Chat without /pi/warm',
+    allowed: true, holds: ((voice: boolean[], live: boolean[]) => blockCarriedByTheFirstTurnOrTheWarmUp(live, voice)) as never,
+  },
+  'PI input carries the situation block': {
+    why: 'KNOWN GAP (Live): no warm-up is made when a Live call opens, so the first turn carries the block, as in Chat without /pi/warm',
+    allowed: true, holds: ((voice: boolean[], live: boolean[]) => blockCarriedByTheFirstTurnOrTheWarmUp(live, voice)) as never,
+  },
+  'Foundry: warm-up requests': {
+    why: 'KNOWN GAP (Live): nothing warms PI when a Live call opens, so its first turn is cold; ordinary Voice warms it',
+    holds: ((voice: number, live: number) => voice === 1 && live === 0) as never,
+  },
+  'ledger: warm-up rows': {
+    why: 'KNOWN GAP (Live): no warm-up is made or billed on Live',
+    holds: ((voice: number, live: number) => voice === 1 && live === 0) as never,
+  },
+  'pi.turn logs: context attached to turn': {
+    why: 'KNOWN GAP (Live): without a warm-up the first turn attaches the context itself, as cold Chat does',
+    allowed: true,
+    holds: ((voice: ReadonlyArray<boolean | undefined>, live: ReadonlyArray<boolean | undefined>) =>
+      isDeepStrictEqual(voice, live) || (live[0] === true && voice[0] === false && isDeepStrictEqual(live.slice(1), voice.slice(1)))) as never,
+  },
+};
+
+/**
+ * `chat` and `voice` are the left and right observation: Chat and Voice by default, Voice and Live when `base` is `liveDifferences`.
+ */
+export function compare(chat: Observation, voice: Observation, scenario: Rules = {}, extra: Record<string, { chat: unknown; voice: unknown }> = {}, base: Rules = channelDifferences): FacetRow[] {
+  const rules = { ...base, ...scenario };
   const chatFacets = { ...facetsOf(chat), ...Object.fromEntries(Object.entries(extra).map(([name, value]) => [name, value.chat])) };
   const voiceFacets = { ...facetsOf(voice), ...Object.fromEntries(Object.entries(extra).map(([name, value]) => [name, value.voice])) };
   return Object.keys(chatFacets).map((facet): FacetRow => {
@@ -462,8 +570,8 @@ const cell = (value: unknown, width: number) => {
 };
 
 /** The side-by-side table printed for one scenario. */
-export function renderTable(title: string, rows: readonly FacetRow[], width = 46): string {
-  const lines = [`\n${title}`, `${'facet'.padEnd(52)}| ${'chat'.padEnd(width)}| ${'voice'.padEnd(width)}| verdict`];
+export function renderTable(title: string, rows: readonly FacetRow[], width = 46, labels: readonly [string, string] = ['chat', 'voice']): string {
+  const lines = [`\n${title}`, `${'facet'.padEnd(52)}| ${labels[0].padEnd(width)}| ${labels[1].padEnd(width)}| verdict`];
   lines.push('-'.repeat(52 + width * 2 + 16));
   for (const row of rows) {
     const mark = row.verdict === 'same' ? 'same' : row.verdict === 'intentional' ? `intentional: ${row.why}` : `DIFFERENT: ${row.why}`;

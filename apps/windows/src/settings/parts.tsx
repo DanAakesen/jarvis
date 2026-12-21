@@ -2,11 +2,11 @@ import { createContext, useContext, type CSSProperties, type FormEvent, type Inp
 import { ArrowsClockwise, Desktop } from "@phosphor-icons/react";
 
 /** What the open category says about itself above its lists. A category drawn outside Settings has none. */
-export type Head = { title: string; stored?: "synced" | "local"; text: string };
+export type Head = { title: string; stored?: "synced" | "local"; text: string; navigation?: ReactNode };
 export const PaneHead = createContext<Head | null>(null);
 
 /** One settings category: its heading, the lists that scroll, and a footer that stays in view. */
-export function Pane({ footer, onSubmit, children }: { footer: ReactNode; onSubmit?: (event: FormEvent<HTMLFormElement>) => void; children: ReactNode }) {
+export function Pane({ footer, onSubmit, children }: { footer?: ReactNode; onSubmit?: (event: FormEvent<HTMLFormElement>) => void; children: ReactNode }) {
   const head = useContext(PaneHead);
   const content = <>
     <div className="jv-settings__body">
@@ -16,9 +16,10 @@ export function Pane({ footer, onSubmit, children }: { footer: ReactNode; onSubm
           {head.stored === "local" ? <Desktop /> : <ArrowsClockwise />}{head.stored === "local" ? "This PC only" : "Synced"}</span>}
         <p>{head.text}</p>
       </div>}
+      {head?.navigation}
       {children}
     </div>
-    <footer className="jv-settings__save">{footer}</footer>
+    {footer!=null&&<footer className="jv-settings__save">{footer}</footer>}
   </>;
   return onSubmit ? <form className="jv-settings__form" onSubmit={onSubmit}>{content}</form> : <div className="jv-settings__form">{content}</div>;
 }
@@ -48,11 +49,11 @@ export function Toggle(props: InputHTMLAttributes<HTMLInputElement>) {
 }
 
 /** A slider with its filled part and the value beside it. */
-export function Range({ value, min, max, suffix = "", ...props }: InputHTMLAttributes<HTMLInputElement> & { value: number; min: number; max: number; suffix?: string }) {
+export function Range({ value, min, max, suffix = "", displayValue, ...props }: InputHTMLAttributes<HTMLInputElement> & { value: number; min: number; max: number; suffix?: string; displayValue?: ReactNode }) {
   const filled = max > min ? Math.max(0, Math.min(100, 100 * (value - min) / (max - min))) : 0;
   return <>
     <input className="jv-range" type="range" min={min} max={max} value={value} style={{ "--v": filled + "%" } as CSSProperties} {...props} />
-    <output className="jv-num">{value}{suffix}</output>
+    <output className="jv-num">{displayValue ?? <>{value}{suffix}</>}</output>
   </>;
 }
 

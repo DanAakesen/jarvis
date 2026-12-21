@@ -4,7 +4,7 @@ import { columns, narrowest, shortest, finerBox, settle, resizedBox } from "../d
 // Pure functions so the rules can be tested without a window.
 
 /**
- * @typedef {"activity"|"calendar"|"tasks"|"notes"|"factory"|"usage"} WidgetId
+ * @typedef {"briefing"|"activity"|"calendar"|"tasks"|"notes"|"mail"|"factory"|"usage"} WidgetId
  * @typedef {2|3|4|"free"} Grid
  * @typedef {{id:WidgetId,w:number,h:number,x:number,y:number,hidden:boolean,title:string,chart:string,parts:Record<string,string>,colours:Record<string,number>,off:string[],view:string}} Item
  * `chart` is the chart type of the widget; `parts` holds the type of a single chart in it that was given its own,
@@ -19,6 +19,8 @@ const maxRows = 24;
 /** @type {Record<WidgetId,{title:string,w:number,h:number,charts:string[],views:string[],pieces?:Record<string,string>,bare?:boolean,autoHeight?:boolean}>}
  * `pieces` are the parts of a widget that can be left out. One always stays, unless the widget is `bare`: its rows keep their title when every part is off. */
 export const widgets = {
+  // The message from Jarvis: full width and shallow, first on Home. It has no header, charts or parts of its own.
+  briefing: { title: "Home", w: 12, h: 2, charts: [], views: [] },
   activity: { title: "Activity", w: 12, h: 2, charts: ["auto", "bars", "line", "area", "dots", "heat", "numbers"], views: ["Day", "Week", "Month"], autoHeight: true,
     pieces: { gym: "Gym", run: "Runs", steps: "Steps", sleep: "Sleep", active: "Active", budget: "Budget", deficit: "Deficit", resting: "Resting HR" } },
   calendar: { title: "Calendar", w: 5, h: 4, charts: [], views: ["agenda", "week", "month"] },
@@ -26,9 +28,10 @@ export const widgets = {
   notes: { title: "Notes", w: 3, h: 4, charts: [], views: [], pieces: { changed: "Changed", text: "Text", folder: "Folder" }, bare: true },
   factory: { title: "Factory", w: 7, h: 5, charts: ["bars", "table", "numbers"], views: [] },
   usage: { title: "Usage", w: 5, h: 5, charts: ["stacked", "grouped", "bars", "line", "area", "heat", "numbers", "table"], views: [] },
+  mail: { title: "Mail", w: 4, h: 5, charts: [], views: ["Needs reply", "All", "Unread", "Waiting"], pieces: { sender: "Sender", subject: "Subject", preview: "Preview", time: "Time" } },
 };
 export const chartNames = { auto: "Best for each", stacked: "Stacked bars", grouped: "Grouped bars", bars: "Bars", line: "Line", area: "Area", dots: "Dots", heat: "Heatmap", numbers: "Numbers only", table: "Table" };
-const defaultView = { activity: "Week", calendar: "agenda", tasks: "All" };
+const defaultView = { activity: "Week", calendar: "agenda", tasks: "All", mail: "Needs reply" };
 const ids = /** @type {WidgetId[]} */ (Object.keys(widgets));
 
 /** @param {WidgetId} id @returns {Item} */
@@ -73,6 +76,12 @@ export function normalize(saved, lead) {
       view: spec.views.includes(raw.view) ? raw.view : base.view,
     });
   }
+  // A layout saved before the Home widget existed gets it first and full width; every placed widget makes room below it.
+  if (items.length && !items.some(item => item.id === "briefing")) {
+    const lead = fresh("briefing"), room = lead.h;
+    items.unshift({ ...lead, w: columns, x: grid === "free" ? 1 : 0, y: grid === "free" ? 1 : 0 });
+    if (grid === "free") for (const item of items.slice(1)) if (item.y > 0) item.y += room;
+  }
   for (const id of ids) if (!items.some(item => item.id === id)) items.push(fresh(id));
   return { columns, grid, items: grid === "free" ? arrange(items, lead) : items };
 }
@@ -90,15 +99,47 @@ export function shownItems(layout) {
   return layout.grid === "free" ? shown.sort((a, b) => a.y - b.y || a.x - b.x) : shown;
 }
 
+/** The rows the Free grid shows when one widget takes no room (the Home message with nothing to say). Only what lay below it moves up, by at most
+ * its height and never into another widget; the saved places stay as they are. Other grids flow by themselves and need no rows.
+ * @param {Layout} layout @param {WidgetId} id @returns {Record<string,number>} row of every other shown widget */
+export function reclaimRows(layout, id) {
+  /** @type {Record<string,number>} */
+  const rows = {};
+  const gone = layout.items.find(item => item.id === id && !item.hidden);
+  if (!gone || layout.grid !== "free") return rows;
+  const hit = (a, b) => a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h;
+  /** @type {Item[]} */
+  const placed = [];
+  for (const item of layout.items.filter(other => !other.hidden && other.id !== id).sort((a, b) => a.y - b.y || a.x - b.x)) {
+    let y = item.y;
+    if (item.y >= gone.y + gone.h) while (y > Math.max(1, item.y - gone.h) && !placed.some(other => hit({ ...item, y: y - 1 }, other))) y--;
+    placed.push({ ...item, y });
+    rows[item.id] = y;
+  }
+  return rows;
+}
+
 /** Columns a widget takes in the current grid: its own width in Free, an equal share otherwise.
  * @param {Layout} layout @param {Item} item */
 export function span(layout, item) {
-  return layout.grid === "free" ? item.w : columns / layout.grid;
+  return layout.grid === "free" ? item.w : item.id === "briefing" ? columns : columns / layout.grid;
 }
 
 /** @param {Layout} layout @param {WidgetId} id @param {Partial<Item>} changes @returns {Layout} */
 export function change(layout, id, changes) {
   return normalize({ ...layout, items: layout.items.map(item => item.id === id ? { ...item, ...changes } : item) }, id);
+}
+
+/** Hides a widget without deleting it or its settings.
+ * @param {Layout} layout @param {WidgetId} id @returns {Layout} */
+export function hideWidget(layout, id) {
+  return change(layout, id, { hidden: true });
+}
+
+/** Restores a hidden widget with its saved settings intact.
+ * @param {Layout} layout @param {WidgetId} id @returns {Layout} */
+export function restoreWidget(layout, id) {
+  return change(layout, id, { hidden: false });
 }
 
 /** Resizes a widget from one corner; the opposite corner stays where it is. Width changes only in the Free grid.

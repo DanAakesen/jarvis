@@ -32,7 +32,8 @@ public sealed record UiAutomationControl(
     bool CanClick,
     bool CanType,
     bool CanScroll,
-    object? NativeElement = null);
+    object? NativeElement = null,
+    bool? IsChecked = null);
 
 public sealed record UiAutomationView(
     string Application,
@@ -50,30 +51,153 @@ public interface IUiAutomationProvider
         CancellationToken cancellationToken);
 }
 
-public sealed class UiAutomationExecutor(IUiAutomationProvider provider)
+internal enum UiAutomationFreshness
+{
+    Current,
+    ExpiredOrMissing,
+    WindowChanged,
+    ControlChanged,
+}
+
+public sealed class UiAutomationExecutor
 {
     private static readonly TimeSpan SnapshotLifetime = TimeSpan.FromSeconds(30);
     private const int MaxElements = 100;
-    private SnapshotState? _snapshot;
+    private readonly IUiAutomationProvider _provider;
+    private readonly Func<DateTimeOffset> _clock;
+    private volatile SnapshotState? _snapshot;
+
+    public UiAutomationExecutor(IUiAutomationProvider provider)
+        : this(provider, null)
+    {
+    }
+
+    internal UiAutomationExecutor(IUiAutomationProvider provider, Func<DateTimeOffset>? clock)
+    {
+        _provider = provider ?? throw new ArgumentNullException(nameof(provider));
+        _clock = clock ?? (() => DateTimeOffset.UtcNow);
+    }
+
+    internal static TimeSpan DefaultSnapshotLifetime => SnapshotLifetime;
+
+    internal static bool IsEligibleControl(UiAutomationControl control) =>
+        control.IsEnabled &&
+        !control.IsOffscreen &&
+        !control.IsSensitive &&
+        !UiAutomationPolicy.IsSensitiveControl(control.Name) &&
+        !string.IsNullOrWhiteSpace(control.RuntimeId) &&
+        !control.RuntimeId.Any(char.IsControl) &&
+        control.Name.Length <= 256 &&
+        !control.Name.Any(char.IsControl) &&
+        (control.CanClick || control.CanType || control.CanScroll);
+
+    internal static bool SupportsAction(UiAutomationControl control, UiAutomationAction action) =>
+        action switch
+        {
+            UiAutomationAction.Click => control.CanClick,
+            UiAutomationAction.Type => control.CanType && !control.IsSensitive,
+            UiAutomationAction.ScrollUp or UiAutomationAction.ScrollDown => control.CanScroll,
+            _ => false,
+        };
+
+    internal UiAutomationView? ObserveView(CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        return _provider.Observe(cancellationToken);
+    }
+
+    internal void StoreSnapshot(
+        string id,
+        UiAutomationView view,
+        UiAutomationControl[] controls,
+        DateTimeOffset createdAt)
+    {
+        _snapshot = new SnapshotState(id, view, controls, createdAt);
+    }
+
+    internal void InvalidateSnapshot() => _snapshot = null;
+
+    internal UiAutomationFreshness TryVerifyWindow(
+        string snapshotId,
+        CancellationToken cancellationToken,
+        out UiAutomationView? currentView)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        currentView = null;
+        var snapshot = _snapshot;
+        if (snapshot is null || snapshot.Id != snapshotId ||
+            _clock() - snapshot.CreatedAt > SnapshotLifetime)
+        {
+            return UiAutomationFreshness.ExpiredOrMissing;
+        }
+
+        var current = _provider.Observe(cancellationToken);
+        if (current is null || current.Application != snapshot.View.Application ||
+            current.WindowId != snapshot.View.WindowId)
+        {
+            return UiAutomationFreshness.WindowChanged;
+        }
+
+        currentView = current;
+        return UiAutomationFreshness.Current;
+    }
+
+    internal UiAutomationFreshness TryVerifyControl(
+        string snapshotId,
+        UiAutomationControl selected,
+        UiAutomationAction action,
+        CancellationToken cancellationToken,
+        out UiAutomationControl? currentControl,
+        bool requireUniqueRuntimeId = false)
+    {
+        currentControl = null;
+        var windowFreshness = TryVerifyWindow(snapshotId, cancellationToken, out var view);
+        if (windowFreshness != UiAutomationFreshness.Current || view is null)
+            return windowFreshness;
+
+        UiAutomationControl? current = null;
+        if (requireUniqueRuntimeId)
+        {
+            var matches = 0;
+            foreach (var candidate in view.Controls)
+            {
+                if (candidate.RuntimeId != selected.RuntimeId) continue;
+                matches++;
+                if (matches > 1) return UiAutomationFreshness.ControlChanged;
+                current = candidate;
+            }
+        }
+        else
+        {
+            current = view.Controls.FirstOrDefault(control => control.RuntimeId == selected.RuntimeId);
+        }
+
+        if (current is null || current.Role != selected.Role || current.Name != selected.Name ||
+            !current.IsEnabled || current.IsOffscreen || current.IsSensitive ||
+            UiAutomationPolicy.IsSensitiveControl(current.Name) ||
+            !SupportsAction(current, action))
+        {
+            return UiAutomationFreshness.ControlChanged;
+        }
+
+        currentControl = current;
+        return UiAutomationFreshness.Current;
+    }
 
     public UiAutomationSnapshot Observe(CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        var view = provider.Observe(cancellationToken);
+        var view = _provider.Observe(cancellationToken);
         if (view is null) throw new UiAutomationRefusedException("not_found");
         if (!UiAutomationPolicy.IsAllowedApplication(view.Application))
             throw new UiAutomationRefusedException("not_allowed");
 
         var controls = view.Controls
-            .Where(control => control.IsEnabled && !control.IsOffscreen && !control.IsSensitive &&
-                !UiAutomationPolicy.IsSensitiveControl(control.Name) &&
-                !string.IsNullOrWhiteSpace(control.RuntimeId) &&
-                control.Name.Length <= 256 && !control.Name.Any(char.IsControl) &&
-                (control.CanClick || control.CanType || control.CanScroll))
+            .Where(IsEligibleControl)
             .Take(MaxElements)
             .ToArray();
         var id = Guid.NewGuid().ToString("D");
-        _snapshot = new SnapshotState(id, view, controls, DateTimeOffset.UtcNow);
+        _snapshot = new SnapshotState(id, view, controls, _clock());
         return new UiAutomationSnapshot(id, view.Application, controls
             .Select((control, index) => new UiAutomationNode(index, control.Role, control.Name))
             .ToArray());
@@ -81,15 +205,7 @@ public sealed class UiAutomationExecutor(IUiAutomationProvider provider)
 
     public void EnsureCurrentWindow(string snapshotId, CancellationToken cancellationToken)
     {
-        cancellationToken.ThrowIfCancellationRequested();
-        var snapshot = _snapshot;
-        if (snapshot is null || snapshot.Id != snapshotId ||
-            DateTimeOffset.UtcNow - snapshot.CreatedAt > SnapshotLifetime)
-            throw new UiAutomationRefusedException("stale");
-
-        var current = provider.Observe(cancellationToken);
-        if (current is null || current.Application != snapshot.View.Application ||
-            current.WindowId != snapshot.View.WindowId)
+        if (TryVerifyWindow(snapshotId, cancellationToken, out _) != UiAutomationFreshness.Current)
             throw new UiAutomationRefusedException("stale");
     }
 
@@ -104,7 +220,7 @@ public sealed class UiAutomationExecutor(IUiAutomationProvider provider)
         cancellationToken.ThrowIfCancellationRequested();
         var snapshot = _snapshot;
         if (snapshot is null || snapshot.Id != snapshotId ||
-            DateTimeOffset.UtcNow - snapshot.CreatedAt > SnapshotLifetime ||
+            _clock() - snapshot.CreatedAt > SnapshotLifetime ||
             index < 0 || index >= snapshot.Controls.Length)
         {
             throw new UiAutomationRefusedException("stale");
@@ -116,19 +232,9 @@ public sealed class UiAutomationExecutor(IUiAutomationProvider provider)
             throw new UiAutomationRefusedException("blocked");
         }
 
-        var view = provider.Observe(cancellationToken);
-        if (view is null || view.Application != snapshot.View.Application ||
-            view.WindowId != snapshot.View.WindowId)
-        {
-            throw new UiAutomationRefusedException("stale");
-        }
-
         var selected = snapshot.Controls[index];
-        var current = view.Controls.FirstOrDefault(control => control.RuntimeId == selected.RuntimeId);
-        if (current is null || current.Role != selected.Role || current.Name != selected.Name ||
-            !current.IsEnabled || current.IsOffscreen || current.IsSensitive ||
-            UiAutomationPolicy.IsSensitiveControl(current.Name) ||
-            !Supports(current, action))
+        if (TryVerifyControl(snapshotId, selected, action, cancellationToken, out var current) !=
+            UiAutomationFreshness.Current || current is null)
         {
             throw new UiAutomationRefusedException("stale");
         }
@@ -138,19 +244,10 @@ public sealed class UiAutomationExecutor(IUiAutomationProvider provider)
             return false;
 
         cancellationToken.ThrowIfCancellationRequested();
-        provider.Act(current, action, value, cancellationToken);
+        _provider.Act(current, action, value, cancellationToken);
         _snapshot = null;
         return true;
     }
-
-    private static bool Supports(UiAutomationControl control, UiAutomationAction action) =>
-        action switch
-        {
-            UiAutomationAction.Click => control.CanClick,
-            UiAutomationAction.Type => control.CanType && !control.IsSensitive,
-            UiAutomationAction.ScrollUp or UiAutomationAction.ScrollDown => control.CanScroll,
-            _ => false,
-        };
 
     private sealed record SnapshotState(
         string Id,
@@ -180,6 +277,14 @@ public static partial class UiAutomationPolicy
     [GeneratedRegex(@"^[\p{L}\p{N}_.-]{1,128}$", RegexOptions.CultureInvariant)]
     private static partial Regex ApplicationNamePattern();
 
+    [GeneratedRegex(
+        @"(?:\b(?:(?:api|access|private|secret|recovery|encryption|ssh)[ _-]?key|(?:access|refresh|auth|bearer|session|security|api|personal)[ _-]?token|client[ _-]?secret|secret|credentials?|authorization|pin[ _-]?code|(?:enter|security|device|bank|card)[ _-]?pin)\b|\bBearer\s+\S+|\b(?:sk-(?:proj-)?[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[A-Z0-9]{16}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})\b)",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex SensitiveLabelPattern();
+
+    [GeneratedRegex(@"\bPIN\b", RegexOptions.CultureInvariant)]
+    private static partial Regex AllCapsPinPattern();
+
     public static bool IsAllowedApplication(string application) =>
         !string.IsNullOrWhiteSpace(application) && ApplicationNamePattern().IsMatch(application);
 
@@ -187,6 +292,12 @@ public static partial class UiAutomationPolicy
         SensitiveControlPattern().IsMatch(name) ||
         SensitiveIdentifierPattern().IsMatch(name) ||
         SensitiveNumericPattern().IsMatch(name);
+
+    internal static bool IsSensitiveLabel(string name) =>
+        IsSensitiveControl(name) ||
+        SensitiveLabelPattern().IsMatch(name) ||
+        AllCapsPinPattern().IsMatch(name) ||
+        HasLuhnCardNumber(name);
 
     public static bool IsSensitiveFocusedControl(bool isPassword, string? name) =>
         isPassword || IsSensitiveControl(name ?? string.Empty);

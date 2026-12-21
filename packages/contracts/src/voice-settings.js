@@ -49,6 +49,15 @@ export const voiceEnglishStyleOptions = Object.freeze(['natural', 'british_mascu
 export const voiceDefaultWindowsEnglishStyle = 'british_masculine';
 const voiceEnglishStyleSet = new Set(voiceEnglishStyleOptions);
 
+/**
+ * Which model starts the next Voice session, chosen per device on `?scope=windows|iphone&version=3`.
+ * `realtime` is GPT-Realtime 2.1 on `/voice` and stays the default; `live` is GPT-Live 1.2 on `/voice/live`, offered only
+ * while the backend reports it available. The choice is stored per scope and never inherited from `shared`.
+ */
+export const voiceModelOptions = Object.freeze(['realtime', 'live']);
+export const voiceDefaultModel = 'realtime';
+const voiceModelSet = new Set(voiceModelOptions);
+
 const voicePatchSettingKeys = Object.freeze([
   'voice',
   'turnDetectionEagerness',
@@ -58,8 +67,10 @@ const voicePatchSettingKeys = Object.freeze([
   'speed',
 ]);
 const voicePatchSettingKeysV2 = Object.freeze([...voicePatchSettingKeys, 'englishStyle']);
+const voicePatchSettingKeysV3 = Object.freeze([...voicePatchSettingKeysV2, 'voiceModel']);
 const voicePatchAllowedKeys = new Set([...voicePatchSettingKeys, 'expectedRevision', 'scope']);
 const voicePatchAllowedKeysV2 = new Set([...voicePatchSettingKeysV2, 'expectedRevision', 'scope']);
+const voicePatchAllowedKeysV3 = new Set([...voicePatchSettingKeysV3, 'expectedRevision', 'scope']);
 const voiceResponseAllowedKeys = new Set([
   'revision',
   'scope',
@@ -73,6 +84,8 @@ const voiceResponseAllowedKeys = new Set([
   'appliesTo',
 ]);
 const voiceResponseAllowedKeysV2 = new Set([...voiceResponseAllowedKeys, 'englishStyle']);
+const voiceResponseAllowedKeysV3 = new Set([...voiceResponseAllowedKeys, 'voiceModel']);
+const voiceResponseAllowedKeysV3Windows = new Set([...voiceResponseAllowedKeysV3, 'englishStyle']);
 const voiceOptionsAllowedKeys = new Set([
   'voices',
   'turnDetectionEagerness',
@@ -81,6 +94,8 @@ const voiceOptionsAllowedKeys = new Set([
   'interruptResponse',
 ]);
 const voiceOptionsAllowedKeysV2 = new Set([...voiceOptionsAllowedKeys, 'englishStyle']);
+const voiceOptionsAllowedKeysV3 = new Set([...voiceOptionsAllowedKeys, 'voiceModels']);
+const voiceOptionsAllowedKeysV3Windows = new Set([...voiceOptionsAllowedKeysV3, 'englishStyle']);
 
 function isPlainObject(value) {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -88,6 +103,10 @@ function isPlainObject(value) {
 
 export function isVoiceEnglishStyle(value) {
   return typeof value === 'string' && voiceEnglishStyleSet.has(value);
+}
+
+export function isVoiceModel(value) {
+  return typeof value === 'string' && voiceModelSet.has(value);
 }
 
 export function isVoiceSettingsScope(value) {
@@ -126,28 +145,41 @@ export function isVoiceSpeed(value) {
 }
 
 export function isVoiceSettingsPatch(value) {
-  return isVoiceSettingsPatchShape(value, false);
+  return isVoiceSettingsPatchShape(value, 1);
 }
 
 /** Opt-in v2 patch (`?scope=windows&version=2`): the v1 fields plus `englishStyle` (null resets to the default). */
 export function isVoiceSettingsPatchV2(value) {
-  return isVoiceSettingsPatchShape(value, true);
+  return isVoiceSettingsPatchShape(value, 2);
 }
 
-function isVoiceSettingsPatchShape(value, allowEnglishStyle) {
+/**
+ * Opt-in v3 patch (`?scope=windows|iphone&version=3`): the v2 fields plus `voiceModel` (null resets to `realtime`).
+ * The shape cannot see the query scope, so the backend refuses `englishStyle` outside `windows` and any `shared` scope.
+ */
+export function isVoiceSettingsPatchV3(value) {
+  return isVoiceSettingsPatchShape(value, 3);
+}
+
+function isVoiceSettingsPatchShape(value, version) {
   if (!isPlainObject(value)) return false;
   const keys = Object.keys(value);
-  const allowed = allowEnglishStyle ? voicePatchAllowedKeysV2 : voicePatchAllowedKeys;
+  const allowed = version === 3 ? voicePatchAllowedKeysV3 : version === 2 ? voicePatchAllowedKeysV2 : voicePatchAllowedKeys;
   if (keys.some((key) => !allowed.has(key))) return false;
   if (!isVoiceSettingsRevision(value.expectedRevision)) return false;
   if (Object.hasOwn(value, 'scope') && !isVoiceSettingsScope(value.scope)) return false;
-  const settingKeys = allowEnglishStyle ? voicePatchSettingKeysV2 : voicePatchSettingKeys;
+  const settingKeys = version === 3 ? voicePatchSettingKeysV3 : version === 2 ? voicePatchSettingKeysV2 : voicePatchSettingKeys;
   const hasSettingChange = settingKeys.some((key) => Object.hasOwn(value, key));
   if (!hasSettingChange) return false;
   if (
     Object.hasOwn(value, 'englishStyle')
     && value.englishStyle !== null
     && !isVoiceEnglishStyle(value.englishStyle)
+  ) return false;
+  if (
+    Object.hasOwn(value, 'voiceModel')
+    && value.voiceModel !== null
+    && !isVoiceModel(value.voiceModel)
   ) return false;
   if (Object.hasOwn(value, 'voice') && value.voice !== null && !isVoiceSupportedVoice(value.voice)) return false;
   if (
@@ -175,22 +207,47 @@ function isVoiceSettingsPatchShape(value, allowEnglishStyle) {
 }
 
 export function isVoiceSettingsResponse(value) {
-  return isVoiceSettingsResponseShape(value, false);
+  return isVoiceSettingsResponseShape(value, 1);
 }
 
 /** Opt-in v2 response (`?scope=windows&version=2`): v1 plus `englishStyle` and `options.englishStyle`. */
 export function isVoiceSettingsResponseV2(value) {
-  return isVoiceSettingsResponseShape(value, true);
+  return isVoiceSettingsResponseShape(value, 2);
 }
 
-function isVoiceSettingsResponseShape(value, v2) {
+/**
+ * Opt-in v3 response (`?scope=windows|iphone&version=3`): v1 plus `voiceModel` and `options.voiceModels`, and for the
+ * `windows` scope also the v2 `englishStyle` and `options.englishStyle`. `shared` never answers v3.
+ */
+export function isVoiceSettingsResponseV3(value) {
+  return isVoiceSettingsResponseShape(value, 3);
+}
+
+function isVoiceModelOptionList(list) {
+  if (!Array.isArray(list) || list.length === 0) return false;
+  const seen = new Set();
+  for (const entry of list) {
+    if (!isPlainObject(entry) || Object.keys(entry).length !== 2) return false;
+    if (!isVoiceModel(entry.id) || seen.has(entry.id) || typeof entry.available !== 'boolean') return false;
+    seen.add(entry.id);
+  }
+  return seen.has(voiceDefaultModel);
+}
+
+function isVoiceSettingsResponseShape(value, version) {
   if (!isPlainObject(value)) return false;
+  const isV3 = version === 3;
+  if (isV3 && value.scope !== 'windows' && value.scope !== 'iphone') return false;
+  const carriesEnglishStyle = version === 2 || (isV3 && value.scope === 'windows');
   const keys = Object.keys(value);
-  const allowedKeys = v2 ? voiceResponseAllowedKeysV2 : voiceResponseAllowedKeys;
+  const allowedKeys = isV3
+    ? (carriesEnglishStyle ? voiceResponseAllowedKeysV3Windows : voiceResponseAllowedKeysV3)
+    : version === 2 ? voiceResponseAllowedKeysV2 : voiceResponseAllowedKeys;
   if (keys.length !== allowedKeys.size || keys.some((key) => !allowedKeys.has(key))) {
     return false;
   }
-  if (v2 && !isVoiceEnglishStyle(value.englishStyle)) return false;
+  if (carriesEnglishStyle && !isVoiceEnglishStyle(value.englishStyle)) return false;
+  if (isV3 && !isVoiceModel(value.voiceModel)) return false;
   if (!isVoiceSettingsRevision(value.revision)) return false;
   if (!isVoiceSettingsScope(value.scope)) return false;
   if (!isVoiceSupportedVoice(value.voice)) return false;
@@ -202,13 +259,16 @@ function isVoiceSettingsResponseShape(value, v2) {
   if (value.appliesTo !== 'next_session') return false;
   if (!isPlainObject(value.options)) return false;
   const optionKeys = Object.keys(value.options);
-  const allowedOptionKeys = v2 ? voiceOptionsAllowedKeysV2 : voiceOptionsAllowedKeys;
+  const allowedOptionKeys = isV3
+    ? (carriesEnglishStyle ? voiceOptionsAllowedKeysV3Windows : voiceOptionsAllowedKeysV3)
+    : version === 2 ? voiceOptionsAllowedKeysV2 : voiceOptionsAllowedKeys;
   if (optionKeys.length !== allowedOptionKeys.size || optionKeys.some((key) => !allowedOptionKeys.has(key))) {
     return false;
   }
   const opts = value.options;
-  if (v2 && (!Array.isArray(opts.englishStyle) || opts.englishStyle.length === 0
+  if (carriesEnglishStyle && (!Array.isArray(opts.englishStyle) || opts.englishStyle.length === 0
     || !opts.englishStyle.every(isVoiceEnglishStyle))) return false;
+  if (isV3 && !isVoiceModelOptionList(opts.voiceModels)) return false;
   if (!Array.isArray(opts.voices) || opts.voices.length === 0 || !opts.voices.every(isVoiceSupportedVoice)) {
     return false;
   }

@@ -27,14 +27,14 @@ const check = (async () => {
         const [voice,change]=R.useState(false);
         setVoice=change;
         display=useWorkspaceDisplay('fixture', p, set, voice);
-        return R.createElement('div', { className: 'desktop-page-content', 'data-destination': p }, p === 'factory' ? R.createElement(DesktopFactory,{account:null}) : p === 'settings' ? R.createElement(DesktopSettings, { controller: { account: null, settingsBaseline: {}, drafts }, openAppearance: () => { } }) : null);
+        return R.createElement('div', { className: 'desktop-page-content', 'data-destination': p }, p === 'factory' ? R.createElement(DesktopFactory,{account:null}) : p === 'settings' ? R.createElement(DesktopSettings, { controller: { account: null, settingsBaseline: {}, drafts } }) : null);
     }
     createRoot(document.body.appendChild(document.createElement('div'))).render(R.createElement(Test));
     for (let i = 0; !event && i < 50; i++)
         await sleep();
     delete window.jarvisWindow;
     event({ type: 'ready' });
-    for (const section of ['voice', 'personality', 'memory', 'projects', 'jarvis', 'routines', 'credentials', 'backend']) {
+    for (const section of ['voice', 'personality', 'memory', 'projects', 'jarvis', 'credentials', 'backend']) {
         event({ type: 'command', command: { operation: 'navigate', page: 'settings', section, commandId: section }, expiresAt: Date.now() + 3500 });
         for (let i = 0; i < 80 && ack?.id !== section; i++)
             await sleep();

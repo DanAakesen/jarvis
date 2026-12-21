@@ -147,9 +147,9 @@ function ReleaseView({ layout, account, project, query, tick, onOpen }: ViewProp
       </div>}</div>;
   };
   return <PanelGrid layout={layout} className="jv-relview">{read.error && <FactoryState read={read} what="the releases" />}
-    <PanelSlot title="Releases" w={3}><section className="jv-panel" aria-label="Releases"><header className="jv-panel__head"><h3>Releases</h3><span className="jv-sub">{releases.length} shown</span><span className="jv-grow" />{building > 0 && <Status state="accent" live>{building} in progress</Status>}</header>
+    <PanelSlot title="Releases" w={3}><section className="jv-panel" aria-label="Releases" data-control="skip"><header className="jv-panel__head"><h3>Releases</h3><span className="jv-sub">{releases.length} shown</span><span className="jv-grow" />{building > 0 && <Status state="accent" live>{building} in progress</Status>}</header>
       <div className="jv-panel__body jv-scroll jv-rels">{releases.map(Release)}{!releases.length && <p className="jv-faint">{search ? "No release matches." : "No releases yet."}</p>}</div></section></PanelSlot>
-    <PanelSlot title="Commits" w={5}><section className="jv-panel" aria-label="Commits"><header className="jv-panel__head"><h3>Commits</h3><span className="jv-sub">{project.default_branch}{v.graph?.truncated ? " · showing the latest commits" : ""}</span></header>
+    <PanelSlot title="Commits" w={5}><section className="jv-panel" aria-label="Commits" data-control="skip"><header className="jv-panel__head"><h3>Commits</h3><span className="jv-sub">{project.default_branch}{v.graph?.truncated ? " · showing the latest commits" : ""}</span></header>
       <div className="jv-scroll jv-commits">{commits.map(c => {
         const on = v.workflowRuns.filter(w => w.headSha === c.sha), tones = on.map(runTone);
         const dot = tones.includes("critical") ? "critical" : tones.includes("accent") ? "accent" : tones.includes("positive") ? "positive" : "idle";
@@ -230,8 +230,8 @@ export function DesktopFactory({ account, incoming, consume }: { account: string
     {project && shared && <>
       <div className="jv-fac-bar">
         {inner ? <button type="button" className="jv-btn jv-btn--sm jv-btn--ghost" onClick={() => { setCreating(false); setDetail(""); }}><CaretLeft size={14} aria-hidden="true" />Back to {view.toLowerCase()}</button>
-          : <nav aria-label="Factory views" className="jv-seg">{views.map(v => <button type="button" key={v} disabled={layout.editing && v !== "Floor" && v !== "Releases"} title={layout.editing && v !== "Floor" && v !== "Releases" ? "Save or cancel the layout first" : undefined} aria-pressed={v === view} onClick={() => { setTarget(undefined); setView(v); setQuery(""); }}>{v}</button>)}</nav>}
-        {projects.data!.length > 1 && <><span className="jv-filters__sep" /><span className="jv-sub">Project</span><div className="jv-row" role="group" aria-label="Project">{projects.data!.map(p => <button type="button" key={p.id} className="jv-chip" aria-pressed={p.id === project.id}
+          : <nav aria-label="Factory views" className="jv-seg" data-control="choice">{views.map(v => <button type="button" key={v} disabled={layout.editing && v !== "Floor" && v !== "Releases"} title={layout.editing && v !== "Floor" && v !== "Releases" ? "Save or cancel the layout first" : undefined} aria-pressed={v === view} onClick={() => { setTarget(undefined); setView(v); setQuery(""); }}>{v}</button>)}</nav>}
+        {projects.data!.length > 1 && <><span className="jv-filters__sep" /><span className="jv-sub">Project</span><div className="jv-row" role="group" aria-label="Project" data-control="choice">{projects.data!.map(p => <button type="button" key={p.id} className="jv-chip" aria-pressed={p.id === project.id}
           onClick={() => { setTarget(undefined); setSelected(p.id); setDetail(""); setCreating(false); setQuery(""); }}>{p.name}</button>)}</div></>}
       </div>
       {creating ? <div className="jv-fac-view"><FactoryCreate project={project} account={account} onPolicySaved={projects.refresh} onCreated={id => { setCreating(false); setDetail(id); }} /></div>

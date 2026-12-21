@@ -2,21 +2,26 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   isVoiceEnglishStyle,
+  isVoiceModel,
   isVoiceNoiseReduction,
   isVoiceSettingsPatch,
   isVoiceSettingsPatchV2,
+  isVoiceSettingsPatchV3,
   isVoiceSettingsResponse,
   isVoiceSettingsResponseV2,
+  isVoiceSettingsResponseV3,
   isVoiceSettingsRevision,
   isVoiceSettingsScope,
   isVoiceSpeed,
   isVoiceSupportedVoice,
   isVoiceTurnDetectionEagerness,
   normalizeVoiceSpeed,
+  voiceDefaultModel,
   voiceDefaultSpeed,
   voiceDefaultWindowsEnglishStyle,
   voiceEnglishStyleOptions,
   voiceInterruptResponseSupported,
+  voiceModelOptions,
   voiceNoiseReductionOptions,
   voiceSpeedOptions,
   voiceSupportedVoices,
@@ -165,5 +170,64 @@ describe('voice settings contracts', () => {
     assert.equal(isVoiceSettingsPatchV2({ expectedRevision: VALID_REVISION, englishStyle: 'american' }), false);
     assert.equal(isVoiceSettingsPatchV2({ expectedRevision: VALID_REVISION }), false);
     assert.equal(isVoiceSettingsPatch({ expectedRevision: VALID_REVISION, englishStyle: 'natural' }), false);
+  });
+
+  it('adds voiceModel to the opt-in v3 contract only, for the windows and iphone scopes, with explicit availability', () => {
+    const base = {
+      revision: VALID_REVISION,
+      scope: 'iphone',
+      voice: 'marin',
+      turnDetectionEagerness: 'auto',
+      startupGreetingEnabled: false,
+      noiseReduction: 'near_field',
+      interruptResponse: true,
+      speed: 1,
+      options: {
+        voices: [...voiceSupportedVoices],
+        turnDetectionEagerness: [...voiceTurnDetectionEagernessOptions],
+        noiseReduction: [...voiceNoiseReductionOptions],
+        speed: { min: 0.25, max: 1.5, step: 0.05 },
+        interruptResponse: true,
+      },
+      appliesTo: 'next_session',
+    };
+    const models = (live) => [{ id: 'realtime', available: true }, { id: 'live', available: live }];
+    const iphone = { ...base, voiceModel: 'live', options: { ...base.options, voiceModels: models(false) } };
+    const windows = {
+      ...iphone, scope: 'windows', voiceModel: 'realtime', englishStyle: 'natural',
+      options: { ...iphone.options, voiceModels: models(true), englishStyle: [...voiceEnglishStyleOptions] },
+    };
+    assert.deepEqual(voiceModelOptions, ['realtime', 'live']);
+    assert.equal(voiceDefaultModel, 'realtime');
+    assert.equal(isVoiceModel('live'), true);
+    assert.equal(isVoiceModel('gpt-live-1.2'), false);
+
+    assert.equal(isVoiceSettingsResponseV3(iphone), true);
+    assert.equal(isVoiceSettingsResponseV3(windows), true);
+    // englishStyle belongs to the windows scope alone, and older decoders keep rejecting the new fields.
+    assert.equal(isVoiceSettingsResponseV3({ ...iphone, englishStyle: 'natural', options: { ...iphone.options, englishStyle: [...voiceEnglishStyleOptions] } }), false);
+    const windowsWithoutStyle = { ...windows };
+    delete windowsWithoutStyle.englishStyle;
+    assert.equal(isVoiceSettingsResponseV3(windowsWithoutStyle), false);
+    assert.equal(isVoiceSettingsResponseV3({ ...iphone, scope: 'shared' }), false);
+    assert.equal(isVoiceSettingsResponseV3(base), false);
+    assert.equal(isVoiceSettingsResponse(iphone), false);
+    assert.equal(isVoiceSettingsResponseV2(windows), false);
+
+    const withModels = (voiceModels) => ({ ...iphone, options: { ...iphone.options, voiceModels } });
+    assert.equal(isVoiceSettingsResponseV3({ ...iphone, voiceModel: 'gpt-live' }), false);
+    assert.equal(isVoiceSettingsResponseV3(withModels([{ id: 'live', available: true }])), false);
+    assert.equal(isVoiceSettingsResponseV3(withModels([...models(true), { id: 'live', available: false }])), false);
+    assert.equal(isVoiceSettingsResponseV3(withModels([{ id: 'realtime', available: true }, { id: 'live' }])), false);
+    assert.equal(isVoiceSettingsResponseV3(withModels([{ id: 'realtime', available: true }, { id: 'live', available: 'yes' }])), false);
+    assert.equal(isVoiceSettingsResponseV3(withModels([{ id: 'realtime', available: true, reason: 'x' }, { id: 'live', available: true }])), false);
+
+    assert.equal(isVoiceSettingsPatchV3({ expectedRevision: VALID_REVISION, voiceModel: 'live' }), true);
+    assert.equal(isVoiceSettingsPatchV3({ expectedRevision: VALID_REVISION, voiceModel: null }), true);
+    assert.equal(isVoiceSettingsPatchV3({ expectedRevision: VALID_REVISION, voiceModel: 'realtime', englishStyle: 'natural', speed: 1.1 }), true);
+    assert.equal(isVoiceSettingsPatchV3({ expectedRevision: VALID_REVISION, voiceModel: 'gpt-live' }), false);
+    assert.equal(isVoiceSettingsPatchV3({ expectedRevision: VALID_REVISION }), false);
+    assert.equal(isVoiceSettingsPatchV2({ expectedRevision: VALID_REVISION, voiceModel: 'live' }), false);
+    assert.equal(isVoiceSettingsPatch({ expectedRevision: VALID_REVISION, voiceModel: 'live' }), false);
   });
 });

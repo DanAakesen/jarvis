@@ -21,6 +21,38 @@ Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for 
 
 Add confirmed decisions here, newest first. When an entry is older than 14 days, keep a dated link to its text in Git history in the relevant [monthly index](#index-of-older-decisions). Preserve existing IDs and anchors; do not duplicate the text.
 
+### 2026-12-21 · Consolidate Windows on main ([#2686](https://github.com/DanAakesen/jarvis/pull/2686))
+
+New Windows work starts on main so Chat, encrypted Mail, Usage and Live share one baseline. Older signed-in sessions use an in-memory identifier for local matching without changing server authentication. Camera and screen sharing grant no browser control. A tab grant requires both windowsContext and windowsUnshare. The reviewed merge tree matched the qualified head and the preview differed only in documentation.
+
+### 2026-12-21 · Caption uploaded Chat frames ([#2695](https://github.com/DanAakesen/jarvis/pull/2695))
+
+The backend captions the frame bound to the Chat turn before handing it to the text agent. Keep that work in the shared vision budget and avoid duplicate client captioning. Continuous Live video follows its own path.
+
+### 2026-12-21 · Declare the shared Live video source on each offer ([#2691](https://github.com/DanAakesen/jarvis/pull/2691))
+
+The client declares camera or screen for each new offer. Sharing requires negotiated video. The device must detach the track on Stop because the host only records the sharing state. An unrelated tool call carries no visual evidence and must never replay a previous Stop.
+
+### 2026-12-21 · Preserve the Live opt-in across infrastructure deployments ([#2681](https://github.com/DanAakesen/jarvis/pull/2681))
+
+Deploy reads both Live deployment names from the running backend and passes them together to Bicep. Removing both keeps Live off. An invalid or incomplete pair fails deployment visibly. Bicep creates no model deployment and Realtime remains the default.
+
+### 2026-12-21 · Keep failed TestFlight deployments out of Now ([#2679](https://github.com/DanAakesen/jarvis/pull/2679))
+
+The shared Now feed filters failed deployments at read time using the exact environment title written by the producer for ios-testflight. It leaves other alerts intact and preserves diagnostic history without deleting or dismissing records.
+
+### 2026-12-21 · Verify each Vault change against its request ([#2682](https://github.com/DanAakesen/jarvis/pull/2682))
+
+Evaluate each proposed note change against the corresponding owner request. A referenced attachment from that same message may supply facts about the named person or item. Only the owner can authorize an action and choose its destination. Report a verifier outage or missing readable evidence separately from a refusal when text alone cannot establish the request.
+
+### 2026-12-21 · Share Voice context and confirmed answers ([#2678](https://github.com/DanAakesen/jarvis/pull/2678))
+
+Live, Realtime and Chat share proactive and prior-turn context. The host verifies Windows origin and tab identity on the app channel at the first offer. Clients preserve the requested context on failure. Sharing ends with the call. Earlier revocation requires a separate unshare message. The backend stores each confirmed PI answer once in History. A speech request alone cannot establish that Dan heard it.
+
+### 2026-12-21 · Keep Live usage, closure and charges separate ([#2675](https://github.com/DanAakesen/jarvis/pull/2675))
+
+The host records one row per provider session in migration 0158. Reports group calls by start time. Only a provider receipt confirms closure. Keep provider seconds separate from elapsed time and leave missing figures unknown. Azure supplies charge evidence. A failed Live query sets `liveUsageUnavailable` and leaves ordinary Usage readable. Provider session identifiers stay internal.
+
 ### 2026-12-21 · Verify Live closure separately from End ([#2673](https://github.com/DanAakesen/jarvis/pull/2673))
 
 End returns immediately. If the control link is lost, the backend makes up to four attempts to close the orphaned session. Only Foundry’s `session.closed` confirms closure. Keep host elapsed time, provider-reported duration and billed cost separate. Azure aggregate usage provides a delayed cross-check.

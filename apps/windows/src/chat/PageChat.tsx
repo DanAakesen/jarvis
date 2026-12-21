@@ -12,7 +12,8 @@ type Props = PaneSize & Pick<ComponentProps<typeof ChatView>, "chat" | "account"
 /** A second placement for the same conversation. No separate history or outbound channel. */
 export function PageChat({ context, expand, close, onLink, width, setWidth, ...view }: Props) {
   const [target, setTarget] = useState<string | null>(null);
-  return <motion.aside className="jv jv-page-chat chat-side-panel" aria-label="Chat beside page" style={{ width: width + "%" }}
+  const [dragging, setDragging] = useState(false);
+  return <motion.aside className="jv jv-page-chat chat-side-panel" data-resizing={dragging ? "true" : undefined} aria-label="Chat beside page" style={{ width: width + "%" }}
     initial={view.reduced ? false : { opacity: 0, x: 12 }} animate={{ opacity: 1, x: 0 }}
     transition={{ duration: view.reduced ? 0 : .18, ease: [.16, 1, .3, 1] }}
     onKeyDown={event => {
@@ -21,7 +22,7 @@ export function PageChat({ context, expand, close, onLink, width, setWidth, ...v
         close();
       }
     }}>
-    <PaneResizer label="Resize Chat beside page" width={width} setWidth={setWidth}/>
+    <PaneResizer label="Resize Chat beside page" width={width} setWidth={setWidth} onDrag={setDragging}/>
     <OpenPanelLink.Provider value={onLink}>
       <ChatView {...view} full beside={{ context, expand, close }} replyTarget={target} clearTarget={setTarget} jump={setTarget}/>
     </OpenPanelLink.Provider>

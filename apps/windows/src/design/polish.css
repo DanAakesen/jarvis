@@ -110,7 +110,19 @@ html[data-motion=reduced] .jv-kpi__bar.is-positive::after { display: none; }
 .desktop-page-content[data-arrived] :is(.jv-panel, .jv-task, .jv-note, .jv-res, .jv-table tbody tr),
 .desktop-page-content[data-returning=true] :is(.jv-panel, .jv-task, .jv-note, .jv-res, .jv-table tbody tr, .jv-hello__start, .jv-mark, .jv-stroke, .jv-split i, .jv-kpi__bar i) { animation: none; }
 
-.jv-feedback { position: absolute; z-index: 45; bottom: var(--space-5); left: 50%; translate: -50% 0; border: 1px solid var(--line); white-space: nowrap; animation: jv-appear var(--jv-fast) ease-out; }
-.jv-feedback > svg { color: var(--accent); }
+.jv-feedback-stack { position:absolute; z-index:45; top:64px; right:16px; width:min(360px,calc(100% - 32px)); display:grid; gap:8px; pointer-events:none; }
+.jv-toast.jv-feedback { pointer-events:auto; padding:10px 12px; border:1px solid var(--line); line-height:1.45; color:var(--ink); overflow-wrap:anywhere; -webkit-app-region:no-drag; animation: jv-appear var(--jv-fast) ease-out; }
+.jv-feedback > svg { color: var(--accent); flex:none; }
+.jv-feedback > span { flex:1; min-width:0; }
+.jv-feedback-open { display:flex; align-items:center; gap:var(--space-2); width:calc(100% + 16px); margin:-4px -8px; padding:4px 8px; border:0; border-radius:var(--jv-r-control); background:transparent; color:inherit; font:inherit; text-align:left; cursor:pointer; }
+.jv-feedback-open > svg { color:var(--accent); flex:none; }
+.jv-feedback-open:hover, .jv-feedback-open:focus-visible { background:var(--fill-selected); }
+.jv-feedback-open:hover > span, .jv-feedback-open:focus-visible > span { text-decoration:underline; text-underline-offset:2px; }
+.jv-feedback:has([role=alert]) > svg { color:var(--critical); }
 html[data-motion=reduced] .jv-feedback { animation: none; }
 @media (prefers-reduced-motion: reduce) { .jv-feedback { animation: none; } }
+
+.jv-feedback:has(.jv-approval-actions) { align-items:flex-start; }
+.jv-approval-text { display:block; margin:6px 0 12px; max-height:22vh; overflow:auto; white-space:pre-wrap; }
+.jv-approval-actions { display:flex; gap:8px; justify-content:flex-end; }
+.jv-feedback-stack:has(.jv-approval-actions) { max-height:calc(100% - 80px); overflow-y:auto; }

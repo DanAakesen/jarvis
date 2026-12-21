@@ -32,6 +32,12 @@ export function resolveNoteLink(raw, sourcePath, notes) {
   return matches.length === 1 ? matches[0].id : null;
 }
 
+export function vaultImageTarget(value) {
+  if(typeof value!=="string"||value.length>180||!/\.(?:png|jpe?g|gif|webp)$/i.test(value)||
+    /[:\\?#\x00-\x1f\x7f]/.test(value)||value.split("/").some(part=>!part||part===".."||part==="."))return null;
+  return value;
+}
+
 // Transform only parsed text nodes. Code, existing links and raw HTML stay untouched.
 export function wikiLinks() {
   function walk(node) {
@@ -41,8 +47,12 @@ export function wikiLinks() {
       const result = [];
       let end = 0;
       for (const match of child.value.matchAll(/\[\[([^\]\n|]+)(?:\|([^\]\n]+))?\]\]/g)) {
-        if (match.index > end) result.push({type:"text",value:child.value.slice(end,match.index)});
-        result.push({type:"link",url:"jarvis-note:"+encodeURIComponent(match[1]),children:[{type:"text",value:match[2] || match[1]}]});
+        const image=child.value[match.index-1]==="!"&&vaultImageTarget(match[1]);
+        const start=image?match.index-1:match.index;
+        if (start > end) result.push({type:"text",value:child.value.slice(end,start)});
+        const url="jarvis-note:"+encodeURIComponent(match[1]);
+        if(image)result.push({type:"image",url,alt:match[2]||match[1]});
+        else result.push({type:"link",url,children:[{type:"text",value:match[2] || match[1]}]});
         end = match.index + match[0].length;
       }
       if (!end) return [child];

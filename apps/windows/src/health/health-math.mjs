@@ -1,6 +1,6 @@
 // Figures the Health page derives from synced and logged records. Nothing here invents a value:
 // a day without a reading stays null and is never counted as zero.
-import { dayKey, sessionKind } from "../home/home-data.mjs";
+import { dayKey, loggedKind, sessionsOf } from "../home/home-data.mjs";
 
 /** Estimated one-repetition maximum from one set (Epley). @param {number} weight @param {number} reps */
 export const oneRepMax = (weight, reps) => weight * (1 + reps / 30);
@@ -74,37 +74,7 @@ export function zoneMinutes(rates, max) {
   return zones;
 }
 
-const number = value => typeof value === "number" && Number.isFinite(value) ? value : null;
-
-/** Every training session, oldest first. A logged session counts only when no synced session of the same kind starts
- * within two hours of it, which is the rule the weekly counts on Home use.
- * @param {Record<string,unknown>[]} synced rows of daily.health.workouts
- * @param {{id:string,sessionType:string,startedAt:string,durationMinutes?:number|null,deletedAt?:string|null}[]} logged */
-export function sessionsOf(synced, logged) {
-  /** @type {{id:string,kind:"gym"|"run"|"other",day:string,at:number,minutes:number|null,activeKcal:number|null,avg:number|null,max:number|null,km:number|null,synced:boolean}[]} */
-  const sessions = [];
-  const seen = new Set();
-  for (const row of synced) {
-    const at = Date.parse(String(row.start_at)), day = String(row.workout_date ?? "").slice(0, 10);
-    if (seen.has(row.id) || !day) continue;
-    seen.add(row.id);
-    const seconds = number(row.duration_seconds), metres = number(row.distance_value);
-    sessions.push({
-      id: String(row.id), kind: sessionKind(row.workout_type ?? row.activity_identifier) ?? "other", day, at,
-      minutes: seconds === null ? null : seconds / 60, activeKcal: row.active_energy_unit === "kcal" ? number(row.active_energy_value) : null,
-      avg: number(row.avg_heart_rate), max: number(row.max_heart_rate),
-      km: metres === null || row.distance_unit !== "m" ? null : metres / 1000, synced: true,
-    });
-  }
-  const measured = sessions.slice();
-  for (const row of logged) {
-    const at = Date.parse(row.startedAt), kind = sessionKind(row.sessionType) ?? "other";
-    if (row.deletedAt || !Number.isFinite(at)) continue;
-    if (measured.some(s => s.kind === kind && Math.abs(s.at - at) <= 2 * 3_600_000)) continue;
-    sessions.push({ id: row.id, kind, day: dayKey(new Date(at)), at, minutes: number(row.durationMinutes), activeKcal: null, avg: null, max: null, km: null, synced: false });
-  }
-  return sessions.sort((a, b) => a.day.localeCompare(b.day) || a.at - b.at);
-}
+export { sessionsOf };
 
 /** Sessions per week against the two weekly targets. `met` is null when no target is set.
  * @param {{kind:string,day:string,minutes:number|null}[]} sessions @param {string[]} mondays
@@ -145,31 +115,19 @@ export function activityName(raw) {
   const name = activityNames[plain] ?? plain;
   return name ? name[0].toUpperCase() + name.slice(1) : "";
 }
-/** Sessions from `from` on, counted two ways. `split` is the muscle groups tapped when a workout is logged: a workout
- *  counts once for each of its groups, and one logged before groups existed counts under "No muscle group". `activity`
- *  is the kind of activity: every Apple Health workout under one name, plus a logged workout on a day Apple Health has
- *  no workout of its kind, so a workout logged by hand and measured by the watch is one session. */
-export function workoutTypes({ logged, synced, from }) {
-  const groups = { split: new Map(), activity: new Map() }, measured = new Set(), seen = new Set();
+/** Muscle tags describe logged sessions. Activity counts use the same matched sessions as Home. */
+export function workoutTypes({ logged, synced, from, to = "" }) {
+  const groups = { split: new Map(), activity: new Map() };
   const add = (group, name, day) => { const rows = groups[group], row = rows.get(name) ?? { group, name, count: 0, last: "" }; row.count++; if (day > row.last) row.last = day; rows.set(name, row); };
-  const kindOf = name => /strength/i.test(name) ? "gym" : /^(running|cycling|rowing|cardio)$/i.test(name) ? "cardio" : "";
-  for (const row of synced) {
-    const day = String(row.workout_date ?? "").slice(0, 10), name = activityName(row.workout_type ?? row.activity_identifier);
-    if (!day || day < from || !name) continue;
-    add("activity", name, day);
-    if (kindOf(name)) measured.add(day + "|" + kindOf(name));
+  for (const { day, kind } of sessionsOf(synced, logged)) {
+    if (day >= from && (!to || day <= to)) add("activity", kind === "gym" ? "Strength training" : "Running", day);
   }
   for (const row of logged) {
     const at = new Date(row.startedAt), day = Number.isNaN(at.getTime()) ? "" : dayKey(at);
-    if (row.deletedAt || !day || day < from) continue;
+    if (!loggedKind(row) || row.deletedAt || !day || day < from || (to && day > to)) continue;
     const parts = Array.isArray(row.muscleGroups) ? row.muscleGroups : [];
     for (const part of parts.length ? parts : ["No muscle group"]) add("split", part, day);
-    const kinds = parts.length ? [...new Set(parts.map(part => part === "Cardio" ? "cardio" : "gym"))] : row.sessionType === "cardio" ? ["cardio"] : row.sessionType === "other" ? [""] : ["gym"];
-    for (const kind of kinds) {
-      if (kind && (measured.has(day + "|" + kind) || seen.has(day + "|" + kind))) continue;
-      seen.add(day + "|" + kind);
-      add("activity", kind === "cardio" ? "Cardio" : kind === "gym" ? "Strength training" : row.title?.trim() || "Other", day);
-    }
-  }  const sorted = rows => [...rows.values()].sort((a, b) => b.count - a.count || a.name.localeCompare(b.name));
+  }
+  const sorted = rows => [...rows.values()].sort((a, b) => b.count - a.count || a.name.localeCompare(b.name));
   return [...sorted(groups.split), ...sorted(groups.activity)];
 }

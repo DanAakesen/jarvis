@@ -4,11 +4,12 @@ import { createLiveEntryModule, LIVE_ENTRY_MODULE_ID, type LiveEntryBindContext,
 import { createLiveFoundryTrialPorts, type LiveFoundryTrialPorts } from './live-foundry-trial.js';
 import { createLiveSpokenWords } from './live-spoken-words.js';
 import { createLiveTrialSessionConfig, type LiveTrialFunctionTool } from './live-trial-config.js';
-import type { LiveBounds, LiveClock } from './live-webrtc.js';
+import { lookupEnd, type LiveBounds, type LiveClock } from './live-webrtc.js';
 import { createPiVoiceTurns, type PiVoiceAgent } from './pi-voice.js';
 import { buildRealtimeInstructions, buildRealtimeTools, foundryRealtimeEndpoint } from './realtime-protocol.js';
-import { VOICE_TOOL_ASK_JARVIS, type VoiceToolIdentity } from './tool-contract.js';
+import { VOICE_TOOL_ASK_JARVIS, type VoiceToolExecutor, type VoiceToolIdentity, type VoiceToolRequest } from './tool-contract.js';
 import { createVoiceToolExecutor } from './tool-execution.js';
+import { createProactiveContextRead, createVoiceHistory } from './voice-context.js';
 import { createWindowsVoiceControlTiming } from './windows-control-timing.js';
 
 /*
@@ -24,24 +25,46 @@ import { createWindowsVoiceControlTiming } from './windows-control-timing.js';
  * exactly one PI turn, keyed `delegationId ?? callId` as the executor keys it, and never every turn (no global cancel).
  *
  * What is NOT here, and is therefore refused or absent rather than guessed:
- *  - A correction of a running Live lookup: the request carries no Live origin, so one is refused `origin_mismatch` and Dan's words
- *    are kept for him.
+ *  - A correction of a running Live lookup: Live joins are off, so none reaches `PiVoiceTurns.correct`, and the Live turn carries no
+ *    Live grant identity (`PiVoiceTurn.live`) either. A correction that is ever wired must compute its origin with the executor's own
+ *    `voiceTurnOrigin` plus that identity, never a second rule; until then Dan's words are kept for him.
  *  - `control_windows` and `navigate_jarvis_ui`: the session offers `ask_jarvis` only, as `buildRealtimeTools({})` does without its
- *    Windows and navigation flags. iPhone vision, the proactive context and the earlier-voice context are not wired (no-ops).
- *  - A Windows origin on a SPOKEN request. It gets none, so the executor marks it `windowsScopeUnbound` (the calendar and the rest of
- *    the ask answer as on any call; a request to act on a Windows tab or screen does not).
+ *    Windows and navigation flags. The Live wire has no frame that carries a UI-navigation session, a screen capture or iPhone
+ *    vision to the backend (the camera and screen share is WebRTC video that goes to the model only), so those inputs are no-ops
+ *    here, and so is the Home briefing (it needs `homeBriefingRef` and an instruction change). The iPhone's origin needs no frame: the
+ *    executor derives it on the server (`phoneVoiceOrigin`).
+ *  - A Windows origin on a TYPED request, and a Mail selection on any request: a typed lookup has no `delegationId`, so the Windows app
+ *    treats it as never device motion and cannot confirm a stamp on it, and a selection needs a revisioned update frame that does not
+ *    exist yet. Both stay absent; a request that needs them is marked unbound, never guessed.
+ *
+ * What IS carried from the first offer: a Windows origin on a SPOKEN request is the one the offer named and the host verified
+ * (`LiveEntryBindContext.windowsOrigin`), re-read per request so a revoked shared-tab grant is gone. A call whose offer named none gets
+ * none, so the executor marks it `windowsScopeUnbound` (the calendar and the rest of the ask answer as on any call; a request to act
+ * on a Windows tab or screen does not).
+ *
+ * What IS shared with the Realtime relay (`voice-context.ts`): the owner's proactive context (read per PI turn, bounded, and absent
+ * when unreadable) and the earlier-turn context (Dan's verified words and PI's own successful answers; never the model's speech,
+ * which Live cannot segment into turns). Both reach PI as notes and change no instruction or tool.
  *
  * A SPOKEN `ask_jarvis`. In Live the audio goes from the device straight to Foundry and the backend never hears it, so Dan's words are
  * the provider's own input transcript read from the call's sideband (`live-spoken-words.ts`, rule G1) and nothing else; the model's
  * paraphrase of the request is never used. The words are stored once as Dan's message (the shared `addMessage`, as Realtime does),
  * pinned to the stop in view, and reach the same executor with that message id. With no transcript on the session the model is
- * told speech recognition is unavailable; with no words attributable to the delegation, to repeat. Typed Send is unchanged.
+ * told speech recognition is unavailable; with no words attributable to the delegation, to repeat. PI's confirmed answer to that
+ * request is stored once, after it, as a Jarvis message with `model: 'pi'` and `replyToTurnId` set to Dan's message (what Chat stores
+ * for PI's reply), only while the job is still current: a lookup Dan stopped, a turn that was superseded, a failure and a call that
+ * ended leave Dan's words alone. It is PI's result, never the model's speech: Live has no signal for what was spoken or heard, so the
+ * message is never marked interrupted or heard, and the model's own transcript is never stored. Typed Send is unchanged (its answer
+ * is stored by the host).
  * Joins stay off and Realtime stays separate. The Foundry credential scope is the one Microsoft Learn names for GPT-Live
  * (`https://cognitiveservices.azure.com/.default`), not Realtime's; it, the endpoint shape (T1, T2), the account host derived from
  * the project endpoint and the transcript rule are unverified against a live service.
  */
 
 export const LIVE_TRIAL_MODULE_ID = LIVE_ENTRY_MODULE_ID;
+
+/** What Chat stores on PI's reply: the answer is PI's own result, not a provider's transcript of speech. */
+const LIVE_ANSWER_MODEL = 'pi';
 
 export interface LiveTrialSettings {
   /** `session.model`: the Live deployment name. */
@@ -101,7 +124,15 @@ function bindLiveWork(app: LiveTrialApp, context: LiveEntryBindContext): LiveEnt
     busy: () => undefined,
     log: turn => { app.log.info({ ...turn, channel: 'voice' }, 'voice.pi_turn'); },
   });
-  const executor = createVoiceToolExecutor({
+  // The same two notes the Realtime relay gives its PI turns, from the same owner (`voice-context.ts`). Only verified material goes in.
+  const history = createVoiceHistory();
+  const proactiveContext = createProactiveContextRead({
+    reader: () => app.proactiveConversationContext,
+    ownerId: context.ownerObjectId,
+    signal: context.signal,
+    unavailable: failure => { app.log.warn({ failure }, 'voice.live_entry.proactive_context_unavailable'); },
+  });
+  const askExecutor = createVoiceToolExecutor({
     app,
     request,
     log: app.log,
@@ -118,15 +149,70 @@ function bindLiveWork(app: LiveTrialApp, context: LiveEntryBindContext): LiveEnt
     captureWindowsScreen: () => undefined,
     getActiveUiNavSession: () => undefined,
     emitToolState: () => undefined,
-    refreshProactiveContext: () => Promise.resolve(undefined),
-    formatVoiceConversationContext: () => undefined,
+    refreshProactiveContext: proactiveContext,
+    formatVoiceConversationContext: history.format,
   });
+  // Dan's verified words (spoken or typed) enter the history as his turn starts, and PI's own successful answer as the reply to it.
+  // Whether the model then SPOKE that answer is not known on Live, so a Jarvis line is what Jarvis answered, never what was heard.
+  // A SPOKEN answer is also stored once in the conversation, below, as PI's own result and never as the model's speech.
+  const executor: VoiceToolExecutor = {
+    execute: async run => {
+      const { request: asked } = run;
+      const isAsk = asked.tool === VOICE_TOOL_ASK_JARVIS;
+      if (isAsk) history.record('dan', asked.turnId, asked.text);
+      const settlement = await askExecutor.execute(run);
+      if (isAsk && settlement.kind === 'output' && !settlement.visualAnswer && lookupEnd(settlement) === 'answered') {
+        const { answer } = settlement.output;
+        if (typeof answer === 'string') {
+          history.record('jarvis', `jarvis:${asked.turnId}`, answer, asked.turnId);
+          // A typed press stores its own answer (the host's `saveTypedAnswer`). A spoken answer is stored only while the job is still
+          // Dan's: one he stopped, one a newer turn replaced and one whose grant ended (the signal covers all three) has no answer to keep.
+          if (!asked.typed && answer.trim() && run.isCurrent() && !run.signal.aborted) storeAnswer(asked, answer);
+        }
+      }
+      return settlement;
+    },
+  };
   const transcript = createLiveSpokenWords();
+  // PI's confirmed answer to a spoken request, stored once per delegation and never on the audio path: the model gets the result as
+  // soon as the executor settles. A delegation is tried once, so an uncertain failure can never add a second message. The writes run
+  // one after another, and Dan's next spoken message waits for them, so History keeps his question before PI's answer to it.
+  // `model: 'pi'` is the provenance Chat gives PI's reply; GPT-Live's own speech is never stored on Live and no signal says what was
+  // heard, so the message makes no claim of being spoken and never carries `interrupted`.
+  const answered = new Set<string>();
+  let answerWrites: Promise<void> = Promise.resolve();
+  const storeAnswer = (asked: VoiceToolRequest, text: string): void => {
+    if (answered.has(asked.turnId)) return;
+    answered.add(asked.turnId);
+    answerWrites = answerWrites.then(async () => {
+      // A write that has not started when the grant ends never starts; one already started is never cancelled.
+      if (context.signal.aborted) {
+        app.log.warn({ outcome: 'grant_ended' }, 'voice.live_entry.answer_stored');
+        return;
+      }
+      try {
+        const message = await context.store.addMessage({
+          sessionId: asked.sessionId,
+          role: 'jarvis',
+          text,
+          model: LIVE_ANSWER_MODEL,
+          replyToTurnId: asked.messageId,
+          sourceItemId: `live-answer:${createHash('sha256').update(`${context.grant.grantId}:${asked.turnId}`).digest('hex')}`,
+        });
+        if (!message) throw new Error('live_trial_answer_not_stored');
+        app.log.info({ outcome: 'stored' }, 'voice.live_entry.answer_stored');
+        app.nowEventHub.publish({ type: 'refresh' });
+      } catch (error) {
+        app.log.warn({ outcome: 'failed', failure: error instanceof Error ? error.name.replace(/[^A-Za-z0-9_]/gu, '').slice(0, 60) || 'Error' : 'unknown' }, 'voice.live_entry.answer_stored');
+      }
+    });
+  };
   // One stored message per delegation: a second call of the same utterance, or a concurrent one, shares the first write.
   const spoken = new Map<string, Promise<SpokenRequest>>();
   const storeSpoken = (delegationId: string, text: string): Promise<SpokenRequest> => {
     const view = context.acceptRequest();
     const pending = (async (): Promise<SpokenRequest> => {
+      await answerWrites;
       const message = await context.store.addMessage({
         sessionId: context.grant.jarvisSessionId,
         role: 'dan',
@@ -161,10 +247,15 @@ function bindLiveWork(app: LiveTrialApp, context: LiveEntryBindContext): LiveEnt
         if (heard.status === 'uncorrelated') return { kind: 'uncorrelated' };
         words = await storeSpoken(delegationId, heard.text);
       }
+      // The origin is the one the host verified at the first offer (`windowsOrigin` getter), re-read per request so a revoked tab grant
+      // is gone; none when the offer named none, so the executor marks the call `windowsScopeUnbound`. Never the client's own words.
+      const windowsOrigin = context.windowsOrigin?.();
       return {
         kind: 'final',
-        // No `windowsOrigin`: nothing here can verify a Windows tab for speech, so the executor marks the call `windowsScopeUnbound`.
-        words: { turnId: `live-turn:${delegationId}`, text: words.text, messageId: words.messageId, sessionId: context.grant.jarvisSessionId, carPlay: false, typed: false },
+        words: {
+          turnId: `live-turn:${delegationId}`, text: words.text, messageId: words.messageId, sessionId: context.grant.jarvisSessionId, carPlay: false, typed: false,
+          ...(windowsOrigin ? { windowsOrigin } : {}),
+        },
       };
     },
   };
@@ -196,6 +287,8 @@ export function createLiveTrialModule(options: LiveTrialModuleOptions): BackendM
         ...(app.usageStore ? { usage: app.usageStore } : {}),
       });
       await entry.registerRoutes(app, pluginOptions);
+      // Settings report Live as selectable only once its call route exists; a missing PI agent returned above.
+      app.liveVoiceAvailability.enabled = true;
     },
   };
 }

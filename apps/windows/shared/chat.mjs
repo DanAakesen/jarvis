@@ -1,10 +1,42 @@
 // UI preview only. No provider, microphone, audio playback or external action.
+import { replyUnavailableNotice } from "./voice-text-wire.mjs";
+/** @typedef {{key: string, executor: "lookup" | "provider", tool: string, phase: "running" | "unknown", stoppable: boolean, note?: string, effect?: "stopped" | "not_stopped"}} LiveWorkRow */
+/** @typedef {{source: "camera" | "screen", label: string, state: "running" | "stopped" | "revoked"}} LiveShareState */
 export const sampleTranscript =
   "Help me make a little space for focused work today.";
 export const initialChat = {
   messages: [],
   draft: "",
   phase: "idle",
+  // What an active Voice call is doing, kept apart from the typed Chat turn in `phase`
+  // so typing, Steer and Stop only ever target a real Chat turn.
+  voicePhase: "idle",
+  // Real Voice progress: how many tool steps the server reports running and how many it started.
+  voiceWork: null,
+  // Whether the live call takes typed messages (`ready`, `waiting` for the server's capability, `connecting`, `reconnecting`, `briefing`), and what
+  // a typed message is doing (`sending`, or `unconfirmed` when its receipt never came).
+  voiceText: null,
+  voiceSend: null,
+  // True while the call's first typed message is binding it: the microphone cannot be switched on until the answer.
+  micWait: false,
+  // Typed Voice messages the server saved but could not confirm a reply for, by canonical message id, with the host's reason: `timeout` or `ambiguous`. Session-local, never stored. On the
+  // Realtime call both mean "saved, no reply will come" (the relay cancels that response and stores no linked row), and a new Voice call clears them. Only a press that came from the optional
+  // Live call (`unavailableLive`) can be an uncertainty: its `ambiguous` says the answer's storage could not be confirmed, so a reply may exist, and it is kept across new calls until its
+  // verified answer shows in the original conversation (`answers`, `replyNotice`) or the owner changes, never because of a new press, an edit, speech or the next message.
+  unavailable: {},
+  // The ids in `unavailable` that came from a Live call (`native-unavailable` with `live`). Session-local. Realtime ids never get the Live uncertainty, retention or answer lookup.
+  unavailableLive: {},
+  // The answers Live's exact lookup located for such a Live press (`native-answer`): its canonical message id -> the stored answer id and the conversation of both. Session-local. An id here is
+  // only what to look for: nothing clears a notice until that exact row is in History.
+  answers: {},
+  // Optional Live only (shared/live-voice.mjs): `liveCall` is true while a Live call is running (the stop controls show only then), `liveWork` is the work this call announced, as lines (`running` or
+  // `unknown` outcome, whether one stop may name it, the last stop asked of it) and `liveNote` the one note under the stop controls. All stay empty on every other call, and a line leaves only
+  // on the host's own finish: a stop result is never a removal. `liveShare` is the Live call's continuous video (merged host `2b0cd93e3`), null when the call declared none: its source, the feed's label and
+  // `running`, `stopped` (Dan stopped it: the capture ended on this PC and the call goes on) or `revoked` (the host withdrew consent: only a new call shares again).
+  liveCall: false,
+  liveWork: /** @type {LiveWorkRow[]} */ ([]),
+  liveNote: /** @type {string|null} */ (null),
+  liveShare: /** @type {LiveShareState|null} */ (null),
   request: 0,
   input: "typing",
   transcript: "",
@@ -65,6 +97,11 @@ export function voiceCaption(state) {
   if (line) return { text: line, speaker: state.transcript ? state.speaker : "assistant" };
   return { text: state.muted ? "Microphone muted" : "Speak when you’re ready.", speaker: null };
 }
+/** Whether the desktop window shows the bar of a running call under the page. Everywhere except where the call already
+ *  has its voice screen: on Chat, and on a page with Chat beside it. One bar for the window; Home's composer steps aside. */
+export function desktopCallBar({ voice, page, beside }) {
+  return !!voice && page !== "chat" && !beside;
+}
 /** How long a call has run, as 0:07, 12:40 or 1:02:05. */
 export function callClock(ms) {
   const all = Math.max(0, Math.floor(ms / 1000)), h = Math.floor(all / 3600), m = Math.floor(all / 60) % 60, s = all % 60;
@@ -81,10 +118,46 @@ export function previewReply(text, agenda) {
     ? "Start with one thing that deserves your full attention. Give it a quiet block of time, and let the smaller things wait.\n\nWhat would you like that one thing to be?"
     : "Let’s give that some room. We can explore the idea, turn it into a clear next step, or simply talk it through.\n\nWhere would you like to start?";
 }
+/** The host's reason for a saved typed message whose answer could not be confirmed: the answer's storage failed, so a reply may exist. */
+export const replyUncertain = "ambiguous";
+export const replyUncertainNotice = "Message saved. We could not confirm its reply, and one may exist. Check this conversation.";
+/** True when the saved press came from a Live call; the Realtime call never produces an uncertainty. */
+const fromLive = (state, id) => Object.hasOwn(state.unavailableLive, id);
+/**
+ * The line to show under a saved typed Voice message, or null. A Realtime press (either reason) keeps the existing "no reply" text: that call's relay ended the turn for good. A Live press
+ * whose reason is `ambiguous` is only uncertainty (never "no reply", never a suggestion to send again); a Live `timeout` keeps the existing text. Only for a Live press does the verified
+ * answer supersede it: the exact lookup of THIS press located `answerMessageId` (`native-answer`: the stored root press of its original Voice conversation) AND that very row, a Jarvis
+ * row of that same conversation, is in the conversation. `replyToTurnId`, adjacency, a row of another conversation, a missing row, edits and speech never do, and a located answer says
+ * only that a reply is stored: never that the work ran or was heard.
+ */
+export function replyNotice(state, id) {
+  if (!Object.hasOwn(state.unavailable, id)) return null;
+  if (!fromLive(state, id)) return replyUnavailableNotice;
+  const answer = Object.hasOwn(state.answers, id) ? state.answers[id] : undefined;
+  if (answer && state.messages.some(m => m.role !== "user" && m.id === answer.answerMessageId && m.sessionId === answer.sessionId)) return null;
+  return state.unavailable[id] === replyUncertain ? replyUncertainNotice : replyUnavailableNotice;
+}
 export function chatTransition(state, event) {
   switch (event.type) {
     case "native-reset": return {...initialChat,owner:event.owner??null};
     case "native-patch": return {...state,...event.patch};
+    case "native-unavailable-clear": {
+      // A new call clears every notice except a Live uncertainty, which stays until its own verified answer or the owner.
+      const kept=Object.fromEntries(Object.entries(state.unavailable).filter(([id,reason])=>reason===replyUncertain&&fromLive(state,id)));
+      if(Object.keys(kept).length===Object.keys(state.unavailable).length)return state;
+      return {...state,unavailable:kept,unavailableLive:Object.fromEntries(Object.entries(state.unavailableLive).filter(([id])=>Object.hasOwn(kept,id)))};
+    }
+    case "native-unavailable": {
+      if(Object.hasOwn(state.unavailable,event.messageId))return state;
+      const next={...state,unavailable:{...state.unavailable,[event.messageId]:event.reason}};
+      return event.live===true?{...next,unavailableLive:{...state.unavailableLive,[event.messageId]:true}}:next;
+    }
+    case "native-answer": {
+      const {messageId,answerMessageId,sessionId}=event;
+      // Only the ids of a Live press that is itself in doubt, once: the first located answer stands. A Realtime press has no lookup.
+      if(![messageId,answerMessageId,sessionId].every(value=>typeof value==="string"&&value)||!Object.hasOwn(state.unavailable,messageId)||!fromLive(state,messageId)||Object.hasOwn(state.answers,messageId))return state;
+      return {...state,answers:{...state.answers,[messageId]:{answerMessageId,sessionId}}};
+    }
     case "native-history": {
       const compare=(a,b)=>Number(a.id==="streaming")-Number(b.id==="streaming")||a.at.localeCompare(b.at)||a.id.length-b.id.length||a.id.localeCompare(b.id);
       const known=new Set(state.messages.map(m=>m.id));

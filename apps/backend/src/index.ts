@@ -1620,7 +1620,7 @@ try {
         return token.token;
       } : undefined,
     }),
-    conversation: createConversationModule(frameStore),
+    conversation: createConversationModule(frameStore, { ...(voiceVision ? { frameCaptioner: voiceVision } : {}) }),
     factory: factoryModule,
     sleep: createSleepModule(containerAppScaler),
     recipes: createRecipeModule(),

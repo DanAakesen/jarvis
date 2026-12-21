@@ -1,11 +1,18 @@
 /* Usage of the Jarvis design system: the recorded cost as a figure strip, an axis chart, a flow and dense tables.
    The page scrolls as one; tables scroll inside their own panel. */
 .jv-usage-body { display: flex; flex-direction: column; gap: var(--jv-gap); padding-right: 2px; } .jv-usage-body > * { flex: none; }
+.jv-usage-cats-note { margin: 0; padding: var(--space-2) var(--jv-pad); border-bottom: 1px solid var(--line); }
 .jv-usage-state { flex: none; min-height: 220px; }
+.jv-usage-days { max-height: 300px; }
 .jv-usage-note { padding: 0 2px; font-size: 12px; color: var(--ink-muted); } .jv-usage-note[role=alert] { color: var(--critical); }
 .jv-panel > .jv-usage-note { padding: var(--space-2) var(--jv-pad); border-bottom: 1px solid var(--line); }
 /* The freshness line gives way first, so the controls stay on one row for as long as they fit. */
 .jv-usage-page > .jv-pagehead .jv-fresh { display: block; flex: 1 1 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; } .jv-usage-page > .jv-pagehead .jv-fresh::before { display: inline-block; margin-right: 5px; vertical-align: 1px; }
+/* A stale or partial read is a button that opens its details. It keeps the line's size and position, so the header gains no height. */
+.jv-usage-page > .jv-pagehead button.jv-fresh { flex: 0 1 auto; margin: 0 -6px; padding: 2px 6px; border: 0; border-radius: var(--jv-r-tiny); background: transparent; font: inherit; font-size: 12px; text-align: left; cursor: pointer; }
+.jv-usage-page > .jv-pagehead button.jv-fresh:hover { background: var(--fill-control); color: var(--ink-muted); }
+.jv-datepop.jv-statuspop { width: min(360px, calc(100vw - 24px)); } .jv-datepop.jv-statuspop:popover-open { display: grid; gap: var(--space-2); }
+.jv-statuspop > p { margin: 0; color: var(--ink-muted); }
 .jv-usage-page .jv-seg button:disabled { opacity: .45; cursor: not-allowed; }
 
 /* The figures wrap to more rows when the page is narrow. Each cell draws its own left and top hairline; the panel clips the outer ones. */
@@ -19,8 +26,23 @@
 .jv-usage-grid:not(.is-custom) > .jv-panel-slot > .is-flow { grid-column: span 7; height: 344px; } .jv-usage-grid:not(.is-custom) > .jv-panel-slot > .is-models { grid-column: span 5; height: 344px; }
 .jv-usage-grid:not(.is-custom) > .jv-panel-slot > .is-meters { grid-column: span 7; height: 300px; } .jv-usage-grid:not(.is-custom) > .jv-panel-slot > .is-tools { grid-column: span 5; height: 300px; }
 .jv-usage-grid:not(.is-custom) > .jv-panel-slot > .is-activity { max-height: 460px; }
+/* Live voice: every caveat stays readable, so the figure notes wrap instead of cutting off, and a note in the foot sits clear of the panel edge. */
+.jv-usage-grid:not(.is-custom) > .jv-panel-slot > .is-live { max-height: 460px; }
+.is-live .jv-usage-kpis .jv-kpi__foot { flex-wrap: wrap; white-space: normal; }
+.is-live .jv-usage-kpis .jv-kpi__foot span { overflow: visible; text-overflow: clip; white-space: normal; }
+.is-live .jv-usage-kpis .jv-kpi__foot .jv-status { white-space: normal; align-items: flex-start; }
+.is-live .jv-usage-kpis .jv-kpi__foot .jv-status svg { flex: none; margin-top: 1px; }
+.is-live .jv-panel__foot { padding-block: var(--space-2); }
 .jv-usage-grid .is-chart .jv-panel__head { flex-wrap: wrap; padding-block: 6px; }
+.jv-usage-grid:not(.is-custom) > .jv-panel-slot > .is-cats { grid-column: span 12; }
 .jv-usage-grid .jv-sub { overflow: hidden; text-overflow: ellipsis; }
+/* The overview card: two parts side by side that stack when the page is narrow. Each part is its own figure with its own scope and read time. */
+.jv-overview { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(280px, 100%), 1fr)); }
+.jv-overview__part { display: flex; flex-direction: column; gap: var(--space-1); min-width: 0; padding: var(--jv-pad); box-shadow: -1px 0 0 var(--line), 0 -1px 0 var(--line); }
+.jv-overview__part .jv-sub { white-space: normal; overflow: visible; }
+.jv-overview__part .jv-usage-note { padding: 0; border: 0; }
+.jv-overview__meter { height: 6px; border-radius: 3px; background: linear-gradient(var(--data-1), var(--data-1)) 0 / calc(var(--v) * 1%) 100% no-repeat, var(--track); }
+.jv-usage-page .jv-table tfoot td { font-weight: 600; border-top: 1px solid var(--line-strong); }
 @container (max-width: 1080px) {
   .jv-usage-grid:not(.is-custom) > .jv-panel-slot > .jv-panel { grid-column: span 12; }
   .jv-usage-grid:not(.is-custom) > .jv-panel-slot > .is-chart { height: auto; }
@@ -28,6 +50,8 @@
 
 .jv-usage-page .jv-table .jv-key { display: inline-block; margin-right: 7px; }
 .jv-usage-page .jv-cellbar { margin: 0 6px 0 0; }
+/* A name column keeps room for the longest source name ("Foundry models") and scrolls sideways before it cuts a name; a name that still does not fit shows in full on hover. */
+.jv-usage-page .jv-table td.is-main { min-width: 22ch; }
 .jv-usage-two { display: flex; flex-direction: column; padding: 4px 0; line-height: 16px; min-width: 0; } .jv-usage-two b { font-weight: 500; overflow: hidden; text-overflow: ellipsis; }
 .jv-usage-task { display: inline-flex; align-items: center; gap: 4px; max-width: 100%; font-weight: 500; } .jv-usage-task:disabled { opacity: .55; cursor: wait; }
 .jv-usage-task svg { flex: none; color: var(--ink-faint); }

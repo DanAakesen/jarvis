@@ -18,6 +18,17 @@
 .jv-window-backdrop::before { content: ""; position: absolute; inset: -24px; opacity: calc(.11 * var(--jv-bgmotion)); background: radial-gradient(circle, var(--ink) .8px, transparent 1.3px) 0 0 / 24px 24px; animation: jv-drift calc(60s / max(var(--jv-motion), .01)) linear infinite; }
 @keyframes jv-drift { to { transform: translate(24px, 24px); } }
 html[data-motion=calm] .jv-window-backdrop::before { animation: none; }
+
+/* The page area: the pages above, and under them the bar of a running call (DesktopCallBar) in its own room, so it covers
+   nothing. The bar is the composer's call bar, set into the flow instead of floating over a page. */
+.desktop-stage { position: relative; flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; }
+.desktop-call { flex: none; display: flex; justify-content: center; padding: var(--space-2) 0 16px; }
+.desktop-call > .jv-vbar { position: relative; left: auto; bottom: auto; transform: none; animation: jv-call-in var(--jv-slow) var(--jv-ease) both; }
+@keyframes jv-call-in { from { opacity: 0; transform: translateY(8px); } }
+html[data-motion=reduced] .desktop-call > .jv-vbar { animation: none; }
+@media (prefers-reduced-motion: reduce) { .desktop-call > .jv-vbar { animation: none; } }
+/* Home leaves room under its widgets for the floating composer; during a call the composer steps aside for the bar. */
+.desktop-stage[data-call=true] .jv-home { padding-bottom: var(--space-4); }
 /* The opening screen (Appearance, once for each start of the app). The orb arrives out of a blur, a light gathers behind it
    and two rings leave it; the name is set letter by letter with a greeting under it. Then the orb grows and dissolves
    slowly while the app behind it comes into focus, and the panels of the first page arrive as they always do. */

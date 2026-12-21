@@ -1,65 +1,24 @@
 import { useEffect, useState } from "react";
 import { CaretRight, Check, CircleNotch, Prohibit, WarningCircle, Wrench } from "@phosphor-icons/react";
+import {
+  mergeActivity,
+  openedUnverified,
+  placeTools,
+  type ActivityMessage,
+  type Group,
+  type Outcome,
+  type ToolCall,
+} from "./tool-activity";
 import "./tool-activity.css";
 
-type Outcome = "ok"|"refused"|"error";
-export type ToolCall = {id:string;tool:string;outcome?:Outcome;status?:"opened_unverified";messageId?:string};
-export type ActivityMessage = {reminderItemId?:string;blocks?:unknown[];id:string;role:string;text:string;historical?:boolean;sessionId?:string;channel?:string;interrupted?:boolean;attachments?:{id:string;name:string;size:number}[];toolCalls?:ToolCall[]};
-export type Group = {calls:ToolCall[];active:boolean};
-const outcomes = new Set(["ok","refused","error"]);
+export { mergeActivity, openedUnverified, placeTools };
+export type { ActivityMessage, Group, ToolCall };
 
-export function mergeActivity(previous:ToolCall[],event:Record<string,unknown>):ToolCall[] {
-  const {activityId:id,toolName:tool,messageId,outcome,type}=event;
-  if(typeof id!=="string"||typeof tool!=="string"||typeof messageId!=="string")return previous;
-  if(type!=="tool-call-started" && (type!=="tool-call-finished"||!outcomes.has(String(outcome))))return previous;
-  const call:ToolCall={id,tool,messageId,...(type==="tool-call-finished"?{outcome:outcome as Outcome}:{})};
-  if(call.outcome && event.status==="opened_unverified")call.status="opened_unverified";
-  const found=previous.find(c=>c.id===id);
-  if(!found)return [...previous,call];
-  if(found.outcome||!call.outcome)return previous;
-  return previous.map(c=>c.id===id?call:c);
-}
-function combine(left:ToolCall[],right:ToolCall[]){
-  const byId=new Map<string,ToolCall>();
-  for(const call of [...left,...right]){
-    if(typeof call?.tool!=="string"||typeof call.id!=="string")continue;
-    if(!byId.get(call.id)?.outcome)byId.set(call.id,call);
-  }
-  return [...byId.values()];
-}
-export function placeTools(messages:ActivityMessage[],live:ToolCall[],busy:boolean) {
-  const pending=new Map<string,{anchor:string;calls:ToolCall[]}>();
-  const byRequest=new Map<string,ToolCall[]>();
-  for(const tool of live)if(tool.messageId){
-    const group=byRequest.get(tool.messageId)??[];
-    group.push(tool);byRequest.set(tool.messageId,group);
-  }
-  const placed=new Map<string,Group>();
-  for(const msg of messages){
-    if(msg.id==="streaming")continue;
-    const key=(msg.channel??"chat")+":"+(msg.sessionId??"");
-    const calls=combine(msg.toolCalls??[],byRequest.get(msg.id)??[]);
-    const prior=pending.get(key);
-    if(msg.role==="user"){
-      if(prior||calls.length)pending.set(key,{anchor:msg.id,calls:combine(prior?.calls??[],calls)});
-    }else{
-      const group=combine(msg.interrupted?[]:prior?.calls??[],calls);
-      // A call that has started and not finished is still running, also when a reply has already arrived in the same turn.
-      if(group.length)placed.set(msg.id,{calls:group,active:busy&&group.some(c=>!c.outcome&&byRequest.has(c.messageId??""))});
-      if(!msg.interrupted)pending.delete(key);
-    }
-  }
-  for(const p of pending.values())placed.set(p.anchor,{calls:p.calls,active:busy&&p.calls.some(c=>byRequest.has(c.messageId??""))});
-  return placed;
-}
 function toolLabel(raw:string){return raw==="browser_do"?"Browser":raw==="browser_do_shared"?"Shared browser":raw.replace(/[_-]+/g," ").replace(/^./,s=>s.toUpperCase());}
 function StatusIcon({outcome,active}:{outcome?:Outcome;active:boolean}){
   const Icon=outcome==="ok"?Check:outcome==="refused"?Prohibit:outcome==="error"?WarningCircle:active?CircleNotch:Wrench;
   const label=outcome==="ok"?"Succeeded":outcome==="refused"?"Refused":outcome==="error"?"Failed":active?"Running":"Outcome unconfirmed";
   return <Icon size={15} role="img" aria-label={label} className={!outcome&&active?"tool-running":""}/>;
-}
-export function openedUnverified(call: ToolCall) {
-  return (call.tool === "browser_do" || call.tool === "browser_do_shared") && call.status === "opened_unverified";
 }
 
 function DeskActivity({group}: {group: Group}) {

@@ -1,23 +1,35 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { attachmentType } from "../../shared/attachments.mjs";
+import { followUpSelection } from "../home/briefing-store.mjs";
 
 type Item={key:string;file:File};
+/** What a file picker was opened for: this account and this Home message selection. */
+export type PickerTicket={run:number;selection:number};
+export const pickerChangedNotice="The files you chose were not attached, because the account or the Home message changed while the picker was open. Choose them again.";
 export function useAttachments(owner:string|null){
   const [items,setItems]=useState<Item[]>([]),[error,setError]=useState(""),[uploading,setUploading]=useState(false);
   const receipts=useRef(new WeakMap<File,string>());
   const generation=useRef(0);
+  // The files held right now, read by `add` from whichever render asked for it: a file picker that answers after the screen was left
+  // still counts the files that were added meanwhile, so the limit of five holds.
+  const held=useRef<Item[]>([]);held.current=items;
   useEffect(()=>{
-    generation.current++;setItems([]);setError("");setUploading(false);receipts.current=new WeakMap();
+    generation.current++;held.current=[];setItems([]);setError("");setUploading(false);receipts.current=new WeakMap();
     return ()=>{generation.current++;};
   },[owner]);
-  function add(files:File[]){
+  /** Taken when the picker opens. A late answer is attached only if that context is still current; files are never moved to another one. */
+  function begin():PickerTicket{return {run:generation.current,selection:followUpSelection()};}
+  const add=useCallback((files:File[],ticket?:PickerTicket)=>{
     if(!files.length)return;
+    if(ticket&&(ticket.run!==generation.current||ticket.selection!==followUpSelection())){setError(pickerChangedNotice);return;}
     try{
-      if(items.length+files.length>5)throw new Error("Choose up to five files for one message.");
+      if(held.current.length+files.length>5)throw new Error("Choose up to five files for one message.");
       for(const file of files)attachmentType(file.name,file.size);
-      setItems(old=>[...old,...files.map(file=>({key:crypto.randomUUID(),file}))]);setError("");
+      const added=files.map(file=>({key:crypto.randomUUID(),file}));
+      held.current=[...held.current,...added];
+      setItems(old=>[...old,...added]);setError("");
     }catch(e){setError(e instanceof Error?e.message:"Could not attach the file.");}
-  }
+  },[]);
   function clear(keys:string[]){setItems(old=>old.filter(i=>!keys.includes(i.key)));setError("");}
   async function prepare(){
     const api=window.jarvisWindow;
@@ -40,5 +52,5 @@ export function useAttachments(owner:string|null){
       return batch;
     }finally{if(run===generation.current)setUploading(false);}
   }
-  return {items,add,clear,prepare,error,uploading};
+  return {items,begin,add,clear,prepare,error,uploading};
 }

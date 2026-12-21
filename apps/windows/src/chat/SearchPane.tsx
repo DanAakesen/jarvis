@@ -1,5 +1,5 @@
 import { Loading } from "../design/Loading";
-import { useEffect, useRef, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { motion } from "motion/react";
 import { ArrowLeft, ArrowUpRight, MagnifyingGlass, X } from "@phosphor-icons/react";
@@ -11,6 +11,7 @@ import type {RecordPane} from "../library/DesktopParts";
 import type {Library,Note,Task} from "../library/useLibrary";
 import { PaneResizer,type PaneSize } from "./PaneResizer";
 import { Context } from "./ConversationSearch";
+import { trapIndex } from "./record-overlay.mjs";
 import "./chat-side-panel.css";
 import "./search-space.css";
 
@@ -82,4 +83,52 @@ export function SearchPane({pane,children,detail,back,close,reduced,host,library
         :<Content key={detail.kind} library={library} detail={detail} source={source} back={back}/>}
     </motion.div>}
   </motion.aside>,host);
+}
+
+const controls='a[href],button:not([disabled]),input:not([disabled]),select:not([disabled]),textarea:not([disabled]),[tabindex]:not([tabindex="-1"])';
+/** A note opened from Home floats over the page in a compact dialog: the editor of the Notes page with all its controls,
+ *  over a light dim, so Home keeps its layout behind it. X, Escape and a click beside it close it; the draft stays under
+ *  Unsaved changes, and focus returns to what opened it. */
+export function RecordOverlay({detail,library,source,back,close,reduced,host,origin}:EditorProps & {
+  detail:Extract<Detail,{kind:"Note"}>;close:()=>void;reduced:boolean;host:HTMLElement;origin:string;
+}){
+  const panel=useRef<HTMLDivElement>(null);
+  const [opener]=useState(()=>document.activeElement instanceof HTMLElement&&document.activeElement!==document.body?document.activeElement:null);
+  const live=useRef({close,saving:library.saving});
+  live.current={close,saving:library.saving};
+  useEffect(()=>{
+    if(!panel.current?.contains(document.activeElement))panel.current?.focus({preventScroll:true});
+    // Keys are read on the document, so Escape and Tab still work after focus fell to the page (a control that went away,
+    // or the form going inert while it saves). The document hears a key before the window, where Escape folds the app
+    // to the widget, so Escape stops here. A control inside that answers Escape itself (the editor, the delete question)
+    // stops it first or marks it handled, and then the dialog stays open.
+    const key=(event:KeyboardEvent)=>{
+      const root=panel.current;
+      if(!root||event.isComposing)return;
+      const target=event.target as Node|null;
+      if(target!==document.body&&!root.contains(target))return;
+      if(event.key==="Escape"){
+        event.stopPropagation();
+        if(event.defaultPrevented)return;
+        event.preventDefault();
+        if(!live.current.saving)live.current.close();
+        return;
+      }
+      if(event.defaultPrevented||event.key!=="Tab"||event.ctrlKey||event.altKey||event.metaKey)return;
+      const items=[...root.querySelectorAll<HTMLElement>(controls)].filter(item=>!item.closest("[inert],[hidden]")&&item.getClientRects().length>0);
+      const next=trapIndex(items.length,items.indexOf(document.activeElement as HTMLElement),event.shiftKey);
+      if(next===null)return;
+      event.preventDefault();
+      (items[next]??root).focus();
+    };
+    document.addEventListener("keydown",key);
+    return ()=>{document.removeEventListener("keydown",key);if(opener?.isConnected)opener.focus({preventScroll:true});};
+  },[]);
+  return createPortal(<div className="jv jv-lib-page jv-note-float" data-origin={origin} data-reduced={reduced||undefined}>
+    <div className="jv-note-float__scrim" aria-hidden="true" onClick={()=>{if(!library.saving)close();}}/>
+    <div ref={panel} className="jv-float jv-note-float__panel" role="dialog" aria-modal="true" aria-label={"Note from "+origin} tabIndex={-1}>
+      {library.error&&<p className="jv-lib-note" role="alert">{library.error}</p>}
+      <Record library={library} detail={detail} source={source} back={back} close={close} origin={origin}/>
+    </div>
+  </div>,host);
 }

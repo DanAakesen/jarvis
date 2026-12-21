@@ -1,15 +1,11 @@
 import { CopyAction } from "../ui/CopyAction";
 import { copyIssues, IssueLabels } from "../factory/FactoryIssues";
-import { Roll } from "../design/Roll";
 import { Columns } from "../design/Columns";
 import { useCallback, useContext, useState } from "react";
-import { ChartBar, CheckCircle, Circle, Clock, GitPullRequest, Kanban, Pause, WarningCircle, XCircle } from "@phosphor-icons/react";
-import { HeatDays, TimeChart, type ChartType } from "../design/charts";
-import { clock, Empty, Failed, Fresh, Loading, Widget, WidgetContext } from "../design/Widget";
+import { CheckCircle, Circle, Clock, GitPullRequest, Kanban, Pause, WarningCircle, XCircle } from "@phosphor-icons/react";
+import { Empty, Failed, Fresh, Loading, Widget, WidgetContext, clock } from "../design/Widget";
 import { sampleBoard, sampleProjects, titleCase, type Board, type BoardCard, type Project } from "../chat/factory-data";
 import type { FactoryLocation } from "../chat/factory-navigation";
-import type { Entry, Report } from "../chat/usage-report";
-import { usageBySource } from "./home-data.mjs";
 import { useHomeRead } from "./useHomeRead";
 
 const validProjects = (value: Project[]) => Array.isArray(value) && value.every(project => typeof project?.id === "string");
@@ -75,60 +71,5 @@ export function FactoryWidget({ account, open }: { account: string | null; open:
             <td className={card.task ? "" : "is-dim"}>{card.task?.agent ?? "–"}</td><td><Checks value={card.pr?.checks} /></td><td className="is-num is-dim">{ago(card.issue.updatedAt)}</td></tr>)}
         </tbody></table></Columns></div>}
       </>}
-  </Widget>;
-}
-
-const dayMs = 86_400_000, span = 14;
-const utcDay = (at: number) => new Date(at).toISOString().slice(0, 10);
-const validUsage = (report: Report) => !!report && Array.isArray(report.entries) && Number.isFinite(Date.parse(report.to));
-function sampleUsage(): Report {
-  const now = Date.now();
-  const entries: Entry[] = Array.from({ length: 56 }, (_, i) => ({
-    at: new Date(now - (i % span) * dayMs - 3_600_000).toISOString(), agent: i % 4 ? "jarvis" : "codex", source: ["codex", "jarvis_model", "voice", "copilot"][i % 4],
-    metric: "input_tokens", quantity: 90_000 + i * 4100, costDkk: 1.4 + (i * 7 % 11) * .55, estimated: i % 9 === 0,
-  }));
-  return { period: "30d", from: new Date(now - 30 * dayMs).toISOString(), to: new Date(now).toISOString(), entries, totalEntries: String(entries.length), truncated: false };
-}
-const money = (value: number) => value.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
-const axis = (value: number) => value.toLocaleString(undefined, { maximumFractionDigits: value < 10 ? 1 : 0 });
-const tokens = (value: number) => value >= 1e6 ? (value / 1e6).toFixed(1) + " M" : value >= 1e3 ? Math.round(value / 1e3) + " k" : String(Math.round(value));
-const hues = [1, 2, 3, 5];
-
-export function UsageWidget({ account, open }: { account: string | null; open: () => void }) {
-  const widget = useContext(WidgetContext)!;
-  const read = useHomeRead<Report>(account, "usage", { period: "30d" }, sampleUsage, validUsage);
-  const report = read.data;
-  function body(report: Report) {
-    const end = Date.parse(report.to);
-    const days = Array.from({ length: span }, (_, i) => utcDay(end - (span - 1 - i) * dayMs));
-    const { sources, estimated } = usageBySource(report.entries, days);
-    const totals = new Map((report.healthCostTotals ?? []).map(cost => [cost.period, cost.dkk]));
-    // Entries are capped by the server. When the cap cut the window, per-source sums would be too low, so only the daily totals are drawn.
-    const whole = !report.truncated;
-    const perDay = days.map((day, i) => totals.get(day) ?? (whole ? sources.reduce((sum, s) => sum + s.values[i], 0) : 0));
-    const week = perDay.slice(-7).reduce((sum, v) => sum + v, 0), before = perDay.slice(0, 7).reduce((sum, v) => sum + v, 0);
-    const delta = before > 0 ? Math.round(100 * (week - before) / before) : null;
-    const top = sources.slice(0, 4), rest = sources.slice(4);
-    const series = whole && sources.length ? [...top.map((s, i) => ({ name: s.name.replaceAll("_", " "), colour: hues[i], values: s.values })),
-      ...(rest.length ? [{ name: "Other", colour: 6, values: days.map((_, i) => rest.reduce((sum, s) => sum + s.values[i], 0)) }] : [])]
-      : [{ name: "All sources", colour: 1, values: perDay }];
-    const labels = days.map(day => new Date(day + "T12:00:00Z").toLocaleDateString(undefined, { timeZone: "UTC", day: "numeric", month: "short" }));
-    const chart = widget.chart;
-    if (!perDay.some(v => v > 0)) return <Empty icon={<ChartBar size={24} aria-hidden="true" />} title="No recorded cost in 14 days" action={<button type="button" className="jv-btn jv-btn--sm" onClick={open}>Open Usage</button>} />;
-    return { estimated, whole, node: <>
-      <div className="jv-row jv-between"><div><span className="num-lg"><Roll>{money(week)}</Roll></span> <span className="jv-unit">DKK, 7 d</span></div>
-        {delta !== null && <span className={"jv-delta " + (delta > 0 ? "is-up" : delta < 0 ? "is-down" : "")}>{Math.abs(delta)}% vs prior 7 d</span>}</div>
-      {chart === "heat" ? <div className="jv-usage-heat"><HeatDays data={perDay} labels={labels} format={money} unit="DKK" label="Spend per day, DKK, UTC days" /></div>
-        : chart !== "numbers" && chart !== "table" && <TimeChart series={series} labels={labels} unit="DKK" type={chart as Exclude<ChartType, "heat">} parts={chart !== "bars" && chart !== "line"} label="Spend per day by source, DKK, UTC days" format={axis} />}
-      {chart !== "numbers" && (whole ? <Columns id="workwidgets.2"><table className="jv-table jv-table--bleed"><thead><tr><th>Source</th><th className="is-num">Tokens</th><th className="is-num">DKK</th></tr></thead><tbody>
-        {sources.map(s => <tr key={s.name} onClick={open} title="Open Usage"><td>{s.name.replaceAll("_", " ")}</td><td className="is-num is-dim">{s.tokens ? tokens(s.tokens) : "–"}</td><td className="is-num">{money(s.total)}</td></tr>)}
-      </tbody></table></Columns> : <p className="jv-sub jv-wrap-text">The server returned {report.entries.length.toLocaleString()} of {report.totalEntries} entries, so the split by source is left out. Daily totals are complete.</p>)}
-    </> };
-  }
-  const result = report ? body(report) : null;
-  const drawn = result && "node" in result ? result : null;
-  return <Widget sub="DKK, 14 days" busy={read.loading && !!report}
-    fresh={read.error && report ? <Fresh state="stale">Not updated</Fresh> : drawn && !drawn.whole ? <Fresh state="partial">Totals only</Fresh> : drawn?.estimated ? <Fresh state="partial">{drawn.estimated} estimated</Fresh> : report ? <Fresh>{"Read " + clock(report.to)}</Fresh> : undefined}>
-    {read.error && !report ? <Failed what="usage" error={read.error} retry={read.refresh} /> : !report ? <Loading shape="chart" bare /> : drawn ? drawn.node : result as React.ReactElement}
   </Widget>;
 }

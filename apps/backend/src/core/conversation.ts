@@ -50,6 +50,7 @@ import {
 import { normalizeVisualContext, visualContextSchema, persistedVisualContextSchema,
   persistedVisualContext, type VisualContext } from './visual-context.js';
 import type { FrameStore } from '../vision/frame-store.js';
+import { mapVisionErrorReason, type VoiceFrameCaptioner } from '../voice/iphone-vision.js';
 import { registerConversationSummaryRoutes } from './conversation-summary.js';
 import { approvalDeciderFor } from './approval-interpreter.js';
 import { readRuntimeTests, runtimeTestUnavailableMessage } from './runtime-test-availability.js';
@@ -397,6 +398,11 @@ export interface ConversationModuleOptions {
    * from the session-scoped fast-path memory, so it needs Dan's approval before it is switched on.
    */
   readonly crossSessionWorkContext?: boolean;
+  /**
+   * Turns a frame the client uploaded as a handle (`POST /screen/frames` with `mode: "handle"`) into the real vision description PI reads,
+   * because PI is text-only and never receives the image. Without it, a handle-only Chat turn ends as `cannot_see_frame`.
+   */
+  readonly frameCaptioner?: VoiceFrameCaptioner;
 }
 
 export function createConversationModule(frameStore?: FrameStore, moduleOptions: ConversationModuleOptions = {}): BackendModule {
@@ -898,6 +904,8 @@ return {
       let visualResult: ConversationVisualResult | undefined;
       let agentPhaseTimings: AgentPhaseTimings | undefined;
       let boundVisualFrame = false;
+      // The frame is single-use, so its caption is tried once for the turn, never again by a later round.
+      let visualCaptionAttempted = false;
       if (visualContext?.frameId) {
         const authorized = request.principal &&
           request.principal.objectId.toLowerCase() === app.ownerObjectId.toLowerCase() &&
@@ -1136,6 +1144,27 @@ return {
                 const screenNote = [origin ? app.workspaceCommands.windowsScreen(origin) : undefined,
                   selection && !isSteering ? mailNote : undefined].filter(Boolean).join('\n');
                 try {
+                // PI reads text only. A handle-only frame is captioned once by the vision model, bound to this saved message; when it fails
+                // nothing is invented and PI still refuses the frame as cannot_see_frame.
+                if (!isSteering && !visualCaptionAttempted && boundVisualFrame && piRequested && moduleOptions.frameCaptioner &&
+                    visualContext?.frameId && !agentVisualContext?.description && request.principal) {
+                  visualCaptionAttempted = true;
+                  const question = visualContext.question ?? (Array.from(text.trim()).slice(0, 500).join('') || undefined);
+                  try {
+                    const caption = await moduleOptions.frameCaptioner.captionFrame({
+                      ownerObjectId: request.principal.objectId, sessionId, frameId: visualContext.frameId,
+                      messageId: userMessage.id, signal, capturedAt: new Date(visualContext.capturedAt),
+                      ...(visualContext.turnId === undefined ? {} : { turnId: visualContext.turnId }),
+                      ...(question === undefined ? {} : { question }),
+                    });
+                    agentVisualContext = { ...persistedVisualContext(visualContext), description: caption.description };
+                    visualResult = { visualPath: 'caption', visualReason: 'image_accepted',
+                      description: caption.description, captionMs: caption.captionMs };
+                  } catch (error) {
+                    if (signal.aborted) throw error;
+                    visualResult = { visualPath: 'caption', visualReason: mapVisionErrorReason(error) };
+                  }
+                }
                 agentIterator = agent.stream({
                   messageId: turnMessageId,
                   ...(origin ? { windowsSurface: origin.surface } : {}),

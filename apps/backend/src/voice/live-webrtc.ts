@@ -36,6 +36,17 @@ import { serializeAskJarvis } from './tool-policy.js';
  *  W4 Video is documented only by the Dec 18 announcement (gpt-live-1.2, WebRTC only), not by Learn: not its resolution, rate,
  *     events, billing start or use with delegation. It is taken as decided by the SDP offer at creation, so adding a share
  *     mid-call is a new session, never a renegotiation. Dan's own sharing here is a Jarvis grant, not a Foundry feature.
+ *     The offer carries that consent: `LiveOffer.share` names the ONE source Dan is sharing on this offer (the host sets it from its
+ *     own validated frame, never from a grant the device names). A video section with no declaration, on a grant that allows no
+ *     source, is denied `video_not_permitted`; a declaration with no video section shares nothing. The declaration belongs to the
+ *     epoch, so a reconnect that omits it carries no share and a connect still in flight never changes the epoch it replaces. Sharing
+ *     begins at `ready` when the answer has an active video section, ends with `jarvis.live.share {state:'stopped'}` (the same epoch
+ *     may resume it), with `revokeShare` (the declaration is withdrawn: only a new offer that declares it again can share) or with
+ *     the epoch, and is told to the host as the `share` lifecycle event and in `snapshot().sharing`, the one record of what is being
+ *     shared. Ending it here is the host's record only: the provider's view of the track ends only when the device stops the track
+ *     or the call ends, which `revokeShare` enforces (it asks the device to drop the share, then ends the call after `shareAckMs`).
+ *     The entry host does not call `revokeShare` and supplies no `shareDependents`. The backend never receives a frame: that the
+ *     model perceives the track at all, and what it does on a cue, is the provider's and cannot be observed here.
  *  W5 There is no way to cut model speech from the server. A spoken stop is the device silencing its own playback.
  *  W6 How fast `session.close` ends media and the provider session is unknown, so `revoke` is immediate on the server side and bounded
  *     only by what Foundry does after it.
@@ -150,6 +161,8 @@ export interface LiveCallGrant {
 
 export interface LiveOffer {
   readonly sdp: string;
+  /** The one source Dan is sharing on this offer (W4). Consent is per offer: leave it out and a video section needs a source the grant allows. */
+  readonly share?: LiveShareSource;
 }
 
 export interface LiveSessionPort {
@@ -401,6 +414,8 @@ export type LiveLifecycleEvent =
   | { readonly kind: 'ready'; readonly epoch: number; readonly video: boolean; readonly providerSessionId: string }
   | { readonly kind: 'degraded'; readonly epoch: number; readonly closeCode?: number }
   | { readonly kind: 'recovered'; readonly epoch: number }
+  /** Dan's share of one source began (`ready` or his own `started`), ended on his word (`stopped`), or was withdrawn by the server (`revoked`). The end of the session says `ended`. */
+  | { readonly kind: 'share'; readonly epoch: number; readonly source: LiveShareSource; readonly state: 'started' | 'stopped' | 'revoked' }
   | { readonly kind: 'fallback'; readonly epoch: number; readonly reason: LiveFallbackReason }
   | {
     readonly kind: 'ended';
@@ -446,6 +461,8 @@ export interface LiveTransportSnapshot {
   readonly epoch?: number;
   readonly phase?: 'connecting' | 'live' | 'degraded' | 'ended';
   readonly video: boolean;
+  /** The sources Dan is sharing now: what the current epoch's offer declared and its answer negotiated, less what he stopped or the server revoked. Empty once the epoch ends. */
+  readonly sharing: readonly LiveShareSource[];
   readonly outbox: number;
   readonly ledger: readonly LiveLedgerEntry[];
   /** The host-typed lookups (W14), in the order they were asked. Bounded: only finished ones are forgotten, oldest first. */
@@ -655,6 +672,9 @@ interface Epoch {
   /** Ids of context events written and not yet answered by Foundry. Bounded; dropped with the epoch. */
   readonly contextPending: Map<string, LiveContextChannel>;
   video: boolean;
+  /** What this epoch's offer declared Dan was sharing, while the declaration stands (W4). */
+  declared: LiveShareSource | undefined;
+  readonly sharing: Set<LiveShareSource>;
   stopReason: 'stopped' | 'share_ended' | undefined;
   closeTimer: (() => void) | undefined;
 }
@@ -730,7 +750,7 @@ export function createLiveTransport(options: LiveTransportOptions): LiveTranspor
   // The host's own lookups (W14) by call id: a namespace of its own, apart from the ledger of the provider's calls.
   const lookups = new Map<string, HostLookupState>();
   const lookupOf = new WeakMap<VoiceToolRun, HostLookupState>();
-  let connecting: { readonly sdp: string; readonly promise: Promise<LiveConnectResult> } | undefined;
+  let connecting: { readonly sdp: string; readonly share: LiveShareSource | undefined; readonly promise: Promise<LiveConnectResult> } | undefined;
   let current: Epoch | undefined;
   let epochCount = 0;
   let failures = 0;
@@ -1044,6 +1064,8 @@ export function createLiveTransport(options: LiveTransportOptions): LiveTranspor
   function end(epoch: Epoch, reason: LiveEndReason, notify = true) {
     if (epoch.phase === 'ended') return;
     epoch.phase = 'ended';
+    // The end of the epoch is the end of what it shared; the `ended` event below says so, so no `share` event is sent per source.
+    epoch.sharing.clear();
     // Same tick: nothing the tools finish from here on is sent, stored or spoken into this session. A call kept by `retainOn`
     // keeps running and answers to `onRetained`; every other unfinished call is stopped and its late result dropped.
     const retaining = retainOn.has(reason);
@@ -1101,7 +1123,7 @@ export function createLiveTransport(options: LiveTransportOptions): LiveTranspor
     options.onLifecycle?.({ kind: 'ended', epoch: epoch.n, reason, reconnectable, closeSent, unfinishedCallIds: unfinished, retainedCallIds: retainedIds });
   }
 
-  const openEpoch = (): Epoch => {
+  const openEpoch = (declared: LiveShareSource | undefined): Epoch => {
     epochCount += 1;
     const n = epochCount;
     const tracked: VoiceToolExecutor = {
@@ -1166,6 +1188,8 @@ export function createLiveTransport(options: LiveTransportOptions): LiveTranspor
       known: new Set(),
       contextPending: new Map(),
       video: false,
+      declared,
+      sharing: new Set(),
       stopReason: undefined,
       closeTimer: undefined,
     };
@@ -1298,12 +1322,25 @@ export function createLiveTransport(options: LiveTransportOptions): LiveTranspor
     return stoppedResult([...own, ...kept, ...typed]);
   };
 
+  const shareEvent = (epoch: Epoch, source: LiveShareSource, state: 'started' | 'stopped' | 'revoked') =>
+    options.onLifecycle?.({ kind: 'share', epoch: epoch.n, source, state });
+
+  // A source may be shared by what this offer declared, or (as before) by a source the grant itself allows. Nothing else is Dan's consent.
+  const mayShare = (epoch: Epoch, source: LiveShareSource) => allowedVideo.has(source) || epoch.declared === source;
+
   const applyShare = (epoch: Epoch, frame: Readonly<Record<string, unknown>>): LiveControlResult => {
     const source = frame.source;
     if ((source !== 'camera' && source !== 'screen') || (frame.state !== 'started' && frame.state !== 'stopped')) return rejected('malformed');
     if (frame.state === 'started') {
-      const reason = !allowedVideo.has(source) ? 'video_not_permitted' : !epoch.video ? 'video_not_negotiated' : undefined;
-      if (!reason) return { status: 'applied', stoppedCallIds: [] };
+      const reason = !mayShare(epoch, source) ? 'video_not_permitted' : !epoch.video ? 'video_not_negotiated' : undefined;
+      if (!reason) {
+        // Resuming in the same epoch is allowed; a repeat of a share already running changes nothing.
+        if (!epoch.sharing.has(source)) {
+          epoch.sharing.add(source);
+          shareEvent(epoch, source, 'started');
+        }
+        return { status: 'applied', stoppedCallIds: [] };
+      }
       // The device is told to drop it. A refused share is never silently kept.
       toClient(epoch.n, { type: 'jarvis.live.share.revoke', source, reason });
       return rejected(reason);
@@ -1312,6 +1349,7 @@ export function createLiveTransport(options: LiveTransportOptions): LiveTranspor
     const acks = shareAcks.get(epoch);
     acks?.get(source)?.();
     acks?.delete(source);
+    if (epoch.sharing.delete(source)) shareEvent(epoch, source, 'stopped');
     const stopped = entriesOf(epoch, stopWork(epoch, 'share_ended', options.shareDependents?.(source) ?? []));
     return { status: 'applied', stoppedCallIds: stopped.map(entry => entry.callId), ...(stopped.length > 0 ? { receipt: workReceipt(stopped) } : {}) };
   };
@@ -1320,10 +1358,10 @@ export function createLiveTransport(options: LiveTransportOptions): LiveTranspor
     if (revoked) return { status: 'denied', reason: 'revoked' };
     const inspected = inspectOffer(offer.sdp);
     if (!inspected.ok) return { status: 'denied', reason: 'invalid_offer' };
-    if (inspected.video && allowedVideo.size === 0) return { status: 'denied', reason: 'video_not_permitted' };
+    if (inspected.video && offer.share === undefined && allowedVideo.size === 0) return { status: 'denied', reason: 'video_not_permitted' };
     if (failures >= bounds.maxLiveFailures) return { status: 'fallback', reason: 'live_unavailable' };
     if (current && current.phase !== 'ended') end(current, 'replaced');
-    const epoch = openEpoch();
+    const epoch = openEpoch(inspected.video ? offer.share : undefined);
     current = epoch;
     mark('connect.received', epoch);
 
@@ -1387,6 +1425,11 @@ export function createLiveTransport(options: LiveTransportOptions): LiveTranspor
       });
     }
     options.onLifecycle?.({ kind: 'ready', epoch: epoch.n, video: epoch.video, providerSessionId: sessionId });
+    // The offer declared what Dan shares and the answer carries the video: that is his explicit share, live from this ready.
+    if (epoch.video && epoch.declared && !hasEnded(epoch)) {
+      epoch.sharing.add(epoch.declared);
+      shareEvent(epoch, epoch.declared, 'started');
+    }
     return {
       status: 'ready',
       jarvisSessionId: grant.jarvisSessionId,
@@ -1425,12 +1468,12 @@ export function createLiveTransport(options: LiveTransportOptions): LiveTranspor
   return {
     connect(offer) {
       // The same offer while its connect is still in flight is the device retrying: one Foundry session, one answer.
-      if (connecting?.sdp === offer.sdp) return connecting.promise;
+      if (connecting?.sdp === offer.sdp && connecting.share === offer.share) return connecting.promise;
       const promise = connectOnce(offer);
       const clear = () => {
         if (connecting?.promise === promise) connecting = undefined;
       };
-      connecting = { sdp: offer.sdp, promise };
+      connecting = { sdp: offer.sdp, share: offer.share, promise };
       promise.then(clear, clear);
       return promise;
     },
@@ -1465,11 +1508,14 @@ export function createLiveTransport(options: LiveTransportOptions): LiveTranspor
 
     revokeShare(source, reason = 'revoked') {
       allowedVideo.delete(source);
+      const epoch = current;
+      // The consent the offer gave is withdrawn with the share: only a new offer that declares it again can share it.
+      if (epoch?.declared === source) epoch.declared = undefined;
+      if (epoch?.sharing.delete(source)) shareEvent(epoch, source, 'revoked');
       const dependents = options.shareDependents?.(source) ?? [];
       for (const [key, kept] of retained) {
         if (dependents.includes(kept.entry.delegationId)) stopRetained(key, 'share_ended');
       }
-      const epoch = current;
       if (!epoch || (epoch.phase !== 'live' && epoch.phase !== 'degraded')) return;
       toClient(epoch.n, { type: 'jarvis.live.share.revoke', source, reason });
       mark('share.revoke.sent', epoch);
@@ -1599,6 +1645,7 @@ export function createLiveTransport(options: LiveTransportOptions): LiveTranspor
         failures,
         ...(current ? { epoch: current.n, phase: current.phase } : {}),
         video: current?.video ?? false,
+        sharing: current ? [...current.sharing] : [],
         outbox: current?.outbox.length ?? 0,
         ledger: [...ledger.values()].map(entry => ({ ...entry })),
         lookups: [...lookups.values()].map(({ lookup }) => ({ ...lookup })),

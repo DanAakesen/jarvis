@@ -15,7 +15,7 @@ export function ChatSidePanel({tabs,workspace,account,onNote,reduced}:{tabs:Pane
   const [dragging,setDragging]=useState(false);
   useLayoutEffect(()=>{
     const node=panel.current!,host=node.parentElement!;
-    const watch=new ResizeObserver(()=>setSpace({panel:node.clientWidth,window:host.clientWidth}));
+    const watch=new ResizeObserver(()=>setSpace(previous=>previous.panel===node.clientWidth&&previous.window===host.clientWidth?previous:{panel:node.clientWidth,window:host.clientWidth}));
     watch.observe(node);watch.observe(host);
     return ()=>watch.disconnect();
   },[]);
@@ -43,7 +43,7 @@ export function ChatSidePanel({tabs,workspace,account,onNote,reduced}:{tabs:Pane
     const item=tabs.items.find(t=>t.id===id);
     return <section className="context-tile" key={index} data-visible-tab={id??undefined} aria-label={index===0?"First pane":"Second pane"} data-current={tabs.selection.active===index}
       onFocusCapture={()=>tabs.setActive(index)} onPointerDownCapture={()=>tabs.setActive(index)}>
-      {item?("web" in item?<BrowserPane key={item.id} tab={item.web} navigate={tabs.navigate} editAddress={tabs.editAddress} focusAddress={tabs.focusAddress}/>:<GeneratedResult key={item.id} account={account} onNote={onNote} result={item.result}/>):<div className="side-empty"><Stack size={28} weight="light"/><p>Jarvis results appear here.</p>{!window.jarvisWindow&&<button type="button" onClick={()=>workspace.openView("sample-brief",{version:1,title:"Release review",source:{id:"research",status:"complete",updatedAt:new Date().toISOString()},renderer:"html-app",data:{artifactId:"01000000-0000-4000-8000-000000000001"}})}>Open sample report</button>}<button type="button" onClick={()=>tabs.newTab()}>Open a browser tab</button></div>}
+      {item?("web" in item?<BrowserPane key={item.id} tab={item.web} navigate={tabs.navigate} editAddress={tabs.editAddress} focusAddress={tabs.focusAddress}/>:<GeneratedResult key={item.id} account={account} onNote={onNote} result={item.result} onShown={workspace.reportShown}/>):<div className="side-empty"><Stack size={28} weight="light"/><p>Jarvis results appear here.</p>{!window.jarvisWindow&&<button type="button" onClick={()=>workspace.openView("sample-brief",{version:1,title:"Release review",source:{id:"research",status:"complete",updatedAt:new Date().toISOString()},renderer:"html-app",data:{artifactId:"01000000-0000-4000-8000-000000000001"}})}>Open sample report</button>}<button type="button" onClick={()=>tabs.newTab()}>Open a browser tab</button></div>}
     </section>;
   }
   return <motion.aside ref={panel} inert={!present} id="chat-side-panel" aria-label="Chat side panel" className="jv jv-ctx chat-side-panel" style={{minWidth:0}}

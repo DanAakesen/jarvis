@@ -14,14 +14,14 @@ namespace Jarvis.BrowserHost;
 //        {"id":n,"op":"refuse","request"}                   the popup is not opened
 //        {"id":n,"op":"bounds","tab","x","y","width","height"}  show the tab there, in pixels of the window
 //        {"id":n,"op":"hide"|"close"|"back"|"forward"|"reload","tab"}
-//        {"id":n,"op":"navigate","tab","url","wait"}        wait: answer once the page has loaded
+//        {"id":n,"op":"navigate","tab","url","wait"}        wait: answer once the page is readable or finished loading
 //        {"id":n,"op":"evaluate","tab","script"}            run in an isolated world, answer with the JSON result
 //        {"id":n,"op":"input","tab","events":[…]}           real input, as the page's own events: {"kind":"click","x","y"} in
 //                                                           CSS pixels of the page, {"kind":"text","text"} at the focus, or
 //                                                           {"kind":"key","key","code","vk","modifiers","text"?,"select"?}
 //   out  {"type":"reply","id":n,"ok":true,"value"} or {"type":"reply","id":n,"ok":false,"error":"<code>"}
 //        {"type":"ready","version"} once WebView2 runs, or {"type":"fatal","reason":"webview2"} when it is missing
-//        {"type":"state","tab","url","title","back","forward","loading"}
+//        {"type":"state","tab","url","title","back","forward","loading","readable"}
 //        {"type":"icon","tab","png"}                        the current site's icon as base64 PNG, or empty
 //        {"type":"failed","tab"}                            the page could not be loaded
 //        {"type":"focus","tab","focused"} and {"type":"focus-out","tab"} (Tab key past the last element)
@@ -328,6 +328,13 @@ sealed class Tab
 {
     readonly Host _host;
     bool _loading;
+    bool _readable;
+    bool _visible;
+    bool _hasBounds;
+    System.Drawing.Rectangle _bounds;
+    ulong _currentNavigationId;
+    ulong _contentNavigationId;
+    bool _contentIsErrorPage;
     int _iconRevision;
     (ulong Id, TaskCompletionSource<bool> Done)? _expected;
 
@@ -363,28 +370,58 @@ sealed class Tab
         {
             if (!Rules.Allowed(e.Uri)) { e.Cancel = true; return; }
             if (_expected is { Id: 0 } expected && !e.IsRedirected) _expected = (e.NavigationId, expected.Done);
+            _currentNavigationId = e.NavigationId;
+            _contentNavigationId = 0;
+            _contentIsErrorPage = false;
+            _readable = false;
             _loading = true;
             Publish();
         };
-        core.NavigationCompleted += (_, e) =>
+        core.DOMContentLoaded += (_, e) =>
         {
-            _loading = false;
+            if (Closed || Controller is null) return;
+            if (e.NavigationId == 0 || e.NavigationId != _currentNavigationId || e.NavigationId != _contentNavigationId || _contentIsErrorPage) return;
+            if (!Rules.Allowed(core.Source)) return;
+            _readable = true;
             Publish();
-            // A page the server answered (a 404 too) counts as loaded, as in a browser.
-            var loaded = e.IsSuccess || e.HttpStatusCode > 0;
-            if (!loaded && e.WebErrorStatus != CoreWebView2WebErrorStatus.OperationCanceled)
-                _host.Send(new JsonObject { ["type"] = "failed", ["tab"] = Id });
             if (_expected is { } waiting && waiting.Id == e.NavigationId)
             {
                 _expected = null;
-                waiting.Done.TrySetResult(loaded);
+                waiting.Done.TrySetResult(true);
+            }
+        };
+        core.NavigationCompleted += (_, e) =>
+        {
+            if (Closed || Controller is null) return;
+            var current = e.NavigationId != 0 && e.NavigationId == _currentNavigationId;
+            // A page the server answered (a 404 too) counts as loaded, as in a browser.
+            var loaded = e.IsSuccess || e.HttpStatusCode > 0;
+            var allowed = loaded && Rules.Allowed(core.Source);
+            if (current)
+            {
+                _loading = false;
+                _readable = allowed;
+                Publish();
+                if (!loaded && e.WebErrorStatus != CoreWebView2WebErrorStatus.OperationCanceled)
+                    _host.Send(new JsonObject { ["type"] = "failed", ["tab"] = Id });
+            }
+            if (_expected is { } waiting && waiting.Id == e.NavigationId)
+            {
+                _expected = null;
+                waiting.Done.TrySetResult(current && allowed);
             }
         };
         core.SourceChanged += (_, _) => Publish();
         core.HistoryChanged += (_, _) => Publish();
         core.DocumentTitleChanged += (_, _) => Publish();
-        core.ContentLoading += (_, _) =>
+        core.ContentLoading += (_, e) =>
         {
+            if (e.NavigationId != 0 && e.NavigationId == _currentNavigationId)
+            {
+                _contentNavigationId = e.NavigationId;
+                _contentIsErrorPage = e.IsErrorPage;
+                _readable = false;
+            }
             ++_iconRevision;
             SendIcon("");
             Publish();
@@ -400,7 +437,13 @@ sealed class Tab
         {
             if (e.ProcessFailedKind == CoreWebView2ProcessFailedKind.BrowserProcessExited) _host.Quit(3);
             else if (e.ProcessFailedKind == CoreWebView2ProcessFailedKind.RenderProcessExited)
+            {
+                _loading = false;
+                _readable = false;
+                _expected?.Done.TrySetResult(false);
+                _expected = null;
                 _host.Send(new JsonObject { ["type"] = "gone", ["tab"] = Id });
+            }
         };
         controller.GotFocus += (_, _) => _host.Send(new JsonObject { ["type"] = "focus", ["tab"] = Id, ["focused"] = true });
         controller.LostFocus += (_, _) => _host.Send(new JsonObject { ["type"] = "focus", ["tab"] = Id, ["focused"] = false });
@@ -418,7 +461,7 @@ sealed class Tab
         _host.Send(new JsonObject
         {
             ["type"] = "state", ["tab"] = Id, ["url"] = core.Source, ["title"] = core.DocumentTitle,
-            ["back"] = core.CanGoBack, ["forward"] = core.CanGoForward, ["loading"] = _loading,
+            ["back"] = core.CanGoBack, ["forward"] = core.CanGoForward, ["loading"] = _loading, ["readable"] = _readable,
         });
     }
 
@@ -441,10 +484,19 @@ sealed class Tab
 
     public Task<bool> Navigate(string url)
     {
+        var core = Core;
         _expected?.Done.TrySetResult(false);
         var done = new TaskCompletionSource<bool>();
         _expected = (0, done);
-        Core.Navigate(url);
+        try
+        {
+            core.Navigate(url);
+        }
+        catch
+        {
+            if (_expected is { } current && current.Done == done) _expected = null;
+            throw;
+        }
         return done.Task;
     }
 
@@ -453,14 +505,41 @@ sealed class Tab
     public void Show(int x, int y, int width, int height)
     {
         if (Controller is null) return;
-        Native.SetWindowPos(Window.Handle, Native.Top, x, y, width, height, Native.NoActivate | Native.ShowWindowFlag);
-        Controller.Bounds = new System.Drawing.Rectangle(0, 0, width, height);
+        var next = new System.Drawing.Rectangle(x, y, width, height);
+        if (_visible)
+        {
+            if (!_hasBounds || _bounds != next)
+            {
+                uint flags = Native.NoActivate | Native.NoZOrder;
+                if (_hasBounds && _bounds.X == x && _bounds.Y == y) flags |= Native.NoMove;
+                if (_hasBounds && _bounds.Width == width && _bounds.Height == height) flags |= Native.NoSize;
+                Native.SetWindowPos(Window.Handle, IntPtr.Zero, x, y, width, height, flags);
+                if (!_hasBounds || _bounds.Width != width || _bounds.Height != height)
+                    Controller.Bounds = new System.Drawing.Rectangle(0, 0, width, height);
+                _bounds = next;
+                _hasBounds = true;
+            }
+            Controller.NotifyParentWindowPositionChanged();
+            return;
+        }
+        if (!_hasBounds || _bounds != next)
+        {
+            Native.SetWindowPos(Window.Handle, IntPtr.Zero, x, y, width, height, Native.NoActivate | Native.NoZOrder);
+            if (!_hasBounds || _bounds.Width != width || _bounds.Height != height)
+                Controller.Bounds = new System.Drawing.Rectangle(0, 0, width, height);
+            _bounds = next;
+            _hasBounds = true;
+        }
         Controller.IsVisible = true;
+        Native.SetWindowPos(Window.Handle, Native.Top, 0, 0, 0, 0, Native.NoActivate | Native.NoMove | Native.NoSize | Native.ShowWindowFlag);
+        _visible = true;
         Controller.NotifyParentWindowPositionChanged();
     }
 
     public void Hide()
     {
+        if (!_visible) return;
+        _visible = false;
         if (Controller is not null) Controller.IsVisible = false;
         Native.ShowWindow(Window.Handle, Native.Hidden);
     }
@@ -538,6 +617,10 @@ sealed class Tab
     {
         if (Closed) return;
         Closed = true;
+        _loading = false;
+        _readable = false;
+        _visible = false;
+        _hasBounds = false;
         _expected?.Done.TrySetResult(false);
         _expected = null;
         try { Controller?.Close(); } catch { }
@@ -548,7 +631,7 @@ sealed class Tab
 /// A child window of the Electron window; the tab's WebView2 fills it.
 sealed class ChildWindow : NativeWindow
 {
-    const int WS_CHILD = 0x40000000, WS_CLIPCHILDREN = 0x02000000, WS_CLIPSIBLINGS = 0x04000000, WS_EX_NOPARENTNOTIFY = 0x4, WM_SETFOCUS = 0x7;
+    const int WS_CHILD = 0x40000000, WS_CLIPCHILDREN = 0x02000000, WS_CLIPSIBLINGS = 0x04000000, WS_EX_NOPARENTNOTIFY = 0x4, WM_SETFOCUS = 0x7, WM_ERASEBKGND = 0x14;
     readonly Tab _tab;
 
     public ChildWindow(IntPtr parent, Tab tab)
@@ -562,6 +645,8 @@ sealed class ChildWindow : NativeWindow
 
     protected override void WndProc(ref Message m)
     {
+        // The WebView2 controller fills this child window; suppressing background erase avoids flashes on show or resize.
+        if (m.Msg == WM_ERASEBKGND) { m.Result = (IntPtr)1; return; }
         if (m.Msg == WM_SETFOCUS) _tab.Controller?.MoveFocus(CoreWebView2MoveFocusReason.Programmatic);
         base.WndProc(ref m);
     }
@@ -570,7 +655,7 @@ sealed class ChildWindow : NativeWindow
 static class Native
 {
     public static readonly IntPtr Top = IntPtr.Zero;
-    public const uint NoActivate = 0x10, ShowWindowFlag = 0x40;
+    public const uint NoSize = 0x1, NoMove = 0x2, NoZOrder = 0x4, NoActivate = 0x10, ShowWindowFlag = 0x40;
     public const int Hidden = 0;
     [DllImport("user32.dll")] public static extern bool IsWindow(IntPtr window);
     [DllImport("user32.dll")] public static extern IntPtr SetFocus(IntPtr window);

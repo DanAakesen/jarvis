@@ -1,8 +1,34 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { change, defaultLayout, move, normalize, resize, shift, shownItems, span, step, titleOf, widgets } from "../src/home/home-layout.mjs";
+import { change, defaultLayout, move, normalize, reclaimRows, resize, shift, shownItems, span, step, titleOf, widgets } from "../src/home/home-layout.mjs";
 import { addDays, bookedMinutes, countSessions, daysBetween, length, mean, onDay, perDay, periodStart, placeInDay, progress, sessionKind, usageBySource, weekStart } from "../src/home/home-data.mjs";
 import { nearestTheme } from "../src/design/theme.mjs";
+import { notesViewKey, pinnedNotes, readNotesView, writeNotesView } from "../src/home/home-notes.mjs";
+
+test("the Home Notes list remembers its view per owner and lists every pin in the Notes page's order", () => {
+  const values = new Map();
+  const store = { getItem: key => values.get(key) ?? null, setItem: (key, value) => values.set(key, value) };
+  assert.equal(readNotesView(store, "dan"), "recent");
+  assert.equal(writeNotesView(store, "dan", "pinned"), true);
+  assert.equal(readNotesView(store, "dan"), "pinned");
+  assert.equal(readNotesView(store, "other"), "recent");
+  assert.equal(writeNotesView(store, "other", "recent"), true);
+  assert.equal(readNotesView(store, "dan"), "pinned");
+  assert.equal(writeNotesView(store, null, "pinned"), false);
+  values.set(notesViewKey, "not json");
+  assert.equal(readNotesView(store, "dan"), "recent");
+  values.set(notesViewKey, JSON.stringify({ dan: "everything" }));
+  assert.equal(readNotesView(store, "dan"), "recent");
+  assert.equal(readNotesView({ getItem() { throw new Error("blocked"); }, setItem() { throw new Error("blocked"); } }, "dan"), "recent");
+  assert.equal(writeNotesView({ getItem: () => null, setItem() { throw new Error("blocked"); } }, "dan", "pinned"), false);
+
+  // A pin is listed however old its note is, a pin whose note is gone is skipped, and the pins stay as they were.
+  const library = ["new", "mid", "old", "oldest"].map(id => ({ id }));
+  const pins = ["oldest", "gone", "new"];
+  assert.deepEqual(pinnedNotes(library, pins).map(note => note.id), ["oldest", "new"]);
+  assert.deepEqual(pins, ["oldest", "gone", "new"]);
+  assert.deepEqual(pinnedNotes(library, []), []);
+});
 
 test("a stored Home layout is repaired instead of trusted", () => {
   const layout = normalize({ grid: 5, items: [
@@ -11,31 +37,30 @@ test("a stored Home layout is repaired instead of trusted", () => {
     { id: "calendar", w: 6, h: 2, hidden: true, view: "month" },
   ] });
   assert.equal(layout.grid, "free");
-  assert.deepEqual(layout.items.map(item => item.id), ["usage", "calendar", "activity", "tasks", "notes", "factory"]);
-  assert.deepEqual(layout.items[0], { id: "usage", w: 24, h: 2, x: 1, y: 1, hidden: false, title: "Spend", chart: "stacked", parts: { total: "line" }, colours: { total: 3 }, off: [], view: "" });
-  assert.deepEqual(layout.items[1], { id: "calendar", w: 12, h: 4, x: 0, y: 0, hidden: true, title: "", chart: "", parts: {}, colours: {}, off: [], view: "month" });
+  assert.deepEqual(layout.items.map(item => item.id), ["briefing", "usage", "calendar", "activity", "tasks", "notes", "factory", "mail"]);
+  assert.deepEqual(layout.items[1], { id: "usage", w: 24, h: 2, x: 1, y: 5, hidden: false, title: "Spend", chart: "stacked", parts: { total: "line" }, colours: { total: 3 }, off: [], view: "" });
+  assert.deepEqual(layout.items[2], { id: "calendar", w: 12, h: 4, x: 0, y: 0, hidden: true, title: "", chart: "", parts: {}, colours: {}, off: [], view: "month" });
   assert.deepEqual(normalize("nonsense"), defaultLayout());
   const old = normalize({grid:"free", items:[{id:"tasks",x:4,y:3,w:5,h:2,title:"Today"}]});
-  const task = old.items[0];
-  assert.deepEqual([task.x,task.y,task.w,task.h,task.title], [7,5,10,4,"Today"]);
+  const task = old.items.find(item => item.id === "tasks");
+  assert.deepEqual([task.x,task.y,task.w,task.h,task.title], [7,9,10,4,"Today"]);
   const fine = change(old, "tasks", {x: 8, y: 6, w: 9, h: 5});
   assert.deepEqual(normalize(JSON.parse(JSON.stringify(fine))), fine);
 });
 
 test("widgets move, resize and rename within the grid's limits", () => {
   const start = defaultLayout();
-  assert.equal(titleOf(change(start, "tasks", { title: "Today" }).items[2]), "Today");
-  assert.equal(titleOf(start.items[2]), "Tasks");
-  assert.equal(change(start, "notes", { w: 1, h: 40 }).items[3].w, 6);
-  assert.equal(change(start, "notes", { w: 1, h: 40 }).items[3].h, 24);
-  assert.deepEqual(move(start, "usage", "activity").items.map(item => item.id), ["usage", "activity", "calendar", "tasks", "notes", "factory"]);
+  assert.equal(titleOf(change(start, "tasks", { title: "Today" }).items[3]), "Today");
+  assert.equal(titleOf(start.items[3]), "Tasks");
+  assert.equal(change(start, "notes", { w: 1, h: 40 }).items[4].w, 6);
+  assert.equal(change(start, "notes", { w: 1, h: 40 }).items[4].h, 24);
+  assert.deepEqual(move(start, "usage", "activity").items.map(item => item.id), ["briefing", "usage", "activity", "calendar", "tasks", "notes", "factory", "mail"]);
   assert.equal(move(start, "usage", "usage"), start);
   const hidden = change(start, "calendar", { hidden: true });
-  assert.deepEqual(step(hidden, "tasks", -1).items.map(item => item.id).slice(0, 3), ["tasks", "activity", "calendar"]);
-  assert.equal(step(start, "activity", -1), start);
-  assert.equal(span({ ...start, grid: 3 }, start.items[0]), 8);
-  assert.equal(span(start, start.items[1]), 10);
-
+  assert.deepEqual(step(hidden, "tasks", -1).items.map(item => item.id).slice(0, 3), ["briefing", "tasks", "activity"]);
+  assert.equal(step(start, "briefing", -1), start);
+  assert.equal(span({ ...start, grid: 3 }, start.items[1]), 8);
+  assert.equal(span(start, start.items[2]), 10);
 });
 
 test("in the Free grid a widget goes where it is put, the others make room, and a resize keeps the opposite corner", () => {
@@ -43,20 +68,20 @@ test("in the Free grid a widget goes where it is put, the others make room, and 
   // A layout saved before places existed keeps the picture the flowing grid drew.
   const start = defaultLayout();
   assert.deepEqual(["activity", "calendar", "tasks", "notes", "factory", "usage"].map(id => at(start, id)),
-    [[1, 1, 24, 4], [1, 5, 10, 8], [11, 5, 8, 8], [19, 5, 6, 8], [1, 13, 14, 10], [15, 13, 10, 10]]);
+    [[1, 5, 24, 4], [1, 9, 10, 8], [11, 9, 8, 8], [19, 9, 6, 8], [1, 17, 14, 10], [15, 17, 10, 10]]);
   // One new cell is half the old step in either direction, including when another widget has to move.
-  assert.deepEqual(at(shift(start, "calendar", 1, 1), "calendar"), [2, 6, 10, 8]);
+  assert.deepEqual(at(shift(start, "calendar", 1, 1), "calendar"), [2, 10, 10, 8]);
   assert.deepEqual(at(change(start, "usage", { w: 7, x: 16, y: 28 }), "usage"), [16, 28, 7, 10]);
-  const top = change(start, "tasks", { x: 1, y: 1 });
-  assert.deepEqual([at(top, "tasks"), at(top, "activity"), at(top, "calendar")], [[1, 1, 8, 8], [1, 9, 24, 4], [1, 13, 10, 8]]);
-  assert.deepEqual(shownItems(top).map(item => item.id).slice(0, 2), ["tasks", "activity"]);
-  assert.deepEqual(at(resize(start, "tasks", "sw", { w: 7, h: 8 }), "tasks"), [12, 5, 7, 8]);
-  assert.deepEqual(at(resize(start, "tasks", "nw", { w: 99, h: 8 }), "tasks").slice(0, 3), [1, 5, 18]);
-  assert.deepEqual(at(resize(start, "notes", "se", { w: 19, h: 4 }), "notes"), [19, 5, 6, 4]);
-  assert.deepEqual(at(resize(start, "calendar", "ne", { w: 9, h: 7 }), "calendar"), [1, 6, 9, 7]);
+  const top = change(start, "tasks", { x: 1, y: 5 });
+  assert.deepEqual([at(top, "tasks"), at(top, "activity"), at(top, "calendar")], [[1, 5, 8, 8], [1, 13, 24, 4], [1, 17, 10, 8]]);
+  assert.deepEqual(shownItems(top).map(item => item.id).slice(0, 3), ["briefing", "tasks", "activity"]);
+  assert.deepEqual(at(resize(start, "tasks", "sw", { w: 7, h: 8 }), "tasks"), [12, 9, 7, 8]);
+  assert.deepEqual(at(resize(start, "tasks", "nw", { w: 99, h: 8 }), "tasks").slice(0, 3), [1, 9, 18]);
+  assert.deepEqual(at(resize(start, "notes", "se", { w: 19, h: 4 }), "notes"), [19, 9, 6, 4]);
+  assert.deepEqual(at(resize(start, "calendar", "ne", { w: 9, h: 7 }), "calendar"), [1, 10, 9, 7]);
   const down = shift(start, "calendar", 0, 1);
-  assert.deepEqual([at(down, "calendar")[1], at(down, "factory")[1]], [6, 14]);
-  assert.deepEqual(at(normalize({ ...top, grid: 3 }), "tasks"), [1, 1, 8, 8]);
+  assert.deepEqual([at(down, "calendar")[1], at(down, "factory")[1]], [10, 18]);
+  assert.deepEqual(at(normalize({ ...top, grid: 3 }), "tasks"), [1, 5, 8, 8]);
 });
 
 test("days and periods are local calendar days", () => {
@@ -146,8 +171,193 @@ test("the Activity tiles always fit their widget, and the user picks which ones 
     assert.ok(Math.abs(grid.tileHeight * rows - height) < 1e-6 && Math.abs(grid.tileWidth * grid.columns - width) < 1e-6, width + "x" + height);
   }
   const layout = normalize({ grid: "free", items: [{ id: "activity", off: ["steps", "nonsense", "gym"] }, { id: "tasks", off: ["x"] }] });
-  assert.deepEqual(layout.items[0].off, ["gym", "steps"]);
-  assert.deepEqual(layout.items[1].off, []);
+  assert.deepEqual(layout.items.find(item => item.id === "activity").off, ["gym", "steps"]);
+  assert.deepEqual(layout.items.find(item => item.id === "tasks").off, []);
   const all = Object.keys(widgets.activity.pieces);
-  assert.equal(normalize({ items: [{ id: "activity", off: all }] }).items[0].off.length, all.length - 1);
+  assert.equal(normalize({ items: [{ id: "activity", off: all }] }).items.find(item => item.id === "activity").off.length, all.length - 1);
+});
+
+test("a note opened from Home floats over the page, and Tab stays inside it", async () => {
+  const { recordPlacement, trapIndex } = await import("../src/chat/record-overlay.mjs");
+  const task = { kind: "Task", task: { id: "t1" } };
+  // Only a note opened from Home floats; the task pane and the panes of Calendar and Health stay as they are.
+  assert.equal(recordPlacement("home", { kind: "Note", note: { id: "General/a.md" } }), "float");
+  assert.equal(recordPlacement("home", { kind: "Note", note: { id: "General/a.md" }, parent: task }), "pane");
+  assert.equal(recordPlacement("home", task), "pane");
+  assert.equal(recordPlacement("calendar", { kind: "Note", note: { id: "a.md" } }), "pane");
+  assert.equal(recordPlacement("health", { kind: "Note", note: { id: "a.md" } }), "pane");
+  assert.equal(recordPlacement("notes", { kind: "Note", note: { id: "a.md" } }), null);
+  assert.equal(recordPlacement("home", undefined), null);
+  // Tab wraps from the last control to the first and Shift+Tab the other way; in between the browser moves focus.
+  assert.equal(trapIndex(5, 4, false), 0);
+  assert.equal(trapIndex(5, 0, true), 4);
+  assert.equal(trapIndex(5, 2, false), null);
+  assert.equal(trapIndex(5, 2, true), null);
+  assert.equal(trapIndex(5, -1, false), 0);
+  assert.equal(trapIndex(5, -1, true), 4);
+  assert.equal(trapIndex(0, -1, false), -1);
+});
+
+test("Home Tasks inline entry resolves scope, prevents double submit, and supports immediate typing during pending save", async () => {
+  const { createHomeTaskEntryController, homeTaskPlaceholder, resolveHomeTaskScope } = await import("../src/home/home-task-entry.mjs");
+  assert.equal(resolveHomeTaskScope("Work", "Personal"), "Work");
+  assert.equal(resolveHomeTaskScope("Personal", "Work"), "Personal");
+  assert.equal(resolveHomeTaskScope("All", "Work"), "Work");
+  assert.equal(resolveHomeTaskScope("All", "All"), "Personal");
+  assert.equal(homeTaskPlaceholder("All"), "Add a task");
+  assert.equal(homeTaskPlaceholder("Work"), "Add a work task");
+  assert.equal(homeTaskPlaceholder("Personal"), "Add a personal task");
+
+  const calls = [];
+  const resolvers = [];
+  let latest = null;
+  const controller = createHomeTaskEntryController({
+    createTask: request => new Promise(resolve => {
+      calls.push(request);
+      resolvers.push(resolve);
+    }),
+    onChange: state => { latest = state; },
+  });
+
+  controller.openFrom("header");
+  controller.setValue("  Buy milk  ");
+  assert.equal(controller.submit({ widgetScope: "All", libraryScope: "Work" }), true);
+  // Synchronous second submit is ignored; input is immediately ready for the next task.
+  assert.equal(controller.submit({ widgetScope: "All", libraryScope: "Work" }), false);
+  assert.equal(latest.value, "");
+  assert.equal(latest.pendingCount, 1);
+  assert.deepEqual(calls, [{ title: "Buy milk", scope: "Work", dueAt: null }]);
+
+  // User types and submits a second task while the first is still saving.
+  controller.setValue("Call dentist");
+  assert.equal(controller.submit({ widgetScope: "Personal", libraryScope: "Work" }), true);
+  assert.equal(latest.value, "");
+  assert.equal(latest.pendingCount, 2);
+  // FIFO: second write waits until first finishes.
+  assert.equal(calls.length, 1);
+
+  resolvers.shift()({ ok: true });
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.deepEqual(calls, [
+    { title: "Buy milk", scope: "Work", dueAt: null },
+    { title: "Call dentist", scope: "Personal", dueAt: null },
+  ]);
+  assert.equal(latest.pendingCount, 1);
+
+  resolvers.shift()({ ok: true });
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(latest.pendingCount, 0);
+  assert.equal(latest.open, true);
+  assert.equal(latest.error, "");
+});
+
+test("Home Tasks inline entry preserves failed text, supports retry/dismiss, and never writes on close", async () => {
+  const { createHomeTaskEntryController } = await import("../src/home/home-task-entry.mjs");
+  const resolvers = [];
+  const calls = [];
+  let latest = null;
+  const controller = createHomeTaskEntryController({
+    createTask: request => new Promise(resolve => {
+      calls.push(request);
+      resolvers.push(resolve);
+    }),
+    onChange: state => { latest = state; },
+  });
+
+  // Closing an uncommitted draft does not write and returns the trigger.
+  controller.openFrom("empty");
+  controller.setValue("Uncommitted draft");
+  assert.equal(controller.close(), "empty");
+  assert.equal(calls.length, 0);
+  assert.equal(latest.open, false);
+  assert.equal(latest.value, "");
+
+  // Failed save restores text into empty input and reopens if closed mid-flight.
+  controller.openFrom("header");
+  controller.setValue("File expenses");
+  controller.submit({ widgetScope: "Work", libraryScope: "Personal" });
+  controller.close();
+  resolvers.shift()({ ok: false, error: "Network unavailable" });
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(latest.open, true);
+  assert.equal(latest.value, "File expenses");
+  assert.equal(latest.error, "Network unavailable");
+  // Idle-empty close preserves text/error (e.g. when entering Edit Home).
+  controller.closeIfIdleEmpty();
+  assert.equal(latest.open, true);
+
+  // Failed save while user is typing a second task keeps the new draft and records the failed item for retry.
+  controller.submit({ widgetScope: "Work", libraryScope: "Personal" });
+  controller.setValue("Draft next task");
+  resolvers.shift()({ ok: false, error: "Server busy" });
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(latest.value, "Draft next task");
+  assert.equal(latest.failed.length, 1);
+  assert.equal(latest.failed[0].title, "File expenses");
+  assert.equal(latest.failed[0].error, "Server busy");
+
+  controller.retryFailed(latest.failed[0].id);
+  assert.equal(latest.failed.length, 0);
+  assert.equal(latest.pendingCount, 1);
+  assert.equal(calls.at(-1).title, "File expenses");
+  resolvers.shift()({ ok: false, error: "Still offline" });
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(latest.failed.length, 1);
+  controller.dismissFailed(latest.failed[0].id);
+  assert.equal(latest.failed.length, 0);
+  assert.equal(latest.value, "Draft next task");
+});
+
+test("the Home widget is first and full width, and joins a saved layout or preset without moving what was there", () => {
+  const fresh = defaultLayout();
+  assert.deepEqual(fresh.items.map(item => item.id).slice(0, 2), ["briefing", "activity"]);
+  const lead = fresh.items[0];
+  assert.deepEqual([lead.x, lead.y, lead.w, titleOf(lead)], [1, 1, 24, "Home"]);
+  assert.ok(fresh.items.slice(1).every(item => item.y >= lead.y + lead.h || item.hidden));
+
+  const without = layout => ({ ...layout, items: layout.items.filter(item => item.id !== "briefing") });
+  const saved = { ...change(without(fresh), "calendar", { x: 13, y: 9, w: 12, h: 8 }), items: without(fresh).items.map(item => item.id === "tasks" ? { ...item, hidden: true } : item) };
+  const migrated = normalize(saved);
+  assert.equal(migrated.items[0].id, "briefing");
+  assert.deepEqual([migrated.items[0].x, migrated.items[0].y, migrated.items[0].w], [1, 1, 24]);
+  const before = normalize(saved).items.find(item => item.id === "calendar"), original = without(normalize(without(fresh))).items.find(item => item.id === "calendar");
+  assert.ok(before.y >= original.y, "every placed widget makes room below the Home widget");
+  assert.equal(migrated.items.find(item => item.id === "tasks").hidden, true);
+  assert.deepEqual(migrated.items.map(item => item.id).sort(), Object.keys(widgets).sort());
+  assert.deepEqual(normalize(migrated), migrated);
+
+  // Once it is on the layout it stays where the owner put it, hidden or moved.
+  const hidden = normalize({ ...migrated, items: migrated.items.map(item => item.id === "briefing" ? { ...item, hidden: true } : item) });
+  assert.equal(hidden.items[0].hidden, true);
+  assert.equal(shownItems(hidden).some(item => item.id === "briefing"), false);
+  const moved = change(migrated, "briefing", { x: 1, y: 40, w: 12 });
+  assert.deepEqual([moved.items[0].x, moved.items[0].y, moved.items[0].w], [1, 40, 12]);
+  const grid = normalize({ ...without(fresh), grid: 3 });
+  assert.equal(grid.items[0].id, "briefing");
+  assert.equal(span(grid, grid.items[0]), 24);
+  assert.equal(span(grid, grid.items[1]), 8);
+});
+
+test("with no Home message, the Free grid shows the widgets below it higher without touching the saved layout", () => {
+  const fresh = defaultLayout();
+  const lead = fresh.items[0];
+  const before = JSON.stringify(fresh);
+  const rows = reclaimRows(fresh, "briefing");
+  for (const item of shownItems(fresh).filter(other => other.id !== "briefing")) assert.equal(rows[item.id], item.y - lead.h, `${item.id} moves up by the message's height`);
+  assert.equal(JSON.stringify(fresh), before);
+
+  // A widget beside the message does not move, and nothing slides into another widget.
+  const half = normalize({ ...fresh, items: fresh.items.map(item => item.id === "briefing" ? { ...item, w: 12 } : item.id === "calendar" ? { ...item, x: 13, y: 1, w: 12, h: 8 } : item) });
+  const side = reclaimRows(half, "briefing");
+  assert.equal(side.calendar, 1);
+  const all = half.items.filter(item => !item.hidden && item.id !== "briefing").map(item => ({ ...item, y: side[item.id] }));
+  for (const a of all) for (const b of all) if (a !== b) assert.ok(!(a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h), `${a.id} and ${b.id} stay apart`);
+
+  assert.deepEqual(reclaimRows({ ...fresh, grid: 3 }, "briefing"), {});
+  assert.deepEqual(reclaimRows({ ...fresh, items: fresh.items.map(item => item.id === "briefing" ? { ...item, hidden: true } : item) }, "briefing"), {});
 });

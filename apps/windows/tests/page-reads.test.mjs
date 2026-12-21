@@ -1,0 +1,76 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import {PageReads} from "../src/ui/page-reads.ts";
+const valid=Number.isFinite;
+test("a report can paint on return, but still fetches fresh data and never crosses accounts or periods",async()=>{
+  let now=0;
+  const reads=new PageReads("owner",()=>now);
+  const key=reads.key("owner","usage","month");
+  await reads.read(key,async()=>1,valid);
+  const refresh=reads.read(key,async()=>2,valid);
+  assert.equal(reads.peek(key,valid),1);
+  assert.equal(reads.peek(reads.key("owner","usage","week"),valid),undefined);
+  assert.equal(reads.peek(reads.key("other","usage","month"),valid),undefined);
+  assert.equal(reads.peek(key,Array.isArray),undefined);
+  assert.equal(await refresh,2);
+  assert.equal(reads.peek(key,valid),2);
+  now=60001;
+  assert.equal(reads.peek(key,valid),undefined);
+  assert.equal(reads.key("owner","azureBill","{}")!=="",true);
+  const bill=reads.key("owner","azureBill","month");
+  await reads.read(bill,async()=>7,valid);
+  now=60001+4*60000;
+  assert.equal(reads.peek(bill,valid),undefined);
+  assert.equal(reads.peek(bill,valid,5*60000),7);
+  now=60001+6*60000;
+  assert.equal(reads.peek(bill,valid,5*60000),undefined);
+  for(const name of ["settings","deploymentOptions","models","activity","calendarEvent","locationCurrent","note","saveEvent"])
+    assert.equal(reads.key("owner",name,"{}"),"");
+});
+test("concurrent mounts share a read and a forced refresh supersedes a delayed response",async()=>{
+  const reads=new PageReads("owner");
+  const key=reads.key("owner","calendar","week");
+  const deferred=Promise.withResolvers();
+  const first=reads.read(key,()=>deferred.promise,valid);
+  assert.equal(reads.read(key,()=>assert.fail("duplicate"),valid),first);
+  await reads.read(key,async()=>3,valid,true);
+  deferred.resolve(1);
+  await first;
+  assert.equal(reads.peek(key,valid),3);
+  await assert.rejects(reads.read(key,async()=>{throw Error("offline")},valid));
+  assert.equal(reads.peek(key,valid),undefined);
+  await reads.read(key,async()=>null,valid);
+  assert.equal(reads.peek(key,valid),undefined);
+});
+test("the session holds at most 48 report keys",async()=>{
+  const reads=new PageReads("owner");
+  for(let i=0;i<49;i++)await reads.read(reads.key("owner","calendar",String(i)),async()=>i,valid);
+  assert.equal(reads.peek("calendar:0",valid),undefined);
+  assert.equal(reads.peek("calendar:48",valid),48);
+});
+test("after a call ends, Usage is read again and a response from before the end never serves, while the Azure bill stays cached",async()=>{
+  let ended=0;
+  const reads=new PageReads("owner",()=>0,()=>ended);
+  const usage=reads.key("owner","usage","month"),bill=reads.key("owner","azureBill","month");
+  await reads.read(usage,async()=>1,valid);
+  await reads.read(bill,async()=>7,valid);
+  assert.equal(reads.peek(usage,valid),1);
+  ended++;
+  assert.equal(reads.peek(usage,valid),undefined);
+  assert.equal(reads.peek(bill,valid),7);
+
+  const late=Promise.withResolvers();
+  const before=reads.read(usage,()=>late.promise,valid);
+  ended++;
+  const after=reads.read(usage,async()=>3,valid);
+  assert.notEqual(after,before);
+  assert.equal(await after,3);
+  late.resolve(2);
+  assert.equal(await before,2);
+  assert.equal(reads.peek(usage,valid),3);
+  const hold=Promise.withResolvers();
+  const next=reads.read(usage,()=>hold.promise,valid,true);
+  assert.equal(reads.read(usage,()=>assert.fail("duplicate"),valid),next);
+  hold.resolve(4);
+  assert.equal(await next,4);
+});

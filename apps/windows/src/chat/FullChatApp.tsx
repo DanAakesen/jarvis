@@ -1,3 +1,10 @@
+import {PageReadContext} from "../ui/useWorkspaceRead";
+import {PageReads} from "../ui/page-reads";
+import { ResultNavigation } from "./NativeResult";
+import { matchesTask } from "./native-results.mjs";
+import { online } from "../ui/connectivity";
+import type { CalendarEntry } from "./calendar-data";
+import type { Period } from "./usage-report";
 import { Feedback } from "../design/Feedback";
 import type { HealthRoute } from "./health-data";
 import { AccountAccess } from "../ui/AccountAccess";
@@ -5,6 +12,7 @@ import { Activity, type useActivity } from "../ui/Activity";
 import "./desktop-insights.css";
 import { OpenPanelLink } from "../ui/OpenPanelLink";
 import type { PanelTabs } from "./usePanelTabs";
+import type { ChatMode } from "./chat-mode";
 
 import { ChatReading, ChatResultSlot } from "./ChatResultSlot";
 import type { WorkspaceDisplay } from "./useWorkspaceDisplay";
@@ -27,7 +35,18 @@ import { WindowTitleBar } from "./WindowTitleBar";
 import { JarvisOrb } from "../orb/JarvisOrb";
 import { rememberWindow, windowMemory } from "../ui/window-memory";
 import { Button, IconButton } from "../design/Buttons";
+import { DesktopCallBar } from "./VoiceBar";
+import { desktopCallBar } from "../../shared/chat.mjs";
 import type { Library } from "../library/useLibrary";
+import { useControl, useControlPart } from "../control/useWorkspaceControl";
+import { useMailBackground } from "../mail/useMailBackground";
+import { SendBar } from "../mail/SendBar";
+import { onMailAsk } from "../mail/assist";
+
+function DestinationPart({ name, state = null }: { name: "chat" | "search"; state?: unknown }) {
+  useControlPart(useControl(), name, [], state);
+  return null;
+}
 
 const ChatSidePanel=lazy(()=>import("./ChatSidePanel").then(m=>({default:m.ChatSidePanel})));
 
@@ -35,10 +54,16 @@ const DesktopFactory=lazy(()=>import("./DesktopFactory").then(m=>({default:m.Des
 const DesktopHealth=lazy(()=>import("./DesktopHealth").then(m=>({default:m.DesktopHealth})));
 const DesktopSettings=lazy(()=>import("../ui/DesktopSettings").then(m=>({default:m.DesktopSettings})));
 const DesktopUsage=lazy(()=>import("./DesktopUsage").then(m=>({default:m.DesktopUsage})));
+const DesktopMail=lazy(()=>import("../mail/MailView").then(m=>({default:m.MailView})));
 const DesktopProactive=lazy(()=>import("../ui/ProactiveSettings").then(m=>({default:m.DesktopProactive})));
 const DesktopStatus=lazy(()=>import("./DesktopStatus").then(m=>({default:m.DesktopStatus})));
 import type {Detail} from "./SearchPane";
 const RecordPane=lazy(()=>import("./SearchPane").then(m=>({default:m.SearchPane})));
+const RecordFloat=lazy(()=>import("./SearchPane").then(m=>({default:m.RecordOverlay})));
+import { recordPlacement } from "./record-overlay.mjs";
+import { setUsagePeriod as shareUsagePeriod } from "../usage/usage-period";
+import { usageViewForRoute } from "../usage/github-usage";
+import { useUiNavigation } from "./useUiNavigation";
 const DesktopCalendar=lazy(()=>import("./DesktopCalendar").then(m=>({default:m.DesktopCalendar})));
 const AppearanceView=lazy(()=>import("../ui/AppearanceView").then(m=>({default:m.AppearanceView})));
 const HomeView=lazy(()=>import("../home/HomeView").then(m=>({default:m.HomeView})));
@@ -47,6 +72,39 @@ const SearchView=lazy(()=>import("../search/SearchView").then(m=>({default:m.Sea
 // Whether the opening screen has had its turn since the app started, and the choice in Appearance as last seen.
 let opened = false;
 const openingKey = "jarvis.windows.opening-screen.v1";
+const sideChatWidthKey = "jarvis.windows.side-chat.width.v1";
+function readSideChatWidth() {
+  try {
+    const percent = Number(localStorage.getItem(sideChatWidthKey));
+    if (percent >= 28 && percent <= 65) return percent;
+  } catch { /* Local preferences may be unavailable. */ }
+  return 36;
+}
+
+// Keep the chosen fraction, independent of temporary CSS limits on small windows.
+function useSideChatWidth() {
+  const [width, setWidth] = useState(readSideChatWidth);
+  const lastSaved = useRef(width);
+  const latest = useRef(width);
+  useLayoutEffect(() => { latest.current = width; }, [width]);
+  const flush = useCallback(() => {
+    if (latest.current === lastSaved.current) return;
+    try {
+      localStorage.setItem(sideChatWidthKey, String(latest.current));
+      lastSaved.current = latest.current;
+    } catch { /* The choice still lasts for this session. */ }
+  }, []);
+  useEffect(() => {
+    window.addEventListener("pagehide", flush);
+    return () => { window.removeEventListener("pagehide", flush); flush(); };
+  }, [flush]);
+  useEffect(() => {
+    if (width === lastSaved.current) return;
+    const timer = window.setTimeout(flush, 150);
+    return () => window.clearTimeout(timer);
+  }, [width, flush]);
+  return [width, setWidth] as const;
+}
 const openingWanted = () => { try { return localStorage.getItem(openingKey) !== "false"; } catch { return true; } };
 
 export default function FullChatApp({
@@ -55,6 +113,7 @@ export default function FullChatApp({
   library,
   chat,
   desktopPage, openDestination, workspace, panelTabs, attention,
+  chatMode,
   reduced,
   onReturn,
   children,
@@ -68,6 +127,7 @@ export default function FullChatApp({
   workspace: WorkspaceDisplay;
   panelTabs: PanelTabs;
   attention: ReturnType<typeof useActivity>;
+  chatMode: ChatMode;
   reduced: boolean;
   onReturn: () => void;
   children: ReactNode;
@@ -87,6 +147,14 @@ export default function FullChatApp({
   },[]);
 
   const hello=useState(()=>{const hour=new Date().getHours();return hour<5?"Good night":hour<12?"Good morning":hour<18?"Good afternoon":"Good evening";})[0];
+  const [linkedEvent,setLinkedEvent]=useState<CalendarEntry>();
+  const [usagePeriod,setUsagePeriod]=useState<Period>();
+  const [usageView,setUsageView]=useState<"azure"|"github">();
+  const [usageLink,setUsageLink]=useState(0);
+  useEffect(()=>{if(desktopPage!=="usage"){setUsagePeriod(undefined);setUsageView(undefined);}},[desktopPage]);
+  useEffect(()=>{setLinkedEvent(undefined);setUsagePeriod(undefined);setUsageView(undefined);},[appearance.account?.name]);
+  const openUsageRoute=(route:unknown)=>{const next=usageViewForRoute(route);if(!next)return false;setUsagePeriod(undefined);setUsageView(next);setUsageLink(n=>n+1);openDestination("usage");return true;};
+  useUiNavigation({page:desktopPage??section,open:openDestination,usageRoute:openUsageRoute,workspace});
   const [healthRoute,setHealthRoute]=useState<HealthRoute>();
   useEffect(()=>{if(desktopPage!=="health")setHealthRoute(undefined);},[desktopPage]);
   const [maximized, setMaximizedState] = useState(false);
@@ -98,15 +166,25 @@ export default function FullChatApp({
   }, []);
 
   const account=appearance.account?.name??null;
+  useMailBackground(account);
+  const pageReads=useMemo(()=>new PageReads(account),[account]);
   const page=desktopPage??section, history=usePageHistory(account);
   const reading=useMemo(()=>({}),[account]);
   const [topic,describe]=useState(""), [sideChat,setSideChat]=useState(false), [searchDetail,setSearchDetail]=useState(false);
-  const [chatWidth,setChatWidth]=useState(36);
+  const [chatWidth,setChatWidth]=useSideChatWidth();
   const [record,setRecord]=useState<Detail>();
   useEffect(()=>{setRecord(undefined);},[desktopPage,account]);
-  const available=page!=="chat"&&(!window.jarvisWindow||!!account)&&!record&&!searchDetail;
+  // A note opened from Home floats over the page and leaves its layout alone, Chat beside it included; other records open in the pane beside the page.
+  const placement=recordPlacement(desktopPage,record);
+  const available=page!=="chat"&&(!window.jarvisWindow||!!account)&&(!record||placement==="float")&&!searchDetail;
   const beside=available&&sideChat;
+  // A call away from its voice screen keeps one bar under every page, in its own room below the page.
+  const call=desktopCallBar({voice:chat.state.voice,page,beside});
   useLayoutEffect(()=>{setSideChat(false);setSearchDetail(false);},[page,account]);
+  // "Ask Jarvis" on a mail sends the request through the ordinary Chat turn, beside the page when there is room.
+  const ask=useRef<(text:string)=>boolean>(()=>false);
+  ask.current=text=>{chat.dispatch({type:"send",text});if(available)setSideChat(true);else openDestination("chat");return true;};
+  useEffect(()=>onMailAsk(text=>ask.current(text)),[]);
   const host=record?document.querySelector<HTMLElement>(".desktop-columns"):null;
   function inspectNote(id:string,parent?:Detail){
     library.notes.close();void library.notes.open(id);
@@ -117,12 +195,12 @@ export default function FullChatApp({
     setRecord({kind:"Task",task:{id},open:()=>openDestination("tasks")});
   }
   // `scope` is the list the task is made from, when the place it was made shows one; otherwise the Tasks page's own.
-  function createRecord(kind:"notes"|"tasks",date?:string,scope?:"All"|"Work"|"Personal"){
+  function createRecord(kind:"notes"|"tasks",date?:string,scope?:"All"|"Work"|"Personal",title=""){
     if(kind==="notes"){
       library.newNote();
       setRecord({kind:"Note",note:{id:library.notes.selected()!},open:()=>openDestination("notes")});
     }else{
-      library.suggestTask("",date??null,scope&&scope!=="All"?scope:library.scope);
+      library.suggestTask(title,date??null,scope&&scope!=="All"?scope:library.scope);
       setRecord({kind:"Task",task:{id:library.tasks.selected()!},open:()=>openDestination("tasks")});
     }
   }
@@ -131,7 +209,7 @@ export default function FullChatApp({
   links.current={panelTabs,workspace};
   const openLink=useCallback((url:string)=>{
     const {panelTabs,workspace}=links.current;
-    if(!panelTabs.newTab(url))return false;
+    if(!panelTabs.openWeb(url))return false;
     workspace.setPanel(true);return true;
   },[]);
   const home=desktopPage==="home"&&(!window.jarvisWindow||!!account);
@@ -142,7 +220,7 @@ export default function FullChatApp({
   const headingActions=<div className="full-heading-actions">
     {account&&(!library.connected||library.queued>0)&&<small role="status" className="sync-state">{library.connected?"Syncing":"Offline"}{library.queued?" · "+library.queued+" pending":""}</small>}
     {(!window.jarvisWindow||account)&&<Activity key={account} feed={attention} library={library} openTask={inspectTask}/> }
-    {!desktopPage&&section==="chat"&&<IconButton label={workspace.display.panelOpen?"Hide side panel":"Show side panel"} aria-expanded={workspace.display.panelOpen} aria-controls="chat-side-panel" onClick={()=>workspace.setPanel(!workspace.display.panelOpen)}><SidebarSimple size={19} style={{transform:"scaleX(-1)"}}/></IconButton>}
+    {!desktopPage&&section==="chat"&&<IconButton label={chatMode==="interactive"?(workspace.display.panelOpen?"Hide browser":"Show browser"):(workspace.display.panelOpen?"Hide side panel":"Show side panel")} aria-expanded={workspace.display.panelOpen} aria-controls="chat-side-panel" onClick={()=>workspace.setPanel(!workspace.display.panelOpen)}><SidebarSimple size={19} style={{transform:"scaleX(-1)"}}/></IconButton>}
   </div>;
   // The navigation shows icons only, or the names beside them; the choice is remembered.
   const [navWide,setNavWideState]=useState(()=>{try{return localStorage.getItem("jarvis.windows.nav.wide")==="1";}catch{return false;}});
@@ -150,28 +228,35 @@ export default function FullChatApp({
   function pageContent(){
     if(!desktopPage && section==="chat") {
       const {display}=workspace;
-      return <ChatResultSlot.Provider value={display.windows.length?<div className="chat-result-links">{display.windows.map(result=><Button variant="quiet" key={result.id} onClick={()=>workspace.focus(result.id)}>{result.view.title}<ArrowUpRight size={14}/></Button>)}</div>:null}>{children}</ChatResultSlot.Provider>;
+      return <ChatResultSlot.Provider value={display.windows.length?<div className="chat-result-links">{display.windows.map(result=><Button variant="quiet" key={result.id} onClick={()=>workspace.focus(result.id)}>{result.view.title}<ArrowUpRight size={14}/></Button>)}</div>:null}>
+        {chatPage && !beside && <DestinationPart name="chat" state={{ beside: false }} />}
+        {children}
+      </ChatResultSlot.Provider>;
     }
     if(!desktopPage)return children;
     if(window.jarvisWindow&&!account&&desktopPage!=="settings"&&desktopPage!=="appearance"){
       return <AccountAccess controller={appearance}/>;
     }
     switch(desktopPage){
-      case "settings": return <DesktopSettings key={account??"guest"} controller={appearance} openAppearance={()=>openDestination("appearance")}/>;
+      case "settings": return <DesktopSettings key={account??"guest"} controller={appearance}/>;
       case "appearance": return <AppearanceView controller={appearance}/>;
 
       case "factory": return <DesktopFactory key={account??"preview"} account={account} incoming={attention.factory} consume={attention.setFactory}/>;
       case "health": return <DesktopHealth initial={healthRoute} key={account??"preview"} account={account} notes={library.notes.items} open={id=>inspectNote(id)}/>;
-      case "usage": return <DesktopUsage key={account??"preview"} account={account} openTask={location=>{attention.setFactory(location);attention.navigate();}}/>;
+      case "usage": return <DesktopUsage initialPeriod={usagePeriod} initialView={usageView} key={(account??"preview")+(usageView?usageView+usageLink:"")} account={account} openTask={location=>{attention.setFactory(location);attention.navigate();}}/>;
       case "status": return <DesktopStatus account={account}/>;
-      case "proactive": return <DesktopProactive key={account??"preview"} account={account} openSettings={()=>openDestination("settings")}/>;
-      case "calendar": return <DesktopCalendar account={account} library={library} openTask={inspectTask} createTask={date=>createRecord("tasks",date)}/>;
+      case "mail": return <DesktopMail key={account??"preview"} account={account}/>;
+      case "proactive": return <DesktopProactive key={account??"preview"} account={account} openNote={inspectNote} editing={path=>library.notes.edits.has(path)} discuss={()=>openDestination("chat")}/>;
+      case "calendar": return <DesktopCalendar incoming={linkedEvent} consumed={()=>setLinkedEvent(undefined)} account={account} library={library} openTask={inspectTask} createTask={date=>createRecord("tasks",date)}/>;
       case "home": return <HomeView beside={beside} key={account??"preview"} account={account} appearance={appearance} library={library} chat={chat} reduced={reduced}
         records={{inspectNote,inspectTask,createRecord}} navigate={id=>{if(id==="chat")workspace.setPanel(false);openDestination(id);}}
         openHealth={route=>{setHealthRoute(route);openDestination("health");}}
         openFactory={location=>{if(location)attention.setFactory(location);openDestination("factory");}}/>;
       case "knowledge":
-      case "search": return <SearchView onDetail={setSearchDetail} key={account??"preview"} pane={panelTabs} account={account} library={library} reduced={reduced} navigate={openDestination}/>;
+      case "search": return <>
+        <SearchView onDetail={setSearchDetail} key={account??"preview"} pane={panelTabs} account={account} library={library} reduced={reduced} navigate={openDestination}/>
+        <DestinationPart name="search"/>
+      </>;
     }
   }
   return (
@@ -193,9 +278,24 @@ export default function FullChatApp({
       />
       <div className="full-app-body">
         <DesktopNavigation wide={navWide} current={desktopPage??section} onOpen={openDestination}/>
-        <div className="desktop-columns">
-        {/* The page colour and the slow dot grid of the design system, behind every page. It holds no content, so its tokens reach nothing else. */}
+        <div className="desktop-stage" data-call={call}>
+        {/* The page colour and the slow dot grid of the design system, behind every page and the call bar. It holds no content, so its tokens reach nothing else. */}
         <div className="jv jv-window-backdrop" aria-hidden="true"/>
+        <div className="desktop-columns">
+        <ResultNavigation.Provider value={{
+          task:(link,change)=>{
+            if(!online()||library.saving||library.tasks.edits.size||!matchesTask(link,library.tasks.items)){
+              library.refresh();throw Error("Task state changed.");
+            }
+            if(change)library.toggleTask(link.taskId);
+            else library.tasks.open(link.taskId);
+            openDestination("tasks");
+          },
+          event:entry=>{setLinkedEvent(entry);openDestination("calendar");},
+          calendar:()=>{setLinkedEvent(undefined);openDestination("calendar");},
+          usage:period=>{if(period!=="today"&&period!=="all")shareUsagePeriod(period);setUsagePeriod(period);setUsageView(undefined);openDestination("usage");},
+          training:()=>{setHealthRoute({metric:"training",period:"Month"});openDestination("health");}
+        }}>
         <ChatReading.Provider value={reading}>
         <OpenPanelLink.Provider value={!desktopPage && section==="chat" ? openLink : null}>
         <main className="full-chat-main" data-home={home} data-chat={chatPage} data-search={searchPage} data-own={own}>
@@ -206,7 +306,7 @@ export default function FullChatApp({
           </header>}
           <PageView key={JSON.stringify([account,page])} name={page} history={history} describe={describe} reduced={reduced}
             linked={!!(page==="health"&&healthRoute||page==="factory"&&attention.factory)}>
-            <Suspense fallback={null}>{pageContent()}</Suspense>
+            <PageReadContext.Provider value={pageReads}><Suspense fallback={null}>{pageContent()}</Suspense></PageReadContext.Provider>
           </PageView>
         </main>
         {beside&&<PageChat chat={chat} reduced={reduced} account={account} backgroundMotion={appearance.profile?.effective["background-motion"]!==false}
@@ -214,20 +314,27 @@ export default function FullChatApp({
           close={()=>setSideChat(false)} expand={()=>openDestination("chat")} onNote={openGraphNote}
           openReminder={id=>attention.setTarget("reminder:"+id)} openResult={workspace.openView}
           onLink={url=>{if(!openLink(url))return false;openDestination("chat");return true;}}/>}
-        {record&&host&&desktopPage&&["calendar","home","health"].includes(desktopPage)&&<Suspense fallback={null}>
-          <RecordPane pane={panelTabs} host={host} reduced={reduced} library={library} detail={record}
-            origin={navigationLabel(desktopPage)} close={()=>setRecord(undefined)}
-            back={()=>setRecord(record.kind==="Note"?record.parent:undefined)}
-            source={id=>inspectNote(id,record.kind==="Task"?record:undefined)}>{null}</RecordPane>
+        {record&&host&&desktopPage&&placement&&<Suspense fallback={null}>
+          {placement==="float"&&record.kind==="Note"
+            ?<RecordFloat host={host} reduced={reduced} library={library} detail={record} origin={navigationLabel(desktopPage)??"Home"}
+              close={()=>setRecord(undefined)} back={()=>setRecord(undefined)} source={id=>inspectNote(id)}/>
+            :<RecordPane pane={panelTabs} host={host} reduced={reduced} library={library} detail={record}
+              origin={navigationLabel(desktopPage)} close={()=>setRecord(undefined)}
+              back={()=>setRecord(record.kind==="Note"?record.parent:undefined)}
+              source={id=>inspectNote(id,record.kind==="Task"?record:undefined)}>{null}</RecordPane>}
         </Suspense>}
-        {!desktopPage&&section==="chat"&&<Suspense fallback={null}><AnimatePresence>
+        {!desktopPage&&section==="chat"&&chatMode==="manual"&&<Suspense fallback={null}><AnimatePresence>
           {workspace.display.panelOpen&&<ChatSidePanel key="browser" tabs={panelTabs} workspace={workspace} account={account} onNote={openGraphNote} reduced={reduced}/>}
         </AnimatePresence></Suspense>}
         </OpenPanelLink.Provider>
         </ChatReading.Provider>
+        </ResultNavigation.Provider>
+        </div>
+        {call&&<DesktopCallBar chat={chat} onOpen={()=>openDestination("chat")}/>}
         </div>
       </div>
-      <Feedback key={account} library={library}/>
+      <Feedback feed={attention} alerts={attention.alerts} key={account} library={library}/>
+      <SendBar key={account} account={account} openMail={()=>openDestination("mail")}/>
       {beat<3&&<div className={"jv jv-opening"+(beat===2?" is-leaving":"")} aria-hidden="true">
         <span className="jv-opening__orb"><JarvisOrb reduced={false} activity={beat===0?"connecting":beat===1?"thinking":"idle"}/></span>
         <b>{[..."Jarvis"].map((letter,i)=><i key={i} style={{animationDelay:.55+i*.07+"s"}}>{letter}</i>)}</b>

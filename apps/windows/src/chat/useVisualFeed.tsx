@@ -3,16 +3,18 @@ import { createPortal } from "react-dom";
 import { Camera, Monitor, X } from "@phosphor-icons/react";
 import { Button, IconButton, SelectField } from "../design/Buttons";
 import { devicePreferences } from "../ui/device-preferences";
+import { publishFeed } from "./live-video";
 
 type Choice = {id:string;name:string};
 type Feed = {source:"screen"|"camera";stream:MediaStream;label:string};
 const release=(stream?:MediaStream)=>stream?.getTracks().forEach(t=>t.stop());
 
-export function useVisualFeed(voice=false) {
+export function useVisualFeed(voice=false,shared:"running"|"stopped"|"revoked"|null=null) {
   const api=window.jarvisWindow;
   const video=useRef<HTMLVideoElement>(null);
   const live=useRef<Feed|null>(null);
   const epoch=useRef(0);
+  const owner=useRef({});
   const [feed,setFeed]=useState<Feed|null>(null);
   const [choices,setChoices]=useState<Choice[]>();
   const [selection,setSelection]=useState("");
@@ -23,6 +25,7 @@ export function useVisualFeed(voice=false) {
     epoch.current++;
     release(live.current?.stream);
     live.current=null;
+    publishFeed(owner.current,null);
     setFeed(null);setChoices(undefined);setSelection("");setStarting(false);setError("");
   }
   useEffect(()=>{
@@ -34,6 +37,8 @@ export function useVisualFeed(voice=false) {
       document.removeEventListener("visibilitychange",hide);
       epoch.current++;
       release(live.current?.stream);
+      live.current=null;
+      publishFeed(owner.current,null);
     };
   },[api]);
   useEffect(()=>{
@@ -67,8 +72,11 @@ export function useVisualFeed(voice=false) {
         :await navigator.mediaDevices.getUserMedia({video:{...(camera?{deviceId:{exact:camera}}:{}),width:{ideal:1280}},audio:false});
       if(epoch.current!==request){release(stream);return;}
       stream.getVideoTracks()[0].onended=()=>{if(epoch.current===request)stop();};
-      live.current={source,stream,label:choice?.name??"Camera"};
-      setFeed(live.current);
+      const picked:Feed={source,stream,label:choice?.name??"Camera"};
+      live.current=picked;
+      // The optional Live call reads this feed only through the registry, and ends the capture only through `stop` (a stale call never stops a newer feed).
+      publishFeed(owner.current,{...picked,stop:()=>{if(live.current===picked)stop();}});
+      setFeed(picked);
     }catch{
       if(epoch.current===request)setError("Sharing could not start. Check Windows permissions and select the source again.");
     }finally{if(epoch.current===request)setStarting(false);}
@@ -100,7 +108,7 @@ export function useVisualFeed(voice=false) {
     </div>}
     {feed&&<div className="visual-feed">
       <video ref={video} autoPlay muted playsInline aria-label="Sharing preview"/>
-      <div><strong>{feed.label}</strong><small>{voice?"One frame per spoken request":"One frame with each sent message"}</small></div>
+      <div><strong>{feed.label}</strong><small>{shared==="running"?"Shared live with Jarvis":voice?"One frame per spoken request":"One frame with each sent message"}</small></div>
       {close}
     </div>}
     {error&&<div className="visual-feed" role="alert">{error}<IconButton label="Dismiss" onClick={()=>setError("")}><X/></IconButton></div>}
@@ -112,12 +120,17 @@ export function useVisualFeed(voice=false) {
   return {actions,controls,stop,sample,setError,starting,source:feed?.source};
 }
 
-export function VoiceSharing({slot}:{slot:HTMLElement|null}) {
-  const feed=useVisualFeed(true);
+/**
+ * The share buttons and the preview of a voice call. On a Live call (`live` is the continuous video's state, or "off" when the call declared none) the per-request frames of the Realtime call do not
+ * exist, so that bridge stays off, and the buttons show only after Dan stopped the video: choosing the same source again resumes it. A call that declared no video, or whose video Jarvis ended, takes
+ * none until a new Live call, so there is nothing to press (shared/live-voice.mjs).
+ */
+export function VoiceSharing({slot,preview,live=null}:{slot:HTMLElement|null;preview?:HTMLElement|null;live?:"running"|"stopped"|"revoked"|"off"|null}) {
+  const feed=useVisualFeed(true,live==="off"?null:live);
   const api=window.jarvisWindow;
   const ref=useRef(feed);ref.current=feed;
   useEffect(()=>{
-    if(!api||!feed.source)return;
+    if(!api||!feed.source||live)return;
     const off=api.onVoiceEvent(e=>{
       if(e.type==="jarvis.voice.visual.error")ref.current.setError("Jarvis could not see this frame.");
       if(e.type==="jarvis.voice.visual.request"&&e.source===ref.current.source){
@@ -128,9 +141,10 @@ export function VoiceSharing({slot}:{slot:HTMLElement|null}) {
     });
     api.voiceFrame({type:"jarvis.voice.visual.source",source:feed.source});
     return ()=>{off();api.voiceFrame({type:"jarvis.voice.visual.source",source:null});};
-  },[feed.source,api]);
+  },[feed.source,api,live]);
+  const buttons=live===null||live==="stopped";
   // The two share buttons sit with the other voice controls; the picker and the preview stay at the top of the stage.
-  return <>{slot&&createPortal(feed.actions.map(({Icon,label,run})=>
+  return <>{slot&&buttons&&createPortal(feed.actions.map(({Icon,label,run})=>
     <IconButton key={label} label={label} aria-pressed={feed.source===(label==="Live camera"?"camera":"screen")} disabled={feed.starting||!!feed.source} onClick={()=>void run()}><Icon size={19}/></IconButton>),slot)}
-    <div className="voice-visual">{feed.controls}</div></>;
+    {preview?createPortal(feed.controls,preview):<div className="voice-visual">{feed.controls}</div>}</>;
 }

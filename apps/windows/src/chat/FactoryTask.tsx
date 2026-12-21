@@ -9,23 +9,27 @@ import { sampleControl, sampleCreate, sampleDetail, samplePolicy, titleCase } fr
 import type { Job, JobDetail, Project } from "./factory-data";
 import { advice, type Delivery } from "../factory/delivery";
 
-type Models = { deployments: { name: string; reasoningEfforts: string[] }[] };
-const sampleModels = (): Models => ({ deployments: [] });
-const validModels = (v: Models) => Array.isArray(v?.deployments) && v.deployments.every(d => typeof d.name === "string" && Array.isArray(d.reasoningEfforts));
+import {taskChoices,taskOverrides,type SettingsReport} from "../ui/settings-fields";
+const sampleModels = (): SettingsReport => ({settings:{},options:{roles:{}},credentials:[]});
+const validModels = (v: SettingsReport) => !!v?.settings && !!v.options?.roles;
 const errorText = (e: unknown) => e instanceof Error ? e.message : "The request could not be verified.";
 
 export function FactoryCreate({ project, account, onCreated, onPolicySaved }: { project: Project; account: string | null; onCreated: (id: string) => void; onPolicySaved: () => void }) {
   const [title, setTitle] = useState(""), [request, setRequest] = useState(""), [agent, setAgent] = useState(project.default_agent);
   const [model, setModel] = useState(""), [reason, setReason] = useState(""), [error, setError] = useState(""), [busy, setBusy] = useState(false);
   const last = useRef({ key: "", id: "" }), pending = useRef(false);
-  const models = useWorkspaceRead(account, "models", {}, sampleModels, validModels);
-  const deployments = models.data?.deployments ?? [];
-  const efforts = [...new Set(deployments.filter(d => !model || d.name === model).flatMap(d => d.reasoningEfforts))];
+  const catalog = useWorkspaceRead(account, "settings", {fresh:true}, sampleModels, validModels);
+  const report = catalog.error ? undefined : catalog.data;
+  const {models,efforts}=taskChoices(report,agent,model);
+  const outdated=!!(model&&!models.includes(model)||reason&&!efforts.includes(reason));
+  useEffect(()=>window.jarvisWindow?.onWorkspaceEvent(e=>{
+    if(e.type==="settings_changed")catalog.refresh();
+  }),[account]);
   async function submit() {
-    if (pending.current || !title.trim() || !request.trim()) return;
+    if (pending.current || !title.trim() || !request.trim() || (catalog.loading && (model || reason))) return;
     pending.current = true; setBusy(true); setError("");
     try {
-      const fields = { projectId: project.id, title: title.trim(), request: request.trim(), agent, ...(model.trim() ? { modelOverride: model.trim() } : {}), ...(reason.trim() ? { reasoningOverride: reason.trim() } : {}) };
+      const fields = { projectId: project.id, title: title.trim(), request: request.trim(), agent, ...taskOverrides(report,agent,model,reason) };
       const key = JSON.stringify(fields);
       if (last.current.key !== key) last.current = { key, id: crypto.randomUUID() };
       const body = { ...fields, submissionId: last.current.id };
@@ -48,17 +52,25 @@ export function FactoryCreate({ project, account, onCreated, onPolicySaved }: { 
     <fieldset className="jv-panel__body jv-scroll" disabled={busy}>
       <label className="jv-label">Title<span className="jv-field"><input autoFocus value={title} required maxLength={200} onChange={e => setTitle(e.target.value)} /></span></label>
       <label className="jv-label">Request<textarea className="jv-fac-area" rows={6} value={request} required maxLength={50000} onChange={e => setRequest(e.target.value)} /></label>
-      <label className="jv-label">Agent<select className="jv-select" value={agent} onChange={e => setAgent(e.target.value)}><option value="codex">Codex</option><option value="copilot">Copilot</option></select></label>
+      <label className="jv-label">Agent<select className="jv-select" value={agent} onChange={e => {setAgent(e.target.value);setModel("");setReason("");}}><option value="codex">Codex</option><option value="copilot">Copilot</option></select></label>
       <details className="jv-more"><summary>Model and project settings</summary><div className="jv-fac-fields">
-        {deployments.length ? <><label className="jv-label">Model<select className="jv-select" value={model} onChange={e => { setModel(e.target.value); setReason(""); }}><option value="">Project default</option>{deployments.map(d => <option key={d.name}>{d.name}</option>)}</select></label>
-          <label className="jv-label">Reasoning<select className="jv-select" value={reason} onChange={e => setReason(e.target.value)}><option value="">Project default</option>{efforts.map(v => <option key={v}>{v}</option>)}</select></label></> : <>
-          <label className="jv-label">Model override<span className="jv-field"><input maxLength={100} value={model} onChange={e => setModel(e.target.value)} /></span></label>
-          <label className="jv-label">Reasoning override<span className="jv-field"><input maxLength={32} value={reason} onChange={e => setReason(e.target.value)} /></span></label></>}
+        <label className="jv-label">Model<select className="jv-select" value={model} disabled={!models.length&&!model} onChange={e=>{setModel(e.target.value);setReason("");}}>
+          <option value="">Project default</option>
+          {model&&!models.includes(model)&&<option disabled value={model}>{model} (unavailable)</option>}
+          {models.map(id=><option key={id} value={id}>{id}</option>)}
+        </select></label>
+        <label className="jv-label">Reasoning<select className="jv-select" value={reason} disabled={!efforts.length&&!reason} onChange={e=>setReason(e.target.value)}>
+          <option value="">Project default</option>
+          {reason&&!efforts.includes(reason)&&<option disabled value={reason}>{reason} (unavailable)</option>}
+          {efforts.map(v=><option key={v}>{v}</option>)}
+        </select></label>
+        {catalog.error&&<p role="alert">{catalog.error} <button type="button" className="jv-btn jv-btn--sm" onClick={catalog.refresh}>Retry</button></p>}
+        {outdated&&<p role="alert">Review the unavailable model or reasoning choice.</p>}
         <label className="jv-label">Project completion policy<select className="jv-select" value={project.policy} onChange={e => void savePolicy(e.target.value)}><option value="deliver_pr">Deliver pull request</option><option value="complete_without_deployment">Complete without deployment</option></select></label>
       </div></details>
       {error && <p className="jv-fac-note is-bad" role="alert">{error}</p>}
     </fieldset>
-    <footer className="jv-panel__foot"><span className="jv-grow" /><button type="submit" className={"jv-btn jv-btn--sm jv-btn--primary" + (busy ? " is-busy" : "")} disabled={busy || !title.trim() || !request.trim()}>Create task</button></footer>
+    <footer className="jv-panel__foot"><span className="jv-grow" /><button type="submit" className={"jv-btn jv-btn--sm jv-btn--primary" + (busy ? " is-busy" : "")} disabled={busy || outdated || (catalog.loading&&!!(model||reason)) || !title.trim() || !request.trim()}>Create task</button></footer>
   </form>;
 }
 

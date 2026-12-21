@@ -903,12 +903,48 @@ export interface VoiceSettingsPatchV2 extends VoiceSettingsPatch {
   readonly englishStyle?: VoiceEnglishStyle | null;
 }
 
+/** `realtime` is GPT-Realtime 2.1 on `/voice`; `live` is GPT-Live 1.2 on `/voice/live`. */
+export type VoiceModel = 'realtime' | 'live';
+
+export interface VoiceModelOption {
+  readonly id: VoiceModel;
+  readonly available: boolean;
+}
+
+/** `?scope=windows|iphone&version=3`: `englishStyle` and `options.englishStyle` appear for `windows` only. */
+export interface VoiceSettingsResponseV3 extends VoiceSettingsResponse {
+  readonly scope: 'windows' | 'iphone';
+  readonly voiceModel: VoiceModel;
+  readonly englishStyle?: VoiceEnglishStyle;
+  readonly options: VoiceSettingsOptions & {
+    readonly voiceModels: readonly VoiceModelOption[];
+    readonly englishStyle?: readonly VoiceEnglishStyle[];
+  };
+}
+
+export interface VoiceSettingsPatchV3 extends VoiceSettingsPatchV2 {
+  readonly voiceModel?: VoiceModel | null;
+}
+
+/** `422` body of a v3 `PATCH` that asks for a model the backend reports unavailable; nothing is saved. */
+export interface VoiceModelUnavailableResponse {
+  readonly error: 'voice_model_unavailable';
+  readonly model: VoiceModel;
+  readonly message: string;
+  readonly current: VoiceSettingsResponseV3;
+}
+
 export const voiceSettingsScopes: readonly VoiceSettingsScope[];
 export const voiceEnglishStyleOptions: readonly VoiceEnglishStyle[];
 export const voiceDefaultWindowsEnglishStyle: VoiceEnglishStyle;
+export const voiceModelOptions: readonly VoiceModel[];
+export const voiceDefaultModel: VoiceModel;
 export function isVoiceEnglishStyle(value: unknown): value is VoiceEnglishStyle;
+export function isVoiceModel(value: unknown): value is VoiceModel;
 export function isVoiceSettingsPatchV2(value: unknown): value is VoiceSettingsPatchV2;
 export function isVoiceSettingsResponseV2(value: unknown): value is VoiceSettingsResponseV2;
+export function isVoiceSettingsPatchV3(value: unknown): value is VoiceSettingsPatchV3;
+export function isVoiceSettingsResponseV3(value: unknown): value is VoiceSettingsResponseV3;
 export const voiceSupportedVoices: readonly VoiceSupportedVoice[];
 export const voiceTurnDetectionEagernessOptions: readonly VoiceTurnDetectionEagerness[];
 export const voiceNoiseReductionOptions: readonly VoiceNoiseReduction[];

@@ -5,6 +5,8 @@ import { useWorkspaceRead } from "../ui/useWorkspaceRead";
 import { Empty, Failed, Fresh, Loading, clock } from "../design/Widget";
 import { refreshDim, refreshLine } from "../design/Loading";
 import "../design/status.css";
+import { useControl, useControlPart } from "../control/useWorkspaceControl";
+import { statusItems } from "../control/workspace-control.mjs";
 
 type Tone = "down" | "degraded" | "unknown" | "ok";
 type Check = { id: string; status: Tone; checkedAt: string; details?: Record<string, unknown>; reason?: string; providerCause?: string };
@@ -121,6 +123,8 @@ export function DesktopStatus({ account }: { account: string | null }) {
     .map(([title, ids]) => [title, ids.flatMap(id => shown.filter(row => row.id === id))] as const).filter(([, list]) => list.length);
   const open = shown.find(row => row.id === picked) ?? attention[0] ?? shown[0];
   usePageTopic(open ? open.title + " · " + labels[open.tone] : "");
+  // Voice and Chat can switch the list through the page's own toggle; done once the page draws that choice.
+  useControlPart(useControl(), "status", statusItems(issues, setIssues), { issues });
   return <div className="jv jv-page jv-status-page">
     <header className={"jv-pagehead" + (read.loading && report ? refreshLine : "")}><h1>Service status</h1>
       {report && <Fresh state={read.error ? "failed" : attention.length ? "partial" : undefined}>{read.error ? "Couldn't refresh · showing " + clock(report.checkedAt) : "Checked " + clock(report.checkedAt) + " · " + (rows.length - attention.length) + " of " + rows.length + " healthy"}</Fresh>}
