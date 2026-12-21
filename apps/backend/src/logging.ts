@@ -1495,6 +1495,8 @@ function safeFields(input: Record<string, unknown>, historical = false): Record<
     // What became of Dan's correction of a running lookup, by kind only: never ids, words or causes.
     if (['admitted', 'duplicate', 'refused'].includes(String(input.admission))) fields.admission = input.admission;
     if (['delivered', 'too_late', 'unknown', 'refused'].includes(String(input.outcome))) fields.outcome = input.outcome;
+    // The follow-up round that carried a delivered correction: a count, never words.
+    if (Number.isSafeInteger(input.round) && Number(input.round) >= 0) fields.round = input.round;
     if ([
       'turn_ended', 'cancelled', 'replaced', 'session_ended', 'timeout', 'failed', 'unconfirmed',
       'empty', 'no_running_turn', 'ambiguous_root', 'session_mismatch', 'origin_mismatch', 'unsupported', 'conflict',

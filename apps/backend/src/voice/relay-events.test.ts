@@ -6684,6 +6684,51 @@ describe('Windows Voice typed input in the live Realtime conversation', () => {
         await until(() => ledger.state.answers === 1, 'answer stored');
         expect(roles(ledger)).toEqual(['dan:What is the weather in Oslo?', 'dan:I meant Bergen', 'jarvis:It rains in Oslo.']);
         expect(JSON.stringify(logs)).not.toContain('Bergen');
+        expect(ledger.state.marks).toBe(0); // a correction's outcome is never proof that its press was not dispatched
+      });
+
+      it('offers nothing when the lookup settled or the call ended while the words were being stored, and keeps the words without marking anything', async () => {
+        const ledger = pressLedger();
+        const logs: string[] = [];
+        const lookup = holdLookup();
+        const relay = await startRelay(ledger.connect('9207'), lookup.agent(), logs, { headers: windowsHeaders, typedCorrections: true });
+        await startLookup(relay, lookup.runs);
+
+        // The lookup is advertised and running when the frame is accepted; it ends before storage finishes.
+        let release!: () => void;
+        ledger.state.gate = new Promise<void>(resolve => { release = resolve; });
+        sendJoined(relay, inputTextId(), 'I meant Bergen', '1');
+        await until(() => ledger.state.attempts === 2, 'correction save started');
+        lookup.release();
+        await until(() => outputOf(relay, 'oslo') !== undefined, 'lookup result handed over');
+        release();
+        delete ledger.state.gate;
+        await until(() => receipts(relay).length === 2, 'correction receipt');
+        expect(receipts(relay)[1]).toMatchObject({ status: 'accepted', messageId: '2' });
+        expect(outcomes(logs)).toEqual([{ admission: 'refused', outcome: 'refused', reason: 'no_running_turn' }]);
+        expect(roles(ledger)).toEqual(['dan:What is the weather in Oslo?', 'dan:I meant Bergen']);
+        expect(lookup.runs.count).toBe(1);
+
+        // A call that ends while a correction is stored keeps the words and offers nothing; it is not recorded as never dispatched.
+        const endedLedger = pressLedger();
+        const endedLogs: string[] = [];
+        const endedLookup = holdLookup();
+        const ended = await startRelay(endedLedger.connect('9208'), endedLookup.agent(), endedLogs, { headers: windowsHeaders, typedCorrections: true });
+        await startLookup(ended, endedLookup.runs);
+        let releaseEnded!: () => void;
+        endedLedger.state.gate = new Promise<void>(resolve => { releaseEnded = resolve; });
+        sendJoined(ended, inputTextId(), 'I meant Bergen', '1');
+        await until(() => endedLedger.state.attempts === 2, 'correction save started');
+        ended.browser.close();
+        await settle(liveSockets);
+        releaseEnded();
+        delete endedLedger.state.gate;
+        endedLookup.release();
+        await until(() => endedLedger.messages.length === 2, 'correction committed');
+        await settle(liveSockets);
+        expect(roles(endedLedger)).toEqual(['dan:What is the weather in Oslo?', 'dan:I meant Bergen']);
+        expect(outcomes(endedLogs)).toEqual([]);
+        expect(endedLedger.state.marks).toBe(0);
       });
 
       it('keeps the words and says so when the provider cannot take a correction, the lookup is not running or the Mail selection changed', async () => {
@@ -6715,6 +6760,7 @@ describe('Windows Voice typed input in the live Realtime conversation', () => {
         expect(roles(noLookup)).toEqual(['dan:Tell me about Oslo', 'dan:Actually Bergen']);
         expect(typedItems(quiet)).toHaveLength(1);
         expect(responseCreates(quiet)).toHaveLength(1);
+        expect(ledger.state.marks + noLookup.state.marks).toBe(0);
       });
 
       it('offers it only against the Mail selection the lookup started with and never copies one over the other', async () => {

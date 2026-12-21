@@ -2317,6 +2317,12 @@ function registerVoiceRoute(
       const originAtPress = windowsOrigin;
       const originInputAtPress = windowsOriginInput;
       const mailAtPress = mail;
+      // A correction is bound here, at acceptance, to the one advertised lookup its root started and to the origin this connection resolves
+      // now; storage may take a while, and `correctStoredPress` offers the words only if all of it still holds.
+      const correction = joins === undefined ? undefined : {
+        binding: corrections.bind(joins, (callId, responseId) => announcedTargets.has(targetKey(callId, responseId))),
+        windowsOriginAtPress: resolveDispatchWindowsOrigin(originAtPress),
+      };
       const groupId = `input_${randomUUID().replaceAll('-', '')}`;
       const pressContext = voicePressContext({
         ...(originInputAtPress ? { windowsOrigin: originInputAtPress } : {}),
@@ -2438,19 +2444,29 @@ function registerVoiceRoute(
        * more: whether the lookup took them is decided later by the consumer and is never waited on here, so the sound of an answer
        * and Stop are untouched by it. The words stay in History whatever that outcome is.
        */
-      const correctStoredPress = (message: ConversationMessage, rootMessageId: string): void => {
+      const correctStoredPress = (
+        message: ConversationMessage,
+        bound: NonNullable<typeof correction>,
+      ): void => {
         unsettledPresses.delete(clientMessageId);
         if (reconciling) cutForPress();
         try {
-          const attempt = corrections.correct({
-            messageId: message.id,
-            rootMessageId,
-            sessionId: message.sessionId,
-            text,
-            windowsOrigin: resolveDispatchWindowsOrigin(originAtPress),
-            carPlay,
-            mail: mailAtPress,
-          });
+          // Only this first stored attempt reaches here, and `correct` itself takes each message once. A refusal here is the relay's own
+          // (what the press was bound to has changed, or nothing was advertised); it is never a reason to say the press was not dispatched.
+          const attempt = 'refused' in bound.binding
+            ? { refused: bound.binding.refused }
+            : corrections.correct({
+              messageId: message.id,
+              slot: bound.binding.slot,
+              advertised: (callId, responseId) => announcedTargets.has(targetKey(callId, responseId)),
+              sessionId: pressSessionId,
+              currentSessionId: sessionId,
+              text,
+              windowsOriginAtPress: bound.windowsOriginAtPress,
+              windowsOrigin: resolveDispatchWindowsOrigin(originAtPress),
+              carPlay,
+              mail: mailAtPress,
+            });
           if ('refused' in attempt) {
             log.info({ admission: 'refused', outcome: 'refused', reason: attempt.refused, language }, 'voice.typed_correction');
           } else {
@@ -2458,7 +2474,10 @@ function registerVoiceRoute(
             log.info({ admission: ticket.admission, language }, 'voice.typed_correction');
             void ticket.outcome.then(
               (outcome) => log.info({
-                outcome: outcome.status, ...('reason' in outcome ? { reason: outcome.reason } : {}), language,
+                outcome: outcome.status,
+                ...('reason' in outcome ? { reason: outcome.reason } : {}),
+                ...('round' in outcome ? { round: outcome.round } : {}),
+                language,
               }, 'voice.typed_correction'),
               () => log.warn({ outcome: 'unknown', language }, 'voice.typed_correction'),
             );
@@ -2483,7 +2502,7 @@ function registerVoiceRoute(
         if (controller.signal.aborted || !termination.isActive) {
           return saved.status === 'stored' && joins === undefined ? recordNeverDispatched(saved.message) : undefined;
         }
-        if (saved.status === 'stored') return joins === undefined ? dispatchStoredPress(saved.message) : correctStoredPress(saved.message, joins);
+        if (saved.status === 'stored') return correction === undefined ? dispatchStoredPress(saved.message) : correctStoredPress(saved.message, correction);
         if (saved.status === 'saved') {
           // The press is already stored (a lost ack, or a retry on another connection of this conversation). Storage is the only
           // thing that is known: the stored ids are echoed, and nothing is sent upstream, because whether the model heard or
@@ -2568,6 +2587,9 @@ function registerVoiceRoute(
     // device knows it has no id to name.
     const workStopAllowed = (voiceScope === 'windows' || voiceScope === 'iphone') && !optedIn;
     let announcedWork = '[]';
+    // The lookups the device was last told about: only one of these is a target a typed correction may name.
+    let announcedTargets = new Set<string>();
+    const targetKey = (callId: string, responseId: string): string => `${callId}\0${responseId}`;
     const publishWork = (): void => {
       if (!workStopAllowed || !providerReady || controller.signal.aborted || !termination.isActive) return;
       const work = [...activeToolBatches].flatMap(batch => batch.slots
@@ -2576,6 +2598,7 @@ function registerVoiceRoute(
       const signature = JSON.stringify(work);
       if (signature === announcedWork) return;
       announcedWork = signature;
+      announcedTargets = new Set(work.map(entry => targetKey(entry.callId, entry.responseId)));
       sendClient({ type: 'jarvis.voice.work.active', work });
     };
 
@@ -2846,8 +2869,16 @@ function registerVoiceRoute(
 
         // The identity this slot was issued under. A Realtime call carries its call id and response id and no outer delegation id.
         const issuedIdentity = voiceToolIdentity({ callId: call.callId, responseId: call.responseId ?? batch.responseId });
-        // The Mail selection a lookup starts with is kept while it runs: a typed correction to it is checked against that selection.
-        const untrackCorrections = call.name === VOICE_TOOL_ASK_JARVIS ? corrections.track(message.id, ownerGroup.mail) : undefined;
+        // The lookup is held while it runs, with the Mail selection it started with: a typed correction is checked against it.
+        const untrackCorrections = call.name === VOICE_TOOL_ASK_JARVIS
+          ? corrections.track({
+            rootMessageId: message.id,
+            callId: call.callId,
+            responseId: batch.responseId,
+            sessionId: message.sessionId,
+            mail: ownerGroup.mail,
+          })
+          : undefined;
         const settlement = await toolExecutor.execute({
           request: {
             tool: call.name,
