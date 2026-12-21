@@ -123,12 +123,16 @@ export interface PiVoiceTurnResult {
 }
 
 export interface PiVoiceTurns {
-  /** Starts a fire-and-forget turn that speaks via `options.speak`. A turn still in flight is cancelled first. */
+  /** Starts a fire-and-forget turn that speaks via `options.speak`. Every turn still in flight is cancelled first. */
   start(turn: PiVoiceTurn): void;
-  /** Runs a turn and returns its verified reply so the Realtime tool handler can send `function_call_output`. */
+  /**
+   * Runs a turn and returns its verified reply so the Realtime tool handler can send `function_call_output`. Turns started this way
+   * do not cancel one another: the shared conversation runs them one after the other, and each ends only through `cancel`, its
+   * deadline or the session.
+   */
   run(turn: PiVoiceTurn): Promise<PiVoiceTurnResult>;
-  /** Stops the turn in flight and says nothing more. */
-  cancel(): void;
+  /** Stops the turn started for that delegation and says nothing more, or every turn in flight when none is named. */
+  cancel(delegationId?: string): void;
   /** Primes the shared conversation when the voice session opens, so the first turn does not pay the cold start alone. */
   warm(): void;
 }
@@ -141,7 +145,7 @@ export interface PiVoiceTurns {
 export function createPiVoiceTurns(options: PiVoiceTurnsOptions): PiVoiceTurns {
   const now = options.now ?? (() => performance.now());
   const deadlineMs = options.deadlineMs ?? PI_VOICE_TURN_DEADLINE_MS;
-  let current: AbortController | undefined;
+  const inFlight = new Map<AbortController, { delegationId: string | undefined; speaks: boolean }>();
   let running = 0;
 
   async function execute(
@@ -298,9 +302,10 @@ export function createPiVoiceTurns(options: PiVoiceTurnsOptions): PiVoiceTurns {
   }
 
   function launch(turn: PiVoiceTurn, speakResult: boolean): Promise<PiVoiceTurnResult> {
-    current?.abort(superseded);
+    // A spoken turn replaces the spoken turn before it; a Realtime tool turn is independent work that only an explicit stop ends.
+    if (speakResult) for (const [other, entry] of inFlight) if (entry.speaks) other.abort(superseded);
     const controller = new AbortController();
-    current = controller;
+    inFlight.set(controller, { delegationId: turn.delegationId, speaks: speakResult });
     running += 1;
     options.busy(true);
     if (turn.windowsActionsBlocked) {
@@ -321,7 +326,7 @@ export function createPiVoiceTurns(options: PiVoiceTurnsOptions): PiVoiceTurns {
       if (turn.windowsActionsBlocked || turn.windowsOrigin || turn.windowsScopeUnbound) releaseWindowsTurn(turn.messageId);
       if (turn.phoneOrigin) releasePhoneTurn(turn.messageId);
       running -= 1;
-      if (current === controller) current = undefined;
+      inFlight.delete(controller);
       if (running === 0) options.busy(false);
     });
   }
@@ -333,7 +338,11 @@ export function createPiVoiceTurns(options: PiVoiceTurnsOptions): PiVoiceTurns {
     run(turn) {
       return launch(turn, false);
     },
-    cancel() { current?.abort(); },
+    cancel(delegationId) {
+      for (const [controller, entry] of [...inFlight]) {
+        if (delegationId === undefined || entry.delegationId === delegationId) controller.abort();
+      }
+    },
     warm() {
       const warm = options.agent.warm;
       if (!warm) return;

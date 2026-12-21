@@ -526,14 +526,10 @@ describe.concurrent('Chat and Voice behave the same for the same owner request',
       expectParity(rows);
     }, 90_000);
 
-    it.each(NOTE_LAGS_MS)('S12b chat steering adds to the turn while a new voice delegation interrupts speech (first note %i ms late)', async (lag) => {
+    it.each(NOTE_LAGS_MS)('S12b chat steering adds to the turn while a new voice delegation runs after the first, which speaking over Jarvis does not stop (first note %i ms late)', async (lag) => {
       const finalOnly = (why: string) => rule(why, ((chat: unknown[], voice: unknown[]) => voice.length === chat.length + 1 && isDeepStrictEqual(chat.at(-1), voice.at(-1))) as never);
-      const completedThenInterrupted = rule('chat completes the first provider response and voice interrupts it; both complete the follow-up',
-        (chat: { outcome: string }[], voice: { outcome: string }[]) =>
-          chat.length === 2 && voice.length === 2 && chat[0]!.outcome === 'ok' && voice[0]!.outcome === 'cancelled' &&
-          isDeepStrictEqual(chat[1], voice[1]));
       const { rows, chat, voice, chatWorld, voiceWorld } = await runBoth({
-        title: lagged('S12b Additive chat steering and interrupted voice delegation', lag),
+        title: lagged('S12b Additive chat steering and a second voice delegation behind the first', lag),
         world: firstNoteLate(lag),
         setup: prewarmed,
         script: world => [
@@ -551,19 +547,13 @@ describe.concurrent('Chat and Voice behave the same for the same owner request',
           voice.say('What is on my calendar tomorrow?');
           await world.foundry.reached('first');
           voice.say('Actually, check Friday instead.');
+          // The second request waits behind the first for the single PI conversation; speaking over Jarvis does not end it.
+          world.foundry.release('first');
           await voiceTurn(world, voice, 2);
         },
         rules: {
           ...warmedBeforehand,
-          'Foundry: cancels sent': rule('only voice cancels the previous response', (chat, voice) => chat === 0 && voice === 1),
-          'grant: ended with the turn': rule('both grants close; only voice aborts its first grant', (chat, voice) =>
-            isDeepStrictEqual(chat, [0, [false, false]]) && isDeepStrictEqual(voice, [0, [true, false]])),
-          'ledger: turn rows': completedThenInterrupted,
-          'pi.turn logs: content': completedThenInterrupted,
-          'budget: usage records': rule('the first chat response reports usage; interrupted voice usage is estimated',
-            (chat: { inputTokens: number }[], voice: { inputTokens: number }[]) => chat.length === 2 && voice.length === 2 &&
-              chat[0]!.inputTokens === 11_000 && voice[0]!.inputTokens === 18_000 && isDeepStrictEqual(chat[1], voice[1])),
-          'what Dan gets: kind': finalOnly('chat steering continues one stream; voice runs the second tool call as its own turn, and the first says nothing'),
+          'what Dan gets: kind': finalOnly('chat steering continues one stream; voice runs the second tool call as its own turn, and the first ends on its own'),
           'what Dan gets: reply text': finalOnly('chat steering continues one stream; voice runs the second tool call as its own turn'),
           'what Dan gets: failure text': finalOnly('chat steering continues one stream; voice runs the second tool call as its own turn'),
           'what Dan gets: failure code': finalOnly('chat steering continues one stream; voice runs the second tool call as its own turn'),
@@ -573,12 +563,11 @@ describe.concurrent('Chat and Voice behave the same for the same owner request',
       });
       expect(chat.turns[0]?.reply).toBe('Friday is free.');
       expect(chat.grants.map(grant => grant.aborted)).toEqual([false, false]);
-      expect(voice.grants.map(grant => grant.aborted)).toEqual([true, false]);
+      expect(voice.grants.map(grant => grant.aborted)).toEqual([false, false]);
       for (const world of [chatWorld, voiceWorld]) {
-        const outcomes = world === chatWorld ? ['ok', 'ok'] : ['cancelled', 'ok'];
-        expect(world.piStore.turns.filter(turn => turn.kind === 'chat').map(turn => turn.outcome)).toEqual(outcomes);
-        expect(world.piTurnLogs().map(record => record.outcome)).toEqual(outcomes);
-        expect(world.foundry.cancels).toHaveLength(world === chatWorld ? 0 : 1);
+        expect(world.piStore.turns.filter(turn => turn.kind === 'chat').map(turn => turn.outcome)).toEqual(['ok', 'ok']);
+        expect(world.piTurnLogs().map(record => record.outcome)).toEqual(['ok', 'ok']);
+        expect(world.foundry.cancels).toEqual([]);
         expect(world.registrySize()).toBe(0);
         const owners = world.store.messages.filter(message => message.role === 'dan');
         expect(world.grantFacts().map(grant => grant.messageId)).toEqual(owners.map(message => message.id));
@@ -586,10 +575,10 @@ describe.concurrent('Chat and Voice behave the same for the same owner request',
       expectParity(rows);
     }, 90_000);
 
-    it.each(NOTE_LAGS_MS)('S12c second typed message gets 409 while Voice barge-in speech aborts the turn in flight (first note %i ms late)', async (lag) => {
+    it.each(NOTE_LAGS_MS)('S12c second typed message gets 409 while Voice barge-in speech leaves the lookup in flight running (first note %i ms late)', async (lag) => {
       const side = { second: 0 };
       const { chatWorld, voiceWorld } = await runBoth({
-        title: lagged('S12c A second message while PI works (chat POST 409 / voice barge-in speech_started aborts PI)', lag),
+        title: lagged('S12c A second message while PI works (chat POST 409 / voice barge-in speech_started stops the audio, not the lookup)', lag),
         world: firstNoteLate(lag),
         setup: prewarmed,
         script: world => [{ steps: [
@@ -608,8 +597,9 @@ describe.concurrent('Chat and Voice behave the same for the same owner request',
           await world.foundry.reached('working');
           voice.say('Also, what about Friday?', { delegate: false });
           await until(() => world.store.messages.some(message => message.role === 'dan' && message.text === 'Also, what about Friday?'), 'the barge-in utterance to be persisted');
-          await until(() => world.foundry.cancels.length === 1, 'barge-in cancels the in-flight Foundry PI response');
-          await until(() => world.piStore.turns.some(turn => turn.kind === 'chat' && turn.outcome === 'cancelled'), 'the cancelled PI turn to be recorded');
+          expect(world.foundry.cancels).toEqual([]);
+          world.foundry.release('working');
+          await voiceTurn(world, voice, 1);
         },
         background: (text, role) => role === 'dan' && text === 'Also, what about Friday?',
         rules: warmedBeforehand,
@@ -617,8 +607,8 @@ describe.concurrent('Chat and Voice behave the same for the same owner request',
       expect(side.second).toBe(409);
       expect(chatWorld.piStore.turns.filter(turn => turn.kind === 'chat').map(turn => turn.outcome)).toEqual(['ok']);
       expect(chatWorld.foundry.cancels).toEqual([]);
-      expect(voiceWorld.piStore.turns.filter(turn => turn.kind === 'chat').map(turn => turn.outcome)).toEqual(['cancelled']);
-      expect(voiceWorld.foundry.cancels).toHaveLength(1);
+      expect(voiceWorld.piStore.turns.filter(turn => turn.kind === 'chat').map(turn => turn.outcome)).toEqual(['ok']);
+      expect(voiceWorld.foundry.cancels).toEqual([]);
       expect(voiceWorld.registrySize()).toBe(0);
     }, 90_000);
 

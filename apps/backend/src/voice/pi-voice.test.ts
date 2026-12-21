@@ -392,6 +392,38 @@ describe('PI voice turns', () => {
     expect(logs[0]).toMatchObject({ outcome: 'cancelled' });
   });
 
+  it('keeps independent work running beside another turn, ends only the one that is named, and busy ends with the last', async () => {
+    const aborted: string[] = [];
+    const agent: PiVoiceAgent = {
+      async *stream(input, _authorization, signal) {
+        await new Promise<void>(resolve => signal.addEventListener('abort', () => { aborted.push(input.text); resolve(); }, { once: true }));
+        if (signal.aborted) throw signal.reason;
+        yield 'Too late.';
+      },
+    };
+    const { turns, spoken, busy, settled } = setup(agent);
+    const results = ['a', 'b', 'c'].map(id => turns.run({ ...turn, text: id, messageId: id, delegationId: `call_${id}` }));
+    // A spoken turn answers only itself: the independent lookups beside it are not its to cancel.
+    turns.start({ ...turn, text: 'spoken', messageId: 'spoken' });
+    await settled();
+    expect(aborted).toEqual([]);
+
+    turns.cancel('call_b');
+    expect((await results[1]!).outcome).toBe('cancelled');
+    expect(aborted).toEqual(['b']);
+    turns.cancel('call_unknown');
+    expect(aborted).toEqual(['b']);
+    expect(busy.at(-1)).toBe(true);
+
+    turns.cancel();
+    expect((await Promise.all([results[0]!, results[2]!])).map(result => result.outcome)).toEqual(['cancelled', 'cancelled']);
+    await settled();
+    expect(aborted.sort()).toEqual(['a', 'b', 'c', 'spoken']);
+    expect(spoken).toEqual([]);
+    expect(busy.at(-1)).toBe(false);
+    expect(busy.filter(active => !active)).toHaveLength(1);
+  });
+
   it('says nothing when the voice session ends mid-turn', async () => {
     const agent: PiVoiceAgent = {
       async *stream(_input, _authorization, signal) {

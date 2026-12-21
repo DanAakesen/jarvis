@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { createServer as createHttpServer } from 'node:http';
 import { AddressInfo } from 'node:net';
 import { Writable } from 'node:stream';
@@ -41,7 +42,7 @@ import { createPiTurnRegistry, type PiTurnGrant } from '../pi/turns.js';
 import type { ConversationMessage, ConversationStore } from '../core/conversation-store.js';
 import { createLogger } from '../logging.js';
 import type { PiVoiceAgent } from './pi-voice.js';
-import { createVoiceRelayModule, VOICE_SUBPROTOCOL } from './relay.js';
+import { createVoiceRelayModule, VOICE_SUBPROTOCOL, type VoiceWorkControl, type VoiceWorkControlHost } from './relay.js';
 import { VOICE_SETTINGS_STORAGE_KEY } from './settings.js';
 import {
   GPT_REALTIME_DEPLOYMENT,
@@ -124,6 +125,7 @@ async function startRelay(store: ConversationStore, piAgent: PiVoiceAgent, logs?
   interruptResponse?: boolean;
   holdReady?: boolean;
   metadataEchoVerified?: boolean;
+  workControl?: VoiceWorkControlHost;
 } = {}) {
   const upstream = new WebSocketServer({ port: 0 });
   const upstreamSockets: WebSocket[] = [];
@@ -228,6 +230,7 @@ async function startRelay(store: ConversationStore, piAgent: PiVoiceAgent, logs?
         drainTimeoutMs: 50,
         clock,
         ...(extra.metadataEchoVerified ? { metadataEchoVerified: true } : {}),
+        ...(extra.workControl ? { workControl: extra.workControl } : {}),
       })],
     },
   );
@@ -325,6 +328,18 @@ function functionOutputs(events: Record<string, unknown>[]) {
     });
 }
 
+/** A host that keeps the controls of every call that is registered and has not yet unregistered, as a client or Live would. */
+function workHost() {
+  const controls = new Map<string, VoiceWorkControl>();
+  const host: VoiceWorkControlHost = {
+    register: (sessionId, control) => {
+      controls.set(sessionId, control);
+      return () => { if (controls.get(sessionId) === control) controls.delete(sessionId); };
+    },
+  };
+  return { host, controls };
+}
+
 function sessionUpdates(events: Record<string, unknown>[]) {
   return events.filter((event) => event.type === 'session.update') as Array<{
     type: 'session.update';
@@ -355,6 +370,62 @@ function completedToolResponse(
       }],
     },
   };
+}
+
+/** One spoken turn whose model answers it by calling ask_jarvis as `call_<id>`. */
+const ask = async (relay: Awaited<ReturnType<typeof startRelay>>, id: string, text = 'What is on my agenda today?') => {
+  relay.sendUpstream({ type: 'input_audio_buffer.speech_started', item_id: `item_${id}` });
+  await relay.commitTurn(`item_${id}`);
+  relay.sendMai({ type: 'conversation.item.input_audio_transcription.completed', transcript: text });
+  relay.sendUpstream(completedToolResponse(`call_${id}`, VOICE_TOOL_ASK_JARVIS, { request: text }));
+};
+const outputOf = (relay: Awaited<ReturnType<typeof startRelay>>, id: string) =>
+  functionOutputs(relay.upstreamEvents).find(o => o.callId === `call_${id}`)?.payload;
+const creates = (relay: Awaited<ReturnType<typeof startRelay>>) => relay.upstreamEvents.filter(e => e.type === 'response.create');
+
+const stagedDraftText = 'Prepare slides before noon';
+/** Dan's phone has a reminder draft on screen that Jarvis has staged and not saved yet, so a spoken "save that" starts a draft save. */
+async function stageDraft(relay: Awaited<ReturnType<typeof startRelay>>, key: string) {
+  const frameOf = (type: string) => relay.received.find(frame => frame.type === type);
+  const commands = ['navigate', 'back', 'select_item', 'open_item', 'fill_draft', 'undo_draft'];
+  const deviceInstanceId = `ios-${key}`;
+  relay.browser.send(JSON.stringify({
+    type: 'jarvis.ui_navigation.capability',
+    capability: {
+      version: 1, platform: 'ios', deviceInstanceId, supportedRoutes: ['home', 'agenda', 'reminders'],
+      supportedCommands: commands, supportedEditableFields: ['priority_text'],
+    },
+  }));
+  await until(() => frameOf('jarvis.ui_navigation.ready') !== undefined, 'ui navigation ready');
+  const { sessionId } = frameOf('jarvis.ui_navigation.ready') as { sessionId: string };
+  relay.browser.send(JSON.stringify({
+    type: 'jarvis.ui_navigation.context',
+    context: {
+      version: 1, sessionId, deviceInstanceId, sequence: 1, activeRoute: 'reminders', allowedCommands: commands,
+      rowRefs: [{ ref: 'rem_101', ordinal: 1, hint: 'Morning review', kind: 'reminder' }], editableFields: ['priority_text'],
+      draftState: { field: 'priority_text', targetRef: 'rem_101', revision: 'draft_rev_0001', hasUnsavedEdits: true, canUndo: false, charCount: 12 },
+      capturedAt: new Date().toISOString(),
+    },
+  }));
+  await until(() => frameOf('jarvis.ui_navigation.context.ack') !== undefined, 'context ack');
+  const staged = relay.app.uiNavigation.dispatchCommand(relay.owner, {
+    sessionId, turnId: `${key}-fill`, action: 'fill_draft',
+    draft: {
+      field: 'priority_text', targetRef: 'rem_101', text: stagedDraftText, mode: 'stage_only',
+      preserveUnsavedEdits: true, undoable: true, expectedDraftRevision: 'draft_rev_0001',
+    },
+  });
+  await until(() => frameOf('jarvis.ui_navigation.command') !== undefined, 'fill command');
+  relay.browser.send(JSON.stringify({
+    type: 'jarvis.ui_navigation.receipt',
+    receipt: {
+      version: 1, commandId: (frameOf('jarvis.ui_navigation.command') as { command: { commandId: string } }).command.commandId,
+      sessionId, deviceInstanceId, outcome: 'applied', draftStatus: 'draft_filled', draftRevision: 'draft_rev_0002', canUndo: true,
+      receivedAt: new Date().toISOString(),
+    },
+  }));
+  await staged;
+  return sessionId;
 }
 
 describe('GPT-Realtime 2.1 authoritative Voice relay', () => {
@@ -614,9 +685,10 @@ describe('GPT-Realtime 2.1 authoritative Voice relay', () => {
     expect(relay.upstreamEvents.some(e => e.type === 'response.create')).toBe(resumes);
   });
 
-  it('supersedes an in-flight ask_jarvis call with once-only settlement, aborts on barge-in and session end, and handles PI failure without switching engines or calling Decision', async () => {
+  it('keeps a started ask_jarvis lookup running when Dan speaks again, stops it only by name, and handles PI failure without switching engines or calling Decision', async () => {
     const piInputs: Array<{ input: ConversationAgentInput; signal?: AbortSignal }> = [];
     const reflexSpy = vi.fn();
+    const work = workHost();
     let callCount = 0;
     const relay = await startRelay(
       storeFor('702'),
@@ -632,27 +704,49 @@ describe('GPT-Realtime 2.1 authoritative Voice relay', () => {
             return;
           }
           if (callCount === 2) {
-            yield 'Second superseded answer';
+            yield 'Second answer';
             return;
           }
           throw new Error('PI backend unavailable');
         },
       },
       undefined,
-      { reflexClassifier: { classify: reflexSpy } },
+      { reflexClassifier: { classify: reflexSpy }, workControl: work.host },
     );
 
     relay.browser.send(JSON.stringify({ type: 'jarvis.microphone.active' }));
 
-    // Call 1 starts and blocks; barge-in speech_started aborts it and settles once with interrupted_after_dispatch
+    // Call 1 starts and blocks; Dan speaking over Jarvis cuts audio, not the lookup
     relay.sendUpstream({ type: 'input_audio_buffer.speech_started', item_id: 'item_sup_1' });
     await relay.commitTurn('item_sup_1');
     relay.sendMai({ type: 'conversation.item.input_audio_transcription.completed', transcript: 'First question' });
-    relay.sendUpstream(completedToolResponse('call_first', VOICE_TOOL_ASK_JARVIS, { request: 'First question' }));
+    relay.sendUpstream(completedToolResponse('call_first', VOICE_TOOL_ASK_JARVIS, { request: 'First question' }, 'resp_first'));
     await until(() => piInputs.length === 1, 'first PI call started');
 
     relay.sendUpstream({ type: 'input_audio_buffer.speech_started', item_id: 'item_sup_2' });
-    await until(() => functionOutputs(relay.upstreamEvents).some(o => o.callId === 'call_first'), 'first PI call interrupted settlement');
+    await settle(liveSockets);
+    expect(piInputs[0]!.signal?.aborted).toBe(false);
+    expect(functionOutputs(relay.upstreamEvents).some(o => o.callId === 'call_first')).toBe(false);
+    expect(work.controls.get('702')?.activeWork()).toEqual([
+      { callId: 'call_first', responseId: 'resp_first', delegationId: 'call_first' },
+    ]);
+    expect(relay.upstreamEvents.filter(e => e.type === 'response.create')).toHaveLength(0);
+
+    // Call 2 runs cleanly on the new turn while call 1 is still working; the newer lookup does not end the older one
+    await relay.commitTurn('item_sup_2');
+    relay.sendMai({ type: 'conversation.item.input_audio_transcription.completed', transcript: 'Second question' });
+    relay.sendUpstream(completedToolResponse('call_second', VOICE_TOOL_ASK_JARVIS, { request: 'Second question' }));
+    await until(() => functionOutputs(relay.upstreamEvents).some(o => o.callId === 'call_second'), 'second PI call output');
+    expect(functionOutputs(relay.upstreamEvents).find(o => o.callId === 'call_second')?.payload).toEqual({
+      ok: true,
+      outcome: 'ok',
+      answer: 'Second answer',
+    });
+    expect(piInputs[0]!.signal?.aborted).toBe(false);
+
+    // Naming the first call stops it and settles it once, with the effect reported as uncertain
+    expect(work.controls.get('702')?.stopWork({ callId: 'call_first' })).toBe(1);
+    await until(() => functionOutputs(relay.upstreamEvents).some(o => o.callId === 'call_first'), 'first PI call stop settlement');
     expect(piInputs[0]!.signal?.aborted).toBe(true);
     expect(functionOutputs(relay.upstreamEvents).filter(o => o.callId === 'call_first')).toHaveLength(1);
     expect(functionOutputs(relay.upstreamEvents).find(o => o.callId === 'call_first')?.payload).toMatchObject({
@@ -661,18 +755,7 @@ describe('GPT-Realtime 2.1 authoritative Voice relay', () => {
       interrupted: true,
       uncertainEffect: true,
     });
-    expect(relay.upstreamEvents.filter(e => e.type === 'response.create')).toHaveLength(0);
-
-    // Call 2 runs cleanly on the new turn
-    await relay.commitTurn('item_sup_2');
-    relay.sendMai({ type: 'conversation.item.input_audio_transcription.completed', transcript: 'Second question' });
-    relay.sendUpstream(completedToolResponse('call_second', VOICE_TOOL_ASK_JARVIS, { request: 'Second question' }));
-    await until(() => functionOutputs(relay.upstreamEvents).some(o => o.callId === 'call_second'), 'second PI call output');
-    expect(functionOutputs(relay.upstreamEvents).find(o => o.callId === 'call_second')?.payload).toEqual({
-      ok: true,
-      outcome: 'ok',
-      answer: 'Second superseded answer',
-    });
+    expect(work.controls.get('702')?.stopWork({ callId: 'call_first' })).toBe(0);
 
     // Call 3 fails inside PI -> structured failure returned to GPT-Realtime 2.1, zero Decision calls, session stays open
     relay.sendUpstream({ type: 'input_audio_buffer.speech_started', item_id: 'item_sup_3' });
@@ -2031,6 +2114,7 @@ describe('GPT-Realtime 2.1 authoritative Voice relay', () => {
       const reflexSpy = vi.fn();
       let releaseFirst!: () => void;
       const firstGate = new Promise<void>(resolve => { releaseFirst = resolve; });
+      const work = workHost();
       const relay = await startRelay(
         storeFor('752'),
         {
@@ -2046,7 +2130,7 @@ describe('GPT-Realtime 2.1 authoritative Voice relay', () => {
           },
         },
         undefined,
-        { reflexClassifier: { classify: reflexSpy } },
+        { reflexClassifier: { classify: reflexSpy }, workControl: work.host },
       );
 
       relay.browser.send(JSON.stringify({ type: 'jarvis.microphone.active' }));
@@ -2101,8 +2185,8 @@ describe('GPT-Realtime 2.1 authoritative Voice relay', () => {
       expect(piInputs).toHaveLength(piCountBefore);
       expect(reflexSpy).not.toHaveBeenCalled();
 
-      // 3. Barge-in during an in-flight single ask_jarvis call settles as interrupted_after_dispatch;
-      //    barge-in before delayed MAI transcript arrives settles as cancelled_before_dispatch without dispatching PI.
+      // 3. Speaking over a lookup that has already started leaves it running until it is named; a request that never reached
+      //    dispatch (its transcript has not arrived) is cancelled_before_dispatch without running PI.
       relay.sendUpstream({ type: 'input_audio_buffer.speech_started', item_id: 'item_barge_dispatch' });
       await relay.commitTurn('item_barge_dispatch');
       relay.sendMai({ type: 'conversation.item.input_audio_transcription.completed', transcript: 'Please hold this request' });
@@ -2118,6 +2202,9 @@ describe('GPT-Realtime 2.1 authoritative Voice relay', () => {
       });
       await until(() => piInputs.length === piCountBefore + 1, 'slot 1 dispatched');
       relay.sendUpstream({ type: 'input_audio_buffer.speech_started', item_id: 'item_barge_interrupt' });
+      await settle(liveSockets);
+      expect(functionOutputs(relay.upstreamEvents).some(o => o.callId === 'call_bd_1')).toBe(false);
+      expect(work.controls.get('752')?.stopWork('all')).toBe(1);
       await until(
         () => functionOutputs(relay.upstreamEvents).some(o => o.callId === 'call_bd_1'),
         'in-flight slot settled',
@@ -3796,7 +3883,7 @@ describe('Windows Voice typed input in the live Realtime conversation', () => {
         expect(writes.filter(w => w.role === 'jarvis').map(w => w.text)).toEqual(['Eggs added.']);
       });
 
-      it('lets speech supersede a typed reply that waits behind a stale tool resume: nothing is created or replayed', async () => {
+      it('lets speech supersede a typed reply that waits behind a stale tool resume: the newer turn is answered first and the cut result follows once', async () => {
         const writes: Array<{ id: string; role: string; text: string; model: string | null }> = [];
         const relay = await startRelay(storeFor('798', writes), {
           async *stream() { yield 'Added.'; },
@@ -3822,9 +3909,14 @@ describe('Windows Voice typed input in the live Realtime conversation', () => {
         relay.sendMai({ type: 'conversation.item.input_audio_transcription.completed', transcript: 'No, bread' });
         speakReply(relay, 'resp_bread', 'Bread noted.');
         await until(() => writes.some(w => w.text === 'Bread noted.'), 'spoken reply saved');
-        expect(responseCreates(relay)).toHaveLength(2);
+        // The milk result Dan never heard is not lost: it is spoken once after his newer turn, and says nothing in its place.
+        await until(() => responseCreates(relay).length === 3, 'the cut milk result owed after the newer turn');
+        speakReply(relay, 'resp_late', 'Milk added.');
+        await until(() => writes.some(w => w.text === 'Milk added.'), 'owed result spoken');
+        await settle(liveSockets);
+        expect(responseCreates(relay)).toHaveLength(3);
         expect(writes.filter(w => w.role === 'dan').map(w => w.text)).toEqual(['Add milk to my list', 'Add eggs', 'No, bread']);
-        expect(writes.filter(w => w.role === 'jarvis').map(w => w.text)).toEqual(['Bread noted.']);
+        expect(writes.filter(w => w.role === 'jarvis').map(w => w.text)).toEqual(['Bread noted.', 'Milk added.']);
       });
 
       it('keeps one create outstanding when Send follows a status announcement that has no response yet', async () => {
@@ -3888,7 +3980,7 @@ describe('Windows Voice typed input in the live Realtime conversation', () => {
           return relay;
         };
 
-        it('keeps the speech response that was created before an interrupted resume, cancelling only the resume by ID', async () => {
+        it('keeps the speech response that was created before an interrupted resume, cancelling only the resume by ID, and speaks the cut result afterwards', async () => {
           const writes: Array<{ id: string; role: string; text: string; model: string | null }> = [];
           const relay = await startWithResumeInFlight('801', writes);
           relay.browser.send(JSON.stringify({ type: 'jarvis.microphone.active' }));
@@ -3911,8 +4003,13 @@ describe('Windows Voice typed input in the live Realtime conversation', () => {
           relay.sendUpstream({ type: 'response.done', response: { id: 'resp_resume', status: 'cancelled' } });
           relay.sendUpstream({ type: 'response.done', response: { id: 'resp_resume', status: 'cancelled' } });
           await settle(liveSockets);
-          expect(responseCreates(relay)).toHaveLength(2);
-          expect(writes.filter(w => w.role === 'jarvis').map(w => w.text)).toEqual(['Eggs added.']);
+          // The milk result the cut resume never spoke is owed after the newer reply, and is spoken once.
+          await until(() => responseCreates(relay).length === 3, 'cut result owed after the speech reply');
+          audioReply(relay, 'resp_owed', 'Milk added.', 2);
+          await until(() => writes.some(w => w.text === 'Milk added.'), 'owed result spoken');
+          await settle(liveSockets);
+          expect(responseCreates(relay)).toHaveLength(3);
+          expect(writes.filter(w => w.role === 'jarvis').map(w => w.text)).toEqual(['Eggs added.', 'Milk added.']);
 
           await speakTurn(relay, 'item_next', 'And bread');
           audioReply(relay, 'resp_bread', 'Bread noted.');
@@ -3995,7 +4092,7 @@ describe('Windows Voice typed input in the live Realtime conversation', () => {
           expect(relay.browser.readyState).toBe(WebSocket.OPEN);
         });
 
-        it('releases the typed reply when the cancelled stale response never sends a terminal, and ignores that terminal when it finally comes', async () => {
+        it('releases the typed reply when the cancelled stale response never sends a terminal, ignores that terminal when it finally comes, and still speaks the cut result', async () => {
           const writes: Array<{ id: string; role: string; text: string; model: string | null }> = [];
           const logs: string[] = [];
           const relay = await startWithResumeInFlight('806', writes, logs);
@@ -4015,8 +4112,15 @@ describe('Windows Voice typed input in the live Realtime conversation', () => {
           // The late terminal of the stale response neither closes the call nor releases or replays anything.
           relay.sendUpstream({ type: 'response.done', response: { id: 'resp_resume', status: 'cancelled' } });
           await settle(liveSockets);
-          expect(responseCreates(relay)).toHaveLength(3);
-          expect(writes.filter(w => w.role === 'jarvis').map(w => w.text)).toEqual(['Eggs added.']);
+          expect(relay.browser.readyState).toBe(WebSocket.OPEN);
+
+          // The milk result the stale resume never spoke follows the typed reply, once.
+          await until(() => responseCreates(relay).length === 4, 'cut result owed after the typed reply');
+          audioReply(relay, 'resp_owed', 'Milk added.', 3);
+          await until(() => writes.some(w => w.text === 'Milk added.'), 'owed result spoken');
+          await settle(liveSockets);
+          expect(responseCreates(relay)).toHaveLength(4);
+          expect(writes.filter(w => w.role === 'jarvis').map(w => w.text)).toEqual(['Eggs added.', 'Milk added.']);
           expect(relay.browser.readyState).toBe(WebSocket.OPEN);
         });
 
@@ -6031,15 +6135,6 @@ describe('a verified read when the model wrote no final text', () => {
     grant.receipts.push({ confirmation: 'Looked it up.', action: false, answer });
   };
 
-  const ask = async (relay: Awaited<ReturnType<typeof startRelay>>, id: string, text = 'What is on my agenda today?') => {
-    relay.sendUpstream({ type: 'input_audio_buffer.speech_started', item_id: `item_${id}` });
-    await relay.commitTurn(`item_${id}`);
-    relay.sendMai({ type: 'conversation.item.input_audio_transcription.completed', transcript: text });
-    relay.sendUpstream(completedToolResponse(`call_${id}`, VOICE_TOOL_ASK_JARVIS, { request: text }));
-  };
-  const outputOf = (relay: Awaited<ReturnType<typeof startRelay>>, id: string) =>
-    functionOutputs(relay.upstreamEvents).find(o => o.callId === `call_${id}`)?.payload;
-  const creates = (relay: Awaited<ReturnType<typeof startRelay>>) => relay.upstreamEvents.filter(e => e.type === 'response.create');
   const piTurnLogs = (logs: string[]) => logs.flatMap(chunk => chunk.split('\n').filter(Boolean))
     .map(line => JSON.parse(line) as Record<string, unknown>).filter(record => record.msg === 'voice.pi_turn');
 
@@ -6388,45 +6483,7 @@ describe('a verified read when the model wrote no final text', () => {
     const ran: ConversationAgentInput[] = [];
     const relay = await startRelay(storeFor('rd10'), piTurn(ran, { fail: readWithoutText(agenda) }));
     relay.browser.send(JSON.stringify({ type: 'jarvis.microphone.active' }));
-    const frameOf = (type: string) => relay.received.find(frame => frame.type === type);
-    const commands = ['navigate', 'back', 'select_item', 'open_item', 'fill_draft', 'undo_draft'];
-    const deviceInstanceId = 'ios-rd10';
-    relay.browser.send(JSON.stringify({
-      type: 'jarvis.ui_navigation.capability',
-      capability: {
-        version: 1, platform: 'ios', deviceInstanceId, supportedRoutes: ['home', 'agenda', 'reminders'],
-        supportedCommands: commands, supportedEditableFields: ['priority_text'],
-      },
-    }));
-    await until(() => frameOf('jarvis.ui_navigation.ready') !== undefined, 'ui navigation ready');
-    const { sessionId } = frameOf('jarvis.ui_navigation.ready') as { sessionId: string };
-    relay.browser.send(JSON.stringify({
-      type: 'jarvis.ui_navigation.context',
-      context: {
-        version: 1, sessionId, deviceInstanceId, sequence: 1, activeRoute: 'reminders', allowedCommands: commands,
-        rowRefs: [{ ref: 'rem_101', ordinal: 1, hint: 'Morning review', kind: 'reminder' }], editableFields: ['priority_text'],
-        draftState: { field: 'priority_text', targetRef: 'rem_101', revision: 'draft_rev_0001', hasUnsavedEdits: true, canUndo: false, charCount: 12 },
-        capturedAt: new Date().toISOString(),
-      },
-    }));
-    await until(() => frameOf('jarvis.ui_navigation.context.ack') !== undefined, 'context ack');
-    const staged = relay.app.uiNavigation.dispatchCommand(relay.owner, {
-      sessionId, turnId: 'rd10-fill', action: 'fill_draft',
-      draft: {
-        field: 'priority_text', targetRef: 'rem_101', text: 'Prepare slides before noon', mode: 'stage_only',
-        preserveUnsavedEdits: true, undoable: true, expectedDraftRevision: 'draft_rev_0001',
-      },
-    });
-    await until(() => frameOf('jarvis.ui_navigation.command') !== undefined, 'fill command');
-    relay.browser.send(JSON.stringify({
-      type: 'jarvis.ui_navigation.receipt',
-      receipt: {
-        version: 1, commandId: (frameOf('jarvis.ui_navigation.command') as { command: { commandId: string } }).command.commandId,
-        sessionId, deviceInstanceId, outcome: 'applied', draftStatus: 'draft_filled', draftRevision: 'draft_rev_0002', canUndo: true,
-        receivedAt: new Date().toISOString(),
-      },
-    }));
-    await staged;
+    await stageDraft(relay, 'rd10');
 
     await ask(relay, 'rd10a', 'save that');
     await until(() => outputOf(relay, 'rd10a') !== undefined && creates(relay).length === 1, 'save settled');
@@ -6440,31 +6497,359 @@ describe('a verified read when the model wrote no final text', () => {
     expect(ran).toHaveLength(1);
   });
 
-  it('says nothing of a read that was still running when Dan spoke again, and gives the next turn its own answer', async () => {
+  it('keeps a read that was still running when Dan spoke again until it is named, tells nothing of it, and gives the next turn its own answer', async () => {
     let firstRead = false;
+    const work = workHost();
     const relay = await startRelay(storeFor('rd4'), gatewayThat(
       (grant, request) => {
         if (request === 1) firstRead = true;
         readOf('zz_unseen_tool_7', request === 1 ? 'The thing is at 42 percent.' : 'The thing is done.')(grant);
       },
       { hang: request => request === 1 },
-    ));
+    ), undefined, { workControl: work.host });
     relay.browser.send(JSON.stringify({ type: 'jarvis.microphone.active' }));
     await ask(relay, 'rd4a');
     // The first read is recorded and its answer is held by the model; Dan speaks before it ends.
     await until(() => firstRead, 'first read running');
 
     relay.sendUpstream({ type: 'input_audio_buffer.speech_started', item_id: 'item_rd4b' });
-    await until(() => outputOf(relay, 'rd4a') !== undefined, 'first read settled');
-    expect(outputOf(relay, 'rd4a')).toMatchObject({ ok: false, status: 'interrupted_after_dispatch' });
-    expect(outputOf(relay, 'rd4a')).not.toHaveProperty('answer');
+    await settle(liveSockets);
+    expect(outputOf(relay, 'rd4a')).toBeUndefined();
     expect(creates(relay)).toHaveLength(0);
 
     await relay.commitTurn('item_rd4b');
     relay.sendMai({ type: 'conversation.item.input_audio_transcription.completed', transcript: 'And what about now?' });
     relay.sendUpstream(completedToolResponse('call_rd4b', VOICE_TOOL_ASK_JARVIS, { request: 'And what about now?' }));
-    await until(() => outputOf(relay, 'rd4b') !== undefined && creates(relay).length === 1, 'second answer');
+    await settle(liveSockets);
+
+    // Naming the first read ends it without an answer; the newer turn then gets its own.
+    expect(work.controls.get('rd4')?.stopWork({ callId: 'call_rd4a' })).toBe(1);
+    await until(() => outputOf(relay, 'rd4a') !== undefined && outputOf(relay, 'rd4b') !== undefined && creates(relay).length === 1, 'second answer');
+    expect(outputOf(relay, 'rd4a')).toMatchObject({ ok: false, status: 'interrupted_after_dispatch' });
+    expect(outputOf(relay, 'rd4a')).not.toHaveProperty('answer');
     expect(outputOf(relay, 'rd4b')).toEqual({ ok: true, outcome: 'ok', answer: 'The thing is done.' });
     expect(JSON.stringify(relay.upstreamEvents)).not.toContain('42 percent');
+  });
+});
+
+// Dan cuts Jarvis off while an unrelated lookup or draft save is still working. The audio stops; the work does not, and its result
+// is neither lost nor allowed to take over a newer turn. Only a named stop, a revoked grant or the call ending ends the work.
+describe('work that keeps running when Dan interrupts the audio', () => {
+  type Relay = Awaited<ReturnType<typeof startRelay>>;
+  const windowsHeaders = { 'x-jarvis-voice-scope': 'windows' };
+  beforeEach(() => { holdCreates = true; });
+  afterEach(() => { holdCreates = false; });
+
+  /**
+   * PI turns that can run side by side. Each ends with `answers[text]` when `finish(text)` opens it, or without an answer when the
+   * relay stops it. `effects` runs just before the answer, as a write receipt would arrive.
+   */
+  const lookups = (answers: Record<string, string>, effects: Record<string, (input: ConversationAgentInput) => void | Promise<void>> = {}) => {
+    const opens = new Map<string, () => void>();
+    const signals = new Map<string, AbortSignal>();
+    const ran: string[] = [];
+    const agent: PiVoiceAgent = {
+      async *stream(input, _instructions, signal) {
+        ran.push(input.text);
+        signals.set(input.text, signal!);
+        await new Promise<void>((resolve, reject) => {
+          opens.set(input.text, resolve);
+          signal?.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')), { once: true });
+        });
+        await effects[input.text]?.(input);
+        yield answers[input.text]!;
+      },
+    };
+    return { agent, ran, finish: (text: string) => opens.get(text)!(), aborted: (text: string) => signals.get(text)?.aborted };
+  };
+  const micOn = (relay: Relay) => relay.browser.send(JSON.stringify({ type: 'jarvis.microphone.active' }));
+  /** Dan speaks over Jarvis: his words are committed and transcribed like any spoken turn. */
+  const speaks = async (relay: Relay, itemId: string, transcript: string) => {
+    relay.sendUpstream({ type: 'input_audio_buffer.speech_started', item_id: itemId });
+    await relay.commitTurn(itemId);
+    relay.sendMai({ type: 'conversation.item.input_audio_transcription.completed', transcript });
+    await settle(liveSockets);
+  };
+  /** A typed Send while the microphone is claimed by speech, as the clients send it. */
+  const types = async (relay: Relay, text: string) => {
+    const receipts = () => relay.received.filter(e => e.type === 'jarvis.voice.input_text.receipt');
+    const before = receipts().length;
+    relay.browser.send(JSON.stringify({
+      type: 'jarvis.voice.input_text', clientMessageId: crypto.randomUUID(), text, microphoneSuspended: true,
+    }));
+    await until(() => receipts().length > before, 'typed receipt');
+    return receipts().at(-1);
+  };
+  /** The provider answers the relay's own create: its `response.created` carries the tag of the Nth `response.create` sent. */
+  const created = (relay: Relay, createIndex: number, id: string) => {
+    const tag = (creates(relay)[createIndex]!.response as { metadata: { jarvis_create: string } }).metadata.jarvis_create;
+    relay.sendUpstream({ type: 'response.created', response: { id, metadata: { jarvis_create: tag } } });
+  };
+  const speakAudio = (relay: Relay, id: string) =>
+    relay.sendUpstream({ type: 'response.output_audio.delta', response_id: id, delta: Buffer.alloc(64, 3).toString('base64') });
+  const finishReply = (relay: Relay, id: string, transcript: string) => {
+    relay.sendUpstream({ type: 'response.output_audio_transcript.done', response_id: id, transcript });
+    relay.sendUpstream({ type: 'response.done', response: { id, status: 'completed' } });
+  };
+  const reply = (relay: Relay, createIndex: number, id: string, transcript: string) => {
+    created(relay, createIndex, id);
+    speakAudio(relay, id);
+    finishReply(relay, id, transcript);
+  };
+  const trace = (relay: Relay) => relay.upstreamEvents.flatMap(event => {
+    const item = event.item as { type?: string; call_id?: string } | undefined;
+    if (event.type === 'response.create') return ['create'];
+    if (item?.type === 'function_call_output') return [`output:${item.call_id}`];
+    if (item?.type === 'message') return ['typed'];
+    return [];
+  });
+  const target = (id: string) => ({ callId: `call_${id}`, responseId: `resp_call_${id}`, delegationId: `call_${id}` });
+
+  it('delivers an unrelated lookup once after a spoken and then typed correction, spoken after the newer reply and never in place of it', async () => {
+    const writes: Array<{ id: string; role: string; text: string; model: string | null }> = [];
+    const work = workHost();
+    const pi = lookups({ 'How is the gauge doing?': 'The gauge is at 42 percent.' });
+    const relay = await startRelay(storeFor('wk1', writes), pi.agent, undefined, { headers: windowsHeaders, workControl: work.host });
+    micOn(relay);
+    await ask(relay, 'gauge', 'How is the gauge doing?');
+    await until(() => pi.ran.length === 1, 'lookup started');
+
+    // Dan speaks over Jarvis and is answered; then he types a correction about something else.
+    await speaks(relay, 'item_cut', 'Wait, what time is it');
+    relay.sendUpstream({ type: 'response.created', response: { id: 'resp_spoken' } });
+    speakAudio(relay, 'resp_spoken');
+    finishReply(relay, 'resp_spoken', 'It is noon.');
+    await settle(liveSockets);
+    expect(await types(relay, 'And in Tokyo?')).toMatchObject({ status: 'accepted' });
+    expect(pi.aborted('How is the gauge doing?')).toBe(false);
+    expect(work.controls.get('wk1')!.activeWork()).toEqual([target('gauge')]);
+    expect(trace(relay)).toEqual(['typed', 'create']);
+
+    // The newer reply is being spoken when the lookup finishes: the result reaches the model at once and is spoken afterwards.
+    created(relay, 0, 'resp_typed');
+    speakAudio(relay, 'resp_typed');
+    pi.finish('How is the gauge doing?');
+    await until(() => outputOf(relay, 'gauge') !== undefined, 'lookup result handed over');
+    expect(outputOf(relay, 'gauge')).toEqual({ ok: true, outcome: 'ok', answer: 'The gauge is at 42 percent.' });
+    expect(trace(relay)).toEqual(['typed', 'create', 'output:call_gauge']);
+    finishReply(relay, 'resp_typed', 'It is 9 p.m. there.');
+    await until(() => creates(relay).length === 2, 'result spoken after the newer reply');
+    reply(relay, 1, 'resp_resume', 'The gauge is at 42 percent.');
+    await settle(liveSockets);
+
+    expect(trace(relay)).toEqual(['typed', 'create', 'output:call_gauge', 'create']);
+    expect(pi.ran).toEqual(['How is the gauge doing?']);
+    expect(work.controls.get('wk1')!.activeWork()).toEqual([]);
+    expect(writes.map(write => `${write.role}: ${write.text}`)).toEqual([
+      'dan: How is the gauge doing?',
+      'dan: Wait, what time is it',
+      'jarvis: It is noon.',
+      'dan: And in Tokyo?',
+      'jarvis: It is 9 p.m. there.',
+      'jarvis: The gauge is at 42 percent.',
+    ]);
+  });
+
+  it('keeps two concurrent lookups apart: a named stop ends only that one, and nothing runs or is delivered twice', async () => {
+    const work = workHost();
+    const pi = lookups({ 'Weather in Aarhus?': 'Sunny in Aarhus.', 'Weather in Oslo?': 'Rain in Oslo.' });
+    const relay = await startRelay(storeFor('wk2'), pi.agent, undefined, { headers: windowsHeaders, workControl: work.host });
+    micOn(relay);
+    await ask(relay, 'one', 'Weather in Aarhus?');
+    await until(() => pi.ran.length === 1, 'first lookup started');
+    await ask(relay, 'two', 'Weather in Oslo?');
+    await until(() => pi.ran.length === 2, 'second lookup started');
+    const control = work.controls.get('wk2')!;
+    expect(control.activeWork()).toEqual([target('one'), target('two')]);
+    expect(functionOutputs(relay.upstreamEvents)).toEqual([]);
+
+    // Dan names the first lookup. Only that one ends, and it says so instead of answering.
+    expect(control.stopWork({ callId: 'call_one' })).toBe(1);
+    await until(() => outputOf(relay, 'one') !== undefined, 'stopped lookup reported');
+    expect(outputOf(relay, 'one')).toMatchObject({ ok: false, status: 'interrupted_after_dispatch' });
+    expect(outputOf(relay, 'one')).not.toHaveProperty('answer');
+    expect(pi.aborted('Weather in Aarhus?')).toBe(true);
+    expect(pi.aborted('Weather in Oslo?')).toBe(false);
+    expect(control.activeWork()).toEqual([target('two')]);
+    expect(control.stopWork({ callId: 'call_one' })).toBe(0);
+    expect(control.stopWork({ callId: 'call_unknown' })).toBe(0);
+
+    // The other one finishes normally; the stopped one cannot deliver anything late.
+    pi.finish('Weather in Aarhus?');
+    pi.finish('Weather in Oslo?');
+    await until(() => outputOf(relay, 'two') !== undefined && creates(relay).length === 1, 'second lookup delivered');
+    expect(outputOf(relay, 'two')).toEqual({ ok: true, outcome: 'ok', answer: 'Rain in Oslo.' });
+    created(relay, 0, 'resp_resume_two');
+
+    // The model repeats the completed calls, or asks the same thing again in the resumed response: nothing runs or is sent twice.
+    relay.sendUpstream(completedToolResponse('call_two', VOICE_TOOL_ASK_JARVIS, { request: 'Weather in Oslo?' }));
+    relay.sendUpstream(completedToolResponse('call_one', VOICE_TOOL_ASK_JARVIS, { request: 'Weather in Aarhus?' }));
+    relay.sendUpstream(completedToolResponse('call_two_again', VOICE_TOOL_ASK_JARVIS, { request: 'Weather in Oslo?' }, 'resp_resume_two'));
+    await until(() => outputOf(relay, 'two_again') !== undefined, 'repeat refused');
+    expect(outputOf(relay, 'two_again')).toMatchObject({ ok: false, status: 'already_executed', doNotRetry: true });
+    expect(functionOutputs(relay.upstreamEvents).map(o => o.callId).sort()).toEqual(['call_one', 'call_two', 'call_two_again']);
+    expect(pi.ran).toEqual(['Weather in Aarhus?', 'Weather in Oslo?']);
+    expect(JSON.stringify(relay.upstreamEvents)).not.toContain('Sunny in Aarhus');
+    finishReply(relay, 'resp_resume_two', 'It rains in Oslo.');
+    await settle(liveSockets);
+    // Only the refusal of the repeated ask is answered; no result is spoken a second time.
+    expect(trace(relay)).toEqual(['output:call_one', 'output:call_two', 'create', 'output:call_two_again', 'create']);
+    expect(control.activeWork()).toEqual([]);
+  });
+
+  it('stops the oldest of more than four running lookups, and one stop-all ends every one that is left', async () => {
+    const work = workHost();
+    const texts = ['q1', 'q2', 'q3', 'q4', 'q5'];
+    const pi = lookups(Object.fromEntries(texts.map(text => [text, `answer ${text}`])));
+    const relay = await startRelay(storeFor('wk3'), pi.agent, undefined, { headers: windowsHeaders, workControl: work.host });
+    micOn(relay);
+    for (const [index, text] of texts.entries()) {
+      await ask(relay, `j${index + 1}`, text);
+      await until(() => pi.ran.length === index + 1, `lookup ${index + 1} started`);
+    }
+    await until(() => outputOf(relay, 'j1') !== undefined, 'oldest lookup stopped');
+    expect(outputOf(relay, 'j1')).toMatchObject({ ok: false, status: 'interrupted_after_dispatch' });
+    expect(pi.aborted('q1')).toBe(true);
+    const control = work.controls.get('wk3')!;
+    expect(control.activeWork().map(t => t.callId)).toEqual(['call_j2', 'call_j3', 'call_j4', 'call_j5']);
+
+    expect(control.stopWork('all')).toBe(4);
+    await until(() => ['j2', 'j3', 'j4', 'j5'].every(id => outputOf(relay, id) !== undefined), 'every lookup stopped');
+    for (const id of ['j2', 'j3', 'j4', 'j5']) expect(outputOf(relay, id)).toMatchObject({ ok: false, status: 'interrupted_after_dispatch' });
+    expect(texts.filter(text => pi.aborted(text) !== true)).toEqual([]);
+    expect(control.activeWork()).toEqual([]);
+    expect(control.stopWork('all')).toBe(0);
+    expect(pi.ran).toEqual(texts);
+    expect(creates(relay)).toHaveLength(0);
+  });
+
+  it('keeps a lookup running when a shared tab is revoked, but the revoked grant reads nothing more', async () => {
+    const work = workHost();
+    const tabId = `web-${crypto.randomUUID()}`;
+    const grant = crypto.randomUUID();
+    const live: { relay?: Relay; sessionId?: string } = {};
+    const read = () => live.relay!.broker.windowsBrowser.request(
+      live.relay!.owner, live.sessionId!, { kind: 'inspect', tabId }, new AbortController().signal, grant,
+    );
+    const bound: Array<WindowsTurnOrigin | undefined> = [];
+    const pi = lookups({ 'What is on this tab?': 'I could not read the tab any more.' }, {
+      'What is on this tab?': async input => {
+        bound.push(windowsOriginForMessage(live.relay!.owner, input.messageId));
+        await expect(read()).rejects.toThrow(/Sharing ended/u);
+      },
+    });
+    const relay = await startRelay(storeFor('wk4'), pi.agent, undefined, { workControl: work.host });
+    live.relay = relay;
+    micOn(relay);
+    const lease = crypto.randomUUID();
+    const connection = relay.broker.connect(relay.owner, () => true, false, lease);
+    live.sessionId = connection.sessionId;
+    relay.broker.updateSnapshot(relay.owner, connection.sessionId, {
+      device: { kind: 'desktop' }, windows: [{ viewId: tabId, title: 'Forecast' }], contextPanelOpen: true,
+    }, lease);
+    relay.broker.windowsBrowser.connect(relay.owner, connection.sessionId, () => true);
+    const origin = { sessionId: connection.sessionId, surface: 'browser', tabId };
+    relay.browser.send(JSON.stringify({ type: 'jarvis.voice.input_audio.append', audio: 'AAE=', windowsOrigin: origin }));
+    await until(() => relay.upstreamEvents.some(e => e.type === 'input_audio_buffer.append'), 'audio bound to the tab');
+    relay.browser.send(JSON.stringify({ type: 'jarvis.voice.windows.context', revision: 1, windowsOrigin: origin, windowsTabGrant: grant }));
+    await until(() => relay.received.some(e => e.type === 'jarvis.voice.windows.context.result' && e.applied === true), 'tab shared');
+
+    await ask(relay, 'tab', 'What is on this tab?');
+    await until(() => pi.ran.length === 1, 'lookup started');
+    await speaks(relay, 'item_cut', 'Hold on');
+    expect(pi.aborted('What is on this tab?')).toBe(false);
+
+    // Dan stops sharing the tab: access ends at once, the lookup itself is not cancelled and reports what happened.
+    relay.browser.send(JSON.stringify({ type: 'jarvis.voice.windows.context', revision: 2, windowsOrigin: origin }));
+    await until(() => relay.received.some(e => e.type === 'jarvis.voice.windows.context.result' && e.revision === 2 && e.applied === true), 'tab unshared');
+    await expect(read()).rejects.toThrow(/Sharing ended/u);
+    expect(pi.aborted('What is on this tab?')).toBe(false);
+    pi.finish('What is on this tab?');
+    await until(() => outputOf(relay, 'tab') !== undefined, 'lookup answered');
+    expect(outputOf(relay, 'tab')).toEqual({ ok: true, outcome: 'ok', answer: 'I could not read the tab any more.' });
+    expect(bound[0]).toMatchObject({ tabId, grant });
+  });
+
+  it('ends every running lookup when the call ends, and delivers nothing afterwards', async () => {
+    const work = workHost();
+    const pi = lookups({ 'Weather in Aarhus?': 'Sunny.', 'Weather in Oslo?': 'Rain.' });
+    const relay = await startRelay(storeFor('wk5'), pi.agent, undefined, { headers: windowsHeaders, workControl: work.host });
+    micOn(relay);
+    await ask(relay, 'one', 'Weather in Aarhus?');
+    await until(() => pi.ran.length === 1, 'first lookup started');
+    await ask(relay, 'two', 'Weather in Oslo?');
+    await until(() => pi.ran.length === 2, 'second lookup started');
+    await speaks(relay, 'item_cut', 'Hold on');
+    const control = work.controls.get('wk5')!;
+    expect(control.activeWork()).toHaveLength(2);
+
+    relay.browser.send(JSON.stringify({ type: 'jarvis.session.end' }));
+    await until(() => relay.received.some(e => e.type === 'jarvis.session.ended'), 'call ended');
+    expect([pi.aborted('Weather in Aarhus?'), pi.aborted('Weather in Oslo?')]).toEqual([true, true]);
+    expect(work.controls.has('wk5')).toBe(false);
+    expect(control.stopWork('all')).toBe(0);
+    pi.finish('Weather in Aarhus?');
+    pi.finish('Weather in Oslo?');
+    await settle(liveSockets);
+    expect(functionOutputs(relay.upstreamEvents)).toEqual([]);
+    expect(creates(relay)).toHaveLength(0);
+    expect(pi.ran).toHaveLength(2);
+  });
+
+  describe('a reminder draft save', () => {
+    const receipt = {
+      tool: 'memory_remember', effect: 'action', outcome: 'ok', changed: true, targetIds: ['rem_101'],
+      contentDigests: { content: createHash('sha256').update(stagedDraftText).digest('hex') },
+    } as const;
+    const saving = () => lookups({ 'save that': 'Saved your reminder.' }, {
+      'save that': input => {
+        input.onToolActivity?.({ state: 'started', id: 'tc-save' });
+        input.onToolActivity?.({ state: 'finished', id: 'tc-save' });
+        input.onWriteReceipts?.([receipt]);
+      },
+    });
+
+    it('is not cut by Dan speaking over Jarvis, is never started twice and reports the stored result', async () => {
+      const work = workHost();
+      const pi = saving();
+      const relay = await startRelay(storeFor('wk6'), pi.agent, undefined, { workControl: work.host });
+      micOn(relay);
+      await stageDraft(relay, 'wk6');
+      await ask(relay, 'save', 'save that');
+      await until(() => pi.ran.length === 1, 'save started');
+      await speaks(relay, 'item_again', 'save that');
+      relay.sendUpstream(completedToolResponse('call_again', VOICE_TOOL_ASK_JARVIS, { request: 'save that' }, 'resp_again'));
+      await until(() => outputOf(relay, 'again') !== undefined, 'second save refused');
+      expect(outputOf(relay, 'again')).toMatchObject({
+        ok: false, outcome: 'duplicate_write_blocked', reason: 'save_already_in_flight', saved: false, doNotRetry: true,
+      });
+      expect(pi.ran).toEqual(['save that']);
+      expect(pi.aborted('save that')).toBe(false);
+
+      pi.finish('save that');
+      await until(() => outputOf(relay, 'save') !== undefined, 'save reported');
+      expect(outputOf(relay, 'save')).toMatchObject({ ok: true, outcome: 'ok', answer: 'Saved your reminder.', draftCommitOutcome: 'committed' });
+      expect(pi.ran).toEqual(['save that']);
+    });
+
+    it('that Dan stops by name is reported as possibly stored and is never retried blindly', async () => {
+      const work = workHost();
+      const pi = saving();
+      const relay = await startRelay(storeFor('wk7'), pi.agent, undefined, { workControl: work.host });
+      micOn(relay);
+      await stageDraft(relay, 'wk7');
+      await ask(relay, 'save', 'save that');
+      await until(() => pi.ran.length === 1, 'save started');
+      await speaks(relay, 'item_cut', 'Hold on');
+      expect(work.controls.get('wk7')!.stopWork({ callId: 'call_save' })).toBe(1);
+      await until(() => outputOf(relay, 'save') !== undefined, 'stop reported');
+      expect(outputOf(relay, 'save')).toMatchObject({ ok: false, status: 'interrupted_after_dispatch' });
+      expect(outputOf(relay, 'save')).not.toHaveProperty('answer');
+
+      await ask(relay, 'retry', 'save that');
+      await until(() => outputOf(relay, 'retry') !== undefined, 'retry refused');
+      expect(outputOf(relay, 'retry')).toMatchObject({ ok: false, outcome: 'duplicate_write_blocked', doNotRetry: true });
+      expect(pi.ran).toEqual(['save that']);
+    });
   });
 });

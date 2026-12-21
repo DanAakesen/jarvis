@@ -95,12 +95,14 @@ const CLEAN_END_TIMEOUT_MS = 5_000;
 const VALID_ITEM_PATTERN = /^[A-Za-z0-9_-]{1,128}$/u;
 const MAX_PROVIDER_EVENT_IDS = 4_096;
 const MAX_RESPONSE_BINDINGS = 1_024;
+/** Independent lookups or drafts one call keeps running at once; a newer one beyond this stops the oldest. */
+const MAX_ACTIVE_TOOL_BATCHES = 4;
 
 type ActivityReason =
   | 'response_started' | 'response_completed' | 'pi_started' | 'pi_finished'
   | 'tool_started' | 'tool_settled' | 'announcement_sent' | 'output_audio'
   | 'microphone_active' | 'speech_started' | 'speech_stopped' | 'typed_input'
-  | 'session_ended' | 'session_failed' | 'session_reconnecting';
+  | 'session_ended' | 'session_failed' | 'session_reconnecting' | 'work_stopped';
 
 interface InputGroup {
   readonly id: string;
@@ -155,7 +157,9 @@ interface PendingToolCallSlot {
 interface ActiveToolBatch {
   readonly responseId: string;
   readonly owner: InputGroup;
+  /** The barge-in epoch of the response that made the calls; older than the current one once Dan has cut the audio since. */
   readonly epoch: number;
+  /** Ends the batch: an explicit stop, the cap, or the session. Cutting the audio never aborts a lookup or draft. */
   readonly controller: AbortController;
   readonly slots: PendingToolCallSlot[];
 }
@@ -225,6 +229,36 @@ export interface VoiceRelayOptions {
    * `/openai/v1/realtime` endpoint; any other upstream leaves it off and learns the echo from its first response.
    */
   readonly metadataEchoVerified?: boolean;
+  /**
+   * Lets a host that owns the call's controls (the Windows app, the iPhone, Live) cut the audio or stop one piece of independent
+   * work. Told when a call's session exists and given the way back in; it must unregister when the call ends. Unset, nothing
+   * outside the relay can stop work, and only the session ending or a newer lookup beyond `MAX_ACTIVE_TOOL_BATCHES` does.
+   */
+  readonly workControl?: VoiceWorkControlHost;
+}
+
+/** One piece of independent work, named by the identifiers the relay and the client already share. */
+export interface VoiceWorkTarget {
+  /** The Realtime function call; for a lookup or draft this is also its delegation ID. */
+  readonly callId?: string;
+  /** The response that made the call. */
+  readonly responseId?: string;
+  readonly delegationId?: string;
+}
+
+export interface VoiceWorkControl {
+  /** Lookups and drafts Jarvis is still working on, or has answered and not yet spoken, with the identifiers a stop can name. */
+  readonly activeWork: () => readonly VoiceWorkTarget[];
+  /**
+   * Stops the named work, or all of it, and returns how many pieces it stopped (work that has already answered and waits to be
+   * spoken counts). Each stopped call gets its one tool output with the effect reported as uncertain once a dispatch may have
+   * happened. Anything else keeps running, and the result of anything already answered stays stored.
+   */
+  readonly stopWork: (target: VoiceWorkTarget | 'all') => number;
+}
+
+export interface VoiceWorkControlHost {
+  readonly register: (sessionId: string, control: VoiceWorkControl) => () => void;
 }
 
 /** Time source for waits and timers in the voice relay. Tests supply one they advance by hand. */
@@ -365,6 +399,7 @@ function registerVoiceRoute(
   windowsControlTimingEnabled = false,
   transcriptionModel?: string,
   metadataEchoVerified = false,
+  workControl?: VoiceRelayOptions['workControl'],
 ): void {
   app.get('/voice', { websocket: true }, (browser, request) => {
     const controller = new AbortController();
@@ -495,7 +530,11 @@ function registerVoiceRoute(
     let microphoneMuted = true;
     let piBusy = false;
     let bargeInEpoch = 0;
-    let activeToolBatch: ActiveToolBatch | undefined;
+    // Independent lookups and drafts keep running while Dan cuts the audio; only a stop, the cap or the session ends them.
+    const activeToolBatches = new Set<ActiveToolBatch>();
+    // Batches whose tool output went to the provider but whose spoken answer has not been requested yet. Cutting the audio
+    // leaves them here, so a result Dan talked over is spoken at the next quiet moment and never lost.
+    let owedResumes: ActiveToolBatch[] = [];
     const runningTools = new Set<string>();
     let finalization: Promise<void> | undefined;
     let latestProactiveContext: string | undefined;
@@ -585,6 +624,7 @@ function registerVoiceRoute(
       allowWallClockFallback,
     });
     let unregisterVisionVoice: (() => void) | undefined;
+    let unregisterWorkControl: (() => void) | undefined;
     let activityFinished = false;
     let lastActivityPublishAt: number | undefined;
     let activityState: 'listening' | 'thinking' | 'speaking' | 'interrupted' | 'reconnecting' | null = null;
@@ -671,7 +711,7 @@ function registerVoiceRoute(
         ...(lastActivityPublishAt === undefined ? {} : { sinceLastMs: Math.round(publishedAt - lastActivityPublishAt) }),
         outputActive: activeOutput !== undefined,
         piBusy,
-        toolBusy: activeToolBatch !== undefined,
+        toolBusy: activeToolBatches.size > 0,
         language,
       }, 'voice.activity_published');
       lastActivityPublishAt = publishedAt;
@@ -684,7 +724,7 @@ function registerVoiceRoute(
     const refreshActivity = (reason: ActivityReason) => {
       if (!providerReady || !termination.isActive || controller.signal.aborted) return;
       if (activeOutput?.hasAudio) publishActivity('speaking', reason);
-      else if (activeOutput || piBusy || activeToolBatch !== undefined) publishActivity('thinking', reason);
+      else if (activeOutput || piBusy || activeToolBatches.size > 0) publishActivity('thinking', reason);
       else if (microphoneActive || activityState !== null) publishActivity('listening', reason);
     };
 
@@ -1046,9 +1086,11 @@ function registerVoiceRoute(
     const flushNextResponseCreate = (): void => {
       while (!activeResponseId && !createInFlight && !controller.signal.aborted && termination.isActive && providerReady) {
         const next = pendingResponseCreates.shift();
-        if (!next) return;
+        if (!next) break;
         dispatchResponseCreate(next);
       }
+      // The queue is empty and the provider is idle: a result parked behind Dan's newer turn may be spoken now if he is quiet.
+      if (owedResumes.some(batch => batch.epoch !== bargeInEpoch)) requestToolResume();
     };
 
     const serializePersistence = <T>(operation: () => Promise<T>): Promise<T> => {
@@ -1286,7 +1328,7 @@ function registerVoiceRoute(
         language,
         carPlay: () => carPlay,
         signal: controller.signal,
-        canSpeak: () => providerReady && !piBusy && activeToolBatch === undefined &&
+        canSpeak: () => providerReady && !piBusy && activeToolBatches.size === 0 &&
           !activeOutput && !activeResponseId && pendingAnnouncementSource === null &&
           !(statusAnnouncer?.hasPending() ?? false) && !currentInput && !latestInput && termination.isActive &&
           !unansweredInputQueue.some(group => group.typed),
@@ -1349,8 +1391,9 @@ function registerVoiceRoute(
     const requestGracefulEnd = (reason: string, notifyClient = true) => {
       if (!termination.isActive) return;
       for (const grant of windowsGrants) revokeWindowsGrant(grant);
-      activeToolBatch?.controller.abort();
-      activeToolBatch = undefined;
+      for (const batch of activeToolBatches) batch.controller.abort();
+      activeToolBatches.clear();
+      owedResumes = [];
       piTurns.cancel();
       clearPendingAnnouncementWait();
       startupGreeting.cancelPendingSend();
@@ -1421,7 +1464,7 @@ function registerVoiceRoute(
     const hasInFlightAssistantWork = (): boolean =>
       activeOutput !== undefined ||
       activeResponseId !== undefined ||
-      activeToolBatch !== undefined ||
+      activeToolBatches.size > 0 ||
       piBusy ||
       pendingAnnouncementSource !== null ||
       createInFlight !== undefined ||
@@ -1919,8 +1962,37 @@ function registerVoiceRoute(
       return true;
     };
 
-    // Owner input (speech or typed text) cancels the assistant's response, announcements and tool work.
-    const interruptActiveWork = (reason: 'speech_started' | 'typed_input'): void => {
+    // Only a lookup or draft that has already started outlives the audio. A control that acts on the screen (Windows control,
+    // navigation) is tied to what Dan was looking at when he spoke, and a request still waiting for its transcript was never
+    // confirmed, so both stop when he talks over Jarvis.
+    const survivesPlaybackInterrupt = (batch: ActiveToolBatch): boolean =>
+      batch.slots.length > 0 && batch.slots.every(slot => slot.entry.name === VOICE_TOOL_ASK_JARVIS) &&
+      batch.slots.some(slot => slot.dispatched);
+
+    // Work Dan can interrupt by speaking or typing: what is playing, queued or being created, and any control batch. A lookup or
+    // draft is not part of it.
+    const hasAudioWorkAhead = (): boolean =>
+      activeOutput !== undefined ||
+      activeResponseId !== undefined ||
+      pendingAnnouncementSource !== null ||
+      createInFlight !== undefined ||
+      pendingResponseCreates.length > 0 ||
+      pendingToolResumeOwner !== undefined ||
+      [...activeToolBatches].some(batch => !survivesPlaybackInterrupt(batch));
+
+    // A resume send keeps the batches it is speaking for, so a create that Dan cut before its response existed gives them back.
+    const resumeSends = new WeakMap<SendResponseCreate, { taken: ActiveToolBatch[] | undefined }>();
+    const restoreResume = (send: SendResponseCreate): void => {
+      const state = resumeSends.get(send);
+      if (!state?.taken) return;
+      const taken = state.taken.filter(batch => !batch.controller.signal.aborted);
+      state.taken = undefined;
+      owedResumes = [...taken, ...owedResumes.filter(batch => !taken.includes(batch))];
+    };
+
+    // Dan speaking or typing over Jarvis cuts the audio: what is playing, queued or being created. It does not end a lookup or
+    // draft, which keeps running; its result is spoken once the conversation is quiet again (see requestToolResume).
+    const interruptPlayback = (reason: 'speech_started' | 'typed_input'): void => {
       for (const binding of responseBindings.values()) {
         binding.cancelled = true;
       }
@@ -1936,19 +2008,18 @@ function registerVoiceRoute(
       pendingAnnouncementSource = null;
       pendingResponseCreates.length = 0;
       // A create already on the wire cannot be recalled: its response is cancelled the moment it is created.
-      if (createInFlight) createInFlight.stale = true;
+      if (createInFlight) {
+        createInFlight.stale = true;
+        restoreResume(createInFlight.send);
+      }
       pendingToolResponseCallId = null;
       pendingToolResumeOwner = undefined;
       pendingToolResumeEpoch = undefined;
-      const interruptedTool = activeToolBatch !== undefined || piBusy;
-      if (activeToolBatch) {
-        const batch = activeToolBatch;
-        activeToolBatch = undefined;
-        windowsControlTiming.supersedeActive();
-        piTurns.cancel();
-        settleSupersededToolBatch(batch);
-      } else if (piBusy) {
-        piTurns.cancel();
+      let stoppedControl = false;
+      for (const batch of [...activeToolBatches]) {
+        if (survivesPlaybackInterrupt(batch)) continue;
+        stoppedControl = true;
+        stopBatch(batch);
       }
       const queuedPlayback = playbackSpans.filter(span => span.until + PLAYBACK_TAIL_GRACE_MS > clock.now());
       playbackSpans.length = 0;
@@ -1961,7 +2032,7 @@ function registerVoiceRoute(
         sendUpstream({ type: 'response.cancel' });
         armCancelledTerminalWatchdog(activeResponseId);
       }
-      if (cancelledOutput || interruptedPlayback || activeResponseId || createInFlight || interruptedTool) {
+      if (cancelledOutput || interruptedPlayback || activeResponseId || createInFlight || stoppedControl) {
         publishActivity('interrupted', reason);
       }
     };
@@ -2099,7 +2170,7 @@ function registerVoiceRoute(
         if (why) released[why] += 1;
         abandoned.boundToResponse = true;
       }
-      if (assistantWork || (canInterruptActiveResponse() && playbackLive())) interruptActiveWork('typed_input');
+      if (hasAudioWorkAhead() || (canInterruptActiveResponse() && playbackLive())) interruptPlayback('typed_input');
       // Speech that was not open (stopped, muted or never real) but commits later still belongs to the new epoch.
       if (currentInput && !currentInput.committed && !currentInput.boundToResponse) currentInput.createdEpoch = bargeInEpoch;
       startupGreeting.cancelPendingSend();
@@ -2198,12 +2269,83 @@ function registerVoiceRoute(
       }
     };
 
-    const scheduleSingleToolResume = (batch: ActiveToolBatch, primaryCallId: string): void => {
-      if (controller.signal.aborted || !termination.isActive || !providerReady || batch.epoch !== bargeInEpoch) {
-        return;
+    /** Ends one batch: its calls get their one tool output, its PI turns stop and nothing is spoken for it. */
+    const stopBatch = (batch: ActiveToolBatch): void => {
+      activeToolBatches.delete(batch);
+      if (batch.slots.some(slot => slot.entry.name === VOICE_TOOL_CONTROL_WINDOWS)) windowsControlTiming.supersedeActive();
+      for (const slot of batch.slots) {
+        if (slot.entry.name === VOICE_TOOL_ASK_JARVIS) piTurns.cancel(slot.entry.callId);
       }
-      enqueueResponseCreate((flight) => {
-        if (batch.epoch !== bargeInEpoch) return false;
+      settleSupersededToolBatch(batch);
+    };
+
+    /**
+     * Stops independent work Dan named, or all of it. Only the named batches end: the rest keep running and keep their own
+     * outputs. A batch that has already answered and waits to be spoken is dropped from the queue instead. A resume already
+     * being created or spoken can be cut as audio but not stopped as work, because its result is already in the conversation.
+     */
+    const stopWork = (target: VoiceWorkTarget | 'all'): number => {
+      const matches = (batch: ActiveToolBatch): boolean => target === 'all' ||
+        (target.responseId !== undefined && batch.responseId === target.responseId) ||
+        batch.slots.some(slot =>
+          (target.callId !== undefined && slot.entry.callId === target.callId) ||
+          (target.delegationId !== undefined && slot.entry.callId === target.delegationId));
+      const stopped = new Set<ActiveToolBatch>();
+      for (const batch of [...activeToolBatches]) {
+        if (!matches(batch)) continue;
+        stopped.add(batch);
+        stopBatch(batch);
+      }
+      for (const batch of owedResumes) if (matches(batch)) stopped.add(batch);
+      owedResumes = owedResumes.filter(batch => !stopped.has(batch));
+      if (stopped.size > 0) {
+        log.info({ stopped: stopped.size, channel: 'voice', language }, 'voice.work_stopped');
+        refreshActivity('work_stopped');
+      }
+      return stopped.size;
+    };
+
+    const activeWork = (): VoiceWorkTarget[] =>
+      [...new Set([...activeToolBatches, ...owedResumes])].flatMap(batch => batch.slots.map(slot => ({
+        callId: slot.entry.callId,
+        responseId: batch.responseId,
+        ...(slot.entry.name === VOICE_TOOL_ASK_JARVIS ? { delegationId: slot.entry.callId } : {}),
+      })));
+
+    // Nothing Jarvis would be talking over: Dan is not speaking, no turn waits for its reply and no response or create is ahead.
+    const resumeQuiet = (): boolean =>
+      ownerInputBusyReason() === undefined && activeResponseId === undefined && createInFlight === undefined &&
+      pendingResponseCreates.length === 0 && pendingToolResumeOwner === undefined && pendingAnnouncementSource === null &&
+      activeOutput === undefined;
+
+    // Asks the provider to speak the results already in the conversation. A result from before Dan cut the audio waits
+    // for a quiet moment, so it never answers in place of his newer turn; one from the current turn follows the response ahead of it.
+    const requestToolResume = (): void => {
+      if (controller.signal.aborted || !termination.isActive || !providerReady) return;
+      owedResumes = owedResumes.filter(batch => !batch.controller.signal.aborted);
+      if (owedResumes.length === 0) return;
+      if (pendingResponseCreates.some(send => {
+        const state = resumeSends.get(send);
+        return state !== undefined && state.taken === undefined;
+      })) return;
+      if (owedResumes.some(batch => batch.epoch !== bargeInEpoch) && !resumeQuiet()) return;
+      enqueueResponseCreate(makeResumeSend());
+    };
+
+    const makeResumeSend = (): SendResponseCreate => {
+      const state: { taken: ActiveToolBatch[] | undefined } = { taken: undefined };
+      const send: SendResponseCreate = (flight) => {
+        if (state.taken === undefined) {
+          // One response speaks every result owed to the same turn; another turn's result gets its own, bound to its own turn.
+          owedResumes = owedResumes.filter(batch => !batch.controller.signal.aborted);
+          const owner = owedResumes[0]?.owner;
+          const taken = owedResumes.filter(batch => batch.owner === owner);
+          state.taken = taken;
+          owedResumes = owedResumes.filter(batch => !taken.includes(batch));
+        }
+        const lead = state.taken.find(batch => !batch.controller.signal.aborted);
+        if (!lead) return false;
+        const primaryCallId = lead.slots[0]!.entry.callId;
         // Armed when the create goes out, so an earlier in-flight create cannot claim this resume's owner.
         const clearResume = () => {
           if (pendingToolResponseCallId !== primaryCallId) return;
@@ -2212,24 +2354,34 @@ function registerVoiceRoute(
           pendingToolResumeEpoch = undefined;
         };
         pendingToolResponseCallId = primaryCallId;
-        pendingToolResumeOwner = batch.owner;
-        pendingToolResumeEpoch = batch.epoch;
+        pendingToolResumeOwner = lead.owner;
+        // Spoken now, in the conversation as it stands, so it carries the current epoch; cutting the audio later still cancels it.
+        pendingToolResumeEpoch = bargeInEpoch;
         flight.onAbandon = clearResume;
         const sent = sendUpstream(tagResponseCreate({
           type: 'response.create',
           response: { output_modalities: ['audio'] },
         }, flight));
         if (!sent) clearResume();
+        else if (owedResumes.length > 0) requestToolResume();
         return sent;
-      });
+      };
+      resumeSends.set(send, state);
+      return send;
+    };
+
+    // The result is already in the conversation as a tool output; this is only the request to speak it.
+    const scheduleSingleToolResume = (batch: ActiveToolBatch): void => {
+      if (controller.signal.aborted || !termination.isActive || !providerReady || batch.controller.signal.aborted) return;
+      if (!owedResumes.includes(batch)) owedResumes.push(batch);
+      requestToolResume();
     };
 
     const runCompletedToolBatch = async (
       batch: ActiveToolBatch,
       signal: AbortSignal,
     ): Promise<void> => {
-      if (signal.aborted || controller.signal.aborted || !termination.isActive || batch.epoch !== bargeInEpoch) return;
-      const primaryCallId = batch.slots[0]!.entry.callId;
+      if (signal.aborted || controller.signal.aborted || !termination.isActive) return;
       const validSlots = batch.slots.filter(slot => slot.entry.valid);
       const windowsSlots = validSlots.filter(slot => slot.entry.name === VOICE_TOOL_CONTROL_WINDOWS);
       const uiNavSlots = validSlots.filter(slot => slot.entry.name === VOICE_TOOL_NAVIGATE_JARVIS_UI);
@@ -2257,7 +2409,7 @@ function registerVoiceRoute(
             message: 'Cannot execute mixed or multiple tool actions in one utterance. Ask for one action at a time.',
           });
         }
-        scheduleSingleToolResume(batch, primaryCallId);
+        scheduleSingleToolResume(batch);
         return;
       }
 
@@ -2268,7 +2420,7 @@ function registerVoiceRoute(
       let silentVisualAnswer = false;
 
       for (const slot of batch.slots) {
-        if (signal.aborted || controller.signal.aborted || !termination.isActive || batch.epoch !== bargeInEpoch) {
+        if (signal.aborted || controller.signal.aborted || !termination.isActive) {
           return;
         }
         const call = slot.entry;
@@ -2294,7 +2446,7 @@ function registerVoiceRoute(
 
         // Wait briefly for final owner ASR transcription if it lags behind response.done; never act on partial text or paraphrase.
         const hasFinalSpeech = await waitForFinalTranscription(ownerGroup, signal);
-        if (signal.aborted || controller.signal.aborted || !termination.isActive || batch.epoch !== bargeInEpoch) {
+        if (signal.aborted || controller.signal.aborted || !termination.isActive) {
           return;
         }
         const actualSpeech = hasFinalSpeech ? ownerGroup.text.trim() : '';
@@ -2322,7 +2474,7 @@ function registerVoiceRoute(
           continue;
         }
         const message = await persistOwnerGroup(ownerGroup, 'tool_call');
-        if (signal.aborted || controller.signal.aborted || !termination.isActive || batch.epoch !== bargeInEpoch) {
+        if (signal.aborted || controller.signal.aborted || !termination.isActive) {
           return;
         }
 
@@ -2354,7 +2506,7 @@ function registerVoiceRoute(
               signal,
               decisionProvider: app.uiNavigationDecisionProvider,
             });
-            if (signal.aborted || controller.signal.aborted || !termination.isActive || batch.epoch !== bargeInEpoch) {
+            if (signal.aborted || controller.signal.aborted || !termination.isActive) {
               return;
             }
             sendFunctionCallOutputOnce(slot, {
@@ -2435,7 +2587,7 @@ function registerVoiceRoute(
                 ...(timingAttempt ? { timingHooks: timingAttempt.hooks } : {}),
               },
             );
-            if (signal.aborted || controller.signal.aborted || !termination.isActive || batch.epoch !== bargeInEpoch) {
+            if (signal.aborted || controller.signal.aborted || !termination.isActive) {
               timingAttempt?.finish({ kind: 'cancelled' }, { emitToClient: false });
               return;
             }
@@ -2537,7 +2689,7 @@ function registerVoiceRoute(
             : undefined;
           const visualContext = dispatchOrigin ? windowsCapture : iphoneCapture?.context;
           const turnProactiveContext = await proactivePromise;
-          if (signal.aborted || controller.signal.aborted || !termination.isActive || batch.epoch !== bargeInEpoch) {
+          if (signal.aborted || controller.signal.aborted || !termination.isActive) {
             return;
           }
           let homeBriefing: BriefingTurn | undefined;
@@ -2546,11 +2698,11 @@ function registerVoiceRoute(
             if (!await bound || signal.aborted) return;
             const item = await app.homeBriefing?.resolve(ref, AbortSignal.any([captureSignal, AbortSignal.timeout(5000)]))
               .catch(() => undefined);
-            if (captureSignal.aborted || !termination.isActive || batch.epoch !== bargeInEpoch) return;
+            if (captureSignal.aborted || !termination.isActive) return;
             if (!app.homeBriefing || !dispatchOrigin || !app.workspaceCommands.resolveWindowsContextUpdate(dispatchOrigin, origin) ||
                 !item || item === 'unavailable') return rejectBriefing('unavailable');
             if (item === 'stale') return rejectBriefing('stale');
-            homeBriefing = briefingTurn(ref, app.homeBriefing, () => termination.isActive && batch.epoch === bargeInEpoch &&
+            homeBriefing = briefingTurn(ref, app.homeBriefing, () => termination.isActive && !captureSignal.aborted &&
               !!app.workspaceCommands.resolveWindowsContextUpdate(dispatchOrigin, origin), rejectBriefing);
             requireBriefingTurn = false;
             syncRealtimeSessionConfig();
@@ -2594,7 +2746,7 @@ function registerVoiceRoute(
               { turnCompleted: result.outcome === 'ok' },
             );
           }
-          if (signal.aborted || controller.signal.aborted || !termination.isActive || batch.epoch !== bargeInEpoch) {
+          if (signal.aborted || controller.signal.aborted || !termination.isActive) {
             return;
           }
           // A verified read the model never wrote up is handed over as the ordinary answer it is: the gateway says so with
@@ -2623,7 +2775,7 @@ function registerVoiceRoute(
       }
 
       // A visual on Dan's screen was the whole answer: Realtime gets the result but is not asked to speak.
-      if (!silentVisualAnswer) scheduleSingleToolResume(batch, primaryCallId);
+      if (!silentVisualAnswer) scheduleSingleToolResume(batch);
     };
 
     const dispatchCompletedResponseToolCalls = (event: Record<string, unknown>): void => {
@@ -2695,10 +2847,15 @@ function registerVoiceRoute(
         return;
       }
 
-      if (activeToolBatch) {
-        windowsControlTiming.supersedeActive();
-        piTurns.cancel();
-        settleSupersededToolBatch(activeToolBatch);
+      // Only work that cannot outlive Dan's audio is superseded here (Windows control, UI navigation); a lookup or draft
+      // keeps running next to the new turn, up to a small cap so a runaway session cannot pile up PI turns.
+      for (const earlier of [...activeToolBatches]) {
+        if (!survivesPlaybackInterrupt(earlier)) stopBatch(earlier);
+      }
+      while (activeToolBatches.size >= MAX_ACTIVE_TOOL_BATCHES) {
+        const oldest = activeToolBatches.values().next().value;
+        if (!oldest) break;
+        stopBatch(oldest);
       }
 
       const batchController = new AbortController();
@@ -2709,13 +2866,13 @@ function registerVoiceRoute(
         controller: batchController,
         slots: freshCalls.map(entry => ({ entry, dispatched: false, effectSent: false, settled: false })),
       };
-      activeToolBatch = batch;
+      activeToolBatches.add(batch);
       refreshActivity('tool_started');
       const work = runCompletedToolBatch(
         batch,
         AbortSignal.any([controller.signal, batchController.signal]),
       ).catch((error: unknown) => {
-        if (controller.signal.aborted || batchController.signal.aborted || batch.epoch !== bargeInEpoch) return;
+        if (controller.signal.aborted || batchController.signal.aborted) return;
         log.warn({ responseId: batch.responseId, failure: safeFailure(error), language }, 'voice.tool_failed');
         for (const slot of batch.slots) {
           sendFunctionCallOutputOnce(slot, {
@@ -2723,15 +2880,12 @@ function registerVoiceRoute(
             error: 'That request could not be completed right now.',
           });
         }
-        scheduleSingleToolResume(batch, batch.slots[0]!.entry.callId);
+        scheduleSingleToolResume(batch);
       });
       toolTasks.add(work);
       void work.finally(() => {
         toolTasks.delete(work);
-        if (activeToolBatch === batch) {
-          activeToolBatch = undefined;
-          refreshActivity('tool_settled');
-        }
+        if (activeToolBatches.delete(batch)) refreshActivity('tool_settled');
       });
     };
 
@@ -2806,6 +2960,9 @@ function registerVoiceRoute(
               (text) => statusAnnouncer?.announce(text) ?? false,
             );
           }
+          if (sessionId && workControl) {
+            unregisterWorkControl = workControl.register(sessionId, { activeWork, stopWork });
+          }
           const flushedStatus = statusAnnouncer?.flush() ?? false;
           if (optedIn) {
             startupGreeting.cancel();
@@ -2834,7 +2991,7 @@ function registerVoiceRoute(
       if (type === 'input_audio_buffer.speech_started') {
         const allowInterrupt = canInterruptActiveResponse();
         if (allowInterrupt) {
-          interruptActiveWork('speech_started');
+          interruptPlayback('speech_started');
         } else {
           startupGreeting.cancelPendingSend();
           if (!hasInFlightAssistantWork()) {
@@ -3286,8 +3443,9 @@ function registerVoiceRoute(
       pendingToolResponseCallId = null;
       pendingToolResumeOwner = undefined;
       pendingToolResumeEpoch = undefined;
-      activeToolBatch?.controller.abort();
-      activeToolBatch = undefined;
+      for (const batch of activeToolBatches) batch.controller.abort();
+      activeToolBatches.clear();
+      owedResumes = [];
       uiNavBindingToken = undefined;
       uiNavDeviceInstanceId = undefined;
       detachUiNavConnection?.();
@@ -3301,6 +3459,8 @@ function registerVoiceRoute(
       windowsControlTiming.close();
       unregisterVisionVoice?.();
       unregisterVisionVoice = undefined;
+      unregisterWorkControl?.();
+      unregisterWorkControl = undefined;
       unsubscribeProactiveContext?.();
       unsubscribeProactiveContext = undefined;
       if (activeOutput) {
@@ -3390,7 +3550,7 @@ function registerVoiceRoute(
     const statusAnnouncer = createVoiceStatusAnnouncer({
       taskEvents: app.eventHub,
       nowEvents: app.nowEventHub,
-      canSpeak: () => providerReady && termination.isActive && !piBusy && activeToolBatch === undefined &&
+      canSpeak: () => providerReady && termination.isActive && !piBusy && activeToolBatches.size === 0 &&
         !activeOutput && !activeResponseId && pendingAnnouncementSource === null &&
         !unansweredInputQueue.some(group => group.typed) &&
         browser.readyState === WebSocket.OPEN && upstream?.readyState === WebSocket.OPEN,
@@ -3402,7 +3562,9 @@ function registerVoiceRoute(
 
     const limitTimer = setInterval(() => {
       if (termination.isEnding) return;
-      const reason: SessionEndReason | undefined = limits.due(piBusy || activeToolBatch !== undefined);
+      // Backstop for a result parked behind Dan's newer turn when nothing else (a response end, a flushed send) woke the queue.
+      if (owedResumes.some(batch => batch.epoch !== bargeInEpoch)) requestToolResume();
+      const reason: SessionEndReason | undefined = limits.due(piBusy || activeToolBatches.size > 0);
       if (reason) {
         diagnostics.endReason(reason);
         requestGracefulEnd('Voice session time limit reached');
@@ -3714,6 +3876,7 @@ export function createVoiceRelayModule(options: VoiceRelayOptions): BackendModul
         options.windowsControlTimingEnabled,
         options.transcriptionModel,
         options.metadataEchoVerified === true,
+        options.workControl,
       );
     },
   };
