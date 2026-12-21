@@ -1410,7 +1410,7 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
       if (turn && carried.length > 0) {
         next = [...next, ...carried.map(item => ({
           role: 'user',
-          content: formatTurn({ turn: turn.grant.turn, now: now(), timeZone: options.timeZone, notes: [chatSteeringNote], text: item.text }),
+          content: formatTurn({ turn: turn.grant.turn, now: now(), timeZone: options.timeZone, text: item.text }),
         }))];
       }
       // Delegation also closes the provider response if the consumer stops between chunks.
