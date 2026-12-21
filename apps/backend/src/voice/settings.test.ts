@@ -5,6 +5,7 @@ import WebSocket, { WebSocketServer } from 'ws';
 import {
   isVoiceSettingsResponse,
   isVoiceSettingsResponseV2,
+  isVoiceSettingsResponseV3,
   voiceNoiseReductionOptions,
   voiceSpeedOptions,
   voiceSupportedVoices,
@@ -28,6 +29,9 @@ import {
   type VoiceConnectionFactory,
 } from './realtime-protocol.js';
 import { createVoiceRelayModule, VOICE_SUBPROTOCOL } from './relay.js';
+import { createLiveTrialModule } from './live-entry-trial.js';
+import { createLiveFoundryTrialPorts } from './live-foundry-trial.js';
+import { FAKE_API_KEY, FAKE_API_KEY_HEADER } from './live-foundry-fake.testkit.js';
 import {
   VOICE_SETTINGS_STORAGE_KEY,
   WINDOWS_DEFAULT_VOICE,
@@ -594,7 +598,7 @@ describe('GET and PATCH /settings/voice (and /api/settings/voice alias)', () => 
       '/settings/voice?version=2',
       '/settings/voice?scope=shared&version=2',
       '/settings/voice?scope=iphone&version=2',
-      '/settings/voice?scope=windows&version=3',
+      '/settings/voice?scope=windows&version=4',
     ]) {
       expect((await app.inject({ method: 'GET', url, headers })).statusCode).toBe(400);
     }
@@ -605,6 +609,168 @@ describe('GET and PATCH /settings/voice (and /api/settings/voice alias)', () => 
       payload: { expectedRevision: iphone.revision, englishStyle: 'natural' },
     });
     expect(patch.statusCode).toBe(400);
+  });
+});
+
+describe('Per-device voice model choice (settings v3)', () => {
+  const ownerHeaders = { authorization: `Bearer ${windowsSessionToken}` };
+  const v3 = (scope: string, prefix = '/settings/voice') => `${prefix}?scope=${scope}&version=3`;
+
+  // `live: true` mounts the real Live trial entry (no call is made at registration), the only thing that reports Live available.
+  function buildSettingsApp(store: SettingsStore, live: boolean) {
+    const { auth, ownerSessions } = createAuthFixtures();
+    const app = buildApp(config, createLogger(config, new Writable({ write(_c, _e, cb) { cb(); } })), {
+      auth, ownerSessions, settingsStore: store,
+      ...(live ? { piAgent: { warm: async () => undefined, async *stream() { yield 'unused'; } } as never } : {}),
+      modules: [
+        coreModule,
+        ...(live ? [createLiveTrialModule({
+          trial: { deployment: 'gpt-live-1.2', backendDeployment: 'fake-backend-deployment' },
+          ports: createLiveFoundryTrialPorts({ baseUrl: 'http://127.0.0.1:1', credential: () => ({ [FAKE_API_KEY_HEADER]: FAKE_API_KEY }) }),
+        })] : []),
+      ],
+    });
+    cleanups.push(() => app.close());
+    return app;
+  }
+
+  type SettingsApp = ReturnType<typeof buildSettingsApp>;
+  const read = async (app: SettingsApp, url: string) => (await app.inject({ method: 'GET', url, headers: ownerHeaders })).json();
+  const patch = (app: SettingsApp, url: string, payload: Record<string, unknown>) =>
+    app.inject({ method: 'PATCH', url, headers: ownerHeaders, payload });
+
+  it('defaults to realtime and keeps an independent iPhone and Windows choice across a restart without touching shared or legacy reads', async () => {
+    const { store, map } = createMemorySettingsStore();
+    const first = buildSettingsApp(store, true);
+
+    const legacyRevision = (await read(first, '/settings/voice?scope=windows')).revision;
+    const windows0 = await read(first, v3('windows'));
+    const iphone0 = await read(first, v3('iphone'));
+    expect(isVoiceSettingsResponseV3(windows0)).toBe(true);
+    expect(isVoiceSettingsResponseV3(iphone0)).toBe(true);
+    expect(windows0).toMatchObject({
+      scope: 'windows', voiceModel: 'realtime', englishStyle: 'british_masculine',
+      options: { voiceModels: [{ id: 'realtime', available: true }, { id: 'live', available: true }], englishStyle: ['natural', 'british_masculine'] },
+    });
+    expect(iphone0).toMatchObject({ scope: 'iphone', voiceModel: 'realtime' });
+    expect(iphone0).not.toHaveProperty('englishStyle');
+    expect(iphone0.options).not.toHaveProperty('englishStyle');
+    // A client that never asks for v3 sees the same revision as before this field existed.
+    expect(windows0.revision).toBe(legacyRevision);
+    expect(map.size).toBe(0);
+
+    const winLive = await patch(first, v3('windows'), { expectedRevision: windows0.revision, voiceModel: 'live' });
+    expect(winLive.statusCode).toBe(200);
+    expect(isVoiceSettingsResponseV3(winLive.json())).toBe(true);
+    expect(winLive.json()).toMatchObject({ scope: 'windows', voiceModel: 'live' });
+    expect((await read(first, v3('iphone'))).voiceModel).toBe('realtime');
+
+    // The revision spans all scopes, so the iPhone's earlier revision is stale and the 409 carries the v3 state to retry from.
+    const stale = await patch(first, v3('iphone'), { expectedRevision: iphone0.revision, voiceModel: 'live' });
+    expect(stale.statusCode).toBe(409);
+    expect(isVoiceSettingsResponseV3(stale.json().current)).toBe(true);
+    expect(stale.json().current).toMatchObject({ scope: 'iphone', voiceModel: 'realtime' });
+    const iphoneLive = await patch(first, v3('iphone', '/api/settings/voice'), { expectedRevision: stale.json().current.revision, voiceModel: 'live' });
+    expect(iphoneLive.statusCode).toBe(200);
+
+    // A restarted backend over the same store still answers each device with its own choice; shared never carries it.
+    const second = buildSettingsApp(store, true);
+    expect(await read(second, v3('windows'))).toMatchObject({ voiceModel: 'live' });
+    expect(await read(second, v3('iphone'))).toMatchObject({ voiceModel: 'live' });
+    const sharedV1 = await read(second, '/settings/voice');
+    expect(isVoiceSettingsResponse(sharedV1)).toBe(true);
+    expect(sharedV1).not.toHaveProperty('voiceModel');
+    const stored = JSON.parse(map.get(VOICE_SETTINGS_STORAGE_KEY)!) as Record<string, Record<string, unknown>>;
+    expect(stored.windows).toMatchObject({ voiceModel: 'live' });
+    expect(stored.iphone).toMatchObject({ voiceModel: 'live' });
+    expect(stored.shared).not.toHaveProperty('voiceModel');
+
+    // Switching one device back leaves the other alone, and null resets to the realtime default.
+    const winReset = await patch(second, v3('windows'), { expectedRevision: (await read(second, v3('windows'))).revision, voiceModel: null });
+    expect(winReset.json()).toMatchObject({ voiceModel: 'realtime' });
+    expect(await read(second, v3('iphone'))).toMatchObject({ voiceModel: 'live' });
+
+    // Legacy edits keep the stored choice: v1 for iPhone, v2 for Windows, and a shared v1 edit.
+    const iphoneV1 = await patch(second, '/settings/voice?scope=iphone', { expectedRevision: (await read(second, '/settings/voice?scope=iphone')).revision, speed: 1.1 });
+    expect(iphoneV1.statusCode).toBe(200);
+    expect(isVoiceSettingsResponse(iphoneV1.json())).toBe(true);
+    expect(iphoneV1.json()).not.toHaveProperty('voiceModel');
+    const winV2 = await patch(second, '/settings/voice?scope=windows&version=2', { expectedRevision: (await read(second, '/settings/voice?scope=windows')).revision, englishStyle: 'natural' });
+    expect(winV2.statusCode).toBe(200);
+    expect(winV2.json()).not.toHaveProperty('voiceModel');
+    const sharedEdit = await patch(second, '/settings/voice', { expectedRevision: (await read(second, '/settings/voice')).revision, voice: 'ash' });
+    expect(sharedEdit.statusCode).toBe(200);
+    expect(await read(second, v3('iphone'))).toMatchObject({ voiceModel: 'live', speed: 1.1, voice: 'ash' });
+    expect(await read(second, v3('windows'))).toMatchObject({ voiceModel: 'realtime', englishStyle: 'natural' });
+  });
+
+  it('refuses Live while it is unavailable, saves nothing, and never reports a stored Live choice as Realtime', async () => {
+    const { store, map, writeSpy } = createMemorySettingsStore();
+    const app = buildSettingsApp(store, false);
+
+    const windows0 = await read(app, v3('windows'));
+    expect(windows0).toMatchObject({
+      voiceModel: 'realtime',
+      options: { voiceModels: [{ id: 'realtime', available: true }, { id: 'live', available: false }] },
+    });
+
+    const refused = await patch(app, v3('windows'), { expectedRevision: windows0.revision, voice: 'ash', voiceModel: 'live' });
+    expect(refused.statusCode).toBe(422);
+    expect(refused.json()).toMatchObject({ error: 'voice_model_unavailable', model: 'live', current: { voiceModel: 'realtime', voice: 'cedar' } });
+    expect(typeof refused.json().message).toBe('string');
+    expect(isVoiceSettingsResponseV3(refused.json().current)).toBe(true);
+    expect(writeSpy).not.toHaveBeenCalled();
+    expect(map.size).toBe(0);
+
+    // A stale revision is reported first, and Realtime stays selectable.
+    const stale = await patch(app, v3('windows'), { expectedRevision: 'f'.repeat(64), voiceModel: 'live' });
+    expect(stale.statusCode).toBe(409);
+    const realtime = await patch(app, v3('windows'), { expectedRevision: windows0.revision, voiceModel: 'realtime' });
+    expect(realtime.statusCode).toBe(200);
+
+    // Live chosen earlier while it was available stays Live, marked unavailable, so the client can say so instead of using Realtime.
+    const { store: liveStore } = createMemorySettingsStore({
+      [VOICE_SETTINGS_STORAGE_KEY]: JSON.stringify({ shared: {}, windows: {}, iphone: { voiceModel: 'live' }, updatedAt: '2026-01-01T00:00:00.000Z' }),
+    });
+    const later = buildSettingsApp(liveStore, false);
+    const iphone = await read(later, v3('iphone'));
+    expect(iphone).toMatchObject({ voiceModel: 'live', options: { voiceModels: [{ id: 'realtime', available: true }, { id: 'live', available: false }] } });
+    const back = await patch(later, v3('iphone'), { expectedRevision: iphone.revision, voiceModel: 'realtime' });
+    expect(back.json()).toMatchObject({ voiceModel: 'realtime' });
+  });
+
+  it('keeps v1 and v2 byte-compatible, rejects v3 outside the device scopes, and ignores a stray stored model in shared', async () => {
+    const legacy = { voice: 'ash' };
+    const { store: plain } = createMemorySettingsStore({
+      [VOICE_SETTINGS_STORAGE_KEY]: JSON.stringify({ shared: legacy, windows: {}, iphone: {}, updatedAt: null }),
+    });
+    const { store: stray } = createMemorySettingsStore({
+      [VOICE_SETTINGS_STORAGE_KEY]: JSON.stringify({ shared: { ...legacy, voiceModel: 'live' }, windows: {}, iphone: {}, updatedAt: null }),
+    });
+    const plainApp = buildSettingsApp(plain, true);
+    const strayApp = buildSettingsApp(stray, true);
+    expect((await read(strayApp, '/settings/voice')).revision).toBe((await read(plainApp, '/settings/voice')).revision);
+    expect(await read(strayApp, v3('windows'))).toMatchObject({ voiceModel: 'realtime', voice: 'ash' });
+    expect(await read(strayApp, v3('iphone'))).toMatchObject({ voiceModel: 'realtime', voice: 'ash' });
+
+    const v1 = await read(plainApp, '/settings/voice?scope=windows');
+    const v2 = await read(plainApp, '/settings/voice?scope=windows&version=2');
+    expect(isVoiceSettingsResponse(v1)).toBe(true);
+    expect(isVoiceSettingsResponseV2(v2)).toBe(true);
+    expect(v1).not.toHaveProperty('voiceModel');
+    expect(v2).not.toHaveProperty('voiceModel');
+    expect(v1.options).not.toHaveProperty('voiceModels');
+
+    for (const url of ['/settings/voice?version=3', '/settings/voice?scope=shared&version=3', '/settings/voice?scope=windows&version=4']) {
+      expect((await plainApp.inject({ method: 'GET', url, headers: ownerHeaders })).statusCode).toBe(400);
+    }
+    expect((await patch(plainApp, '/settings/voice?scope=shared&version=3', { expectedRevision: v1.revision, voiceModel: 'live' })).statusCode).toBe(400);
+    // Older shapes and unknown values stay strict, and the iPhone never takes the Windows-only delivery style.
+    expect((await patch(plainApp, '/settings/voice?scope=windows', { expectedRevision: v1.revision, voiceModel: 'live' })).statusCode).toBe(400);
+    expect((await patch(plainApp, '/settings/voice?scope=windows&version=2', { expectedRevision: v1.revision, voiceModel: 'live' })).statusCode).toBe(400);
+    expect((await patch(plainApp, v3('windows'), { expectedRevision: v1.revision, voiceModel: 'gpt-live' })).statusCode).toBe(400);
+    expect((await patch(plainApp, v3('iphone'), { expectedRevision: v1.revision, englishStyle: 'natural' })).statusCode).toBe(400);
+    expect((await patch(plainApp, v3('windows'), { expectedRevision: v1.revision, englishStyle: 'natural' })).statusCode).toBe(200);
   });
 });
 
