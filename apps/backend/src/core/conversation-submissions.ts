@@ -22,8 +22,11 @@ export interface SubmissionReceipt {
   readonly turnId: string;
 }
 
-/** Why a reused ID is not the same press: different words, a different kind of press, or a different conversation. */
-export type SubmissionConflictReason = 'payload' | 'kind' | 'conversation';
+/**
+ * Why a reused ID is not the same press: different words, a different kind of press, a different conversation, or (typed Voice
+ * only) a correction that names another press than the one the ID first joined, or that joined at all.
+ */
+export type SubmissionConflictReason = 'payload' | 'kind' | 'conversation' | 'target';
 
 export type SubmissionDecision =
   | { readonly accept: true }
@@ -52,17 +55,24 @@ export function submissionPayloadHash(text: string, attachmentIds: readonly stri
 /**
  * One rule for the SQL store, the route pre-check and test fakes, applied where the receipt is read under the key's lock.
  * A Chat route passes no `voice` scope: a turn and a steer replay to each other, and a Voice receipt never replays to Chat.
- * A typed Voice press passes its conversation: only a Voice receipt from that same conversation replays.
+ * A typed Voice press passes its conversation: only a Voice receipt from that same conversation replays. It may also pass the press
+ * it says it corrects (`joins`). A retry that names one asserts it, so it replays only to a receipt that joined exactly that press;
+ * a retry that names none asserts nothing and replays the receipt's own binding, which is how a reconnect that lost that
+ * metadata still finds its press.
  */
 export function decideSubmission(
   existing: SubmissionReceipt | undefined,
   payloadHash: string,
-  voice?: { readonly sessionId: string },
+  voice?: { readonly sessionId: string; readonly joins?: string },
 ): SubmissionDecision {
   if (!existing) return { accept: true };
   if ((existing.kind === 'voice') !== (voice !== undefined)) return { conflict: true, reason: 'kind' };
   if (voice && existing.sessionId !== voice.sessionId) return { conflict: true, reason: 'conversation' };
-  return existing.payloadHash === payloadHash ? { replay: existing } : { conflict: true, reason: 'payload' };
+  if (existing.payloadHash !== payloadHash) return { conflict: true, reason: 'payload' };
+  if (voice?.joins !== undefined && !(existing.turnId === voice.joins && existing.turnId !== existing.messageId)) {
+    return { conflict: true, reason: 'target' };
+  }
+  return { replay: existing };
 }
 
 /** The `source_item_id` of the one Jarvis answer to a typed Voice press; derived from the stored message, never taken from a transport. */
