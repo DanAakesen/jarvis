@@ -287,6 +287,8 @@ export function createLiveTrialModule(options: LiveTrialModuleOptions): BackendM
         ...(app.usageStore ? { usage: app.usageStore } : {}),
       });
       await entry.registerRoutes(app, pluginOptions);
+      // Settings report Live as selectable only once its call route exists; a missing PI agent returned above.
+      app.liveVoiceAvailability.enabled = true;
     },
   };
 }
