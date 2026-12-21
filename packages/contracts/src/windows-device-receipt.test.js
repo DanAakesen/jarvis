@@ -174,4 +174,3 @@ test('the lookup arrives newest first, the obsolete answer last, and the draft n
   assert.equal(draft.withoutAnchor.claimsPassage, false);
   assert.equal(contracts.readWindowsStoppedPassage(receipts.stopM1.find(({ name }) => name === 'no_anchor').result.stoppedPassage, known), undefined);
 });
-
