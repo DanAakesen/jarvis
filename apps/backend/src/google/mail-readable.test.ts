@@ -1,5 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
+import type { FastifyRequest } from 'fastify';
 import { GoogleApiError } from './api-client.js';
+import { createGoogleModule } from './tools.js';
 import { gapNotes, createMailReads, incomplete, readableMessage } from './mail-readable.js';
 import { selectedContent } from './mail-selection.js';
 import type { RawMessage } from './mail-mime.js';
@@ -90,5 +92,23 @@ describe('shared body reads', () => {
       sourceLink:'https://mail.google.com/mail/u/?authuser=owner%40example.org#all/t1' });
     const whole = await selectedContent({ box:box(), raw:raw([part('text/plain', inline(ask)), part('text/html', damaged)]), active:() => true }, 0);
     expect(whole).not.toHaveProperty('contentWarnings');
+  });
+
+  it('keeps the selected message, its verified partial text and its gap through mail_search threadId selected, without any Gmail or mirror read', async () => {
+    const message = raw([part('text/plain', inline(ask)), part('text/html', damaged)], { id:'m9', ...mixed });
+    const google = { request: vi.fn(async () => { throw new Error('no Gmail read expected'); }) };
+    const mirror = { state: vi.fn(), threads: vi.fn(), thread: vi.fn() };
+    const request = { server:{ mailSync:mirror }, selectedMail:{ box:box(), raw:message, active:() => true } } as unknown as FastifyRequest;
+    const tool = createGoogleModule(google as never, { timeZone:'Europe/Copenhagen' }).tools.find(entry => entry.name === 'mail_search')!;
+    const result = await tool.execute({ threadId:'selected' }, request, new AbortController().signal) as
+      { messages: Record<string, unknown>[]; threadId: string; truncated: boolean };
+    expect(result.messages).toHaveLength(1);
+    expect(result).toMatchObject({ threadId:'t1', truncated:false });
+    expect(result.messages[0]).toMatchObject({ id:'m9', body:ask, bodyTruncated:false,
+      contentGap:{ status:'partial', parts:[{ part:'html', reason:'invalid' }] },
+      contentWarnings:['Part of the message text is damaged.'],
+      sourceLink:'https://mail.google.com/mail/u/?authuser=owner%40example.org#all/t1' });
+    expect(google.request).not.toHaveBeenCalled();
+    expect(mirror.state).not.toHaveBeenCalled();
   });
 });
