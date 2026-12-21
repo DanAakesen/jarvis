@@ -49,6 +49,7 @@ struct JarvisPageHeader<Actions: View>: View {
     let language: JarvisAppLanguage
     let leading: AnyView?
     let info: AnyView?
+    let topAction: AnyView?
     let actions: Actions
 
     init(
@@ -56,12 +57,14 @@ struct JarvisPageHeader<Actions: View>: View {
         language: JarvisAppLanguage,
         leading: AnyView? = nil,
         info: AnyView? = nil,
+        topAction: AnyView? = nil,
         @ViewBuilder actions: () -> Actions
     ) {
         self.title = title
         self.language = language
         self.leading = leading
         self.info = info
+        self.topAction = topAction
         self.actions = actions()
     }
 
@@ -70,11 +73,13 @@ struct JarvisPageHeader<Actions: View>: View {
     var body: some View {
         switch slot {
         case .top:
-            // Home and Chat keep one magnifier beside the title; nothing else to press sits at the top.
+            // Home and Chat keep one magnifier beside the title. Home adds one Edit button beside it (#2689);
+            // nothing else to press sits at the top.
             if !title.isEmpty || info != nil || searchPlacement == .header {
                 HStack(alignment: .center, spacing: theme.spacing.small) {
                     if title.isEmpty { Spacer(minLength: 0) } else { titleView }
                     if let info { info }
+                    if let topAction { topAction }
                     if searchPlacement == .header { JarvisHeaderSearchButton() }
                 }
                 .padding(.horizontal, theme.spacing.large)
@@ -95,6 +100,7 @@ struct JarvisPageHeader<Actions: View>: View {
                 if let leading { leading }
                 if title.isEmpty { Spacer(minLength: 0) } else { titleView }
                 if let info { info }
+                if let topAction { topAction }
                 actions
             }
             .padding(.horizontal, theme.spacing.large)

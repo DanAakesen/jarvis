@@ -2,16 +2,25 @@ import JarvisCore
 import SwiftUI
 
 /// The Home header (`ScreenPhoneApp`): the shared transparent page header with the date as the title, how fresh the
-/// page is, and the one magnifier. Nothing else to press sits at the top.
+/// page is, and the magnifier with the Edit button beside it (#2689). Nothing else to press sits at the top.
 struct JarvisHomeHeader: View {
     let title: String
     let freshnessText: String?
     let freshnessState: JarvisFreshnessState
     var language: JarvisAppLanguage = .en
+    var onEdit: (() -> Void)?
 
     var body: some View {
         JarvisPageHeader(title: title, language: language, info: freshnessText.map { text in
             AnyView(JarvisFreshness(state: freshnessState, text: text).accessibilityIdentifier("today.freshness"))
+        }, topAction: onEdit.map { onEdit in
+            AnyView(JarvisIconButton(
+                title: JarvisTodayLocalization.string(.editHome, language: language),
+                systemImage: "pencil",
+                identifier: "home.edit",
+                hint: JarvisTodayLocalization.string(.editHomeHint, language: language),
+                action: onEdit
+            ))
         }) { EmptyView() }
     }
 }
@@ -20,12 +29,13 @@ struct JarvisHomeHeader: View {
 /// Chat and Voice.
 struct JarvisTodayScreen: View {
     private enum Sheet: Identifiable {
-        case taskDetail(VaultTask), pinnedNote(VaultNote)
+        case taskDetail(VaultTask), pinnedNote(VaultNote), arrange
 
         var id: String {
             switch self {
             case .taskDetail(let task): "task.detail.\(task.id)"
             case .pinnedNote(let note): "note." + note.path
+            case .arrange: "home.arrange"
             }
         }
     }
@@ -56,6 +66,9 @@ struct JarvisTodayScreen: View {
     @State private var healthSyncState: JarvisHealthSyncState?
     @State private var listExpanded = false
     @State private var sheet: Sheet?
+    /// The card order on this device (#2689). The arrange sheet edits a draft that is saved only on Done.
+    @State private var layout = JarvisHomeLayoutStore().load()
+    @State private var draftOrder: [String]?
     @State private var composerDraft = ComposerDraft()
     private var draft: String {
         get { composerDraft.text }
@@ -97,10 +110,7 @@ struct JarvisTodayScreen: View {
         ScrollView {
             VStack(alignment: .leading, spacing: theme.spacing.medium) {
                 JarvisHealthSyncIssue(state: healthSyncState, language: language)
-                JarvisTodayActivityCard(model: model, language: language)
-                todayPanel
-                duePanel
-                pinnedNotes
+                ForEach(visibleSections) { section in card(section) }
                 if model.isShowingOfflineCopy {
                     Text(copy(.offline))
                         .font(JarvisFont.font(size: 12))
@@ -116,7 +126,7 @@ struct JarvisTodayScreen: View {
         .accessibilityIdentifier("today.list")
         .jarvisPageHeader {
             JarvisHomeHeader(title: dateTitle, freshnessText: freshnessText, freshnessState: freshnessState,
-                             language: language)
+                             language: language, onEdit: openArrange)
         }
         .environment(\.timeZone, calendar.timeZone)
         .refreshable {
@@ -180,6 +190,57 @@ struct JarvisTodayScreen: View {
         .sheet(item: $sheet) { presented in
             sheetContent(presented)
         }
+    }
+
+    // MARK: Card order
+
+    private var hasPinnedNotes: Bool { !model.pinnedNotePaths.isEmpty && model.notesClient != nil }
+
+    /// The cards that have something to show now; the single place that decides it.
+    private var availableSections: Set<JarvisHomeSection> {
+        var sections: Set<JarvisHomeSection> = [.activity, .briefing, .due]
+        if hasPinnedNotes { sections.insert(.pinnedNotes) }
+        return sections
+    }
+
+    private var visibleSections: [JarvisHomeSection] { layout.visible(available: availableSections) }
+
+    @ViewBuilder private func card(_ section: JarvisHomeSection) -> some View {
+        switch section {
+        case .activity: JarvisTodayActivityCard(model: model, language: language)
+        case .briefing: todayPanel
+        case .due: duePanel
+        case .pinnedNotes: pinnedNotes
+        }
+    }
+
+    private func title(of section: JarvisHomeSection) -> String {
+        switch section {
+        case .activity: copy(.sectionActivity)
+        case .briefing: copy(.sectionBriefing)
+        case .due: copy(.panelDue)
+        case .pinnedNotes: copy(.pinnedNotes)
+        }
+    }
+
+    private func openArrange() {
+        draftOrder = nil
+        sheet = .arrange
+    }
+
+    /// Done keeps the draft. Cancel, and dismissing the sheet by swiping it down, leave the saved order as it was.
+    private func finishArrange(keep: Bool) {
+        if keep, let draftOrder {
+            var arranged = layout
+            arranged.apply(visibleOrder: draftOrder.compactMap(JarvisHomeSection.init(rawValue:)),
+                           available: availableSections)
+            if arranged != layout {
+                layout = arranged
+                JarvisHomeLayoutStore().save(arranged)
+            }
+        }
+        draftOrder = nil
+        sheet = nil
     }
 
     // MARK: Header
@@ -309,7 +370,7 @@ struct JarvisTodayScreen: View {
     // MARK: Pinned notes
 
     @ViewBuilder private var pinnedNotes: some View {
-        if !model.pinnedNotePaths.isEmpty, model.notesClient != nil {
+        if hasPinnedNotes {
             let strings = JarvisNotesCopy(language: language)
             VStack(alignment: .leading, spacing: theme.spacing.small) {
                 JarvisGroupHeading(title: copy(.pinnedNotes), count: model.pinnedNotePaths.count)
@@ -617,6 +678,16 @@ struct JarvisTodayScreen: View {
     @ViewBuilder
     private func sheetContent(_ presented: Sheet) -> some View {
         switch presented {
+        case .arrange:
+            JarvisReorderSheet(
+                title: copy(.arrangeHome),
+                identifierPrefix: "home.arrange",
+                copy: JarvisNotesCopy(language: language),
+                items: visibleSections.map { JarvisReorderItem(path: $0.rawValue, title: title(of: $0), location: "") },
+                onChanged: { draftOrder = $0 },
+                onClose: { finishArrange(keep: true) },
+                onCancel: { finishArrange(keep: false) }
+            )
         case .taskDetail(let task):
             JarvisTaskDetailSheet(
                 task: task,

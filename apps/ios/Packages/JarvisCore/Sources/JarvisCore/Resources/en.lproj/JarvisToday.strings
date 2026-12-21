@@ -150,3 +150,8 @@
 "today.briefing.notice.latest" = "Showing the latest version of this message.";
 "today.briefing.notice.gone" = "No longer current. The message on the Lock Screen has expired or been replaced. This is what is current now.";
 "today.gotIt" = "Got it";
+"today.edit" = "Edit Home";
+"today.edit.hint" = "Change the order of the cards on Home";
+"today.arrange.title" = "Arrange Home";
+"today.section.activity" = "Health and activity";
+"today.section.briefing" = "Briefing";
