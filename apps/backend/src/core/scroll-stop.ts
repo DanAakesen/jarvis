@@ -14,8 +14,8 @@ export interface ScrollStopTurn {
   /** The turn the words belong to, local to its Windows session. A repeat of the same turn from the same origin never sends a second stop. */
   readonly turnId: string;
   readonly signal: AbortSignal;
-  /** The scroll Dan meant (`activeScrollMotion` when he began to speak). Left out, the scroll running when the stop is sent is stopped. */
-  readonly expectedMotion?: StopMotion;
+  /** The scroll Dan meant (`scrollMotionAtCue` when he began to speak): a motion, or `null` when none ran. Left out, the scroll running when the stop is sent is stopped. */
+  readonly expectedMotion?: StopMotion | null;
   readonly timingHooks?: WindowsVoiceControlTimingHooks;
 }
 
@@ -59,7 +59,7 @@ export function stopSharedScrollForTurn(
   turns.delete(key);
   const result = resolveActiveScrollStop(request, classifier, turn.text, turn.origin, turn.signal, {
     ...(turn.timingHooks ? { timingHooks: turn.timingHooks } : {}),
-    ...(turn.expectedMotion ? { expectedMotion: turn.expectedMotion } : {}),
+    ...(turn.expectedMotion !== undefined ? { expectedMotion: turn.expectedMotion } : {}),
   });
   const entry = { at: now, result };
   turns.set(key, entry);

@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash, randomUUID } from 'node:crypto';
 import type { FastifyRequest } from 'fastify';
 import { workspaceSettingsSections, type JarvisToolCallStatus, type WorkspaceSnapshot } from '@jarvis/contracts';
@@ -3415,6 +3416,7 @@ export function createReflexTargets(
                   if (!activeOrigin?.tabId || !activeOrigin.grant) {
                     throw new ToolRefusal('This turn has no shared internal browser tab to stop scrolling.');
                   }
+                  assertScrollStopStillMeant(req, activeOrigin, activeOrigin.tabId);
                   const stopped = await stopSharedBrowserContinuousScroll(req, activeOrigin, sig);
                   if (!stopped) {
                     throw new ToolRefusal('The shared internal browser tab does not currently support continuous scrolling or has no current page snapshot.');
@@ -4090,6 +4092,34 @@ export interface WindowsVoiceFastPathOptions {
   readonly turnLedger?: WindowsAppDecisionTurnLedger;
   readonly precomputedTargets?: readonly ReflexTarget[];
   readonly timingHooks?: WindowsVoiceControlTimingHooks;
+  /**
+   * The scroll Dan meant, as the transport saw it when he began to speak (`scrollMotionAtCue`): the `StopMotion` that ran, `null` when
+   * none ran (any scroll found later is newer), left out when unknown (the scroll running when the stop is sent is stopped, as before).
+   * Only the shared-tab stop reads it. It is checked again in the tick the stop is sent, so a newer scroll is never stopped, and a
+   * stop for one that ended, lost its share or lost its Windows app is refused with its own reply, even for a target built earlier.
+   */
+  readonly expectedMotion?: StopMotion | null;
+}
+
+/** The cue the Voice transport named for this turn, read by the shared-tab stop when it runs, wherever its target was built. */
+const scrollStopCue = new AsyncLocalStorage<{ readonly expectedMotion: StopMotion | null } | undefined>();
+
+/**
+ * Refuses the shared-tab stop of a Voice turn that named what Dan meant when the scroll he meant can no longer be stopped. It runs in the
+ * same tick the stop is sent. The refusal is the turn's own reply, so the turn ends and nothing falls through to a fresh, unpinned stop.
+ */
+function assertScrollStopStillMeant(request: FastifyRequest, origin: WindowsTurnOrigin, tabId: string): void {
+  const cue = scrollStopCue.getStore();
+  if (!cue) return;
+  const broker = request.server.workspaceCommands;
+  const unreachable = broker?.windowsBrowserTabUnreachable?.(origin);
+  if (unreachable === 'revoked') throw new ToolRefusal('Sharing that tab has ended, so nothing was stopped.');
+  if (unreachable) throw new ToolRefusal('The Windows app that shared that tab is no longer connected, so nothing was stopped.');
+  const block = motionPinBlock(broker?.windowsBrowserScrollState?.(origin, tabId), cue.expectedMotion);
+  if (block === 'stale_motion') {
+    throw new ToolRefusal('The scroll changed since you spoke: a newer one is running, so it was left alone and nothing was stopped.');
+  }
+  if (block === 'not_running') throw new ToolRefusal('The scroll changed since you spoke: it had already ended, so nothing was stopped.');
 }
 
 /**
@@ -4110,7 +4140,8 @@ export function startWindowsVoiceFastPath(
   const turnRequest = windowsTurnRequest(request, origin);
   const source: 'voice-partial' | 'voice-final' = options.mode === 'partial' ? 'voice-partial' : 'voice-final';
   let dispatchStarted = false;
-  const run = windowsTurn.run(origin, () => runReflexTurn(turnRequest, classifier, text, messageId, signal, {
+  const cue = options.expectedMotion === undefined ? undefined : { expectedMotion: options.expectedMotion };
+  const run = windowsTurn.run(origin, () => scrollStopCue.run(cue, () => runReflexTurn(turnRequest, classifier, text, messageId, signal, {
     source,
     budgetMs: windowsReflexBudgetMs,
     rawText: text,
@@ -4119,7 +4150,7 @@ export function startWindowsVoiceFastPath(
     ...(options.turnLedger !== undefined ? { turnLedger: options.turnLedger } : {}),
     ...(options.precomputedTargets !== undefined ? { precomputedTargets: options.precomputedTargets } : {}),
     ...(options.timingHooks !== undefined ? { timingHooks: options.timingHooks } : {}),
-  }));
+  })));
   return run.then(
     (action) => {
       if (action === null && dispatchStarted) {
@@ -4330,18 +4361,42 @@ export type ScrollStopResult =
   | { readonly status: 'unconfirmed'; readonly outcome: ActiveScrollStopOutcome; readonly outcomeUnknown: boolean }
   | { readonly status: 'not_stopped'; readonly reason: ScrollStopRefusal };
 
-const sameMotion = (left: StopMotion | undefined, right: StopMotion): boolean =>
-  left !== undefined && left.workspaceSessionId === right.workspaceSessionId && left.tabId === right.tabId && left.motionId === right.motionId;
+const sameMotion = (left: StopMotion | undefined, right: StopMotion | null): boolean =>
+  left !== undefined && right !== null &&
+  left.workspaceSessionId === right.workspaceSessionId && left.tabId === right.tabId && left.motionId === right.motionId;
 
 /**
- * The continuous scroll running on this exact shared tab right now. A caller names it as `expectedMotion` when Dan starts to speak,
- * so a stop resolved seconds later never lands on a newer scroll.
+ * Whether the scroll a caller named is still the one a stop would end, read from the broker's current state. `expected` is the cue:
+ * a motion, `null` for none at the cue (any scroll now is newer), or `undefined` when the caller named nothing and nothing is pinned.
  */
-export function activeScrollMotion(request: FastifyRequest, origin: WindowsTurnOrigin): StopMotion | undefined {
+function motionPinBlock(
+  state: SharedTabScrollState | undefined,
+  expected: StopMotion | null | undefined,
+): 'not_running' | 'stale_motion' | undefined {
+  if (expected === undefined) return undefined;
+  if (state?.continuousScrollActive) return sameMotion(state.motion, expected) ? undefined : 'stale_motion';
+  return expected === null ? undefined : 'not_running';
+}
+
+/**
+ * What a transport knows of the shared tab's scroll when Dan begins to speak, to pass on as `expectedMotion`: the scroll running,
+ * `null` when none runs (a scroll found later is a newer one and is never stopped), `undefined` when this origin has no shared tab
+ * or the broker holds no state for it, or a scroll runs that the broker has not yet named (the scroll running when the stop is sent is stopped).
+ */
+export function scrollMotionAtCue(request: FastifyRequest, origin: WindowsTurnOrigin): StopMotion | null | undefined {
   const effectiveOrigin = effectiveSharedTabOrigin(request, origin);
   if (!effectiveOrigin?.tabId || effectiveOrigin.ownerId !== request.principal?.objectId) return undefined;
   const known = request.server.workspaceCommands?.windowsBrowserScrollState?.(effectiveOrigin, effectiveOrigin.tabId);
-  return known?.continuousScrollActive ? known.motion : undefined;
+  if (!known) return undefined;
+  return known.continuousScrollActive ? known.motion : null;
+}
+
+/**
+ * The continuous scroll running on this exact shared tab right now, or `undefined`. A caller that must also tell "none" from "not
+ * known" uses `scrollMotionAtCue`.
+ */
+export function activeScrollMotion(request: FastifyRequest, origin: WindowsTurnOrigin): StopMotion | undefined {
+  return scrollMotionAtCue(request, origin) ?? undefined;
 }
 
 /**
@@ -4366,7 +4421,8 @@ export async function tryStopActiveWindowsContinuousScroll(
  * The same targeted stop with every outcome named, for a caller that must tell Dan or its own model what happened (the Live
  * adapter while ask_jarvis is busy). One Decision call against exactly one target, no PI, no inspect, and no other work cancelled.
  * With `expectedMotion` the stop is bound to the scroll Dan meant: it is checked before Decision is asked and again in the same
- * tick the stop is sent, so a newer scroll is never stopped. Sharing and the Windows session are checked at both points too.
+ * tick the stop is sent, so a newer scroll is never stopped. `null` means none ran when he began to speak, so any scroll found is
+ * newer and nothing is stopped. Sharing and the Windows session are checked at both points too.
  */
 export async function resolveActiveScrollStop(
   request: FastifyRequest,
@@ -4374,7 +4430,7 @@ export async function resolveActiveScrollStop(
   text: string,
   origin: WindowsTurnOrigin,
   signal: AbortSignal,
-  options?: { readonly timingHooks?: WindowsVoiceControlTimingHooks; readonly expectedMotion?: StopMotion },
+  options?: { readonly timingHooks?: WindowsVoiceControlTimingHooks; readonly expectedMotion?: StopMotion | null },
 ): Promise<ScrollStopResult> {
   const notStopped = (reason: ScrollStopRefusal): ScrollStopResult => ({ status: 'not_stopped', reason });
   const trimmed = text.trim();
@@ -4391,7 +4447,7 @@ export async function resolveActiveScrollStop(
     if (unreachable) return unreachable;
     const state = broker.windowsBrowserScrollState?.(effectiveOrigin, tabId);
     if (!state?.supportsContinuousScroll || !state.continuousScrollActive || !state.snapshotId) return 'not_running';
-    return expectedMotion && !sameMotion(state.motion, expectedMotion) ? 'stale_motion' : state;
+    return motionPinBlock(state, expectedMotion) ?? state;
   };
   const known = gate();
   if (typeof known === 'string') return notStopped(known);
