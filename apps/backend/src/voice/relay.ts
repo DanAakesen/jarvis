@@ -14,7 +14,7 @@ import {
   type WindowsOriginInput,
   type WindowsTurnOrigin,
 } from '../core/windows-origin.js';
-import type { RequestView } from '../core/work-context.js';
+import type { RequestView, StopMotion } from '../core/work-context.js';
 import { createHash, randomUUID } from 'node:crypto';
 import type { FastifyBaseLogger } from 'fastify';
 import WebSocket, { type RawData } from 'ws';
@@ -37,8 +37,8 @@ import {
 import { isVoiceSettingsScope, uiNavigationCancelReasons, type UiNavigationCancelReason } from '@jarvis/contracts';
 import { createPiVoiceTurns, type PiVoiceAgent } from './pi-voice.js';
 import type { OwnerGreetingContinuity, SpokenGreetingBrief } from '../pi/greeting-continuity.js';
-import { isVoiceServerToolName, refuseVoiceToolCall, voiceToolIdentity, voiceToolIdentityMatches, type MotionAtCue } from './tool-contract.js';
-import { captureMotionAtCue } from './motion-cue.js';
+import { isVoiceServerToolName, refuseVoiceToolCall, voiceToolIdentity, voiceToolIdentityMatches } from './tool-contract.js';
+import { scrollMotionAtCue } from '../core/reflex.js';
 import { createVoiceToolExecutor } from './tool-execution.js';
 import {
   buildRealtimeSessionMutableUpdate,
@@ -116,8 +116,11 @@ interface InputGroup {
   readonly mail?: MailSnapshot;
   /** The owner's work context as it stood when this spoken turn began, bound to its message at first persistence and never retaken. */
   readonly requestView?: RequestView;
-  /** The scroll on this turn's shared tab when its speech began, read once and never refreshed; see `MotionAtCue`. Set on every Windows turn. */
-  motionAtCue?: MotionAtCue;
+  /**
+   * The scroll on this turn's shared tab when its speech began (`scrollMotionAtCue`): a motion, `null` when the tab was known idle,
+   * left out when unknown. Set once where the group is made and never refreshed, so a duplicate speech callback keeps the first cue.
+   */
+  expectedMotion?: StopMotion | null;
   readonly briefing?: { ref: HomeBriefingRef; origin: unknown; bound: Promise<boolean> };
   text: string;
   lastDeltaAt: number;
@@ -1566,15 +1569,16 @@ function registerVoiceRoute(
       // The view is taken here, where the spoken turn begins and before it awaits anything (transcription, the persistence queue,
       // its own save), so a stop that lands while it is being saved is never taken for one it had in view. The scroll on the shared tab
       // is read at the same moment and kept for this turn alone: a stop Dan asks for answers to that scroll, never to a newer one.
+      // Left out when unknown; a duplicate speech_started never replaces it.
       const requestView = app.workContext?.acceptRequest(ownerObjectId);
-      const motionAtCue = captureMotionAtCue(request, windowsOrigin);
+      const expectedMotion = windowsOrigin ? scrollMotionAtCue(request, windowsOrigin) : undefined;
       const group: InputGroup = {
         carPlay,
         createdEpoch: bargeInEpoch,
         ...(windowsOrigin ? { windowsOrigin } : {}),
         ...(mail ? {mail} : {}),
         ...(requestView ? { requestView } : {}),
-        ...(motionAtCue ? { motionAtCue } : {}),
+        ...(expectedMotion !== undefined ? { expectedMotion } : {}),
         ...(pendingBriefing ? { briefing: pendingBriefing } : {}),
         ...(providerItemId ? { providerItemId } : {}),
         id: `input_${randomUUID().replaceAll('-', '')}`,
@@ -2255,7 +2259,7 @@ function registerVoiceRoute(
       // message only where this attempt stores it.
       const requestView = app.workContext?.acceptRequest(ownerObjectId);
       // The scroll on the shared tab is read at this same moment, before anything this press awaits.
-      const motionAtAcceptance = captureMotionAtCue(request, windowsOrigin);
+      const motionAtAcceptance = windowsOrigin ? scrollMotionAtCue(request, windowsOrigin) : undefined;
       // Whatever spoken turn is still queued here is one the gate released (nothing was heard, or the provider has gone
       // quiet): drop it so no later provider reply is taken for an answer to it. The cut follows with it: a new Send stops the
       // sound at once and never waits for storage, while a retry of an ID that earlier ended without a stored outcome only
@@ -2318,14 +2322,14 @@ function registerVoiceRoute(
       const dispatchStoredPress = (message: ConversationMessage): void => {
         unsettledPresses.delete(clientMessageId);
         if (reconciling) cutForPress();
-        // A retry after an earlier attempt of this ID ended without a stored outcome cannot say what scrolled at Dan's first press.
-        const motionAtCue: MotionAtCue | undefined = reconciling && originAtPress ? { kind: 'unknown' } : motionAtAcceptance;
+        // A retry after an earlier attempt of this ID ended without a stored outcome cannot say what scrolled at Dan's first press: unknown.
+        const expectedMotion = reconciling ? undefined : motionAtAcceptance;
         const group: InputGroup = {
           carPlay,
           createdEpoch: bargeInEpoch,
           ...(originAtPress ? { windowsOrigin: originAtPress } : {}),
           ...(mailAtPress ? { mail: mailAtPress } : {}),
-          ...(motionAtCue ? { motionAtCue } : {}),
+          ...(expectedMotion !== undefined ? { expectedMotion } : {}),
           id: groupId,
           text,
           lastDeltaAt: clock.now(),
@@ -2778,7 +2782,8 @@ function registerVoiceRoute(
             carPlay: ownerGroup.carPlay,
             typed: ownerGroup.typed === true,
             ...(ownerGroup.mail ? { mail: ownerGroup.mail } : {}),
-            ...(dispatchOrigin ? { windowsOrigin: dispatchOrigin, motionAtCue: ownerGroup.motionAtCue ?? { kind: 'unknown' as const } } : {}),
+            ...(dispatchOrigin ? { windowsOrigin: dispatchOrigin } : {}),
+            ...(dispatchOrigin && ownerGroup.expectedMotion !== undefined ? { expectedMotion: ownerGroup.expectedMotion } : {}),
           },
           signal,
           isCurrent: () => toolBatchIsCurrent(batch, signal),
@@ -3052,9 +3057,6 @@ function registerVoiceRoute(
             !currentInput.transcriptionFinalized && !currentInput.boundToResponse) {
           currentInput.createdEpoch = bargeInEpoch;
           currentInput.lastDeltaAt = clock.now();
-          // This unbound group is where Dan's speech now begins: the scroll he is looking at is the one running now.
-          const motionAtCue = captureMotionAtCue(request, currentInput.windowsOrigin);
-          if (motionAtCue) currentInput.motionAtCue = motionAtCue;
           if (itemId) bindProviderItemId(currentInput, itemId);
           currentInput.speechOpen = true;
         } else {

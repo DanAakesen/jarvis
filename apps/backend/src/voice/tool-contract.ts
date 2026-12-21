@@ -61,17 +61,6 @@ export interface VoiceToolIdentity {
   readonly delegationId?: string;
 }
 
-/**
- * The continuous scroll on the turn's shared tab at the moment Dan began to speak or his typed Send was accepted, so a stop he asks
- * for resolves seconds later against that scroll and never against a newer one. `none` means nothing scrolled then (a scroll found
- * later is newer); `unknown` means it could not be told (never read as `none`); `motion` names the scroll. It is read once by the
- * adapter and is never refreshed when the tool runs.
- */
-export type MotionAtCue =
-  | { readonly kind: 'none' }
-  | { readonly kind: 'unknown' }
-  | { readonly kind: 'motion'; readonly motion: StopMotion };
-
 /** One tool call from a Voice model after the adapter verified the owner's own words. Nothing here names a provider or transport. */
 export interface VoiceToolRequest extends VoiceToolIdentity {
   readonly tool: VoiceServerToolName;
@@ -91,8 +80,13 @@ export interface VoiceToolRequest extends VoiceToolIdentity {
   readonly mail?: MailSnapshot;
   /** Set only when the surface is an authenticated Windows session; its absence is what routes a turn to an iPhone. */
   readonly windowsOrigin?: WindowsTurnOrigin;
-  /** Set with `windowsOrigin` on every Windows request, so a missing cue is never taken for `none`; absent on an iPhone request. */
-  readonly motionAtCue?: MotionAtCue;
+  /**
+   * The scroll on the turn's shared tab when Dan began to speak or his typed Send was accepted (`scrollMotionAtCue`), read once by the
+   * adapter and never refreshed when the tool runs, so a stop he asks for seconds later answers to that scroll and never a newer one.
+   * A `StopMotion` names the scroll; `null` means the tab was known idle (any scroll found later is newer, so it is never stopped);
+   * absent means unknown and is never read as `null`. It is passed unchanged as `startWindowsVoiceFastPath`'s `expectedMotion`.
+   */
+  readonly expectedMotion?: StopMotion | null;
 }
 
 /** A request with the adapter's liveness view of it. */

@@ -6844,6 +6844,40 @@ describe('Windows Voice typed input in the live Realtime conversation', () => {
         expect(cancelledIds(relay)).toHaveLength(1);
       });
 
+      it('leaves the playing sound alone when this call is sent an id it already knows, a replay or other words, and still cuts for a new Send', async () => {
+        const ledger = pressLedger();
+        const relay = await connect(ledger, '9027');
+        relay.browser.send(JSON.stringify({ type: 'jarvis.microphone.active' }));
+        const id = inputTextId();
+        sendTyped(relay, id, 'Add oat milk');
+        await until(() => receipts(relay).length === 1, 'accepted receipt');
+        // The model answers the press and the reply is still playing on the device.
+        const tag = (responseCreates(relay)[0]!.response as { metadata: { jarvis_create: string } }).metadata.jarvis_create;
+        relay.sendUpstream({ type: 'response.created', response: { id: 'resp_milk', metadata: { jarvis_create: tag } } });
+        relay.sendUpstream({ type: 'response.output_audio.delta', response_id: 'resp_milk', delta: pcm(5) });
+        relay.sendUpstream({ type: 'response.output_audio_transcript.done', response_id: 'resp_milk', transcript: 'Added oat milk.' });
+        relay.sendUpstream({ type: 'response.done', response: { id: 'resp_milk', status: 'completed' } });
+        await until(() => relay.received.some(e => e.type === 'jarvis.voice.response.completed'), 'reply completed');
+        const saves = ledger.state.attempts;
+
+        sendTyped(relay, id, 'Add oat milk');
+        await until(() => receipts(relay).length === 2, 'replayed receipt');
+        sendTyped(relay, id, 'Add almond milk');
+        await until(() => receipts(relay).length === 3, 'conflict receipt');
+        await settle(liveSockets);
+        expect(receipts(relay)[1]).toEqual(receipts(relay)[0]);
+        expect(rejected(relay, 'conflict')).toHaveLength(1);
+        expect(cancelledIds(relay)).toEqual([]);
+        expect(relay.upstreamEvents.filter(e => e.type === 'response.cancel')).toHaveLength(0);
+        expect(ledger.state.attempts).toBe(saves);
+
+        // The same sound is cut at once by a Send that is new: the cut is not disabled, it is just not triggered by a known id.
+        sendTyped(relay, inputTextId(), 'Add rye bread');
+        await until(() => cancelledIds(relay).length === 1, 'sound cut by a new Send');
+        await until(() => receipts(relay).length === 4, 'accepted receipt');
+        expect(receipts(relay)[3]).toMatchObject({ status: 'accepted' });
+      });
+
       it.each([
         { fault: 'lose_ack', cuts: false },
         { fault: 'throw', cuts: true },
@@ -6872,10 +6906,11 @@ describe('Windows Voice typed input in the live Realtime conversation', () => {
         expect(typedItems(relay)).toHaveLength(cuts ? 1 : 0);
       });
 
-      // Accepted without a pre-read: an id this call has not seen cannot be told from a new Send until storage answers, and a new Send
-      // must stop the sound at once. A resend on another connection of an id that was stored there therefore cuts the sound of the call it
-      // arrives on, but only that: it stores, sends, pins and retargets nothing, and the original receipt is untouched.
-      it('cuts the sound of the call a stale resend arrives on, and nothing else: it stores, sends, pins and retargets nothing', async () => {
+      // The first-seen limitation, not an accepted behaviour: this relay has no memory of an id an earlier call stored, and telling it from a
+      // new Send needs a store read, which a new Send must not wait for. Whether the sound of this call is cut for such an id is therefore not
+      // asserted here, and clients never post an old press into a new call (they reconcile it by its original History entry). What
+      // is asserted is the part the relay can guarantee: the resend stores, sends, pins and retargets nothing, and the receipt stays untouched.
+      it('answers a stale resend from the store and stores, sends, pins and retargets nothing', async () => {
         const ledger = pressLedger();
         const earlier = await connect(ledger, '9025');
         const id = inputTextId();
@@ -6890,7 +6925,6 @@ describe('Windows Voice typed input in the live Realtime conversation', () => {
         await until(() => receipts(relay).length === 1, 'conflict receipt');
         await settle(liveSockets);
         expect(rejected(relay, 'conflict')).toHaveLength(1);
-        expect(cancelledIds(relay)).toHaveLength(1);
         // The spoken turn the call is playing was stored too; the resent text exists once, in the conversation it was first stored in.
         expect(ledger.messages.filter(m => m.text === 'Move the dentist')).toHaveLength(1);
         expect(typedItems(relay)).toHaveLength(0);
@@ -8424,6 +8458,8 @@ describe('work that keeps running when Dan interrupts the audio', () => {
   describe('the scroll in view when a request begins', () => {
     /** A Windows call bound to a shared tab whose app confirms every scroll command, as the real client does. */
     const sharedTab = async (relay: Relay) => {
+      /** Every frame the app was sent, so a test can tell a stop that reached it from one that was refused first. */
+      const frames: WindowsBrowserFrame[] = [];
       const owner = relay.owner;
       const lease = crypto.randomUUID();
       const tabId = `web-${crypto.randomUUID()}`;
@@ -8434,6 +8470,7 @@ describe('work that keeps running when Dan interrupts the audio', () => {
       } as WorkspaceSnapshot, lease);
       const disconnect = relay.broker.windowsBrowser.connect(owner, connection.sessionId, (frame) => {
         if (frame.kind === 'cancel') return true;
+        frames.push(frame);
         setImmediate(() => relay.broker.windowsBrowser.receipt(owner, connection.sessionId, frame.id, frame.tabId, true,
           { acted: true, action: 'scroll', scrollState: frame.kind === 'act' && frame.input.mode === 'stop' ? 'stopped' : 'running' }));
         return true;
@@ -8457,6 +8494,8 @@ describe('work that keeps running when Dan interrupts the audio', () => {
       const running = () => relay.broker.windowsBrowserScrollState(origin, tabId);
       return {
         disconnect,
+        frames,
+        running,
         /** Reads the page, so the broker holds scroll state for the tab without anything scrolling. */
         read: () => relay.broker.recordWindowsBrowserSnapshot(origin, tabId, { supportsContinuousScroll: true, snapshotId: `snap-${pages += 1}`, url: 'https://www.dr.dk/' }),
         /** Starts a continuous scroll and returns the motion the broker names for it. */
@@ -8464,7 +8503,34 @@ describe('work that keeps running when Dan interrupts the audio', () => {
         stop: async () => { await act('stop'); expect(running()!.continuousScrollActive).toBe(false); },
       };
     };
-    const cueOf = (callId: string) => executorHook.seen.find(request => request.callId === callId)?.motionAtCue;
+    const cueOf = (callId: string) => executorHook.seen.find(request => request.callId === callId)?.expectedMotion;
+    /** A Decision that picks the shared-tab stop only when the test lets it, so a scroll can change while the words are being classified. */
+    const gatedStop = () => {
+      let release!: () => void;
+      const gate = new Promise<void>(resolve => { release = resolve; });
+      let classified = 0;
+      const classifier: ReflexClassifier = {
+        classify: async (_text, targets) => {
+          classified += 1;
+          await gate;
+          return { addressed: true, intent: 'action', confidence: 0.98, needsConfirmation: false, wholeRequest: true, completeCommand: true,
+            target: targets.find(({ choice }) => choice === 'browser_shared_scroll_stop') ?? null };
+        },
+      };
+      return { classifier, release, classifying: () => classified };
+    };
+    /** The browser tool the shared-tab stop is built from; the stop never reaches its agent, so the agent has nothing to decide. */
+    const browserTools = () => ({
+      toolCallStore: { record: async () => undefined } as unknown as ToolCallStore,
+      modules: [createBrowserAgentModule(createBrowserAgent(
+        { decide: async () => ({ operation: 'scroll_stop', confidence: 0.96, completesGoal: true }) },
+        { generateText: async () => null, verifyCompletion: async () => ({ status: 'not_complete' as const }) },
+      ))],
+    });
+    const stopWords = async (relay: Relay) => {
+      await speaks(relay, 'item_stop', 'Stop scrolling');
+      relay.sendUpstream(completedToolResponse('call_stop', VOICE_TOOL_CONTROL_WINDOWS, { request: 'Stop scrolling' }));
+    };
 
     it('names the scroll running when Dan began to speak, never one that started while his words were still being transcribed, and keeps running siblings', async () => {
       const pi = lookups({ 'Who organized the meeting?': 'Anders Berg organized it.', 'Where is the budget?': 'In the shared folder.' });
@@ -8481,17 +8547,17 @@ describe('work that keeps running when Dan interrupts the audio', () => {
       relay.sendMai({ type: 'conversation.item.input_audio_transcription.completed', transcript: 'Who organized the meeting?' });
       relay.sendUpstream(completedToolResponse('call_first', VOICE_TOOL_ASK_JARVIS, { request: 'Who organized the meeting?' }));
       await until(() => pi.ran.length === 1, 'first lookup started');
-      expect(cueOf('call_first')).toEqual({ kind: 'motion', motion: first });
+      expect(cueOf('call_first')).toEqual(first);
 
       // The next request began while the newer scroll ran, so it names that one; the earlier lookup is untouched.
       await ask(relay, 'second', 'Where is the budget?');
       await until(() => pi.ran.length === 2, 'second lookup started');
-      expect(cueOf('call_second')).toEqual({ kind: 'motion', motion: second });
+      expect(cueOf('call_second')).toEqual(second);
       expect(pi.aborted('Who organized the meeting?')).toBe(false);
       expect(pi.aborted('Where is the budget?')).toBe(false);
     });
 
-    it('reads nothing scrolling as none, and a tab or connection it cannot read as unknown, never one for the other', async () => {
+    it('reads nothing scrolling as null, and a tab or connection it cannot read as absent, never one for the other', async () => {
       const pi = lookups({ 'First question': 'One.', 'Second question': 'Two.', 'Third question': 'Three.' });
       const relay = await startRelay(storeFor('wk21'), pi.agent, undefined, { headers: windowsHeaders });
       const tab = await sharedTab(relay);
@@ -8499,17 +8565,17 @@ describe('work that keeps running when Dan interrupts the audio', () => {
       // The broker holds no scroll record for the tab yet, so it cannot say nothing scrolls.
       await ask(relay, 'unread', 'First question');
       await until(() => pi.ran.length === 1, 'first lookup started');
-      expect(cueOf('call_unread')).toEqual({ kind: 'unknown' });
+      expect(executorHook.seen.find(request => request.callId === 'call_unread')).not.toHaveProperty('expectedMotion');
 
       tab.read();
       await ask(relay, 'idle', 'Second question');
       await until(() => pi.ran.length === 2, 'second lookup started');
-      expect(cueOf('call_idle')).toEqual({ kind: 'none' });
+      expect(executorHook.seen.find(request => request.callId === 'call_idle')).toHaveProperty('expectedMotion', null);
 
       tab.disconnect();
       await ask(relay, 'cut', 'Third question');
       await until(() => pi.ran.length === 3, 'third lookup started');
-      expect(cueOf('call_cut')).toEqual({ kind: 'unknown' });
+      expect(executorHook.seen.find(request => request.callId === 'call_cut')).not.toHaveProperty('expectedMotion');
     });
 
     it('captures a typed Send at acceptance, so a scroll that begins before its lookup runs is not the one it means', async () => {
@@ -8526,7 +8592,7 @@ describe('work that keeps running when Dan interrupts the audio', () => {
       relay.sendUpstream(completedToolResponse('call_typed', VOICE_TOOL_ASK_JARVIS, { request: 'Check the forecast' }, 'resp_typed'));
       await until(() => pi.ran.length === 1, 'typed lookup started');
 
-      expect(cueOf('call_typed')).toEqual({ kind: 'motion', motion: earlier });
+      expect(cueOf('call_typed')).toEqual(earlier);
     });
 
     it('hands an iPhone request no cue, since nothing there can scroll a shared tab', async () => {
@@ -8536,7 +8602,107 @@ describe('work that keeps running when Dan interrupts the audio', () => {
       await ask(relay, 'agenda');
       await until(() => pi.ran.length === 1, 'lookup started');
 
-      expect(executorHook.seen.find(request => request.callId === 'call_agenda')).not.toHaveProperty('motionAtCue');
+      expect(executorHook.seen.find(request => request.callId === 'call_agenda')).not.toHaveProperty('expectedMotion');
+    });
+
+    it('keeps the first cue when the provider repeats speech_started for the same utterance', async () => {
+      const pi = lookups({});
+      const relay = await startRelay(storeFor('wk24'), pi.agent, undefined, { headers: windowsHeaders });
+      const tab = await sharedTab(relay);
+      const first = await tab.start();
+
+      relay.sendUpstream({ type: 'input_audio_buffer.speech_started' });
+      await tab.stop();
+      const second = await tab.start();
+      expect(second.motionId).not.toBe(first.motionId);
+      // The provider names the item only now, in a second callback for the same utterance: it joins the open group.
+      relay.sendUpstream({ type: 'input_audio_buffer.speech_started', item_id: 'item_dup' });
+      await relay.commitTurn('item_dup');
+      relay.sendMai({ type: 'conversation.item.input_audio_transcription.completed', transcript: 'Stop scrolling' });
+      relay.sendUpstream(completedToolResponse('call_dup', VOICE_TOOL_CONTROL_WINDOWS, { request: 'Stop scrolling' }));
+      await until(() => executorHook.seen.some(request => request.callId === 'call_dup'), 'tool reached the executor');
+
+      expect(cueOf('call_dup')).toEqual(first);
+    });
+
+    describe('a stop Dan said about one scroll while another may start', () => {
+      const lookupText = 'Who organized the meeting?';
+      const survives = async (relay: Relay, pi: ReturnType<typeof lookups>, tab: Awaited<ReturnType<typeof sharedTab>>, second: unknown) => {
+        // Nothing was stopped: the app was sent nothing further, the newer scroll still runs and the lookup is untouched.
+        expect(tab.running()).toMatchObject({ continuousScrollActive: true, motion: second });
+        expect(pi.aborted(lookupText)).toBe(false);
+        pi.finish(lookupText);
+        await until(() => outputOf(relay, 'lookup') !== undefined, 'lookup result handed over');
+        expect(outputOf(relay, 'lookup')).toEqual({ ok: true, outcome: 'ok', answer: 'Anders Berg organized it.' });
+      };
+
+      it('leaves a newer scroll and an unrelated lookup alone when the scroll Dan meant ended and another began while his words were classified', async () => {
+        const pi = lookups({ [lookupText]: 'Anders Berg organized it.' });
+        const decision = gatedStop();
+        const relay = await startRelay(storeFor('wk25'), pi.agent, undefined, { headers: windowsHeaders, reflexClassifier: decision.classifier, ...browserTools() });
+        const tab = await sharedTab(relay);
+        const first = await tab.start();
+        await ask(relay, 'lookup', lookupText);
+        await until(() => pi.ran.length === 1, 'lookup started');
+
+        await stopWords(relay);
+        await until(() => decision.classifying() === 1, 'stop being classified');
+        expect(cueOf('call_stop')).toEqual(first);
+        await tab.stop();
+        const second = await tab.start();
+        expect(second.motionId).not.toBe(first.motionId);
+        const sent = tab.frames.length;
+
+        decision.release();
+        await until(() => outputOf(relay, 'stop') !== undefined, 'stop answered');
+        expect(outputOf(relay, 'stop')).toMatchObject({ ok: false, status: expect.any(String), message: expect.stringContaining('a newer one is running') });
+        expect(tab.frames).toHaveLength(sent);
+        await survives(relay, pi, tab, second);
+      });
+
+      it('leaves a scroll that began after Dan spoke while nothing scrolled alone, and the lookup too', async () => {
+        const pi = lookups({ [lookupText]: 'Anders Berg organized it.' });
+        const decision = gatedStop();
+        const relay = await startRelay(storeFor('wk26'), pi.agent, undefined, { headers: windowsHeaders, reflexClassifier: decision.classifier, ...browserTools() });
+        const tab = await sharedTab(relay);
+        tab.read();
+        await ask(relay, 'lookup', lookupText);
+        await until(() => pi.ran.length === 1, 'lookup started');
+
+        await stopWords(relay);
+        await until(() => decision.classifying() === 1, 'stop being classified');
+        expect(executorHook.seen.find(request => request.callId === 'call_stop')).toHaveProperty('expectedMotion', null);
+        const second = await tab.start();
+        const sent = tab.frames.length;
+
+        decision.release();
+        await until(() => outputOf(relay, 'stop') !== undefined, 'stop answered');
+        expect(outputOf(relay, 'stop')).toMatchObject({ ok: false, message: expect.stringContaining('a newer one is running') });
+        expect(tab.frames).toHaveLength(sent);
+        await survives(relay, pi, tab, second);
+      });
+
+      it('stops the scroll Dan meant when it is still the one running, and only the app confirming it says so', async () => {
+        const pi = lookups({ [lookupText]: 'Anders Berg organized it.' });
+        const decision = gatedStop();
+        const relay = await startRelay(storeFor('wk27'), pi.agent, undefined, { headers: windowsHeaders, reflexClassifier: decision.classifier, ...browserTools() });
+        const tab = await sharedTab(relay);
+        const first = await tab.start();
+        await ask(relay, 'lookup', lookupText);
+        await until(() => pi.ran.length === 1, 'lookup started');
+
+        await stopWords(relay);
+        await until(() => decision.classifying() === 1, 'stop being classified');
+        const sent = tab.frames.length;
+        decision.release();
+        await until(() => outputOf(relay, 'stop') !== undefined, 'stop answered');
+
+        expect(cueOf('call_stop')).toEqual(first);
+        expect(outputOf(relay, 'stop')).toMatchObject({ ok: true, status: 'completed' });
+        expect(tab.frames.slice(sent).map(frame => frame.kind === 'act' ? frame.input.mode : frame.kind)).toEqual(['stop']);
+        expect(tab.running()).toMatchObject({ continuousScrollActive: false });
+        expect(pi.aborted(lookupText)).toBe(false);
+      });
     });
   });
 });

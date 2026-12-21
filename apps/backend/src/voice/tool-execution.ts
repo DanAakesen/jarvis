@@ -13,7 +13,6 @@ import {
   VOICE_TOOL_NAVIGATE_JARVIS_UI,
   refuseVoiceToolCall,
   voiceToolIdentity,
-  type MotionAtCue,
   type VoiceToolExecutor,
   type VoiceToolOutput,
   type VoiceToolOutputSettlement,
@@ -149,14 +148,14 @@ export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor 
     host.emitToolState('started', request.callId);
     run.dispatched();
     try {
-      // The cue travels as the caller captured it, never re-read here. `expectedMotion` is not an option of the core fast path yet, so
-      // it is ignored there until the Decision owner's option lands; typing it here keeps that join to this one object.
-      const options: WindowsVoiceFastPathOptions & { readonly expectedMotion?: MotionAtCue } = {
+      // The cue travels as the caller captured it, never re-read here: `null` (known idle) is passed as `null`, and only an unknown cue
+      // leaves the option out.
+      const options: WindowsVoiceFastPathOptions = {
         mode: 'final',
         turnId: request.turnId,
         turnLedger: app.windowsAppTurnLedger,
         ...(timingAttempt ? { timingHooks: timingAttempt.hooks } : {}),
-        ...(request.motionAtCue ? { expectedMotion: request.motionAtCue } : {}),
+        ...(request.expectedMotion !== undefined ? { expectedMotion: request.expectedMotion } : {}),
       };
       const fastPath = await startWindowsVoiceFastPath(
         ownerRequest,
