@@ -104,6 +104,29 @@ describe('committed SQL manifest', () => {
     expect(down.sql).toContain('DROP COLUMN daily_x_watch_checks_limit');
   });
 
+  it('refuses to roll back stored typed Voice press receipts instead of deleting their duplicate-write evidence', async () => {
+    const { sql } = await readDownMigration('0154_conversation_voice_press.sql');
+    expect(sql).toMatch(/IF EXISTS \(SELECT 1 FROM dbo\.conversation_submissions WHERE kind = 'voice'\)\s+THROW 51154/u);
+    expect(sql).not.toMatch(/\bDELETE\b/iu);
+    expect(sql.indexOf('THROW')).toBeLessThan(sql.indexOf('DROP CONSTRAINT'));
+  });
+
+  it('refuses to roll back Chat receipts and sent-draft markers while any exist, and still rolls back an empty table', async () => {
+    const receipts = (await readDownMigration('0153_conversation_submissions.sql')).sql;
+    expect(receipts).toMatch(/IF EXISTS \(SELECT 1 FROM dbo\.conversation_submissions\)\s+THROW 51153/u);
+    expect(receipts.indexOf('THROW')).toBeLessThan(receipts.indexOf('DROP TABLE'));
+    expect(receipts).toContain('DROP TABLE dbo.conversation_submissions;');
+
+    const sent = (await readDownMigration('0152_conversation_draft_sent.sql')).sql;
+    expect(sent).toMatch(/IF EXISTS \(SELECT 1 FROM dbo\.conversation_drafts WHERE sent_revision IS NOT NULL OR sent_message_id IS NOT NULL\)\s+THROW 50152/u);
+    expect(sent.indexOf('THROW')).toBeLessThan(sent.indexOf('DROP COLUMN'));
+    expect(sent).toContain('DROP COLUMN sent_revision, sent_message_id;');
+
+    for (const script of [receipts, sent]) {
+      expect(script).not.toMatch(/\b(DELETE|TRUNCATE|UPDATE)\b/iu);
+    }
+  });
+
   it('reads down scripts from down/ without treating them as forward migrations', async () => {
     const path = await directory();
     await mkdir(join(path, 'down'));

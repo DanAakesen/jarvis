@@ -19,7 +19,10 @@ import type {
   ConversationRole,
   ConversationSteeringMessage,
 } from './conversation-store.js';
-import { InvalidConversationAttachmentsError } from './conversation-store.js';
+import { ConversationDraftAlreadySentError, ConversationSubmissionConflictError, ConversationSubmissionReceivedError,
+  InvalidConversationAttachmentsError } from './conversation-store.js';
+import { decideSubmission, submissionIdSchema, submissionKey, submissionPayloadHash,
+  type SubmissionDecision, type SubmissionKind } from './conversation-submissions.js';
 import { ToolRefusal, type JarvisTool } from './tool-registry.js';
 import {
   ChatAgentError,
@@ -224,6 +227,10 @@ interface ActiveChatTurn {
   readonly language: ConversationLanguage;
   readonly runtimeTest?: 'current' | 'copilot';
   readonly windowsOrigin?: WindowsTurnOrigin;
+  /** The owner session that started the turn. It is compared with the caller's and never sent to a client. */
+  readonly ownerSessionId?: string;
+  /** The owner and lowercase ID of the client submission that opened the turn. Only that owner is told the ID. */
+  readonly submission?: { readonly owner: string; readonly id: string };
   rootMessageId: string;
   phase: 'model' | 'tools' | 'finishing';
   consumedThrough: string;
@@ -235,6 +242,33 @@ interface ActiveChatTurn {
 function validId(value: string): boolean {
   return /^[1-9]\d{0,18}$/.test(value) && BigInt(value) <= maxSqlBigInt;
 }
+
+// Whether the caller's own owner session started the turn. Unknown, so left out, when the caller has no owner session to compare.
+function startedByCaller(turn: ActiveChatTurn, caller: { ownerSession: { id: string } | null }): { own: boolean } | undefined {
+  return caller.ownerSession ? { own: turn.ownerSessionId === caller.ownerSession.id } : undefined;
+}
+
+// A refused steer says which of four different reasons applied; none of them is replayable as a new turn. A refused draft says
+// the draft was already accepted, which is the one refusal that also tells the sender its text is stored.
+const steerConflictResponse = {
+  type: 'object',
+  properties: {
+    error: { type: 'string' },
+    code: { type: 'string', enum: ['no_active_turn', 'turn_stopping', 'turn_finishing', 'turn_mismatch', 'draft_already_sent',
+      'submission_received', 'submission_conflict'] },
+    sessionId: idSchema,
+    turnId: idSchema,
+    messageId: idSchema,
+    sourceTurnId: idSchema,
+    submissionId: { type: 'string' },
+    kind: { type: 'string', enum: ['turn', 'steer'] },
+    draftRevision: draftRevisionSchema,
+    sentRevision: draftRevisionSchema,
+    own: { type: 'boolean' },
+  },
+  required: ['error'],
+  additionalProperties: false,
+};
 
 const sessionSchema = {
   type: 'object',
@@ -268,6 +302,9 @@ const historySchema = {
           replyToTurnId: idSchema,
           reminderItemId: { type: 'string', format: 'uuid' },
           pushDelivery: { type: 'string', enum: ['abandoned'] },
+          submissionId: { type: 'string', format: 'uuid' },
+          submissionKind: { type: 'string', enum: ['turn', 'steer', 'voice'] },
+          sourceTurnId: idSchema,
           interrupted: { type: 'boolean' },
           voiceMinutes: { type: ['number', 'null'], minimum: 0 },
           metadata: {
@@ -358,14 +395,79 @@ return {
     });
     const activeTurns = new Map<string, ActiveChatTurn>();
     const recoverableTurns = new Map<string, RecoverableChat>();
+    // The turn is named only when the accepted message started one that can still be attached to; a steered message did not.
+    const draftAlreadySent = (error: ConversationDraftAlreadySentError) => ({
+      error: error.message,
+      code: 'draft_already_sent' as const,
+      draftRevision: error.draftRevision,
+      sentRevision: error.sentRevision,
+      ...(error.messageId === undefined ? {} : { messageId: error.messageId }),
+      ...(error.sessionId === undefined ? {} : { sessionId: error.sessionId }),
+      ...(error.messageId !== undefined && recoverableTurns.has(error.messageId) ? { turnId: error.messageId } : {}),
+    });
+    // A client's ID for one Send or Steer counts only for the owner, on a store that keeps receipts. It is echoed so a client can tell
+    // an upgraded backend from an older one that ignores the field.
+    const submissionScope = (request: FastifyRequest, submissionId: string | undefined) => {
+      const owner = submissionId !== undefined && app.conversationStore?.readSubmission ? draftOwner(request) : undefined;
+      return owner && submissionId !== undefined ? { owner: owner.toLowerCase(), id: submissionId } : undefined;
+    };
+    type SubmissionScope = NonNullable<ReturnType<typeof submissionScope>>;
+    // `sourceTurnId` is the turn the message belongs to (its own id for a turn). `turnId` is named only while that turn can be attached to.
+    const submissionAnswer = (id: string, outcome: Exclude<SubmissionDecision, { accept: true }>) => 'replay' in outcome ? {
+      error: 'This message was already received. Nothing new was sent.',
+      code: 'submission_received' as const,
+      submissionId: id,
+      kind: outcome.replay.kind,
+      sessionId: outcome.replay.sessionId,
+      messageId: outcome.replay.messageId,
+      sourceTurnId: outcome.replay.turnId,
+      ...(recoverableTurns.has(outcome.replay.turnId) ? { turnId: outcome.replay.turnId } : {}),
+    } : {
+      error: 'This submission ID was already used for different words. Nothing new was sent.',
+      code: 'submission_conflict' as const,
+      submissionId: id,
+    };
+    // Answered before every other refusal, so a retry after a lost response, a stale target or a finished turn still learns what was
+    // accepted. Nothing here compares text with earlier messages: only the client's own ID names an earlier press.
+    const priorSubmission = async (scope: SubmissionScope | undefined, text: string, attachmentIds: readonly string[]) => {
+      if (!scope || !text) return undefined;
+      const receipt = await app.conversationStore!.readSubmission!(scope.owner, submissionKey(scope.id));
+      const decision = decideSubmission(receipt ?? undefined, submissionPayloadHash(text, attachmentIds));
+      return 'accept' in decision ? undefined : submissionAnswer(scope.id, decision);
+    };
+    // The same answer when the store's own transaction found the ID already used, which only a concurrent request can cause.
+    const thrownSubmission = (error: unknown, scope: SubmissionScope | undefined) => {
+      if (!scope) return undefined;
+      if (error instanceof ConversationSubmissionReceivedError) return submissionAnswer(scope.id, { replay: error.receipt });
+      return error instanceof ConversationSubmissionConflictError
+        ? submissionAnswer(scope.id, { conflict: true, reason: error.reason }) : undefined;
+    };
+    const submissionInput = (scope: SubmissionScope | undefined, kind: SubmissionKind, text: string,
+      attachmentIds: readonly string[], turnId?: string) => scope ? { submission: {
+      owner: scope.owner, id: submissionKey(scope.id), kind, payloadHash: submissionPayloadHash(text, attachmentIds),
+      ...(turnId === undefined ? {} : { turnId }),
+    } } : {};
     const ownerStopped = new DOMException('Chat reply was stopped', 'AbortError');
+    // A stop is acknowledged at once, but the session is reusable only when the turn has unwound and left `activeTurns`: work that
+    // ignores the abort finishes first and its answer is never stored. Until then the turn is stopping, and neither a new turn nor
+    // a steer can use it.
+    const isStopping = (turn: ActiveChatTurn) => recoverableTurns.get(turn.rootMessageId)?.controller.signal.aborted === true;
     app.addHook('onClose', async () => {
       for (const turn of recoverableTurns.values()) turn.controller.abort();
     });
-    app.get('/conversation/turns/active', async () => ({
+    // `submissionId` names the press that opened the turn, so a client reattaching after a lost response recognises its own Send by
+    // the ID it minted. `own` cannot: every turn from the same owner, on any device, is `own`. Left out for a turn that carried no
+    // ID and for every caller but the owner.
+    const submittedByCaller = (turn: ActiveChatTurn, request: FastifyRequest) => {
+      const owner = draftOwner(request)?.toLowerCase();
+      return owner !== undefined && turn.submission?.owner === owner ? { submissionId: turn.submission.id } : undefined;
+    };
+    app.get('/conversation/turns/active', async (request) => ({
       turns: [...activeTurns.values()].filter(active => active.runtimeTest === undefined).flatMap(active => {
         const turn = recoverableTurns.get(active.rootMessageId);
-        return turn ? [{ sessionId: turn.sessionId, messageId: turn.messageId, language: active.language }] : [];
+        return turn ? [{ sessionId: turn.sessionId, messageId: turn.messageId, language: active.language,
+          ...(isStopping(active) ? { stopping: true } : {}), ...startedByCaller(active, request),
+          ...submittedByCaller(active, request) }] : [];
       }),
     }));
     app.get<{ Params: { sessionId: string; messageId: string } }>(
@@ -533,6 +635,7 @@ return {
         mailSelection?: MailSelection;
         homeBriefingRef?: HomeBriefingRef;
         draftRevision?: number;
+        submissionId?: string;
         attachmentIds?: string[];
         screenContext?: string;
         visualContext?: VisualContext;
@@ -564,6 +667,7 @@ return {
             mailSelection: { type:'object',required:['accountId','threadId','messageId','revision'],additionalProperties:false,
               properties:Object.fromEntries(['accountId','threadId','messageId','revision'].map(key => [key,{type:'string',maxLength:1024}])) },
             draftRevision: draftRevisionSchema,
+            submissionId: submissionIdSchema,
             attachmentIds: {
               type: 'array',
               minItems: 0,
@@ -594,12 +698,19 @@ return {
     }, async (request, reply) => {
       const turnStartedAt = performance.now();
       const store = app.conversationStore;
+      const submission = submissionScope(request, request.body.submissionId);
+      const priorTurn = await priorSubmission(submission, request.body.text.trim(), request.body.attachmentIds ?? []);
+      if (priorTurn) return reply.code(409).send(priorTurn);
       const explicitEngine = request.body.engine;
       const origin = request.body.windowsOrigin && request.principal
         ? app.workspaceCommands.resolveWindowsOrigin(request.principal.objectId, request.body.windowsOrigin) : undefined;
       const sharedTab = request.body.sharedScreenContext?.windowsTab;
-      if (sharedTab && (!origin?.tabId || origin.tabId !== sharedTab.id)) return reply.code(409).send({ error: 'The shared Jarvis tab changed' });
-      if (request.body.windowsOrigin && !origin) return reply.code(409).send({error:'Windows workspace connection changed'});
+      if (sharedTab && (!origin?.tabId || origin.tabId !== sharedTab.id)) {
+        return reply.code(409).send({ error: 'The shared Jarvis tab changed', code: 'windows_tab_changed' });
+      }
+      if (request.body.windowsOrigin && !origin) {
+        return reply.code(409).send({ error: 'Windows workspace connection changed', code: 'windows_connection_changed' });
+      }
       if (!store) return reply.code(503).send({ error: 'Conversation storage unavailable' });
       const { sessionId } = request.params;
       if (!validId(sessionId)) return reply.code(400).send({ error: 'Invalid conversation session ID' });
@@ -648,7 +759,7 @@ return {
       }
       const selection = request.body.mailSelection;
       if (selection && (!owner || !piRequested || !app.mailService || !origin || !mailSelectionSchema.safeParse(selection).success)) {
-        return reply.code(409).send({ error:'Mail selection unavailable' });
+        return reply.code(409).send({ error: 'Mail selection unavailable', code: 'mail_selection_unavailable' });
       }
       const agent = piRequested ? (app.piAgent ?? createUnconfiguredPiAgent()) : app.conversationAgent;
       if (!agent) return reply.code(503).send({ error: 'Chat is unavailable until the Jarvis agent is configured' });
@@ -674,7 +785,21 @@ return {
         if (oldestCompleted) recoverableTurns.delete(oldestCompleted[0]);
       }
       if (recoverableTurns.size >= 20) return reply.code(429).send({ error: 'Too many recent replies. Try again shortly.' });
-      if (activeTurns.has(sessionId)) return reply.code(409).send({ error: failureCopy.still_answering.chat });
+      const busyTurn = activeTurns.get(sessionId);
+      if (busyTurn) {
+        // Nothing is stored for the refused request, so it has no turn id. The typed body lets a client queue it as its own next
+        // turn instead of steering a turn it does not own; turnId is the running turn, only when it can be attached to.
+        const running = busyTurn.runtimeTest === undefined && recoverableTurns.has(busyTurn.rootMessageId) ? busyTurn.rootMessageId : undefined;
+        return reply.code(409).send({
+          error: failureCopy.still_answering.chat,
+          code: 'chat_turn_active',
+          sessionId,
+          ...(running === undefined ? {} : { turnId: running }),
+          ...(isStopping(busyTurn) ? { stopping: true } : {}),
+          ...startedByCaller(busyTurn, request),
+          ...(request.body.draftRevision === undefined ? {} : { draftRevision: request.body.draftRevision }),
+        });
+      }
       const agentSessionId = createFoundryAgentSessionId(request.principal!.objectId, sessionId);
       const visualTurnKey = visualContext?.turnId ?? visualContext?.frameId;
       const sourceItemId = visualTurnKey === undefined ? undefined
@@ -682,11 +807,14 @@ return {
       const turnWindowsOrigin = origin && sharedTab && origin.tabId === sharedTab.id
         ? { ...origin, grant: sharedTab.grant }
         : origin;
+      const turnSubmission = session.runtimeTest ? undefined : submission;
       const activeTurn: ActiveChatTurn = {
         sessionId,
         language: session.language,
         ...(session.runtimeTest ? { runtimeTest: session.runtimeTest } : {}),
         ...(turnWindowsOrigin ? { windowsOrigin: turnWindowsOrigin } : {}),
+        ...(request.ownerSession ? { ownerSessionId: request.ownerSession.id } : {}),
+        ...(turnSubmission ? { submission: { owner: turnSubmission.owner, id: submissionKey(turnSubmission.id) } } : {}),
         rootMessageId: '',
         phase: 'model',
         consumedThrough: '',
@@ -704,7 +832,7 @@ return {
       try {
         if (sourceItemId && await store.getDanMessageIdBySourceItemId(sourceItemId)) {
           activeTurns.delete(sessionId);
-          return reply.code(409).send({ error: 'This visual turn has already been received' });
+          return reply.code(409).send({ error: 'This visual turn has already been received', code: 'visual_turn_received' });
         }
         userMessage = await store.addMessage({
           sessionId,
@@ -713,6 +841,7 @@ return {
           model: null,
           ...(owner && request.body.draftRevision !== undefined && !session.runtimeTest
             ? { draft: { owner, revision: request.body.draftRevision } } : {}),
+          ...submissionInput(turnSubmission, 'turn', text, attachmentIds),
           ...(sourceItemId === undefined ? {} : { sourceItemId }),
           ...(visualContext ? { visualContext: persistedVisualContext(visualContext) } : {}),
           ...(attachmentIds.length > 0 ? {
@@ -730,6 +859,11 @@ return {
         if (error instanceof InvalidConversationAttachmentsError) {
           return reply.code(400).send({ error: error.message });
         }
+        if (error instanceof ConversationDraftAlreadySentError) {
+          return reply.code(409).send(draftAlreadySent(error));
+        }
+        const submissionRefusal = thrownSubmission(error, turnSubmission);
+        if (submissionRefusal) return reply.code(409).send(submissionRefusal);
         throw error;
       }
       activeTurn.rootMessageId = userMessage.id;
@@ -773,7 +907,7 @@ return {
         .header('Cache-Control', 'no-cache, no-transform')
         .header('X-Accel-Buffering', 'no');
       const source = (async function* () {
-        yield streamEvent('user', userMessage);
+        yield streamEvent('user', turnSubmission ? { ...userMessage, submissionId: turnSubmission.id } : userMessage);
         publishActivity('thinking');
         app.chatBlocks.discard(sessionId);
         const sharedScreenMessages = new Set<string>();
@@ -1032,6 +1166,8 @@ return {
                   invitationReady = new Promise<void>(resolve => { wakeInvitation = resolve; });
                   if (result === null) continue;
                   const { chunk } = result;
+                  // A stop was acknowledged while this chunk was still coming: nothing of the stopped turn reaches the stream.
+                  if (controller.signal.aborted) break;
                   if (chunk.done) break;
                   const delta = chunk.value;
                   if (typeof delta !== 'string') {
@@ -1297,7 +1433,7 @@ return {
 
     app.post<{
       Params: { sessionId: string };
-      Body: { text: string; draftRevision?: number };
+      Body: { text: string; draftRevision?: number; submissionId?: string };
     }>('/conversation/sessions/:sessionId/steer', {
       preValidation: async (request, reply) => rejectCoercedDraftRevision(request, reply),
       schema: {
@@ -1307,11 +1443,12 @@ return {
           properties: {
             text: { type: 'string', minLength: 1, maxLength: 20_000 },
             draftRevision: draftRevisionSchema,
+            submissionId: submissionIdSchema,
           },
           required: ['text'],
           additionalProperties: false,
         },
-        response: { 202: { type: 'object', additionalProperties: true }, 400: errorResponse, 404: errorResponse, 409: errorResponse, 503: errorResponse },
+        response: { 202: { type: 'object', additionalProperties: true }, 400: errorResponse, 404: errorResponse, 409: steerConflictResponse, 503: errorResponse },
       },
     }, async (request, reply) => {
       const store = app.conversationStore;
@@ -1320,19 +1457,38 @@ return {
       if (!validId(sessionId)) return reply.code(400).send({ error: 'Invalid conversation session ID' });
       const text = request.body.text.trim();
       if (!text) return reply.code(400).send({ error: 'Message text cannot be empty' });
-      const activeTurn = activeTurns.get(sessionId);
       const owner = draftOwner(request);
       if (request.body.draftRevision !== undefined && !owner) return reply.code(403).send({ error: 'Only the owner can send a draft.' });
+      const submission = submissionScope(request, request.body.submissionId);
+      const priorSteer = await priorSubmission(submission, text, []);
+      if (priorSteer) return reply.code(409).send(priorSteer);
+      // Read only after the receipt lookup: the turn can finish or be replaced while it waits, and nothing may await before the write is queued.
+      const activeTurn = activeTurns.get(sessionId);
+      const steerSubmission = activeTurn?.runtimeTest ? undefined : submission;
       const target = request.headers['x-jarvis-turn-id'];
-      if (!activeTurn?.rootMessageId || activeTurn.phase === 'finishing' ||
-          (target !== undefined && target !== activeTurn.rootMessageId)) {
-        return reply.code(409).send({ error: 'No active chat turn to steer' });
+      const refusal = !activeTurn?.rootMessageId ? 'no_active_turn' as const
+        : isStopping(activeTurn) ? 'turn_stopping' as const
+          : activeTurn.phase === 'finishing' ? 'turn_finishing' as const
+            : target !== undefined && target !== activeTurn.rootMessageId ? 'turn_mismatch' as const : undefined;
+      if (!activeTurn || refusal) {
+        // The turn that is running now, so a client can show it and let Dan choose; nothing here retargets or replays the text.
+        const running = activeTurn?.rootMessageId && activeTurn.runtimeTest === undefined && recoverableTurns.has(activeTurn.rootMessageId)
+          ? activeTurn.rootMessageId : undefined;
+        return reply.code(409).send({
+          error: 'No active chat turn to steer',
+          code: refusal ?? 'no_active_turn',
+          sessionId,
+          ...(running === undefined ? {} : { turnId: running }),
+          ...(activeTurn ? startedByCaller(activeTurn, request) : {}),
+          ...(request.body.draftRevision === undefined ? {} : { draftRevision: request.body.draftRevision }),
+        });
       }
       // Register the write before yielding so a response finishing concurrently waits for admitted steering.
       const write = activeTurn.steeringWrites.then(async () => {
         const saved = await store.addMessage({ sessionId, role: 'dan', text, model: null,
           ...(owner && request.body.draftRevision !== undefined && !activeTurn.runtimeTest
             ? { draft: { owner, revision: request.body.draftRevision } } : {}),
+          ...submissionInput(steerSubmission, 'steer', text, [], activeTurn.rootMessageId),
         });
         if (!saved) return null;
         const handled = await app.ownerInteractions?.resolveFoodEstimateReply?.(
@@ -1366,9 +1522,18 @@ return {
         return saved;
       });
       activeTurn.steeringWrites = write.then(() => {}, () => {});
-      const message = await write;
+      let message;
+      try {
+        message = await write;
+      } catch (error) {
+        if (error instanceof ConversationDraftAlreadySentError) return reply.code(409).send(draftAlreadySent(error));
+        const submissionRefusal = thrownSubmission(error, steerSubmission);
+        if (submissionRefusal) return reply.code(409).send(submissionRefusal);
+        throw error;
+      }
       if (!message) return reply.code(404).send({ error: 'Active chat session not found' });
-      return reply.code(202).send(message);
+      return reply.code(202).send({ ...message, sourceTurnId: activeTurn.rootMessageId,
+        ...(steerSubmission ? { submissionId: steerSubmission.id } : {}) });
     });
 
     app.post<{
@@ -1580,12 +1745,14 @@ return {
       }
       const session = resolvedSessionId ? await app.conversationStore.getSession(resolvedSessionId) : null;
       if (resolvedSessionId && !session) return reply.code(404).send({ error: 'Conversation source not found.' });
-      // The stored source selects the test scope. A request flag never chooses its runtime.
+      // The stored source selects the test scope. A request flag never chooses its runtime. Only the owner's own receipts are attached.
+      const submissionOwner = draftOwner(request);
       const page = await app.conversationStore.getHistory({
         limit,
         ...(before === undefined ? {} : { before }),
         ...(sessionId || session?.runtimeTest ? { sessionId: resolvedSessionId! } : {}),
         ...(!sourceMessageId && !sessionId ? { excludeRuntimeTests: true } : {}),
+        ...(submissionOwner && app.conversationStore.readSubmission ? { submissionOwner: submissionOwner.toLowerCase() } : {}),
       });
       return { ...page, ...(sourceMessageId && session?.runtimeTest ? { runtimeTest: session.runtimeTest } : {}) };
     });

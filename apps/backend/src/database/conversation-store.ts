@@ -8,6 +8,8 @@ import { databaseReadRequest } from './wake-retry.js';
 import { defaultProactiveSettings } from '../proactive/store.js';
 import { effectiveDailyOutreachLimit } from '../proactive/preferences.js';
 import { consumeDraft, readDraft, writeDraft } from './conversation-drafts.js';
+import { claimSubmission, lockMessageReceipt, lockOwnerReceipts, lockTypedAnswer, readSubmission, recordSubmission } from './conversation-submissions.js';
+import { decideTypedAnswer, typedAnswerSourceItemId, type SubmissionKind } from '../core/conversation-submissions.js';
 import type {
   ConversationChannel,
   ConversationHistoryMessage,
@@ -22,6 +24,7 @@ import type {
   ConversationToolCall,
   ConversationAttachmentReference,
   AddProactiveMessageResult,
+  TypedAnswerResult,
 } from '../core/conversation-store.js';
 import { InvalidConversationAttachmentsError } from '../core/conversation-store.js';
 import {
@@ -180,6 +183,7 @@ async function addComposerMessage(
   const transaction = new sql.Transaction(pool);
   await transaction.begin(sql.ISOLATION_LEVEL.SERIALIZABLE);
   try {
+    if (input.submission) await claimSubmission(transaction, input.submission, input.sessionId);
     const messageResult = await transaction.request()
       .input('sessionId', sql.BigInt, BigInt(input.sessionId))
       .input('role', sql.NVarChar(16), input.role)
@@ -221,11 +225,63 @@ async function addComposerMessage(
           AND id IN (${ids.map((_, index) => `@id${index}`).join(', ')});`);
       if (linked.recordset.length !== ids.length) throw new InvalidConversationAttachmentsError();
     }
-    if (input.draft) await consumeDraft(transaction, input.draft);
+    if (input.draft) await consumeDraft(transaction, input.draft, row.id);
+    if (input.submission) await recordSubmission(transaction, input.submission, { id: row.id, sessionId: row.session_id });
     await transaction.commit();
     return messageFromRow(row);
   } catch (error) {
     try { await transaction.rollback(); } catch { /* Preserve the original message error. */ }
+    throw error;
+  }
+}
+
+/**
+ * The one Jarvis answer to a typed Voice press. The owner's receipt for the press message, read under its range lock, is the only
+ * authority for the owner and conversation; the answer's identity is derived from that message here, so a transport's own key
+ * decides nothing. Two attempts for one press serialize on that receipt: the second finds the first's message and stores nothing.
+ */
+async function addTypedAnswer(
+  pool: sql.ConnectionPool,
+  input: Parameters<NonNullable<ConversationStore['addTypedAnswer']>>[0],
+): Promise<TypedAnswerResult> {
+  if (!/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/iu.test(input.owner) || !validReplyToTurnId(input.requestMessageId) ||
+      !/^[1-9]\d{0,18}$/u.test(input.sessionId) || typeof input.text !== 'string' || input.text.trim() === '') {
+    throw new TypeError('Invalid typed answer');
+  }
+  const transaction = new sql.Transaction(pool);
+  await transaction.begin(sql.ISOLATION_LEVEL.SERIALIZABLE);
+  try {
+    await lockOwnerReceipts(transaction, input.owner);
+    const refusal = decideTypedAnswer(await lockMessageReceipt(transaction, input.owner, input.requestMessageId), input.sessionId);
+    if (refusal) {
+      await transaction.commit();
+      return { status: 'unavailable', reason: refusal };
+    }
+    const savedId = await lockTypedAnswer(transaction, input.sessionId, input.requestMessageId);
+    const result = savedId === undefined
+      ? await transaction.request()
+        .input('sessionId', sql.BigInt, BigInt(input.sessionId))
+        .input('text', sql.NVarChar(sql.MAX), input.text)
+        .input('model', sql.NVarChar(100), input.model)
+        .input('language', sql.NVarChar(8), input.language ?? null)
+        .input('answerKey', sql.NVarChar(128), typedAnswerSourceItemId(input.requestMessageId))
+        .input('metadata', sql.NVarChar(sql.MAX), JSON.stringify({ replyToTurnId: input.requestMessageId }))
+        .query<MessageRow>(`INSERT INTO dbo.messages
+            (jarvis_session_id, role, text, model, language, interrupted, source_item_id, metadata)
+          OUTPUT CONVERT(varchar(20), INSERTED.id) AS id,
+            CONVERT(varchar(20), INSERTED.jarvis_session_id) AS session_id,
+            INSERTED.role, INSERTED.text, INSERTED.model, INSERTED.at, INSERTED.metadata
+          SELECT id, N'jarvis', @text, @model, @language, 0, @answerKey, @metadata
+          FROM dbo.jarvis_sessions WHERE id = @sessionId;`)
+      : await transaction.request().input('id', sql.BigInt, BigInt(savedId))
+        .query<MessageRow>(`SELECT CONVERT(varchar(20), id) AS id, CONVERT(varchar(20), jarvis_session_id) AS session_id,
+            role, text, model, at, metadata FROM dbo.messages WHERE id = @id;`);
+    const row = result.recordset[0];
+    if (!row) throw new Error('The typed answer could not be stored.');
+    await transaction.commit();
+    return { status: savedId === undefined ? 'stored' : 'existing', message: messageFromRow(row) };
+  } catch (error) {
+    try { await transaction.rollback(); } catch { /* Preserve the original answer error. */ }
     throw error;
   }
 }
@@ -508,8 +564,10 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
 
     readDraft: owner => readDraft(pool, owner),
     writeDraft: (owner, text, revision) => writeDraft(pool, owner, text, revision),
+    readSubmission: (owner, id) => readSubmission(pool, owner, id),
+    addTypedAnswer: input => addTypedAnswer(pool, input),
     async addMessage(input) {
-      if (input.attachmentIds?.length || input.draft) return addComposerMessage(pool, input);
+      if (input.attachmentIds?.length || input.draft || input.submission) return addComposerMessage(pool, input);
       if (input.replyNotification) return addMessageWithReplyNotification(pool, input);
       const request = pool.request()
         .input('sessionId', sql.BigInt, BigInt(input.sessionId))
@@ -974,13 +1032,14 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
       return result.recordset.map((row) => row.text);
     },
 
-    async getHistory({ limit, before, sessionId, excludeRuntimeTests = false }) {
+    async getHistory({ limit, before, sessionId, excludeRuntimeTests = false, submissionOwner }) {
       if (sessionId !== undefined) validateRuntimeSessionId(sessionId);
       const result = await databaseReadRequest(pool)
         .input('take', sql.Int, limit + 1)
         .input('beforeId', sql.BigInt, before === undefined ? null : BigInt(before))
         .input('sessionId', sql.BigInt, sessionId === undefined ? null : BigInt(sessionId))
         .input('excludeRuntimeTests', sql.Bit, excludeRuntimeTests)
+        .input('submissionOwner', sql.UniqueIdentifier, submissionOwner ?? null)
         .query<HistoryRow>(`DECLARE @history TABLE (
             id bigint NOT NULL PRIMARY KEY,
             session_id bigint NOT NULL,
@@ -1042,11 +1101,19 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
           INNER JOIN @history AS h ON h.id = d.message_id AND h.role = N'jarvis'
           GROUP BY d.message_id
           HAVING COUNT(*) > 0
-            AND SUM(CASE WHEN d.state IN (N'failed', N'expired', N'invalid_token') THEN 0 ELSE 1 END) = 0;`);
+            AND SUM(CASE WHEN d.state IN (N'failed', N'expired', N'invalid_token') THEN 0 ELSE 1 END) = 0;
+
+          SELECT CONVERT(varchar(20), c.message_id) AS message_id, CONVERT(varchar(36), c.submission_id) AS submission_id,
+            c.kind, CONVERT(varchar(20), c.turn_message_id) AS turn_id
+          FROM dbo.conversation_submissions AS c
+          INNER JOIN @history AS h ON h.id = c.message_id AND h.role = N'dan'
+          WHERE c.owner_object_id = @submissionOwner;`);
       const messageRows = (result.recordsets[0] ?? []) as HistoryRow[];
       const toolCallRows = (result.recordsets[1] ?? []) as ToolCallRow[];
       const attachmentRows = (result.recordsets[2] ?? []) as HistoryAttachmentRow[];
       const abandonedPushIds = new Set(((result.recordsets[3] ?? []) as Array<{ message_id: string }>).map((row) => row.message_id));
+      const receiptRows = (result.recordsets[4] ?? []) as Array<{ message_id: string; submission_id: string; kind: SubmissionKind; turn_id: string }>;
+      const receiptsByMessage = new Map(receiptRows.map((receipt) => [receipt.message_id, receipt]));
       const hasMore = messageRows.length > limit;
       const pageRows = hasMore ? messageRows.slice(1) : messageRows;
       const callsByMessage = new Map<string, ConversationToolCall[]>();
@@ -1065,17 +1132,22 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
         });
         callsByMessage.set(call.message_id, calls);
       }
-      const messages: ConversationHistoryMessage[] = pageRows.map((row) => ({
-        ...messageFromRow(row),
-        channel: row.channel,
-        language: row.language,
-        interrupted: row.interrupted,
-        voiceMinutes: row.voice_minutes,
-        toolCalls: callsByMessage.get(row.id) ?? [],
-        attachments: attachmentRows.filter((attachment) => attachment.message_id === row.id)
-          .map(({ id, name, contentType, size }) => ({ id, name, contentType, size })),
-        ...(abandonedPushIds.has(row.id) ? { pushDelivery: 'abandoned' as const } : {}),
-      }));
+      const messages: ConversationHistoryMessage[] = pageRows.map((row) => {
+        const receipt = receiptsByMessage.get(row.id);
+        return {
+          ...messageFromRow(row),
+          channel: row.channel,
+          language: row.language,
+          interrupted: row.interrupted,
+          voiceMinutes: row.voice_minutes,
+          toolCalls: callsByMessage.get(row.id) ?? [],
+          attachments: attachmentRows.filter((attachment) => attachment.message_id === row.id)
+            .map(({ id, name, contentType, size }) => ({ id, name, contentType, size })),
+          ...(abandonedPushIds.has(row.id) ? { pushDelivery: 'abandoned' as const } : {}),
+          // SQL Server prints a GUID in capitals; the contract is the lowercase form every other submission answer uses.
+          ...(receipt ? { submissionId: receipt.submission_id.toLowerCase(), submissionKind: receipt.kind, sourceTurnId: receipt.turn_id } : {}),
+        };
+      });
       return {
         messages,
         nextCursor: hasMore ? messages[0]?.id ?? null : null,
