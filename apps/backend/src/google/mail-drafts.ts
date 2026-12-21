@@ -130,7 +130,9 @@ export async function saveDraft(box: Mailbox, store: MailStore, patch: MailDraft
   }
   const edit = { ...base, ...patch };
   const files = await filesFor(box,store,raw,edit.attachments ?? []);
-  const rich = edit.html ? inertHtml(edit.html) : undefined;
+  // New text without new HTML would leave the old HTML alternative, which recipients' clients show first.
+  const html = patch.text !== undefined && patch.html === undefined && patch.text !== base.text ? undefined : edit.html;
+  const rich = html ? inertHtml(html) : undefined;
   const draft = mailDraftSchema.parse({ draftId:draftId ?? 'new', revision:'pending', mode:source.mode,
     to:edit.to ?? [], cc:edit.cc ?? [], bcc:edit.bcc ?? [], subject:edit.subject ?? '',
     text:patch.text ?? (patch.html ? rich?.text : base.text) ?? '', html:rich?.html, attachments:files.map(f => f.attachment) });

@@ -318,6 +318,35 @@ describe('owner Mail', () => {
     }
     expect(writes()).toHaveLength(before);
   });
+  it('sends the edited text of a saved draft, not its old HTML, and keeps untouched formatting and attachments',async () => {
+    const {box,store,call,raw} = await setup();
+    // The fake replaces its draft after every save, so the same multipart draft is stored again before each edit.
+    const stored = async () => {
+      raw().payload.parts = [{mimeType:'multipart/alternative',parts:[{mimeType:'text/plain',body:encoded('Old text')},
+        {mimeType:'text/html',body:encoded('<p><b>Old</b> text</p>')}]},mail().payload.parts[1]!] as never;
+      return (await getDraft(box,store,'correct')).draft;
+    };
+    const saved = () => {
+      const sent = call.mock.calls.filter(([path,options]) => path.startsWith('/drafts') && options?.method).at(-1)![1]!.body as {message:{raw:string}};
+      const mime = Buffer.from(sent.message.raw,'base64url').toString();
+      return [...mime.matchAll(/base64\r\n\r\n([A-Za-z0-9+/=\r\n]+)/gu)].map(m => Buffer.from(m[1]!,'base64').toString());
+    };
+    const current = await stored();
+    expect(current).toMatchObject({text:'Old text',html:'<p><b>Old</b> text</p>'});
+    // Only the plain text changed, so the HTML alternative would show the old words to the recipient.
+    const edited = await saveDraft(box,store,{text:'New text'},'correct',current.revision);
+    expect(saved()).toEqual(['New text','%PDF-1.0']);
+    expect(edited.attachments.map(f => f.name)).toEqual(['file.pdf']);
+    // An edit of another field, or the same text, leaves the formatting alone.
+    await saveDraft(box,store,{subject:'Other'},'correct',(await stored()).revision);
+    expect(saved()).toEqual(['Old text','<p><b>Old</b> text</p>','%PDF-1.0']);
+    await saveDraft(box,store,{text:'Old text'},'correct',(await stored()).revision);
+    expect(saved()).toEqual(['Old text','<p><b>Old</b> text</p>','%PDF-1.0']);
+    await saveDraft(box,store,{text:'Fresh',html:'<p>Fresh</p>'},'correct',(await stored()).revision);
+    expect(saved()).toEqual(['Fresh','<p>Fresh</p>','%PDF-1.0']);
+    await saveDraft(box,store,{html:null},'correct',(await stored()).revision);
+    expect(saved()).toEqual(['Old text','%PDF-1.0']);
+  });
   it('rejects oversize uploads and invalid preconditions before touching Gmail drafts', async () => {
     const {app,call} = await setup();
     const result = await app.inject({method:'POST',url:'/mail/attachments',headers:{...headers,'idempotency-key':randomUUID()},
