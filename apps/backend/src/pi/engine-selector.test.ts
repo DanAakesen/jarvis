@@ -5,7 +5,7 @@ import { loadConfig } from '../config.js';
 import { createConversationModule } from '../core/conversation.js';
 import type { ConversationAgent } from '../core/chat-agent.js';
 import { failureCopy } from '@jarvis/contracts';
-import type { ConversationMessage, ConversationStore } from '../core/conversation-store.js';
+import type { ConversationChannel, ConversationMessage, ConversationStore } from '../core/conversation-store.js';
 import { ConversationDraftAlreadySentError, ConversationSubmissionConflictError, ConversationSubmissionReceivedError } from '../core/conversation-store.js';
 import { noStoredDraft, sendDraft } from '../core/conversation-drafts.js';
 import { decideSubmission, submissionPayloadHash, type SubmissionReceipt } from '../core/conversation-submissions.js';
@@ -35,10 +35,22 @@ function setup(options: {
   const messages: ConversationMessage[] = [];
   const draft = { current: noStoredDraft, lock: Promise.resolve() };
   const receipts = new Map<string, SubmissionReceipt>();
+  const channels = new Map<string, ConversationChannel>();
   const piAgent = options.pi?.gateway ?? options.piAgent;
   const store = {
     getSession: async (id: string) => ({ id, channel: 'chat', language: 'en', startedAt: new Date(), endedAt: null, ...(options.runtimeTest ? { runtimeTest: options.runtimeTest } : {}) }),
-    ...(options.submissions ? { readSubmission: async (owner: string, id: string) => receipts.get(`${owner}:${id}`) ?? null } : {}),
+    ...(options.submissions ? {
+      readSubmission: async (owner: string, id: string) => receipts.get(`${owner}:${id}`) ?? null,
+      // Like the SQL read: the owner's own receipt with its conversation's channel and the answer stored for its turn, nothing for a test.
+      readSubmissionEvidence: async (owner: string, id: string) => {
+        const receipt = receipts.get(`${owner}:${id}`);
+        if (!receipt || options.runtimeTest) return null;
+        const answer = receipt.kind === 'voice' && receipt.turnId !== receipt.messageId ? undefined : messages.find(message =>
+          message.role === 'jarvis' && message.sessionId === receipt.sessionId && message.replyToTurnId === receipt.turnId);
+        return { kind: receipt.kind, sessionId: receipt.sessionId, channel: channels.get(receipt.sessionId) ?? 'chat', messageId: receipt.messageId,
+          turnId: receipt.turnId, ...(receipt.undispatched ? { undispatched: true } : {}), ...(answer ? { answerMessageId: answer.id } : {}) };
+      },
+    } : {}),
     addMessage: async (input: Parameters<ConversationStore['addMessage']>[0]) => {
       const { sessionId, role, text, model, replyToTurnId, submission } = input;
       const save = async () => {
@@ -118,7 +130,7 @@ function setup(options: {
     draft.current = { ...draft.current, text, revision: draft.current.revision + 1 };
     return draft.current.revision;
   };
-  return { app, turn, messages, saveDraft, draft: () => draft.current, receipts };
+  return { app, turn, messages, saveDraft, draft: () => draft.current, receipts, channels };
 }
 
 it('answers the iPhone Azure question through PI MCP in a reused owner conversation when its context changes', async () => {
@@ -1084,6 +1096,133 @@ describe('PI is the default engine on the chat turn', () => {
         expect(dispatch(await read(app, '/conversation/history', device('windows-session'))))
           .toEqual(['undispatched', undefined, undefined, undefined]);
         expect(dispatch(await read(app, '/conversation/history', stranger))).toEqual([undefined, undefined, undefined, undefined]);
+      });
+
+      describe('reading one press by its ID', () => {
+        const owner = config.auth.ownerObjectId.toLowerCase();
+        const other = '22222222-2222-4222-8222-222222222222';
+        const lookup = (app: ReturnType<typeof setup>['app'], submissionId: string, query = '', extra: Record<string, string> = {}) =>
+          app.inject({ method: 'GET', url: `/conversation/submissions/${submissionId}${query}`, headers: { ...headers, ...extra } });
+        const at = new Date(0);
+        // A stored press for `owner` in the receipt's conversation, with a Jarvis reply that carries the link to its turn when `link` is set.
+        const seed = (harness: ReturnType<typeof setup>, key: string, receipt: Partial<SubmissionReceipt> & { messageId: string },
+          reply?: { id: string; link: boolean }) => {
+          harness.messages.push({ id: receipt.messageId, sessionId: receipt.sessionId ?? '7', role: 'dan', text: 'Words', model: null, at });
+          harness.receipts.set(key, { kind: 'turn', payloadHash: 'never-sent', sessionId: '7', turnId: receipt.messageId, ...receipt });
+          if (reply) harness.messages.push({ id: reply.id, sessionId: receipt.sessionId ?? '7', role: 'jarvis', text: 'Answer', model: null, at,
+            ...(reply.link ? { replyToTurnId: receipt.turnId ?? receipt.messageId } : {}) });
+        };
+        const unknown = (submissionId: string) => ({ error: expect.any(String), code: 'submission_unknown', submissionId });
+
+        it('tells the owner what is stored for a Send and a Steer, then the answer, by ID alone, and the same after a restart', async () => {
+          const running = gate();
+          const harness = setup({ piAgent: running.agent, submissions: true });
+          identify(harness.app);
+          const first = harness.turn({ text: 'First request', submissionId: id });
+          await running.entered;
+          expect((await steer(harness.app, { text: 'Add oat milk', submissionId: another })).statusCode).toBe(202);
+          // Stored, not yet answered: the press is known and nothing says more. The ID is echoed as the client sent it.
+          const stored = { kind: 'turn', channel: 'chat', sessionId: '7', messageId: '1', sourceTurnId: '1' };
+          const response = await lookup(harness.app, id);
+          expect([response.statusCode, response.headers['cache-control'], response.json()]).toEqual([200, 'no-store', { submissionId: id, ...stored }]);
+          expect((await lookup(harness.app, another)).json()).toEqual({ submissionId: another, ...stored, kind: 'steer', messageId: '2' });
+          running.finish();
+          await first;
+          // The one reply of the turn answers its Steer too. Nothing here holds the words or the payload hash.
+          const answered = { ...stored, answerMessageId: harness.messages.find(message => message.role === 'jarvis' && message.replyToTurnId === '1')!.id };
+          expect((await lookup(harness.app, id)).json()).toEqual({ submissionId: id, ...answered });
+          expect((await lookup(harness.app, another)).json()).toEqual({ submissionId: another, ...answered, kind: 'steer', messageId: '2' });
+          // Another process on the same rows answers the same, as the lookup reads nothing but the store.
+          const restarted = buildApp(config, undefined, {
+            modules: [createConversationModule()], conversationStore: harness.app.conversationStore!,
+            conversationAgent: { stream: async function* () { yield 'unused'; } },
+            auth: async () => ({ objectId: config.auth.ownerObjectId, tenantId: config.auth.tenantId, displayName: 'Owner' }),
+          });
+          apps.push(restarted);
+          expect((await lookup(restarted, id)).json()).toEqual({ submissionId: id, ...answered });
+        });
+
+        it('keeps a typed Voice press in its own Voice conversation and tells a stored answer, an explicit non-dispatch and unknown apart', async () => {
+          const harness = setup({ submissions: true });
+          identify(harness.app);
+          harness.channels.set('9', 'voice');
+          const ids = ['aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1', 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa2', 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa3',
+            'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa4'] as const;
+          const voice = { kind: 'voice', sessionId: '9' } as const;
+          seed(harness, `${owner}:${ids[0]}`, { ...voice, messageId: '1' }, { id: '2', link: true });
+          seed(harness, `${owner}:${ids[1]}`, { ...voice, messageId: '3', undispatched: true });
+          seed(harness, `${owner}:${ids[2]}`, { ...voice, messageId: '4' });
+          // A correction joined the first press, whose answer is not an answer to the correction's own words.
+          seed(harness, `${owner}:${ids[3]}`, { ...voice, messageId: '5', turnId: '1' });
+          const body = async (submissionId: string) => (await lookup(harness.app, submissionId)).json();
+          const stored = { kind: 'voice', channel: 'voice', sessionId: '9' };
+          expect(await body(ids[0])).toEqual({ submissionId: ids[0], ...stored, messageId: '1', sourceTurnId: '1', answerMessageId: '2' });
+          expect(await body(ids[1])).toEqual({ submissionId: ids[1], ...stored, messageId: '3', sourceTurnId: '3', dispatch: 'undispatched' });
+          // Absent is unknown, never sent, and nothing is claimed about a press that was never stored.
+          expect(await body(ids[2])).toEqual({ submissionId: ids[2], ...stored, messageId: '4', sourceTurnId: '4' });
+          expect(await body(ids[3])).toEqual({ submissionId: ids[3], ...stored, messageId: '5', sourceTurnId: '1' });
+          const missing = await lookup(harness.app, '00000000-0000-4000-8000-0000000000ff');
+          expect([missing.statusCode, missing.json()]).toEqual([404, unknown('00000000-0000-4000-8000-0000000000ff')]);
+          // The conversation named by a Voice press is never a Chat destination: it is only ever read.
+          expect((await lookup(harness.app, ids[0], '?channel=chat')).statusCode).toBe(409);
+        });
+
+        it('gives another principal, another owner\'s ID, a test conversation and an unknown ID one and the same answer', async () => {
+          const harness = setup({ submissions: true });
+          identify(harness.app);
+          seed(harness, `${owner}:${id.toLowerCase()}`, { messageId: '1' }, { id: '2', link: true });
+          seed(harness, `${other}:${another.toLowerCase()}`, { messageId: '3' });
+          expect((await lookup(harness.app, id)).statusCode).toBe(200);
+          const none = '00000000-0000-4000-8000-0000000000fe';
+          const answers = await Promise.all([
+            lookup(harness.app, none), lookup(harness.app, another), lookup(harness.app, id, '', stranger),
+            lookup(harness.app, id, '?sessionId=7&channel=chat&kind=turn&sourceTurnId=1', stranger),
+          ]);
+          expect(answers.map(answer => answer.statusCode)).toEqual([404, 404, 404, 404]);
+          expect(answers.map(answer => answer.json())).toEqual([unknown(none), unknown(another), unknown(id), unknown(id)]);
+          expect(new Set(answers.map(answer => answer.json().error)).size).toBe(1);
+          // The owner's own answer is unchanged by the stranger's asking, so switching account loses nothing.
+          expect((await lookup(harness.app, id)).statusCode).toBe(200);
+
+          const test = setup({ submissions: true, runtimeTest: 'current' });
+          seed(test, `${owner}:${id.toLowerCase()}`, { messageId: '1' });
+          expect((await lookup(test.app, id)).json()).toEqual(unknown(id));
+        });
+
+        it('finds a late receipt and its answer far beyond what history returns, and refuses a description that does not match', async () => {
+          const harness = setup({ submissions: true });
+          identify(harness.app);
+          seed(harness, `${owner}:${id.toLowerCase()}`, { messageId: '1' }, { id: '2', link: true });
+          for (let index = 3; index < 260; index += 1) {
+            harness.messages.push({ id: String(index), sessionId: '7', role: index % 2 ? 'dan' : 'jarvis', text: 'Later', model: null, at });
+          }
+          const found = { submissionId: id, kind: 'turn', channel: 'chat', sessionId: '7', messageId: '1', sourceTurnId: '1', answerMessageId: '2' };
+          expect((await lookup(harness.app, id)).json()).toEqual(found);
+          // A caller that names what it knows gets the press only when every part of it matches.
+          expect((await lookup(harness.app, id, '?sessionId=7&channel=chat&kind=turn&sourceTurnId=1')).json()).toEqual(found);
+          for (const query of ['?sessionId=8', '?channel=voice', '?kind=steer', '?sourceTurnId=2']) {
+            const refused = await lookup(harness.app, id, query);
+            expect([refused.statusCode, refused.json()]).toEqual([409, { error: expect.any(String), code: 'submission_conflict', submissionId: id }]);
+          }
+          for (const bad of ['/not-a-uuid', `/${id}?sessionId=abc`, `/${id}?channel=sms`, `/${id}?sourceTurnId=0`]) {
+            expect((await harness.app.inject({ method: 'GET', url: `/conversation/submissions${bad}`, headers })).statusCode).toBe(400);
+          }
+        });
+
+        it('keeps a migrated old entry stored and unknown, and says so plainly when the store cannot look it up', async () => {
+          const harness = setup({ submissions: true });
+          identify(harness.app);
+          // An older reply has no link to its turn and an older press no marker: both stay unknown, and nothing is guessed from the words.
+          seed(harness, `${owner}:${id.toLowerCase()}`, { messageId: '1' }, { id: '2', link: false });
+          expect((await lookup(harness.app, id)).json()).toEqual({
+            submissionId: id, kind: 'turn', channel: 'chat', sessionId: '7', messageId: '1', sourceTurnId: '1',
+          });
+          const plain = setup();
+          identify(plain.app);
+          const unavailable = await lookup(plain.app, id);
+          expect([unavailable.statusCode, unavailable.json()]).toEqual([503, expect.objectContaining({ code: 'submission_lookup_unavailable', submissionId: id })]);
+          expect((await lookup(plain.app, id, '', stranger)).statusCode).toBe(404);
+        });
       });
 
       it('keeps a retry on its own turn: a Steer while one root runs, a later root, and a deliberate repeat are each their own message', async () => {

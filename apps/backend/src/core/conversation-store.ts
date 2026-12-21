@@ -2,7 +2,7 @@ import type { RuntimeTest } from './runtime-session.js';
 import type { ChatBlock, NativeResult } from '@jarvis/contracts';
 import type { VisualContext } from './visual-context.js';
 import type {
-  SubmissionConflictReason, SubmissionKind, SubmissionReceipt, TypedAnswerRefusal, UndispatchedRefusal, VoiceJoinRefusal,
+  SubmissionConflictReason, SubmissionEvidence, SubmissionKind, SubmissionReceipt, TypedAnswerRefusal, UndispatchedRefusal, VoiceJoinRefusal,
 } from './conversation-submissions.js';
 
 export type ConversationChannel = 'chat' | 'voice' | 'phone';
@@ -181,6 +181,12 @@ export interface ConversationStore {
   writeDraft?(owner: string, text: string, expectedRevision: number, options?: DraftWriteOptions): Promise<{ applied: boolean; draft: ConversationDraft }>;
   /** What was accepted for a client submission ID, read without a lock; `addMessage` decides under the key's lock. */
   readSubmission?(owner: string, submissionId: string): Promise<SubmissionReceipt | null>;
+  /**
+   * The owner's stored evidence for one press, by its ID: the receipt with its conversation's channel and the stored answer's ID. `null`
+   * for no receipt, another owner's receipt and a runtime-test conversation alike. It holds no words, hash or grant, and it is read from
+   * stored rows only, so it is the same after a restart and for any late receipt, however old.
+   */
+  readSubmissionEvidence?(owner: string, submissionId: string): Promise<SubmissionEvidence | null>;
   initialize?(): Promise<void>;
   createSession(input: {
     readonly channel: ConversationChannel;

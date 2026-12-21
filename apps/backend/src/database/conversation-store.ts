@@ -8,7 +8,7 @@ import { databaseReadRequest } from './wake-retry.js';
 import { defaultProactiveSettings } from '../proactive/store.js';
 import { effectiveDailyOutreachLimit } from '../proactive/preferences.js';
 import { consumeDraft, readDraft, writeDraft } from './conversation-drafts.js';
-import { claimSubmission, lockMessageReceipt, lockTypedAnswer, readSubmission, recordSubmission } from './conversation-submissions.js';
+import { claimSubmission, lockMessageReceipt, lockTypedAnswer, readSubmission, readSubmissionEvidence, recordSubmission } from './conversation-submissions.js';
 import { decideTypedAnswer, decideUndispatched, typedAnswerSourceItemId, type SubmissionKind } from '../core/conversation-submissions.js';
 import type {
   ConversationChannel,
@@ -603,6 +603,7 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
     readDraft: owner => readDraft(pool, owner),
     writeDraft: (owner, text, revision, options) => writeDraft(pool, owner, text, revision, options),
     readSubmission: (owner, id) => readSubmission(pool, owner, id),
+    readSubmissionEvidence: (owner, id) => readSubmissionEvidence(pool, owner, id),
     addTypedAnswer: input => addTypedAnswer(pool, input),
     markPressUndispatched: input => markPressUndispatched(pool, input),
     async addMessage(input) {

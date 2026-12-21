@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import type { ConversationChannel } from './conversation-store.js';
 
 /**
  * A client-minted ID names one logical Send or Steer for its owner, whichever of the two routes carries it. The client mints it
@@ -25,6 +26,56 @@ export interface SubmissionReceipt {
    * Absent means unknown (not recorded, an older server, a crash or any ambiguous failure), never "sent".
    */
   readonly undispatched?: boolean;
+}
+
+/**
+ * What the stored rows say about one press, read by its ID for its owner and nothing else: no words, hash or grant. Everything is
+ * stored evidence. Nothing here is a verdict, and no field is derived from process memory, so it reads the same after a restart.
+ */
+export interface SubmissionEvidence {
+  readonly kind: SubmissionKind;
+  /** The conversation the press was stored in, and that conversation's own channel. A Voice press names a Voice conversation. */
+  readonly sessionId: string;
+  readonly channel: ConversationChannel;
+  readonly messageId: string;
+  /** The known root: the press's own message for a turn or a press, the joined turn's root for a steer or a correction. */
+  readonly turnId: string;
+  /** As on the receipt: recorded once by the first writer of a typed Voice press, and absent when unknown. */
+  readonly undispatched?: boolean;
+  /**
+   * The stored Jarvis answer to the turn this press opened, by message ID only. A steer shares its turn's answer. A Voice correction
+   * has no answer of its own, so it never names one, and an answer stored before the answer link existed is not found.
+   */
+  readonly answerMessageId?: string;
+}
+
+/** What the caller already knows about the press. Every field it names must match the stored evidence. */
+export interface SubmissionExpectation {
+  readonly sessionId?: string;
+  readonly channel?: ConversationChannel;
+  readonly kind?: SubmissionKind;
+  readonly sourceTurnId?: string;
+}
+
+/**
+ * `unknown` is one answer for no receipt, another owner's receipt and a conversation that is not Dan's history, so an absence never
+ * says whether the press reached the server. `conflict` means the ID names a stored press that is not the one the caller described.
+ */
+export type SubmissionLookup =
+  | { readonly found: SubmissionEvidence }
+  | { readonly unknown: true }
+  | { readonly conflict: true };
+
+export function decideSubmissionLookup(
+  evidence: SubmissionEvidence | null | undefined,
+  expected: SubmissionExpectation,
+): SubmissionLookup {
+  if (!evidence) return { unknown: true };
+  const matches = (expected.sessionId === undefined || expected.sessionId === evidence.sessionId)
+    && (expected.channel === undefined || expected.channel === evidence.channel)
+    && (expected.kind === undefined || expected.kind === evidence.kind)
+    && (expected.sourceTurnId === undefined || expected.sourceTurnId === evidence.turnId);
+  return matches ? { found: evidence } : { conflict: true };
 }
 
 /**
