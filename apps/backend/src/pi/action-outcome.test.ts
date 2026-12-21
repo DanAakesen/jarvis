@@ -1,6 +1,11 @@
 import { describe, expect, it } from 'vitest';
+import { confirmToolCall } from '../core/tool-calls.js';
 import { about, clipGraphemes, type ToolReceipt } from '../core/tool-receipt.js';
-import { boundedConfirmation, MAX_ACTION_CONFIRMATION_CHARACTERS, receiptOutcome, unconfirmedOutcome } from './action-outcome.js';
+import {
+  boundedConfirmation, classifyResult, classifyResultStatus, confirmsScrollStop, MAX_ACTION_CONFIRMATION_CHARACTERS, receiptOutcome,
+  unconfirmedOutcome,
+} from './action-outcome.js';
+import { observedWriteOutcome } from './mcp.js';
 
 /** A declaration for an invented tool: only a result that says `saved: true` is a change. */
 const receipt: ToolReceipt = {
@@ -68,6 +73,54 @@ describe('receiptOutcome: a receipt needs a positive, tool-declared signal', () 
     expect(text).not.toContain('Design review');
     expect(receiptOutcome(receipt, input, { saved: true, items: [{ status: 'completed' }, { status: 'completed' }] }))
       .toEqual({ kind: 'changed', confirmation: saved });
+  });
+});
+
+const stopReceipt = {
+  tabId: 'tab-1', wholeRequest: true, reply: 'Stopped.', note: 'Stopped.', stopped: true,
+  motion: { workspaceSessionId: 'ws-1', tabId: 'tab-1', motionId: 'motion-1' }, stopId: 'stop-1',
+};
+const stopper: ToolReceipt = { intent: () => 'stop the scroll', changed: () => 'I stopped the scroll.' };
+
+describe('a stopped status is a scroll stop only with the matching positive receipt', () => {
+  it('does not take the bare word, which a reminder answer also returns when nothing completed, as a change', () => {
+    expect(classifyResultStatus('stopped')).toBe('unverified');
+    expect(receiptOutcome(stopper, {}, { status: 'stopped' })).toMatchObject({ kind: 'unconfirmed' });
+    expect(observedWriteOutcome({ name: 'stop_it' }, 'action', 'ok', {}, { status: 'stopped' }, false))
+      .toMatchObject({ changed: false, outcomeUnknown: true });
+    expect(confirmToolCall('stop_it', 'ok', { status: 'stopped' })).toMatch(/unverified/u);
+  });
+
+  it('counts the app receipt that names the tab, the motion on it and the stop command', () => {
+    const result = { status: 'stopped', outcome: stopReceipt };
+    expect(confirmsScrollStop(result)).toBe(true);
+    expect(receiptOutcome(stopper, {}, result)).toEqual({ kind: 'changed', confirmation: 'I stopped the scroll.' });
+    expect(observedWriteOutcome({ name: 'stop_it' }, 'action', 'ok', {}, result, false))
+      .toMatchObject({ changed: true });
+    expect(confirmToolCall('stop_it', 'ok', result)).not.toMatch(/unverified|not done/iu);
+  });
+
+  it.each([
+    ['a stop that was asked for and not confirmed', { stopped: false }],
+    ['no stop command', { stopId: undefined }],
+    ['no motion', { motion: undefined }],
+    ['no tab', { tabId: undefined }],
+    ['a motion on another tab', { motion: { workspaceSessionId: 'ws-1', tabId: 'tab-2', motionId: 'motion-1' } }],
+    ['a motion with no id', { motion: { workspaceSessionId: 'ws-1', tabId: 'tab-1', motionId: ' ' } }],
+  ])('does not prove a stop from %s', (_label, change) => {
+    const result = { status: 'stopped', outcome: { ...stopReceipt, ...change } };
+    expect(confirmsScrollStop(result)).toBe(false);
+    expect(receiptOutcome(stopper, {}, result)).toMatchObject({ kind: 'unconfirmed' });
+    expect(observedWriteOutcome({ name: 'stop_it' }, 'action', 'ok', {}, result, false))
+      .toMatchObject({ changed: false, outcomeUnknown: true });
+  });
+
+  it('keeps an unconfirmed stop unknown and a refused one not done, even when a receipt rides along', () => {
+    expect(receiptOutcome(stopper, {}, { status: 'unconfirmed', outcomeUnknown: true, outcome: { ...stopReceipt, stopped: false } }))
+      .toMatchObject({ kind: 'unconfirmed' });
+    expect(classifyResult({ status: 'unconfirmed', outcome: stopReceipt })).toBe('unverified');
+    expect(receiptOutcome(stopper, {}, { status: 'not_stopped', reason: 'not_running', outcome: stopReceipt })).toEqual({ kind: 'unchanged' });
+    expect(classifyResult({ status: 'not_stopped', outcome: stopReceipt })).toBe('not_done');
   });
 });
 

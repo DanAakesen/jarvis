@@ -7,6 +7,7 @@ import {
   type ConversationMessage,
   type ConversationStore,
   type TypedAnswerResult,
+  type UndispatchedResult,
 } from './conversation-store.js';
 import {
   decideSubmission,
@@ -14,6 +15,7 @@ import {
   type SubmissionConflictReason,
   type SubmissionReceipt,
   type TypedAnswerRefusal,
+  type UndispatchedRefusal,
   type VoiceJoinRefusal,
 } from './conversation-submissions.js';
 import type { WindowsOriginInput } from './windows-origin.js';
@@ -82,6 +84,11 @@ export interface VoicePressSaved {
   readonly sessionId: string;
   /** The press's own message, or the running press's message when this one joined it. */
   readonly turnId: string;
+  /**
+   * Present only when the press's first writer recorded that it never handed the press to the model (`markVoicePressUndispatched`).
+   * Absent is unknown, never "sent": the first writer may have dispatched it, crashed, or run on a server that does not record this.
+   */
+  readonly dispatch?: 'undispatched';
 }
 
 export type VoicePressRead =
@@ -98,6 +105,8 @@ export type VoicePressSave =
   | { readonly status: 'unavailable' };
 
 export type VoiceAnswerSave = TypedAnswerResult | { readonly status: 'unavailable'; readonly reason: TypedAnswerRefusal | 'no_store' };
+
+export type VoiceUndispatchedSave = UndispatchedResult | { readonly status: 'unavailable'; readonly reason: UndispatchedRefusal | 'no_store' };
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu;
 const BIGINT_ID = /^[1-9]\d{0,18}$/u;
@@ -139,7 +148,8 @@ function checked(press: VoicePress) {
 }
 
 const savedFrom = (receipt: SubmissionReceipt): VoicePressSaved =>
-  ({ messageId: receipt.messageId, sessionId: receipt.sessionId, turnId: receipt.turnId });
+  ({ messageId: receipt.messageId, sessionId: receipt.sessionId, turnId: receipt.turnId,
+    ...(receipt.undispatched ? { dispatch: 'undispatched' as const } : {}) });
 
 /**
  * A lock-free look at what was saved for this ID, to tell a fresh press from a saved one before any effect. It is not the authority:
@@ -196,4 +206,19 @@ export async function saveTypedAnswer(
 ): Promise<VoiceAnswerSave> {
   if (!store.addTypedAnswer) return { status: 'unavailable', reason: 'no_store' };
   return store.addTypedAnswer({ ...answer, owner: answer.owner.toLowerCase() });
+}
+
+/**
+ * Records that a press this call just stored (`saveVoicePress` returned `stored`) was never handed to the model, for the one case a
+ * transport can prove it: the call had already ended when the save finished, so no dispatch was attempted. Only that first writer may
+ * call it, once, and only on that proof. A `saved` replay, a failed or abandoned dispatch, a crash and any other doubt leave the press
+ * unmarked, which History and replays report as unknown. It adds evidence to the owner's receipt and starts nothing: the press is
+ * never sent, retried or replaced, and an `answered` refusal keeps the stored answer and the contradiction as they are.
+ */
+export async function markVoicePressUndispatched(
+  store: Pick<ConversationStore, 'markPressUndispatched'>,
+  press: Parameters<NonNullable<ConversationStore['markPressUndispatched']>>[0],
+): Promise<VoiceUndispatchedSave> {
+  if (!store.markPressUndispatched) return { status: 'unavailable', reason: 'no_store' };
+  return store.markPressUndispatched({ ...press, owner: press.owner.toLowerCase() });
 }

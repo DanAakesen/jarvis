@@ -122,6 +122,7 @@ export const phraseTable: readonly PhraseRow[] = [
   { intent: 'workspace', en: 'when should I leave for the station', da: 'hvornår skal jeg køre til stationen', tools: ['apple_maps'] },
   { intent: 'workspace', en: 'open the workspace', da: 'åbn arbejdsområdet', tools: ['workspace_command', 'workspaces_open'] },
   { intent: 'workspace', en: 'control Jarvis on Windows', da: 'styr Jarvis på Windows', tools: ['control_windows'] },
+  { intent: 'workspace', en: 'add the passage I stopped at on Windows to my draft', da: 'læg passagen jeg stoppede ved på Windows i mit udkast', tools: ['add_windows_passage_to_draft'] },
   { intent: 'workspace', en: 'navigate Jarvis UI and open the second visible item', da: 'naviger i Jarvis UI og åbn den anden synlige række', tools: ['navigate_jarvis_ui'] },
   { intent: 'workspace', en: 'go to the settings page', da: 'gå til indstillinger', tools: ['workspace_command', 'get_settings'] },
   { intent: 'workspace', en: 'find my saved research report', da: 'find min gemte research rapport', tools: ['workspaces_search', 'folio_search'] },

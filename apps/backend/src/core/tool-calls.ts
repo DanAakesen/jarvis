@@ -1,4 +1,4 @@
-import { classifyResultStatus, normalizeResultStatus, receiptOutcome } from '../pi/action-outcome.js';
+import { classifyResult, normalizeResultStatus, receiptOutcome } from '../pi/action-outcome.js';
 import { sqlErrorFields, type SqlErrorFields } from '../database/sql-error.js';
 import { readOnlyTools } from './tool-effects.js';
 import type { ToolReceipt } from './tool-receipt.js';
@@ -172,7 +172,7 @@ function confirmFromSignals(tool: string, result: unknown): string | undefined {
   if (result === null || typeof result !== 'object') return undefined;
   const record = result as Record<string, unknown>;
   const status = normalizeResultStatus(record.status);
-  const category = classifyResultStatus(status);
+  const category = classifyResult(record);
   const reason = resultReason(record);
   if (category === 'not_done') {
     return reason ? `Not done. ${reason}` : 'Not done. Nothing was changed.';
