@@ -228,6 +228,21 @@ describe('corrections carried by a running Voice turn', () => {
     expect(second.settled).toEqual([{ ids: ['c1'], outcome: 'unknown' }]);
   });
 
+  it('takes nothing, and reports nothing, once the turn\'s grant is no longer the registered one', async () => {
+    const closing = setup([
+      call => {
+        closing.registry.close(reference((call.body!.input[0] as { content: string }).content));
+        return sse(created('resp_1'), ...functionCall('lookup', 'call_1'), completed);
+      },
+      () => sse(created('resp_2'), ...message('Done.'), completed),
+    ]);
+    const plan = continuation({ 2: [correction] });
+    expect(await turn(closing.gateway, plan.hook)).toContain('Done.');
+    // The words are still held by whoever owns them: nothing was asked of the hook, so nothing was carried or settled.
+    expect(plan).toMatchObject({ taken: [], settled: [] });
+    expect(closing.responses()[1]!.body!.input).toEqual([{ type: 'function_call_output', call_id: 'call_1', output: unavailable('lookup') }]);
+  });
+
   it('does not let a failing continuation change the turn', async () => {
     const { gateway, responses } = setup([
       () => sse(created('resp_1'), ...functionCall('lookup', 'call_1'), completed),

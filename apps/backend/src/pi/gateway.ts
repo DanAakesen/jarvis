@@ -1406,7 +1406,9 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
       }
       // A correction rides in the follow-up request, under the turn's own reference, so it keeps the turn's grant and origin. It is
       // taken right before the request so that nothing can stop the turn between taking it and sending it without it being reported.
-      const carried = round > 1 && turn ? takeCorrections(turn, round) : [];
+      // A stopped turn or a grant that is no longer the registered one takes nothing: the words stay held and are reported too late.
+      const carried = round > 1 && turn && !signal.aborted && options.registry.resolve(turn.grant.turn) === turn.grant
+        ? takeCorrections(turn, round) : [];
       if (turn && carried.length > 0) {
         next = [...next, ...carried.map(item => ({
           role: 'user',
