@@ -127,6 +127,14 @@ describe('committed SQL manifest', () => {
     expect(sql).not.toMatch(/\b(DELETE|TRUNCATE|UPDATE)\b/iu);
   });
 
+  it('refuses to roll back draft handoff runs, the evidence that lets a Send leave every stopped passage and refuse the stale composites', async () => {
+    const { sql } = await readDownMigration('0157_conversation_draft_handoff_run.sql');
+    expect(sql).toMatch(/IF EXISTS \(SELECT 1 FROM dbo\.conversation_drafts WHERE handoff_run_revision IS NOT NULL\)\s+THROW 51157/u);
+    expect(sql.indexOf('THROW')).toBeLessThan(sql.indexOf('DROP COLUMN'));
+    expect(sql).toContain('DROP COLUMN handoff_run_revision, handoff_run_base, handoff_run_start, handoff_run_digest;');
+    expect(sql).not.toMatch(/\b(DELETE|TRUNCATE|UPDATE)\b/iu);
+  });
+
   it('refuses to roll back Chat receipts and sent-draft markers while any exist, and still rolls back an empty table', async () => {
     const receipts = (await readDownMigration('0153_conversation_submissions.sql')).sql;
     expect(receipts).toMatch(/IF EXISTS \(SELECT 1 FROM dbo\.conversation_submissions\)\s+THROW 51153/u);
