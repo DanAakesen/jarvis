@@ -2,7 +2,7 @@ import Foundation
 #if canImport(FoundationNetworking)
 import FoundationNetworking
 #endif
-import JarvisCore
+@testable import JarvisCore
 import XCTest
 @testable import LivePeerPrototype
 
@@ -10,7 +10,8 @@ import XCTest
 //
 // What is real: the phone side is the prototype's own `LiveEntryCall` over the prototype's real URLSession adapter
 // (`LiveURLSessionTransport`), a real WebSocket to 127.0.0.1, the real Voice subprotocols and a real owner-session token
-// check. What the driver serves is the backend's own `/voice/live` at f60472857 (the authenticated Live entry that
+// check, and JarvisCore at ce0d755fa (the shared matcher and exact lookup, `VoicePressCheck`). What the driver serves is the
+// backend's own `/voice/live` at f60472857 (the authenticated Live entry that
 // includes the local Live broker d7609e19f, 7ad4ddd9c and b02dbd236): the real Fastify app, the real Voice
 // authentication, the real Live broker and entry, with a fake Foundry on loopback (it answers the offer and closes a
 // session when asked) and a fake conversation store. The tokens are the host test harness's own fixed fakes: one login,
@@ -368,6 +369,8 @@ final class LiveEntryLoopbackTests: XCTestCase {
 
     func testAPressInFlightWhenTheSocketIsLostIsStoredOnceInItsOwnConversationAndNeitherAnotherLoginNorAnotherCallClaimsOrRepeatsIt() async throws {
         let rig = rig()
+        let origin = try XCTUnwrap(VoiceHeldPress.LaunchOrigin(epoch: 7, chatSessionID: "5"))
+        rig.session.stageLaunchOrigin(origin)
         let first = try await live(rig)
 
         // The press reaches the host's store and waits there, so the socket is lost with the press in flight.
@@ -397,6 +400,7 @@ final class LiveEntryLoopbackTests: XCTestCase {
         let press = try XCTUnwrap(offer.handoff.presses.first)
         XCTAssertEqual(press.held?.clientMessageID, id)
         XCTAssertEqual(press.held?.scope, VoiceHeldPress.Scope(epoch: 7, sessionID: first.jarvisSessionId))
+        XCTAssertEqual(press.held?.launchOrigin, origin, "the Chat the call started from rides with the press")
         rig.call.abandonResumption()
         XCTAssertEqual(rig.events.filter { if case .typedHandoff = $0 { true } else { false } }.count, 1, "offered once")
 
@@ -425,6 +429,18 @@ final class LiveEntryLoopbackTests: XCTestCase {
         XCTAssertEqual(rig.session.reconcileTyped(history: plain, owner: "owner-1", epoch: 8), 0, "another signed-in session")
         XCTAssertEqual(rig.session.reconcileTyped(history: plain, owner: "owner-2", epoch: 7), 0, "another owner")
         XCTAssertEqual(rig.session.typedHolds.map(\.clientMessageID), [id])
+
+        // The exact lookup, by press id, in the conversation the host made. The host serves no `/conversation/submissions`, so
+        // the answer is built from the row it really stored; the conversation id, the press id and the matcher are real.
+        let record = StoredSubmission(
+            submissionID: try XCTUnwrap(ChatSubmissionID(id)), kind: .voice, channel: .voice, sessionID: stored.sessionId,
+            messageID: stored.id, sourceTurnID: stored.id, answerMessageID: nil, dispatch: .undispatched)
+        let outcomes = await rig.session.reconcileTyped(
+            checking: { $0.submissionID.rawValue == id ? .stored(record) : .unknown(.notFound) },
+            readPage: { _, _ in nil }, readMessage: { _, _ in nil })
+        XCTAssertEqual(outcomes[id], .neverHandedToModel(record.voiceReceipt), "stored, and the host says it never reached the model")
+        XCTAssertEqual(rig.session.typedHolds.map(\.clientMessageID), [id], "so it stays held for the owner's Retry, and nothing resends")
+        XCTAssertEqual(rig.transports.count, 1)
 
         // Another login's own new call on the same host: its own conversation, none of this press, no handoff, and it ends
         // the conversation the host was keeping.

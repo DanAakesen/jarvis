@@ -1,5 +1,5 @@
 import Foundation
-import JarvisCore
+@testable import JarvisCore
 import XCTest
 @testable import LivePeerPrototype
 
@@ -418,6 +418,143 @@ final class LiveTypedTests: XCTestCase {
         XCTAssertEqual(rig.session.draft, "no flights before 9")
         try await rig.send()
         XCTAssertEqual(rig.typedPath.attempts.count, 2, "sent on the first press, with no warning")
+    }
+
+    // MARK: The Chat a call started from, and what the server holds
+
+    /// A signed-in call (owner 1, session 7) whose Chat has named itself, or none, before Voice opens. The conversation id is
+    /// the server's own kind: a positive decimal number, the only kind the exact lookup can ask about.
+    private func staged(_ origin: VoiceHeldPress.LaunchOrigin?, conversation: String = "12") async -> Rig {
+        let rig = Rig(typedOwner: "owner-1", typedOwnerEpoch: 7)
+        rig.session.stageLaunchOrigin(origin)
+        rig.broker.replies = [Rig.ready(session: conversation)]
+        await rig.session.start()
+        rig.typedReady()
+        return rig
+    }
+
+    func testTheChatTheCallStartedFromRidesOnEveryPressAndIsNeverInferred() async throws {
+        let chat = try XCTUnwrap(VoiceHeldPress.LaunchOrigin(epoch: 7, chatSessionID: "5"))
+        let rig = await staged(chat)
+        rig.typedPath.behaviour = .writesThenFails
+        rig.session.setDraft("no flights before 9")
+        let first = try await rig.send()
+        rig.session.setDraft("and a window seat")
+        let second = try await rig.send()
+        rig.session.hangUp()
+        let held = try XCTUnwrap(rig.lastHandoff).presses.compactMap(\.held)
+        XCTAssertEqual(held.map(\.clientMessageID), [first, second])
+        XCTAssertEqual(held.map { $0.originChatSessionID(epoch: 7) }, ["5", "5"], "both presses go back to the Chat the call began in")
+        XCTAssertEqual(held.map { $0.originChatSessionID(epoch: 8) }, [nil, nil], "another sign-in names no Chat")
+
+        // Home, an Intent, another sign-in and a Chat named after the call began all name no Chat: the one open at the end is never taken.
+        let otherSignIn = try XCTUnwrap(VoiceHeldPress.LaunchOrigin(epoch: 8, chatSessionID: "5"))
+        let midCall = await Rig.live(typedOwner: "owner-1", typedOwnerEpoch: 7)
+        midCall.typedReady()
+        midCall.session.stageLaunchOrigin(chat)
+        let calls = [("nothing staged", await staged(nil)), ("another sign-in", await staged(otherSignIn)), ("staged mid-call", midCall)]
+        for (name, call) in calls {
+            call.typedPath.behaviour = .writesThenFails
+            call.session.setDraft("no flights before 9")
+            try await call.send()
+            call.session.hangUp()
+            let press = try XCTUnwrap(call.lastHandoff?.presses.compactMap(\.held).first, name)
+            XCTAssertNil(press.originChatSessionID(epoch: 7), name)
+            XCTAssertNil(press.originChatSessionID(epoch: 8), name)
+        }
+    }
+
+    func testAResumedCallKeepsItsChatAndANewConversationTakesOnlyTheOneStagedForIt() async throws {
+        let chat = try XCTUnwrap(VoiceHeldPress.LaunchOrigin(epoch: 7, chatSessionID: "5"))
+        let next = try XCTUnwrap(VoiceHeldPress.LaunchOrigin(epoch: 7, chatSessionID: "6"))
+        let rig = await staged(chat)
+        rig.typedPath.behaviour = .writesThenFails
+        rig.session.setDraft("no flights before 9")
+        try await rig.send()
+        rig.session.transportLost()
+        rig.typedPath.drop()
+        rig.session.stageLaunchOrigin(next)
+
+        rig.broker.replies = [Rig.ready(epoch: 2, session: "12")]
+        await rig.session.start()
+        rig.typedReady()
+        rig.session.setDraft("and a window seat")
+        try await rig.send()
+        XCTAssertEqual(rig.session.typedHolds.map(\.launchOrigin), [chat, chat], "the same conversation, resumed, is still the one begun from that Chat")
+
+        rig.session.hangUp()
+        rig.session.stageLaunchOrigin(next)
+        rig.broker.replies = [Rig.ready(epoch: 1, session: "13")]
+        await rig.session.start()
+        rig.typedReady()
+        rig.session.setDraft("a different question")
+        try await rig.send()
+        XCTAssertEqual(rig.session.typedHolds.last?.launchOrigin, next)
+        XCTAssertEqual(rig.session.typedHolds.last?.conversationID, "13")
+    }
+
+    private func jarvisMessage(_ id: String, conversation: String = "12") throws -> ChatHistoryMessage {
+        let row: [String: Any] = [
+            "id": id, "sessionId": conversation, "channel": "voice", "language": "en", "role": "jarvis", "text": "Done",
+            "at": "2026-11-22T12:00:00Z", "interrupted": false, "toolCalls": [], "attachments": [],
+        ]
+        let body = try JSONSerialization.data(withJSONObject: ["messages": [row]])
+        return try JSONDecoder().decode(ChatHistoryPage.self, from: body).messages[0]
+    }
+
+    func testTheServersOwnRecordSettlesOnlyThePressItNamesAndReadingNothingNeverDoes() async throws {
+        let rig = await staged(VoiceHeldPress.LaunchOrigin(epoch: 7, chatSessionID: "5"))
+        rig.typedPath.behaviour = .writesThenFails
+        rig.session.setDraft("no flights before 9")
+        let first = try await rig.send()
+        rig.session.setDraft("and a window seat")
+        let second = try await rig.send()
+        rig.session.hangUp()
+        let attempts = rig.typedPath.attempts.count
+
+        func record(
+            _ id: String, conversation: String = "12", answer: String? = nil, dispatch: ChatStoredSubmissionDispatch? = nil
+        ) throws -> StoredSubmission {
+            StoredSubmission(
+                submissionID: try XCTUnwrap(ChatSubmissionID(id)), kind: .voice, channel: .voice, sessionID: conversation,
+                messageID: "88", sourceTurnID: "88", answerMessageID: answer, dispatch: dispatch)
+        }
+        func check(
+            _ lookup: @escaping @Sendable (StoredSubmissionExpectation) -> StoredSubmissionLookup, answer: ChatHistoryMessage? = nil
+        ) async -> [String: VoicePressOutcome] {
+            await rig.session.reconcileTyped(
+                checking: lookup, readPage: { _, _ in nil }, readMessage: { _, id in answer?.id == id ? answer : nil })
+        }
+        let both = [first, second]
+
+        let unanswered: [StoredSubmissionLookup.Reason] = [.notFound, .conflict, .unavailable, .refused, .unreadable, .failed]
+        for reason in unanswered {
+            let outcomes = await check { _ in .unknown(reason) }
+            XCTAssertTrue(outcomes.isEmpty, "\(reason)")
+            XCTAssertEqual(rig.session.typedHolds.map(\.clientMessageID), both, "\(reason): reading nothing never means nothing was stored")
+        }
+
+        // The server's own "stored, never handed to the model" is not a settled press either: the owner's Retry in Chat decides.
+        let never = try record(second, dispatch: .undispatched)
+        var outcomes = await check { $0.submissionID.rawValue == second ? .stored(never) : .unknown(.notFound) }
+        XCTAssertEqual(outcomes[second], .neverHandedToModel(never.voiceReceipt))
+        XCTAssertEqual(rig.session.typedHolds.map(\.clientMessageID), both)
+
+        // A record of another conversation is not this press's.
+        let elsewhere = try record(first, conversation: "13")
+        outcomes = await check { $0.submissionID.rawValue == first ? .stored(elsewhere) : .unknown(.notFound) }
+        XCTAssertEqual(rig.session.typedHolds.map(\.clientMessageID), both)
+
+        // What the server holds for the first press settles that one only, finds its answer by id, and sends nothing.
+        let found = try record(first, answer: "89")
+        outcomes = await check({ $0.submissionID.rawValue == first ? .stored(found) : .unknown(.notFound) }, answer: try jarvisMessage("89"))
+        XCTAssertEqual(outcomes[first], .stored(found.voiceReceipt, answerMessageID: "89"))
+        XCTAssertNil(outcomes[second])
+        XCTAssertEqual(rig.session.typedHolds.map(\.clientMessageID), [second])
+        XCTAssertEqual(rig.typedSavedEvents, [.typedSaved(text: "no flights before 9", messageID: "88")])
+        XCTAssertEqual(rig.session.draft, "and a window seat", "the words still held are still in the box")
+        XCTAssertEqual(rig.typedPath.attempts.count, attempts, "reading the server resends nothing")
+        XCTAssertTrue(rig.reachedLiveEvents.isEmpty, "and is never evidence for cutting speech")
     }
 
     // MARK: Held presses, authoritative proof and the timeout notice

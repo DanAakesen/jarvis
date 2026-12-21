@@ -302,6 +302,10 @@ public final class LivePeerSession {
     // Proof that arrived while its press was still waiting for the relay's receipt, by press id. It is applied when the
     // press stops waiting (timeout, a lost connection, a failed write, the call's end), and dropped if a receipt answers.
     private var parkedProofs: [String: LiveTypedProof] = [:]
+    // The Chat the next conversation is started from, named by that Chat just before the call starts and taken once when it
+    // answers. `launchOrigin` is the running conversation's and goes onto every press made in it.
+    private var stagedLaunchOrigin: VoiceHeldPress.LaunchOrigin?
+    private var launchOrigin: VoiceHeldPress.LaunchOrigin?
     private var handoffSerial = 0
     // False from the moment a call was answered until an actual end was offered, so a resumable end can still be offered once.
     private var endOffered = true
@@ -460,6 +464,12 @@ public final class LivePeerSession {
                     forgetCalls()
                     typed.reset()
                 }
+                // A new conversation takes the Chat that was staged for it (none from Home or anywhere that staged nothing, and
+                // none made under another sign-in); a resumed one keeps its own.
+                if knownSession != ready.jarvisSessionId || endOffered {
+                    launchOrigin = stagedLaunchOrigin.flatMap { $0.epoch == typedOwnerEpoch ? $0 : nil }
+                }
+                stagedLaunchOrigin = nil
                 // From here the call's end, if resumable, stays open until the host gives up resuming.
                 endOffered = false
                 knownSession = ready.jarvisSessionId
@@ -527,6 +537,13 @@ public final class LivePeerSession {
     /// press that was sent from it.
     public func setDraft(_ text: String) { typedDraft.replace(with: text) }
 
+    /// The Chat names itself just before it opens Voice, so a press made in that conversation can be found again from it.
+    /// Only a call that has not started takes it, and nil (a call from Home, CarPlay, the Watch or an Intent) stages nothing:
+    /// the Chat open when the call ends is never taken for the one it began in.
+    public func stageLaunchOrigin(_ origin: VoiceHeldPress.LaunchOrigin?) {
+        stagedLaunchOrigin = phase == .idle || phase == .ended || phase == .fellBack ? origin : nil
+    }
+
     // MARK: Typed text
 
     /// Whether Send would write a frame now. Typing is offered only on a live call whose voice socket announced it.
@@ -553,14 +570,16 @@ public final class LivePeerSession {
     public func sendTyped() -> String? {
         guard acceptsAudio, let typedChannel,
               let submission = typed.submitPress(
-                  of: typedDraft, scope: LivePressScope(epoch: typedOwnerEpoch, sessionID: knownSession)) else { return nil }
+                  of: typedDraft, scope: LivePressScope(epoch: typedOwnerEpoch, sessionID: knownSession),
+                  launchOrigin: launchOrigin) else { return nil }
         typedLastSubmitted = submission.clientMessageID
         typedDraft.claim(submission.clientMessageID)
         if let speechSegment { typedSegmentAtSend[submission.clientMessageID] = speechSegment }
-        let hold = LiveTypedHold(
-            clientMessageID: submission.clientMessageID, text: submission.text, conversationID: knownSession, binding: binding)
-        // A deliberate retry reuses the id of a press that did leave the phone, and its hold with it.
+        // A deliberate retry reuses the id of a press that did leave the phone, and its hold and origin with it.
         let earlier = typedHolds.first { $0.clientMessageID == submission.clientMessageID }
+        let hold = LiveTypedHold(
+            clientMessageID: submission.clientMessageID, text: submission.text, conversationID: knownSession, binding: binding,
+            launchOrigin: earlier == nil ? launchOrigin : earlier?.launchOrigin)
         if let index = typedHolds.firstIndex(where: { $0.clientMessageID == submission.clientMessageID }) {
             // It is this call's now, and a receipt of this call settles it.
             typedHolds[index] = hold
@@ -709,6 +728,47 @@ public final class LivePeerSession {
             if reconcileTyped(proof) { taken += 1 }
         }
         return taken
+    }
+
+    /// Checks the held presses against the server's own records with the shared check (`VoicePressCheck`): the exact
+    /// owner-scoped lookup of each press, by its original id and the conversation it was made in, first; only where that
+    /// cannot answer, a bounded read of that conversation's History. Everything here only reads: nothing is sent, replayed or
+    /// redirected, and no Chat is chosen (the press's own conversation is asked, never the Chat open now). A press the server
+    /// holds is settled exactly like any other proof (storage only, and the draft clears only while it is still that press's
+    /// own), and the stored answer the server linked to it, once read back from the same conversation as a Jarvis message,
+    /// retires that message's own reply notice and says nothing more. A press the server marks as never handed to the model,
+    /// one it does not know (an older backend included), a refused or failed read and a page that does not list it all stay
+    /// held and go to Chat with the end: reading nothing never means nothing was stored, and only the owner's own action in
+    /// Chat may send those words again. The closures are the app's reads (`JarvisChatClient.submission`, `history` and
+    /// `storedMessage`). Returns what the shared check found, by press id, so Chat can tell a stored press from one the
+    /// server never handed to the model and from one it could not read.
+    @discardableResult
+    public func reconcileTyped(
+        checking lookup: @Sendable (StoredSubmissionExpectation) async throws -> StoredSubmissionLookup,
+        readPage: @Sendable (_ sessionID: String, _ before: String?) async -> ChatHistoryPage?,
+        readMessage: @Sendable (_ sessionID: String, _ id: String) async -> ChatHistoryMessage?
+    ) async -> [String: VoicePressOutcome] {
+        guard let typedOwner, let epoch = typedOwnerEpoch else { return [:] }
+        let presses = typedHolds.map { hold in
+            VoiceHeldPress(
+                clientMessageID: hold.clientMessageID, scope: LivePressScope(epoch: epoch, sessionID: hold.conversationID),
+                launchOrigin: hold.launchOrigin)
+        }
+        guard !presses.isEmpty else { return [:] }
+        let outcomes = await VoicePressCheck.outcomes(
+            for: presses, epoch: epoch, lookup: lookup, readPage: readPage, readMessage: readMessage)
+        // The holds may have changed while the server was read; each proof is judged against the hold it names now.
+        for press in presses {
+            guard case let .stored(receipt, answerMessageID)? = outcomes[press.clientMessageID],
+                  reconcileTyped(LiveTypedProof(
+                      owner: typedOwner, conversationID: receipt.sessionID, clientMessageID: press.clientMessageID,
+                      messageID: receipt.messageID, sourceTurnID: receipt.sourceTurnID, epoch: epoch)),
+                  let answerMessageID else { continue }
+            supersedeReplyNotice(
+                messageID: receipt.messageID, answerMessageID: answerMessageID, conversationID: receipt.sessionID,
+                owner: typedOwner, epoch: epoch)
+        }
+        return outcomes
     }
 
     private func isProof(_ proof: LiveTypedProof, ofHold hold: LiveTypedHold, root: String, epoch: Int) -> Bool {
@@ -1381,7 +1441,8 @@ public final class LivePeerSession {
                 text: hold.text,
                 held: VoiceHeldPress(
                     clientMessageID: hold.clientMessageID,
-                    scope: LivePressScope(epoch: typedOwnerEpoch, sessionID: hold.conversationID)))
+                    scope: LivePressScope(epoch: typedOwnerEpoch, sessionID: hold.conversationID),
+                    launchOrigin: hold.launchOrigin))
         }
         guard let handoff = VoiceTypedHandoff(
             draft: draftIsAPress ? "" : draft, presses: presses, notice: notice) else { return nil }

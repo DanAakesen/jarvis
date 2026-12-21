@@ -23,6 +23,20 @@ public struct LiveTypedHold: Equatable, Sendable {
     public let conversationID: String?
     /// The call it was pressed in. A call that replaced it can never claim it, and its own receipt is stale.
     public let binding: LiveBinding?
+    /// The Chat the owner left to start the conversation this press was made in, when that Chat said so (`stageLaunchOrigin`).
+    /// Never inferred, and a retry of the press keeps the one it was first made with.
+    public let launchOrigin: VoiceHeldPress.LaunchOrigin?
+
+    init(
+        clientMessageID: String, text: String, conversationID: String?, binding: LiveBinding?,
+        launchOrigin: VoiceHeldPress.LaunchOrigin? = nil
+    ) {
+        self.clientMessageID = clientMessageID
+        self.text = text
+        self.conversationID = conversationID
+        self.binding = binding
+        self.launchOrigin = launchOrigin
+    }
 }
 
 /// What the owner of the stored messages would have to say for the phone to call a held press saved: the signed-in

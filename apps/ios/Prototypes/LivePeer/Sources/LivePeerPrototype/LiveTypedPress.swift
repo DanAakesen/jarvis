@@ -66,7 +66,9 @@ struct LiveTypedComposer: Equatable {
 extension VoiceTypedInput {
     /// One Send. The scope and the draft origin are always passed, so a retry is the press the draft is still exactly as,
     /// never the same words typed again.
-    mutating func submitPress(of draft: LiveTypedComposer, scope: LivePressScope?) -> Submission? {
-        submit(draft: draft.text, scope: scope, origin: draft.origin)
+    mutating func submitPress(
+        of draft: LiveTypedComposer, scope: LivePressScope?, launchOrigin: VoiceHeldPress.LaunchOrigin? = nil
+    ) -> Submission? {
+        submit(draft: draft.text, scope: scope, launchOrigin: launchOrigin, origin: draft.origin)
     }
 }

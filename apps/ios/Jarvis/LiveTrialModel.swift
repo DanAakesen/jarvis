@@ -43,6 +43,7 @@ final class LiveTrialModel {
     @ObservationIgnored private var receiptMessageID: String?
     @ObservationIgnored private var matchTask: Task<Void, Never>?
     @ObservationIgnored private var fingerprint = ""
+    @ObservationIgnored private var chatOrigin: VoiceHeldPress.LaunchOrigin?
 
     // MARK: What the page reads
 
@@ -169,6 +170,13 @@ final class LiveTrialModel {
         revision += 1
     }
 
+    /// The Chat Dan left to open Settings, named by that Chat as it went. A call started from here begins from it, so what
+    /// he typed and any press that stayed uncertain can be found again in that conversation. Nil when he reached Settings
+    /// from anywhere else: nothing is ever taken from the Chat that happens to be open when the call ends.
+    func rememberChatOrigin(_ origin: VoiceHeldPress.LaunchOrigin?) {
+        chatOrigin = origin
+    }
+
     /// Voice is about to start: the two never share the microphone, so a Live call that is starting or running ends first.
     /// Nothing happens while Live is idle.
     func yieldToVoice() {
@@ -215,6 +223,7 @@ final class LiveTrialModel {
     /// the signed-in session is the same one; anything else starts a new call.
     private func begin(baseURL: URL, epoch: Int) {
         if let existing = call, self.epoch == epoch, !isRunning {
+            existing.session.stageLaunchOrigin(chatOrigin)
             existing.start()
             refresh(force: true)
             return
@@ -243,6 +252,7 @@ final class LiveTrialModel {
         call = created
         fingerprint = ""
         startPolling(serial: mine)
+        created.session.stageLaunchOrigin(chatOrigin)
         created.start()
         refresh(force: true)
     }
@@ -366,17 +376,13 @@ final class LiveTrialModel {
         }
     }
 
-    /// Asks the owner's own records (the exact lookup, then a bounded History read, through the shared matcher) whether a
-    /// press the call lost track of was stored. It only reads and settles through the session's own rules; nothing is sent
-    /// again, and a press the server does not confirm stays with its words and goes to Chat with the call.
+    /// Asks the owner's own records (the shared exact lookup, then a bounded History read) whether a press the call lost
+    /// track of was stored. The session runs the shared matcher and settles by its own rules: it only reads, a press the
+    /// server does not confirm or cannot be read for stays with its words and goes to Chat with the call, and nothing is
+    /// sent again.
     private func matchHolds() {
-        guard let session = call?.session, let epoch, epoch == VoiceScreenModel.shared.typedHandoffEpoch else { return }
-        let presses = session.typedHolds.compactMap { hold in
-            VoiceHeldPress.Scope(epoch: epoch, sessionID: hold.conversationID).map {
-                VoiceHeldPress(clientMessageID: hold.clientMessageID, scope: $0)
-            }
-        }
-        guard !presses.isEmpty else { return }
+        guard let session = call?.session, let epoch, epoch == VoiceScreenModel.shared.typedHandoffEpoch,
+              !session.typedHolds.isEmpty else { return }
         matchTask?.cancel()
         let mine = serial
         matchTask = Task { [weak self] in
@@ -384,10 +390,8 @@ final class LiveTrialModel {
                 return
             }
             let chat = JarvisChatClient(client: client)
-            let outcomes = await VoicePressCheck.outcomes(
-                for: presses,
-                epoch: epoch,
-                lookup: { try await chat.submission($0) },
+            await session.reconcileTyped(
+                checking: { try await chat.submission($0) },
                 readPage: { sessionID, before in
                     try? await chat.history(limit: VoicePressHistorySearch.pageSize, before: before, sessionId: sessionID)
                 },
@@ -395,16 +399,7 @@ final class LiveTrialModel {
                     try? await chat.storedMessage(id: id, sessionId: sessionID)
                 }
             )
-            guard !Task.isCancelled, let self, self.serial == mine, self.epoch == epoch,
-                  epoch == VoiceScreenModel.shared.typedHandoffEpoch, let session = self.call?.session else { return }
-            for press in presses {
-                guard case .stored(let receipt, _)? = outcomes[press.clientMessageID] else { continue }
-                session.reconcileTyped(LiveTypedProof(
-                    owner: Self.typedOwner, conversationID: receipt.sessionID, clientMessageID: press.clientMessageID,
-                    messageID: receipt.messageID, sourceTurnID: receipt.sourceTurnID, epoch: epoch,
-                    dispatch: receipt.dispatch
-                ))
-            }
+            guard !Task.isCancelled, let self, self.serial == mine else { return }
             self.refresh(force: true)
         }
     }

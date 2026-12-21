@@ -865,6 +865,8 @@ struct ContentView: View {
             pendingNotePath = nil
         }
         if previous == .proactive && destination != .proactive { proactiveSelectedTab = .log }
+        // The Chat that Live was reached from is only the one Dan came from; leaving Settings forgets it.
+        if previous == .settings && destination != .settings { LiveTrialModel.shared.rememberChatOrigin(nil) }
         if destination == .voice {
             // Content Jarvis presented while a session was minimised carries over into the panel; a new session
             // drops stale content when it starts (VoiceScreenView).
