@@ -120,6 +120,37 @@ final class ChatDraftAlreadySentTests: XCTestCase {
         }
     }
 
+    func testAReplyThatIsStillStoppingRefusesASteerWithoutStoringItAndTheRequestStaysWithItsOwner() async throws {
+        let stopping = HTTPResponse(
+            statusCode: 409, body: Data(#"{"error":"Stopping.","code":"turn_stopping","stopping":true}"#.utf8)
+        )
+        let transport = AnswerTransport([stopping])
+        do {
+            _ = try await chat(transport).steerTurn(sessionId: "12", text: "Wait", turnId: "60")
+            XCTFail("A stopping reply must not take a Steer")
+        } catch {
+            XCTAssertEqual(error as? JarvisChatClientError, .turnStopping)
+            // Nothing was stored, so the failure is definite and no later check may settle it as a possible delivery.
+            XCTAssertEqual(ChatSteeringContinuationPolicy.steerPostFate(after: error, posted: true), .notStored)
+            XCTAssertFalse(ChatSteeringContinuationPolicy.isAuthInvalidationError(error))
+        }
+        let recorded = await transport.requests()
+        XCTAssertEqual(recorded.count, 1, "A refused Steer is never replayed or sent as a request of its own")
+        XCTAssertEqual(recorded.first?.headers["X-Jarvis-Turn-Id"], "60")
+
+        // A reply that is stopping is still running: its entry decodes with the extra flag instead of being dropped.
+        let listing = AnswerTransport([HTTPResponse(
+            statusCode: 200,
+            body: Data(#"{"turns":[{"sessionId":"12","messageId":"60","stopping":true}]}"#.utf8)
+        )])
+        let turns = try await chat(listing).listActiveTurns()
+        XCTAssertEqual(turns, [ActiveChatTurn(sessionId: "12", messageId: "60")])
+
+        for key in [ChatFailedRequestPlacement.backInComposer, .keptApart].map(ChatSteerEvidencePolicy.stoppingCopyKey) {
+            XCTAssertNotEqual(JarvisChatLocalization.string(key, language: .en), key.rawValue)
+        }
+    }
+
     // MARK: What the refusal means for the text that was just submitted
 
     private func storedMessage(
@@ -312,12 +343,14 @@ final class ChatDraftAlreadySentTests: XCTestCase {
                 XCTAssertEqual(text.range(of: "back in the", options: .caseInsensitive) != nil, placement == .backInComposer, text)
             }
         }
-        // The lost-Steer notices follow the same rule: where the text went, and never that it was sent.
-        let lostSteer: [(JarvisChatLocalizationKey, ChatFailedRequestPlacement)] = [
+        // The lost-Steer and lost-Send notices follow the same rule: where the text went, and never that it was sent.
+        let lostRequest: [(JarvisChatLocalizationKey, ChatFailedRequestPlacement)] = [
             (.steerSameWords, .backInComposer), (.steerSameWordsApart, .keptApart),
             (.steerUnconfirmed, .backInComposer), (.steerUnconfirmedApart, .keptApart),
+            (.steerStopping, .backInComposer), (.steerStoppingApart, .keptApart),
+            (.sendSameWords, .backInComposer), (.sendSameWordsApart, .keptApart),
         ]
-        for (key, placement) in lostSteer {
+        for (key, placement) in lostRequest {
             let text = JarvisChatLocalization.string(key, language: .en)
             XCTAssertNotEqual(text, key.rawValue)
             XCTAssertNil(text.range(of: plain, options: [.regularExpression, .caseInsensitive]), text)

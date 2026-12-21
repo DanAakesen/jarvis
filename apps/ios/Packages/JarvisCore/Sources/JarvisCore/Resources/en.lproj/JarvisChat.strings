@@ -74,6 +74,10 @@
 "chat.steerSameWordsApart" = "Chat already has a message with the same words. It may be yours or one from another device, so yours was not sent again. It waits apart from your draft, which is unchanged. Retry it only if you mean to repeat it.";
 "chat.steerUnconfirmed" = "Chat could not confirm that your follow-up was sent. Your text is back in the box. Check Chat before sending it again.";
 "chat.steerUnconfirmedApart" = "Chat could not confirm that your follow-up was sent. It waits apart from your draft, which is unchanged. Check Chat before sending it again.";
+"chat.steerStopping" = "Chat is still stopping the last reply, so your follow-up was not sent. Your text is back in the box.";
+"chat.steerStoppingApart" = "Chat is still stopping the last reply, so your follow-up was not sent. It waits apart from your draft, which is unchanged.";
+"chat.sendSameWords" = "Chat already has a message with the same words. It may be yours or one from another device, so I can't tell whether yours arrived, and yours was not sent again. Your text is back in the box. Send it only if you mean to repeat it.";
+"chat.sendSameWordsApart" = "Chat already has a message with the same words. It may be yours or one from another device, so I can't tell whether yours arrived, and yours was not sent again. It waits apart from your draft, which is unchanged. Retry it only if you mean to repeat it.";
 "chat.foreignTurnRunning" = "Another device is answering. Your message is kept. Send it when the reply ends, or steer this reply.";
 "chat.sendHeldUntilReplyEnds" = "Jarvis is still answering. Your message is kept. Send it when the reply ends, or steer this reply.";
 "chat.steerNeedsOwnText" = "This is the message that was not sent. Edit it to steer this reply, or Retry when the reply ends.";
@@ -86,7 +90,12 @@
 "chat.keptRequestWaits" = "Another message waits apart from your draft. You can retry it when the reply ends.";
 "chat.keptRequestNeedsWords" = "A photo or file waits apart from your draft. Chat needs a message to send it. Add it to a new message once your draft is sent or cleared.";
 "chat.keptRequestAddToMessage" = "Add to message";
+"chat.keptBehindOne" = "One more kept message waits behind this one, in order. It comes up when this one is retried or dismissed.";
+"chat.keptBehindMany" = "%ld more kept messages wait behind this one, in order. Each comes up when the one before it is retried or dismissed.";
 "chat.handoffPlusApart" = "Your draft in Chat has its own text or files, so what you pick from Home waits apart from it. Your draft is unchanged and nothing was sent. Use + here to add to that draft instead.";
+"chat.pickKeptApart" = "The message that file was picked for has changed, so the file waits apart from your draft. Your draft is unchanged and nothing was sent. Add it to a new message once your draft is sent or cleared.";
+"chat.pickSignedOut" = "You were signed out of Chat before that file arrived, so it was not added. Choose it again once you are signed in.";
+"chat.pickConversationChanged" = "Chat moved to a different conversation before that file arrived, so it was not added. Choose it again here.";
 "chat.draftAlreadySent" = "This draft was already sent. Nothing was sent twice.";
 "chat.draftEditedAfterSent" = "The draft was already sent, so this edit was not. It is back in the box. Check Chat before sending it again.";
 "chat.draftEditedAfterSentApart" = "The draft was already sent, so this edit was not. It waits apart from your newer draft, which is unchanged. Check Chat before sending it again.";

@@ -95,6 +95,10 @@ public enum ChatSteerEvidencePolicy {
         }
     }
 
+    public static func stoppingCopyKey(placement: ChatFailedRequestPlacement) -> JarvisChatLocalizationKey {
+        placement == .backInComposer ? .steerStopping : .steerStoppingApart
+    }
+
     public static func outcome(
         history: ChatHistoryPage?,
         sessionID: String,

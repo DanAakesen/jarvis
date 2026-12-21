@@ -755,6 +755,68 @@ final class ChatTurnObservationCoordinatorTests: XCTestCase {
         XCTAssertNil(withoutWords.apartRequestID)
     }
 
+    func testAPickedFileNeverJoinsAChoiceAConversationOrAnAccountItWasNotOpenedFor() {
+        typealias Policy = ChatPickPolicy
+        let choice = UUID()
+        let newer = UUID()
+        func place(
+            _ ticket: ChatPickTicket?, choice current: UUID?, session: String? = "7", valid: Bool = true
+        ) -> Policy.Placement {
+            Policy.placement(ticket: ticket, currentChoice: current, currentSessionID: session, isSessionValid: valid)
+        }
+
+        // Still the choice and conversation it was opened for: the usual rules decide, and no notice is needed.
+        XCTAssertEqual(place(ChatPickTicket(handoffID: choice, sessionID: "7"), choice: choice), .asOpened)
+        XCTAssertEqual(place(ChatPickTicket(handoffID: nil, sessionID: "7"), choice: nil), .asOpened)
+        XCTAssertEqual(place(ChatPickTicket(handoffID: choice, sessionID: nil), choice: choice), .asOpened, "a first conversation adopted its id")
+        XCTAssertEqual(place(nil, choice: newer), .asOpened, "a meal photo never came through a picker")
+
+        // A newer choice, or none any more, never takes an earlier picker's file: it waits on its own.
+        XCTAssertEqual(place(ChatPickTicket(handoffID: choice, sessionID: "7"), choice: newer), .keepOnItsOwn)
+        XCTAssertEqual(place(ChatPickTicket(handoffID: choice, sessionID: "7"), choice: nil), .keepOnItsOwn)
+        XCTAssertEqual(place(ChatPickTicket(handoffID: nil, sessionID: "7"), choice: newer), .keepOnItsOwn)
+
+        // Another conversation, or a sign-out, is refused with a way back, and nothing is attached.
+        XCTAssertEqual(place(ChatPickTicket(handoffID: choice, sessionID: "7"), choice: choice, session: "8"), .refuse(.conversationChanged))
+        XCTAssertEqual(place(ChatPickTicket(handoffID: nil, sessionID: "7"), choice: nil, session: nil), .refuse(.conversationChanged))
+        XCTAssertEqual(place(ChatPickTicket(handoffID: choice, sessionID: "7"), choice: choice, valid: false), .refuse(.signedOut))
+        XCTAssertEqual(place(nil, choice: nil, valid: false), .refuse(.signedOut), "not even a meal photo is kept after a sign-out")
+
+        // Every word the owner can see for it is plain English that says what happened and what to do.
+        let plain = #"\b(409|revision|server|HTTP|API|ticket)\b"#
+        let notices: [(Policy.Placement, Bool)] = [(.keepOnItsOwn, true), (.refuse(.signedOut), false), (.refuse(.conversationChanged), false)]
+        for (placement, apart) in notices {
+            guard let key = placement.copyKey else { XCTFail("\(placement) needs a notice"); continue }
+            let text = JarvisChatLocalization.string(key, language: .en)
+            XCTAssertNotEqual(text, key.rawValue)
+            XCTAssertNil(text.range(of: plain, options: [.regularExpression, .caseInsensitive]), text)
+            XCTAssertEqual(text.range(of: "apart", options: .caseInsensitive) != nil, apart, text)
+            XCTAssertEqual(text.range(of: "unchanged", options: .caseInsensitive) != nil, apart, text)
+            XCTAssertNotNil(text.range(of: "again|add it", options: [.regularExpression, .caseInsensitive]), "says what to do next: \(text)")
+        }
+        XCTAssertNil(Policy.Placement.asOpened.copyKey)
+    }
+
+    func testKeptRequestsBehindTheOneRetrySendsAreCountedInPlainWords() {
+        typealias Policy = ChatSteeringContinuationPolicy
+        // Retry sends the oldest kept request, so the others are the ones behind it; with a failed request it is the
+        // failed one that Retry sends, so every kept request waits behind it.
+        XCTAssertEqual(Policy.keptBehindCount(kept: 0, retryIsForKept: false), 0)
+        XCTAssertEqual(Policy.keptBehindCount(kept: 1, retryIsForKept: true), 0)
+        XCTAssertEqual(Policy.keptBehindCount(kept: 3, retryIsForKept: true), 2)
+        XCTAssertEqual(Policy.keptBehindCount(kept: 2, retryIsForKept: false), 2)
+
+        XCTAssertNil(JarvisChatLocalization.keptBehindNotice(count: 0, language: .en))
+        let one = JarvisChatLocalization.keptBehindNotice(count: 1, language: .en)
+        let many = JarvisChatLocalization.keptBehindNotice(count: 3, language: .en)
+        XCTAssertEqual(one?.hasPrefix("One more"), true, one ?? "")
+        XCTAssertEqual(many?.hasPrefix("3 more"), true, many ?? "")
+        for text in [one, many].compactMap({ $0 }) {
+            XCTAssertNotNil(text.range(of: "in order"), text)
+            XCTAssertNil(text.range(of: #"\b(409|revision|server|HTTP|API|%)"#, options: [.regularExpression, .caseInsensitive]), text)
+        }
+    }
+
     func testOnlyAKeptRequestWithWordsCanBeSentByRetry() {
         typealias Policy = ChatSteeringContinuationPolicy
         XCTAssertTrue(Policy.keptRequestIsSendable(text: "Photo of lunch"))
@@ -1029,6 +1091,32 @@ final class ChatTurnObservationCoordinatorTests: XCTestCase {
         XCTAssertEqual(carried(.screen, fresh: .screen), .refreshed)
         XCTAssertEqual(carried(.screen, fresh: nil), .unavailable)
         XCTAssertEqual(carried(.screen, fresh: .camera), .unavailable)
+    }
+
+    func testAFrameFromOneShareIsNeverRefreshedFromALaterShare() {
+        var share = ScreenShareSession()
+        XCTAssertEqual(share.generation, 0)
+        XCTAssertTrue(share.requestStart(extensionInstalled: true))
+        share.observe(isSharing: true)
+        XCTAssertEqual(share.state, .live)
+        let first = share.generation
+        share.observe(isSharing: true)
+        XCTAssertEqual(share.generation, first, "a heartbeat is not a new share")
+        share.requestStop()
+        share.observe(isSharing: false)
+        XCTAssertTrue(share.requestStart(extensionInstalled: true))
+        share.observe(isSharing: true)
+        XCTAssertNotEqual(share.generation, first, "a later share is another share")
+
+        func taken(carriedShare: Int?, freshShare: Int?) -> ChatSteeringContinuationPolicy.CarriedFrame {
+            ChatSteeringContinuationPolicy.carriedFrame(
+                carried: .screen, fresh: .screen, carriedShare: carriedShare, freshShare: freshShare
+            )
+        }
+        XCTAssertEqual(taken(carriedShare: first, freshShare: first), .refreshed)
+        XCTAssertEqual(taken(carriedShare: first, freshShare: share.generation), .unavailable, "the request stays whole")
+        XCTAssertEqual(taken(carriedShare: first, freshShare: nil), .unavailable)
+        XCTAssertEqual(taken(carriedShare: nil, freshShare: share.generation), .refreshed, "a frame no share owns keeps the old rule")
     }
 
     func testOnlyTheTurnThisDeviceSawAcceptedIsOwnAndTheRecordFollowsTheEpoch() {
@@ -1559,7 +1647,7 @@ final class ChatTurnObservationCoordinatorTests: XCTestCase {
             reattachActiveTurn: { _ in .noActiveTurn },
             fetchSessionHistoryPage: { _, _ in ownerOnlyWithNoisePage }
         )
-        XCTAssertEqual(pendingOwnerResult, .pendingReply(userMessageID: "42"))
+        XCTAssertEqual(pendingOwnerResult, .sameWordsFound(userMessageID: "42"))
         XCTAssertFalse(
             ownerOnlyWithNoisePage.confirmsReply(toTurn: "42", inSession: "12"),
             "Unrelated same-session Jarvis rows must not dismiss an unanswered owner turn"
@@ -1581,7 +1669,7 @@ final class ChatTurnObservationCoordinatorTests: XCTestCase {
             reattachActiveTurn: { _ in .noActiveTurn },
             fetchSessionHistoryPage: { _, _ in confirmedPage }
         )
-        XCTAssertEqual(confirmedResult, .confirmedComplete(userMessageID: "42"))
+        XCTAssertEqual(confirmedResult, .sameWordsFound(userMessageID: "42"))
         XCTAssertTrue(ledger.clearPendingSubmission(epoch: 1))
         XCTAssertFalse(ledger.hasPendingSubmissionRecovery)
     }
@@ -1656,6 +1744,59 @@ final class ChatTurnObservationCoordinatorTests: XCTestCase {
         // Untouched draft retains the unsent text without any automatic resubmission.
         XCTAssertTrue(draft.restore(submitted, revision: consumedRevision))
         XCTAssertEqual(draft.text, submitted)
+    }
+
+    @MainActor
+    func testIdenticalWordsFromAnotherDeviceNeverSettleALostSendAndTheTextStaysRecoverable() async throws {
+        func row(_ id: String, role: String = "dan", text: String, replyTo: String? = nil) -> [String: Any] {
+            var item: [String: Any] = [
+                "id": id, "sessionId": "12", "channel": "chat", "language": "en", "role": role, "text": text,
+                "at": "2026-11-22T12:00:00Z", "interrupted": false, "toolCalls": [], "attachments": [],
+            ]
+            item["replyToTurnId"] = replyTo
+            return item
+        }
+        func reconcile(_ rows: [[String: Any]], prior: Set<String>) async throws -> ChatDispatchedSubmissionReconciliation {
+            let page = try JSONDecoder().decode(
+                ChatHistoryPage.self, from: JSONSerialization.data(withJSONObject: ["messages": rows])
+            )
+            return await ChatDispatchedSubmissionReconciler.reconcile(
+                pending: PendingDispatchedSubmissionDescriptor(
+                    sessionID: "12", text: "Yes, book it", submittedAttachmentIDs: [], priorMessageIDs: prior
+                ),
+                fallbackSessionID: "12",
+                isSending: { false },
+                isSuspended: { false },
+                reattachActiveTurn: { _ in .noActiveTurn },
+                fetchSessionHistoryPage: { _, _ in page }
+            )
+        }
+        let words = "Yes, book it"
+
+        // This phone's request was lost, and the other device sent the same words and got a reply: the history cannot say
+        // whose it is, so it is never a delivery. The same holds with or without the reply, and when both devices' copies
+        // were stored.
+        let otherDevice = [row("10", text: "Earlier"), row("42", text: words), row("43", role: "jarvis", text: "Booked.", replyTo: "42")]
+        let unanswered = [row("10", text: "Earlier"), row("42", text: words)]
+        let both = otherDevice + [row("44", text: words), row("45", role: "jarvis", text: "Booked again.", replyTo: "44")]
+        for rows in [otherDevice, unanswered, both] {
+            let result = try await reconcile(rows, prior: ["10"])
+            guard case .sameWordsFound = result else {
+                return XCTFail("The same words must stay recoverable, not settle the request: \(result)")
+            }
+        }
+        // A deliberate repeat of a message this phone already had is possible, and only the repeat counts.
+        let repeated = [row("10", text: "Earlier"), row("11", text: words), row("12", text: words)]
+        let repeatedResult = try await reconcile(repeated, prior: ["10", "11"])
+        XCTAssertEqual(repeatedResult, .sameWordsFound(userMessageID: "12"))
+        // Nothing newer with these words: nothing was stored, so the text goes back to its owner as a failure.
+        let earlierOnly = try await reconcile([row("10", text: "Earlier"), row("11", text: words)], prior: ["10", "11"])
+        XCTAssertEqual(earlierOnly, .absent)
+
+        // The text always has a plain notice that says where it went, and nothing sends it again by itself.
+        typealias Result = ChatDispatchedSubmissionReconciliation
+        XCTAssertEqual(Result.sameWordsCopyKey(placement: .backInComposer), .sendSameWords)
+        XCTAssertEqual(Result.sameWordsCopyKey(placement: .keptApart), .sendSameWordsApart)
     }
 
     @MainActor
@@ -1778,7 +1919,7 @@ final class ChatTurnObservationCoordinatorTests: XCTestCase {
         )
         XCTAssertEqual(requestedSessions, ["12", "12"])
         XCTAssertEqual(requestedCursors, [nil, "cursor-page-2"])
-        XCTAssertEqual(pagedComplete, .confirmedComplete(userMessageID: "42"))
+        XCTAssertEqual(pagedComplete, .sameWordsFound(userMessageID: "42"))
 
         // 3. Paging past >50 unrelated rows down to prior watermark "10" proves genuine absence,
         // while exhausted paging without reaching prior watermark returns .unknown and keeps recovery intact.
