@@ -45,6 +45,7 @@ import {
   type LiveLifecycleEvent,
   type LiveOrphanOutcome,
   type LiveSidebandPort,
+  type LiveShareSource,
   type LiveTransport,
   type LiveTransportOptions,
 } from './live-webrtc.js';
@@ -183,6 +184,19 @@ import { VOICE_TOOL_ASK_JARVIS, type VoiceToolIdentity } from './tool-contract.j
  * needs no frame: the shared executor derives it server-side. Not carried, so unproven rather than assumed: the Mail selection and later
  * tab or selection changes (they go stale in a long call and need a revisioned update frame), screenshots, UI navigation and draft
  * context, and any origin for a typed press (a typed lookup has no `delegationId`, so the Windows app cannot confirm a stamp for it).
+ *
+ * What Dan shares. An offer that carries video (a camera or a shared tab) is refused `video_not_permitted` unless it declares
+ * `share: "camera" | "screen"`, the ONE source Dan is explicitly sharing on THIS offer (the entry frame says
+ * `shares: ["camera","screen"]`, so a client that does not see it never sends one). The declaration is the consent: it is read from
+ * the offer, never from an earlier one or from a frame later, and the transport records it only for an answer that negotiated video
+ * (`snapshot().sharing`, the `share` lifecycle event). The grant is still minted with no media of its own. What removes the record
+ * today: the device's own `jarvis.live.share {state: "stopped"}`, a new offer that does not declare it, and the end of the call. That
+ * changes what the host knows, and nothing more. It does not cut the provider's view of the track (only the device stopping its
+ * track, or the call ending, does), it does not revoke the Windows tab grant, and it stops no work, because no work is registered as
+ * depending on a share (`shareDependents` is not supplied). The transport's `revokeShare`, which asks the device to drop a share and
+ * ends the call when it does not, has no caller in this host. What the model perceives in the video, and whether it acts on it, are
+ * Foundry's and cannot be observed here: the backend never receives a frame, and a call with no spoken request stays `uncorrelated`
+ * ("please repeat"), never a stop, whatever is shared.
  *
  * Assumptions, all unverified against a real service: L1 one active Live entry per owner is enough (a second socket replaces the
  * first); L2 a client that lost its socket sends a return offer once and never falls back to a new call unasked (a socket lost before
@@ -372,6 +386,13 @@ interface VerifiedOfferContext {
   readonly key: string;
 }
 
+// An allow-list, not a pass-through: `share` names only what the transport knows how to declare. Anything else ends the entry as invalid.
+function readOfferShare(frame: Readonly<Record<string, unknown>>): LiveShareSource | undefined | 'invalid' {
+  const { share } = frame;
+  if (share === undefined) return undefined;
+  return share === 'camera' || share === 'screen' ? share : 'invalid';
+}
+
 function readOfferContext(frame: Readonly<Record<string, unknown>>, scope: LiveTypedScope): OfferContext | undefined | 'invalid' {
   const { windowsOrigin: origin, windowsTabGrant: tab } = frame;
   if (origin === undefined && tab === undefined) return undefined;
@@ -484,6 +505,7 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
     let finished = false;
     let opening = false;
     let openingSdp: string | undefined;
+    let openingShare: LiveShareSource | undefined;
     let transport: LiveTransport | undefined;
     // The Live usage hook for this call's grant. Its writes outlive the call (a close receipt and an orphan close arrive after it).
     let usageRecorder: ReturnType<typeof createLiveUsageRecorder> | undefined;
@@ -801,15 +823,17 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
       hold(() => typed?.lifecycle(event));
     };
 
-    const connect = async (sdp: string): Promise<void> => {
+    const connect = async (sdp: string, share: LiveShareSource | undefined): Promise<void> => {
       const active = transport;
       if (!active || finished) return;
-      if (inFlightSdp === sdp) return;
-      inFlightSdp = sdp;
+      // The same offer is the same SDP declaring the same share: a different declaration is not a retry.
+      const offered = `${share ?? ''}|${sdp}`;
+      if (inFlightSdp === offered) return;
+      inFlightSdp = offered;
       connectSeq += 1;
       const seq = connectSeq;
       connecting += 1;
-      const attempt = active.connect({ sdp });
+      const attempt = active.connect({ sdp, ...(share ? { share } : {}) });
       inFlight.add(attempt);
       let result: LiveConnectResult;
       try {
@@ -889,7 +913,7 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
       return undefined;
     };
 
-    const begin = async (sdp: string, wanted: string | undefined, verified: VerifiedOfferContext | undefined): Promise<void> => {
+    const begin = async (sdp: string, wanted: string | undefined, verified: VerifiedOfferContext | undefined, share: LiveShareSource | undefined): Promise<void> => {
       try {
         const source = wanted === undefined ? undefined : claimReturn(wanted);
         if (wanted !== undefined && source === undefined) {
@@ -1103,7 +1127,7 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
           },
           onError: error => { log.warn({ failure: safeFailure(error) }, 'voice.live_entry.typed_error'); },
         });
-        await connect(sdp);
+        await connect(sdp, share);
       } catch (error) {
         fail(error);
       }
@@ -1112,7 +1136,14 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
     const offer = (frame: Readonly<Record<string, unknown>>) => {
       const sdp = frame.sdp;
       const wanted = frame.jarvisSessionId;
-      if (!hasOnlyKeys(frame, ['type', 'sdp', 'jarvisSessionId', 'windowsOrigin', 'windowsTabGrant']) || typeof sdp !== 'string' || sdp.length === 0 || sdp.length > LIVE_ENTRY_MAX_SDP_CHARS) {
+      if (!hasOnlyKeys(frame, ['type', 'sdp', 'jarvisSessionId', 'windowsOrigin', 'windowsTabGrant', 'share']) || typeof sdp !== 'string' || sdp.length === 0 || sdp.length > LIVE_ENTRY_MAX_SDP_CHARS) {
+        finish('invalid');
+        return;
+      }
+      // What Dan shares on THIS offer, or nothing. It is his own explicit declaration for the video this very SDP carries, never read
+      // from an earlier offer: the transport accepts it only for an answer that negotiated video, and a share needs a new offer.
+      const share = readOfferShare(frame);
+      if (share === 'invalid') {
         finish('invalid');
         return;
       }
@@ -1139,12 +1170,12 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
           finish('invalid');
           return;
         }
-        void connect(sdp);
+        void connect(sdp, share);
         return;
       }
       if (opening) {
         // The same offer again while the call is opening is a retry; anything else waits for the answer (L3).
-        if (sdp !== openingSdp || named?.key !== openingContext) finish('invalid');
+        if (sdp !== openingSdp || named?.key !== openingContext || share !== openingShare) finish('invalid');
         return;
       }
       // The context is checked before the call begins, because beginning replaces the call this owner already has: a context that does
@@ -1169,8 +1200,9 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
       }
       opening = true;
       openingSdp = sdp;
+      openingShare = share;
       openingContext = named?.key;
-      void begin(sdp, wanted, verified);
+      void begin(sdp, wanted, verified, share);
     };
 
     const control = (frame: Readonly<Record<string, unknown>>) => {
@@ -1260,13 +1292,15 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
 
     log.info({ scope }, 'voice.live_entry.opened');
     // `windowsContext` says this host can verify the Windows origin a first offer names. A client that does not see it names none: an older
-    // host ends the entry as invalid for the unknown offer key, and a host built without a verifier refuses it.
+    // host ends the entry as invalid for the unknown offer key, and a host built without a verifier refuses it. `shares` says an offer
+    // may declare the one source Dan shares (`share`), and a client that does not see it never sends one.
     send({
       type: 'jarvis.live.entry',
       experimental: true,
       scope,
       maxSdpChars: LIVE_ENTRY_MAX_SDP_CHARS,
       ...(scope === 'windows' && options.windowsOrigin ? { windowsContext: true } : {}),
+      shares: ['camera', 'screen'],
     });
     return entry;
   };

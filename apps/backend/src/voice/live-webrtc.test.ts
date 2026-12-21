@@ -395,6 +395,53 @@ describe('Foundry Live WebRTC transport broker (offline)', () => {
     expect(rejected.deviceOf('jarvis.live.share.revoke')).toMatchObject([{ source: 'camera', reason: 'video_not_negotiated' }]);
   });
 
+  it('takes what Dan declares on an offer as his consent for that offer only: shared from ready, resumable, and gone with a stop, a revoke, a new offer or the end', async () => {
+    const r = rig();
+    const sharing = () => r.transport.snapshot().sharing;
+    const shareEvents = () => r.lifecycle.flatMap(event => (event.kind === 'share' ? [`${event.source}:${event.state}`] : []));
+    // Video with no declaration is still refused, and a declaration beside no video shares nothing.
+    expect(await r.transport.connect({ sdp: AUDIO_VIDEO })).toEqual({ status: 'denied', reason: 'video_not_permitted' });
+    expect(await r.transport.connect({ sdp: AUDIO, share: 'screen' })).toMatchObject({ status: 'ready', video: false });
+    expect(sharing()).toEqual([]);
+    expect(r.control({ type: 'jarvis.live.share', source: 'screen', state: 'started' })).toEqual({ status: 'rejected', reason: 'video_not_permitted' });
+
+    // Declared and negotiated: shared from this ready, for that source only.
+    expect(await r.transport.connect({ sdp: AUDIO_VIDEO, share: 'screen' })).toMatchObject({ status: 'ready', video: true });
+    expect(sharing()).toEqual(['screen']);
+    expect(shareEvents()).toEqual(['screen:started']);
+    expect(r.control({ type: 'jarvis.live.share', source: 'camera', state: 'started' })).toEqual({ status: 'rejected', reason: 'video_not_permitted' });
+    expect(sharing()).toEqual(['screen']);
+
+    // Dan's own stop ends it and he may resume it in this call; a repeat changes nothing.
+    r.control({ type: 'jarvis.live.share', source: 'screen', state: 'stopped' });
+    expect(sharing()).toEqual([]);
+    expect(r.control({ type: 'jarvis.live.share', source: 'screen', state: 'started' })).toMatchObject({ status: 'applied' });
+    r.control({ type: 'jarvis.live.share', source: 'screen', state: 'started' });
+    expect(shareEvents()).toEqual(['screen:started', 'screen:stopped', 'screen:started']);
+
+    // A server revoke withdraws the consent: the call goes on, the same offer's declaration cannot resume it, a new offer that declares it again can.
+    r.transport.revokeShare('screen', 'dan_stopped_sharing');
+    expect(sharing()).toEqual([]);
+    expect(shareEvents().at(-1)).toBe('screen:revoked');
+    expect(r.transport.snapshot()).toMatchObject({ phase: 'live' });
+    expect(r.control({ type: 'jarvis.live.share', source: 'screen', state: 'started' })).toEqual({ status: 'rejected', reason: 'video_not_permitted' });
+    r.control({ type: 'jarvis.live.share', source: 'screen', state: 'stopped' });
+    expect(await r.transport.connect({ sdp: AUDIO_VIDEO, share: 'camera' })).toMatchObject({ status: 'ready', video: true });
+    expect(sharing()).toEqual(['camera']);
+
+    // The next offer starts from what it says: audio only shares nothing, and ending the call leaves nothing shared.
+    expect(await r.transport.connect({ sdp: AUDIO })).toMatchObject({ status: 'ready', video: false });
+    expect(sharing()).toEqual([]);
+    expect(await r.transport.connect({ sdp: AUDIO_VIDEO, share: 'screen' })).toMatchObject({ status: 'ready', video: true });
+    r.transport.close();
+    expect(sharing()).toEqual([]);
+
+    // An answer that did not carry the video shares nothing, whatever the offer declared.
+    const declined = rig({ answerVideo: false });
+    expect(await declined.transport.connect({ sdp: AUDIO_VIDEO, share: 'screen' })).toMatchObject({ status: 'ready', video: false });
+    expect(declined.transport.snapshot().sharing).toEqual([]);
+  });
+
   it('keeps two slow reads through a sideband outage: results wait once, flush in order, and a replayed call is not run again', async () => {
     const r = rig();
     await r.ready();
