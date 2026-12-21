@@ -394,10 +394,11 @@ interface ApprovalRequestLike {
 
 /**
  * Binds the app's interpreter to one request and records a named event per interpretation: verdict and path only,
- * never the message text. A missing interpreter means the deterministic fast path; an unexpected error means 'neither'.
+ * never the message text. A missing interpreter means the deterministic fast path; an unexpected error means 'neither'
+ * with the `failed` path, so a caller can tell an outage from a judged 'neither'.
  */
-export function approvalDeciderFor(request: ApprovalRequestLike): ApprovalDecider {
-  return async (question, signal) => {
+export function approvalInterpretationFor(request: ApprovalRequestLike) {
+  return async (question: ApprovalQuestion, signal: AbortSignal): Promise<ApprovalInterpretation> => {
     let result: ApprovalInterpretation;
     try {
       result = await (request.server?.approvalInterpreter ?? fastInterpreter)(question, signal);
@@ -408,6 +409,11 @@ export function approvalDeciderFor(request: ApprovalRequestLike): ApprovalDecide
       { event: 'approval.interpreted', family: question.family, verdict: result.verdict, path: result.path },
       'approval.interpreted',
     );
-    return result.verdict;
+    return result;
   };
+}
+
+export function approvalDeciderFor(request: ApprovalRequestLike): ApprovalDecider {
+  const interpret = approvalInterpretationFor(request);
+  return async (question, signal) => (await interpret(question, signal)).verdict;
 }

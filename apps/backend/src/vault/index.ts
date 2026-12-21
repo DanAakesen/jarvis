@@ -5,7 +5,7 @@ import type { RenameJournal, VaultPreferenceChange } from './notes-preferences.j
 import type { FastifyRequest } from 'fastify';
 import { isPiCall, isPiWake, piWakeSource } from '../core/pi-authority.js';
 import { readAttachedOwnerMessage } from '../core/owner-message.js';
-import { approvalDeciderFor, MAX_VAULT_EXPORT_REPLY_CHARS, MAX_VAULT_EXPORT_SUMMARY_CHARS, vaultExportRequestFits } from '../core/approval-interpreter.js';
+import { approvalInterpretationFor, MAX_VAULT_EXPORT_REPLY_CHARS, MAX_VAULT_EXPORT_SUMMARY_CHARS, vaultExportRequestFits } from '../core/approval-interpreter.js';
 import {
   createTaskWriter, newTaskText, TaskWriteError, WAKE_TASK_SOURCE, type TaskCreateInput, type TaskEditInput,
   taskCreateSchema, taskCompleteSchema, taskDeleteSchema, taskEditSchema,
@@ -2090,7 +2090,7 @@ export function createVaultModule(options: {
         !vaultExportRequestFits({ intent, summary: proposal, reply: source.text, ...(conversationContext ? { conversationContext } : {}) })) {
       throw new ToolRefusal('This Vault change is too long to verify in one request. Nothing was written; use the Notes or Tasks editor for the full content.');
     }
-    const verdict = await approvalDeciderFor(request)({
+    const { verdict, path } = await approvalInterpretationFor(request)({
       family: 'vault_export',
       intent,
       reply: source.text,
@@ -2100,9 +2100,12 @@ export function createVaultModule(options: {
       sessionId: source.sessionId,
       actionKey: `vault-export:${kind}:${createHash('sha256').update(proposal).digest('hex')}`,
     }, signal);
-    if (verdict !== 'approve') {
-      throw new ToolRefusal('The verified owner message does not request this Vault destination and action. Nothing was written.');
+    if (verdict === 'approve') return;
+    // A verifier that could not judge (no model, provider error, timeout, rate limit) is an outage, not a decision on the owner's request.
+    if (path === 'failed') {
+      throw new ToolFailure('The Vault intent check could not run, so nothing was written. This is not a refusal of the request; it can be tried again after a short wait.');
     }
+    throw new ToolRefusal('The verified owner message does not request this Vault destination and action. Nothing was written.');
   }
 
   async function vaultExportConversationContext(request: FastifyRequest, source: VerifiedOwnerSource): Promise<string | undefined> {

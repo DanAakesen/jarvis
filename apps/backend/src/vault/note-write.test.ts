@@ -10,6 +10,7 @@ import { loadConfig } from '../config.js';
 import { coreModule } from '../core/index.js';
 import { buildVaultExportApprovalPrompt, createApprovalInterpreter, vaultExportRequestFits, type ApprovalModelPrompt } from '../core/approval-interpreter.js';
 import { piDispatchObjectId } from '../auth/pi-credential.js';
+import { ToolFailure, ToolRefusal } from '../core/tool-registry.js';
 import { MEMORY_EMBEDDING_DIMENSIONS } from '../core/memory-embeddings.js';
 import { taskLineVersion } from '../proactive/todo-file.js';
 import { isVaultDefaultBranchPush } from '../github/webhook-mapping.js';
@@ -357,6 +358,80 @@ describe('natural-language Vault export intent', () => {
     expect(vault.files.get('Personal/Trappe.md')).toContain('forpustet');
   });
 
+  it.each(['chat', 'voice'] as const)('creates a People note and links it from the owner’s own note in %s, and refuses a repeat or another destination', async (channel) => {
+    const ownerText = 'Create a People note for Alex Example, alex@example.test, +45 5550 0100, and link it from my Personal/Me.md note.';
+    const model = vi.fn(async (prompt: ApprovalModelPrompt) => {
+      expect(prompt.user).toContain(ownerText);
+      const requested = ['Personal/People/Alex Example.md', 'Personal/Me.md']
+        .some(path => prompt.user.includes(`"destinationPath":"${path}"`));
+      return JSON.stringify({ verdict: requested ? 'approve' : 'neither', confidence: 0.99 });
+    });
+    const { call, vault, write } = await fixture(files => files.seed('Personal/Me.md', '# Me\n'), undefined, ownerText);
+    const owner = requestForOwnerText(ownerText, model);
+    const turn = {
+      ...owner,
+      server: { ...owner.server, conversationStore: { getSession: async () => ({ channel }), getMessageSessionId: async () => 'turn-1' } },
+    } as unknown as FastifyRequest;
+    const create = {
+      path: 'Personal/People/Alex Example.md', reason: 'owner asked', automaticCapture: false,
+      content: '# Alex Example\n\n- Email: alex@example.test\n- Phone: +45 5550 0100',
+    };
+
+    await expect(call('vault_write', create, turn)).resolves.toMatchObject({ path: create.path, commit: expect.any(String) });
+    const me = await vault.read('Personal/Me.md', signal);
+    await expect(call('vault_write', {
+      path: 'Personal/Me.md', content: '# Me\n\n- [[People/Alex Example]]', expectedSha: me!.sha, reason: 'owner asked', automaticCapture: false,
+    }, turn)).resolves.toMatchObject({ path: 'Personal/Me.md', commit: expect.any(String) });
+
+    expect(vault.files.get(create.path)).toContain('alex@example.test');
+    expect(vault.files.get('Personal/Me.md')).toContain('[[People/Alex Example]]');
+    expect(write).toHaveBeenCalledTimes(2);
+
+    // Repeating the creation never rewrites the note, and a destination the owner did not name is not verified.
+    await expect(call('vault_write', create, turn)).rejects.toThrow(/note changed or its read version is missing/u);
+    await expect(call('vault_write', { ...create, path: 'Work/Contacts.md' }, turn)).rejects.toThrow(/does not request this Vault destination/u);
+    expect(write).toHaveBeenCalledTimes(2);
+    expect(vault.files.has('Work/Contacts.md')).toBe(false);
+    expect(model).toHaveBeenCalledTimes(3);
+  });
+
+  it('keeps text read from an attached image out of the owner’s words', async () => {
+    const ownerText = 'Create a People note for the contact in this screenshot and link it from my Personal/Me.md note.';
+    const model = vi.fn(async (prompt: ApprovalModelPrompt) => {
+      const reply = prompt.user.split(/^REPLY-\w+ .*$/mu)[1]!.split(/^END-REPLY-\w+$/mu)[0]!;
+      expect(reply).toContain(ownerText);
+      expect(reply).not.toContain('alex@example.test');
+      expect(prompt.user).toContain('alex@example.test');
+      return JSON.stringify({ verdict: 'neither', confidence: 0.99 });
+    });
+    const { call, write } = await fixture(undefined, undefined, ownerText);
+    const owner = requestForOwnerText(ownerText, model);
+    Object.assign(owner.jarvisConversationMessage!, {
+      attachments: [{ id: '3f5c2c6e-0b8f-4f3b-9f0e-5a0e4f7f2f11', name: 'contact.png', contentType: 'image/png', size: 2048 }],
+    });
+
+    await expect(call('vault_write', {
+      path: 'Personal/People/Alex Example.md', content: '# Alex Example\n\n- Email: alex@example.test',
+      reason: 'owner asked', automaticCapture: false,
+    }, owner)).rejects.toBeInstanceOf(ToolRefusal);
+    expect(model).toHaveBeenCalledOnce();
+    expect(write).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['a provider error', async () => { throw new Error('provider unavailable'); }],
+    ['no answer', async () => undefined],
+    ['an unreadable answer', async () => 'maybe'],
+  ])('reports %s from the intent check as a failure, not a refusal, and writes nothing', async (_label, answer) => {
+    const { call, write } = await fixture();
+
+    await expect(call('vault_write', pergola, requestForOwnerText('Save a note about the pergola.', answer)))
+      .rejects.toSatisfy((error: unknown) => error instanceof ToolFailure && /could not run/u.test(error.message));
+    await expect(call('vault_write', pergola, requestForOwnerText('Save a note about the pergola.',
+      async () => JSON.stringify({ verdict: 'neither', confidence: 0.99 })))).rejects.toBeInstanceOf(ToolRefusal);
+    expect(write).not.toHaveBeenCalled();
+  });
+
   it('verifies a Danish task request and uses stored owner evidence for a background continuation', async () => {
     const ownerText = 'Tilføj en opgave om at ringe til tandlægen på tirsdag.';
     const model = vi.fn(async (prompt: ApprovalModelPrompt) => {
@@ -386,7 +461,7 @@ describe('natural-language Vault export intent', () => {
     } as unknown as FastifyRequest;
     await expect(call('vault_task_create', {
       text: 'Book et bord', ownerMessageId: '42',
-    }, wakeWithoutModel)).rejects.toThrow(/does not request this Vault destination/u);
+    }, wakeWithoutModel)).rejects.toThrow(/Vault intent check could not run/u);
     expect(vault.files.get('Personal/Personal tasks.md')).not.toContain('Book et bord');
   });
 
@@ -641,7 +716,7 @@ describe('natural-language Vault export intent', () => {
     await expect(call('vault_write', {
       path: 'Personal/Private note.md', append: 'Keep this out of the Vault.', reason: 'note', automaticCapture: false,
     }, { ...request, server: { ...request.server, approvalInterpreter: undefined } } as unknown as FastifyRequest))
-      .rejects.toThrow(/does not request this Vault destination/u);
+      .rejects.toThrow(/Vault intent check could not run/u);
 
     expect(write).not.toHaveBeenCalled();
 
