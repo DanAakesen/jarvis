@@ -3,6 +3,8 @@ import { Writable } from 'node:stream';
 import WebSocket, { WebSocketServer } from 'ws';
 import { buildApp } from '../app.js';
 import { createPiAuth, piMcpPath } from '../auth/pi-credential.js';
+import type { OwnerSessionService } from '../auth/session/service.js';
+import { ownerSessionTokenPrefix } from '../auth/session/token.js';
 import { loadConfig } from '../config.js';
 import type { ConversationAgentChunk } from '../core/chat-agent.js';
 import type { ConversationMessage } from '../core/conversation-store.js';
@@ -30,10 +32,19 @@ import {
 } from './parity-foundry.testkit.js';
 import type { PiVoiceAgent } from './pi-voice.js';
 import { createDailyCore, type DailyCore } from './parity-tools.testkit.js';
+import { connectLiveDevice } from './live-entry-client.testkit.js';
+import { createLiveTrialModule } from './live-entry-trial.js';
+import { FAKE_API_KEY, FAKE_API_KEY_HEADER, manualClock, startFakeFoundry, type FakeFoundryService } from './live-foundry-fake.testkit.js';
+import { createLiveFoundryTrialPorts } from './live-foundry-trial.js';
 import { createVoiceRelayModule, VOICE_SUBPROTOCOL } from './relay.js';
 
 const config = loadConfig({ STATIC_WEB_APP_ORIGIN: 'https://fixture.azurestaticapps.net' });
+// Only a world that opens the Live trial entry needs owner-session sign-in, so Chat and Voice worlds stay exactly as they were.
+const liveConfig = loadConfig({ STATIC_WEB_APP_ORIGIN: 'https://fixture.azurestaticapps.net', JARVIS_OWNER_SESSION_ENABLED: 'true' });
 export const parityOwner = config.auth.ownerObjectId;
+const liveIphoneToken = `${ownerSessionTokenPrefix}iphone.session`;
+const liveTypedId = (n: number) => `5b0e7a11-3c2d-4f10-9a01-6d2c8b1e${String(n).padStart(4, '0')}`;
+const liveOffer = `${['v=0', 'o=- 1 1 IN IP4 127.0.0.1', 's=-', 't=0 0', 'm=audio 9 UDP/TLS/RTP/SAVPF 111', 'm=application 9 UDP/DTLS/SCTP webrtc-datachannel'].join('\r\n')}\r\n`;
 const mcpSecret = 'P'.repeat(43);
 const fixedNow = new Date('2026-11-21T22:00:00Z');
 export const sleep = (milliseconds: number) => new Promise<void>(resolve => setTimeout(resolve, milliseconds));
@@ -57,6 +68,11 @@ export interface WorldOptions {
   /** How long GPT-Realtime 2.1 takes to speak a tool output once the relay has sent it (default none); the stub echoes it as the output transcript that much later. */
   readonly speechLagMs?: (text: string) => number;
   readonly onGatewayTurn?: (channel: 'chat' | 'voice') => void;
+  /**
+   * Also mount the opt-in Live trial entry (`/voice/live?scope=iphone`) over the same PI gateway, tool door and registry, so `openLive()` can
+   * speak to it. Provider and Foundry are loopback fakes; nothing is paid or reached on a network.
+   */
+  readonly live?: boolean;
 }
 
 export interface ChatTurn {
@@ -81,6 +97,23 @@ export interface VoiceCall {
    * blank word sent last and echoed back to the client proves it; the blank word changes nothing Dan said.
    */
   settle(): Promise<void>;
+  end(): Promise<void>;
+}
+
+/** One Live trial call as the phone sees it: Dan speaks, Foundry's provider hands the model's `ask_jarvis` call to the backend, the answer goes back to the model. */
+export interface LiveCall {
+  /** The Jarvis conversation the call opened. */
+  readonly sessionId: string;
+  /** Dan speaks: the provider's input transcript, the delegation it made for it and the model's `ask_jarvis` call. Returns the delegation id. */
+  say(text: string): string;
+  /** The delegation ids of the utterances Dan has spoken, in order. */
+  delegations(): string[];
+  /** The `session.commentary.append` frames the backend wrote: the progress notes Live speaks, which are none while the Live host's `speak` is a no-op. */
+  commentary(): Array<{ delegationId: unknown; content: string }>;
+  /** The `ask_jarvis` results handed back to the model, by delegation, exactly as it received them: the answer Live speaks. */
+  outputs(): Array<{ delegationId: string; output: Record<string, unknown> }>;
+  /** Every frame the backend wrote to the provider's sideband. */
+  sideband(): Array<Record<string, unknown>>;
   end(): Promise<void>;
 }
 
@@ -138,6 +171,8 @@ export interface ParityWorld {
     reattach(sessionId: string, messageId: string): Promise<ChatTurn>;
   };
   openVoice(): Promise<VoiceCall>;
+  /** Needs `live: true`. */
+  openLive(): Promise<LiveCall>;
   grantFacts(): GrantFacts[];
   piTurnLogs(): Array<Record<string, unknown>>;
   close(): Promise<void>;
@@ -459,10 +494,19 @@ export async function createParityWorld(options: WorldOptions = {}): Promise<Par
   const maiUpstreamUrl = `ws://127.0.0.1:${(maiUpstream.address() as AddressInfo).port}`;
 
   const toolCallStore = { record: async (call: ToolCallRecord) => { store.toolCalls.push(call); } };
-  const app = buildApp(config, logger, {
+  const liveService: FakeFoundryService | undefined = options.live ? await startFakeFoundry() : undefined;
+  const ownerPrincipal = { objectId: parityOwner, tenantId: config.auth.tenantId, displayName: 'Dan' };
+  // The signed-in phone is the owner's own session, as in the Live host's tests; any other token is refused.
+  const ownerSessions = {
+    verify: async (token: string) => token === liveIphoneToken
+      ? { ok: true as const, principal: ownerPrincipal, session: { id: 'session-ios-1', prefix: 'ios1', deviceLabel: 'iPhone' }, refresh: false }
+      : { ok: false as const, reason: 'unknown_session' as const, prefix: 'unk' },
+  } as unknown as OwnerSessionService;
+  const app = buildApp(liveService ? liveConfig : config, logger, {
     approvalInterpreter: createApprovalInterpreter({ model: async () =>
       JSON.stringify({ verdict: 'approve', confidence: 1 }) }),
     auth: async () => ({ objectId: parityOwner, tenantId: config.auth.tenantId, displayName: 'Dan' }),
+    ...(liveService ? { ownerSessions } : {}),
     conversationStore: store, piAgent: tapped, piAuth: secretAuth, toolCallStore,
     proactiveConversationContext: createProactiveConversationContext(
       parityOwner, { get: async () => undefined },
@@ -481,6 +525,11 @@ export async function createParityWorld(options: WorldOptions = {}): Promise<Par
       ...daily.modules,
       createGoogleModule(google, { timeZone: 'Europe/Copenhagen', now: () => fixedNow }),
       { id: 'pi', tools: [], registerRoutes: createPiRoutes({ gateway, registry, auth: secretAuth, monthlyCapDkk: options.monthlyCapDkk ?? 250 }) },
+      ...(liveService ? [createLiveTrialModule({
+        trial: { deployment: 'gpt-live-1.2', backendDeployment: 'fake-backend-deployment' },
+        ports: createLiveFoundryTrialPorts({ baseUrl: liveService.baseUrl, credential: () => ({ [FAKE_API_KEY_HEADER]: FAKE_API_KEY }) }),
+        clock: manualClock(),
+      })] : []),
     ],
   });
   app.jarvisActivityHub.subscribe((event) => { activity.push({ ...event }); });
@@ -671,9 +720,64 @@ export async function createParityWorld(options: WorldOptions = {}): Promise<Par
     };
   }
 
+  async function openLive(): Promise<LiveCall> {
+    if (!liveService) throw new Error('openLive needs a world created with live: true');
+    let typedIds = 0;
+    const device = connectLiveDevice({
+      port, path: '/voice/live?scope=iphone', protocols: [VOICE_SUBPROTOCOL, `jarvis.auth.${liveIphoneToken}`],
+      newId: () => liveTypedId(++typedIds), owner: parityOwner,
+    });
+    cleanups.push(async () => { device.close(); });
+    await device.waitFor(() => device.state() === 'entry', 'the Live entry frame');
+    device.offer(liveOffer);
+    await device.waitFor(() => device.state() === 'live', 'jarvis.live.ready');
+    const providerSession = liveService.sessionIds().at(-1)!;
+    await until(() => liveService.attached(providerSession), 'the Live sideband');
+    const delegationIds: string[] = [];
+    // The provider's session timeline in ms: each utterance starts after the delegation that ended the one before it.
+    let timeline = 0;
+    const outputs: LiveCall['outputs'] = () => liveService.received(providerSession).flatMap(frame => {
+      const item = frame.type === 'response.item.create' ? frame.item as Record<string, unknown> | undefined : undefined;
+      if (item?.type !== 'function_call_output' || typeof item.call_id !== 'string' || typeof item.output !== 'string') return [];
+      return [{ delegationId: item.call_id.replace(/-call$/u, ''), output: JSON.parse(item.output) as Record<string, unknown> }];
+    });
+    return {
+      sessionId: device.binding()!.jarvisSessionId,
+      say(text) {
+        const id = `live-d${delegationIds.length + 1}`;
+        delegationIds.push(id);
+        const middle = Math.max(1, Math.floor(text.length / 2));
+        const start = timeline + 100;
+        const end = start + 1_000;
+        liveService.emit(providerSession, { type: 'session.input_transcript.delta', delta: text.slice(0, middle), start_ms: start, end_ms: start + 500 });
+        liveService.emit(providerSession, { type: 'session.input_transcript.delta', delta: text.slice(middle), start_ms: start + 500, end_ms: end });
+        liveService.emit(providerSession, { type: 'session.delegation.created', offset_ms: end + 100, delegation: { id, type: 'delegation', target: 'responses', response_id: `${id}-response` } });
+        // The model's own paraphrase is never what runs; only the provider's transcript of Dan is.
+        liveService.emit(providerSession, {
+          type: 'response.event', delegation_id: id,
+          event: { type: 'response.output_item.done', item: { type: 'function_call', call_id: `${id}-call`, name: 'ask_jarvis', arguments: JSON.stringify({ request: 'the model paraphrase' }) } },
+        });
+        liveService.emit(providerSession, { type: 'response.event', delegation_id: id, event: { type: 'response.completed' } });
+        timeline = end + 200;
+        return id;
+      },
+      delegations: () => [...delegationIds],
+      outputs,
+      commentary: () => liveService.received(providerSession)
+        .filter(frame => frame.type === 'session.commentary.append')
+        .map(frame => ({ delegationId: frame.delegation_id, content: String(frame.content) })),
+      sideband: () => liveService.received(providerSession),
+      async end() {
+        if (device.state() !== 'live') return;
+        device.end();
+        await device.waitFor(() => device.state() === 'ended' || device.closedWith() !== undefined, 'the Live call to end');
+      },
+    };
+  }
+
   Object.assign(world, {
     app, store, piStore, gateway, voiceAgent: tapped, foundry, logs, activity, begun, grants, usage, googleCalls, replyPushes, taps, persona, daily, today, tomorrow,
-    registrySize: () => registry.size, mcp, chat, openVoice,
+    registrySize: () => registry.size, mcp, chat, openVoice, openLive,
     grantFacts: (): GrantFacts[] => grants.map(grant => ({
       ownerObjectId: grant.ownerObjectId, sessionId: grant.sessionId, messageId: grant.messageId,
       activation: grant.activation ? { type: grant.activation.type, source: grant.activation.source } : null,
@@ -686,6 +790,7 @@ export async function createParityWorld(options: WorldOptions = {}): Promise<Par
       for (const socket of upstreamSockets) socket.terminate();
       for (const socket of maiSockets) socket.terminate();
       await app.close();
+      await liveService?.stop();
       upstream.close();
       maiUpstream.close();
     },

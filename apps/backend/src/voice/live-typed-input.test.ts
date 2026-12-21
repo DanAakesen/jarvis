@@ -18,6 +18,7 @@ import {
   type LiveTypedBounds,
   type LiveTypedInput,
   type LiveTypedInputOptions,
+  type LiveTypedOutcome,
   type LiveTypedSave,
   type LiveTypedScope,
   type LiveTypedStoreResult,
@@ -345,10 +346,15 @@ async function replay(world: World, step: FixtureStep) {
   }
   if ('draft' in want) expect(world.client.view(), `${step.name}: draft`).toMatchObject(want.draft as object);
 
-  // Whatever the step says: speech is never more than unknown, one saved turn is one Jarvis turn, one stored answer, one append.
+  // Whatever the step says: speech is never spoken or heard, only unknown or measured evidence that needs an acknowledged append, one saved turn is one Jarvis turn, one stored answer, one append.
   for (const turn of snapshot.turns) {
     const mayHaveReached = turn.handoff === 'queued' || turn.handoff === 'sent' || turn.handoff === 'acknowledged';
-    expect(turn.speech, `${step.name}: speech of ${turn.clientMessageId}`).toBe(mayHaveReached ? 'unknown' : 'none');
+    if (mayHaveReached) {
+      expect(['unknown', 'model_speech_seen', 'no_model_speech_seen', 'unobservable'], `${step.name}: speech of ${turn.clientMessageId}`).toContain(turn.speech);
+      if (turn.speech !== 'unknown') expect(turn.handoff, `${step.name}: evidence for ${turn.clientMessageId} without an accepted append`).toBe('acknowledged');
+    } else {
+      expect(turn.speech, `${step.name}: speech of ${turn.clientMessageId}`).toBe('none');
+    }
     // `existing` is the one reply already in History: stored, and not handed on.
     expect(turn.handoff === 'none', `${step.name}: ${turn.clientMessageId} handed on without a stored answer`).toBe(turn.reply !== 'stored' || turn.replySave === 'existing');
     // A frame is owed only for a real timeout or a rejected store, and its reason says which.
@@ -1183,6 +1189,39 @@ describe('typed input host', () => {
       r.host.lifecycle(ready(1));
       expect(r.spoken).toHaveLength(1);
       expect(r.stored).toHaveLength(1);
+    });
+
+    it('reads only non-empty provider transcripts of the turn\'s own epoch, after Foundry accepted the append, and tells the host once', async () => {
+      const outcomes: LiveTypedOutcome[] = [];
+      const r = rig({ options: { onOutcome: outcome => { outcomes.push(outcome); } } });
+      await saved(r);
+      await answer(r);
+      const model = (delta: unknown): Frame => ({ type: 'session.output_transcript.delta', delta });
+      // Sent but not yet accepted: nothing is watched.
+      r.host.providerEvent(model('Early words.'));
+      expect(state(r)).toMatchObject({ handoff: 'sent', speech: 'unknown' });
+      r.host.lifecycle({ kind: 'context', epoch: 1, channel: 'spoken', eventId: 'ev-1', status: 'acknowledged' });
+      // Blank or malformed fragments, other events and another epoch's speech are not speech after the append.
+      for (const frame of [model(''), model('  \n'), model(undefined), model(7), { type: 'session.commentary.appended', delta: 'x' }, { type: 'response.event', delta: 'x' }]) r.host.providerEvent(frame);
+      r.world.epoch = 2;
+      r.host.providerEvent(model('Another call.'));
+      r.world.epoch = 1;
+      expect(state(r)).toMatchObject({ handoff: 'acknowledged', speech: 'unknown' });
+      r.host.providerEvent(model('Ten o\'clock.'));
+      r.host.providerEvent({ type: 'session.input_transcript.delta', delta: 'Thanks.' });
+      expect(state(r)).toMatchObject({ handoff: 'acknowledged', speech: 'model_speech_seen' });
+      expect(outcomes.filter(outcome => outcome.kind === 'speech')).toEqual([{ kind: 'speech', epoch: 1, evidence: 'model_speech_seen' }]);
+    });
+
+    it('a host that throws while recording an outcome cannot change the answer, the handoff or the evidence', async () => {
+      const r = rig({ options: { onOutcome: () => { throw new Error('log sink'); } } });
+      await saved(r);
+      await answer(r);
+      r.host.lifecycle({ kind: 'context', epoch: 1, channel: 'spoken', eventId: 'ev-1', status: 'acknowledged' });
+      r.host.providerEvent({ type: 'session.input_transcript.delta', delta: 'Wait.' });
+      expect(state(r)).toMatchObject({ reply: 'stored', handoff: 'acknowledged', speech: 'unobservable', speechWhy: 'dan_spoke_first' });
+      expect(r.errors).toHaveLength(3);
+      expect(r.spoken).toHaveLength(1);
     });
 
     it('an answer whose store is rejected is not voiced, and the call is told once, after the receipt, that no reply can be confirmed', async () => {
