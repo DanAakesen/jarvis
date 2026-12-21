@@ -145,8 +145,12 @@ afterEach(async () => {
   while (cleanups.length > 0) await cleanups.pop()!();
 });
 
-// `closeOrphans` wires the host's own close of an orphan to the same sideband the broker uses, as the entry owner would.
-async function createRig(sessionConfig: () => Record<string, unknown>, options: { readonly closeOrphans?: boolean } = {}): Promise<Rig> {
+// `closeOrphans` wires the host's own close of an orphan to the same sideband the broker uses, as the entry owner would, retried on the
+// broker's own reattach delays unless `retryDelaysMs` says otherwise.
+async function createRig(
+  sessionConfig: () => Record<string, unknown>,
+  options: { readonly closeOrphans?: boolean; readonly retryDelaysMs?: readonly number[] } = {},
+): Promise<Rig> {
   const service = await startFakeFoundry();
   const ports = createLiveFoundryTrialPorts({ baseUrl: service.baseUrl, credential: () => ({ [FAKE_API_KEY_HEADER]: FAKE_API_KEY }) });
   const clock = manualClock();
@@ -178,7 +182,12 @@ async function createRig(sessionConfig: () => Record<string, unknown>, options: 
     onOrphan: id => { orphans.push(id); },
     ...(options.closeOrphans
       ? {
-        closeOrphan: (sessionId: string) => closeLiveSession(sideband, sessionId, { clock, attachMs: PROPOSED_LIVE_BOUNDS.attachMs, closeMs: PROPOSED_LIVE_BOUNDS.closeMs }),
+        closeOrphan: (sessionId: string) => closeLiveSession(sideband, sessionId, {
+          clock,
+          attachMs: PROPOSED_LIVE_BOUNDS.attachMs,
+          closeMs: PROPOSED_LIVE_BOUNDS.closeMs,
+          retryDelaysMs: options.retryDelaysMs ?? PROPOSED_LIVE_BOUNDS.reattachDelaysMs,
+        }),
         onOrphanSettled: (sessionId: string, outcome: LiveOrphanOutcome) => { settledOrphans.push({ sessionId, outcome }); },
       }
       : {}),
@@ -261,24 +270,63 @@ describe('GPT-Live 1.2 trial: enter, run and end, offline over real loopback soc
 
     rig.service.closeSession(id, 'close_requested', { input_tokens: 5 });
     await rig.transport.settled();
-    expect(rig.settledOrphans).toEqual([{ sessionId: id, outcome: { status: 'closed', reason: 'close_requested', usage: { input_tokens: 5 } } }]);
-    expect(rig.transport.snapshot().orphanCloses).toEqual([{ sessionId: id, status: 'closed', reason: 'close_requested', usage: { input_tokens: 5 } }]);
+    expect(rig.settledOrphans).toEqual([{ sessionId: id, outcome: { status: 'closed', reason: 'close_requested', usage: { input_tokens: 5 }, attempts: 1 } }]);
+    expect(rig.transport.snapshot().orphanCloses).toEqual([{ sessionId: id, status: 'closed', reason: 'close_requested', usage: { input_tokens: 5 }, attempts: 1 }]);
     await until(() => !rig.service.attached(id), 'the host link to close');
     expect(rig.clock.pending()).toBe(0);
   });
 
-  it('keeps an orphan unconfirmed when the host close gets no confirmation, instead of calling it closed', async () => {
+  // The first real call: the hangup landed while the sideband was down, so the transport had no link to send `session.close` on and
+  // handed the session to the host's closer at once. That closer used to try one attach and give up.
+  it.each<[string, readonly number[], object]>([
+    ['retried on the broker\'s reattach delays, closes the session from the second attach', PROPOSED_LIVE_BOUNDS.reattachDelaysMs, { status: 'closed', reason: 'close_requested', usage: {}, attempts: 2 }],
+    ['not retried (the earlier behaviour), leaves the session unconfirmed after one refused attach', [], { status: 'unconfirmed', why: 'attach_rejected', httpStatus: 503, attempts: 1 }],
+  ])('a hangup that lands while the sideband is down, with the host close %s', async (_name, retryDelaysMs, expected) => {
+    const rig = await createRig(createLiveTrialSessionConfig(validInput()), { closeOrphans: true, retryDelaysMs });
+    await rig.transport.connect({ sdp });
+    const id = rig.service.sessionIds()[0]!;
+    rig.service.dropSideband(id);
+    await until(() => rig.transport.snapshot().phase === 'degraded', 'the broker to see the drop');
+    // The service refuses the next attach, as it did the first time the host tried.
+    rig.service.failNextAttach(503);
+    const settledBefore = rig.attachesSettled();
+    expect(rig.transport.fromClient(rig.hangup())).toMatchObject({ status: 'applied' });
+    expect(rig.lifecycle.find(event => event.kind === 'ended')).toMatchObject({ reason: 'hangup', closeSent: false });
+    expect(rig.orphans).toEqual([id]);
+    expect(rig.sent(id)).not.toContain('session.close');
+    if (retryDelaysMs.length > 0) {
+      await until(() => rig.attachesSettled() === settledBefore + 1, 'the refused first attach');
+      await until(() => rig.clock.pending() === 1, 'the wait before the second attach');
+      rig.clock.advance(retryDelaysMs[0]!);
+      await until(() => rig.sent(id).includes('session.close'), 'session.close from the retried host attach');
+      rig.service.closeSession(id, 'close_requested');
+    }
+    await rig.transport.settled();
+    expect(rig.settledOrphans).toEqual([{ sessionId: id, outcome: expected }]);
+    await until(() => !rig.service.attached(id), 'the host link to close');
+    expect(rig.clock.pending()).toBe(0);
+  });
+
+  it('keeps an orphan unconfirmed when the host close gets no confirmation on any attempt, instead of calling it closed', async () => {
     const rig = await createRig(createLiveTrialSessionConfig(validInput()), { closeOrphans: true });
     await rig.transport.connect({ sdp });
     const id = rig.service.sessionIds()[0]!;
+    const closes = () => rig.sent(id).filter(type => type === 'session.close').length;
     rig.transport.close();
-    await until(() => rig.sent(id).includes('session.close'), 'session.close at Foundry');
+    await until(() => closes() === 1, 'session.close at Foundry');
     rig.clock.advance(PROPOSED_LIVE_BOUNDS.closeMs);
-    await until(() => rig.sent(id).filter(type => type === 'session.close').length === 2, 'the host close from a new attach');
+    for (const [index, delay] of PROPOSED_LIVE_BOUNDS.reattachDelaysMs.entries()) {
+      await until(() => closes() === 2 + index, 'the host close from a new attach');
+      rig.clock.advance(PROPOSED_LIVE_BOUNDS.closeMs);
+      await until(() => rig.clock.pending() === 1, 'the wait before the next attach');
+      rig.clock.advance(delay);
+    }
+    await until(() => closes() === 2 + PROPOSED_LIVE_BOUNDS.reattachDelaysMs.length, 'the last host close');
     rig.clock.advance(PROPOSED_LIVE_BOUNDS.closeMs);
     await rig.transport.settled();
-    expect(rig.settledOrphans).toEqual([{ sessionId: id, outcome: { status: 'unconfirmed', why: 'no_confirmation' } }]);
-    expect(rig.transport.snapshot().orphanCloses).toEqual([{ sessionId: id, status: 'unconfirmed', why: 'no_confirmation' }]);
+    const unconfirmed = { status: 'unconfirmed', why: 'no_confirmation', attempts: 1 + PROPOSED_LIVE_BOUNDS.reattachDelaysMs.length };
+    expect(rig.settledOrphans).toEqual([{ sessionId: id, outcome: unconfirmed }]);
+    expect(rig.transport.snapshot().orphanCloses).toEqual([{ sessionId: id, ...unconfirmed }]);
     expect(rig.clock.pending()).toBe(0);
   });
 
@@ -302,13 +350,13 @@ describe('GPT-Live 1.2 trial: enter, run and end, offline over real loopback soc
     const closing = closeLiveSession(rig.sideband, id, { clock: rig.clock, attachMs: PROPOSED_LIVE_BOUNDS.attachMs, closeMs: PROPOSED_LIVE_BOUNDS.closeMs });
     await until(() => rig.sent(id).includes('session.close'), 'session.close from the host');
     rig.service.closeSession(id, 'close_requested', { input_tokens: 12 });
-    expect(await closing).toEqual({ status: 'closed', reason: 'close_requested', usage: { input_tokens: 12 } });
+    expect(await closing).toEqual({ status: 'closed', reason: 'close_requested', usage: { input_tokens: 12 }, attempts: 1 });
     await until(() => !rig.service.attached(id), 'the host link to close');
     expect(rig.clock.pending()).toBe(0);
   });
 
-  it.each<[string, 'attach_failed' | 'no_confirmation' | 'link_lost']>([
-    ['a session that cannot be attached', 'attach_failed'],
+  it.each<[string, 'attach_rejected' | 'no_confirmation' | 'link_lost']>([
+    ['a session that cannot be attached', 'attach_rejected'],
     ['a service that never confirms the close', 'no_confirmation'],
     ['a link that drops before the confirmation', 'link_lost'],
   ])('reports %s as unconfirmed, never as closed', async (_name, why) => {
@@ -316,15 +364,72 @@ describe('GPT-Live 1.2 trial: enter, run and end, offline over real loopback soc
     const { sessionId } = await createLiveFoundryTrialPorts({ baseUrl: rig.service.baseUrl, credential: () => ({ [FAKE_API_KEY_HEADER]: FAKE_API_KEY }) })
       .session.create({ session: createLiveTrialSessionConfig(validInput())(), sdpOffer: sdp }, new AbortController().signal);
     const bounds = { clock: rig.clock, attachMs: PROPOSED_LIVE_BOUNDS.attachMs, closeMs: PROPOSED_LIVE_BOUNDS.closeMs };
-    if (why === 'attach_failed') rig.service.failNextAttach(503);
+    if (why === 'attach_rejected') rig.service.failNextAttach(503);
     const closing = closeLiveSession(rig.sideband, sessionId, bounds);
-    if (why !== 'attach_failed') {
+    if (why !== 'attach_rejected') {
       await until(() => rig.sent(sessionId).includes('session.close'), 'session.close from the host');
       if (why === 'no_confirmation') rig.clock.advance(PROPOSED_LIVE_BOUNDS.closeMs);
       else rig.service.dropSideband(sessionId);
     }
-    expect(await closing).toEqual({ status: 'unconfirmed', why });
+    expect(await closing).toEqual({ status: 'unconfirmed', why, attempts: 1, ...(why === 'attach_rejected' ? { httpStatus: 503 } : {}) });
     await until(() => !rig.service.attached(sessionId), 'the host link to close');
     expect(rig.clock.pending()).toBe(0);
+  });
+
+  it('keeps a session unconfirmed, never closed, when every retried attach is refused, and sends no close', async () => {
+    const rig = await createRig(createLiveTrialSessionConfig(validInput()));
+    const { sessionId } = await createLiveFoundryTrialPorts({ baseUrl: rig.service.baseUrl, credential: () => ({ [FAKE_API_KEY_HEADER]: FAKE_API_KEY }) })
+      .session.create({ session: createLiveTrialSessionConfig(validInput())(), sdpOffer: sdp }, new AbortController().signal);
+    const delays = PROPOSED_LIVE_BOUNDS.reattachDelaysMs;
+    const attempts: Array<[number, string]> = [];
+    for (let attempt = 0; attempt <= delays.length; attempt += 1) rig.service.failNextAttach(attempt === delays.length ? 404 : 503);
+    const closing = closeLiveSession(rig.sideband, sessionId, {
+      clock: rig.clock,
+      attachMs: PROPOSED_LIVE_BOUNDS.attachMs,
+      closeMs: PROPOSED_LIVE_BOUNDS.closeMs,
+      retryDelaysMs: delays,
+      onAttempt: (attempt, result) => { attempts.push([attempt, result.status === 'closed' ? 'closed' : `${result.why}:${result.httpStatus}`]); },
+    });
+    for (const [index, delay] of delays.entries()) {
+      await until(() => attempts.length === index + 1 && rig.clock.pending() === 1, 'the wait before the next attach');
+      rig.clock.advance(delay);
+    }
+    // The last refusal is the one reported, with the number of attempts made.
+    expect(await closing).toEqual({ status: 'unconfirmed', why: 'attach_rejected', httpStatus: 404, attempts: delays.length + 1 });
+    expect(attempts).toEqual([[1, 'attach_rejected:503'], [2, 'attach_rejected:503'], [3, 'attach_rejected:503'], [4, 'attach_rejected:404']]);
+    expect(rig.sent(sessionId)).toEqual([]);
+    expect(rig.clock.pending()).toBe(0);
+  });
+
+  it('tells a silent attach from a failed one, and never calls either closed', async () => {
+    const clock = manualClock();
+    const script: Array<'hang' | 'fail'> = ['hang', 'fail', 'hang'];
+    const attached: string[] = [];
+    const sideband: LiveSidebandPort = {
+      attach: (sessionId, _handlers, signal) => new Promise((_resolve, reject) => {
+        attached.push(sessionId);
+        if (script.shift() === 'fail') reject(new Error('live_sideband_unavailable'));
+        else signal.addEventListener('abort', () => reject(new Error('live_sideband_aborted')), { once: true });
+      }),
+    };
+    const whys: string[] = [];
+    const closing = closeLiveSession(sideband, 'fs-1', {
+      clock,
+      attachMs: PROPOSED_LIVE_BOUNDS.attachMs,
+      closeMs: PROPOSED_LIVE_BOUNDS.closeMs,
+      retryDelaysMs: [250, 1000],
+      onAttempt: (_attempt, result) => { whys.push(result.status === 'closed' ? 'closed' : result.why); },
+    });
+    clock.advance(PROPOSED_LIVE_BOUNDS.attachMs);
+    await settle();
+    clock.advance(250);
+    await settle();
+    clock.advance(1000);
+    await settle();
+    clock.advance(PROPOSED_LIVE_BOUNDS.attachMs);
+    expect(await closing).toEqual({ status: 'unconfirmed', why: 'attach_timeout', attempts: 3 });
+    expect(whys).toEqual(['attach_timeout', 'attach_error', 'attach_timeout']);
+    expect(attached).toEqual(['fs-1', 'fs-1', 'fs-1']);
+    expect(clock.pending()).toBe(0);
   });
 });

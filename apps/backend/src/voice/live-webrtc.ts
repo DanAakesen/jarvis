@@ -39,6 +39,10 @@ import { serializeAskJarvis } from './tool-policy.js';
  *  W5 There is no way to cut model speech from the server. A spoken stop is the device silencing its own playback.
  *  W6 How fast `session.close` ends media and stops billing is unknown, so `revoke` is immediate on the server side and bounded
  *     only by what Foundry does after it.
+ *  W6a No documented endpoint reads, lists or deletes a Foundry session, so nothing here can ask whether one is still open. Closed
+ *     means Foundry's own `session.closed` was seen; a refused or silent attach to a session proves nothing (it may be over, or
+ *     only unreachable), and is `unconfirmed`. The device closing its own peer connection is a second, documented way for the
+ *     session to end (`remote_hangup`) and does not depend on this sideband.
  *  W7 A new Foundry session has no memory of an old one, so an old call id is never answered into it.
  *  W8 A spoken command never reaches `fromClient`. Dan's words go to the model, which selects a tool (`control_windows`, `ask_jarvis`,
  *     ...); the existing server route interprets them, and this module reads no word of them. `jarvis.live.stop` comes only from a
@@ -119,8 +123,8 @@ import { serializeAskJarvis } from './tool-policy.js';
  * A Foundry session that may still be open is an orphan: created after its deadline, never attached, ended with no sideband to send
  * `session.close` on, or closed without Foundry's `session.closed` within `closeMs`. It is reported once (`onOrphan`) and, when the
  * host supplies `closeOrphan`, closed by the host's own attach and `session.close`; the answer is `closed` only on `session.closed`,
- * otherwise `unconfirmed`, and it outlives `close()` (`settled()` waits for it). Nothing here retries a close or sets a deadline of
- * its own.
+ * otherwise `unconfirmed`, and it outlives `close()` (`settled()` waits for it). Nothing here sets a deadline of its own, and the host's
+ * closer retries a close that was not confirmed on the broker's own `reattachDelaysMs` (no new bound).
  *
  * Losing media is not losing work. When a session ends for a reason in `retainOn` (PROPOSED_RETAIN_ON: the peer, the sideband, expiry,
  * a replacing connect), a call whose words were verified and that reached the executor keeps running (`detach`), except one whose
@@ -157,7 +161,8 @@ export interface LiveSessionPort {
 
 export interface LiveSidebandHandlers {
   readonly event: (event: Record<string, unknown>) => void;
-  readonly dropped: (reason: string) => void;
+  /** The link ended without us closing it. `closeCode` is the WebSocket close code when there was one (1000 and 1001 are an orderly end, 1006 a lost connection). */
+  readonly dropped: (reason: string, closeCode?: number) => void;
 }
 
 export interface LiveSidebandLink {
@@ -394,7 +399,7 @@ export interface LiveTraceMark {
 
 export type LiveLifecycleEvent =
   | { readonly kind: 'ready'; readonly epoch: number; readonly video: boolean }
-  | { readonly kind: 'degraded'; readonly epoch: number }
+  | { readonly kind: 'degraded'; readonly epoch: number; readonly closeCode?: number }
   | { readonly kind: 'recovered'; readonly epoch: number }
   | { readonly kind: 'fallback'; readonly epoch: number; readonly reason: LiveFallbackReason }
   | {
@@ -494,8 +499,8 @@ export type LiveAnswerHold = (settlement: VoiceToolSettlement) => Promise<void>;
  * billing) and is never presented as closed. `closeLiveSession` (live-foundry-trial.ts) returns exactly this shape.
  */
 export type LiveOrphanOutcome =
-  | { readonly status: 'closed'; readonly reason?: string; readonly usage?: Readonly<Record<string, unknown>> }
-  | { readonly status: 'unconfirmed'; readonly why: string };
+  | { readonly status: 'closed'; readonly reason?: string; readonly usage?: Readonly<Record<string, unknown>>; readonly attempts?: number }
+  | { readonly status: 'unconfirmed'; readonly why: string; readonly attempts?: number; readonly httpStatus?: number };
 
 /** One orphan and where its close stands. `closing` is not an outcome: nothing has been confirmed yet. */
 export type LiveOrphanClose =
@@ -529,8 +534,9 @@ export interface LiveTransportOptions extends Pick<LiveDelegationAdapterOptions,
   readonly onOrphan?: (sessionId: string) => void;
   /**
    * The host's close of one orphan (attach, `session.close`, wait for `session.closed`), bounded by its own injected clock: the
-   * transport adds no deadline of its own and never retries. Started once per orphan, whenever the orphan is found, and it outlives
-   * `close()` and `revoke()`: an ended call is exactly when the session needs closing. A rejection is `unconfirmed`.
+   * transport adds no deadline of its own and does not retry (the host's closer may, on `reattachDelaysMs`). Started once per orphan,
+   * whenever the orphan is found, and it outlives `close()` and `revoke()`: an ended call is exactly when the session needs closing.
+   * A rejection is `unconfirmed`.
    */
   readonly closeOrphan?: (sessionId: string) => Promise<LiveOrphanOutcome>;
   /** Where each `closeOrphan` ended. `closed` is Foundry's confirmation and nothing less. */
@@ -576,7 +582,8 @@ const FOUNDRY_CLOSE: Readonly<Record<string, LiveEndReason>> = {
   connection_lost: 'peer_lost',
 };
 const NOT_RECONNECTABLE: ReadonlySet<LiveEndReason> = new Set(['hangup', 'revoked', 'content', 'replaced']);
-// Foundry itself says the session is over (or its media is gone), so there is nothing to close and nothing left to bill (W6).
+// Foundry itself said the session is over (`session.closed`: closed on request, expired, content, or its media connection ended),
+// so there is nothing to close. This is only ever reached from that event; a silent or refused sideband never counts (W6a).
 const SESSION_ALREADY_OVER: ReadonlySet<LiveEndReason> = new Set(['foundry_closed', 'content', 'peer_lost', 'expired']);
 
 const record = (value: unknown): Record<string, unknown> | undefined =>
@@ -968,7 +975,7 @@ export function createLiveTransport(options: LiveTransportOptions): LiveTranspor
   const handlersFor = (epoch: Epoch, gen: number): LiveSidebandHandlers => ({
     // A late or replaced link is ignored by generation, whatever it still says.
     event: event => { if (epoch.linkGen === gen) onFoundryEvent(epoch, event); },
-    dropped: () => { if (epoch.linkGen === gen) degrade(epoch); },
+    dropped: (_reason, closeCode) => { if (epoch.linkGen === gen) degrade(epoch, closeCode); },
   });
 
   const onFoundryEvent = (epoch: Epoch, event: Record<string, unknown>) => {
@@ -993,7 +1000,7 @@ export function createLiveTransport(options: LiveTransportOptions): LiveTranspor
     if (signal.kind === 'delegation' || signal.kind === 'tool_call') epoch.known.add(signal.delegationId);
   };
 
-  function degrade(epoch: Epoch) {
+  function degrade(epoch: Epoch, closeCode?: number) {
     if (epoch.phase !== 'live') return;
     epoch.phase = 'degraded';
     epoch.linkGen += 1;
@@ -1001,7 +1008,7 @@ export function createLiveTransport(options: LiveTransportOptions): LiveTranspor
     epoch.link = undefined;
     mark('sideband.dropped', epoch);
     toClient(epoch.n, { type: 'jarvis.live.state', state: 'degraded' });
-    options.onLifecycle?.({ kind: 'degraded', epoch: epoch.n });
+    options.onLifecycle?.({ kind: 'degraded', epoch: epoch.n, ...(closeCode === undefined ? {} : { closeCode }) });
     scheduleReattach(epoch, 0);
   }
 

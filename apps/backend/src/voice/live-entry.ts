@@ -74,9 +74,11 @@ import { VOICE_TOOL_ASK_JARVIS, type VoiceToolIdentity } from './tool-contract.j
  *               it only routes the Windows stop link's report, for the app's accepted stop receipt of a motion this grant's call started.
  * `jarvis.live.ended` means the host stopped the call. The broker owns the Foundry session's cleanup: it sends `session.close` over its
  * sideband and, for a session it could not close (created late, never attached, ended with no sideband, or never confirmed), runs the
- * host's ONE `closeOrphan` (`closeLiveSession`), once per session, bounded by the injected clock. `onOrphan` is only observational.
+ * host's `closeOrphan` (`closeLiveSession`), once per session, bounded by the injected clock and retried only on the broker's own
+ * `reattachDelaysMs`. `onOrphan` is only observational.
  * `settled()` and `shutdown()` wait for those closers. Whether Foundry confirmed (`closed`) or the host does not know (`unconfirmed`)
- * is in the server log only, never claimed to the device.
+ * is in the server log only, never claimed to the device. Only Foundry's `session.closed` is `closed`: a refused or silent sideband,
+ * and the device closing its own peer connection, are not evidence the paid session stopped.
  *
  * Typed text is always an answered turn (the broker's single ask lane); there is no context-only mode. Dan's typed message is saved
  * ONCE through the shared Voice press storage (`saveVoicePress`), under his own press id (`clientMessageId`, which the broker hands
@@ -287,6 +289,8 @@ type EndReason =
 
 // A reason the client is told about with `jarvis.live.ended`. A refused offer already said so, and a gone socket cannot hear.
 const NOTIFIED: ReadonlySet<EndReason> = new Set<EndReason>(['end', 'hangup', 'content', 'replaced', 'revoked', 'shutdown', 'failed']);
+// Foundry's own `session.closed` reasons, so a provider string never reaches a log field.
+const FOUNDRY_CLOSE_REASONS: ReadonlySet<string> = new Set(['close_requested', 'expired', 'content', 'remote_hangup', 'connection_lost']);
 const CLOSE: Readonly<Record<EndReason, readonly [number, string]>> = {
   end: [1000, 'Live ended'],
   hangup: [1000, 'Live ended'],
@@ -388,10 +392,20 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
     while (settling.size > 0) await Promise.all([...settling]);
   };
 
-  // The ONE close of a Foundry session the broker could not close (attach, `session.close`, wait for `session.closed`), bounded by
-  // the injected clock and never retried. `closed` is Foundry's own confirmation; anything else is `unconfirmed`.
-  const closeOrphan = (sessionId: string): Promise<LiveOrphanOutcome> =>
-    closeLiveSession(options.ports.sideband, sessionId, { clock, attachMs: bounds.attachMs, closeMs: bounds.closeMs });
+  // The close of a Foundry session the broker could not close (attach, `session.close`, wait for `session.closed`), bounded by the
+  // injected clock and retried only on the broker's own `reattachDelaysMs` (no new limit). `closed` is Foundry's own confirmation;
+  // anything else is `unconfirmed`. Each attempt is logged, so a close that needed a retry (or never reached Foundry) shows why.
+  const closeOrphanFor = (log: LiveEntryLog) => (sessionId: string): Promise<LiveOrphanOutcome> =>
+    closeLiveSession(options.ports.sideband, sessionId, {
+      clock,
+      attachMs: bounds.attachMs,
+      closeMs: bounds.closeMs,
+      retryDelaysMs: bounds.reattachDelaysMs,
+      onAttempt: (attempt, result) => {
+        if (result.status === 'closed') log.info({ outcome: 'closed', attempt }, 'voice.live_entry.orphan_attempt');
+        else log.warn({ outcome: 'unconfirmed', attempt, why: result.why, ...(result.httpStatus !== undefined ? { httpStatus: result.httpStatus } : {}) }, 'voice.live_entry.orphan_attempt');
+      },
+    });
 
   const open = (connection: LiveEntryConnection): LiveEntry => {
     const { scope, ownerObjectId, store, log } = connection;
@@ -658,7 +672,27 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
       finish('failed');
     };
 
+    // Logged before the `finished` guard: Foundry's `session.closed` and a sideband drop often arrive after the call ended, and they are
+    // the only evidence of whether the paid session stopped.
+    const logEpoch = (event: LiveLifecycleEvent) => {
+      if (event.kind === 'degraded') {
+        log.warn({ outcome: 'dropped', epoch: event.epoch, ...(event.closeCode !== undefined ? { closeCode: event.closeCode } : {}) }, 'voice.live_entry.sideband');
+      } else if (event.kind === 'recovered') {
+        log.info({ outcome: 'recovered', epoch: event.epoch }, 'voice.live_entry.sideband');
+      } else if (event.kind === 'ended') {
+        log.info({ reason: event.reason, epoch: event.epoch, closeSent: event.closeSent }, 'voice.live_entry.epoch_ended');
+      } else if (event.kind === 'usage' && event.closeReason !== undefined) {
+        const seconds = event.usage.seconds;
+        log.info({
+          reason: FOUNDRY_CLOSE_REASONS.has(event.closeReason) ? event.closeReason : 'other',
+          epoch: event.epoch,
+          ...(typeof seconds === 'number' ? { seconds } : {}),
+        }, 'voice.live_entry.session_closed');
+      }
+    };
+
     const lifecycle = (event: LiveLifecycleEvent) => {
+      logEpoch(event);
       if (finished) return;
       // Only these two end the whole call. Every other end of an epoch, `replaced` included, leaves the call open for a new offer.
       if (event.kind === 'ended' && (event.reason === 'hangup' || event.reason === 'content')) {
@@ -860,10 +894,11 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
           onLifecycle: lifecycle,
           // The broker reports each orphan once and runs the host's ONE closer for it; reporting here is observational only.
           onOrphan: () => { log.warn({ scope }, 'voice.live_entry.orphan_reported'); },
-          closeOrphan,
+          closeOrphan: closeOrphanFor(log),
           onOrphanSettled: (_sessionId, outcome) => {
-            if (outcome.status === 'closed') log.info({ outcome: 'closed' }, 'voice.live_entry.orphan_closed');
-            else log.warn({ outcome: 'unconfirmed', why: outcome.why }, 'voice.live_entry.orphan_unconfirmed');
+            const attempts = outcome.attempts !== undefined ? { attempts: outcome.attempts } : {};
+            if (outcome.status === 'closed') log.info({ outcome: 'closed', ...attempts }, 'voice.live_entry.orphan_closed');
+            else log.warn({ outcome: 'unconfirmed', why: outcome.why, ...attempts, ...(outcome.httpStatus !== undefined ? { httpStatus: outcome.httpStatus } : {}) }, 'voice.live_entry.orphan_unconfirmed');
           },
           onError: (error, where) => { log.warn({ where, failure: safeFailure(error) }, 'voice.live_entry.error'); },
         });

@@ -19,7 +19,8 @@ import type { LiveClock, LiveSessionPort, LiveSidebandHandlers, LiveSidebandLink
  *  T3 The session id is an opaque token of letters, digits, `_` and `-`; anything else is refused before it reaches a URL.
  *  T4 The API key or Entra token travels in a header the host chooses; the fake service accepts only the header it is told to expect.
  * Every size here is a PROPOSAL, injected through the options. `closeLiveSession` is what a host does with the broker's `onOrphan`: a
- * bounded attach, `session.close` and wait for `session.closed`, reporting `unconfirmed` rather than assuming the session is over.
+ * bounded attach, `session.close` and wait for `session.closed`, retried on the delays the host passes and reporting `unconfirmed`
+ * rather than assuming the session is over.
  */
 
 const LOOPBACK_HOSTS: ReadonlySet<string> = new Set(['127.0.0.1', 'localhost', '[::1]']);
@@ -153,9 +154,12 @@ export function createLiveFoundryTrialPorts(options: LiveFoundryTrialOptions): L
         });
         // An `error` is always followed by `close`, so the drop is reported once, from `close`.
         socket.on('error', () => { if (!open) fail('live_sideband_unavailable'); });
-        socket.on('close', () => {
+        // A refused upgrade: only the status is kept (a body or header can carry what must not be logged). Handling the event means
+        // `ws` no longer aborts the request itself, which `fail` does.
+        socket.on('unexpected-response', (_request, response) => fail(`live_sideband_http_${response.statusCode ?? 0}`));
+        socket.on('close', code => {
           if (!open) return fail('live_sideband_unavailable');
-          if (!closedByUs) handlers.dropped('socket closed');
+          if (!closedByUs) handlers.dropped('socket closed', code);
         });
       });
     },
@@ -164,27 +168,35 @@ export function createLiveFoundryTrialPorts(options: LiveFoundryTrialOptions): L
   return { session, sideband };
 }
 
-export type LiveSessionCloseResult =
-  | { readonly status: 'closed'; readonly reason?: string; readonly usage?: Readonly<Record<string, unknown>> }
-  | { readonly status: 'unconfirmed'; readonly why: 'attach_failed' | 'send_failed' | 'link_lost' | 'no_confirmation' };
+export type LiveSessionCloseWhy = 'attach_timeout' | 'attach_rejected' | 'attach_error' | 'send_failed' | 'link_lost' | 'no_confirmation';
 
-/**
- * Closes a Foundry session the broker could not (its `onOrphan`): attach a fresh sideband, send `session.close`, wait for
- * `session.closed` (its final usage) and close the link either way. Every wait is bounded by the injected clock, and nothing is
- * retried: `unconfirmed` means the host does not know the session is over (it may have expired, or still be billing), and is
- * reported, never presented as closed. The same assumptions as the broker's end apply (W6: how fast `session.close` stops billing).
- */
-export function closeLiveSession(
+/** One attach, `session.close` and wait. `closed` is only ever Foundry's `session.closed`. */
+export type LiveSessionCloseAttempt =
+  | { readonly status: 'closed'; readonly reason?: string; readonly usage?: Readonly<Record<string, unknown>> }
+  | { readonly status: 'unconfirmed'; readonly why: LiveSessionCloseWhy; readonly httpStatus?: number };
+
+export type LiveSessionCloseResult = LiveSessionCloseAttempt & { readonly attempts: number };
+
+const ATTACH_HTTP = /^live_sideband_http_(\d{3})$/;
+
+const attachFailure = (error: unknown): LiveSessionCloseAttempt => {
+  const status = error instanceof Error ? ATTACH_HTTP.exec(error.message)?.[1] : undefined;
+  return status === undefined
+    ? { status: 'unconfirmed', why: 'attach_error' }
+    : { status: 'unconfirmed', why: 'attach_rejected', httpStatus: Number(status) };
+};
+
+function closeLiveSessionOnce(
   sideband: LiveSidebandPort,
   sessionId: string,
   bounds: { readonly clock: LiveClock; readonly attachMs: number; readonly closeMs: number },
-): Promise<LiveSessionCloseResult> {
+): Promise<LiveSessionCloseAttempt> {
   return new Promise(resolve => {
     const abort = new AbortController();
     let link: LiveSidebandLink | undefined;
     let settled = false;
     let cancelTimer: () => void = () => undefined;
-    const finish = (result: LiveSessionCloseResult) => {
+    const finish = (result: LiveSessionCloseAttempt) => {
       if (settled) return;
       settled = true;
       cancelTimer();
@@ -200,7 +212,7 @@ export function closeLiveSession(
       },
       dropped: () => finish({ status: 'unconfirmed', why: 'link_lost' }),
     };
-    cancelTimer = bounds.clock.after(bounds.attachMs, () => finish({ status: 'unconfirmed', why: 'attach_failed' }));
+    cancelTimer = bounds.clock.after(bounds.attachMs, () => finish({ status: 'unconfirmed', why: 'attach_timeout' }));
     sideband.attach(sessionId, handlers, abort.signal).then(
       attached => {
         if (settled) {
@@ -212,7 +224,40 @@ export function closeLiveSession(
         cancelTimer = bounds.clock.after(bounds.closeMs, () => finish({ status: 'unconfirmed', why: 'no_confirmation' }));
         try { attached.send({ type: 'session.close' }); } catch { finish({ status: 'unconfirmed', why: 'send_failed' }); }
       },
-      () => finish({ status: 'unconfirmed', why: 'attach_failed' }),
+      error => finish(attachFailure(error)),
     );
   });
+}
+
+/**
+ * Closes a Foundry session the broker could not (its `onOrphan`): attach a fresh sideband, send `session.close`, wait for
+ * `session.closed` (its final usage) and close the link either way. Every wait is bounded by the injected clock.
+ *
+ * A close that Foundry did not confirm is tried again after each of `retryDelaysMs` (the host passes the broker's own
+ * `reattachDelaysMs`, so there is no new limit): a refused, silent or dropped sideband does not say the session is over, and the
+ * orphan exists because the sideband was already down once. `unconfirmed` means the host does not know the session is over (it may
+ * have ended with the device's peer connection, expired, or still be billing) and is never presented as closed. Nothing documented
+ * lets the host ask Foundry whether a session is still open, so only `session.closed` is evidence. The same assumptions as the
+ * broker's end apply (W6: how fast `session.close` stops billing).
+ */
+export async function closeLiveSession(
+  sideband: LiveSidebandPort,
+  sessionId: string,
+  bounds: {
+    readonly clock: LiveClock;
+    readonly attachMs: number;
+    readonly closeMs: number;
+    readonly retryDelaysMs?: readonly number[];
+    /** Each attempt as it ends, for the host's log. A throwing observer never changes the close. */
+    readonly onAttempt?: (attempt: number, result: LiveSessionCloseAttempt) => void;
+  },
+): Promise<LiveSessionCloseResult> {
+  const delays = bounds.retryDelaysMs ?? [];
+  for (let attempt = 1; ; attempt += 1) {
+    const result = await closeLiveSessionOnce(sideband, sessionId, bounds);
+    try { bounds.onAttempt?.(attempt, result); } catch { /* observational only */ }
+    const delay = delays[attempt - 1];
+    if (result.status === 'closed' || delay === undefined) return { ...result, attempts: attempt };
+    await new Promise<void>(resolve => { bounds.clock.after(delay, resolve); });
+  }
 }

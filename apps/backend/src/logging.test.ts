@@ -888,6 +888,11 @@ describe('structured log export', () => {
     ['voice.live_entry.offer', { scope: 'windows', outcome: 'ready', epoch: 2, video: false }],
     ['voice.live_entry.orphan_reported', { scope: 'iphone' }],
     ['voice.live_entry.orphan_unconfirmed', { outcome: 'unconfirmed', why: 'no_confirmation' }],
+    ['voice.live_entry.orphan_unconfirmed', { outcome: 'unconfirmed', why: 'attach_rejected', httpStatus: 503, attempts: 4 }],
+    ['voice.live_entry.orphan_attempt', { outcome: 'unconfirmed', attempt: 2, why: 'attach_timeout' }],
+    ['voice.live_entry.sideband', { outcome: 'dropped', epoch: 1, closeCode: 1006 }],
+    ['voice.live_entry.epoch_ended', { reason: 'hangup', epoch: 1, closeSent: true }],
+    ['voice.live_entry.session_closed', { reason: 'remote_hangup', epoch: 1, seconds: 41.5 }],
     ['voice.live_entry.error', { where: 'sideband', failure: 'TypeError' }],
     ['voice.live_entry.typed_saved', { outcome: 'created', why: 'pinned' }],
     ['voice.live_entry.typed_saved', { outcome: 'replayed' }],
@@ -927,6 +932,21 @@ describe('structured log export', () => {
     }, event);
     expect(JSON.parse(records[1]!)).toEqual({ level: 40, time: expect.any(Number), service: 'jarvis-backend', msg: event });
     expect(records.join('') + JSON.stringify(sink.trackTrace.mock.calls)).not.toContain('private');
+  });
+
+  it('drops a Live close diagnostic that is out of range or not a number, and any word outside the fixed vocabulary', () => {
+    const records: string[] = [];
+    const output = new Writable({ write(chunk: Buffer, _encoding, done) { records.push(chunk.toString()); done(); } });
+    const logger = createLogger({ logLevel: 'info' }, { ...sdk, trackTrace: vi.fn() }, output);
+    logger.warn({
+      attempt: 0, attempts: 11, httpStatus: 99, closeCode: 5000, seconds: -1, closeSent: 'yes', reason: 'Session fs_abc123', why: 'attach rejected',
+    }, 'voice.live_entry.orphan_attempt');
+    logger.warn({ attempt: 10, attempts: 10, httpStatus: 599, closeCode: 4999, seconds: 12.34, closeSent: false }, 'voice.live_entry.session_closed');
+    expect(JSON.parse(records[0]!)).toEqual({ level: 40, time: expect.any(Number), service: 'jarvis-backend', msg: 'voice.live_entry.orphan_attempt' });
+    expect(JSON.parse(records[1]!)).toEqual({
+      level: 40, time: expect.any(Number), service: 'jarvis-backend', msg: 'voice.live_entry.session_closed',
+      attempt: 10, attempts: 10, httpStatus: 599, closeCode: 4999, seconds: 12.3, closeSent: false,
+    });
   });
 
   it('keeps the error class, trigger, alert classes and activation of a log read back, and still drops other identifiers and text', () => {
