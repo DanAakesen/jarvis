@@ -133,7 +133,8 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
     const { reader } = deps;
     if (!reader.readPullRequest || !reader.issuePullRequests) return { pull: null, readAt: now, failed: true };
     const delivered = (pull: Awaited<ReturnType<NonNullable<typeof reader.readPullRequest>>>): IssueEvidence => ({
-      pull: { number: pull.number, url: pull.url, mergeSha: pull.mergeSha }, readAt: now, failed: false,
+      pull: { number: pull.number, url: pull.url, mergeSha: pull.mergeSha, ...(pull.mergedAt ? { mergedAt: pull.mergedAt } : {}) },
+      readAt: now, failed: false,
     });
     const hint = task?.pullRequest?.number;
     if (hint) {

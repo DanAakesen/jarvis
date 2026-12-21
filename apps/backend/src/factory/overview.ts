@@ -25,7 +25,11 @@ const areaKeywords: readonly (readonly [RegExp, string])[] = [
 
 export interface IssueEvidence {
   /** The merged pull request that delivered the issue, or null when none was found. */
-  readonly pull: { readonly number: number; readonly url: string; readonly mergeSha: string | null } | null;
+  readonly pull: {
+    readonly number: number; readonly url: string; readonly mergeSha: string | null;
+    /** GitHub's merge time; the issue's closing time stands in when it is missing. */
+    readonly mergedAt?: string;
+  } | null;
   readonly readAt: number;
   /** The read failed or was skipped, so delivery of a closed issue is unknown. */
   readonly failed: boolean;
@@ -171,8 +175,9 @@ function deriveClosed(
       steps: stepsAt(6, 'unknown', rollout.detail), rollout, lookup: null,
     };
   }
+  const parsedMergedAt = Date.parse(evidence.pull.mergedAt ?? '');
   const resolution = resolveRollout({
-    mergeSha, mergedAt: closedAt, now: input.now, records: input.records,
+    mergeSha, mergedAt: Number.isFinite(parsedMergedAt) ? parsedMergedAt : closedAt, now: input.now, records: input.records,
     ...(input.actions.has(mergeSha.toLowerCase()) ? { actionsRun: input.actions.get(mergeSha.toLowerCase())! } : {}),
   });
   const { needsActionsLookup, ...rollout } = resolution;

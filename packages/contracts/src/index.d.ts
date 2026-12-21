@@ -1867,7 +1867,7 @@ export interface WorkStatus {
     checks: 'pending' | 'passed' | 'failed'; mergeSha: string | null;
     checkRuns?: FactoryDeliveryCheck[]; requiredChecks?: string[]; checksRequired?: boolean; deliveryHeadline?: string; flowStep?: FactoryFlowStep;
     flowStages?: FactoryFlowStage[]; baseBranch?: string; rulesVerified?: boolean }[];
-  deployments: { sha: string; status: 'verified' | 'failed' | 'pending' | 'unknown';
+  deployments: { sha: string; status: 'verified' | 'failed' | 'pending' | 'unknown' | 'not_required';
     source: 'release' | 'actions'; url: string | null }[];
   warnings: string[];
   partial: boolean;

@@ -2,7 +2,8 @@ import { describePullRequest, pullRequestFlowStages, pullRequestFlowStep } from 
 import type { FastifyInstance } from 'fastify';
 import type { WorkStatus, WorkStatusInput } from '@jarvis/contracts';
 import type { GitHubIssue } from '../github/issues.js';
-import { createGitHubActionsRunClient } from '../github/actions-runs.js';
+import { createGitHubActionsRunClient, type GitHubActionsDeploymentRun } from '../github/actions-runs.js';
+import { resolveRollout } from './rollout.js';
 import type { TaskRecord } from './task-store.js';
 import type { WorkPullRequest } from './board.js';
 import type { Project } from './projects.js';
@@ -223,24 +224,28 @@ async function readWorkStatus(app: FastifyInstance, input: WorkStatusInput,
   const deliveryMerged = merged.filter((pull) => pull.linkedIssues.includes(issueNumber ?? 0) ||
     matched.some((task) => task.issueNumber === issueNumber && (task.pullRequest?.number === pull.number ||
       records?.pullRequests.some((record) => record.number === pull.number && record.taskId === task.id))));
+  const now = Date.now();
   for (const sha of [...new Set(merged.flatMap((pull) => pull.mergeSha ? [pull.mergeSha] : []))]) {
-    const release = records?.releases.filter((item) => item.sha.toLowerCase() === sha.toLowerCase())
-      .sort((left, right) => Date.parse(right.createdAt) - Date.parse(left.createdAt))[0];
-    const deployments = release ? records?.deployments.filter((item) => item.releaseId === release.id &&
-      item.environment.toLowerCase() === 'production').sort((left, right) => Date.parse(right.at) - Date.parse(left.at)) : [];
-    const deployed = deployments?.[0];
-    if (release?.status === 'failed' || (release && deployed)) {
-      result.deployments.push({ sha, status: release.status === 'released' && deployed?.status === 'success'
-        ? 'verified' : deployed?.status === 'failure' || release.status === 'failed' ? 'failed' : 'pending',
-      source: 'release', url: null });
-    } else {
-      const run = await read(() => createGitHubActionsRunClient(app.githubAppTokenIssuer!)
-        .latestDeployment(project.repo, project.default_branch, signal, sha), 'Exact-commit deployment lookup unavailable.');
-      result.deployments.push({ sha, status: run?.headSha.toLowerCase() === sha.toLowerCase() &&
-        run.status === 'completed' && run.conclusion === 'success' ? 'verified' :
-        run?.status === 'completed' && run.conclusion !== 'success' ? 'failed' : run ? 'pending' : 'unknown',
-      source: 'actions', url: run?.url ?? null });
+    // One authority for "is this merge live": the same resolver the Factory overview shows (later live release, 30-minute grace, no Deploy run).
+    const pull = merged.find((item) => item.mergeSha === sha)!;
+    const mergedAt = Date.parse(pull.mergedAt ?? '');
+    const resolve = (actionsRun?: GitHubActionsDeploymentRun | null) => resolveRollout({
+      mergeSha: sha, mergedAt, now,
+      records: records ?? { releases: [], pullRequests: [], workflowRuns: [], deployments: [] },
+      ...(actionsRun !== undefined ? { actionsRun } : {}),
+    });
+    // Without GitHub's merge time only a release of this commit can anchor the 30-minute grace; otherwise it stays unconfirmed.
+    const hasRelease = Boolean(records?.releases.some((release) => release.sha.toLowerCase() === sha.toLowerCase()));
+    let rollout = Number.isFinite(mergedAt) || hasRelease ? resolve() : null;
+    let run: GitHubActionsDeploymentRun | null = null;
+    if (rollout?.needsActionsLookup) {
+      const lookup = await read(async () => ({ run: await createGitHubActionsRunClient(app.githubAppTokenIssuer!)
+        .latestDeployment(project.repo, project.default_branch, signal, sha) }), 'Exact-commit deployment lookup unavailable.');
+      if (lookup) { run = lookup.run; rollout = resolve(run); }
     }
+    result.deployments.push({ sha, status: rollout?.status ?? 'unknown',
+      source: run || !rollout || rollout.basis === 'none' || rollout.basis === 'no_deploy_run' ? 'actions' : 'release',
+      url: run?.url ?? null });
   }
   if (issue?.state === 'closed') warnings.push('Issue is closed; do not restart without Dan confirmation.');
   if (merged.length) warnings.push('A linked pull request is merged; do not restart without Dan confirmation.');
@@ -253,7 +258,7 @@ async function readWorkStatus(app: FastifyInstance, input: WorkStatusInput,
     warn('No deployment evidence found for the exact merge commit.');
   }
   const verified = deliveryMerged.length > 0 && deliveryMerged.every((pull) => pull.mergeSha &&
-    result.deployments.some((deployment) => deployment.status === 'verified' &&
+    result.deployments.some((deployment) => (deployment.status === 'verified' || deployment.status === 'not_required') &&
       pull.mergeSha!.toLowerCase() === deployment.sha.toLowerCase()));
   if (issue?.state === 'closed' && deliveryMerged.length && verified && !result.partial) result.verdict = 'delivered';
   else if (result.partial || (selectedTask && !selectedTask.issueNumber) || issue?.state === 'closed' || merged.length ||

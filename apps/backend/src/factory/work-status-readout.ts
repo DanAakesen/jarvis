@@ -28,6 +28,7 @@ const pullChecks: Words = {
 };
 const deploymentStates: Words = {
   verified: { en: 'verified', da: 'bekræftet' },
+  not_required: { en: 'not needed', da: 'ikke nødvendig' },
   failed: { en: 'failed', da: 'fejlede' },
   pending: { en: 'pending', da: 'afventer' },
   unknown: { en: 'not confirmed', da: 'ikke bekræftet' },
@@ -88,9 +89,9 @@ const wording = {
 /**
  * What Dan is told from a finished `get_work_status` read when the model wrote no answer: the verdict and the typed evidence under it (the
  * issue's number and state, how many Factory tasks are in each state, each pull request's state and checks, the merged change's
- * deployment), never a title, a label, an activity text, a warning, a link or a commit id, which are untrusted or raw. The tool's verdict is
+ * deployment: verified live, not needed, pending, failed or not confirmed), never a title, a label, an activity text, a warning, a link or a commit id, which are untrusted or raw. The tool's verdict is
  * never stronger than what was read: when `partial` is set, or `delivered` is not backed by a closed issue, a merged pull request and a
- * verified deployment, the status is told as incomplete, with no verdict, and a status that read nothing never says "none" or "not started".
+ * verified (or not needed) deployment, the status is told as incomplete, with no verdict, and a status that read nothing never says "none" or "not started".
  */
 export const workStatusReadout: NonNullable<JarvisTool['readout']> = (result, _input, language) => {
   const lang: ReadoutLanguage = language === 'da' ? 'da' : 'en';
@@ -105,7 +106,7 @@ export const workStatusReadout: NonNullable<JarvisTool['readout']> = (result, _i
   const name = readoutText(isRecord(project) ? project.name : undefined);
   const issueState = isRecord(issue) && known(issueStates, issue.state) ? issue.state : undefined;
   const deliveryBacked = issueState === 'closed' && pulls.some(pull => pull.state === 'merged')
-    && deployments.some(deployment => isRecord(deployment) && deployment.status === 'verified');
+    && deployments.some(deployment => isRecord(deployment) && (deployment.status === 'verified' || deployment.status === 'not_required'));
   const incomplete = result.partial || (result.verdict === 'delivered' && !deliveryBacked);
   if (incomplete && !issue && tasks.length === 0 && pulls.length === 0 && deployments.length === 0) return words.nothing(name);
   if (!incomplete && !issue && tasks.length === 0 && pulls.length === 0) return undefined;

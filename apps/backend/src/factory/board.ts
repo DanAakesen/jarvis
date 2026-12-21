@@ -143,6 +143,8 @@ export interface WorkPullRequest {
   checksRequired?: boolean;
   checksObserved?: boolean;
   openedAt?: string;
+  /** When GitHub merged the pull request; only a merged pull request carries it. */
+  mergedAt?: string;
   inMergeQueue?: boolean;
 }
 
@@ -749,6 +751,8 @@ export function createGitHubFactoryBoardReader(fetchImpl: typeof fetch = fetch):
         ...(parsed.headBranch ? { headBranch: parsed.headBranch } : {}),
         ...(!raw.merged && typeof raw.created_at === 'string' && Number.isFinite(Date.parse(raw.created_at))
           ? { openedAt: raw.created_at } : {}),
+        ...(raw.merged && typeof raw.merged_at === 'string' && Number.isFinite(Date.parse(raw.merged_at))
+          ? { mergedAt: new Date(raw.merged_at).toISOString() } : {}),
         ...(typeof raw.mergeable_state === 'string' ? { mergeableState: raw.mergeable_state } : {}),
         ...(baseBranch ? { baseBranch } : {}),
         ...(gqlPull && gqlHeadMatches && (reviewDecision || gqlPull.reviewDecision === null)
