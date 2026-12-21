@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import type { ConversationDraft, DraftProvenance, DraftRun, DraftRunPassage } from './conversation-store.js';
+import type { ConversationDraft, DraftProvenance, DraftRun, DraftRunPassage, DraftSpan } from './conversation-store.js';
 
 /**
  * Which revision of the owner's shared Chat draft the backend itself made by adding one verified Windows passage, so a client can
@@ -23,13 +23,18 @@ import type { ConversationDraft, DraftProvenance, DraftRun, DraftRunPassage } fr
  *
  * Nothing here holds state: the class stays the `app.draftHandoffs` policy object the routes and the tool already use.
  *
- * Passages the backend adds one after another make a run. The same write also stores the run as one list with an entry for every
- * accepted passage (the revision it made, where it starts in the text and the digest of that passage alone), so a run of any
+ * Passages the backend adds one after another make a chain. The same write also stores the chain as one list with an entry for every
+ * accepted passage (the revision it made, where it starts in the text and the digest of that passage alone), so a chain of any
  * length has evidence for every boundary. It is valid only for the revision it was written with, only when its last entry is that
  * write's own provenance, and only while the text from its first start is exactly those passages in that order, each with its
- * digest and each after a blank line. That is what lets a send of any revision inside the run, from the one before its first
+ * digest and each after a blank line. That is what lets a send of any revision inside the chain, from the one before its first
  * passage to the one before its last, leave exactly the passages after it, and lets the composites in between be refused by
  * revision alone. Nothing of the run rides on the draft responses: a client still reads only the latest marker.
+ *
+ * A revision the backend did not write between two entries (Dan's own edit) is a jump in the stored run, and a new passage after it
+ * starts a new chain. The entries before the jump stay in the run, but only as the revisions they made (never read as text, since
+ * Dan changed it), so a composite of an earlier chain is still refused by identity after a later one has begun. A stored run keeps
+ * a bounded number of entries of its earlier chains.
  */
 declare module 'fastify' {
   interface FastifyInstance {
@@ -53,9 +58,11 @@ export const serializeDraftRun = (run: DraftRun): string =>
   JSON.stringify(run.map(({ revision, start, digest }) => ({ revision, start, digest })));
 
 /**
- * The run the store kept, read strictly: an array of entries whose revisions follow one another and whose starts are at least a
- * blank line apart. Anything else (bad JSON, another shape, a gap, a repeat) is no run at all, never a partly believed one. It
- * looks at no text, so `verifiedRun` still has to check it against the draft.
+ * The run the store kept, read strictly: an array of entries whose revisions only grow, and whose starts are at least a blank line
+ * apart wherever the revisions follow one another. A jump in the revisions is a revision the backend did not write (Dan's own edit),
+ * so the entries on either side of it are separate chains and nothing links their starts. Anything else (bad JSON, another shape,
+ * a repeat or a revision that goes back) is no run at all, never a partly believed one. It looks at no text, so `verifiedRun`
+ * still has to check it against the draft.
  */
 export function parseDraftRun(stored: string | null): DraftRun | undefined {
   if (stored === null) return undefined;
@@ -70,10 +77,34 @@ export function parseDraftRun(stored: string | null): DraftRun | undefined {
     if (typeof start !== 'number' || !Number.isInteger(start) || start < 0) return undefined;
     if (typeof digest !== 'string' || !/^[0-9a-f]{64}$/u.test(digest)) return undefined;
     const previous = run[run.length - 1];
-    if (previous && (revision !== previous.revision + 1 || start < previous.start + 2)) return undefined;
+    if (previous && (revision <= previous.revision || (revision === previous.revision + 1 && start < previous.start + 2))) return undefined;
     run.push({ revision, start, digest });
   }
   return run;
+}
+
+/** The newest chain of a stored run (its entries after the last jump in the revisions) and the entries before it. */
+export function splitRun(run: DraftRun): { readonly earlier: DraftRun; readonly chain: DraftRun } {
+  let from = run.length - 1;
+  while (from > 0 && run[from - 1]!.revision + 1 === run[from]!.revision) from -= 1;
+  return { earlier: run.slice(0, Math.max(from, 0)), chain: run.slice(Math.max(from, 0)) };
+}
+
+/**
+ * Every chain of a stored run as the revisions it covers, oldest first. `base` is the revision the first passage was added to,
+ * so a send of any revision from `base` up to the one before `last` names a text that every later revision of the chain contains.
+ * A passage that is the whole draft was added to no text at all, and its `base` is its own revision: nothing is superseded by it.
+ */
+export function spansOf(run: DraftRun): readonly DraftSpan[] {
+  const spans: DraftSpan[] = [];
+  let from = 0;
+  for (let index = 1; index <= run.length; index += 1) {
+    if (index < run.length && run[index]!.revision === run[index - 1]!.revision + 1) continue;
+    const first = run[from]!;
+    spans.push({ base: first.start === 0 ? first.revision : first.revision - 1, last: run[index - 1]!.revision });
+    from = index;
+  }
+  return spans;
 }
 
 /** The passage of a draft the store vouches for, cut at the boundary it recorded. */
@@ -103,16 +134,21 @@ export class DraftHandoffs {
   }
 
   /**
-   * The unbroken run of passages that ends at this revision, when the store vouches for it, one entry per accepted passage. The run
-   * the store recorded counts only when its last entry is this revision's own provenance, its revisions follow one another, and the
-   * text from its first start is exactly its passages in order: each starts after a blank line and hashes to its digest. Otherwise
-   * (and for a draft an older backend wrote, which recorded only the latest passage) the run is the latest passage alone.
+   * The unbroken run of passages that ends at this revision, when the store vouches for it, one entry per accepted passage. The
+   * stored run counts only through its newest chain (the entries after the last jump in the revisions, which is where Dan edited): it
+   * counts only when its last entry is this revision's own provenance, and only while the text from its first start is exactly its
+   * passages in order, each starting after a blank line and hashing to its digest. Entries of earlier chains describe text Dan has
+   * since edited, so they are never read as text. Otherwise (and for a draft an older backend wrote, which recorded only the latest
+   * passage) the run is the latest passage alone.
    */
   verifiedRun(draft: ConversationDraft): DraftRun | undefined {
     const latest = this.passageOf(draft);
     const held = draft.handoff;
     if (!latest || !held) return undefined;
-    if (held.run && this.runHolds(draft, held, held.run)) return held.run;
+    if (held.run) {
+      const { chain } = splitRun(held.run);
+      if (this.runHolds(draft, held, chain)) return chain;
+    }
     return [{ revision: draft.revision, start: latest.start, digest: held.digest }];
   }
 
