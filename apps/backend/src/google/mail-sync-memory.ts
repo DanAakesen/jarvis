@@ -155,7 +155,9 @@ export function memoryMailSyncStore(): MailSyncStore {
     },
     async putFile(id, messageId, attachmentId, data, budget) {
       const a = need(id);
-      a.files.set(messageId + '\n' + attachmentId, Buffer.from(data));
+      const key = messageId + '\n' + attachmentId;
+      a.files.delete(key);
+      a.files.set(key, Buffer.from(data));
       let total = [...a.files.values()].reduce((sum, d) => sum + d.length, 0);
       for (const [key, d] of a.files) {
         if (total <= budget || a.files.size <= 1) break;

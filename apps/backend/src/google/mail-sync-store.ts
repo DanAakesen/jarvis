@@ -318,8 +318,9 @@ export function sqlMailSyncStore(pool: sql.ConnectionPool): MailSyncStore {
 
     async file(account, messageId, attachmentId): Promise<StoredFile | undefined> {
       const result = await req(account).input('message', id, messageId).input('attachment', id, attachmentId).query<{ data: Buffer }>(
-        `UPDATE dbo.mail_files SET accessed_at=SYSUTCDATETIME() OUTPUT inserted.data
-         WHERE account_id=@account AND message_id=@message AND attachment_id=@attachment`);
+        `UPDATE dbo.mail_files SET accessed_seq=NEXT VALUE FOR dbo.mail_file_access
+         WHERE account_id=@account AND message_id=@message AND attachment_id=@attachment;
+         SELECT data FROM dbo.mail_files WHERE account_id=@account AND message_id=@message AND attachment_id=@attachment`);
       const row = result.recordset[0];
       return row ? { data: row.data } : undefined;
     },
@@ -327,10 +328,10 @@ export function sqlMailSyncStore(pool: sql.ConnectionPool): MailSyncStore {
       await transact(async t => {
         const request = () => req(account, t).input('message', id, messageId).input('attachment', id, attachmentId);
         await request().input('data', sql.VarBinary(sql.MAX), data).input('size', sql.BigInt, data.length).query(
-          `UPDATE dbo.mail_files SET size=@size,data=@data,accessed_at=SYSUTCDATETIME() WHERE account_id=@account AND message_id=@message AND attachment_id=@attachment;
+          `UPDATE dbo.mail_files SET size=@size,data=@data,accessed_seq=NEXT VALUE FOR dbo.mail_file_access WHERE account_id=@account AND message_id=@message AND attachment_id=@attachment;
            IF @@ROWCOUNT=0 INSERT dbo.mail_files(account_id,message_id,attachment_id,size,data) VALUES(@account,@message,@attachment,@size,@data)`);
         await request().input('budget', sql.BigInt, budget).query(
-          `;WITH ranked AS (SELECT message_id,attachment_id,SUM(size) OVER (ORDER BY accessed_at DESC,message_id,attachment_id ROWS UNBOUNDED PRECEDING) running
+          `;WITH ranked AS (SELECT message_id,attachment_id,SUM(size) OVER (ORDER BY accessed_seq DESC ROWS UNBOUNDED PRECEDING) running
              FROM dbo.mail_files WHERE account_id=@account)
            DELETE f FROM dbo.mail_files f JOIN ranked r ON r.message_id=f.message_id AND r.attachment_id=f.attachment_id
            WHERE f.account_id=@account AND r.running>@budget AND NOT (f.message_id=@message AND f.attachment_id=@attachment)`);

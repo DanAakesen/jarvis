@@ -166,6 +166,33 @@ export function describeMailSyncStoreContract(name: string, open: () => Promise<
       expect(await store.labels(a)).toEqual([]);
     });
 
+    it('evicts attachment files least recently used first with no clock ties, always keeping the newest and each account\'s own', async () => {
+      const { store, a, account } = await ready();
+      const b = account();
+      await store.init(b, freshState());
+      await store.putFile(b, 'm', 'one', Buffer.alloc(600), 1000);
+      // Consecutive writes land in the same millisecond; the newest must still win, however the ids sort.
+      for (let round = 0; round < 25; round++) {
+        await store.putFile(a, 'm', 'one', Buffer.alloc(600), 1000);
+        await store.putFile(a, 'm', 'two', Buffer.alloc(600), 1000);
+        expect(await store.file(a, 'm', 'one')).toBeUndefined();
+        expect((await store.file(a, 'm', 'two'))!.data).toHaveLength(600);
+        await store.putFile(a, 'm', 'two', Buffer.alloc(600), 1000);
+        await store.putFile(a, 'm', 'one', Buffer.alloc(600), 1000);
+        expect(await store.file(a, 'm', 'two')).toBeUndefined();
+        expect((await store.file(a, 'm', 'one'))!.data).toHaveLength(600);
+      }
+      expect((await store.file(b, 'm', 'one'))!.data).toHaveLength(600);
+      // A read counts as use, so the file just read survives and the untouched one goes.
+      await store.putFile(a, 'm', 'a', Buffer.alloc(400), 1000);
+      await store.putFile(a, 'm', 'b', Buffer.alloc(400), 1000);
+      await store.file(a, 'm', 'a');
+      await store.putFile(a, 'm', 'c', Buffer.alloc(400), 1000);
+      expect(await store.file(a, 'm', 'b')).toBeUndefined();
+      expect((await store.file(a, 'm', 'a'))!.data).toHaveLength(400);
+      expect((await store.file(a, 'm', 'c'))!.data).toHaveLength(400);
+    });
+
     it('lists drafts from the draft mapping and forgets them with their thread', async () => {
       const { store, a } = await ready();
       const t = mirrorThread('t1', 1000, { labels: ['DRAFT'] });

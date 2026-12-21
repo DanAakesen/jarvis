@@ -1,5 +1,6 @@
 -- The mirror is a cache of Gmail, so rolling back drops it and the next start rebuilds it from Gmail.
 DROP TABLE dbo.mail_files;
+DROP SEQUENCE dbo.mail_file_access;
 DROP TABLE dbo.mail_changes;
 DROP TABLE dbo.mail_search;
 DROP TABLE dbo.mail_labels;

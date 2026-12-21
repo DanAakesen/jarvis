@@ -91,13 +91,15 @@ CREATE TABLE dbo.mail_changes (
   PRIMARY KEY(account_id,seq)
 );
 CREATE INDEX IX_mail_changes_thread ON dbo.mail_changes(account_id,thread_id,seq);
+-- A strictly increasing access order: a clock column ties within one millisecond, which made eviction pick the wrong file.
+CREATE SEQUENCE dbo.mail_file_access AS bigint START WITH 1 INCREMENT BY 1 CACHE 50;
 CREATE TABLE dbo.mail_files (
   account_id char(64) COLLATE Latin1_General_100_BIN2 NOT NULL,
   message_id varchar(128) COLLATE Latin1_General_100_BIN2 NOT NULL,
   attachment_id varchar(128) COLLATE Latin1_General_100_BIN2 NOT NULL,
   size bigint NOT NULL,
   data varbinary(max) NOT NULL,
-  accessed_at datetime2(3) NOT NULL DEFAULT SYSUTCDATETIME(),
+  accessed_seq bigint NOT NULL DEFAULT (NEXT VALUE FOR dbo.mail_file_access),
   PRIMARY KEY(account_id,message_id,attachment_id)
 );
-CREATE INDEX IX_mail_files_lru ON dbo.mail_files(account_id,accessed_at);
+CREATE INDEX IX_mail_files_lru ON dbo.mail_files(account_id,accessed_seq);
