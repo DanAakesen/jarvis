@@ -469,7 +469,8 @@ extension JarvisUsageReport {
             totalEntries: totalEntries, truncated: truncated, dailyToolUsage: dailyToolUsage,
             healthToolUsage: healthToolUsage, toolCalls: toolCalls, healthCostTotals: healthCostTotals,
             monthlyCostTotals: monthlyCostTotals,
-            pricing: JarvisUsagePricing(basis: JarvisUsagePricing.estimateBasis, historicalEstimates: JarvisUsagePricing.verifiedHistory)
+            pricing: JarvisUsagePricing(basis: JarvisUsagePricing.estimateBasis, historicalEstimates: JarvisUsagePricing.verifiedHistory),
+            liveUsage: liveUsage
         )
     }
 }

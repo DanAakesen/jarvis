@@ -246,6 +246,9 @@ public struct JarvisUsageReport: Codable, Equatable, Sendable {
     public let healthCostTotals: [JarvisUsageCostTotal]?
     public let monthlyCostTotals: [JarvisUsageCostTotal]?
     public let pricing: JarvisUsagePricing?
+    /// GPT-Live voice usage, kept apart from `entries`. Nil on a server that does not send it; `unreadable` when it
+    /// was sent but cannot be read, which never fails the rest of the report.
+    public let liveUsage: JarvisLiveUsageSection?
 
     public init(
         period: String,
@@ -260,7 +263,8 @@ public struct JarvisUsageReport: Codable, Equatable, Sendable {
         toolCalls: [JarvisUsageToolCount]? = nil,
         healthCostTotals: [JarvisUsageCostTotal]? = nil,
         monthlyCostTotals: [JarvisUsageCostTotal]? = nil,
-        pricing: JarvisUsagePricing? = nil
+        pricing: JarvisUsagePricing? = nil,
+        liveUsage: JarvisLiveUsageSection? = nil
     ) {
         self.period = period
         self.from = from
@@ -275,6 +279,7 @@ public struct JarvisUsageReport: Codable, Equatable, Sendable {
         self.healthCostTotals = healthCostTotals
         self.monthlyCostTotals = monthlyCostTotals
         self.pricing = pricing
+        self.liveUsage = liveUsage
     }
 
     static let agents: Set<String> = ["codex", "copilot", "jarvis"]
@@ -306,6 +311,7 @@ public struct JarvisUsageReport: Codable, Equatable, Sendable {
             && (codexToolCallsToday.map(Self.validCounts) ?? true)
             && (healthCostTotals ?? []).allSatisfy { Self.validCost($0, monthly: false) }
             && (monthlyCostTotals ?? []).allSatisfy { Self.validCost($0, monthly: true) }
+            && (liveUsage?.isValid ?? true)
     }
 
     private static func validCost(_ total: JarvisUsageCostTotal, monthly: Bool) -> Bool {
@@ -494,6 +500,8 @@ public struct JarvisUsageSummary: Equatable, Sendable {
     public let codexResearchCalls: Int?
     public let toolCallsAreDaily: Bool
     public let toolCallsAvailable: Bool
+    /// GPT-Live voice usage from the report, apart from the entries and every total above; nil from an older server.
+    public let liveUsage: JarvisLiveUsageSection?
     /// The UTC day (`yyyy-MM-dd`) of each entry, worked out once here. The page asks for the entries of every
     /// bucket on each redraw, and parsing a thousand dates for each of thirty buckets froze the phone (#2435).
     private let entryDays: [String?]
@@ -515,6 +523,7 @@ public struct JarvisUsageSummary: Equatable, Sendable {
         hasEstimates = costTotals?.contains { $0.estimatedEntries > 0 } == true
             || report.entries.contains { $0.costDkk != nil && ($0.estimated || $0.costStatus == "estimated") }
         pricing = report.pricing
+        liveUsage = report.liveUsage
         let pricedTotals = usesCost && costTotals?.isEmpty == false ? costTotals : nil
         totalValue = pricedTotals?.reduce(0) { $0 + $1.dkk }
             ?? report.entries.reduce(0) { $0 + Self.measure($1, usesCost: usesCost) }
@@ -551,6 +560,13 @@ public struct JarvisUsageSummary: Equatable, Sendable {
     /// Nothing observed to show. Costs that are withheld never count as activity: with no records, the page says the
     /// details are missing instead of a total it cannot vouch for.
     public var isEmpty: Bool { entries.isEmpty && totalValue == 0 }
+
+    /// The report counted Live voice calls. They are not in `entries`, so a report with only these is empty for the
+    /// ledger but not for the page, which must not say "No usage" above a Live panel.
+    public var hasLiveCalls: Bool {
+        if case .reported(let live) = liveUsage { return live.calls > 0 }
+        return false
+    }
 
     /// Whether the spend shown is a list-price estimate: the server says so, or a record or day total is marked
     /// estimated (an older server). Token-only reports show no cost, so they are never called estimated.

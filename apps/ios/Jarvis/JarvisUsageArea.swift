@@ -347,7 +347,14 @@ struct JarvisUsageArea: View {
                         .fixedSize(horizontal: false, vertical: true)
                         .accessibilityIdentifier("usage.tasks.estimate")
                 }
-                overviewBody(summary).jarvisTypeBoundary()
+                if let liveUsage = summary.liveUsage {
+                    JarvisLiveUsagePanel(section: liveUsage, format: providerFormat)
+                        .jarvisStale(isStale)
+                        .jarvisTypeBoundary()
+                }
+                if !(summary.isEmpty && summary.hasLiveCalls) {
+                    overviewBody(summary).jarvisTypeBoundary()
+                }
                 JarvisUsageSurfaceSpendPanel(
                     language: language, viewedPeriod: period, usageCostsVouched: summary.pricing?.vouchesForHistory == true
                 ).jarvisTypeBoundary()

@@ -166,6 +166,7 @@ enum JarvisViewTypeCatalog {
         ("JarvisLiftEditorSheet", { JarvisLiftEditorSheet.Body.self }),
         ("JarvisLiftedPage", { JarvisLiftedPage.Body.self }),
         ("JarvisLiveIcon", { JarvisLiveIcon.Body.self }),
+        ("JarvisLiveUsagePanel", { JarvisLiveUsagePanel.Body.self }),
         ("JarvisLoadingPlaceholder", { JarvisLoadingPlaceholder.Body.self }),
         ("JarvisLoadingView", { JarvisLoadingView.Body.self }),
         ("JarvisLockScreenTasksPreview", { JarvisLockScreenTasksPreview.Body.self }),

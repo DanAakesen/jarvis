@@ -1,0 +1,187 @@
+import Foundation
+import XCTest
+@testable import JarvisCore
+
+/// The Live 1.2 usage in `GET /usage`, read offline from the shared contract's fixture cases (embedded here: no
+/// server, no mailbox and no paid call). It checks that provider seconds, measured time, cost and closure stay four
+/// separate statements, that an unknown figure is never zero, and that a bad Live section never fails the report.
+final class JarvisLiveUsageTests: XCTestCase {
+    private let endedUnconfirmed = #"""
+    {"model":"gpt-live-1.2","calls":2,"providerSeconds":262,"unreportedCalls":0,"elapsedSeconds":291.4,
+    "cost":{"status":"unverified","usd":null,"dkk":null},"unconfirmedCalls":2,"mayStillBeCharging":true,
+    "recent":[
+    {"jarvisSessionId":"9b2e4d70-1c3a-4f86-8e5b-0a7d6c9f2b13","epoch":1,"startedAt":"2026-07-14T09:06:40.000Z","endedAt":"2026-07-14T09:07:41.000Z","elapsedSeconds":61,"providerSeconds":46,"providerSecondsFinal":false,"closure":"unconfirmed"},
+    {"jarvisSessionId":"3f6a9c1e-7b2d-4e58-9f0a-5d1c2b8e4a71","epoch":1,"startedAt":"2026-07-14T09:00:00.000Z","endedAt":"2026-07-14T09:03:50.400Z","elapsedSeconds":230.4,"providerSeconds":216,"providerSecondsFinal":false,"closure":"unconfirmed"}]}
+    """#
+
+    private let partlyReported = #"""
+    {"model":"gpt-live-1.2","calls":2,"providerSeconds":216,"unreportedCalls":1,"elapsedSeconds":291.4,
+    "cost":{"status":"unverified","usd":null,"dkk":null},"unconfirmedCalls":1,"mayStillBeCharging":true,
+    "recent":[
+    {"jarvisSessionId":"9b2e4d70-1c3a-4f86-8e5b-0a7d6c9f2b13","epoch":1,"startedAt":"2026-07-14T09:06:40.000Z","endedAt":"2026-07-14T09:07:41.000Z","elapsedSeconds":61,"providerSeconds":null,"providerSecondsFinal":false,"closure":"unconfirmed"},
+    {"jarvisSessionId":"3f6a9c1e-7b2d-4e58-9f0a-5d1c2b8e4a71","epoch":1,"startedAt":"2026-07-14T09:00:00.000Z","endedAt":"2026-07-14T09:03:50.400Z","elapsedSeconds":230.4,"providerSeconds":216,"providerSecondsFinal":true,"closure":"confirmed"}]}
+    """#
+
+    private let neverReported = #"""
+    {"model":"gpt-live-1.2","calls":1,"providerSeconds":null,"unreportedCalls":1,"elapsedSeconds":null,
+    "cost":{"status":"unverified","usd":null,"dkk":null},"unconfirmedCalls":1,"mayStillBeCharging":true,
+    "recent":[
+    {"jarvisSessionId":"c4d8e1f2-6a90-4b3c-8d7e-2f5a9b0c1e34","epoch":1,"startedAt":"2026-07-14T09:10:00.000Z","endedAt":null,"elapsedSeconds":null,"providerSeconds":null,"providerSecondsFinal":false,"closure":"unconfirmed"}]}
+    """#
+
+    private let orphanUnconfirmed = #"""
+    {"model":"gpt-live-1.2","calls":1,"providerSeconds":null,"unreportedCalls":1,"elapsedSeconds":null,
+    "cost":{"status":"unverified","usd":null,"dkk":null},"unconfirmedCalls":1,"mayStillBeCharging":true,
+    "recent":[
+    {"jarvisSessionId":"e7a1b3c5-2d4f-4a68-9b0c-1d3e5f7a9c2b","epoch":null,"startedAt":"2026-07-14T09:15:00.000Z","endedAt":null,"elapsedSeconds":null,"providerSeconds":null,"providerSecondsFinal":false,"closure":"unconfirmed"}]}
+    """#
+
+    /// The same calls after the provider's own closure receipts.
+    private var providerConfirmed: String {
+        endedUnconfirmed
+            .replacingOccurrences(
+                of: #""unconfirmedCalls":2,"mayStillBeCharging":true"#,
+                with: #""unconfirmedCalls":0,"mayStillBeCharging":false"#
+            )
+            .replacingOccurrences(
+                of: #""providerSecondsFinal":false,"closure":"unconfirmed""#,
+                with: #""providerSecondsFinal":true,"closure":"confirmed""#
+            )
+    }
+
+    private struct NotReported: Error {}
+
+    private func report(live: String?) throws -> JarvisUsageReport {
+        var json = #"{"period":"30d","from":"2026-06-14T12:00:00.000Z","to":"2026-07-14T12:00:00.000Z","#
+            + #""entries":[],"totalEntries":"0","truncated":false,"toolCalls":[],"healthCostTotals":[],"#
+            + #""monthlyCostTotals":[],"codexToolCallsToday":null"#
+        if let live { json += #","liveUsage":\#(live)"# }
+        return try JSONDecoder().decode(JarvisUsageReport.self, from: Data((json + "}").utf8))
+    }
+
+    private func model(_ live: String) throws -> JarvisLiveUsageModel {
+        guard case .reported(let value)? = try report(live: live).liveUsage else {
+            XCTFail("the Live section was not read")
+            throw NotReported()
+        }
+        return JarvisLiveUsageModel(value)
+    }
+
+    func testAReportWithoutLiveUsageDecodesAndValidatesAsBefore() throws {
+        let older = try report(live: nil)
+        XCTAssertTrue(older.isValid)
+        XCTAssertNil(older.liveUsage)
+        let summary = JarvisUsageSummary(report: older, period: .thirtyDays)
+        XCTAssertNil(summary.liveUsage)
+        XCTAssertFalse(summary.hasLiveCalls)
+    }
+
+    func testEndedCallsAreProviderSecondsWithAWarningUntilTheProviderConfirmsAndNeverAnAmount() throws {
+        let ended = try model(endedUnconfirmed)
+        XCTAssertEqual(ended.duration, .complete(seconds: 262))
+        XCTAssertEqual(ended.durationValue, "4 min 22 s")
+        XCTAssertEqual(ended.elapsedValue, "4 min 51 s")
+        XCTAssertEqual(ended.cost, .unverified)
+        XCTAssertTrue(ended.mayStillBeCharging)
+        XCTAssertEqual(ended.closureValue, "2 of 2 not confirmed")
+        XCTAssertEqual(ended.rows.map(\.state), [.endedNotConfirmed, .endedNotConfirmed])
+        XCTAssertEqual(ended.rows.map(\.figure), ["46 s so far", "3 min 36 s so far"])
+
+        let confirmed = try model(providerConfirmed)
+        XCTAssertFalse(confirmed.mayStillBeCharging)
+        XCTAssertEqual(confirmed.closureValue, "Confirmed for every call")
+        XCTAssertEqual(confirmed.rows.map(\.state), [.closed, .closed])
+        XCTAssertEqual(confirmed.rows.map(\.figure), ["46 s · final", "3 min 36 s · final"])
+        // The provider's seconds are called reported, never billed, and the cost stays unverified either way.
+        XCTAssertEqual(confirmed.cost, .unverified)
+        for words in [JarvisLiveUsageModel.durationLabel, JarvisLiveUsageModel.unverifiedCostNote] {
+            XCTAssertFalse(words.localizedCaseInsensitiveContains("billed"))
+        }
+    }
+
+    func testAnUnknownFigureIsNeverZeroAndAPartialTotalIsALowerBound() throws {
+        let partly = try model(partlyReported)
+        XCTAssertEqual(partly.duration, .atLeast(seconds: 216, reportedCalls: 1, calls: 2))
+        XCTAssertEqual(partly.durationValue, "At least 3 min 36 s")
+        XCTAssertEqual(partly.durationNote, "1 of 2 calls reported a figure. The rest are unknown, not zero.")
+        XCTAssertEqual(partly.rows.map(\.figure), ["No figure", "3 min 36 s · final"])
+        XCTAssertEqual(partly.rows.map(\.state), [.endedNotConfirmed, .closed])
+
+        let never = try model(neverReported)
+        XCTAssertEqual(never.duration, .noFigure)
+        XCTAssertEqual(never.durationValue, "No figure")
+        XCTAssertEqual(never.elapsedValue, "No figure")
+        XCTAssertEqual(never.rows.map(\.state), [.noEndSeen])
+
+        // A figure the provider really reported as zero is a number, not the absence of one.
+        let zero = try model(
+            neverReported
+                .replacingOccurrences(of: #""providerSeconds":null,"unreportedCalls":1"#, with: #""providerSeconds":0,"unreportedCalls":0"#)
+        )
+        XCTAssertEqual(zero.duration, .complete(seconds: 0))
+        XCTAssertEqual(zero.durationValue, "0 s")
+    }
+
+    func testAnOrphanHasNoEpochAndStillMayBeCharging() throws {
+        let orphan = try model(orphanUnconfirmed)
+        XCTAssertEqual(orphan.rows.map(\.state), [.orphan])
+        XCTAssertTrue(orphan.mayStillBeCharging)
+        XCTAssertEqual(orphan.duration, .noFigure)
+    }
+
+    func testAnAmountIsShownOnlyForAnEstimatedOrMeasuredCostThatArrivedAndNeverFromNull() throws {
+        func cost(_ wire: String) throws -> JarvisLiveUsageModel.Cost {
+            try model(
+                endedUnconfirmed.replacingOccurrences(
+                    of: #""cost":{"status":"unverified","usd":null,"dkk":null}"#, with: #""cost":\#(wire)"#
+                )
+            ).cost
+        }
+        XCTAssertEqual(try cost(#"{"status":"unverified","usd":null,"dkk":null}"#), .unverified)
+        XCTAssertEqual(try cost(#"{"status":"unverified","usd":3,"dkk":21}"#), .unverified)
+        XCTAssertEqual(try cost(#"{"status":"estimated","usd":null,"dkk":null}"#), .unverified)
+        XCTAssertEqual(
+            try cost(#"{"status":"estimated","usd":2,"dkk":14.5}"#),
+            .amount(value: 14.5, currencyCode: "DKK", isEstimate: true)
+        )
+        XCTAssertEqual(
+            try cost(#"{"status":"measured","usd":3,"dkk":null}"#),
+            .amount(value: 3, currencyCode: "USD", isEstimate: false)
+        )
+    }
+
+    func testALiveSectionThatCannotBeReadIsUnreadableAndNeverFailsTheRestOfTheReport() throws {
+        let broken: [(String, String)] = [
+            ("an unknown closure word", endedUnconfirmed.replacingOccurrences(of: #""closure":"unconfirmed""#, with: #""closure":"closed""#)),
+            ("an unknown cost status", endedUnconfirmed.replacingOccurrences(of: #""status":"unverified""#, with: #""status":"charged""#)),
+            ("negative seconds", endedUnconfirmed.replacingOccurrences(of: #""providerSeconds":262"#, with: #""providerSeconds":-1"#)),
+            ("more unreported calls than calls", endedUnconfirmed.replacingOccurrences(of: #""unreportedCalls":0"#, with: #""unreportedCalls":3"#)),
+            ("a date that is not one", endedUnconfirmed.replacingOccurrences(of: #""startedAt":"2026-07-14T09:00:00.000Z""#, with: #""startedAt":"yesterday""#)),
+            ("a missing total", endedUnconfirmed.replacingOccurrences(of: #""calls":2,"#, with: "")),
+            ("no object at all", #""yes""#),
+        ]
+        for (what, live) in broken {
+            XCTAssertNotEqual(live, endedUnconfirmed, what)
+            let read = try report(live: live)
+            XCTAssertTrue(read.isValid, what)
+            XCTAssertEqual(read.liveUsage, .unreadable, what)
+            XCTAssertFalse(JarvisUsageSummary(report: read, period: .thirtyDays).hasLiveCalls, what)
+        }
+    }
+
+    func testALiveOnlyReportIsNotEmptyForThePageAndSurvivesTheCache() throws {
+        for live in [endedUnconfirmed, partlyReported, neverReported, orphanUnconfirmed] {
+            let read = try report(live: live)
+            let summary = JarvisUsageSummary(report: read, period: .thirtyDays)
+            // Live calls are not ledger entries: the ledger is still empty, and the page must not say so above them.
+            XCTAssertTrue(summary.isEmpty)
+            XCTAssertTrue(summary.hasLiveCalls)
+            let again = try JSONDecoder().decode(JarvisUsageReport.self, from: JSONEncoder().encode(read))
+            XCTAssertEqual(again, read)
+            XCTAssertTrue(again.isValid)
+        }
+        let unreadable = try report(live: #""yes""#)
+        let again = try JSONDecoder().decode(JarvisUsageReport.self, from: JSONEncoder().encode(unreadable))
+        XCTAssertEqual(again.liveUsage, .unreadable)
+    }
+}
