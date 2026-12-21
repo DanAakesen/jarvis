@@ -2423,7 +2423,8 @@ export function createGoogleModule(
           const fromMirror = (detail: MailSyncDetail, message: MailMessage, offsetInBody?: number) => {
             const state = mirrorBodyState(detail, message);
             if (state === 'ready') return mirrorMessageEntry(message, detail.fetchedAt, offsetInBody);
-            return state === 'unavailable' ? mirrorUnavailableEntry(message) : readGmail(message.messageId);
+            return state === 'unavailable'
+              ? mirrorUnavailableEntry(message, detail.fetchedAt, offsetInBody) : readGmail(message.messageId);
           };
           if (mirror && thread) {
             const detail = await mirror.thread(thread);

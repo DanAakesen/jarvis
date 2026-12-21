@@ -127,6 +127,38 @@ describe('mail_search over the durable mirror', () => {
     expect((await run(undefined, { threadId: 't' })).requested).toContain('/users/me/threads/t?format=minimal&fields=id,messages(id)');
   });
 
+  it('reads around a damaged part: alternative is whole, partial shows its verified text with a notice, none of them is retried', async () => {
+    const mirror = port();
+    const gap = (status: 'alternative' | 'partial' | 'unavailable') => ({ contentGap: { status, parts: [{ part: 'html' as const, reason: 'invalid' as const }] } });
+    const damaged = {
+      ...detail('t'),
+      bodyStates: [{ messageId: 'm1', state: 'ready' as const }, { messageId: 'm2', state: 'unavailable' as const },
+        { messageId: 'm3', state: 'unavailable' as const }],
+      messages: [{ ...message('m1', 't', 'Whole text', 30), ...gap('alternative') }, { ...message('m2', 't', 'Verified part', 20), ...gap('partial') },
+        { ...message('m3', 't', '', 5), ...gap('unavailable') }],
+    };
+    expect(mailSyncDetailSchema.safeParse(damaged).success).toBe(true);
+    mirror.thr.mockResolvedValue(damaged);
+    const { result, requested } = await run(mirror.value, { threadId: 't', maxResults: 3 });
+    expect(requested).toEqual([]);
+    expect(result.messages[0]).toMatchObject({ id: 'm1', body: 'Whole text', contentWarnings: [] });
+    expect(result.messages[1]).toMatchObject({ id: 'm2', body: 'Verified part', bodySource: 'mirror-text', receivedDateTime: stamp(20),
+      contentGap: { status: 'partial' }, contentWarnings: ['Part of the message text is damaged.'] });
+    expect(result.messages[2]).toMatchObject({ id: 'm3', body: '', bodySource: 'unavailable', contentGap: { status: 'unavailable' },
+      contentWarnings: ['Part of the message text is damaged.'] });
+    expect(result.messages[2]).not.toHaveProperty('receivedDateTime');
+  });
+
+  it('refuses a mirrored thread whose body states contradict the message and reads Gmail instead', async () => {
+    const mirror = port();
+    const base = detail('t');
+    const contradictory = { ...base, bodyStates: [{ messageId: 'm1', state: 'pending' as const }, { messageId: 'm2', state: 'pending' as const },
+      { messageId: 'm3', state: 'unavailable' as const }] };
+    expect(mailSyncDetailSchema.safeParse(contradictory).success).toBe(false);
+    mirror.thr.mockResolvedValue(contradictory);
+    expect((await run(mirror.value, { threadId: 't' })).requested).toContain('/users/me/threads/t?format=minimal&fields=id,messages(id)');
+  });
+
   it('reads a pending row of a mirrored search from Gmail rather than inventing its text', async () => {
     const mirror = port({ threads: folder => page(folder === 'inbox' ? [thread('t', 'm2', 20, 3)] : []) });
     const { result, requested } = await run(mirror.value, { query: 'invoice' });

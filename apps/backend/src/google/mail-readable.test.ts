@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { GoogleApiError } from './api-client.js';
-import { gapNotes, createMailReads, readableMessage } from './mail-readable.js';
+import { gapNotes, createMailReads, incomplete, readableMessage } from './mail-readable.js';
 import { selectedContent } from './mail-selection.js';
 import type { RawMessage } from './mail-mime.js';
 import type { Mailbox } from './mail-session.js';
@@ -12,27 +12,37 @@ const inline = (text: string | Buffer) => ({ data:Buffer.from(text).toString('ba
 const part = (mimeType: string, body: unknown, charset?: string) => ({ mimeType, body,
   ...(charset ? { headers:[{ name:'Content-Type', value:`${mimeType}; charset=${charset}` }] } : {}) });
 const damaged = { data:'***', size:3 };
-function raw(parts: unknown[], over: { id?: string; historyId?: string } = {}) {
+function raw(parts: unknown[], over: { id?: string; historyId?: string; mimeType?: string } = {}) {
   return { id:over.id ?? 'm1', threadId:'t1', historyId:over.historyId ?? '4', labelIds:['INBOX'], internalDate:'1000', snippet:'',
-    payload:{ mimeType:'multipart/alternative', parts, headers:[{ name:'From', value:'Maria <maria@company.example>' },
+    payload:{ mimeType:over.mimeType ?? 'multipart/alternative', parts, headers:[{ name:'From', value:'Maria <maria@company.example>' },
       { name:'To', value:'owner@example.org' }, { name:'Subject', value:'Quick one' }] } } as unknown as RawMessage;
 }
 const ask = 'Hej Dan, kan du sende kontrakten inden fredag?';
+const mixed = { mimeType:'multipart/mixed' };
 
 describe('readable mail with an unreadable part', () => {
-  it('keeps the healthy part and names each gap instead of failing the message', async () => {
+  it('counts a message whole when the other format of the same alternative is verified', async () => {
     const read = await readableMessage(box(), raw([part('text/plain', inline(ask)), part('text/html', damaged)]));
     expect(read.mail.text).toBe(ask);
-    expect(read.gaps).toEqual([{ part:'text/html', kind:'damaged' }]);
+    expect(read.mail.contentGap).toEqual({ status:'alternative', parts:[{ part:'html', reason:'invalid' }] });
+    expect(incomplete(read.mail)).toBe(false);
     expect(read.plain).toBe(true);
-    expect(gapNotes(read.gaps)).toEqual(['Part of the message text is damaged or incomplete.']);
+    expect(gapNotes(read.mail)).toEqual([]);
   });
 
   it('falls back to the other body and does not trust quoted HTML as the sender text when plain text is damaged', async () => {
     const read = await readableMessage(box(), raw([part('text/plain', damaged), part('text/html', inline('<p>' + ask + '</p>'))]));
     expect(read.mail.text).toBe(ask);
     expect(read.plain).toBe(false);
-    expect(read.gaps).toEqual([{ part:'text/plain', kind:'damaged' }]);
+    expect(read.mail.contentGap?.status).toBe('alternative');
+  });
+
+  it('shows the verified text of a partly damaged message with a notice and marks it incomplete', async () => {
+    const read = await readableMessage(box(), raw([part('text/plain', inline(ask)), part('text/html', damaged)], mixed));
+    expect(read.mail.text).toBe(ask);
+    expect(read.mail.contentGap).toEqual({ status:'partial', parts:[{ part:'html', reason:'invalid' }] });
+    expect(incomplete(read.mail)).toBe(true);
+    expect(gapNotes(read.mail)).toEqual(['Part of the message text is damaged.']);
   });
 
   it('reads legacy Danish charsets and reports only the part with an unknown one', async () => {
@@ -40,13 +50,13 @@ describe('readable mail with an unreadable part', () => {
       part('text/plain', inline(Buffer.from('Kære Dan, er du klar?', 'latin1')), 'ISO-8859-1'),
       part('text/html', inline('<p>x</p>'), 'x-no-such-charset')]));
     expect(read.mail.text).toBe('Kære Dan, er du klar?');
-    expect(read.gaps).toEqual([{ part:'text/html', kind:'unsupported_encoding' }]);
+    expect(read.mail.contentGap).toEqual({ status:'alternative', parts:[{ part:'html', reason:'unsupported_encoding' }] });
   });
 
   it('reports an oversize part as a gap but never hides a throttle or a failed account', async () => {
     const big = { attachmentId:'big', size:3 * 1024 * 1024 };
-    const read = await readableMessage(box(), raw([part('text/plain', inline(ask)), part('text/html', big)]));
-    expect(read.gaps).toEqual([{ part:'text/html', kind:'too_large' }]);
+    const read = await readableMessage(box(), raw([part('text/plain', inline(ask)), part('text/html', big)], mixed));
+    expect(read.mail.contentGap).toEqual({ status:'partial', parts:[{ part:'html', reason:'too_large' }] });
     const throttled = box(async () => { throw new GoogleApiError('throttled', 429); });
     await expect(readableMessage(throttled, raw([part('text/plain', { attachmentId:'x', size:5 })]))).rejects.toMatchObject({ kind:'throttled' });
   });
@@ -71,11 +81,14 @@ describe('shared body reads', () => {
     expect(call).toHaveBeenCalledTimes(3);
   });
 
-  it('gives Chat, Voice and PI the healthy text with the exact ids and a warning for the damaged part', async () => {
-    const message = raw([part('text/plain', inline(ask)), part('text/html', damaged)], { id:'m9' });
+  it('gives Chat, Voice and PI the verified text with the exact ids, the gap and a notice for the damaged part', async () => {
+    const message = raw([part('text/plain', inline(ask)), part('text/html', damaged)], { id:'m9', ...mixed });
     const content = await selectedContent({ box:box(), raw:message, active:() => true }, 0);
     expect(content).toMatchObject({ id:'m9', threadId:'t1', body:ask, nextBodyOffset:null,
-      contentWarnings:['Part of the message text is damaged or incomplete.'],
+      contentGap:{ status:'partial', parts:[{ part:'html', reason:'invalid' }] },
+      contentWarnings:['Part of the message text is damaged.'],
       sourceLink:'https://mail.google.com/mail/u/?authuser=owner%40example.org#all/t1' });
+    const whole = await selectedContent({ box:box(), raw:raw([part('text/plain', inline(ask)), part('text/html', damaged)]), active:() => true }, 0);
+    expect(whole).not.toHaveProperty('contentWarnings');
   });
 });

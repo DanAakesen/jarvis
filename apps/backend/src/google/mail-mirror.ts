@@ -2,6 +2,7 @@ import {
   mailSyncDetailSchema, mailSyncPageSchema, mailSyncStateSchema,
   type MailMessage, type MailSyncDetail, type MailSyncState, type MailThread, type MailThreadsQuery,
 } from '@jarvis/contracts';
+import { gapNotes } from './mail-readable.js';
 
 /**
  * In-process read port of the durable Mail mirror. The mirror's owner implements it and registers it as `app.mailSync`;
@@ -96,21 +97,37 @@ export async function openMirror(
   };
 }
 
+/**
+ * The mirror's own verdict on a body: `ready` (whole, or the same content is whole in another format), `unavailable`
+ * (damaged for this Gmail revision, final, never retried) or `pending` (not loaded yet or a transient failure, so Gmail
+ * is asked). Text is never invented: a `ready` body with no mirrored text and a message without a verdict are `pending`.
+ */
 export function mirrorBodyState(detail: MailSyncDetail, message: MailMessage): MirrorBodyState {
   const state = detail.bodyStates.find((entry) => entry.messageId === message.messageId)?.state;
-  // Text is never invented: no mirrored text means the body still has to come from Gmail.
-  return state === 'unavailable' ? state : message.text ? 'ready' : 'pending';
+  if (state === 'unavailable') return state;
+  return state === 'ready' && message.text ? 'ready' : 'pending';
 }
 
-/** A message the mirror marked unreadable. It carries no text and no receivedDateTime, so nothing cites it as evidence. */
-export function mirrorUnavailableEntry(message: MailMessage) {
+/**
+ * A message whose body the mirror marked unavailable. Gmail would return the same damage, so it is not read again.
+ * Verified partial text is still shown, with the gap and a notice; with none, the entry carries no text, sender or
+ * receivedDateTime, so nothing cites it as evidence.
+ */
+export function mirrorUnavailableEntry(message: MailMessage, fetchedAt: string, bodyOffset?: number) {
+  const gap = message.contentGap ? { contentGap: message.contentGap } : {};
+  const notes = gapNotes(message);
+  if (message.text) {
+    const shown = mirrorMessageEntry(message, fetchedAt, bodyOffset);
+    return { ...shown, ...gap, contentWarnings: [...notes, ...shown.contentWarnings] };
+  }
   return {
     id: message.messageId,
     threadId: message.threadId,
     bodySource: 'unavailable',
     body: '',
     bodyTruncated: false,
-    contentWarnings: ['This message could not be read in full.'],
+    ...gap,
+    contentWarnings: notes.length ? notes : ['This message could not be read in full.'],
     source: 'mirror' as const,
   };
 }
