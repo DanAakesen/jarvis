@@ -56,8 +56,9 @@ export interface LiveDevice {
   /**
    * `resume` is the `jarvisSessionId` of an earlier `ready`: it asks to RETURN to that conversation on a new socket. Left out, the
    * offer is a new call. A refused return (`conversation_unavailable`) leaves the entry open and never starts a new call by itself.
+   * `windowsOrigin` and `windowsTabGrant` are where Dan says he is, for a Windows call: the host verifies them, never trusts them.
    */
-  offer(sdp: string, options?: { readonly resume?: string }): void;
+  offer(sdp: string, options?: { readonly resume?: string; readonly windowsOrigin?: unknown; readonly windowsTabGrant?: unknown }): void;
   end(): void;
   /** A control stamped from the current binding. `override` replaces fields to send a deliberately wrong one. */
   control(type: 'jarvis.live.stop' | 'jarvis.live.share' | 'jarvis.live.hangup', fields?: Frame, override?: Frame): string;
@@ -147,7 +148,13 @@ export function connectLiveDevice(options: LiveDeviceOptions): LiveDevice {
     waitFor: (check, what) => until(check, what),
     offer(sdp, options) {
       state = 'offering';
-      send({ type: 'jarvis.live.offer', sdp, ...(options?.resume !== undefined ? { jarvisSessionId: options.resume } : {}) });
+      send({
+        type: 'jarvis.live.offer',
+        sdp,
+        ...(options?.resume !== undefined ? { jarvisSessionId: options.resume } : {}),
+        ...(options?.windowsOrigin !== undefined ? { windowsOrigin: options.windowsOrigin } : {}),
+        ...(options?.windowsTabGrant !== undefined ? { windowsTabGrant: options.windowsTabGrant } : {}),
+      });
     },
     end() {
       send({ type: 'jarvis.live.end' });
