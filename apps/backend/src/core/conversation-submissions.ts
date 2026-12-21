@@ -20,6 +20,11 @@ export interface SubmissionReceipt {
   readonly messageId: string;
   /** The turn the message belongs to: its own ID for a turn, the running turn's root message for a steer. */
   readonly turnId: string;
+  /**
+   * Typed Voice only, and only when present: the press's first writer recorded, once, that it never handed the press to the model.
+   * Absent means unknown (not recorded, an older server, a crash or any ambiguous failure), never "sent".
+   */
+  readonly undispatched?: boolean;
 }
 
 /**
@@ -105,4 +110,23 @@ export type TypedAnswerRefusal = 'no_press' | 'joined';
 export function decideTypedAnswer(press: SubmissionReceipt | undefined, sessionId: string): TypedAnswerRefusal | undefined {
   if (!press || press.kind !== 'voice' || press.sessionId !== sessionId) return 'no_press';
   return press.turnId === press.messageId ? undefined : 'joined';
+}
+
+export type UndispatchedRefusal = 'no_press' | 'answered';
+
+/**
+ * Whether the first writer of a typed Voice press may record that it never handed the press to the model. As for an answer, the owner's
+ * receipt is the only authority for owner, conversation and kind. A press that already has its own stored answer was dispatched, so
+ * nothing is written and the contradiction stays visible as it is. A correction has no answer of its own (its words belong to the turn
+ * it joined), so the root's answer proves nothing about whether the correction was heard and never blocks it; `answered` is therefore
+ * only asked for a press that is its own turn. `already` makes a repeat idempotent.
+ */
+export function decideUndispatched(
+  press: SubmissionReceipt | undefined,
+  sessionId: string,
+  answered: boolean,
+): UndispatchedRefusal | 'already' | 'record' {
+  if (!press || press.kind !== 'voice' || press.sessionId !== sessionId) return 'no_press';
+  if (press.undispatched) return 'already';
+  return press.turnId === press.messageId && answered ? 'answered' : 'record';
 }

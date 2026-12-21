@@ -111,6 +111,14 @@ describe('committed SQL manifest', () => {
     expect(sql.indexOf('THROW')).toBeLessThan(sql.indexOf('DROP CONSTRAINT'));
   });
 
+  it('refuses to roll back an undispatched typed Voice press marker, the only record that it was never handed to the model', async () => {
+    const { sql } = await readDownMigration('0155_conversation_voice_press_undispatched.sql');
+    expect(sql).toMatch(/IF EXISTS \(SELECT 1 FROM dbo\.conversation_submissions WHERE undispatched_at IS NOT NULL\)\s+THROW 51155/u);
+    expect(sql.indexOf('THROW')).toBeLessThan(sql.indexOf('DROP COLUMN'));
+    expect(sql).toContain('DROP COLUMN undispatched_at;');
+    expect(sql).not.toMatch(/\b(DELETE|TRUNCATE|UPDATE)\b/iu);
+  });
+
   it('reads down scripts from down/ without treating them as forward migrations', async () => {
     const path = await directory();
     await mkdir(join(path, 'down'));

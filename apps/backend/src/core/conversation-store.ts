@@ -2,7 +2,7 @@ import type { RuntimeTest } from './runtime-session.js';
 import type { ChatBlock, NativeResult } from '@jarvis/contracts';
 import type { VisualContext } from './visual-context.js';
 import type {
-  SubmissionConflictReason, SubmissionKind, SubmissionReceipt, TypedAnswerRefusal, VoiceJoinRefusal,
+  SubmissionConflictReason, SubmissionKind, SubmissionReceipt, TypedAnswerRefusal, UndispatchedRefusal, VoiceJoinRefusal,
 } from './conversation-submissions.js';
 
 export type ConversationChannel = 'chat' | 'voice' | 'phone';
@@ -95,6 +95,12 @@ export interface ConversationHistoryMessage extends ConversationMessage {
   readonly submissionId?: string;
   readonly submissionKind?: SubmissionKind;
   readonly sourceTurnId?: string;
+  /**
+   * Typed Voice press only: the press's first writer recorded that it was saved and never handed to the model. Absent means unknown,
+   * not "sent": an older server, a crash, an ambiguous failure and the normal path all leave it absent. It never clears an answer
+   * and is never inferred from a missing one.
+   */
+  readonly submissionDispatch?: 'undispatched';
 }
 
 export interface ConversationSteeringMessage {
@@ -124,6 +130,11 @@ export interface ConversationDraft {
 export type TypedAnswerResult =
   | { readonly status: 'stored' | 'existing'; readonly message: ConversationMessage }
   | { readonly status: 'unavailable'; readonly reason: TypedAnswerRefusal };
+
+/** `unavailable` writes nothing; `existing` is a repeat of an earlier record and `stored` is the first one. */
+export type UndispatchedResult =
+  | { readonly status: 'stored' | 'existing' }
+  | { readonly status: 'unavailable'; readonly reason: UndispatchedRefusal };
 
 export interface ConversationStore {
   readDraft?(owner: string): Promise<ConversationDraft>;
@@ -223,6 +234,18 @@ export interface ConversationStore {
     readonly model: string | null;
     readonly language?: ConversationLanguage;
   }): Promise<TypedAnswerResult>;
+  /**
+   * Records, once, that a freshly stored typed Voice press was never handed to the model. Only the press's first writer may call it,
+   * and only when it can prove it attempted no dispatch; a repeat, a replay or an uncertain failure must not. The owner's receipt is
+   * checked in the same transaction as in `addTypedAnswer`. A press that already has its own stored answer was dispatched: nothing
+   * is written. It records evidence only, and never starts a dispatch, a retry or a new press.
+   */
+  markPressUndispatched?(input: {
+    readonly owner: string;
+    readonly sessionId: string;
+    /** The stored message of the press, as `addMessage` returned it. */
+    readonly requestMessageId: string;
+  }): Promise<UndispatchedResult>;
   /** Atomically stores a proactive chat message and its durable continuation receipt. */
   addProactiveMessage?(input: {
     readonly signal?: AbortSignal;
