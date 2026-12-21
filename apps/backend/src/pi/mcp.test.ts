@@ -1514,7 +1514,10 @@ describe('PI MCP door: replayed requests, repeated actions and the call ledger',
 
     await tool('call_tool', call(grant.turn, 'gh_issue_write', { step: 1 }));
     expect(grant.remote.unverified).toBe(0);
-    expect(grant.receipts).toEqual([{ confirmation: 'GitHub reported success for the "issue write" request.', action: true }]);
+    expect(grant.receipts).toEqual([{
+      confirmation: 'GitHub reported success for the "issue write" request.', action: true,
+      answer: 'GitHub reported success for the "issue write" request.',
+    }]);
 
     await tool('call_tool', call(grant.turn, 'gh_issue_write', { step: 2 }));
     expect(grant.remote.unverified).toBe(0);
@@ -1524,6 +1527,8 @@ describe('PI MCP door: replayed requests, repeated actions and the call ledger',
 
     await tool('call_tool', call(grant.turn, 'gh_issue_write', { step: 4 }));
     expect(grant.remote.unverified).toBe(2);
+    // A definite error is plainly "not done"; a call that may have reached GitHub is unresolved, so Dan hears the uncertainty only for it.
+    expect(grant.receipts.slice(1).map(receipt => [receipt.failed, receipt.unresolved !== undefined])).toEqual([[true, false], [true, true], [true, true]]);
   });
 
   it('runs identical actions under different call ids every time, and says on the ledger that they repeat', async () => {
@@ -2250,9 +2255,10 @@ describe('PI MCP door: replayed requests, repeated actions and the call ledger',
     await tool('call_tool', call(grant.turn, 'probe_uncertain_write', {}), as('c-4'));
 
     expect(grant.receipts).toEqual([
-      { confirmation: 'Saved the item.', action: true },
+      { confirmation: 'Saved the item.', action: true, answer: 'Saved the item.' },
       { confirmation: 'Not done. The target does not exist.', action: true, failed: true },
       { confirmation: 'Not done. The downstream service is unavailable.', action: true, failed: true },
+      { confirmation: 'The save may have gone through.', action: true, failed: true, unresolved: {} },
     ]);
   });
 
@@ -2272,5 +2278,44 @@ describe('PI MCP door: replayed requests, repeated actions and the call ledger',
     expect(grant.receipts[0]).toMatchObject({ action: true, failed: true });
     // A refusal is no completed action: the activation is not classified as having acted, so Insights stays honest.
     expect(grant.actions.count).toBe(0);
+  });
+
+  it('records the owner-facing words of a successful read on the receipt only, never in what the model or the log sees', async () => {
+    const words = 'Words only the owner is told, never the model.';
+    const read = counting('probe_readable', { defaultEffect: 'read' }, () => ({ events: [] }));
+    const readable: JarvisTool = { ...read.tool, readout: result => ((result as { events?: unknown[] }).events?.length === 0 ? words : undefined) };
+    const throwing: JarvisTool = { ...counting('probe_throwing', { defaultEffect: 'read' }).tool, readout: () => { throw new Error('boom'); } };
+    const refusedRead: JarvisTool = {
+      ...counting('probe_refused_read', { defaultEffect: 'read' }).tool, readout: () => words,
+      execute: async () => { throw new ToolRefusal('Not allowed.'); },
+    };
+    const { registry, tool, logged } = setup([], { tools: [readable, throwing, refusedRead] });
+    const grant = open(registry);
+    for (const name of ['probe_readable', 'probe_throwing', 'probe_refused_read']) grant.discovered.add(name);
+    const answered = await tool('call_tool', call(grant.turn, 'probe_readable', {}), as('r-1'));
+    await tool('call_tool', call(grant.turn, 'probe_throwing', {}), as('r-2'));
+    await tool('call_tool', call(grant.turn, 'probe_refused_read', {}), as('r-3'));
+    expect(grant.receipts).toEqual([
+      { confirmation: 'Looked it up.', action: false, answer: words },
+      { confirmation: 'Looked it up.', action: false },
+      { confirmation: 'Not done. Not allowed.', action: false, failed: true },
+    ]);
+    expect(answered.text).not.toContain(words);
+    expect(logged()).not.toContain(words);
+  });
+
+  it('hands the language of the turn to the readout, and English when the turn has none', async () => {
+    const seen: Array<string | undefined> = [];
+    const read = counting('probe_readable', { defaultEffect: 'read' }, () => ({ events: [] }));
+    const readable: JarvisTool = { ...read.tool, readout: (_result, _input, language) => { seen.push(language); return 'Words.'; } };
+    const { registry, tool } = setup([], { tools: [readable] });
+    const danish = open(registry);
+    danish.language = 'da';
+    danish.discovered.add('probe_readable');
+    await tool('call_tool', call(danish.turn, 'probe_readable', {}), as('l-1'));
+    const unknown = open(registry);
+    unknown.discovered.add('probe_readable');
+    await tool('call_tool', call(unknown.turn, 'probe_readable', {}), as('l-2'));
+    expect(seen).toEqual(['da', undefined]);
   });
 });

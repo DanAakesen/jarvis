@@ -55,6 +55,13 @@ export interface JarvisTool {
   /** How a result of this tool becomes a receipt for an autonomous change. Without it the tool never produces an "I did X" claim. */
   readonly receipt?: ToolReceipt;
   /**
+   * What Dan is told from a successful read when the model never wrote its answer: plain words made from the recorded result alone,
+   * in the language of his words this turn (`da` or `en`; English when unknown). It is kept in memory for that one turn, never sent
+   * to the model, logged or stored, and is used only for a read. Return undefined when the result cannot be trusted as an answer;
+   * it must not throw.
+   */
+  readonly readout?: (result: unknown, input: unknown, language?: 'da' | 'en') => string | undefined;
+  /**
    * Why a background wake may not make this call with these arguments, or undefined when it may. PI's tool door checks it before the
    * call runs or is stubbed, so a rehearsal refuses what a real wake would; the tool checks it again itself.
    */

@@ -2,7 +2,7 @@ import { inputCache, type InputCache } from '../core/usage-pricing.js';
 import { OWNER_CONTEXT_ALOUD } from '../core/owner-context-aloud.js';
 import { changeBasis, isWatchChange } from './watch/picture.js';
 import { createHash } from 'node:crypto';
-import { failureCopy } from '@jarvis/contracts';
+import type { FailureKind } from '@jarvis/contracts';
 import {
   FOUNDRY_AGENT_SCOPE, parseEvents,
   type ConversationAgent, type ConversationAgentChunk, type ConversationAgentInput,
@@ -10,7 +10,10 @@ import {
 import { PI_MCP_SERVER_LABEL, PI_MODEL, PI_PREVIEW_HEADER, PI_REASONING_EFFORT } from './definition.js';
 import { answerClientTool, argumentKeyNames, type ClientToolOutcome } from './client-tools.js';
 import { PiGatewayError } from './errors.js';
+import { failureWords, recoveryWords } from './tool-telling.js';
+import { detectLanguage } from '../proactive/language.js';
 import { isBrainFailureDetail, type BrainGatewayStage } from './brain/outcomes.js';
+import { incompleteReasonWord, messagePhaseWord, responseStatusWord, streamEventWord, turnFailureDetail } from './turn-log-words.js';
 import {
   conservativeUnverifiedPiCapDkk,
   ESTIMATED_PROMPT_TOKENS,
@@ -57,7 +60,25 @@ export type PiEvent =
   | { readonly kind: 'round_calls'; readonly native: number }
   /** One response of the turn completed, with its own usage; `done` carries the sum, so only a failed turn needs these. */
   | { readonly kind: 'round_done'; readonly usage: PiUsage }
-  | { readonly kind: 'done'; readonly usage: PiUsage; readonly responseId: string | null; readonly rounds?: number; readonly answered?: number };
+  | { readonly kind: 'done'; readonly usage: PiUsage; readonly responseId: string | null; readonly rounds?: number; readonly answered?: number; readonly final?: PiFinal };
+
+/**
+ * What the last response of a turn held, as counts and fixed words, never its text: the provider's status and stop reason, how
+ * many items, messages, text parts and refusals the completed output had, which message phases and event types it showed, and
+ * which events gave the reply its text. It is what separates a stream with no text from a stream whose text a parser missed.
+ */
+export interface PiFinal {
+  readonly status: string | null;
+  readonly reason: string | null;
+  readonly outputItems: number | null;
+  readonly messages: number | null;
+  readonly textParts: number | null;
+  readonly refusals: number | null;
+  readonly messagePhases: readonly string[];
+  readonly textFrom: readonly string[];
+  readonly events: readonly string[];
+}
+type PiTextSource = 'stream' | 'text_done' | 'part_done' | 'item_done' | 'final_output';
 
 export interface PiWarmResult {
   readonly state: 'warm' | 'cold';
@@ -364,7 +385,7 @@ const isObject = (value: unknown): value is Record<string, unknown> => typeof va
 /** A server label or tool name from the provider, kept short and plain before it reaches a log or a report. */
 const label = (value: unknown): string => typeof value === 'string' && /^[A-Za-z0-9_.-]{1,64}$/u.test(value) ? value : '';
 
-/** A harness event or item type kept to one plain lowercase token before it reaches a log; anything else is `other`. */
+/** A harness item type, tool name or server label kept to one plain lowercase token before it reaches a log; anything else is `other`. Event types, statuses, stop reasons and message phases use the fixed lists in `turn-log-words.ts` instead. */
 const harnessLabel = (value: unknown): string | undefined =>
   typeof value !== 'string' ? undefined : /^[a-z0-9_.-]{1,64}$/u.test(value) ? value : 'other';
 const harnessListLimit = 25;
@@ -416,6 +437,13 @@ interface OutputSlot {
 const plainId = (value: unknown): string | undefined => typeof value === 'string' && value.length > 0 && value.length <= 512 ? value : undefined;
 /** An output or content index from an event: a non-negative integer, else nothing. */
 const indexOf = (value: unknown): number | undefined => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+
+/** The `output_text` parts of a message item, by content index. Refusals, reasoning summaries and anything else are not reply text. */
+const textParts = (item: Record<string, unknown>): Array<readonly [number, string]> =>
+  Array.isArray(item.content)
+    ? item.content.flatMap((content: unknown, part): Array<readonly [number, string]> =>
+      isObject(content) && content.type === 'output_text' && typeof content.text === 'string' ? [[part, content.text]] : [])
+    : [];
 
 /** The id a call is resolved by: a function call's `call_id`, an approval request's `id`. */
 const callKey = (item: Record<string, unknown>): string | undefined => {
@@ -573,6 +601,12 @@ interface StreamPhase {
   eventTypes: string[];
   itemTypes: string[];
   unknownItemTypes: Set<string>;
+  /** What the response showed of its final text; copied onto the `done` event as `PiFinal`. */
+  final: {
+    status: string | null; reason: string | null;
+    outputItems: number | null; messages: number | null; textParts: number | null; refusals: number | null;
+    messagePhases: string[]; textFrom: PiTextSource[];
+  };
 }
 
 interface ResponseTurn {
@@ -586,45 +620,82 @@ interface ResponseTurn {
   phase?: StreamPhase | undefined;
 }
 
+type Language = NonNullable<PiTurnGrant['language']>;
+
 const responseTurn = (grant: PiTurnGrant, deadlineAt: number, requestId?: string, trace?: BrainTrace): ResponseTurn =>
   ({ grant, deadlineAt, requestId, trace, retriesLeft: maxResponseRetries, unverifiedWork: false });
 
-function actionUnverified(turn: ResponseTurn): boolean {
+function actionUnverified(turn: ResponseTurn, closed = false): boolean {
   const { grant, phase } = turn;
   return turn.unverifiedWork || grant.remote.unverified > 0 ||
     grant.actionRuns.some(run => run.state === 'running' || run.state === 'unknown') ||
-    (phase !== undefined && (phase.unverifiedWork || phase.sawHarnessCall || phase.pendingDoorCalls.size > 0 ||
+    (phase !== undefined && (phase.unverifiedWork || phase.sawHarnessCall || (phase.pendingDoorCalls.size > 0 && !closed) ||
       (phase.sendsApproval && phase.requestSent && !phase.rejected)));
 }
 
-/** Keep the dispatcher's confirmations, not a partial model answer or a guess at what ran. */
-function withRecordedOutcome(error: PiGatewayError, turn: ResponseTurn | undefined): PiGatewayError {
+/**
+ * What this server's own door ledger proves, whatever the stream said: no action ran, is running or is in flight, and every
+ * receipt is a read. A stream item that never closed cannot have changed anything then, because the door runs every Jarvis call.
+ */
+function ledgerShowsReadsOnly(grant: PiTurnGrant): boolean {
+  return grant.actions.count === 0 && grant.actionRuns.length === 0 && grant.pushes.count === 0 && grant.remote.unverified === 0 &&
+    grant.requests.count === grant.requests.completed && grant.receipts.every(receipt => !receipt.action);
+}
+
+/**
+ * Whether anything this turn did could have changed something, from the server's own evidence and never from a tool having started.
+ * Nothing can have run before the turn exists. Once the turn's door is closed, a Jarvis call item that never closed cannot have run
+ * (`ledgerShowsReadsOnly`), so it only counts while the door is still open.
+ */
+function effectsPossible(turn: ResponseTurn | undefined, closed: boolean): boolean {
+  return turn !== undefined && (actionUnverified(turn, closed) || !ledgerShowsReadsOnly(turn.grant));
+}
+
+/** An error no stage expected says nothing about what ran, so its wording follows the evidence of effects, not the error. */
+function unexpectedFailure(error: unknown, turn: ResponseTurn | undefined, language: Language): PiGatewayError {
+  const effects = effectsPossible(turn, false);
+  return new PiGatewayError('pi_failed', effects ? 'cut_off' : 'cut_off_clean', {
+    cause: error, detail: 'unexpected_error', words: failureWords(language, effects),
+  });
+}
+
+/** A visual Dan can see is the whole answer. An action is told in words, even when its receipt carries a visual, unless the tool only presents it. */
+function visualIsTheAnswer(grant: PiTurnGrant): boolean {
+  return grant.receipts.some(receipt => receipt.visual) &&
+    !grant.receipts.some(receipt => receipt.failed || (receipt.action && !(receipt.visual && receipt.presentationOnly)));
+}
+
+/** The kinds that stand for a turn which ended without the model's own answer; a cause such as a busy service keeps its own sentence. */
+const recoveryKinds: ReadonlySet<FailureKind> = new Set<FailureKind>([
+  'cut_off', 'cut_off_clean', 'no_reply', 'reply_too_long', 'took_too_long', 'took_too_long_clean', 'reply_not_written',
+]);
+
+/**
+ * What Dan reads or hears when the turn ends without the model's answer, from the receipts the door recorded for every call: the one
+ * default for every tool (`tool-telling.ts`). The kind keeps naming what happened for the log. A pure read whose stream item never
+ * closed cannot have changed anything, so it counts as unconfirmed only while the ledger shows a write.
+ */
+function withRecordedOutcome(error: PiGatewayError, turn: ResponseTurn | undefined, language: Language): PiGatewayError {
   if (!turn) return error;
-  const hasSuccessfulReceipt = turn.grant.receipts.some(receipt => !receipt.failed);
-  const uncertain = actionUnverified(turn) || (error.kind === 'took_too_long' && !hasSuccessfulReceipt);
-  const actions = turn.grant.receipts.filter(receipt => receipt.action);
-  // For a read-only turn, the final read is the useful receipt, not the searches that led to it.
-  const receipts = actions.length > 0 ? actions : turn.grant.receipts.slice(-1);
+  const { grant } = turn;
+  const readsOnly = ledgerShowsReadsOnly(grant);
+  const unverified = actionUnverified(turn, readsOnly);
+  const effects = effectsPossible(turn, readsOnly);
+  const recovery = recoveryWords({ receipts: grant.receipts, language, unverified, effects });
+  const hasSuccessfulReceipt = grant.receipts.some(receipt => !receipt.failed);
+  const uncertain = unverified || grant.receipts.some(receipt => receipt.unresolved) ||
+    (error.kind === 'took_too_long' && !hasSuccessfulReceipt);
   const kind = uncertain
     ? error.code === 'pi_timeout' ? 'took_too_long' : 'cut_off'
-    : receipts.length > 0 ? 'reply_not_written'
-    : error.kind === 'cut_off' && turn.grant.results.length > 0 ? 'cut_off_clean'
+    : recovery.told || recovery.readSucceeded ? 'reply_not_written'
+    // The deadline found a call item still open, but the door's own ledger shows nothing but finished reads.
+    : error.kind === 'took_too_long' && !effects ? 'took_too_long_clean'
+    : error.kind === 'cut_off' && grant.results.length > 0 ? 'cut_off_clean'
     : error.kind;
-  if (receipts.length === 0 && kind === error.kind) return error;
-  const confirmations = receipts.filter(receipt => !receipt.visual).slice(0, 5).map(receipt => receipt.confirmation.trim()).filter(Boolean);
-  if (receipts.length > 5) confirmations.push(`${receipts.length - 5} more tool results were recorded.`);
-  if (confirmations.length > 0) {
-    const last = turn.grant.results.at(-1);
-    if (actions.length === 0 && last?.tool === 'apple_maps' && last.outcome === 'ok') {
-      // The Maps receipt already answers the lookup even if the model never wrote its closing text.
-      if (uncertain) confirmations.push('I could not verify any other actions. Check before repeating them.');
-    } else {
-      if (uncertain) confirmations.push(failureCopy[kind].chat);
-      confirmations.push(failureCopy.reply_not_written.chat);
-    }
-  }
+  if (!recovery.told && !recoveryKinds.has(kind)) return kind === error.kind ? error : new PiGatewayError(error.code, kind, { cause: error, detail: error.detail });
   return new PiGatewayError(error.code, kind, {
-    cause: error, detail: error.detail, ...(confirmations.length ? { receipt: confirmations.join(' ') } : {}),
+    cause: error, detail: error.detail, words: recovery.words,
+    ...(recovery.told ? { receipt: recovery.words } : {}), ...(recovery.answered ? { answered: true } : {}),
   });
 }
 
@@ -653,6 +724,18 @@ async function readDiagnosticBody(response: Response, signal: AbortSignal): Prom
 
 function remember(list: string[], value: string | undefined): void {
   if (value !== undefined && list.length < harnessListLimit && !list.includes(value)) list.push(value);
+}
+
+/** The `pi.turn` fields for the last response's shape: only what was there, as counts and fixed words. */
+function finalFields(final: PiFinal | undefined): Record<string, unknown> {
+  if (!final) return {};
+  const present = (key: string, value: string | number | null) => value === null ? {} : { [key]: value };
+  return {
+    ...present('finalStatus', final.status), ...present('finalReason', final.reason),
+    ...present('finalOutputItems', final.outputItems), ...present('finalMessages', final.messages),
+    ...present('finalTextParts', final.textParts), ...present('finalRefusals', final.refusals),
+    finalMessagePhases: final.messagePhases, finalTextFrom: final.textFrom, finalEvents: final.events,
+  };
 }
 
 /** The harness's own code and HTTP status for a failed item, when it sent short plain ones; never its message. */
@@ -930,10 +1013,12 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
     // What done events that name no item gave. The completed output repeats it, so it is matched first, ahead of the deltas not yet matched.
     let unnamedDone = '';
     // What of a part's authoritative text the reply does not hold yet. Nothing when the two disagree: the reply is never corrupted.
-    const unstreamed = (slot: OutputSlot | undefined, part: number, text: string): string => {
+    // `again` is for an event that may only repeat a done event already read (a closed part, a closed item): without a name, that text is already in `unnamedDone`.
+    const unstreamed = (slot: OutputSlot | undefined, part: number, text: string, again = false): string => {
       if (!reconciling || text.length === 0) return '';
       let streamed = slot?.text.get(part);
       if (streamed === undefined) {
+        if (again && !slot && unnamedDone.endsWith(text)) return '';
         if (text.startsWith(unplaced)) { streamed = unplaced; unplaced = ''; }
         else if (unplaced.startsWith(text)) { streamed = text; unplaced = unplaced.slice(text.length); }
         else return '';
@@ -941,6 +1026,13 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
       if (!text.startsWith(streamed)) return '';
       if (slot) slot.text.set(part, text); else unnamedDone += text;
       return text.slice(streamed.length);
+    };
+    // Text the reply did not hold, read from the given event, goes out as a delta at the point of the stream where it arrived.
+    const gained = (source: PiTextSource, missing: string): PiEvent[] => {
+      if (missing.length === 0) return [];
+      phase.sawText = true;
+      remember(phase.final.textFrom, source);
+      return [{ kind: 'delta', text: missing }];
     };
     // Output that began after the calls seen so far. Closing an item that opened before a call is not output that follows it.
     const laterOutput = (slot?: OutputSlot) => {
@@ -995,23 +1087,28 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
               phase.trace.sawModelActivity = true;
             }
           }
-          remember(phase.eventTypes, harnessLabel(type));
+          remember(phase.eventTypes, streamEventWord(type));
           if (!isQuietEvent(type, payload)) phase.sawOutput = true;
+          // The text a closing event carries: a finished text part, or a finished content part of that kind.
+          const closedText = type === 'response.output_text.done' ? payload.text
+            : type === 'response.content_part.done' && isObject(payload.part) && payload.part.type === 'output_text' ? payload.part.text : undefined;
           if (type === 'response.created' && isObject(payload.response) && typeof payload.response.id === 'string') {
             phase.responseId = payload.response.id;
           } else if (type === 'response.output_text.delta' && typeof payload.delta === 'string' && payload.delta.length > 0) {
             phase.sawText = true;
+            remember(phase.final.textFrom, 'stream');
             laterOutput();
             const slot = slotFor(payload.item_id, payload.output_index);
             if (slot) { const part = indexOf(payload.content_index) ?? 0; slot.text.set(part, (slot.text.get(part) ?? '') + payload.delta); }
             else if (reconciling) unplaced += payload.delta;
             yield { kind: 'delta', text: payload.delta };
-          } else if (type === 'response.output_text.done' && typeof payload.text === 'string') {
+          } else if (typeof closedText === 'string') {
+            const closedPart = type === 'response.content_part.done';
             const slot = slotFor(payload.item_id, payload.output_index);
-            const missing = unstreamed(slot, indexOf(payload.content_index) ?? 0, payload.text);
+            const missing = unstreamed(slot, indexOf(payload.content_index) ?? 0, closedText, closedPart);
             // A done event that names no item is output after a call only when it brings text: closing what streamed before the call is not.
             if (slot || missing.length > 0) laterOutput(slot);
-            if (missing.length > 0) { phase.sawText = true; yield { kind: 'delta', text: missing }; }
+            yield* gained(closedPart ? 'part_done' : 'text_done', missing);
           } else if (type === 'response.output_item.added' && isObject(payload.item)) {
             const itemType = payload.item.type;
             remember(phase.itemTypes, harnessLabel(itemType));
@@ -1066,7 +1163,13 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
               };
             } else {
               noteResult(calls, item);
-              laterOutput(slotFor(item.id, payload.output_index));
+              const slot = slotFor(item.id, payload.output_index);
+              laterOutput(slot);
+              // A closed message carries its text: it is the only place that has it when the response streamed no text events for it.
+              if (item.type === 'message') {
+                remember(phase.final.messagePhases, messagePhaseWord(item.phase));
+                for (const [part, text] of textParts(item)) yield* gained('item_done', unstreamed(slot, part, text, true));
+              }
             }
           } else if (type === 'response.mcp_list_tools.failed') {
             yield { kind: 'tools_listed', server: '', tools: 0, failed: true };
@@ -1083,17 +1186,26 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
               unnamedDone = '';
               applyFinalOutput(calls, payload.response.output);
               if (payload.response.output.some(entry => isObject(entry) && typeof entry.type === 'string' && !callItemTypes.has(entry.type))) overflowFollowed = overflowSeen;
+              let messages = 0;
+              let textPartsSeen = 0;
+              let refusals = 0;
               for (const [position, entry] of payload.response.output.entries()) {
                 if (isObject(entry) && entry.type === 'mcp_call') noteMcp(entry, entry.status === 'completed' || entry.output != null);
-                if (!isObject(entry) || entry.type !== 'message' || !Array.isArray(entry.content)) continue;
+                if (!isObject(entry) || entry.type !== 'message') continue;
+                messages += 1;
+                remember(phase.final.messagePhases, messagePhaseWord(entry.phase));
+                if (!Array.isArray(entry.content)) continue;
+                refusals += entry.content.filter(content => isObject(content) && content.type === 'refusal').length;
                 const slot = slotFor(entry.id, position);
-                for (const [part, content] of entry.content.entries()) {
-                  if (!isObject(content) || content.type !== 'output_text' || typeof content.text !== 'string') continue;
-                  const missing = unstreamed(slot, part, content.text);
-                  if (missing.length > 0) { phase.sawText = true; yield { kind: 'delta', text: missing }; }
+                for (const [part, text] of textParts(entry)) {
+                  if (text.length > 0) textPartsSeen += 1;
+                  yield* gained('final_output', unstreamed(slot, part, text));
                 }
               }
+              Object.assign(phase.final, { outputItems: payload.response.output.length, messages, textParts: textPartsSeen, refusals });
             }
+            phase.final.status = responseStatusWord(payload.response.status) ?? null;
+            phase.final.reason = isObject(payload.response.incomplete_details) ? incompleteReasonWord(payload.response.incomplete_details.reason) ?? null : null;
             break;
           } else if (type === 'response.failed' || type === 'response.incomplete' || type === 'error') {
             const { code, error, output } = streamError(payload, type);
@@ -1184,6 +1296,7 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
         trace, requestId: turn?.requestId, round, attempt, startedAt: performance.now(), firstEventMs: null, sawText: false, sawTool: false, sawOutput: false,
         responseId: null, requestSent: false, rejected: false, sendsApproval, unverifiedWork: false, sawHarnessCall: false,
         pendingDoorCalls: new Set(), failure: null, failureFields: {}, eventTypes: [], itemTypes: [], unknownItemTypes: new Set(),
+        final: { status: null, reason: null, outputItems: null, messages: null, textParts: null, refusals: null, messagePhases: [], textFrom: [] },
       };
       if (turn) turn.phase = phase;
       try {
@@ -1256,13 +1369,15 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
         logHarnessItem('harness_call', harnessCall.item, phase, attempt, { round, classification, rule, argumentKeys: argumentKeyNames(argumentsOf(harnessCall.item)) });
       }
       if (turn) {
-        turn.unverifiedWork ||= phase.unverifiedWork || phase.pendingDoorCalls.size > 0 || phase.sendsApproval || overflow;
+        // The response is complete, so a Jarvis call item that never closed is the harness's bookkeeping: the door ledger decides.
+        turn.unverifiedWork ||= phase.unverifiedWork || (phase.pendingDoorCalls.size > 0 && !ledgerShowsReadsOnly(turn.grant)) ||
+          phase.sendsApproval || overflow;
         turn.phase = undefined;
       }
       if (native > 0) yield { kind: 'round_calls', native };
       if (owned.length === 0 && !overflow) {
         // A turn without client-owned calls looks exactly as it did before: one `done`, no round events.
-        yield { kind: 'done', usage: { ...total }, responseId: phase.responseId, ...(round > 1 ? { rounds: round, answered } : {}) };
+        yield { kind: 'done', usage: { ...total }, responseId: phase.responseId, final: { ...phase.final, events: [...phase.eventTypes] }, ...(round > 1 ? { rounds: round, answered } : {}) };
         return;
       }
       if (turn?.trace) turn.trace.stage = 'client_calls';
@@ -1539,15 +1654,18 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
     let grant: PiTurnGrant | undefined;
     let turn: ResponseTurn | undefined;
     let sawTool = false;
+    let failure: PiGatewayError | undefined;
     let rounds = 1;
     let timeoutFailure: PiGatewayError | undefined;
+    // The owner's own words decide the language of everything said for him when the model does not answer.
+    const ownerLanguage = detectLanguage([input.text]);
     const deadlineFailure = () => {
       const hasSuccessfulReceipt = turn !== undefined && turn.grant.receipts.some(receipt => !receipt.failed);
       const actionPossible = turn !== undefined && (actionUnverified(turn) ||
         (!hasSuccessfulReceipt && (sawTool || rounds > 1 || toolProgress(turn.grant) > 0)));
       return timeoutFailure ??= withRecordedOutcome(new PiGatewayError('pi_timeout', actionPossible ? 'took_too_long' : 'took_too_long_clean', {
-        cause: deadline.reason, detail: 'turn_deadline',
-      }), turn);
+        cause: deadline.reason, detail: 'turn_deadline', words: failureWords(ownerLanguage, effectsPossible(turn, false)),
+      }), turn, ownerLanguage);
     };
     const notifyDeadline = () => {
       if (!timedOut()) return;
@@ -1574,6 +1692,8 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
     } catch (error) {
       stopWatchingDeadline();
       releaseTurn?.();
+      // Nothing of this turn has run yet.
+      try { input.onEffects?.(false); } catch { /* Observing the turn never changes it. */ }
       if (error instanceof BriefingTurnError) throw error;
       if (deadline.aborted) {
         if (!timedOut()) throw error;
@@ -1587,7 +1707,7 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
         error instanceof PiGatewayError && error.code === 'pi_budget_exhausted'
           ? 'budget_exhausted' : 'preflight_failed',
       );
-      throw error;
+      throw error instanceof PiGatewayError ? error : unexpectedFailure(error, undefined, ownerLanguage);
     }
     let usage: PiUsage | undefined;
     let firstTextMs: number | null = null;
@@ -1596,6 +1716,7 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
     const spend = createSpendTracker();
     let clientItems = 0;
     let nativeCalls = 0;
+    let finalShape: PiFinal | undefined;
     let memoryRecall: { count: number; status: string } | undefined;
     let contextAttachmentEvaluated = false;
     let contextAttached = false;
@@ -1679,6 +1800,8 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
         notes.push(...continuity.notes);
       }
       grant = activation.grant;
+      // The owner's own words decide the language of a result told from its receipt; the model's text, when there is any, always wins.
+      grant.language = ownerLanguage;
       if (input.onToolActivity) grant.onToolRun = toolRun;
       if (input.onWriteReceipts) {
         const notifyWriteReceipts = input.onWriteReceipts;
@@ -1754,16 +1877,13 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
           usage = event.usage;
           rounds = event.rounds ?? rounds;
           clientItems = event.answered ?? clientItems;
+          finalShape = event.final;
         }
       }
       // A completed HTTP response can contain just a tool call and its progress note. Its
       // recorded receipt still belongs to Dan even when the model never writes the answer.
       if (grant.receipts.length && !retainedReply && !segment.trim()) {
-        // A visual Dan can see is the whole answer. An action is told in words, even when its receipt carries a visual, unless the
-        // tool only presents it (an HTML view). A failure is always told in words.
-        const visualOnly = grant.receipts.some(receipt => receipt.visual) &&
-          !grant.receipts.some(receipt => receipt.failed || (receipt.action && !(receipt.visual && receipt.presentationOnly)));
-        if (!visualOnly) throw new PiGatewayError('pi_failed', 'no_reply', { detail: 'no_final_reply' });
+        if (!visualIsTheAnswer(grant)) throw new PiGatewayError('pi_failed', 'no_reply', { detail: 'no_final_reply' });
         try { input.onVisualAnswer?.(); } catch { /* Observing the turn never changes it. */ }
       }
       if (segment.trim()) {
@@ -1788,8 +1908,11 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
         // The conversation itself may be gone; forget it so the next message starts a new one.
         await options.store.dropConversation(options.owner, AbortSignal.timeout(5_000)).catch(() => {});
       }
-      if (outcome === 'timeout') throw deadlineFailure();
-      throw outcome === 'failed' && error instanceof PiGatewayError ? withRecordedOutcome(error, turn) : error;
+      if (outcome === 'timeout') throw failure = deadlineFailure();
+      if (outcome === 'failed' && !rejectedSelection) {
+        throw failure = withRecordedOutcome(error instanceof PiGatewayError ? error : unexpectedFailure(error, turn, ownerLanguage), turn, ownerLanguage);
+      }
+      throw error;
     } finally {
       stopWatchingDeadline();
       finishTools();
@@ -1802,6 +1925,8 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
         }
         options.registry.close(grant.turn);
       }
+      // Told once the door is closed, so the ledger is final.
+      try { input.onEffects?.(effectsPossible(turn, true)); } catch { /* Observing the turn never changes it. */ }
       let cleanup: Promise<void> | undefined;
       const totalMs = Math.round(performance.now() - started);
       // A turn that ended before the provider reported usage still spent money once the model had started. Charge a
@@ -1849,6 +1974,8 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
         ...(costVerified ? { costDkk: billedCostDkk, costStatus: 'verified' } : { costStatus: 'unverified' }),
         activationId: grant?.activation?.id ?? null,
         rounds, clientItems, nativeCalls,
+        ...finalFields(finalShape),
+        ...(failure ? { failureKind: failure.kind, ...(failure.detail ? { failureDetail: turnFailureDetail(failure.detail) } : {}) } : {}),
         ...(contextAttachmentEvaluated ? { contextAttached, contextResent, ...(conversationPrefix ? { sessionPrefix: conversationPrefix } : {}) } : {}),
         ...(memoryRecall ? { memoryRecall } : {}),
         personalContextTools: (grant?.results ?? [])

@@ -231,6 +231,57 @@ describe('structured log export', () => {
     expect(records.join('')).not.toContain('private');
   });
 
+  it('exports the typed Send busy reason and drops anything outside the fixed list', () => {
+    const records: string[] = [];
+    const output = new Writable({ write(chunk: Buffer, _encoding, done) { records.push(chunk.toString()); done(); } });
+    const logger = createLogger({ logLevel: 'info' }, undefined, output);
+    logger.info({ outcome: 'busy', scope: 'iphone', busyReason: 'mic_input', text: 'private words' }, 'voice.typed_input');
+    logger.info({ outcome: 'busy', scope: 'iphone', busyReason: 'private words' }, 'voice.typed_input');
+    logger.info({ outcome: 'accepted', releasedNoSpeech: 1, releasedProviderQuiet: 'private words' }, 'voice.typed_input');
+    logger.info({ outcome: 'accepted', releasedStalledSpeech: true }, 'voice.typed_input');
+    logger.info({ outcome: 'accepted', releasedStalledSpeech: 'private words' }, 'voice.typed_input');
+    logger.info({ outcome: 'accepted', releasedSuspendedSpeech: true }, 'voice.typed_input');
+    logger.info({ outcome: 'accepted', releasedSuspendedSpeech: 'private words' }, 'voice.typed_input');
+    const [busy, unknown, accepted, stalled, stalledText, suspended, suspendedText] = records.map((record) => JSON.parse(record));
+    expect(busy).toMatchObject({ msg: 'voice.typed_input', outcome: 'busy', scope: 'iphone', busyReason: 'mic_input' });
+    expect(unknown).not.toHaveProperty('busyReason');
+    expect(accepted).toMatchObject({ outcome: 'accepted', releasedNoSpeech: 1 });
+    expect(accepted).not.toHaveProperty('releasedProviderQuiet');
+    expect(stalled).toMatchObject({ outcome: 'accepted', releasedStalledSpeech: true });
+    expect(stalledText).not.toHaveProperty('releasedStalledSpeech');
+    expect(suspended).toMatchObject({ outcome: 'accepted', releasedSuspendedSpeech: true });
+    expect(suspendedText).not.toHaveProperty('releasedSuspendedSpeech');
+    expect(records.join('')).not.toContain('private');
+  });
+
+  it('exports only the estimated playback durations, the reason and whether the device played anything', () => {
+    const records: string[] = [];
+    const output = new Writable({ write(chunk: Buffer, _encoding, done) { records.push(chunk.toString()); done(); } });
+    const logger = createLogger({ logLevel: 'info' }, undefined, output);
+    logger.info({
+      reason: 'speech_started', queuedMs: 5_000, playedMs: 1_000, remainingMs: 4_000, replies: 2, language: 'en',
+      responseId: 'voice_private', transcript: 'private words',
+    }, 'voice.playback_interrupted');
+    logger.info({
+      audible: true, queuedMs: 5_000, remainingMs: 0, overrunMs: 120, language: 'da', delta: 'private audio',
+    }, 'voice.playback_receipt');
+    logger.info({ reason: 'private words', queuedMs: -1, playedMs: 1.5, remainingMs: '4000' }, 'voice.playback_interrupted');
+    logger.info({ reason: 'speech_started', state: 'interrupted' }, 'voice.activity_published');
+    const [interrupted, receipt, invalid, activity] = records.map((record) => JSON.parse(record));
+    expect(interrupted).toMatchObject({
+      msg: 'voice.playback_interrupted', reason: 'speech_started', queuedMs: 5_000, playedMs: 1_000, remainingMs: 4_000, replies: 2, language: 'en',
+    });
+    expect(receipt).toMatchObject({
+      msg: 'voice.playback_receipt', audible: true, queuedMs: 5_000, remainingMs: 0, overrunMs: 120, language: 'da',
+    });
+    expect(invalid).not.toHaveProperty('reason');
+    expect(invalid).not.toHaveProperty('queuedMs');
+    expect(invalid).not.toHaveProperty('playedMs');
+    expect(invalid).not.toHaveProperty('remainingMs');
+    expect(activity).toMatchObject({ msg: 'voice.activity_published', state: 'interrupted', reason: 'speech_started' });
+    expect(records.join('')).not.toContain('private');
+  });
+
   it('exports only fixed probe names, counts, sizes and timings', () => {
     const records: string[] = [];
     const output = new Writable({ write(chunk: Buffer, _encoding, done) { records.push(chunk.toString()); done(); } });
@@ -419,6 +470,8 @@ describe('structured log export', () => {
     logger.info({ channel: 'voice', language: 'secret', toolCalls: 7, greetingNoteApplied: 'secret' }, 'voice.owner_turn_answered_without_tool');
     logger.info({ channel: 'voice', outcome: 'ok', windowsBinding: 'authenticated', ...sensitive }, 'voice.pi_turn');
     logger.info({ channel: 'voice', outcome: 'ok', windowsBinding: 'secret words' }, 'voice.pi_turn');
+    logger.info({ channel: 'voice', outcome: 'failed', answeredFromResult: true, ...sensitive }, 'voice.pi_turn');
+    logger.info({ channel: 'voice', outcome: 'failed', answeredFromResult: 'secret words' }, 'voice.pi_turn');
     const base = { time: expect.any(Number), service: 'jarvis-backend' };
     expect(records.map((r) => JSON.parse(r))).toEqual([
       { ...base, level: 40, msg: 'windows.control_refused', piTurn: true, originBound: true, messageIdValid: true, ownerRequestBound: false, ownerMatches: true },
@@ -432,6 +485,8 @@ describe('structured log export', () => {
       { ...base, level: 30, msg: 'voice.owner_turn_answered_without_tool', channel: 'voice' },
       { ...base, level: 30, msg: 'voice.pi_turn', channel: 'voice', outcome: 'ok', windowsBinding: 'authenticated' },
       { ...base, level: 30, msg: 'voice.pi_turn', channel: 'voice', outcome: 'ok' },
+      { ...base, level: 30, msg: 'voice.pi_turn', channel: 'voice', outcome: 'failed', answeredFromResult: true },
+      { ...base, level: 30, msg: 'voice.pi_turn', channel: 'voice', outcome: 'failed' },
     ]);
     expect(records.join('') + JSON.stringify(sink.trackTrace.mock.calls)).not.toMatch(/secret/iu);
     expect(sink.trackTrace).toHaveBeenCalledWith(expect.objectContaining({ message: 'windows.control_refused' }));
@@ -557,6 +612,57 @@ describe('structured log export', () => {
       level: 30, time: expect.any(Number), service: 'jarvis-backend', msg: 'pi.turn', channel: 'chat', outcome: 'ok',
     });
     expect(records.join('')).not.toContain('private');
+  });
+
+  it('exports only a fixed failure kind and a short failure detail on pi.turn', () => {
+    const records: string[] = [];
+    const output = new Writable({ write(chunk: Buffer, _encoding, done) { records.push(chunk.toString()); done(); } });
+    const logger = createLogger({ logLevel: 'info' }, { ...sdk, trackTrace: vi.fn() }, output);
+    logger.info({ channel: 'voice', outcome: 'failed', failureKind: 'reply_not_written', failureDetail: 'no_final_reply' }, 'pi.turn');
+    expect(JSON.parse(records[0]!)).toEqual({
+      level: 30, time: expect.any(Number), service: 'jarvis-backend', msg: 'pi.turn',
+      channel: 'voice', outcome: 'failed', failureKind: 'reply_not_written', failureDetail: 'no_final_reply',
+    });
+    logger.info({ channel: 'voice', outcome: 'failed', failureKind: 'a private sentence', failureDetail: 'private text with spaces' }, 'pi.turn');
+    expect(JSON.parse(records[1]!)).toEqual({
+      level: 30, time: expect.any(Number), service: 'jarvis-backend', msg: 'pi.turn', channel: 'voice', outcome: 'failed',
+    });
+  });
+
+  it('exports only counts and fixed words about the last response on pi.turn, and drops anything else', () => {
+    const records: string[] = [];
+    const output = new Writable({ write(chunk: Buffer, _encoding, done) { records.push(chunk.toString()); done(); } });
+    const logger = createLogger({ logLevel: 'info' }, { ...sdk, trackTrace: vi.fn() }, output);
+    const shape = {
+      finalStatus: 'completed', finalReason: 'max_output_tokens', finalOutputItems: 2, finalMessages: 1, finalTextParts: 0, finalRefusals: 1,
+      finalMessagePhases: ['commentary', 'final_answer'], finalTextFrom: ['stream', 'item_done'], finalEvents: ['response.output_text.delta', 'response.completed'],
+    };
+    logger.info({ channel: 'chat', outcome: 'failed', ...shape }, 'pi.turn');
+    expect(JSON.parse(records[0]!)).toMatchObject(shape);
+    logger.info({
+      channel: 'chat', outcome: 'failed', finalStatus: 'Some private sentence', finalReason: 'a private reason', finalOutputItems: -1, finalMessages: 1.5, finalTextParts: 1e9, finalRefusals: '1',
+      finalMessagePhases: ['private text', 7, 'final_answer'], finalTextFrom: ['item_done', 'a reply', 'prompt'], finalEvents: ['Private Event', 'response.completed'],
+    }, 'pi.turn');
+    const kept = JSON.parse(records[1]!) as Record<string, unknown>;
+    expect(kept).toMatchObject({ finalMessagePhases: ['final_answer'], finalTextFrom: ['item_done'], finalEvents: ['response.completed'] });
+    for (const key of ['finalStatus', 'finalReason', 'finalOutputItems', 'finalMessages', 'finalTextParts', 'finalRefusals']) expect(kept).not.toHaveProperty(key);
+    // A token-shaped value is not a known word: an id or a name the provider chose must not pass for one.
+    const sentinels = ['resp_0f3a9c1d2b7e4a65', 'msg_private-id.1', 'sk-live-private-token', 'rent_due_on_friday', 'response.private_token'];
+    logger.info({
+      channel: 'chat', outcome: 'failed', failureDetail: sentinels[0], finalStatus: sentinels[1], finalReason: sentinels[2],
+      finalMessagePhases: [sentinels[3], 'final_answer'], finalEvents: [sentinels[4], 'response.completed', ...sentinels],
+    }, 'pi.turn');
+    const sentinelRecord = JSON.parse(records[2]!) as Record<string, unknown>;
+    expect(sentinelRecord).toMatchObject({ finalMessagePhases: ['final_answer'], finalEvents: ['response.completed'] });
+    for (const key of ['failureDetail', 'finalStatus', 'finalReason']) expect(sentinelRecord).not.toHaveProperty(key);
+    for (const sentinel of sentinels) expect(records[2]).not.toContain(sentinel);
+    // The safe category the gateway maps unknowns to is kept.
+    logger.info({ channel: 'chat', outcome: 'failed', failureDetail: 'other', finalStatus: 'other', finalReason: 'other', finalMessagePhases: ['other'], finalEvents: ['other'] }, 'pi.turn');
+    expect(JSON.parse(records[3]!)).toMatchObject({ failureDetail: 'other', finalStatus: 'other', finalReason: 'other', finalMessagePhases: ['other'], finalEvents: ['other'] });
+    // The same fields on another event are not exported.
+    logger.info({ channel: 'voice', outcome: 'ok', ...shape }, 'voice.pi_turn');
+    expect(JSON.parse(records[4]!)).not.toHaveProperty('finalStatus');
+    expect(JSON.parse(records[4]!)).not.toHaveProperty('finalTextFrom');
   });
 
   it('exports only the bounded fields of a weather.phase and drops places, queries and anything else', () => {

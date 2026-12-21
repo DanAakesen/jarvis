@@ -1,7 +1,7 @@
 import { setImmediate } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
 import { afterAll, describe, expect, it } from 'vitest';
-import { failureCopy } from '@jarvis/contracts';
+import { failureCopy, recoveryCopy } from '@jarvis/contracts';
 import { createApprovalInterpreter } from '../core/approval-interpreter.js';
 import { GoogleApiError } from '../google/api-client.js';
 import { answerClientTool } from '../pi/client-tools.js';
@@ -194,7 +194,7 @@ describe.concurrent('Chat and Voice behave the same for the same owner request',
       const path = 'Personal/Bluebird plan.md';
       const details = 'Bring a thermos and meet at the north gate at nine.';
       const content = `# Bluebird plan\n\n${details}`;
-      const expected = lateRateLimit ? `Read vault note: ${path}. ${failureCopy.reply_not_written.chat}` : details;
+      const expected = lateRateLimit ? `Found 1 vault note. Read vault note: ${path}. ${failureCopy.reply_not_written.chat}` : details;
       const { rows, chat, voice, chatWorld, voiceWorld } = await runBoth({
         title: `S2a: find a note and read it${lateRateLimit ? ' before an upstream failure' : ''}`,
         ...sequence(['Find my Bluebird plan note and tell me what is inside.']),
@@ -948,7 +948,7 @@ describe.concurrent('Chat and Voice behave the same for the same owner request',
       },
       { title: 'S18b a response that fails', script: [{ steps: [{ say: 'Let me' }], failWith: 'content_filter' }] as Script },
       {
-        title: 'S18c an unexpected error inside PI', script: [] as Script,
+        title: 'S18c an unexpected error inside PI', script: [] as Script, expected: recoveryCopy.generic.en,
         setup: (world: ParityWorld) => { world.piStore.getConversation = async () => { throw new Error('SQL unavailable'); }; },
         rules: {
           ...noTurnLedger,
@@ -957,7 +957,7 @@ describe.concurrent('Chat and Voice behave the same for the same owner request',
         } as Rules,
       },
       { title: 'S18d PI sends no answer', script: [{ steps: [] }] as Script },
-    ])('$title is told the same way in both channels', async ({ title, script, setup, rules }) => {
+    ])('$title is told the same way in both channels', async ({ title, script, setup, rules, expected }) => {
       const { rows, chat, voice } = await runBoth({
         title: `${title}: what Dan reads and what Dan hears`,
         ...sequence(['What is on my calendar tomorrow?']),
@@ -968,6 +968,8 @@ describe.concurrent('Chat and Voice behave the same for the same owner request',
       expect(chat.turns[0]!.kind).toBe('failure');
       expect(voice.turns[0]!.kind).toBe('failure');
       expect(voice.turns[0]!.failure).toBe(chat.turns[0]!.failure);
+      // Nothing had run when the store failed, so neither channel warns that part of it may be done.
+      if (expected) expect(chat.turns[0]!.failure).toBe(expected);
       expectParity(rows);
     }, 60_000);
 
@@ -1095,15 +1097,87 @@ describe.concurrent('Chat and Voice behave the same for the same owner request',
       expectParity(rows);
     }, 60_000);
 
-    it('S18h says what the work-status read proved without pretending to have written its summary', async () => {
+    it('S18h says the reply was not written, not the placeholder or a failed lookup, when the work-status read has no words of its own', async () => {
       const { rows, chat, voice } = await runBoth({
         title: 'S18h: an accepted response is rate limited after loading work status',
         ...sequence(['What is the status of the Jarvis project?']),
         script: [{ steps: [find('work status'), call('get_work_status', { project: 'jarvis' })], failWith: 'rate_limit_exceeded' }],
       });
-      for (const observation of [chat, voice]) expect(observation.turns[0]).toMatchObject({
-        kind: 'receipt', reply: `I got the work status. ${failureCopy.reply_not_written.chat}`,
+      for (const observation of [chat, voice]) {
+        expect(observation.turns[0]).toMatchObject({ kind: 'failure', reply: null, failure: recoveryCopy.replyNotWritten.en });
+        expect(observation.turns[0]!.failure).not.toContain('I got the work status');
+      }
+      expectParity(rows);
+    }, 60_000);
+
+    const emptyCalendar = async (_api: string, path: string) => (path.includes('calendarList') ? { items: [{ id: 'fixture.owner@gmail.com', primary: true, accessRole: 'owner' }] } : { items: [] });
+    const calendarRead = (world: ParityWorld) => [{ steps: [find('calendar list events'), call('calendar_list_events', { start: world.tomorrow, end: world.tomorrow })] }];
+
+    it.each([
+      ['English', 'What is on my calendar tomorrow?', /^There is nothing in your calendar on /u],
+      ['Danish', 'Hvad er der i min kalender i morgen, og hvad har jeg på programmet?', /^Der er ikke noget i din kalender på /u],
+    ])('S18i tells the verified empty day in %s in both channels when the model wrote no answer', async (language, question, words) => {
+      const { rows, chat, voice, chatWorld, voiceWorld } = await runBoth({
+        title: `S18i: a calendar read ends with no text (${language})`,
+        world: { google: emptyCalendar },
+        ...sequence([question]),
+        script: calendarRead,
       });
+      for (const observation of [chat, voice]) expect(observation.turns[0]).toMatchObject({ kind: 'receipt', reply: expect.stringMatching(words) });
+      expect(voice.turns[0]!.reply).toBe(chat.turns[0]!.reply);
+      for (const world of [chatWorld, voiceWorld]) {
+        expect(world.foundry.requests.filter(request => request.kind !== 'warmup').map(request => request.kind)).toEqual(['turn']);
+        // The words come from the saved receipt and stay out of the log.
+        expect(JSON.stringify(world.logs)).not.toMatch(/nothing in your calendar|ikke noget i din kalender/u);
+      }
+      expectParity(rows);
+    }, 60_000);
+
+    it.each([
+      ['English', 'What is on my calendar tomorrow?', recoveryCopy.generic.en],
+      ['Danish', 'Hvad er der i min kalender i morgen, og hvad har jeg på programmet?', recoveryCopy.generic.da],
+    ])('S18j never calls a day clear when the calendars could not all be read, in either channel (%s)', async (language, question, generic) => {
+      const { rows, chat, voice } = await runBoth({
+        title: `S18j: a calendar read that failed ends with no text (${language})`,
+        ...sequence([question]),
+        script: calendarRead,
+      });
+      for (const observation of [chat, voice]) {
+        expect(observation.turns[0]).toMatchObject({ kind: 'failure', reply: null, failure: generic });
+        expect(observation.turns[0]!.failure).not.toMatch(/nothing in your calendar|ikke noget i din kalender|calendar coverage/u);
+      }
+      expect(voice.turns[0]!.failure).toBe(chat.turns[0]!.failure);
+      expectParity(rows);
+    }, 60_000);
+
+    const withUnreadableCalendar = (events: Record<string, unknown>[]) => async (_api: string, path: string) => {
+      if (path.includes('calendarList')) {
+        return { items: [
+          { id: 'fixture.owner@gmail.com', primary: true, accessRole: 'owner' },
+          { id: 'fixture@group.calendar.google.com', dataOwner: 'fixture.owner@gmail.com', accessRole: 'reader' },
+        ] };
+      }
+      if (path.includes('fixture%40group')) throw new GoogleApiError('forbidden', 403);
+      return { items: events };
+    };
+    const nextRead = [{ steps: [find('calendar next event'), call('calendar_next_event', {})] }];
+    const visit = { id: 'visit', summary: 'Visit', start: { dateTime: '2026-11-23T10:00:00+01:00' }, end: { dateTime: '2026-11-23T12:00:00+01:00' } };
+
+    it.each([
+      ['English', 'When is my next event?', [], /^I couldn't find your next event in the part of your calendar I read, so I can't say whether/u],
+      ['Danish', 'Hvornår er min næste aftale?', [visit], /^Den næste aftale, jeg fandt, er mandag den 23\. november, 10:00 til 12:00, Visit\. Nogle kalendere kunne ikke læses/u],
+    ])('S18k never calls the next event certain or none coming when a calendar could not be read, in both channels (%s)', async (language, question, events, words) => {
+      const { rows, chat, voice } = await runBoth({
+        title: `S18k: a next-event read with an unreadable calendar ends with no text (${language})`,
+        world: { google: withUnreadableCalendar(events) },
+        ...sequence([question]),
+        script: nextRead,
+      });
+      for (const observation of [chat, voice]) {
+        expect(observation.turns[0]).toMatchObject({ kind: 'receipt', reply: expect.stringMatching(words) });
+        expect(observation.turns[0]!.reply).not.toMatch(/nothing in your calendar|ikke noget i din kalender|Your next event|Din næste aftale er/u);
+      }
+      expect(voice.turns[0]!.reply).toBe(chat.turns[0]!.reply);
       expectParity(rows);
     }, 60_000);
   });

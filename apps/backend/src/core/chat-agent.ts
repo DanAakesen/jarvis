@@ -81,6 +81,11 @@ export interface ConversationAgentInput {
   readonly onWriteReceipts?: (receipts: readonly import('../pi/turns.js').PiTurnWriteOutcome[]) => void;
   /** Told when the turn ends with no text because an attached visual Dan can see is the whole answer. */
   readonly onVisualAnswer?: () => void;
+  /**
+   * Told once when the turn ends, from the server's own tool ledger and never from a tool having started: whether anything the turn did
+   * could have changed something. `false` means every tool that ran was a verified read or none ran, so a retry is safe.
+   */
+  readonly onEffects?: (possible: boolean) => void;
 }
 
 export interface ConversationAgentToolCall {

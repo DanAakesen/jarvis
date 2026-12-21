@@ -21,8 +21,8 @@ import {
 } from './time.js';
 import { nextDigestAt } from './events/digest.js';
 import { classifyWakeQuietDiagnostic } from './quiet-diagnostics.js';
-import { itemFeedback, itemIdPattern as uuidPattern, mirrorOutreachRating, outreachFeedback } from './feedback.js';
-import type { OutreachStore } from './events/outreach-store.js';
+import { feedbackWriteUnavailable, itemFeedback, itemIdPattern as uuidPattern, outreachFeedback, outreachRevision, outreachView } from './feedback.js';
+import { OutreachRatingConflictError, type OutreachStore, type OutreachVoteState } from './events/outreach-store.js';
 import type { OwnerReminderStore } from './owner-reminder-store.js';
 import { createOwnerReminderHandlers } from './owner-reminders-http.js';
 import { withoutRefusalCode } from './events/event-queue.js';
@@ -707,11 +707,22 @@ function registerRoutes<Logger extends FastifyBaseLogger>(
 
     if (options.registerItemDetail) {
       app.get<{ Params: { id: string } }>('/proactive/items/:id', async (request, reply) => {
+        reply.header('Cache-Control', 'private, no-store');
         if (!owner(request, reply)) return;
         if (!uuidPattern.test(request.params.id)) return reply.code(404).send({ error: 'not_found' });
         const item = await options.store.items.get(request.params.id, true);
         if (!item) return reply.code(404).send({ error: 'not_found' });
-        return item;
+        if (!options.outreach) return item;
+        // The linked-vote token of the newest outreach for this visible finding: a string, or null once the lookup confirmed
+        // that none is linked. A failed lookup says so with `outreachRevisionUnavailable` and carries no token, so a client
+        // never reads a read failure as "unlinked"; a server without an outreach store sends neither (legacy).
+        try {
+          const linked = await options.outreach.getByItem(item.id);
+          return { ...item, outreachRevision: linked ? outreachRevision(linked) : null };
+        } catch {
+          app.log.warn({ reason: 'outreach_lookup_failed' }, 'proactive.failed');
+          return { ...item, outreachRevisionUnavailable: true };
+        }
       });
     }
 
@@ -720,20 +731,56 @@ function registerRoutes<Logger extends FastifyBaseLogger>(
       if (!uuidPattern.test(request.params.id)) return reply.code(404).send({ error: 'not_found' });
       const feedback = itemFeedback(request.body, options.now());
       if (!feedback) return reply.code(400).send({ error: 'invalid_request' });
+      // The outreach row orders a thumb, and a finding with an outreach is rated together with it in one atomic write; a
+      // failure saves neither and answers 503 feedback_write_unavailable. Only after the finding is known to be visible, as
+      // before. A finding without an outreach is rated alone. With `expectedRevision` the thumb is written only while the
+      // linked outreach vote still is what the client read, or already is the rating asked for (a retry that keeps the note).
+      if (options.outreach && (feedback.action === 'useful' || feedback.action === 'wrong')) {
+        const visible = await options.store.items.get(request.params.id);
+        if (!visible) return reply.code(404).send({ error: 'not_found' });
+        const rating = feedback.action === 'useful' ? 'up' : 'down';
+        const outreach = options.outreach;
+        try {
+          // A token is only honoured against a row that still exists: a link that vanished since the client read it is a
+          // change, never a licence to overwrite. `expectedRevision: null` is a confirmed absence, written under the store's lock.
+          let expected: OutreachVoteState | undefined;
+          if (feedback.expectedRevision !== undefined) {
+            const current = await outreach.getByItem(visible.id);
+            if (!current) {
+              if (feedback.expectedRevision !== null) return reply.code(409).send({ error: 'outreach_rating_changed' });
+              if (!await outreach.rateUnlinked(visible.id, rating)) return reply.code(404).send({ error: 'not_found' });
+              const rated = await options.store.items.get(visible.id).catch(() => undefined) ?? visible;
+              return { ...rated, outreachRevision: null };
+            }
+            const sameRating = current.rating === rating;
+            if (feedback.expectedRevision === null ? !sameRating
+              : outreachRevision(current) !== feedback.expectedRevision && !sameRating) {
+              return reply.code(409).send({ error: 'outreach_rating_changed', current: outreachView(current) });
+            }
+            expected = { rating: current.rating, note: current.ratingNote };
+          }
+          if (await outreach.rateByItem(visible.id, rating, expected)) {
+            // The vote is saved; a failed read-back must not turn it into a 503.
+            const rated = await options.store.items.get(visible.id).catch(() => undefined) ?? visible;
+            const linked = await outreach.getByItem(visible.id).catch(() => undefined);
+            return linked ? { ...rated, outreachRevision: outreachRevision(linked) } : rated;
+          }
+          // A token was sent for a link that no longer exists: that is a change, not a finding-only write.
+          if (feedback.expectedRevision !== undefined) return reply.code(409).send({ error: 'outreach_rating_changed' });
+        } catch (error) {
+          if (error instanceof OutreachRatingConflictError) {
+            // Without a readable current vote nothing is saved either: 409 when the link is gone, 503 when it cannot be read.
+            const current = await outreach.getByItem(visible.id).catch(() => null);
+            if (current !== null) {
+              return reply.code(409).send({ error: 'outreach_rating_changed', ...(current ? { current: outreachView(current) } : {}) });
+            }
+          }
+          app.log.warn({ reason: 'outreach_rating_failed' }, 'proactive.failed');
+          return reply.code(503).send({ error: feedbackWriteUnavailable });
+        }
+      }
       const item = await options.store.items.applyFeedback(request.params.id, feedback.action, feedback.snoozeUntil);
       if (!item) return reply.code(404).send({ error: 'not_found' });
-      // The finding of an event outreach carries the thumbs; keep the outreach ledger in step. A failure is reported so
-      // the client retries: the finding write is idempotent and the retry repairs the ledger.
-      if (options.outreach && (feedback.action === 'useful' || feedback.action === 'wrong')) {
-        try {
-          await options.outreach.rateByItem(item.id, feedback.action === 'useful' ? 'up' : 'down');
-          await mirrorOutreachRating(options.outreach, options.store.items, item.id);
-        } catch {
-          app.log.warn({ reason: 'outreach_rating_failed' }, 'proactive.failed');
-          return reply.code(503).send({ error: 'linked_feedback_unavailable' });
-        }
-        return (await options.store.items.get(item.id)) ?? item;
-      }
       return item;
     });
 
@@ -758,7 +805,7 @@ function registerRoutes<Logger extends FastifyBaseLogger>(
         if (Object.keys(query).some((key) => key !== 'limit') || !Number.isInteger(limit) || limit < 1 || limit > 50) {
           return reply.code(400).send({ error: 'invalid_request' });
         }
-        return { outreach: await outreach.recent(limit, new Date(options.now().getTime() - 90 * 86_400_000)) };
+        return { outreach: (await outreach.recent(limit, new Date(options.now().getTime() - 90 * 86_400_000))).map(outreachView) };
       });
 
       app.post<{ Params: { id: string } }>('/proactive/outreach/:id/feedback', async (request, reply) => {
@@ -767,18 +814,34 @@ function registerRoutes<Logger extends FastifyBaseLogger>(
         if (!uuidPattern.test(request.params.id)) return reply.code(404).send({ error: 'not_found' });
         const feedback = outreachFeedback(request.body);
         if (!feedback) return reply.code(400).send({ error: 'invalid_request' });
-        // Saving is idempotent (same rating and note keep `ratedAt`), so a retry always runs the finding sync below.
-        const record = await outreach.rate(request.params.id.toLowerCase(), feedback.rating, feedback.note);
-        if (!record) return reply.code(404).send({ error: 'not_found' });
-        if (record.itemId) {
-          try {
-            await mirrorOutreachRating(outreach, options.store.items, record.itemId);
-          } catch {
-            app.log.warn({ reason: 'item_rating_failed' }, 'proactive.failed');
-            return reply.code(503).send({ error: 'linked_feedback_unavailable' });
+        const id = request.params.id.toLowerCase();
+        const changed = async () => {
+          const current = await outreach.get(id);
+          return current ? reply.code(409).send({ error: 'outreach_rating_changed', current: outreachView(current) })
+            : reply.code(404).send({ error: 'not_found' });
+        };
+        try {
+          // With `expectedRevision` the vote is written only while it still is what the client read, or already is what the
+          // client asks for (a retry). The store repeats that check atomically with the write.
+          let expected: { rating: 'up' | 'down' | null; note: string | null } | undefined;
+          if (feedback.expectedRevision !== undefined) {
+            const current = await outreach.get(id);
+            if (!current) return reply.code(404).send({ error: 'not_found' });
+            if (outreachRevision(current) !== feedback.expectedRevision &&
+                !(current.rating === feedback.rating && current.ratingNote === feedback.note)) {
+              return reply.code(409).send({ error: 'outreach_rating_changed', current: outreachView(current) });
+            }
+            expected = { rating: current.rating, note: current.ratingNote };
           }
+          // Saving is idempotent (same rating and note keep `ratedAt`). The linked finding, or the vote on the linked chat
+          // message, is written in the same atomic step: a failure saves nothing, so the client simply sends it again.
+          const record = await outreach.rate(id, feedback.rating, feedback.note, expected);
+          return record ? outreachView(record) : reply.code(404).send({ error: 'not_found' });
+        } catch (error) {
+          if (error instanceof OutreachRatingConflictError) return changed();
+          app.log.warn({ reason: 'outreach_rating_failed' }, 'proactive.failed');
+          return reply.code(503).send({ error: feedbackWriteUnavailable });
         }
-        return record;
       });
     }
   };

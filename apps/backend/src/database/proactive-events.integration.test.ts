@@ -27,6 +27,9 @@ const administrator = new sql.ConnectionPool({ ...configuration, database: 'mast
 const pool = new sql.ConnectionPool({ ...configuration, database });
 const owner = randomUUID();
 const now = new Date('2026-11-15T10:00:00.000Z');
+const outreachStore = (ownerId: string) => createProactiveOutreachStore(pool, ownerId, async () => {
+  throw new Error('this fixture has no proactive settings');
+});
 
 beforeAll(async () => {
   await administrator.connect();
@@ -422,7 +425,7 @@ describe('event pipeline on SQL Server', () => {
   it('runs an event from the queue to a pushed outreach, a Now card and a rating', async () => {
     await pool.request().query('DELETE dbo.proactive_events; DELETE dbo.proactive_outreach;');
     const queue = createProactiveEventStore(pool, owner);
-    const outreach = createProactiveOutreachStore(pool, owner);
+    const outreach = outreachStore(owner);
     const pushes: unknown[] = [];
     const cards: unknown[] = [];
     const pipeline = createEventPipeline({
@@ -463,47 +466,25 @@ describe('event pipeline on SQL Server', () => {
 });
 
 describe('proactive outreach ledger on SQL Server', () => {
-  const outreach = createProactiveOutreachStore(pool, owner);
+  const outreach = outreachStore(owner);
   const itemId = randomUUID();
   const decision = {
     eventIds: ['e1'], tier: 'medium' as const, title: 'Deploy failed', body: 'Main is red.', why: 'blocks work',
     category: 'status' as const,
   };
 
-  it('creates, delivers, rates and reads back an outreach, including from the linked item', async () => {
+  // Rating, linked findings and chat messages need the settings and chat tables; the full-chain fixture in
+  // reply-notification-store.integration.test.ts covers them.
+  it('creates, delivers and reads back an outreach, including from the linked item', async () => {
     await pool.request().query('DELETE dbo.proactive_outreach');
     const created = await outreach.create({ decision, batchId: randomUUID(), itemId }, now);
     expect(created).toMatchObject({ tier: 'medium', rating: null, itemId, eventIds: ['e1'], delivery: [] });
     await outreach.recordDelivery(created.id, [{ channel: 'push', status: 'sent', reason: null }], now);
     expect(await outreach.pushesSince(new Date(now.getTime() - 1_000))).toBe(1);
-    expect((await outreach.rate(created.id, 'down', 'too noisy'))).toMatchObject({ rating: 'down', ratingNote: 'too noisy' });
-    expect(await outreach.rateByItem(itemId, 'up')).toBe(true);
-    expect(await outreach.rateByItem(randomUUID(), 'up')).toBe(false);
     const [row] = await outreach.recent(5, new Date(now.getTime() - 1_000));
-    expect(row).toMatchObject({ id: created.id, rating: 'up', delivery: [{ channel: 'push', status: 'sent' }] });
-    expect(await createProactiveOutreachStore(pool, randomUUID()).get(created.id)).toBeUndefined();
-  });
-
-  it('keeps the note and time of an identical linked vote, and drops the note of the opposite one', async () => {
-    await pool.request().query('DELETE dbo.proactive_outreach');
-    const linked = randomUUID();
-    const created = await outreach.create({ decision, batchId: randomUUID(), itemId: linked }, now);
-    const rated = await outreach.rate(created.id, 'down', 'too noisy');
-    await pool.request().input('id', sql.UniqueIdentifier, created.id)
-      .query(`UPDATE dbo.proactive_outreach SET rated_at = '2026-11-14T08:00:00' WHERE id = @id;`);
-    expect(await outreach.rateByItem(linked, 'down')).toBe(true);
-    expect(await outreach.getByItem(linked)).toMatchObject({
-      id: created.id, rating: 'down', ratingNote: 'too noisy', ratedAt: '2026-11-14T08:00:00.000Z',
-    });
-    expect(await outreach.rateByItem(linked, 'up')).toBe(true);
-    const flipped = await outreach.getByItem(linked);
-    expect(flipped).toMatchObject({ rating: 'up', ratingNote: null });
-    expect(flipped?.ratedAt).not.toBe(rated?.ratedAt);
-    expect(Date.parse(flipped!.ratedAt!)).toBeGreaterThan(Date.parse('2026-11-14T08:00:00.000Z'));
-    expect(await outreach.getByItem(randomUUID())).toBeUndefined();
-    expect(await createProactiveOutreachStore(pool, randomUUID()).getByItem(linked)).toBeUndefined();
-    expect(await createProactiveOutreachStore(pool, randomUUID()).rateByItem(linked, 'down')).toBe(false);
-    expect(await outreach.getByItem(linked)).toMatchObject({ rating: 'up' });
+    expect(row).toMatchObject({ id: created.id, rating: null, delivery: [{ channel: 'push', status: 'sent' }] });
+    expect(await outreach.getByItem(itemId)).toMatchObject({ id: created.id });
+    expect(await outreachStore(randomUUID()).get(created.id)).toBeUndefined();
   });
 
   it('rejects a tier outside low, medium and high', async () => {

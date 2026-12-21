@@ -5,7 +5,7 @@ import {
 import type { FastifyRequest } from 'fastify';
 import { finalizeChatBlock, VoiceWindowArchiveFailure } from './chat-blocks.js';
 import { chatTravel, leaveBy } from './chat-travel.js';
-import { appleMapsMatchSummary } from './tool-calls.js';
+import { appleMapsMatchSummary, confirmAppleMaps } from './tool-calls.js';
 import { ToolFailure, ToolRefusal, type JarvisTool } from './tool-registry.js';
 import { windowsTurn } from './windows-origin.js';
 import type { AppleMapsReceipt } from './workspace-commands.js';
@@ -87,6 +87,8 @@ export const appleMapsTool: JarvisTool = {
   sensitive: true,
   execution: { defaultEffect: 'read' },
   validateInput: isAppleMapsQuery,
+  // The lookup's own receipt says what was found and whether the card was shown, so it can speak for the call when no reply was written.
+  readout: result => confirmAppleMaps(result),
   async execute(input, request, signal) {
     if (!isAppleMapsQuery(input)) throw new ToolRefusal('Give a destination or place to search for, and optional origin, mode, arrival time or buffer.');
     const voice = request.jarvisPi === 'turn' && request.headers['x-jarvis-pi-channel'] === 'voice';

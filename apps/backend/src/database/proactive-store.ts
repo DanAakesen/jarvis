@@ -16,6 +16,7 @@ import {
   defaultProactiveSettings,
   sourceLabels,
   type FeedbackAction,
+  type FeedbackGuard,
   type FindingInput,
   type FindingWriteGuard,
   type ProactiveSettingsPatch,
@@ -258,6 +259,59 @@ export async function readDayTotals(request: sql.Request, owner: string, month: 
   return { beforeDay: Number(recordset[0]?.before_day ?? 0), day, ...(reportedDay === day ? {} : { reportedDay }) };
 }
 
+/**
+ * The SQL twin of `itemAllowed`: appended to a statement on `dbo.proactive_items`, it hides a finding whose category,
+ * related categories or suggestion scope the owner has switched off. Declares @categoryFlags, @suggestionScope and
+ * @travelEnabled on `request`.
+ */
+export function itemPolicySql(request: sql.Request, settings: ProactiveSettings): string {
+  request
+    .input('categoryFlags', sql.NVarChar(sql.MAX), JSON.stringify(settings.categories))
+    .input('suggestionScope', sql.NVarChar(16), settings.suggestionScope)
+    .input('travelEnabled', sql.Bit, settings.categories.travel);
+  return `AND (kind <> N'finding' OR category IS NULL OR owner_requested = 1 OR (
+      EXISTS (SELECT 1 FROM OPENJSON(@categoryFlags) AS category_flag
+        WHERE category_flag.[key] COLLATE Latin1_General_100_BIN2 = category
+          AND category_flag.[value] = N'true')
+      AND (@suggestionScope = N'all' OR suggestion_scope = @suggestionScope)
+      AND (@travelEnabled = 1 OR (
+        category <> N'travel' AND NOT EXISTS (
+          SELECT 1 FROM OPENJSON(
+            CASE WHEN ISJSON(evidence_json) = 1 THEN evidence_json ELSE N'{}' END, '$.relatedCategories'
+          ) AS related
+          WHERE related.[value] = N'travel'
+        )
+      ))
+      AND NOT EXISTS (
+        SELECT 1 FROM OPENJSON(
+          CASE WHEN ISJSON(evidence_json) = 1 THEN evidence_json ELSE N'{}' END, '$.relatedCategories'
+        ) AS related
+        WHERE NOT EXISTS (SELECT 1 FROM OPENJSON(@categoryFlags) AS related_flag
+          WHERE related_flag.[key] COLLATE Latin1_General_100_BIN2 = related.[value]
+            AND related_flag.[value] = N'true')
+      )
+    ))`;
+}
+
+/**
+ * Appended to a statement on `dbo.proactive_items`, it holds only while the finding still equals what the caller read
+ * (state, snooze, feedback, text, due time and urgency). Declares the @expected* parameters on `request`.
+ */
+export function feedbackGuardSql(request: sql.Request, expected: FeedbackGuard): string {
+  request.input('expectedState', sql.NVarChar(16), expected.state)
+    .input('expectedSnooze', sql.DateTime2, expected.snoozedUntil ? new Date(expected.snoozedUntil) : null)
+    .input('expectedFeedback', sql.NVarChar(16), expected.feedback)
+    .input('expectedTitle', sql.NVarChar(200), expected.title)
+    .input('expectedBody', sql.NVarChar(sql.MAX), expected.body)
+    .input('expectedDue', sql.DateTime2, expected.dueAt ? new Date(expected.dueAt) : null)
+    .input('expectedUrgency', sql.NVarChar(24), expected.urgency);
+  return `AND state = @expectedState
+    AND (snoozed_until = @expectedSnooze OR (snoozed_until IS NULL AND @expectedSnooze IS NULL))
+    AND (feedback = @expectedFeedback OR (feedback IS NULL AND @expectedFeedback IS NULL))
+    AND title = @expectedTitle AND body = @expectedBody AND urgency = @expectedUrgency
+    AND (due_at = @expectedDue OR (due_at IS NULL AND @expectedDue IS NULL))`;
+}
+
 export function createProactiveStore(pool: sql.ConnectionPool, ownerObjectId: string, announceChat?: () => void): ProactiveStore {
   const owner = ownerObjectId.toLowerCase();
   const defaults = defaultProactiveSettings();
@@ -276,26 +330,7 @@ export function createProactiveStore(pool: sql.ConnectionPool, ownerObjectId: st
       newsFeeds: [...defaults.newsFeeds],
     };
   };
-  const applyItemPolicy = (request: sql.Request, settings: ProactiveSettings) => {
-    request
-      .input('categoryFlags', sql.NVarChar(sql.MAX), JSON.stringify(settings.categories))
-      .input('suggestionScope', sql.NVarChar(16), settings.suggestionScope)
-      .input('travelEnabled', sql.Bit, settings.categories.travel);
-    return `AND (kind <> N'finding' OR category IS NULL OR owner_requested = 1 OR (
-      EXISTS (SELECT 1 FROM OPENJSON(@categoryFlags) AS category_flag
-        WHERE category_flag.[key] COLLATE Latin1_General_100_BIN2 = category
-          AND category_flag.[value] = N'true')
-      AND (@suggestionScope = N'all' OR suggestion_scope = @suggestionScope)
-      AND (@travelEnabled = 1 OR (
-        category <> N'travel' AND NOT EXISTS (
-          SELECT 1 FROM OPENJSON(
-            CASE WHEN ISJSON(evidence_json) = 1 THEN evidence_json ELSE N'{}' END, '$.relatedCategories'
-          ) AS related
-          WHERE related.[value] = N'travel'
-        )
-      ))
-    ))`;
-  };
+  const applyItemPolicy = itemPolicySql;
   return {
     recentWakes: limit => readWakeLog(pool, owner, limit),
     settings: {
@@ -497,15 +532,7 @@ export function createProactiveStore(pool: sql.ConnectionPool, ownerObjectId: st
           .input('owner', sql.UniqueIdentifier, owner)
           .input('id', sql.UniqueIdentifier, id);
         const policy = applyItemPolicy(request, settings);
-        if (expected) {
-          request.input('expectedState', sql.NVarChar(16), expected.state)
-            .input('expectedSnooze', sql.DateTime2, expected.snoozedUntil ? new Date(expected.snoozedUntil) : null)
-            .input('expectedFeedback', sql.NVarChar(16), expected.feedback)
-            .input('expectedTitle', sql.NVarChar(200), expected.title)
-            .input('expectedBody', sql.NVarChar(sql.MAX), expected.body)
-            .input('expectedDue', sql.DateTime2, expected.dueAt ? new Date(expected.dueAt) : null)
-            .input('expectedUrgency', sql.NVarChar(24), expected.urgency);
-        }
+        const guardSql = expected ? feedbackGuardSql(request, expected) : '';
         const { recordset } = await request
           .input('action', sql.NVarChar(16), action)
           .input('snoozeUntil', sql.DateTime2, snoozeUntil ? new Date(snoozeUntil) : null)
@@ -521,11 +548,7 @@ export function createProactiveStore(pool: sql.ConnectionPool, ownerObjectId: st
                 feedback = CASE WHEN @action IN (N'useful', N'wrong') THEN @action ELSE feedback END
             OUTPUT ${itemSelect('inserted')}
             WHERE id = @id AND owner_object_id = @owner ${policy}
-            ${expected ? `AND state = @expectedState
-              AND (snoozed_until = @expectedSnooze OR (snoozed_until IS NULL AND @expectedSnooze IS NULL))
-              AND (feedback = @expectedFeedback OR (feedback IS NULL AND @expectedFeedback IS NULL))
-              AND title = @expectedTitle AND body = @expectedBody AND urgency = @expectedUrgency
-              AND (due_at = @expectedDue OR (due_at IS NULL AND @expectedDue IS NULL))` : ''};`);
+            ${guardSql};`);
         const item = recordset[0] ? mapItem(recordset[0]) : undefined;
         return item && itemAllowed(settings, item) ? item : undefined;
       },

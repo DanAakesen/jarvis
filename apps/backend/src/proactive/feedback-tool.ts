@@ -8,6 +8,7 @@ import { findingMaterial } from './conversation-context.js';
 import { itemFeedback, itemIdPattern } from './feedback.js';
 import { dayKey, localDateTimeInstant, localTimeLabel } from './time.js';
 import type { FeedbackAction, ProactiveStore } from './store.js';
+import { OutreachRatingConflictError, type OutreachStore } from './events/outreach-store.js';
 import type { Item } from './types.js';
 
 const contextLifetime = 15 * 60_000;
@@ -161,7 +162,11 @@ function isInteractivePiTurn(request: FastifyRequest): boolean {
   return isPiCall(request) && request.jarvisPi === 'turn';
 }
 
-export function createItemFeedbackCapability(store: ProactiveStore, owner: string) {
+export function createItemFeedbackCapability(
+  store: ProactiveStore,
+  owner: string,
+  outreachOf?: () => Pick<OutreachStore, 'getByItem' | 'rateByItem' | 'rateUnlinked'> | undefined,
+) {
   const recalls = new Map<string, Recall[]>();
   const applied = new Map<string, { at: number; ownerText: string; itemId: string; action: FeedbackAction; snoozeUntil?: string }>();
   const pending = new Set<string>();
@@ -338,22 +343,58 @@ export function createItemFeedbackCapability(store: ProactiveStore, owner: strin
         const { state, snoozedUntil, feedback, title, body, dueAt, urgency } = current;
         pending.add(operation);
         let item: Item | undefined;
+        let voted = false;
+        let conflict = false;
         try {
+          const rating = input.action === 'useful' || input.action === 'wrong' ? input.action : undefined;
+          const outreach = rating ? outreachOf?.() : undefined;
+          // The linked vote this request starts from, so a newer vote from the other device is a conflict, not overwritten.
+          const linked = outreach ? await outreach.getByItem(input.itemId) : undefined;
           const latest = await ownerMessage(request, owner, signal);
           if (latest.text !== ownerText) {
             throw new ToolRefusal('Your request changed before saving. Please confirm the finding and action again. Nothing was changed.');
           }
           if (!parseInput(raw, new Date())) throw new ToolRefusal('The snooze time is no longer valid. Nothing was changed.');
           signal.throwIfAborted();
-          item = await store.items.applyFeedback(input.itemId, input.action, input.snoozeUntil,
-            { state, snoozedUntil, feedback, title, body, dueAt, urgency });
-          if (item) {
+          const guard = { state, snoozedUntil, feedback, title, body, dueAt, urgency };
+          if (rating && outreach) {
+            // A rating goes through the outreach store, so the finding and its linked outreach stay in step. The write is
+            // guarded by what this request read at its start: the newest linked rating and note, or a confirmed absence of
+            // any link (written under the store's lock), plus the finding itself. Never a blind write over a newer vote.
+            const vote = rating === 'useful' ? 'up' : 'down';
+            const fresh = await store.items.get(input.itemId);
+            const unchanged = fresh !== undefined && fresh.state === state && fresh.snoozedUntil === snoozedUntil &&
+              fresh.feedback === feedback && fresh.title === title && fresh.body === body &&
+              fresh.dueAt === dueAt && fresh.urgency === urgency;
+            if (unchanged) {
+              try {
+                voted = linked
+                  ? await outreach.rateByItem(input.itemId, vote, { rating: linked.rating, note: linked.ratingNote })
+                  : await outreach.rateUnlinked(input.itemId, vote, guard);
+              } catch (error) {
+                if (!(error instanceof OutreachRatingConflictError)) throw error;
+                conflict = true;
+              }
+              // A link that vanished since it was read is a change, never a licence to write the finding alone.
+              if (linked && !voted) conflict = true;
+              if (voted) item = await store.items.get(input.itemId);
+            }
+          } else {
+            item = await store.items.applyFeedback(input.itemId, input.action, input.snoozeUntil, guard);
+          }
+          if (item || voted) {
             applied.set(operation, {
               at: Date.now(), ownerText, itemId: input.itemId, action: input.action,
               ...(input.snoozeUntil ? { snoozeUntil: input.snoozeUntil } : {}),
             });
           }
         } finally { pending.delete(operation); }
+        if (conflict) {
+          throw new ToolRefusal('The rating or note on this finding\'s notification changed while your request was in flight, so nothing was overwritten. Read its current rating before trying again.');
+        }
+        if (!item && voted) {
+          throw new ToolRefusal('Your rating was saved, but the finding was hidden or removed meanwhile, so its state could not be read.');
+        }
         if (!item) throw new ToolRefusal('That finding changed, is missing or is hidden. Read its current state before trying again. Nothing was changed.');
         return feedbackResult(item, input.action);
       } catch (error) {

@@ -114,6 +114,7 @@ import { createSourceInputs } from './proactive/source-inputs.js';
 import { createPriorityService } from './proactive/events/priority/service.js';
 import { createFoundryPriorityScorer } from './proactive/events/priority/model-scorer.js';
 import type { ProactiveEventSink } from './proactive/events/types.js';
+import type { OutreachStore } from './proactive/events/outreach-store.js';
 import { createGitHubIssueClient } from './github/issues.js';
 import { createProjectPolicyStore } from './database/project-policy-store.js';
 import { createProjectPolicyEvaluator } from './github/project-policy.js';
@@ -700,13 +701,14 @@ try {
   // PI is the normal chat and voice engine once the Deploy workflow has provisioned it.
   const piAuth = createPiAuth(config.auth.tenantId, config.pi?.mcpSecret);
   const piRegistry = createPiTurnRegistry();
-  const piStore = database ? createPiStore(database.pool) : undefined;
   let announceSharedMessage: () => void = () => {};
   const proactiveStore = config.proactiveEnabled || config.pi
     ? database
       ? createProactiveStore(database.pool, config.auth.ownerObjectId, () => announceSharedMessage())
       : createMemoryProactiveStore(config.auth.ownerObjectId)
     : undefined;
+  // A vote on a proactive chat message also rates its linked finding, under the same settings the finding tools use.
+  const piStore = database ? createPiStore(database.pool, proactiveStore ? () => proactiveStore.settings.read() : undefined) : undefined;
   const activeXWatches = proactiveStore && readXWatchlist ? async () => {
     const settings = await proactiveStore.settings.read();
     if (settings.paused || !settings.sources.x || !piStore ||
@@ -1408,9 +1410,11 @@ try {
       database && vaultClient
     ? createOwnerReminderStore(database.pool, config.auth.ownerObjectId)
     : undefined;
+  let proactiveOutreach: OutreachStore | undefined;
   const proactiveToolsModule = createProactiveToolsModule({
     enabled: config.proactiveEnabled,
     ownerObjectId: config.auth.ownerObjectId,
+    outreach: () => proactiveOutreach,
     ...(proactiveStore ? { store: proactiveStore } : {}),
     ...(ownerReminderStore && vaultClient ? {
       ownerReminders: ownerReminderStore,
@@ -1437,7 +1441,9 @@ try {
       } : {}),
       ...(database ? {
         recordOutreachDelivery: (id, delivery, pushedAt) =>
-          createProactiveOutreachStore(database.pool, config.auth.ownerObjectId).recordDelivery(id, delivery, pushedAt),
+          createProactiveOutreachStore(database.pool, config.auth.ownerObjectId,
+            async () => { throw new Error('Delivery records never read findings settings.'); })
+            .recordDelivery(id, delivery, pushedAt),
       } : {}),
     }) : undefined;
   const brainComms = piGateway && piStore && piArea ? chatDelivery : undefined;
@@ -2587,6 +2593,7 @@ try {
     app.addHook('onClose', async () => { await listener?.close(); });
   }
   if (config.proactiveEnabled) registerProactive(app, {
+    registerOutreachStore: (outreach) => { proactiveOutreach = outreach; },
     rankingContext,
     xSource, watchedNotes,
     ...(xStatus ? { xStatus } : {}),

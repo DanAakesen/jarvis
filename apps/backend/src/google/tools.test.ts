@@ -113,7 +113,8 @@ function tools(options: Parameters<typeof scriptedGoogle>[0] = {}, settingsStore
       throw error;
     }
   };
-  return { call, calls, events };
+  const readout = (name: string, result: unknown, input: Json, language?: 'da' | 'en') => module.tools.find((tool) => tool.name === name)!.readout?.(result, input, language);
+  return { call, calls, events, readout };
 }
 
 const writes = (calls: readonly Call[]) => calls.filter((call) => call.method !== 'GET');
@@ -171,6 +172,46 @@ describe('personal calendar coverage', () => {
   it('skips a zero-length event without losing the rest of the agenda', async () => {
     const { call } = tools({ events: [event('point', 'Marker', '09:00', '09:00'), event('visit', 'Visit', '10:00', '12:00')] });
     expect(await call('calendar_today_agenda', {})).toMatchObject({ result: { events: [{ id: 'visit' }] } });
+  });
+
+  describe('the words for a read the model never answered', () => {
+    it('tells a verified empty day apart from one that could not be fully read, and names the day it covered', async () => {
+      const { call, readout } = tools();
+      const { result } = await call('calendar_today_agenda', {});
+      expect(result).toMatchObject({ date: '2026-11-23', events: [] });
+      expect(readout('calendar_today_agenda', result, {})).toBe('There is nothing in your calendar today, Monday 23 November.');
+      expect(readout('calendar_today_agenda', { ...(result as Json), partial: true }, {})).toContain("couldn't read all of your calendars");
+      // A result recorded before midnight is not "today" once the day has changed.
+      expect(readout('calendar_today_agenda', { ...(result as Json), date: '2026-11-22' }, {})).toBe('There is nothing in your calendar on Sunday 22 November.');
+    });
+
+    it('reads the recorded agenda back and leaves the model-visible result unchanged', async () => {
+      const { call, readout } = tools({ events: [event('visit', 'Visit', '10:00', '12:00')] });
+      const { result } = await call('calendar_today_agenda', {});
+      expect(readout('calendar_today_agenda', result, {})).toBe('You have one event today, Monday 23 November. 10:00 to 12:00, Visit.');
+      expect(JSON.stringify(result)).not.toContain('You have one event');
+    });
+
+    it('answers in the language of the turn, from the same verified result', async () => {
+      const { call, readout } = tools({ events: [event('visit', 'Visit', '10:00', '12:00')] });
+      const empty = tools();
+      const { result } = await call('calendar_today_agenda', {});
+      expect(readout('calendar_today_agenda', result, {}, 'da')).toBe('Du har én aftale i dag, mandag den 23. november. 10:00 til 12:00, Visit.');
+      expect(readout('calendar_today_agenda', (await empty.call('calendar_today_agenda', {})).result, {}, 'da')).toBe('Der er ikke noget i din kalender i dag, mandag den 23. november.');
+      const input = { start: '2026-11-23', end: '2026-11-23' };
+      const ranged = await call('calendar_list_events', input);
+      expect(readout('calendar_list_events', ranged.result, input, 'da')).toContain('mandag den 23. november');
+    });
+
+    it('answers a ranged search from its own range, and not an event lookup or a result of another shape', async () => {
+      const { call, readout } = tools({ events: [event('visit', 'Visit', '10:00', '12:00')] });
+      const input = { start: '2026-11-23', end: '2026-11-23', query: 'visit' };
+      const { result } = await call('calendar_list_events', input);
+      expect(readout('calendar_list_events', result, input)).toBe('Your calendar on Monday 23 November has one event that matches that search. 10:00 to 12:00, Visit.');
+      expect(readout('calendar_list_events', result, { eventId: 'visit' })).toBeUndefined();
+      expect(readout('calendar_list_events', { event: { id: 'visit' } }, input)).toBeUndefined();
+      expect(readout('calendar_list_events', result, { start: 'soon', end: 'later' })).toBeUndefined();
+    });
   });
 
   it('uses primary silently for ordinary reads on an unverified owner but refuses free-slot verification on primary-only or list failure', async () => {
@@ -580,6 +621,78 @@ describe('finding free time', () => {
       }],
     });
     await expect(rangeRun.call('calendar_find_free_slots', dayWindow, danMessage, undefined, duringRange.signal)).rejects.toMatchObject({ name: 'AbortError' });
+  });
+});
+
+describe('the words for a next event or free time the model never answered', () => {
+  const dayWindow = { startDateTime: '2026-11-23T09:00:00+01:00', endDateTime: '2026-11-23T17:00:00+01:00', durationMinutes: 60 };
+  const meeting = (id: string) => event(id, id, '14:00', '15:00');
+
+  it('names the next event from the verified result in both languages, and leaves the model-visible result unchanged', async () => {
+    const { call, readout } = tools({ events: [event('visit', 'Visit', '10:00', '12:00')] });
+    const { result } = await call('calendar_next_event', {});
+    expect(readout('calendar_next_event', result, {})).toBe('Your next event is Monday 23 November, 10:00 to 12:00, Visit.');
+    expect(readout('calendar_next_event', result, {}, 'da')).toBe('Din næste aftale er mandag den 23. november, 10:00 til 12:00, Visit.');
+    expect(JSON.stringify(result)).not.toContain('Your next event');
+  });
+
+  it('says nothing is coming only when the search finished, and not when it stopped at the page limit', async () => {
+    const empty = tools();
+    const finished = (await empty.call('calendar_next_event', {})).result;
+    const none = empty.readout('calendar_next_event', finished, {});
+    expect(none).toContain('nothing in your calendar in the next 60 days');
+    const declined = (id: string) => ({ ...meeting(id), attendees: [{ self: true, responseStatus: 'declined' }] });
+    const busy = tools({ calendarPage: calendarPages([
+      Array.from({ length: 49 }, (_, i) => declined('first-' + i)),
+      Array.from({ length: 50 }, (_, i) => declined('second-' + i)),
+      [declined('hundredth'), meeting('beyond-limit')],
+    ]) });
+    const stopped = (await busy.call('calendar_next_event', {})).result;
+    expect(stopped).toMatchObject({ event: null, truncated: true });
+    for (const language of ['en', 'da'] as const) {
+      expect(busy.readout('calendar_next_event', stopped, {}, language)).not.toBe(empty.readout('calendar_next_event', finished, {}, language));
+    }
+  });
+
+  it('never calls the next event certain, or none coming, when a calendar could not be read, and leaves a complete read as it was', async () => {
+    const providerDown = (): GoogleApiClient['calendarProviders'] => [{ bestEffort: true, discover: async () => ({ state: 'unavailable' }) }];
+    const found = tools({ events: [event('visit', 'Visit', '10:00', '12:00')], calendarProviders: providerDown() });
+    const seen = (await found.call('calendar_next_event', {})).result;
+    expect(seen).toMatchObject({ event: { id: 'visit' }, truncated: false, partial: true, warning: expect.any(String) });
+    expect(found.readout('calendar_next_event', seen, {}))
+      .toBe('The next event I found is Monday 23 November, 10:00 to 12:00, Visit. Some calendars could not be read, so there may be an earlier one.');
+    expect(found.readout('calendar_next_event', seen, {}, 'da')).toContain('Den næste aftale, jeg fandt, er mandag den 23. november');
+    const none = tools({ calendarProviders: providerDown() });
+    const unseen = (await none.call('calendar_next_event', {})).result;
+    expect(unseen).toMatchObject({ event: null, truncated: false, partial: true });
+    expect(none.readout('calendar_next_event', unseen, {})).toContain("can't say whether");
+    expect(none.readout('calendar_next_event', unseen, {}, 'da')).toContain('kan ikke sige');
+    const whole = tools({ events: [event('visit', 'Visit', '10:00', '12:00')] });
+    const complete = (await whole.call('calendar_next_event', {})).result;
+    expect(complete).not.toHaveProperty('partial');
+    expect(complete).not.toHaveProperty('warning');
+    expect(whole.readout('calendar_next_event', complete, {})).toBe('Your next event is Monday 23 November, 10:00 to 12:00, Visit.');
+  });
+
+  it('lists the open stretches of the asked window in both languages, and says plainly when none is open', async () => {
+    const { call, readout } = tools({ events: [event('dentist', 'Dentist', '11:00', '12:00')] });
+    const { result } = await call('calendar_find_free_slots', dayWindow);
+    expect(readout('calendar_find_free_slots', result, dayWindow)).toBe(
+      'You have 2 open stretches of at least 60 minutes on Monday 23 November between 09:00 and 17:00. 09:00 to 11:00. 12:00 to 17:00.',
+    );
+    expect(readout('calendar_find_free_slots', result, dayWindow, 'da')).toContain('Du har 2 ledige tidsrum');
+    const full = tools({ events: [event('all-day', 'Offsite', '00:00', '23:59')] });
+    const { result: none } = await full.call('calendar_find_free_slots', dayWindow);
+    expect(none).toMatchObject({ slots: [] });
+    expect(full.readout('calendar_find_free_slots', none, dayWindow)).toContain('no open stretch');
+  });
+
+  it('gives no words for a window it cannot read, or a result of another shape', async () => {
+    const { call, readout } = tools();
+    const { result } = await call('calendar_find_free_slots', dayWindow);
+    expect(readout('calendar_find_free_slots', result, { startDateTime: 'soon', endDateTime: 'later' })).toBeUndefined();
+    expect(readout('calendar_find_free_slots', { event: null }, dayWindow)).toBeUndefined();
+    expect(readout('calendar_next_event', { slots: [] }, {})).toBeUndefined();
   });
 });
 

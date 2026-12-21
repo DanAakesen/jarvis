@@ -27,6 +27,7 @@ import { safeActionConfirmation } from './brain/comms.js';
 import { persistedDraftWrite } from '../ui-navigation/draft-write-bindings.js';
 import { boundedConfirmation, classifyResultStatus, hasNoChangeFlag, receiptOutcome, unconfirmedOutcome } from './action-outcome.js';
 import { failedText, intentOf, isRecord, type ToolReceipt } from '../core/tool-receipt.js';
+import { toldBy, unresolvedReceipt } from './tool-telling.js';
 
 const maxFullResults = 3;
 const maxOtherResults = 5;
@@ -134,6 +135,14 @@ function recordWriteOutcome(grant: PiTurnGrant, entry: PiTurnWriteOutcome): void
 /** A tool can answer successfully at the transport level and still report, in its own `status`, that it did not do the work. */
 function toolReportsNotDone(result: unknown): boolean {
   return isRecord(result) && classifyResultStatus(result.status) === 'not_done';
+}
+
+/** The owner-facing readout of a read, which never fails the call it describes. */
+function readoutOf(tool: Pick<RegisteredTool, 'readout'>, result: unknown, args: unknown, language: 'da' | 'en' | undefined): string | undefined {
+  try {
+    const text = tool.readout?.(result, args, language)?.trim();
+    return text ? text : undefined;
+  } catch { return undefined; }
 }
 
 function classifyWriteOutcome(
@@ -662,6 +671,7 @@ export function createPiMcpRoutes(options: {
         grant.results.push({ tool: name, outcome: 'error' });
         const unknown = remoteEffect !== 'read';
         if (!unknown) grant.remote.unverified -= 1;
+        else if (!grant.brain && !grant.smoke) grant.receipts.push(unresolvedReceipt('', intentOf(remoteReceipt, args)));
         const errorResult = unknown
           ? { error: `${bridge.label} did not answer in time, so it may or may not have gone through. Check before trying again.`, outcomeUnknown: true }
           : { error: `${bridge.label} could not be reached. Nothing is confirmed as done.` };
@@ -692,14 +702,16 @@ export function createPiMcpRoutes(options: {
           actionReceiptId = ahead.id;
         }
       }
-      if (!grant.brain && !grant.smoke && isRemoteAction &&
-          (done.outcome === 'ok' || (done.outcome === 'error' && !done.outcomeUnknown))) {
+      if (!grant.brain && !grant.smoke && isRemoteAction) {
+        const confirmation = done.outcome === 'ok' ? reported : failedText(intentOf(remoteReceipt, args), errorReason(done.result));
         grant.receipts.push({
-          confirmation: done.outcome === 'ok'
-            ? reported
-            : failedText(intentOf(remoteReceipt, args), errorReason(done.result)),
+          confirmation,
           action: true,
-          ...(done.outcome !== 'ok' ? { failed: true } : {}),
+          ...toldBy({
+            tool: name, readOnly: false, outcome: done.outcome, notDone: false, confirmation,
+            changed: done.outcome === 'ok', outcomeUnknown: done.outcomeUnknown === true,
+            intent: intentOf(remoteReceipt, args), language: grant.language ?? 'en',
+          }),
         });
       }
       const result = attachReceiptId(done.result, actionReceiptId);
@@ -938,6 +950,10 @@ export function createPiMcpRoutes(options: {
         grant.results.push({ tool: tool.name, outcome: 'error' });
         const unknown = mayHaveRun && effect === 'action';
         recordWriteOutcome(grant, observedWriteOutcome(tool, effect, 'error', input.arguments, undefined, unknown));
+        // A route that gave up after it could have started a write says so in the one shared recovery, not in a line per tool.
+        if (unknown && !grant.brain && !grant.smoke) {
+          grant.receipts.push(unresolvedReceipt('', tool.receipt ? intentOf(tool.receipt, input.arguments) : undefined));
+        }
         return {
           outcome: 'error', isError: true, truncated: false, ...(unknown ? { outcomeUnknown: true } : {}),
           text: JSON.stringify({
@@ -1014,7 +1030,8 @@ export function createPiMcpRoutes(options: {
           const outcomeUnknown = outcome === 'error' && typeof parsed.result === 'object' && parsed.result !== null &&
             (parsed.result as { outcomeUnknown?: unknown }).outcomeUnknown === true;
           grant.results.push({ tool: tool.name, outcome });
-          recordWriteOutcome(grant, observedWriteOutcome(tool, effect, outcome, input.arguments, parsed.result, outcomeUnknown));
+          const observed = observedWriteOutcome(tool, effect, outcome, input.arguments, parsed.result, outcomeUnknown);
+          recordWriteOutcome(grant, observed);
           // Staging still uses action replay protection. Only the gateway's successful publication changes Home.
           if (outcome === 'ok' && effect === 'action' && tool.name !== 'stage_home_briefing' &&
               !toolReportsNotDone(parsed.result)) grant.actions.count += 1;
@@ -1049,16 +1066,27 @@ export function createPiMcpRoutes(options: {
             await reconcileJob(grant.brain, job, complete, outcome, parsed.result);
           }
           const readOnly = effect === 'read' || (tool.execution === undefined && readOnlyTools.has(tool.name));
-          if ((outcome === 'ok' || outcome === 'refused' || (outcome === 'error' && !outcomeUnknown)) &&
-              !grant.brain && !grant.smoke && typeof parsed.confirmation === 'string') {
-            grant.receipts.push({
-              confirmation: parsed.confirmation,
-              action: effect === 'action',
-              ...(outcome !== 'ok' || toolReportsNotDone(parsed.result) ? { failed: true } : {}),
-              // Set by the route only for a visual the owner can see; see core/index.ts.
-              ...(outcome === 'ok' && parsed.visual === true ? { visual: true } : {}),
-              ...(tool.presentationOnly ? { presentationOnly: true } : {}),
+          if (!grant.brain && !grant.smoke) {
+            const notDone = toolReportsNotDone(parsed.result);
+            const confirmation = typeof parsed.confirmation === 'string' ? parsed.confirmation : '';
+            const told = toldBy({
+              tool: tool.name, readOnly, outcome, notDone, confirmation,
+              readout: outcome === 'ok' && readOnly && !notDone ? readoutOf(tool, parsed.result, input.arguments, grant.language) : undefined,
+              changed: observed.changed === true, outcomeUnknown: observed.outcomeUnknown === true || outcomeUnknown,
+              intent: tool.receipt ? intentOf(tool.receipt, input.arguments) : undefined,
+              language: grant.language ?? 'en',
             });
+            // An error on an unconfirmed write is told through `unresolved`, so it is kept even when the route sent no sentence.
+            if (typeof parsed.confirmation === 'string' || told.unresolved) {
+              grant.receipts.push({
+                confirmation,
+                action: effect === 'action',
+                ...told,
+                // Set by the route only for a visual the owner can see; see core/index.ts.
+                ...(outcome === 'ok' && parsed.visual === true ? { visual: true } : {}),
+                ...(tool.presentationOnly ? { presentationOnly: true } : {}),
+              });
+            }
           }
           // The capability catalogue has no page or range selector, so keep every tool and feature visible.
           const result = grant.brain && outcome === 'ok' && readOnly

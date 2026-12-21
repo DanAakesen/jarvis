@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type { FastifyRequest } from 'fastify';
 import { isWindowsActionsBlockedForMessage, sharedVoiceTab, windowsOriginForMessage, windowsOwnerRequestForMessage, withVoiceTab } from '../core/windows-origin.js';
-import { failureCopy } from '@jarvis/contracts';
+import { failureCopy, recoveryCopy } from '@jarvis/contracts';
 import { phoneOriginForMessage } from '../core/phone-origin.js';
 import { describe, expect, it } from 'vitest';
 import type { ConversationAgentChunk, ConversationAgentInput } from '../core/chat-agent.js';
@@ -12,7 +12,7 @@ import {
 
 const turn = { text: 'what is next', messageId: '42', sessionId: '7', startedAt: 0 };
 
-function setup(agent: PiVoiceAgent, options: { deadlineMs?: number } = {}) {
+function setup(agent: PiVoiceAgent, options: { deadlineMs?: number; tool?: (activity: PiVoiceToolActivity) => void } = {}) {
   const spoken: string[] = [];
   const logs: PiVoiceTurnLog[] = [];
   const busy: boolean[] = [];
@@ -138,7 +138,8 @@ describe('PI voice turns', () => {
     await settled();
     expect(inputs).toEqual([{
       messageId: '42', requestId: expect.stringMatching(/^[a-f0-9-]{36}$/u), sessionId: '7', text: 'what is next', channel: 'voice',
-      proactiveContext: 'Jarvis told Dan about a build.', onTurnDeadline: expect.any(Function), onVisualAnswer: expect.any(Function), deadlineAt: expect.any(Number),
+      proactiveContext: 'Jarvis told Dan about a build.', onTurnDeadline: expect.any(Function), onVisualAnswer: expect.any(Function),
+      onEffects: expect.any(Function), deadlineAt: expect.any(Number),
     }]);
     expect(inputs[0]!.deadlineAt).toBeGreaterThanOrEqual(before + PI_VOICE_TURN_DEADLINE_MS);
     expect(inputs[0]!.deadlineAt).toBeLessThanOrEqual(after + PI_VOICE_TURN_DEADLINE_MS);
@@ -207,15 +208,112 @@ describe('PI voice turns', () => {
     const { turns, spoken, settled } = setup(agent);
     turns.start(turn);
     await settled();
-    expect(spoken).toEqual([failureCopy.cut_off.voice]);
+    expect(spoken).toEqual([recoveryCopy.unsure.en]);
   });
 
   it('treats an empty answer as a failure instead of speaking silence', async () => {
     const { turns, spoken, logs, settled } = setup(replying('  '));
     turns.start(turn);
     await settled();
-    expect(spoken).toEqual([failureCopy.no_reply.voice]);
+    expect(spoken).toEqual([recoveryCopy.unsure.en]);
     expect(logs[0]).toMatchObject({ outcome: 'failed' });
+  });
+
+  describe('an empty answer', () => {
+    // Chat tells the same: the warning needs a tool that could have run, which only reported tool starts can rule out.
+    const agent = (toolRan: boolean): PiVoiceAgent => ({ async *stream(input) {
+      if (toolRan) input.onToolActivity?.({ state: 'started', id: 'call_1' });
+      yield ' ';
+    } });
+    it.each([
+      [false, failureCopy.no_reply_stream.voice],
+      [true, recoveryCopy.unsure.en],
+    ])('with a tool run: %s', async (toolRan, expected) => {
+      const { turns, spoken, settled } = setup(agent(toolRan), { tool: () => undefined });
+      turns.start(turn);
+      await settled();
+      expect(spoken).toEqual([expected]);
+    });
+
+    // The gateway's own tool ledger outranks "a read started": a verified read cannot have changed anything.
+    it.each([
+      [false, failureCopy.no_reply_stream.voice],
+      [true, recoveryCopy.unsure.en],
+    ])('follows the engine when it reports whether anything could have run: %s', async (possible, expected) => {
+      const { turns, spoken, settled } = setup({ async *stream(input) {
+        input.onToolActivity?.({ state: 'started', id: 'call_1' });
+        input.onEffects?.(possible);
+        yield ' ';
+      } }, { tool: () => undefined });
+      turns.start(turn);
+      await settled();
+      expect(spoken).toEqual([expected]);
+    });
+  });
+
+  describe('an error nobody expected', () => {
+    const failing = (possible?: boolean): PiVoiceAgent => ({
+      // eslint-disable-next-line require-yield
+      async *stream(input) {
+        input.onToolActivity?.({ state: 'started', id: 'call_1' });
+        if (possible !== undefined) input.onEffects?.(possible);
+        throw new Error('secret provider detail');
+      },
+    });
+
+    it.each([
+      ['a verified read only', false, recoveryCopy.generic.en],
+      ['something that may have changed', true, recoveryCopy.unsure.en],
+      ['no report from the engine', undefined, recoveryCopy.unsure.en],
+    ])('warns about a half-done request only after %s', async (_name, possible, expected) => {
+      const { turns, spoken, logs, settled } = setup(failing(possible), { tool: () => undefined });
+      turns.start(turn);
+      await settled();
+      expect(spoken).toEqual([expected]);
+      expect(logs[0]).toMatchObject({ outcome: 'failed' });
+      expect(logs[0]).not.toHaveProperty('answeredFromResult');
+    });
+
+    it('keeps the warning when a write was recorded even if the engine says nothing could have run', async () => {
+      const { turns, spoken, settled } = setup({
+        // eslint-disable-next-line require-yield
+        async *stream(input) {
+          input.onWriteReceipts?.([{ tool: 'vault_task_complete', effect: 'action', outcome: 'ok', changed: true }]);
+          input.onEffects?.(false);
+          throw new Error('boom');
+        },
+      }, { tool: () => undefined });
+      turns.start({ ...turn, uiNavigationContext: 'Dan is on the tasks page.' });
+      await settled();
+      expect(spoken).toEqual([recoveryCopy.unsure.en]);
+    });
+
+    it('says it in Danish when Dan spoke Danish', async () => {
+      const { turns, spoken, settled } = setup(failing(false), { tool: () => undefined });
+      turns.start({ ...turn, text: 'Hvad har jeg på programmet i dag, og hvad skal jeg huske?' });
+      await settled();
+      expect(spoken).toEqual([recoveryCopy.generic.da]);
+    });
+  });
+
+  it('gives a verified read told from its own result and marks the turn answered, without changing the outcome', async () => {
+    const readout = 'There is nothing in your calendar today, Sunday 20 December.';
+    // eslint-disable-next-line require-yield
+    const agent: PiVoiceAgent = { async *stream() { throw new PiGatewayError('pi_failed', 'no_reply', { detail: 'no_reply', receipt: readout, answered: true }); } };
+    const { turns, logs } = setup(agent);
+    const result = await turns.run(turn);
+    expect(logs[0]).toMatchObject({ outcome: 'failed', answeredFromResult: true });
+    expect(result).toMatchObject({ outcome: 'failed', reply: readout, answeredFromResult: true });
+  });
+
+  it('does not mark a write receipt as an answered read', async () => {
+    // eslint-disable-next-line require-yield
+    const agent: PiVoiceAgent = { async *stream() { throw new PiGatewayError('pi_failed', 'reply_not_written', { receipt: 'Completed task: Pay rent.' }); } };
+    const { turns, logs } = setup(agent);
+    const result = await turns.run(turn);
+    expect(result.reply).toBe('Completed task: Pay rent.');
+    expect(logs[0]).not.toHaveProperty('answeredFromResult');
+    expect(result).not.toHaveProperty('answeredFromResult');
   });
 
   it('says nothing and reports the visual when a window Dan can see is the whole answer', async () => {
@@ -249,7 +347,7 @@ describe('PI voice turns', () => {
     const { turns, spoken, logs, settled } = setup(agent, { deadlineMs: 5 });
     turns.start(turn);
     await settled();
-    expect(spoken).toEqual([failureCopy.took_too_long.voice]);
+    expect(spoken).toEqual([recoveryCopy.unsure.en]);
     expect(logs[0]).toMatchObject({ outcome: 'timeout' });
   });
 

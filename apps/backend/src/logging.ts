@@ -3,6 +3,7 @@ import pino from 'pino';
 import type { Contracts } from 'applicationinsights';
 import type { BackendConfig } from './config.js';
 import {
+  failureCopy,
   reasoningEfforts,
   systemSmokeCheckIds,
   uiNavigationCommands,
@@ -26,6 +27,7 @@ import { azureUsageFailures, azureUsagePeriods } from './operations/azure-cost.j
 import { foundryJsonCompletionFailureReasons } from './core/approval-interpreter-foundry.js';
 import { foundryAgentIdPattern } from './core/foundry-agents.js';
 import { piSettingsSyncFailureReasons } from './pi/settings.js';
+import { isTurnFailureDetail, piIncompleteReasons, piMessagePhases, piResponseStatuses, piStreamEventTypes } from './pi/turn-log-words.js';
 
 // This is the external export boundary, replaced by an offline sink in tests.
 export interface TelemetrySink {
@@ -159,7 +161,7 @@ const events = new Set([
   'voice.delegation_received', 'voice.owner_group_persisted', 'voice.did_not_catch', 'voice.pi_turn_started',
   'voice.typed_input', 'voice.response_create_unanswered', 'voice.response_terminal_missing', 'voice.response_create_released', 'voice.response_ownership_ambiguous', 'voice.response_ownership_uncertain', 'voice.response_metadata_not_echoed',
   'windows.control_refused', 'voice.owner_input_waiting_on_announcement_binding', 'voice.owner_turn_answered_without_tool',
-  'voice.activity_published',
+  'voice.activity_published', 'voice.playback_interrupted', 'voice.playback_receipt',
   'voice.mai_transcription_failed', 'phone.mai_transcription_failed', 'voice.mai_credential_refresh_failed',
   'voice.mai_wait_outcome', 'voice.mai_session_summary',
   'credentials.codex_renewal', 'dispatcher.start_failed',
@@ -341,6 +343,8 @@ const browserSurfaces = new Set(['internal_browser', 'shared_internal_browser', 
 const piAzureCatalogueStates = new Set([
   'idle', 'ready', 'stale', 'starting', 'unreachable', 'empty', 'not_configured', 'not_searched',
 ]);
+/** The events whose text a reply was built from, as the gateway names them in `finalTextFrom` on `pi.turn`. */
+const piFinalTextSources = new Set(['stream', 'text_done', 'part_done', 'item_done', 'final_output']);
 
 export function isBackendRequestId(value: unknown): value is string {
   return typeof value === 'string' && /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/iu.test(value);
@@ -1370,6 +1374,8 @@ function safeFields(input: Record<string, unknown>, historical = false): Record<
     if (input.msg === 'voice.pi_turn' && (input.windowsBinding === 'authenticated' || input.windowsBinding === 'origin_only')) {
       fields.windowsBinding = input.windowsBinding;
     }
+    // A failed outcome that still told a verified read from its own result; only the flag is kept, never the words.
+    if (input.msg === 'voice.pi_turn' && input.answeredFromResult === true) fields.answeredFromResult = true;
     if (input.budgetRead === 'unavailable') fields.budgetRead = input.budgetRead;
     if (Number.isSafeInteger(input.toolCount) && Number(input.toolCount) >= 0 && Number(input.toolCount) <= 10_000) fields.toolCount = input.toolCount;
     if (input.msg === 'pi.turn') {
@@ -1379,6 +1385,25 @@ function safeFields(input: Record<string, unknown>, historical = false): Record<
       if (typeof input.contextAttached === 'boolean') fields.contextAttached = input.contextAttached;
       if (typeof input.contextResent === 'boolean') fields.contextResent = input.contextResent;
       if (typeof input.sessionPrefix === 'string' && /^[a-f0-9]{8}$/u.test(input.sessionPrefix)) fields.sessionPrefix = input.sessionPrefix;
+      // Which of the fixed failure sentences ended the turn and the gateway's own short reason; the words themselves never reach the log.
+      if (typeof input.failureKind === 'string' && Object.hasOwn(failureCopy, input.failureKind)) fields.failureKind = input.failureKind;
+      if (typeof input.failureDetail === 'string' && isTurnFailureDetail(input.failureDetail)) fields.failureDetail = input.failureDetail;
+      // What the last response held, never its words: the provider's status and stop reason, how many items, messages, text parts and refusals the completed output had, the message phases and event types seen, and which events gave the reply its text. Statuses, reasons, phases and event types are kept only when they are on the fixed lists; a provider's own token, even a plain one, never reaches the log.
+      if (typeof input.finalStatus === 'string' && piResponseStatuses.has(input.finalStatus)) fields.finalStatus = input.finalStatus;
+      if (typeof input.finalReason === 'string' && piIncompleteReasons.has(input.finalReason)) fields.finalReason = input.finalReason;
+      for (const key of ['finalOutputItems', 'finalMessages', 'finalTextParts', 'finalRefusals']) {
+        const value = input[key];
+        if (typeof value === 'number' && Number.isInteger(value) && value >= 0 && value <= 10_000) fields[key] = value;
+      }
+      const listed = (key: string, words: ReadonlySet<string>) => {
+        const value = input[key];
+        if (Array.isArray(value)) fields[key] = value.filter((word): word is string => typeof word === 'string' && words.has(word)).slice(0, 25);
+      };
+      listed('finalMessagePhases', piMessagePhases);
+      listed('finalEvents', piStreamEventTypes);
+      if (Array.isArray(input.finalTextFrom)) {
+        fields.finalTextFrom = input.finalTextFrom.filter((source): source is string => typeof source === 'string' && piFinalTextSources.has(source));
+      }
       if (typeof input.configuredModel === 'string' && /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/u.test(input.configuredModel)) {
         fields.configuredModel = input.configuredModel;
       }
@@ -1426,6 +1451,32 @@ function safeFields(input: Record<string, unknown>, historical = false): Record<
     }
     if (input.language === 'da' || input.language === 'en') fields.language = input.language;
     if (input.scope === 'windows' || input.scope === 'iphone') fields.scope = input.scope;
+    // What held a refused draft back, by kind only.
+    if (['mic_input', 'unanswered_turn', 'assistant_work'].includes(String(input.busyReason))) {
+      fields.busyReason = input.busyReason;
+    }
+    // Spoken turns an accepted draft released, by the evidence that released them: counts only.
+    for (const key of ['releasedNoSpeech', 'releasedProviderQuiet']) {
+      const value = input[key];
+      if (typeof value === 'number' && Number.isSafeInteger(value) && value > 0 && value <= 100) fields[key] = value;
+    }
+    // Speech left open that no audio was arriving for when the draft was accepted, and speech still streaming that the
+    // client said its own capture had paused (a Maps readout, a system interruption).
+    for (const key of ['releasedStalledSpeech', 'releasedSuspendedSpeech']) {
+      if (input[key] === true) fields[key] = true;
+    }
+  }
+  if (input.msg === 'voice.playback_interrupted' || input.msg === 'voice.playback_receipt') {
+    // Estimated audio durations and whether the device played anything: never audio, ids or words.
+    for (const key of ['queuedMs', 'playedMs', 'remainingMs', 'overrunMs', 'replies']) {
+      const value = input[key];
+      if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 && value <= 100_000_000) {
+        fields[key] = value;
+      }
+    }
+    if (typeof input.audible === 'boolean') fields.audible = input.audible;
+    if (input.reason === 'speech_started' || input.reason === 'typed_input') fields.reason = input.reason;
+    if (input.language === 'da' || input.language === 'en') fields.language = input.language;
   }
   if (input.msg === 'voice.activity_published') {
     // The state a client sees, what published it and what was still busy: no content.
@@ -1434,7 +1485,8 @@ function safeFields(input: Record<string, unknown>, historical = false): Record<
     if ([
       'response_started', 'response_completed', 'pi_started', 'pi_finished', 'delegation_received',
       'delegation_settled', 'commentary_sent', 'commentary_audio_timeout',
-      'input_transcript', 'input_audio', 'output_audio', 'microphone_active', 'microphone_muted', 'typed_input',
+      'input_transcript', 'input_audio', 'output_audio', 'microphone_active', 'microphone_muted', 'speech_started',
+      'typed_input',
       'playback_completed', 'session_ended', 'session_failed', 'session_reconnecting',
     ].includes(String(input.reason))) fields.reason = input.reason;
     if (typeof input.sinceLastMs === 'number' && Number.isSafeInteger(input.sinceLastMs) &&

@@ -28,6 +28,7 @@ import { createVaultPushReminderPass } from './vault-push-reminders.js';
 import type { SystemPushOutcome, SystemPushRequest } from './push-delivery.js';
 import type { ActivityAlert } from '../alerts.js';
 import { createEventPath, type EventConsumer, type EventPathOptions } from './events/wiring.js';
+import type { OutreachStore } from './events/outreach-store.js';
 import type { EventQueueStore } from './events/event-queue.js';
 import type { ProactiveEventSink } from './events/types.js';
 import type { BrainControl } from '../pi/brain/control.js';
@@ -90,6 +91,8 @@ export interface ProactiveCompositionOptions extends ContextDependencies {
   /** Hands producers outside this module (webhook, alerts) the queue's entrance. */
   pollWatches?: ((sink: ProactiveEventSink, signal: AbortSignal) => Promise<void>) | undefined;
   registerEventSink?: (sink: ProactiveEventSink) => void;
+  /** Hands the chat finding-feedback tool the outreach store the routes use, so a chat thumb is the same linked write. */
+  registerOutreachStore?: (outreach: OutreachStore) => void;
   background?: BrainControl;
   situation?: PiSituationService;
 }
@@ -162,6 +165,7 @@ export function registerProactive<Logger extends FastifyBaseLogger>(
     logger: options.logger,
   });
   if (events) options.registerEventSink?.(events.sink);
+  if (events?.outreach) options.registerOutreachStore?.(events.outreach);
   // Event alerts reuse the owner reminder schedule, ticker and outbox; with the setting off nothing is read or planned.
   const eventAlertSettings = options.settingsStore;
   const eventAlertsReady = ownerReminderReady && options.calendarEventAlertStore !== undefined &&

@@ -86,7 +86,8 @@ export function createEventPath(options: EventPathOptions): EventPath | undefine
   const queue = options.pool
     ? createProactiveEventStore(options.pool, options.ownerObjectId) : createMemoryEventQueueStore();
   const outreach: OutreachStore = options.pool
-    ? createProactiveOutreachStore(options.pool, options.ownerObjectId) : createMemoryOutreachStore();
+    ? createProactiveOutreachStore(options.pool, options.ownerObjectId, () => options.store.settings.read())
+    : createMemoryOutreachStore(undefined, options.store.items);
   let pipeline: EventConsumer;
   if (options.brain) {
     pipeline = options.brain(queue);
