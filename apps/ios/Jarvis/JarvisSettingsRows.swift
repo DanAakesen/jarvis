@@ -15,6 +15,7 @@ enum JarvisSettingsLayout {
     static let swatch: CGFloat = 20
     static let editorMinimum: CGFloat = 96
     static let insetOutline: CGFloat = 1.5
+    static let backdropSample: CGFloat = 112
 }
 
 /// The mark on a field whose change is not saved yet: a small caution dot with a text label for assistive tech.

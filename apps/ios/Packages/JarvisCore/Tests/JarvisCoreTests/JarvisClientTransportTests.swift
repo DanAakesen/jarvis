@@ -414,6 +414,124 @@ final class JarvisClientTransportTests: XCTestCase {
         XCTAssertEqual(try JSONDecoder().decode(JarvisSettingsPatch.self, from: body), valid)
     }
 
+    func testBackdropPictureUploadSendsOneMultipartFileAndReadsTheStoredRevision() async throws {
+        let revision = String(repeating: "ab", count: 16)
+        let reply = jsonResponse(status: 201, body: ["revision": revision, "width": 1200, "height": 800, "size": 90_000])
+        let transport = FakeHTTPTransport([.response(reply)])
+        let settings = JarvisSettingsClient(client: try makeClient(transport: transport, tokenStore: FakeTokenStore(token: "js.fixture")))
+        let png = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 0])
+
+        let upload = try await settings.uploadBackdropPicture(png)
+
+        XCTAssertEqual(upload, JarvisBackdropUpload(revision: revision, width: 1200, height: 800, size: 90_000))
+        let request = try XCTUnwrap(await transport.recordedRequests().first)
+        XCTAssertEqual(request.method, .post)
+        XCTAssertEqual(request.url.path, "/api/settings/appearance/backdrop")
+        XCTAssertEqual(request.headers["Authorization"], authorization("js.fixture"))
+        XCTAssertTrue(try XCTUnwrap(request.headers["Content-Type"]).hasPrefix("multipart/form-data; boundary=jarvis-"))
+        let body = try XCTUnwrap(request.body)
+        XCTAssertNotNil(body.range(of: Data(#"name="file"; filename="backdrop.png""#.utf8)))
+        XCTAssertNotNil(body.range(of: Data("Content-Type: image/png".utf8)))
+    }
+
+    func testBackdropPictureUploadKeepsTheServersSentenceAndNeverSendsAnUnreadableFile() async throws {
+        let sentence = "That picture is too large. Choose one under 10 MB."
+        let transport = FakeHTTPTransport([
+            .response(jsonResponse(status: 413, body: ["error": sentence])),
+            .response(HTTPResponse(statusCode: 503)),
+        ])
+        let settings = JarvisSettingsClient(client: try makeClient(transport: transport, tokenStore: FakeTokenStore(token: "js.fixture")))
+        let jpeg = Data([0xFF, 0xD8, 0xFF, 0xE0, 0, 0])
+
+        do {
+            _ = try await settings.uploadBackdropPicture(jpeg)
+            XCTFail("A refused picture was accepted")
+        } catch JarvisBackdropError.refused(let text) {
+            XCTAssertEqual(text, sentence)
+        }
+        do {
+            _ = try await settings.uploadBackdropPicture(jpeg)
+            XCTFail("An unavailable store was accepted")
+        } catch JarvisSettingsClientError.unavailable {}
+        for data in [Data(), Data("not a picture".utf8), Data(repeating: 0xFF, count: 4)] {
+            do {
+                _ = try await settings.uploadBackdropPicture(data)
+                XCTFail("A file that is not a picture reached the transport")
+            } catch JarvisBackdropError.refused {}
+        }
+        let tooLarge = Data([0xFF, 0xD8, 0xFF]) + Data(count: JarvisBackdropRules.uploadLimit)
+        do {
+            _ = try await settings.uploadBackdropPicture(tooLarge)
+            XCTFail("An oversized picture reached the transport")
+        } catch JarvisBackdropError.refused {}
+        let sent = await transport.recordedRequests().count
+        XCTAssertEqual(sent, 2)
+    }
+
+    func testBackdropPictureDownloadAcceptsOnlyAStoredJpegOfThatRevision() async throws {
+        let revision = String(repeating: "0f", count: 16)
+        let jpeg = Data([0xFF, 0xD8, 0xFF, 0xE0, 1, 2, 3])
+        let transport = FakeHTTPTransport([
+            .response(HTTPResponse(statusCode: 200, headers: ["content-type": "image/jpeg"], body: jpeg)),
+            .response(HTTPResponse(statusCode: 200, headers: ["content-type": "text/html"], body: Data("<!doctype html>".utf8))),
+            .response(HTTPResponse(statusCode: 404)),
+        ])
+        let settings = JarvisSettingsClient(client: try makeClient(transport: transport, tokenStore: FakeTokenStore(token: "js.fixture")))
+
+        let loaded = try await settings.loadBackdropPicture(revision: revision)
+        XCTAssertEqual(loaded, jpeg)
+        for expected: JarvisSettingsClientError in [.invalidResponse, .notFound] {
+            do {
+                _ = try await settings.loadBackdropPicture(revision: revision)
+                XCTFail("An unreadable answer was accepted")
+            } catch {
+                XCTAssertEqual(error as? JarvisSettingsClientError, expected)
+            }
+        }
+        do {
+            _ = try await settings.loadBackdropPicture(revision: "../../settings")
+            XCTFail("A path was accepted as a revision")
+        } catch JarvisSettingsClientError.invalidRequest {}
+        let requests = await transport.recordedRequests()
+        XCTAssertEqual(requests.map(\.url.path), Array(repeating: "/api/settings/appearance/backdrop/\(revision)", count: 3))
+        XCTAssertEqual(requests.first?.headers["Accept"], "image/jpeg")
+    }
+
+    func testBackdropFieldsValidateAgainstTheSyncedRegistryBeforeSaving() async throws {
+        let registry = try JSONDecoder().decode(JarvisSettingsValue.self, from: Data(#"""
+        {
+            "backdrop": {"schema": {"type": "string", "enum": ["dots", "color", "image"]}},
+            "backdrop-color": {"schema": {"type": ["string", "null"], "pattern": "^#[0-9a-fA-F]{6}$", "maxLength": 7}},
+            "backdrop-image": {"schema": {"type": ["string", "null"], "pattern": "^[0-9a-f]{32}$", "minLength": 32, "maxLength": 32}}
+        }
+        """#.utf8))
+        let revision = String(repeating: "c3", count: 16)
+        let response = jsonResponse(status: 200, body: ["settings": [:], "options": [:], "credentials": []])
+        let transport = FakeHTTPTransport([.response(response), .response(response)])
+        let settings = JarvisSettingsClient(client: try makeClient(transport: transport, tokenStore: FakeTokenStore(token: "js.fixture")))
+
+        let invalid: [[String: JarvisSettingsValue]] = [
+            ["backdrop": .string("video")], ["backdrop-image": .string("#FFAA00")], ["backdrop-image": .string(String(repeating: "A", count: 32))],
+            ["backdrop-image": .string("abc")], ["backdrop-color": .string(revision)], ["backdrop-color": .integer(1)],
+        ]
+        for fields in invalid {
+            do {
+                _ = try await settings.saveSettings(.init(areas: ["appearance": fields]), appearanceRegistry: registry)
+                XCTFail("An invalid backdrop field reached the transport")
+            } catch JarvisSettingsClientError.invalidRequest {}
+        }
+        let valid = JarvisSettingsPatch(areas: ["appearance": [
+            "backdrop": .string("image"), "backdrop-image": .string(revision), "backdrop-color": .string("#2A2523"),
+        ]])
+        _ = try await settings.saveSettings(valid, appearanceRegistry: registry)
+        let reverted = JarvisSettingsPatch(areas: ["appearance": [
+            "backdrop": .string("dots"), "backdrop-image": .null, "backdrop-color": .null,
+        ]])
+        _ = try await settings.saveSettings(reverted, appearanceRegistry: registry)
+        let sent = await transport.recordedRequests().count
+        XCTAssertEqual(sent, 2)
+    }
+
     func testOnlyThePresentStandingInstructionIsAcceptedAsAModeInstruction() throws {
         func patch(_ mode: String) -> JarvisSettingsPatch {
             .init(areas: ["personality": ["modeInstructions": .object([mode: .string("Be brief.")])]])

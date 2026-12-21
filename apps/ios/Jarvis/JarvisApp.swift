@@ -70,6 +70,7 @@ struct JarvisApp: App {
             #endif
         }
         .jarvisDesignRoot()
+        .jarvisBackdropRoot()
         #if DEBUG && targetEnvironment(simulator)
         if let appearance = JarvisAppearanceAudit.launchArgument {
             root

@@ -214,6 +214,7 @@ struct ContentView: View {
             guard scenePhase == .active, !fixtureMode, let settingsClient else { return }
             while !Task.isCancelled {
                 try? await JarvisNativeAppearance.shared.sync(settingsClient)
+                await JarvisNativeAppearance.shared.syncBackdropPicture(settingsClient)
                 do { try await Task.sleep(for: .seconds(30)) } catch { return }
             }
         }

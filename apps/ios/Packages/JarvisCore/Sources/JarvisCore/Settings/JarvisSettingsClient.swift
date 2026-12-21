@@ -541,6 +541,67 @@ public struct JarvisSettingsClient: Sendable {
         return try await send(.patch, path: ["settings"], body: body)
     }
 
+    /// Stores a picture for the backdrop. It is private and not chosen yet: the returned revision is saved as
+    /// `backdrop-image` with the choice, so a failed upload or save never changes the saved backdrop. Throws
+    /// `JarvisBackdropError.refused` with the server's own sentence when it does not take the picture.
+    public func uploadBackdropPicture(_ data: Data) async throws -> JarvisBackdropUpload {
+        guard !data.isEmpty, let type = JarvisBackdropRules.imageType(of: data) else {
+            throw JarvisBackdropError.refused(JarvisBackdropRules.notAPicture)
+        }
+        guard data.count <= JarvisBackdropRules.uploadLimit else {
+            throw JarvisBackdropError.refused(JarvisBackdropRules.tooLarge)
+        }
+        let boundary = "jarvis-" + UUID().uuidString
+        let body = JarvisNoteAttachmentRules.multipart(
+            data, filename: "backdrop." + type.fileExtension, mimeType: type.mimeType, boundary: boundary
+        )
+        let response: HTTPResponse
+        do {
+            response = try await client.performAuthenticatedRequest(
+                method: .post, path: ["settings", "appearance", "backdrop"], body: body,
+                contentType: "multipart/form-data; boundary=\(boundary)", idempotent: false,
+                additionalSuccessStatuses: [400, 413, 415], timeout: .seconds(60), limitToConfiguredTimeout: false
+            )
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            throw Self.map(error)
+        }
+        guard response.statusCode == 201 else {
+            struct Reason: Decodable { let error: String }
+            if let reason = try? JSONDecoder().decode(Reason.self, from: response.body), !reason.error.isEmpty {
+                throw JarvisBackdropError.refused(reason.error)
+            }
+            throw JarvisSettingsClientError.httpStatus(response.statusCode)
+        }
+        guard let upload = try? JSONDecoder().decode(JarvisBackdropUpload.self, from: response.body),
+              JarvisBackdropRules.isRevision(upload.revision) else {
+            throw JarvisSettingsClientError.invalidResponse
+        }
+        return upload
+    }
+
+    /// The stored picture of a backdrop revision: a JPEG, never larger than the server's limit.
+    public func loadBackdropPicture(revision: String) async throws -> Data {
+        guard JarvisBackdropRules.isRevision(revision) else { throw JarvisSettingsClientError.invalidRequest }
+        let response: HTTPResponse
+        do {
+            response = try await client.performAuthenticatedRequest(
+                method: .get, path: ["settings", "appearance", "backdrop", revision], contentType: nil, idempotent: true,
+                accept: "image/jpeg", timeout: .seconds(60), limitToConfiguredTimeout: false
+            )
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            throw Self.map(error)
+        }
+        guard JarvisBackdropRules.imageType(of: response.body) == .jpeg,
+              response.body.count <= JarvisBackdropRules.storedLimit else {
+            throw JarvisSettingsClientError.invalidResponse
+        }
+        return response.body
+    }
+
     public func loadModels() async throws -> JarvisModelCatalogue {
         try await send(.get, path: ["models"], idempotent: true)
     }
@@ -1300,9 +1361,14 @@ public enum JarvisSettingsLogic {
             return number >= minimum && number <= maximum
                 && (schema?["type"] != .string("integer") || value.integerValue != nil)
         case .array(let types) where types == [.string("string"), .string("null")]:
-            return value == .null || value.stringValue.map {
-                $0.utf8.count == 7 && matches($0, pattern: #"^#[a-fA-F0-9]{6}$"#)
-            } == true
+            guard value != .null else { return true }
+            guard let text = value.stringValue else { return false }
+            // A nullable string follows its own pattern and length (the backdrop picture's revision); without one it
+            // is a #RRGGBB colour.
+            let pattern = schema?["pattern"]?.stringValue ?? #"^#[a-fA-F0-9]{6}$"#
+            let minimum = schema?["minLength"]?.integerValue ?? 0
+            let maximum = schema?["maxLength"]?.integerValue ?? 7
+            return (minimum...max(minimum, maximum)).contains(text.utf8.count) && matches(text, pattern: pattern)
         default:
             return false
         }
