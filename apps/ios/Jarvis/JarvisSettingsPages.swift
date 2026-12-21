@@ -70,9 +70,9 @@ struct JarvisSettingsInstructionsPage: View {
                 }
             }
             fixedRules(title: "Home format rules", group: "format",
-                       note: "Fixed. The shape and size of a briefing. Your instruction cannot change them.")
+                       note: "Fixed text included in the relevant briefing prompt.")
             fixedRules(title: "Home privacy rules", group: "privacy",
-                       note: "Fixed. Your instruction works within these rules.")
+                       note: "Fixed text included in the relevant briefing prompt.")
             fixedRules(title: "Home checks", group: "checks",
                        note: "Fixed. What the server verifies before an item shows.")
             fixedRules(title: "Home instruction", group: "instruction",
