@@ -90,16 +90,30 @@ struct FactoryDeliveryView: View {
 /// The four counts as passive tags: the dot and the words say the state, so colour never carries it alone. Red only
 /// shows while something needs Dan.
 struct FactoryDeliveryCounts: View {
-    let counts: FactoryOverview.Counts
+    let needsDan: Int
+    let working: Int
+    let queued: Int
+    let done: Int
     @Environment(\.jarvisTheme) private var theme
+
+    init(counts: FactoryOverview.Counts) {
+        self.init(needsDan: counts.needsDan, working: counts.working, queued: counts.queued, done: counts.done)
+    }
+
+    init(needsDan: Int, working: Int, queued: Int, done: Int) {
+        self.needsDan = needsDan
+        self.working = working
+        self.queued = queued
+        self.done = done
+    }
 
     var body: some View {
         ScrollView(.horizontal) {
             HStack(spacing: theme.spacing.compact) {
-                JarvisStatusTag(tone: counts.needsDan > 0 ? .bad : .off, title: "\(counts.needsDan) need you")
-                JarvisStatusTag(tone: .warn, title: "\(counts.working) working")
-                JarvisStatusTag(tone: .neutral, title: "\(counts.queued) queued")
-                JarvisStatusTag(tone: .ok, title: "\(counts.done) done")
+                JarvisStatusTag(tone: needsDan > 0 ? .bad : .off, title: "\(needsDan) need you")
+                JarvisStatusTag(tone: .warn, title: "\(working) working")
+                JarvisStatusTag(tone: .neutral, title: "\(queued) queued")
+                JarvisStatusTag(tone: .ok, title: "\(done) done")
             }
         }
         .scrollIndicators(.hidden)
@@ -248,49 +262,6 @@ private struct FactoryDeliveryRow: View {
         if let phase = item.phase { result.append((label: "Phase", value: phase)) }
         result.append((label: "Updated", value: JarvisFactoryTime.stamp(item.updatedAt, language: copy.language)))
         return result
-    }
-}
-
-/// A compact delivery card for pages that only glance at it (Home): the four counts and the one piece of work that
-/// needs Dan, else the first one that is working. It reads only; tapping hands the issue back to the caller.
-struct FactoryDeliverySummaryCard: View {
-    let overview: FactoryOverview
-    let onOpen: () -> Void
-    @Environment(\.jarvisDesign) private var design
-    @Environment(\.jarvisTheme) private var theme
-
-    var body: some View {
-        let palette = design.palette
-        Button(action: onOpen) {
-            JarvisPanel(title: "Delivery") {
-                VStack(alignment: .leading, spacing: theme.spacing.small) {
-                    FactoryDeliveryCounts(counts: overview.counts)
-                    if let item = overview.attention {
-                        VStack(alignment: .leading, spacing: theme.spacing.xxSmall) {
-                            Text("#\(item.issue.number) \(item.issue.title)")
-                                .font(JarvisFont.font(size: 14, weight: .medium))
-                                .foregroundStyle(palette.ink)
-                                .multilineTextAlignment(.leading)
-                                .lineLimit(2)
-                            Text(item.action ?? item.headline)
-                                .font(JarvisFont.font(size: 12.5, weight: item.action == nil ? .regular : .medium))
-                                .foregroundStyle(item.action == nil ? palette.inkMuted : palette.critical)
-                                .multilineTextAlignment(.leading)
-                                .lineLimit(2)
-                            if !item.steps.isEmpty { JarvisStatusStrip(segments: item.steps.map(\.state.dot)) }
-                        }
-                    } else {
-                        Text("Nothing needs you.")
-                            .font(JarvisFont.font(size: 13))
-                            .foregroundStyle(palette.inkMuted)
-                    }
-                }
-            }
-        }
-        .buttonStyle(.plain)
-        .accessibilityElement(children: .combine)
-        .accessibilityHint("Opens the delivery overview")
-        .accessibilityIdentifier("factory.delivery.summary")
     }
 }
 

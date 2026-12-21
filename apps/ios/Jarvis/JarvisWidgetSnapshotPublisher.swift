@@ -213,21 +213,11 @@ final class JarvisWidgetSnapshotPublisher {
         }
     }
 
-    /// The delivery overview of up to three projects, read through the same cache the Factory page uses. The backend
-    /// reconciles GitHub itself, so this is one read per project and never a second source.
+    /// The delivery summary the Delivery widgets show, loaded the same way as the Home card (`FactoryDeliveryLoader`).
     private func loadDelivery(now: Date) async -> Result<JarvisDeliveryWidgetData, Error> {
         guard let factoryClient else { return .failure(JarvisTodayDataError.unavailable) }
         do {
-            var overviews: [FactoryOverview] = []
-            for project in try await factoryClient.projects().prefix(3) {
-                let projectID = project.id
-                let resolved: JarvisResolved<FactoryOverview> = await JarvisAppCache.repository(
-                    .factory, scope: "overview:\(projectID)"
-                ) { try await factoryClient.fetchOverview(projectId: projectID, validator: $0) }.resolve()
-                guard let overview = resolved.value else { throw resolved.error ?? JarvisClientError.networkFailure }
-                overviews.append(overview)
-            }
-            return .success(JarvisWidgetBuilder.delivery(now: now, overviews: overviews))
+            return .success(try await FactoryDeliveryLoader.load(client: factoryClient, now: now))
         } catch {
             return .failure(error)
         }
