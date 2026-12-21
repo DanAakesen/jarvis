@@ -1,0 +1,388 @@
+import Foundation
+import JarvisCore
+@testable import LivePeerPrototype
+
+// Synthetic peer: a scripted media stack and broker. No microphone, camera, network or WebRTC library.
+
+@MainActor
+final class FakeMedia: LiveMedia {
+    enum Failure: Error { case rejected }
+
+    var offerSDP: String?
+    var applyError: Error?
+    private(set) var offers: [String] = []
+    private(set) var appliedAnswers: [String] = []
+    /// Every call to `setMicrophoneEnabled`, in order. A new libwebrtc audio track starts enabled.
+    private(set) var microphoneCalls: [Bool] = []
+    private(set) var isPlaybackEnabled = true
+    private(set) var attached: LiveShareSource?
+    private(set) var isClosed = false
+    /// While set, `makeOffer` waits for `releaseOffer()`: the window in which Dan can end a call that has no offer yet.
+    var holdsOffer = false
+    private var offerWaiting: CheckedContinuation<Void, Never>?
+    /// While set, `apply(answer:)` waits for `releaseApply()`: the window between the host's `ready` and a live call.
+    var holdsApply = false
+    private var applyWaiting: CheckedContinuation<Void, Never>?
+
+    var isMicrophoneEnabled: Bool { microphoneCalls.last ?? true }
+    var isOfferPending: Bool { offerWaiting != nil }
+
+    func makeOffer(withVideo: Bool) async throws -> String {
+        if holdsOffer { await withCheckedContinuation { offerWaiting = $0 } }
+        let sdp = offerSDP ?? "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n"
+            + (withVideo ? "m=video 9 UDP/TLS/RTP/SAVPF 96\r\n" : "")
+            + "m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n"
+        offers.append(sdp)
+        return sdp
+    }
+
+    func releaseOffer() {
+        offerWaiting?.resume()
+        offerWaiting = nil
+    }
+
+    func apply(answer: String) async throws {
+        if holdsApply { await withCheckedContinuation { applyWaiting = $0 } }
+        if let applyError { throw applyError }
+        appliedAnswers.append(answer)
+    }
+
+    func releaseApply() {
+        applyWaiting?.resume()
+        applyWaiting = nil
+    }
+
+    var isApplyPending: Bool { applyWaiting != nil }
+
+    func setMicrophoneEnabled(_ enabled: Bool) { microphoneCalls.append(enabled) }
+    func setRemotePlaybackEnabled(_ enabled: Bool) { isPlaybackEnabled = enabled }
+    func attachVideo(_ source: LiveShareSource) { attached = source }
+    func detachVideo() { attached = nil }
+    func close() {
+        isClosed = true
+        attached = nil
+    }
+}
+
+@MainActor
+final class FakeBroker: LiveBroker {
+    var replies: [LiveConnectOutcome] = []
+    var holdsReplies = false
+    private(set) var offers: [String] = []
+    private(set) var sent: [LiveControlFrame] = []
+    private var waiting: [CheckedContinuation<LiveConnectOutcome, Never>] = []
+
+    var waitingCount: Int { waiting.count }
+
+    func connect(offerSDP: String) async -> LiveConnectOutcome {
+        offers.append(offerSDP)
+        if holdsReplies { return await withCheckedContinuation { waiting.append($0) } }
+        return replies.isEmpty ? .fallback("create_failed") : replies.removeFirst()
+    }
+
+    func send(_ frame: LiveControlFrame) { sent.append(frame) }
+
+    /// Answers the oldest connect still waiting, which is how a delayed reply reaches the device.
+    func reply(_ outcome: LiveConnectOutcome) { waiting.removeFirst().resume(returning: outcome) }
+}
+
+/// SIMULATED. Stands in for the `/voice` relay's typed-input handling and for the Live model. It mirrors
+/// `receiveTypedInput` in the relay on main (d7e40f6dc), read from source and never captured from a running server:
+/// per-connection ids, a repeat of the same text answered with the same receipt, the same id with other text refused as
+/// `conflict`, and a record that is lost when the connection drops. Whether a message saved this way ever reaches the
+/// real Live model is not modelled and not proven: `liveAnswer` simply reads what was saved.
+@MainActor
+final class SimulatedConversation {
+    struct Frame: Equatable {
+        let clientMessageID: String
+        let text: String
+    }
+
+    private(set) var saved: [(messageID: String, text: String)] = []
+    private(set) var received: [Frame] = []
+    private var known: [String: (text: String, messageID: String)] = [:]
+    /// The reason the relay refuses the next frame with. A refusal saves nothing.
+    var refuseNext: String?
+
+    static func accepted(_ id: String, _ messageID: String = "m1") -> String {
+        #"{"type":"jarvis.voice.input_text.receipt","clientMessageId":"\#(id)","status":"accepted","messageId":"\#(messageID)"}"#
+    }
+
+    static func rejected(_ id: String, _ reason: String) -> String {
+        #"{"type":"jarvis.voice.input_text.receipt","clientMessageId":"\#(id)","status":"rejected","reason":"\#(reason)"}"#
+    }
+
+    /// The relay's notice that a saved message will get no spoken reply (the provider could not answer it).
+    static func replyUnavailable(_ messageID: String, _ reason: String = "timeout") -> String {
+        #"{"type":"jarvis.voice.reply.unavailable","messageId":"\#(messageID)","reason":"\#(reason)"}"#
+    }
+
+    /// The receipt JSON the relay would answer with.
+    func receive(_ frame: Frame) -> String {
+        received.append(frame)
+        let id = frame.clientMessageID
+        let text = frame.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let reason = refuseNext {
+            refuseNext = nil
+            return Self.rejected(id, reason)
+        }
+        if let earlier = known[id] {
+            return earlier.text == text ? Self.accepted(id, earlier.messageID) : Self.rejected(id, "conflict")
+        }
+        let messageID = "m\(saved.count + 1)"
+        saved.append((messageID, text))
+        known[id] = (text, messageID)
+        return Self.accepted(id, messageID)
+    }
+
+    /// The voice connection closed: the relay forgets every id it knew on it. Saved messages stay saved.
+    func connectionDropped() { known = [:] }
+
+    /// What a follow-up spoken afterwards can draw on. SIMULATED: it only reads the saved messages.
+    func liveAnswer(to spoken: String) -> String {
+        "Re \(spoken). Known: " + saved.map(\.text).joined(separator: "; ")
+    }
+}
+
+/// SIMULATED voice socket in front of a `SimulatedConversation`. Receipts are queued, never pushed, so a test decides
+/// when (or whether) each one arrives. A refusal throws what JarvisCore's `VoiceSessionClient.sendInputText` throws.
+@MainActor
+final class SimulatedVoicePath: LiveTypedChannel {
+    enum Behaviour {
+        /// The relay gets the frame and its receipt is queued.
+        case delivers
+        /// Nothing was written: this connection has not announced typing.
+        case refuses
+        /// The relay gets and saves the frame, its receipt is queued, and the write still reports a failure.
+        case writesThenFails
+        /// The write fails and the relay never sees the frame.
+        case lostBeforeTheRelay
+    }
+
+    enum Failure: Error { case socketClosed }
+
+    let relay = SimulatedConversation()
+    var behaviour = Behaviour.delivers
+    /// What this connection's `ready` said about `acceptsMicrophoneSuspended`. The test that announces typing sets it.
+    var advertisesMicrophoneSuspended = false
+    /// Every call to `sendInputText`, including refused and lost ones.
+    private(set) var attempts: [SimulatedConversation.Frame] = []
+    /// The capture-held reading the session passed with each attempt.
+    private(set) var captureReadings: [Bool] = []
+    /// What JarvisCore's real encoder writes for each attempt: the exact bytes that would leave on the Voice socket.
+    /// With a JarvisCore that has the microphone claim, the claim is what `VoiceSessionClient` would add: the reading,
+    /// and only when this connection advertised it. A core without it can never carry the key.
+    private(set) var wire: [String] = []
+    private var queuedReceipts: [String] = []
+
+    func sendInputText(clientMessageID: String, text: String, captureSuspended: Bool) async throws {
+        let frame = SimulatedConversation.Frame(clientMessageID: clientMessageID, text: text)
+        attempts.append(frame)
+        captureReadings.append(captureSuspended)
+        #if JARVISCORE_MICROPHONE_CLAIM
+        wire.append(try VoiceClientMessage.inputText(
+            clientMessageID: clientMessageID, text: text,
+            microphoneSuspended: captureSuspended && advertisesMicrophoneSuspended).jsonString())
+        #else
+        wire.append(try VoiceClientMessage.inputText(clientMessageID: clientMessageID, text: text).jsonString())
+        #endif
+        switch behaviour {
+        case .delivers:
+            queuedReceipts.append(relay.receive(frame))
+        case .refuses:
+            throw VoiceProtocolError.invalidState
+        case .writesThenFails:
+            queuedReceipts.append(relay.receive(frame))
+            throw Failure.socketClosed
+        case .lostBeforeTheRelay:
+            throw Failure.socketClosed
+        }
+    }
+
+    func takeReceipts() -> [String] {
+        defer { queuedReceipts = [] }
+        return queuedReceipts
+    }
+
+    /// The connection dies: queued receipts never arrive, the relay forgets its ids, and the next `ready` must say
+    /// again what it advertises.
+    func drop() {
+        queuedReceipts = []
+        advertisesMicrophoneSuspended = false
+        relay.connectionDropped()
+    }
+}
+
+@MainActor
+final class Rig {
+    let broker = FakeBroker()
+    let typedPath = SimulatedVoicePath()
+    private(set) var medias: [FakeMedia] = []
+    var events: [LivePeerEvent] = []
+    /// Every media made from now on holds its offer until `releaseOffer()`.
+    var holdsOffers = false
+    private(set) var session: LivePeerSession!
+    private var requestCount = 0
+
+    var media: FakeMedia { medias[medias.count - 1] }
+
+    init(
+        requestIDs: [String]? = nil, typed channel: (any LiveTypedChannel)? = nil, typedOwner: String? = nil,
+        typedOwnerEpoch: Int? = nil
+    ) {
+        var scripted = requestIDs ?? []
+        session = LivePeerSession(
+            makeMedia: { [unowned self] in
+                let media = FakeMedia()
+                media.holdsOffer = holdsOffers
+                medias.append(media)
+                return media
+            },
+            broker: broker,
+            typed: channel ?? typedPath,
+            requestIDs: { [unowned self] in
+                requestCount += 1
+                return scripted.isEmpty ? "r\(requestCount)" : scripted.removeFirst()
+            },
+            typedOwner: typedOwner,
+            typedOwnerEpoch: typedOwnerEpoch,
+            onEvent: { [unowned self] in events.append($0) })
+    }
+
+    static func ready(epoch: Int = 1, video: Bool = false, session: String = "js-1", grantId: String? = "grant-1") -> LiveConnectOutcome {
+        .ready(LiveReady(
+            jarvisSessionId: session, grantId: grantId, epoch: epoch,
+            sdpAnswer: "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n", video: video))
+    }
+
+    /// A call that is already live.
+    static func live(
+        epoch: Int = 1, video: Bool = false, offerVideo: Bool = false, grantId: String? = "grant-1", typedOwner: String? = nil,
+        typedOwnerEpoch: Int? = nil
+    ) async -> Rig {
+        let rig = Rig(typedOwner: typedOwner, typedOwnerEpoch: typedOwnerEpoch)
+        rig.broker.replies = [ready(epoch: epoch, video: video, grantId: grantId)]
+        await rig.session.start(offerVideo: offerVideo)
+        return rig
+    }
+
+    static func frame(
+        _ type: String, _ fields: String = "", epoch: Int = 1, session id: String = "js-1", grant: String = "grant-1"
+    ) -> LiveServerFrame {
+        let json = #"{"type":"jarvis.live.\#(type)","jarvisSessionId":"\#(id)","grantId":"\#(grant)","epoch":\#(epoch)\#(fields.isEmpty ? "" : "," + fields)}"#
+        return try! JSONDecoder().decode(LiveServerFrame.self, from: Data(json.utf8))
+    }
+
+    /// Delivers a frame exactly as the broker's `toClient` stamps it.
+    func receive(_ type: String, _ fields: String = "", epoch: Int = 1, session id: String = "js-1", grant: String = "grant-1") {
+        session.receive(Self.frame(type, fields, epoch: epoch, session: id, grant: grant))
+    }
+
+    func workStarted(_ delegationId: String = "d_watch", callId: String = "c_watch", epoch: Int = 1) {
+        receive("work.started", #""delegationId":"\#(delegationId)","callId":"\#(callId)","tool":"ask_jarvis""#, epoch: epoch)
+    }
+
+    func workFinished(_ outcome: String, delegationId: String = "d_watch", callId: String = "c_watch", epoch: Int = 1) {
+        receive("work.finished", #""delegationId":"\#(delegationId)","callId":"\#(callId)","outcome":"\#(outcome)""#, epoch: epoch)
+    }
+
+    /// The broker's answer to the last control the device sent.
+    func answerLastControl(_ result: String, epoch: Int = 1) {
+        let last = broker.sent[broker.sent.count - 1]
+        receive("control.result", #""for":"jarvis.live.x","requestId":"\#(last.requestId!)","result":\#(result)"#, epoch: epoch)
+    }
+
+    func settle(until condition: () -> Bool) async {
+        var turns = 0
+        while !condition(), turns < 1_000 {
+            await Task.yield()
+            turns += 1
+        }
+    }
+
+    // MARK: Typed text
+
+    /// The binding the host stamps on voice-socket messages of the current call.
+    var binding: LiveBinding { session.binding! }
+
+    /// The voice socket announces typing on this call's connection. `acceptsMicrophoneSuspended` is the optional
+    /// capability field: nil leaves it out, as a relay that does not offer it does.
+    func typedReady(
+        maxChars: Int = 4_000, interruptResponse: Bool = true, acceptsMicrophoneSuspended: Bool? = nil,
+        binding: LiveBinding? = nil
+    ) {
+        let capability = acceptsMicrophoneSuspended.map { #","acceptsMicrophoneSuspended":\#($0)"# } ?? ""
+        typedPath.advertisesMicrophoneSuspended = acceptsMicrophoneSuspended == true
+        deliverTyped(
+            #"{"type":"jarvis.voice.input_text.ready","maxChars":\#(maxChars),"interruptResponse":\#(interruptResponse)\#(capability)}"#,
+            binding: binding)
+    }
+
+    func deliverTyped(_ json: String, binding: LiveBinding? = nil) {
+        session.receiveTyped(VoiceServerMessage.decode(json), binding: binding ?? self.binding)
+    }
+
+    /// Delivers every receipt the simulated relay has answered with so far.
+    func flushReceipts(binding: LiveBinding? = nil) {
+        typedPath.takeReceipts().forEach { deliverTyped($0, binding: binding) }
+    }
+
+    /// Presses Send and lets the write run. Returns the id when a frame was attempted.
+    @discardableResult
+    func sendTyped() async -> String? {
+        let before = typedPath.attempts.count
+        guard let id = session.sendTyped() else { return nil }
+        await settle(until: { typedPath.attempts.count > before })
+        await Task.yield()
+        return id
+    }
+
+    /// Like `sendTyped`, for a test that expects a frame to be attempted.
+    @discardableResult
+    func send() async throws -> String {
+        guard let id = await sendTyped() else { throw SendNotAttempted() }
+        return id
+    }
+
+    struct SendNotAttempted: Error {}
+
+    /// The voice socket drops while the Live call carries on.
+    func voicePathDrops() {
+        typedPath.drop()
+        session.typedPathLost(binding: binding)
+    }
+
+    var typedSavedEvents: [LivePeerEvent] {
+        events.filter { if case .typedSaved = $0 { true } else { false } }
+    }
+
+    var reachedLiveEvents: [LivePeerEvent] {
+        events.filter { if case .typedReachedLive = $0 { true } else { false } }
+    }
+
+    /// The host's evidence that Live received a saved message. The broker owner has yet to define the real signal, so
+    /// a test supplies it on purpose and never from a receipt.
+    func reachedLive(_ messageID: String = "m1", binding: LiveBinding? = nil) {
+        session.typedReachedLive(messageID: messageID, binding: binding ?? self.binding)
+    }
+
+    /// Every handoff offer the session made, in order, whether it rode on the end or came from a later actual end.
+    var handoffOffers: [LiveTypedHandoffOffer] {
+        events.compactMap { event in
+            switch event {
+            case let .ended(_, offer): offer
+            case let .typedHandoff(offer): offer
+            default: nil
+            }
+        }
+    }
+
+    var lastOffer: LiveTypedHandoffOffer? { handoffOffers.last }
+
+    var lastHandoff: VoiceTypedHandoff? { lastOffer?.handoff }
+
+    /// The host confirms the last offer, as Chat does once the words are in the conversation's composer.
+    func confirmLastHandoff() {
+        if let offer = lastOffer { session.confirmTypedHandoff(offer.id) }
+    }
+}

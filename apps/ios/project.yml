@@ -14,6 +14,8 @@ packages:
   MSAL:
     url: https://github.com/AzureAD/microsoft-authentication-library-for-objc
     exactVersion: 2.17.0
+  LivePeerNativeAdapter:
+    path: Prototypes/LivePeer/NativeAdapter
 targets:
   Jarvis:
     type: application
@@ -38,11 +40,14 @@ targets:
       - path: Widgets/JarvisNotesWidgetViews.swift
       - path: Widgets/JarvisWidgetSamples.swift
       - path: WidgetPreviews
+      - path: Prototypes/LivePeer/CompileProbe
     dependencies:
       - package: JarvisCore
         product: JarvisCore
       - package: MSAL
         product: MSAL
+      - package: LivePeerNativeAdapter
+        product: LivePeerNativeAdapter
       - target: JarvisBroadcast
         embed: true
       - target: JarvisVoiceActivity
