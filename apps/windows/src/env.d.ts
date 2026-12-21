@@ -104,6 +104,8 @@ interface Window {
     signOut: (all?:boolean) => Promise<void>;
     appearance: (etag?:string) => Promise<{unchanged:true} | {data:AppearanceProfile;etag:string|null}>;
     saveAppearance: (changes:AppearanceValues) => Promise<void>;
+    uploadBackdrop: (name:string,bytes:Uint8Array) => Promise<{revision:string}>;
+    backdropImage: (revision:string,keep?:boolean) => Promise<string>;
     getPlacement: () => Promise<Placement>;
     setFullApp: (value: boolean) => Promise<boolean>;
     titleDrag: (phase:"start"|"move"|"end")=>void;

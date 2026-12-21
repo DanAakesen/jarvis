@@ -34,6 +34,7 @@ import "../design/shell.css";
 import { WindowTitleBar } from "./WindowTitleBar";
 import { JarvisOrb } from "../orb/JarvisOrb";
 import { rememberWindow, windowMemory } from "../ui/window-memory";
+import { Backdrop, useBackdrop } from "../ui/useBackdrop";
 import { Button, IconButton } from "../design/Buttons";
 import { DesktopCallBar } from "./VoiceBar";
 import { desktopCallBar } from "../../shared/chat.mjs";
@@ -136,6 +137,8 @@ export default function FullChatApp({
   // Appearance is remembered on this PC (off too when Motion is Reduced), because the account has not answered yet when the app starts.
   const chosen=appearance.profile?.effective["opening-screen"];
   const wanted=typeof chosen==="boolean"?chosen&&appearance.profile?.effective.motion!=="reduced":undefined;
+  const shownBackdrop=appearance.profile?.effective??null, savedPicture=shownBackdrop?.["backdrop-image"];
+  const backdrop=useBackdrop(shownBackdrop,typeof savedPicture==="string"?savedPicture:null);
   useEffect(()=>{if(typeof wanted==="boolean")try{localStorage.setItem(openingKey,String(wanted));}catch{/* The opening screen then shows until the account answers. */}},[wanted]);
   // Its beats: 0 the orb arrives and gathers, 1 it works, 2 it grows and dissolves while the app comes into focus behind it, 3 over.
   const [beat,setBeat]=useState(()=>!opened&&!reduced&&openingWanted()?0:3);
@@ -279,8 +282,8 @@ export default function FullChatApp({
       <div className="full-app-body">
         <DesktopNavigation wide={navWide} current={desktopPage??section} onOpen={openDestination}/>
         <div className="desktop-stage" data-call={call}>
-        {/* The page colour and the slow dot grid of the design system, behind every page and the call bar. It holds no content, so its tokens reach nothing else. */}
-        <div className="jv jv-window-backdrop" aria-hidden="true"/>
+        {/* The page behind every page and the call bar: the dotted page of the design, or the colour or picture chosen in Appearance. It holds no content, so its tokens reach nothing else. */}
+        <Backdrop kind={backdrop.kind} look={backdrop.look} picture={backdrop.picture.url} veil={backdrop.veil}/>
         <div className="desktop-columns">
         <ResultNavigation.Provider value={{
           task:(link,change)=>{

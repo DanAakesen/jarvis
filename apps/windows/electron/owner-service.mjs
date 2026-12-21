@@ -1,6 +1,7 @@
 import { prepareHtmlArtifact } from "./html-artifact.mjs";
+import { backdropImageLimits, isBackdropRevision } from "@jarvis/contracts";
 import { workspaceFeed } from "./workspace-feed.mjs";
-import { attachmentForm, attachmentType, validAttachmentId } from "../shared/attachments.mjs";
+import { attachmentForm, attachmentType, backdropForm, validAttachmentId } from "../shared/attachments.mjs";
 import { locateDevice, createDictation, dictationLanguages } from "./dictation.mjs";
 import { createVoiceTransport } from "./voice-transport.mjs";
 import { createChatTransport } from "./chat-transport.mjs";
@@ -497,6 +498,30 @@ export function registerOwnerService({ owns, userData, send, artifacts, closeDoc
     if (!changes || typeof changes !== "object" || Array.isArray(changes) || JSON.stringify(changes).length > 12000) throw new Error("Invalid Appearance changes.");
     const res = await ownerRequest("PATCH", "/settings", {settings:{appearance:changes}});
     await res.body?.cancel();
+  });
+  // The Backdrop picture is uploaded first and only chosen by a later save, so a failed upload never touches the saved choice.
+  handle("backdrop-upload", async (name, bytes) => {
+    const form = backdropForm(name, bytes);
+    const response = await ownerRequest("POST", "/settings/appearance/backdrop", form, {}, [503]);
+    const receipt = await response.json().catch(() => null);
+    if (!response.ok) throw new Error(typeof receipt?.error === "string" ? receipt.error.slice(0, 300) : "The picture could not be stored. Try again.");
+    if (!isBackdropRevision(receipt?.revision)) throw new Error("Jarvis could not read this picture. Choose another.");
+    return { revision: receipt.revision };
+  });
+  // One picture is kept on this PC, sealed like the other offline copies, so the Backdrop shows without a connection after a restart.
+  // Only the saved choice is kept (`keep`); a picture being tried before it is saved is not.
+  handle("backdrop-image", async (revision, keep) => {
+    if (!isBackdropRevision(revision)) throw new Error("Invalid Backdrop picture.");
+    const owner = await current();
+    if (!owner) throw new Error("Sign in to Jarvis to load your Backdrop.");
+    const copy = await cache.load(owner.token, "backdrop").catch(() => null);
+    if (copy?.revision === revision && typeof copy.url === "string") return copy.url;
+    const response = await ownerRequest("GET", "/settings/appearance/backdrop/" + revision);
+    const bytes = Buffer.from(await response.arrayBuffer());
+    if (bytes.length < 4 || bytes.length > backdropImageLimits.storedBytes || bytes[0] !== 0xff || bytes[1] !== 0xd8) throw new Error("The Backdrop picture could not be read.");
+    const url = "data:image/jpeg;base64," + bytes.toString("base64");
+    if (keep === true) void cache.save(owner.token, "backdrop", { revision, url }).catch(() => send("owner:offline-error", null));
+    return url;
   });
   // A share began or ended in the panel. Local first: the grants Jarvis holds are pruned, then an open Live call takes back a tab the panel no longer shares (the host is told after the local stop), then Realtime refreshes.
   return {stopMedia,takeDisplay,voiceContextChanged:()=>{feed.pruneStops();live?.shareChanged?.();void voice.refresh();},canShare:()=>!!selectedDisplay&&Date.now()<displayUntil,canUseCamera:()=>Date.now()<cameraUntil,canUseMicrophone:()=>Date.now()<micUntil,browserKey:()=>session?createHash("sha256").update(session.ownerKey||session.token).digest("hex"):null,close:()=>clearDevices(true)};
