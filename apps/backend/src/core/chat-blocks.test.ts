@@ -10,6 +10,7 @@ import { createImageRunnerStub } from '../pi/conformance/groups/workspace-servic
 import type { BackendModule } from '../modules.js';
 import { ChatBlockBuffer, deliverChatWindow, finalizeChatBlock, showInChatTool } from './chat-blocks.js';
 import { createConversationModule } from './conversation.js';
+import { PiGatewayError } from '../pi/errors.js';
 import type { ConversationAgent } from './chat-agent.js';
 import type { ConversationMessage, ConversationStore } from './conversation-store.js';
 import { ToolRefusal } from './tool-registry.js';
@@ -312,6 +313,37 @@ describe('chat turn with blocks', () => {
     const failed = setup(async function* (app) { app.chatBlocks.add('7', finalizeChatBlock(forecastInput)); throw new Error('provider failed'); });
     expect((await failed.turn()).at(-1)!.name).toBe('error');
     expect(failed.app.chatBlocks.take('7')).toEqual([]);
+  });
+
+  it('keeps the blocks beside a told warning when the turn ended in a failed read or an unconfirmed write, and not beside a bare error', async () => {
+    const warning = 'I couldn\'t finish writing the reply. That didn\'t work. I couldn\'t confirm whether that went through.';
+    const shown = async (app: ReturnType<typeof buildApp>) => {
+      // The real tool, so its own note for the model is what would leak if anything copied it into the reply.
+      const note = await showInChatTool.execute(forecastInput, toolRequest(app, { 'x-jarvis-message-id': '1' }), new AbortController().signal);
+      return JSON.stringify(note);
+    };
+    for (const kind of ['reply_not_written', 'cut_off', 'took_too_long'] as const) {
+      const inner: { note?: string } = {};
+      // eslint-disable-next-line require-yield
+      const { turn, messages } = setup(async function* (app) {
+        inner.note = await shown(app);
+        throw new PiGatewayError(kind === 'took_too_long' ? 'pi_timeout' : 'pi_failed', kind, { receipt: warning, words: warning });
+      });
+      const events = await turn();
+      expect(events.map(event => event.name)).not.toContain('error');
+      const done = events.at(-1)!;
+      expect(done.name).toBe('done');
+      expect(done.data).toMatchObject({ text: warning, replyIncomplete: true });
+      expect(done.data.blocks).toHaveLength(1);
+      expect(messages.at(-1)).toMatchObject({ role: 'jarvis', text: warning });
+      expect(messages.at(-1)!.blocks).toEqual(done.data.blocks);
+      expect(inner.note).toMatch(/block will appear/iu);
+      expect(JSON.stringify(done.data)).not.toMatch(/block will appear|already shows|marked partial/iu);
+    }
+    // eslint-disable-next-line require-yield
+    const bare = setup(async function* (app) { await shown(app); throw new PiGatewayError('pi_failed', 'cut_off', { words: warning }); });
+    expect((await bare.turn()).at(-1)!.name).toBe('error');
+    expect(bare.app.chatBlocks.take('7')).toEqual([]);
   });
 
   it('waits for exact-turn approval reconciliation before storing and queuing the reply', async () => {

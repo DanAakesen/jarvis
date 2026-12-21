@@ -1993,6 +1993,21 @@ describe('PI gateway', () => {
         ['is shown but unresolved', unresolvedPage, `${tasks.answer} ${recoveryCopy.unsure.en}`],
       ] as const;
       const channels = ['chat', 'voice'] as const;
+      // A visual Dan can see beside a read that failed, and beside a write that may or may not have gone through. The visual's own
+      // sentence is for the model and must never reach Dan. Only a receipt Chat can keep its blocks beside lets him see the visual.
+      const failedRead = { confirmation: 'Not done.', action: false, failed: true };
+      const unconfirmedWrite = { confirmation: 'Not confirmed.', action: true, unresolved: {} };
+      const visualNote = 'MODEL NOTE: this already shows the result.';
+      const shownVisual = { confirmation: visualNote, action: false, visual: true };
+      const besideVisual = [
+        ['a failed read', [failedRead, shownVisual], 'reply_not_written', 'reply_not_written', `${recoveryCopy.replyNotWritten.en} ${recoveryCopy.generic.en}`],
+        ['a failed read and a write left unresolved', [failedRead, unconfirmedWrite, shownVisual], 'cut_off', 'took_too_long', `${recoveryCopy.generic.en} ${recoveryCopy.unsure.en}`],
+        ['a write left unresolved', [unconfirmedWrite, shownVisual], 'cut_off', 'took_too_long', recoveryCopy.unsure.en],
+      ] as const;
+      const expectVisualKept = (failure: unknown, kind: string, words: string) => {
+        expect(failure).toMatchObject({ kind, userMessage: words, spokenMessage: words, receipt: words, answered: false });
+        expect(JSON.stringify(failure, Object.getOwnPropertyNames(failure))).not.toContain('MODEL NOTE');
+      };
       const endsAfter = async (gateway: ReturnType<typeof setup>['gateway'], channel: 'chat' | 'voice') => {
         const visual = vi.fn();
         const failure = await (async () => {
@@ -2067,6 +2082,13 @@ describe('PI gateway', () => {
           const { gateway, registry } = setup([call => progressOnly(registry, [calendar, matches])(call)]);
           const { failure } = await endsAfter(gateway, channel);
           expect(failure).toMatchObject({ userMessage: `${matches.partial} ${recoveryCopy.replyNotWritten.en}`, answered: false });
+        });
+
+        it.each(besideVisual)('keeps the visual beside %s with the same words for Chat and Voice, and no acknowledgement', async (_name, receipts, kind, _late, words) => {
+          const { gateway, registry } = setup([call => progressOnly(registry, [...receipts])(call)]);
+          const { failure, visual } = await endsAfter(gateway, channel);
+          expectVisualKept(failure, kind, words);
+          expect(visual).not.toHaveBeenCalled();
         });
       });
 
@@ -2157,6 +2179,14 @@ describe('PI gateway', () => {
             expect(failure).toBeUndefined();
             expect(visual).toHaveBeenCalledTimes(1);
           });
+
+          it.each(besideVisual)('keeps the visual beside %s with the same words for Chat and Voice, and no acknowledgement', async (_name, receipts, kind, _late, words) => {
+            const { gateway, registry } = setup([call => broke(registry, [...receipts])(call)]);
+            const { failure, visual } = await endsAfter(gateway, channel);
+            expect(failure).toMatchObject({ code: 'pi_failed' });
+            expectVisualKept(failure, kind, words);
+            expect(visual).not.toHaveBeenCalled();
+          });
         });
       });
 
@@ -2213,6 +2243,18 @@ describe('PI gateway', () => {
             expect(notices).toEqual([words]);
             expect(visual).not.toHaveBeenCalled();
           });
+        });
+
+        it.each(channels)('keeps the visual beside a failed read or an unresolved write, tells it once and does not replay, in %s', async channel => {
+          for (const [, receipts, , kind, words] of besideVisual) {
+            const { gateway, registry, calls } = setup([call => stalledAfter(registry, [...receipts])(call)], { turnTimeoutMs: 30 });
+            const { failure, notices, visual } = await timedOut(gateway, channel);
+            expect(failure).toMatchObject({ code: 'pi_timeout' });
+            expectVisualKept(failure, kind, words);
+            expect(notices).toEqual([words]);
+            expect(visual).not.toHaveBeenCalled();
+            expect(responsesOf(calls)).toHaveLength(1);
+          }
         });
 
         it('still ends clean with no notice when every read produced its own visual', async () => {

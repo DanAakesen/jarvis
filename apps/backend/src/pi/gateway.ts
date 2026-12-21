@@ -707,8 +707,9 @@ function withRecordedOutcome(error: PiGatewayError, turn: ResponseTurn | undefin
     : error.kind === 'cut_off' && grant.results.length > 0 ? 'cut_off_clean'
     : error.kind;
   if (!recovery.told && !recoveryKinds.has(kind)) return kind === error.kind ? error : new PiGatewayError(error.code, kind, { cause: error, detail: error.detail });
-  // Chat keeps the blocks of a turn only beside a told message, so a reply that was not written must not cost Dan the visual he can see.
-  const keepsVisual = kind === 'reply_not_written' && grant.receipts.some(receipt => receipt.visual) && !grant.receipts.some(receipt => receipt.failed);
+  // Chat keeps the blocks of a turn only beside a told message, so a reply that was not written must not cost Dan a visual he can
+  // see, whatever else failed or is unconfirmed beside it. A visual receipt is always a call that finished and is not a failure.
+  const keepsVisual = grant.receipts.some(receipt => receipt.visual === true && !receipt.failed);
   return new PiGatewayError(error.code, kind, {
     cause: error, detail: error.detail, words: recovery.words,
     ...(recovery.told || keepsVisual ? { receipt: recovery.spoken } : {}), ...(recovery.answered ? { answered: true } : {}),
