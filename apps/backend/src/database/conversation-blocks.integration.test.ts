@@ -5,6 +5,8 @@ import { buildApp } from '../app.js';
 import { loadConfig } from '../config.js';
 import type { ConversationAgent } from '../core/chat-agent.js';
 import { createConversationModule } from '../core/conversation.js';
+import { submissionPayloadHash } from '../core/conversation-submissions.js';
+import { ConversationSubmissionReceivedError } from '../core/conversation-store.js';
 import { loadDatabaseConfig } from './config.js';
 import { consumeDraft } from './conversation-drafts.js';
 import { applyMigrations, readDownMigration, readMigrations, revertMigration } from './migrations.js';
@@ -1072,6 +1074,325 @@ describe('one shared draft sent from Windows and iPhone, on SQL Server', () => {
       expect(kept.recordset).toEqual([{ text: 'typed before the upgrade', revision: 2 }]);
       expect(await applyMigrations(connection, migrations)).toEqual([wanted[1]]);
       expect(await row(typing)).toEqual({ text: 'typed before the upgrade', revision: 2, sentRevision: null, sentMessageId: null });
+    } finally {
+      await connection.close();
+      await administrator.request().batch(`ALTER DATABASE [${small}] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [${small}];`);
+    }
+  });
+});
+
+describe('one Send or Steer press, named by its client ID, on SQL Server', () => {
+  const appConfig = loadConfig({ STATIC_WEB_APP_ORIGIN: 'https://fixture.azurestaticapps.net', LOG_LEVEL: 'error' });
+  const owner = appConfig.auth.ownerObjectId;
+  const orders = ['Windows first', 'iPhone first'] as const;
+  type Order = (typeof orders)[number];
+  const chat = { channel: 'chat', language: 'en' } as const;
+  const headers = { authorization: 'Bearer a.b.c', 'content-type': 'application/json' };
+  // Each device has its own backend replica and connections; only the database is shared.
+  const windowsPool = new sql.ConnectionPool({ ...configuration, database });
+  const phonePool = new sql.ConnectionPool({ ...configuration, database });
+  const control = new sql.ConnectionPool({ ...configuration, database });
+  const windows = createConversationStore(windowsPool);
+  const phone = createConversationStore(phonePool);
+  const apps: ReturnType<typeof buildApp>[] = [];
+  const releases: Array<() => void> = [];
+
+  beforeAll(async () => { await Promise.all([windowsPool, phonePool, control].map(connection => connection.connect())); });
+  afterAll(async () => {
+    for (const release of releases) release();
+    await Promise.all(apps.map(app => app.close()));
+    await Promise.all([windowsPool, phonePool, control].map(connection => connection.close()));
+  });
+
+  // The first activation of a held agent waits, so a root turn stays running; follow-up rounds and other turns answer at once.
+  const agentFor = (hold: boolean) => {
+    const entered = Promise.withResolvers<void>();
+    const finish = Promise.withResolvers<void>();
+    const calls: Array<{ text: string; steering: boolean }> = [];
+    const agent: ConversationAgent = {
+      stream: async function* (input) {
+        calls.push({ text: input.text, steering: input.steering === true });
+        if (hold && calls.length === 1) { entered.resolve(); await finish.promise; }
+        yield 'Answer.';
+      },
+    };
+    releases.push(finish.resolve);
+    return { agent, calls, entered: entered.promise, finish: () => finish.resolve(), roots: () => calls.filter(call => !call.steering).map(call => call.text) };
+  };
+  const replica = (connection: sql.ConnectionPool, agent: ConversationAgent, who = owner) => {
+    const app = buildApp(appConfig, undefined, {
+      modules: [createConversationModule()],
+      auth: async () => ({ objectId: who, tenantId: appConfig.auth.tenantId, displayName: 'Owner' }),
+      conversationStore: createConversationStore(connection), conversationAgent: agent, piAgent: agent,
+    });
+    apps.push(app);
+    return app;
+  };
+  type Replica = ReturnType<typeof replica>;
+  type DanRow = { id: string; sessionId: string };
+  const post = (app: Replica, sessionId: string, payload: Record<string, unknown>) => app.inject({
+    method: 'POST', url: `/conversation/sessions/${sessionId}/turns`, payload, headers,
+  });
+  const steer = (app: Replica, sessionId: string, payload: Record<string, unknown>, turnId?: string) => app.inject({
+    method: 'POST', url: `/conversation/sessions/${sessionId}/steer`, payload, headers: turnId ? { ...headers, 'x-jarvis-turn-id': turnId } : headers,
+  });
+  const proof = async (app: Replica, sessionId: string) => ((await app.inject({ method: 'GET', url: `/conversation/history?sessionId=${sessionId}`, headers }))
+    .json<{ messages: Array<Record<string, unknown>> }>().messages)
+    .filter(message => message.role === 'dan')
+    .map(({ text, submissionId, submissionKind, sourceTurnId }) => ({ text, submissionId, submissionKind, sourceTurnId }));
+  const danMessages = async (text: string) => [...(await control.request().input('text', sql.NVarChar(sql.MAX), text)
+    .query<{ id: string; sessionId: string }>(`SELECT CONVERT(varchar(20), id) AS id, CONVERT(varchar(20), jarvis_session_id) AS sessionId
+      FROM dbo.messages WHERE role = N'dan' AND text = @text ORDER BY id`)).recordset];
+  const receipts = async (id: string) => (await control.request().input('id', sql.UniqueIdentifier, id)
+    .query<{ kind: string; sessionId: string; messageId: string; turnId: string }>(
+      `SELECT kind, CONVERT(varchar(20), session_id) AS sessionId, CONVERT(varchar(20), message_id) AS messageId,
+        CONVERT(varchar(20), turn_message_id) AS turnId FROM dbo.conversation_submissions WHERE submission_id = @id ORDER BY created_at`)).recordset;
+  const saveDraft = async (text: string) => (await windows.writeDraft!(owner, text, (await windows.readDraft!(owner)).revision)).draft;
+  const startRoot = async (app: Replica, held: ReturnType<typeof agentFor>, sessionId: string, text: string) => {
+    const running = post(app, sessionId, { text, submissionId: randomUUID() });
+    await held.entered;
+    const [root] = await danMessages(text) as [DanRow, ...DanRow[]];
+    return { running, rootId: root.id };
+  };
+
+  // Holds the receipt's key range so that both requests are inside SQL Server, queued on it in a known order, before either continues.
+  async function raceOnReceipt<A, B>(id: string, order: Order, calls: { windows: () => Promise<A>; phone: () => Promise<B> }) {
+    const transaction = new sql.Transaction(control);
+    await transaction.begin(sql.ISOLATION_LEVEL.SERIALIZABLE);
+    const holder = (await transaction.request().query<{ spid: number }>('SELECT @@SPID AS spid')).recordset[0]!.spid;
+    await transaction.request().input('owner', sql.UniqueIdentifier, owner).input('id', sql.UniqueIdentifier, id)
+      .query(`SELECT 1 AS held FROM dbo.conversation_submissions WITH (UPDLOCK, HOLDLOCK) WHERE owner_object_id = @owner AND submission_id = @id`);
+    // Counts the requests waiting on the held range, directly or behind another request that waits on it.
+    const queued = async () => (await control.request().input('holder', sql.Int, holder)
+      .query<{ n: number }>(`WITH waiting AS (
+          SELECT session_id FROM sys.dm_exec_requests WHERE blocking_session_id = @holder
+          UNION ALL
+          SELECT r.session_id FROM sys.dm_exec_requests r JOIN waiting w ON r.blocking_session_id = w.session_id
+        ) SELECT COUNT(DISTINCT session_id) AS n FROM waiting`)).recordset[0]!.n;
+    let windowsRun!: Promise<A>;
+    let phoneRun!: Promise<B>;
+    try {
+      const launch = { windows: () => { windowsRun = calls.windows(); }, phone: () => { phoneRun = calls.phone(); } };
+      const names = order === 'Windows first' ? ['windows', 'phone'] as const : ['phone', 'windows'] as const;
+      for (const [index, name] of names.entries()) {
+        launch[name]();
+        for (let attempt = 0; await queued() < index + 1; attempt += 1) {
+          if (attempt > 200) throw new Error('The request never reached the receipt key lock');
+          await new Promise(resolve => setTimeout(resolve, 50));
+        }
+      }
+    } finally { await transaction.commit(); }
+    return { windows: await windowsRun, phone: await phoneRun };
+  }
+
+  it('answers a Steer whose 202 was lost, retried as a Send on another replica, and proves it again after the root finished', async () => {
+    const [held, idle] = [agentFor(true), agentFor(false)];
+    const [windowsApp, phoneApp] = [replica(windowsPool, held.agent), replica(phonePool, idle.agent)];
+    const session = await windows.createSession(chat);
+    const label = randomUUID();
+    const { running, rootId } = await startRoot(windowsApp, held, session.id, `Morning plan ${label}`);
+    const [id, text] = [randomUUID(), `Add oat milk ${label}`];
+
+    const accepted = await steer(windowsApp, session.id, { text, submissionId: id }, rootId);
+    expect(accepted.statusCode).toBe(202);
+    const [steered] = await danMessages(text) as [DanRow, ...DanRow[]];
+    expect(accepted.json()).toMatchObject({ id: steered.id, sourceTurnId: rootId, submissionId: id });
+    // The client never read that 202 and sends the same press again, as a Send, from the other device.
+    const retry = await post(phoneApp, session.id, { text, submissionId: id.toUpperCase() });
+    expect(retry.statusCode).toBe(409);
+    expect(retry.json()).toEqual({
+      error: 'This message was already received. Nothing new was sent.', code: 'submission_received', submissionId: id.toUpperCase(),
+      kind: 'steer', sessionId: session.id, messageId: steered.id, sourceTurnId: rootId,
+    });
+    expect(await danMessages(text)).toEqual([{ id: steered.id, sessionId: session.id }]);
+    expect(await receipts(id)).toEqual([{ kind: 'steer', sessionId: session.id, messageId: steered.id, turnId: rootId }]);
+    expect(idle.calls).toEqual([]);
+    // The replica that runs the root also names the turn the message belongs to, because that turn can still be attached to.
+    expect((await steer(windowsApp, session.id, { text, submissionId: id }, rootId)).json()).toMatchObject({ code: 'submission_received', turnId: rootId });
+
+    held.finish();
+    expect((await running).statusCode).toBe(200);
+    // The root has completed and its first replica may be gone: the owner's history on the other replica still proves the press.
+    const after = { text, submissionId: id, submissionKind: 'steer', sourceTurnId: rootId };
+    expect(await proof(phoneApp, session.id)).toEqual([
+      { text: `Morning plan ${label}`, submissionId: expect.any(String), submissionKind: 'turn', sourceTurnId: rootId }, after,
+    ]);
+    const late = await post(phoneApp, session.id, { text, submissionId: id });
+    expect(late.json()).toMatchObject({ code: 'submission_received', kind: 'steer', messageId: steered.id, sourceTurnId: rootId });
+    expect(await danMessages(text)).toHaveLength(1);
+    expect(idle.calls).toEqual([]);
+    expect(held.roots()).toEqual([`Morning plan ${label}`]);
+  });
+
+  it('stores nothing and burns no ID when a Steer or a draft Send is refused', async () => {
+    const [held, idle] = [agentFor(true), agentFor(false)];
+    const [windowsApp, phoneApp] = [replica(windowsPool, held.agent), replica(phonePool, idle.agent)];
+    const session = await windows.createSession(chat);
+    const label = randomUUID();
+    const [id, text] = [randomUUID(), `Add oat milk ${label}`];
+    // Nothing is running on this replica.
+    const none = await steer(phoneApp, session.id, { text, submissionId: id });
+    expect(none.json()).toMatchObject({ code: 'no_active_turn' });
+    expect([await danMessages(text), await receipts(id)]).toEqual([[], []]);
+
+    const { running, rootId } = await startRoot(windowsApp, held, session.id, `Morning plan ${label}`);
+    const wrong = await steer(windowsApp, session.id, { text, submissionId: id }, `${BigInt(rootId) + 1n}`);
+    expect(wrong.json()).toMatchObject({ code: 'turn_mismatch', turnId: rootId });
+    expect([await danMessages(text), await receipts(id)]).toEqual([[], []]);
+    // The same press, aimed at the right turn, is still the first time that ID is used.
+    expect((await steer(windowsApp, session.id, { text, submissionId: id }, rootId)).statusCode).toBe(202);
+    expect(await receipts(id)).toEqual([expect.objectContaining({ kind: 'steer', turnId: rootId })]);
+    held.finish();
+    await running;
+
+    const booking = `Book the table ${label}`;
+    const draft = await saveDraft(booking);
+    const [first, second] = [randomUUID(), randomUUID()];
+    expect((await post(windowsApp, session.id, { text: booking, draftRevision: draft.revision, submissionId: first })).statusCode).toBe(200);
+    // The same draft revision is already sent. The refusal rolls the whole write back, receipt included.
+    const refused = await post(phoneApp, session.id, { text: booking, draftRevision: draft.revision, submissionId: second });
+    expect(refused.statusCode).toBe(409);
+    expect(refused.json()).toMatchObject({ code: 'draft_already_sent', sentRevision: draft.revision });
+    expect([await danMessages(booking), await receipts(second)]).toEqual([[expect.anything()], []]);
+    const next = `${booking}, for two`;
+    expect((await post(phoneApp, session.id, { text: next, draftRevision: (await saveDraft(next)).revision, submissionId: second })).statusCode).toBe(200);
+    expect(await receipts(second)).toEqual([expect.objectContaining({ kind: 'turn' })]);
+    expect(idle.roots()).toEqual([next]);
+  });
+
+  it.each(orders)('stores one message when a Steer and a Send with one ID reach different replicas together (%s)', async order => {
+    const [held, idle] = [agentFor(true), agentFor(false)];
+    const [windowsApp, phoneApp] = [replica(windowsPool, held.agent), replica(phonePool, idle.agent)];
+    const session = await windows.createSession(chat);
+    const label = randomUUID();
+    const { running, rootId } = await startRoot(windowsApp, held, session.id, `Morning plan ${label}`);
+    const [id, text] = [randomUUID(), `Add oat milk ${label}`];
+    const result = await raceOnReceipt(id, order, {
+      windows: () => steer(windowsApp, session.id, { text, submissionId: id }, rootId),
+      phone: () => post(phoneApp, session.id, { text, submissionId: id }),
+    });
+    const kind = result.windows.statusCode === 202 ? 'steer' : 'turn';
+    const [accepted, refused] = kind === 'steer' ? [result.windows, result.phone] : [result.phone, result.windows];
+    expect([accepted.statusCode, refused.statusCode]).toEqual([kind === 'steer' ? 202 : 200, 409]);
+    const [stored, ...extra] = await danMessages(text) as [DanRow, ...DanRow[]];
+    expect(extra).toEqual([]);
+    expect(refused.json()).toMatchObject({
+      code: 'submission_received', kind, messageId: stored.id, sessionId: session.id, sourceTurnId: kind === 'steer' ? rootId : stored.id,
+    });
+    expect(await receipts(id)).toEqual([{ kind, sessionId: session.id, messageId: stored.id, turnId: kind === 'steer' ? rootId : stored.id }]);
+    // Only the press that was accepted started work: the Send that lost never reached the agent.
+    expect(idle.roots()).toEqual(kind === 'turn' ? [text] : []);
+    held.finish();
+    expect((await running).statusCode).toBe(200);
+    expect(await danMessages(text)).toHaveLength(1);
+    expect(held.roots()).toEqual([`Morning plan ${label}`]);
+  });
+
+  it.each(orders)('refuses the second of two Sends that reuse one ID with different words, whichever replica is first (%s)', async order => {
+    const [windowsAgent, phoneAgent] = [agentFor(false), agentFor(false)];
+    const [windowsApp, phoneApp] = [replica(windowsPool, windowsAgent.agent), replica(phonePool, phoneAgent.agent)];
+    const [onWindows, onPhone] = await Promise.all([windows.createSession(chat), phone.createSession(chat)]);
+    const label = randomUUID();
+    const [id, fromWindows, fromPhone] = [randomUUID(), `Windows words ${label}`, `iPhone words ${label}`];
+    const result = await raceOnReceipt(id, order, {
+      windows: () => post(windowsApp, onWindows.id, { text: fromWindows, submissionId: id }),
+      phone: () => post(phoneApp, onPhone.id, { text: fromPhone, submissionId: id }),
+    });
+    const winner = (order === 'Windows first' ? 'windows' : 'phone') as 'windows' | 'phone';
+    const loser = winner === 'windows' ? 'phone' : 'windows';
+    expect([result[winner].statusCode, result[loser].statusCode]).toEqual([200, 409]);
+    expect(result[loser].json()).toEqual({
+      error: 'This submission ID was already used for different words. Nothing new was sent.', code: 'submission_conflict', submissionId: id,
+    });
+    const [kept, dropped] = winner === 'windows' ? [fromWindows, fromPhone] : [fromPhone, fromWindows];
+    expect([(await danMessages(kept)).length, (await danMessages(dropped)).length]).toEqual([1, 0]);
+    expect(await receipts(id)).toHaveLength(1);
+    expect([windowsAgent.roots(), phoneAgent.roots()]).toEqual(winner === 'windows' ? [[fromWindows], []] : [[], [fromPhone]]);
+  });
+
+  it.each(orders)('lets the first of two stores claim an ID held for both and tells the second it was received, never a database error (%s)', async order => {
+    const session = await windows.createSession(chat);
+    const [id, text] = [randomUUID(), `Added once ${randomUUID()}`];
+    const press = (store: typeof windows) => store.addMessage({
+      sessionId: session.id, role: 'dan', text, model: null, submission: { owner, id, kind: 'turn', payloadHash: submissionPayloadHash(text) },
+    }).then(message => message, (error: unknown) => error);
+    const result = await raceOnReceipt(id, order, { windows: () => press(windows), phone: () => press(phone) });
+    const [first, second] = order === 'Windows first' ? [result.windows, result.phone] : [result.phone, result.windows];
+    expect(first).toMatchObject({ role: 'dan', text });
+    expect(second).toBeInstanceOf(ConversationSubmissionReceivedError);
+    expect((second as ConversationSubmissionReceivedError).receipt).toMatchObject({
+      kind: 'turn', sessionId: session.id, messageId: (first as { id: string }).id,
+    });
+    expect(await danMessages(text)).toEqual([{ id: (first as { id: string }).id, sessionId: session.id }]);
+    expect(await receipts(id)).toHaveLength(1);
+  });
+
+  it('keeps receipts and the history proof to the owner, and an ID to the owner that minted it', async () => {
+    const [windowsAgent, phoneAgent] = [agentFor(false), agentFor(false)];
+    const ownerApp = replica(windowsPool, windowsAgent.agent);
+    const strangerApp = replica(phonePool, phoneAgent.agent, randomUUID());
+    const session = await windows.createSession(chat);
+    const label = randomUUID();
+    const [id, text] = [randomUUID(), `Add oat milk ${label}`];
+    expect((await post(ownerApp, session.id, { text, submissionId: id })).statusCode).toBe(200);
+    const [stored] = await danMessages(text) as [DanRow, ...DanRow[]];
+    const mine = { text, submissionId: id, submissionKind: 'turn', sourceTurnId: stored.id };
+    expect(await proof(strangerApp, session.id)).toEqual([{ text, submissionId: undefined, submissionKind: undefined, sourceTurnId: undefined }]);
+    expect(await proof(replica(phonePool, phoneAgent.agent), session.id)).toEqual([mine]);
+
+    // Another principal's request with the same ID is not the owner's press: it opens no receipt and is not refused by the owner's.
+    const theirs = `Their own words ${label}`;
+    const answer = await post(strangerApp, session.id, { text: theirs, submissionId: id });
+    expect(answer.statusCode).toBe(200);
+    expect(answer.body.toLowerCase()).not.toContain(id);
+    expect(await receipts(id)).toEqual([{ kind: 'turn', sessionId: session.id, messageId: stored.id, turnId: stored.id }]);
+
+    // The key is the owner and the ID: another owner's receipt with the same ID neither collides with this one nor reads as it.
+    const otherOwner = randomUUID();
+    const hash = submissionPayloadHash('words');
+    await phone.addMessage({ sessionId: session.id, role: 'dan', text: `Other owner ${label}`, model: null,
+      submission: { owner: otherOwner, id, kind: 'steer', payloadHash: hash, turnId: stored.id } });
+    expect(await phone.readSubmission!(otherOwner, id)).toMatchObject({ kind: 'steer', payloadHash: hash, turnId: stored.id });
+    expect(await windows.readSubmission!(owner, id)).toMatchObject({ kind: 'turn', messageId: stored.id });
+    expect(await receipts(id)).toHaveLength(2);
+    expect(await proof(replica(phonePool, phoneAgent.agent), session.id)).toEqual([mine, expect.objectContaining({ submissionId: undefined }), expect.objectContaining({ submissionId: undefined })]);
+  });
+
+  it('adds the receipt table right after the sent-revision guard, keeps its keys and rolls back to nothing', async () => {
+    const [guard, receipt] = ['0152_conversation_draft_sent.sql', '0153_conversation_submissions.sql'];
+    const names = (await readMigrations()).map(migration => migration.name);
+    expect(names.indexOf(receipt)).toBe(names.indexOf(guard) + 1);
+    const small = `jarvis_ci_${randomUUID().replaceAll('-', '')}`;
+    await administrator.request().batch(`CREATE DATABASE [${small}];`);
+    const connection = new sql.ConnectionPool({ ...configuration, database: small });
+    try {
+      await connection.connect();
+      const migrations = (await readMigrations()).filter(migration => migration.name === receipt);
+      const keys = async () => (await connection.request().query<{ name: string; columns: string }>(
+        `SELECT i.name, STRING_AGG(c.name, N', ') WITHIN GROUP (ORDER BY ic.key_ordinal) AS columns
+        FROM sys.indexes AS i INNER JOIN sys.index_columns AS ic ON ic.object_id = i.object_id AND ic.index_id = i.index_id
+        INNER JOIN sys.columns AS c ON c.object_id = ic.object_id AND c.column_id = ic.column_id
+        WHERE i.object_id = OBJECT_ID(N'dbo.conversation_submissions') GROUP BY i.name ORDER BY i.name`)).recordset;
+      const insert = (who: string, id: string, kind: string) => connection.request()
+        .input('owner', sql.UniqueIdentifier, who).input('id', sql.UniqueIdentifier, id).input('kind', sql.VarChar(8), kind)
+        .query(`INSERT dbo.conversation_submissions (owner_object_id, submission_id, payload_hash, kind, session_id, message_id, turn_message_id)
+          VALUES (@owner, @id, REPLICATE('a', 64), @kind, 1, 2, 2)`);
+
+      expect(await applyMigrations(connection, migrations)).toEqual([receipt]);
+      expect(await keys()).toEqual([
+        { name: 'IX_conversation_submissions_message', columns: 'owner_object_id, message_id' },
+        { name: 'PK_conversation_submissions', columns: 'owner_object_id, submission_id' },
+      ]);
+      const [who, id] = [randomUUID(), randomUUID()];
+      await insert(who, id, 'steer');
+      await expect(insert(who, id, 'turn')).rejects.toThrow(/PK_conversation_submissions/u);
+      await expect(insert(randomUUID(), randomUUID(), 'edit')).rejects.toThrow(/CK_conversation_submissions_kind/u);
+      await insert(randomUUID(), id, 'turn');
+
+      expect(await revertMigration(connection, migrations, await readDownMigration(receipt))).toBe(receipt);
+      expect(await keys()).toEqual([]);
+      expect(await applyMigrations(connection, migrations)).toEqual([receipt]);
+      expect(await keys()).toHaveLength(2);
     } finally {
       await connection.close();
       await administrator.request().batch(`ALTER DATABASE [${small}] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [${small}];`);
