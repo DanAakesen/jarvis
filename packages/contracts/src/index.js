@@ -2813,6 +2813,7 @@ function normalizeWatchRows(value, prioritized) {
   return watches;
 }
 export * from './mail.js';
+export * from './mail-sync.js';
 import { mailSendEventSchema } from './mail.js';
 export * from './home-briefing.js';
 export * from './voice-typed-input.js';

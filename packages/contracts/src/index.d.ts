@@ -2103,6 +2103,34 @@ export const mailDeletedSchema: ZodType<MailDeleted>;
 export const mailReplySuggestionRequestSchema: ZodType<MailReplySuggestionRequest>;
 export const mailReplySuggestionSchema: ZodType<MailReplySuggestion>;
 export const mailErrorSchema: ZodType<MailError>;
+export type MailSyncPhase = 'idle'|'recent'|'history'|'recovering'|'paused'|'reconnect'|'error';
+export interface MailSyncState {
+  accountId: string; phase: MailSyncPhase; recentReady: boolean; historyComplete: boolean;
+  counts: Record<'threads'|'messages'|'bodiesPending'|'bodiesUnavailable'|'files', number>;
+  syncCursor: string | null; lastSyncedAt: string | null; nextAttemptAt: string | null;
+  notifications: { state: 'off'|'watching'|'expired'; expiresAt: string | null }; error: string | null;
+}
+export interface MailSyncRefresh { scope: 'changes'|'recent'|'full' }
+export interface MailSyncRefreshed { state: MailSyncState }
+export interface MailSyncPage extends MailPage { source: 'mirror'; complete: boolean; unsupported: string[] }
+export interface MailSyncDetail extends MailDetail {
+  source: 'mirror'; fetchedAt: string; bodyStates: { messageId: string; state: 'ready'|'pending'|'unavailable' }[];
+}
+export interface MailSyncChangesQuery { cursor: string; limit: number }
+export interface MailSyncChanges extends MailChanges { hasMore: boolean; phase: MailSyncPhase }
+export interface MailSyncLabels { labels: MailLabel[]; fetchedAt: string }
+export interface MailSyncNotification { emailAddress: string; historyId: string | number }
+export const mailSyncPhaseSchema: ZodType<MailSyncPhase>;
+export const mailSyncStateSchema: ZodType<MailSyncState>;
+export const mailSyncRefreshSchema: ZodType<MailSyncRefresh>;
+export const mailSyncRefreshedSchema: ZodType<MailSyncRefreshed>;
+export const mailSyncThreadsQuerySchema: ZodType<MailThreadsQuery>;
+export const mailSyncPageSchema: ZodType<MailSyncPage>;
+export const mailSyncDetailSchema: ZodType<MailSyncDetail>;
+export const mailSyncChangesQuerySchema: ZodType<MailSyncChangesQuery>;
+export const mailSyncChangesSchema: ZodType<MailSyncChanges>;
+export const mailSyncLabelsSchema: ZodType<MailSyncLabels>;
+export const mailSyncNotificationSchema: ZodType<MailSyncNotification>;
 export interface MailSendEvent { accountId: string; receipt: MailReceipt }
 export const mailSendEventSchema: ZodType<MailSendEvent>;
 export const mailQueuedSchema: ZodType<{receipts: MailReceipt[]}>;
