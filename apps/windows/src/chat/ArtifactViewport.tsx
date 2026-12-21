@@ -163,8 +163,8 @@ export function ArtifactViewport({title,url,owner,stateKey,cacheKey,themeName,th
       capturedAt=now;
       ready=ready.then(()=>opened&&loaded?within(views.snapshot({id}),wait.step).then(store):undefined).catch(()=>{});
     };
-    const remember=(state:{sig:string;values:unknown[]}|null)=>{
-      if(state)frameStates.remember(who,key,{type:"jarvis-state",sig:state.sig,values:state.values} as never);
+    const remember=(state:{sig:string;values:unknown[];edited?:number[]}|null)=>{
+      if(state)frameStates.remember(who,key,{type:"jarvis-state",sig:state.sig,values:state.values,edited:state.edited} as never);
     };
     // Every open carries the number of this placeholder's latest open, and every close the latest one it means to end: the main process refuses an
     // open that a close or a newer open has overtaken, so a late or repeated call cannot leave a second view or bring back one that was closed.

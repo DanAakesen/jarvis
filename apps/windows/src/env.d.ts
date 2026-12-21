@@ -65,7 +65,7 @@ interface Window {
       snapshot:(input:{id:string})=>Promise<string|null>;
       restore:(input:{id:string;sig:string;values:unknown[]})=>Promise<boolean>;
       theme:(input:{id:string;theme:{dark:boolean;ink:string;accent:string;surface:string}})=>Promise<boolean>;
-      close:(input:{id:string;keep?:boolean;through?:number})=>Promise<{type:"jarvis-state";sig:string;values:unknown[]}|null>;
+      close:(input:{id:string;keep?:boolean;through?:number})=>Promise<{type:"jarvis-state";sig:string;values:unknown[];edited?:number[]}|null>;
       status:(input:{id:string})=>Promise<{exists:boolean;pending:boolean;loaded:boolean;busy:boolean;quiet:number}>;
       onState:(callback:(event:{id:string;state:"loaded"|"failed"|"gone"|"exit-forward"|"exit-back";token?:number})=>void)=>()=>void;
     };

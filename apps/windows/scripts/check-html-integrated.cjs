@@ -4,8 +4,11 @@
 // Nothing here uses the network beyond 127.0.0.1 and this PC's own LAN address, the model, a microphone, the real desktop's input or an account.
 // Input is delivered through Chromium's own input pipeline (sendInputEvent, insertText), not by physical keys: that gap is stated in the report.
 // The window is created hidden, unfocusable and off the taskbar, every show/focus path is a recorded violation, and no screen is captured:
-// see chat-harness.cjs. Build first, then: npx electron scripts/check-html-integrated.cjs [scale=1.5] [section=name]
+// see chat-harness.cjs. Build first, then: npx electron scripts/check-html-integrated.cjs [scale=1.5] [section=name] [lean]
+// `lean` is for timing: no trace, no sampler or loop timer, no read into a document that the main process has not seen finish loading, no read by the ledger,
+// and no line written to a stream until the run is over. Every run, lean or not, ends with one "timing" line on stdout: each load's phases (see summary below).
 const {run}=require("./chat-harness.cjs");
+const {createLedger,tagOf}=require("./artifact-ledger.cjs");
 const {app,webContents}=require("electron");
 const http=require("node:http"),https=require("node:https"),dgram=require("node:dgram"),os=require("node:os");
 const fs=require("node:fs"),path=require("node:path"),{execFileSync,spawnSync}=require("node:child_process");
@@ -13,6 +16,8 @@ const fs=require("node:fs"),path=require("node:path"),{execFileSync,spawnSync}=r
 const scale=Number((process.argv.find(a=>a.startsWith("scale="))??"scale=0").slice(6));
 if(scale)app.commandLine.appendSwitch("force-device-scale-factor",String(scale));
 const only=process.argv.find(a=>a.startsWith("section="))?.slice(8);
+const lean=process.argv.includes("lean");
+if(lean)delete process.env.CHAT_TRACE;
 const minute=60000,now=Date.now();
 const at=ms=>new Date(now-ms).toISOString();
 const uuid=n=>"7a1b2c3d-4e5f-4a6b-8c7d-0e1f2a3b"+String(n).padStart(4,"0");
@@ -95,20 +100,48 @@ let createImageBroker;
   const outside=await counters();
   const tls=!only||only.split(",").some(s=>s==="images"||s==="cycles")?await pictures():null;
   // Faults a section switches on: a capture that is late or never answers, a "loaded" report that is late, lost once or always lost.
-  const fault={delay:0,hang:false,dropLoaded:0,lateLoaded:0,target:null,later:null,loads:new Map()};
+  const fault={delay:0,hang:false,dropLoaded:0,lateLoaded:0,target:null,later:null};
   const viewOptions={capture:contents=>fault.hang?new Promise(()=>{}):fault.delay?new Promise(r=>setTimeout(r,fault.delay)).then(()=>contents.capturePage()):contents.capturePage()};
-  const viewSend=(channel,value)=>{
-    if(process.env.CHAT_TRACE&&channel==="artifact-view:state")console.error(".. report",value.state,String(value.id).slice(-4),Date.now()%100000);
-    if(channel!=="artifact-view:state"||value.state!=="loaded")return undefined;
-    // Each report is one document that reached dom-ready, so this counts how many times a placeholder's document was opened and loaded.
-    fault.loads.set(value.id,(fault.loads.get(value.id)??0)+1);
-    // The fault is for the document under test only: a neighbour that loads at the same moment keeps its report.
-    if(fault.target&&value.id!==fault.target)return undefined;
-    if(fault.dropLoaded>0){fault.dropLoaded--;return false;}
-    if(fault.lateLoaded>0){fault.lateLoaded--;fault.later(channel,value);return false;}
-    return undefined;
+  // One clock for the whole run: every report, open, close and answer below is stamped with it (CHAT_TRACE=1), so a report that crossed a deadline can be told
+  // from one that was lost, and a second open from a view that was already there.
+  const clock=Date.now();
+  const note=(...a)=>{if(process.env.CHAT_TRACE)console.error("..","T+"+(Date.now()-clock),...a);};
+  // What Chromium did, apart from what the page was told (see artifact-ledger.cjs): a report is not a load, so loads, WebContents, open requests and
+  // reports are counted separately.
+  const ledger=createLedger({note,clock,readBoot:!lean}),{marks,forget,tally,elapsed}=ledger;
+  // The diagnostic lines of the reopen, recovery and restore cases: written as they happen, or in a lean run kept and written once the run is over.
+  const written=[];
+  const diag=(...a)=>{if(lean)written.push(a.join(" "));else console.error(...a);};
+  // The line that two ways of running the same section are compared by (stdout, also when the scenario threw): every load of a document with its phases in ms after
+  // the open request that asked for it, [document, request at T+ms, navigation start, commit, dom-ready, finish, report made, held report released].
+  const summary=()=>{
+    try{
+      for(const line of written)console.error(line);
+      const loads=ledger.spans();
+      console.log("timing "+JSON.stringify({mode:lean?"lean":"instrumented",section:only??"all",ran:Math.round(elapsed()),loads:loads.length,noDom:loads.filter(s=>s.dom==null).length,
+        worstDom:loads.reduce((most,s)=>Math.max(most,s.dom??0),0),each:loads.map(s=>[s.doc,s.at,s.start,s.commit,s.dom,s.finish,s.report,s.delivered])}));
+    }catch(error){console.error("timing summary failed",String(error?.message??error));}
   };
-  run({name:"html-integrated",native:true,artifacts:true,artifactRequest,seed,broker:tls?.broker,viewOptions,viewSend,timeout:only==="smoke"?150000:2400000,workspace:()=>undefined},async h=>{
+  let manager=null;
+  app.on("web-contents-created",(_event,contents)=>{try{ledger.adopt(contents);}catch{/* The ledger is optional. */}});
+  // What a fault does to a "loaded" report: "sent" untouched, "dropped" for ever, or "held" for `fault.later` to deliver.
+  const outcome=value=>{
+    if(value.state!=="loaded")return "sent";
+    // The fault is for the document under test only: a neighbour that loads at the same moment keeps its report.
+    if(fault.target&&value.id!==fault.target)return "sent";
+    if(fault.dropLoaded>0){fault.dropLoaded--;return "dropped";}
+    if(fault.lateLoaded>0){fault.lateLoaded--;return "held";}
+    return "sent";
+  };
+  const viewSend=(channel,value)=>{
+    if(channel!=="artifact-view:state")return undefined;
+    const result=outcome(value);
+    const report=value.state==="loaded"?ledger.reported(value,manager?.contents(value.id)??null,result):null;
+    note("report",value.state,tagOf(value.id,value.token),result,report?"wc "+report.wc:"");
+    if(result==="held")fault.later(channel,value,report);
+    return result==="sent"?undefined:false;
+  };
+  const scenario=async h=>{
     const {expect,sleep,wc,views}=h;
     const js=code=>wc.executeJavaScript(code);
     const want=name=>!only||only.split(",").includes(name);
@@ -125,6 +158,11 @@ const bytes=Uint8Array.from(atob("${PNG.toString("base64")}"),c=>c.charCodeAt(0)
     if(tls){
       docs.set(ids[0],page(1,grid(20)));docs.set(ids[4],page(5,pictureCase));docs.set(ids[5],page(6,grid(80)));
     }
+    // Radios for the restore cases, in document 9 only: form one (a, b, and o, which sits outside the form and belongs to it by its form attribute), an
+    // independent form with the same name (x, y), the same name with no form (l1, l2) and two radios with no name (u1, u2).
+    if(want("restore"))docs.set(ids[8],page(9,`<form id="f1"><label><input id="a" type="radio" name="choice"> A</label> <label><input id="b" type="radio" name="choice"> B</label></form>
+<form id="f2"><label><input id="x" type="radio" name="choice"> X</label> <label><input id="y" type="radio" name="choice"> Y</label></form>
+<p><label><input id="l1" type="radio" name="choice"> L1</label> <label><input id="l2" type="radio" name="choice"> L2</label> <input id="u1" type="radio" aria-label="U1"> <input id="u2" type="radio" aria-label="U2"> <input id="o" type="radio" name="choice" form="f1" aria-label="O"></p>`));
     const holders=()=>js(`[...document.querySelectorAll("[data-artifact-view]")].map(e=>{const b=e.getBoundingClientRect();return {id:e.dataset.artifactView,label:e.getAttribute("aria-label"),t:b.top,b:b.bottom}})`);
     const holder=async n=>(await holders()).find(x=>x.label==="Document "+n);
     const loadAll=async()=>{
@@ -136,22 +174,27 @@ const bytes=Uint8Array.from(atob("${PNG.toString("base64")}"),c=>c.charCodeAt(0)
     // A document's placeholder is mounted when its answer first nears the screen, so the answers are found by their pop-out button.
     const count=()=>js(`document.querySelectorAll(".inline-html").length`);
     // Moves only the transcript, as a wheel does: scrollIntoView would also scroll the page and every container around it, which a reader cannot do.
-    const scrollTo=n=>js(`(()=>{const e=document.querySelector('.inline-popout[aria-label="Open Document ${n} in panel"]')?.closest(".inline-html");if(!e)return false;let s=e.parentElement;while(s&&!(s.scrollHeight>s.clientHeight+1&&/auto|scroll/.test(getComputedStyle(s).overflowY)))s=s.parentElement;if(!s)return false;s.style.scrollBehavior="auto";const r=e.getBoundingClientRect(),t=s.getBoundingClientRect();s.scrollTop=Math.max(0,Math.min(s.scrollHeight-s.clientHeight,s.scrollTop+r.top-t.top-(s.clientHeight-r.height)/2));return true})()`);
+    const scrollTo=async n=>{const moved=await js(`(()=>{const e=document.querySelector('.inline-popout[aria-label="Open Document ${n} in panel"]')?.closest(".inline-html");if(!e)return false;let s=e.parentElement;while(s&&!(s.scrollHeight>s.clientHeight+1&&/auto|scroll/.test(getComputedStyle(s).overflowY)))s=s.parentElement;if(!s)return false;s.style.scrollBehavior="auto";const r=e.getBoundingClientRect(),t=s.getBoundingClientRect();s.scrollTop=Math.max(0,Math.min(s.scrollHeight-s.clientHeight,s.scrollTop+r.top-t.top-(s.clientHeight-r.height)/2));return true})()`);note("scrollTo",n,moved);return moved;};
+    // A few pixels of scroll of the transcript only, as a wheel notch would: enough to change where a placeholder is, so the page places its view again.
+    const nudge=async n=>{const moved=await js(`(()=>{const e=document.querySelector('.inline-popout[aria-label="Open Document ${n} in panel"]')?.closest(".inline-html");if(!e)return false;let s=e.parentElement;while(s&&!(s.scrollHeight>s.clientHeight+1&&/auto|scroll/.test(getComputedStyle(s).overflowY)))s=s.parentElement;if(!s)return false;s.style.scrollBehavior="auto";s.scrollTop+=s.scrollTop+6<=s.scrollHeight-s.clientHeight?6:-6;return true})()`);note("nudge",n,moved);return moved;};
     // Where the transcript, the page and the containers between them are, and whether the jump-to-latest button is up (the transcript is not following the newest message).
     const geometry=n=>js(`(()=>{const e=document.querySelector('.inline-popout[aria-label="Open Document ${n} in panel"]')?.closest(".inline-html");if(!e)return null;let s=e.parentElement;while(s&&!(s.scrollHeight>s.clientHeight+1&&/auto|scroll/.test(getComputedStyle(s).overflowY)))s=s.parentElement;const up=[];for(let a=s?.parentElement;a;a=a.parentElement)if(a.scrollTop)up.push((a.className||a.tagName)+":"+a.scrollTop);const r=e.getBoundingClientRect(),t=s?.getBoundingClientRect();return {top:s&&Math.round(s.scrollTop),max:s&&s.scrollHeight-s.clientHeight,h:s&&s.clientHeight,doc:t&&[Math.round(r.top-t.top),Math.round(r.bottom-t.top)],up,page:document.scrollingElement.scrollTop,jump:!!document.querySelector(".jv-chat__jump")}})()`);
     const scrollEnd=top=>js(`(()=>{let n=document.querySelector(".inline-html");while(n&&!(n.scrollHeight>n.clientHeight+50&&/auto|scroll/.test(getComputedStyle(n).overflowY)))n=n.parentElement;if(n)n.scrollTop=${top?0:"n.scrollHeight"};return !!n})()`);
     const showing=async(n,label,wait=60000)=>{
       let seen=null;
+      const began=elapsed();
       const start=await geometry(n);
       await expect(label??"document "+n+" is showing and loaded",async()=>{
         const x=await holder(n);if(!x)return "no placeholder";
         const c=views.contents(x.id);if(!c||!views.visible(x.id))return "not visible";
+        // Lean: nothing is sent into the document until the main process has seen it finish loading (a page record without a finish, not a missing record).
+        if(lean&&marks.pages.some(p=>p.wc===c.id&&!p.finished))return "loading";
         const state=await c.executeJavaScript("document.readyState+':'+!!window.__boot").catch(()=>"error");
         seen={id:x.id};return state;
       },state=>state==="complete:true",wait);
       if(!seen){
         const x=await holder(n);
-        say("not showing",n,JSON.stringify({x,start,end:await geometry(n),all:(await holders()).map(e=>e.label.slice(9)+"@"+Math.round(e.t)+"/"+Math.round(e.b)),visible:x&&views.visible(x.id),loaded:x&&views.loaded(x.id),size:views.size(),win:await js(`({h:innerHeight,w:innerWidth,top:(()=>{const e=document.elementFromPoint(innerWidth/2,${x?(x.t+x.b)/2:0});return e&&(e.className||e.tagName)})(),text:document.querySelector(".inline-html")?.innerText.slice(0,160),att:(()=>{const e=document.querySelector('[data-artifact-view="${x?.id}"]');return e&&{cls:e.className,st:e.getAttribute("data-state"),ds:{...e.dataset}}})()})`)}));
+        say("not showing",n,JSON.stringify({x,start,end:await geometry(n),why:x&&explain(x.id,Math.max(0,began-10000)),all:(await holders()).map(e=>e.label.slice(9)+"@"+Math.round(e.t)+"/"+Math.round(e.b)),visible:x&&views.visible(x.id),loaded:x&&views.loaded(x.id),size:views.size(),win:await js(`({h:innerHeight,w:innerWidth,top:(()=>{const e=document.elementFromPoint(innerWidth/2,${x?(x.t+x.b)/2:0});return e&&(e.className||e.tagName)})(),text:document.querySelector(".inline-html")?.innerText.slice(0,160),att:(()=>{const e=document.querySelector('[data-artifact-view="${x?.id}"]');return e&&{cls:e.className,st:e.getAttribute("data-state"),ds:{...e.dataset}}})()})`)}));
       }
       return seen?views.contents(seen.id):null;
     };
@@ -165,7 +208,47 @@ const bytes=Uint8Array.from(atob("${PNG.toString("base64")}"),c=>c.charCodeAt(0)
     };
     const type=async(c,sel,text)=>{c.focus();await c.executeJavaScript(`(()=>{const e=document.querySelector(${JSON.stringify(sel)});e.focus();if(e.setSelectionRange)e.setSelectionRange(1e4,1e4)})()`);await c.insertText(text);await sleep(80);};
     const trace=process.env.CHAT_TRACE;
-    const say=(...a)=>{if(trace)console.error("..",...a);};
+    const say=note;
+    manager=views;
+    // The manager's own calls with the page's token, counted in the ledger whether or not the trace is on: when a document was asked for, closed (and
+    // whether to keep what was typed) and what the page learned when it asked.
+    for(const name of ["open","close"]){
+      const original=views[name];
+      views[name]=input=>{
+        const token=input?.token??input?.through,label=name+" "+tagOf(input?.id,token)+(input?.keep?" keep":"");
+        if(name==="open")ledger.opened(input);else ledger.closed(input);
+        note(label,"asked");
+        return Promise.resolve(original(input)).then(r=>{note(label,"done");return r;},e=>{note(label,"refused",String(e?.message));throw e;});
+      };
+    }
+    // What the page's own probe was told and when (the page asks the manager "is it there, has it loaded" once a load has outlasted its wait): a case that
+    // needs a report to arrive after a probe, not before, reads it here.
+    const probes=[];
+    {
+      const status=views.status;
+      views.status=input=>{
+        const r=status(input);
+        probes.push({id:input?.id,at:elapsed(),exists:!!r?.exists,loaded:!!r?.loaded,busy:!!r?.busy,pending:!!r?.pending});
+        if(probes.length>2000)probes.shift();
+        if(trace)note("status",tagOf(input?.id),JSON.stringify(r));
+        return r;
+      };
+    }
+    // What the machine and the main process's loop were doing over the run, so a slow load is read against it (artifact-ledger.cjs `why`): Electron's own CPU
+    // percentage per kind of process every 2 s, and each time the main loop ran more than 250 ms late. The timers never keep the process alive. A lean run has
+    // neither (the two lists stay empty), so its slow loads are read from the ledger's stamps alone.
+    const samples=[],lag=[];
+    let tickedAt=Date.now();
+    const timers=lean?[]:[setInterval(()=>{const t=Date.now(),drift=t-tickedAt-250;tickedAt=t;if(drift>250){lag.push({at:elapsed(),drift});if(lag.length>500)lag.shift();}},250),
+      setInterval(()=>{
+        const list=app.getAppMetrics(),sum=type=>Math.round(list.filter(p=>!type||p.type===type).reduce((n,p)=>n+p.cpu.percentCPUUsage,0));
+        const top=[...list].sort((a,b)=>b.cpu.percentCPUUsage-a.cpu.percentCPUUsage).slice(0,3).map(p=>p.type+":"+p.pid+":"+Math.round(p.cpu.percentCPUUsage));
+        samples.push({at:elapsed(),cpu:sum(),browser:sum("Browser"),gpu:sum("GPU"),tabs:sum("Tab"),top});
+        if(samples.length>1000)samples.shift();
+        note("processes",JSON.stringify(samples.at(-1)));
+      },2000)];
+    for(const timer of timers)timer.unref();
+    const explain=(id,since)=>ledger.why(id,since,{samples,lag});
 
     await h.openChat("manual");
     await loadAll();
@@ -555,29 +638,93 @@ const bytes=Uint8Array.from(atob("${PNG.toString("base64")}"),c=>c.charCodeAt(0)
     if(want("reopen")){
       // No fault: from the newest message a document a few answers up, one far up and the same one again each show within 20 s after the one before has been
       // released. A failure here is the transcript or the placeholder, not a recovery path; the trace says where the transcript was put and where it ended up.
+      // Each jump is explained the same way whether it passes or not: the open request's phases (request, first navigation, commit, dom-ready, finished, in ms
+      // after the request), the renderer's own navigation timing, and what the processes and the main loop were doing over that stretch.
       for(const n of [7,8,2,7]){
+        const since=elapsed();
         await scrollTo(n);
         await expect("reopen: document "+n+" has a placeholder once it is scrolled to",async()=>!!(await idOf(n)),v=>v===true,100);
-        const t0=Date.now();
+        const t0=Date.now(),id=await idOf(n);
         const c=await showing(n,"reopen: document "+n+" shows within 20 s of the jump",20000);
-        if(c)console.error("reopen document",n,"showing after",Date.now()-t0,"ms");
+        const timing=c&&!lean?await c.executeJavaScript(`(()=>{const e=performance.getEntriesByType("navigation")[0];return e?JSON.stringify({fetch:Math.round(e.fetchStart),response:Math.round(e.responseStart),end:Math.round(e.responseEnd),interactive:Math.round(e.domInteractive),dcl:Math.round(e.domContentLoadedEventEnd),load:Math.round(e.loadEventEnd)}):null})()`).catch(()=>null):null;
+        diag("reopen document",n,c?"showing after":"NOT showing after",Date.now()-t0,"ms",JSON.stringify({why:explain(id,since),renderer:timing&&JSON.parse(timing)}));
         await away(n>COUNT/2?1:COUNT);
         await released(n,"reopen");
       }
       clean("after the reopen cases the window is still hidden, unfocused and alone");
     }
-    if(want("recovery")){
+    if(want("recovery")||want("restore")){
+      const cases=want("recovery");
       // A document the page wants showing must appear, or end as failed, in bounded time. Every fault here is injected, deterministic and bounded:
       // a capture that answers late or never, a "loaded" report that arrives late, is lost once, or is always lost. No real input, no network.
-      const opens=fault.loads;
-      fault.later=(channel,value)=>setTimeout(()=>{if(!wc.isDestroyed())wc.send(channel,value);},3000);
       const closed=(id,ms)=>expect("recovery: the document's view is gone",async()=>!views.contents(id),v=>v===true,ms);
       const noteBack=async(n,text)=>{
         await scrollTo(n);
         const c=await showing(n,"recovery: document "+n+" is drawn again");
         if(c)await expect("recovery: what was typed in document "+n+" is kept",()=>read(c),v=>v.note.endsWith(text),6000);
       };
-      for(const [label,set,reset] of [["a capture that answers 1.2 s late",()=>{fault.delay=1200;},()=>{fault.delay=0;}],["a capture that never answers",()=>{fault.hang=true;},()=>{fault.hang=false;}]]){
+      // What a case did, in one line: requests, WebContents, navigations, dom-ready events, reports and views alive, with the verdict of the ledger. And the
+      // same document's timeline on the run's clock (CHAT_TRACE=1): each open with the page's 20 s deadline, each load, each report, and when it was released.
+      const verdict=(label,id)=>{
+        const t=tally(id);
+        diag(label+":",JSON.stringify(t),"why",JSON.stringify(explain(id,0)));
+        note(label,"timeline",tagOf(id),JSON.stringify({
+          asked:marks.asked.filter(a=>a.id===id).map(a=>({token:a.token,at:a.at,deadline:a.at+20000})),
+          closed:marks.closed.filter(a=>a.id===id).map(a=>({through:a.through,keep:a.keep,at:a.at})),
+          pages:marks.pages.filter(p=>p.id===id).map(p=>({wc:p.wc,pid:p.pid,frame:p.frame,at:p.at,navs:p.navs,domReady:p.domReady,finished:p.finished,failed:p.failed,gone:p.gone,boot:p.boot})),
+          reports:marks.reports.filter(r=>r.id===id).map(r=>({wc:r.wc,token:r.token,result:r.result,at:r.at,deliveredAt:r.deliveredAt}))}));
+        return t;
+      };
+      // What is typed or chosen in a document before it is left: a text, the checkbox and a choice. A password and a script's counter are never kept.
+      // The tick is set to the state asked for, never toggled: a document restored from an earlier case may already have it ticked, and a click would turn it
+      // off. What the document held before and after is printed, and the state is asserted, so a setup that did not do what the case needs is a setup fault.
+      const fill=async(c,label,text,{tick=true}={})=>{
+        const before=await look(c);
+        await c.executeJavaScript(`(()=>{note.value="";note.dispatchEvent(new Event("input",{bubbles:true}))})()`);
+        await type(c,"#note",text);
+        await c.executeJavaScript(`(()=>{if(ok.checked!==${tick})ok.click();pick.value="Evening";pick.dispatchEvent(new Event("change",{bubbles:true}))})()`);
+        await sleep(500);
+        const after=await look(c),shape=v=>({note:v.note,ok:v.ok,pick:v.pick});
+        diag("setup:",label,JSON.stringify({set:{note:text,ok:tick,pick:"Evening"},before:shape(before),after:shape(after)}));
+        await expect(label+": setup: the document holds exactly what the case sets",()=>look(c),v=>v.note===text&&v.ok===tick&&v.pick==="Evening",3000);
+      };
+      // A view that was closed answers with an error; here it is a result to assert on, not a reason to stop the run.
+      const look=c=>read(c).catch(error=>({gone:String(error?.message??error)}));
+      // What the document the manager holds now says, so a view that was replaced is read as the new one: the edit is judged, not the view that was seen.
+      const now=id=>{const live=views.contents(id);return live?look(live):{gone:"no view"};};
+      // The exact state, not a part of it: the text, the checkbox and the choice are each what the case expects.
+      const kept=(label,id,want)=>expect(label+": document 8 holds exactly "+JSON.stringify(want),()=>now(id),v=>v.note===want.note&&v.ok===want.ok&&v.pick===want.pick,8000);
+      // One view alive for the document, and it is the one the manager has: a second view that was not released would show here.
+      const alone=(label,id)=>expect(label+": one view is alive for the document and it is the one shown",async()=>({...tally(id),shown:views.contents(id)?.id??null,last:marks.pages.filter(p=>p.id===id).at(-1)?.wc??null}),
+        v=>v.alive===1&&v.shown!==null&&v.shown===v.last,6000);
+      const delayed=(channel,value,report)=>setTimeout(()=>{
+        if(report)report.deliveredAt=elapsed();
+        note("report",value.state,tagOf(value.id,value.token),"delivered 3000 ms late");
+        if(!wc.isDestroyed())wc.send(channel,value);
+      },3000);
+      fault.later=delayed;
+      // A report held until the page's own probe has found the view loaded after the page's 20 s deadline, then delivered 4 s after that probe: inside the
+      // 8 s grace the probe starts. The delivery waits for the probe it is meant to follow, not for a clock, and the gate records what happened.
+      const holdUntilProbe=gate=>(channel,value,report)=>{
+        const heldAt=elapsed(),asked=marks.asked.filter(a=>a.id===value.id).at(-1)??null;
+        Object.assign(gate,{id:value.id,asked:asked?.at??null,heldAt,probeAt:null,deliveredAt:null,timedOut:false});
+        const deliver=timedOut=>{
+          clearInterval(poll);
+          Object.assign(gate,{deliveredAt:elapsed(),timedOut});
+          if(report)report.deliveredAt=gate.deliveredAt;
+          note("report",value.state,tagOf(value.id,value.token),"delivered after the probe",JSON.stringify(gate));
+          if(!wc.isDestroyed())wc.send(channel,value);
+        };
+        const poll=setInterval(()=>{
+          if(gate.probeAt==null){
+            // Only a probe after the page's 20 s deadline counts (the page's own deadline starts a few ms before the main process hears of the open).
+            const probe=gate.asked==null?null:probes.find(p=>p.id===value.id&&p.at>=heldAt&&p.at>=gate.asked+19500&&p.exists&&p.loaded);
+            if(probe){gate.probeAt=probe.at;setTimeout(()=>deliver(false),4000);}
+            else if(elapsed()-heldAt>60000)deliver(true);
+          }
+        },100);
+      };
+      if(cases)for(const [label,set,reset] of [["a capture that answers 1.2 s late",()=>{fault.delay=1200;},()=>{fault.delay=0;}],["a capture that never answers",()=>{fault.hang=true;},()=>{fault.hang=false;}]]){
         await scrollTo(7);
         const c=await showing(7,"recovery ("+label+"): document 7 showing");
         if(!c)continue;
@@ -588,63 +735,334 @@ const bytes=Uint8Array.from(atob("${PNG.toString("base64")}"),c=>c.charCodeAt(0)
         await scrollTo(COUNT);
         await closed(id,12000);
         const took=Date.now()-t0;
-        console.error("recovery",label,"released after",took,"ms");
+        diag("recovery",label,"released after",took,"ms");
         await expect("recovery ("+label+"): the document is released within 10 s ("+took+" ms), the picture of it never holds it",async()=>took,n=>n<10000,100);
         reset();
         await sleep(1000);
         await noteBack(7,text);
         await away();
       }
-      // A "loaded" report that comes 3 s late is not a fault: nothing is opened a second time.
-      {
-        await away(1);await released(8,"recovery (a report 3 s late)");
-        opens.clear();
+      // A "loaded" report that comes 3 s late is not a fault: the document is loaded once, not again, no second view is alive, and what was typed comes
+      // back. The ledger tells a second load (another WebContents, or another navigation) from a second report of the one load.
+      if(cases){
+        const label="recovery (a report 3 s late)",text="late edit";
         await scrollTo(8);
-        fault.target=await idOf(8);fault.lateLoaded=1;
-        await expect("recovery (a report 3 s late): document 8 has a placeholder",async()=>!!fault.target,v=>v===true,100);
-        const c=await showing(8,"recovery (a report 3 s late): document 8 shows once it is loaded");
-        await sleep(3500);
-        await expect("recovery (a report 3 s late): the document was opened once, not again",async()=>opens.get(fault.target)??0,n=>n===1,100);
-        if(c)h.passed.push("recovery (a report 3 s late): loaded and visible");
-        fault.lateLoaded=0;fault.target=null;
-      }
-      // A "loaded" report lost once: the page opens the document again from the start after the grace period, and it is drawn.
-      {
-        await away(1);await released(8,"recovery (a report lost once)");
-        opens.clear();
+        const before=await showing(8,label+": document 8 shows before it is left");
+        if(before)await fill(before,label,text);
+        await away(1);await released(8,label);
+        forget();
         await scrollTo(8);
         const id=await idOf(8);
-        await expect("recovery (a report lost once): document 8 has a placeholder",async()=>!!id,v=>v===true,100);
+        await expect(label+": document 8 has a placeholder",async()=>!!id,v=>v===true,100);
+        fault.target=id;fault.lateLoaded=1;
+        say("case: report 3 s late, fault armed for",tagOf(id),"- its next report is held 3000 ms");
+        const c=await showing(8,label+": document 8 shows once it is loaded");
+        say("case: report 3 s late, document 8",c?"shown":"not shown");
+        await sleep(3500);
+        verdict(label,id);
+        await expect(label+": the document was opened once, not again",async()=>tally(id),v=>v.loads===1,100);
+        await expect(label+": one open request and one WebContents",async()=>tally(id),v=>v.asked===1&&v.pages===1,100);
+        await expect(label+": the page was told once",async()=>tally(id),v=>v.reports===1,100);
+        await alone(label,id);
+        if(c){
+          await expect(label+": the shown document is the one that reached dom-ready, not one loaded again",async()=>({boot:(await now(id)).boot,first:marks.pages.find(p=>p.id===id)?.boot}),v=>v.boot>0&&(v.first==null||v.boot===v.first),3000);
+          h.passed.push(label+": loaded and visible");
+        }
+        await kept(label,id,{note:text,ok:true,pick:"Evening"});
+        fault.lateLoaded=0;fault.target=null;
+      }
+      // A "loaded" report that arrives after the page's 20 s deadline, once the page's own probe has found the view loaded: the page gives it the grace
+      // period that probe starts, the document is not opened again, and what the person typed and ticked in the meantime is still there afterwards.
+      // While the report is held the page does not yet place the view (it has not been told the document loaded), so a small scroll stands in for the
+      // person moving the page, which makes the page place it, and the document is then edited with real keys and a real mouse press.
+      if(cases){
+        const label="recovery (a report after its 20 s deadline)",text="saved edit",gate={};
+        await scrollTo(8);
+        const before=await showing(8,label+": document 8 shows before it is left");
+        // Saved with the box not ticked; the edit made during the hold ticks it, so the exact post-state tells a restore over the edit from one that kept it.
+        if(before)await fill(before,label,text,{tick:false});
+        await away(1);await released(8,label);
+        forget();
+        await scrollTo(8);
+        const id=await idOf(8);
+        await expect(label+": document 8 has a placeholder",async()=>!!id,v=>v===true,100);
+        fault.target=id;fault.lateLoaded=1;fault.later=holdUntilProbe(gate);
+        say("case: report after its deadline, fault armed for",tagOf(id),"- its next report is held until the page's probe after 20 s, then delivered 4 s later");
+        const t0=elapsed();
+        await expect(label+": the main process has the document loaded while its report is held",async()=>({loaded:views.loaded(id),held:marks.reports.some(r=>r.id===id&&r.result==="held"),delivered:gate.deliveredAt??null}),v=>v.loaded&&v.held&&v.delivered==null,90000);
+        const loadedAt=elapsed()-t0;
+        await nudge(8);
+        await expect(label+": the page placed the view once the document was loaded",async()=>views.visible(id),v=>v===true,8000);
+        const c=views.contents(id);
+        const pre=c&&{wc:c.id,pid:c.getOSProcessId(),...await look(c)};
+        await expect(label+": a fresh document before the edit (nothing restored yet)",async()=>pre,v=>v&&v.note===""&&v.ok===false&&v.pick==="Morning",100);
+        if(c&&pre?.note===""){
+          await type(c,"#note","+typed");
+          await click(c,"#ok");
+        }
+        const inHold=c?await look(c):null,heldWhile=gate.deliveredAt==null;
+        diag("hold: edited during the hold",JSON.stringify({loadedAt,inHold:inHold&&{note:inHold.note,ok:inHold.ok,pick:inHold.pick},heldWhile,gate:{...gate}}));
+        await expect(label+": the edit was made while the report was still held (not a late setup)",async()=>({heldWhile,deliveredAt:gate.deliveredAt}),v=>v.heldWhile,100);
+        await expect(label+": during the hold the document shows exactly the edit",async()=>inHold,v=>v&&v.note==="+typed"&&v.ok===true&&v.pick==="Morning",100);
+        await expect(label+": the held report is delivered after the page's probe",async()=>({...gate}),v=>v.deliveredAt!=null,90000);
+        await expect(label+": the probe came after the page's 20 s deadline ("+(gate.probeAt-gate.asked)+" ms after the open) and found the view loaded",async()=>({...gate}),v=>!v.timedOut&&v.probeAt!=null&&v.probeAt-v.asked>=19500,100);
+        await expect(label+": the report was delivered inside the 8 s grace after that probe ("+(gate.deliveredAt-gate.probeAt)+" ms)",async()=>({...gate}),v=>v.probeAt!=null&&v.deliveredAt-v.probeAt>0&&v.deliveredAt-v.probeAt<8000,100);
+        await expect(label+": the restore reached the document",()=>now(id),v=>v.pick==="Evening",8000);
+        await sleep(1500);
+        verdict(label,id);
+        note(label,"gate",JSON.stringify(gate));
+        // The saved note and tick were the older ones (the text, not ticked); the edit made in the gap wins for the controls it touched, the control it left alone is restored.
+        await kept(label,id,{note:"+typed",ok:true,pick:"Evening"});
+        const after=views.contents(id),post=after&&{wc:after.id,pid:after.getOSProcessId(),boot:(await look(after)).boot};
+        diag("hold: identities",JSON.stringify({pre:pre&&{wc:pre.wc,pid:pre.pid,boot:pre.boot},post}));
+        await expect(label+": the same view, process and page as before the edit",async()=>({pre:pre&&{wc:pre.wc,pid:pre.pid,boot:pre.boot},post}),v=>v.pre&&v.post&&v.pre.wc===v.post.wc&&v.pre.pid===v.post.pid&&v.pre.boot===v.post.boot&&v.post.boot>0,100);
+        await expect(label+": opened once, one request, one WebContents, one report, nothing closed",async()=>tally(id),v=>v.loads===1&&v.asked===1&&v.pages===1&&v.reports===1&&v.closed===0,100);
+        await alone(label,id);
+        fault.lateLoaded=0;fault.target=null;fault.later=delayed;
+      }
+      // A "loaded" report lost once: the page opens the document again from the start after the grace period, and it is drawn. Two loads, two views one after the other.
+      if(cases){
+        const label="recovery (a report lost once)",text="lost edit";
+        await scrollTo(8);
+        const before=await showing(8,label+": document 8 shows before it is left");
+        if(before)await fill(before,label,text);
+        await away(1);await released(8,label);
+        forget();
+        await scrollTo(8);
+        const id=await idOf(8);
+        await expect(label+": document 8 has a placeholder",async()=>!!id,v=>v===true,100);
         fault.target=id;fault.dropLoaded=1;
-        await expect("recovery (a report lost once): the document is opened again within 90 s",async()=>opens.get(id)??0,n=>n===2,90000);
-        say("lost once: opens",opens.get(id)??0,"place",JSON.stringify(await geometry(8)));
-        const c=await showing(8,"recovery (a report lost once): document 8 is drawn after the second open");
+        say("case: report lost once, fault armed for",tagOf(id));
+        await expect(label+": the document is opened again within 90 s",async()=>tally(id).loads,n=>n===2,90000);
+        say("lost once: loads",tally(id).loads,"place",JSON.stringify(await geometry(8)));
+        const c=await showing(8,label+": document 8 is drawn after the second open");
         await sleep(3000);
-        await expect("recovery (a report lost once): it stopped at two opens",async()=>opens.get(id)??0,n=>n===2,100);
-        if(c)await expect("recovery (a report lost once): the new view is a working page",()=>read(c),v=>v.boot>0,3000);
+        verdict(label,id);
+        await expect(label+": it stopped at two loads",async()=>tally(id),v=>v.loads===2,100);
+        await expect(label+": two open requests, two WebContents and two reports, the first one lost",async()=>({...tally(id),dropped:marks.reports.filter(r=>r.id===id&&r.result==="dropped").length}),v=>v.asked===2&&v.pages===2&&v.reports===2&&v.dropped===1,100);
+        await alone(label,id);
+        if(c)await expect(label+": the new view is a working page",()=>now(id),v=>v.boot>0,3000);
+        await kept(label,id,{note:text,ok:true,pick:"Evening"});
         fault.dropLoaded=0;fault.target=null;
       }
-      // A report that never comes: a bounded number of opens, then the document is reported failed and nothing loops.
-      {
-        await away();await released(2,"recovery (a report never comes)");
-        opens.clear();
+      // A report that never comes: a bounded number of loads, then the document is reported failed and nothing loops.
+      if(cases){
+        const label="recovery (a report never comes)";
+        await away();await released(2,label);
+        forget();
         await scrollTo(2);
         const id=await idOf(2);
-        await expect("recovery (a report never comes): document 2 has a placeholder",async()=>!!id,v=>v===true,100);
+        await expect(label+": document 2 has a placeholder",async()=>!!id,v=>v===true,100);
         fault.target=id;fault.dropLoaded=1e9;
-        await expect("recovery (a report never comes): the document ends as failed within 3 minutes (a 20 s wait, three times, and the asking)",()=>js(`document.body.innerText.includes("This artifact could not be displayed.")`),v=>v===true,180000);
-        const first=opens.get(id)??0;
+        say("case: report never comes, fault armed for",tagOf(id));
+        await expect(label+": the document ends as failed within 3 minutes (a 20 s wait, three times, and the asking)",()=>js(`document.body.innerText.includes("This artifact could not be displayed.")`),v=>v===true,180000);
+        const first=tally(id).loads;
         await sleep(12000);
-        const last=opens.get(id)??0;
-        console.error("recovery never loaded: opens",first,"then",last);
-        await expect("recovery (a report never comes): at most 3 opens that reached dom-ready ("+first+")",async()=>first,n=>n>=1&&n<=3,100);
-        await expect("recovery (a report never comes): no further open over 12 s ("+last+")",async()=>last,n=>n===first,100);
-        await expect("recovery (a report never comes): its view was closed",async()=>!views.contents(id),v=>v===true,5000);
+        const last=tally(id).loads;
+        verdict(label,id);
+        await expect(label+": at most 3 loads ("+first+")",async()=>first,n=>n>=1&&n<=3,100);
+        await expect(label+": no further load over 12 s ("+last+")",async()=>last,n=>n===first,100);
+        await expect(label+": its view was closed and none is alive",async()=>({...tally(id),shown:views.contents(id)?.id??null}),v=>v.alive===0&&v.shown===null,5000);
         fault.dropLoaded=0;fault.target=null;
+      }
+      if(want("restore")){
+        // What a person chose in an answer must survive an older saved copy of the same form arriving late, and what they left alone must still come back.
+        // Document 9 has radios (see above); each case first saves one choice in every group, a note, a ticked box and a choice, then reopens the document.
+        // The keys are real ones through Chromium's input pipeline (focus emulation as in "keys", because the window is hidden); the harness records whether the
+        // browser's own input and change events were trusted. A password typed along the way must never come back.
+        const order=["a","b","x","y","l1","l2","u1","u2","o"],on=ids=>order.filter(i=>ids.includes(i)).join(",");
+        const saved={note:"saved note",ok:true,pick:"Evening"};
+        const state=async id=>{
+          const live=views.contents(id);
+          if(!live)return {gone:"no view"};
+          try{return {...await read(live),radios:await live.executeJavaScript(`[...document.querySelectorAll("input[type=radio]")].filter(e=>e.checked).map(e=>e.id).join(",")`)};}
+          catch(error){return {gone:String(error?.message??error)};}
+        };
+        const holds=(label,id,want)=>expect(label+": document 9 holds exactly "+JSON.stringify(want),()=>state(id),
+          v=>v.note===want.note&&v.ok===want.ok&&v.pick===want.pick&&v.radios===want.radios&&v.pw==="",10000);
+        const focused=new WeakSet();
+        const emulate=async c=>{
+          if(focused.has(c))return;
+          try{if(!c.debugger.isAttached())c.debugger.attach("1.3");await c.debugger.sendCommand("Emulation.setFocusEmulationEnabled",{enabled:true});focused.add(c);}catch(error){say("focus emulation",String(error));}
+        };
+        // Records every input and change event of this page with whether the browser made it and when (the page's own clock is this run's: same Date.now), and
+        // returns what the document holds before any of them, so one read does both.
+        const watch=c=>c.executeJavaScript(`(()=>{window.__events=[];for(const type of ["input","change"])document.addEventListener(type,e=>window.__events.push({type,id:e.target.id,trusted:e.isTrusted,at:Date.now()}),true);return {note:note.value,ok:ok.checked,pick:pick.value,pw:pw.value,radios:[...document.querySelectorAll("input[type=radio]")].filter(e=>e.checked).map(e=>e.id).join(",")}})()`);
+        const events=c=>c.executeJavaScript(`window.__events`).catch(()=>[]);
+        // A read of a view that never answers ends as an answer of its own after `ms`, so it cannot hold the case (the watchdog does not wait for it either).
+        const bounded=(work,ms)=>new Promise(resolve=>{
+          const timer=setTimeout(()=>resolve({gone:"no answer in "+ms+" ms"}),ms);
+          Promise.resolve(work).then(value=>{clearTimeout(timer);resolve(value);},error=>{clearTimeout(timer);resolve({gone:String(error?.message??error)});});
+        });
+        // Which radios are checked and every event so far, in one read.
+        const seen=c=>bounded(c.executeJavaScript(`({radios:[...document.querySelectorAll("input[type=radio]")].filter(e=>e.checked).map(e=>e.id).join(","),events:window.__events})`),5000);
+        const bring=(c,sel)=>c.executeJavaScript(`(()=>{const e=document.querySelector(${JSON.stringify(sel)});e.scrollIntoView({block:"center"});e.focus();return document.activeElement===e})()`);
+        const tick=async(c,sel)=>{await bring(c,sel);await click(c,sel);};
+        // One key press, once (expect would repeat it): whether the control had the keyboard when the key went in, and when it went in (T+ms, taken just before).
+        const press=async(c,sel,keyCode)=>{
+          await emulate(c);c.focus();
+          const there=await bring(c,sel),at=elapsed();
+          c.sendInputEvent({type:"keyDown",keyCode});c.sendInputEvent({type:"keyUp",keyCode});
+          await sleep(300);
+          return {there,at};
+        };
+        const choose=async(c,label,from)=>{
+          const {there,at}=await press(c,from,"Right");
+          await expect(label+": the keyboard was on "+from+" when Right went in",async()=>there,v=>v===true,100);
+          return at;
+        };
+        // Holds the report until the case lets it go, and the case lets it go only after it has seen the person's choice made (`gate.release()`). An independent
+        // watchdog, set when the report is held, delivers it anyway and fails the case there and then, naming the last step reached. Its bound is the page's own
+        // patience: its probe at 20 s after the open request and the 8 s grace after that (blankWatch), past which a late report finds the document opened
+        // again, so it is 27 s after the request, but never less than 4 s after the hold; with no request on the ledger it is 12 s after the hold.
+        const hold=gate=>(channel,value,report)=>{
+          const heldAt=elapsed(),asked=marks.asked.filter(a=>a.id===value.id).at(-1)?.at??null;
+          const limit=asked==null?heldAt+12000:Math.max(heldAt+4000,asked+27000);
+          Object.assign(gate,{id:value.id,asked,heldAt,limit,step:"held",deliveredAt:null,expired:false});
+          const deliver=expired=>{
+            if(gate.deliveredAt!=null)return;
+            clearTimeout(watchdog);
+            Object.assign(gate,{deliveredAt:elapsed(),expired});
+            if(report)report.deliveredAt=gate.deliveredAt;
+            note("report",value.state,tagOf(value.id,value.token),expired?"delivered by the watchdog":"delivered on release",JSON.stringify(gate));
+            if(!wc.isDestroyed())wc.send(channel,value);
+          };
+          const watchdog=setTimeout(()=>{
+            if(gate.deliveredAt!=null)return;
+            h.failures.push("restore case 1: the watchdog expired at T+"+elapsed()+" ms (held at T+"+heldAt+", open asked at T+"+asked+", limit T+"+limit+") before the keyboard's B was seen, so the saved copy was delivered by the watchdog and the order is not proven; last step "+gate.step+" "+JSON.stringify({keySentAt:gate.keySentAt??null,changedAt:gate.changedAt??null,observedAt:gate.observedAt??null,freshAt:gate.freshAt??null}));
+            deliver(true);
+          },Math.max(0,limit-elapsed()));
+          gate.release=()=>deliver(false);
+        };
+        // Leaves document 9 released after one choice in each radio group (the given one in form one), the note, the ticked box and the choice are set, and a password typed.
+        const save=async(label,mark)=>{
+          await scrollTo(9);
+          const c=await showing(9,label+": document 9 shows before it is left");
+          if(!c)return false;
+          const id=await idOf(9);
+          await fill(c,label,saved.note);
+          for(const sel of [mark,"#y","#l2","#u2"])await tick(c,sel);
+          await type(c,"#pw","s3cret");
+          const want=on([mark.slice(1),"y","l2","u2"]);
+          await expect(label+": setup: one choice in each group ("+want+") and the password typed",async()=>({...await state(id),typed:await c.executeJavaScript(`pw.value`).catch(()=>null)}),v=>v.radios===want&&v.note===saved.note&&v.ok===true&&v.pick==="Evening"&&v.typed==="s3cret",3000);
+          await away(1);await released(9,label);
+          forget();
+          return true;
+        };
+        const after=on(["b","y","l2","u2"]);
+        // 1. The saved choice is the radio outside the form that belongs to it (o); B is chosen with the keyboard while the saved copy is held back, and the copy
+        // is released only after B has been seen chosen. The order is asserted from stamps, each taken where the event happened: the key went in, the browser's own
+        // change event on b (stamped by the page), B seen chosen, the copy released, the copy applied. If the watchdog released it first (see `hold`), that is
+        // already a failure of its own and the order is not asserted as well.
+        {
+          const label="restore (a saved choice arrives after the keyboard chose B)",gate={};
+          const inOrder=list=>list.every((t,i)=>typeof t==="number"&&(!i||t>=list[i-1]));
+          if(await save(label,"#o")){
+            await scrollTo(9);
+            const id=await idOf(9);
+            fault.target=id;fault.lateLoaded=1;fault.later=hold(gate);
+            await expect(label+": the main process has the document loaded while its report is held",async()=>({loaded:views.loaded(id),held:marks.reports.some(r=>r.id===id&&r.result==="held"),delivered:gate.deliveredAt??null}),v=>v.loaded&&v.held&&v.delivered==null,30000);
+            // The first read into the document is the recorder, and the only one before the key: it goes in as soon as the report is held, so a view that is slow to
+            // answer is waited for while the page places it. Readying the keyboard (focus emulation) goes in beside it, and is waited for before the key.
+            const c=views.contents(id);
+            gate.step="the recorder's first read";
+            const recorder=c?bounded(watch(c),20000):Promise.resolve(null),ready=c?bounded(emulate(c),20000):Promise.resolve(null);
+            await nudge(9);
+            await expect(label+": the page placed the view once the document was loaded",async()=>views.visible(id),v=>v===true,8000);
+            const fresh=await recorder;gate.freshAt=elapsed();
+            await expect(label+": a fresh document before the key (nothing restored yet)",async()=>fresh,v=>v&&v.note===""&&v.ok===false&&v.pick==="Morning"&&v.radios==="",100);
+            if(c){
+              gate.step="readying the keyboard";
+              await ready;
+              gate.step="the key";
+              gate.keySentAt=await choose(c,label,"#a");
+              gate.step="waiting to see B chosen";
+              const choice=await expect(label+": the key chose B (B alone checked, and the browser's own change event on b)",()=>seen(c),v=>v.radios==="b"&&Array.isArray(v.events)&&v.events.some(e=>e.type==="change"&&e.id==="b"&&e.trusted),3000);
+              const change=Array.isArray(choice?.events)?choice.events.find(e=>e.type==="change"&&e.id==="b"&&e.trusted):null;
+              if(choice?.radios==="b"&&change){gate.changedAt=change.at-clock;gate.observedAt=elapsed();}
+            }
+            gate.step="releasing the saved copy";
+            gate.release();
+            await expect(label+": the saved copy reached the document",()=>state(id),v=>v.pick==="Evening",8000);
+            gate.restoredAt=elapsed();
+            const stamps=[gate.heldAt,gate.freshAt,gate.keySentAt,gate.changedAt,gate.observedAt,gate.deliveredAt,gate.restoredAt];
+            diag(label+": order (held, recorder read, key sent, B changed, B seen, released, applied)",JSON.stringify(stamps),gate.expired?"watchdog expired":"released by the case");
+            if(!gate.expired)await expect(label+": strict order: key sent, B changed by the key, B seen, copy released, copy applied",async()=>stamps,inOrder,100);
+            await sleep(1500);
+            verdict(label,id);
+            await holds(label,id,{...saved,radios:after});
+            if(c)await expect(label+": nothing the document's own scripts or the restore did counted as the person's",async()=>(await events(c)).filter(e=>e.trusted).map(e=>e.id),v=>v.length>0&&v.every(i=>i==="b"),100);
+            await expect(label+": opened once, one request, one WebContents, one report, nothing closed",async()=>tally(id),v=>v.loads===1&&v.asked===1&&v.pages===1&&v.reports===1&&v.closed===0,100);
+            fault.lateLoaded=0;fault.target=null;fault.later=delayed;
+            await away(1);await released(9,label);
+            await scrollTo(9);
+            const again=await showing(9,label+": document 9 is drawn again");
+            if(again)await holds(label+" (after the reopen)",await idOf(9),{...saved,radios:after});
+          }
+        }
+        // 2. The other order: the saved choice is put back first (a), then the keyboard chooses B.
+        {
+          const label="restore (the keyboard chooses B after the saved choice came back)";
+          if(await save(label,"#a")){
+            await scrollTo(9);
+            const id=await idOf(9);
+            const c=await showing(9,label+": document 9 is drawn again");
+            await holds(label+" (before the key)",id,{...saved,radios:on(["a","y","l2","u2"])});
+            if(c){
+              await watch(c);
+              await choose(c,label,"#a");
+              await expect(label+": the key chose B and cleared A",()=>state(id),v=>v.radios===after,3000);
+              await expect(label+": the keyboard's own events were trusted",()=>events(c),v=>v.some(e=>e.type==="change"&&e.id==="b"&&e.trusted),100);
+            }
+            await sleep(800);
+            await holds(label,id,{...saved,radios:after});
+            await away(1);await released(9,label);
+            await scrollTo(9);
+            const again=await showing(9,label+": document 9 is drawn after the reopen");
+            if(again)await holds(label+" (after the reopen)",await idOf(9),{...saved,radios:after});
+          }
+        }
+        // 3. A report lost once and a real choice on the document that was loaded but never reported: closing it must keep the choice and what was saved, not the
+        // document's own defaults for what the person left alone.
+        {
+          const label="restore (a report lost once, B chosen on the first load)";
+          if(await save(label,"#a")){
+            await scrollTo(9);
+            const id=await idOf(9);
+            fault.target=id;fault.dropLoaded=1;
+            await expect(label+": the main process has the document loaded and the page was not told",async()=>({loaded:views.loaded(id),dropped:marks.reports.some(r=>r.id===id&&r.result==="dropped")}),v=>v.loaded&&v.dropped,30000);
+            await nudge(9);
+            await expect(label+": the page placed the view once the document was loaded",async()=>views.visible(id),v=>v===true,8000);
+            const c=views.contents(id);
+            await expect(label+": a fresh document before the key (nothing restored yet)",()=>state(id),v=>v.note===""&&v.ok===false&&v.pick==="Morning"&&v.radios==="",100);
+            if(c){
+              await watch(c);
+              await choose(c,label,"#a");
+              await expect(label+": the key chose B",()=>state(id),v=>v.radios==="b",3000);
+              await type(c,"#pw","s3cret");
+              await sleep(500);
+            }
+            await expect(label+": the document is opened again within 90 s",async()=>tally(id).loads,n=>n===2,90000);
+            const again=await showing(9,label+": document 9 is drawn after the second open");
+            await sleep(2000);
+            verdict(label,id);
+            if(again)await holds(label,id,{...saved,radios:after});
+            await expect(label+": it stopped at two loads",async()=>tally(id),v=>v.loads===2,100);
+            fault.dropLoaded=0;fault.target=null;
+            await away(1);await released(9,label);
+            await scrollTo(9);
+            const last=await showing(9,label+": document 9 is drawn after the reopen");
+            if(last)await holds(label+" (after the reopen)",await idOf(9),{...saved,radios:after});
+          }
+        }
       }
       clean("after the recovery cases the window is still hidden, unfocused and alone");
     }
+    for(const timer of timers)clearInterval(timer);
     tls?.close();
     outside.close();
+  };
+  run({name:"html-integrated",native:true,artifacts:true,artifactRequest,seed,broker:tls?.broker,viewOptions,viewSend,timeout:only==="smoke"?150000:2400000,workspace:()=>undefined},async h=>{
+    try{await scenario(h);}finally{summary();}
   });
 })();

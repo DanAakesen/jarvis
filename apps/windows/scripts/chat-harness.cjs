@@ -3,7 +3,7 @@
 // check-chat-modes.cjs. With the `live` option the optional Live trial's preload is registered too (check-live-controls.cjs). Build first (vite build) and run with Electron: npx electron scripts/check-chat-voice-typing.cjs
 const {app,BrowserWindow,WebContentsView,View,session,screen,ipcMain}=require("electron");
 const {join}=require("node:path");
-const {mkdtempSync,readFileSync,rmSync,mkdirSync,writeFileSync}=require("node:fs");
+const {mkdtempSync,readFileSync,rmSync,mkdirSync,writeFileSync,writeSync}=require("node:fs");
 const {tmpdir}=require("node:os");
 
 const encoder=new TextEncoder();
@@ -116,7 +116,8 @@ function run(options,scenario){
   const temp=mkdtempSync(join(tmpdir(),"jarvis-"+name+"-"));
   app.setPath("userData",temp);
   app.disableHardwareAcceleration();
-  const finish=code=>{try{rmSync(temp,{recursive:true,force:true});}catch{}app.exit(code);};
+  // Electron's main process fires no 'exit' event under app.exit, so the code is written synchronously just before it; the launcher's own WaitForExit/ExitCode says how the process really ended.
+  const finish=code=>{try{rmSync(temp,{recursive:true,force:true});}catch{}try{writeSync(2,name+" exit requested "+code+"\n");}catch{/* No stderr. */}app.exit(code);};
   setTimeout(()=>{console.error(name+" check timed out");finish(1);},timeout).unref();
   const sleep=ms=>new Promise(r=>setTimeout(r,ms));
 

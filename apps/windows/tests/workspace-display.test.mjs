@@ -10,6 +10,10 @@ import { allocation, blankWatch, clearRegion, crashBudget, createSnapshots, gapO
 import { createFrameStates, validSnapshot, stateKey } from "../src/chat/frame-state.mjs";
 import { themeCss, insertionPoint, artifactPrelude } from "../electron/artifact-prelude.mjs";
 import { createArtifactViews } from "../electron/artifact-view.mjs";
+import ledgerModule from "../scripts/artifact-ledger.cjs";
+import vm from "node:vm";
+
+const { createLedger } = ledgerModule;
 
 test("the prelude goes after the doctype and head, never inside a comment or attribute, and leaves the document untouched",()=>{
   const body="<p>x</p>";
@@ -132,6 +136,80 @@ test("a blank document is told from a slow one and a working one; only a blank o
   assert.equal(away.check(2300,true,false,false,health(2300)),"fail");
 });
 
+/** The page's watch and the main process's view side by side on a fake clock (100 ms ticks, a probe answered 50 ms after it is asked). Each open reaches
+ *  dom-ready `domReady` ms after it is made (null: never) and the page hears of it `lag` ms later (a number for every open, or a list by open number);
+ *  the reports of the opens in `lost` never arrive. The log holds every open, dom-ready, report, probe, close and verdict with its time, so a failure says
+ *  which of them crossed which deadline. */
+function replay({ domReady, lag = 0, lost = [], span = 300000, ...rules }) {
+  const watch = blankWatch(rules), log = [], live = new Set(), past = [];
+  let opens = 0, view = null, loaded = false, health = null, answerAt = null, openAt = 0, shownAt = null, failedAt = null, mostLive = 0;
+  const note = (at, what) => log.push(at + " " + what);
+  const lagOf = n => (Array.isArray(lag) ? lag[n - 1] : lag) ?? 0;
+  const open = at => {
+    view = { n: ++opens, at, domReadyAt: domReady === null ? Infinity : at + domReady, reported: false };
+    view.reportAt = view.domReadyAt + lagOf(view.n);
+    loaded = false; health = null; answerAt = null; live.add(view.n); mostLive = Math.max(mostLive, live.size);
+    note(at, "open " + view.n);
+  };
+  open(0);
+  for (let now = 100; now <= span && shownAt === null && failedAt === null; now += 100) {
+    for (const old of past) if (!old.reported && !lost.includes(old.n) && now >= old.reportAt) { old.reported = true; note(now, "report " + old.n + " ignored: the page has moved on"); }
+    if (now < openAt) continue;
+    if (!view.seen && now >= view.domReadyAt) { view.seen = true; note(now, "dom-ready " + view.n); }
+    if (!loaded && !lost.includes(view.n) && now >= view.reportAt) { loaded = true; health = null; note(now, "report " + view.n); }
+    if (answerAt !== null && now >= answerAt) {
+      const main = view.domReadyAt <= now;
+      health = { at: now, exists: true, pending: false, loaded: main, busy: !main && domReady !== null };
+      note(now, "answer loaded=" + main + " busy=" + health.busy); answerAt = null;
+    }
+    const verdict = watch.check(now, true, loaded, loaded, health);
+    if (verdict === "ok") { shownAt = now; note(now, "shown " + view.n); }
+    else if (verdict === "probe" && answerAt === null) { answerAt = now + 50; note(now, "probe"); }
+    else if (verdict === "recover" || verdict === "fail") {
+      note(now, verdict + " " + view.n); live.delete(view.n); past.push(view); answerAt = null;
+      if (verdict === "fail") failedAt = now;
+      else { openAt = now + 300; open(openAt); }
+    }
+  }
+  return { log, opens, shownAt, failedAt, mostLive, text: log.join("\n") };
+}
+
+test("a report that arrives late is waited for once and a lost one is not, in bounded time and never with two live views", () => {
+  // Rules as shipped: 20 s loading wait, 8 s grace, two retries.
+  const shipped = { domReady: 10000 };
+  const early = replay({ ...shipped, lag: 3000 });
+  assert.deepEqual([early.opens, early.shownAt], [1, 13000], early.text);
+  // The view reaches dom-ready at 17.3 s on a loaded machine and its report is 3 s late: it lands at 20.3 s, just past the loading wait. The main process
+  // already has the view loaded when the page asks, so the report is on its way and the document is not opened a second time.
+  const crossing = replay({ domReady: 17300, lag: 3000 });
+  assert.equal(crossing.opens, 1, "a report that crosses the deadline is not a lost one\n" + crossing.text);
+  assert.ok(crossing.shownAt > 20000 && crossing.shownAt <= 20500, crossing.text);
+  assert.equal(crossing.mostLive, 1);
+  // A report that is more than the grace behind the deadline is taken as lost: the document is opened again (once, the first one's late report is ignored).
+  const tooLate = replay({ domReady: 10000, lag: [25000, 0] });
+  assert.equal(tooLate.opens, 2, tooLate.text);
+  assert.match(tooLate.text, /report 1 ignored/);
+  assert.equal(tooLate.mostLive, 1, "the first view is closed before the second is opened");
+  assert.ok(tooLate.shownAt < 60000, tooLate.text);
+  // Lost once: opened again after the loading wait and the grace, and drawn.
+  const once = replay({ ...shipped, lost: [1] });
+  assert.equal(once.opens, 2, once.text);
+  assert.equal(once.mostLive, 1);
+  assert.ok(once.shownAt < 90000, "within the 90 s the check allows\n" + once.text);
+  // Never comes: three opens at most, then failed, within 3 x (loading wait + grace) and the asking.
+  const never = replay({ ...shipped, lost: [1, 2, 3, 4] });
+  assert.equal(never.opens, 3, never.text);
+  assert.equal(never.mostLive, 1);
+  assert.ok(never.failedAt !== null && never.failedAt <= 3 * (20000 + 8000) + 2000, never.text);
+  // A view that never reaches dom-ready is not waited for more than before: no grace, since the main process does not have it loaded.
+  const hung = replay({ domReady: null });
+  assert.equal(hung.opens, 3, hung.text);
+  assert.ok(hung.failedAt <= 3 * 20000 + 2000, hung.text);
+  // A slow but working load is still waited for.
+  const slow = replay({ domReady: 45000 });
+  assert.deepEqual([slow.opens, slow.shownAt], [1, 45000], slow.text);
+});
+
 /** A manager of views over fakes: no window, no process, no clock of its own. */
 function fakeViews(over = {}) {
   const made = [];
@@ -139,13 +217,15 @@ function fakeViews(over = {}) {
     loading = true;
     setWindowOpenHandler() {}
     setWebRTCIPHandlingPolicy() {}
-    loadURL() { return new Promise(() => {}); }
+    loads = [];
+    loadURL(url) { this.loads.push(url); return new Promise(() => {}); }
     isLoading() { return this.loading; }
     isDestroyed() { return false; }
     isFocused() { return false; }
     setZoomFactor() {}
     close() {}
-    executeJavaScriptInIsolatedWorld() { return Promise.resolve(null); }
+    executeJavaScriptInIsolatedWorld(_world, [{ code }]) { return Promise.resolve(String(code).includes("__jarvisView") ? this.document ?? null : null); }
+    document = null;
   }
   class WebContentsView { webContents = new Contents(); setBounds() {} getBounds() { return {}; } constructor() { made.push(this); } }
   class View { addChildView() {} setVisible() {} setBounds() {} getBounds() { return {}; } }
@@ -187,6 +267,264 @@ test("a close or a newer open overtakes an older open: no late view, no second v
   // A later open of the same placeholder is new and works.
   await views.open({ id: "b", url: doc, rect: spot, token: 3 });
   assert.equal(views.size(), 1);
+});
+
+test("opening again over a report that was late keeps what was typed and leaves one live view; the closed view reports nothing more", async () => {
+  const { views, made, sent } = fakeViews();
+  await views.open({ id: "n", url: doc, rect: spot, token: 1 });
+  const first = views.contents("n");
+  first.emit("dom-ready");
+  first.document = { type: "jarvis-state", sig: "note", values: ["typed before the page heard of the load"] };
+  assert.deepEqual(sent.splice(0), [{ id: "n", state: "loaded", token: 1 }]);
+  // A report is not a load: a repeated dom-ready on the same view is no second report, and one view makes one load, so two reports for a document can
+  // only come from two views.
+  first.emit("dom-ready");
+  assert.deepEqual(sent, []);
+  assert.deepEqual(first.loads, [doc]);
+  // The page gave up waiting for that report: it closes through 1 and opens 2 without waiting for the close, as it does.
+  const closing = views.close({ id: "n", keep: true, through: 1 }), opening = views.open({ id: "n", url: doc, rect: spot, token: 2 });
+  assert.deepEqual(await closing, { sig: "note", values: ["typed before the page heard of the load"] }, "what was typed comes back with the close, for the page to restore");
+  await opening;
+  assert.equal(views.size(), 1, "never two live views");
+  assert.equal(made.length, 2);
+  assert.notEqual(views.contents("n"), first);
+  // A report already on its way names token 1, which the page has moved past and ignores; the closed view sends nothing further. The second one names 2.
+  first.emit("dom-ready");
+  assert.deepEqual(sent, []);
+  views.contents("n").emit("dom-ready");
+  assert.deepEqual(sent.splice(0), [{ id: "n", state: "loaded", token: 2 }]);
+  assert.deepEqual(views.contents("n").loads, [doc], "the reopened document was loaded once, by its own view");
+});
+
+// The shipped prelude runs against a small stand-in for the document: the controls a test builds and the events the browser would send them.
+function preludeDocument(build) {
+  const script = artifactPrelude.replace(/^<script[^>]*>/, "").replace(/<\/script>$/, "");
+  const listeners = {}, posted = [], timers = [], parent = { postMessage: message => posted.push(message) };
+  const make = (localName, type, name, value, extra = {}) => {
+    const c = { localName, type, name, value, checked: false, dispatchEvent(event) { event.target = c; for (const fn of listeners[event.type] ?? []) fn(event); return true; }, ...extra };
+    return c;
+  };
+  const controls = build(make);
+  vm.runInContext(script, vm.createContext({
+    window: {}, parent, document: { querySelectorAll: () => controls },
+    addEventListener: (type, fn) => { (listeners[type] ??= []).push(fn); }, setTimeout: fn => timers.push(fn),
+    Event: class { constructor(type) { this.type = type; this.isTrusted = false; } },
+  }));
+  const sig = controls.map(c => c.localName + ":" + (c.type || "") + ":" + (c.name || c.id || "")).join("|");
+  const restore = values => { for (const fn of listeners.message) fn({ source: parent, data: { type: "jarvis-restore", sig, values } }); };
+  const person = (c, change) => { Object.assign(c, change); c.dispatchEvent({ type: "input", isTrusted: true }); };
+  // Runs the pending report timer and returns what the document then told the page, as the page would receive it.
+  const flush = () => { timers.splice(0).forEach(fn => fn()); return JSON.parse(JSON.stringify(posted.at(-1))); };
+  return { controls, sig, restore, person, flush };
+}
+
+// A radio group is the browser's: the same tree, the same form owner (or none) and the same non-empty name, and choosing one radio clears the rest of its group.
+// Form one (A, B, C), an independent form with the same name (D, E), no form (F, G), two unnamed radios (U, V) and one of the same name and form in another tree (H).
+function radioPage() {
+  const f1 = {}, f2 = {}, page = {}, shadow = {};
+  return preludeDocument(make => {
+    const all = [];
+    const radio = (id, name, form, tree = page) => {
+      const c = make("input", "radio", name, "on", { id, form, getRootNode: () => tree });
+      let on = false;
+      Object.defineProperty(c, "checked", { get: () => on, set: value => { on = Boolean(value); if (on) all.filter(o => o !== c && o.name && o.name === name && o.form === form && o.getRootNode() === tree).forEach(o => o.clear()); } });
+      c.clear = () => { on = false; };
+      all.push(c);
+      return c;
+    };
+    return [radio("A", "size", f1), radio("B", "size", f1), radio("C", "size", f1), radio("D", "size", f2), radio("E", "size", f2), radio("F", "size", null),
+      radio("G", "size", null), radio("U", "", null), radio("V", "", null), radio("H", "size", f1, shadow)];
+  });
+}
+const radiosOn = d => d.controls.filter(c => c.checked).map(c => c.id).join("");
+const radioValues = on => [..."ABCDEFGUVH"].map(id => (on.includes(id) ? "1" : "0"));
+
+test("a late restore puts back what was kept, but never over what the person changed in the meantime", () => {
+  const sig = "input:text:note|input:checkbox:ok|select:select-one:pick";
+  function document_() {
+    const d = preludeDocument(make => [make("input", "text", "note", ""), make("input", "checkbox", "ok", "on"), make("select", "select-one", "pick", "Morning")]);
+    const [note, ok, pick] = d.controls;
+    return { note, ok, pick, restore: d.restore, person: d.person, flush: d.flush, state: () => [note.value, ok.checked ? "1" : "0", pick.value] };
+  }
+  const kept = ["late edit", "0", "Evening"];
+  const plain = document_();
+  plain.restore(kept);
+  assert.deepEqual(plain.state(), kept, "an untouched document gets everything back");
+  const edited = document_();
+  edited.person(edited.note, { value: "+typed" });
+  edited.person(edited.ok, { checked: true });
+  assert.deepEqual(edited.flush().edited, [0, 1], "until it has been given its saved values, a document's report names the controls the person changed");
+  edited.restore(kept);
+  assert.deepEqual(edited.state(), ["+typed", "1", "Evening"], "what the person typed and ticked stays; the control they left alone is restored");
+  assert.deepEqual(edited.flush(), { type: "jarvis-state", sig, values: ["+typed", "1", "Evening"] }, "and what is kept next is the merged state, in full");
+  const scripted = document_();
+  scripted.pick.value = "Noon";
+  scripted.pick.dispatchEvent({ type: "change", isTrusted: false });
+  assert.deepEqual(scripted.flush().edited, [], "a change the document's own script made is not the person's");
+  scripted.restore(kept);
+  assert.equal(scripted.pick.value, "Evening", "and the late restore puts the saved value back");
+});
+
+test("a late restore never clears a radio the person chose, and still restores every group they left alone", () => {
+  const kept = radioValues("AEFVH");
+  const plain = radioPage();
+  plain.restore(kept);
+  assert.equal(radiosOn(plain), "AEFVH", "an untouched document gets every group back");
+  const picked = radioPage();
+  picked.person(picked.controls[1], { checked: true });
+  assert.equal(radiosOn(picked), "B");
+  assert.deepEqual(picked.flush().edited, [0, 1, 2], "the report names the whole group the person chose in, and no other");
+  picked.restore(kept);
+  assert.equal(radiosOn(picked), "BEFVH", "B stays and A is not put back; the other form, the radios without a form, the unnamed one and the other tree are restored as usual");
+  const captured = picked.flush();
+  assert.deepEqual(captured.values, radioValues("BEFVH"), "and what is kept next is B");
+  assert.equal(captured.edited, undefined, "a document that has been given its saved values reports its whole state, as before");
+  const reopened = radioPage();
+  reopened.restore(captured.values);
+  assert.equal(radiosOn(reopened), "BEFVH", "a reopened document gets B back, with the rest");
+  const loose = radioPage();
+  loose.person(loose.controls[6], { checked: true });
+  loose.restore(kept);
+  assert.equal(radiosOn(loose), "AEGVH", "a choice among the radios without a form is kept as its own group, apart from the forms");
+  const alone = radioPage();
+  alone.person(alone.controls[7], { checked: true });
+  alone.restore(kept);
+  assert.equal(radiosOn(alone), "AEFUVH", "an unnamed radio is its own group, so the other unnamed one is still restored");
+  const scripted = radioPage();
+  scripted.controls[1].checked = true;
+  scripted.controls[1].dispatchEvent({ type: "change", isTrusted: false });
+  assert.deepEqual(scripted.flush().edited, [], "a choice the document's own script made is not the person's");
+  scripted.restore(kept);
+  assert.equal(radiosOn(scripted), "AEFVH", "and the late restore puts the saved one back");
+});
+
+test("a document that was never given its saved values cannot replace them with its own defaults", () => {
+  const states = createFrameStates(), key = stateKey("inline_1", "doc", 1);
+  const keep = report => states.remember("me", key, validSnapshot(report));
+  const now = () => states.recall("me", key)?.values;
+  const sig = "input:text:a|input:text:b|input:text:c";
+  keep({ type: "jarvis-state", sig, values: ["a", "b", "c"] });
+  keep({ type: "jarvis-state", sig, values: ["0", "B", "0"], edited: [1] });
+  assert.deepEqual(now(), ["a", "B", "c"], "the edited control is taken; the ones left alone keep what was kept");
+  keep({ type: "jarvis-state", sig, values: ["0", "0", "0"], edited: [] });
+  assert.deepEqual(now(), ["a", "B", "c"], "a report that names nothing replaces nothing");
+  keep({ type: "jarvis-state", sig, values: ["x", "y", "z"] });
+  assert.deepEqual(now(), ["x", "y", "z"], "a report of the whole state replaces it");
+  keep({ type: "jarvis-state", sig: "input:text:other", values: ["0"], edited: [0] });
+  assert.deepEqual(now(), ["0"], "a changed document has nothing to merge with");
+  states.remember("me", stateKey("inline_1", "doc", 2), validSnapshot({ type: "jarvis-state", sig, values: ["0", "B", "0"], edited: [1] }));
+  assert.deepEqual(states.recall("me", stateKey("inline_1", "doc", 2))?.values, ["0", "B", "0"], "with nothing kept before, the report stands as it is");
+  assert.equal(states.recall("me", stateKey("inline_1", "doc", 2))?.edited, undefined, "only values are kept");
+  const wide = "input:text:a|input:text:b|input:text:c|input:text:d|input:text:e|input:text:f", big = "a".repeat(20000);
+  keep({ type: "jarvis-state", sig: wide, values: [big, big, big, big, "", ""] });
+  keep({ type: "jarvis-state", sig: wide, values: ["", "", "", "", big, big], edited: [4, 5] });
+  assert.equal(now(), undefined, "a merge past the size limit keeps nothing");
+  for (const edited of ["0", [1], [-1], [0.5], ["0"], [0, 0, 0, 0]]) assert.equal(validSnapshot({ type: "jarvis-state", sig, values: ["a"], edited }), null, "a malformed edited list is refused");
+
+  // The whole path: the document that lost its report is edited, closed, and reopened.
+  const chain = (steps) => {
+    const kept = createFrameStates(), keyed = stateKey("inline_1", "doc", 3), d1 = radioPage();
+    kept.remember("me", keyed, { sig: d1.sig, values: radioValues("AEFVH") });
+    const d2 = radioPage();
+    steps(d2, kept.recall("me", keyed));
+    kept.remember("me", keyed, validSnapshot(d2.flush()));
+    const d3 = radioPage();
+    d3.restore(kept.recall("me", keyed).values);
+    return radiosOn(d3);
+  };
+  assert.equal(chain((d, saved) => d.person(d.controls[1], { checked: true })), "BEFVH", "saved A, B chosen before any restore: B and every earlier choice survive a reopen");
+  assert.equal(chain((d, saved) => { d.restore(saved.values); d.person(d.controls[1], { checked: true }); }), "BEFVH", "restore first, then B");
+  assert.equal(chain((d, saved) => { d.person(d.controls[1], { checked: true }); d.restore(saved.values); }), "BEFVH", "B, then the held restore arrives");
+});
+
+test("the hidden check's ledger counts loads apart from reports, so a second report is not taken for a second load", async () => {
+  let tick = 0;
+  const ledger = createLedger({ now: () => ++tick, clock: 0 });
+  const settle = () => new Promise(resolve => setImmediate(resolve));
+  const contentsOf = (id) => Object.assign(new EventEmitter(), { id, getOSProcessId: () => 900 + id, executeJavaScript: async () => id / 100, isDestroyed: () => false });
+  const frame = { processId: 7, routingId: 2, frameTreeNodeId: 3 };
+  const navigate = (contents, url = doc, over = {}) => contents.emit("did-start-navigation", { url, isMainFrame: true, isSameDocument: false, frame, ...over });
+  // One view: one navigation, one dom-ready; a hash change, a sub-frame and a page that is not a stored document are not loads.
+  const one = contentsOf(11);
+  ledger.adopt(one);
+  ledger.opened({ id: "d8", url: doc, token: 1 });
+  navigate(one);
+  navigate(one, doc + "#x", { isSameDocument: true });
+  navigate(one, doc, { isMainFrame: false });
+  navigate(one, "about:blank");
+  one.emit("did-navigate");
+  one.emit("dom-ready");
+  one.emit("did-finish-load");
+  await settle();
+  // The phases of the load come in order on the one clock, and say which process the view was in; what the processes and the loop were doing over the
+  // same stretch is read from the samples that fall inside it.
+  const [page] = ledger.marks.pages, [ask] = ledger.marks.asked;
+  assert.ok(ask.at <= page.t.start && page.t.start < page.t.commit && page.t.commit < page.t.dom && page.t.dom < page.t.finish, JSON.stringify(page.t));
+  assert.deepEqual([page.pidStart, page.pidCommit, page.pid], [911, 911, 911]);
+  // The same phases as one row of the timing line, each in ms after the open request that asked for the document.
+  assert.deepEqual(ledger.spans().map(s => [s.doc, s.at, s.start, s.commit, s.dom, s.finish, s.report]), [["d8", ask.at, page.t.start - ask.at, page.t.commit - ask.at, page.t.dom - ask.at, page.t.finish - ask.at, null]]);
+  const why = ledger.why("d8", 0, { samples: [{ at: ask.at, cpu: 40, browser: 10, gpu: 5, tabs: 2 }, { at: page.t.dom + 50, cpu: 99, tabs: 9 }], lag: [{ at: ask.at, drift: 700 }, { at: page.t.dom + 50, drift: 9000 }] });
+  assert.deepEqual([why.waited, why.domReady, why.phases.dom, why.processes, why.loop], [page.t.dom - ask.at, true, page.t.dom - ask.at, { samples: 1, cpu: 40, browser: 10, gpu: 5, tabs: 2 }, { late: 1, worst: 700 }], "only the stretch up to dom-ready is looked at");
+  assert.equal(ledger.why("none"), null);
+  // The same view reports twice (a repeat on one load, as a late and a retried report would be): two reports, still one load.
+  const held = ledger.reported({ id: "d8", token: 1 }, one, "held");
+  ledger.reported({ id: "d8", token: 1 }, one, "sent");
+  held.deliveredAt = held.at + 40;
+  assert.deepEqual(ledger.spans().map(s => [s.report, s.delivered]), [[Math.round(held.at - ask.at), Math.round(held.at + 40 - ask.at)]], "the first report of the view and when it was released");
+  assert.deepEqual(ledger.tally("d8"), { asked: 1, closed: 0, pages: 1, loads: 1, domReady: 1, reports: 2, alive: 1, boots: 1, cause: "one load, reported more than once" });
+  assert.equal(ledger.marks.pages[0].frame, "7/2/3");
+  assert.equal(ledger.marks.pages[0].pid, 911);
+  // The page gives up on it, keeps what was typed and opens again: a second WebContents, a second navigation, a second report, and one view still alive.
+  ledger.forget();
+  assert.deepEqual(ledger.spans().map(s => s.doc), ["d8"], "a load stays in the timing line after the count is cleared");
+  ledger.opened({ id: "d8", url: doc, token: 1 });
+  const first = contentsOf(12);
+  ledger.adopt(first);
+  navigate(first);
+  first.emit("dom-ready");
+  await settle();
+  ledger.reported({ id: "d8", token: 1 }, first, "sent");
+  ledger.closed({ id: "d8", keep: true, through: 1 });
+  ledger.opened({ id: "d8", url: doc, token: 2 });
+  const second = contentsOf(13);
+  ledger.adopt(second);
+  navigate(second);
+  second.emit("dom-ready");
+  await settle();
+  ledger.reported({ id: "d8", token: 2 }, second, "sent");
+  first.isDestroyed = () => true;
+  assert.deepEqual(ledger.tally("d8"), { asked: 2, closed: 1, pages: 2, loads: 2, domReady: 2, reports: 2, alive: 1, boots: 2, cause: "a second load was requested" });
+  // A view that was there before the count was cleared and navigates again is counted afresh, not lost from the count.
+  ledger.forget();
+  navigate(second);
+  assert.equal(ledger.tally("d8").loads, 1);
+  // A second navigation of one WebContents is a second load too, whatever the reports say.
+  ledger.forget();
+  ledger.opened({ id: "d7", url: doc, token: 1 });
+  const reloaded = contentsOf(14);
+  ledger.adopt(reloaded);
+  navigate(reloaded);
+  navigate(reloaded);
+  assert.deepEqual([ledger.tally("d7").pages, ledger.tally("d7").loads, ledger.tally("d7").cause], [1, 2, "a second load was requested"]);
+  // A navigation to a document nobody asked for is seen but takes the id of the report that comes from its view.
+  const stray = contentsOf(15);
+  ledger.adopt(stray);
+  navigate(stray, "jarvis-artifact://d/2");
+  ledger.reported({ id: "d9", token: 1 }, stray, "sent");
+  assert.deepEqual([ledger.tally("d9").loads, ledger.tally("d9").reports], [1, 1]);
+  assert.equal(ledger.tally("none").cause, "no load seen");
+  // A lean ledger only stamps: the phases are the same and nothing is read from the document.
+  const lean = createLedger({ now: () => ++tick, clock: 0, readBoot: false });
+  let reads = 0;
+  const quiet = Object.assign(contentsOf(16), { executeJavaScript: async () => { reads++; } });
+  lean.adopt(quiet);
+  lean.opened({ id: "d6", url: doc, token: 1 });
+  navigate(quiet);
+  quiet.emit("did-navigate");
+  quiet.emit("dom-ready");
+  quiet.emit("did-finish-load");
+  await settle();
+  assert.deepEqual([reads, lean.marks.pages[0].boot, lean.spans()[0].dom != null, lean.spans()[0].finish != null], [0, null, true, true]);
 });
 
 test("a view's status tells a slow load from a stuck one, a working view from a lost one, without touching the document", async t => {

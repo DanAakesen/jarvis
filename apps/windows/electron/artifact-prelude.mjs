@@ -24,14 +24,31 @@ function prelude(themeCss){
   const checkable=control=>control.type==="checkbox"||control.type==="radio";
   const read=control=>checkable(control)?(control.checked?"1":"0"):control.localName==="select"&&control.multiple?[...control.selectedOptions].map(option=>option.index).join(","):String(control.value);
   let timer=0;
+  // A control the person changed in this document (a real input or change; never a script's or the restore's own) is theirs: a late restore does not put
+  // an older value over it.
+  const touched=new WeakSet();
+  let restored=false;
+  // A radio group is one choice (ticking one clears the rest), so a group the person chose in is theirs as a whole. A group is the browser's: the same tree,
+  // the same form owner (or none) and the same non-empty name; an unnamed radio is alone.
+  const sameGroup=(a,b)=>a.type==="radio"&&b.type==="radio"&&Boolean(a.name)&&a.name===b.name&&a.form===b.form&&a.getRootNode()===b.getRootNode();
+  const chosen=()=>[...document.querySelectorAll("input")].filter(control=>control.type==="radio"&&touched.has(control));
+  const theirs=(control,radios)=>touched.has(control)||radios.some(other=>sameGroup(control,other));
   const report=()=>{
     timer=0;
     const list=controls(),values=list.map(read);
     const total=values.reduce((sum,value)=>sum+value.length,0);
     // Too much to keep: the page forgets what it had rather than restoring something old.
-    send(values.some(value=>value.length>limits.value)||total>limits.total?{type:"jarvis-state",sig:"",values:[]}:{type:"jarvis-state",sig:signature(list),values});
+    if(values.some(value=>value.length>limits.value)||total>limits.total){send({type:"jarvis-state",sig:"",values:[]});return;}
+    // Until saved values have been put back, the controls the person left alone hold the document's own defaults, not their earlier edits: the report
+    // names the ones they edited, and the page lets only those replace what it kept.
+    const radios=chosen(),state={type:"jarvis-state",sig:signature(list),values};
+    if(!restored)state.edited=list.flatMap((control,index)=>theirs(control,radios)?[index]:[]);
+    send(state);
   };
-  const later=()=>{if(!timer)timer=setTimeout(report,200);};
+  const later=event=>{
+    if(event&&event.isTrusted&&event.target&&typeof event.target==="object")touched.add(event.target);
+    if(!timer)timer=setTimeout(report,200);
+  };
   addEventListener("input",later,true);
   addEventListener("change",later,true);
   addEventListener("message",event=>{
@@ -48,9 +65,11 @@ function prelude(themeCss){
       const list=controls();
       // Only a document that still has the same controls in the same order gets its values back.
       if(!data.sig||signature(list)!==data.sig||list.length!==data.values.length)return;
+      restored=true;
+      const radios=chosen();
       list.forEach((control,index)=>{
         const value=data.values[index];
-        if(typeof value!=="string")return;
+        if(typeof value!=="string"||theirs(control,radios))return;
         if(checkable(control))control.checked=value==="1";
         else if(control.localName==="select"&&control.multiple){const picked=new Set(value.split(","));for(const option of control.options)option.selected=picked.has(String(option.index));}
         else control.value=value;
