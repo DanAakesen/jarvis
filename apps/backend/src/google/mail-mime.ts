@@ -1,7 +1,7 @@
 import { defaultTreeAdapter as tree, parseFragment, type DefaultTreeAdapterMap } from 'parse5';
 import { z } from 'zod';
 import { mailAddressSchema, mailAttachmentSchema, mailIdSchema, type MailAddress, type MailAttachment,
-  type MailDraft, type MailMessage } from '@jarvis/contracts';
+  type MailDraft, type MailMessage, type MailSender, type MailUnknownSender } from '@jarvis/contracts';
 import { check, DamagedContent, digest, fault, MiB, opaque, type Mailbox } from './mail-session.js';
 
 const tags = new Set('p br div span b strong i em u s del sub sup pre code blockquote hr h1 h2 h3 h4 h5 h6 ul ol li table thead tbody tfoot tr td th'.split(' '));
@@ -81,10 +81,14 @@ export function addresses(value: string) {
   }
   return result;
 }
+// The display text of a From header that holds no verified address. It is never turned into one.
+function unknownSender(value: string): MailUnknownSender {
+  const text = decodeWords(value.replace(/<[^<>]*>?/gu, '').trim().replace(/^"|"$/gu, '')).replace(/\p{Cc}/gu, ' ').trim().slice(0, 255);
+  return { unknown: true, ...(text && !text.includes('@') ? { name: text } : {}) };
+}
 export function envelope(raw: RawMessage, box: Mailbox) {
   const field = (name: string) => header(raw.payload, name);
-  const from = addresses(field('from'))[0] ?? (raw.labelIds.includes('DRAFT') ? { email: box.email } : undefined);
-  if (!from) throw new DamagedContent('invalid_sender');
+  const from: MailSender = addresses(field('from'))[0] ?? (raw.labelIds.includes('DRAFT') ? { email: box.email } : unknownSender(field('from')));
   return { messageId: raw.id, threadId: raw.threadId, labelIds: raw.labelIds,
     revision: digest(box.accountId, raw.threadId, raw.id, raw.historyId, [...raw.labelIds].sort()),
     at: new Date(Number(raw.internalDate)).toISOString(), subject: decodeWords(field('subject')), from,
@@ -135,7 +139,7 @@ export async function bytes(box: Mailbox, raw: RawMessage, part: Part, max: numb
   return buffer;
 }
 
-type GapReason = 'incomplete' | 'invalid' | 'unsupported_encoding' | 'too_large';
+type GapReason = 'incomplete' | 'invalid' | 'unsupported_encoding' | 'too_large' | 'missing';
 const gapReasons: Record<string, GapReason> = { incomplete_content: 'incomplete', invalid_content: 'invalid',
   unsupported_encoding: 'unsupported_encoding', too_large: 'too_large' };
 /** The gap reason for damage that a retry cannot change. Anything else (a throttle, Gmail down) is not damage and must propagate. */
@@ -167,6 +171,7 @@ export async function readMessage(box: Mailbox, raw: RawMessage): Promise<MailMe
   const decoded = new Map<Part, string>();
   const failed: { part: Part; kind: 'text' | 'html'; reason: GapReason }[] = [];
   let remaining = 2 * MiB;
+  let exists: Promise<unknown> | undefined;
   for (const part of bodies) {
     try {
       const data = await bytes(box, raw, part, remaining);
@@ -175,7 +180,14 @@ export async function readMessage(box: Mailbox, raw: RawMessage): Promise<MailMe
       try { decoded.set(part, new TextDecoder(charset ?? 'utf-8',{fatal:true}).decode(data)); }
       catch { throw new DamagedContent('unsupported_encoding'); }
     } catch (error) {
-      const reason = damage(error);
+      let reason = damage(error);
+      // A body stored as an attachment that Gmail no longer has is a gap, but only while the message itself still exists:
+      // a message that is gone, or any throttle or permission failure, keeps propagating.
+      if (!reason && fault(error).code === 404 && part.body?.attachmentId) {
+        exists ??= box.call(`/messages/${opaque(raw.id)}?format=minimal&fields=id`);
+        await exists;
+        reason = 'missing';
+      }
       if (!reason) throw error;
       failed.push({ part, kind: kindOf(part), reason });
     }
@@ -191,14 +203,16 @@ export async function readMessage(box: Mailbox, raw: RawMessage): Promise<MailMe
     for (const part of bodies.filter(p => kindOf(p) === 'html')) failed.push({ part, kind: 'html', reason });
   }
   const text = content('text').join('\n') || rich?.text || '';
-  // A failed part is covered when the same alternative holds a verified part of the other format and that format is shown whole.
+  // A failed part is covered when the same alternative holds a verified part of the other format, that format is shown whole
+  // and it actually carries content: an empty alternative proves nothing about what the damaged part said.
+  const substance = (kind: 'text' | 'html') => (kind === 'text' ? content('text').join('\n') : rich?.text ?? '').trim() !== '';
   const covered = (f: (typeof failed)[number]) => {
     const group = alternatives.get(f.part);
     const other = f.kind === 'html' ? 'text' : 'html';
-    return !!group && whole(other) && bodies.some(p => kindOf(p) === other && alternatives.get(p) === group);
+    return !!group && whole(other) && substance(other) && bodies.some(p => kindOf(p) === other && alternatives.get(p) === group);
   };
   const gap = failed.length === 0 ? undefined : {
-    status: failed.every(covered) ? 'alternative' as const : text || rich?.html ? 'partial' as const : 'unavailable' as const,
+    status: failed.every(covered) ? 'alternative' as const : text.trim() || rich?.html ? 'partial' as const : 'unavailable' as const,
     parts: [...new Map(failed.map(f => [f.kind + f.reason, { part: f.kind, reason: f.reason }])).values()],
   };
   return { ...head, text, ...(rich?.html ? { html: rich.html } : {}), attachments: files.map(f => f.attachment),

@@ -20,8 +20,13 @@ export function replyCandidate(box: Mailbox, entries: RawMessage[], own: Readonl
   const last = entries.filter(m => !m.labelIds.includes('DRAFT')).at(-1);
   if (!last || !last.labelIds.includes('INBOX') || last.labelIds.includes('SENT') ||
     last.labelIds.some(l => blockedLabels.includes(l))) return undefined;
-  const mine = new Set([box.email, ...own, ...entries.filter(m => m.labelIds.includes('SENT')).map(m => envelope(m, box).from.email.toLowerCase())]);
+  const mine = new Set([box.email, ...own, ...entries.filter(m => m.labelIds.includes('SENT')).flatMap(m => {
+    const { from } = envelope(m, box);
+    return 'email' in from ? [from.email.toLowerCase()] : [];
+  })]);
   const mail = envelope(last, box);
+  // A sender without a verified address cannot be answered, so it is never a reply candidate.
+  if (!('email' in mail.from)) return undefined;
   const sender = mail.from.email.toLowerCase();
   if (mine.has(sender) || mail.to.length > maxRecipients || !mail.to.some(a => mine.has(a.email.toLowerCase()))) return undefined;
   if (automatedSender.test(sender.split('@')[0]!) || automatedHeaders.some(name => header(last.payload, name))) return undefined;
@@ -152,6 +157,8 @@ export async function needsReply(box: Mailbox, entries: RawMessage[], own: Reado
       options.onUnreadable?.();
       return false;
     }
+    // An unknown sender is never a reply candidate.
+    if (!('email' in read.mail.from)) return false;
     return asksReader(read.mail.subject, sentText(read), transactionalSender.test(read.mail.from.email.split('@')[0]!));
   } catch (error) {
     // Content that cannot be read as text is never evidence.

@@ -232,6 +232,36 @@ describe('owner Mail', () => {
     expect(none).not.toHaveProperty('html');
     expect(none.attachments).toEqual([]);
     expect([fromHtml,piece,none].map(bodyState)).toEqual(['ready','unavailable','unavailable']);
+    // An alternative with no text in it cannot stand in for a damaged part, so it is not presented as the whole message.
+    const blank = await read([{mimeType:'text/plain',body:encoded('  ')},{mimeType:'text/html',body:truncated('<p>Hello</p>')}]);
+    expect(blank).toMatchObject({contentGap:{status:'unavailable',parts:[{part:'html',reason:'incomplete'}]}});
+    expect(blank.text.trim()).toBe('');
+    expect(bodyState(blank)).toBe('unavailable');
+  });
+  it('shows an explicit unknown sender instead of failing, and never builds a reply recipient from it',async () => {
+    const {box,store,call} = await setup();
+    const sender = (value?: string) => gmailMessage.parse({...mail('m1'),payload:{...mail().payload,
+      headers:[...mail().payload.headers.filter(h => h.name !== 'From'),...(value === undefined ? [] : [{name:'From',value}])]}});
+    expect(envelope(sender('root@localhost'),box).from).toEqual({unknown:true});
+    expect(envelope(sender(),box).from).toEqual({unknown:true});
+    expect(envelope(sender('Postmaster <root@localhost>'),box).from).toEqual({unknown:true,name:'Postmaster'});
+    expect(await readMessage(box,sender('root@localhost'))).toMatchObject({text:'Dinner?',from:{unknown:true}});
+    const original = call.getMockImplementation()!;
+    call.mockImplementation(async (path,options) => path.split('?')[0] === '/messages/m1' ? sender('Postmaster <root@localhost>') : original(path,options));
+    for (const mode of ['reply','reply_all'] as const) {
+      const draft = await saveDraft(box,store,{mode,messageId:'m1'});
+      expect(draft).toMatchObject({recipientReviewRequired:true,to:[],cc:[]});
+    }
+    const forward = await saveDraft(box,store,{mode:'forward',messageId:'m1'});
+    expect(forward.draftId).toBeTruthy();
+    const sent = call.mock.calls.filter(([path,options]) => path.startsWith('/drafts') && options?.method).at(-1)![1]!.body as {message:{raw:string}};
+    const block = /base64\r\n\r\n([A-Za-z0-9+/=\r\n]+)/u.exec(Buffer.from(sent.message.raw,'base64url').toString())![1]!;
+    expect(Buffer.from(block,'base64').toString()).toContain('From: Unknown sender');
+    // A Reply-To the sender set is still a verified address.
+    call.mockImplementation(async (path,options) => path.split('?')[0] === '/messages/m1'
+      ? gmailMessage.parse({...sender('root@localhost'),payload:{...sender('root@localhost').payload,
+        headers:[...sender('root@localhost').payload.headers,{name:'Reply-To',value:'desk@example.org'}]}}) : original(path,options));
+    expect((await saveDraft(box,store,{mode:'reply',messageId:'m1'})).to.map(a => a.email)).toEqual(['desk@example.org']);
   });
   it('uses the profile cursor before reads and resets expired history without accepting another account',async () => {
     const {box,call} = await setup();

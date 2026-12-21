@@ -331,6 +331,53 @@ describe('damaged Gmail MIME parts', () => {
     expect(sources().slice(-4)).toEqual(['hit','hit','hit','hit']);
   });
 
+  it('keeps threads openable when a sender is unusable, an empty alternative hides damage or a body attachment is gone, and keeps a vanished message and a throttle apart',async () => {
+    const {get,calls,state,sources} = await fixture(4);
+    state.threads = {
+      t0:[mail('t0','Friend <friend@firma.example>','Hello','Fine message',['INBOX'],email,'mt0a'),
+        rich('t0','mt0b',[{mimeType:'text/plain',body:data('Sent from a robot')}],'multipart/alternative','root@localhost')],
+      t1:[rich('t1','mt1',[{mimeType:'text/plain',body:data('  ')},{mimeType:'text/html',body:truncated('<p>Rich body</p>')}])],
+      t2:[rich('t2','mt2',[{mimeType:'text/plain',body:data('Hello')},{mimeType:'text/html',body:{size:20,attachmentId:'gone'}}])],
+    };
+    state.intercept = async path => path === '/messages/mt2/attachments/gone' ? new Response(null,{status:404}) : undefined;
+    const page = mailPageSchema.parse((await get('/mail/threads')).json());
+    expect(page.items).toHaveLength(4);
+    expect(page.items[0]!.from).toEqual({unknown:true});
+    const open = async () => {
+      const details = [];
+      for (const id of ['t0','t1','t2','t3']) {
+        const result = await get('/mail/threads/' + id);
+        expect([id,result.statusCode]).toEqual([id,200]);
+        details.push(mailDetailSchema.parse(result.json()));
+      }
+      return details;
+    };
+    const [unknown,empty,missing,fine] = await open();
+    // No sender is invented: the unusable header becomes an explicit unknown sender and the healthy message is untouched.
+    expect(unknown!.messages[0]).toMatchObject({text:'Fine message',from:{email:'friend@firma.example'}});
+    expect(unknown!.messages[1]).toMatchObject({text:'Sent from a robot',from:{unknown:true}});
+    expect(unknown!.messages[1]!.from).not.toHaveProperty('email');
+    expect(unknown!.messages[1]).not.toHaveProperty('contentGap');
+    // A blank plain text cannot stand in for the damaged HTML, so nothing is presented as the message.
+    expect(empty!.messages[0]).toMatchObject({contentGap:{status:'unavailable',parts:[{part:'html',reason:'incomplete'}]}});
+    expect(empty!.messages[0]!.html).toBeUndefined();
+    // A body Gmail no longer has is a gap while the message exists; the verified plain text stays viewable.
+    expect(missing!.messages[0]).toMatchObject({text:'Hello',contentGap:{status:'alternative',parts:[{part:'html',reason:'missing'}]}});
+    expect(fine!.messages[0]).not.toHaveProperty('contentGap');
+    expect(await open()).toEqual([unknown,empty,missing,fine]);
+    expect(fullReads(calls)).toHaveLength(4);
+    expect(sources().slice(-4)).toEqual(['hit','hit','hit','hit']);
+
+    // When the message itself is gone, or Gmail throttles the check, the failure is not a gap.
+    state.threads = {t0:[rich('t0','mt0',[{mimeType:'text/html',body:{size:20,attachmentId:'gone'}}],'multipart/mixed')]};
+    state.intercept = async path => path === '/messages/mt0/attachments/gone' ? new Response(null,{status:404})
+      : path === '/messages/mt0' ? new Response(null,{status:404}) : undefined;
+    expect((await get('/mail/threads/t0?messageId=mt0')).statusCode).toBe(404);
+    state.intercept = async path => path === '/messages/mt0/attachments/gone' ? new Response(null,{status:404})
+      : path === '/messages/mt0' ? new Response(null,{status:429,headers:{'retry-after':'7'}}) : undefined;
+    expect((await get('/mail/threads/t0?messageId=mt0')).statusCode).toBe(429);
+  });
+
   it('keeps a true Gmail throttle apart from damage: it pauses the mailbox and is never shown as a gap',async () => {
     const {get,calls,state} = await fixture(1);
     state.threads = {t0:[rich('t0','mt0',[{mimeType:'text/plain',body:{size:5,attachmentId:'big'}}],'multipart/mixed')]};
