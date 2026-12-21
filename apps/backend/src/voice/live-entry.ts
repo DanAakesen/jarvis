@@ -1237,7 +1237,15 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
     };
 
     log.info({ scope }, 'voice.live_entry.opened');
-    send({ type: 'jarvis.live.entry', experimental: true, scope, maxSdpChars: LIVE_ENTRY_MAX_SDP_CHARS });
+    // `windowsContext` says this host can verify the Windows origin a first offer names. A client that does not see it names none: an older
+    // host ends the entry as invalid for the unknown offer key, and a host built without a verifier refuses it.
+    send({
+      type: 'jarvis.live.entry',
+      experimental: true,
+      scope,
+      maxSdpChars: LIVE_ENTRY_MAX_SDP_CHARS,
+      ...(scope === 'windows' && options.windowsOrigin ? { windowsContext: true } : {}),
+    });
     return entry;
   };
 

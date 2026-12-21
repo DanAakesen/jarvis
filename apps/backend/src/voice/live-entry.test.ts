@@ -764,7 +764,8 @@ describe('Live entry: a valid entry and End, from an iPhone and from Windows', (
     const harness = await startHarness();
     const device = harness.device({ token, path: '/voice/live' });
     await device.waitFor(() => device.state() === 'entry', 'the entry frame');
-    expect(device.frames).toEqual([{ type: 'jarvis.live.entry', experimental: true, scope, maxSdpChars: LIVE_ENTRY_MAX_SDP_CHARS }]);
+    // Only a Windows entry says it can verify an origin: the iPhone derives its own and its offer may name none.
+    expect(device.frames).toEqual([{ type: 'jarvis.live.entry', experimental: true, scope, maxSdpChars: LIVE_ENTRY_MAX_SDP_CHARS, ...(scope === 'windows' ? { windowsContext: true } : {}) }]);
     await quiet();
     // Delivery of the entry frame minted nothing: no conversation, no grant, no paid session.
     expect(harness.store.created).toEqual([]);
