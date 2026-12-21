@@ -78,7 +78,7 @@ import { VOICE_TOOL_ASK_JARVIS, type VoiceToolIdentity } from './tool-contract.j
  * `reattachDelaysMs`. `onOrphan` is only observational.
  * `settled()` and `shutdown()` wait for those closers. Whether Foundry confirmed (`closed`) or the host does not know (`unconfirmed`)
  * is in the server log only, never claimed to the device. Only Foundry's `session.closed` is `closed`: a refused or silent sideband,
- * and the device closing its own peer connection, are not evidence the paid session stopped.
+ * and the device closing its own peer connection, do not confirm that the provider closed the session.
  *
  * Typed text is always an answered turn (the broker's single ask lane); there is no context-only mode. Dan's typed message is saved
  * ONCE through the shared Voice press storage (`saveVoicePress`), under his own press id (`clientMessageId`, which the broker hands
@@ -674,9 +674,10 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
       finish('failed');
     };
 
-    // Logged before the `finished` guard: Foundry's `session.closed` and a sideband drop often arrive after the call ended, and they are
-    // the only evidence of whether the paid session stopped. `callSeconds` is what this host measured from ready to the end, so Foundry's
-    // billed `seconds` and Azure's `RealtimeUsageTime` can be set against it; it is a cross-check, never proof by itself.
+    // Logged before the `finished` guard: Foundry's `session.closed` and a sideband drop often arrive after the call ended, and
+    // `session.closed` alone confirms that the provider closed the session. `callSeconds` is what this host measured from ready to the
+    // end and `seconds` is Foundry's provider-reported duration. Azure's delayed `RealtimeUsageTime` aggregate is a cross-check against
+    // them; neither it nor a `session_usage` row shows whether the session is still running.
     const readyAt = new Map<number, number>();
     const callSecondsOf = new Map<number, number>();
     const logEpoch = (event: LiveLifecycleEvent) => {
@@ -920,7 +921,7 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
           onOrphanSettled: (_sessionId, outcome) => {
             const attempts = outcome.attempts !== undefined ? { attempts: outcome.attempts } : {};
             if (outcome.status === 'closed') {
-              // Foundry's own `session.closed` from the closer's attach: its reason and billed seconds, the same pair a sideband close logs.
+              // Foundry's own `session.closed` from the closer's attach: its reason and provider-reported duration, the same pair a sideband close logs.
               const seconds = outcome.usage?.seconds;
               log.info({ outcome: 'closed', reason: closeReasonWord(outcome.reason), ...(typeof seconds === 'number' ? { seconds } : {}), ...attempts }, 'voice.live_entry.orphan_closed');
             } else {

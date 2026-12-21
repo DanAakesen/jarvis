@@ -235,10 +235,11 @@ function closeLiveSessionOnce(
  *
  * A close that Foundry did not confirm is tried again after each of `retryDelaysMs` (the host passes the broker's own
  * `reattachDelaysMs`, so there is no new limit): a refused, silent or dropped sideband does not say the session is over, and the
- * orphan exists because the sideband was already down once. `unconfirmed` means the host does not know the session is over (it may
- * have ended with the device's peer connection, expired, or still be billing) and is never presented as closed. Nothing documented
- * lets the host ask Foundry whether a session is still open, so only `session.closed` is evidence. The same assumptions as the
- * broker's end apply (W6: how fast `session.close` stops billing).
+ * orphan exists because the sideband was already down once. The retries are bounded and add diagnostics (`why`, `httpStatus`,
+ * `attempts`); they do not promise a faster close. `unconfirmed` means the host does not know whether the session is over (it may
+ * have ended with the device's peer connection or expired, or still be open) and is never presented as closed. Nothing documented
+ * lets the host ask Foundry whether a session is still open, so only `session.closed` confirms closure. The same assumptions as the
+ * broker's end apply (W6: how fast `session.close` ends the session is unknown).
  */
 export async function closeLiveSession(
   sideband: LiveSidebandPort,

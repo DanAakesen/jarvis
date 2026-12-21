@@ -1225,7 +1225,7 @@ describe('Live entry: the broker\'s grant on every envelope and one closer per o
     harness.service.closeSession(call.sessionId, 'close_requested', { seconds: 46 });
     await until(() => harness.logged('voice.live_entry.orphan_closed') === 1, 'the close to be confirmed');
     expect(harness.logs.some(line => line.includes('"msg":"voice.live_entry.orphan_closed"') && line.includes('"attempts":2'))).toBe(true);
-    // Foundry's own reason and billed seconds are on the line that says the session is closed, as on a sideband close.
+    // Foundry's own reason and provider-reported duration are on the line that says the session is closed, as on a sideband close.
     expect(harness.logs.some(line => line.includes('"msg":"voice.live_entry.orphan_closed"') && line.includes('"reason":"close_requested"') && line.includes('"seconds":46'))).toBe(true);
     expect(harness.logged('voice.live_entry.orphan_unconfirmed')).toBe(0);
     expect(harness.logs.some(line => line.includes(call.sessionId))).toBe(false);

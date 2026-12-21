@@ -37,7 +37,7 @@ import { serializeAskJarvis } from './tool-policy.js';
  *     events, billing start or use with delegation. It is taken as decided by the SDP offer at creation, so adding a share
  *     mid-call is a new session, never a renegotiation. Dan's own sharing here is a Jarvis grant, not a Foundry feature.
  *  W5 There is no way to cut model speech from the server. A spoken stop is the device silencing its own playback.
- *  W6 How fast `session.close` ends media and stops billing is unknown, so `revoke` is immediate on the server side and bounded
+ *  W6 How fast `session.close` ends media and the provider session is unknown, so `revoke` is immediate on the server side and bounded
  *     only by what Foundry does after it.
  *  W6a No documented endpoint reads, lists or deletes a Foundry session, so nothing here can ask whether one is still open. Closed
  *     means Foundry's own `session.closed` was seen; a refused or silent attach to a session proves nothing (it may be over, or
@@ -496,7 +496,7 @@ export type LiveAnswerHold = (settlement: VoiceToolSettlement) => Promise<void>;
 /**
  * What the host's own close of an orphaned Foundry session reached. `closed` only when Foundry confirmed it (`session.closed`);
  * everything else is `unconfirmed`, which is the host not knowing whether the session is over (it may have expired, or still be
- * billing) and is never presented as closed. `closeLiveSession` (live-foundry-trial.ts) returns exactly this shape.
+ * open) and is never presented as closed. `closeLiveSession` (live-foundry-trial.ts) returns exactly this shape.
  */
 export type LiveOrphanOutcome =
   | { readonly status: 'closed'; readonly reason?: string; readonly usage?: Readonly<Record<string, unknown>>; readonly attempts?: number }
@@ -988,7 +988,7 @@ export function createLiveTransport(options: LiveTransportOptions): LiveTranspor
       const reason = typeof event.reason === 'string' ? event.reason : undefined;
       const final = record(event.usage);
       if (epoch.phase !== 'ended') end(epoch, (reason && FOUNDRY_CLOSE[reason]) || 'foundry_closed');
-      // Reported even when Foundry sent no `usage` or no `reason`: `session.closed` is the one per-session proof the paid session stopped.
+      // Reported even when Foundry sent no `usage` or no `reason`: `session.closed` is the only per-session confirmation that the provider closed the session.
       options.onLifecycle?.({ kind: 'usage', epoch: epoch.n, closeReason: reason ?? 'unknown', usage: final ?? {} });
       epoch.closeTimer?.();
       epoch.closeTimer = undefined;
@@ -1092,7 +1092,7 @@ export function createLiveTransport(options: LiveTransportOptions): LiveTranspor
         }
       }
     }
-    // The session may still be billing: the end could not tell Foundry (no sideband link) and nothing says it is over.
+    // The session may still be open: the end could not tell Foundry (no sideband link) and nothing confirms it is over.
     if (!closeSent && !sessionOver && epoch.sessionId) orphan(epoch.sessionId);
     if (!notify) return;
     const reconnectable = !NOT_RECONNECTABLE.has(reason);
