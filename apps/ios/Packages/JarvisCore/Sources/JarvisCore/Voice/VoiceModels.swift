@@ -52,6 +52,10 @@ public enum VoiceClientMessage: Equatable, Sendable {
     /// relay announced it accepts it on this connection and capture is temporarily suspended at Send time; the server
     /// owns every other field.
     case inputText(clientMessageID: String, text: String, microphoneSuspended: Bool = false)
+    /// Stops one lookup the relay listed in `jarvis.voice.work.active`, by the exact pair it was listed with. Sent only on a
+    /// connection whose relay sent `jarvis.voice.control.ready`; the frame carries no owner, conversation, audio or scroll
+    /// field and no `joins`.
+    case workStop(callID: String, responseID: String)
 
     public func jsonString() throws -> String {
         let encoder = JSONEncoder()
@@ -83,6 +87,7 @@ extension VoiceClientMessage: Encodable {
         case clientMessageId
         case text
         case microphoneSuspended
+        case callId
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -123,6 +128,10 @@ extension VoiceClientMessage: Encodable {
             try container.encode(clientMessageID, forKey: .clientMessageId)
             try container.encode(text, forKey: .text)
             if microphoneSuspended { try container.encode(true, forKey: .microphoneSuspended) }
+        case .workStop(let callID, let responseID):
+            try container.encode("jarvis.voice.work.stop", forKey: .type)
+            try container.encode(callID, forKey: .callId)
+            try container.encode(responseID, forKey: .responseId)
         }
     }
 }
@@ -169,6 +178,12 @@ public enum VoiceServerMessage: Equatable, Sendable {
     case inputTextReady(maxChars: Int, interruptResponse: Bool, acceptsMicrophoneSuspended: Bool = false)
     case inputTextReceipt(clientMessageID: String, status: VoiceTypedInputReceiptStatus)
     case replyUnavailable(messageID: String, reason: VoiceReplyUnavailableReason)
+    /// This connection's relay can stop one lookup on request (`jarvis.voice.control.ready`, sent after
+    /// `input_text.ready`). It is separate from typed input and from Live, and old servers never send it.
+    case workStopReady
+    /// The lookups running now, replacing the earlier set; an empty list clears it.
+    case workActive([VoiceWorkRef])
+    case workStopResult(VoiceWorkStopResult)
     case unknown(type: String?, raw: String)
 
     public static func decode(_ raw: String) -> Self {
@@ -289,6 +304,12 @@ public enum VoiceServerMessage: Equatable, Sendable {
                 return .unknown(type: type, raw: raw)
             }
             return .replyUnavailable(messageID: payload.messageId, reason: reason)
+        case "jarvis.voice.control.ready":
+            return VoiceWorkWire.ready(object, data: data) ?? .unknown(type: type, raw: raw)
+        case "jarvis.voice.work.active":
+            return VoiceWorkWire.active(object) ?? .unknown(type: type, raw: raw)
+        case "jarvis.voice.work.stop.result":
+            return VoiceWorkWire.stopResult(object) ?? .unknown(type: type, raw: raw)
         default:
             return .unknown(type: type, raw: raw)
         }

@@ -225,6 +225,13 @@
 "voice.typedReconnecting" = "Send is off until the call confirms typing is ready. Your message is kept.";
 "voice.typedUnanswered" = "Message saved. No reply received.";
 "voice.typedTooLong" = "That message is too long. Shorten it and send it again.";
+"voice.workLookup" = "Lookup";
+"voice.workStop" = "Stop";
+"voice.workStopping" = "Stopping. Waiting for Jarvis to confirm.";
+"voice.workStopped" = "Stopped. The call goes on.";
+"voice.workNotRunning" = "Already finished. Nothing was stopped.";
+"voice.workNotReady" = "Jarvis was not ready to stop it. Nothing was stopped. Try again.";
+"voice.workUnconfirmed" = "Jarvis did not confirm the stop. The lookup may still be running.";
 "notes.priority" = "Priority";
 "notes.folderName" = "Folder name";
 "notes.newFolderHere" = "New folder here";

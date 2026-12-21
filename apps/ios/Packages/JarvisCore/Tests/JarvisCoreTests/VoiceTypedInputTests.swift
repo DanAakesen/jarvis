@@ -1931,6 +1931,378 @@ final class VoiceTypedInputTests: XCTestCase {
         XCTAssertEqual(identified.ordinaryText, "Later\nPlain")
         XCTAssertTrue(identified.unkept.isEmpty)
     }
+
+    // MARK: Stopping one lookup
+
+    private func pair(_ number: Int) -> VoiceWorkRef {
+        VoiceWorkRef(callID: "call_\(number)", responseID: "resp_\(number)")!
+    }
+
+    private let controlReady = #"{"type":"jarvis.voice.control.ready","workStop":true}"#
+
+    private func activeFrame(_ numbers: [Int]) -> String {
+        let items = numbers.map { #"{"callId":"call_\#($0)","responseId":"resp_\#($0)"}"# }.joined(separator: ",")
+        return #"{"type":"jarvis.voice.work.active","work":["# + items + "]}"
+    }
+
+    private func workResult(_ status: String, reason: String? = nil, _ number: Int) -> String {
+        let why = reason.map { #","reason":"\#($0)""# } ?? ""
+        return #"{"type":"jarvis.voice.work.stop.result","status":"\#(status)""# + why
+            + #","callId":"call_\#(number)","responseId":"resp_\#(number)"}"#
+    }
+
+    private func workClient(
+        _ socket: TypedInputSocket, advertise: Bool = true, clock: any ChatClock = ContinuousChatClock(),
+        policy: VoiceReconnectPolicy = VoiceReconnectPolicy()
+    ) async throws -> VoiceSessionClient {
+        let client = VoiceSessionClient(
+            baseURL: try XCTUnwrap(URL(string: "https://example.invalid/api")),
+            transport: socket,
+            clock: clock,
+            reconnectPolicy: policy
+        )
+        try await client.start(accessToken: "a.b.c")
+        await socket.emit(#"{"type":"jarvis.session.ready","sessionId":"42"}"#)
+        await socket.emit(readyFrame(capability: nil))
+        if advertise { await socket.emit(controlReady) }
+        return client
+    }
+
+    /// Frames are read in order, so a state that appears after a later frame proves the earlier ones were already read.
+    private func settle(_ client: VoiceSessionClient, until reached: (VoiceWorkControl) -> Bool) async throws -> VoiceWorkControl {
+        let deadline = ContinuousClock.now.advanced(by: .seconds(2))
+        while ContinuousClock.now < deadline {
+            let state = await client.workState()
+            if reached(state) { return state }
+            try await Task.sleep(for: .milliseconds(1))
+        }
+        let state = await client.workState()
+        XCTAssertTrue(reached(state), "The expected work state never appeared")
+        return state
+    }
+
+    private func stopFrames(_ socket: TypedInputSocket) async throws -> [[String: String]] {
+        try await socket.sentTexts().filter { $0.contains("jarvis.voice.work.stop") }.map {
+            try XCTUnwrap(JSONSerialization.jsonObject(with: Data($0.utf8)) as? [String: String])
+        }
+    }
+
+    private func stopFrame(_ number: Int) -> [String: String] {
+        ["type": "jarvis.voice.work.stop", "callId": "call_\(number)", "responseId": "resp_\(number)"]
+    }
+
+    private func assertRefused(_ client: VoiceSessionClient, _ ref: VoiceWorkRef, _ message: String) async {
+        do {
+            try await client.stopWork(ref)
+            XCTFail(message)
+        } catch {
+            XCTAssertEqual(error as? VoiceProtocolError, .invalidState, message)
+        }
+    }
+
+    private func isUnknown(_ raw: String) -> Bool {
+        if case .unknown = VoiceServerMessage.decode(raw) { return true }
+        return false
+    }
+
+    func testTheWorkFramesAreReadStrictlyAndLiveAndNoWireFrameCarriesTheNeverHandedMark() throws {
+        XCTAssertEqual(VoiceServerMessage.decode(controlReady), .workStopReady)
+        // `joins` is never advertised or used: it is read past, and only a `workStop` that is exactly true enables stopping.
+        XCTAssertEqual(
+            VoiceServerMessage.decode(#"{"type":"jarvis.voice.control.ready","workStop":true,"joins":true}"#), .workStopReady
+        )
+        for bad in [
+            #"{"type":"jarvis.voice.control.ready"}"#,
+            #"{"type":"jarvis.voice.control.ready","workStop":false}"#,
+            #"{"type":"jarvis.voice.control.ready","workStop":1}"#,
+            #"{"type":"jarvis.voice.control.ready","workStop":"true"}"#,
+            #"{"type":"jarvis.voice.control.ready","workStop":true,"joins":false}"#,
+            #"{"type":"jarvis.voice.control.ready","workStop":true,"live":true}"#,
+        ] {
+            XCTAssertTrue(isUnknown(bad), bad)
+        }
+        // The capability is its own frame: `input_text.ready` never turns stopping on.
+        XCTAssertEqual(
+            VoiceServerMessage.decode(#"{"type":"jarvis.voice.input_text.ready","maxChars":4000,"workStop":true}"#),
+            .inputTextReady(maxChars: 4_000, interruptResponse: false)
+        )
+
+        XCTAssertEqual(VoiceServerMessage.decode(activeFrame([1, 2])), .workActive([pair(1), pair(2)]))
+        XCTAssertEqual(VoiceServerMessage.decode(activeFrame([])), .workActive([]))
+        let longID = String(repeating: "a", count: 129)
+        for bad in [
+            #"{"type":"jarvis.voice.work.active"}"#,
+            #"{"type":"jarvis.voice.work.active","work":[],"extra":1}"#,
+            #"{"type":"jarvis.voice.work.active","work":[{"callId":"c1"}]}"#,
+            #"{"type":"jarvis.voice.work.active","work":[{"callId":"c1","responseId":"r1","x":1}]}"#,
+            #"{"type":"jarvis.voice.work.active","work":[{"callId":"c 1","responseId":"r1"}]}"#,
+            #"{"type":"jarvis.voice.work.active","work":[{"callId":"c1\n","responseId":"r1"}]}"#,
+            #"{"type":"jarvis.voice.work.active","work":[{"callId":"","responseId":"r1"}]}"#,
+            #"{"type":"jarvis.voice.work.active","work":[{"callId":"\#(longID)","responseId":"r1"}]}"#,
+            // One bad item voids the whole frame, so a half-read set never replaces the real one.
+            #"{"type":"jarvis.voice.work.active","work":[{"callId":"c1","responseId":"r1"},{"callId":"c2"}]}"#,
+        ] {
+            XCTAssertTrue(isUnknown(bad), bad)
+        }
+
+        XCTAssertEqual(
+            VoiceServerMessage.decode(workResult("stopped", 1)), .workStopResult(.stopped(callID: "call_1", responseID: "resp_1"))
+        )
+        XCTAssertEqual(
+            VoiceServerMessage.decode(workResult("not_running", 1)),
+            .workStopResult(.notRunning(callID: "call_1", responseID: "resp_1"))
+        )
+        XCTAssertEqual(
+            VoiceServerMessage.decode(workResult("rejected", reason: "not_ready", 1)),
+            .workStopResult(.notReady(callID: "call_1", responseID: "resp_1"))
+        )
+        XCTAssertEqual(
+            VoiceServerMessage.decode(#"{"type":"jarvis.voice.work.stop.result","status":"rejected","reason":"invalid"}"#),
+            .workStopResult(.invalid)
+        )
+        for bad in [
+            #"{"type":"jarvis.voice.work.stop.result","status":"rejected","reason":"invalid","callId":"c1"}"#,
+            #"{"type":"jarvis.voice.work.stop.result","status":"rejected","reason":"not_ready"}"#,
+            #"{"type":"jarvis.voice.work.stop.result","status":"rejected","reason":"later","callId":"c1"}"#,
+            #"{"type":"jarvis.voice.work.stop.result","status":"stopped"}"#,
+            #"{"type":"jarvis.voice.work.stop.result","status":"done","callId":"c1"}"#,
+            #"{"type":"jarvis.voice.work.stop.result","status":"stopped","callId":"c1","responseId":"r 1"}"#,
+            #"{"type":"jarvis.voice.work.stop.result","status":"stopped","callId":"c1","extra":true}"#,
+        ] {
+            XCTAssertTrue(isUnknown(bad), bad)
+        }
+
+        // Live is negotiated on its own: nothing here reads a `jarvis.live.*` frame, and nothing writes one.
+        for live in [
+            #"{"type":"jarvis.live.control.ready","workStop":true}"#,
+            #"{"type":"jarvis.live.work.active","work":[]}"#,
+            #"{"type":"jarvis.live.work.stop.result","status":"stopped","callId":"c1","responseId":"r1"}"#,
+        ] {
+            XCTAssertTrue(isUnknown(live), live)
+        }
+
+        // The never-handed-to-the-model mark is read from the owner's stored History only. It is not a wire field: a receipt
+        // that carries it is the same receipt, and so is a saved one.
+        let plain = #"{"type":"jarvis.voice.input_text.receipt","clientMessageId":"a","status":"accepted","messageId":"m1"}"#
+        let marked = #"{"type":"jarvis.voice.input_text.receipt","clientMessageId":"a","status":"accepted","messageId":"m1","dispatch":"undispatched","submissionDispatch":"undispatched"}"#
+        XCTAssertEqual(VoiceServerMessage.decode(marked), VoiceServerMessage.decode(plain))
+    }
+
+    func testNoStopFrameIsSentUntilThisConnectionAdvertisedStoppingAndNeverWithJoins() async throws {
+        let socket = TypedInputSocket()
+        // An older relay, or an opt-in briefing call: it never sends the capability, so nothing is listed or written.
+        let client = try await workClient(socket, advertise: false)
+        await socket.emit(activeFrame([2]))
+        await socket.emit(workResult("stopped", 2))
+        await assertRefused(client, pair(2), "Without the capability nothing may be sent")
+        await socket.emit(controlReady)
+        var state = try await settle(client) { $0.isAdvertised }
+        XCTAssertTrue(state.rows.isEmpty, "What the relay said before it advertised is not a list")
+        await assertRefused(client, pair(2), "A lookup listed before the advertisement is not stoppable")
+        await socket.emit(activeFrame([1]))
+        state = try await settle(client) { $0.rows.count == 1 }
+        XCTAssertEqual(state.rows.map(\.outcome), [nil])
+        let before = try await stopFrames(socket)
+        XCTAssertTrue(before.isEmpty)
+
+        await assertRefused(client, pair(2), "Only a lookup the relay listed on this connection can be stopped")
+        try await client.stopWork(pair(1))
+        let frames = try await stopFrames(socket)
+        XCTAssertEqual(frames, [stopFrame(1)], "The exact advertised pair, with no joins and no other field")
+        let sent = await socket.sentTexts()
+        XCTAssertFalse(sent.contains { $0.contains("joins") })
+
+        // The call ends: nothing is listed or advertised any more.
+        await socket.emit(#"{"type":"jarvis.session.ended"}"#)
+        state = try await settle(client) { $0.rows.isEmpty }
+        XCTAssertFalse(state.isAdvertised)
+        await assertRefused(client, pair(1), "A finished call cannot stop anything")
+    }
+
+    func testTwoLookupsStopIndependentlyAndALateResultSettlesOnlyItsExactPair() async throws {
+        let socket = TypedInputSocket()
+        let client = try await workClient(socket)
+        await socket.emit(activeFrame([1, 2]))
+        var state = try await settle(client) { $0.rows.count == 2 }
+        XCTAssertEqual(state.rows.map(\.number), [1, 2])
+        XCTAssertTrue(state.rows.allSatisfy { $0.isRunning && $0.canStop && $0.outcome == nil })
+
+        try await client.stopWork(pair(1))
+        var frames = try await stopFrames(socket)
+        XCTAssertEqual(frames, [stopFrame(1)])
+        state = await client.workState()
+        XCTAssertEqual(state.rows.map(\.outcome), [.waiting, nil])
+        XCTAssertEqual(state.rows.map(\.canStop), [false, true], "The other lookup stays stoppable on its own")
+
+        await assertRefused(client, pair(1), "A second tap on a stop that is under way sends nothing")
+        frames = try await stopFrames(socket)
+        XCTAssertEqual(frames.count, 1)
+
+        // The relay's list no longer holds lookup 1; the answer for it still arrives, and one for lookup 2 (never asked)
+        // settles nothing.
+        await socket.emit(activeFrame([2]))
+        _ = try await settle(client) { $0.rows.first?.isRunning == false }
+        await socket.emit(workResult("stopped", 2))
+        await socket.emit(workResult("stopped", 1))
+        state = try await settle(client) { $0.rows.first?.outcome == .stopped }
+        XCTAssertEqual(state.rows.map(\.outcome), [.stopped, nil])
+        XCTAssertEqual(state.rows.map(\.isRunning), [false, true])
+
+        await client.dismissWork(pair(1))
+        state = await client.workState()
+        XCTAssertEqual(state.rows.map(\.number), [2])
+        try await client.stopWork(pair(2))
+        frames = try await stopFrames(socket)
+        XCTAssertEqual(frames, [stopFrame(1), stopFrame(2)])
+
+        // `[]` clears the list but not an answer still owed; an invalid or id-less answer establishes nothing.
+        await socket.emit(activeFrame([]))
+        await socket.emit(#"{"type":"jarvis.voice.work.stop.result","status":"rejected","reason":"invalid"}"#)
+        await socket.emit(#"{"type":"jarvis.voice.work.stop.result","status":"stopped","callId":"call_2"}"#)
+        await socket.emit(workResult("not_running", 2))
+        state = try await settle(client) { $0.rows.first?.outcome == .notRunning }
+        XCTAssertEqual(state.rows.map(\.isRunning), [false])
+        XCTAssertFalse(state.rows.contains { $0.canStop })
+
+        // A refusal is not a stop: the lookup can be tried again, by Dan, once.
+        await socket.emit(activeFrame([3]))
+        _ = try await settle(client) { $0.rows.contains { $0.number == 3 } }
+        try await client.stopWork(pair(3))
+        await socket.emit(workResult("rejected", reason: "not_ready", 3))
+        state = try await settle(client) { $0.rows.last?.outcome == .notReady }
+        XCTAssertEqual(state.rows.last?.canStop, true)
+        try await client.stopWork(pair(3))
+        frames = try await stopFrames(socket)
+        XCTAssertEqual(frames.count, 4, "Each explicit tap is one frame; nothing is sent by itself")
+    }
+
+    func testNothingCarriesToAFreshConnectionAndNoStopIsSentIntoIt() async throws {
+        let socket = TypedInputSocket()
+        let client = try await workClient(
+            socket, policy: VoiceReconnectPolicy(maximumAttempts: 1, initialDelay: .zero, maximumDelay: .zero)
+        )
+        await socket.emit(activeFrame([1]))
+        _ = try await settle(client) { $0.rows.count == 1 }
+        try await client.stopWork(pair(1))
+
+        await socket.drop()
+        var state = try await settle(client) { $0.rows.first?.outcome == .unconfirmed }
+        XCTAssertEqual(state.rows.map(\.isRunning), [false], "The lookup list belonged to the lost connection")
+        XCTAssertFalse(state.isAdvertised)
+        await assertRefused(client, pair(1), "Nothing is stopped on a connection that is gone")
+
+        // The new connection is an older relay that never advertises: what it says about lookups is ignored, and a late
+        // answer for the earlier connection's frame cannot make that stop look successful.
+        await socket.emit(#"{"type":"jarvis.session.ready","sessionId":"43"}"#)
+        await socket.emit(readyFrame(capability: nil))
+        await socket.emit(activeFrame([1]))
+        await socket.emit(workResult("stopped", 1))
+        await socket.emit(controlReady)
+        await socket.emit(activeFrame([2]))
+        state = try await settle(client) { $0.isAdvertised && $0.rows.count == 2 }
+        XCTAssertEqual(state.rows.map(\.number), [1, 2])
+        XCTAssertEqual(state.rows.map(\.isRunning), [false, true])
+        XCTAssertEqual(state.rows.map(\.outcome), [.unconfirmed, nil])
+        let frames = try await stopFrames(socket)
+        XCTAssertEqual(frames, [stopFrame(1)], "Nothing is sent again into the fresh connection by itself")
+
+        try await client.stopWork(pair(2))
+        let after = try await stopFrames(socket)
+        XCTAssertEqual(after, [stopFrame(1), stopFrame(2)])
+        await socket.emit(#"{"type":"jarvis.session.ended"}"#)
+    }
+
+    func testAStopNobodyAnswersEndsUnconfirmedAndALateAnswerStillSettlesIt() async throws {
+        let socket = TypedInputSocket()
+        let clock = GatedChatClock()
+        let client = try await workClient(socket, clock: clock)
+        await socket.emit(activeFrame([1, 2]))
+        _ = try await settle(client) { $0.rows.count == 2 }
+        try await client.stopWork(pair(1))
+        try await client.stopWork(pair(2))
+        await socket.emit(workResult("stopped", 1))
+        _ = try await settle(client) { $0.rows.first?.outcome == .stopped }
+
+        // The wait runs out: the answered stop keeps its answer, the unanswered one is only "not confirmed".
+        await clock.release()
+        var state = try await settle(client) { $0.rows.last?.outcome == .unconfirmed }
+        XCTAssertEqual(state.rows.map(\.outcome), [.stopped, .unconfirmed])
+        XCTAssertEqual(state.rows.map(\.canStop), [false, true], "Dan may press Stop once more; nothing retries by itself")
+        let frames = try await stopFrames(socket)
+        XCTAssertEqual(frames.count, 2)
+
+        await socket.emit(workResult("stopped", 2))
+        state = try await settle(client) { $0.rows.last?.outcome == .stopped }
+        XCTAssertEqual(state.rows.map(\.outcome), [.stopped, .stopped])
+        await socket.emit(#"{"type":"jarvis.session.ended"}"#)
+    }
+
+    func testAStopThatCannotBeWrittenReachesTheCallerAndIsNeverASuccess() async throws {
+        let socket = TypedInputSocket()
+        let client = try await workClient(socket)
+        await socket.emit(activeFrame([3]))
+        _ = try await settle(client) { $0.rows.count == 1 }
+        await socket.failWorkStops()
+        do {
+            try await client.stopWork(pair(3))
+            XCTFail("A write error must reach the caller")
+        } catch {
+            XCTAssertNotEqual(error as? VoiceProtocolError, .invalidState)
+        }
+        let state = await client.workState()
+        XCTAssertEqual(state.rows.map(\.outcome), [.unconfirmed], "The wait had not run out: only the failed write says so")
+        XCTAssertEqual(state.rows.map(\.canStop), [true])
+        let frames = try await stopFrames(socket)
+        XCTAssertTrue(frames.isEmpty)
+        await socket.emit(#"{"type":"jarvis.session.ended"}"#)
+    }
+
+    func testAnAudioInterruptionAndAStopAreSeparateActionsOnTheSameCall() async throws {
+        let socket = TypedInputSocket()
+        let client = try await workClient(socket)
+        await socket.emit(activeFrame([1, 2]))
+        let listed = try await settle(client) { $0.rows.count == 2 }
+
+        // Cutting what is being said neither lists nor ends a lookup.
+        try await client.playbackCompleted(responseID: "resp_1", audible: false)
+        let afterInterruption = await client.workState()
+        XCTAssertEqual(afterInterruption, listed)
+        let interruptionFrames = try await stopFrames(socket)
+        XCTAssertTrue(interruptionFrames.isEmpty)
+
+        // Stopping one lookup writes only the stop: no audio, playback, scroll or conversation field.
+        try await client.stopWork(pair(1))
+        let all = await socket.sentTexts()
+        let stop = try XCTUnwrap(all.last { $0.contains("jarvis.voice.work.stop") })
+        XCTAssertEqual(stop, try VoiceClientMessage.workStop(callID: "call_1", responseID: "resp_1").jsonString())
+        XCTAssertEqual(
+            try XCTUnwrap(JSONSerialization.jsonObject(with: Data(stop.utf8)) as? [String: Any]).keys.sorted(),
+            ["callId", "responseId", "type"]
+        )
+        XCTAssertEqual(all.filter { $0.contains("playback.completed") }.count, 1)
+        await socket.emit(#"{"type":"jarvis.session.ended"}"#)
+    }
+}
+
+/// A clock whose sleeps end only when the test says so.
+private actor GatedChatClock: ChatClock {
+    private var waiting: [CheckedContinuation<Void, any Error>] = []
+    private var isOpen = false
+
+    func now() async -> Duration { .zero }
+
+    func sleep(for duration: Duration) async throws {
+        if isOpen { return }
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
+            waiting.append(continuation)
+        }
+    }
+
+    func release() {
+        isOpen = true
+        for continuation in waiting { continuation.resume() }
+        waiting = []
+    }
 }
 
 private actor LookupLog {
@@ -1955,10 +2327,17 @@ private actor TypedInputSocket: WebSocketTransport {
     private var continuation: AsyncThrowingStream<String, any Error>.Continuation?
     private var pending: [String] = []
     private var sent: [String] = []
+    private var failsWorkStops = false
 
     func connect(url: URL, subprotocols: [String]) async throws {}
 
-    func send(text: String) async throws { sent.append(text) }
+    func send(text: String) async throws {
+        if failsWorkStops, text.contains("jarvis.voice.work.stop") { throw URLError(.networkConnectionLost) }
+        sent.append(text)
+    }
+
+    /// From now on a work-stop frame cannot be written.
+    func failWorkStops() { failsWorkStops = true }
 
     func receive() async -> AsyncThrowingStream<String, any Error> {
         AsyncThrowingStream { continuation in

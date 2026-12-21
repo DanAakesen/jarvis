@@ -387,6 +387,7 @@ enum JarvisViewTypeCatalog {
         ("VoiceVideoMessageFrame", { VoiceVideoMessageFrame.Body.self }),
         ("VoiceVideoTile", { VoiceVideoTile.Body.self }),
         ("VoiceWindowPager", { VoiceWindowPager.Body.self }),
+        ("VoiceWorkRows", { VoiceWorkRows.Body.self }),
         ("WorkspacesView", { WorkspacesView.Body.self }),
     ]
 }

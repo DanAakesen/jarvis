@@ -126,6 +126,11 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
     var typedDraft = ComposerDraft()
     private(set) var typedInput = VoiceTypedInput()
     private(set) var typedOffered = false
+    /// The lookups this call's relay lists as running and each stop Dan asked for. It is the actor's snapshot of this
+    /// connection only (nothing is kept across a drop, a new call or another account), is separate from typed input,
+    /// audio and Live, and is empty unless the relay advertised that it can stop a lookup.
+    private(set) var work = VoiceWorkControl()
+    var workRows: [VoiceWorkControl.Row] { work.rows }
     private var typedReceiptTask: Task<Void, Never>?
     /// The read of the owner's History that settles a typed press a dropped connection left unknown.
     private var typedHistoryTask: Task<Void, Never>?
@@ -483,6 +488,12 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
                         guard let self, self.sessionGeneration == generation else { return }
                         self.receiveSessionState(state)
                     }
+                },
+                onWorkChange: { [weak self] control in
+                    DispatchQueue.main.async { [weak self] in
+                        guard let self, self.sessionGeneration == generation else { return }
+                        self.work = control
+                    }
                 }
             )
             audio.setPlaybackFinishedHandler(activityChanged: { [weak self] in
@@ -543,6 +554,7 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
         let interruptedClient = sessionClient
         sessionClient = nil
         liveActivitySessionID = nil
+        work = VoiceWorkControl()
         typedConnectionLost()
         stopAudio()
         await liveActivity.end()
@@ -1068,6 +1080,21 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
         typedInput.connectionLost()
     }
 
+    /// Asks the relay to stop one lookup it listed, by the exact pair it listed it with, once per tap. The call keeps
+    /// going: nothing here cuts audio, mutes, stops a scroll or corrects a message, and a stop that is not answered shows
+    /// as unconfirmed instead of being sent again.
+    func stopLookup(_ row: VoiceWorkControl.Row) {
+        guard row.canStop, let client = sessionClient else { return }
+        let ref = row.ref
+        Task { try? await client.stopWork(ref) }
+    }
+
+    func dismissLookup(_ row: VoiceWorkControl.Row) {
+        guard let client = sessionClient else { return }
+        let ref = row.ref
+        Task { await client.dismissWork(ref) }
+    }
+
     /// After a reconnect the relay has forgotten the dropped presses, so the server's own records answer instead. The
     /// exact owner-scoped lookup (`GET /conversation/submissions/{id}`, for the Voice session the press was made in)
     /// settles a press however far back it is; where it cannot answer, a bounded read of the owner's History still may.
@@ -1118,6 +1145,7 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
     /// Ends the call's typed input. The draft and any unresolved uncertainty move to the handoff inbox for Chat when
     /// the call ends or fails, stamped with the epoch the call started in; a replaced session refuses it.
     private func resetTypedInput() {
+        work = VoiceWorkControl()
         typedReceiptTask?.cancel()
         typedReceiptTask = nil
         typedHistoryTask?.cancel()
@@ -1187,6 +1215,9 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
             confirmTypedPressesFromHistory()
         case .inputTextReceipt, .replyUnavailable:
             // The typed-input state already took these; they carry no audio, caption or session change.
+            break
+        case .workStopReady, .workActive, .workStopResult:
+            // The client keeps the work state per connection and publishes it; nothing here reads or answers it.
             break
         case .transcriptionDelta, .assistantTranscriptDelta:
             captions.receive(message)

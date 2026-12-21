@@ -22,6 +22,7 @@ struct VoiceFooter: View {
 
     var body: some View {
         VStack(spacing: 0) {
+            VoiceWorkRows(model: model, language: language)
             VoiceControlRow(
                 model: model,
                 language: language,
@@ -37,6 +38,93 @@ struct VoiceFooter: View {
                 model: model, language: language, fixtureMode: fixtureMode, isFocused: isTypedFocused
             )
         }
+    }
+}
+
+/// The lookups the relay says are running in this call, each with its own Stop, above the control row. A stop ends that
+/// one lookup and nothing else: the call, the audio that is playing, the other lookups and any scroll are untouched, and
+/// typing and speaking carry on. A row appears only when this connection's relay advertised stopping, and its outcome
+/// is what the relay answered for that exact lookup, or "not confirmed".
+struct VoiceWorkRows: View {
+    let model: VoiceScreenModel
+    let language: JarvisAppLanguage
+    @Environment(\.jarvisTheme) private var theme
+
+    var body: some View {
+        let rows = model.workRows
+        if !rows.isEmpty {
+            VStack(spacing: theme.spacing.compact) {
+                ForEach(rows) { row in
+                    VoiceWorkRowView(
+                        row: row,
+                        language: language,
+                        onStop: { model.stopLookup(row) },
+                        onDismiss: { model.dismissLookup(row) }
+                    )
+                }
+            }
+            .padding(.horizontal, theme.spacing.large)
+            .padding(.top, theme.spacing.compact)
+            .frame(maxWidth: .infinity)
+            .accessibilityElement(children: .contain)
+            .accessibilityIdentifier("voice.work")
+        }
+    }
+}
+
+private struct VoiceWorkRowView: View {
+    let row: VoiceWorkControl.Row
+    let language: JarvisAppLanguage
+    let onStop: () -> Void
+    let onDismiss: () -> Void
+    @Environment(\.jarvisDesign) private var design
+    @Environment(\.jarvisTheme) private var theme
+
+    private func voice(_ key: JarvisVoiceLocalizationKey) -> String {
+        JarvisVoiceLocalization.string(key, language: language)
+    }
+
+    private var title: String { "\(voice(.workLookup)) \(row.number)" }
+
+    private var outcomeKey: JarvisVoiceLocalizationKey? {
+        switch row.outcome {
+        case .waiting: return .workStopping
+        case .stopped: return .workStopped
+        case .notRunning: return .workNotRunning
+        case .notReady: return .workNotReady
+        case .unconfirmed: return .workUnconfirmed
+        case nil: return nil
+        }
+    }
+
+    var body: some View {
+        HStack(alignment: .center, spacing: theme.spacing.compact) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title).jarvisType(.body).foregroundStyle(design.palette.ink)
+                if let outcomeKey {
+                    Text(voice(outcomeKey)).jarvisType(.caption).foregroundStyle(design.palette.inkMuted)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .accessibilityElement(children: .combine)
+            if row.canStop {
+                JarvisLabelledButton(
+                    title: voice(.workStop),
+                    identifier: "voice.work.stop.\(row.number)",
+                    isCompact: true,
+                    accessibilityTitle: "\(voice(.workStop)) \(title)",
+                    action: onStop
+                )
+            } else if !row.isRunning {
+                JarvisLabelledButton(
+                    title: JarvisChatLocalization.string(.dismiss, language: language),
+                    identifier: "voice.work.dismiss.\(row.number)",
+                    isCompact: true,
+                    action: onDismiss
+                )
+            }
+        }
+        .accessibilityElement(children: .contain)
     }
 }
 
