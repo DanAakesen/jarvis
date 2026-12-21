@@ -21,6 +21,12 @@ Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for 
 
 Add confirmed decisions here, newest first. When an entry is older than 14 days, keep a dated link to its text in Git history in the relevant [monthly index](#index-of-older-decisions). Preserve existing IDs and anchors; do not duplicate the text.
 
+### 2026-12-21 · Keep visuals and recover tool results in Chat and Voice ([#2666](https://github.com/DanAakesen/jarvis/pull/2666))
+
+When the closing reply is missing, Chat and Voice use the tool's declared owner-facing fields (`readout`, `listReadout` or `searchEvidence`). Model notes and free text stay out of the summary. Memory results use keys or categories only. Search matches are partial evidence, so an empty search cannot establish absence. Day labels use Copenhagen time.
+
+Chat keeps a completed visual beside a failed lookup or an unconfirmed change and explains each outcome separately. Add coverage for the remaining reads when trustworthy fields become available or actual use shows a gap.
+
 ### 2026-12-21 · Recover completed work when the closing reply is missing ([#2663](https://github.com/DanAakesen/jarvis/pull/2663))
 
 Chat and Voice use the same tool results when the model omits its closing reply. Report confirmed changes first, in call order. Keep unrelated reads. Mark an earlier result as predating a change if the change could have affected it. Mail and Notes searches prove a match only. Report incomplete lists as potentially cut off. Releases use the same list reader as other structured results.
