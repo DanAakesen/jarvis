@@ -36,6 +36,7 @@ on:
       - '.github/scripts/backend_log_sources.py'
       - '.github/scripts/deploy_bicep.sh'
       - '.github/scripts/deploy_smoke.py'
+      - '.github/scripts/live_trial_configuration.py'
       - '.github/scripts/managed_chat_diagnostic_output.py'
       - '.github/scripts/managed_policy_canary.py'
       - '.github/scripts/pi_backend_configuration.py'
