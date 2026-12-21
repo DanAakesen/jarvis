@@ -34,8 +34,19 @@ export const mailSyncStateSchema = z.strictObject({
 });
 
 // `bodies` re-reads messages whose body was stored as unavailable because Gmail returned an incomplete (possibly transient) part. Explicit only, bounded and rate limited.
-export const mailSyncRefreshSchema = z.strictObject({ scope: z.enum(['changes', 'recent', 'full', 'bodies']).default('changes') });
-export const mailSyncRefreshedSchema = z.strictObject({ state: mailSyncStateSchema });
+// With `threadId` it targets that one thread of the authorized account, whatever its age, re-reads only its incomplete bodies and answers `bodies`.
+export const mailSyncRefreshSchema = z.strictObject({ scope: z.enum(['changes', 'recent', 'full', 'bodies']).default('changes'), threadId: id.optional() })
+  .refine(body => body.threadId === undefined || body.scope === 'bodies', { message: 'threadId needs scope bodies', path: ['threadId'] });
+// Present only for a targeted `bodies` refresh. Read `result`, never the HTTP status (it is 200 for all four):
+// refreshed: no body of the thread is cut short any more; still_incomplete: Gmail was read and a body is still cut short;
+// deferred: nothing was read now (account backoff, another sync running, rate limit, or not finished in time), try again after `retryAfterSeconds`;
+// complete: no body was cut short, no Gmail read was made. A thread the mirror lacks is 404 not_synced and one Gmail dropped is 404 missing.
+export const mailSyncBodiesSchema = z.strictObject({
+  threadId: id,
+  result: z.enum(['refreshed', 'still_incomplete', 'deferred', 'complete']),
+  retryAfterSeconds: z.number().int().min(1).max(3600).optional(),
+});
+export const mailSyncRefreshedSchema = z.strictObject({ state: mailSyncStateSchema, bodies: mailSyncBodiesSchema.optional() });
 
 const fresh = {
   // `stale` from mailPageSchema keeps its meaning: the mirror is behind Gmail or still filling.

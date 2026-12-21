@@ -382,4 +382,56 @@ describe('mail sync engine', () => {
     expect((await store.thread(account, 'cut'))!.messages[0]).toMatchObject({ state: 'unavailable' });
     expect((await sync.describe(account)).nextAttemptAt).not.toBeNull();
   });
+
+  it('refreshes the open thread on request, even one outside the newest 20, and says whether it was refreshed, still incomplete or deferred', async () => {
+    const { gmail, store, sync, clock, settle } = setup();
+    for (let i = 0; i < 25; i++) gmail.send(`t${String(i).padStart(2, '0')}`, { text: `body ${i}`, damage: 'text' });
+    gmail.send('whole', { text: 'fine' });
+    await sync.ensure(account);
+    await settle();
+    const reads = (id: string) => gmail.calls.filter(c => c === `threads/${id}` || c.startsWith('messages')).length;
+    const cut = async (id: string) => (await store.thread(account, id))!.messages.every(m => m.state === 'unavailable');
+
+    // The batch refresh reaches only the newest 20, so the oldest thread is out of its reach.
+    expect((await store.recoverable(account, 20)).map(r => r.id)).not.toContain('t00');
+    gmail.threads.get('t00')![0]!.damage = undefined;
+    gmail.reset();
+    expect(await sync.refreshBodies(account, 't00')).toEqual({ threadId: 't00', result: 'refreshed' });
+    expect(gmail.calls.filter(c => c.startsWith('threads/') && c !== 'threads/t00')).toEqual([]);
+    expect(reads('t00')).toBe(2);
+    expect((await store.thread(account, 't00'))!.messages[0]).toMatchObject({ state: 'ready' });
+    expect(await cut('t01')).toBe(true);
+
+    // Nothing cut short: no Gmail read. A thread the mirror lacks is not synced, never guessed.
+    gmail.reset();
+    expect(await sync.refreshBodies(account, 'whole')).toEqual({ threadId: 'whole', result: 'complete' });
+    await expect(sync.refreshBodies(account, 'nope')).rejects.toMatchObject({ code: 404, reason: 'not_synced' });
+    expect(gmail.count()).toBe(0);
+
+    // Gmail still serves it cut short: reported, kept visible, and not read again inside the minute (any tap, any thread already read).
+    gmail.reset();
+    expect(await sync.refreshBodies(account, 't01')).toEqual({ threadId: 't01', result: 'still_incomplete' });
+    expect(reads('t01')).toBe(2);
+    gmail.reset();
+    for (let i = 0; i < 4; i++) {
+      clock.now += 5_000;
+      expect(await sync.refreshBodies(account, 't01')).toMatchObject({ threadId: 't01', result: 'deferred', retryAfterSeconds: expect.any(Number) });
+    }
+    expect(gmail.count()).toBe(0);
+    expect(await cut('t01')).toBe(true);
+
+    // Account backoff after a Gmail failure is kept: deferred, with the wait, and no further read until it ends.
+    clock.now += 60_000;
+    gmail.fail(() => new GoogleApiError('uncertain'));
+    expect(await sync.refreshBodies(account, 't02')).toMatchObject({ result: 'deferred' });
+    gmail.fail(undefined);
+    gmail.reset();
+    const backoff = await sync.refreshBodies(account, 't03');
+    expect(backoff).toMatchObject({ result: 'deferred' });
+    expect(backoff.retryAfterSeconds).toBeGreaterThanOrEqual(1);
+    expect(gmail.count()).toBe(0);
+    expect(await cut('t02')).toBe(true);
+    clock.now += 20 * 60_000;
+    expect(await sync.refreshBodies(account, 't03')).toEqual({ threadId: 't03', result: 'still_incomplete' });
+  });
 });

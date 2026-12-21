@@ -205,7 +205,12 @@ export function createMailSyncModule(options: MailSyncModuleOptions): { module: 
 
       app.post('/mail/sync/refresh', async req => {
         const account = await owned(req);
-        const { scope } = input(mailSyncRefreshSchema, req.body ?? {});
+        const { scope, threadId } = input(mailSyncRefreshSchema, req.body ?? {});
+        if (threadId) {
+          // Targets the open thread of the authorized account and says what happened in `bodies`, whatever the HTTP status.
+          const bodies = await sync.refreshBodies(account, threadId);
+          return { state: await sync.describe(account), bodies };
+        }
         await sync.refresh(account, scope);
         return { state: await sync.describe(account) };
       });

@@ -2115,8 +2115,9 @@ export interface MailSyncState {
   syncCursor: string | null; lastSyncedAt: string | null; nextAttemptAt: string | null;
   notifications: { state: 'off'|'watching'|'expired'; expiresAt: string | null }; error: string | null;
 }
-export interface MailSyncRefresh { scope: 'changes'|'recent'|'full'|'bodies' }
-export interface MailSyncRefreshed { state: MailSyncState }
+export interface MailSyncRefresh { scope: 'changes'|'recent'|'full'|'bodies'; threadId?: string }
+export interface MailSyncBodies { threadId: string; result: 'refreshed'|'still_incomplete'|'deferred'|'complete'; retryAfterSeconds?: number }
+export interface MailSyncRefreshed { state: MailSyncState; bodies?: MailSyncBodies }
 export interface MailSyncPage extends MailPage { source: 'mirror'; complete: boolean; unsupported: string[] }
 export interface MailSyncDetail extends MailDetail {
   source: 'mirror'; fetchedAt: string; bodyStates: { messageId: string; state: 'ready'|'pending'|'unavailable' }[];
@@ -2129,6 +2130,7 @@ export const mailSyncPhaseSchema: ZodType<MailSyncPhase>;
 export const mailSyncStateSchema: ZodType<MailSyncState>;
 export const mailSyncRefreshSchema: ZodType<MailSyncRefresh>;
 export const mailSyncRefreshedSchema: ZodType<MailSyncRefreshed>;
+export const mailSyncBodiesSchema: ZodType<MailSyncBodies>;
 export const mailSyncThreadsQuerySchema: ZodType<MailThreadsQuery>;
 export const mailSyncPageSchema: ZodType<MailSyncPage>;
 export const mailSyncDetailSchema: ZodType<MailSyncDetail>;

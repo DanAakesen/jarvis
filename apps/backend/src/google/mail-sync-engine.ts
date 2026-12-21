@@ -14,6 +14,14 @@ import type { KnownThread, MailSyncStore, MirrorMessage, MirrorThread, StreamNam
 type Cooldown = ReturnType<typeof createCooldown>;
 export type Outcome = 'more' | 'idle' | 'wait';
 export type RefreshScope = 'changes' | 'recent' | 'full' | 'bodies';
+/**
+ * Result of an explicit refresh aimed at one thread (`bodies` with a thread id):
+ * `refreshed` no body is cut short any more, `still_incomplete` Gmail was read and a body is still cut short,
+ * `deferred` nothing was read now (backoff, another sync running, rate limit, or still running), `complete` nothing was cut short so no Gmail read was made.
+ */
+export type BodiesResult = 'refreshed' | 'still_incomplete' | 'deferred' | 'complete';
+export interface BodiesOutcome { threadId: string; result: BodiesResult; retryAfterSeconds?: number }
+interface BodyTarget { id: string; result?: BodiesResult | 'missing' }
 
 export interface MailSyncOptions {
   owner: string;
@@ -55,6 +63,8 @@ const minForced = 10_000;
 // An explicit `bodies` refresh re-reads at most this many threads and no more often than every `minRevalidate`, so a deterministic or persistent fault cannot turn Refresh into a retry loop.
 const revalidateBatch = 20;
 const minRevalidate = 60_000;
+// An explicit refresh of one thread may re-read it no more often than `minRevalidate`, and an account may start at most `maxTargeted` such reads per `minRevalidate`, whichever threads the owner taps.
+const maxTargeted = 10;
 const changeKeep = 10_000;
 /** Most skipped (unreadable) threads remembered per mailbox; beyond it the mirror can no longer prove any absent thread missing. */
 export const maxSkipped = 500;
@@ -112,6 +122,8 @@ export function createMailSync(options: MailSyncOptions) {
   const lastForced = new Map<string, number>();
   const lastRevalidated = new Map<string, number>();
   const revalidateAfter = new Map<string, { at: number; id: string }>();
+  const lastTargeted = new Map<string, number>();
+  const targetedAt = new Map<string, number[]>();
   const aliasCache = new Map<string, { set: Set<string>; expires: number }>();
   const counted = new Map<string, { at: number; value: Awaited<ReturnType<MailSyncStore['counts']>> }>();
   const stopper = new AbortController();
@@ -346,7 +358,37 @@ export function createMailSync(options: MailSyncOptions) {
     finally { ctx.revalidate = false; await flushSkips(account, ctx); }
   }
 
-  async function burst(box: Mailbox, account: string, start: SyncState, scope: RefreshScope | 'poll', only: boolean): Promise<SyncState> {
+  /** Milliseconds until an explicit refresh of this thread may read Gmail again; 0 when it may go now. */
+  function targetWait(account: string, id: string) {
+    const t = now();
+    const own = (lastTargeted.get(account + '\n' + id) ?? -Infinity) + minRevalidate - t;
+    const reads = (targetedAt.get(account) ?? []).filter(at => t - at < minRevalidate);
+    const cap = reads.length >= maxTargeted ? reads[0]! + minRevalidate - t : 0;
+    return Math.max(own, cap, 0);
+  }
+  function targetTaken(account: string, id: string) {
+    const t = now();
+    for (const [key, at] of lastTargeted) if (t - at >= minRevalidate) lastTargeted.delete(key);
+    lastTargeted.set(account + '\n' + id, t);
+    targetedAt.set(account, [...(targetedAt.get(account) ?? []).filter(at => t - at < minRevalidate), t]);
+  }
+
+  /** Explicit Refresh of the open thread: re-reads only its truncated bodies, however old the thread is, and records what happened in `target`. */
+  async function revalidateThread(box: Mailbox, account: string, state: SyncState, ctx: Context, target: BodyTarget) {
+    const before = await store.thread(account, target.id);
+    if (!before) { target.result = 'missing'; return; }
+    if (!before.messages.some(isTruncated)) { target.result = 'complete'; return; }
+    if (targetWait(account, target.id) > 0) return;
+    targetTaken(account, target.id);
+    const known = (await store.known(account, [target.id])).get(target.id);
+    ctx.revalidate = true;
+    try { await syncThread(box, account, target.id, known, ctx, state.sweep); }
+    finally { ctx.revalidate = false; await flushSkips(account, ctx); }
+    const after = await store.thread(account, target.id);
+    target.result = !after ? 'missing' : after.messages.some(isTruncated) ? 'still_incomplete' : 'refreshed';
+  }
+
+  async function burst(box: Mailbox, account: string, start: SyncState, scope: RefreshScope | 'poll', only: boolean, target?: BodyTarget): Promise<SyncState> {
     let state = start;
     const ctx: Context = { drafts: false, changed: 0, recentOnly: false, skipped: new Set(start.skipped), skipDirty: false };
     const deadline = now() + slice;
@@ -356,7 +398,7 @@ export function createMailSync(options: MailSyncOptions) {
     // A re-list (requested, or forced by expired history) starts from an empty skipped set and re-finds what is still unreadable.
     ctx.skipped = new Set(state.skipped);
     if (scope === 'recent' && !only) await list(box, account, state, 'all', null, ctx);
-    if (scope === 'bodies') await revalidate(box, account, state, ctx);
+    if (scope === 'bodies') await (target ? revalidateThread(box, account, state, ctx, target) : revalidate(box, account, state, ctx));
     for (;;) {
       if (now() > deadline) break;
       if (state.pending.length) { state = await drain(box, account, state, ctx); continue; }
@@ -398,7 +440,7 @@ export function createMailSync(options: MailSyncOptions) {
     return 'wait';
   }
 
-  async function runLocked(account: string, scope: RefreshScope | 'poll', force: boolean, only: boolean): Promise<Outcome> {
+  async function runLocked(account: string, scope: RefreshScope | 'poll', force: boolean, only: boolean, target?: BodyTarget): Promise<Outcome> {
     let state = await store.state(account);
     state ??= await store.init(account, freshState());
     if (state.nextAttemptAt && Date.parse(state.nextAttemptAt) > now()) {
@@ -416,7 +458,7 @@ export function createMailSync(options: MailSyncOptions) {
       const paced: GmailSession = { ...metered, call: (path, opts) => limit(signal, () => metered.call(path, opts), quotaUnits(path, opts?.method) / 40) };
       const box = await bindMailbox(paced, owner, account);
       options.onBound?.(connectionOf(session), account);
-      state = await burst(box, account, state, scope, only);
+      state = await burst(box, account, state, scope, only, target);
       return hasWork(state) ? 'more' : 'idle';
     } catch (error) {
       return failed(account, error);
@@ -425,10 +467,10 @@ export function createMailSync(options: MailSyncOptions) {
     }
   }
 
-  function run(account: string, opts: { scope?: RefreshScope | 'poll'; force?: boolean; only?: boolean } = {}): Promise<Outcome> {
+  function run(account: string, opts: { scope?: RefreshScope | 'poll'; force?: boolean; only?: boolean; target?: BodyTarget } = {}): Promise<Outcome> {
     const flight = running.get(account);
     if (flight) { wake.add(account); return flight; }
-    const task = runLocked(account, opts.scope ?? 'poll', opts.force ?? false, opts.only ?? false)
+    const task = runLocked(account, opts.scope ?? 'poll', opts.force ?? false, opts.only ?? false, opts.target)
       .then(outcome => wake.delete(account) && outcome === 'idle' ? 'more' as const : outcome)
       .finally(() => running.delete(account));
     running.set(account, task);
@@ -485,6 +527,32 @@ export function createMailSync(options: MailSyncOptions) {
         return run(account, { scope, force: true, only: scope === 'changes' || scope === 'bodies' });
       })();
       await Promise.race([task.catch(() => undefined), new Promise(resolve => setTimeout(resolve, waitMs).unref())]);
+    },
+    /**
+     * Explicit Refresh of one open thread in its account, incomplete bodies only. Never relies on a status code: the result says whether it was refreshed,
+     * is still incomplete, or was deferred (account backoff, another sync running, rate limit, or not finished within `waitMs`; see `retryAfterSeconds`).
+     * A thread the mirror does not hold is 404 `not_synced`, one Gmail no longer has is 404 `missing`.
+     */
+    async refreshBodies(account: string, threadId: string, waitMs = 10_000): Promise<BodiesOutcome> {
+      await this.ensure(account);
+      const deferred = async (): Promise<BodiesOutcome> => {
+        const next = (await store.state(account).catch(() => undefined))?.nextAttemptAt;
+        const wait = Math.max(next ? Date.parse(next) - now() : 0, targetWait(account, threadId));
+        return { threadId, result: 'deferred', retryAfterSeconds: Math.max(1, Math.ceil((wait > 0 ? wait : 5000) / 1000)) };
+      };
+      const before = await store.thread(account, threadId);
+      check(before, 404, 'not_synced');
+      if (!before.messages.some(isTruncated)) return { threadId, result: 'complete' };
+      if (targetWait(account, threadId) > 0) return deferred();
+      const target: BodyTarget = { id: threadId };
+      const task = (async () => {
+        // A revalidation must not be swallowed by a poll that is already running.
+        await running.get(account)?.catch(() => undefined);
+        return run(account, { scope: 'bodies', force: true, only: true, target });
+      })();
+      const finished = await Promise.race([task.then(() => true, () => true), new Promise<boolean>(resolve => setTimeout(() => resolve(false), waitMs).unref())]);
+      check(target.result !== 'missing', 404, 'missing');
+      return finished && target.result ? { threadId, result: target.result as BodiesResult } : deferred();
     },
     /** A write or a notification says Gmail changed: read the history soon, and never wait longer than `waitMs` for it. */
     async afterWrite(account: string, waitMs = 1500) {

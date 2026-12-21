@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import Fastify from 'fastify';
-import { mailSyncChangesQuerySchema, mailSyncChangesSchema, mailSyncDetailSchema, mailSyncPageSchema, mailSyncStateSchema } from '@jarvis/contracts';
+import { mailSyncChangesQuerySchema, mailSyncChangesSchema, mailSyncDetailSchema, mailSyncPageSchema, mailSyncRefreshedSchema, mailSyncStateSchema } from '@jarvis/contracts';
 import { createMailSyncModule, type MailSyncModuleOptions } from './mail-sync-routes.js';
 import { syncCursor } from './mail-sync-engine.js';
 import { memoryMailSyncStore } from './mail-sync-memory.js';
@@ -360,6 +360,31 @@ describe('Mail mirror routes', () => {
     expect(after.bodyStates[0]!.state).toBe('ready');
     expect(after.messages[0]!.text).toBe('was cut');
     expect(after.messages[0]!.contentGap).toBeUndefined();
+  });
+
+  it('refreshes one named thread in the authorized account and reports the result in the body, not the status', async () => {
+    const { app, gmail, settle } = await setup();
+    for (let i = 0; i < 22; i++) gmail.send(`t${String(i).padStart(2, '0')}`, { text: `was cut ${i}`, damage: 'text' });
+    await settle();
+    gmail.threads.get('t00')![0]!.damage = undefined;
+    const refresh = (payload: unknown, h: Record<string, string> = headers) => app.inject({ method: 'POST', url: '/mail/sync/refresh', headers: h, payload });
+    const other = { 'x-jarvis-mail-account': digest('mail', owner, 'other@example.org') };
+    expect((await refresh({ scope: 'bodies', threadId: 't00' }, other)).statusCode).toBe(409);
+    expect((await refresh({ scope: 'full', threadId: 't00' })).statusCode).toBe(400);
+    expect((await refresh({ scope: 'bodies', threadId: 'nope' })).json()).toMatchObject({ error: 'not_synced' });
+    gmail.reset();
+    const ok = await refresh({ scope: 'bodies', threadId: 't00' });
+    expect(ok.statusCode).toBe(200);
+    expect(mailSyncRefreshedSchema.parse(ok.json()).bodies).toEqual({ threadId: 't00', result: 'refreshed' });
+    expect(gmail.calls.filter(c => c.startsWith('threads/') && c !== 'threads/t00')).toEqual([]);
+    expect(mailSyncDetailSchema.parse((await app.inject({ url: '/mail/sync/threads/t00', headers })).json()).bodyStates[0]!.state).toBe('ready');
+    const again = mailSyncRefreshedSchema.parse((await refresh({ scope: 'bodies', threadId: 't01' })).json());
+    expect(again.bodies).toEqual({ threadId: 't01', result: 'still_incomplete' });
+    const soon = await refresh({ scope: 'bodies', threadId: 't01' });
+    expect(soon.statusCode).toBe(200);
+    expect(mailSyncRefreshedSchema.parse(soon.json()).bodies).toMatchObject({ result: 'deferred', retryAfterSeconds: expect.any(Number) });
+    // Existing callers: no threadId, no `bodies` in the answer.
+    expect(Object.keys((await refresh({ scope: 'changes' })).json())).toEqual(['state']);
   });
 
   it('keeps the mirror cursor opaque and valid for the strict schemas, and reports one list snapshot on every page', async () => {

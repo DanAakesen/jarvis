@@ -21,6 +21,11 @@ test('Mail mirror reads keep the /mail shapes and add freshness without loosenin
   assert.deepEqual(wire.mailSyncChangesSchema.parse(changes), changes);
   assert.equal(wire.mailSyncChangesQuerySchema.parse({ cursor: 'c1' }).limit, 200);
   assert.equal(wire.mailSyncRefreshSchema.parse({}).scope, 'changes');
+  assert.equal(wire.mailSyncRefreshSchema.parse({ scope: 'bodies', threadId: 't1' }).threadId, 't1');
+  assert.equal(wire.mailSyncRefreshSchema.safeParse({ scope: 'full', threadId: 't1' }).success, false);
+  assert.equal(wire.mailSyncRefreshSchema.safeParse({ threadId: 't1' }).success, false);
+  assert.deepEqual(wire.mailSyncRefreshedSchema.parse({ state, bodies: { threadId: 't1', result: 'deferred', retryAfterSeconds: 30 } }).bodies, { threadId: 't1', result: 'deferred', retryAfterSeconds: 30 });
+  assert.deepEqual(wire.mailSyncRefreshedSchema.parse({ state }), { state });
   const detail = { thread, source: 'mirror', fetchedAt: state.lastSyncedAt, bodyStates: [{ messageId: 'm1', state: 'pending' }],
     messages: [{ threadId: 't1', messageId: 'm1', revision: 'r1', subject: 'Plans', from: thread.from, at: thread.at, labelIds: ['INBOX'],
       to: [], cc: [], replyTo: [], text: '', attachments: [] }] };
