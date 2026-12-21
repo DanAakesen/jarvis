@@ -45,7 +45,9 @@ public struct SharedChatDraftState: Codable, Equatable, Sendable {
     /// `SharedChatDraftHandoff`): the mark must name the exact draft this device last saw, the text must be that draft plus
     /// the passage, and the digest must match. It is then joined into an edit that continues that same draft, and only
     /// once: the draft this device holds moves to the marked revision, so the same mark can never name it again.
-    /// Anything else, including a send in flight or an open choice, still asks.
+    /// Anything else, including a send in flight or an open choice, still asks. So does an edit that already holds the
+    /// passage (see `holds`): words the owner pasted say nothing about this stop, so they are never taken as proof that it
+    /// was joined, and both versions stay.
     public mutating func observe(_ remote: SharedChatDraftSnapshot) {
         guard remote.revision >= base.revision else { return }
         let joined = joinedPassage(from: remote)
@@ -74,23 +76,22 @@ public struct SharedChatDraftState: Codable, Equatable, Sendable {
 
     /// The owner's unsent edit with a verified passage added, or nil when this draft is not one to join on its own. The
     /// edit must still continue the draft the passage was added to (an edit that changed any of it, such as the
-    /// recipient, keeps asking). A passage the edit already holds as a whole block is not added twice. The same words
-    /// inside a longer paragraph or another word are not that block: they cannot say whether the passage is there, so
-    /// the draft asks and both versions stay.
+    /// recipient, keeps asking). An edit that already holds the passage (`holds`) keeps asking too, and nothing is added
+    /// twice. The same letters inside another word, such as "art" in "start", are not that passage: it is a separate one
+    /// and is added.
     private func joinedPassage(from remote: SharedChatDraftSnapshot) -> String? {
         guard !awaitingClear, conflict == nil, let local = pending, local != remote.text,
               let passage = remote.handoff?.passage(in: remote, after: base),
-              Self.isBlank(base.text) || local.hasPrefix(base.text) else { return nil }
-        if Self.holds(passage, in: local) { return local }
-        if local.contains(passage) { return nil }
+              Self.isBlank(base.text) || local.hasPrefix(base.text),
+              !Self.holds(passage, in: local) else { return nil }
         return Self.isBlank(local) ? passage : local + "\n\n" + passage
     }
 
     /// What joining both versions would produce, shown to the owner before anything changes. The owner's text stays
     /// first and whole. When the other draft only continues what this device last saw after a blank line, that
     /// continuation is added; any other other-draft is added whole, so neither side is cut or reordered. There is
-    /// nothing to join when the other device cleared the draft or the owner's draft already holds the addition as a
-    /// whole block; the same words inside another paragraph or word are not that block and the addition is still added.
+    /// nothing to join when the other device cleared the draft or the owner's draft already holds the addition (`holds`),
+    /// which then stays once; the same letters inside another word are not that addition and it is still added.
     public var mergePreview: SharedChatDraftMerge? {
         guard let conflict, let local = pending, !Self.isBlank(conflict.text) else { return nil }
         let addition = Self.addition(of: conflict.text, over: base.text, localIsBlank: Self.isBlank(local))
@@ -114,11 +115,38 @@ public struct SharedChatDraftState: Codable, Equatable, Sendable {
         text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
-    /// True when `text` holds `block` as whole paragraphs: all of it, or set off from the rest by blank lines.
+    /// True when `text` already holds `block` the way a pasted passage sits: on a line of its own (only spaces around it),
+    /// or, for several words, between characters that are not part of a word. A short word inside another word or a
+    /// sentence ("art" in "start") is not that block, and this is the same rule the Windows app applies to a stopped
+    /// passage. Characters are compared exactly, by Unicode scalar.
     private static func holds(_ block: String, in text: String) -> Bool {
-        guard !isBlank(block) else { return false }
-        return text == block || text.hasPrefix(block + "\n\n") || text.hasSuffix("\n\n" + block)
-            || text.contains("\n\n" + block + "\n\n")
+        let wanted = Array(block.trimmingCharacters(in: .whitespacesAndNewlines).unicodeScalars)
+        let scalars = Array(text.unicodeScalars)
+        guard let first = wanted.first, scalars.count >= wanted.count else { return false }
+        let several = wanted.contains { $0.properties.isWhitespace }
+        for at in 0...(scalars.count - wanted.count) where scalars[at] == first {
+            let end = at + wanted.count
+            guard scalars[at..<end].elementsEqual(wanted) else { continue }
+            var lineStart = at
+            while lineStart > 0, scalars[lineStart - 1] != "\n" { lineStart -= 1 }
+            var lineEnd = end
+            while lineEnd < scalars.count, scalars[lineEnd] != "\n" { lineEnd += 1 }
+            if scalars[lineStart..<at].allSatisfy(\.properties.isWhitespace),
+               scalars[end..<lineEnd].allSatisfy(\.properties.isWhitespace) { return true }
+            if several, !(at > 0 && isWordScalar(scalars[at - 1])), !(end < scalars.count && isWordScalar(scalars[end])) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func isWordScalar(_ scalar: Unicode.Scalar) -> Bool {
+        if scalar == "_" { return true }
+        switch scalar.properties.generalCategory {
+        case .uppercaseLetter, .lowercaseLetter, .titlecaseLetter, .modifierLetter, .otherLetter,
+             .decimalNumber, .letterNumber, .otherNumber: return true
+        default: return false
+        }
     }
 
     private static func addition(of remote: String, over base: String, localIsBlank: Bool) -> String {

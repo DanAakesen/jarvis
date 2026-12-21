@@ -54,7 +54,8 @@ public struct VoiceTypedInput: Equatable, Sendable {
     }
 
     public enum ReceiptOutcome: Equatable, Sendable {
-        /// The relay saved the message. The owner's draft clears only if it still equals `text`.
+        /// The relay saved the message. `text` is what was saved; a caller that owns a composer settles it by the
+        /// receipt's id and its own press claim (`VoicePressClaim`), never by comparing this text with the draft.
         case accepted(text: String)
         case rejected
         case ignored
@@ -118,16 +119,42 @@ public struct VoiceTypedInput: Equatable, Sendable {
         droppedPresses.filter { $0.text == text && !acknowledgedPressIDs.contains($0.clientMessageID) }
     }
 
+    /// What the caller knows about the draft it submits, so a retry is told from a new message by the press it
+    /// repeats and never by the words alone.
+    public enum DraftOrigin: Equatable, Sendable {
+        /// The caller cannot say. An unconfirmed message on this connection with the same words is taken as the retry
+        /// of it (the behaviour before origins existed, kept for callers that do not pass one).
+        case unknown
+        /// The draft is exactly as the press `pressID` left it. Send again is that press's retry and reuses its id, but
+        /// only in the conversation it was made in.
+        case untouched(pressID: String)
+        /// The draft was edited since any press, whatever its words are now. It is a new message under a new id; an
+        /// earlier press with the same words stays unconfirmed and recoverable by its own id.
+        case edited
+
+        /// `.untouched` while `composer` is exactly as the press named by `claim` left it, otherwise `.edited`. Never
+        /// the words: the same words typed again after an edit are a new message.
+        public init(composer: ComposerDraft, claim: VoicePressClaim?) {
+            if let pressID = claim?.untouchedPressID(in: composer) {
+                self = .untouched(pressID: pressID)
+            } else {
+                self = .edited
+            }
+        }
+    }
+
     /// Starts one Send. Returns nil, keeping the draft, when nothing may go out; the notice says why.
-    /// The same text as an unconfirmed message on this connection reuses its id, and with it the replies that
-    /// existed at the first press, so the relay answers from its own record instead of saving it twice. After a
-    /// drop the relay has no record: the first press of that text only warns, and the second press sends it
-    /// under a new id; the first press stays uncertain, recoverable by its own id, until its own receipt. Any
-    /// other text gets a new id. `scope` is where the press is made (the signed-in session and
-    /// the conversation the relay confirmed); a retry keeps the scope of the press it repeats.
+    /// An unconfirmed message on this connection is retried under its own id, and with it the replies that existed at
+    /// the first press, so the relay answers from its own record instead of saving it twice. The caller says which one
+    /// (`origin`); without it the same words are taken as the retry. After a drop the relay has no record: the first
+    /// press of that text only warns, and the second press sends it under a new id; the first press stays uncertain,
+    /// recoverable by its own id, until its own receipt. Any other text gets a new id. `scope` is where the press is
+    /// made (the signed-in session and the conversation the relay confirmed); a retry keeps the scope of the press it
+    /// repeats.
     public mutating func submit(
         draft: String,
         scope: VoiceHeldPress.Scope? = nil,
+        origin: DraftOrigin = .unknown,
         makeID: () -> String = { UUID().uuidString.lowercased() }
     ) -> Submission? {
         let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -157,7 +184,17 @@ public struct VoiceTypedInput: Equatable, Sendable {
             acknowledgedPressIDs.formUnion(unwarned.map(\.clientMessageID))
         }
         warnedText = nil
-        let earlier = unconfirmed.first { $0.submission.text == text }
+        let earlier: Sent?
+        switch origin {
+        case .unknown:
+            earlier = unconfirmed.first { $0.submission.text == text }
+        case .untouched(let pressID):
+            earlier = unconfirmed.first {
+                $0.submission.clientMessageID == pressID && $0.submission.text == text && $0.submission.scope == scope
+            }
+        case .edited:
+            earlier = nil
+        }
         let id = earlier?.submission.clientMessageID ?? makeID()
         unconfirmed.removeAll { $0.submission.clientMessageID == id }
         let submission = Submission(
@@ -259,6 +296,14 @@ public struct VoiceTypedInput: Equatable, Sendable {
         return nil
     }
 
+    /// Every press whose outcome is unknown, oldest first, once each by id: those a dropped connection left behind, those
+    /// on this connection whose receipt never came and the one still waiting. Words never decide which is which.
+    public var uncertainPresses: [Submission] {
+        var seen = Set<String>()
+        let all = droppedPresses + unconfirmed.map(\.submission) + [pending].compactMap { $0 }.map(\.submission)
+        return all.filter { seen.insert($0.clientMessageID).inserted }
+    }
+
     /// The conversations, for the signed-in session `epoch`, whose History can still settle a press with an unknown
     /// outcome (oldest first, without repeats). A press made before a conversation was confirmed is not listed.
     public func uncertainSessionIDs(epoch: Int) -> [String] {
@@ -322,7 +367,7 @@ public struct VoiceTypedInput: Equatable, Sendable {
     /// unconfirmed; the new connection must announce typing again and the owner must press Send again. The ids and
     /// conversations of those presses are kept, so the owner's History can settle them without a resend.
     public mutating func connectionLost() {
-        let unknown = [pending].compactMap { $0 }.map(\.submission) + unconfirmed.map(\.submission)
+        let unknown = unconfirmed.map(\.submission) + [pending].compactMap { $0 }.map(\.submission)
         if !unknown.isEmpty {
             notice = .unconfirmed
             for press in unknown where !droppedPresses.contains(where: { $0.clientMessageID == press.clientMessageID }) {

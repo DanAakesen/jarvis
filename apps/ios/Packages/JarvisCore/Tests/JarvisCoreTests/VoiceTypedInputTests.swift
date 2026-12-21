@@ -750,6 +750,111 @@ final class VoiceTypedInputTests: XCTestCase {
         XCTAssertFalse(input.isSilenced(responseID: "answer"), "The retry must not silence the answer to the message")
     }
 
+    /// Send again is one press's retry only from the composer that press left untouched. The words never decide it.
+    func testAnUntouchedDraftRetriesItsOwnPressWhileAnEditedAndRetypedOneIsANewMessageThatLeavesTheFirstRecoverable() throws {
+        var input = typing()
+        input.receive(created("old"))
+        var composer = ComposerDraft(text: "Stop")
+        let a = try XCTUnwrap(input.submit(draft: composer.text, scope: scope(), origin: .init(composer: composer, claim: nil)))
+        let claimA = VoicePressClaim(clientMessageID: a.clientMessageID, composer: composer)
+        input.outcomeUnknown(a.clientMessageID)
+        input.receive(created("answer"))
+
+        // Exactly as the press left it: the same press, its own id and the replies that existed at its first press.
+        XCTAssertEqual(VoiceTypedInput.DraftOrigin(composer: composer, claim: claimA), .untouched(pressID: a.clientMessageID))
+        let retry = try XCTUnwrap(
+            input.submit(draft: composer.text, scope: scope(), origin: .init(composer: composer, claim: claimA))
+        )
+        XCTAssertEqual(retry, a)
+        input.outcomeUnknown(retry.clientMessageID)
+
+        // Edited away and back to the same words: a new message under a new id, and the first press is not forgotten.
+        composer.replace(with: "Stop!")
+        composer.replace(with: "Stop")
+        XCTAssertEqual(composer.text, "Stop")
+        let origin = VoiceTypedInput.DraftOrigin(composer: composer, claim: claimA)
+        XCTAssertEqual(origin, .edited)
+        let b = try XCTUnwrap(input.submit(draft: composer.text, scope: scope(), origin: origin))
+        XCTAssertNotEqual(b.clientMessageID, a.clientMessageID)
+        XCTAssertEqual(input.pendingMessageID, b.clientMessageID)
+        input.outcomeUnknown(b.clientMessageID)
+
+        // Neither was confirmed before the call dropped. The owner's History names each by its own id.
+        input.connectionLost()
+        input.receive(ready)
+        XCTAssertEqual(input.uncertainSessionIDs(epoch: 1), ["12"])
+        let onlyA = try history([stored("88", voiceEcho(a.clientMessageID, source: "88"))])
+        XCTAssertEqual(input.settle(history: onlyA, epoch: 1).map(\.clientMessageID), [a.clientMessageID])
+        XCTAssertEqual(input.uncertaintyNotice, .unconfirmed, "B is still unknown")
+        let onlyB = try history([stored("90", voiceEcho(b.clientMessageID, source: "90"))])
+        XCTAssertEqual(input.settle(history: onlyB, epoch: 1).map(\.clientMessageID), [b.clientMessageID])
+        XCTAssertNil(input.uncertaintyNotice)
+
+        // A consumed or replaced composer owns no press: the claim never names a draft started after it.
+        _ = composer.consume()
+        composer.replace(with: "Stop")
+        XCTAssertEqual(VoiceTypedInput.DraftOrigin(composer: composer, claim: claimA), .edited)
+        XCTAssertEqual(VoiceTypedInput.DraftOrigin(composer: composer, claim: nil), .edited)
+    }
+
+    func testTheSameWordsInAnotherConversationAreANewPressAndTheFirstStaysInItsOwn() throws {
+        var input = typing()
+        let composer = ComposerDraft(text: "Hello")
+        let a = try XCTUnwrap(input.submit(draft: "Hello", scope: scope("12"), origin: .init(composer: composer, claim: nil)))
+        let claimA = VoicePressClaim(clientMessageID: a.clientMessageID, composer: composer)
+        input.outcomeUnknown(a.clientMessageID)
+
+        // The composer is untouched, but the press would go to another conversation: it is not a retry of A.
+        let b = try XCTUnwrap(
+            input.submit(draft: "Hello", scope: scope("13"), origin: .init(composer: composer, claim: claimA))
+        )
+        XCTAssertNotEqual(b.clientMessageID, a.clientMessageID)
+        XCTAssertEqual(b.scope, scope("13"))
+        XCTAssertEqual(a.scope, scope("12"))
+        input.outcomeUnknown(b.clientMessageID)
+
+        input.connectionLost()
+        input.receive(ready)
+        XCTAssertEqual(input.uncertainSessionIDs(epoch: 1), ["12", "13"])
+        let inTheOtherConversation = try history([stored("88", session: "13", voiceEcho(a.clientMessageID, source: "88"))])
+        XCTAssertTrue(input.settle(history: inTheOtherConversation, epoch: 1).isEmpty, "A was made for conversation 12")
+        let own = try history([stored("88", session: "12", voiceEcho(a.clientMessageID, source: "88"))])
+        XCTAssertEqual(input.settle(history: own, epoch: 1).map(\.clientMessageID), [a.clientMessageID])
+        XCTAssertEqual(input.uncertainSessionIDs(epoch: 1), ["13"])
+    }
+
+    /// The screen cancels the pending message's timeout only while nothing is pending, and clears the composer only for
+    /// the press that owns it. A late answer to A is neither.
+    func testALateAnswerToAnEarlierPressNeitherEndsTheNewPressesTimeoutNorClearsItsRetypedWords() throws {
+        for lateAccepted in [true, false] {
+            var input = typing()
+            var composer = ComposerDraft(text: "Stop")
+            let a = try XCTUnwrap(input.submit(draft: "Stop", scope: scope(), origin: .edited))
+            let claimA = VoicePressClaim(clientMessageID: a.clientMessageID, composer: composer)
+            input.outcomeUnknown(a.clientMessageID)
+            composer.replace(with: "Stop?")
+            composer.replace(with: "Stop")
+            let b = try XCTUnwrap(
+                input.submit(draft: "Stop", scope: scope(), origin: .init(composer: composer, claim: claimA))
+            )
+            let claimB = VoicePressClaim(clientMessageID: b.clientMessageID, composer: composer)
+            XCTAssertNotEqual(b.clientMessageID, a.clientMessageID)
+
+            let late: VoiceTypedInputReceiptStatus = lateAccepted ? .accepted(messageID: "ma") : .rejected(.busy)
+            let outcome = input.receive(receipt(a.clientMessageID, late))
+            XCTAssertEqual(outcome, lateAccepted ? .accepted(text: "Stop") : .rejected)
+            XCTAssertTrue(input.isSending, "B is still waiting, so its timeout is not cancelled")
+            XCTAssertEqual(input.pendingMessageID, b.clientMessageID)
+            XCTAssertNil(input.notice, "A's answer is not B's status")
+            XCTAssertFalse(claimB.holds(clientMessageID: a.clientMessageID, composer: composer), "A does not own B's words")
+            XCTAssertEqual(composer.text, "Stop")
+
+            XCTAssertTrue(claimB.holds(clientMessageID: b.clientMessageID, composer: composer))
+            XCTAssertEqual(input.receive(receipt(b.clientMessageID, .accepted(messageID: "mb"))), .accepted(text: "Stop"))
+            XCTAssertFalse(input.isSending)
+        }
+    }
+
     func testStoredResponseIDsAreBounded() throws {
         var input = typing()
         for index in 0..<500 { input.receive(created("r\(index)")) }
@@ -890,6 +995,113 @@ final class VoiceTypedInputTests: XCTestCase {
         inbox.activate(epoch: 2)
         XCTAssertNil(inbox.take(epoch: 2))
         XCTAssertNil(inbox.take(epoch: 1))
+    }
+
+    /// What the call hands to Chat is decided by the owner's History through the press's own id, and the draft it owns
+    /// only while it is exactly as that press left it. Words, another device and another account decide nothing.
+    func testWhatTheCallHandsToChatFollowsTheOwnersHistoryByIDAndKeepsLaterEdits() throws {
+        func uncertainPress() throws -> (VoiceTypedInput, VoiceTypedInput.Submission, VoicePressClaim, ComposerDraft) {
+            var input = typing()
+            let composer = ComposerDraft(text: "Hello")
+            let sent = try XCTUnwrap(input.submit(draft: composer.text, scope: scope(), origin: .edited))
+            let claim = VoicePressClaim(clientMessageID: sent.clientMessageID, composer: composer)
+            input.outcomeUnknown(sent.clientMessageID)
+            input.connectionLost()
+            input.receive(ready)
+            return (input, sent, claim, composer)
+        }
+        // What the screen hands to Chat when the call ends (`VoiceScreenModel.resetTypedInput`): each unknown press as its
+        // own request, and the draft only when no press owns it.
+        func handoff(_ input: VoiceTypedInput, _ claim: VoicePressClaim, _ composer: ComposerDraft) -> VoiceTypedHandoff? {
+            let uncertain = input.uncertainPresses
+            let isAPress = uncertain.contains { claim.holds(clientMessageID: $0.clientMessageID, composer: composer) }
+            return VoiceTypedHandoff(
+                draft: isAPress ? "" : composer.text, pressTexts: uncertain.map(\.text), notice: input.uncertaintyNotice
+            )
+        }
+        // The screen's rule when History names a stored press: clear the composer only while it is that press's own.
+        func settled(
+            _ input: inout VoiceTypedInput, _ claim: VoicePressClaim, _ composer: inout ComposerDraft,
+            _ page: ChatHistoryPage, epoch: Int = 1
+        ) throws {
+            for press in input.settle(history: page, epoch: epoch)
+            where claim.holds(clientMessageID: press.clientMessageID, composer: composer) { _ = composer.consume() }
+        }
+
+        // An old server, another device's identical words and another account's proof all leave it uncertain, with its
+        // words and its warning going to Chat, never resent and never cleared by matching words.
+        var (input, sent, claim, composer) = try uncertainPress()
+        let nothing = try history([
+            stored("89", text: "Hello"),
+            stored("90", text: "Hello", voiceEcho(UUID().uuidString.lowercased(), source: "90")),
+        ])
+        try settled(&input, claim, &composer, nothing)
+        let own = try history([stored("88", voiceEcho(sent.clientMessageID, source: "88"))])
+        try settled(&input, claim, &composer, own, epoch: 2)
+        XCTAssertEqual(composer.text, "Hello")
+        XCTAssertEqual(
+            handoff(input, claim, composer),
+            VoiceTypedHandoff(draft: "", pressTexts: ["Hello"], notice: .unconfirmed),
+            "The press goes to Chat as a request of its own, not as the unsent draft that syncs"
+        )
+
+        // The owner's own History names the press: the untouched draft is its own and leaves, with the warning.
+        try settled(&input, claim, &composer, own)
+        XCTAssertEqual(composer.text, "")
+        XCTAssertNil(handoff(input, claim, composer))
+
+        // Edited after the press, the draft is newer than it: it stays whole and goes on as ordinary words, while the
+        // warning ends because that press is accounted for.
+        (input, sent, claim, composer) = try uncertainPress()
+        composer.replace(with: "Hello, and one more thing")
+        XCTAssertEqual(
+            handoff(input, claim, composer),
+            VoiceTypedHandoff(draft: "Hello, and one more thing", pressTexts: ["Hello"], notice: .unconfirmed),
+            "The press and the later edit are two things, and neither takes the other's place"
+        )
+        try settled(&input, claim, &composer, try history([stored("88", voiceEcho(sent.clientMessageID, source: "88"))]))
+        XCTAssertEqual(composer.text, "Hello, and one more thing")
+        XCTAssertEqual(
+            handoff(input, claim, composer),
+            VoiceTypedHandoff(draft: "Hello, and one more thing", notice: nil)
+        )
+    }
+
+    func testTwoUnknownPressesWithTheSameWordsAreTwoRequestsAndSeveralHandoffsKeepEveryOne() throws {
+        var input = typing()
+        var composer = ComposerDraft(text: "Stop")
+        let a = try XCTUnwrap(input.submit(draft: "Stop", scope: scope(), origin: .edited))
+        let claimA = VoicePressClaim(clientMessageID: a.clientMessageID, composer: composer)
+        input.outcomeUnknown(a.clientMessageID)
+        composer.replace(with: "Stop!")
+        composer.replace(with: "Stop")
+        let b = try XCTUnwrap(
+            input.submit(draft: "Stop", scope: scope(), origin: .init(composer: composer, claim: claimA))
+        )
+        XCTAssertEqual(input.uncertainPresses.map(\.clientMessageID), [a.clientMessageID, b.clientMessageID])
+        input.connectionLost()
+        XCTAssertEqual(input.uncertainPresses.map(\.clientMessageID), [a.clientMessageID, b.clientMessageID])
+
+        let first = try XCTUnwrap(
+            VoiceTypedHandoff(draft: "", pressTexts: input.uncertainPresses.map(\.text), notice: input.uncertaintyNotice)
+        )
+        XCTAssertEqual(first.pressTexts, ["Stop", "Stop"], "Two deliberate sends of the same words are two messages")
+
+        // Another call ends before Chat looks: every request stays, in order, and ordinary words join once.
+        var inbox = VoiceTypedHandoffInbox(epoch: 1)
+        XCTAssertTrue(inbox.deposit(first, epoch: 1))
+        let later = try XCTUnwrap(VoiceTypedHandoff(draft: "More", pressTexts: ["Later"], notice: .mayBeSent))
+        XCTAssertTrue(inbox.deposit(later, epoch: 1))
+        XCTAssertEqual(
+            inbox.take(epoch: 1),
+            VoiceTypedHandoff(draft: "More", pressTexts: ["Stop", "Stop", "Later"], notice: .mayBeSent)
+        )
+        XCTAssertNil(inbox.take(epoch: 1), "Delivered once")
+
+        // A handoff made without an unknown press still reads as before.
+        XCTAssertEqual(VoiceTypedHandoff(draft: " Hi ", notice: nil)?.text, "Hi")
+        XCTAssertEqual(VoiceTypedHandoff(draft: " Hi ", notice: nil)?.pressTexts, [])
+        XCTAssertNil(VoiceTypedHandoff(draft: "", pressTexts: ["  "], notice: .rejected(.busy)))
     }
 
     func testANewCallStartsClean() throws {

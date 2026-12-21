@@ -992,8 +992,11 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
         // The press is bound to the conversation the relay confirmed and the signed-in session it is made in, so
         // the owner's History can later settle it for exactly that conversation. Without either it can only wait.
         let scope = VoiceHeldPress.Scope(epoch: sessionHandoffEpoch, sessionID: voiceSessionID)
+        // Send again from a composer exactly as the last press left it retries that press under its own id. Any other
+        // composer, including one edited away and back to the same words, is a new message under a new id.
+        let origin = VoiceTypedInput.DraftOrigin(composer: typedDraft, claim: typedPressClaim)
         guard offersTyping, let client = sessionClient,
-              let submission = typedInput.submit(draft: typedDraft.text, scope: scope) else { return }
+              let submission = typedInput.submit(draft: typedDraft.text, scope: scope, origin: origin) else { return }
         let generation = sessionGeneration
         let id = submission.clientMessageID
         typedPressClaim = VoicePressClaim(clientMessageID: id, composer: typedDraft)
@@ -1030,10 +1033,11 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
         typedInput.dismissNotice()
     }
 
-    private func typedMessageAccepted(_ text: String) {
-        if typedDraft.text.trimmingCharacters(in: .whitespacesAndNewlines) == text {
-            _ = typedDraft.consume()
-        }
+    /// The relay saved the message sent under `id`. The draft clears only while it is exactly as that press left it,
+    /// by the press's own id and composer and never by its words: a later edit, or the same words typed again for
+    /// another message, stays.
+    private func typedMessageAccepted(id: String) {
+        clearTypedDraftIfLeftBy(id)
         // Earlier speech falls silent only when interruption is on, and only the replies that existed when Send
         // was pressed. The receipt can come after the new reply started or finished, so playback removes exactly
         // those responses and never the answer to what the owner typed.
@@ -1042,6 +1046,12 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
             self.activeResponseID = nil
         }
         audio.retirePlayback(responseIDs: typedInput.silencedResponses)
+    }
+
+    private func clearTypedDraftIfLeftBy(_ id: String) {
+        guard let claim = typedPressClaim, claim.holds(clientMessageID: id, composer: typedDraft) else { return }
+        _ = typedDraft.consume()
+        typedPressClaim = nil
     }
 
     private func typedConnectionLost() {
@@ -1077,10 +1087,7 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
     /// press left it (never by its words), so a later edit, or the same words typed again, stays. This proves storage
     /// only: no reply is silenced and no answer is implied.
     private func typedPressStored(_ stored: VoiceTypedInput.StoredPress) {
-        guard let claim = typedPressClaim,
-              claim.holds(clientMessageID: stored.clientMessageID, composer: typedDraft) else { return }
-        _ = typedDraft.consume()
-        typedPressClaim = nil
+        clearTypedDraftIfLeftBy(stored.clientMessageID)
     }
 
     /// True while typing was offered on this call but the connection is gone, so Send is off and the screen says why.
@@ -1095,10 +1102,20 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
         typedReceiptTask = nil
         typedHistoryTask?.cancel()
         typedHistoryTask = nil
-        typedPressClaim = nil
         typedSendSerial += 1
+        // A press whose outcome is unknown goes to Chat as its own request, never as the draft that syncs as unsent
+        // text. The draft is that press's own copy only while the claim says it is exactly as that Send left it; any
+        // later edit is the owner's newer words and goes on as an ordinary draft.
+        let uncertain = typedInput.uncertainPresses
+        let draftIsAPress = typedPressClaim.map { claim in
+            uncertain.contains { claim.holds(clientMessageID: $0.clientMessageID, composer: typedDraft) }
+        } ?? false
+        typedPressClaim = nil
         if let epoch = sessionHandoffEpoch,
-           let handoff = VoiceTypedHandoff(draft: typedDraft.text, notice: typedInput.uncertaintyNotice) {
+           let handoff = VoiceTypedHandoff(
+               draft: draftIsAPress ? "" : typedDraft.text, pressTexts: uncertain.map(\.text),
+               notice: typedInput.uncertaintyNotice
+           ) {
             typedHandoffInbox.deposit(handoff, epoch: epoch)
         }
         typedInput.reset()
@@ -1124,10 +1141,9 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
     }
 
     private func receive(_ message: VoiceServerMessage) {
-        switch typedInput.receive(message) {
-        case .accepted(let text): typedMessageAccepted(text)
-        case .rejected, .ignored: break
-        }
+        // The accepted receipt names the press it settles by its id; the saved words say nothing about which one it was.
+        let outcome = typedInput.receive(message)
+        if case .accepted = outcome, case .inputTextReceipt(let id, _) = message { typedMessageAccepted(id: id) }
         // The timeout ends only when the message it waits for was answered. A late receipt for an earlier
         // message leaves the pending one, and its timeout, alone.
         if !typedInput.isSending { typedReceiptTask?.cancel() }

@@ -110,4 +110,10 @@ public struct VoicePressClaim: Equatable, Sendable {
     public func holds(clientMessageID: String, composer: ComposerDraft) -> Bool {
         clientMessageID == self.clientMessageID && composer.revision == revision && composer.editCount == editCount
     }
+
+    /// The press this composer is still exactly as it left, or nil once the composer was edited (even back to the same
+    /// words) or consumed. Send again from such a composer is that press's retry; from any other it is a new message.
+    public func untouchedPressID(in composer: ComposerDraft) -> String? {
+        holds(clientMessageID: clientMessageID, composer: composer) ? clientMessageID : nil
+    }
 }

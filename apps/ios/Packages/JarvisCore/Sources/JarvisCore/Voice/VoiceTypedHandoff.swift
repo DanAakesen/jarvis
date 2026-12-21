@@ -2,24 +2,36 @@ import Foundation
 
 /// What a typed message that was not confirmed takes with it when the call ends or fails: the words and the
 /// reason to check the conversation (#2498). Chat adopts it once and never overwrites a draft it already holds.
+///
+/// A press whose outcome is unknown is carried apart from the draft. Its words may already be in the conversation, so
+/// Chat keeps each one as a request of its own and never adds it to the draft that syncs to the owner's other devices
+/// as ordinary unsent text. `text` is only what the owner typed that no unknown press owns.
 public struct VoiceTypedHandoff: Equatable, Sendable {
     public let text: String
+    /// The words of each press whose outcome is unknown, oldest first, one message each. Words never join or dedupe
+    /// them, because two deliberate sends of the same words are two messages.
+    public let pressTexts: [String]
     public let notice: VoiceTypedInput.Notice?
 
     /// Nil when there is nothing to hand over: no words and no uncertainty.
-    public init?(draft: String, notice: VoiceTypedInput.Notice?) {
+    public init?(draft: String, pressTexts: [String] = [], notice: VoiceTypedInput.Notice?) {
         let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        let presses = pressTexts
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
         let carried: VoiceTypedInput.Notice? = switch notice {
         case .unconfirmed, .mayBeSent: notice
         default: nil
         }
-        guard !text.isEmpty || carried != nil else { return nil }
+        guard !text.isEmpty || !presses.isEmpty || carried != nil else { return nil }
         self.text = text
+        self.pressTexts = presses
         self.notice = carried
     }
 
-    private init(text: String, notice: VoiceTypedInput.Notice?) {
+    private init(text: String, pressTexts: [String], notice: VoiceTypedInput.Notice?) {
         self.text = text
+        self.pressTexts = pressTexts
         self.notice = notice
     }
 
@@ -51,7 +63,9 @@ public struct VoiceTypedHandoff: Equatable, Sendable {
         } else {
             self.notice ?? later.notice
         }
-        return VoiceTypedHandoff(text: Self.merge(later.text, into: text), notice: notice)
+        return VoiceTypedHandoff(
+            text: Self.merge(later.text, into: text), pressTexts: pressTexts + later.pressTexts, notice: notice
+        )
     }
 }
 

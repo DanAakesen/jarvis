@@ -1412,13 +1412,14 @@ final class JarvisChatModel: ObservableObject {
 
     /// Keeps handed-over words as a request of their own. Nothing is sent, and the composer, its attachments, the
     /// shared draft and any other kept request are not touched. A frame is carried only for its source: Retry takes a
-    /// new frame from that share, never the stored picture.
-    func keepHandoffApart(_ text: String, visualFrame: PendingVisualFrame? = nil) {
-        guard isSessionValid, ChatSteeringContinuationPolicy.keptRequestIsSendable(text: text) else { return }
-        keepRequest(PendingDispatchedSubmission(
+    /// new frame from that share, never the stored picture. False when nothing was kept, so a caller can fall back.
+    @discardableResult
+    func keepHandoffApart(_ text: String, visualFrame: PendingVisualFrame? = nil) -> Bool {
+        guard isSessionValid, ChatSteeringContinuationPolicy.keptRequestIsSendable(text: text) else { return false }
+        return keepRequest(PendingDispatchedSubmission(
             sessionID: sessionID, text: text, attachments: [], visualFrame: visualFrame,
             draftRevision: nil, priorServerMessageIDs: []
-        ))
+        )) != nil
     }
 
     @discardableResult
@@ -2280,15 +2281,21 @@ final class JarvisChatModel: ObservableObject {
         return voice?.takeTypedHandoff(epoch: sessionEpoch)
     }
 
-    /// Takes what a Voice call left behind: the typed words join the saved draft after whatever is already there
-    /// (waiting for the shared draft's restore, so a saved or remote draft is never replaced), and the notice says to
-    /// check the conversation. Nothing the owner already wrote is replaced.
+    /// Takes what a Voice call left behind. Each typed message whose outcome is unknown is kept apart as a request of
+    /// its own (never sent, never added to the composer or the shared draft that Windows shows as unsent text, and the
+    /// owner's own Retry or Dismiss decides it once the conversation has been checked). The words the owner typed after
+    /// those join the saved draft after whatever is already there (waiting for the shared draft's restore, so a saved
+    /// or remote draft is never replaced), and the notice says to check the conversation.
     func adoptVoiceTypedHandoff(_ handoff: VoiceTypedHandoff, notice: String?) {
-        if !handoff.text.isEmpty {
+        var ordinary = handoff.text
+        for words in handoff.pressTexts where !keepHandoffApart(words) {
+            ordinary = VoiceTypedHandoff.merge(words, into: ordinary)
+        }
+        if !ordinary.isEmpty {
             if let sharedDraft {
-                sharedDraft.adopt(handoff.text)
-            } else {
-                composerDraft.value = handoff.merged(into: composerDraft.value)
+                sharedDraft.adopt(ordinary)
+            } else if let words = VoiceTypedHandoff(draft: ordinary, notice: nil) {
+                composerDraft.value = words.merged(into: composerDraft.value)
             }
         }
         if let notice { turnNotice = notice }

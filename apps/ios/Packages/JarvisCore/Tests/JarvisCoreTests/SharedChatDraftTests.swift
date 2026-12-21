@@ -416,34 +416,104 @@ final class SharedChatDraftTests: XCTestCase {
         XCTAssertEqual(open.conflict?.text, draftAfter)
     }
 
-    func testAPassageThatOnlyAppearsInsideLongerWordsIsNeverCountedAsAlreadyJoined() throws {
-        // "ok" sits inside "book" and "Look": the owner's edit does not hold that passage, so it must not vanish.
-        let base = "Please book the room"
-        let edited = base + " today. Look at it."
-        var state = try storedDraft(base, revision: 3)
-        state.edit(edited)
-        state.observe(marked(base + "\n\nok", revision: 4, baseRevision: 3, passage: "ok"))
-        XCTAssertEqual(state.text, edited, "The owner's edit is untouched")
-        XCTAssertEqual(state.conflict?.text, base + "\n\nok", "The passage waits for a choice, it is not dropped")
-        XCTAssertEqual(state.base, .init(text: base, revision: 3), "The server revision is not taken over the passage")
-        XCTAssertEqual(state.mergePreview?.text, edited + "\n\nok", "Joining adds the passage once, after the owner's text")
-        XCTAssertEqual(state.mergePreview?.revision, 4)
+    /// The same answers as the Windows app gives a stopped passage (`draft-handoff.test.mjs`), so both apps agree on
+    /// what is a separate passage and what is words the owner already pasted.
+    func testASeparatePassageInsideAnotherWordJoinsOnceWhileAPastedParagraphAlwaysAsks() throws {
+        // "art" sits inside "start", "part" and a sentence: a different word, so this stop is a separate passage.
+        func observed(_ local: String, base: String = "st", passage added: String = "art") throws -> SharedChatDraftState {
+            var state = try storedDraft(base, revision: 4)
+            state.edit(local)
+            state.observe(marked(base + "\n\n" + added, revision: 5, baseRevision: 4, passage: added))
+            return state
+        }
+        for local in ["start", "st an art show", "st, then part two"] {
+            var state = try observed(local)
+            XCTAssertEqual(state.text, local + "\n\nart", local)
+            XCTAssertNil(state.conflict)
+            XCTAssertEqual(state.base, .init(text: "st\n\nart", revision: 5))
+            // The same read again, also after a relaunch, adds nothing more.
+            let joined = state
+            state.observe(marked("st\n\nart", revision: 5, baseRevision: 4, passage: "art"))
+            var relaunched = try JSONDecoder().decode(SharedChatDraftState.self, from: JSONEncoder().encode(joined))
+            relaunched.observe(marked("st\n\nart", revision: 5, baseRevision: 4, passage: "art"))
+            XCTAssertEqual(state, joined, local)
+            XCTAssertEqual(relaunched, joined, local)
+        }
+        // A word on a line of its own is the words already in the box, however the line ends: both versions stay.
+        for own in ["st\nart", "st\nart  ", "st\r\nart\r\n", "st\n\nart\n\nmore"] {
+            let state = try observed(own)
+            XCTAssertEqual(state.text, own, "\(own.debugDescription)")
+            XCTAssertEqual(state.conflict?.text, "st\n\nart")
+            XCTAssertEqual(state.base.revision, 4, "The server revision is not taken over the owner's words")
+        }
+        // Several words count only between characters that are not part of a word.
+        for (local, joins) in [("st mythe bank", true), ("st the banker", true), ("st go to the bank.", false)] {
+            let state = try observed(local, passage: "the bank")
+            XCTAssertEqual(state.text, joins ? local + "\n\nthe bank" : local, local)
+            XCTAssertEqual(state.conflict == nil, joins, local)
+        }
 
-        // The same words as a paragraph of their own are the passage: it counts once and nothing asks.
-        var block = try storedDraft(base, revision: 3)
-        block.edit(base + "\n\nok\n\nThanks.")
-        block.observe(marked(base + "\n\nok", revision: 4, baseRevision: 3, passage: "ok"))
-        XCTAssertEqual(block.text, base + "\n\nok\n\nThanks.")
-        XCTAssertNil(block.conflict)
+        // A whole pasted paragraph, wherever it sits, does not say this stop was joined: both versions stay, it is
+        // never taken as proof, and the preview keeps it once.
+        let paragraph = "Headcount: hiring is paused until the Q4 review. Naïve café — 日本語 “quoted”."
+        let head = "Mail to Eva:"
+        for pasted in ["\(head)\n\(paragraph)", "\(head)\n\n\(paragraph)\n\nThanks, Dan",
+                       "\(head) \(paragraph) Thanks, Dan", "\(head)\n\n\(paragraph) (edited)"] {
+            let state = try observed(pasted, base: head, passage: paragraph)
+            XCTAssertEqual(state.text, pasted, pasted)
+            XCTAssertEqual(state.conflict?.text, head + "\n\n" + paragraph, pasted)
+            XCTAssertEqual(state.base.revision, 4, pasted)
+            XCTAssertEqual(state.mergePreview?.text, pasted, "The pasted paragraph stays once: \(pasted)")
+            XCTAssertEqual(state.mergePreview?.revision, 5)
+        }
+        // A paragraph the owner changed is other text: the stop joins after it and the changed one stays.
+        let changed = "\(head)\n\n" + paragraph.replacingOccurrences(of: "Q4", with: "Q3")
+        let joinedAfter = try observed(changed, base: head, passage: paragraph)
+        XCTAssertEqual(joinedAfter.text, changed + "\n\n" + paragraph)
+        XCTAssertNil(joinedAfter.conflict)
+        XCTAssertEqual(try observed("\(head) and thanks", base: head, passage: paragraph).text, "\(head) and thanks\n\n" + paragraph)
 
-        // The owner's edit that mentions the whole passage inside a longer paragraph is also not that block.
-        var inline = try storedDraft(draftBefore, revision: 3)
-        let inlineEdit = draftBefore + " " + passage + " Thanks."
-        inline.edit(inlineEdit)
-        inline.observe(marked(draftAfter, revision: 4, baseRevision: 3))
-        XCTAssertEqual(inline.text, inlineEdit)
-        XCTAssertEqual(inline.conflict?.text, draftAfter)
-        XCTAssertEqual(inline.base.revision, 3)
+        // The exact same draft on both devices converges without asking.
+        var same = try storedDraft("st", revision: 4)
+        same.edit("st\n\nart")
+        same.observe(marked("st\n\nart", revision: 5, baseRevision: 4, passage: "art"))
+        XCTAssertNil(same.pending)
+        XCTAssertNil(same.conflict)
+        XCTAssertEqual(same.base, .init(text: "st\n\nart", revision: 5))
+    }
+
+    func testAChangedTargetOrDivergentEditKeepsBothVersionsAndAnEditThatContinuesTheDraftStillJoins() throws {
+        // The same rows as the Windows app's answers for a vouched passage: the recipient, a deleted line, an edit inside
+        // the text, a cleared box, a space before the text and text added before it are all a different message.
+        let vouched = marked(draftAfter, revision: 4, baseRevision: 3)
+        for (name, local) in [
+            ("another recipient", draftBefore.replacingOccurrences(of: "Bo Bruun", with: "Ann Lund")),
+            ("the recipient line deleted", "Could you confirm the agenda before Friday?"),
+            ("an edit inside the text", draftBefore.replacingOccurrences(of: "before Friday", with: "by Thursday")),
+            ("a cleared box", ""),
+            ("a space before the text", " " + draftBefore),
+            ("text added before the target", "Hi Eva,\n" + draftBefore),
+        ] {
+            var state = try storedDraft(draftBefore, revision: 3)
+            state.edit(local)
+            state.observe(vouched)
+            XCTAssertEqual(state.text, local, name)
+            XCTAssertEqual(state.conflict?.text, draftAfter, name)
+            XCTAssertEqual(state.base.revision, 3, name)
+        }
+        // The text counts as continued only up to a whole character: an accent or a skin tone added to the last letter
+        // edits it, while equivalent spellings of a letter match.
+        func observed(_ base: String, _ local: String) throws -> SharedChatDraftState {
+            var state = try storedDraft(base, revision: 3)
+            state.edit(local)
+            state.observe(marked(base + "\n\n" + passage, revision: 4, baseRevision: 3))
+            return state
+        }
+        XCTAssertNotNil(try observed("Hi e", "Hi e\u{301} there").conflict)
+        XCTAssertNotNil(try observed("Hi 👍", "Hi 👍🏽 ok").conflict)
+        let accented = try observed("Cafe\u{301}", "Caf\u{e9} au lait")
+        XCTAssertEqual(accented.text, "Caf\u{e9} au lait\n\n" + passage)
+        XCTAssertNil(accented.conflict)
     }
 
     func testAVouchedPassageIntoABlankDraftCountsOnceAndAMarkDecodesFromTheBackendBody() throws {
@@ -456,14 +526,16 @@ final class SharedChatDraftTests: XCTestCase {
         XCTAssertEqual(blank.base, .init(text: danish, revision: 2))
         XCTAssertNil(blank.conflict)
 
-        // A passage the edit already holds as a whole block is not added twice.
+        // A passage the edit already holds as a whole block is not added twice, and is not taken as proof either: both
+        // versions stay and the preview carries the passage once.
         var held = try storedDraft(draftBefore, revision: 3)
         let withIt = draftBefore + "\n\n" + passage + "\n\nThanks."
         held.edit(withIt)
         held.observe(marked(draftAfter, revision: 4, baseRevision: 3))
         XCTAssertEqual(held.text, withIt)
-        XCTAssertNil(held.conflict)
-        XCTAssertEqual(held.base, .init(text: draftAfter, revision: 4))
+        XCTAssertEqual(held.conflict?.text, draftAfter)
+        XCTAssertEqual(held.base.revision, 3)
+        XCTAssertEqual(held.mergePreview?.text, withIt)
 
         // The backend's own body, with and without a mark, and the digest of known words.
         let body = #"{"text":"a\n\nb","revision":7,"handoff":{"id":"stop-9","baseRevision":6,"digest":"\#(SharedChatDraftHandoff.sha256Hex([98]))"}}"#
