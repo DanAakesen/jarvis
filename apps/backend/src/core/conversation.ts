@@ -303,7 +303,7 @@ const historySchema = {
           reminderItemId: { type: 'string', format: 'uuid' },
           pushDelivery: { type: 'string', enum: ['abandoned'] },
           submissionId: { type: 'string', format: 'uuid' },
-          submissionKind: { type: 'string', enum: ['turn', 'steer'] },
+          submissionKind: { type: 'string', enum: ['turn', 'steer', 'voice'] },
           sourceTurnId: idSchema,
           interrupted: { type: 'boolean' },
           voiceMinutes: { type: ['number', 'null'], minimum: 0 },
@@ -439,7 +439,8 @@ return {
     const thrownSubmission = (error: unknown, scope: SubmissionScope | undefined) => {
       if (!scope) return undefined;
       if (error instanceof ConversationSubmissionReceivedError) return submissionAnswer(scope.id, { replay: error.receipt });
-      return error instanceof ConversationSubmissionConflictError ? submissionAnswer(scope.id, { conflict: true }) : undefined;
+      return error instanceof ConversationSubmissionConflictError
+        ? submissionAnswer(scope.id, { conflict: true, reason: error.reason }) : undefined;
     };
     const submissionInput = (scope: SubmissionScope | undefined, kind: SubmissionKind, text: string,
       attachmentIds: readonly string[], turnId?: string) => scope ? { submission: {

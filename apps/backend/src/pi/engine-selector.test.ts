@@ -8,7 +8,7 @@ import { failureCopy, recoveryCopy } from '@jarvis/contracts';
 import type { ConversationMessage, ConversationStore } from '../core/conversation-store.js';
 import { ConversationDraftAlreadySentError, ConversationSubmissionConflictError, ConversationSubmissionReceivedError } from '../core/conversation-store.js';
 import { noStoredDraft, sendDraft } from '../core/conversation-drafts.js';
-import { decideSubmission, type SubmissionReceipt } from '../core/conversation-submissions.js';
+import { decideSubmission, submissionPayloadHash, type SubmissionReceipt } from '../core/conversation-submissions.js';
 import { PiGatewayError } from './errors.js';
 import { createPiGateway, createUnconfiguredPiAgent } from './gateway.js';
 import { azureToolPrefix, createRemoteMcpBridge } from './remote-mcp.js';
@@ -43,9 +43,10 @@ function setup(options: {
       const { sessionId, role, text, model, replyToTurnId, submission } = input;
       const save = async () => {
         if (submission) {
-          const decision = decideSubmission(receipts.get(`${submission.owner}:${submission.id}`), submission.payloadHash);
+          const decision = decideSubmission(receipts.get(`${submission.owner}:${submission.id}`), submission.payloadHash,
+            submission.kind === 'voice' ? { sessionId } : undefined);
           if ('replay' in decision) throw new ConversationSubmissionReceivedError(decision.replay);
-          if ('conflict' in decision) throw new ConversationSubmissionConflictError();
+          if ('conflict' in decision) throw new ConversationSubmissionConflictError(decision.reason);
         }
         await options.beforeSave?.(text);
         const message = { id: String(messages.length + 1), sessionId, role, text, model, at: new Date(),
@@ -842,6 +843,27 @@ describe('PI is the default engine on the chat turn', () => {
         const asTurn = await post(app, { text: 'Add soy milk', submissionId: id });
         expect([asTurn.statusCode, asTurn.json()]).toEqual([409, conflict]);
         expect(sent(messages)).toEqual(['First request', 'Add oat milk']);
+      });
+
+      it('never replays a typed Voice press to Chat: the same ID is a conflict on both routes, with nothing stored', async () => {
+        const running = gate();
+        const { app, turn, messages, receipts } = setup({ piAgent: running.agent, submissions: true });
+        const first = turn({ text: 'First request' });
+        await running.entered;
+        // What the Realtime relay or the Live broker saved for the same ID and words, in this conversation.
+        receipts.set(`${config.auth.ownerObjectId}:${id.toLowerCase()}`, {
+          kind: 'voice', payloadHash: submissionPayloadHash('Add oat milk'), sessionId: '7', messageId: '9', turnId: '9',
+        });
+        const conflict = {
+          error: 'This submission ID was already used for different words. Nothing new was sent.', code: 'submission_conflict', submissionId: id,
+        };
+        const asSteer = await steer(app, { text: 'Add oat milk', submissionId: id });
+        expect([asSteer.statusCode, asSteer.json()]).toEqual([409, conflict]);
+        running.finish();
+        await first;
+        const asTurn = await post(app, { text: 'Add oat milk', submissionId: id });
+        expect([asTurn.statusCode, asTurn.json()]).toEqual([409, conflict]);
+        expect(sent(messages)).toEqual(['First request']);
       });
 
       it('burns no ID on a stale target or a stopping turn, so the same press can be retried explicitly', async () => {
