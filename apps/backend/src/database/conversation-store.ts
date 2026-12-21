@@ -8,7 +8,7 @@ import { databaseReadRequest } from './wake-retry.js';
 import { defaultProactiveSettings } from '../proactive/store.js';
 import { effectiveDailyOutreachLimit } from '../proactive/preferences.js';
 import { consumeDraft, readDraft, writeDraft } from './conversation-drafts.js';
-import { claimSubmission, lockMessageReceipt, lockTypedAnswer, readSubmission, recordSubmission } from './conversation-submissions.js';
+import { claimSubmission, lockMessageReceipt, lockOwnerReceipts, lockTypedAnswer, readSubmission, recordSubmission } from './conversation-submissions.js';
 import { decideTypedAnswer, decideUndispatched, typedAnswerSourceItemId, type SubmissionKind } from '../core/conversation-submissions.js';
 import type {
   ConversationChannel,
@@ -252,6 +252,7 @@ async function addTypedAnswer(
   const transaction = new sql.Transaction(pool);
   await transaction.begin(sql.ISOLATION_LEVEL.SERIALIZABLE);
   try {
+    await lockOwnerReceipts(transaction, input.owner);
     const refusal = decideTypedAnswer(await lockMessageReceipt(transaction, input.owner, input.requestMessageId), input.sessionId);
     if (refusal) {
       await transaction.commit();
@@ -288,10 +289,11 @@ async function addTypedAnswer(
 
 /**
  * Evidence that a freshly stored typed Voice press was never handed to the model, written only by its first writer. It takes the
- * locks of `addTypedAnswer` in the same order (the owner's receipt for the press message, then the answer key), so it adds no cycle
- * to the receipt writers, and runs no external work. The owner's receipt is the only authority for owner, conversation and kind. A
- * press that already has its own stored answer was dispatched, so nothing is written and the contradiction stays visible. A correction
- * has no answer of its own, so it is marked on its own receipt whatever happened to the press it joined. The column is set once.
+ * locks of `addTypedAnswer` in the same order (the owner's receipt lock first, then the owner's receipt for the press message, then
+ * the answer key), so it adds no cycle to the receipt writers, and runs no external work. The owner's receipt is the only authority
+ * for owner, conversation and kind. A press that already has its own stored answer was dispatched, so nothing is written and the
+ * contradiction stays visible. A correction has no answer of its own, so it is marked on its own receipt whatever happened to the
+ * press it joined. The column is set once.
  */
 async function markPressUndispatched(
   pool: sql.ConnectionPool,
@@ -304,6 +306,7 @@ async function markPressUndispatched(
   const transaction = new sql.Transaction(pool);
   await transaction.begin(sql.ISOLATION_LEVEL.SERIALIZABLE);
   try {
+    await lockOwnerReceipts(transaction, input.owner);
     const receipt = await lockMessageReceipt(transaction, input.owner, input.requestMessageId);
     const answered = receipt !== undefined && receipt.turnId === receipt.messageId && receipt.sessionId === input.sessionId
       ? await lockTypedAnswer(transaction, input.sessionId, input.requestMessageId) !== undefined

@@ -25,8 +25,26 @@ export async function readSubmission(pool: sql.ConnectionPool, owner: string, id
 }
 
 /**
+ * Serializes one owner's receipt writers: every claim of a client ID and every typed Voice answer takes it first. Each of them reads
+ * the owner's receipts under range locks, and on a small table SQL Server reads them in key order, so two requests that hold or
+ * want different keys can wait on each other, for instance a joined correction against an answer to the press it names, or a
+ * Chat Send against either. One lock, taken before any key, gives every request the same order. It is released with the
+ * transaction, which holds only the message write, the draft and the receipt.
+ */
+export async function lockOwnerReceipts(transaction: sql.Transaction, owner: string): Promise<void> {
+  await transaction.request().input('owner', sql.UniqueIdentifier, owner)
+    .query<{ lock_result: number }>(`DECLARE @lockResult int;
+      DECLARE @resource nvarchar(255) = CONCAT(N'jarvis.conversation-receipts:', LOWER(CONVERT(nvarchar(36), @owner)));
+      EXEC @lockResult = sys.sp_getapplock
+        @Resource=@resource, @LockMode='Exclusive',
+        @LockOwner='Transaction', @LockTimeout=5000;
+      IF @lockResult < 0 THROW 51002, 'Conversation receipts unavailable', 1;
+      SELECT @lockResult AS lock_result;`);
+}
+
+/**
  * The owner's receipt for one stored message, under the key's range lock. It is the only owner evidence a message has: a session
- * carries no owner of its own.
+ * carries no owner of its own. Callers take `lockOwnerReceipts` first.
  */
 export async function lockMessageReceipt(
   transaction: sql.Transaction,
@@ -63,6 +81,8 @@ export async function lockTypedAnswer(
  * does not back.
  */
 export async function claimSubmission(transaction: sql.Transaction, submission: Submission, sessionId: string): Promise<void> {
+  const turnId = submission.kind === 'voice' ? submission.turnId : undefined;
+  await lockOwnerReceipts(transaction, submission.owner);
   const result = await transaction.request()
     .input('owner', sql.UniqueIdentifier, submission.owner).input('id', sql.UniqueIdentifier, submission.id)
     .query<SubmissionReceipt>(`SELECT ${receiptColumns} FROM dbo.conversation_submissions WITH (UPDLOCK, HOLDLOCK)
@@ -71,9 +91,9 @@ export async function claimSubmission(transaction: sql.Transaction, submission: 
     ? { sessionId, ...(submission.turnId === undefined ? {} : { joins: submission.turnId }) } : undefined);
   if ('replay' in decision) throw new ConversationSubmissionReceivedError(decision.replay);
   if ('conflict' in decision) throw new ConversationSubmissionConflictError(decision.reason);
-  if (submission.kind !== 'voice' || submission.turnId === undefined) return;
-  const root = await lockMessageReceipt(transaction, submission.owner, submission.turnId);
-  const answered = root !== undefined && await lockTypedAnswer(transaction, sessionId, submission.turnId) !== undefined;
+  if (turnId === undefined) return;
+  const root = await lockMessageReceipt(transaction, submission.owner, turnId);
+  const answered = root !== undefined && await lockTypedAnswer(transaction, sessionId, turnId) !== undefined;
   const refusal = decideVoiceJoin(root, sessionId, answered);
   if (refusal) throw new ConversationSubmissionJoinError(refusal);
 }
