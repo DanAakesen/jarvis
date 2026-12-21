@@ -468,9 +468,13 @@ export const channelDifferences: Rules = {
   },
 };
 
-const liveNoReplyStored = (why: string): IntentionalRule => ({
-  why: `KNOWN GAP (Live): ${why}`, allowed: true, holds: ((_voice: unknown[], live: unknown[]) => live.length === 0) as never,
-});
+/**
+ * What Live stores is PI's confirmed answer, once per answered turn (`live-entry-trial.ts`), never the speech GPT-Live makes of it. A turn that
+ * did not answer (a failure, one stopped or replaced, or a verified read PI never wrote up, which the executor settles as `failed`) stores no
+ * Jarvis message on Live, while Voice stores whatever the provider spoke. So the Live side is always the Voice side with some answers absent.
+ */
+const liveStoresAnswersOnly = (voice: readonly string[], live: readonly string[]): boolean =>
+  live.length <= voice.length && live.every(text => voice.includes(text));
 
 /**
  * Voice (left) against Live (right), as of the Live trial entry in this tree. Every rule that is not `allowed` must hold as a difference, and every
@@ -481,24 +485,38 @@ const liveNoReplyStored = (why: string): IntentionalRule => ({
  * scenarios in `chat-voice-parity.test.ts`), so they are not rules here.
  */
 export const liveDifferences: Rules = {
-  'assistant messages stored: text (spoken progress note removed)': liveNoReplyStored('Live stores Dan\'s words only; the answer GPT-Live speaks is never stored as a Jarvis message, so history, search and the next turn do not hold it'),
-  'assistant messages stored: start with the spoken progress note': liveNoReplyStored('no spoken Jarvis message is stored on Live'),
-  'assistant stored model': liveNoReplyStored('no spoken Jarvis message is stored on Live'),
-  'stored reply push queued': liveNoReplyStored('no spoken Jarvis message is stored on Live'),
+  'assistant messages stored: text (spoken progress note removed)': {
+    why: 'KNOWN GAP (Live): Live stores PI\'s confirmed answer, so a turn that did not answer (a failure, or a verified read PI never wrote up) has no stored reply on Live, while Voice stores what the provider spoke for it',
+    allowed: true, holds: ((voice: string[], live: string[]) => liveStoresAnswersOnly(voice, live)) as never,
+  },
+  'assistant messages stored: start with the spoken progress note': {
+    why: 'INTENTIONAL: a Live message is PI\'s own answer, so it never begins with a progress note GPT-Live spoke; Voice\'s stored transcript can',
+    allowed: true, holds: ((voice: boolean[], live: boolean[]) => live.length <= voice.length && live.every(value => !value)) as never,
+  },
+  'assistant stored model': {
+    why: 'INTENTIONAL: Live stores PI\'s answer (model pi, as Chat does) and is never given a provider model; Voice stores GPT-Realtime 2.1\'s transcript',
+    allowed: true, holds: ((voice: string[], live: string[]) => live.length <= voice.length && live.every(value => value === 'pi') && voice.every(value => value === 'gpt-realtime-2.1')) as never,
+  },
+  'stored reply push queued': {
+    why: 'neither queues a reply push: Dan is on the call, so the answer is delivered live (an answer Live did not store has no push either)',
+    allowed: true, holds: ((voice: boolean[], live: boolean[]) => live.length <= voice.length && live.every(value => !value) && voice.every(value => !value)) as never,
+  },
   'stored order and refs': {
-    why: 'KNOWN GAP (Live): only Dan\'s messages are stored on Live',
-    allowed: true, holds: ((_voice: string[], live: string[]) => live.every(ref => ref.startsWith('dan#'))) as never,
+    why: 'KNOWN GAP (Live): an answer Live did not store is absent, so later refs shift; every Live answer still follows the Dan message it answers',
+    allowed: true, holds: ((voice: string[], live: string[]) =>
+      live.length <= voice.length && live.filter(ref => ref.startsWith('dan#')).join() === voice.filter(ref => ref.startsWith('dan#')).join() &&
+      live.every((ref, index) => !ref.startsWith('jarvis#') || live[index - 1]?.startsWith('dan#'))) as never,
   },
   'stored session channel': {
-    why: 'KNOWN GAP (Live): only Dan\'s messages are stored on Live',
+    why: 'a Live answer is stored in the call\'s voice session, as Voice\'s is (an answer Live did not store is absent)',
     allowed: true, holds: ((voice: string[], live: string[]) => live.length <= voice.length && live.every(value => value === 'voice')) as never,
   },
   'stored interrupted flags': {
-    why: 'KNOWN GAP (Live): only Dan\'s messages are stored on Live',
+    why: 'KNOWN GAP (Live): no provider signal says what was heard, so a Live answer is never marked interrupted; Voice marks a reply Dan cut off',
     allowed: true, holds: ((voice: boolean[], live: boolean[]) => live.length <= voice.length && live.every(value => !value)) as never,
   },
   'speech stored for turns that gave no answer': {
-    why: 'KNOWN GAP (Live): the failure GPT-Live speaks for a turn that gave no answer is not stored on Live, as no spoken Jarvis message is',
+    why: 'KNOWN GAP (Live): the failure GPT-Live speaks for a turn that gave no answer is the provider\'s speech, which Live never stores',
     allowed: true, holds: ((_voice: string[], live: string[]) => live.length === 0) as never,
   },
   'PI input carries the persona block': {

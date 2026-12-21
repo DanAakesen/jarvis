@@ -7,7 +7,7 @@ import { createLiveTrialSessionConfig, type LiveTrialFunctionTool } from './live
 import { lookupEnd, type LiveBounds, type LiveClock } from './live-webrtc.js';
 import { createPiVoiceTurns, type PiVoiceAgent } from './pi-voice.js';
 import { buildRealtimeInstructions, buildRealtimeTools, foundryRealtimeEndpoint } from './realtime-protocol.js';
-import { VOICE_TOOL_ASK_JARVIS, type VoiceToolExecutor, type VoiceToolIdentity } from './tool-contract.js';
+import { VOICE_TOOL_ASK_JARVIS, type VoiceToolExecutor, type VoiceToolIdentity, type VoiceToolRequest } from './tool-contract.js';
 import { createVoiceToolExecutor } from './tool-execution.js';
 import { createProactiveContextRead, createVoiceHistory } from './voice-context.js';
 import { createWindowsVoiceControlTiming } from './windows-control-timing.js';
@@ -50,13 +50,21 @@ import { createWindowsVoiceControlTiming } from './windows-control-timing.js';
  * the provider's own input transcript read from the call's sideband (`live-spoken-words.ts`, rule G1) and nothing else; the model's
  * paraphrase of the request is never used. The words are stored once as Dan's message (the shared `addMessage`, as Realtime does),
  * pinned to the stop in view, and reach the same executor with that message id. With no transcript on the session the model is
- * told speech recognition is unavailable; with no words attributable to the delegation, to repeat. Typed Send is unchanged.
+ * told speech recognition is unavailable; with no words attributable to the delegation, to repeat. PI's confirmed answer to that
+ * request is stored once, after it, as a Jarvis message with `model: 'pi'` and `replyToTurnId` set to Dan's message (what Chat stores
+ * for PI's reply), only while the job is still current: a lookup Dan stopped, a turn that was superseded, a failure and a call that
+ * ended leave Dan's words alone. It is PI's result, never the model's speech: Live has no signal for what was spoken or heard, so the
+ * message is never marked interrupted or heard, and the model's own transcript is never stored. Typed Send is unchanged (its answer
+ * is stored by the host).
  * Joins stay off and Realtime stays separate. The Foundry credential scope is the one Microsoft Learn names for GPT-Live
  * (`https://cognitiveservices.azure.com/.default`), not Realtime's; it, the endpoint shape (T1, T2), the account host derived from
  * the project endpoint and the transcript rule are unverified against a live service.
  */
 
 export const LIVE_TRIAL_MODULE_ID = LIVE_ENTRY_MODULE_ID;
+
+/** What Chat stores on PI's reply: the answer is PI's own result, not a provider's transcript of speech. */
+const LIVE_ANSWER_MODEL = 'pi';
 
 export interface LiveTrialSettings {
   /** `session.model`: the Live deployment name. */
@@ -146,6 +154,7 @@ function bindLiveWork(app: LiveTrialApp, context: LiveEntryBindContext): LiveEnt
   });
   // Dan's verified words (spoken or typed) enter the history as his turn starts, and PI's own successful answer as the reply to it.
   // Whether the model then SPOKE that answer is not known on Live, so a Jarvis line is what Jarvis answered, never what was heard.
+  // A SPOKEN answer is also stored once in the conversation, below, as PI's own result and never as the model's speech.
   const executor: VoiceToolExecutor = {
     execute: async run => {
       const { request: asked } = run;
@@ -154,17 +163,56 @@ function bindLiveWork(app: LiveTrialApp, context: LiveEntryBindContext): LiveEnt
       const settlement = await askExecutor.execute(run);
       if (isAsk && settlement.kind === 'output' && !settlement.visualAnswer && lookupEnd(settlement) === 'answered') {
         const { answer } = settlement.output;
-        if (typeof answer === 'string') history.record('jarvis', `jarvis:${asked.turnId}`, answer, asked.turnId);
+        if (typeof answer === 'string') {
+          history.record('jarvis', `jarvis:${asked.turnId}`, answer, asked.turnId);
+          // A typed press stores its own answer (the host's `saveTypedAnswer`). A spoken answer is stored only while the job is still
+          // Dan's: one he stopped, one a newer turn replaced and one whose grant ended (the signal covers all three) has no answer to keep.
+          if (!asked.typed && answer.trim() && run.isCurrent() && !run.signal.aborted) storeAnswer(asked, answer);
+        }
       }
       return settlement;
     },
   };
   const transcript = createLiveSpokenWords();
+  // PI's confirmed answer to a spoken request, stored once per delegation and never on the audio path: the model gets the result as
+  // soon as the executor settles. A delegation is tried once, so an uncertain failure can never add a second message. The writes run
+  // one after another, and Dan's next spoken message waits for them, so History keeps his question before PI's answer to it.
+  // `model: 'pi'` is the provenance Chat gives PI's reply; GPT-Live's own speech is never stored on Live and no signal says what was
+  // heard, so the message makes no claim of being spoken and never carries `interrupted`.
+  const answered = new Set<string>();
+  let answerWrites: Promise<void> = Promise.resolve();
+  const storeAnswer = (asked: VoiceToolRequest, text: string): void => {
+    if (answered.has(asked.turnId)) return;
+    answered.add(asked.turnId);
+    answerWrites = answerWrites.then(async () => {
+      // A write that has not started when the grant ends never starts; one already started is never cancelled.
+      if (context.signal.aborted) {
+        app.log.warn({ outcome: 'grant_ended' }, 'voice.live_entry.answer_stored');
+        return;
+      }
+      try {
+        const message = await context.store.addMessage({
+          sessionId: asked.sessionId,
+          role: 'jarvis',
+          text,
+          model: LIVE_ANSWER_MODEL,
+          replyToTurnId: asked.messageId,
+          sourceItemId: `live-answer:${createHash('sha256').update(`${context.grant.grantId}:${asked.turnId}`).digest('hex')}`,
+        });
+        if (!message) throw new Error('live_trial_answer_not_stored');
+        app.log.info({ outcome: 'stored' }, 'voice.live_entry.answer_stored');
+        app.nowEventHub.publish({ type: 'refresh' });
+      } catch (error) {
+        app.log.warn({ outcome: 'failed', failure: error instanceof Error ? error.name.replace(/[^A-Za-z0-9_]/gu, '').slice(0, 60) || 'Error' : 'unknown' }, 'voice.live_entry.answer_stored');
+      }
+    });
+  };
   // One stored message per delegation: a second call of the same utterance, or a concurrent one, shares the first write.
   const spoken = new Map<string, Promise<SpokenRequest>>();
   const storeSpoken = (delegationId: string, text: string): Promise<SpokenRequest> => {
     const view = context.acceptRequest();
     const pending = (async (): Promise<SpokenRequest> => {
+      await answerWrites;
       const message = await context.store.addMessage({
         sessionId: context.grant.jarvisSessionId,
         role: 'dan',

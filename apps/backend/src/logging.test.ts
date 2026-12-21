@@ -913,6 +913,8 @@ describe('structured log export', () => {
     ['voice.live_entry.proactive_context_unavailable', { failure: 'timeout' }],
     ['voice.live_entry.offer', { scope: 'windows', outcome: 'denied', reason: 'windows_context_unavailable' }],
     ['voice.live_entry.windows_context', { scope: 'windows', outcome: 'bound', why: 'shared_tab' }],
+    ['voice.live_entry.answer_stored', { outcome: 'stored' }],
+    ['voice.live_entry.answer_stored', { outcome: 'failed', failure: 'TypeError' }],
     ['proactive.tibo_stream', { state: 'credits_required' }],
     ['proactive.tibo_stream', { state: 'connected', gapMs: 18004 }],
     ['proactive.tibo_stream', { state: 'rate_limited', refusal: 'request', httpStatus: 429, remaining: 0, reset: 12345 }],

@@ -99,8 +99,9 @@ interface RunResult {
 }
 
 /**
- * Live is finished with a turn when PI finished it and the model has been handed the `ask_jarvis` result. Live stores no spoken answer
- * (see `liveDifferences`), so there is no transcript to wait for.
+ * Live is finished with a turn when PI finished it and the model has been handed the `ask_jarvis` result. Live stores PI's confirmed answer from the
+ * executor settlement, not from a provider transcript, so there is nothing further to wait for; the memory store takes that write within the
+ * microtasks that precede the next poll.
  */
 async function liveTurn(world: ParityWorld, live: LiveCall, turns: number): Promise<void> {
   await until(
@@ -1247,7 +1248,8 @@ describe.concurrent('Chat and Voice behave the same for the same owner request',
  * by one and fails when one starts or stops being true.
  *
  * UNSUPPORTED in this world, so not exercised: typed Send on Live (the in-memory store has no press or submission methods), Live vision and screen
- * capture (no device), the Windows origin of a spoken Live request (none is sent), and any provider-side behaviour (G1-G10 need a live service).
+ * capture (no device), the Windows origin of a spoken Live request (the world's offer names none; `live-entry.test.ts` covers it), and any
+ * provider-side behaviour (G1-G10 need a live service).
  *
  * The suite is not `describe.concurrent`, so it starts after the Chat and Voice suite has finished (two concurrent top-level suites would run together and starve each
  * other's loopback servers). Inside it, at most three Live drives run at once (`liveSlots`), and the suite's timeout also covers waiting for a slot.
@@ -1346,7 +1348,7 @@ describe('Live joins Chat and Voice for the same owner request (synthetic GPT-Li
     expectParity(liveRows!, ['voice', 'live']);
   });
 
-  it.concurrent('S23 "do that" after a proactive message: Voice is told what Jarvis said, Live is not (known gap)', async () => {
+  it.concurrent('S23 "do that" after a proactive message: Voice and Live tell PI what Jarvis said, from the same read', async () => {
     const suggestion = 'Snow could delay the airport drive. I can add a task to check the motorway before leaving.';
     const receipt = {
       evidence: [{
@@ -1370,14 +1372,17 @@ describe('Live joins Chat and Voice for the same owner request (synthetic GPT-Li
       live.say('Do that.');
       await liveTurn(liveWorld, live, 1);
       const turn = (world: ParityWorld) => world.foundry.requests.find(request => request.kind === 'turn')!.text!;
+      const block = (world: ParityWorld) => turn(world).slice(turn(world).indexOf(voiceProactiveContextHeader));
       expect(turn(voiceWorld)).toContain('{"outgoingProactiveMessage"');
       expect(turn(voiceWorld)).toContain(voiceProactiveContextHeader);
-      // KNOWN GAP (Live): the host's `refreshProactiveContext` does nothing, so PI gets the bare words "Do that." and cannot tell what that is.
-      expect(turn(liveWorld)).not.toContain('outgoingProactiveMessage');
-      expect(turn(liveWorld)).not.toContain(voiceProactiveContextHeader);
+      // Live carries the same block under the same Voice header (`voice-context.ts`, one read for both), so "Do that." is not a bare phrase to PI.
+      expect(turn(liveWorld)).toContain('{"outgoingProactiveMessage"');
+      expect(turn(liveWorld)).toContain(voiceProactiveContextHeader);
       expect(turn(liveWorld)).not.toContain(chatProactiveContextHeader);
-      expect(turn(liveWorld)).not.toContain(suggestion);
+      expect(turn(liveWorld)).toContain(suggestion);
       expect(turn(liveWorld)).toMatch(/\nDo that\.$/u);
+      expect(block(liveWorld)).toBe(block(voiceWorld));
+      // The scripted provider only asks which one Dan means, so what this proves is what PI was told, never what GPT-Live would do with it.
       expect(liveWorld.store.toolCalls).toEqual([]);
       await Promise.all([voice.end(), live.end()]);
     } finally {

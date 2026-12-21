@@ -106,6 +106,9 @@ interface FakeStore {
     readonly role: string;
     readonly text: string;
     readonly sourceItemId?: string;
+    readonly model?: string;
+    readonly replyToTurnId?: string;
+    readonly interrupted?: boolean;
     readonly submission?: { readonly owner: string; readonly id: string; readonly kind: string };
   }>;
   /** The next `createSession` waits until released. */
@@ -189,6 +192,9 @@ function createFakeStore(): FakeStore {
         sessionId: input.sessionId,
         role: input.role,
         text: input.text,
+        ...(input.model ? { model: input.model } : {}),
+        ...(input.replyToTurnId ? { replyToTurnId: input.replyToTurnId } : {}),
+        ...(input.interrupted ? { interrupted: true } : {}),
         ...(input.sourceItemId ? { sourceItemId: input.sourceItemId } : {}),
         ...(submission ? { submission: { owner: submission.owner, id: submission.id, kind: submission.kind } } : {}),
       });
@@ -743,7 +749,7 @@ describe('Live entry: opt-in, experimental and unregistered unless the host asks
   it('is imported by nothing in production code but the trial entry, which only the backend\'s index.ts imports', () => {
     const here = dirname(fileURLToPath(import.meta.url));
     const sources = (dir: string): string[] => readdirSync(dir, { withFileTypes: true }).flatMap(entry => (entry.isDirectory() ? sources(join(dir, entry.name)) : [join(dir, entry.name)]));
-    const production = sources(join(here, '..')).filter(file => file.endsWith('.ts') && !/\.test\.ts$/u.test(file));
+    const production = sources(join(here, '..')).filter(file => file.endsWith('.ts') && !/\.test(?:kit)?\.ts$/u.test(file));
     const importing = (pattern: RegExp) => production.filter(file => pattern.test(readFileSync(file, 'utf8'))).map(file => basename(file));
     expect(importing(/['"]\.{1,2}\/(?:voice\/)?live-entry(?:\.js)?['"]/u)).toEqual(['live-entry-trial.ts']);
     expect(importing(/['"]\.{1,2}\/(?:voice\/)?live-entry-trial(?:\.js)?['"]/u)).toEqual(['index.ts']);
@@ -4411,6 +4417,62 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
     expect(String((outputs()[0]!.item as { output: string }).output)).toContain('two meetings');
     expect(provider.runs).toHaveLength(1);
     expect(store.messages.filter(message => message.role === 'dan')).toHaveLength(1);
+    // PI's answer is stored once, after Dan's words, as PI's own result: never the model's speech ("Hello Dan."), never marked interrupted.
+    await until(() => store.messages.length === 2, 'PI\'s answer stored');
+    expect(store.messages[1]).toEqual({
+      id: '2',
+      sessionId: store.messages[0]!.sessionId,
+      role: 'jarvis',
+      text: 'You have two meetings today, the first at ten.',
+      model: 'pi',
+      replyToTurnId: '1',
+      sourceItemId: expect.stringMatching(/^live-answer:[0-9a-f]{64}$/u),
+    });
+    expect(device.closedWith()).toBeUndefined();
+  });
+
+  it('stores PI\'s answer to a spoken question only while Dan\'s job is current, and keeps his next question after it in History', async () => {
+    const { service, store, provider, device, sessionId } = await startTrialCall();
+    const speak = (n: number, words: string, at: number) => {
+      service.emit(sessionId, { type: 'session.input_transcript.delta', delta: words, start_ms: at, end_ms: at + 800 });
+      service.emit(sessionId, { type: 'session.delegation.created', offset_ms: at + 900, delegation: { id: `delegation-${n}`, type: 'delegation', target: 'responses', response_id: `resp_${n}` } });
+      service.emit(sessionId, { type: 'response.event', delegation_id: `delegation-${n}`, event: { type: 'response.output_item.done', item: { type: 'function_call', call_id: `call-${n}`, name: 'ask_jarvis', arguments: '{"request":"x"}' } } });
+      service.emit(sessionId, { type: 'response.event', delegation_id: `delegation-${n}`, event: { type: 'response.completed' } });
+    };
+    const roles = () => store.messages.map(message => message.role);
+
+    // The answer's write is held: Dan's next question is not stored before it, so History keeps the order he spoke and PI answered in.
+    const addMessage = store.store.addMessage.bind(store.store);
+    let releaseAnswer: () => void = () => undefined;
+    const answerHeld = new Promise<void>(resolve => { releaseAnswer = resolve; });
+    let held = false;
+    (store.store as { addMessage: typeof addMessage }).addMessage = async input => {
+      if (input.role === 'jarvis' && !held) { held = true; await answerHeld; }
+      return addMessage(input);
+    };
+    speak(1, 'What is on my calendar?', 100);
+    await until(() => provider.runs.length === 1, 'the first spoken turn');
+    provider.runs[0]!.finish('Two meetings today.');
+    await until(() => held, 'the answer write to start');
+    speak(2, 'And tomorrow?', 2_000);
+    await quiet();
+    expect(provider.runs).toHaveLength(1);
+    expect(roles()).toEqual(['dan']);
+    releaseAnswer();
+    await until(() => provider.runs.length === 2, 'the second spoken turn');
+    expect(roles()).toEqual(['dan', 'jarvis', 'dan']);
+
+    // A failure is no answer, and neither is a result that arrives after Dan stopped the lookup by name: only his words are kept.
+    provider.runs[1]!.fail('provider unavailable');
+    speak(3, 'Anything after that?', 4_000);
+    await until(() => provider.runs.length === 3, 'the third spoken turn');
+    const stop = device.control('jarvis.live.stop', { target: { kind: 'work', delegationId: 'delegation-3' } });
+    await device.waitFor(() => device.results.has(stop), 'the stop result');
+    expect(device.results.get(stop)!.result).toMatchObject({ status: 'applied' });
+    provider.runs[2]!.finish('Nothing after that.');
+    await quiet();
+    expect(roles()).toEqual(['dan', 'jarvis', 'dan', 'dan']);
+    expect(store.messages.filter(message => message.role === 'jarvis')).toEqual([expect.objectContaining({ text: 'Two meetings today.', model: 'pi', replyToTurnId: '1' })]);
     expect(device.closedWith()).toBeUndefined();
   });
 

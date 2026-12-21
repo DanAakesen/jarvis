@@ -139,7 +139,7 @@ const liveEntryEvents = new Set([
   'voice.live_entry.typed_refused', 'voice.live_entry.typed_answer', 'voice.live_entry.device_stop',
   'voice.live_entry.typed_undispatched', 'voice.live_entry.typed_undispatched_failed', 'voice.live_entry.typed_stop',
   'voice.live_entry.typed_handoff', 'voice.live_entry.typed_speech', 'voice.live_entry.proactive_context_unavailable',
-  'voice.live_entry.windows_context',
+  'voice.live_entry.windows_context', 'voice.live_entry.answer_stored',
 ]);
 
 const events = new Set([
