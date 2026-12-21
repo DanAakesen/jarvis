@@ -162,7 +162,10 @@ enum JarvisFixtureScenario {
               "personalityResponseStyles": ["concise", "balanced", "detailed"],
               "homeBriefingFixed": {
                 "format": ["Synthetic format rule one.", "Synthetic format rule two."],
-                "privacy": ["Synthetic privacy rule one."]
+                "privacy": ["Synthetic privacy rule one."],
+                "checks": ["Synthetic check one."],
+                "instruction": ["Synthetic instruction handling one."],
+                "notice": []
               },
               "researchDepths": ["quick", "standard", "deep"],
               "jarvisModels": ["fixture-model"],

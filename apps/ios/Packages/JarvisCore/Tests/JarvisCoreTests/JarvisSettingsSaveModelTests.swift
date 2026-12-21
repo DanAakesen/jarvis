@@ -323,6 +323,9 @@ final class JarvisSettingsSaveModelTests: XCTestCase {
             options: .object(["homeBriefingFixed": .object([
                 "format": .array([.string("Format one"), .string("Format two")]),
                 "privacy": .array([.string("Privacy one")]),
+                "checks": .array([.string("Check one")]),
+                "instruction": .array([.string("Instruction handling one")]),
+                "notice": .array([.string("Not sent. Remove that wording and save again.")]),
             ])]),
             credentials: []
         )
@@ -332,6 +335,9 @@ final class JarvisSettingsSaveModelTests: XCTestCase {
         XCTAssertEqual(model.string("homeBriefing.instruction"), saved)
         XCTAssertEqual(model.options("homeBriefingFixed", group: "format"), ["Format one", "Format two"])
         XCTAssertEqual(model.options("homeBriefingFixed", group: "privacy"), ["Privacy one"])
+        XCTAssertEqual(model.options("homeBriefingFixed", group: "checks"), ["Check one"])
+        XCTAssertEqual(model.options("homeBriefingFixed", group: "instruction"), ["Instruction handling one"])
+        XCTAssertEqual(model.options("homeBriefingFixed", group: "notice"), ["Not sent. Remove that wording and save again."])
         XCTAssertTrue(model.options("homeBriefingFixed", group: "missing").isEmpty)
 
         // An edit waits for the field to be left, then replaces the saved wording.

@@ -55,6 +55,7 @@ struct JarvisSettingsInstructionsPage: View {
 
     /// The Home briefing instruction, then the fixed rules that stay around it. Both lists come from the server, so
     /// what is shown is what the briefing is given. The panels wait for the server's value: an empty field would read as cleared.
+    /// When the server withholds the saved instruction, its notice sits right under the field; it never repeats the saved text.
     @ViewBuilder private var homeBriefingPanels: some View {
         if model.stored("homeBriefing.instruction") != nil {
             JarvisSettingsGroupPanel(
@@ -62,11 +63,20 @@ struct JarvisSettingsInstructionsPage: View {
                 note: "How Home speaks to you. Jarvis follows it within the fixed rules below. Cleared, only those rules apply."
             ) {
                 fields.text("Instruction", path: "homeBriefing.instruction", limit: 2000, multiline: true, divider: false)
+                let notice = model.options("homeBriefingFixed", group: "notice")
+                if !notice.isEmpty {
+                    JarvisSettingsRow(title: "Instruction not sent", note: notice.joined(separator: " ")) { EmptyView() }
+                        .accessibilityIdentifier("settings.home.notice")
+                }
             }
             fixedRules(title: "Home format rules", group: "format",
                        note: "Fixed. The shape and size of a briefing. Your instruction cannot change them.")
             fixedRules(title: "Home privacy rules", group: "privacy",
-                       note: "Fixed. What a briefing may and may not show. Your instruction cannot change them.")
+                       note: "Fixed. Your instruction works within these rules.")
+            fixedRules(title: "Home checks", group: "checks",
+                       note: "Fixed. What the server verifies before an item shows.")
+            fixedRules(title: "Home instruction", group: "instruction",
+                       note: "Fixed. What happens to the text you save.")
         }
     }
 
