@@ -208,7 +208,7 @@ final class VoicePlaybackLedgerTests: XCTestCase {
         XCTAssertFalse(ledger.isPlayingSpeech)
     }
 
-    // MARK: A text-only reply after audio that is still playing (Windows finding 04b44a9ce)
+    // MARK: A text-only reply after audio that is still playing
 
     /// A text-only reply finishes while the answer's audio is still at the speaker. Its silent receipt goes at once and
     /// never stands in for the answer, whose own receipt comes once, when its last buffer has played, in either order
