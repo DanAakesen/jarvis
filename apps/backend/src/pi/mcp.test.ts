@@ -20,7 +20,7 @@ import { createLogger } from '../logging.js';
 import { createGoogleModule } from '../google/tools.js';
 import { repositoryTools } from '../factory/repository-tools.js';
 import { createVaultModule } from '../vault/index.js';
-import { requestIdentity } from './mcp.js';
+import { observedWriteOutcome, requestIdentity } from './mcp.js';
 import { recoveryWords } from './tool-telling.js';
 import { createPiRoutes } from './routes.js';
 import { createPiTurnRegistry } from './turns.js';
@@ -2372,5 +2372,32 @@ describe('PI MCP door: replayed requests, repeated actions and the call ledger',
     expect(mixed).toMatchObject({ told: true, answered: false, readSucceeded: true });
     expect(mixed.words).not.toMatch(/ROW-SECRET/u);
     expect(grant.receipts.filter(receipt => receipt.action)).toHaveLength(1);
+  });
+});
+
+describe('what the door records for an action that only presents something', () => {
+  const presenter = { name: 'probe_present', receipt: undefined };
+  const view = { artifactId: 'a1', version: 1, confirmation: 'Showing it.' };
+  const observe = (over: { result?: unknown; outcome?: 'ok' | 'refused' | 'error'; unknown?: boolean; shown?: boolean; tool?: typeof presenter } = {}) =>
+    observedWriteOutcome(over.tool ?? presenter, 'action', over.outcome ?? 'ok', {}, 'result' in over ? over.result : view, over.unknown ?? false, over.shown);
+
+  it('settles a successful call whose presentation the route confirmed as visible, though its result has no write marker', () => {
+    expect(observe({ shown: true })).toMatchObject({ outcome: 'ok', changed: false });
+    expect(observe({ shown: true })).not.toHaveProperty('outcomeUnknown');
+  });
+
+  it.each([
+    ['a presentation the route did not confirm', {}],
+    ['a result that reports a partial status', { result: { ...view, status: 'partial' }, shown: true }],
+    ['an unverified status', { result: { ...view, status: 'unverified' }, shown: true }],
+    ['an error that says the work may have happened', { outcome: 'error' as const, unknown: true, shown: true }],
+  ])('stays unconfirmed for %s', (_name, over) => {
+    expect(observe(over)).toMatchObject({ outcomeUnknown: true });
+  });
+
+  it('keeps a tool that declares its own receipt to that declaration, shown or not', () => {
+    const declared = { name: 'probe_saved', receipt: meetingReceipt };
+    expect(observe({ tool: declared, result: { saved: true }, shown: true })).toMatchObject({ changed: true });
+    expect(observe({ tool: declared, result: {}, shown: true })).not.toHaveProperty('outcomeUnknown');
   });
 });

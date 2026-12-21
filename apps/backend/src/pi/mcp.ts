@@ -166,6 +166,7 @@ function classifyWriteOutcome(
   args: Record<string, unknown>,
   result: unknown,
   outcomeUnknown: boolean,
+  shown = false,
 ): { readonly changed: boolean; readonly outcomeUnknown: boolean } {
   if (effect === 'read') return { changed: false, outcomeUnknown: false };
   if (outcome !== 'ok') return { changed: false, outcomeUnknown };
@@ -197,7 +198,9 @@ function classifyWriteOutcome(
     typeof result.sourceMessageId === 'string';
   const positive = result.changed === true || result.updated === true || result.saved === true || result.created === true || profileSaved ||
     (typeof result.commit === 'string' && result.commit.length > 0) || category === 'done_with_proof';
-  return positive ? { changed: true, outcomeUnknown: false } : { changed: false, outcomeUnknown: true };
+  if (positive) return { changed: true, outcomeUnknown: false };
+  // A tool that only presents something has no write marker to look for: a presentation Dan can see on screen is its own proof.
+  return { changed: false, outcomeUnknown: !shown };
 }
 
 /**
@@ -218,7 +221,8 @@ export function writeReceiptIdentity(
 
 /**
  * The write receipt of one call as the MCP door records it: the tool's own classification of its result plus the target and
- * text the tool persisted (or, for a call that did not succeed, the record it aimed at).
+ * text the tool persisted (or, for a call that did not succeed, the record it aimed at). `shown` is a successful call of a tool that
+ * only presents something (`presentationOnly`) whose display the route confirmed.
  */
 export function observedWriteOutcome(
   tool: Pick<RegisteredTool, 'name' | 'receipt'>,
@@ -227,8 +231,9 @@ export function observedWriteOutcome(
   args: Record<string, unknown>,
   result: unknown,
   outcomeUnknown: boolean,
+  shown = false,
 ): PiTurnWriteOutcome {
-  const classified = classifyWriteOutcome(tool, effect, outcome, args, result, outcomeUnknown);
+  const classified = classifyWriteOutcome(tool, effect, outcome, args, result, outcomeUnknown, shown);
   const operation = extractToolOperation(args);
   const identity = writeReceiptIdentity(tool.name, args, outcome, result);
   return {
@@ -1044,7 +1049,9 @@ export function createPiMcpRoutes(options: {
           const outcomeUnknown = outcome === 'error' && typeof parsed.result === 'object' && parsed.result !== null &&
             (parsed.result as { outcomeUnknown?: unknown }).outcomeUnknown === true;
           grant.results.push({ tool: tool.name, outcome });
-          const observed = observedWriteOutcome(tool, effect, outcome, input.arguments, parsed.result, outcomeUnknown);
+          // Set by the route only for a visual the owner can see; see core/index.ts.
+          const shown = outcome === 'ok' && tool.presentationOnly === true && parsed.visual === true;
+          const observed = observedWriteOutcome(tool, effect, outcome, input.arguments, parsed.result, outcomeUnknown, shown);
           recordWriteOutcome(grant, observed);
           // Staging still uses action replay protection. Only the gateway's successful publication changes Home.
           if (outcome === 'ok' && effect === 'action' && tool.name !== 'stage_home_briefing' &&
@@ -1099,7 +1106,6 @@ export function createPiMcpRoutes(options: {
                 area: tool.moduleId,
                 ...told,
                 ...(readout?.link && told.answer !== undefined ? { link: readout.link } : {}),
-                // Set by the route only for a visual the owner can see; see core/index.ts.
                 ...(outcome === 'ok' && parsed.visual === true ? { visual: true } : {}),
                 ...(tool.presentationOnly ? { presentationOnly: true } : {}),
               });

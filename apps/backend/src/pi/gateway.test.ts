@@ -1922,11 +1922,20 @@ describe('PI gateway', () => {
     });
 
     describe('a visual Dan can see as the whole answer', () => {
+      // The door counts a presentation-only call as one action and one action run, so a receipt written by hand has to as well.
+      const settle = (grant: PiTurnGrant, receipts: PiTurnGrant['receipts']) => {
+        for (const receipt of receipts) {
+          if (!receipt.action) continue;
+          grant.actions.count += 1;
+          grant.actionRuns.push({ asked: String(grant.actionRuns.length), identity: undefined, answer: Promise.resolve(undefined), state: 'ok' });
+        }
+        grant.receipts.push(...receipts);
+      };
       const progressOnly = (registry: ReturnType<typeof setup>['registry'], receipts: PiTurnGrant['receipts']) =>
         (call: Call) => {
           const grant = registry.resolve(turnOf(call))!;
           grant.results.push({ tool: 'show_in_chat', outcome: 'ok' });
-          grant.receipts.push(...receipts);
+          settle(grant, receipts);
           const item = { type: 'mcp_call', id: 'mcp_1', name: 'call_tool', server_label: 'jarvis' };
           return sse(delta('Showing it.'), frame({ type: 'response.output_item.added', item }),
             frame({ type: 'response.output_item.done', item: { ...item, status: 'completed' } }), completed(100, 0, 5));
@@ -1942,6 +1951,16 @@ describe('PI gateway', () => {
       const tasks = { confirmation: 'Found 2 tasks.', action: false, answer: 'I found 2 tasks. Pay rent, due tomorrow.' };
       const matches = { confirmation: 'Found 5 notes.', action: false, partial: 'Found 5 notes.' };
       const quiet = { confirmation: 'Looked it up.', action: false };
+      // What the door records for a shown create_html_view or update_html_view: one action that only presents, on a screen Dan can see.
+      const page = { confirmation: 'Opened the page.', action: true, presentationOnly: true, visual: true };
+      // Saved but never shown, and a shown one whose result carried no usable outcome: both are left unresolved by the door.
+      const staged = { confirmation: 'Opened the page.', action: true, presentationOnly: true, unresolved: {} };
+      const unresolvedPage = { ...page, unresolved: {} };
+      // An unresolved presentation is never settled, so its warning stays. One that is on screen still counts as a written reply, so only the read and the warning are told.
+      const unconfirmedBeside = [
+        ['was saved but not shown', staged, `${tasks.answer} ${recoveryCopy.replyNotWritten.en} ${recoveryCopy.unsure.en}`],
+        ['is shown but unresolved', unresolvedPage, `${tasks.answer} ${recoveryCopy.unsure.en}`],
+      ] as const;
       const channels = ['chat', 'voice'] as const;
       const endsAfter = async (gateway: ReturnType<typeof setup>['gateway'], channel: 'chat' | 'voice') => {
         const visual = vi.fn();
@@ -1965,7 +1984,38 @@ describe('PI gateway', () => {
         expect(store.turns[0]).toMatchObject({ outcome: 'ok' });
       });
 
+      it.each([['alone', [page]], ['beside a read that is on the screen', [page, calendar]]])('ends the turn on a shown presentation %s', async (_name, receipts) => {
+        const { gateway, registry, store } = setup([call => progressOnly(registry, receipts)(call)]);
+        const { visual } = await stream(gateway);
+        expect(visual).toHaveBeenCalledTimes(1);
+        expect(store.turns[0]).toMatchObject({ outcome: 'ok' });
+      });
+
       describe.each(channels)('beside a read the visual does not account for, in %s', channel => {
+        it('tells a read beside a shown presentation, without calling that presentation an unconfirmed action', async () => {
+          const { gateway, registry } = setup([call => progressOnly(registry, [page, tasks])(call)]);
+          const { failure, visual } = await endsAfter(gateway, channel);
+          expect(failure).toMatchObject({ detail: 'no_final_reply', kind: 'reply_not_written', userMessage: tasks.answer, spokenMessage: tasks.answer, receipt: tasks.answer, answered: true });
+          expect(visual).not.toHaveBeenCalled();
+        });
+
+        it('keeps a shown presentation with the sentence for a read that left no words', async () => {
+          const { gateway, registry } = setup([call => progressOnly(registry, [quiet, page])(call)]);
+          const { failure, visual } = await endsAfter(gateway, channel);
+          expect(failure).toMatchObject({
+            detail: 'no_final_reply', kind: 'reply_not_written', userMessage: recoveryCopy.replyNotWritten.en, spokenMessage: recoveryCopy.replyNotWritten.en,
+            receipt: recoveryCopy.replyNotWritten.en, answered: false,
+          });
+          expect(visual).not.toHaveBeenCalled();
+        });
+
+        it.each(unconfirmedBeside)('keeps the unconfirmed warning when the presentation %s, and tells the read as well', async (_name, receipt, userMessage) => {
+          const { gateway, registry } = setup([call => progressOnly(registry, [receipt, tasks])(call)]);
+          const { failure, visual } = await endsAfter(gateway, channel);
+          expect(failure).toMatchObject({ userMessage, answered: false });
+          expect(visual).not.toHaveBeenCalled();
+        });
+
         it('tells the other read once and never the displayed one, so the visual does not silence it', async () => {
           const { gateway, registry } = setup([call => progressOnly(registry, [calendar, tasks])(call)]);
           const { failure, visual } = await endsAfter(gateway, channel);
@@ -1992,6 +2042,10 @@ describe('PI gateway', () => {
       it.each([
         ['an action beside the visual', [{ confirmation: 'Completed task: Pay rent.', action: true }, { confirmation: 'Shown in Chat.', action: false, visual: true }]],
         ['a failed call beside the visual', [{ confirmation: 'Not done.', action: false, failed: true }, { confirmation: 'Shown in Chat.', action: false, visual: true }]],
+        ['a presentation that was never shown', [staged]],
+        ['a presentation that failed', [{ ...page, failed: true }]],
+        ['a presentation left unresolved', [unresolvedPage]],
+        ['an action beside a shown presentation', [page, { confirmation: 'Completed task: Pay rent.', action: true }]],
       ])('still fails with no reply for %s, so it is told in words', async (_name, receipts) => {
         const { gateway, registry } = setup([call => progressOnly(registry, receipts)(call)]);
         await expect(stream(gateway)).rejects.toMatchObject({ detail: 'no_final_reply' });
@@ -2002,7 +2056,7 @@ describe('PI gateway', () => {
           (call: Call) => {
             const grant = registry.resolve(turnOf(call))!;
             grant.results.push({ tool: 'show_in_chat', outcome: 'ok' });
-            grant.receipts.push(...receipts);
+            settle(grant, receipts);
             const item = { type: 'mcp_call', id: 'mcp_1', name: 'call_tool', server_label: 'jarvis' };
             return sse(frame({ type: 'response.output_item.added', item }),
               frame({ type: 'response.output_item.done', item: { ...item, status: 'completed' } }),
@@ -2029,20 +2083,40 @@ describe('PI gateway', () => {
         it.each([
           ['an action ran beside it', [{ confirmation: 'Completed task: Pay rent.', action: true }, shown]],
           ['a write was left unresolved beside it', [{ confirmation: 'Not confirmed.', action: true, unresolved: {} }, shown]],
+          ['a presentation was never shown', [staged]],
+          ['a presentation failed', [{ ...page, failed: true }]],
+          ['a presentation was left unresolved', [unresolvedPage]],
+          ['an action ran beside a shown presentation', [page, { confirmation: 'Completed task: Pay rent.', action: true }]],
         ])('still fails in words when %s', async (_name, receipts) => {
           const { gateway, registry } = setup([call => broke(registry, receipts)(call)]);
           const failure = await stream(gateway).catch((caught: unknown) => caught);
           expect(failure).toBeInstanceOf(PiGatewayError);
         });
 
+        it('ends the turn without an error when only a shown presentation was recorded and no words came', async () => {
+          const { gateway, registry, store } = setup([call => broke(registry, [page])(call)]);
+          const { visual } = await stream(gateway);
+          expect(visual).toHaveBeenCalledTimes(1);
+          expect(store.turns[0]).toMatchObject({ outcome: 'failed' });
+        });
+
         describe.each(channels)('beside a read the visual does not account for, in %s', channel => {
           it.each([
             ['a read with words', [calendar, tasks], { userMessage: tasks.answer, receipt: tasks.answer, answered: true }],
             ['a read with no words', [calendar, quiet], { userMessage: recoveryCopy.replyNotWritten.en, receipt: recoveryCopy.replyNotWritten.en, answered: false }],
+            ['a read with words beside a shown presentation', [page, tasks], { userMessage: tasks.answer, receipt: tasks.answer, answered: true }],
+            ['a read with no words beside a shown presentation', [quiet, page], { userMessage: recoveryCopy.replyNotWritten.en, receipt: recoveryCopy.replyNotWritten.en, answered: false }],
           ])('tells %s instead of ending clean on the visual', async (_name, receipts, expected) => {
             const { gateway, registry } = setup([call => broke(registry, receipts)(call)]);
             const { failure, visual } = await endsAfter(gateway, channel);
             expect(failure).toMatchObject({ code: 'pi_failed', kind: 'reply_not_written', ...expected });
+            expect(visual).not.toHaveBeenCalled();
+          });
+
+          it.each(unconfirmedBeside)('keeps the unconfirmed warning when the presentation %s, and tells the read as well', async (_name, receipt, userMessage) => {
+            const { gateway, registry } = setup([call => broke(registry, [receipt, tasks])(call)]);
+            const { failure, visual } = await endsAfter(gateway, channel);
+            expect(failure).toMatchObject({ code: 'pi_failed', kind: 'cut_off', userMessage, answered: false });
             expect(visual).not.toHaveBeenCalled();
           });
 
@@ -2057,12 +2131,16 @@ describe('PI gateway', () => {
 
       describe('when the turn runs out of time after the visual, with the call item still open', () => {
         const shown = { confirmation: 'Shown in Chat.', action: false, visual: true };
-        const stalledAfter = (registry: ReturnType<typeof setup>['registry'], receipts: PiTurnGrant['receipts'], over: { wordsFirst?: string; running?: boolean } = {}) =>
+        const stalledAfter = (registry: ReturnType<typeof setup>['registry'], receipts: PiTurnGrant['receipts'], over: { wordsFirst?: string; running?: boolean; run?: 'running' | 'unknown' } = {}) =>
           (call: Call) => {
             const grant = registry.resolve(turnOf(call))!;
             grant.results.push({ tool: 'show_in_chat', outcome: 'ok' });
-            grant.receipts.push(...receipts);
+            settle(grant, receipts);
             if (over.running) grant.requests.count += 1;
+            if (over.run) {
+              grant.actions.count += 1;
+              grant.actionRuns.push({ asked: 'extra', identity: undefined, answer: Promise.resolve(undefined), state: over.run });
+            }
             const item = { type: 'mcp_call', id: 'mcp_1', name: 'call_tool', server_label: 'jarvis' };
             return new Response(new ReadableStream({
               start(stream) {
@@ -2084,13 +2162,26 @@ describe('PI gateway', () => {
         };
 
         it.each(channels)('tells a read the visual does not account for, once, and never ends clean on the visual, in %s', async channel => {
-          for (const [receipts, words] of [[[calendar, tasks], tasks.answer], [[calendar, quiet], recoveryCopy.replyNotWritten.en]] as const) {
+          for (const [receipts, words] of [
+            [[calendar, tasks], tasks.answer], [[calendar, quiet], recoveryCopy.replyNotWritten.en],
+            [[page, tasks], tasks.answer], [[quiet, page], recoveryCopy.replyNotWritten.en],
+          ] as const) {
             const { gateway, registry } = setup([call => stalledAfter(registry, [...receipts])(call)], { turnTimeoutMs: 30 });
             const { failure, notices, visual } = await timedOut(gateway, channel);
             expect(failure).toMatchObject({ code: 'pi_timeout', kind: 'reply_not_written', userMessage: words, receipt: words });
             expect(notices).toEqual([words]);
             expect(visual).not.toHaveBeenCalled();
           }
+        });
+
+        describe.each(unconfirmedBeside)('a presentation that %s', (_name, receipt, words) => {
+          it.each(channels)('keeps the unconfirmed warning and tells the read as well, in %s', async channel => {
+            const { gateway, registry } = setup([call => stalledAfter(registry, [receipt, tasks])(call)], { turnTimeoutMs: 30 });
+            const { failure, notices, visual } = await timedOut(gateway, channel);
+            expect(failure).toMatchObject({ code: 'pi_timeout', kind: 'took_too_long', userMessage: words, receipt: words });
+            expect(notices).toEqual([words]);
+            expect(visual).not.toHaveBeenCalled();
+          });
         });
 
         it('still ends clean with no notice when every read produced its own visual', async () => {
@@ -2101,8 +2192,8 @@ describe('PI gateway', () => {
           expect(visual).toHaveBeenCalledTimes(1);
         });
 
-        it('ends the turn on the visual with no deadline notice, and still records the timeout', async () => {
-          const { gateway, registry, store } = setup([call => stalledAfter(registry, [shown])(call)], { turnTimeoutMs: 30 });
+        it.each([['a visual', shown], ['a shown presentation', page]])('ends the turn on %s with no deadline notice, and still records the timeout', async (_name, receipt) => {
+          const { gateway, registry, store } = setup([call => stalledAfter(registry, [receipt])(call)], { turnTimeoutMs: 30 });
           const { failure, notices, visual } = await timedOut(gateway);
           expect(failure).toBeUndefined();
           expect(notices).toEqual([]);
@@ -2116,6 +2207,14 @@ describe('PI gateway', () => {
           ['a write was left unresolved beside it', [{ confirmation: 'Not confirmed.', action: true, unresolved: {} }, shown], {}],
           ['a call is still running beside it', [shown], { running: true }],
           ['words came before the deadline', [shown], { wordsFirst: 'Here are your tasks.' }],
+          ['a presentation was never shown', [staged], {}],
+          ['a presentation failed', [{ ...page, failed: true }], {}],
+          ['a presentation was left unresolved', [unresolvedPage], {}],
+          ['an action ran beside a shown presentation', [page, { confirmation: 'Completed task: Pay rent.', action: true }], {}],
+          ['another action is still running beside a shown presentation', [page], { run: 'running' as const }],
+          ['another action may have gone through beside a shown presentation', [page], { run: 'unknown' as const }],
+          ['a call is still running beside a shown presentation', [page], { running: true }],
+          ['words came before the deadline after a shown presentation', [page], { wordsFirst: 'Here is the page.' }],
         ])('still fails in words and tells Dan when %s', async (_name, receipts, over) => {
           const { gateway, registry } = setup([call => stalledAfter(registry, receipts, over)(call)], { turnTimeoutMs: 30 });
           const { failure, notices, visual } = await timedOut(gateway);

@@ -634,12 +634,21 @@ function actionUnverified(turn: ResponseTurn, closed = false): boolean {
 }
 
 /**
+ * A call of a tool that only presents something and whose display Dan can see: showing it is all it did, so it is a settled result
+ * and never an effect that still has to be confirmed. A call the display never reached, or that failed or is unresolved, is not.
+ */
+const settledPresentation = (receipt: PiTurnGrant['receipts'][number]): boolean =>
+  receipt.action && receipt.presentationOnly === true && receipt.visual === true && !receipt.failed && !receipt.unresolved;
+
+/**
  * What this server's own door ledger proves, whatever the stream said: no action ran, is running or is in flight, and every
- * receipt is a read. A stream item that never closed cannot have changed anything then, because the door runs every Jarvis call.
+ * receipt is a read or a settled presentation. A stream item that never closed cannot have changed anything then, because the door
+ * runs every Jarvis call. Each settled presentation is one counted action and one action run, and every other one still counts.
  */
 function ledgerShowsReadsOnly(grant: PiTurnGrant): boolean {
-  return grant.actions.count === 0 && grant.actionRuns.length === 0 && grant.pushes.count === 0 && grant.remote.unverified === 0 &&
-    grant.requests.count === grant.requests.completed && grant.receipts.every(receipt => !receipt.action);
+  const presented = grant.receipts.filter(settledPresentation).length;
+  return grant.actions.count === presented && grant.actionRuns.length === presented && grant.pushes.count === 0 && grant.remote.unverified === 0 &&
+    grant.requests.count === grant.requests.completed && grant.receipts.every(receipt => !receipt.action || settledPresentation(receipt));
 }
 
 /**
@@ -667,7 +676,7 @@ function unexpectedFailure(error: unknown, turn: ResponseTurn | undefined, langu
  */
 function visualIsTheAnswer(grant: PiTurnGrant): boolean {
   return grant.receipts.length > 0 && grant.receipts.every(receipt =>
-    !receipt.failed && receipt.visual === true && (!receipt.action || receipt.presentationOnly === true));
+    !receipt.failed && !receipt.unresolved && receipt.visual === true && (!receipt.action || receipt.presentationOnly === true));
 }
 
 /** The kinds that stand for a turn which ended without the model's own answer; a cause such as a busy service keeps its own sentence. */

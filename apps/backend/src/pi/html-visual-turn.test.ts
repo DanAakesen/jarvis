@@ -17,7 +17,8 @@ import type { PiActivationService } from './activation.js';
 
 /**
  * A real create_html_view or update_html_view call, made through the PI door and the tool route, then the gateway's end of the
- * turn: no receipt is written by hand. Foundry is the only fake, and it answers with a tool call and no words.
+ * turn: no receipt is written by hand. Foundry is the only fake. It answers with the tool calls and no words, then the turn ends
+ * the way `ending` says: the response completes, the provider stream breaks, or the turn's deadline passes with the call item open.
  */
 const config = { ...loadConfig({}), logLevel: 'silent' as const };
 const owner = config.auth.ownerObjectId;
@@ -31,13 +32,15 @@ afterEach(async () => { await Promise.all(apps.splice(0).map((app) => app.close(
 type Json = Record<string, any>;
 type Channel = 'chat' | 'voice';
 type Step = { tool: string; arguments: Record<string, unknown>; callId?: string };
+type Ending = 'complete' | 'break' | 'deadline';
+type Failure = { code?: string; detail?: string; kind?: string; receipt?: string; userMessage?: string; spokenMessage?: string; answered?: boolean };
 
 const frame = (event: Record<string, unknown>) => `event: ${String(event.type)}\ndata: ${JSON.stringify(event)}\n\n`;
 const sse = (...frames: string[]) => new Response(new ReadableStream({
   start(controller) { for (const text of frames) controller.enqueue(new TextEncoder().encode(text)); controller.close(); },
 }), { headers: { 'content-type': 'text/event-stream' } });
 
-function setup(channel: Channel, options: { applies?: boolean; device?: 'phone' | 'desktop' } = {}) {
+function setup(channel: Channel, options: { applies?: boolean; device?: 'phone' | 'desktop'; ending?: Ending } = {}) {
   let version = 1;
   const artifact = () => ({ id: artifactId, kind: 'html', title: 'Report', html: page('first'), sources: [], createdAt: '2026-11-18T09:30:00.000Z', pinned: false, version });
   const artifacts = {
@@ -137,17 +140,34 @@ function setup(channel: Channel, options: { applies?: boolean; device?: 'phone' 
   /** One Foundry response that makes the steps as tool calls and writes no words. Replays repeat the call id with the same arguments. */
   let steps: Step[] = [];
   const answers: Json[] = [];
+  let clock = new AbortController();
+  let foundryCalls = 0;
   const fetcher = (async (url: string, init: RequestInit) => {
     if (url.includes('/conversations')) return Response.json({ id: 'conv_1' });
+    foundryCalls += 1;
     const body = JSON.parse(init.body as string) as { input: Array<{ content: string }> };
     const turn = /\[Turn (jt-[A-Za-z0-9_-]{22})/u.exec(body.input[0]!.content)![1]!;
-    for (const step of steps) {
-      await door('find_tools', { turn, query: step.tool });
-      answers.push(await door('call_tool', { turn, name: step.tool, arguments: step.arguments }, step.callId));
+    if (foundryCalls === 1) {
+      for (const step of steps) {
+        await door('find_tools', { turn, query: step.tool });
+        answers.push(await door('call_tool', { turn, name: step.tool, arguments: step.arguments }, step.callId));
+      }
     }
     const item = { type: 'mcp_call', id: 'mcp_1', name: 'call_tool', server_label: 'jarvis' };
-    return sse(frame({ type: 'response.output_text.delta', delta: 'Showing it.' }), frame({ type: 'response.output_item.added', item }),
-      frame({ type: 'response.output_item.done', item: { ...item, status: 'completed' } }),
+    if (options.ending === 'deadline') {
+      // The call item never closes and the turn's clock runs out, the same as an expired deadline reaches the gateway.
+      return new Response(new ReadableStream({
+        start(stream) {
+          stream.enqueue(new TextEncoder().encode(frame({ type: 'response.output_item.added', item })));
+          clock.abort(new DOMException('The turn ran out of time.', 'TimeoutError'));
+        },
+      }), { headers: { 'content-type': 'text/event-stream' } });
+    }
+    const closed = [frame({ type: 'response.output_item.added', item }), frame({ type: 'response.output_item.done', item: { ...item, status: 'completed' } })];
+    if (options.ending === 'break') {
+      return sse(...closed, frame({ type: 'response.failed', response: { error: { code: 'server_error', message: 'private provider text' } } }));
+    }
+    return sse(frame({ type: 'response.output_text.delta', delta: 'Showing it.' }), ...closed,
       frame({ type: 'response.completed', response: { status: 'completed', usage: { input_tokens: 100, input_tokens_details: { cached_tokens: 0 }, output_tokens: 5 } } }));
   }) as typeof fetch;
   const gateway = createPiGateway({
@@ -159,15 +179,20 @@ function setup(channel: Channel, options: { applies?: boolean; device?: 'phone' 
   const turn = async (run: Step[]) => {
     steps = run;
     answers.length = 0;
+    foundryCalls = 0;
+    clock = new AbortController();
     const visual = vi.fn();
+    const notices: string[] = [];
     const chunks: unknown[] = [];
     const finished = await (async () => {
       try {
-        for await (const chunk of gateway.stream({ channel, messageId: '42', sessionId: '7', text: 'show me', onVisualAnswer: visual }, 'Bearer x', new AbortController().signal)) chunks.push(chunk);
+        for await (const chunk of gateway.stream({
+          channel, messageId: '42', sessionId: '7', text: 'show me', onVisualAnswer: visual, onTurnDeadline: text => { notices.push(text); },
+        }, 'Bearer x', clock.signal)) chunks.push(chunk);
         return undefined;
-      } catch (error) { return error as { detail?: string; kind?: string; receipt?: string; userMessage?: string }; }
+      } catch (error) { return error as Failure; }
     })();
-    return { error: finished, visual, answers: [...answers], store };
+    return { error: finished, visual, notices, answers: [...answers], store, foundryCalls };
   };
   return { turn, bookings };
 }
@@ -179,6 +204,31 @@ const booked: Step = { tool: 'test_booking_with_visual', arguments: {} };
 const tasksRead: Step = { tool: 'test_tasks_read', arguments: {} };
 const quietRead: Step = { tool: 'test_quiet_read', arguments: {} };
 const screenRead: Step = { tool: 'test_screen_read', arguments: {} };
+const failedUpdate: Step = { tool: 'update_html_view', arguments: { artifactId: '00000000-0000-4000-8000-0000000000aa', html: page('x') } };
+
+const tasksWords = 'I found 2 tasks. Pay rent, due tomorrow.';
+const unsure = recoveryCopy.unsure.en;
+const notWritten = recoveryCopy.replyNotWritten.en;
+const endings = {
+  complete: { code: 'pi_failed', detail: 'no_final_reply', cutOff: 'cut_off', clean: 'no_reply' },
+  break: { code: 'pi_failed', detail: 'server_error', cutOff: 'cut_off', clean: 'cut_off_clean' },
+  deadline: { code: 'pi_timeout', detail: 'turn_deadline', cutOff: 'took_too_long', clean: 'took_too_long_clean' },
+} as const;
+type Run = Awaited<ReturnType<ReturnType<typeof setup>['turn']>>;
+
+/**
+ * What Dan is told for one ending: Chat's text and the words Voice speaks agree, the visual is not also delivered as the answer,
+ * one Foundry response was made, and only a deadline sends its own notice. A receipt is what lets Chat keep its blocks beside the text.
+ */
+function expectTold(run: Run, ending: Ending, kind: string, text: string, options: { answered?: boolean; receipt?: boolean } = {}) {
+  expect(run.error).toMatchObject({
+    code: endings[ending].code, kind, detail: endings[ending].detail, userMessage: text, spokenMessage: text, answered: options.answered ?? false,
+    ...(options.receipt ? { receipt: text } : {}),
+  });
+  expect(run.visual).not.toHaveBeenCalled();
+  expect(run.foundryCalls).toBe(1);
+  expect(run.notices).toEqual(ending === 'deadline' ? [text] : []);
+}
 
 describe.each<Channel>(['chat', 'voice'])('a delivered HTML visual in a %s turn', (channel) => {
   it.each([['create_html_view', created], ['update_html_view', updated]])('stands alone after %s with no words from the model', async (_name, step) => {
@@ -187,18 +237,6 @@ describe.each<Channel>(['chat', 'voice'])('a delivered HTML visual in a %s turn'
     expect(run.answers[0]).toMatchObject({ outcome: 'ok', result: { artifactId } });
     expect(run.error).toBeUndefined();
     expect(run.visual).toHaveBeenCalledTimes(1);
-  });
-
-  it('does not count a visual that no window could show', async () => {
-    const { turn } = setup(channel, { applies: false });
-    const run = await turn([created]);
-    // Chat attaches the block to the reply itself; only a voice window depends on a workspace that applies it.
-    if (channel === 'voice') {
-      expect(run.answers[0]).toMatchObject({ outcome: 'error', result: { outcomeUnknown: true } });
-      expect(run.visual).not.toHaveBeenCalled();
-    } else {
-      expect(run.error).toBeUndefined();
-    }
   });
 
   it('still needs words when another action ran in the same turn', async () => {
@@ -211,7 +249,7 @@ describe.each<Channel>(['chat', 'voice'])('a delivered HTML visual in a %s turn'
 
   it('still needs words when a call beside the visual failed', async () => {
     const { turn } = setup(channel);
-    const run = await turn([created, { tool: 'update_html_view', arguments: { artifactId: '00000000-0000-4000-8000-0000000000aa', html: page('x') } }]);
+    const run = await turn([created, failedUpdate]);
     expect(run.answers[1]).toMatchObject({ outcome: 'refused' });
     expect(run.error).toMatchObject({ detail: 'no_final_reply' });
   });
@@ -266,16 +304,6 @@ describe.each<Channel>(['chat', 'voice'])('a delivered HTML visual in a %s turn'
     expect(run.error).toMatchObject({ detail: 'no_final_reply' });
   });
 
-  it.each([['create_html_view', created], ['update_html_view', updated]])('tells a separate read beside %s instead of ending on the visual, in either order', async (_name, step) => {
-    for (const run of [[step, tasksRead], [tasksRead, step]]) {
-      const { turn } = setup(channel);
-      const result = await turn(run);
-      expect(result.error?.detail).toBe('no_final_reply');
-      expect(result.error?.userMessage).toContain('I found 2 tasks. Pay rent, due tomorrow.');
-      expect(result.visual).not.toHaveBeenCalled();
-    }
-  });
-
   it('says the reply was not written when a read beside a shown read left no words', async () => {
     const { turn } = setup(channel);
     const run = await turn([screenRead, quietRead]);
@@ -289,5 +317,58 @@ describe.each<Channel>(['chat', 'voice'])('a delivered HTML visual in a %s turn'
     const run = await turn([created, screenRead]);
     expect(run.error).toBeUndefined();
     expect(run.visual).toHaveBeenCalledTimes(1);
+  });
+
+  describe.each<Ending>(['complete', 'break', 'deadline'])('a visual beside other results when the model ends with %s and no words', (ending) => {
+    it.each([['create_html_view', [created, tasksRead]], ['update_html_view', [tasksRead, updated]]])('tells a separate verified read beside %s, in either order, and does not also end on the visual', async (_name, steps) => {
+      const { turn } = setup(channel, { ending });
+      expectTold(await turn(steps), ending, 'reply_not_written', tasksWords, { answered: true, receipt: true });
+    });
+
+    it('says the reply was not written when the read beside the visual left no words', async () => {
+      const { turn } = setup(channel, { ending });
+      expectTold(await turn([quietRead, updated]), ending, 'reply_not_written', notWritten, { receipt: true });
+    });
+
+    it('keeps the unconfirmed warning for a plain action beside a shown visual and a read', async () => {
+      const { turn } = setup(channel, { ending });
+      const run = await turn([created, noted, tasksRead]);
+      expectTold(run, ending, endings[ending].cutOff, `${tasksWords} ${notWritten} ${unsure}`, { receipt: true });
+    });
+
+    it('does not count a visual that no window could show', async () => {
+      const { turn } = setup(channel, { ending, applies: false });
+      const run = await turn([created]);
+      if (channel === 'voice') expectTold(run, ending, endings[ending].cutOff, unsure);
+      else { // Chat attaches the block to the reply itself
+        expect(run.error).toBeUndefined();
+        expect(run.visual).toHaveBeenCalledTimes(1);
+      }
+    });
+  });
+
+  // Normal completion is covered above for the pure visual, an action and a refusal beside it; these are the stream break and the deadline.
+  describe.each<Ending>(['break', 'deadline'])('a visual when the turn ends with %s and no words', (ending) => {
+    it.each([['create_html_view', created], ['update_html_view', updated]])('ends on the visual alone after %s, once and without a notice', async (_name, step) => {
+      const { turn } = setup(channel, { ending });
+      const run = await turn([step]);
+      expect(run.error).toBeUndefined();
+      expect(run.visual).toHaveBeenCalledTimes(1);
+      expect(run.notices).toEqual([]);
+      expect(run.foundryCalls).toBe(1);
+      expect(run.store.turns[0]?.outcome).toBe(ending === 'break' ? 'failed' : 'timeout');
+    });
+
+    it.each([['an action with no confirmation', [created, noted]], ['an action that carries its own visual', [updated, booked]]])('does not end on the visual when %s sits beside it', async (_name, steps) => {
+      const { turn } = setup(channel, { ending });
+      expectTold(await turn(steps), ending, endings[ending].cutOff, unsure);
+    });
+
+    it('does not hide a refused update beside the visual', async () => {
+      const { turn } = setup(channel, { ending });
+      const run = await turn([created, failedUpdate]);
+      expect(run.answers[1]).toMatchObject({ outcome: 'refused' });
+      expectTold(run, ending, endings[ending].clean, recoveryCopy.generic.en);
+    });
   });
 });
