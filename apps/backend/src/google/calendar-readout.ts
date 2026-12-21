@@ -4,6 +4,8 @@
  * logged or stored apart from the reply Dan gets. A result that does not look exactly like a calendar read gives nothing.
  */
 
+import { readoutText } from '../core/list-readout.js';
+
 export interface CalendarReadScope {
   /** The first instant the read covered. */
   readonly start: Date;
@@ -21,7 +23,6 @@ export type CalendarReadoutLanguage = 'da' | 'en';
 
 const maxEvents = 100;
 const shownEvents = 6;
-const maxSubject = 60;
 const dayNumber = /^(\d{4})-(\d{2})-(\d{2})$/u;
 
 interface ReadEvent {
@@ -131,15 +132,8 @@ const wording: Record<CalendarReadoutLanguage, Wording> = {
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   value !== null && typeof value === 'object' && !Array.isArray(value);
 
-/** Event titles are data from other people: drop control, formatting and markup characters and keep them short. */
-function subjectOf(value: unknown, noTitle: string): string {
-  const text = typeof value === 'string'
-    ? value.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}[\]<>`]/gu, ' ').replace(/\s+/gu, ' ').trim()
-    : '';
-  if (!text) return noTitle;
-  const characters = Array.from(text);
-  return characters.length > maxSubject ? `${characters.slice(0, maxSubject - 1).join('').trimEnd()}…` : text;
-}
+/** Event titles are data from other people: cleaned and kept short, and "no title" when there is nothing to say. */
+const subjectOf = (value: unknown, noTitle: string): string => readoutText(value, noTitle);
 
 function readEvents(value: unknown, noTitle: string): ReadEvent[] | undefined {
   if (!Array.isArray(value) || value.length > maxEvents) return undefined;

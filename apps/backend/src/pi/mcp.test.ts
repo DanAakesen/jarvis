@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { Writable } from 'node:stream';
 import pino from 'pino';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { recoveryCopy } from '@jarvis/contracts';
 import { buildApp } from '../app.js';
 import { createPiAuth } from '../auth/pi-credential.js';
 import { loadConfig } from '../config.js';
@@ -9,6 +10,7 @@ import { createBrowserAgent, createBrowserAgentModule } from '../core/browser-ag
 import type { ConversationStore } from '../core/conversation-store.js';
 import type { PiActionReceiptStore } from '../database/pi-action-receipts.js';
 import { coreModule } from '../core/index.js';
+import { listReadout } from '../core/list-readout.js';
 import { createMemoryWebSearchStore, createWebSearchModule } from '../core/web-search.js';
 import { createApprovalInterpreter } from '../core/approval-interpreter.js';
 import { ToolFailure, ToolRefusal, type JarvisTool } from '../core/tool-registry.js';
@@ -19,6 +21,7 @@ import { createGoogleModule } from '../google/tools.js';
 import { repositoryTools } from '../factory/repository-tools.js';
 import { createVaultModule } from '../vault/index.js';
 import { requestIdentity } from './mcp.js';
+import { recoveryWords } from './tool-telling.js';
 import { createPiRoutes } from './routes.js';
 import { createPiTurnRegistry } from './turns.js';
 import { createRemoteMcpBridge, type RemoteMcpBridge } from './remote-mcp.js';
@@ -2317,5 +2320,53 @@ describe('PI MCP door: replayed requests, repeated actions and the call ledger',
     unknown.discovered.add('probe_readable');
     await tool('call_tool', call(unknown.turn, 'probe_readable', {}), as('l-2'));
     expect(seen).toEqual(['da', undefined]);
+  });
+
+  it('tells a tool registered tomorrow with only a declared list, beside a write and a refused read, in both languages', async () => {
+    const listing = listReadout({
+      items: 'rows', noun: { en: { one: 'widget', many: 'widgets' }, da: { one: 'dims', many: 'dimser' } }, describe: row => [row.label],
+    });
+    const lookup: JarvisTool = {
+      ...counting('probe_widgets', { defaultEffect: 'read' }, () => ({ rows: [{ label: 'Blue widget', secret: 'ROW-SECRET' }, { label: 'Red\u200b' }], truncated: false })).tool,
+      readout: listing,
+    };
+    const emptyLookup: JarvisTool = { ...counting('probe_widgets_none', { defaultEffect: 'read' }, () => ({ rows: [], truncated: true })).tool, readout: listing };
+    const bareLookup = counting('probe_bare', { defaultEffect: 'read' }, () => ({ rows: [{ label: 'x' }] })).tool;
+    const refusedLookup: JarvisTool = {
+      ...counting('probe_refused', { defaultEffect: 'read' }).tool, readout: listing,
+      execute: async () => { throw new ToolRefusal('Not allowed.'); },
+    };
+    const write = counting('calendar_update_event', { defaultEffect: 'action' }, () => ({ saved: true }), meetingReceipt);
+    const { registry, tool } = setup([], { tools: [lookup, emptyLookup, bareLookup, refusedLookup, write.tool] });
+    const grant = open(registry);
+    for (const name of ['probe_widgets', 'probe_widgets_none', 'probe_bare', 'probe_refused', 'calendar_update_event']) grant.discovered.add(name);
+    await tool('call_tool', call(grant.turn, 'probe_widgets', {}), as('n-1'));
+    expect(grant.receipts).toHaveLength(1);
+    const found = (language: 'da' | 'en') => recoveryWords({ receipts: grant.receipts, language, unverified: false, effects: false });
+    expect(found('en')).toEqual({ words: 'I found 2 widgets. Blue widget. Red.', told: true, answered: true, readSucceeded: true });
+    const danish = open(registry);
+    danish.language = 'da';
+    danish.discovered.add('probe_widgets');
+    await tool('call_tool', call(danish.turn, 'probe_widgets', {}), as('n-da'));
+    expect(recoveryWords({ receipts: danish.receipts, language: 'da', unverified: false, effects: false }).words).toBe('Jeg fandt 2 dimser. Blue widget. Red.');
+    await tool('call_tool', call(grant.turn, 'probe_widgets_none', {}), as('n-2'));
+    expect(found('en').words).toContain("I couldn't see all of them, so I can't say there are no widgets.");
+    await tool('call_tool', call(grant.turn, 'probe_bare', {}), as('n-3'));
+    await tool('call_tool', call(grant.turn, 'calendar_update_event', { text: 'Weekly sync' }), as('n-4'));
+    await tool('call_tool', call(grant.turn, 'probe_refused', {}), as('n-5'));
+    expect(grant.receipts).toHaveLength(5);
+    const mixed = found('en');
+    // The verified reads come first, the write is told but never stands for the answer, and a read with nothing to tell or a
+    // refused read is said once and plainly.
+    expect(mixed.words).toBe([
+      'I found 2 widgets. Blue widget. Red.',
+      "I couldn't see all of them, so I can't say there are no widgets.",
+      'I renamed the meeting "Weekly sync".',
+      recoveryCopy.replyNotWritten.en,
+      recoveryCopy.generic.en,
+    ].join(' '));
+    expect(mixed).toMatchObject({ told: true, answered: false, readSucceeded: true });
+    expect(mixed.words).not.toMatch(/ROW-SECRET/u);
+    expect(grant.receipts.filter(receipt => receipt.action)).toHaveLength(1);
   });
 });

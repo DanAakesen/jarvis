@@ -1,6 +1,7 @@
 import { recoveryCopy } from '@jarvis/contracts';
 import { withoutRouteNotes } from '../core/native-results.js';
 import { isStockConfirmation } from '../core/tool-calls.js';
+import { withoutRouteNotes } from '../core/native-results.js';
 import type { PiTurnGrant } from './turns.js';
 
 type Language = 'da' | 'en';

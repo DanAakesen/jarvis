@@ -1041,7 +1041,7 @@ describe.concurrent('Chat and Voice behave the same for the same owner request',
     }, 60_000);
 
     it('S18f does not replay an accepted native stream after a write; Dan gets the saved receipt instead of partial model text', async () => {
-      const expected = `Completed task: Pay rent. ${failureCopy.reply_not_written.chat}`;
+      const expected = `I found 1 task. Pay rent, due Monday 21 December. Completed task: Pay rent. ${failureCopy.reply_not_written.chat}`;
       const { rows, chat, voice, chatWorld, voiceWorld } = await runBoth({
         title: 'S18f: an accepted response is rate limited after completing a task',
         ...taskSequence,
@@ -1086,7 +1086,7 @@ describe.concurrent('Chat and Voice behave the same for the same owner request',
         ],
       });
       for (const observation of [chat, voice]) expect(observation.turns[0]).toMatchObject({
-        kind: 'receipt', reply: `Completed task: Pay rent. ${failureCopy.reply_not_written.chat}`,
+        kind: 'receipt', reply: `I found 1 task. Pay rent, due Monday 21 December. Completed task: Pay rent. ${failureCopy.reply_not_written.chat}`,
       });
       for (const world of [chatWorld, voiceWorld]) {
         expect(world.foundry.requests.filter(request => request.kind !== 'warmup').map(request => request.kind)).toEqual(['turn', 'follow_up', 'follow_up', 'follow_up']);

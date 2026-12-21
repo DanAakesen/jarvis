@@ -258,18 +258,22 @@ describe('daily reads and writes through the existing MCP door', () => {
 
   describe('a read that finished and left no model words, through the real handlers', () => {
     let messageId = 9400;
-    const reads: readonly [string, string, Record<string, unknown>, string][] = [
-      ['a task list the tool has no readout for', 'list_tasks', {}, 'which tasks are running right now'],
-      ['an empty task search', 'list_tasks', { search: 'nothing matches this' }, 'is there a task about the moon'],
-      ['Mail', 'mail_search', { query: 'from:anna invoice' }, 'find the email from Anna about the invoice'],
-      ['Notes', 'vault_search', { query: 'reading list' }, 'find my reading list note'],
-      ['Calendar, the next event', 'calendar_next_event', { after: '2026-11-23T13:30:00+01:00' }, 'what is my next event after lunch'],
-      ['Calendar, nothing ahead', 'calendar_next_event', { after: '2027-06-01T00:00:00+02:00' }, 'what is my next event after the summer holiday'],
-      ['Calendar, free time', 'calendar_find_free_slots', { startDateTime: '2026-11-23T08:00:00+01:00', endDateTime: '2026-11-23T18:00:00+01:00', durationMinutes: 60 }, 'when am I free for an hour'],
-      ['Maps', 'apple_maps', { query: 'station', nearby: 'category', mode: 'walking' }, 'find the nearest station'],
+    // The last value is what Dan hears when the model wrote nothing: the tool's own verified words, only what its dispatcher said, or nothing.
+    const reads: readonly [string, string, Record<string, unknown>, string, 'answer' | 'partial' | 'silent'][] = [
+      ['a Factory task list', 'list_tasks', {}, 'which tasks are running right now', 'answer'],
+      ['an empty Factory task search', 'list_tasks', { search: 'nothing matches this' }, 'is there a task about the moon', 'answer'],
+      ['Mail', 'mail_search', { query: 'from:anna invoice' }, 'find the email from Anna about the invoice', 'answer'],
+      ['Mail drafts', 'mail_list_drafts', {}, 'which drafts do I have', 'answer'],
+      ['Dan\'s own tasks', 'vault_search', { kind: 'tasks' }, 'what are my open tasks', 'answer'],
+      ['Notes', 'vault_search', { query: 'reading list' }, 'find my reading list note', 'partial'],
+      ['Calendar, the next event', 'calendar_next_event', { after: '2026-11-23T13:30:00+01:00' }, 'what is my next event after lunch', 'answer'],
+      ['Calendar, nothing ahead', 'calendar_next_event', { after: '2027-06-01T00:00:00+02:00' }, 'what is my next event after the summer holiday', 'answer'],
+      ['Calendar, free time', 'calendar_find_free_slots', { startDateTime: '2026-11-23T08:00:00+01:00', endDateTime: '2026-11-23T18:00:00+01:00', durationMinutes: 60 }, 'when am I free for an hour', 'answer'],
+      ['Maps', 'apple_maps', { query: 'station', nearby: 'category', mode: 'walking' }, 'find the nearest station', 'answer'],
+      ['a read no tool has declared words for', 'list_projects', {}, 'which projects do I have', 'silent'],
     ];
 
-    it.each(reads)('%s is told as a finished read and never as a failure, in both languages', async (_name, tool, args, text) => {
+    it.each(reads)('%s is told as a finished read and never as a failure, in both languages', async (_name, tool, args, text, told) => {
       for (const language of ['en', 'da'] as const) {
         const turn = world.client.openTurn();
         try {
@@ -286,8 +290,10 @@ describe('daily reads and writes through the existing MCP door', () => {
           expect(recovered.readSucceeded).toBe(true);
           expect(recovered.words).not.toContain(recoveryCopy.generic[language]);
           expect(recovered.words).not.toContain(recoveryCopy.unsure[language]);
+          expect(receipt!.answer !== undefined).toBe(told === 'answer');
+          expect(receipt!.partial !== undefined).toBe(told === 'partial');
           expect(recovered.answered).toBe(receipt!.answer !== undefined);
-          expect(recovered.told).toBe(receipt!.answer !== undefined || receipt!.partial !== undefined);
+          expect(recovered.told).toBe(told !== 'silent');
           if (!recovered.told) expect(recovered.words).toBe(recoveryCopy.replyNotWritten[language]);
           expect(turn.grant.actions.count).toBe(0);
         } finally { turn.close(); }
@@ -307,10 +313,11 @@ describe('daily reads and writes through the existing MCP door', () => {
         const failedOnly = recoveryWords({ receipts: turn.grant.receipts, language: 'en', unverified: false, effects: false });
         expect(failedOnly).toEqual({ words: recoveryCopy.generic.en, told: false, answered: false, readSucceeded: false });
         expect((await world.client.call(turn, 'list_tasks', {})).outcome).toBe('ok');
+        const said = turn.grant.receipts.find(receipt => receipt.answer !== undefined)!.answer!;
         for (const language of ['en', 'da'] as const) {
           const mixed = recoveryWords({ receipts: turn.grant.receipts, language, unverified: false, effects: false });
-          expect(mixed).toMatchObject({ readSucceeded: true, answered: false });
-          expect(mixed.words).toBe(`${recoveryCopy.replyNotWritten[language]} ${recoveryCopy.generic[language]}`);
+          expect(mixed).toMatchObject({ readSucceeded: true, told: true, answered: false });
+          expect(mixed.words).toBe(`${said} ${recoveryCopy.generic[language]}`);
         }
       } finally { turn.close(); }
     });

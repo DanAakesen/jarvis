@@ -11,6 +11,7 @@ import type { ConversationMessage } from '../core/conversation-store.js';
 import { isPiCall, isPiWake, piWakeSource } from '../core/pi-authority.js';
 import { readAttachedOwnerMessage } from '../core/owner-message.js';
 import { taskStates, type TaskState } from './task-lifecycle.js';
+import { factoryTasksReadout } from './task-readout.js';
 import { projectFields, type Project, type UpdateProject } from './projects.js';
 import type { IssueWorkerChoice, TaskDetail, TaskListFilters, TaskRecord } from './task-store.js';
 import { readSettings, settingsOptions } from '../core/settings.js';
@@ -1268,6 +1269,7 @@ export const factoryTools: readonly JarvisTool[] = [
     description: 'List Software Factory tasks using the same bounded filters as the Tasks API.',
     inputSchema: { type: 'object', properties: taskFiltersSchema, additionalProperties: false },
     reflexSafe: true,
+    readout: factoryTasksReadout,
     execute: async (input, request) => {
       const store = requireStore(request.server.taskStore, 'Task service');
       const filters = taskListFilters(input as TaskListInput);
