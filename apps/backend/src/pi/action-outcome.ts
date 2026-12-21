@@ -35,7 +35,7 @@ export const MAX_ACTION_CONFIRMATION_CHARACTERS = 600;
 const DONE_STATUSES: ReadonlySet<string> = new Set([
   'completed', 'complete', 'committed', 'saved', 'created', 'updated', 'deleted', 'written', 'closed', 'reopened',
   'merged', 'commented', 'reviewed', 'archived', 'applied', 'added', 'sent', 'stored', 'uploaded', 'done', 'ok',
-  'approved', 'ready', 'ended', 'linked', 'changed', 'matched', 'available', 'claimed', 'answering', 'stopped',
+  'approved', 'ready', 'ended', 'linked', 'changed', 'matched', 'available', 'claimed', 'answering',
 ]);
 /** Statuses that say nothing changed because the target already matched or was already handled. */
 const UNCHANGED_STATUSES: ReadonlySet<string> = new Set([
@@ -55,13 +55,13 @@ const AWAITING_CONFIRMATION_STATUSES: ReadonlySet<string> = new Set([
 /** Statuses that say only part of the work succeeded. */
 const PARTIAL_STATUSES: ReadonlySet<string> = new Set(['partial', 'degraded']);
 /** Statuses that say a change was attempted and may have happened without proof. */
-const UNVERIFIED_STATUSES: ReadonlySet<string> = new Set(['unverified', 'opened_unverified', 'unknown', 'interrupted', 'unconfirmed']);
+const UNVERIFIED_STATUSES: ReadonlySet<string> = new Set(['unverified', 'opened_unverified', 'unknown', 'interrupted']);
 /** Statuses that say the action or read definitely did not succeed. */
 const NOT_DONE_STATUSES: ReadonlySet<string> = new Set([
   'conflict', 'cancelled', 'canceled', 'declined', 'rejected', 'refused', 'blocked', 'unavailable',
   'failed', 'failure', 'timeout', 'error', 'not_attempted', 'not_found', 'not_complete', 'not_completed', 'mismatch', 'down',
   'daily_limit', 'limit', 'invalid_range', 'session_missing', 'too_large', 'no_text', 'unreadable',
-  'unsupported', 'not_configured', 'unsafe_content', 'label_failed', 'not_stopped',
+  'unsupported', 'not_configured', 'unsafe_content', 'label_failed',
 ]);
 
 const ALREADY_PREFIX = /^already_/u;
