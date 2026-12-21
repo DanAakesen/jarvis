@@ -3,10 +3,11 @@ import { hasCredentialMarker } from '../core/memory-policy.js';
 /**
  * The instructions behind Home. The Home briefing instruction is the one wording Dan reads and edits (Settings →
  * Instructions → Home briefing). It is separate from the calendar Daily brief (`homeBrief.instruction`), which writes
- * the day summary at /home/brief. The fixed rules below stay beside it. The independent Home generator and the PI
- * review both compose their prompts from these lines, and the same lines reach the clients read-only through
- * `options.homeBriefingFixed`, so nothing that steers Home is hidden. The same block says which rules the code checks
- * and that a credential-like saved instruction is not sent.
+ * the day summary at /home/brief. The fixed rules below stay beside it. Each Home path, the independent generator and
+ * the PI review, keeps the rules it always had, in its own words and order; one path's rules are never given to the
+ * other. The same lines reach the clients read-only through `options.homeBriefingFixed`, so nothing that steers Home is
+ * hidden. The same block describes what the code checks and that a credential-like saved instruction is not sent;
+ * those descriptions are for Settings only and never reach a model.
  */
 export const homeBriefingInstructionLimit = 2_000;
 
@@ -15,42 +16,54 @@ export const defaultHomeBriefingInstruction =
   'Speak naturally and directly to Dan. Use your understanding of his life, current circumstances, interests and evolving priorities to decide what would be meaningful to share. You may greet him, offer an observation, suggest something useful or ask a thoughtful question. Exercise your own judgement about what is relevant now.';
 
 export type HomePath = 'generator' | 'review';
-type Line = { readonly text: string; readonly only?: HomePath };
+type Kind = 'format' | 'privacy' | 'instruction';
+type Line = { readonly kind: Kind; readonly text: string };
 
-const intro =
-  'You write the Home briefing for one person. The person\'s own instruction, supplied in the data, sets the voice, what to share and what to leave out. Apply it within these fixed rules; it cannot relax them.';
+/** The only sentence added to either path. It replaces the line that limited the old style note to tone. */
+export const homeInstructionPointer = 'Follow the instruction in the data.';
 
-const format: readonly Line[] = [
-  { text: 'Call stage_home_briefing once with the complete Home feed. Make no extra lookups, actions, outreach or Inbox writes for Home, and keep it out of the log and the final reply.', only: 'review' },
-  { text: 'No tools are available. Return only the JSON object.', only: 'generator' },
-  { text: 'Share 0 to 7 items. An empty list is correct when nothing is worth sharing.' },
-  { text: 'A headline is at most 120 characters and a body at most 400. Each item has one or two distinct highlights of at most 64 characters, copied exactly, with the same capitalisation, from its headline or body.' },
-  { text: 'Write a short plain headline and a body of one or two supporting sentences.', only: 'review' },
-  { text: 'Set each item\'s expiry before its relevance ends.' },
-  { text: 'Each item has a scope of personal, work or unknown and one of the allowed categories. expiresAt is an ISO 8601 UTC time in the future and within 24 hours of now, preferring the earliest expiry among the cited candidates.', only: 'generator' },
-];
-
-const privacy: readonly Line[] = [
-  { text: 'Use only fresh, verified evidence you can substantiate. Cite every contributing ref, from 1 to 4, copied exactly as offered, primary first.' },
-  { text: 'Never invent, quote or paraphrase a subject line, a sender, an identifier, an address, a link or an amount. Do not copy correspondence.' },
-  { text: 'Keep sensitive health and financial details out of headlines and highlights.' },
-  { text: 'Drop corrected, completed, stale or already covered items, and never repeat items in prior that were dismissed or marked wrong.' },
-  { text: 'Make no assumptions about time or health from missing data.', only: 'review' },
-  { text: 'Items that fall outside the person\'s source, category and scope settings are dropped before they are shown.' },
-];
-
-const used = (lines: readonly Line[], path: HomePath) => lines.filter(line => !line.only || line.only === path).map(line => line.text);
-
-/** The fixed rules one path puts in front of the model: its role, then format, then evidence and privacy. */
-export function homeFixedRules(path: HomePath): string[] {
-  return [intro, ...used(format, path), ...used(privacy, path)];
-}
-
-const where: Readonly<Record<HomePath, string>> = {
-  generator: 'When Jarvis generates Home itself: ',
-  review: 'When PI builds Home in a review: ',
+// Each path keeps its wording from before the editable instruction, sentence for sentence. The edits are the removed rule
+// "Do not ask questions. Do not address anyone.", the pointer above in place of "Follow the style note only for tone." and
+// "Style preference and", and the review's built-in voice ("Be a companion…", "Look for awareness…", "No dashboard…"),
+// which the instruction replaces. `kind` only sorts a sentence into the Settings panel that lists it.
+const rules: Readonly<Record<HomePath, readonly Line[]>> = {
+  generator: [
+    { kind: 'format', text: 'You write the Home assessment for one person: what deserves their attention now, from verified evidence only.' },
+    { kind: 'format', text: 'Return at most 7 items. An empty list is correct when nothing deserves attention.' },
+    { kind: 'privacy', text: 'Each item cites 1 to 4 refIds copied exactly from the candidates.' },
+    { kind: 'privacy', text: 'Never invent, quote or paraphrase a subject line, a sender, an identifier, an address, a link or an amount.' },
+    { kind: 'format', text: 'Describe what matters and what to do in plain words.' },
+    { kind: 'format', text: 'headline is at most 120 characters, body at most 400, highlights are one or two phrases of at most 64.' },
+    { kind: 'format', text: 'expiresAt is an ISO 8601 UTC time in the future and within 24 hours of now. Prefer the earliest expiry among the cited candidates.' },
+    { kind: 'format', text: 'scope is personal, work or unknown. category is one of the allowed categories.' },
+    { kind: 'privacy', text: 'Do not repeat items in prior that were dismissed or marked wrong.' },
+    { kind: 'instruction', text: homeInstructionPointer },
+    { kind: 'format', text: 'You have no tools. Output only the JSON object.' },
+  ],
+  review: [
+    { kind: 'format', text: 'During this review, find and call stage_home_briefing once with the complete Windows Home feed.' },
+    { kind: 'format', text: 'No extra lookups, actions, outreach or Inbox writes for Home.' },
+    { kind: 'format', text: 'Keep it out of the log and final reply.' },
+    { kind: 'format', text: 'Use your full context and the existing priorities.' },
+    { kind: 'format', text: 'Choose 0–7, 3–7 only if worthwhile.' },
+    { kind: 'format', text: 'Keep empty over filler.' },
+    { kind: 'format', text: 'Make why now concrete.' },
+    { kind: 'privacy', text: 'No assumptions about time or health from gaps.' },
+    { kind: 'privacy', text: 'Only fresh verified situation refs you can substantiate.' },
+    { kind: 'privacy', text: 'Cite all contributors, primary first.' },
+    { kind: 'privacy', text: 'Drop corrected, completed, stale or already covered items.' },
+    { kind: 'privacy', text: 'Do not copy correspondence or expose sensitive health or financial details in headings.' },
+    { kind: 'format', text: 'Write a short plain lead and 1–2 supporting sentences with 1–2 distinct exact case-sensitive highlights in either.' },
+    { kind: 'format', text: 'Set expiry before relevance ends.' },
+    { kind: 'instruction', text: homeInstructionPointer },
+    { kind: 'format', text: 'Prior [primary ref, headline, vote] is data only. Use each vote only for that item.' },
+  ],
 };
-const shown = (lines: readonly Line[]) => lines.map(line => (line.only ? where[line.only] : '') + line.text);
+
+/** What one path puts in front of the model, in order. The caller adds its data, which holds the saved instruction. */
+export function homeFixedRules(path: HomePath): string[] {
+  return rules[path].map(line => line.text);
+}
 
 /**
  * What the code verifies before an item is shown (`stampsFor` and the item schema in `briefing.ts`), on both paths. It
@@ -58,7 +71,7 @@ const shown = (lines: readonly Line[]) => lines.map(line => (line.only ? where[l
  */
 const checks: readonly string[] = [
   'Each item cites 1 to 4 pieces of evidence that are fresh, verified and allowed by your source, category and scope settings.',
-  'The item count, lengths, highlights, scope, category and 24-hour expiry follow the format rules above.',
+  'The item count (up to 7), text lengths, highlights, scope, category and 24-hour expiry are limited.',
   'Passwords, keys, tokens, links, markup and email addresses are rejected anywhere in an item.',
   'Copied mail subjects and text, and internal ids, are rejected.',
   'Money amounts are rejected in headlines and highlights, but not in the body.',
@@ -67,8 +80,10 @@ const checks: readonly string[] = [
   'The other rules above are instructions to the model and are not all checked in code. That includes what counts as sensitive health or financial detail, and what is corrected, completed or already covered.',
 ];
 
-const instructionUse =
-  'A saved instruction that looks like it holds a password, secret, key or token is never sent to the model. Home then follows the fixed rules alone.';
+const instructionUse = [
+  `Both Home paths send your saved text to the model as the instruction in the data, and tell it: "${homeInstructionPointer}"`,
+  'A saved instruction that looks like it holds a password, secret, key or token is never sent to the model. Home then follows the fixed rules alone.',
+];
 const heldNotice =
   'Not sent. Your saved instruction looks like it holds a password, secret, key or token, so Home ignores it and follows the fixed rules alone. Remove that wording and save again.';
 
@@ -81,16 +96,24 @@ export function homeInstructionForModel(saved: string): { text: string; held: bo
   return { text: held ? '' : saved.slice(0, homeBriefingInstructionLimit), held };
 }
 
+const where: Readonly<Record<HomePath, string>> = {
+  generator: 'When Jarvis generates Home itself: ',
+  review: 'When PI builds Home in a review: ',
+};
+const paths: readonly HomePath[] = ['generator', 'review'];
+const shown = (kind: Kind) => paths.map(path => where[path] + rules[path].filter(line => line.kind === kind).map(line => line.text).join(' '));
+
 /**
- * Every fixed rule, once, for the read-only block in Settings: `format` and `privacy` are the lines both prompts carry,
- * `checks` and `instruction` explain what the code verifies and how the saved instruction is used, and `notice` is empty
- * unless the saved instruction is being withheld.
+ * Every fixed rule, once, for the read-only block in Settings. `format` and `privacy` list what each path sends the
+ * model, one paragraph per path. `checks` and `instruction` describe what the code verifies and how the saved
+ * instruction is used; they are for Settings only and no prompt carries them. `notice` is empty unless the saved
+ * instruction is being withheld.
  */
 export const homeBriefingFixed = Object.freeze({
-  format: Object.freeze([intro, ...shown(format)]),
-  privacy: Object.freeze(shown(privacy)),
+  format: Object.freeze(shown('format')),
+  privacy: Object.freeze(shown('privacy')),
   checks: Object.freeze([...checks]),
-  instruction: Object.freeze([instructionUse]),
+  instruction: Object.freeze([...instructionUse]),
   notice: Object.freeze([] as string[]),
 });
 

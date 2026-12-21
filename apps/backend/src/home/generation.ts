@@ -275,7 +275,7 @@ export type HomeTickResult =
   | { result: 'empty' | 'published' | 'superseded' | 'skipped_stale' | 'failed'; trigger: BriefingTrigger; reason?: string }
   | { result: 'busy' };
 
-/** The fixed rules in `home/instructions.ts`, which Settings lists read-only. The person's saved instruction arrives as data in the user message. */
+/** The generator's own rules in `home/instructions.ts`, which Settings lists read-only. The person's saved instruction arrives as data in the user message. */
 export const homeSystemPrompt = homeFixedRules('generator').join(' ');
 
 export const homeResponseSchema = {
