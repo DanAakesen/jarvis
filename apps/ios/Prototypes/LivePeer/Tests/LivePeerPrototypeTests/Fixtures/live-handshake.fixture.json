@@ -1,0 +1,243 @@
+{
+  "contract": "jarvis.live handshake, synthetic, offline, v0 (a proposal for the iPhone and Windows clients; nothing here is deployed, live or captured)",
+  "ids": {
+    "jarvisSessionId": "js-1",
+    "grantId": "grant-1",
+    "deviceInstanceId": "device-1"
+  },
+  "assumptions": [
+    { "id": "A1", "text": "Every Foundry event is hand-written from the documented GPT-Live shapes (Microsoft Learn, 2026-12-16 to 12-18). It is a script, not a capture: a real session may differ in order, timing and content." },
+    { "id": "A2", "text": "Every id here (js-1, grant-1, d1, c-ask, ...) is synthetic. The Foundry session id is the server's and never reaches a device." },
+    { "id": "A3", "text": "The SDP offer is a stub (audio plus a data channel). The device's WebRTC library makes the real one, and the answer is Foundry's and opaque to this contract." },
+    { "id": "A4", "text": "The sideband is attached before the answer is returned (W1), so a device gets no jarvis.live frame before its connect result." },
+    { "id": "A5", "text": "The model selects the tool and the existing server route interprets Dan's words. This transport reads no word of them, and a spoken command never arrives as a device frame (W8)." },
+    { "id": "A6", "text": "A speech stop is the device silencing its own playback (W5): nothing goes to Foundry and no work is touched. There is no documented server command that cuts speech." },
+    { "id": "A7", "text": "With the default continuation ('session') the model is not asked to continue while any result is owed, so a finished control waits for a still-running lookup before it is spoken. Whether response.create is delegation-scoped is unknown (G2)." },
+    { "id": "A8", "text": "A lost media session keeps independent work running (a proposal, PROPOSED_RETAIN_ON). The kept answer goes to the host's own store and never into a new session, whose call ids it does not know (W7, W11)." },
+    { "id": "A9", "text": "A stop of dispatched work is 'unconfirmed': the server stopped waiting. Only a device receipt, reported by the host, proves motion stopped (W9). Acknowledging the stop is not that." },
+    { "id": "A10", "text": "A request id is answered once per grant: a repeat of the same frame returns the recorded answer with duplicate: true and changes nothing. The record is in memory and bounded." },
+    { "id": "A11", "text": "The fixture holds no timings. Latency, replay on re-attach, session.close speed and video are not known and are not asserted." }
+  ],
+  "steps": [
+    {
+      "name": "1 connect: sideband attached before the answer",
+      "note": "Device posts its offer. The answer comes back only once the server side is listening.",
+      "assumes": ["A3", "A4"],
+      "do": { "device": "connect", "offer": ["audio", "application"] },
+      "expect": {
+        "result": { "status": "ready", "jarvisSessionId": "js-1", "epoch": 1, "video": false },
+        "sidebandAttached": true,
+        "toDevice": [],
+        "toFoundry": [],
+        "retained": []
+      }
+    },
+    {
+      "name": "2 a lookup is started and stays busy",
+      "note": "The device learns of the work, with the ids it must name to stop it.",
+      "assumes": ["A1", "A5"],
+      "do": {
+        "foundry": "emit",
+        "events": [
+          { "type": "session.delegation.created", "delegation": { "id": "d1", "type": "delegation", "target": "responses", "response_id": "resp_d1" } },
+          { "type": "response.event", "delegation_id": "d1", "event": { "type": "response.output_item.done", "item": { "type": "function_call", "call_id": "c-ask", "name": "ask_jarvis", "arguments": "{\"request\":\"synthetic paraphrase\"}" } } },
+          { "type": "response.event", "delegation_id": "d1", "event": { "type": "response.completed" } }
+        ]
+      },
+      "expect": {
+        "toDevice": [
+          { "type": "jarvis.live.work.started", "delegationId": "d1", "callId": "c-ask", "tool": "ask_jarvis", "jarvisSessionId": "js-1", "grantId": "grant-1", "epoch": 1 }
+        ],
+        "toFoundry": [],
+        "retained": []
+      }
+    },
+    {
+      "name": "3 a model-selected device control starts beside the busy lookup",
+      "note": "The control is not queued behind the lookup: it is announced and dispatched at once.",
+      "assumes": ["A1", "A5"],
+      "do": {
+        "foundry": "emit",
+        "events": [
+          { "type": "session.delegation.created", "delegation": { "id": "d2", "type": "delegation", "target": "responses", "response_id": "resp_d2" } },
+          { "type": "response.event", "delegation_id": "d2", "event": { "type": "response.output_item.done", "item": { "type": "function_call", "call_id": "c-ctl", "name": "control_windows", "arguments": "{\"request\":\"synthetic paraphrase\"}" } } },
+          { "type": "response.event", "delegation_id": "d2", "event": { "type": "response.completed" } }
+        ]
+      },
+      "expect": {
+        "toDevice": [
+          { "type": "jarvis.live.work.started", "delegationId": "d2", "callId": "c-ctl", "tool": "control_windows", "jarvisSessionId": "js-1", "grantId": "grant-1", "epoch": 1 }
+        ],
+        "toFoundry": [],
+        "retained": []
+      }
+    },
+    {
+      "name": "4 the control finishes while the lookup is still running",
+      "note": "Its result goes to Foundry; the continue (response.create) is held while the lookup still owes one.",
+      "assumes": ["A7"],
+      "do": { "host": "finish", "callId": "c-ctl" },
+      "expect": {
+        "toDevice": [
+          { "type": "jarvis.live.work.finished", "delegationId": "d2", "callId": "c-ctl", "outcome": "answered", "jarvisSessionId": "js-1", "grantId": "grant-1", "epoch": 1 }
+        ],
+        "toFoundry": [
+          { "type": "response.item.create", "item": { "type": "function_call_output", "call_id": "c-ctl", "output": "{\"ok\":true,\"answer\":\"done c-ctl\"}" } }
+        ],
+        "retained": []
+      }
+    },
+    {
+      "name": "5 the device silences its own playback",
+      "note": "Local silence only: nothing is sent to Foundry and the lookup is untouched.",
+      "assumes": ["A6"],
+      "do": { "device": "frame", "frame": { "type": "jarvis.live.stop", "jarvisSessionId": "js-1", "grantId": "grant-1", "epoch": 1, "requestId": "req-1", "target": { "kind": "speech" } } },
+      "expect": {
+        "result": { "status": "applied", "stoppedCallIds": [], "receipt": { "scope": "playback", "workTouched": false, "calls": [] } },
+        "toDevice": [
+          { "type": "jarvis.live.control.result", "for": "jarvis.live.stop", "requestId": "req-1", "result": { "status": "applied", "stoppedCallIds": [], "receipt": { "scope": "playback", "workTouched": false, "calls": [] } }, "jarvisSessionId": "js-1", "grantId": "grant-1", "epoch": 1 }
+        ],
+        "toFoundry": [],
+        "retained": []
+      }
+    },
+    {
+      "name": "6 the same frame again is answered, not applied twice",
+      "note": "A retry after a flaky link returns the recorded answer.",
+      "assumes": ["A10"],
+      "do": { "device": "frame", "frame": { "type": "jarvis.live.stop", "jarvisSessionId": "js-1", "grantId": "grant-1", "epoch": 1, "requestId": "req-1", "target": { "kind": "speech" } } },
+      "expect": {
+        "result": { "status": "applied", "stoppedCallIds": [], "receipt": { "scope": "playback", "workTouched": false, "calls": [] }, "duplicate": true },
+        "toDevice": [
+          { "type": "jarvis.live.control.result", "for": "jarvis.live.stop", "requestId": "req-1", "result": { "status": "applied", "stoppedCallIds": [], "receipt": { "scope": "playback", "workTouched": false, "calls": [] }, "duplicate": true }, "jarvisSessionId": "js-1", "grantId": "grant-1", "epoch": 1 }
+        ],
+        "toFoundry": [],
+        "retained": []
+      }
+    },
+    {
+      "name": "7 a stop made under an old grant is refused and stops nothing",
+      "note": "The grant is Dan's authority for this call. A frame from an earlier one is refused whatever else it asks.",
+      "assumes": ["A10"],
+      "do": { "device": "frame", "frame": { "type": "jarvis.live.stop", "jarvisSessionId": "js-1", "grantId": "grant-0", "epoch": 1, "requestId": "req-2", "target": { "kind": "all_work" } } },
+      "expect": {
+        "result": { "status": "rejected", "reason": "stale_grant" },
+        "toDevice": [
+          { "type": "jarvis.live.control.result", "for": "jarvis.live.stop", "requestId": "req-2", "result": { "status": "rejected", "reason": "stale_grant" }, "jarvisSessionId": "js-1", "grantId": "grant-1", "epoch": 1 }
+        ],
+        "toFoundry": [],
+        "retained": []
+      }
+    },
+    {
+      "name": "8 the media link is lost while the lookup runs",
+      "note": "The session ends but the lookup is kept: the device is told which call it can still stop by name.",
+      "assumes": ["A8"],
+      "do": { "foundry": "close_session", "reason": "connection_lost" },
+      "expect": {
+        "toDevice": [
+          { "type": "jarvis.live.session.ended", "reason": "peer_lost", "reconnectable": true, "retainedCallIds": ["c-ask"], "jarvisSessionId": "js-1", "grantId": "grant-1", "epoch": 1 }
+        ],
+        "toFoundry": [],
+        "retained": []
+      }
+    },
+    {
+      "name": "9 the device reconnects and is told what is still running",
+      "note": "A new session with new epoch 2. The kept call keeps its own epoch 1 and id, which the device names to stop it.",
+      "assumes": ["A2", "A8"],
+      "do": { "device": "connect", "offer": ["audio", "application"] },
+      "expect": {
+        "result": { "status": "ready", "jarvisSessionId": "js-1", "epoch": 2, "video": false },
+        "sidebandAttached": true,
+        "toDevice": [
+          { "type": "jarvis.live.session.resumed", "retained": [{ "epoch": 1, "callId": "c-ask", "delegationId": "d1", "tool": "ask_jarvis", "state": "running" }], "jarvisSessionId": "js-1", "grantId": "grant-1", "epoch": 2 }
+        ],
+        "toFoundry": [],
+        "retained": []
+      }
+    },
+    {
+      "name": "10 the kept lookup finishes: its answer goes to the host store, not the new session",
+      "note": "Nothing is replayed into the new Foundry session, whose call ids do not include c-ask.",
+      "assumes": ["A8"],
+      "do": { "host": "finish", "callId": "c-ask" },
+      "expect": {
+        "toDevice": [
+          { "type": "jarvis.live.work.finished", "delegationId": "d1", "callId": "c-ask", "outcome": "detached_done", "jarvisSessionId": "js-1", "grantId": "grant-1", "epoch": 1 }
+        ],
+        "toFoundry": [],
+        "retained": [
+          { "epoch": 1, "callId": "c-ask", "delegationId": "d1", "tool": "ask_jarvis", "output": { "ok": true, "answer": "done c-ask" } }
+        ]
+      }
+    },
+    {
+      "name": "11 a device action starts in the new session",
+      "note": "A continuous action, such as a scroll, selected by the model as a control.",
+      "assumes": ["A1", "A5"],
+      "do": {
+        "foundry": "emit",
+        "events": [
+          { "type": "session.delegation.created", "delegation": { "id": "d3", "type": "delegation", "target": "responses", "response_id": "resp_d3" } },
+          { "type": "response.event", "delegation_id": "d3", "event": { "type": "response.output_item.done", "item": { "type": "function_call", "call_id": "c-act", "name": "control_windows", "arguments": "{\"request\":\"synthetic paraphrase\"}" } } },
+          { "type": "response.event", "delegation_id": "d3", "event": { "type": "response.completed" } }
+        ]
+      },
+      "expect": {
+        "toDevice": [
+          { "type": "jarvis.live.work.started", "delegationId": "d3", "callId": "c-act", "tool": "control_windows", "jarvisSessionId": "js-1", "grantId": "grant-1", "epoch": 2 }
+        ],
+        "toFoundry": [],
+        "retained": []
+      }
+    },
+    {
+      "name": "12 Dan stops that action by name: acknowledged, not yet confirmed stopped",
+      "note": "The server stops waiting and tells the model the effect is uncertain. The effect stays 'unconfirmed' until the device reports it.",
+      "assumes": ["A9", "A10"],
+      "do": { "device": "frame", "frame": { "type": "jarvis.live.stop", "jarvisSessionId": "js-1", "grantId": "grant-1", "epoch": 2, "requestId": "req-3", "target": { "kind": "work", "delegationId": "d3" } } },
+      "expect": {
+        "result": {
+          "status": "applied",
+          "stoppedCallIds": ["c-act"],
+          "receipt": { "scope": "work", "workTouched": true, "calls": [{ "epoch": 2, "callId": "c-act", "delegationId": "d3", "tool": "control_windows", "effect": "unconfirmed" }] }
+        },
+        "toDevice": [
+          { "type": "jarvis.live.work.finished", "delegationId": "d3", "callId": "c-act", "outcome": "stopped", "jarvisSessionId": "js-1", "grantId": "grant-1", "epoch": 2 },
+          { "type": "jarvis.live.control.result", "for": "jarvis.live.stop", "requestId": "req-3", "result": { "status": "applied", "stoppedCallIds": ["c-act"], "receipt": { "scope": "work", "workTouched": true, "calls": [{ "epoch": 2, "callId": "c-act", "delegationId": "d3", "tool": "control_windows", "effect": "unconfirmed" }] } }, "jarvisSessionId": "js-1", "grantId": "grant-1", "epoch": 2 }
+        ],
+        "toFoundry": [
+          { "type": "response.item.create", "item": { "type": "function_call_output", "call_id": "c-act", "output": "{\"ok\":false,\"status\":\"interrupted_after_dispatch\",\"interrupted\":true,\"uncertainEffect\":true,\"message\":\"Interrupted after the request was dispatched; an effect may already have been sent. Do not retry automatically.\"}" } }
+        ],
+        "retained": []
+      }
+    },
+    {
+      "name": "13 only the device's receipt says the motion stopped",
+      "note": "The host matched a device receipt to the call and reports it; the device then sees work.effect.",
+      "assumes": ["A9"],
+      "do": { "host": "report_effect", "report": { "epoch": 2, "callId": "c-act", "effect": "device_stopped", "receiptId": "rcpt-1" } },
+      "expect": {
+        "result": "recorded",
+        "toDevice": [
+          { "type": "jarvis.live.work.effect", "delegationId": "d3", "callId": "c-act", "effect": "device_stopped", "receiptId": "rcpt-1", "jarvisSessionId": "js-1", "grantId": "grant-1", "epoch": 2 }
+        ],
+        "toFoundry": [],
+        "retained": []
+      }
+    },
+    {
+      "name": "14 a repeated receipt changes nothing",
+      "note": "The first report wins.",
+      "assumes": ["A9"],
+      "do": { "host": "report_effect", "report": { "epoch": 2, "callId": "c-act", "effect": "device_not_stopped", "receiptId": "rcpt-2" } },
+      "expect": {
+        "result": "duplicate",
+        "toDevice": [],
+        "toFoundry": [],
+        "retained": []
+      }
+    }
+  ]
+}

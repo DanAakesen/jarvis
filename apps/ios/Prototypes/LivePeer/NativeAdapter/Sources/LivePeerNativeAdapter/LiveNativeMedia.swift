@@ -1,0 +1,528 @@
+#if canImport(WebRTC)
+import AVFoundation
+import Foundation
+import LivePeerPrototype
+import WebRTC
+
+// A `LiveMedia` over stasel/WebRTC 159.0.0 (unmodified upstream build, pinned in Package.swift).
+//
+// Checked: every WebRTC symbol used here was read in the 159.0.0 ios-arm64 headers (names, argument labels, nullability,
+// which delegate methods are required). Not checked, and nothing below has run: a native compile (Swift's import of
+// those names), manual audio ownership on a device, interruption and route behaviour, camera switching, ReplayKit and
+// the data channel. Treat every behaviour comment as the header's claim, not a measurement.
+//
+// What this adapter decides, and what it leaves to the host:
+// - Audio. It puts the library in manual audio mode (`useManualAudio`) with the audio unit off until the broker's
+//   answer is applied, so connecting, a refused call and an early End never start the microphone. It never touches
+//   AVAudioSession itself; `LiveAudioHandoff` is where the host stops Voice's capture engine before the audio unit
+//   starts and takes the session back after it stopped.
+// - Events. The library reports interruptions, route changes, media-services loss, connection state and raw data-channel
+//   messages. They are passed on as `LiveNativeEvent`; `LivePeerSession.handleNative(_:)` is the proposed mapping.
+// - It does not interpret data-channel messages, name provider events or decide what a speech segment is.
+
+/// One STUN or TURN server. The contract does not say which, so the default configuration has none.
+public struct LiveIceServer: Sendable {
+    public var urls: [String]
+    public var username: String?
+    public var credential: String?
+
+    public init(urls: [String], username: String? = nil, credential: String? = nil) {
+        self.urls = urls
+        self.username = username
+        self.credential = credential
+    }
+}
+
+public struct LiveNativeConfiguration: Sendable {
+    /// The label of the one data channel in the offer, or nil for none. Required, never guessed: the broker contract
+    /// does not name it, and an unexpected `m=application` section is the broker's to refuse.
+    public var dataChannelLabel: String?
+    public var iceServers: [LiveIceServer]
+    /// The contract has one `connect(offerSDP:)` and no candidate trickle, so the offer waits for ICE gathering.
+    public var iceGatheringTimeout: Duration
+    public var cameraPosition: AVCaptureDevice.Position
+    public var cameraFramesPerSecond: Int
+    /// How long `close()` waits for the library to say its audio unit stopped before the host gets audio back.
+    public var audioStopTimeout: Duration
+
+    public init(
+        dataChannelLabel: String?,
+        iceServers: [LiveIceServer] = [],
+        iceGatheringTimeout: Duration = .seconds(3),
+        cameraPosition: AVCaptureDevice.Position = .back,
+        cameraFramesPerSecond: Int = 15,
+        audioStopTimeout: Duration = .seconds(1)
+    ) {
+        self.dataChannelLabel = dataChannelLabel
+        self.iceServers = iceServers
+        self.iceGatheringTimeout = iceGatheringTimeout
+        self.cameraPosition = cameraPosition
+        self.cameraFramesPerSecond = cameraFramesPerSecond
+        self.audioStopTimeout = audioStopTimeout
+    }
+}
+
+public enum LiveNativeConnectionState: Sendable { case new, connecting, connected, disconnected, failed, closed }
+
+/// What the library reports, in the order it happened. Delivered on the main actor, never after `close()`.
+public enum LiveNativeEvent: Sendable {
+    case audioInterruptionBegan
+    case audioInterruptionEnded(shouldResume: Bool)
+    case audioRouteChanged(AVAudioSession.RouteChangeReason)
+    case audioMediaServicesLost
+    case audioMediaServicesReset
+    case connection(LiveNativeConnectionState)
+    case dataChannel(open: Bool)
+    /// Raw, uninterpreted. Whether the broker or the model sends anything here is a contract question.
+    case dataMessage(Data, isBinary: Bool)
+    /// The source could not start (no camera permission, no device or format, or the capturer failed).
+    case captureFailed(LiveShareSource)
+}
+
+public enum LiveNativeError: Error, Equatable {
+    case closed
+    case offerAlreadyMade
+    case peerConnectionUnavailable
+    case transceiverUnavailable
+    case dataChannelUnavailable
+    case noLocalDescription
+    case noIceCandidates
+}
+
+/// The host side of audio ownership. Voice's engine and WebRTC's audio unit must never run together: two microphones.
+@MainActor
+public protocol LiveAudioHandoff: AnyObject {
+    /// Called once the broker accepted the call and before the audio unit starts. Return after Voice's capture engine
+    /// is stopped and its audio session released. Throwing ends the call as a local failure.
+    func liveWillTakeAudio() async throws
+    /// Called after the audio unit stopped (or after `audioStopTimeout`), unless a newer call already took audio. It can
+    /// follow a take that failed or was cut short, so it must be safe when nothing was held.
+    func liveDidReleaseAudio()
+}
+
+/// Screen frames pushed by the host's capture owner (a ReplayKit broadcast or an in-app recorder). The library ships no
+/// screen capturer. Frames are dropped unless the session has attached the screen source.
+public final class LiveScreenFeed: @unchecked Sendable {
+    private let lock = NSLock()
+    private var capturer: RTCVideoCapturer?
+
+    public init() {}
+
+    fileprivate func attach(_ capturer: RTCVideoCapturer?) {
+        lock.withLock { self.capturer = capturer }
+    }
+
+    /// Safe to call from the capture queue.
+    public func push(_ pixelBuffer: CVPixelBuffer, timestampNs: Int64) {
+        guard let capturer = lock.withLock({ capturer }), let delegate = capturer.delegate else { return }
+        let frame = RTCVideoFrame(buffer: RTCCVPixelBuffer(pixelBuffer: pixelBuffer), rotation: ._0, timeStampNs: timestampNs)
+        delegate.capturer(capturer, didCapture: frame)
+    }
+}
+
+@MainActor
+public final class LiveNativeMedia: LiveMedia {
+    private let configuration: LiveNativeConfiguration
+    private var handoff: LiveAudioHandoff?
+    private let screenFeed: LiveScreenFeed?
+    private let onEvent: @MainActor (LiveNativeEvent) -> Void
+    private let bridge = LiveNativeBridge()
+
+    private var factory: RTCPeerConnectionFactory?
+    private var peer: RTCPeerConnection?
+    private var dataChannel: RTCDataChannel?
+    private var microphone: RTCAudioTrack?
+    private var videoSender: RTCRtpSender?
+    private var cameraSource: RTCVideoSource?
+    private var cameraTrack: RTCVideoTrack?
+    private var cameraCapturer: RTCCameraVideoCapturer?
+    private var screenSource: RTCVideoSource?
+    private var screenTrack: RTCVideoTrack?
+
+    private var closed = false
+    // The session holds the microphone right after creating this object, so a new call starts held.
+    private var micEnabled = false
+    private var playbackEnabled = true
+    private var tookAudio = false
+    private var audioTake = 0
+    // Audio belongs to the newest call that took it. An older call closing late must not stop or hand back its audio.
+    private static var latestAudioTake = 0
+
+    public init(
+        configuration: LiveNativeConfiguration,
+        handoff: LiveAudioHandoff?,
+        screenFeed: LiveScreenFeed? = nil,
+        onEvent: @escaping @MainActor (LiveNativeEvent) -> Void
+    ) {
+        self.configuration = configuration
+        self.handoff = handoff
+        self.screenFeed = screenFeed
+        self.onEvent = onEvent
+        bridge.emit = { [weak self] event in
+            // The library calls from its own threads; the main queue keeps the order they happened in.
+            DispatchQueue.main.async { [weak self] in MainActor.assumeIsolated { self?.deliver(event) } }
+        }
+    }
+
+    // MARK: LiveMedia
+
+    public func makeOffer(withVideo: Bool) async throws -> String {
+        guard !closed else { throw LiveNativeError.closed }
+        guard peer == nil else { throw LiveNativeError.offerAlreadyMade }
+
+        // Manual audio before the factory exists: the header says the audio unit then stays stopped until enabled.
+        let audio = RTCAudioSession.sharedInstance()
+        audio.useManualAudio = true
+        audio.isAudioEnabled = false
+        audio.add(bridge)
+
+        let factory = RTCPeerConnectionFactory()
+        self.factory = factory
+        let rtc = RTCConfiguration()
+        rtc.sdpSemantics = .unifiedPlan
+        rtc.continualGatheringPolicy = .gatherOnce
+        rtc.iceServers = configuration.iceServers.map {
+            RTCIceServer(urlStrings: $0.urls, username: $0.username, credential: $0.credential)
+        }
+        guard let peer = factory.peerConnection(
+            with: rtc,
+            constraints: RTCMediaConstraints(mandatoryConstraints: nil, optionalConstraints: nil),
+            delegate: bridge)
+        else { throw LiveNativeError.peerConnectionUnavailable }
+        self.peer = peer
+
+        let source = factory.audioSource(with: RTCMediaConstraints(mandatoryConstraints: nil, optionalConstraints: nil))
+        let track = factory.audioTrack(with: source, trackId: "live-audio")
+        track.isEnabled = micEnabled
+        microphone = track
+        let audioInit = RTCRtpTransceiverInit()
+        audioInit.direction = .sendRecv
+        guard peer.addTransceiver(with: track, init: audioInit) != nil else { throw LiveNativeError.transceiverUnavailable }
+
+        if withVideo {
+            // Only the device sends frames. Whether the broker answers it sendonly-compatible is a join check.
+            let videoInit = RTCRtpTransceiverInit()
+            videoInit.direction = .sendOnly
+            guard let transceiver = peer.addTransceiver(of: .video, init: videoInit) else {
+                throw LiveNativeError.transceiverUnavailable
+            }
+            videoSender = transceiver.sender
+        }
+
+        if let label = configuration.dataChannelLabel {
+            let channelConfiguration = RTCDataChannelConfiguration()
+            channelConfiguration.isOrdered = true
+            guard let channel = peer.dataChannel(forLabel: label, configuration: channelConfiguration) else {
+                throw LiveNativeError.dataChannelUnavailable
+            }
+            channel.delegate = bridge
+            dataChannel = channel
+        }
+
+        let offer = try await createOffer(peer)
+        guard !closed else { throw LiveNativeError.closed }
+        try await setLocalDescription(peer, offer)
+        guard !closed else { throw LiveNativeError.closed }
+
+        let deadline = ContinuousClock.now.advanced(by: configuration.iceGatheringTimeout)
+        while peer.iceGatheringState != .complete, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(50))
+            guard !closed else { throw LiveNativeError.closed }
+        }
+        guard let sdp = peer.localDescription?.sdp else { throw LiveNativeError.noLocalDescription }
+        guard sdp.contains("a=candidate") else { throw LiveNativeError.noIceCandidates }
+        return sdp
+    }
+
+    public func apply(answer: String) async throws {
+        guard !closed, let peer else { throw LiveNativeError.closed }
+        try await setRemoteDescription(peer, RTCSessionDescription(type: .answer, sdp: answer))
+        guard !closed else { throw LiveNativeError.closed }
+        applyPlayback()
+
+        // Only an accepted call reaches here, so a refusal or an early End never touched Voice or the microphone.
+        Self.latestAudioTake += 1
+        audioTake = Self.latestAudioTake
+        tookAudio = true
+        try await handoff?.liveWillTakeAudio()
+        guard !closed else { throw LiveNativeError.closed }
+        RTCAudioSession.sharedInstance().isAudioEnabled = true
+    }
+
+    public func setMicrophoneEnabled(_ enabled: Bool) {
+        micEnabled = enabled
+        microphone?.isEnabled = enabled
+    }
+
+    public func setRemotePlaybackEnabled(_ enabled: Bool) {
+        playbackEnabled = enabled
+        applyPlayback()
+    }
+
+    public func attachVideo(_ source: LiveShareSource) {
+        guard !closed, let factory, let videoSender else { return deliver(.captureFailed(source)) }
+        stopCamera()
+        screenFeed?.attach(nil)
+        switch source {
+        case .camera: startCamera(factory, videoSender)
+        case .screen: startScreen(factory, videoSender)
+        }
+    }
+
+    public func detachVideo() {
+        stopCamera()
+        screenFeed?.attach(nil)
+        videoSender?.track = nil
+    }
+
+    public func close() {
+        guard !closed else { return }
+        closed = true
+        // Audio first: the microphone is the part Dan can see (the indicator) and must not outlive the call.
+        let tookAudio = self.tookAudio
+        self.tookAudio = false
+        if tookAudio, audioTake == Self.latestAudioTake { RTCAudioSession.sharedInstance().isAudioEnabled = false }
+        stopCamera()
+        screenFeed?.attach(nil)
+        videoSender?.track = nil
+        dataChannel?.delegate = nil
+        dataChannel?.close()
+        peer?.close()
+        microphone = nil
+        videoSender = nil
+        dataChannel = nil
+        cameraTrack = nil
+        cameraSource = nil
+        screenTrack = nil
+        screenSource = nil
+        peer = nil
+        factory = nil
+        finishAudio(tookAudio: tookAudio)
+    }
+
+    // MARK: Audio
+
+    private func finishAudio(tookAudio: Bool) {
+        let audio = RTCAudioSession.sharedInstance()
+        let bridge = bridge
+        let take = audioTake
+        let handoff = handoff
+        self.handoff = nil
+        guard tookAudio, take == Self.latestAudioTake else {
+            audio.remove(bridge)
+            return
+        }
+        let timeout = configuration.audioStopTimeout
+        Task { @MainActor in
+            // The library stops its audio unit on its own thread after `isAudioEnabled = false`. Handing the session
+            // back before that is the second-microphone case, so wait for its say-so, bounded.
+            let deadline = ContinuousClock.now.advanced(by: timeout)
+            while bridge.isAudioRunning, ContinuousClock.now < deadline {
+                try? await Task.sleep(for: .milliseconds(20))
+            }
+            audio.remove(bridge)
+            if take == Self.latestAudioTake { handoff?.liveDidReleaseAudio() }
+        }
+    }
+
+    private func applyPlayback() {
+        // A disabled remote audio track plays nothing; the header-level claim, unverified on a device.
+        peer?.transceivers.filter { $0.mediaType == .audio }.forEach { $0.receiver.track?.isEnabled = playbackEnabled }
+    }
+
+    // MARK: Video
+
+    private func startCamera(_ factory: RTCPeerConnectionFactory, _ sender: RTCRtpSender) {
+        guard AVCaptureDevice.authorizationStatus(for: .video) == .authorized,
+              let choice = Self.cameraChoice(position: configuration.cameraPosition, framesPerSecond: configuration.cameraFramesPerSecond)
+        else { return deliver(.captureFailed(.camera)) }
+        let source = cameraSource ?? factory.videoSource()
+        cameraSource = source
+        let track = cameraTrack ?? factory.videoTrack(with: source, trackId: "live-camera")
+        cameraTrack = track
+        let capturer = RTCCameraVideoCapturer(delegate: source)
+        cameraCapturer = capturer
+        sender.track = track
+        startCapture(capturer, choice) { [weak self] in
+            DispatchQueue.main.async { [weak self] in MainActor.assumeIsolated { self?.cameraFailed(capturer) } }
+        }
+    }
+
+    private func cameraFailed(_ capturer: RTCCameraVideoCapturer) {
+        guard !closed, cameraCapturer === capturer else { return }
+        stopCamera()
+        videoSender?.track = nil
+        deliver(.captureFailed(.camera))
+    }
+
+    private func stopCamera() {
+        cameraCapturer?.stopCapture()
+        cameraCapturer = nil
+    }
+
+    private func startScreen(_ factory: RTCPeerConnectionFactory, _ sender: RTCRtpSender) {
+        guard let screenFeed else { return deliver(.captureFailed(.screen)) }
+        let source = screenSource ?? factory.videoSource(forScreenCast: true)
+        screenSource = source
+        let track = screenTrack ?? factory.videoTrack(with: source, trackId: "live-screen")
+        screenTrack = track
+        screenFeed.attach(RTCVideoCapturer(delegate: source))
+        sender.track = track
+    }
+
+    fileprivate struct CameraChoice {
+        let device: AVCaptureDevice
+        let format: AVCaptureDevice.Format
+        let framesPerSecond: Int
+    }
+
+    /// The device at the wanted position (else any), and the supported format nearest 1280x720, at a frame rate that
+    /// format allows.
+    private static func cameraChoice(position: AVCaptureDevice.Position, framesPerSecond: Int) -> CameraChoice? {
+        let devices = RTCCameraVideoCapturer.captureDevices()
+        guard let device = devices.first(where: { $0.position == position }) ?? devices.first else { return nil }
+        func area(_ format: AVCaptureDevice.Format) -> Int {
+            let size = CMVideoFormatDescriptionGetDimensions(format.formatDescription)
+            return Int(size.width) * Int(size.height)
+        }
+        guard let format = RTCCameraVideoCapturer.supportedFormats(for: device)
+            .min(by: { abs(area($0) - 1280 * 720) < abs(area($1) - 1280 * 720) })
+        else { return nil }
+        let highest = format.videoSupportedFrameRateRanges.map(\.maxFrameRate).max() ?? Double(framesPerSecond)
+        return CameraChoice(device: device, format: format, framesPerSecond: max(1, min(framesPerSecond, Int(highest))))
+    }
+
+    // MARK: Events
+
+    private func deliver(_ event: LiveNativeEvent) {
+        guard !closed else { return }
+        onEvent(event)
+    }
+}
+
+// The library's completion handlers run on its own threads, so they are built outside the main actor.
+
+private func createOffer(_ peer: RTCPeerConnection) async throws -> RTCSessionDescription {
+    try await withCheckedThrowingContinuation { continuation in
+        peer.offer(for: RTCMediaConstraints(mandatoryConstraints: nil, optionalConstraints: nil)) { description, error in
+            if let description {
+                continuation.resume(returning: description)
+            } else {
+                continuation.resume(throwing: error ?? LiveNativeError.noLocalDescription)
+            }
+        }
+    }
+}
+
+private func setLocalDescription(_ peer: RTCPeerConnection, _ description: RTCSessionDescription) async throws {
+    try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+        peer.setLocalDescription(description) { error in
+            if let error { continuation.resume(throwing: error) } else { continuation.resume() }
+        }
+    }
+}
+
+private func setRemoteDescription(_ peer: RTCPeerConnection, _ description: RTCSessionDescription) async throws {
+    try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+        peer.setRemoteDescription(description) { error in
+            if let error { continuation.resume(throwing: error) } else { continuation.resume() }
+        }
+    }
+}
+
+private func startCapture(
+    _ capturer: RTCCameraVideoCapturer, _ choice: LiveNativeMedia.CameraChoice, onFailure: @escaping @Sendable () -> Void
+) {
+    capturer.startCapture(with: choice.device, format: choice.format, fps: choice.framesPerSecond) { error in
+        if error != nil { onFailure() }
+    }
+}
+
+/// Receives the library's delegate callbacks on its own threads and forwards them. It holds no call state of its own
+/// beyond whether the audio unit is running.
+final class LiveNativeBridge: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDelegate, RTCAudioSessionDelegate,
+    @unchecked Sendable
+{
+    private let lock = NSLock()
+    private var emitter: (@Sendable (LiveNativeEvent) -> Void)?
+    private var audioRunning = false
+
+    var emit: (@Sendable (LiveNativeEvent) -> Void)? {
+        get { lock.withLock { emitter } }
+        set { lock.withLock { emitter = newValue } }
+    }
+
+    var isAudioRunning: Bool { lock.withLock { audioRunning } }
+
+    private func send(_ event: LiveNativeEvent) { emit?(event) }
+
+    // RTCPeerConnectionDelegate. Only the connection state matters; the rest are required and unused.
+    func peerConnection(_ peerConnection: RTCPeerConnection, didChange newState: RTCPeerConnectionState) {
+        switch newState {
+        case .new: send(.connection(.new))
+        case .connecting: send(.connection(.connecting))
+        case .connected: send(.connection(.connected))
+        case .disconnected: send(.connection(.disconnected))
+        case .failed: send(.connection(.failed))
+        case .closed: send(.connection(.closed))
+        @unknown default: break
+        }
+    }
+
+    func peerConnection(_ peerConnection: RTCPeerConnection, didChange stateChanged: RTCSignalingState) {}
+    func peerConnection(_ peerConnection: RTCPeerConnection, didAdd stream: RTCMediaStream) {}
+    func peerConnection(_ peerConnection: RTCPeerConnection, didRemove stream: RTCMediaStream) {}
+    func peerConnectionShouldNegotiate(_ peerConnection: RTCPeerConnection) {}
+    func peerConnection(_ peerConnection: RTCPeerConnection, didChange newState: RTCIceConnectionState) {}
+    func peerConnection(_ peerConnection: RTCPeerConnection, didChange newState: RTCIceGatheringState) {}
+    func peerConnection(_ peerConnection: RTCPeerConnection, didGenerate candidate: RTCIceCandidate) {}
+    func peerConnection(_ peerConnection: RTCPeerConnection, didRemove candidates: [RTCIceCandidate]) {}
+    func peerConnection(_ peerConnection: RTCPeerConnection, didOpen dataChannel: RTCDataChannel) {}
+
+    // RTCDataChannelDelegate
+    func dataChannelDidChangeState(_ dataChannel: RTCDataChannel) {
+        send(.dataChannel(open: dataChannel.readyState == .open))
+    }
+
+    func dataChannel(_ dataChannel: RTCDataChannel, didReceiveMessageWith buffer: RTCDataBuffer) {
+        send(.dataMessage(buffer.data, isBinary: buffer.isBinary))
+    }
+
+    // RTCAudioSessionDelegate, called on a system notification thread or a WebRTC thread (per the header).
+    func audioSessionDidBeginInterruption(_ session: RTCAudioSession) {
+        send(.audioInterruptionBegan)
+    }
+
+    func audioSessionDidEndInterruption(_ session: RTCAudioSession, shouldResumeSession: Bool) {
+        send(.audioInterruptionEnded(shouldResume: shouldResumeSession))
+    }
+
+    func audioSessionDidChangeRoute(
+        _ session: RTCAudioSession, reason: AVAudioSession.RouteChangeReason, previousRoute: AVAudioSessionRouteDescription
+    ) {
+        send(.audioRouteChanged(reason))
+    }
+
+    func audioSessionMediaServerTerminated(_ session: RTCAudioSession) { send(.audioMediaServicesLost) }
+    func audioSessionMediaServerReset(_ session: RTCAudioSession) { send(.audioMediaServicesReset) }
+    func audioSessionDidStartPlayOrRecord(_ session: RTCAudioSession) { lock.withLock { audioRunning = true } }
+    func audioSessionDidStopPlayOrRecord(_ session: RTCAudioSession) { lock.withLock { audioRunning = false } }
+}
+
+extension LivePeerSession {
+    /// The proposed mapping from the adapter's events to the session. Untested on a device.
+    /// - An audio interruption holds the microphone, as the Voice engine's interruption does.
+    /// - Losing or resetting the media services, a failed peer connection or a closed one ends the call as reconnectable.
+    /// - A source that could not start is stopped, so the broker is told the share ended.
+    /// - Route changes and data-channel traffic need no session call. `disconnected` can recover, so it waits.
+    public func handleNative(_ event: LiveNativeEvent) {
+        switch event {
+        case .audioInterruptionBegan: setAudioInterrupted(true)
+        case .audioInterruptionEnded: setAudioInterrupted(false)
+        case .audioMediaServicesLost, .audioMediaServicesReset, .connection(.failed), .connection(.closed): transportLost()
+        case let .captureFailed(source): stopShare(source)
+        case .audioRouteChanged, .connection, .dataChannel, .dataMessage: break
+        }
+    }
+}
+#endif
