@@ -1800,6 +1800,54 @@ final class ChatTurnObservationCoordinatorTests: XCTestCase {
     }
 
     @MainActor
+    func testARunningReplyFoundAfterALostSendIsNeverTakenAsItsAnswer() async {
+        let lost = PendingDispatchedSubmissionDescriptor(
+            sessionID: "12", text: "Yes, book it", submittedAttachmentIDs: ["a1"], priorMessageIDs: ["10"]
+        )
+        var historyReads = 0
+        func reconcile(
+            _ pending: PendingDispatchedSubmissionDescriptor?,
+            outcome: ChatActiveTurnReattachOutcome,
+            sending: Bool = false
+        ) async -> ChatDispatchedSubmissionReconciliation {
+            await ChatDispatchedSubmissionReconciler.reconcile(
+                pending: pending,
+                fallbackSessionID: "12",
+                isSending: { sending },
+                isSuspended: { false },
+                reattachActiveTurn: { _ in outcome },
+                fetchSessionHistoryPage: { _, _ in
+                    historyReads += 1
+                    return nil
+                }
+            )
+        }
+
+        // A reply that runs in the session may be the lost request's or another device's, because the active-turn list
+        // names no submission. However it was found, the request stays unsettled and its text is returned to its owner.
+        let found = await reconcile(lost, outcome: .attached)
+        let busyAndFollowing = await reconcile(lost, outcome: .busy, sending: true)
+        let alreadyFollowing = await reconcile(lost, outcome: .noActiveTurn, sending: true)
+        XCTAssertEqual([found, busyAndFollowing, alreadyFollowing], Array(repeating: .activeTurnFound, count: 3))
+        XCTAssertEqual(historyReads, 0)
+
+        // A lookup that is still running elsewhere, or has failed, decides nothing and keeps the recovery as it was.
+        let deferred = await reconcile(lost, outcome: .busy, sending: false)
+        let failed = await reconcile(lost, outcome: .lookupFailed)
+        XCTAssertEqual(deferred, .deferred)
+        XCTAssertEqual(failed, .unknown)
+
+        // With no unsent text there is nothing to protect, so following the reply is all there is to do.
+        let noText = await reconcile(nil, outcome: .attached)
+        XCTAssertEqual(noText, .reattached)
+
+        // The text always has a plain notice that says where it went.
+        typealias Result = ChatDispatchedSubmissionReconciliation
+        XCTAssertEqual(Result.activeTurnCopyKey(placement: .backInComposer), .sendActiveReply)
+        XCTAssertEqual(Result.activeTurnCopyKey(placement: .keptApart), .sendActiveReplyApart)
+    }
+
+    @MainActor
     func testDispatchedSubmissionRequiresExactAttachmentIDsAndPagesSessionHistoryPastFiftyRows() async throws {
         func makeAttachment(_ id: String) -> [String: Any] {
             [

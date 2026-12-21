@@ -3325,6 +3325,25 @@ final class JarvisChatModel: ObservableObject {
             clearPendingSubmissionRecovery()
             failedTurn = nil
             dismissTurnNotice()
+        case .activeTurnFound:
+            // The reply being followed may answer this request or be another device's turn: the active-turn list names no
+            // submission. Following it settles nothing, so the text goes back to its owner (the composer when untouched,
+            // otherwise apart) and is never sent again by itself. It rides on the action error, which outlives the reply's
+            // end, and Retry opens when the reply ends.
+            guard let pending else { return }
+            clearPendingSubmissionRecovery()
+            var failed = FailedTurn(
+                text: pending.text,
+                attachments: pending.attachments,
+                visualFrame: pending.visualFrame
+            )
+            failed.restoredDraftRevision = restoreDraftIfUntouched(pending)
+            unconfirmedTurnID = nil
+            dismissTurnNotice()
+            failedTurn = failed
+            actionError = chatCopy(ChatDispatchedSubmissionReconciliation.activeTurnCopyKey(
+                placement: failed.restoredDraftRevision == nil ? .keptApart : .backInComposer
+            ))
         case .sameWordsFound:
             // The history carries no identity of the submission, so matching words never prove this device sent them:
             // another device, or Dan repeating himself on purpose, writes the same words. The text goes back to its owner

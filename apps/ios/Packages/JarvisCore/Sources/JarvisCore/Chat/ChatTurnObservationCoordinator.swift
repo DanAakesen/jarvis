@@ -1649,7 +1649,13 @@ public struct PendingDispatchedSubmissionDescriptor: Equatable, Sendable {
 }
 
 public enum ChatDispatchedSubmissionReconciliation: Equatable, Sendable {
+    /// A running reply is followed and there was no unsent text to protect.
     case reattached
+    /// A reply is running in this session and is followed, while a request whose answer was lost is still unsettled.
+    /// The active-turn list does not say which submission started it, so it can be the reply to that request or a turn
+    /// another device started. It never settles the request as delivered: the text stays recoverable with its owner
+    /// and is never sent again by itself. Nothing stored here claims the words, so this is not `.sameWordsFound`.
+    case activeTurnFound
     case deferred
     /// A message with exactly these words, with exactly these files, is stored in this session after the request was
     /// sent. Neither the stored message nor the history carries the identity of the submission that was sent, so this
@@ -1665,6 +1671,14 @@ public enum ChatDispatchedSubmissionReconciliation: Equatable, Sendable {
         switch placement {
         case .backInComposer: .sendSameWords
         case .keptApart: .sendSameWordsApart
+        }
+    }
+
+    /// The notice for text that went back to its owner because a reply is running and nothing says whose it is.
+    public static func activeTurnCopyKey(placement: ChatFailedRequestPlacement) -> JarvisChatLocalizationKey {
+        switch placement {
+        case .backInComposer: .sendActiveReply
+        case .keptApart: .sendActiveReplyApart
         }
     }
 }
@@ -1690,15 +1704,17 @@ public enum ChatDispatchedSubmissionReconciler {
         let targetSessionID = pending?.sessionID ?? fallbackSessionID
         let outcome = await reattachActiveTurn(targetSessionID)
         guard !Task.isCancelled, !isSuspended() else { return .deferred }
+        // Following a reply never proves it answers this request: only an unsent request needs to stay recoverable.
+        let followed: ChatDispatchedSubmissionReconciliation = pending == nil ? .reattached : .activeTurnFound
         switch outcome {
         case .attached:
-            return .reattached
+            return followed
         case .busy:
-            return isSending() ? .reattached : .deferred
+            return isSending() ? followed : .deferred
         case .lookupFailed:
             return .unknown
         case .noActiveTurn:
-            if isSending() { return .reattached }
+            if isSending() { return followed }
         }
         guard let pending, let sessionID = targetSessionID, !sessionID.isEmpty else {
             return .unknown

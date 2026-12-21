@@ -169,6 +169,8 @@ public enum JarvisChatLocalizationKey: String, CaseIterable, Sendable {
     case steerStoppingApart = "chat.steerStoppingApart"
     case sendSameWords = "chat.sendSameWords"
     case sendSameWordsApart = "chat.sendSameWordsApart"
+    case sendActiveReply = "chat.sendActiveReply"
+    case sendActiveReplyApart = "chat.sendActiveReplyApart"
     case foreignTurnRunning = "chat.foreignTurnRunning"
     case sendHeldUntilReplyEnds = "chat.sendHeldUntilReplyEnds"
     case steerNeedsOwnText = "chat.steerNeedsOwnText"
