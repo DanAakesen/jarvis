@@ -76,13 +76,16 @@ final class FakeBroker: LiveBroker {
     var replies: [LiveConnectOutcome] = []
     var holdsReplies = false
     private(set) var offers: [String] = []
+    /// The `share` each offer declared, in the order the offers were made; nil is an audio-only offer.
+    private(set) var shares: [LiveShareSource?] = []
     private(set) var sent: [LiveControlFrame] = []
     private var waiting: [CheckedContinuation<LiveConnectOutcome, Never>] = []
 
     var waitingCount: Int { waiting.count }
 
-    func connect(offerSDP: String) async -> LiveConnectOutcome {
+    func connect(offerSDP: String, share: LiveShareSource?) async -> LiveConnectOutcome {
         offers.append(offerSDP)
+        shares.append(share)
         if holdsReplies { return await withCheckedContinuation { waiting.append($0) } }
         return replies.isEmpty ? .fallback("create_failed") : replies.removeFirst()
     }
@@ -280,12 +283,12 @@ final class Rig {
 
     /// A call that is already live.
     static func live(
-        epoch: Int = 1, video: Bool = false, offerVideo: Bool = false, grantId: String? = "grant-1", typedOwner: String? = nil,
-        typedOwnerEpoch: Int? = nil
+        epoch: Int = 1, video: Bool = false, offerVideo: Bool = false, declaring share: LiveShareSource? = nil,
+        grantId: String? = "grant-1", typedOwner: String? = nil, typedOwnerEpoch: Int? = nil
     ) async -> Rig {
         let rig = Rig(typedOwner: typedOwner, typedOwnerEpoch: typedOwnerEpoch)
         rig.broker.replies = [ready(epoch: epoch, video: video, grantId: grantId)]
-        await rig.session.start(offerVideo: offerVideo)
+        await rig.session.start(offerVideo: offerVideo, declaring: share)
         return rig
     }
 

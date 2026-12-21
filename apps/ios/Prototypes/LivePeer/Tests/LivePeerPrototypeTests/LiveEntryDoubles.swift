@@ -117,8 +117,10 @@ enum HostFrames {
     /// What `answer` is once the JSON is decoded.
     static let answerSDP = "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n"
 
-    static func entry(max: Int = 65_536) -> String {
-        #"{"type":"jarvis.live.entry","experimental":true,"scope":"iphone","maxSdpChars":\#(max)}"#
+    /// `shares` is what the host advertises it will take on an offer; nil is a host from before that frame existed.
+    static func entry(max: Int = 65_536, shares: [String]? = nil) -> String {
+        let advertised = shares.map { #","shares":[\#($0.map { "\"\($0)\"" }.joined(separator: ","))]"# } ?? ""
+        return #"{"type":"jarvis.live.entry","experimental":true,"scope":"iphone","maxSdpChars":\#(max)\#(advertised)}"#
     }
 
     static func ready(session: String = "js-1", grant: String = "grant-1", epoch: Int = 1, video: Bool = false) -> String {
@@ -213,7 +215,9 @@ final class EntryRig {
     }
 
     @discardableResult
-    func start(offerVideo: Bool = false) -> Task<Void, Never> { call.start(offerVideo: offerVideo) }
+    func start(offerVideo: Bool = false, declaring share: LiveShareSource? = nil) -> Task<Void, Never> {
+        call.start(offerVideo: offerVideo, declaring: share)
+    }
 
     /// Waits until the call has opened its `n`th socket. The token is read off the main actor, so the socket is not there
     /// the moment `start` returns.

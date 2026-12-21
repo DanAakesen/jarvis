@@ -56,6 +56,7 @@ public final class LiveEntryClient: LiveBroker, LiveTypedChannel {
         let transport: any WebSocketTransport
         var phase: Phase = .awaitingEntry
         var maxSdpChars = LiveEntryWire.maxOfferCharacters
+        var shares: Set<LiveShareSource> = []
         var stamp: LiveEntryStamp?
         var acceptsMicrophoneClaim = false
         var broken = false
@@ -105,6 +106,7 @@ public final class LiveEntryClient: LiveBroker, LiveTypedChannel {
     private var link: Link?
     private var awaiter: CheckedContinuation<LiveConnectOutcome, Never>?
     private var pendingOffer: String?
+    private var pendingShare: LiveShareSource?
     private var opening: Int?
     private var connectSerial = 0
 
@@ -126,7 +128,7 @@ public final class LiveEntryClient: LiveBroker, LiveTypedChannel {
 
     // MARK: LiveBroker
 
-    public func connect(offerSDP: String) async -> LiveConnectOutcome {
+    public func connect(offerSDP: String, share: LiveShareSource?) async -> LiveConnectOutcome {
         // The next offer only after the previous one was answered or refused (L3). A socket that Dan ended while it was still
         // opening is not an offer in flight: it closes itself when it comes up, and a Start made since is not held for it.
         guard awaiter == nil, opening != connectSerial else { return .denied(.invalidOffer) }
@@ -151,6 +153,7 @@ public final class LiveEntryClient: LiveBroker, LiveTypedChannel {
         return await withCheckedContinuation { continuation in
             awaiter = continuation
             pendingOffer = offerSDP
+            pendingShare = share
             deliverOffer(on: link)
         }
     }
@@ -289,7 +292,15 @@ public final class LiveEntryClient: LiveBroker, LiveTypedChannel {
         // Before the entry frame the offer waits: it is sent when that frame arrives.
         guard let sdp = pendingOffer, link.phase == .idle || link.phase == .live else { return }
         pendingOffer = nil
-        guard sdp.utf16.count <= link.maxSdpChars, let text = try? LiveEntryWire.offer(sdp) else {
+        let share = pendingShare
+        pendingShare = nil
+        // A host that does not advertise the source would end the entry on the unknown key, and without it refuses the
+        // video: either way the offer is never sent. The entry stays open for the audio-only offer that follows.
+        if let share, !link.shares.contains(share) {
+            resolve(.denied(.videoNotPermitted))
+            return
+        }
+        guard sdp.utf16.count <= link.maxSdpChars, let text = try? LiveEntryWire.offer(sdp, share: share) else {
             resolve(.denied(.invalidOffer))
             return
         }
@@ -327,9 +338,10 @@ public final class LiveEntryClient: LiveBroker, LiveTypedChannel {
             return false
         }
         switch frame {
-        case let .entry(_, max):
+        case let .entry(_, max, shares):
             guard link.phase == .awaitingEntry else { return true }
             link.maxSdpChars = max
+            link.shares = shares
             link.phase = .idle
             deliverOffer(on: link)
         case let .ready(ready):
@@ -429,6 +441,7 @@ public final class LiveEntryClient: LiveBroker, LiveTypedChannel {
         guard let continuation = awaiter else { return }
         awaiter = nil
         pendingOffer = nil
+        pendingShare = nil
         continuation.resume(returning: outcome)
     }
 }

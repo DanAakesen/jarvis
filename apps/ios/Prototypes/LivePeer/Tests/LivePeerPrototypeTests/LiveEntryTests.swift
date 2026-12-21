@@ -221,6 +221,37 @@ final class LiveEntryTests: XCTestCase {
 
     // MARK: Refusals
 
+    func testTheOfferDeclaresTheCameraOnlyWhenTheHostAdvertisedItAndAnOlderHostGetsNoShareKey() async {
+        let rig = EntryRig()
+        rig.nextSockets = [{ FakeLiveSocket(greeting: HostFrames.entry(shares: ["camera", "screen"])) }]
+        let task = rig.start(offerVideo: true, declaring: .camera)
+        let socket = await rig.untilSocket()
+        await rig.untilSent(1, on: socket)
+        XCTAssertEqual(socket.sentObject(0)["share"] as? String, "camera")
+        XCTAssertTrue(rig.media.offers[0].contains("m=video"))
+        socket.push(HostFrames.ready(video: true))
+        await task.value
+        XCTAssertEqual(rig.media.attached, .camera, "capture starts at ready")
+        XCTAssertEqual(socket.sentTypes, ["jarvis.live.offer"], "no share frame: the host starts a declared share itself")
+
+        // An entry without `shares` is a host from before the declaration: it would end the entry on the unknown key, so
+        // nothing with a share is written, and the audio-only offer that follows goes on the same socket.
+        let older = EntryRig()
+        let olderTask = older.start(offerVideo: true, declaring: .camera)
+        let olderSocket = await older.untilSocket()
+        await older.untilSent(1, on: olderSocket)
+        XCTAssertEqual(older.medias.count, 2)
+        XCTAssertTrue(older.medias[0].offers[0].contains("m=video"))
+        XCTAssertFalse(older.media.offers[0].contains("m=video"))
+        XCTAssertNil(olderSocket.sentObject(0)["share"])
+        olderSocket.push(HostFrames.ready())
+        await olderTask.value
+        XCTAssertEqual(older.session.phase, .live)
+        XCTAssertNil(older.media.attached)
+        XCTAssertEqual(olderSocket.sentTypes, ["jarvis.live.offer"])
+        XCTAssertTrue(older.events.contains(.shareRefused(.camera, .videoNotPermitted)))
+    }
+
     func testADeniedVideoOfferIsRetriedAudioOnlyOnTheSameSocketAndTheSameToken() async {
         let rig = EntryRig()
         let task = rig.start(offerVideo: true)
@@ -857,7 +888,11 @@ final class LiveEntryTests: XCTestCase {
     // MARK: What the phone reads
 
     func testTheHostsOwnFramesDecodeAndAnythingElseIsIgnoredNotTrusted() throws {
-        XCTAssertEqual(try LiveEntryWire.decode(HostFrames.entry()), .entry(scope: "iphone", maxSdpChars: 65_536))
+        XCTAssertEqual(try LiveEntryWire.decode(HostFrames.entry()), .entry(scope: "iphone", maxSdpChars: 65_536, shares: []))
+        XCTAssertEqual(
+            try LiveEntryWire.decode(HostFrames.entry(shares: ["camera", "screen", "mic"])),
+            .entry(scope: "iphone", maxSdpChars: 65_536, shares: [.camera, .screen]),
+            "a source this build does not know is not one it can declare")
         XCTAssertEqual(try LiveEntryWire.decode(HostFrames.refused("fallback", "create_failed")), .refused(.fallback, reason: "create_failed"))
         XCTAssertEqual(
             try LiveEntryWire.decode(HostFrames.ended("end", session: nil, grant: nil)),

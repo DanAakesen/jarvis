@@ -342,6 +342,83 @@ final class LivePeerSessionTests: XCTestCase {
         XCTAssertEqual(rig.session.phase, .live)
     }
 
+    // MARK: Declared share
+
+    func testADeclaredCameraIsOnTheOfferAndSendingFromReadyWithoutAFrameFromThePhone() async {
+        let rig = await Rig.live(video: true, offerVideo: true, declaring: .camera)
+        XCTAssertEqual(rig.broker.shares, [.camera] as [LiveShareSource?])
+        XCTAssertEqual(rig.session.phase, .live)
+        XCTAssertEqual(rig.session.activeShare, .camera)
+        XCTAssertEqual(rig.media.attached, .camera, "the track is on the sender the moment the call is live")
+        XCTAssertTrue(rig.broker.sent.isEmpty, "the host starts a declared share at ready: nothing is asked of it")
+    }
+
+    func testStoppingStopsCaptureAtOnceAndStartingAgainInTheSameEpochAsksTheHost() async {
+        let rig = await Rig.live(epoch: 3, video: true, offerVideo: true, declaring: .camera)
+        rig.session.stopShare(.camera)
+        XCTAssertNil(rig.media.attached)
+        XCTAssertNil(rig.session.activeShare)
+        XCTAssertEqual(rig.broker.sent.map(\.control), [.share(.camera, started: false)])
+        XCTAssertEqual(rig.session.phase, .live)
+
+        rig.session.startShare(.camera)
+        XCTAssertEqual(rig.broker.sent.last?.control, .share(.camera, started: true))
+        XCTAssertEqual(rig.broker.sent.last?.epoch, 3, "a resume is for the epoch the share was declared in")
+        XCTAssertNil(rig.media.attached, "the camera comes back only when the host applies it")
+        rig.answerLastControl(#"{"status":"applied","stoppedCallIds":[]}"#, epoch: 3)
+        XCTAssertEqual(rig.media.attached, .camera)
+        XCTAssertEqual(rig.session.activeShare, .camera)
+    }
+
+    func testAWithdrawnCameraStaysOffUntilANewOfferDeclaresItAgain() async {
+        let rig = await Rig.live(video: true, offerVideo: true, declaring: .camera)
+        rig.receive("share.revoke", #""source":"camera","reason":"revoked""#)
+        XCTAssertNil(rig.media.attached)
+        XCTAssertEqual(rig.broker.sent.map(\.control), [.share(.camera, started: false)], "the ack, so the host keeps the call")
+        XCTAssertEqual(rig.session.withdrawnShares, [.camera])
+
+        rig.session.startShare(.camera)
+        XCTAssertEqual(rig.broker.sent.count, 1, "a start the host would refuse is not sent")
+        XCTAssertEqual(rig.events.last, .shareRefused(.camera, .videoNotPermitted))
+        XCTAssertNil(rig.media.attached)
+        XCTAssertEqual(rig.session.phase, .live)
+
+        rig.session.hangUp()
+        rig.broker.replies = [Rig.ready(epoch: 2, video: true)]
+        await rig.session.start(offerVideo: true, declaring: .camera)
+        XCTAssertEqual(rig.broker.shares, [.camera, .camera] as [LiveShareSource?])
+        XCTAssertTrue(rig.session.withdrawnShares.isEmpty)
+        XCTAssertEqual(rig.media.attached, .camera)
+    }
+
+    func testAHostThatDoesNotTakeTheDeclarationGetsAnAudioOnlyOfferAndNoCapture() async {
+        let rig = Rig()
+        rig.broker.replies = [.denied(.videoNotPermitted), Rig.ready()]
+        await rig.session.start(offerVideo: true, declaring: .camera)
+        XCTAssertEqual(rig.broker.shares, [.camera, nil])
+        XCTAssertEqual(rig.session.phase, .live)
+        XCTAssertNil(rig.session.activeShare)
+        XCTAssertNil(rig.media.attached)
+        XCTAssertEqual(rig.events.filter { $0 == .shareRefused(.camera, .videoNotPermitted) }.count, 1)
+
+        let noVideo = await Rig.live(video: false, offerVideo: true, declaring: .camera)
+        XCTAssertNil(noVideo.media.attached, "an answer without video is not a share")
+        XCTAssertTrue(noVideo.events.contains(.shareRefused(.camera, .videoNotNegotiated)))
+    }
+
+    func testEndingACallWithTheCameraOnStopsCaptureAtOnceAndLetsGoOfThePeerWhenTheHostHasHeardIt() async {
+        let rig = await Rig.live(video: true, offerVideo: true, declaring: .camera)
+        rig.broker.holdsHangups = true
+        rig.session.hangUp()
+        XCTAssertNil(rig.media.attached, "capture stops before the host has answered")
+        XCTAssertNil(rig.session.activeShare)
+        XCTAssertEqual(rig.session.phase, .ended)
+        XCTAssertTrue(rig.events.contains(.releaseShare(.camera)))
+        XCTAssertFalse(rig.media.isClosed)
+        rig.broker.settleHangups()
+        XCTAssertTrue(rig.media.isClosed)
+    }
+
     // MARK: Video state
 
     /// Follows a rig the way the app model does: the session's events in order, then what the session is sending.
