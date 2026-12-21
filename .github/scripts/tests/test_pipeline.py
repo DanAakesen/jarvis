@@ -88,6 +88,7 @@ class QualificationTests(unittest.TestCase):
         self.assertTrue(selection([".agents/skills/jarvis-design/SKILL.md"])["python"])
         self.assertFalse(any(selection([".agents/skills/jarvis-design/SKILL.md"])[c] for c in CHECKS if c != "python"))
         self.assertEqual(deploy_parts(".github/scripts/pi_backend_configuration.py"), {"infra"})
+        self.assertEqual(deploy_parts(".github/scripts/live_trial_configuration.py"), {"infra"})
 
     def test_mirror_path_rule_also_runs_the_backend_drift_test(self):
         engine = selection(["apps/vault-mirror/src/engine/normalize.ts"])
@@ -628,6 +629,18 @@ class DeployWorkflowTests(unittest.TestCase):
         self.assertIn("@secure()", bicep)
         self.assertIn("JARVIS_PI_MCP_SECRET", bicep)
         self.assertIn("JARVIS_PI_AZURE_MCP_URL", bicep)
+
+    def test_bicep_carries_the_opt_in_live_pair_from_the_running_app_without_enabling_it(self):
+        script = (ROOT / ".github/scripts/deploy_bicep.sh").read_text()
+        bicep = (ROOT / "infra/main.bicep").read_text()
+        for name in ("JARVIS_LIVE_TRIAL_DEPLOYMENT", "JARVIS_LIVE_TRIAL_BACKEND_DEPLOYMENT"):
+            self.assertIn(f"name=='{name}'", script)
+            self.assertIn(f"name: '{name}'", bicep)
+        self.assertIn("live_trial_configuration.py", script)
+        self.assertIn('liveTrialConfiguration="$live_trial_configuration"', script)
+        self.assertIn("param liveTrialConfiguration object = {}", bicep)
+        self.assertIn("liveTrialConfigured ? [", bicep)
+        self.assertIn(".github/scripts/live_trial_configuration.py", (ROOT / ".github/workflows/deploy.yml").read_text())
 
     def test_bicep_omits_obsolete_62_deployments_and_keeps_serialized_chain(self):
         bicep = (ROOT / "infra/main.bicep").read_text()

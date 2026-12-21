@@ -57,8 +57,9 @@ export interface LiveDevice {
    * `resume` is the `jarvisSessionId` of an earlier `ready`: it asks to RETURN to that conversation on a new socket. Left out, the
    * offer is a new call. A refused return (`conversation_unavailable`) leaves the entry open and never starts a new call by itself.
    * `windowsOrigin` and `windowsTabGrant` are where Dan says he is, for a Windows call: the host verifies them, never trusts them.
+   * `share` is the one source Dan explicitly shares on this offer's video; a client sends it only when the entry says `shares`.
    */
-  offer(sdp: string, options?: { readonly resume?: string; readonly windowsOrigin?: unknown; readonly windowsTabGrant?: unknown }): void;
+  offer(sdp: string, options?: { readonly resume?: string; readonly windowsOrigin?: unknown; readonly windowsTabGrant?: unknown; readonly share?: unknown }): void;
   end(): void;
   /** A control stamped from the current binding. `override` replaces fields to send a deliberately wrong one. */
   control(type: 'jarvis.live.stop' | 'jarvis.live.share' | 'jarvis.live.hangup', fields?: Frame, override?: Frame): string;
@@ -154,6 +155,7 @@ export function connectLiveDevice(options: LiveDeviceOptions): LiveDevice {
         ...(options?.resume !== undefined ? { jarvisSessionId: options.resume } : {}),
         ...(options?.windowsOrigin !== undefined ? { windowsOrigin: options.windowsOrigin } : {}),
         ...(options?.windowsTabGrant !== undefined ? { windowsTabGrant: options.windowsTabGrant } : {}),
+        ...(options?.share !== undefined ? { share: options.share } : {}),
       });
     },
     end() {
