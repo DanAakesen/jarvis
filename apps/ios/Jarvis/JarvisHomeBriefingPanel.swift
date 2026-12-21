@@ -46,26 +46,28 @@ struct JarvisHomeBriefingPanel: View {
             .accessibilityLabel(copy(.loading))
             .accessibilityIdentifier("today.briefing.loading")
         case .empty:
-            JarvisEmptyState(title: copy(.briefingEmpty), message: copy(.briefingEmptyMessage))
+            JarvisEmptyState(title: copy(.briefingEmpty), message: copy(.briefingEmptyMessage), isPadded: false)
                 .accessibilityIdentifier("today.briefing.empty")
         case .unconfirmed:
             JarvisEmptyState(
                 title: copy(.briefingUnconfirmed), message: copy(store.isHeld ? .briefingWait : .briefingUnconfirmedMessage),
-                actionTitle: copy(.retry), action: onRetry, isActionDisabled: store.isHeld || store.isLoading
+                actionTitle: copy(.retry), action: onRetry, isActionDisabled: store.isHeld || store.isLoading,
+                isPadded: false
             )
             .accessibilityIdentifier("today.briefing.unconfirmed")
         case .unavailable:
-            JarvisEmptyState(title: copy(.briefingUnavailable), message: copy(.briefingUnavailableMessage))
+            JarvisEmptyState(title: copy(.briefingUnavailable), message: copy(.briefingUnavailableMessage), isPadded: false)
                 .accessibilityIdentifier("today.briefing.unavailable")
         case .failed(.olderServer):
-            JarvisEmptyState(title: copy(.briefingOldServer), message: copy(.briefingOldServerMessage))
+            JarvisEmptyState(title: copy(.briefingOldServer), message: copy(.briefingOldServerMessage), isPadded: false)
                 .accessibilityIdentifier("today.briefing.oldServer")
         case .failed(let failure):
             let offline = failure == .offline
             JarvisFailureNotice(
                 title: copy(offline ? .briefingOffline : .briefingReadFailed),
                 message: store.isHeld ? copy(.briefingWait) : copy(offline ? .briefingOfflineMessage : .briefingReadFailedMessage),
-                actionTitle: copy(.retry), action: onRetry, isActionDisabled: store.isHeld || store.isLoading
+                actionTitle: copy(.retry), action: onRetry, isActionDisabled: store.isHeld || store.isLoading,
+                isPadded: false
             )
             .accessibilityIdentifier("today.briefing.failed")
         }
@@ -133,7 +135,8 @@ struct JarvisHomeBriefingPanel: View {
     }
 
     /// Paging is shown only for more than one message, in its own compact row under the text. At accessibility text
-    /// sizes the answer buttons join it there.
+    /// sizes the answer buttons join it there. The row starts where the icon button's glyph, not its 44 pt hit area,
+    /// meets the text edge, so its first button lines up with the message above it.
     @ViewBuilder
     private func footer(_ item: JarvisHomeBriefingItem) -> some View {
         let stacked = typeSize.isAccessibilitySize
@@ -142,6 +145,7 @@ struct JarvisHomeBriefingPanel: View {
                 if store.items.count > 1 { stepping }
                 if stacked { answering(item) }
             }
+            .padding(.leading, -(JarvisControlMetrics.iconButtonDiameter - JarvisControlMetrics.iconButtonGlyph) / 2)
         }
     }
 

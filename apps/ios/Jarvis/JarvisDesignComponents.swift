@@ -735,7 +735,8 @@ struct JarvisToast: View {
 }
 
 /// The empty state (ScreenPhoneStates, `.jv-pfempty`): one true sentence in bold, what comes next, and one small
-/// action. No illustration and no big icon.
+/// action. No illustration and no big icon. It brings its own inset for a flush panel body; `isPadded: false` is for a
+/// body that already pads its content, so the text is not inset twice.
 struct JarvisEmptyState: View {
     let title: String
     var message: String?
@@ -743,6 +744,7 @@ struct JarvisEmptyState: View {
     var actionImage: String?
     var action: (() -> Void)?
     var isActionDisabled = false
+    var isPadded = true
     @Environment(\.jarvisDesign) private var design
 
     var body: some View {
@@ -766,22 +768,24 @@ struct JarvisEmptyState: View {
                 .padding(.top, 3)
             }
         }
-        .padding(.horizontal, 14)
-        .padding(.top, 14)
-        .padding(.bottom, 13)
+        .padding(.horizontal, isPadded ? 14 : 0)
+        .padding(.top, isPadded ? 14 : 0)
+        .padding(.bottom, isPadded ? 13 : 0)
         .frame(maxWidth: .infinity, alignment: .leading)
         .accessibilityElement(children: .contain)
     }
 }
 
 /// Something failed (ScreenPhoneStates, `.jv-pffail`): only the part that failed says so, in its place: what failed
-/// and since when, what can be done, and one button that does it.
+/// and since when, what can be done, and one button that does it. `isPadded: false` is for a body that already pads
+/// its content (see `JarvisEmptyState`).
 struct JarvisFailureNotice: View {
     let title: String
     var message: String?
     var actionTitle: String?
     var action: (() -> Void)?
     var isActionDisabled = false
+    var isPadded = true
     @Environment(\.jarvisDesign) private var design
 
     var body: some View {
@@ -803,8 +807,8 @@ struct JarvisFailureNotice: View {
                     .padding(.top, 3)
             }
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 12)
+        .padding(.horizontal, isPadded ? 14 : 0)
+        .padding(.vertical, isPadded ? 12 : 0)
         .frame(maxWidth: .infinity, alignment: .leading)
         .accessibilityElement(children: .contain)
     }
