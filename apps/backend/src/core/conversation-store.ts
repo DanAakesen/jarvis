@@ -84,6 +84,13 @@ export interface ConversationHistoryMessage extends ConversationMessage {
   readonly attachments: readonly ConversationAttachmentReference[];
   /** Present when every push delivery row for this Jarvis message ended in a terminal failure without delivery. */
   readonly pushDelivery?: 'abandoned';
+  /**
+   * Proof that this stored owner message answers one client submission, read from the receipt written in the message's own transaction.
+   * Only for the owner's own Send or Steer that carried a submission ID; `sourceTurnId` is the turn it belongs to (its own id for a turn).
+   */
+  readonly submissionId?: string;
+  readonly submissionKind?: SubmissionKind;
+  readonly sourceTurnId?: string;
 }
 
 export interface ConversationSteeringMessage {
@@ -261,6 +268,8 @@ export interface ConversationStore {
     readonly before?: string;
     /** UI feed only; internal context/source reads retain global history. */
     readonly excludeRuntimeTests?: boolean;
+    /** The owner's object ID. Only then are the owner's submission receipts attached to their messages; any other caller gets none. */
+    readonly submissionOwner?: string;
   }): Promise<ConversationHistoryPage>;
   searchMessages?(
     input: ConversationSearchInput,

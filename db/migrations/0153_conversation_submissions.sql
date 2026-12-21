@@ -12,3 +12,5 @@ CREATE TABLE dbo.conversation_submissions (
   CONSTRAINT PK_conversation_submissions PRIMARY KEY (owner_object_id, submission_id),
   CONSTRAINT CK_conversation_submissions_kind CHECK (kind IN ('turn', 'steer'))
 );
+-- History attaches the owner's receipts to the page's messages by message id.
+CREATE INDEX IX_conversation_submissions_message ON dbo.conversation_submissions (owner_object_id, message_id);
