@@ -105,7 +105,8 @@ import { serializeAskJarvis } from './tool-policy.js';
  *     revoke stays). A reconnect under a valid grant is not a revoke: a receipt for a kept call is still recorded under its original
  *     epoch. Nothing here ever infers `device_not_stopped`: a timeout, a cancel or `nothing_running` leaves a dispatched call
  *     `unconfirmed` (when it was stopped) or without an effect (when it was not).
- * Every bound is a PROPOSAL (`PROPOSED_LIVE_BOUNDS`), injected and read nowhere in production.
+ * Every bound is a PROPOSAL (`PROPOSED_LIVE_BOUNDS`): proposed and not confirmed by the owner, yet it IS what the trial host uses
+ * (`createLiveEntryHost` defaults to it and `index.ts` injects none), unless a host passes its own `bounds`.
  *
  * Identity: `jarvisSessionId` is the server's, stable across reconnects. `epoch` counts Foundry sessions of it. `grantId` is minted per
  * grant of Dan's: the same Jarvis session granted again has a new one, so a frame from an earlier grant is stale even when the
@@ -187,7 +188,11 @@ export interface LiveBounds {
   readonly maxRequestRecords: number;
 }
 
-/** PROPOSED, not decided and not read by any production path. */
+/**
+ * PROPOSED and not confirmed by the owner, but the production default: when the trial is enabled, the entry host and its transport use
+ * these values unless a host injects others. They bound only creation, attach, close, share, reattach, outbox, failures and request
+ * memory; none is a call duration, idle or spend limit.
+ */
 export const PROPOSED_LIVE_BOUNDS: LiveBounds = {
   createMs: 8000,
   attachMs: 4000,

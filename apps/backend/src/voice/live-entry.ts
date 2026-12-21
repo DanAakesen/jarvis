@@ -162,8 +162,8 @@ import { VOICE_TOOL_ASK_JARVIS, type VoiceToolIdentity } from './tool-contract.j
  * `unconfirmed` (dispatched) or `never_started`.
  * A turn that ignores its abort after the call was replaced, revoked or ended never starts its answer write (`grant_ended`): only a
  * write already started is left to finish.
- * The typed work frames carry no `delegationId`, and the iPhone and Windows decoders still require one on starts and completions, so
- * until those owners handle the typed shape (current and resumed) a client does not decode them; nothing here invents one.
+ * The typed work frames carry no `delegationId` (the call id is `typed_<messageId>`) and the iPhone and Windows Live clients decode that
+ * shape, current and resumed; nothing here invents a `delegationId`.
  *
  * Assumptions, all unverified against a real service: L1 one active Live entry per owner is enough (a second socket replaces the
  * first); L2 a client that lost its socket sends a return offer once and never falls back to a new call unasked (a socket lost before

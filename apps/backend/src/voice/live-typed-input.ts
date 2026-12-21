@@ -113,11 +113,13 @@ import { VOICE_TOOL_ASK_JARVIS, type VoiceToolRun, type VoiceToolSettlement } fr
  *     Mail selection than the first send (`mailSelection: null` against a stored selection, or a malformed one, included) is a
  *     `conflict`, or a close while that id's save is pending; a retry that names neither asserts nothing and is the same press. The
  *     pieces are compared as sent (object keys sorted), never rebound, rewritten or forwarded again. Only the first send is bound.
- * Every bound is a PROPOSAL (`PROPOSED_LIVE_TYPED_BOUNDS`), injected and read nowhere in production.
+ * Every bound is a PROPOSAL (`PROPOSED_LIVE_TYPED_BOUNDS`): proposed and not confirmed by the owner, yet it IS what a typed Send uses
+ * (`maxSpokenChars` and `maxTurns` below) unless a host passes `answered.bounds`; `index.ts` passes none.
  *
- * Two modes. Without `answered` this is `unsupported` (the default): no `ready` frame, so a client has no Send, and a frame that
+ * Two modes. Without `answered` this module is `unsupported` (its own default; the trial host passes `answered` unless told
+ * otherwise): no `ready` frame, so a client has no Send, and a frame that
  * arrives anyway is `rejected unavailable` with nothing saved, nothing sent upstream, the id still unused and the draft kept.
- * With `answered` (the one offline experiment) an explicit Send is one saved turn, one existing Jarvis turn and one answer:
+ * With `answered` an explicit Send is one saved turn, one existing Jarvis turn and one answer:
  *  1. validate and de-duplicate by id and text (a duplicate never saves, asks or stores twice). The live epoch and the bound grant
  *     are captured here, and a Send with no live session or grant is `not_ready`;
  *  2. save it (`persist`), then send `accepted` with the id of the saved message: persisted, nothing more. The receipt can follow
