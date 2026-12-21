@@ -21,6 +21,14 @@ Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for 
 
 Add confirmed decisions here, newest first. When an entry is older than 14 days, keep a dated link to its text in Git history in the relevant [monthly index](#index-of-older-decisions). Preserve existing IDs and anchors; do not duplicate the text.
 
+### 2026-12-21 · Recover tool answers, interrupt Voice and preserve Proactive votes ([#2660](https://github.com/DanAakesen/jarvis/pull/2660))
+
+Chat and Voice can receive a final answer without streamed text. Use that answer once. If it is missing, report only what the completed tools establish, without running them again. Keep failed reads brief and flag uncertainty when a write may have happened. Missing calendar sources leave both the next event and an empty day uncertain. Keep delivery instructions out of the answer and diagnostics limited to counts and recognized terms.
+
+Track queued audio by reply so a typed message can interrupt an earlier reply. Release abandoned microphone claims using voice activity and the optional capture suspension signal. Preserve pending speech and unrelated work.
+
+Check the vote and note on the newest linked finding inside the feedback transaction so an older edit cannot replace a newer one. Keep independent items separate. A pooled connection can carry over its isolation level, so the four voting transactions explicitly use `READ COMMITTED`. The [SQL Server run](https://github.com/DanAakesen/jarvis/actions/runs/50716916354/job/156500264498) passed all seven suites.
+
 ### 2026-12-19 · Review missed News articles on first sync and after gaps ([#2635](https://github.com/DanAakesen/jarvis/pull/2635))
 
 News now uses the feed’s 48-hour discovery window and retains publication time. Other sources keep their 24-hour limit. Each poll admits up to 12 new or updated articles. Duplicate offers after a restart leave room for older unseen articles. Previously closed baseline records stay closed. Explanations for old decisions avoid attributing them to a newer rule that would have admitted the article.
