@@ -1,5 +1,5 @@
 // Runs the real Windows Voice transport against the real backend Voice relay at a given backend revision, offline.
-//   node scripts/check-voice-relay-bridge.mjs [<backend revision>] [--red] [--replacement] [--bind] [--tail] [--stall] [--refusal] [--roundtrip]   (default: JARVIS_BACKEND_REV or the revision below)
+//   node scripts/check-voice-relay-bridge.mjs [<backend revision>] [--red] [--replacement] [--bind] [--tail] [--stall] [--refusal] [--roundtrip] [--echo]   (default: JARVIS_BACKEND_REV or the revision below)
 // --red runs the release-acceptance race expectations (typing and speech racing a tagged create, recovery after an unanswered create or a
 // late error) instead of the default suite, and exits non-zero while any fails.
 // --replacement runs the cases for a relay that cancels an ambiguous reply and creates a tagged replacement for the spoken turn (c41599e58 only;
@@ -23,6 +23,9 @@
 // the same relay's ledger. One process, no Electron, no native input or microphone. Not exercised: the Electron window, preload and IPC (a hidden window cannot start on
 // every machine; scripts/check-chat-voice-typing.cjs covers them where it can). The mail module the hook imports is replaced by a two-function stub.
 // For --stall and --roundtrip the runner also checks that the exported backend starts its relay with metadataEchoVerified: true (index.ts, createVoiceRelayModule).
+// --echo runs the verified-echo cases (ce273892f and later), each on production Azure (metadataEchoVerified: true) and on an unknown provider (flag omitted): a typed turn is bound
+// to its own tag, an untagged reply and a tag the relay never issued are judged by the strategy, a timed-out typed turn is told once with its stored id and nothing is sent again.
+// Cases whose expectation differs by strategy say so in their name. The runner checks the same wiring for --echo.
 // The relay is started as production starts it (metadataEchoVerified, backend index.ts); only the cases that characterise an upstream that never echoes a tag turn that off.
 // It exports that revision of the backend with `git archive` into a throwaway folder, copies apps/windows/electron and shared next to it,
 // adds scripts/voice-relay-bridge.fixture.ts as a test, links the dependencies already installed in the main checkout and runs it
@@ -43,6 +46,7 @@ const tail = process.argv.includes("--tail");
 const stall = process.argv.includes("--stall");
 const refusal = process.argv.includes("--refusal");
 const roundtrip = process.argv.includes("--roundtrip");
+const verifiedEcho = process.argv.includes("--echo");
 const revision = process.argv.slice(2).find(arg => !arg.startsWith("--")) || process.env.JARVIS_BACKEND_REV || "b49c8c4f77c9683f4bc9da63a93989f88c41071e";
 const git = (...args) => spawnSync("git", args, { cwd: windows, encoding: "utf8" });
 const common = git("rev-parse", "--path-format=absolute", "--git-common-dir").stdout.trim();
@@ -82,14 +86,14 @@ try {
   console.log(`backend ${sha.stdout.trim()} (${revision}), Windows ${git("rev-parse", "HEAD").stdout.trim()}`);
   // Each flag opts one group of expectations in (off by default, they may fail on a relay that has not fixed them) and runs only the chosen groups.
   const groups = [[red, "JARVIS_BRIDGE_RED", "race"], [replacement, "JARVIS_BRIDGE_REPLACEMENT", "replacement"], [bind, "JARVIS_BRIDGE_BIND", "bind"], [tail, "JARVIS_BRIDGE_TAIL", "tail"],
-    [stall, "JARVIS_BRIDGE_STALL", "stall"], [refusal, "JARVIS_BRIDGE_REFUSAL", "refusal"], [roundtrip, "JARVIS_BRIDGE_ROUNDTRIP", "roundtrip"]].filter(([on]) => on);
+    [stall, "JARVIS_BRIDGE_STALL", "stall"], [refusal, "JARVIS_BRIDGE_REFUSAL", "refusal"], [roundtrip, "JARVIS_BRIDGE_ROUNDTRIP", "roundtrip"], [verifiedEcho, "JARVIS_BRIDGE_ECHO", "echo"]].filter(([on]) => on);
   const only = groups.length ? ["-t", `(${groups.map(([, , name]) => name).join("|")}) expectations`, "--reporter=verbose"] : [];
   // Production wiring: the relay the tests start must be configured as the backend starts it.
   const index = readFileSync(join(root, "apps", "backend", "src", "index.ts"), "utf8").split("\n");
   const start = index.findIndex(line => line.includes("createVoiceRelayModule({"));
   const echo = start < 0 ? -1 : index.slice(start, start + 80).findIndex(line => /^\s*metadataEchoVerified:\s*true,/.test(line));
   console.log(echo >= 0 ? `production wiring: metadataEchoVerified: true at apps/backend/src/index.ts:${start + echo + 1}` : "production wiring: metadataEchoVerified: true NOT FOUND in createVoiceRelayModule");
-  if (echo < 0 && (stall || refusal || roundtrip)) throw new Error("The backend does not start its Voice relay with metadataEchoVerified: true; the stall, refusal and round-trip expectations assume it does.");
+  if (echo < 0 && (stall || refusal || roundtrip || verifiedEcho)) throw new Error("The backend does not start its Voice relay with metadataEchoVerified: true; the stall, refusal, round-trip and echo expectations assume it does.");
   const vitest = [join(modules, "vitest", "vitest.mjs"), "run", "src/voice/windows-voice-bridge.test.ts", ...only];
   const env = { ...process.env, ...Object.fromEntries(groups.map(([, variable]) => [variable, "1"])) };
   code = spawnSync(process.execPath, vitest, { cwd: join(root, "apps", "backend"), stdio: "inherit", env }).status ?? 1;

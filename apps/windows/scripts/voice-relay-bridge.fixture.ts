@@ -41,7 +41,7 @@ async function until(check: () => boolean, label: string, attempts = 800) {
   throw new Error(`Timed out waiting for ${label}`);
 }
 
-function storeFor(sessionId: string, writes: Array<{ role: string; text: string }>, gate: () => Promise<void> | undefined = () => undefined) {
+function storeFor(sessionId: string, writes: Array<{ role: string; text: string }>, gate: () => Promise<void> | undefined = () => undefined, stored: Array<{ role: string; text: string; id: string }> = []) {
   let seq = 0;
   return {
     createSession: async () => ({ id: sessionId, channel: 'voice', language: 'en', startedAt: new Date(), endedAt: null }),
@@ -50,6 +50,7 @@ function storeFor(sessionId: string, writes: Array<{ role: string; text: string 
       await gate();
       seq += 1;
       writes.push({ role: input.role, text: input.text });
+      stored.push({ role: input.role, text: input.text, id: `${sessionId}-${seq}` });
       return { id: `${sessionId}-${seq}`, sessionId: input.sessionId, role: input.role, text: input.text, model: input.model, at: new Date() } as ConversationMessage;
     },
   } as unknown as ConversationStore;
@@ -62,6 +63,8 @@ async function bridge(options: { interruptResponse?: boolean; echoVerified?: boo
   clock = createVirtualClock();
   live = [];
   const writes: Array<{ role: string; text: string }> = [];
+  // The same rows with the id the store gave each (the echo cases name the id a receipt and a notice must carry).
+  const stored: Array<{ role: string; text: string; id: string }> = [];
   const logs: string[] = [];
   let writeGate: Promise<void> | undefined;
   const piInputs: ConversationAgentInput[] = [];
@@ -93,7 +96,7 @@ async function bridge(options: { interruptResponse?: boolean; echoVerified?: boo
   const sink = new Writable({ write(chunk, _encoding, done) { logs.push(String(chunk)); done(); } });
   const app = buildApp(config, createLogger({ ...config, logLevel: options.logLevel ?? 'warn' }, undefined, sink), {
     auth: async () => ({ objectId: config.auth.ownerObjectId, tenantId: config.auth.tenantId, displayName: 'Dan' }),
-    conversationStore: storeFor('bridge', writes, () => writeGate),
+    conversationStore: storeFor('bridge', writes, () => writeGate, stored),
     piAgent: { async *stream(input: ConversationAgentInput) { piInputs.push(input); yield 'Done.'; } },
     ...(options.interruptResponse === undefined ? {} : {
       settingsStore: {
@@ -176,7 +179,7 @@ async function bridge(options: { interruptResponse?: boolean; echoVerified?: boo
   const tagOf = (index: number) => ((creates()[index]!.response as { metadata?: { jarvis_create?: string } }).metadata ?? {}).jarvis_create;
   let answered = 0;
   const ctl = {
-    writes, logs, piInputs, events, wire, relayOut, connects, closes, providerEvents, maiEvents, providerSockets, transport, app, lease,
+    writes, stored, logs, piInputs, events, wire, relayOut, connects, closes, providerEvents, maiEvents, providerSockets, transport, app, lease,
     records: () => logs.flatMap(chunk => chunk.split('\n').filter(Boolean)).flatMap(line => { try { return [JSON.parse(line) as Frame]; } catch { return []; } }),
     provider, mai: mai$, audio, creates, tagOf, listen: (listener: (event: Frame) => void) => { listeners.push(listener); },
     // The real Realtime API answers the next response.create with a response.created that echoes the create's metadata.
@@ -1902,5 +1905,535 @@ describe.skipIf(process.env.JARVIS_BRIDGE_ROUNDTRIP !== '1')('roundtrip expectat
       manualMuteAccepted: typedLogs(manual.b).filter(r => r.outcome === 'accepted').length,
     })}`);
   }, 60_000);
+});
+
+// Verified-echo expectations (backend ce273892f and later), run with `--echo`: every case names whether the relay starts with `metadataEchoVerified`
+// (`echoVerified` in `bridge()`; production, the default, starts with it). Production Azure trusts the echo (an untagged response is provider speech, a tag is
+// authoritative from the first turn); an unknown provider (flag omitted) learns the echo from its first tag and binds an untagged first reply to a waiting spoken turn.
+// Safety must hold on both: each reply and piece of work belongs to the request that asked, a timed-out typed turn is told once with its stored id,
+// and nothing is sent again. Cases whose expectation differs by strategy say so in their name and are reported apart.
+describe.skipIf(process.env.JARVIS_BRIDGE_ECHO !== '1')('echo expectations: exact binding on production Azure and on an unknown provider', () => {
+  const modes = [['production Azure, metadataEchoVerified: true', true], ['unknown provider, flag omitted', false]] as const;
+  const grid = modes.flatMap(([mode, verified]) => settingNames.map(([setting, interrupt]) => [`${mode}, ${setting}`, verified, interrupt] as const));
+  const trace = (label: string, b: Bridge, extra: Record<string, unknown> = {}) => console.log(`ECHO-TRACE ${label} ${JSON.stringify({
+    heardBytes: heardBytes(b), cancels: b.cancels().map(c => c.response_id ?? 'bare'), creates: b.creates().length, pi: b.piInputs.map(p => p.text),
+    writes: b.stored.map(w => `${w.id}:${w.role}`), notices: notices(b).map(n => `${String(n.messageId)}:${String(n.reason)}`), shown: shown(b).length, closes: b.closes, logs: tags(b), ...extra,
+  })}`);
+  // What the relay sent the client (every frame), and what the Windows transport let through to the renderer.
+  const inbound = (b: Bridge) => b.relayOut.map(r => r.frame);
+  const notices = (b: Bridge) => inbound(b).filter(f => f.type === 'jarvis.voice.reply.unavailable');
+  const shown = (b: Bridge) => b.events.filter(e => e.type === 'jarvis.voice.reply.unavailable');
+  const quiet = async (ms = 120_000) => { clock.runTo(clock.now() + ms); await settle(live); await settle(live); };
+  const answerCreate = async (b: Bridge, index: number, id: string, byte: number, transcript: string) => {
+    echoCreate(b, index, id);
+    playPcm(b, id, byte);
+    b.provider({ type: 'response.output_audio_transcript.done', response_id: id, transcript });
+    b.provider({ type: 'response.done', response: { id, status: 'completed' } });
+    await settle(live);
+  };
+  // The provider's own (untagged) reply to speech, which asks Jarvis to do the spoken work.
+  const speechReply = async (b: Bridge, id: string, byte: number) => {
+    b.provider({ type: 'response.created', response: { id } });
+    playPcm(b, id, byte);
+    b.provider(ask(id, `call_${id}`));
+    await settle(live);
+  };
+  const sendTyped = async (b: Bridge, text: string) => {
+    const receipt = await b.text(crypto.randomUUID(), text);
+    return receipt;
+  };
+  const storedId = (b: Bridge, text: string) => b.stored.find(w => w.role === 'dan' && w.text === text)?.id;
+  const open = async (interrupt: boolean, verified: boolean) => {
+    const b = await bridge({ interruptResponse: interrupt, echoVerified: verified });
+    await b.open();
+    b.transport.send({ type: 'jarvis.microphone.active' });
+    return b;
+  };
+
+  it.each(grid)('fresh session, typed first, tagged reply, %s: bound to its own create, one row, no notice, nothing sent again', async (_label, verified, interrupt) => {
+    const b = await open(interrupt, verified);
+    const receipt = await sendTyped(b, TYPED);
+    await until(() => b.creates().length === 1, 'the typed create');
+    await answerCreate(b, 0, 'resp_typed', PCM.typed, 'Moved to Tuesday.');
+    await until(() => b.writes.length === 2, 'the typed reply stored');
+    await quiet();
+    trace(`fresh typed verified=${verified} interrupt=${interrupt}`, b, { receipt });
+    expect(receipt).toMatchObject({ status: 'accepted', messageId: storedId(b, TYPED) });
+    expect(typeof b.tagOf(0)).toBe('string');
+    expect(heardBytes(b)).toEqual([PCM.typed]);
+    expect(b.creates()).toHaveLength(1);
+    expect(b.cancels()).toEqual([]);
+    expect(b.piInputs).toEqual([]);
+    expect(notices(b)).toEqual([]);
+    expect(shown(b)).toEqual([]);
+    expect(b.typedItems()).toHaveLength(1);
+    expect(b.wire.filter(w => w.frame.type === 'jarvis.voice.input_text')).toHaveLength(1);
+    expect(b.writes.map(w => `${w.role}:${w.text}`)).toEqual([`dan:${TYPED}`, 'jarvis:Moved to Tuesday.']);
+    expect(b.closes).toEqual([]);
+  });
+
+  // ---- scenarios; each returns the bridge and what its assertions need
+  // Typed Send accepted first (its create is in flight), then Dan speaks and the provider starts a reply of its own (untagged); the typed create's own tagged answer follows.
+  const typedFirst = async (verified: boolean, interrupt: boolean) => {
+    const b = await open(interrupt, verified);
+    const receipt = await sendTyped(b, TYPED);
+    await until(() => b.creates().length === 1, 'the typed create');
+    const tag = b.tagOf(0);
+    await b.speak('item_spoken', SPOKEN);
+    await speechReply(b, 'resp_speech', PCM.spoken);
+    const worked = await eventually(() => b.piInputs.length >= 1);
+    const afterSpeech = heardBytes(b);
+    await answerCreate(b, 0, 'resp_typed', PCM.typed, 'Moved to Tuesday.');
+    await quiet();
+    return { b, receipt, tag, worked, afterSpeech };
+  };
+  // Dan speaks and the speech is committed and transcribed (a reply is pending) before the typed Send.
+  const speechFirst = async (verified: boolean, interrupt: boolean) => {
+    const b = await open(interrupt, verified);
+    await b.speak('item_spoken', SPOKEN);
+    const receipt = await sendTyped(b, TYPED);
+    await settle(live);
+    const afterSend = { creates: b.creates().length, cancels: b.cancels().length };
+    await speechReply(b, 'resp_speech', PCM.spoken);
+    const worked = await eventually(() => b.piInputs.length >= 1);
+    await answerCreate(b, 0, 'resp_cont', PCM.cont, 'Done.');
+    await quiet();
+    // The refused message is still in the composer: once the spoken reply is over, the next Send is accepted and answered by its own tag.
+    const next = await sendTyped(b, SECOND);
+    await until(() => b.creates().length >= 2, 'the next create');
+    const nextIndex = b.creates().length - 1;
+    const nextTag = b.tagOf(nextIndex);
+    await answerCreate(b, nextIndex, 'resp_next', PCM.second, 'Two nights.');
+    await quiet();
+    return { b, receipt, afterSend, worked, next, nextTag, nextIndex };
+  };
+  // Dan starts speaking (the provider hears speech) and sends before the speech is committed.
+  const speechStarted = async (verified: boolean, interrupt: boolean) => {
+    const b = await open(interrupt, verified);
+    b.provider({ type: 'input_audio_buffer.speech_started', item_id: 'item_spoken' });
+    await settle(live);
+    const receipt = await sendTyped(b, TYPED);
+    await settle(live);
+    const afterSend = { creates: b.creates().length, cancels: b.cancels().length };
+    return { b, receipt, afterSend };
+  };
+  // Jarvis is still speaking the reply to Dan's speech when he sends. Interruptions on: the reply is cancelled and the typed create follows its terminal.
+  // Off: the Send is refused as busy and nothing changes; the spoken reply finishes and does its work, and the next Send is accepted.
+  const typedWhilePlaying = async (verified: boolean, interrupt: boolean) => {
+    const b = await open(interrupt, verified);
+    await b.speak('item_spoken', SPOKEN);
+    b.provider({ type: 'response.created', response: { id: 'resp_speech' } });
+    playPcm(b, 'resp_speech', PCM.spoken);
+    await until(() => heardBytes(b).length === 1, 'the spoken reply playing');
+    const receipt = await sendTyped(b, TYPED);
+    await settle(live);
+    const afterSend = { creates: b.creates().length, cancels: b.cancels().map(c => c.response_id ?? 'bare') };
+    // The cancelled (or, with interruptions off, still running) reply sends more audio and then its terminal event, which asks Jarvis to do work.
+    playPcm(b, 'resp_speech', PCM.late);
+    b.provider(ask('resp_speech', 'call_speech'));
+    await settle(live);
+    const piAfterTerminal = b.piInputs.map(p => p.text);
+    await until(() => interrupt ? b.creates().length >= 1 : true, 'the typed create after the terminal');
+    let tag: string | undefined;
+    if (interrupt) { tag = b.tagOf(0); await answerCreate(b, 0, 'resp_typed', PCM.typed, 'Moved to Tuesday.'); }
+    await quiet();
+    const next = interrupt ? undefined : await sendTyped(b, SECOND);
+    let nextTag: string | undefined;
+    if (next) {
+      await until(() => b.creates().length >= 1, 'the next create');
+      nextTag = b.tagOf(b.creates().length - 1);
+      await answerCreate(b, b.creates().length - 1, 'resp_next', PCM.second, 'Two nights.');
+      await quiet();
+    }
+    return { b, receipt, afterSend, piAfterTerminal, tag, next, nextTag };
+  };
+  // A create nobody answers; the Send after it, a late answer under the first tag, and the nothing-more afterwards.
+  const unanswered = async (verified: boolean, interrupt: boolean) => {
+    const b = await open(interrupt, verified);
+    const startedAt = clock.now();
+    const first = await sendTyped(b, TYPED);
+    await until(() => b.creates().length === 1, 'the first create');
+    const firstTag = b.tagOf(0);
+    await until(() => notices(b).length > 0, 'the notice');
+    const noticeAfterMs = clock.now() - startedAt;
+    await settle(live);
+    const afterTimeout = { creates: b.creates().length, notices: notices(b).map(n => `${String(n.messageId)}:${String(n.reason)}`), shown: shown(b).length };
+    const second = await sendTyped(b, SECOND);
+    const acceptedAfterMs = clock.now() - startedAt;
+    await until(() => b.creates().length === 2, 'the second create');
+    const secondTag = b.tagOf(1);
+    echoCreate(b, 0, 'resp_first_late');
+    playPcm(b, 'resp_first_late', PCM.late);
+    b.provider(ask('resp_first_late', 'call_first_late'));
+    await settle(live);
+    await answerCreate(b, 1, 'resp_second', PCM.second, 'Two nights.');
+    b.provider(ask('resp_second', 'call_second'));
+    await quiet();
+    return { b, first, second, firstTag, secondTag, noticeAfterMs, acceptedAfterMs, afterTimeout };
+  };
+  // The provider never echoes a tag but answers the typed create with an untagged response.
+  const missingEcho = async (verified: boolean, interrupt: boolean) => {
+    const b = await open(interrupt, verified);
+    const receipt = await sendTyped(b, TYPED);
+    await until(() => b.creates().length === 1, 'the typed create');
+    b.provider({ type: 'response.created', response: { id: 'resp_untagged' } });
+    playPcm(b, 'resp_untagged', PCM.typed);
+    b.provider({ type: 'response.output_audio_transcript.done', response_id: 'resp_untagged', transcript: 'Moved to Tuesday.' });
+    b.provider(ask('resp_untagged', 'call_untagged'));
+    await settle(live);
+    const duringWait = { heard: heardBytes(b), pi: b.piInputs.map(p => p.text), notices: notices(b).length };
+    await quiet();
+    return { b, receipt, duringWait };
+  };
+  // One typed turn answered completely, so the provider has echoed a tag and both strategies trust it from here on.
+  const warmUp = async (b: Bridge) => {
+    await sendTyped(b, 'Warm-up.');
+    await until(() => b.creates().length === 1, 'the warm-up create');
+    await answerCreate(b, 0, 'resp_warm', PCM.cont, 'Noted.');
+    await until(() => b.writes.length === 2, 'the warm-up stored');
+  };
+  // The provider refuses the typed create because it started a reply of its own: the create is sent again once, with a tag of its own, and its answer is heard.
+  const interim = async (verified: boolean, interrupt: boolean) => {
+    const b = await open(interrupt, verified);
+    await warmUp(b);
+    const receipt = await sendTyped(b, TYPED);
+    await until(() => b.creates().length === 2, 'the typed create');
+    const firstTag = b.tagOf(1);
+    b.provider({ type: 'response.created', response: { id: 'resp_provider' } });
+    playPcm(b, 'resp_provider', PCM.spoken);
+    b.provider({ type: 'error', event_id: firstTag, error: { type: 'invalid_request_error', code: 'conversation_already_has_active_response', message: 'Conversation already has an active response in progress.' } });
+    await settle(live);
+    const mid = { creates: b.creates().length, notices: notices(b).length };
+    b.provider({ type: 'response.done', response: { id: 'resp_provider', status: 'completed' } });
+    await until(() => b.creates().length === 3, 'the create sent again');
+    const retryTag = b.tagOf(2);
+    await answerCreate(b, 2, 'resp_typed', PCM.typed, 'Moved to Tuesday.');
+    await quiet();
+    return { b, receipt, firstTag, retryTag, mid };
+  };
+  // Dan interrupts on purpose: he speaks over a typed create that is still waiting, or over the typed reply he is hearing.
+  const speakOverPending = async (verified: boolean, interrupt: boolean) => {
+    const b = await open(interrupt, verified);
+    const receipt = await sendTyped(b, TYPED);
+    await until(() => b.creates().length === 1, 'the typed create');
+    await b.speak('item_spoken', SPOKEN);
+    await quiet();
+    return { b, receipt };
+  };
+  const speakOverReply = async (verified: boolean, interrupt: boolean) => {
+    const b = await open(interrupt, verified);
+    const receipt = await sendTyped(b, TYPED);
+    await until(() => b.creates().length === 1, 'the typed create');
+    echoCreate(b, 0, 'resp_typed');
+    playPcm(b, 'resp_typed', PCM.typed);
+    await until(() => heardBytes(b).length === 1, 'the typed reply playing');
+    await b.speak('item_spoken', SPOKEN);
+    playPcm(b, 'resp_typed', PCM.late);
+    b.provider({ type: 'response.done', response: { id: 'resp_typed', status: 'cancelled' } });
+    await settle(live);
+    await quiet();
+    return { b, receipt };
+  };
+  // A second Send while the first create is unanswered is refused; only the first is told, once.
+  const sendTwice = async (verified: boolean, interrupt: boolean) => {
+    const b = await open(interrupt, verified);
+    const first = await sendTyped(b, TYPED);
+    await until(() => b.creates().length === 1, 'the typed create');
+    const second = await sendTyped(b, SECOND);
+    await quiet();
+    return { b, first, second };
+  };
+  // An answer under a tag the relay never issued.
+  const foreignTag = async (verified: boolean, interrupt: boolean) => {
+    const b = await open(interrupt, verified);
+    const receipt = await sendTyped(b, TYPED);
+    await until(() => b.creates().length === 1, 'the typed create');
+    b.provider({ type: 'response.created', response: { id: 'resp_foreign', metadata: { jarvis_create: 'jv_not_ours' } } });
+    playPcm(b, 'resp_foreign', PCM.late);
+    b.provider(ask('resp_foreign', 'call_foreign'));
+    await settle(live);
+    const afterForeign = { heard: heardBytes(b), cancels: b.cancels().map(c => c.response_id ?? 'bare'), pi: b.piInputs.length };
+    await quiet();
+    return { b, receipt, afterForeign };
+  };
+  // The create times out while the typed turn is still being stored: the notice waits for the receipt and then names the id the receipt carried.
+  const slowStore = async (verified: boolean, interrupt: boolean) => {
+    const b = await open(interrupt, verified);
+    const release = b.holdWrites();
+    let receipt: Frame | undefined;
+    void (b.transport.sendText(crypto.randomUUID(), TYPED) as Promise<Frame>).then(r => { receipt = r; });
+    await until(() => b.creates().length === 1, 'the typed create');
+    clock.runTo(clock.now() + 10_000);
+    await settle(live);
+    const before = { receipt: receipt?.status, notices: notices(b).length };
+    release();
+    await until(() => receipt !== undefined, 'the receipt');
+    await until(() => notices(b).length > 0, 'the notice');
+    const order = inbound(b).map(f => String(f.type)).filter(type => type.endsWith('.receipt') || type.endsWith('reply.unavailable'));
+    await quiet();
+    return { b, receipt, before, order };
+  };
+  // Production only: an unanswered create withdraws the trust for the call (no tag was seen), so a race afterwards is judged as on an unknown provider; a tag seen later trusts it again.
+  const withdrawn = async () => {
+    const b = await open(true, true);
+    await sendTyped(b, TYPED);
+    await until(() => b.creates().length === 1, 'the first create');
+    await until(() => notices(b).length === 1, 'the notice');
+    await settle(live);
+    const second = await sendTyped(b, SECOND);
+    await until(() => b.creates().length === 2, 'the second create');
+    const mid = b.creates().length;
+    await b.speak('item_spoken', SPOKEN);
+    await speechReply(b, 'resp_speech', PCM.spoken);
+    await settle(live);
+    await answerCreate(b, 1, 'resp_second', PCM.second, 'Two nights.');
+    await quiet();
+    const afterRace = { heard: heardBytes(b), cancels: b.cancels().map(c => c.response_id ?? 'bare'), pi: b.piInputs.map(p => p.text), notices: notices(b).map(n => `${String(n.messageId)}:${String(n.reason)}`) };
+    // A tagged answer proves the echo again; the same race is then judged as on production Azure.
+    await sendTyped(b, 'Third: check the weather.');
+    await until(() => b.creates().length === 3, 'the third create');
+    await answerCreate(b, 2, 'resp_third', PCM.follow, 'Sunny.');
+    await quiet();
+    await sendTyped(b, TYPED);
+    await until(() => b.creates().length === 4, 'the fourth create');
+    await b.speak('item_spoken_again', SPOKEN);
+    await speechReply(b, 'resp_speech_again', PCM.spoken);
+    const worked = await eventually(() => b.piInputs.length >= 1);
+    await answerCreate(b, 3, 'resp_fourth', PCM.typed, 'Moved to Tuesday.');
+    await quiet();
+    return { b, second, mid, afterRace, worked };
+  };
+  const stamp = (b: Bridge) => ({ heard: heardBytes(b), pi: b.piInputs.map(p => p.text), notices: notices(b).map(n => ({ id: n.messageId, reason: n.reason })), creates: b.creates().length, cancels: b.cancels().map(c => c.response_id ?? 'bare') });
+  const safe = (b: Bridge) => {
+    expect(shown(b).map(e => e.messageId)).toEqual(notices(b).map(n => n.messageId));
+    expect(new Set(notices(b).map(n => n.messageId)).size).toBe(notices(b).length);
+    expect(b.closes).toEqual([]);
+    expect(new Set(b.creates().map((_, i) => b.tagOf(i))).size).toBe(b.creates().length);
+  };
+
+  describe('typed first, then Dan speaks; the typed create is answered by its tag (strategy-dependent)', () => {
+    it.each(grid)('%s', async (_label, verified, interrupt) => {
+      const { b, receipt, worked, afterSpeech } = await typedFirst(verified, interrupt);
+      const s = stamp(b);
+      trace(`typedFirst verified=${verified} interrupt=${interrupt}`, b);
+      const typedId = storedId(b, TYPED);
+      expect(receipt).toMatchObject({ status: 'accepted', messageId: typedId });
+      expect(b.typedItems()).toHaveLength(1);
+      // the typed create, plus the continuation that carries the spoken work's result when that work ran
+      expect(s.creates).toBe(verified ? 2 : 1);
+      expect(s.pi.filter(t => t === TYPED)).toEqual([]);
+      expect(s.pi.length).toBeLessThanOrEqual(1);
+      safe(b);
+      if (verified && interrupt) {
+        // Dan's speech interrupts the typed turn on purpose: his words are heard and acted on, the typed reply is cancelled, nothing is said about it.
+        expect(worked).toBe(true);
+        expect(afterSpeech).toEqual([PCM.spoken]);
+        expect(s).toMatchObject({ heard: [PCM.spoken], pi: [SPOKEN], notices: [], cancels: ['bare'] });
+      } else if (verified) {
+        // Interruptions off: the spoken work still runs once and the typed reply is heard after it.
+        expect(s).toMatchObject({ heard: [PCM.spoken, PCM.typed], pi: [SPOKEN], notices: [], cancels: [] });
+      } else {
+        // Unknown provider: two replies cannot be told apart, so both are cancelled by id and neither request is answered. Safe, but Dan's spoken instruction is lost.
+        expect(s).toMatchObject({ heard: [], pi: [] });
+        expect([...s.cancels].sort()).toEqual(['resp_speech', 'resp_typed']);
+        expect(s.notices).toEqual(interrupt ? [] : [{ id: typedId, reason: 'ambiguous' }]);
+      }
+    });
+  });
+
+  describe('Dan speaks first, then types', () => {
+    it.each(grid)('speech committed: the Send is refused as busy and the next Send is answered by its own tag, %s', async (_label, verified, interrupt) => {
+      const { b, receipt, afterSend, worked, next, nextTag, nextIndex } = await speechFirst(verified, interrupt);
+      const s = stamp(b);
+      trace(`speechFirst verified=${verified} interrupt=${interrupt}`, b, { receipt, afterSend, next, nextIndex });
+      expect(receipt).toMatchObject({ status: 'rejected' });
+      expect(afterSend).toEqual({ creates: 0, cancels: 0 });
+      expect(worked).toBe(true);
+      expect(s.pi).toEqual([SPOKEN]);
+      expect(next).toMatchObject({ status: 'accepted', messageId: storedId(b, SECOND) });
+      expect(typeof nextTag).toBe('string');
+      expect(s.heard.at(-1)).toBe(PCM.second);
+      expect(b.typedItems()).toHaveLength(1);
+      expect(storedId(b, TYPED)).toBeUndefined();
+      expect(s.notices).toEqual([]);
+      safe(b);
+    });
+    it.each(grid)('speech started but not committed: the Send is refused as busy, nothing changes, %s', async (_label, verified, interrupt) => {
+      const { b, receipt, afterSend } = await speechStarted(verified, interrupt);
+      await quiet();
+      expect(receipt).toMatchObject({ status: 'rejected' });
+      expect(afterSend).toEqual({ creates: 0, cancels: 0 });
+      expect(stamp(b)).toMatchObject({ heard: [], pi: [], notices: [], creates: 0, cancels: [] });
+      expect(b.typedItems()).toEqual([]);
+      safe(b);
+    });
+  });
+
+  describe('typed while Jarvis is speaking the reply to Dan', () => {
+    it.each(grid)('%s', async (_label, verified, interrupt) => {
+      const { b, receipt, afterSend, piAfterTerminal, tag, next, nextTag } = await typedWhilePlaying(verified, interrupt);
+      const s = stamp(b);
+      trace(`typedWhilePlaying verified=${verified} interrupt=${interrupt}`, b, { receipt, afterSend, piAfterTerminal, next });
+      expect(s.notices).toEqual([]);
+      safe(b);
+      if (interrupt) {
+        // The spoken reply is cancelled: its late audio is silent and its late ask runs nothing; the typed turn is answered by its own tag.
+        expect(receipt).toMatchObject({ status: 'accepted', messageId: storedId(b, TYPED) });
+        expect(afterSend.cancels).toEqual(['bare']);
+        expect(piAfterTerminal).toEqual([]);
+        expect(typeof tag).toBe('string');
+        expect(s.heard).toEqual([PCM.spoken, PCM.typed]);
+        expect(s.pi).toEqual([]);
+      } else {
+        // Interruptions off: the Send is refused as busy, the spoken reply finishes and does its work, and the next Send is accepted with its own tag.
+        expect(receipt).toMatchObject({ status: 'rejected' });
+        expect(afterSend).toEqual({ creates: 0, cancels: [] });
+        expect(piAfterTerminal).toEqual([SPOKEN]);
+        expect(next).toMatchObject({ status: 'accepted', messageId: storedId(b, SECOND) });
+        expect(typeof nextTag).toBe('string');
+        expect(s.heard.at(-1)).toBe(PCM.second);
+        expect(s.pi).toEqual([SPOKEN]);
+      }
+    });
+  });
+
+  describe('accepted typed turn nobody answers: one notice with the stored id, nothing sent again', () => {
+    it.each(grid)('%s', async (_label, verified, interrupt) => {
+      const { b, first, second, firstTag, secondTag, noticeAfterMs, acceptedAfterMs, afterTimeout } = await unanswered(verified, interrupt);
+      const s = stamp(b);
+      trace(`unanswered verified=${verified} interrupt=${interrupt}`, b, { first, second, noticeAfterMs, acceptedAfterMs, afterTimeout });
+      const firstId = storedId(b, TYPED);
+      expect(first).toMatchObject({ status: 'accepted', messageId: firstId });
+      expect(noticeAfterMs).toBe(10_000);
+      expect(afterTimeout).toEqual({ creates: 1, notices: [`${String(firstId)}:timeout`], shown: 1 });
+      expect(second).toMatchObject({ status: 'accepted', messageId: storedId(b, SECOND) });
+      expect(acceptedAfterMs).toBeGreaterThanOrEqual(10_000);
+      expect(secondTag).not.toBe(firstTag);
+      // The late answer under the first tag is cancelled, silent and runs nothing; only the second request's own work runs.
+      expect(s.notices).toEqual([{ id: firstId, reason: 'timeout' }]);
+      // first, second, and the continuation that carries the second request's work result
+      expect(s.creates).toBe(3);
+      expect(s.heard).toEqual([PCM.second]);
+      expect(s.pi).toEqual([SECOND]);
+      expect(b.typedItems()).toHaveLength(2);
+      safe(b);
+    });
+  });
+
+  describe('missing echo: the provider answers the typed create without a tag (strategy-dependent)', () => {
+    it.each(grid)('%s', async (_label, verified, interrupt) => {
+      const { b, receipt, duringWait } = await missingEcho(verified, interrupt);
+      const s = stamp(b);
+      trace(`missingEcho verified=${verified} interrupt=${interrupt}`, b, { receipt, duringWait });
+      const typedId = storedId(b, TYPED);
+      expect(receipt).toMatchObject({ status: 'accepted', messageId: typedId });
+      expect(b.typedItems()).toHaveLength(1);
+      expect(s.heard).toEqual([PCM.typed]);
+      safe(b);
+      if (verified) {
+        // Production Azure echoes the tag, so an untagged answer is provider speech: it is heard, the typed turn is not treated as answered and no typed work runs.
+        expect(s.pi).toEqual([]);
+        expect(s.notices).toEqual([{ id: typedId, reason: 'timeout' }]);
+      } else {
+        // An unknown provider may not echo: the untagged reply belongs to the only create in flight.
+        expect(s.pi).toEqual([TYPED]);
+        expect(s.notices).toEqual([]);
+        expect(tags(b)).toContain('voice.response_metadata_not_echoed');
+      }
+    });
+  });
+
+  describe('automatic retry of a refused create', () => {
+    it.each(grid)('interim: sent again once under a new tag, answered, never told, %s', async (_label, verified, interrupt) => {
+      const { b, receipt, firstTag, retryTag, mid } = await interim(verified, interrupt);
+      const s = stamp(b);
+      expect(receipt).toMatchObject({ status: 'accepted', messageId: storedId(b, TYPED) });
+      expect(retryTag).not.toBe(firstTag);
+      expect(mid).toEqual({ creates: 2, notices: 0 });
+      expect(s.creates).toBe(3);
+      expect(s.heard.at(-1)).toBe(PCM.typed);
+      expect(s.pi).toEqual([]);
+      expect(s.notices).toEqual([]);
+      expect(b.typedItems()).toHaveLength(2);
+      safe(b);
+    });
+  });
+
+  describe('Dan interrupts on purpose', () => {
+    it.each(grid)('speaking over a typed create that is still waiting, %s', async (_label, verified, interrupt) => {
+      const { b, receipt } = await speakOverPending(verified, interrupt);
+      const s = stamp(b);
+      trace(`speakOverPending verified=${verified} interrupt=${interrupt}`, b, { receipt });
+      const typedId = storedId(b, TYPED);
+      expect(s.creates).toBe(1);
+      expect(b.typedItems()).toHaveLength(1);
+      safe(b);
+      // Interruptions on: the typed turn was superseded on purpose and is not told. Off: nothing superseded it, so it times out like any unanswered turn.
+      expect(s.notices).toEqual(interrupt ? [] : [{ id: typedId, reason: 'timeout' }]);
+    });
+    it.each(grid)('speaking over the typed reply being heard, %s', async (_label, verified, interrupt) => {
+      const { b } = await speakOverReply(verified, interrupt);
+      const s = stamp(b);
+      trace(`speakOverReply verified=${verified} interrupt=${interrupt}`, b);
+      expect(s.notices).toEqual([]);
+      expect(s.creates).toBe(1);
+      safe(b);
+      if (interrupt) { expect(s.heard).toEqual([PCM.typed]); expect(s.cancels).toEqual(['bare']); }
+    });
+  });
+
+  describe('exact binding', () => {
+    it.each(grid)('a second Send while the first is unanswered is refused; only the first is told, once, %s', async (_label, verified, interrupt) => {
+      const { b, first, second } = await sendTwice(verified, interrupt);
+      const s = stamp(b);
+      const firstId = storedId(b, TYPED);
+      expect(first).toMatchObject({ status: 'accepted', messageId: firstId });
+      expect(second).toMatchObject({ status: 'rejected' });
+      expect(storedId(b, SECOND)).toBeUndefined();
+      expect(s.creates).toBe(1);
+      expect(s.notices).toEqual([{ id: firstId, reason: 'timeout' }]);
+      expect(b.typedItems()).toHaveLength(1);
+      safe(b);
+    });
+    it.each(grid)('a response under a tag the relay never issued is cancelled, silent and runs nothing, %s', async (_label, verified, interrupt) => {
+      const { b, receipt, afterForeign } = await foreignTag(verified, interrupt);
+      const s = stamp(b);
+      const typedId = storedId(b, TYPED);
+      expect(receipt).toMatchObject({ status: 'accepted', messageId: typedId });
+      expect(afterForeign).toEqual({ heard: [], cancels: ['resp_foreign'], pi: 0 });
+      expect(s.pi).toEqual([]);
+      expect(s.creates).toBe(1);
+      expect(s.notices).toEqual([{ id: typedId, reason: 'timeout' }]);
+      safe(b);
+    });
+    it.each(grid)('the notice waits for the receipt and names the id the receipt carried, %s', async (_label, verified, interrupt) => {
+      const { b, receipt, before, order } = await slowStore(verified, interrupt);
+      expect(before).toEqual({ notices: 0 });
+      expect(receipt).toMatchObject({ status: 'accepted', messageId: storedId(b, TYPED) });
+      expect(order).toEqual(['jarvis.voice.input_text.receipt', 'jarvis.voice.reply.unavailable']);
+      expect(stamp(b).notices).toEqual([{ id: receipt?.messageId, reason: 'timeout' }]);
+      expect(stamp(b).creates).toBe(1);
+      safe(b);
+    });
+  });
+
+  describe('production Azure with the echo trust withdrawn by an unanswered create (strategy-dependent)', () => {
+    it('judges the next race as an unknown provider until a tag is seen, then as production again', async () => {
+      const { b, second, mid, afterRace, worked } = await withdrawn();
+      const s = stamp(b);
+      trace('withdrawn', b, { second, mid, afterRace, worked });
+      const firstId = b.stored.find(w => w.role === 'dan')?.id;
+      expect(second).toMatchObject({ status: 'accepted' });
+      expect(mid).toBe(2);
+      // No tag was ever seen: two replies are cancelled by id and neither request is answered, and only the first (timed-out) turn was told.
+      expect(afterRace).toEqual({ heard: [], cancels: ['resp_speech', 'resp_second'], pi: [], notices: [`${String(firstId)}:timeout`] });
+      // A tag came back (the third turn), so the echo is trusted again and the race has production behaviour: Dan's speech wins and the typed reply is cancelled.
+      expect(worked).toBe(true);
+      expect(s.pi).toEqual([SPOKEN]);
+      expect(s.heard.slice(-2)).toEqual([PCM.follow, PCM.spoken]);
+      expect(s.notices).toEqual([{ id: firstId, reason: 'timeout' }]);
+      safe(b);
+    });
+  });
 });
 
