@@ -1,7 +1,10 @@
 import sql from 'mssql';
-import { decideSubmission, type SubmissionReceipt } from '../core/conversation-submissions.js';
+import {
+  decideSubmission, decideVoiceJoin, typedAnswerSourceItemId, type SubmissionReceipt,
+} from '../core/conversation-submissions.js';
 import {
   ConversationSubmissionConflictError,
+  ConversationSubmissionJoinError,
   ConversationSubmissionReceivedError,
   type ConversationStore,
 } from '../core/conversation-store.js';
@@ -21,18 +24,55 @@ export async function readSubmission(pool: sql.ConnectionPool, owner: string, id
 }
 
 /**
+ * The owner's receipt for one stored message, under the key's range lock. It is the only owner evidence a message has: a session
+ * carries no owner of its own.
+ */
+export async function lockMessageReceipt(
+  transaction: sql.Transaction,
+  owner: string,
+  messageId: string,
+): Promise<SubmissionReceipt | undefined> {
+  const result = await transaction.request()
+    .input('owner', sql.UniqueIdentifier, owner).input('messageId', sql.BigInt, BigInt(messageId))
+    .query<SubmissionReceipt>(`SELECT ${receiptColumns} FROM dbo.conversation_submissions WITH (UPDLOCK, HOLDLOCK)
+      WHERE owner_object_id = @owner AND message_id = @messageId`);
+  return result.recordset[0];
+}
+
+/** Whether the typed answer to a press is already stored, under the answer key's range lock. */
+export async function lockTypedAnswer(
+  transaction: sql.Transaction,
+  sessionId: string,
+  requestMessageId: string,
+): Promise<string | undefined> {
+  const result = await transaction.request()
+    .input('sessionId', sql.BigInt, BigInt(sessionId))
+    .input('answerKey', sql.NVarChar(128), typedAnswerSourceItemId(requestMessageId))
+    .query<{ id: string }>(`SELECT CONVERT(varchar(20), id) AS id FROM dbo.messages WITH (UPDLOCK, HOLDLOCK)
+      WHERE source_item_id = @answerKey AND jarvis_session_id = @sessionId AND role = N'jarvis'`);
+  return result.recordset[0]?.id;
+}
+
+/**
  * Runs first in the transaction that stores the message, under the key's range lock, so two requests with one ID, from either
  * route or device, cannot both pass. An ID that was already accepted stores nothing: `ConversationSubmissionReceivedError` for the
- * same payload, `ConversationSubmissionConflictError` for different words or attachments.
+ * same payload, `ConversationSubmissionConflictError` for different words, attachments, Voice context, kind or conversation.
+ * A typed Voice correction naming a running press is then checked against that press, so the receipt never claims a join that
+ * the owner's own unanswered press in this conversation does not back.
  */
-export async function claimSubmission(transaction: sql.Transaction, submission: Submission): Promise<void> {
+export async function claimSubmission(transaction: sql.Transaction, submission: Submission, sessionId: string): Promise<void> {
   const result = await transaction.request()
     .input('owner', sql.UniqueIdentifier, submission.owner).input('id', sql.UniqueIdentifier, submission.id)
     .query<SubmissionReceipt>(`SELECT ${receiptColumns} FROM dbo.conversation_submissions WITH (UPDLOCK, HOLDLOCK)
       WHERE owner_object_id = @owner AND submission_id = @id`);
-  const decision = decideSubmission(result.recordset[0], submission.payloadHash);
+  const decision = decideSubmission(result.recordset[0], submission.payloadHash, submission.kind === 'voice' ? { sessionId } : undefined);
   if ('replay' in decision) throw new ConversationSubmissionReceivedError(decision.replay);
-  if ('conflict' in decision) throw new ConversationSubmissionConflictError();
+  if ('conflict' in decision) throw new ConversationSubmissionConflictError(decision.reason);
+  if (submission.kind !== 'voice' || submission.turnId === undefined) return;
+  const root = await lockMessageReceipt(transaction, submission.owner, submission.turnId);
+  const answered = root !== undefined && await lockTypedAnswer(transaction, sessionId, submission.turnId) !== undefined;
+  const refusal = decideVoiceJoin(root, sessionId, answered);
+  if (refusal) throw new ConversationSubmissionJoinError(refusal);
 }
 
 /** Last write of the message transaction: a draft refusal or any failure before it rolls the message back with no receipt. */
