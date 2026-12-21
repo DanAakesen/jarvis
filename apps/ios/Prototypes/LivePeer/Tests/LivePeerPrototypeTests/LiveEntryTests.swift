@@ -765,6 +765,34 @@ final class LiveEntryTests: XCTestCase {
         client.release()
     }
 
+    // MARK: The opening handshake
+
+    /// The host speaks first, so its entry frame can arrive before the pong, and URLSession hands a pong over only while a
+    /// receive is outstanding, which that frame has just spent. The socket is open all the same, and the reader still gets
+    /// the frame that proved it.
+    func testTheSocketIsOpenOnTheHostsFirstFrameEvenWhenThePongNeverComes() async throws {
+        let first = Task<String, any Error> { "entry" }
+        try await LiveOpenProof.wait(firstFrame: first, ping: { _ in }, timeout: .seconds(5))
+        let entry = try await first.value
+        XCTAssertEqual(entry, "entry")
+    }
+
+    func testTheSocketIsOpenOnThePongWhenTheHostIsSilentAndNotOpenWhenItFailed() async throws {
+        let silent = Task<String, any Error> {
+            try await Task.sleep(for: .seconds(60))
+            return "late"
+        }
+        defer { silent.cancel() }
+        try await LiveOpenProof.wait(firstFrame: silent, ping: { pong in pong(nil) }, timeout: .seconds(5))
+
+        struct Refused: Error {}
+        let broken = Task<String, any Error> { throw Refused() }
+        do {
+            try await LiveOpenProof.wait(firstFrame: broken, ping: { _ in }, timeout: .seconds(5))
+            XCTFail("a socket that failed is not open")
+        } catch is Refused {}
+    }
+
     // MARK: What the phone reads
 
     func testTheHostsOwnFramesDecodeAndAnythingElseIsIgnoredNotTrusted() throws {

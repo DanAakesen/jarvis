@@ -28,6 +28,7 @@ private enum LiveTrialCopy {
         case .unavailable, .notAvailable: "Live is not available right now. Voice works as before."
         case .couldNotStart: "Live could not start on this iPhone. Voice works as before."
         case .couldNotReach: "Could not reach Live. Check the connection and try again."
+        case .noAudioLink: "Live answered, but the audio link did not come up, so the call was ended. Check the connection and try again."
         case .stopped: "Live was stopped. Start it again to continue."
         case .dropped: "The connection dropped. Start again to continue."
         case .ended: "The call ended."

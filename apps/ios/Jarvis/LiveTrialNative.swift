@@ -22,11 +22,27 @@ enum LiveTrialError: Error {
 @MainActor
 enum LiveTrialNative {
     /// `session` is read when a native event arrives, because the media is made before the session that owns it exists.
-    static func makeMedia(session: @escaping @MainActor () -> LivePeerSession?) -> any LiveMedia {
+    /// `onPeer` hears first, so a peer that fails before it ever connected is hung up on before the session treats it as a
+    /// resumable loss.
+    static func makeMedia(
+        session: @escaping @MainActor () -> LivePeerSession?,
+        onPeer: @escaping @MainActor (LiveTrialPeerSignal) -> Void
+    ) -> any LiveMedia {
         LiveNativeMedia(
             configuration: LiveNativeConfiguration(dataChannelLabel: LiveHostInputs.eventChannelLabel),
             handoff: LiveTrialAudio(),
-            onEvent: { event in session()?.handleNative(event) }
+            onEvent: { event in
+                if let signal = peerSignal(for: event) { onPeer(signal) }
+                session()?.handleNative(event)
+            }
         )
+    }
+
+    private static func peerSignal(for event: LiveNativeEvent) -> LiveTrialPeerSignal? {
+        switch event {
+        case .connection(.connected), .dataChannel(open: true), .dataMessage: .reachable
+        case .connection(.failed), .connection(.closed): .lost
+        default: nil
+        }
     }
 }

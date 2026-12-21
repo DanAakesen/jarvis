@@ -4,11 +4,12 @@ import FoundationNetworking
 #endif
 import JarvisCore
 
-/// The real `URLSession` WebSocket adapter for the Live entry. It is a conforming copy of the app's own transport
-/// (apps/ios/Jarvis/URLSessionWebSocketTransport.swift), which a package cannot import; at the production join the app's
-/// transport is used instead and this file is not. It carries no policy: it opens the socket with the two subprotocols it
-/// is given, hands over text frames, refuses binary ones, and closes. It never logs, and nothing it throws names a header,
-/// a subprotocol or a frame.
+/// The real `URLSession` WebSocket adapter for the Live entry. It follows the app's own transport
+/// (apps/ios/Jarvis/URLSessionWebSocketTransport.swift), which a package cannot import, except in how the open is proven: a
+/// pong or the host's first frame, whichever comes first (`LiveOpenProof`), because the Live host speaks first. At the
+/// production join the app's transport is used instead and this file is not. It carries no policy: it opens the socket with
+/// the two subprotocols it is given, hands over text frames, refuses binary ones, and closes. It never logs, and nothing it
+/// throws names a header, a subprotocol or a frame.
 public actor LiveURLSessionTransport: WebSocketTransport {
     /// How long the opening handshake may take before the connection is reported as failed instead of waiting for ever.
     public static let connectTimeout: Duration = .seconds(15)
@@ -31,40 +32,18 @@ public actor LiveURLSessionTransport: WebSocketTransport {
         // message it returns is the first one `receive()` yields.
         let first = Task { try await socket.receive() }
         firstMessage = first
+        #if canImport(FoundationNetworking)
+        // swift-corelibs-foundation fails a ping sent before the upgrade completes (libcurl error 55), so the open is
+        // proven by the first frame alone.
+        let ping: LiveOpenProof.Ping? = nil
+        #else
+        let ping: LiveOpenProof.Ping? = { pong in socket.sendPing { pong($0) } }
+        #endif
         do {
-            try await withThrowingTaskGroup(of: Void.self) { group in
-                group.addTask {
-                    #if canImport(FoundationNetworking)
-                    // swift-corelibs-foundation fails a ping sent before the upgrade completes (libcurl error 55), so the
-                    // open is proven by the first frame instead. The Live host always sends its entry frame first.
-                    _ = try await first.value
-                    #else
-                    try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
-                        // The handler can fire again when the socket closes; a second resume traps.
-                        let once = LiveResumeOnce()
-                        socket.sendPing { error in
-                            once.run {
-                                if let error { continuation.resume(throwing: error) } else { continuation.resume() }
-                            }
-                        }
-                    }
-                    #endif
-                }
-                group.addTask {
-                    try await Task.sleep(for: Self.connectTimeout)
-                    throw URLError(.timedOut)
-                }
-                do {
-                    try await group.next()
-                    group.cancelAll()
-                } catch {
-                    // Closing the socket also ends the pending ping, so the group can finish.
-                    socket.cancel(with: .goingAway, reason: nil)
-                    group.cancelAll()
-                    throw error
-                }
-            }
+            try await LiveOpenProof.wait(firstFrame: first, ping: ping, timeout: Self.connectTimeout)
         } catch {
+            // Closing the socket also ends the pending ping and receive.
+            socket.cancel(with: .goingAway, reason: nil)
             first.cancel()
             firstMessage = nil
             self.socket = nil
@@ -124,15 +103,73 @@ public actor LiveURLSessionTransport: WebSocketTransport {
     }
 }
 
-private final class LiveResumeOnce: @unchecked Sendable {
-    private let lock = NSLock()
-    private var done = false
+/// Decides when a WebSocket counts as open. The open is proven by whichever comes first: the pong to a ping sent with the
+/// handshake, or the first frame the host sends. The Live host sends its entry frame the moment the upgrade completes, so it
+/// can arrive before the pong, and a pong is only delivered while a receive is outstanding: the first receive is spent on
+/// that frame, so a ping alone can wait until the timeout (15 s, then "could not reach Live") on a connection that is open.
+/// A socket that fails, or does not open in time, throws. `firstFrame` is only observed, never consumed: `receive()` still
+/// yields it.
+enum LiveOpenProof {
+    typealias Ping = @Sendable (_ pong: @escaping @Sendable ((any Error)?) -> Void) -> Void
 
-    func run(_ body: () -> Void) {
+    static func wait<Frame: Sendable>(
+        firstFrame: Task<Frame, any Error>, ping: Ping?, timeout: Duration
+    ) async throws {
+        let gate = LiveOpenGate()
+        ping? { error in
+            if let error { gate.settle(.failure(error)) } else { gate.settle(.success(())) }
+        }
+        Task {
+            do {
+                _ = try await firstFrame.value
+                gate.settle(.success(()))
+            } catch {
+                gate.settle(.failure(error))
+            }
+        }
+        let timer = Task {
+            guard (try? await Task.sleep(for: timeout)) != nil else { return }
+            gate.settle(.failure(URLError(.timedOut)))
+        }
+        defer { timer.cancel() }
+        try await withTaskCancellationHandler {
+            try await gate.wait()
+        } onCancel: {
+            gate.settle(.failure(CancellationError()))
+        }
+    }
+}
+
+/// Settles once: the first result wins and a later one (a pong after the socket closed, a timer after the frame) is ignored,
+/// because resuming a continuation twice traps. A result that arrives before `wait()` is kept for it.
+private final class LiveOpenGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var result: Result<Void, any Error>?
+    private var waiter: CheckedContinuation<Void, any Error>?
+
+    func wait() async throws {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
+            lock.lock()
+            if let result {
+                lock.unlock()
+                continuation.resume(with: result)
+            } else {
+                waiter = continuation
+                lock.unlock()
+            }
+        }
+    }
+
+    func settle(_ outcome: Result<Void, any Error>) {
         lock.lock()
-        let first = !done
-        done = true
+        guard result == nil else {
+            lock.unlock()
+            return
+        }
+        result = outcome
+        let waiting = waiter
+        waiter = nil
         lock.unlock()
-        if first { body() }
+        waiting?.resume(with: outcome)
     }
 }

@@ -6,8 +6,17 @@ import Observation
 /// Why a Live call is not running, in the words the page shows. Resolved to copy in `LiveTrialCopy`.
 enum LiveTrialFailure: Equatable {
     case signInRequired, microphoneOff, voiceRunning, unavailable
-    case couldNotStart, couldNotReach, notAvailable
+    case couldNotStart, couldNotReach, noAudioLink, notAvailable
     case stopped, dropped, ended
+}
+
+/// What the call's media says about its own link, in the two cases the model acts on. `LiveTrialNative` maps the WebRTC
+/// adapter's events to these, so the model never imports the adapter.
+enum LiveTrialPeerSignal {
+    /// The peer connected, the event channel opened or the host sent something over it: the audio link is up.
+    case reachable
+    /// The peer connection failed or closed.
+    case lost
 }
 
 /// The Settings > Live trial call. Live 1.2 is a separate, explicitly chosen call: nothing here connects until Dan
@@ -26,6 +35,9 @@ final class LiveTrialModel {
     private static let typedOwner = "signed-in"
     private static let pollInterval: Duration = .milliseconds(300)
     private static let typedReceiptWait: Duration = .seconds(12)
+    /// How long an answered call may wait for its audio link before it is ended. A link that comes up does so in seconds
+    /// even on a mobile network; one that has not by now will not, and the host would only keep the provider call open.
+    private static let peerConnectDeadline: Duration = .seconds(12)
 
     private(set) var failure: LiveTrialFailure?
     private(set) var isPreparing = false
@@ -44,6 +56,9 @@ final class LiveTrialModel {
     @ObservationIgnored private var matchTask: Task<Void, Never>?
     @ObservationIgnored private var fingerprint = ""
     @ObservationIgnored private var chatOrigin: VoiceHeldPress.LaunchOrigin?
+    // The call counts as answered once the session is live; the audio link is up when the media says so.
+    @ObservationIgnored private var peerConnected = false
+    @ObservationIgnored private var liveSince: ContinuousClock.Instant?
 
     // MARK: What the page reads
 
@@ -224,6 +239,8 @@ final class LiveTrialModel {
     /// A call that ended or fell back keeps its own session (and the presses it could not settle) for the next Start while
     /// the signed-in session is the same one; anything else starts a new call.
     private func begin(baseURL: URL, epoch: Int) {
+        peerConnected = false
+        liveSince = nil
         if let existing = call, self.epoch == epoch, !isRunning {
             existing.session.stageLaunchOrigin(chatOrigin)
             existing.start()
@@ -242,10 +259,13 @@ final class LiveTrialModel {
             token: { try await Self.sessionToken() },
             transport: { LiveURLSessionTransport() },
             makeMedia: { [weak self] in
-                LiveTrialNative.makeMedia(session: {
-                    guard let self, self.serial == mine else { return nil }
-                    return self.call?.session
-                })
+                LiveTrialNative.makeMedia(
+                    session: {
+                        guard let self, self.serial == mine else { return nil }
+                        return self.call?.session
+                    },
+                    onPeer: { [weak self] signal in self?.peerSignal(signal, serial: mine) }
+                )
             },
             typedOwner: Self.typedOwner,
             typedOwnerEpoch: epoch,
@@ -313,6 +333,42 @@ final class LiveTrialModel {
         }
     }
 
+    // MARK: The audio link
+
+    /// A call is answered when the host's answer is applied, but audio flows only once the peer connection is up. Nothing
+    /// else tells Dan which half failed, so a call whose link never comes up is ended here, with its own line.
+    private func peerSignal(_ signal: LiveTrialPeerSignal, serial mine: Int) {
+        guard mine == serial else { return }
+        switch signal {
+        case .reachable: peerConnected = true
+        case .lost: endUnconnected()
+        }
+    }
+
+    private func watchPeer() {
+        guard isLive else {
+            liveSince = nil
+            return
+        }
+        guard !peerConnected else { return }
+        let now = ContinuousClock.now
+        guard let since = liveSince else {
+            liveSince = now
+            return
+        }
+        if now - since >= Self.peerConnectDeadline { endUnconnected() }
+    }
+
+    /// Sends the hang-up, which the entry call treats as final: the socket is released and the host closes the provider
+    /// call. A call that never connected has nothing to resume, and a retry is Dan's choice. The line is set after the
+    /// hang-up, which clears it for an ordinary one.
+    private func endUnconnected() {
+        guard isLive, !peerConnected, let call else { return }
+        call.hangUp()
+        failure = .noAudioLink
+        refresh(force: true)
+    }
+
     // MARK: Watching
 
     private func startPolling(serial mine: Int) {
@@ -325,6 +381,7 @@ final class LiveTrialModel {
                 if let epoch = self.epoch, epoch != VoiceScreenModel.shared.typedHandoffEpoch, self.isRunning {
                     self.call?.hangUp()
                 }
+                self.watchPeer()
                 self.refresh()
             }
         }
