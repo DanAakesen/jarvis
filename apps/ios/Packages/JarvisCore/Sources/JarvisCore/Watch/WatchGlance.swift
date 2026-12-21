@@ -36,8 +36,9 @@ public struct WatchGlance: Equatable, Sendable {
         }
     }
 
-    /// The tasks due today or earlier that are still open. A completed-today count is not in the iPhone's snapshots,
-    /// so the glance has no progress fraction to draw.
+    /// The open tasks that are due today or overdue, counted by the iPhone from the vault as its own Today list is
+    /// (tasks with a later date or none are not in it). A completed-today count is not in the iPhone's snapshots, so
+    /// the glance has no progress fraction to draw.
     public struct Tasks: Equatable, Sendable {
         public let open: Int
         public let isCurrent: Bool
@@ -90,9 +91,6 @@ public struct WatchGlance: Equatable, Sendable {
         return !briefing.isEmpty && !briefing.isCurrent
     }
 
-    /// A brief longer than this is cut at a word: two lines of the glance's text at the default text size.
-    public static let headlineLimit = 56
-
     public init(health: WatchHealthSnapshot?, dashboard: WatchDashboardSnapshot?, isSignedOut: Bool,
                 now: Date, calendar: Calendar = .current) {
         guard !isSignedOut else {
@@ -123,6 +121,8 @@ public struct WatchGlance: Equatable, Sendable {
 
     private static func makeTasks(health: WatchHealthSnapshot?, dashboard: WatchDashboardSnapshot?, now: Date,
                                   calendar: Calendar) -> Tasks? {
+        // Both snapshots carry the same count (the iPhone's Today list, read in full), read at different times. The
+        // newest reading is the truest one, so completing a task shows as soon as either snapshot has refreshed.
         var candidates: [(open: Int, asOf: Date, current: Bool)] = []
         if let dashboard, let list = dashboard.todayTasks {
             candidates.append((list.totalCount, dashboard.generatedAt, dashboard.isCurrent(at: now)))
@@ -130,10 +130,10 @@ public struct WatchGlance: Equatable, Sendable {
         if let health, let count = health.tasksToday {
             candidates.append((max(0, count), health.generatedAt, health.isCurrent(at: now, calendar: calendar)))
         }
-        // The Home dashboard is the first source; a current count from the other one beats a stale dashboard.
-        guard let pick = candidates.first(where: { $0.current }) ?? candidates.max(by: { $0.asOf < $1.asOf }) else {
-            return nil
+        func newest(_ readings: [(open: Int, asOf: Date, current: Bool)]) -> (open: Int, asOf: Date, current: Bool)? {
+            readings.max { $0.asOf < $1.asOf }
         }
+        guard let pick = newest(candidates.filter(\.current)) ?? newest(candidates) else { return nil }
         return Tasks(open: pick.open, isCurrent: pick.current)
     }
 
@@ -151,10 +151,11 @@ public struct WatchGlance: Equatable, Sendable {
         var headline: String?
         var highlights: [String] = []
         var asOf: Date?
-        // An older day's brief says nothing about today, and one dated ahead of the clock cannot be trusted.
+        // An older day's brief says nothing about today, and one dated ahead of the clock cannot be trusted
+        // (`WatchBriefSummary.isCurrent` already treats it so).
         if let brief = dashboard?.brief, brief.state == "generated",
-           brief.generatedAt <= now.addingTimeInterval(60), calendar.isDate(brief.generatedAt, inSameDayAs: now),
-           let sentence = firstSentence(of: brief.text, limit: headlineLimit) {
+           brief.generatedAt <= now, calendar.isDate(brief.generatedAt, inSameDayAs: now),
+           let sentence = firstSentence(of: brief.text) {
             headline = sentence
             highlights = brief.highlights.filter { !$0.isEmpty && sentence.contains($0) }
             asOf = brief.isCurrent(at: now) ? nil : brief.generatedAt
@@ -163,10 +164,11 @@ public struct WatchGlance: Equatable, Sendable {
                         isCurrent: dashboard?.isCurrent(at: now) ?? false)
     }
 
-    /// The first sentence of `text`, cut at a word and ended with an ellipsis when it is longer than `limit`.
-    public static func firstSentence(of text: String, limit: Int) -> String? {
+    /// The first sentence of `text`, whole. The screen limits it to its lines and ends it with an ellipsis, so no
+    /// character count is chosen here.
+    public static func firstSentence(of text: String) -> String? {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, limit > 1 else { return nil }
+        guard !trimmed.isEmpty else { return nil }
         var end = trimmed.endIndex
         var index = trimmed.startIndex
         while index < trimmed.endIndex {
@@ -177,12 +179,7 @@ public struct WatchGlance: Equatable, Sendable {
             }
             index = next
         }
-        let sentence = String(trimmed[..<end])
-        guard sentence.count > limit else { return sentence }
-        let room = sentence.prefix(limit - 1)
-        let cut = room.lastIndex(of: " ").map { room[..<$0] } ?? room
-        let words = cut.trimmingCharacters(in: CharacterSet(charactersIn: " ,;:.-–—"))
-        return words.isEmpty ? nil : words + "…"
+        return String(trimmed[..<end])
     }
 }
 
@@ -197,9 +194,6 @@ public struct WatchBatteryStatus: Equatable, Sendable {
         percent = Int((min(1, level) * 100).rounded())
         self.isCharging = isCharging
     }
-
-    /// Low enough that the glance stops spending battery on motion.
-    public var isLow: Bool { percent <= WatchGlanceMotion.lowBatteryPercent && !isCharging }
 
     /// The SF Symbol for the level, drawn in quarters; charging has its own.
     public var symbolName: String {
@@ -216,29 +210,15 @@ public struct WatchBatteryStatus: Equatable, Sendable {
     public var spokenDescription: String { "Battery \(percent) percent" + (isCharging ? ", charging" : "") }
 }
 
-/// When the glance's orb moves. It is the biggest battery cost on the screen, so it runs only while the Watch is
-/// in use and the glance is in view.
+/// When the glance's orb moves. Only the system's own states decide it: the Watch is in use (active, not dimmed),
+/// the glance is in view, and neither Reduce Motion nor Low Power Mode is on. How fast it moves is the person's
+/// Appearance > Motion setting, read by the orb itself, so the glance adds no speed or charge limit of its own.
 public enum WatchGlanceMotion {
     public enum Orb: Equatable, Sendable { case live, still }
 
-    /// At or below this charge the orb holds still until the Watch charges.
-    public static let lowBatteryPercent = 20
-
     public static func orb(isSceneActive: Bool, isOnScreen: Bool, isLuminanceReduced: Bool, reduceMotion: Bool,
-                           isLowPowerMode: Bool, battery: WatchBatteryStatus?) -> Orb {
-        let moves = isSceneActive && isOnScreen && !isLuminanceReduced && !reduceMotion && !isLowPowerMode
-            && !(battery?.isLow ?? false)
-        return moves ? .live : .still
-    }
-
-    /// The fastest the orb may breathe at. `motionScale` multiplies the orb's ambient speed, so this is half the
-    /// iPhone's pace: the glance's orb is background to the time, not a thing to watch.
-    public static let gentleScale = 0.5
-
-    /// The orb's motion scale: the person's Appearance > Motion, held at `gentleScale`. A lower setting, and 0, win.
-    public static func orbScale(profileScale: Double) -> Double {
-        guard profileScale.isFinite else { return gentleScale }
-        return min(gentleScale, max(0, profileScale))
+                           isLowPowerMode: Bool) -> Orb {
+        isSceneActive && isOnScreen && !isLuminanceReduced && !reduceMotion && !isLowPowerMode ? .live : .still
     }
 }
 

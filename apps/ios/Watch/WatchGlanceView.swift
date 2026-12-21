@@ -18,7 +18,6 @@ struct WatchGlanceView: View {
     @Environment(\.isLuminanceReduced) private var isDimmed
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.jarvisThemeProfile) private var themeProfile
     @StateObject private var battery = WatchBatteryMonitor()
     @State private var isShown = false
     @State private var isScrolledIn = true
@@ -65,7 +64,7 @@ struct WatchGlanceView: View {
                 HStack(spacing: 3) {
                     Text("\(status.percent)%").watchType(.label).foregroundStyle(WatchColor.ink)
                     JarvisIcon(systemName: status.symbolName).font(WatchFonts.icon(small: true))
-                        .foregroundStyle(status.isLow ? WatchColor.critical : WatchColor.accentInk)
+                        .foregroundStyle(WatchColor.accentInk)
                 }
                 .accessibilityHidden(true)
             }
@@ -107,11 +106,10 @@ struct WatchGlanceView: View {
     private var orb: some View {
         let moves = WatchGlanceMotion.orb(
             isSceneActive: scenePhase == .active, isOnScreen: isShown && isScrolledIn,
-            isLuminanceReduced: isDimmed, reduceMotion: reduceMotion, isLowPowerMode: battery.isLowPowerMode,
-            battery: battery.status) == .live && !Self.isFixture
+            isLuminanceReduced: isDimmed, reduceMotion: reduceMotion,
+            isLowPowerMode: battery.isLowPowerMode) == .live && !Self.isFixture
         return WatchFilamentOrb(activity: .idle, size: CGFloat(WatchDesignMetrics.glanceOrb),
-                                isPaused: scenePhase != .active, isStill: !moves,
-                                motionScale: WatchGlanceMotion.orbScale(profileScale: themeProfile.motionScale))
+                                isPaused: scenePhase != .active, isStill: !moves)
             .opacity(isDimmed ? WatchDesignMetrics.glanceOrbDimmedOpacity : WatchDesignMetrics.glanceOrbOpacity)
             .allowsHitTesting(false)
             .accessibilityHidden(true)
@@ -236,7 +234,7 @@ struct WatchGlanceView: View {
 
     private static func tasksValue(_ tasks: WatchGlance.Tasks?) -> String {
         guard let tasks else { return "Not available" }
-        let text = tasks.open == 0 ? "None due today" : "\(tasks.open) open"
+        let text = tasks.open == 0 ? "None due today or overdue" : "\(tasks.open) due today or overdue"
         return text + (tasks.isCurrent ? "" : ", not current")
     }
 

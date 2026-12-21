@@ -158,10 +158,12 @@ struct WatchLiftEditor: View {
     var saved: () -> Void
     @EnvironmentObject private var connection: WatchConnection
     @Environment(\.dismiss) private var dismiss
-    @State private var exercise = ""
-    @State private var kilograms = 0.0
-    @State private var reps = 8
-    @State private var sets = 3
+    @State private var exercise = WatchLiftInput.blank.exercise
+    @State private var kilograms = WatchLiftInput.blank.kilograms
+    @State private var reps = WatchLiftInput.blank.reps
+    @State private var sets = WatchLiftInput.blank.sets
+    /// What the form opened with, to tell an edit from a form that was only looked at.
+    @State private var baseline = WatchLiftInput.blank
     @State private var submissionID = UUID()
     @State private var busy = false
     @State private var failure: String?
@@ -173,6 +175,8 @@ struct WatchLiftEditor: View {
     private var id: String? { row["id"]?.stringValue }
     private var value: WatchLiftInput { .init(submissionID: submissionID, exercise: exercise, kilograms: kilograms, reps: reps, sets: sets) }
     private var locked: Bool { busy || unsupportedRecord }
+    /// A change to any value, or a save on its way. The exercise field reports itself; the steppers need this.
+    private var holdsWork: Bool { !unsupportedRecord && (busy || value.hasChanges(since: baseline)) }
 
     init(row: [String: JSONValue] = [:], saved: @escaping () -> Void) {
         _row = State(initialValue: row)
@@ -217,6 +221,7 @@ struct WatchLiftEditor: View {
         .navigationBarTitleDisplayMode(.inline)
         .interactiveDismissDisabled(busy)
         .watchDismissOnSignOut()
+        .watchKeepsOpen(.editing, when: holdsWork)
         .onAppear {
             guard !initialized else { return }; initialized = true
             if !row.isEmpty {
@@ -227,6 +232,7 @@ struct WatchLiftEditor: View {
                 }
                 exercise = record.exercise; kilograms = record.kilograms
                 reps = record.reps; sets = record.sets
+                baseline = record
             }
             #if DEBUG
             WatchPreview.captureReady("new-lift")

@@ -55,18 +55,14 @@ final class WatchGlanceTests: XCTestCase {
         XCTAssertFalse(value.briefing.isEmpty)
     }
 
-    func testLongBriefIsCutAtAWordAndShortOnesAreKept() throws {
-        let text = "A very long opening sentence keeps going without a single full stop for a good while so it must be cut."
-        let headline = try XCTUnwrap(glance(dashboard: dashboard(brief: brief(text))).briefing.headline)
-        XCTAssertTrue(headline.hasSuffix("…"))
-        XCTAssertLessThanOrEqual(headline.count, WatchGlance.headlineLimit)
-        let kept = String(headline.dropLast())
-        XCTAssertTrue(text.hasPrefix(kept))
-        XCTAssertEqual(text[text.index(text.startIndex, offsetBy: kept.count)], " ")
+    func testBriefIsTheWholeFirstSentenceWithoutAnInventedCut() throws {
+        let long = "A very long opening sentence keeps going without a single full stop for a good while and then some more words follow until it ends."
+        let headline = try XCTUnwrap(glance(dashboard: dashboard(brief: brief(long + " Second sentence."))).briefing.headline)
+        XCTAssertEqual(headline, long)
 
-        XCTAssertEqual(WatchGlance.firstSentence(of: "Ready? Go.", limit: 80), "Ready?")
-        XCTAssertEqual(WatchGlance.firstSentence(of: "Leave at 09.30 sharp", limit: 80), "Leave at 09.30 sharp")
-        XCTAssertNil(WatchGlance.firstSentence(of: "  \n ", limit: 80))
+        XCTAssertEqual(WatchGlance.firstSentence(of: "Ready? Go."), "Ready?")
+        XCTAssertEqual(WatchGlance.firstSentence(of: "Leave at 09.30 sharp"), "Leave at 09.30 sharp")
+        XCTAssertNil(WatchGlance.firstSentence(of: "  \n "))
     }
 
     func testStaleBriefShowsItsAgeButAnotherDaysOrUnusableBriefIsNeverShown() {
@@ -136,10 +132,15 @@ final class WatchGlanceTests: XCTestCase {
 
     // MARK: Tasks
 
-    func testTaskCountPrefersACurrentSourceAndNeverGoesNegative() throws {
-        let fromDashboard = try XCTUnwrap(glance(health: health(tasks: 9), dashboard: dashboard(tasks: 3)).tasks)
-        XCTAssertEqual(fromDashboard.open, 3)
-        XCTAssertTrue(fromDashboard.isCurrent)
+    func testTaskCountIsTheNewestCurrentReadingAndNeverGoesNegative() throws {
+        let dashboardNewer = try XCTUnwrap(glance(health: health(tasks: 9), dashboard: dashboard(tasks: 3)).tasks)
+        XCTAssertEqual(dashboardNewer.open, 3)
+        XCTAssertTrue(dashboardNewer.isCurrent)
+
+        // A task completed on the Watch refreshes one snapshot first; the older reading must not win just for being the dashboard's.
+        let healthNewer = glance(health: health(age: 30, tasks: 2), dashboard: dashboard(age: 600, tasks: 3))
+        XCTAssertEqual(healthNewer.tasks?.open, 2)
+        XCTAssertEqual(healthNewer.tasks?.isCurrent, true)
 
         let staleDashboard = glance(health: health(tasks: 5), dashboard: dashboard(age: 3_000, tasks: 3))
         XCTAssertEqual(staleDashboard.tasks?.open, 5)
@@ -186,10 +187,6 @@ final class WatchGlanceTests: XCTestCase {
         XCTAssertEqual(WatchBatteryStatus(level: 1.4, isCharging: false)?.percent, 100)
         XCTAssertEqual(WatchBatteryStatus(level: 0, isCharging: false)?.percent, 0)
 
-        XCTAssertEqual(WatchBatteryStatus(level: 0.2, isCharging: false)?.isLow, true)
-        XCTAssertEqual(WatchBatteryStatus(level: 0.2, isCharging: true)?.isLow, false)
-        XCTAssertEqual(WatchBatteryStatus(level: 0.21, isCharging: false)?.isLow, false)
-
         XCTAssertEqual(WatchBatteryStatus(level: 0.78, isCharging: false)?.symbolName, "battery.75")
         XCTAssertEqual(WatchBatteryStatus(level: 0.05, isCharging: false)?.symbolName, "battery.0")
         XCTAssertEqual(WatchBatteryStatus(level: 0.05, isCharging: true)?.symbolName, "battery.100.bolt")
@@ -197,21 +194,17 @@ final class WatchGlanceTests: XCTestCase {
     }
 
     func testOrbMovesOnlyWhileTheWatchIsInUseAndTheGlanceIsInView() {
-        let healthy = WatchBatteryStatus(level: 0.8, isCharging: false)
         func orb(active: Bool = true, onScreen: Bool = true, dim: Bool = false, reduce: Bool = false,
-                 lowPower: Bool = false, battery: WatchBatteryStatus? = healthy) -> WatchGlanceMotion.Orb {
+                 lowPower: Bool = false) -> WatchGlanceMotion.Orb {
             WatchGlanceMotion.orb(isSceneActive: active, isOnScreen: onScreen, isLuminanceReduced: dim,
-                                  reduceMotion: reduce, isLowPowerMode: lowPower, battery: battery)
+                                  reduceMotion: reduce, isLowPowerMode: lowPower)
         }
         XCTAssertEqual(orb(), .live)
-        XCTAssertEqual(orb(battery: nil), .live)
         XCTAssertEqual(orb(active: false), .still)
         XCTAssertEqual(orb(onScreen: false), .still)
         XCTAssertEqual(orb(dim: true), .still)
         XCTAssertEqual(orb(reduce: true), .still)
         XCTAssertEqual(orb(lowPower: true), .still)
-        XCTAssertEqual(orb(battery: WatchBatteryStatus(level: 0.15, isCharging: false)), .still)
-        XCTAssertEqual(orb(battery: WatchBatteryStatus(level: 0.15, isCharging: true)), .live)
     }
 
     func testDimmedGlanceHidesPersonalTextButKeepsTheCounts() {
@@ -219,15 +212,6 @@ final class WatchGlanceTests: XCTestCase {
                        .init(showsBriefing: true, showsCounts: true))
         XCTAssertEqual(WatchGlancePrivacy.visibility(isLuminanceReduced: true),
                        .init(showsBriefing: false, showsCounts: true))
-    }
-
-    func testOrbBreathesGentlyAndALowerMotionSettingAlwaysWins() {
-        XCTAssertEqual(WatchGlanceMotion.orbScale(profileScale: 1), WatchGlanceMotion.gentleScale)
-        XCTAssertEqual(WatchGlanceMotion.orbScale(profileScale: 2), WatchGlanceMotion.gentleScale)
-        XCTAssertEqual(WatchGlanceMotion.orbScale(profileScale: 0.25), 0.25)
-        XCTAssertEqual(WatchGlanceMotion.orbScale(profileScale: 0), 0)
-        XCTAssertEqual(WatchGlanceMotion.orbScale(profileScale: -1), 0)
-        XCTAssertEqual(WatchGlanceMotion.orbScale(profileScale: .nan), WatchGlanceMotion.gentleScale)
     }
 
     // MARK: Navigation

@@ -43,6 +43,13 @@ public struct WatchGlanceReturn: Equatable, Sendable {
         case returnToGlance
     }
 
+    /// A link to the glance at its top (the Jarvis orb complication) can arrive at any moment, so it answers to the
+    /// same blockers as the wake: a page with work in progress stays as it is and the person finds it again. From Home
+    /// itself there is no page to cut off, so the glance scrolls to its top whatever is going on.
+    public static func glanceLink(blockers: Blockers, isOnHome: Bool) -> Decision {
+        isOnHome || blockers.isEmpty ? .returnToGlance : .stay
+    }
+
     private var awaySince: Date?
 
     public init() {}

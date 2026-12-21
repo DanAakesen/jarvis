@@ -76,6 +76,52 @@ final class WatchGlanceReturnTests: XCTestCase {
         XCTAssertTrue(blockers(draft: "  \n ").isEmpty)
     }
 
+    func testTheOrbLinkKeepsAPageWithWorkInProgressAndOtherwiseBringsTheGlance() {
+        let working: [WatchGlanceReturn.Blockers] = [
+            blockers(voice: true), blockers(startingVoice: true), blockers(replyInFlight: true),
+            blockers(dictating: true), blockers(capturing: true),
+            blockers(draft: "Remind me to"), blockers(unsent: true), blockers(editing: true),
+        ]
+        for blocked in working {
+            XCTAssertEqual(WatchGlanceReturn.glanceLink(blockers: blocked, isOnHome: false), .stay)
+            // Home has no page to cut off, so the glance still goes to its top.
+            XCTAssertEqual(WatchGlanceReturn.glanceLink(blockers: blocked, isOnHome: true), .returnToGlance)
+        }
+        XCTAssertEqual(WatchGlanceReturn.glanceLink(blockers: [], isOnHome: false), .returnToGlance)
+    }
+
+    func testAStepperPickerOrChoiceChangedOnItsOwnIsUnsavedWorkAndAFormLeftAsFoundIsNot() {
+        XCTAssertFalse(WatchLiftInput(exercise: "", kilograms: 0, reps: 8, sets: 3).hasChanges(since: .blank))
+        for changed in [WatchLiftInput(exercise: "", kilograms: 2.5, reps: 8, sets: 3),
+                        WatchLiftInput(exercise: "", kilograms: 0, reps: 9, sets: 3),
+                        WatchLiftInput(exercise: "", kilograms: 0, reps: 8, sets: 2)] {
+            XCTAssertTrue(changed.hasChanges(since: .blank))
+        }
+        // An edit is measured against the lift it opened with, so putting a value back is no longer work.
+        let squat = WatchLiftInput(exercise: "Squat", kilograms: 80, reps: 5, sets: 5)
+        XCTAssertFalse(WatchLiftInput(exercise: "Squat", kilograms: 80, reps: 5, sets: 5).hasChanges(since: squat))
+        XCTAssertTrue(WatchLiftInput(exercise: "Squat", kilograms: 82.5, reps: 5, sets: 5).hasChanges(since: squat))
+
+        XCTAssertFalse(WatchFactoryDraft(projectID: "p", title: "", request: "", agent: .codex).hasEntry(defaultAgent: .codex))
+        XCTAssertTrue(WatchFactoryDraft(projectID: "p", title: "", request: "", agent: .copilot).hasEntry(defaultAgent: .codex))
+        XCTAssertTrue(WatchFactoryDraft(projectID: "p", title: "Fix", request: "", agent: .codex).hasEntry(defaultAgent: .codex))
+
+        XCTAssertFalse(WatchTaskDraft().hasChanges(since: nil, remindAtDue: false))
+        var manual = WatchTaskDraft(); manual.mode = .manual
+        XCTAssertTrue(manual.hasChanges(since: nil, remindAtDue: false))
+        var due = WatchTaskDraft(); due.fields.due = "2027-01-16"
+        XCTAssertTrue(due.hasChanges(since: nil, remindAtDue: false))
+        var high = WatchTaskDraft(); high.fields.priority = .high
+        XCTAssertTrue(high.hasChanges(since: nil, remindAtDue: false))
+
+        let task = VaultTask(id: "a", text: "Call dentist", done: false, dueDate: "2027-01-15", dueTime: "09:00", dueAt: nil,
+                             priority: .normal, path: "Personal/Tasks.md", line: 3, heading: nil, version: "v1")
+        XCTAssertFalse(WatchTaskDraft(editing: task).hasChanges(since: task, remindAtDue: false))
+        var later = WatchTaskDraft(editing: task); later.fields.time = nil
+        XCTAssertTrue(later.hasChanges(since: task, remindAtDue: false))
+        XCTAssertTrue(WatchTaskDraft(editing: task).hasChanges(since: task, remindAtDue: true))
+    }
+
     func testALinkThatArrivesBeforeTheWakeWinsAndOneThatArrivesAfterIsNotUndone() {
         var gate = WatchGlanceReturn()
         gate.attentionLost(at: at(0))

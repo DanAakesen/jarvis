@@ -11,15 +11,13 @@ struct WatchFilamentOrb: View {
     var isMicMuted = false
     let size: CGFloat
     var isPaused = false
-    /// Draws one still picture of the state, whatever Appearance > Motion says (the dimmed or battery-saving glance).
+    /// Draws one still picture of the state, whatever Appearance > Motion says (the dimmed or power-saving glance).
+    /// Otherwise the speed follows Appearance > Motion and Reduce Motion, as everywhere else.
     var isStill = false
-    /// Caps the motion below the person's Appearance > Motion setting (the glance's gentle breathing); nil leaves the
-    /// setting as it is. `isStill` wins.
-    var motionScale: Double?
 
     var body: some View {
         JarvisFilamentOrb(state: Self.state(for: activity), isMicMuted: isMicMuted || activity == .muted,
-                          colors: WatchColor.orb, motionScale: isStill ? 0 : motionScale, isPaused: isPaused,
+                          colors: WatchColor.orb, motionScale: isStill ? 0 : nil, isPaused: isPaused,
                           maximumFramesPerSecond: WatchDesignMetrics.orbFramesPerSecond)
             .frame(width: size, height: size)
     }

@@ -229,14 +229,26 @@ struct WatchRoot: View {
         case .notes: path = [.notes]
         case .home: path = [.home]
         case .nutrition: path = [.nutrition]
-        // The Jarvis orb complication: the glance at its top. Nothing starts; Voice, if running, keeps running and
-        // the orb resumes it.
-        case .dashboard: path = []; glanceToTop += 1
+        // The Jarvis orb complication: the glance at its top. Nothing starts. It is held to the same rule as the
+        // return after an idle pause: a page with work in progress (an open form, a draft, Voice, a reply on its way)
+        // stays exactly as it is, so a tap on the way past costs nothing.
+        case .dashboard:
+            guard WatchGlanceReturn.glanceLink(blockers: glanceBlockers(), isOnHome: path.isEmpty) == .returnToGlance else { return }
+            path = []; glanceToTop += 1
         case .logLift: path = [.logLift]
         case .chat: path = [.chat]
         case .menu: path = [.menu]
         case .endVoice: Task { await model.endVoice() }
         }
+    }
+
+    /// What is going on that a jump back to the glance would cut off, read from the model and the open pages.
+    private func glanceBlockers(conversationMoved: Bool = false) -> WatchGlanceReturn.Blockers {
+        WatchGlanceReturn.Blockers(
+            voiceActive: model.voiceID != nil, startingVoice: model.startingVoice,
+            dictating: model.dictationState != .idle, replyInFlight: model.busy, conversationMoved: conversationMoved,
+            draft: model.draft, hasUnsentMessage: !model.unsentTurns.isEmpty,
+            isEditing: WatchActiveWork.shared.isEditing, isCapturing: WatchActiveWork.shared.isCapturing)
     }
 
     private func attentionLost() {
@@ -248,12 +260,7 @@ struct WatchRoot: View {
     /// something is going on there that the return would cut off.
     private func attentionRegained() {
         let moved = path.last == .chat && model.messages.last?.id != messageAtLeave
-        let blockers = WatchGlanceReturn.Blockers(
-            voiceActive: model.voiceID != nil, startingVoice: model.startingVoice,
-            dictating: model.dictationState != .idle, replyInFlight: model.busy, conversationMoved: moved,
-            draft: model.draft, hasUnsentMessage: !model.unsentTurns.isEmpty,
-            isEditing: WatchActiveWork.shared.isEditing, isCapturing: WatchActiveWork.shared.isCapturing)
-        guard glanceReturn.attentionRegained(at: Date(), blockers: blockers) == .returnToGlance else { return }
+        guard glanceReturn.attentionRegained(at: Date(), blockers: glanceBlockers(conversationMoved: moved)) == .returnToGlance else { return }
         path = []
         glanceToTop += 1
     }
