@@ -3,6 +3,7 @@ import type { JarvisTool } from '../core/tool-registry.js';
 import { ToolFailure, ToolRefusal } from '../core/tool-registry.js';
 import { createGitHubActionsLogClient } from '../github/actions-logs.js';
 import type { GitHubAppTokenIssuer } from '../github-app.js';
+import { checksListReadout, prDiffReadout, prReviewsReadout } from './factory-readouts.js';
 import { projectSelectorSchema, resolveRepository } from './project-context.js';
 
 const githubApi = 'https://api.github.com';
@@ -490,6 +491,7 @@ export const pullRequestTools: readonly JarvisTool[] = [
     }),
     sensitive: true,
     reflexSafe: true,
+    readout: prDiffReadout,
     execute: async (rawInput, request, signal) => {
       const input = rawInput as ToolInput;
       if (!positiveSafeInteger(input.number)) throw new ToolRefusal('The pull request number must be a positive integer.');
@@ -547,6 +549,7 @@ export const pullRequestTools: readonly JarvisTool[] = [
     }),
     sensitive: true,
     reflexSafe: true,
+    readout: prReviewsReadout,
     execute: async (rawInput, request, signal) => {
       const input = rawInput as ToolInput;
       if (!positiveSafeInteger(input.number)) throw new ToolRefusal('The pull request number must be a positive integer.');
@@ -570,6 +573,7 @@ export const pullRequestTools: readonly JarvisTool[] = [
     }),
     sensitive: true,
     reflexSafe: true,
+    readout: checksListReadout,
     execute: async (rawInput, request, signal) => {
       const input = rawInput as ToolInput;
       if ((input.number === undefined) === (input.ref === undefined) ||

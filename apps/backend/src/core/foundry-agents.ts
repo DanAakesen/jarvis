@@ -5,6 +5,7 @@ import { isPiCall } from './pi-authority.js';
 import { FOUNDRY_AGENT_SCOPE } from './chat-agent.js';
 import { readFoundryObject } from './managed-target-reader.js';
 import { ToolFailure, ToolRefusal, type JarvisTool } from './tool-registry.js';
+import { listReadout } from './list-readout.js';
 
 type Fields = Record<string, unknown>;
 const fields = (value: unknown): Fields => value && typeof value === 'object' && !Array.isArray(value) ? value as Fields : {};
@@ -253,6 +254,16 @@ export const manageFoundryAgentTool: JarvisTool = {
   name: 'manage_foundry_agent',
   description: 'Show Foundry agents, list versions, read instructions or model, create a version with edited instructions or a deployed model, or activate a version when Dan asks. Read the serving and latest versions before editing.',
   sensitive: true, denyOnPhone: true,
+  // A list of agents or of one agent's versions; reading one version's instructions is not a list and is not told here.
+  readout: listReadout({
+    items: 'entries',
+    noun: {
+      en: { one: 'Foundry agent or version', many: 'Foundry agents or versions' },
+      da: { one: 'Foundry-agent eller version', many: 'Foundry-agenter eller versioner' },
+    },
+    describe: item => [item.name, item.version === undefined ? undefined : `version ${String(item.version)}`, item.status],
+    more: ['hasMore'],
+  }),
   wakeRefusal: (input) => (input?.operation === 'list' || input?.operation === 'list_versions' || input?.operation === 'read'
     ? undefined
     : 'Foundry agents can only be changed when Dan asks directly in Chat. Nothing was changed.'),

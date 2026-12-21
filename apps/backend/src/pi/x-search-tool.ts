@@ -1,5 +1,6 @@
 import { isPiCall, isPiWake } from '../core/pi-authority.js';
 import { ToolFailure, ToolRefusal, type JarvisTool } from '../core/tool-registry.js';
+import { listReadout } from '../core/list-readout.js';
 import type { ProactiveStore } from '../proactive/store.js';
 import type { SourceResult } from '../proactive/types.js';
 import { shouldRedact } from '../vault/index.js';
@@ -18,6 +19,13 @@ export function createXSearchTool(options: {
     inputSchema: { type: 'object', additionalProperties: false, required: ['query'],
       properties: { query: { type: 'string', minLength: 1, maxLength: 512, description: 'Public topic, product or announcement to look up on X.' } } },
     execution: { defaultEffect: 'read' },
+    // The posts are only counted: what a stranger wrote is not read out. One page holds at most ten, and the tool does not say if there are more.
+    readout: listReadout({
+      items: 'posts',
+      noun: { en: { one: 'post on X', many: 'posts on X' }, da: { one: 'opslag på X', many: 'opslag på X' } },
+      bound: 10,
+    }),
+    searchEvidence: () => true,
     async execute(input, request, signal) {
       if (!isPiCall(request)) throw new ToolRefusal('X search needs an active Jarvis turn.');
       const { query } = input as { query: string };

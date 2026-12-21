@@ -24,6 +24,7 @@ import { ConversationDraftAlreadySentError, ConversationSubmissionConflictError,
 import { decideSubmission, submissionIdSchema, submissionKey, submissionPayloadHash,
   type SubmissionDecision, type SubmissionKind } from './conversation-submissions.js';
 import { ToolRefusal, type JarvisTool } from './tool-registry.js';
+import { attachmentListReadout, conversationSearchReadout } from './conversation-readout.js';
 import {
   ChatAgentError,
   ChatAgentInvocationError,
@@ -130,6 +131,8 @@ const conversationSearchTool: JarvisTool = {
   name: 'conversation_search',
   description: 'Search saved chat, voice and phone messages for keywords. Use UTC date-only bounds and the source filter when known. Use the returned message IDs and excerpts as evidence for past decisions.',
   sensitive: true,
+  readout: conversationSearchReadout,
+  searchEvidence: () => true,
   inputSchema: {
     type: 'object',
     properties: {
@@ -162,6 +165,7 @@ const attachmentListTool: JarvisTool = {
   name: 'attachment_list',
   description: 'List files Dan sent in conversation history. Returns metadata only; use attachment_read to inspect a file.',
   sensitive: true,
+  readout: attachmentListReadout,
   inputSchema: { type: 'object', properties: {}, additionalProperties: false },
   async execute(_value, request) {
     const attachments = request.server.conversationAttachments;

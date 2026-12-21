@@ -2,6 +2,7 @@ import { isPiWake } from '../core/pi-authority.js';
 import { createHash } from 'node:crypto';
 import type { FastifyRequest } from 'fastify';
 import { ToolFailure, ToolRefusal, type JarvisTool } from '../core/tool-registry.js';
+import { listReadout, spokenDay } from '../core/list-readout.js';
 import { about, isRecord as isReceiptRecord, receiptName } from '../core/tool-receipt.js';
 import { explainedArgumentsMessage } from '../core/tool-arguments.js';
 import { attachedOwnerMessageId, readAttachedOwnerMessage } from '../core/owner-message.js';
@@ -171,6 +172,32 @@ async function ownerMessage(request: FastifyRequest, ownerObjectId: string, sign
 
 const overdueGraceMs = 90_000;
 
+const reminderStateWords = {
+  en: {
+    scheduled: 'scheduled', sending: 'being sent', retrying: 'retrying', completed: 'completed',
+    cancelled: 'cancelled', failed: 'failed', suppressed: 'not sent',
+  },
+  da: {
+    scheduled: 'planlagt', sending: 'sendes nu', retrying: 'prøver igen', completed: 'afsluttet',
+    cancelled: 'annulleret', failed: 'mislykkedes', suppressed: 'ikke sendt',
+  },
+} as const;
+const reminderTime = /^(\d{4}-\d{2}-\d{2}) (\d{2}:\d{2}) Copenhagen time$/u;
+
+/** A reminder is told by its task, its Copenhagen day and time and its state, never by the delivery notes or recovery advice for the model. */
+const reminderListReadout = listReadout({
+  items: 'reminders',
+  noun: { en: { one: 'reminder', many: 'reminders' }, da: { one: 'påmindelse', many: 'påmindelser' } },
+  describe: (item, language) => {
+    const at = typeof item.fireAt === 'string' ? reminderTime.exec(item.fireAt) : null;
+    const day = at ? spokenDay(at[1], language) : undefined;
+    const states: Record<string, string> = reminderStateWords[language];
+    const state = typeof item.state === 'string' ? states[item.state] : undefined;
+    return [item.task, day && at ? `${day} ${at[2]}` : undefined, state];
+  },
+  bound: 20,
+});
+
 function scheduleResult(schedule: OwnerReminderSchedule, now: Date) {
   const repeat = schedule.cadence === null ? 'once'
     : `every ${schedule.cadence === 'daily' ? 'day' : 'week'}${schedule.untilTaskDone ? ' until the task is completed' : ''}`;
@@ -287,6 +314,8 @@ export function createOwnerReminderTool(options: {
   return {
     name: 'owner_reminders',
     wakeRefusal: input => input.operation === 'read' ? undefined : 'A background check can only read reminders. Nothing was changed.',
+    // Only a read has a `reminders` list; create, update, snooze and cancel name one `reminder` and are told by their receipts.
+    readout: reminderListReadout,
     execution: {
       defaultEffect: 'unclassified',
       operation: { field: 'operation', effects: { read: 'read', create: 'action', update: 'action', snooze: 'action', cancel: 'action' } },

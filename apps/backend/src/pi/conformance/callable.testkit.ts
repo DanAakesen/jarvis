@@ -112,20 +112,37 @@ export function recoveryProblems(
   return found;
 }
 
+/** Fields that hold free text written by someone else or addressed to the model: a readout may count them, never say them. */
+const unspokenKeys = new Set(['body', 'snippet', 'content', 'patch', 'note', 'notes', 'comment', 'comments', 'messageText', 'url', 'htmlUrl', 'warning', 'recovery', 'schemaLookup', 'deliveryNote']);
+
+function unspokenValues(value: unknown, depth = 0, found: string[] = []): string[] {
+  if (depth > 4 || value === null || typeof value !== 'object') return found;
+  for (const [key, entry] of Object.entries(value)) {
+    if (typeof entry === 'string' && unspokenKeys.has(key) && entry.trim().length >= 6) found.push(entry.trim());
+    else unspokenValues(entry, depth + 1, found);
+  }
+  return found;
+}
+
 /**
  * A read that declares a `readout` is told from the receipt the door recorded when it ran, for any tool and without a line of the test's
  * own: this is what lets a turn whose model wrote no words still answer from the result. A readout that has nothing to say is not required.
+ * A search readout is only evidence, so it is told but is never the complete answer. It must never repeat a free-text field of the result.
  */
 export function readoutProblems(
-  tool: Pick<RegisteredTool, 'name' | 'readout'>, outcome: ExecutedCase['outcome'], readOnly: boolean, receipts: ConformanceTurn['grant']['receipts'],
+  tool: Pick<RegisteredTool, 'name' | 'readout' | 'searchEvidence'>, outcome: ExecutedCase['outcome'], readOnly: boolean, receipts: ConformanceTurn['grant']['receipts'],
   result: unknown, args: unknown, language: 'da' | 'en' | undefined,
 ): string[] {
   if (outcome !== 'ok' || !readOnly || !tool.readout) return [];
   let said: string | undefined;
   try { said = tool.readout(result, args, language)?.trim(); } catch { return []; }
   if (!said) return [];
+  let evidence: boolean;
+  try { evidence = tool.searchEvidence?.(result, args) === true; } catch { evidence = true; }
   const { words, answered } = recoveryWords({ receipts, language: language ?? 'en', unverified: false, effects: false });
-  return answered && words.includes(said) ? [] : [`the readout "${said}" is not what Dan would be told ("${words}")`];
+  const problems = (answered || evidence) && words.includes(said) ? [] : [`the readout "${said}" is not what Dan would be told ("${words}")`];
+  for (const text of unspokenValues(result)) if (said.includes(text)) problems.push(`the readout repeats a free-text field of the result: "${text.slice(0, 40)}"`);
+  return problems;
 }
 
 /**
@@ -164,8 +181,9 @@ export async function executeCase(
       recoveryProblems(tool.name, call.outcome as ExecutedCase['outcome'], tool.execution?.defaultEffect === 'read', turn.grant.receipts),
       `${label}: what Dan would be told if the model wrote nothing after this call`,
     ).toEqual([]);
+    // A wake has no owner to tell: the door records no receipt for it, so only a chat or voice turn is held to its readout.
     expect(
-      readoutProblems(tool, call.outcome as ExecutedCase['outcome'], tool.execution?.defaultEffect === 'read', turn.grant.receipts, call.result, testCase.arguments, turn.grant.language),
+      turnKind === 'wake' ? [] : readoutProblems(tool, call.outcome as ExecutedCase['outcome'], tool.execution?.defaultEffect === 'read', turn.grant.receipts, call.result, testCase.arguments, turn.grant.language),
       `${label}: a read that declares a readout is not told from it`,
     ).toEqual([]);
     return { outcome: call.outcome as 'ok' | 'refused' | 'error', result: call.result, message };
