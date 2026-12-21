@@ -19,6 +19,8 @@ public enum LiveVideoProblem: Equatable, Sendable {
     case unavailable
     /// The system broadcast stopped while the share was on.
     case broadcastEnded
+    /// Another screen recording (Chat, Voice or Control Center) is running. It is never taken over or ended from Live.
+    case broadcastBusy
 }
 
 /// What the camera and the screen are doing, as Dan sees it. One source runs at a time. The state is moved only by what

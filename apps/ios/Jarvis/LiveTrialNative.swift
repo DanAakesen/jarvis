@@ -27,45 +27,78 @@ enum LiveTrialError: Error {
 /// newest one is read a few times a second and handed to the call's screen feed, so the call sees the screen change as a
 /// video track, with no turn and no snapshot sent as a message. The feed drops every frame until the call attaches its
 /// screen track, and nothing runs while the screen is not being shared.
+///
+/// The call's screen share is a request that belongs to it alone (see `ScreenShareHandoff`): the broadcast the system
+/// starts for it is seen, read and ended only through that request, and a broadcast that Chat, Voice or Control Center
+/// began is never taken, read or ended here. Ending the request always reaches the extension, also before the broadcast
+/// has started and also while the app is suspended.
 @MainActor
 final class LiveTrialScreen {
     nonisolated private static let interval: Duration = .milliseconds(250)
     /// An unchanged screen is sent again this often, so the track never goes quiet while the broadcast is live.
     nonisolated private static let repeatAfter: Duration = .seconds(1)
 
+    /// Whose system broadcast is running, if any one is.
+    enum Occupant {
+        case free
+        /// An earlier Live request's, still ending: the sheet waits for it.
+        case endingLive
+        /// Chat, Voice or Control Center's: never taken, never ended here.
+        case elsewhere
+    }
+
     fileprivate let feed = LiveScreenFeed()
-    private let bridge = VoiceScreenShareBridge()
     private var pump: Task<Void, Never>?
-    // The broadcast is ended only when Dan asked this page to share the screen, never one that another screen began.
-    private var claimed = false
+    // The request this page made for the broadcast it asked Dan for; nil when none is open.
+    private var bridge: VoiceScreenShareBridge?
 
-    /// The system broadcast is running now.
-    var isBroadcasting: Bool { bridge.isSharing }
+    var occupant: Occupant {
+        switch VoiceScreenShareBridge().runningOwner {
+        case nil: .free
+        case .live?: .endingLive
+        case .general?: .elsewhere
+        }
+    }
 
-    /// Dan asked this page to share the screen.
-    func claim() { claimed = true }
+    /// Dan's broadcast, the one made for this page's request, is running now.
+    var isBroadcasting: Bool { bridge?.isSharing == true }
+
+    /// Dan asked this page to share the screen: a new request is made, before the system's sheet is shown. A request
+    /// left from before is ended first, so an old broadcast never carries on as this one.
+    func begin() {
+        stop()
+        let next = VoiceScreenShareBridge(viewpoint: .live(requestID: UUID().uuidString))
+        next.openRequest()
+        bridge = next
+    }
+
+    /// Keeps the request current while Dan answers the sheet; the extension ends a broadcast whose app went quiet.
+    func renew() { bridge?.renewRequest() }
 
     /// Frames flow until `stop()`. `onEnded` runs once if the broadcast ends on its own, which is how the system's red
     /// recording indicator ends it.
     func start(onEnded: @escaping @MainActor () -> Void) {
         pump?.cancel()
+        guard let bridge else { return }
         let feed = feed
-        let bridge = bridge
         pump = Task { [weak self] in
-            let ended = await Task.detached(priority: .utility) { await Self.run(feed: feed, bridge: bridge) }.value
+            let worker = Task.detached(priority: .utility) { await Self.run(feed: feed, bridge: bridge) }
+            // The worker is its own task, so cancelling the pump is passed on: no frame and no renewal outlives `stop()`.
+            let ended = await withTaskCancellationHandler { await worker.value } onCancel: { worker.cancel() }
             guard ended, let self, !Task.isCancelled else { return }
             self.pump = nil
             onEnded()
         }
     }
 
-    /// Stops the frames and, when this page asked for the screen, asks the broadcast to end. Safe when nothing runs.
+    /// Stops the frames and ends this page's request, whether its broadcast is running or the system has not started it
+    /// yet. Only this page's own request is ended, never a broadcast another screen began. Safe when nothing runs.
     func stop() {
         pump?.cancel()
         pump = nil
-        let owned = claimed
-        claimed = false
-        if owned, bridge.isSharing { bridge.requestStop() }
+        guard let bridge else { return }
+        self.bridge = nil
+        bridge.cancelRequest()
     }
 
     /// True when the broadcast ended by itself, false when the task was cancelled.
@@ -75,6 +108,7 @@ final class LiveTrialScreen {
         var sentAt = ContinuousClock.now
         while !Task.isCancelled {
             guard bridge.isSharing else { return true }
+            bridge.renewRequest()
             if let frame = bridge.latestShareFrame() {
                 if frame.jpeg != previous, let decoded = pixelBuffer(from: frame.jpeg) {
                     previous = frame.jpeg

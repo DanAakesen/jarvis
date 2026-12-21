@@ -28,6 +28,8 @@ final class LiveTrialModel {
     private static let pollInterval: Duration = .milliseconds(300)
     private static let typedReceiptWait: Duration = .seconds(12)
     private static let broadcastPoll: Duration = .milliseconds(500)
+    /// How long an earlier request may take to end its broadcast: its lease (15 s) with a margin.
+    private static let endingBroadcastWait: Duration = .seconds(20)
 
     private(set) var failure: LiveTrialFailure?
     private(set) var isPreparing = false
@@ -473,13 +475,31 @@ final class LiveTrialModel {
                 changeVideo { $0.blocked(.screen, .unavailable) }
                 return false
             }
-            screen.claim()
-            if !screen.isBroadcasting {
-                broadcastPickerToken += 1
-                while !screen.isBroadcasting {
-                    try? await Task.sleep(for: Self.broadcastPoll)
-                    guard current() else { return false }
+            // An earlier request of this page is still ending its broadcast (a second or two at most, up to its lease
+            // when the app was killed): the system's sheet would offer to stop it instead of starting a new one.
+            let deadline = ContinuousClock.now + Self.endingBroadcastWait
+            while screen.occupant == .endingLive, ContinuousClock.now < deadline {
+                try? await Task.sleep(for: Self.broadcastPoll)
+                guard current() else { return false }
+            }
+            // Chat, Voice or Control Center is recording: it is never taken over and never ended from here.
+            guard screen.occupant == .free else {
+                changeVideo { $0.blocked(.screen, .broadcastBusy) }
+                return false
+            }
+            screen.begin()
+            broadcastPickerToken += 1
+            while !screen.isBroadcasting {
+                try? await Task.sleep(for: Self.broadcastPoll)
+                // A newer attempt or the end of the call has already ended this request. It is not touched again: the
+                // request now open may be the next attempt's.
+                guard current() else { return false }
+                if screen.occupant == .elsewhere {
+                    screen.stop()
+                    changeVideo { $0.blocked(.screen, .broadcastBusy) }
+                    return false
                 }
+                screen.renew()
             }
         }
         return current()

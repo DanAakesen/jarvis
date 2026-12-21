@@ -54,6 +54,7 @@ private enum LiveTrialCopy {
         case .permissionDenied: "Jarvis cannot use the camera. Turn it on in iPhone Settings."
         case .unavailable: source == .camera ? "The camera is not available." : "Screen sharing is not available in this build."
         case .broadcastEnded: "The screen recording stopped."
+        case .broadcastBusy: "Another screen recording is running. Stop it, then try again."
         }
     }
 

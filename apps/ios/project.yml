@@ -131,6 +131,7 @@ targets:
     sources:
       - path: Jarvis/Broadcast
       - path: Shared/VoiceScreenShareContract.swift
+      - path: Packages/JarvisCore/Sources/JarvisCore/ScreenShare/ScreenShareHandoff.swift
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.danaakesen.jarvis.broadcast
