@@ -8152,6 +8152,115 @@ describe('work that keeps running when Dan interrupts the audio', () => {
     expect(control.activeWork()).toEqual([]);
   });
 
+  it('runs Dan\'s second ask once, on his own words, when the model only answered it in speech while the first lookup ran, and delivers each result once', async () => {
+    const calendar = 'What is on my calendar today?';
+    const tasks = 'Oh, and by the way, also check my tasks for today.';
+    const pi = lookups({ [calendar]: 'Two meetings.', [tasks]: 'Three tasks.' });
+    const relay = await startRelay(storeFor('fu1'), pi.agent);
+    micOn(relay);
+    await ask(relay, 'cal', calendar);
+    await until(() => pi.ran.length === 1, 'calendar lookup started');
+
+    // Dan speaks over the acknowledgement. The model answers him in speech and calls no tool while its first call is still pending.
+    await speaks(relay, 'item_tasks', tasks);
+    relay.sendUpstream({ type: 'response.created', response: { id: 'resp_spoken' } });
+    speakAudio(relay, 'resp_spoken');
+    finishReply(relay, 'resp_spoken', 'One moment.');
+    await settle(liveSockets);
+    expect(pi.ran).toEqual([calendar]);
+
+    pi.finish(calendar);
+    await until(() => outputOf(relay, 'cal') !== undefined && creates(relay).length === 1, 'calendar result handed over');
+    expect(outputOf(relay, 'cal')).toEqual({ ok: true, outcome: 'ok', answer: 'Two meetings.' });
+
+    // Speaking that result, the model makes the call it did not make before. It runs for the turn Dan said it in, never the model's wording.
+    created(relay, 0, 'resp_resume_cal');
+    relay.sendUpstream(completedToolResponse('call_tasks', VOICE_TOOL_ASK_JARVIS, { request: 'Check the tasks.' }, 'resp_resume_cal'));
+    await until(() => pi.ran.length === 2, 'second ask started');
+    expect(pi.ran).toEqual([calendar, tasks]);
+    expect(outputOf(relay, 'tasks')).toBeUndefined();
+    pi.finish(tasks);
+    await until(() => outputOf(relay, 'tasks') !== undefined && creates(relay).length === 2, 'tasks result handed over');
+    expect(outputOf(relay, 'tasks')).toEqual({ ok: true, outcome: 'ok', answer: 'Three tasks.' });
+
+    // The tasks result is spoken for the tasks turn. A repeat of that call, or of the first one, runs nothing and delivers nothing twice.
+    created(relay, 1, 'resp_resume_tasks');
+    relay.sendUpstream(completedToolResponse('call_tasks_again', VOICE_TOOL_ASK_JARVIS, { request: tasks }, 'resp_resume_tasks'));
+    await until(() => outputOf(relay, 'tasks_again') !== undefined, 'repeat refused');
+    expect(outputOf(relay, 'tasks_again')).toMatchObject({ ok: false, status: 'already_executed', doNotRetry: true });
+    finishReply(relay, 'resp_resume_tasks', 'You have three tasks.');
+    await settle(liveSockets);
+
+    // Dan's combined follow-up is a new turn of its own: the model calls from its own response and it runs once.
+    const summary = 'Please summarize when they are both ready.';
+    await ask(relay, 'summary', summary);
+    await until(() => pi.ran.length === 3, 'summary started');
+    pi.finish(summary);
+    await until(() => outputOf(relay, 'summary') !== undefined && creates(relay).length === 4, 'summary handed over');
+    expect(pi.ran).toEqual([calendar, tasks, summary]);
+    expect(trace(relay)).toEqual([
+      'output:call_cal', 'create', 'output:call_tasks', 'create', 'output:call_tasks_again', 'create', 'output:call_summary', 'create',
+    ]);
+    const sent = JSON.stringify(relay.upstreamEvents);
+    expect(sent.split('Two meetings.').length - 1).toBe(1);
+    expect(sent.split('Three tasks.').length - 1).toBe(1);
+  });
+
+  it('runs a typed second ask that was answered in speech while the first lookup ran, and never runs the first ask again for it', async () => {
+    const work = workHost();
+    const calendar = 'What is on my calendar today?';
+    const typed = 'And check my tasks for today.';
+    const pi = lookups({ [calendar]: 'Two meetings.', [typed]: 'Three tasks.' });
+    const relay = await startRelay(storeFor('fu2'), pi.agent, undefined, { headers: windowsHeaders, workControl: work.host });
+    micOn(relay);
+    await ask(relay, 'cal', calendar);
+    await until(() => pi.ran.length === 1, 'calendar lookup started');
+
+    expect(await types(relay, typed)).toMatchObject({ status: 'accepted' });
+    created(relay, 0, 'resp_typed');
+    speakAudio(relay, 'resp_typed');
+    finishReply(relay, 'resp_typed', 'I will look.');
+    await settle(liveSockets);
+    expect(pi.ran).toEqual([calendar]);
+    expect(work.controls.get('fu2')!.activeWork()).toEqual([target('cal')]);
+
+    pi.finish(calendar);
+    await until(() => outputOf(relay, 'cal') !== undefined && creates(relay).length === 2, 'calendar result handed over');
+    // Even when the model repeats the first ask's own words, what runs is Dan's unserved typed turn.
+    created(relay, 1, 'resp_resume_cal');
+    relay.sendUpstream(completedToolResponse('call_typed_tasks', VOICE_TOOL_ASK_JARVIS, { request: calendar }, 'resp_resume_cal'));
+    await until(() => pi.ran.length === 2, 'typed ask started');
+    expect(pi.ran).toEqual([calendar, typed]);
+    expect(work.controls.get('fu2')!.activeWork().map(w => w.callId)).toEqual(['call_typed_tasks']);
+    pi.finish(typed);
+    await until(() => outputOf(relay, 'typed_tasks') !== undefined, 'typed result handed over');
+    expect(outputOf(relay, 'typed_tasks')).toEqual({ ok: true, outcome: 'ok', answer: 'Three tasks.' });
+    expect(pi.ran).toEqual([calendar, typed]);
+  });
+
+  it('never gives a repeated call to a turn that came before the ask it repeats, and a real repeat still runs nothing', async () => {
+    const calendar = 'What is on my calendar today?';
+    const pi = lookups({ [calendar]: 'Two meetings.' });
+    const relay = await startRelay(storeFor('fu3'), pi.agent);
+    micOn(relay);
+    await speaks(relay, 'item_hello', 'Hello there');
+    relay.sendUpstream({ type: 'response.created', response: { id: 'resp_hello' } });
+    speakAudio(relay, 'resp_hello');
+    finishReply(relay, 'resp_hello', 'Hello.');
+    await settle(liveSockets);
+    await ask(relay, 'cal', calendar);
+    await until(() => pi.ran.length === 1, 'calendar lookup started');
+    pi.finish(calendar);
+    await until(() => outputOf(relay, 'cal') !== undefined && creates(relay).length === 1, 'calendar result handed over');
+
+    created(relay, 0, 'resp_resume_cal');
+    relay.sendUpstream(completedToolResponse('call_cal_again', VOICE_TOOL_ASK_JARVIS, { request: calendar }, 'resp_resume_cal'));
+    await until(() => outputOf(relay, 'cal_again') !== undefined, 'repeat refused');
+    expect(outputOf(relay, 'cal_again')).toMatchObject({ ok: false, status: 'already_executed', doNotRetry: true });
+    await settle(liveSockets);
+    expect(pi.ran).toEqual([calendar]);
+  });
+
   it('never aborts a running lookup because more are running, and one stop-all ends every one of them', async () => {
     const work = workHost();
     const texts = ['q1', 'q2', 'q3', 'q4', 'q5'];

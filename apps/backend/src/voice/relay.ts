@@ -144,6 +144,10 @@ interface InputGroup {
   replyUnavailable?: { reason: 'timeout' | 'ambiguous'; sent: boolean };
   persisted?: ConversationMessage;
   persistence?: Promise<ConversationMessage>;
+  /** The model's completed reply to this turn called no tool: nothing has run for it, and a later call may still be Dan's ask for it. */
+  answeredWithoutTool?: boolean;
+  /** PI or Windows control was dispatched for this turn. The executor runs each of them at most once per turn. */
+  ranOnceTool?: boolean;
   answered?: boolean;
   /** A typed press's one stored answer has been written or found: any later reply of this press is its own message. */
   answerSaved?: boolean;
@@ -2898,6 +2902,7 @@ function registerVoiceRoute(
           dispatched: () => {
             slot.dispatched = true;
             slot.effectSent = true;
+            if (call.name === VOICE_TOOL_ASK_JARVIS || call.name === VOICE_TOOL_CONTROL_WINDOWS) ownerGroup.ranOnceTool = true;
             maiCounters.dispatches += 1;
           },
           ...(briefing ? {
@@ -2936,6 +2941,35 @@ function registerVoiceRoute(
       if (!silentVisualAnswer) scheduleSingleToolResume(batch);
     };
 
+    /**
+     * Whose words a call stands for. A call belongs to the turn its response is bound to, except one made while a finished
+     * result is being spoken (a resume) for a turn whose own PI or Windows run already happened: that call is a fresh ask, and the
+     * only thing it can mean is a later turn of Dan's that the model answered in speech and never ran. It takes that turn, the oldest
+     * one, so PI runs on Dan's own stored words for it and the executor's once-per-turn guard stays what it is. With no such turn
+     * the call stays with the turn it was bound to and the executor refuses the repeat. The model's `request` text decides nothing.
+     */
+    const ownerOfCalls = (binding: ResponseBinding, calls: readonly CompletedResponseFunctionCallEntry[]): InputGroup | undefined => {
+      const bound = binding.owner;
+      if (!bound || binding.kind !== 'tool_resume' || calls.length !== 1) return bound;
+      const name = calls[0]!.name;
+      if (name !== VOICE_TOOL_ASK_JARVIS && name !== VOICE_TOOL_CONTROL_WINDOWS) return bound;
+      const hasRun = (group: InputGroup): boolean =>
+        group.ranOnceTool === true || [...activeToolBatches].some(batch => batch.owner === group);
+      if (!hasRun(bound)) return bound;
+      let passedBound = false;
+      for (const candidate of responseBindings.values()) {
+        const group = candidate.owner;
+        if (!group || candidate.kind !== 'owner_turn') continue;
+        if (group === bound) {
+          passedBound = true;
+          continue;
+        }
+        if (passedBound && !candidate.cancelled && group.answeredWithoutTool && !hasRun(group) &&
+            group.transcriptionFinalized && !group.transcriptionFailed && group.text.trim()) return group;
+      }
+      return bound;
+    };
+
     const dispatchCompletedResponseToolCalls = (event: Record<string, unknown>): void => {
       const extracted = extractCompletedResponseFunctionCalls(event);
       if (extracted.status !== 'completed') return;
@@ -2949,6 +2983,7 @@ function registerVoiceRoute(
       if (extracted.calls.length === 0) {
         const binding = extracted.responseId ? responseBindings.get(extracted.responseId) : undefined;
         if (binding?.kind === 'owner_turn' && !binding.cancelled) {
+          if (binding.owner) binding.owner.answeredWithoutTool = true;
           // Whether Realtime had a tool it could have used and answered in speech instead (flags only, no content).
           log.info({
             channel: 'voice',
@@ -2991,7 +3026,7 @@ function registerVoiceRoute(
       for (const call of freshCalls) handledToolCalls.add(call.callId);
 
       const responseId = extracted.responseId!;
-      const owner = existingBinding.owner;
+      const owner = ownerOfCalls(existingBinding, freshCalls);
       const batchEpoch = existingBinding.epoch;
       if (!owner) {
         for (const call of freshCalls) {
