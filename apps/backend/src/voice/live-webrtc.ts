@@ -69,7 +69,9 @@ import { serializeAskJarvis } from './tool-policy.js';
  *     host sets `shareContext`: one quiet `appendContext` record per applied change, written after both halves of a switch,
  *     `{"jarvis_live_share":{"sharing":"screen"|null,"ended":"camera"}}` (`ended` only when a source ended; `sharing` null when
  *     nothing is shared), and for a declared share at `ready` `{"jarvis_live_share":{"sharing":"camera"}}`. Best effort: a refusal
- *     is the `context` event and never ends the call. It is off by default, and no host turns it on until Dan approves that text.
+ *     is the `context` event and never ends the call. It is disabled: it has no proven production caller and no host handles a refused
+ *     write, so a refusal would be lost without a trace. It is turned on only with a caller and verified handling of a refusal, and
+ *     then only once Dan approves the text.
  *  W5 There is no way to cut model speech from the server. A spoken stop is the device silencing its own playback.
  *  W6 How fast `session.close` ends media and the provider session is unknown, so `revoke` is immediate on the server side and bounded
  *     only by what Foundry does after it.
@@ -569,8 +571,9 @@ export interface LiveTransportOptions extends Pick<LiveDelegationAdapterOptions,
   /** Delegations whose work depends on a shared source and ends with it. The host knows this; the transport does not guess. */
   readonly shareDependents?: (source: LiveShareSource) => readonly string[];
   /**
-   * Off unless the host turns it on (W4a): each change of what Dan's device sends is also written to the live model as one quiet,
-   * factual record (`appendContext`), so frames it already holds are not mistaken for the current source. It is no instruction.
+   * Disabled (W4a): no host sets it, because it has no proven production caller and nothing handles a refused write. When on, each
+   * change of what Dan's device sends is also written to the live model as one quiet, factual record (`appendContext`), so frames it
+   * already holds are not mistaken for the current source. It is no instruction.
    */
   readonly shareContext?: boolean;
   /** Default PROPOSED_RETAIN_ON. An empty set stops all work whenever a session ends. */

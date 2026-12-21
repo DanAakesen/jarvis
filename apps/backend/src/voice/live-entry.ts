@@ -199,8 +199,9 @@ import { VOICE_TOOL_ASK_JARVIS, type VoiceToolIdentity } from './tool-contract.j
  * it does not revoke the Windows tab grant, and it stops no work, because no work is registered as depending on a share
  * (`shareDependents` is not supplied): a lookup or a scroll keeps running through a start, a switch and a stop. The transport's
  * `revokeShare`, which asks the device to drop a share and ends the call when it does not, has no caller in this host. The model
- * keeps frames it already received after a Stop or a switch, so a host may also set the transport's `shareContext` (passed through
- * the bindings; no host sets it until Dan approves the record's text, W4a): one quiet factual record per change, never an instruction.
+ * keeps frames it already received after a Stop or a switch. The transport's `shareContext` (one quiet factual record per change,
+ * never an instruction, W4a) is disabled: this host does not set it, because it has no proven production caller and nothing here
+ * handles a refused write, so a refusal would be lost without a trace.
  * What the model perceives in the video, and whether it acts on it, are Foundry's and cannot be observed here: the backend never
  * receives a frame, and an `ask_jarvis` call with no spoken request stays `uncorrelated` ("please repeat"), never a stop, whatever is
  * shared. The shared-view tool `report_observation` needs no spoken words, and a call it makes still carries no authority.
