@@ -15,6 +15,12 @@ const entry = (costUsd: number, costDkk: number): UsageEntry => ({
 
 type Spend = { usd: number; dkk: number };
 
+// The shared Live fixture: the exact report bodies the iPhone and Windows Usage overviews are checked against.
+type FixtureBody = Record<string, unknown> & { entries: UsageEntry[] };
+const liveCases = (JSON.parse(readFileSync(new URL('../../../../packages/contracts/src/live-usage.fixtures.json', import.meta.url), 'utf8')) as {
+  cases: { olderBackend: FixtureBody; unavailable: FixtureBody; endedUnconfirmed: FixtureBody & { liveUsage: LiveUsage } };
+}).cases;
+
 async function usage(entries: UsageEntry[]) {
   const request = {
     server: { usageStore: { list: async () => ({ entries, totalEntries: String(entries.length) }) } },
@@ -67,9 +73,7 @@ describe('GET /usage calendar reports', () => {
 });
 
 describe('GET /usage GPT-Live section', () => {
-  const { liveUsage } = (JSON.parse(readFileSync(new URL('../../../../packages/contracts/src/live-usage.fixtures.json', import.meta.url), 'utf8')) as {
-    cases: { endedUnconfirmed: { liveUsage: LiveUsage } };
-  }).cases.endedUnconfirmed;
+  const { liveUsage } = liveCases.endedUnconfirmed;
 
   it('carries the Live section next to, never inside, the priced ledger, and omits it when there were no calls', async () => {
     const app = Fastify();
@@ -89,6 +93,86 @@ describe('GET /usage GPT-Live section', () => {
     } finally {
       await app.close();
     }
+  });
+});
+
+describe('GET /usage when the Live read fails', () => {
+  const now = new Date('2026-07-14T12:00:00.000Z');
+  const [ordinaryEntry] = liveCases.olderBackend.entries;
+  const callRow = {
+    providerSessionId: 'sess_internal_id', jarvisSessionId: '7', epoch: 1, startedAt: new Date('2026-07-14T09:00:00.000Z'),
+    endedAt: new Date('2026-07-14T09:01:01.000Z'), elapsedSeconds: 61, providerSeconds: 46, providerSecondsFinal: false, closure: 'unconfirmed',
+  };
+
+  /** A pool that answers the store's real statements: the ordinary report from the shared fixture, and `live` for the Live table. */
+  const poolWith = (live: () => Promise<{ recordset: unknown[] }>, ordinary: () => Promise<{ recordset: unknown[] }> = async () => ({
+    recordset: [{ ...ordinaryEntry, at: new Date(ordinaryEntry!.at), totalEntries: '1' }],
+  })) => {
+    const request = () => {
+      const self = {
+        input: () => self,
+        async query(command: string) {
+          if (command.includes('dbo.live_voice_calls')) return live();
+          return command.includes('grouped AS') ? ordinary() : { recordset: [] };
+        },
+      };
+      return self;
+    };
+    return { request } as unknown as sql.ConnectionPool;
+  };
+
+  async function serve(pool: sql.ConnectionPool, onLiveUsageError?: (error: unknown) => void) {
+    const app = Fastify();
+    app.decorate('usageStore', createUsageStore(pool, onLiveUsageError ? { onLiveUsageError } : {}));
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      vi.setSystemTime(now);
+      await registerUsageRoutes(app);
+      const response = await app.inject({ url: '/usage', query: { period: '30d' } });
+      const { pricing, roleCoverage, ...body } = response.json() as Record<string, unknown>;
+      return { status: response.statusCode, text: response.body, body, pricing, roleCoverage };
+    } finally {
+      vi.useRealTimers();
+      await app.close();
+    }
+  }
+
+  it('keeps the ordinary report and says Live is unavailable, which is neither no calls nor zero', async () => {
+    const onLiveUsageError = vi.fn();
+    const failure = Object.assign(new Error('Invalid object name dbo.live_voice_calls on db-secret.example'), { name: 'RequestError' });
+    const served = await serve(poolWith(async () => { throw failure; }), onLiveUsageError);
+    expect(served.status).toBe(200);
+    expect(served.body).toEqual(liveCases.unavailable);
+    expect(served.body).toMatchObject({ liveUsageUnavailable: true, entries: [expect.objectContaining({ role: 'voice', quantity: 3.5 })] });
+    expect(served.body).not.toHaveProperty('liveUsage');
+    expect(served.pricing).toMatchObject({ basis: 'estimate' });
+    expect(served.roleCoverage).toContainEqual(expect.objectContaining({ role: 'voice' }));
+    expect(served.text).not.toMatch(/secret|live_voice_calls|RequestError|Invalid object/u);
+    expect(onLiveUsageError).toHaveBeenCalledExactlyOnceWith(failure);
+  });
+
+  it('marks nothing unavailable when the Live read worked, whether it found no calls or some', async () => {
+    const quiet = await serve(poolWith(async () => ({ recordset: [] })));
+    expect(quiet.body).toEqual(liveCases.olderBackend);
+    expect(quiet.body).not.toHaveProperty('liveUsageUnavailable');
+
+    const busy = await serve(poolWith(async () => ({ recordset: [callRow] })));
+    expect(busy.body).toMatchObject({ liveUsage: { calls: 1, providerSeconds: 46, unconfirmedCalls: 1, mayStillBeCharging: true } });
+    expect(busy.body).not.toHaveProperty('liveUsageUnavailable');
+    expect(busy.text).not.toContain('sess_internal_id');
+  });
+
+  it('still serves the report when the failure log itself fails, and never hides a failed ordinary read', async () => {
+    const live = async () => { throw new Error('live down'); };
+    const served = await serve(poolWith(live), () => { throw new Error('logger down'); });
+    expect(served.status).toBe(200);
+    expect(served.body).toMatchObject({ liveUsageUnavailable: true });
+
+    const onLiveUsageError = vi.fn();
+    const broken = await serve(poolWith(async () => ({ recordset: [] }), async () => { throw new Error('ledger down'); }), onLiveUsageError);
+    expect(broken.status).toBe(500);
+    expect(broken.body).not.toHaveProperty('liveUsageUnavailable');
+    expect(onLiveUsageError).not.toHaveBeenCalled();
   });
 });
 

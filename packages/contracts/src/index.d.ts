@@ -1102,6 +1102,7 @@ export interface LiveUsageCall {
  * `entries`, `healthCostTotals` or `monthlyCostTotals`. Provider seconds are the provider's reported duration, not billed time, and
  * no amount is ever derived from them; the only evidence of an actual charge is the Azure bill (`GET /usage/azure`), shown separately.
  * Absent when no Live call started in the period, and from backends that predate it; older clients ignore it.
+ * When the Live read failed the report is still served without it and carries `liveUsageUnavailable: true` instead (see `UsageReport`).
  */
 export interface LiveUsage {
   model: 'gpt-live-1.2';
@@ -1135,6 +1136,12 @@ export interface UsageReport {
   toolCalls: UsageToolCallCount[];
   roleCoverage: UsageRoleCoverage[];
   liveUsage?: LiveUsage;
+  /**
+   * Present, as `true`, only when the backend could not read the Live section for this report. Everything else in the body is intact and
+   * correct. It is not "no Live calls" (`liveUsage` absent, this absent) and not zero: the Live figures are unknown, so show "Live usage
+   * unavailable" and never an empty Live section or a 0. Never present together with `liveUsage`; never `false`. It carries no reason.
+   */
+  liveUsageUnavailable?: true;
   codexToolCallsToday: null;
   truncated: boolean;
 }

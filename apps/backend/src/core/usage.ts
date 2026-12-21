@@ -72,6 +72,8 @@ export interface UsageStore {
     toolCalls?: UsageToolCallCount[];
     /** GPT-Live 1.2 calls that started in [from, to); absent when there were none. Never part of `entries` or the cost totals. */
     liveUsage?: LiveUsage;
+    /** Set (to true) only when the Live read failed: the rest of the report is intact and the Live figures are unknown, not zero. Never alongside `liveUsage`. */
+    liveUsageUnavailable?: true;
   }>;
   recordFoundryUsage?(usage: FoundryModelUsage): Promise<void>;
   recordAudioTranscriptionUsage?(usage: AudioTranscriptionUsage): Promise<void>;

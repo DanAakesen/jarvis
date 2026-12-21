@@ -1,5 +1,5 @@
 {
-  "about": "GET /usage bodies as the iPhone and Windows Usage overviews decode them (pricing and roleCoverage left out). liveUsage is the only addition: it is separate from entries, so an older client that never reads it decodes every report here unchanged. providerSeconds is the provider's reported duration (usage.seconds), not billed time, and no amount is ever derived from it; elapsedSeconds is Jarvis's own ready-to-end measurement, for comparison only. cost is always unverified with null amounts for now: the only evidence of an actual charge is the Azure bill (GET /usage/azure), shown separately. A total or a per-call figure is null when it is unknown, never 0, and a providerSeconds total with unreportedCalls above zero is a lower bound. mayStillBeCharging is a possibility drawn from a missing provider closure receipt, not a charge. endedUnconfirmed is the backend test's scenario (two ended calls, 216 and 46 provider seconds, no provider closure receipt, Azure bill not yet posted); providerConfirmed is the same calls after the provider's receipts; partlyReported has one confirmed call with seconds and one call with none; neverReported is a call with no provider figure and no end seen; orphanUnconfirmed is a provider session the host reported as orphaned and could not close, so its epoch is null and nothing is known about it. Seconds are provider or host seconds, timestamps are ISO 8601 UTC.",
+  "about": "GET /usage bodies as the iPhone and Windows Usage overviews decode them (pricing and roleCoverage left out). liveUsage (and, on a failed Live read only, liveUsageUnavailable) are the only additions: they are separate from entries, so an older client that never reads them decodes every report here unchanged. providerSeconds is the provider's reported duration (usage.seconds), not billed time, and no amount is ever derived from it; elapsedSeconds is Jarvis's own ready-to-end measurement, for comparison only. cost is always unverified with null amounts for now: the only evidence of an actual charge is the Azure bill (GET /usage/azure), shown separately. A total or a per-call figure is null when it is unknown, never 0, and a providerSeconds total with unreportedCalls above zero is a lower bound. mayStillBeCharging is a possibility drawn from a missing provider closure receipt, not a charge. endedUnconfirmed is the backend test's scenario (two ended calls, 216 and 46 provider seconds, no provider closure receipt, Azure bill not yet posted); providerConfirmed is the same calls after the provider's receipts; partlyReported has one confirmed call with seconds and one call with none; neverReported is a call with no provider figure and no end seen; orphanUnconfirmed is a provider session the host reported as orphaned and could not close, so its epoch is null and nothing is known about it. unavailable is a report whose Live read failed: the rest of the body is the same and correct, liveUsage is absent and liveUsageUnavailable is true (present only then, never false, never next to liveUsage, no reason given). It is not the same as olderBackend or a quiet period, where both keys are absent and a client may show no Live section; unavailable means the Live figures are unknown, so show \"Live usage unavailable\" and never no calls or 0. Seconds are provider or host seconds, timestamps are ISO 8601 UTC.",
   "cases": {
     "olderBackend": {
       "period": "30d",
@@ -20,6 +20,27 @@
       "healthCostTotals": [],
       "monthlyCostTotals": [],
       "codexToolCallsToday": null
+    },
+    "unavailable": {
+      "period": "30d",
+      "from": "2026-06-14T12:00:00.000Z",
+      "to": "2026-07-14T12:00:00.000Z",
+      "entries": [
+        {
+          "taskId": null, "taskTitle": null, "projectId": null, "projectName": null,
+          "agent": "jarvis", "source": "voice", "metric": "minutes", "quantity": 3.5,
+          "costUsd": null, "costDkk": null, "role": "voice", "model": "gpt-realtime-2.1",
+          "at": "2026-07-14T08:30:00.000Z", "estimated": false, "costStatus": "unverified"
+        }
+      ],
+      "totalEntries": "1",
+      "truncated": false,
+      "healthToolUsage": { "date": "2026-07-14", "tools": [] },
+      "toolCalls": [],
+      "healthCostTotals": [],
+      "monthlyCostTotals": [],
+      "codexToolCallsToday": null,
+      "liveUsageUnavailable": true
     },
     "endedUnconfirmed": {
       "period": "30d",

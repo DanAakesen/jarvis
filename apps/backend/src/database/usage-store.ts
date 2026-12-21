@@ -6,6 +6,7 @@ import type { HealthToolCount, UsageEntry, UsageStore } from '../core/usage.js';
 import { imageUsageEventId } from '../vision/screen.js';
 import { createScreenFrameUsageStore } from './screen-usage-store.js';
 import { createLiveUsageStore } from './live-usage-store.js';
+import type { LiveUsage } from '@jarvis/contracts';
 
 interface UsageRow extends Omit<UsageEntry, 'at'> {
   at: Date | string;
@@ -57,7 +58,12 @@ usage_rows AS (
   WHERE d.dayStart < @to
 )`;
 
-export function createUsageStore(pool: sql.ConnectionPool): UsageStore {
+export interface UsageStoreOptions {
+  /** Told when the Live section could not be read, so the report is served without it. Receives the error for its class only: never log its message. */
+  onLiveUsageError?: (error: unknown) => void;
+}
+
+export function createUsageStore(pool: sql.ConnectionPool, options: UsageStoreOptions = {}): UsageStore {
   const live = createLiveUsageStore(pool);
   return {
     recordLiveCall: live.recordLiveCall,
@@ -165,7 +171,16 @@ export function createUsageStore(pool: sql.ConnectionPool): UsageStore {
         estimatedEntries: Number(estimatedEntries),
         unverifiedEntries: Number(unverifiedEntries),
       }));
-      const liveUsage = await live.liveUsage(from, to);
+      // Only the Live read is isolated: when it fails the ordinary report is still served, and the failure is said out loud
+      // (`liveUsageUnavailable`) so no client reads a missing section as "no calls" or a zero.
+      let liveUsage: LiveUsage | undefined;
+      let liveUsageUnavailable = false;
+      try {
+        liveUsage = await live.liveUsage(from, to);
+      } catch (error) {
+        liveUsageUnavailable = true;
+        try { options.onLiveUsageError?.(error); } catch { /* A failing logger must not cost the owner the ordinary report. */ }
+      }
       return {
         entries,
         totalEntries: recordset[0]?.totalEntries ?? '0',
@@ -174,6 +189,7 @@ export function createUsageStore(pool: sql.ConnectionPool): UsageStore {
         monthlyCostTotals: totals.filter((_, index) => costTotals.recordset[index]?.period === 'monthly'),
         toolCalls: meteredTools.recordset.map(({ tool, count }) => ({ tool, count, costStatus: 'unverified' as const })),
         ...(liveUsage ? { liveUsage } : {}),
+        ...(liveUsageUnavailable ? { liveUsageUnavailable: true as const } : {}),
       };
     },
     async recordFoundryUsage({ role, model, inputTokens, outputTokens, eventId, breakdown, cache, imageReservation, pricingUnverified }: FoundryModelUsage) {

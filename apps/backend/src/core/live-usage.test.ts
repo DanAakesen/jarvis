@@ -63,7 +63,7 @@ function fakeDatabase() {
 
 afterEach(() => vi.restoreAllMocks());
 
-type CaseName = 'olderBackend' | 'endedUnconfirmed' | 'providerConfirmed' | 'partlyReported' | 'neverReported' | 'orphanUnconfirmed';
+type CaseName = 'olderBackend' | 'unavailable' | 'endedUnconfirmed' | 'providerConfirmed' | 'partlyReported' | 'neverReported' | 'orphanUnconfirmed';
 interface FixtureCase { entries: { agent: string; source: string; metric: string }[]; liveUsage?: LiveUsage; [key: string]: unknown }
 const fixture = JSON.parse(readFileSync(new URL('../../../../packages/contracts/src/live-usage.fixtures.json', import.meta.url), 'utf8')) as {
   cases: Record<CaseName, FixtureCase>;
@@ -215,6 +215,8 @@ describe('GPT-Live usage ledger', () => {
     const withoutLive: Partial<FixtureCase> = { ...fixture.cases.endedUnconfirmed };
     delete withoutLive.liveUsage;
     expect(withoutLive).toEqual(fixture.cases.olderBackend);
+    // A failed Live read is the same body plus one flag, never an empty or zeroed liveUsage; it is not the same body as no calls.
+    expect(fixture.cases.unavailable).toEqual({ ...fixture.cases.olderBackend, liveUsageUnavailable: true });
     // The older iPhone drops a whole report for a source, metric or agent it does not know, so Live must never add one to entries.
     for (const testCase of Object.values(fixture.cases)) {
       for (const entry of testCase.entries) {
