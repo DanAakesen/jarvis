@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { expect, it, vi } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { buildApp } from '../app.js';
 import { loadConfig } from '../config.js';
 import { BriefingEvidence } from './briefing-evidence.js';
@@ -9,7 +9,7 @@ import { readComingUp, readMailSinceLook } from '../pi/brain/coming-up.js';
 import { createMailSource } from '../proactive/sources/mail.js';
 import type { GoogleApiClient } from '../google/api-client.js';
 import { createMemoryProactiveStore } from '../proactive/store.js';
-import { createMemoryPiSituationStore, createPiSituationService } from '../pi/situation.js';
+import { createMemoryPiSituationStore, createPiSituationService, type PiSituationService } from '../pi/situation.js';
 import { registerBriefingRoutes } from './briefing-routes.js';
 import { createHomeBriefing, homePromptMaxBytes, type BriefingStore } from './briefing.js';
 
@@ -44,8 +44,8 @@ async function fixture() {
     },
   };
   const budget = vi.fn(async (): Promise<'ok' | 'budget'> => 'ok');
-  const create = () => createHomeBriefing({ store, situation, settings: () => proactive.settings.read(),
-    preference: async () => 'Use short sentences.', budget, now });
+  const create = (source: Pick<PiSituationService, 'read'> = situation) => createHomeBriefing({ store, situation: source,
+    settings: () => proactive.settings.read(), preference: async () => 'Use short sentences.', budget, now });
   const service = create();
   const prepare = async (changed = false) => service.prepare(await situation.read(signal), changed, signal);
   const publish = async () => {
@@ -392,4 +392,69 @@ it('keeps the encoded prompt within its byte bound however wide or escaped the e
     expect(Buffer.byteLength(JSON.stringify(plan.assessment.prompt))).toBeLessThanOrEqual(homePromptMaxBytes);
     expect(JSON.parse(plan.assessment.prompt).candidates).toHaveLength(1);
   }
+});
+
+describe('observed source text', () => {
+  const health = (text: string, ref = 'health:training') => ({
+    source: 'health' as const, state: 'ok' as const, reason: null, observedAt: '2026-07-14T05:30:00Z',
+    facts: [{ ref, identity: ref, kind: 'health' as const, label: 'training · progress', text, observedAt: '2026-07-14T05:30:00Z' }],
+  });
+  const quietDay = async (text = 'Squat up five kilos since June.') => {
+    const f = await fixture();
+    await f.observe('');
+    await f.situation.observe('health', health(text), signal);
+    return f;
+  };
+  const candidates = (plan: Awaited<ReturnType<ReturnType<typeof createHomeBriefing>['plan']>>) => {
+    expect(plan.kind).toBe('run');
+    return plan.kind === 'run' ? JSON.parse(plan.assessment.prompt).candidates : [];
+  };
+
+  it('offers the text a health source reported when nothing else is due, instead of a bare label', async () => {
+    const { service } = await quietDay();
+    expect(candidates(await service.plan(signal))).toEqual([
+      expect.objectContaining({ source: 'health', label: 'training · progress', evidence: 'Squat up five kilos since June.' })]);
+    expect(await service.inspect(signal)).toMatchObject({ starved: false });
+  });
+
+  it('waits, and reports it, when fresh sources have not delivered their text since this process started', async () => {
+    const f = await quietDay();
+    const wrap = (observed: (view: Awaited<ReturnType<typeof f.situation.read>>) => Map<string, { materialHash: string; text: string | null }>) =>
+      f.create({ read: async s => { const view = await f.situation.read(s); return { ...view, observed: observed(view) }; } });
+    const cold = wrap(() => new Map());
+    expect(await cold.plan(signal)).toEqual({ kind: 'skip', reason: 'waiting_for_sources' });
+    expect(await cold.inspect(signal)).toMatchObject({ starved: true });
+    // Text read for an earlier version of the ref does not describe the current one.
+    const outdated = wrap(view => new Map([...view.observed!].map(([id, entry]) => [id, { ...entry, materialHash: 'earlier' }])));
+    expect(await outdated.plan(signal)).toEqual({ kind: 'skip', reason: 'waiting_for_sources' });
+    expect(await f.service.inspect(signal)).toMatchObject({ starved: false });
+  });
+
+  it('keeps a quiet day, an unavailable source and withheld text apart', async () => {
+    const quiet = await fixture();
+    await quiet.observe('');
+    expect(await quiet.service.plan(signal)).toMatchObject({ kind: 'empty' });
+    expect(await quiet.service.inspect(signal)).toMatchObject({ starved: false });
+
+    const down = await fixture();
+    await down.situation.observe('mail', { source: 'mail', state: 'unavailable', reason: 'fixture', observedAt: '2026-07-14T05:30:00Z', facts: [] }, signal);
+    expect(await down.service.plan(signal)).toEqual({ kind: 'skip', reason: 'waiting_for_sources' });
+    expect(await down.service.inspect(signal)).toMatchObject({ starved: true });
+
+    // A credential-like fact is known but withheld: its label is still offered, and it is not mistaken for text that has not arrived.
+    const withheld = await quietDay('githubApiTokenValue=fixture-secret');
+    const [candidate] = candidates(await withheld.service.plan(signal));
+    expect(candidate).toMatchObject({ source: 'health', label: 'training · progress' });
+    expect(candidate).not.toHaveProperty('evidence');
+    expect(await withheld.service.inspect(signal)).toMatchObject({ starved: false });
+  });
+
+  it('keeps mail label-only and offers the newest text after a source reports again', async () => {
+    const f = await quietDay();
+    await f.observe('A new walking trail opens tomorrow.');
+    expect(candidates(await f.service.plan(signal)).find((c: { source: string }) => c.source === 'mail')).not.toHaveProperty('evidence');
+    await f.situation.observe('health', health('Squat up six kilos since June.'), signal);
+    const trained = candidates(await f.service.plan(signal)).find((c: { source: string }) => c.source === 'health');
+    expect(trained.evidence).toBe('Squat up six kilos since June.');
+  });
 });

@@ -485,7 +485,8 @@ export function createHomeGenerator(options: HomeGeneratorOptions) {
     if (ledger.paused) return status('paused');
     // An admitted run is running even when its own reservation is what exhausts the budget.
     if (state.runId && state.leaseUntil !== null && state.leaseUntil > atMs) return status('running');
-    if (inspection.waiting || ((modelMissing || !probe) && inspection.queued)) return status('unavailable');
+    // A source that is stale, or whose text has not arrived since the process started, cannot be called quiet.
+    if (inspection.waiting || inspection.starved || ((modelMissing || !probe) && inspection.queued)) return status('unavailable');
     const refusal = admit({ run: state, settings, ledger, at, manual: inspection.queued, worstCaseDkk: probe?.dkk ?? minimumChargeDkk });
     if (refusal?.reason === 'paused') return status('paused');
     if (refusal?.reason === 'backoff') {

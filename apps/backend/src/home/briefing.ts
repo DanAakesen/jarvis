@@ -6,7 +6,7 @@ import {
 } from '@jarvis/contracts';
 import { BriefingEvidence, containsIdentifier } from './briefing-evidence.js';
 import { hasCredentialMarker } from '../core/memory-policy.js';
-import type { PiSituationService, PiSituationView } from '../pi/situation.js';
+import { retainsObservedText, type PiSituationService, type PiSituationView } from '../pi/situation.js';
 import { copiesSubject, normalizeEvidence } from '../proactive/evidence-policy.js';
 import { findingAllowed, hasTravelEvidence, proactiveEvidenceSourcesAllowed, suggestionScopeWord } from '../proactive/policy.js';
 import { dayKey, localTimeLabel } from '../proactive/time.js';
@@ -91,24 +91,43 @@ function overlapsMail(copy: string, source: string) {
   return false;
 }
 
-type SituationRef = NonNullable<PiSituationView['state']>['refs'][number];
-
 // Digest of the evidence a model could use. A different digest means something material changed.
+// The version changes only when what a candidate carries changes, so one reassessment follows such a release.
+const candidateShape = 'observed-text-v1';
 function basisOf(view: PiSituationView, settings: ProactiveSettings, at: number) {
   const state = view.state;
   const refs = (state?.refs ?? []).filter(r => refUsable(view, settings, r, at))
     .map(r => [r.id, material(state!, r.id, r.materialHash!)]).sort((a, b) => a[0]!.localeCompare(b[0]!));
-  return digest([settings.sources, settings.categories, settings.suggestionScope, refs]);
+  return digest([candidateShape, settings.sources, settings.categories, settings.suggestionScope, refs]);
 }
 
+// A ref that has only a label is still offered when its source keeps no text (mail, location). For any other source the
+// text is read once per process, so until it arrives the ref cannot be judged and counts as pending, not as quiet.
 function candidatesOf(view: PiSituationView, settings: ProactiveSettings, at: number) {
   const state = view.state;
-  if (!state) return [];
-  return state.refs.filter((r: SituationRef) => refUsable(view, settings, r, at)).map(r => ({
-    refId: r.id, source: r.source, label: r.label.slice(0, 120), expiresAt: r.expiresAt ?? null,
-    facts: state.facts.filter(f => !f.stale && f.refIds.includes(r.id)).map(f => f.text.slice(0, 300)),
-    followUps: state.followUps.filter(f => f.refIds.includes(r.id)).map(f => ({ text: f.text.slice(0, 200), dueAt: f.dueAt })),
-  }));
+  if (!state) return { offered: [], pending: 0 };
+  const offered: {
+    refId: string; source: string; label: string; expiresAt: string | null;
+    facts: string[]; followUps: { text: string; dueAt: string | null }[]; evidence?: string;
+  }[] = [];
+  let pending = 0;
+  for (const r of state.refs) {
+    if (!refUsable(view, settings, r, at)) continue;
+    const facts = state.facts.filter(f => !f.stale && f.refIds.includes(r.id)).map(f => f.text.slice(0, 300));
+    const followUps = state.followUps.filter(f => f.refIds.includes(r.id)).map(f => ({ text: f.text.slice(0, 200), dueAt: f.dueAt }));
+    const seen = view.observed?.get(r.id);
+    const text = seen && seen.materialHash === r.materialHash ? seen.text : undefined;
+    if (text === undefined && !facts.length && !followUps.length && view.observed && retainsObservedText(r.source)) {
+      pending += 1;
+      continue;
+    }
+    // The scope policy in refUsable already read the whole fact, so this bounded text cannot hold a contradicting scope.
+    offered.push({
+      refId: r.id, source: r.source, label: r.label.slice(0, 120), expiresAt: r.expiresAt ?? null, facts, followUps,
+      ...(text ? { evidence: text } : {}),
+    });
+  }
+  return { offered, pending };
 }
 
 function material(state: NonNullable<PiSituationView['state']>, id: string, hash: string) {
@@ -133,6 +152,8 @@ export type BriefingInspection = {
   queued: boolean;
   /** A request is pending but no source is fresh, so nothing can serve it yet. */
   waiting: boolean;
+  /** Nothing can be judged now: no source is fresh, or the fresh ones have not delivered their text since this process started. */
+  starved: boolean;
 };
 /** Upper bound of the JSON-encoded prompt in bytes. Bytes, not characters: a character can take up to four. */
 export const homePromptMaxBytes = 16_000;
@@ -389,11 +410,12 @@ export function createHomeBriefing(options: Options) {
       : state.basis !== undefined && changed && atMs - previous.getTime() >= 15 * minute ? 'material'
       : undefined;
     if (!trigger) return { kind: 'skip', reason: 'idle' };
-    const candidates = candidatesOf(view, settings, atMs);
+    const { offered: candidates, pending } = candidatesOf(view, settings, atMs);
     const requestedAt = manual ? state.requestedAt : 0;
     if (!candidates.length) {
+      // A fresh source whose text has not arrived yet is not a quiet one. Waiting costs a minute; a false "nothing" costs a morning.
+      if (!view.freshSources.length || pending) return { kind: 'skip', reason: 'waiting_for_sources' };
       // Sources are fresh but offer nothing worth saying: publish that fact without a model call.
-      if (!view.freshSources.length) return { kind: 'skip', reason: 'waiting_for_sources' };
       const assessment = build(snap, view, '', '');
       assessment.stage({ items: [] });
       return { kind: 'empty', trigger, basis, requestedAt, assessment };
@@ -416,7 +438,11 @@ export function createHomeBriefing(options: Options) {
       prompt = compose([{ ...first, facts: first.facts.slice(0, n - 1), followUps: first.followUps.slice(0, n - 1) }]);
     }
     // The model port measures the real request and refuses one that still exceeds the bound.
-    if (!fits(prompt)) prompt = compose([{ ...first, facts: [], followUps: [] }], false);
+    if (!fits(prompt)) {
+      const label = { ...first, facts: [], followUps: [] };
+      delete label.evidence;
+      prompt = compose([label], false);
+    }
     const assessment = build(snap, view, '', prompt);
     return { kind: 'run', trigger, basis, requestedAt, assessment };
   }
@@ -437,9 +463,11 @@ export function createHomeBriefing(options: Options) {
     const pending = !!state && state.pending && at - state.requestedAt < maxAge;
     // A request only counts as queued while a run could still serve it; without fresh sources it waits unserved.
     const fresh = !!snap && snap.view.freshSources.length > 0;
+    const judged = snap && fresh ? candidatesOf(snap.view, snap.settings, at) : undefined;
     return {
       assessment, ...(blocked ? { blocked } : {}), generatedAt: state?.generatedAt ?? null,
       queued: pending && (blocked ? true : fresh), waiting: pending && !blocked && !fresh,
+      starved: !blocked && !!snap && (!judged || (judged.offered.length === 0 && judged.pending > 0)),
     };
   }
   // A failed manual request must not linger as pending, which would look like a retry loop.
