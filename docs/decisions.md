@@ -21,6 +21,12 @@ Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for 
 
 Add confirmed decisions here, newest first. When an entry is older than 14 days, keep a dated link to its text in Git history in the relevant [monthly index](#index-of-older-decisions). Preserve existing IDs and anchors; do not duplicate the text.
 
+### 2026-12-21 · Keep Live 1.2 opt-in ([#2669](https://github.com/DanAakesen/jarvis/pull/2669))
+
+Realtime remains the default. The separate Live route requires both trial deployments and an explicit Start from the client. A spoken lookup uses the provider transcript. History keeps the spoken request, omits the spoken answer and retains both sides of a typed exchange. End the call manually and verify provider closure separately.
+
+The Windows channel keeps active motion during idle cleanup and ends motion when its share is replaced. Ordinary commands under an older share still reach the app for a sharing-ended response.
+
 ### 2026-12-21 · Separate Voice playback, active work and delivery ([#2668](https://github.com/DanAakesen/jarvis/pull/2668))
 
 Speaking or typing interrupts playback. A dispatched lookup continues until completion or an explicit Stop for that lookup on a supporting relay. Voice and Chat share tool execution and result handling.
