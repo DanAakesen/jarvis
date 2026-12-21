@@ -5,8 +5,10 @@ import {
   type ConversationDraft,
   type DraftProvenance,
   type DraftRemainder,
+  type DraftRun,
   type DraftWriteOptions,
 } from '../core/conversation-store.js';
+import { draftHandoffDigest, draftHandoffPolicy, parseDraftRun, serializeDraftRun } from '../core/draft-handoff.js';
 import { databaseReadRequest } from './wake-retry.js';
 
 const emptyDraft: ConversationDraft = { text: '', revision: 0 };
@@ -15,7 +17,7 @@ const emptyDraft: ConversationDraft = { text: '', revision: 0 };
 const handoffIdLimit = 200;
 
 const draftColumns = `draft_text AS text, revision, handoff_revision AS handoffRevision, handoff_id AS handoffId,
-  handoff_start AS handoffStart, handoff_digest AS handoffDigest`;
+  handoff_start AS handoffStart, handoff_digest AS handoffDigest, handoff_run AS handoffRun`;
 
 interface DraftRow {
   text: string;
@@ -24,6 +26,20 @@ interface DraftRow {
   handoffId: string | null;
   handoffStart: number | null;
   handoffDigest: string | null;
+  handoffRun: string | null;
+}
+
+/**
+ * The run belongs to the handoff columns only while its last entry is what they say: a write by a backend that does not know the
+ * run moves `handoff_revision` (and the rest) on and leaves the run behind, and then it describes nothing. Revisions are never
+ * reused, so the last entry cannot match a later handoff by accident.
+ */
+function runOf(row: DraftRow): DraftRun | undefined {
+  const run = parseDraftRun(row.handoffRun);
+  const last = run?.[run.length - 1];
+  const holds = last !== undefined && last.revision === row.handoffRevision && last.start === row.handoffStart
+    && last.digest === row.handoffDigest;
+  return holds ? run : undefined;
 }
 
 /**
@@ -35,12 +51,25 @@ function draftOf(row: DraftRow): ConversationDraft {
   if (row.handoffRevision !== revision || row.handoffId === null || row.handoffStart === null || row.handoffDigest === null) {
     return { text, revision };
   }
-  return { text, revision, handoff: { id: row.handoffId, digest: row.handoffDigest, start: row.handoffStart } };
+  const run = runOf(row);
+  return { text, revision, handoff: { id: row.handoffId, digest: row.handoffDigest, start: row.handoffStart, ...(run ? { run } : {}) } };
 }
 
 function validProvenance(handoff: DraftProvenance | undefined, text: string): handoff is DraftProvenance {
   return handoff !== undefined && handoff.id.length > 0 && handoff.id.length <= handoffIdLimit
     && /^[0-9a-f]{64}$/.test(handoff.digest) && Number.isInteger(handoff.start) && handoff.start >= 0 && handoff.start <= text.length;
+}
+
+/**
+ * The run that ends at the revision about to be written, from the locked row it follows. The passage continues the previous run
+ * only when that row was itself a verified handoff revision and the new text is exactly its text, a blank line and the new passage
+ * (so nothing was edited in between); otherwise it starts a run of its own. A previous passage an older backend wrote, which has
+ * no run, is the first entry. The new entry's digest is worked out from the locked text, never taken from the caller.
+ */
+function runAfterAppend(previous: ConversationDraft, revision: number, text: string, start: number): DraftRun {
+  const carried = draftHandoffPolicy.verifiedRun(previous);
+  const continues = carried !== undefined && start === previous.text.length + 2 && text.startsWith(`${previous.text}\n\n`);
+  return [...(continues ? carried : []), { revision, start, digest: draftHandoffDigest(text.slice(start)) }];
 }
 
 export async function readDraft(pool: sql.ConnectionPool, owner: string): Promise<ConversationDraft> {
@@ -69,16 +98,20 @@ async function changeDraft(transaction: sql.Transaction, owner: string, text: st
   const handoff = options.exact && validProvenance(options.handoff, text) ? options.handoff : undefined;
   if (handoff) {
     // The provenance goes in with the revision it describes, so there is no moment, crash or replica in which one exists without the other.
+    // So does the run: it is worked out here from the row this transaction holds, never taken from the caller.
+    const run = runAfterAppend(previous, revision, text, handoff.start);
     write.input('handoffId', sql.NVarChar(handoffIdLimit), handoff.id).input('handoffStart', sql.Int, handoff.start)
-      .input('handoffDigest', sql.Char(64), handoff.digest);
+      .input('handoffDigest', sql.Char(64), handoff.digest).input('handoffRun', sql.NVarChar(sql.MAX), serializeDraftRun(run));
     if (row) {
       await write.query(`UPDATE dbo.conversation_drafts SET draft_text = @text, revision = @revision, handoff_revision = @revision,
-        handoff_id = @handoffId, handoff_start = @handoffStart, handoff_digest = @handoffDigest WHERE owner_object_id = @owner`);
+        handoff_id = @handoffId, handoff_start = @handoffStart, handoff_digest = @handoffDigest, handoff_run = @handoffRun
+        WHERE owner_object_id = @owner`);
     } else {
-      await write.query(`INSERT dbo.conversation_drafts (owner_object_id, draft_text, revision, handoff_revision, handoff_id, handoff_start, handoff_digest)
-        VALUES (@owner, @text, @revision, @revision, @handoffId, @handoffStart, @handoffDigest)`);
+      await write.query(`INSERT dbo.conversation_drafts (owner_object_id, draft_text, revision, handoff_revision, handoff_id, handoff_start,
+        handoff_digest, handoff_run)
+        VALUES (@owner, @text, @revision, @revision, @handoffId, @handoffStart, @handoffDigest, @handoffRun)`);
     }
-    return { applied: true, draft: { text, revision, handoff } };
+    return { applied: true, draft: { text, revision, handoff: { id: handoff.id, digest: handoff.digest, start: handoff.start, run } } };
   }
   if (row) {
     await write.query('UPDATE dbo.conversation_drafts SET draft_text = @text, revision = @revision WHERE owner_object_id = @owner');
@@ -108,11 +141,15 @@ interface ConsumeRow extends DraftRow {
 }
 
 function storedOf(row: ConsumeRow): StoredDraft {
+  const first = runOf(row)?.[0];
   return {
     ...draftOf(row),
     sentRevision: row.sentRevision,
     sentMessageId: row.sentMessageId,
-    ...(row.handoffRevision === null ? {} : { handoffRevision: row.handoffRevision }),
+    ...(row.handoffRevision === null ? {} : {
+      handoffRevision: row.handoffRevision,
+      handoffBase: Math.min((first?.revision ?? row.handoffRevision) - 1, row.handoffRevision - 1),
+    }),
     ...(row.supersededRevision === null ? {} : { supersededRevision: row.supersededRevision }),
   };
 }

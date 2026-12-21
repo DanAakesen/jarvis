@@ -21,7 +21,7 @@ import type {
 } from './conversation-store.js';
 import { ConversationDraftAlreadySentError, ConversationSubmissionConflictError, ConversationSubmissionReceivedError,
   InvalidConversationAttachmentsError } from './conversation-store.js';
-import { decideSubmission, submissionIdSchema, submissionKey, submissionPayloadHash,
+import { decideSubmission, decideSubmissionLookup, submissionIdSchema, submissionKey, submissionPayloadHash,
   type SubmissionDecision, type SubmissionKind } from './conversation-submissions.js';
 import { ToolRefusal, type JarvisTool } from './tool-registry.js';
 import {
@@ -1766,6 +1766,97 @@ return {
       });
       if (!message) return reply.code(404).send({ error: 'Conversation session not found' });
       return reply.code(201).send(message);
+    });
+
+    // One press by its client-minted ID, for its owner only: what was stored, in which conversation, and whether a Jarvis answer or an
+    // explicit non-dispatch is stored for it. It answers from stored rows alone, so it is the same after a restart and for a receipt
+    // far older than the History page a client holds. Every case without the owner's own receipt is one and the same answer.
+    const submissionLookupFailure = (code: 'submission_unknown' | 'submission_conflict' | 'submission_lookup_unavailable', id: string) => ({
+      error: code === 'submission_unknown'
+        ? 'No saved message was found for this ID. That does not show whether it was sent.'
+        : code === 'submission_conflict'
+          ? 'This ID belongs to a different message than the one described. Nothing was changed.'
+          : 'Looking up a saved message is unavailable. Nothing was changed.',
+      code,
+      submissionId: id,
+    });
+    const lookupFailureSchema = {
+      type: 'object',
+      properties: { error: { type: 'string' }, code: { type: 'string' }, submissionId: { type: 'string' } },
+      required: ['error', 'code', 'submissionId'],
+      additionalProperties: false,
+    };
+    app.get<{
+      Params: { submissionId: string };
+      Querystring: { sessionId?: string; channel?: ConversationChannel; kind?: SubmissionKind; sourceTurnId?: string };
+    }>('/conversation/submissions/:submissionId', {
+      schema: {
+        params: {
+          type: 'object',
+          properties: { submissionId: submissionIdSchema },
+          required: ['submissionId'],
+        },
+        querystring: {
+          type: 'object',
+          properties: {
+            sessionId: idSchema,
+            channel: { type: 'string', enum: searchSourceValues },
+            kind: { type: 'string', enum: ['turn', 'steer', 'voice'] },
+            sourceTurnId: idSchema,
+          },
+          additionalProperties: false,
+        },
+        response: {
+          200: {
+            type: 'object',
+            properties: {
+              submissionId: { type: 'string' },
+              kind: { type: 'string', enum: ['turn', 'steer', 'voice'] },
+              channel: { type: 'string', enum: searchSourceValues },
+              sessionId: { type: 'string' },
+              messageId: { type: 'string' },
+              sourceTurnId: { type: 'string' },
+              answerMessageId: { type: 'string' },
+              dispatch: { type: 'string', enum: ['undispatched'] },
+            },
+            required: ['submissionId', 'kind', 'channel', 'sessionId', 'messageId', 'sourceTurnId'],
+            additionalProperties: false,
+          },
+          400: errorResponse,
+          404: lookupFailureSchema,
+          409: lookupFailureSchema,
+          503: lookupFailureSchema,
+        },
+      },
+    }, async (request, reply) => {
+      reply.header('Cache-Control', 'no-store');
+      const { submissionId } = request.params;
+      const { sessionId, channel, kind, sourceTurnId } = request.query;
+      if (sessionId !== undefined && !validId(sessionId) || sourceTurnId !== undefined && !validId(sourceTurnId)) {
+        return reply.code(400).send({ error: 'Invalid press description.' });
+      }
+      // Another principal can hold no receipt of its own, and must not learn whether the owner has one.
+      const owner = draftOwner(request);
+      if (!owner) return reply.code(404).send(submissionLookupFailure('submission_unknown', submissionId));
+      if (!app.conversationStore?.readSubmissionEvidence) {
+        return reply.code(503).send(submissionLookupFailure('submission_lookup_unavailable', submissionId));
+      }
+      const lookup = decideSubmissionLookup(
+        await app.conversationStore.readSubmissionEvidence(owner.toLowerCase(), submissionKey(submissionId)),
+        {
+          ...(sessionId === undefined ? {} : { sessionId }), ...(channel === undefined ? {} : { channel }),
+          ...(kind === undefined ? {} : { kind }), ...(sourceTurnId === undefined ? {} : { sourceTurnId }),
+        },
+      );
+      if ('unknown' in lookup) return reply.code(404).send(submissionLookupFailure('submission_unknown', submissionId));
+      if ('conflict' in lookup) return reply.code(409).send(submissionLookupFailure('submission_conflict', submissionId));
+      const { found } = lookup;
+      return {
+        submissionId, kind: found.kind, channel: found.channel, sessionId: found.sessionId, messageId: found.messageId,
+        sourceTurnId: found.turnId,
+        ...(found.answerMessageId === undefined ? {} : { answerMessageId: found.answerMessageId }),
+        ...(found.undispatched ? { dispatch: 'undispatched' as const } : {}),
+      };
     });
 
     app.get<{ Querystring: { before?: string; limit?: number; sessionId?: string; sourceMessageId?: string } }>('/conversation/history', {

@@ -2,7 +2,7 @@ import type { RuntimeTest } from './runtime-session.js';
 import type { ChatBlock, NativeResult } from '@jarvis/contracts';
 import type { VisualContext } from './visual-context.js';
 import type {
-  SubmissionConflictReason, SubmissionKind, SubmissionReceipt, TypedAnswerRefusal, UndispatchedRefusal, VoiceJoinRefusal,
+  SubmissionConflictReason, SubmissionEvidence, SubmissionKind, SubmissionReceipt, TypedAnswerRefusal, UndispatchedRefusal, VoiceJoinRefusal,
 } from './conversation-submissions.js';
 
 export type ConversationChannel = 'chat' | 'voice' | 'phone';
@@ -129,6 +129,26 @@ export interface DraftProvenance {
   readonly id: string;
   readonly digest: string;
   readonly start: number;
+  /** Set by the store only, from the locked row; a value a caller passes in is ignored. */
+  readonly run?: DraftRun;
+}
+
+/**
+ * The unbroken run of passages the backend added with consecutive exact writes, ending at the revision this provenance describes:
+ * one entry per accepted passage, oldest first. An ordinary edit ends the run, so the next passage begins a new one. The run is
+ * kept as a list so a run of any length has evidence for every boundary.
+ */
+export type DraftRun = readonly DraftRunPassage[];
+
+/**
+ * The evidence for one accepted boundary: `revision` is the revision that passage made, `start` is where it starts in the text
+ * (after the blank line that ends the text before it) and `digest` is the SHA-256 (hex) of that passage alone. The text of the
+ * revision before it is therefore the text before `start` less the blank line.
+ */
+export interface DraftRunPassage {
+  readonly revision: number;
+  readonly start: number;
+  readonly digest: string;
 }
 
 export interface ConversationDraft {
@@ -168,6 +188,12 @@ export interface ConversationStore {
   writeDraft?(owner: string, text: string, expectedRevision: number, options?: DraftWriteOptions): Promise<{ applied: boolean; draft: ConversationDraft }>;
   /** What was accepted for a client submission ID, read without a lock; `addMessage` decides under the key's lock. */
   readSubmission?(owner: string, submissionId: string): Promise<SubmissionReceipt | null>;
+  /**
+   * The owner's stored evidence for one press, by its ID: the receipt with its conversation's channel and the stored answer's ID. `null`
+   * for no receipt, another owner's receipt and a runtime-test conversation alike. It holds no words, hash or grant, and it is read from
+   * stored rows only, so it is the same after a restart and for any late receipt, however old.
+   */
+  readSubmissionEvidence?(owner: string, submissionId: string): Promise<SubmissionEvidence | null>;
   initialize?(): Promise<void>;
   createSession(input: {
     readonly channel: ConversationChannel;

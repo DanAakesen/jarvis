@@ -1,4 +1,6 @@
 import { describe, expect, it } from 'vitest';
+import type sql from 'mssql';
+import { readSubmissionEvidence } from '../database/conversation-submissions.js';
 import {
   ConversationSubmissionConflictError,
   ConversationSubmissionJoinError,
@@ -419,5 +421,36 @@ describe('typed Voice press persistence', () => {
       // One owner's stop is never another owner's: the first owner's message still means its own stop.
       expect(meant(context, OWNER, '1')).toBe('stop-m1');
     });
+  });
+});
+
+describe('the stored evidence read for one press', () => {
+  const read = async (row: Record<string, unknown> | undefined) => {
+    const seen = { command: '', inputs: {} as Record<string, unknown> };
+    const request = {
+      input: (name: string, _type: unknown, value: unknown) => { seen.inputs[name] = value; return request; },
+      query: async (command: string) => { seen.command = command; return { recordset: row ? [row] : [] }; },
+    };
+    const evidence = await readSubmissionEvidence({ request: () => request } as unknown as sql.ConnectionPool, OWNER, PRESS_ID);
+    return { evidence, ...seen };
+  };
+  const stored = { kind: 'voice', sessionId: '9', channel: 'voice', messageId: '4', turnId: '4' };
+
+  it('reports a recorded non-dispatch and a stored answer only when the rows hold them, and never "sent" for their absence', async () => {
+    expect((await read({ ...stored, undispatched: false, answerMessageId: null })).evidence).toEqual(stored);
+    expect((await read({ ...stored, undispatched: true, answerMessageId: '6' })).evidence)
+      .toEqual({ ...stored, undispatched: true, answerMessageId: '6' });
+    expect((await read(undefined)).evidence).toBeNull();
+  });
+
+  it('asks for the owner\'s own receipt by ID, never in a test conversation, and never selects the hash or the words', async () => {
+    const { command, inputs } = await read(stored);
+    expect(command).toContain('r.owner_object_id = @owner AND r.submission_id = @id');
+    expect(command).toContain('NOT EXISTS (SELECT 1 FROM dbo.session_runtime_tests');
+    expect(command).not.toMatch(/payload_hash|m\.text/u);
+    // A Voice correction has no answer of its own, and a Chat answer is found by its stored link to the turn and never by its words.
+    expect(command).toContain("r.kind = N'voice' AND r.turn_message_id = r.message_id");
+    expect(command).toContain("JSON_VALUE(m.metadata, N'$.replyToTurnId') = CONVERT(nvarchar(20), r.turn_message_id)");
+    expect(inputs).toEqual({ owner: OWNER, id: PRESS_ID, answerPrefix: typedAnswerSourceItemId('') });
   });
 });
