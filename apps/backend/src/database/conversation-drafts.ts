@@ -8,7 +8,7 @@ import {
   type DraftRun,
   type DraftWriteOptions,
 } from '../core/conversation-store.js';
-import { draftHandoffDigest, draftHandoffPolicy } from '../core/draft-handoff.js';
+import { draftHandoffDigest, draftHandoffPolicy, parseDraftRun, serializeDraftRun } from '../core/draft-handoff.js';
 import { databaseReadRequest } from './wake-retry.js';
 
 const emptyDraft: ConversationDraft = { text: '', revision: 0 };
@@ -17,8 +17,7 @@ const emptyDraft: ConversationDraft = { text: '', revision: 0 };
 const handoffIdLimit = 200;
 
 const draftColumns = `draft_text AS text, revision, handoff_revision AS handoffRevision, handoff_id AS handoffId,
-  handoff_start AS handoffStart, handoff_digest AS handoffDigest, handoff_run_revision AS handoffRunRevision,
-  handoff_run_base AS handoffRunBase, handoff_run_start AS handoffRunStart, handoff_run_digest AS handoffRunDigest`;
+  handoff_start AS handoffStart, handoff_digest AS handoffDigest, handoff_run AS handoffRun`;
 
 interface DraftRow {
   text: string;
@@ -27,20 +26,20 @@ interface DraftRow {
   handoffId: string | null;
   handoffStart: number | null;
   handoffDigest: string | null;
-  handoffRunRevision: number | null;
-  handoffRunBase: number | null;
-  handoffRunStart: number | null;
-  handoffRunDigest: string | null;
+  handoffRun: string | null;
 }
 
 /**
- * The run columns belong to the handoff columns only while they were written with the same revision: a write by a backend that
- * does not know them moves `handoff_revision` on and leaves them behind, and then they describe nothing.
+ * The run belongs to the handoff columns only while its last entry is what they say: a write by a backend that does not know the
+ * run moves `handoff_revision` (and the rest) on and leaves the run behind, and then it describes nothing. Revisions are never
+ * reused, so the last entry cannot match a later handoff by accident.
  */
 function runOf(row: DraftRow): DraftRun | undefined {
-  if (row.handoffRunRevision === null || row.handoffRunRevision !== row.handoffRevision) return undefined;
-  if (row.handoffRunBase === null || row.handoffRunStart === null || row.handoffRunDigest === null) return undefined;
-  return { base: row.handoffRunBase, start: row.handoffRunStart, digest: row.handoffRunDigest };
+  const run = parseDraftRun(row.handoffRun);
+  const last = run?.[run.length - 1];
+  const holds = last !== undefined && last.revision === row.handoffRevision && last.start === row.handoffStart
+    && last.digest === row.handoffDigest;
+  return holds ? run : undefined;
 }
 
 /**
@@ -64,13 +63,13 @@ function validProvenance(handoff: DraftProvenance | undefined, text: string): ha
 /**
  * The run that ends at the revision about to be written, from the locked row it follows. The passage continues the previous run
  * only when that row was itself a verified handoff revision and the new text is exactly its text, a blank line and the new passage
- * (so nothing was edited in between); otherwise it starts a run of its own, added to the revision before it.
+ * (so nothing was edited in between); otherwise it starts a run of its own. A previous passage an older backend wrote, which has
+ * no run, is the first entry. The new entry's digest is worked out from the locked text, never taken from the caller.
  */
-function runAfterAppend(previous: ConversationDraft, text: string, start: number): DraftRun {
+function runAfterAppend(previous: ConversationDraft, revision: number, text: string, start: number): DraftRun {
   const carried = draftHandoffPolicy.verifiedRun(previous);
   const continues = carried !== undefined && start === previous.text.length + 2 && text.startsWith(`${previous.text}\n\n`);
-  const first = continues ? carried : { base: previous.revision, start };
-  return { base: first.base, start: first.start, digest: draftHandoffDigest(text.slice(first.start)) };
+  return [...(continues ? carried : []), { revision, start, digest: draftHandoffDigest(text.slice(start)) }];
 }
 
 export async function readDraft(pool: sql.ConnectionPool, owner: string): Promise<ConversationDraft> {
@@ -100,18 +99,17 @@ async function changeDraft(transaction: sql.Transaction, owner: string, text: st
   if (handoff) {
     // The provenance goes in with the revision it describes, so there is no moment, crash or replica in which one exists without the other.
     // So does the run: it is worked out here from the row this transaction holds, never taken from the caller.
-    const run = runAfterAppend(previous, text, handoff.start);
+    const run = runAfterAppend(previous, revision, text, handoff.start);
     write.input('handoffId', sql.NVarChar(handoffIdLimit), handoff.id).input('handoffStart', sql.Int, handoff.start)
-      .input('handoffDigest', sql.Char(64), handoff.digest).input('runBase', sql.Int, run.base)
-      .input('runStart', sql.Int, run.start).input('runDigest', sql.Char(64), run.digest);
+      .input('handoffDigest', sql.Char(64), handoff.digest).input('handoffRun', sql.NVarChar(sql.MAX), serializeDraftRun(run));
     if (row) {
       await write.query(`UPDATE dbo.conversation_drafts SET draft_text = @text, revision = @revision, handoff_revision = @revision,
-        handoff_id = @handoffId, handoff_start = @handoffStart, handoff_digest = @handoffDigest, handoff_run_revision = @revision,
-        handoff_run_base = @runBase, handoff_run_start = @runStart, handoff_run_digest = @runDigest WHERE owner_object_id = @owner`);
+        handoff_id = @handoffId, handoff_start = @handoffStart, handoff_digest = @handoffDigest, handoff_run = @handoffRun
+        WHERE owner_object_id = @owner`);
     } else {
       await write.query(`INSERT dbo.conversation_drafts (owner_object_id, draft_text, revision, handoff_revision, handoff_id, handoff_start,
-        handoff_digest, handoff_run_revision, handoff_run_base, handoff_run_start, handoff_run_digest)
-        VALUES (@owner, @text, @revision, @revision, @handoffId, @handoffStart, @handoffDigest, @revision, @runBase, @runStart, @runDigest)`);
+        handoff_digest, handoff_run)
+        VALUES (@owner, @text, @revision, @revision, @handoffId, @handoffStart, @handoffDigest, @handoffRun)`);
     }
     return { applied: true, draft: { text, revision, handoff: { id: handoff.id, digest: handoff.digest, start: handoff.start, run } } };
   }
@@ -143,13 +141,14 @@ interface ConsumeRow extends DraftRow {
 }
 
 function storedOf(row: ConsumeRow): StoredDraft {
+  const first = runOf(row)?.[0];
   return {
     ...draftOf(row),
     sentRevision: row.sentRevision,
     sentMessageId: row.sentMessageId,
     ...(row.handoffRevision === null ? {} : {
       handoffRevision: row.handoffRevision,
-      handoffBase: Math.min(runOf(row)?.base ?? row.handoffRevision - 1, row.handoffRevision - 1),
+      handoffBase: Math.min((first?.revision ?? row.handoffRevision) - 1, row.handoffRevision - 1),
     }),
     ...(row.supersededRevision === null ? {} : { supersededRevision: row.supersededRevision }),
   };

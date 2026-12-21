@@ -135,8 +135,9 @@ export type DraftSend =
  * The matching revision clears the draft with a new revision; an older one is recorded and leaves the newer edits alone.
  *
  * An older revision is not left alone when `remainder` proves the stored draft is that revision plus passages the backend added
- * (one or several, added one after another): the sent part is gone from it. What follows the sent words is kept at a new
- * revision (a revision is never reused, so every client sees a newer draft than the one that held the sent text), with the sent
+ * (one or several, added one after another): the sent part is gone from it. The sent revision may be any revision of that run, so
+ * what stays is exactly the passages after it (the earlier passages went with the send). What follows the sent words is kept at a
+ * new revision (a revision is never reused, so every client sees a newer draft than the one that held the sent text), with the sent
  * revision recorded. `remainder` is a proof, not a search: it never looks for the sent words, and a draft it does not vouch for
  * (edited, typed back to the same words, written by anything else, or unknown to this process) stays whole as the older rule
  * leaves it.

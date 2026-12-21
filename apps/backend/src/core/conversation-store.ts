@@ -135,11 +135,18 @@ export interface DraftProvenance {
 
 /**
  * The unbroken run of passages the backend added with consecutive exact writes, ending at the revision this provenance describes:
- * `base` is the revision the first of them was added to, `start` is where it starts in the text, and `digest` is the SHA-256 (hex)
- * of the text from `start` to the end. An ordinary edit ends the run, so the next passage begins a new one.
+ * one entry per accepted passage, oldest first. An ordinary edit ends the run, so the next passage begins a new one. The run is
+ * kept as a list so a run of any length has evidence for every boundary.
  */
-export interface DraftRun {
-  readonly base: number;
+export type DraftRun = readonly DraftRunPassage[];
+
+/**
+ * The evidence for one accepted boundary: `revision` is the revision that passage made, `start` is where it starts in the text
+ * (after the blank line that ends the text before it) and `digest` is the SHA-256 (hex) of that passage alone. The text of the
+ * revision before it is therefore the text before `start` less the blank line.
+ */
+export interface DraftRunPassage {
+  readonly revision: number;
   readonly start: number;
   readonly digest: string;
 }

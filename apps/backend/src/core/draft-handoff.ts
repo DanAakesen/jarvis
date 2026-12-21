@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import type { ConversationDraft } from './conversation-store.js';
+import type { ConversationDraft, DraftProvenance, DraftRun, DraftRunPassage } from './conversation-store.js';
 
 /**
  * Which revision of the owner's shared Chat draft the backend itself made by adding one verified Windows passage, so a client can
@@ -23,11 +23,13 @@ import type { ConversationDraft } from './conversation-store.js';
  *
  * Nothing here holds state: the class stays the `app.draftHandoffs` policy object the routes and the tool already use.
  *
- * Passages the backend adds one after another make a run. The same write also stores where the run began (the revision its first
- * passage was added to, where it starts in the text and its digest), valid only for the revision it was written with and only while
- * every passage of the run followed the previous text exactly. That is what lets a send of the revision before the run's first
- * passage cut the whole run, and lets the composites in between be refused by revision alone. Nothing of the run rides on the
- * draft responses: a client still reads only the latest marker.
+ * Passages the backend adds one after another make a run. The same write also stores the run as one list with an entry for every
+ * accepted passage (the revision it made, where it starts in the text and the digest of that passage alone), so a run of any
+ * length has evidence for every boundary. It is valid only for the revision it was written with, only when its last entry is that
+ * write's own provenance, and only while the text from its first start is exactly those passages in that order, each with its
+ * digest and each after a blank line. That is what lets a send of any revision inside the run, from the one before its first
+ * passage to the one before its last, leave exactly the passages after it, and lets the composites in between be refused by
+ * revision alone. Nothing of the run rides on the draft responses: a client still reads only the latest marker.
  */
 declare module 'fastify' {
   interface FastifyInstance {
@@ -45,6 +47,34 @@ export interface DraftHandoff {
 }
 
 export const draftHandoffDigest = (passage: string): string => createHash('sha256').update(passage, 'utf8').digest('hex');
+
+/** The run as the store keeps it: one JSON array, nothing but the three fields of each entry. */
+export const serializeDraftRun = (run: DraftRun): string =>
+  JSON.stringify(run.map(({ revision, start, digest }) => ({ revision, start, digest })));
+
+/**
+ * The run the store kept, read strictly: an array of entries whose revisions follow one another and whose starts are at least a
+ * blank line apart. Anything else (bad JSON, another shape, a gap, a repeat) is no run at all, never a partly believed one. It
+ * looks at no text, so `verifiedRun` still has to check it against the draft.
+ */
+export function parseDraftRun(stored: string | null): DraftRun | undefined {
+  if (stored === null) return undefined;
+  let value: unknown;
+  try { value = JSON.parse(stored); } catch { return undefined; }
+  if (!Array.isArray(value) || value.length === 0) return undefined;
+  const run: DraftRunPassage[] = [];
+  for (const entry of value) {
+    if (typeof entry !== 'object' || entry === null) return undefined;
+    const { revision, start, digest } = entry as Record<string, unknown>;
+    if (typeof revision !== 'number' || !Number.isInteger(revision) || revision < 1) return undefined;
+    if (typeof start !== 'number' || !Number.isInteger(start) || start < 0) return undefined;
+    if (typeof digest !== 'string' || !/^[0-9a-f]{64}$/u.test(digest)) return undefined;
+    const previous = run[run.length - 1];
+    if (previous && (revision !== previous.revision + 1 || start < previous.start + 2)) return undefined;
+    run.push({ revision, start, digest });
+  }
+  return run;
+}
 
 /** The passage of a draft the store vouches for, cut at the boundary it recorded. */
 export interface HandedOffPassage {
@@ -73,37 +103,47 @@ export class DraftHandoffs {
   }
 
   /**
-   * The unbroken run of passages that ends at this revision, when the store vouches for it: where it starts, and the revision its
-   * first passage was added to. The run the store recorded counts only when the text from its start is exactly the digested run, it
-   * starts at a block boundary and it does not begin after the latest passage; otherwise (and for a draft an older backend wrote,
-   * which recorded only the latest passage) the run is the latest passage alone, added to the revision before this one.
+   * The unbroken run of passages that ends at this revision, when the store vouches for it, one entry per accepted passage. The run
+   * the store recorded counts only when its last entry is this revision's own provenance, its revisions follow one another, and the
+   * text from its first start is exactly its passages in order: each starts after a blank line and hashes to its digest. Otherwise
+   * (and for a draft an older backend wrote, which recorded only the latest passage) the run is the latest passage alone.
    */
-  verifiedRun(draft: ConversationDraft): { readonly base: number; readonly start: number } | undefined {
+  verifiedRun(draft: ConversationDraft): DraftRun | undefined {
     const latest = this.passageOf(draft);
-    if (!latest) return undefined;
-    const run = draft.handoff?.run;
-    if (run && Number.isInteger(run.base) && run.base >= 0 && run.base < draft.revision && Number.isInteger(run.start)
-      && run.start >= 0 && run.start <= latest.start && (run.start === 0 || draft.text.slice(run.start - 2, run.start) === '\n\n')
-      && draftHandoffDigest(draft.text.slice(run.start)) === run.digest) {
-      return { base: run.base, start: run.start };
+    const held = draft.handoff;
+    if (!latest || !held) return undefined;
+    if (held.run && this.runHolds(draft, held, held.run)) return held.run;
+    return [{ revision: draft.revision, start: latest.start, digest: held.digest }];
+  }
+
+  private runHolds(draft: ConversationDraft, held: DraftProvenance, run: DraftRun): boolean {
+    const last = run[run.length - 1];
+    if (!last || last.revision !== draft.revision || last.start !== held.start || last.digest !== held.digest) return false;
+    let end = draft.text.length;
+    for (let index = run.length - 1; index >= 0; index -= 1) {
+      const { revision, start, digest } = run[index]!;
+      if (index > 0 && run[index - 1]!.revision + 1 !== revision) return false;
+      if (!Number.isInteger(start) || start < 0 || start > end) return false;
+      if (start > 0 && draft.text.slice(start - 2, start) !== '\n\n') return false;
+      if (draftHandoffDigest(draft.text.slice(start, end)) !== digest) return false;
+      end = start - 2;
     }
-    return { base: latest.handoff.baseRevision, start: latest.start };
+    return true;
   }
 
   /**
    * What stays in the draft when a Send of `sentRevision` commits after passages were added to it: the passages that came after
-   * the sent words, or `undefined` when the draft is not exactly the run the store vouches for (then nothing is cut). A send of the
-   * revision the run's first passage was added to leaves the whole run; a send of the revision before the latest passage (a
-   * composite sent first) leaves the latest passage alone. A send between those two cannot be cut, because the row keeps only the
-   * two boundaries. It runs inside the transaction that stores the message, on the row it just locked, so it reads and never
-   * changes anything.
+   * the sent words, or `undefined` when the draft is not exactly the run the store vouches for (then nothing is cut). The run
+   * names the revision each passage made, so a sent revision from the one before the first passage to the one before the latest
+   * leaves everything from the start of the passage that made the next revision; the draft itself, any older revision and any
+   * revision outside the run cut nothing. It runs inside the transaction that stores the message, on the row it just locked, so it
+   * reads and never changes anything, and it never searches or compares text.
    */
   remainderAfterSend(draft: ConversationDraft, sentRevision: number): string | undefined {
-    const latest = this.passageOf(draft);
     const run = this.verifiedRun(draft);
-    if (!latest || !run) return undefined;
-    if (sentRevision === latest.handoff.baseRevision) return latest.start > 0 ? latest.passage : undefined;
-    return sentRevision === run.base && run.start > 0 ? draft.text.slice(run.start) : undefined;
+    if (!run) return undefined;
+    const next = run[sentRevision + 1 - run[0]!.revision];
+    return next && next.start > 0 ? draft.text.slice(next.start) : undefined;
   }
 
   /** The draft as a client reads it: with the handoff that made exactly this revision, when the store vouches for one. */
