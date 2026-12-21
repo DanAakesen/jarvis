@@ -1592,6 +1592,79 @@ describe('one Send, Steer or typed Voice press, named by its client ID, on SQL S
     expect((await counts(session.id)).jarvis).toBe(30);
   });
 
+  it('writes nothing while the owner receipt lock is unavailable, keeps an earlier press, writes once on an explicit retry and never holds another owner', async () => {
+    const [session, chatSession] = await Promise.all([windows.createSession(voice), windows.createSession(chat)]);
+    const idle = agentFor(false);
+    const app = replica(windowsPool, idle.agent);
+    const label = randomUUID();
+    const { press: earlier, messageId: root } = await storeRoot(session.id, `Root ${label}`);
+    const typed = `Chat Send ${label}`;
+    const draft = await saveDraft(typed);
+    const [sendId, retry] = [randomUUID(), press(session.id, `Correction ${label}`, { joins: root })];
+    const send = () => post(app, chatSession.id, { text: typed, draftRevision: draft.revision, submissionId: sendId });
+    const answer = (text: string, over: { owner?: string; requestMessageId?: string } = {}) => saveTypedAnswer(windows, { owner, sessionId: session.id, requestMessageId: root, text, model: 'm', ...over });
+    const draftRow = async () => (await control.request().input('owner', sql.UniqueIdentifier, owner).query<{ text: string; revision: number; sentRevision: number | null; sentMessageId: string | null }>(
+      `SELECT draft_text AS text, revision, sent_revision AS sentRevision, CONVERT(varchar(20), sent_message_id) AS sentMessageId
+      FROM dbo.conversation_drafts WHERE owner_object_id = @owner`)).recordset[0];
+    const snapshot = async () => ({ voice: await counts(session.id), chat: await counts(chatSession.id), draft: await draftRow(),
+      earlier: await receipts(earlier.id), answers: await typedAnswers(session.id, root), retry: await receipts(retry.id), sent: await receipts(sendId) });
+
+    // The owner's lock, taken the way the store takes it and kept by another connection, so the store waits its own 5 seconds and gives up.
+    const holder = new sql.Transaction(control);
+    await holder.begin();
+    let held = true;
+    const release = async () => { if (held) { held = false; await holder.rollback(); } };
+    try {
+      const granted = await holder.request().input('owner', sql.UniqueIdentifier, owner).query<{ granted: number }>(`DECLARE @lockResult int;
+        DECLARE @resource nvarchar(255) = CONCAT(N'jarvis.conversation-receipts:', LOWER(CONVERT(nvarchar(36), @owner)));
+        EXEC @lockResult = sys.sp_getapplock @Resource=@resource, @LockMode='Exclusive', @LockOwner='Transaction', @LockTimeout=0;
+        SELECT @lockResult AS granted;`);
+      expect(granted.recordset[0]!.granted).toBeGreaterThanOrEqual(0);
+
+      // Another owner has its own lock: its press, Chat Send and answer are stored while this owner's lock is held.
+      const stranger = randomUUID();
+      const strangerText = `Stranger Send ${label}`;
+      const [strangerPress, strangerSend] = await Promise.all([
+        saveVoicePress(phone, press(session.id, `Stranger ${label}`, { owner: stranger })),
+        phone.addMessage({ sessionId: chatSession.id, role: 'dan', text: strangerText, model: null,
+          submission: { owner: stranger, id: randomUUID(), kind: 'turn', payloadHash: submissionPayloadHash(strangerText) } }),
+      ]);
+      expect([strangerPress.status, strangerSend?.role]).toEqual(['stored', 'dan']);
+      expect(await answer('Stranger answer.', { owner: stranger, requestMessageId: idOf(strangerPress) })).toMatchObject({ status: 'stored' });
+
+      const before = await snapshot();
+      expect(before).toMatchObject({ earlier: [expect.objectContaining({ kind: 'voice', messageId: root })], answers: [], retry: [], sent: [], draft: { text: typed, revision: draft.revision } });
+      const [refusedPress, refusedAnswer, refusedSend] = await Promise.allSettled([saveVoicePress(windows, retry), answer('Too early.'), send()]);
+      for (const refused of [refusedPress, refusedAnswer]) {
+        expect(refused).toMatchObject({ status: 'rejected', reason: { number: 51002, message: 'Conversation receipts unavailable' } });
+      }
+      // The Chat route answers with a plain failure: no receipt, no message and no claim that the Send was received or saved.
+      expect(refusedSend).toMatchObject({ status: 'fulfilled', value: { statusCode: 500 } });
+      expect((refusedSend as PromiseFulfilledResult<Awaited<ReturnType<typeof send>>>).value.json()).toEqual({ error: 'Internal server error' });
+      // No new message or receipt, the draft is still unsent, and the press accepted earlier is still stored and still unanswered.
+      expect(await snapshot()).toEqual(before);
+      expect([await danMessages(retry.text), await danMessages(typed), idle.calls]).toEqual([[], [], []]);
+    } finally { await release(); }
+
+    // Only the owner's own explicit retry with the same IDs writes, and it writes once.
+    const saved = await saveVoicePress(windows, retry);
+    expect(saved).toMatchObject({ status: 'stored', message: { text: retry.text } });
+    const savedId = idOf(saved);
+    expect(await saveVoicePress(phone, retry)).toEqual({ status: 'saved', saved: { messageId: savedId, sessionId: session.id, turnId: root } });
+    expect((await send()).statusCode).toBe(200);
+    const received = await send();
+    const [sent] = await danMessages(typed) as [DanRow];
+    expect([received.statusCode, received.json()]).toEqual([409, expect.objectContaining({ code: 'submission_received', kind: 'turn', messageId: sent.id })]);
+    expect(await answer('Bread added.')).toMatchObject({ status: 'stored' });
+    expect(await answer('Again.')).toMatchObject({ status: 'existing' });
+    expect(await snapshot()).toMatchObject({
+      earlier: [expect.objectContaining({ kind: 'voice', messageId: root })],
+      retry: [{ kind: 'voice', messageId: savedId, turnId: root }], sent: [expect.objectContaining({ kind: 'turn', messageId: sent.id })],
+      draft: { text: '', sentRevision: draft.revision, sentMessageId: sent.id },
+    });
+    expect([(await danMessages(retry.text)).length, (await danMessages(typed)).length, (await typedAnswers(session.id, root)).length, idle.roots()]).toEqual([1, 1, 1, [typed]]);
+  });
+
   it('adds the receipt table right after the sent-revision guard, keeps its keys and rolls back to nothing', async () => {
     const [guard, receipt] = ['0152_conversation_draft_sent.sql', '0153_conversation_submissions.sql'];
     const names = (await readMigrations()).map(migration => migration.name);
