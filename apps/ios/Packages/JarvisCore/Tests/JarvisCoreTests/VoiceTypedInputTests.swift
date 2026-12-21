@@ -1129,8 +1129,10 @@ final class VoiceTypedInputTests: XCTestCase {
         ["submissionId": id, "submissionKind": kind, "sourceTurnId": source]
     }
 
-    private func history(_ rows: [[String: Any]]) throws -> ChatHistoryPage {
-        try JSONDecoder().decode(ChatHistoryPage.self, from: JSONSerialization.data(withJSONObject: ["messages": rows]))
+    private func history(_ rows: [[String: Any]], next: String? = nil) throws -> ChatHistoryPage {
+        var body: [String: Any] = ["messages": rows]
+        if let next { body["nextCursor"] = next }
+        return try JSONDecoder().decode(ChatHistoryPage.self, from: JSONSerialization.data(withJSONObject: body))
     }
 
     private func scope(_ session: String = "12", epoch: Int = 1) -> VoiceHeldPress.Scope? {
@@ -1422,6 +1424,218 @@ final class VoiceTypedInputTests: XCTestCase {
         _ = draft.consume()
         draft.replace(with: "Hello")
         XCTAssertFalse(sent.holds(clientMessageID: "a", composer: draft), "A draft started after the press is not its own")
+    }
+
+    // MARK: The identity a lost press keeps on the way to Chat, and what History can add
+
+    private let neverHandedOff: [String: Any] = ["submissionDispatch": "undispatched"]
+
+    func testTheNeverHandedToTheModelRecordBelongsOnlyToTheExactStoredVoicePress() throws {
+        var input = typing()
+        let sent = try XCTUnwrap(input.submit(draft: "Hello", scope: scope()))
+        let id = sent.clientMessageID
+        let own = voiceEcho(id, source: "88").merging(neverHandedOff) { $1 }
+
+        XCTAssertEqual(sent.heldPress.receipt(in: try history([stored("88", own)]), epoch: 1)?.dispatch, .undispatched)
+        XCTAssertEqual(
+            sent.heldPress.receipt(in: try history([stored("88", own)]), epoch: 1)?.sourceTurnID, "88",
+            "The mark rides with the storage proof and does not change it"
+        )
+
+        // Missing or a value this build does not know stays unknown, and storage is still proven.
+        for echo in [voiceEcho(id, source: "88"), voiceEcho(id, source: "88").merging(["submissionDispatch": "later"]) { $1 }] {
+            let receipt = try XCTUnwrap(sent.heldPress.receipt(in: try history([stored("88", echo)]), epoch: 1))
+            XCTAssertNil(receipt.dispatch, "\(echo)")
+        }
+
+        // Another press's mark, a Chat row, another conversation or another session says nothing about this press.
+        let other = UUID().uuidString.lowercased()
+        let plain = stored("88", voiceEcho(id, source: "88"))
+        let chat: [String: Any] = ["channel": "chat"]
+        let foreign: [[String: Any]] = [
+            stored("89", voiceEcho(other, source: "89").merging(neverHandedOff) { $1 }),
+            stored("90", chat.merging(own) { $1 }),
+            stored("91", session: "99", own),
+        ]
+        XCTAssertNil(sent.heldPress.receipt(in: try history(foreign), epoch: 1))
+        XCTAssertNil(sent.heldPress.receipt(in: try history(foreign + [plain]), epoch: 1)?.dispatch)
+        XCTAssertNil(sent.heldPress.receipt(in: try history([stored("88", own)]), epoch: 2))
+
+        // Two rows that claim the press and disagree prove storage but never the mark.
+        let disagreeing = try history([stored("88", own), plain])
+        XCTAssertNotNil(sent.heldPress.receipt(in: disagreeing, epoch: 1))
+        XCTAssertNil(sent.heldPress.receipt(in: disagreeing, epoch: 1)?.dispatch)
+    }
+
+    func testAPressTheServerSavedButNeverHandedToTheModelStaysWithItsOwnerAndAPlainReceiptStillSettlesIt() throws {
+        var input = typing()
+        let lost = try XCTUnwrap(input.submit(draft: "Hello", scope: scope()))
+        input.outcomeUnknown(lost.clientMessageID)
+        let other = try XCTUnwrap(input.submit(draft: "Other", scope: scope()))
+        input.outcomeUnknown(other.clientMessageID)
+        let marked = try history([
+            stored("88", voiceEcho(lost.clientMessageID, source: "88").merging(neverHandedOff) { $1 }),
+        ])
+
+        XCTAssertTrue(input.settle(history: marked, epoch: 1).isEmpty)
+        XCTAssertNil(input.settle(try XCTUnwrap(lost.heldPress.receipt(in: marked, epoch: 1)), epoch: 1))
+        XCTAssertEqual(input.uncertainPresses.map(\.clientMessageID), [lost.clientMessageID, other.clientMessageID])
+        XCTAssertEqual(input.uncertaintyNotice, .unconfirmed)
+
+        let plain = try history([stored("88", voiceEcho(lost.clientMessageID, source: "88"))])
+        XCTAssertEqual(input.settle(history: plain, epoch: 1).map(\.text), ["Hello"])
+        XCTAssertEqual(input.uncertainPresses.map(\.clientMessageID), [other.clientMessageID])
+    }
+
+    func testTheHistoryCheckCoversEveryUncertainPressOfTheSessionAndNothingStillWaitingOrUnscoped() throws {
+        var input = typing()
+        var lost: [VoiceTypedInput.Submission] = []
+        for session in ["1", "2", "3", "4", "5"] {
+            let press = try XCTUnwrap(input.submit(draft: "Hello \(session)", scope: scope(session)))
+            input.outcomeUnknown(press.clientMessageID)
+            lost.append(press)
+        }
+        let nobody = try XCTUnwrap(input.submit(draft: "Nobody", scope: nil))
+        input.outcomeUnknown(nobody.clientMessageID)
+        let elsewhere = try XCTUnwrap(input.submit(draft: "Elsewhere", scope: scope("6", epoch: 2)))
+        input.outcomeUnknown(elsewhere.clientMessageID)
+        let waiting = try XCTUnwrap(input.submit(draft: "Waiting", scope: scope("7")))
+        XCTAssertEqual(waiting.text, "Waiting")
+
+        XCTAssertEqual(input.uncertainSessionIDs(epoch: 1), ["1", "2", "3", "4", "5"], "No cap on conversations")
+        XCTAssertEqual(input.historyPresses(epoch: 1), lost.map(\.heldPress))
+        XCTAssertEqual(input.historyPresses(epoch: 2).map(\.clientMessageID), [elsewhere.clientMessageID])
+    }
+
+    func testTheHandoffKeepsEachPressIdentityAndOnlyTheSameIDIsTheSamePress() throws {
+        var input = typing()
+        var composer = ComposerDraft(text: "Stop")
+        let a = try XCTUnwrap(input.submit(draft: "Stop", scope: scope("12"), origin: .edited))
+        let claimA = VoicePressClaim(clientMessageID: a.clientMessageID, composer: composer)
+        input.outcomeUnknown(a.clientMessageID)
+        composer.replace(with: "Stop!")
+        composer.replace(with: "Stop")
+        let b = try XCTUnwrap(
+            input.submit(draft: "Stop", scope: scope("12"), origin: .init(composer: composer, claim: claimA))
+        )
+        input.connectionLost()
+
+        let first = try XCTUnwrap(
+            VoiceTypedHandoff(draft: "", presses: input.uncertainPresses.map { .init($0) }, notice: input.uncertaintyNotice)
+        )
+        XCTAssertEqual(first.presses.map { $0.held?.clientMessageID }, [a.clientMessageID, b.clientMessageID])
+        XCTAssertEqual(first.presses.map { $0.held?.scope }, [scope("12"), scope("12")], "Epoch and conversation travel along")
+        XCTAssertEqual(first.pressTexts, ["Stop", "Stop"])
+
+        // The same call handing over twice never doubles a press; a later press with the same words is its own.
+        var inbox = VoiceTypedHandoffInbox(epoch: 1)
+        XCTAssertTrue(inbox.deposit(first, epoch: 1))
+        var otherCall = typing()
+        let c = try XCTUnwrap(otherCall.submit(draft: "Stop", scope: scope("12")))
+        XCTAssertTrue(inbox.deposit(first, epoch: 1))
+        let later = try XCTUnwrap(
+            VoiceTypedHandoff(draft: "", presses: [.init(c), .init(text: "Stop")], notice: .unconfirmed)
+        )
+        XCTAssertTrue(inbox.deposit(later, epoch: 1))
+        let delivered = try XCTUnwrap(inbox.take(epoch: 1))
+        XCTAssertEqual(
+            delivered.presses.map { $0.held?.clientMessageID },
+            [a.clientMessageID, b.clientMessageID, c.clientMessageID, nil]
+        )
+        XCTAssertEqual(delivered.pressTexts, ["Stop", "Stop", "Stop", "Stop"])
+
+        // Trimming keeps the identity, and a press with no words is dropped with it.
+        let trimmed = try XCTUnwrap(
+            VoiceTypedHandoff(draft: "", presses: [.init(text: "  Stop ", held: a.heldPress), .init(text: " ", held: b.heldPress)], notice: nil)
+        )
+        XCTAssertEqual(trimmed.presses, [.init(text: "Stop", held: a.heldPress)])
+    }
+
+    func testAHistorySearchReadsPastTheFirstPageThroughTheServersCursorAndStopsOnEveryBound() async throws {
+        var input = typing()
+        let a = try XCTUnwrap(input.submit(draft: "A", scope: scope()))
+        input.outcomeUnknown(a.clientMessageID)
+        let b = try XCTUnwrap(input.submit(draft: "B", scope: scope()))
+        input.outcomeUnknown(b.clientMessageID)
+        let aRow = stored("88", voiceEcho(a.clientMessageID, source: "88").merging(neverHandedOff) { $1 })
+        let bRow = stored("90", voiceEcho(b.clientMessageID, source: "90"))
+        let noise = stored("70", role: "jarvis")
+
+        func reader(_ pages: [String: ChatHistoryPage], _ log: PageLog) -> @Sendable (String?) async -> ChatHistoryPage? {
+            { before in
+                await log.record(before)
+                return pages[before ?? ""]
+            }
+        }
+        let presses = input.historyPresses(epoch: 1)
+
+        // Found on the third page: every cursor is the server's own, and the sweep ends once both are found.
+        var log = PageLog()
+        var found = await VoicePressHistorySearch.receipts(
+            for: presses, epoch: 1,
+            readPage: reader(["": try history([noise], next: "c1"), "c1": try history([aRow], next: "c2"), "c2": try history([bRow])], log)
+        )
+        XCTAssertEqual(found[a.clientMessageID]?.dispatch, .undispatched)
+        XCTAssertEqual(found[b.clientMessageID]?.messageID, "90")
+        XCTAssertNil(found[b.clientMessageID]?.dispatch, "The mark is the exact press's own")
+        var reads = await log.cursors
+        XCTAssertEqual(reads, [nil, "c1", "c2"])
+
+        // Nothing is read once nothing is left to find.
+        log = PageLog()
+        found = await VoicePressHistorySearch.receipts(
+            for: [presses[0]], epoch: 1,
+            readPage: reader(["": try history([aRow], next: "c1"), "c1": try history([bRow])], log)
+        )
+        XCTAssertEqual(Array(found.keys), [a.clientMessageID])
+        reads = await log.cursors
+        XCTAssertEqual(reads, [nil])
+
+        // A deep history is bounded, an unreadable page or a repeated cursor ends the sweep, and what was not reached stays unknown.
+        var deep: [String: ChatHistoryPage] = ["": try history([noise], next: "c1")]
+        for index in 1...6 { deep["c\(index)"] = try history([noise], next: "c\(index + 1)") }
+        log = PageLog()
+        found = await VoicePressHistorySearch.receipts(for: presses, epoch: 1, readPage: reader(deep, log))
+        XCTAssertTrue(found.isEmpty)
+        reads = await log.cursors
+        XCTAssertEqual(reads.count, VoicePressHistorySearch.maxPages)
+
+        log = PageLog()
+        found = await VoicePressHistorySearch.receipts(
+            for: presses, epoch: 1, readPage: reader(["": try history([aRow], next: "c1")], log)
+        )
+        XCTAssertEqual(Array(found.keys), [a.clientMessageID], "An unreadable page keeps what was already proven")
+        reads = await log.cursors
+        XCTAssertEqual(reads, [nil, "c1"])
+
+        log = PageLog()
+        found = await VoicePressHistorySearch.receipts(
+            for: presses, epoch: 1,
+            readPage: reader(["": try history([noise], next: "loop"), "loop": try history([noise], next: "loop")], log)
+        )
+        XCTAssertTrue(found.isEmpty)
+        reads = await log.cursors
+        XCTAssertEqual(reads, [nil, "loop"])
+
+        // Another signed-in session or an older server (no ids on the rows) finds nothing.
+        let older = stored("88", text: "A")
+        log = PageLog()
+        found = await VoicePressHistorySearch.receipts(
+            for: presses, epoch: 2, readPage: reader(["": try history([aRow, bRow])], log)
+        )
+        XCTAssertTrue(found.isEmpty)
+        found = await VoicePressHistorySearch.receipts(
+            for: presses, epoch: 1, readPage: reader(["": try history([older])], log)
+        )
+        XCTAssertTrue(found.isEmpty)
+    }
+}
+
+private actor PageLog {
+    private(set) var cursors: [String?] = []
+
+    func record(_ cursor: String?) {
+        cursors.append(cursor)
     }
 }
 

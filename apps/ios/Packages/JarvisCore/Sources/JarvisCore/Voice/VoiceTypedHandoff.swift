@@ -7,31 +7,57 @@ import Foundation
 /// Chat keeps each one as a request of its own and never adds it to the draft that syncs to the owner's other devices
 /// as ordinary unsent text. `text` is only what the owner typed that no unknown press owns.
 public struct VoiceTypedHandoff: Equatable, Sendable {
+    /// One typed press whose outcome is unknown: its words and, when the call knew them, who it went out as (the
+    /// `clientMessageId`, the signed-in session and the conversation it was made in). Chat keeps both together so the
+    /// owner's History can name exactly this press later. Words alone never identify one: two sends of the same words
+    /// are two presses, and a press without an identity is kept but can never be matched.
+    public struct Press: Equatable, Sendable {
+        public let text: String
+        public let held: VoiceHeldPress?
+
+        public init(text: String, held: VoiceHeldPress? = nil) {
+            self.text = text
+            self.held = held
+        }
+
+        public init(_ submission: VoiceTypedInput.Submission) {
+            self.init(text: submission.text, held: submission.heldPress)
+        }
+    }
+
     public let text: String
-    /// The words of each press whose outcome is unknown, oldest first, one message each. Words never join or dedupe
-    /// them, because two deliberate sends of the same words are two messages.
-    public let pressTexts: [String]
+    /// Each press whose outcome is unknown, oldest first, one message each. Words never join or dedupe them, because
+    /// two deliberate sends of the same words are two messages; only the same `clientMessageId` is the same press.
+    public let presses: [Press]
+    /// The words of those presses, in the same order.
+    public var pressTexts: [String] { presses.map(\.text) }
     public let notice: VoiceTypedInput.Notice?
 
     /// Nil when there is nothing to hand over: no words and no uncertainty.
     public init?(draft: String, pressTexts: [String] = [], notice: VoiceTypedInput.Notice?) {
+        self.init(draft: draft, presses: pressTexts.map { Press(text: $0) }, notice: notice)
+    }
+
+    /// Nil when there is nothing to hand over: no words and no uncertainty.
+    public init?(draft: String, presses: [Press], notice: VoiceTypedInput.Notice?) {
         let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-        let presses = pressTexts
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
+        let carriedPresses = presses.compactMap { press -> Press? in
+            let words = press.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            return words.isEmpty ? nil : Press(text: words, held: press.held)
+        }
         let carried: VoiceTypedInput.Notice? = switch notice {
         case .unconfirmed, .mayBeSent: notice
         default: nil
         }
-        guard !text.isEmpty || !presses.isEmpty || carried != nil else { return nil }
+        guard !text.isEmpty || !carriedPresses.isEmpty || carried != nil else { return nil }
         self.text = text
-        self.pressTexts = presses
+        self.presses = carriedPresses
         self.notice = carried
     }
 
-    private init(text: String, pressTexts: [String], notice: VoiceTypedInput.Notice?) {
+    private init(text: String, presses: [Press], notice: VoiceTypedInput.Notice?) {
         self.text = text
-        self.pressTexts = pressTexts
+        self.presses = presses
         self.notice = notice
     }
 
@@ -63,8 +89,13 @@ public struct VoiceTypedHandoff: Equatable, Sendable {
         } else {
             self.notice ?? later.notice
         }
+        let known = Set(presses.compactMap { $0.held?.clientMessageID.lowercased() })
+        let added = later.presses.filter { press in
+            guard let id = press.held?.clientMessageID.lowercased() else { return true }
+            return !known.contains(id)
+        }
         return VoiceTypedHandoff(
-            text: Self.merge(later.text, into: text), pressTexts: pressTexts + later.pressTexts, notice: notice
+            text: Self.merge(later.text, into: text), presses: presses + added, notice: notice
         )
     }
 }

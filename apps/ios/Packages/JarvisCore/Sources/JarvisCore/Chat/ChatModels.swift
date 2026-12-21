@@ -253,6 +253,14 @@ public enum ChatStoredSubmissionKind: Equatable, Sendable, Codable {
     }
 }
 
+/// What the server records about a typed Voice press whose words were stored but never handed to the model. Only the
+/// server's own positive record counts, and only for the one press that carries it: an absent field means the server does
+/// not say (an older service, or a press it has no record for), never that the words reached the model, and any value
+/// this build does not know decodes as absent.
+public enum ChatStoredSubmissionDispatch: String, Equatable, Sendable, Codable {
+    case undispatched
+}
+
 public struct ChatHistoryMessage: Codable, Equatable, Sendable {
     public let id: String
     public let sessionId: String
@@ -274,10 +282,11 @@ public struct ChatHistoryMessage: Codable, Equatable, Sendable {
     public let submissionId: ChatSubmissionID?
     public let submissionKind: ChatStoredSubmissionKind?
     public let sourceTurnId: String?
+    public let submissionDispatch: ChatStoredSubmissionDispatch?
 
     private enum CodingKeys: String, CodingKey {
         case id, sessionId, channel, language, role, text, model, replyToTurnId, interrupted, voiceMinutes, at, toolCalls, attachments, blocks, nativeResults
-        case submissionId, submissionKind, sourceTurnId
+        case submissionId, submissionKind, sourceTurnId, submissionDispatch
     }
 
     public init(from decoder: Decoder) throws {
@@ -303,6 +312,8 @@ public struct ChatHistoryMessage: Codable, Equatable, Sendable {
         submissionKind = (try? container.decodeIfPresent(String.self, forKey: .submissionKind))
             .map(ChatStoredSubmissionKind.init(wire:))
         sourceTurnId = try? container.decodeIfPresent(String.self, forKey: .sourceTurnId)
+        submissionDispatch = (try? container.decodeIfPresent(String.self, forKey: .submissionDispatch))
+            .flatMap(ChatStoredSubmissionDispatch.init(rawValue:))
     }
 }
 

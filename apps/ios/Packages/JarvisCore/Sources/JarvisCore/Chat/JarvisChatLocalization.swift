@@ -183,6 +183,8 @@ public enum JarvisChatLocalizationKey: String, CaseIterable, Sendable {
     case keptRequestWaits = "chat.keptRequestWaits"
     case keptRequestNeedsWords = "chat.keptRequestNeedsWords"
     case keptRequestAddToMessage = "chat.keptRequestAddToMessage"
+    case keptVoiceNeverHandedOff = "chat.keptVoiceNeverHandedOff"
+    case keptVoiceAlreadyStored = "chat.keptVoiceAlreadyStored"
     case keptBehindOne = "chat.keptBehindOne"
     case keptBehindMany = "chat.keptBehindMany"
     case handoffPlusApart = "chat.handoffPlusApart"

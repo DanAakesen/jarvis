@@ -315,6 +315,15 @@ public struct VoiceTypedInput: Equatable, Sendable {
         return ids
     }
 
+    /// The identity of each press whose History can still settle it (the same presses `uncertainSessionIDs` covers),
+    /// oldest first. A press without a confirmed conversation, or made under another signed-in session, is not listed.
+    public func historyPresses(epoch: Int) -> [VoiceHeldPress] {
+        (droppedPresses + unconfirmed.map(\.submission)).compactMap { press in
+            guard let scope = press.scope, scope.epoch == epoch else { return nil }
+            return press.heldPress
+        }
+    }
+
     /// Settles every uncertain press that `page` (the owner's History of one conversation, read for `epoch`'s session)
     /// proves was stored, each exactly once, through `settle(_:epoch:)`. A page that proves nothing, such as another
     /// conversation, another account, an older server without ids or the same words from another device, changes
@@ -337,10 +346,15 @@ public struct VoiceTypedInput: Equatable, Sendable {
     /// Storage is all this says: it never marks a message accepted, silences a reply, promises an answer, resends
     /// anything or touches a draft (the caller clears it, only while it is still the press's own: `VoicePressClaim`).
     /// A press still waiting for its own connection's receipt is left to that receipt. Nil when nothing was settled.
+    ///
+    /// A receipt the server marks as never handed to the model (`dispatch`) settles nothing: the words are stored, but the
+    /// press is not accounted for. It stays with its owner and goes to Chat with the call, where Chat shows that record
+    /// for that press alone and the owner chooses what to do. Nothing is resent here.
     @discardableResult
     public mutating func settle(_ receipt: VoicePressReceipt, epoch: Int) -> StoredPress? {
-        guard let press = (droppedPresses + unconfirmed.map(\.submission))
-            .first(where: { $0.heldPress.isProven(by: receipt, epoch: epoch) }) else { return nil }
+        guard receipt.dispatch == nil,
+              let press = (droppedPresses + unconfirmed.map(\.submission))
+                  .first(where: { $0.heldPress.isProven(by: receipt, epoch: epoch) }) else { return nil }
         droppedPresses.removeAll { $0.clientMessageID == press.clientMessageID }
         unconfirmed.removeAll { $0.submission.clientMessageID == press.clientMessageID }
         acknowledgedPressIDs.remove(press.clientMessageID)

@@ -141,9 +141,6 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
     var typedHandoffRevision: Int { typedHandoffInbox.revision }
     /// How long a sent message waits for the relay's receipt before the outcome is called unknown.
     private static let typedReceiptWait: Duration = .seconds(12)
-    /// How much of the owner's History one check reads: the newest page of at most this many conversations.
-    private static let typedHistoryPage = 50
-    private static let typedHistoryReads = 3
 
     init(screenshotConnectionLost: Bool = false) {
         self.screenshotConnectionLost = screenshotConnectionLost
@@ -1062,21 +1059,29 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
     /// After a reconnect the relay has forgotten the dropped presses, so the owner's History answers instead: it names
     /// a typed press by the id it was sent under (kind `voice`), in the conversation it was made in. This only reads.
     /// Nothing is sent again; a press History does not hold, or a server that cannot say, stays unconfirmed with its
-    /// draft, and an account or call that changed meanwhile is ignored.
+    /// draft, and an account or call that changed meanwhile is ignored. Every conversation with an uncertain press is
+    /// read, a bounded number of pages deep through the server's cursor (`VoicePressHistorySearch`), so a press behind
+    /// the newest page is still found. A press the server marks as never handed to the model is not settled here: it
+    /// stays uncertain and goes to Chat with the call.
     private func confirmTypedPressesFromHistory() {
         guard let httpClient, let epoch = sessionHandoffEpoch, epoch == typedHandoffInbox.currentEpoch else { return }
-        let sessionIDs = Array(typedInput.uncertainSessionIDs(epoch: epoch).prefix(Self.typedHistoryReads))
-        guard !sessionIDs.isEmpty else { return }
+        let sessionIDs = typedInput.uncertainSessionIDs(epoch: epoch)
+        let presses = typedInput.historyPresses(epoch: epoch)
+        guard !sessionIDs.isEmpty, !presses.isEmpty else { return }
         typedHistoryTask?.cancel()
         let generation = sessionGeneration
         typedHistoryTask = Task { [weak self] in
             let chat = JarvisChatClient(client: httpClient)
             for sessionID in sessionIDs {
-                let page = try? await chat.history(limit: Self.typedHistoryPage, sessionId: sessionID)
+                let group = presses.filter { $0.scope?.sessionID == sessionID }
+                let receipts = await VoicePressHistorySearch.receipts(for: group, epoch: epoch) { before in
+                    try? await chat.history(limit: VoicePressHistorySearch.pageSize, before: before, sessionId: sessionID)
+                }
                 guard !Task.isCancelled, let self, self.sessionGeneration == generation,
                       self.sessionHandoffEpoch == epoch, epoch == self.typedHandoffInbox.currentEpoch else { return }
-                guard let page else { continue }
-                for stored in self.typedInput.settle(history: page, epoch: epoch) {
+                for press in group {
+                    guard let receipt = receipts[press.clientMessageID],
+                          let stored = self.typedInput.settle(receipt, epoch: epoch) else { continue }
                     self.typedPressStored(stored)
                 }
             }
@@ -1113,7 +1118,7 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
         typedPressClaim = nil
         if let epoch = sessionHandoffEpoch,
            let handoff = VoiceTypedHandoff(
-               draft: draftIsAPress ? "" : typedDraft.text, pressTexts: uncertain.map(\.text),
+               draft: draftIsAPress ? "" : typedDraft.text, presses: uncertain.map { VoiceTypedHandoff.Press($0) },
                notice: typedInput.uncertaintyNotice
            ) {
             typedHandoffInbox.deposit(handoff, epoch: epoch)

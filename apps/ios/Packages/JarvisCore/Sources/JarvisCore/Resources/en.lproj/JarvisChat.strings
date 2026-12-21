@@ -92,6 +92,8 @@
 "chat.keptRequestWaits" = "Another message waits apart from your draft. You can retry it when the reply ends.";
 "chat.keptRequestNeedsWords" = "A photo or file waits apart from your draft. Chat needs a message to send it. Add it to a new message once your draft is sent or cleared.";
 "chat.keptRequestAddToMessage" = "Add to message";
+"chat.keptVoiceNeverHandedOff" = "This message from your call is saved in the conversation, but Jarvis never received it, so it was not answered. Retry sends it again as a new message.";
+"chat.keptVoiceAlreadyStored" = "This message from your call is already saved in the conversation, so nothing was sent again. Check the conversation for the reply.";
 "chat.keptBehindOne" = "One more kept message waits behind this one, in order. It comes up when this one is retried or dismissed.";
 "chat.keptBehindMany" = "%ld more kept messages wait behind this one, in order. Each comes up when the one before it is retried or dismissed.";
 "chat.handoffPlusApart" = "Your draft in Chat has its own text or files, so what you pick from Home waits apart from it. Your draft is unchanged and nothing was sent. Use + here to add to that draft instead.";

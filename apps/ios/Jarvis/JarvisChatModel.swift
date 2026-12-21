@@ -145,10 +145,18 @@ struct PendingDispatchedSubmission {
     let visualFrame: PendingVisualFrame?
     let draftRevision: UUID?
     let priorServerMessageIDs: Set<String>
-    let failureMessage: String?
+    var failureMessage: String?
     /// The press this request belongs to, once any post has carried its id. A retry of this same held request sends
     /// that id again, so the server can say it already stored it instead of storing it twice.
     var press: ChatHeldPress?
+    /// The typed Voice press this request came from, when a call handed it over: the id it went out under, the
+    /// signed-in session and the Voice conversation it was made in. It only names the press in the owner's History
+    /// (`VoiceHeldPress`) and is never Chat's id, never a target for Retry (`sessionID` is Chat's conversation) and
+    /// never sent: an explicit Retry posts these words as a new Chat message.
+    var voicePress: VoiceHeldPress?
+    /// True once the server's own History says this exact Voice press was stored and never handed to the model, so the
+    /// notice can say so. Unknown stays false; nothing here ever concludes that a press was or was not answered.
+    var voiceNeverHandedToModel: Bool
 
     init(
         sessionID: String?,
@@ -159,7 +167,9 @@ struct PendingDispatchedSubmission {
         draftRevision: UUID?,
         priorServerMessageIDs: Set<String>,
         failureMessage: String? = nil,
-        press: ChatHeldPress? = nil
+        press: ChatHeldPress? = nil,
+        voicePress: VoiceHeldPress? = nil,
+        voiceNeverHandedToModel: Bool = false
     ) {
         self.sessionID = sessionID
         self.text = text
@@ -170,6 +180,8 @@ struct PendingDispatchedSubmission {
         self.priorServerMessageIDs = priorServerMessageIDs
         self.failureMessage = failureMessage
         self.press = press
+        self.voicePress = voicePress
+        self.voiceNeverHandedToModel = voiceNeverHandedToModel
     }
 
     /// The same request with one more file, for a file picked for a kept request. A request with another file is a
@@ -275,6 +287,13 @@ final class JarvisChatModel: ObservableObject {
     /// what the screen reads. Nothing sends them except an explicit Retry.
     @Published private(set) var keptRequests: [ChatKeptRequest<PendingDispatchedSubmission>] = []
     private var localKeptRequests = ChatKeptRequestList<PendingDispatchedSubmission>()
+    /// The one bounded History look at the Voice presses kept apart, started when a call's handoff is adopted. A new one
+    /// replaces it; nothing starts it on a timer.
+    private var voicePressCheck: Task<Void, Never>?
+    /// The look an explicit Retry of a kept Voice press makes first. One at a time, so a second tap does nothing extra.
+    private var voiceRetryCheck: Task<Void, Never>?
+    /// The "check the conversation" notice the last call handed over, so a proven press can replace exactly that one.
+    private var adoptedVoiceNotice: String?
     /// What the last hand-off from Home put in the composer, known by identity and never by its words.
     private var handoffClaim: ChatHandoffClaim?
     /// A held press that went back into the composer, known by the composer's input session and never by its words, so
@@ -1419,11 +1438,25 @@ final class JarvisChatModel: ObservableObject {
     /// new frame from that share, never the stored picture. False when nothing was kept, so a caller can fall back.
     @discardableResult
     func keepHandoffApart(_ text: String, visualFrame: PendingVisualFrame? = nil) -> Bool {
-        guard isSessionValid, ChatSteeringContinuationPolicy.keptRequestIsSendable(text: text) else { return false }
+        keepHandoffRequest(text, visualFrame: visualFrame, voicePress: nil) != nil
+    }
+
+    /// Keeps one typed Voice press whose outcome is unknown, apart, together with who it went out as, so the owner's
+    /// History can name exactly it. Its target is Chat's own conversation (never the Voice session, which Chat cannot
+    /// post to). Nothing is sent. Nil when nothing was kept, so a caller can fall back.
+    @discardableResult
+    private func keepVoicePressApart(_ press: VoiceTypedHandoff.Press) -> UUID? {
+        keepHandoffRequest(press.text, visualFrame: nil, voicePress: press.held)
+    }
+
+    private func keepHandoffRequest(
+        _ text: String, visualFrame: PendingVisualFrame?, voicePress: VoiceHeldPress?
+    ) -> UUID? {
+        guard isSessionValid, ChatSteeringContinuationPolicy.keptRequestIsSendable(text: text) else { return nil }
         return keepRequest(PendingDispatchedSubmission(
             sessionID: sessionID, text: text, attachments: [], visualFrame: visualFrame,
-            draftRevision: nil, priorServerMessageIDs: []
-        )) != nil
+            draftRevision: nil, priorServerMessageIDs: [], voicePress: voicePress
+        ))
     }
 
     @discardableResult
@@ -1637,7 +1670,40 @@ final class JarvisChatModel: ObservableObject {
 
     /// Retry consumes the restored text, but leaves a different draft alone. It sends exactly one request, the failed
     /// one or else the oldest kept one, and never a second request along with it.
+    ///
+    /// A kept request that came from a typed Voice press is first looked up once in the owner's History by that press's
+    /// own identity (no prompt, no new step for the owner). Stored there, it is already in the conversation, so nothing
+    /// is sent and the notice says so. Marked there as never handed to the model, or not found, Retry goes on and sends
+    /// the words as a new Chat message to the conversation it was kept for: Chat cannot replay a Voice press, and the
+    /// owner's explicit Retry is what decides to ask again.
     func retryFailedTurn() {
+        guard canRetryFailedTurn, retryCandidate != nil else { return }
+        if failedTurn == nil, let kept = keptRequests.first,
+           let held = kept.payload.voicePress, !kept.payload.voiceNeverHandedToModel {
+            retryKeptVoicePress(id: kept.id, held: held)
+            return
+        }
+        performRetry()
+    }
+
+    private func retryKeptVoicePress(id: UUID, held: VoiceHeldPress) {
+        guard voiceRetryCheck == nil else { return }
+        let epoch = sessionEpoch
+        voiceRetryCheck = Task { [weak self] in
+            guard let self else { return }
+            let receipts = await self.voiceReceipts(for: [held], epoch: epoch)
+            self.voiceRetryCheck = nil
+            guard !Task.isCancelled, self.isSessionValid, self.sessionEpoch == epoch,
+                  self.failedTurn == nil, self.keptRequests.first?.id == id else { return }
+            if let receipt = receipts[held.clientMessageID] {
+                self.applyVoiceReceipt(receipt, toKept: id)
+                guard receipt.dispatch == .undispatched else { return }
+            }
+            self.performRetry()
+        }
+    }
+
+    private func performRetry() {
         guard canRetryFailedTurn, let turn = retryCandidate else { return }
         let source: RetrySource
         if failedTurn == nil, let keptID = keptRequests.first?.id {
@@ -2293,13 +2359,16 @@ final class JarvisChatModel: ObservableObject {
 
     /// Takes what a Voice call left behind. Each typed message whose outcome is unknown is kept apart as a request of
     /// its own (never sent, never added to the composer or the shared draft that Windows shows as unsent text, and the
-    /// owner's own Retry or Dismiss decides it once the conversation has been checked). The words the owner typed after
-    /// those join the saved draft after whatever is already there (waiting for the shared draft's restore, so a saved
-    /// or remote draft is never replaced), and the notice says to check the conversation.
+    /// owner's own Retry or Dismiss decides it once the conversation has been checked), together with who it went out
+    /// as, so the owner's History can name exactly that press. A press that carries an identity is never folded into the
+    /// draft; only a press with none (nothing can name it) falls back to ordinary text if it cannot be kept. The words
+    /// the owner typed after those join the saved draft after whatever is already there (waiting for the shared draft's
+    /// restore, so a saved or remote draft is never replaced), and the notice says to check the conversation. The kept
+    /// presses are then checked once against the owner's History, with no timer behind it.
     func adoptVoiceTypedHandoff(_ handoff: VoiceTypedHandoff, notice: String?) {
         var ordinary = handoff.text
-        for words in handoff.pressTexts where !keepHandoffApart(words) {
-            ordinary = VoiceTypedHandoff.merge(words, into: ordinary)
+        for press in handoff.presses where keepVoicePressApart(press) == nil && press.held == nil {
+            ordinary = VoiceTypedHandoff.merge(press.text, into: ordinary)
         }
         if !ordinary.isEmpty {
             if let sharedDraft {
@@ -2308,7 +2377,71 @@ final class JarvisChatModel: ObservableObject {
                 composerDraft.value = words.merged(into: composerDraft.value)
             }
         }
-        if let notice { turnNotice = notice }
+        if let notice {
+            turnNotice = notice
+            adoptedVoiceNotice = notice
+        }
+        checkKeptVoicePresses()
+    }
+
+    /// Reads the owner's History once, in the conversation each kept Voice press was made in, and applies only what it
+    /// proves, by the kept request's own id. A press that is not found, an unreadable page, an older server and a
+    /// reply that is still running (the conversation is not observed then) all leave the press whole and unchanged. The
+    /// press is looked for by its identity across a bounded number of pages, never by its words.
+    private func checkKeptVoicePresses() {
+        guard isSessionValid, client != nil else { return }
+        let epoch = sessionEpoch
+        let candidates = keptRequests.compactMap { kept -> (id: UUID, held: VoiceHeldPress)? in
+            guard let held = kept.payload.voicePress, !kept.payload.voiceNeverHandedToModel else { return nil }
+            return (kept.id, held)
+        }
+        guard !candidates.isEmpty else { return }
+        voicePressCheck?.cancel()
+        voicePressCheck = Task { [weak self] in
+            guard let self else { return }
+            let receipts = await self.voiceReceipts(for: candidates.map(\.held), epoch: epoch)
+            guard !Task.isCancelled, self.isSessionValid, self.sessionEpoch == epoch else { return }
+            for candidate in candidates {
+                guard let receipt = receipts[candidate.held.clientMessageID] else { continue }
+                self.applyVoiceReceipt(receipt, toKept: candidate.id)
+            }
+        }
+    }
+
+    private func voiceReceipts(for presses: [VoiceHeldPress], epoch: Int) async -> [String: VoicePressReceipt] {
+        var found: [String: VoicePressReceipt] = [:]
+        for (sessionID, group) in Dictionary(grouping: presses, by: { $0.scope?.sessionID }) {
+            guard let sessionID else { continue }
+            let receipts = await VoicePressHistorySearch.receipts(for: group, epoch: epoch) { [weak self] before in
+                await self?.fetchSessionHistoryPageForReconciliation(sessionID: sessionID, before: before)
+            }
+            found.merge(receipts) { first, _ in first }
+        }
+        return found
+    }
+
+    /// What one exact receipt does to the kept Voice press it names. Stored says the words are in the conversation, so
+    /// the kept copy is released without sending anything. The server's own mark "never handed to the model" keeps the
+    /// request whole and says so, for that press alone. Neither is ever read as an answer, a failure or a send.
+    private func applyVoiceReceipt(_ receipt: VoicePressReceipt, toKept id: UUID) {
+        guard let kept = keptRequests.first(where: { $0.id == id }),
+              kept.payload.voicePress?.isProven(by: receipt, epoch: sessionEpoch) == true else { return }
+        if receipt.dispatch == .undispatched {
+            guard !kept.payload.voiceNeverHandedToModel else { return }
+            let message = chatCopy(.keptVoiceNeverHandedOff)
+            updateKeptRequest(id: id) {
+                $0.voiceNeverHandedToModel = true
+                $0.failureMessage = message
+            }
+            return
+        }
+        // A request already marked never handed to the model stays whole when a later read no longer carries the mark
+        // (for example conflicting rows): the mark came from the server and only the owner decides what happens to it.
+        guard !kept.payload.voiceNeverHandedToModel else { return }
+        releaseKeptRequest(id: id)
+        if actionError == nil, turnNotice == nil || turnNotice == adoptedVoiceNotice {
+            turnNotice = chatCopy(.keptVoiceAlreadyStored)
+        }
     }
 
     func dismissActionError() {
@@ -4100,10 +4233,16 @@ final class JarvisChatModel: ObservableObject {
     }
 
     /// A kept request that the stored history now names by its own press id was stored, so it is released without a
-    /// notice: its message is in the transcript. Words never release it, and an older server names no press at all.
+    /// notice: its message is in the transcript. Words never release it, and an older server names no press at all. A
+    /// kept typed Voice press is named only by its own Voice identity (Voice channel, its conversation, its id and
+    /// kind), and the page that names it may also carry the server's "never handed to the model" mark for that press.
     private func releaseKeptRequestsStored(in page: ChatHistoryPage) {
-        for kept in keptRequests where kept.payload.press?.proof(in: page) != nil {
-            releaseKeptRequest(id: kept.id)
+        for kept in keptRequests {
+            if kept.payload.press?.proof(in: page) != nil {
+                releaseKeptRequest(id: kept.id)
+            } else if let receipt = kept.payload.voicePress?.receipt(in: page, epoch: sessionEpoch) {
+                applyVoiceReceipt(receipt, toKept: kept.id)
+            }
         }
     }
 
