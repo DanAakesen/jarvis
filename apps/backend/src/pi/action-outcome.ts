@@ -35,7 +35,7 @@ export const MAX_ACTION_CONFIRMATION_CHARACTERS = 600;
 const DONE_STATUSES: ReadonlySet<string> = new Set([
   'completed', 'complete', 'committed', 'saved', 'created', 'updated', 'deleted', 'written', 'closed', 'reopened',
   'merged', 'commented', 'reviewed', 'archived', 'applied', 'added', 'sent', 'stored', 'uploaded', 'done', 'ok',
-  'approved', 'ready', 'ended', 'linked', 'changed', 'matched', 'available', 'claimed', 'answering', 'stopped',
+  'approved', 'ready', 'ended', 'linked', 'changed', 'matched', 'available', 'claimed', 'answering',
 ]);
 /** Statuses that say nothing changed because the target already matched or was already handled. */
 const UNCHANGED_STATUSES: ReadonlySet<string> = new Set([
@@ -54,8 +54,11 @@ const AWAITING_CONFIRMATION_STATUSES: ReadonlySet<string> = new Set([
 ]);
 /** Statuses that say only part of the work succeeded. */
 const PARTIAL_STATUSES: ReadonlySet<string> = new Set(['partial', 'degraded']);
-/** Statuses that say a change was attempted and may have happened without proof. */
-const UNVERIFIED_STATUSES: ReadonlySet<string> = new Set(['unverified', 'opened_unverified', 'unknown', 'interrupted', 'unconfirmed']);
+/**
+ * Statuses that say a change was attempted and may have happened without proof. A bare `stopped` is one of them: it is also what a
+ * reminder answer returns when nothing completed, so the word proves nothing. Only `confirmsScrollStop` makes it a stop.
+ */
+const UNVERIFIED_STATUSES: ReadonlySet<string> = new Set(['unverified', 'opened_unverified', 'unknown', 'interrupted', 'unconfirmed', 'stopped']);
 /** Statuses that say the action or read definitely did not succeed. */
 const NOT_DONE_STATUSES: ReadonlySet<string> = new Set([
   'conflict', 'cancelled', 'canceled', 'declined', 'rejected', 'refused', 'blocked', 'unavailable',
@@ -85,6 +88,26 @@ export function classifyResultStatus(value: unknown): ResultStatusCategory | und
   if (NOT_DONE_STATUSES.has(status)) return 'not_done';
   if (DONE_STATUSES.has(status)) return 'done_with_proof';
   return undefined;
+}
+
+const isText = (value: unknown): value is string => typeof value === 'string' && value.trim().length > 0;
+
+/**
+ * True only for the app's confirmed receipt of a continuous-scroll stop: `stopped` with the shared tab, the motion that ended on that
+ * same tab and the stop command it answered. A `stopped` that lacks any of them, or names a motion on another tab, is not one.
+ */
+export function confirmsScrollStop(result: Record<string, unknown>): boolean {
+  if (normalizeResultStatus(result.status) !== 'stopped') return false;
+  const { outcome } = result;
+  if (!isRecord(outcome) || outcome.stopped !== true) return false;
+  const { tabId, motion, stopId } = outcome;
+  return isText(tabId) && isText(stopId) && isRecord(motion) &&
+    isText(motion.workspaceSessionId) && isText(motion.motionId) && motion.tabId === tabId;
+}
+
+/** The category of a whole result: its status, except that a matching scroll-stop receipt is proof where a bare `stopped` is not. */
+export function classifyResult(result: Record<string, unknown>): ResultStatusCategory | undefined {
+  return confirmsScrollStop(result) ? 'done_with_proof' : classifyResultStatus(result.status);
 }
 
 /** True when a returned object carries an explicit flag saying no new write happened. */
@@ -134,7 +157,7 @@ export function receiptOutcome(receipt: ToolReceipt, input: unknown, result: unk
     }
     if (completed.length < items.length) return { kind: 'unconfirmed', confirmation: mixedBatchConfirmation(items, completed) };
   } else {
-    const category = classifyResultStatus(result.status);
+    const category = classifyResult(result);
     if (category === 'partial' || category === 'unverified') return unconfirmed();
     if (category === 'unchanged' || category === 'requested_or_queued' ||
         category === 'awaiting_confirmation' || category === 'not_done') {
