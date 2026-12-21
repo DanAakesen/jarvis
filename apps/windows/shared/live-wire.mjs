@@ -77,7 +77,7 @@ export const lookupEnded = callId => ({ type: "live.work", phase: "ended", callI
 /**
  * The frame that opens the entry: nothing is minted yet. Another scope than `windows` is not for this client. `windowsContext: true` is the host's only signal that
  * the first offer may name the Windows origin (b871710ab), `windowsUnshare: true` its only signal that it answers `jarvis.live.windows.unshare` (d6ba0e83d) and `shares` (merged host `2b0cd93e3`) the only video sources
- * an offer may declare. `reserveVideo: true` (backend `5a0e48aaa`) is the host's only signal that the offer may keep a video section with nothing shared and the device may then start either source mid-call. A host without a flag sends no key (or `false`),
+ * an offer may declare. `reserveVideo: true` (backend `0bd7fdf63`, main `515948461`) is the host's only signal that the offer may keep a video section with nothing shared and the device may then start either source mid-call. A host without a flag sends no key (or `false`),
  * so a missing key is "not advertised" and never a guess (a host with no `shares` takes no video at all), and a key of any other kind is a malformed entry. Extra keys are ignored. A reservation is
  * meaningful only beside `shares`, so it is reported only then. A tab Dan shared may be named only by a host that advertised both `windowsContext` and `windowsUnshare`; neither `shares` nor `reserveVideo` grants a tab.
  */
@@ -251,7 +251,7 @@ export const hasActiveVideo = sdp => typeof sdp === "string" && [...sdp.matchAll
  * (the transport checks the entry's `shares`): a video section with no declaration is `video_not_permitted` on the host, and a declaration with no video would only claim a share that does not exist,
  * so neither is built. The declaration belongs to the offer, hence to its epoch: a new offer declares it again.
  *
- * `reserve` (`reserveVideo: true`, backend `5a0e48aaa`) keeps the video section with nothing shared: Dan's consent is given later, per source, by the device's own `jarvis.live.share started`. It needs an active video section
+ * `reserve` (`reserveVideo: true`, backend `0bd7fdf63`, main `515948461`) keeps the video section with nothing shared: Dan's consent is given later, per source, by the device's own `jarvis.live.share started`. It needs an active video section
  * (the host reads a reservation without one as no video), the transport sends it only to a host whose entry advertised it, and the key is absent otherwise so a host that does not read it never sees it. A video section is then
  * either declared (`share`), reserved, or both; with neither it is `video_not_permitted` on the host.
  */

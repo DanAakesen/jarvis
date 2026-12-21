@@ -76,9 +76,9 @@
 // `started` in the same epoch resumes it; `live.share.revoke` stops capture, is answered with `stopped` and never with `started`, and only a NEW call (a fresh offer) shares again. A legacy host (no `shares`) gets the audio-only offer and Dan is told so. A video share is no grant of the
 // browser: a tab is named only by a host that advertised `windowsContext` and `windowsUnshare`, and the merged host advertises no `windowsUnshare`. REAL on 2b0cd93e3: the host's own entry, offer and video negotiation checks and its refusal of `started` for a source it did not permit (with its own revoke frame).
 // SIMULATED: the fake peer and synthetic tracks (no capture, ICE or DTLS), and the revoke frame in the revoke case (the host has no caller for `revokeShare`). Whether the model perceives the video is Foundry's and never proven here.
-// Video chosen mid-call (backend 5a0e48aaa, the second to last describe; runs only against a host whose entry advertises `reserveVideo`, the runner sets LIVE_CLIENT_RESERVE=1 for it): the client asks for the reservation (`reserveVideo: true` on the offer, with a send-only video section that
-// carries NO track, beside any `share`) only when the entry advertised it, and never otherwise. The host then takes `started` for either source on a call whose video it negotiated; the device announces `started` FIRST and attaches the capture only after the host applied it,
-// Stop detaches it, and the other source is chosen next. On a reserve host the existing assertions about the offer carry `reserveVideo: true`, and the tests that prove the unreserved call run on a bent entry that leaves the key out. REAL: the host's reservation, `started`, refusal and revoke.
+// Video chosen mid-call (backend 0bd7fdf63, on main as 515948461, and its earlier candidate 5a0e48aaa; the second to last describe; runs only against a host whose entry advertises `reserveVideo`, the runner sets LIVE_CLIENT_RESERVE=1 for it): the client asks for the reservation (`reserveVideo: true` on the offer, with a send-only video section that
+// carries NO track, beside any `share`) only when the entry advertised it, and never otherwise. `ready.video` only says that section was negotiated: it is no share, so nothing is captured, stopped or announced for it. The host then takes `started` for either source on a call whose video it negotiated; the device announces `started` FIRST and attaches the capture only after the host applied it,
+// Stop ends the capture track FIRST, detaches it and only then sends `stopped` (the call stays, whatever the host answers), and the other source is chosen next. On a reserve host the existing assertions about the offer carry `reserveVideo: true`, and the tests that prove the unreserved call run on a bent entry that leaves the key out. REAL: the host's reservation, `started`, refusal and revoke.
 // SIMULATED: the fake peer (an unused send-only section and `replaceTrack` are not proven to be accepted by a real Foundry call).
 import { voiceInputTextReadySchema, voiceInputTextReceiptSchema, voiceInputTextSchema, voiceReplyUnavailableSchema } from '@jarvis/contracts';
 import { describe, expect, it, vi } from 'vitest';
@@ -155,7 +155,7 @@ const hostStrict = process.env.LIVE_CLIENT_STRICT === '1';
 // `hostVideo` is `shares: ['camera', 'screen']` in the entry frame (the merged host 2b0cd93e3): an offer may declare what Dan shares. The hosts before it say nothing, and a client that declared a share to one would send a key it never read.
 const hostVideo = process.env.LIVE_CLIENT_SHARES === '1';
 const hostShareKinds = hostVideo ? ['camera', 'screen'] : undefined;
-// `hostReserve` is `reserveVideo: true` in the entry frame (backend 5a0e48aaa, not on main yet): the offer may reserve its video section and Dan may choose camera or screen after the call began. Only a host that says so is ever sent the key.
+// `hostReserve` is `reserveVideo: true` in the entry frame (backend 0bd7fdf63, on main as 515948461; also 5a0e48aaa): the offer may reserve its video section and Dan may choose camera or screen after the call began. Only a host that says so is ever sent the key.
 const hostReserve = process.env.LIVE_CLIENT_RESERVE === '1';
 const reserveKey = hostReserve ? { reserveVideo: true as const } : {};
 const id = (n: number) => typedId(500 + n);
@@ -3521,7 +3521,7 @@ describe.skipIf(!hostVideo)('Windows Live client: continuous video against the r
   }, TEST_MS);
 });
 
-// Backend `5a0e48aaa`: a host whose entry advertises `reserveVideo` takes an offer that keeps a send-only video section with no capture, and then lets Dan choose camera or screen at any moment of the call. SIMULATED: the capture (fake tracks), the peer connection
+// Backend `0bd7fdf63` (main `515948461`) and `5a0e48aaa`: a host whose entry advertises `reserveVideo` takes an offer that keeps a send-only video section with no capture, and then lets Dan choose camera or screen at any moment of the call. SIMULATED: the capture (fake tracks), the peer connection
 // (`FakePc`) and the host's own revoke frame, as above; the host, the transport, the owner service and the controller are real. The device announces `started` and the host applies it BEFORE a capture is attached, so nothing leaves this PC unchosen. Never proven here: that the
 // real Foundry call accepts an unused send-only video section or a swapped track, a real capture, and whether the model perceives it.
 describe.skipIf(!hostReserve)('Windows Live client: video chosen in the middle of a call, against the real host that reserves it', () => {
@@ -3539,13 +3539,19 @@ describe.skipIf(!hostReserve)('Windows Live client: video chosen in the middle o
     expect(r.share()).toBeNull();
     expect(r.choices()).toEqual(['camera', 'screen']);
     expect({ microphones: r.streams.length, peers: r.pcs.length, captures: r.replaced.length, shares: shares(c.w).length }).toEqual({ microphones: 1, peers: 1, captures: 0, shares: 0 });
+    // `ready.video` is negotiation only: the host took the section, nothing is shared, so a Stop has nothing to end and tells the host nothing.
+    await r.controller.stopVideo();
+    expect(shares(c.w)).toEqual([]);
+    expect(c.w.tap.order).not.toContain('capture.stop');
+    expect(c.w.tap.order).not.toContain('capture.detach');
+    expect(r.share()).toBeNull();
     expect(r.errors).toEqual([]);
     expectNoAuthority(c.w, r.patches, r.errors, c.seen);
     r.controller.stop();
     await quiet();
   }, TEST_MS);
 
-  it('Dan chooses the camera: the host is told first and applies it, only then is the capture attached; Stop detaches and ends it before the host is told; the screen can be chosen next in the same call', async () => {
+  it('Dan chooses the camera: the host is told first and applies it, only then is the capture attached; Stop ends the track, detaches it and only then tells the host; the screen can be chosen next in the same call', async () => {
     const c = await chain();
     const { w } = c;
     const r = renderer(c);
@@ -3564,7 +3570,10 @@ describe.skipIf(!hostReserve)('Windows Live client: video chosen in the middle o
     await r.controller.stopVideo();
     expect(camera.track.readyState).toBe('ended');
     expect(r.replaced).toEqual([camera.track, null]);
-    expect(w.tap.order.indexOf('capture.stop')).toBeLessThan(w.tap.order.lastIndexOf('frame:jarvis.live.share'));
+    // Stop ends the track first, then detaches it, and only then is `stopped` written.
+    expect(w.tap.order.indexOf('capture.stop')).toBeGreaterThan(w.tap.order.indexOf('capture.attach'));
+    expect(w.tap.order.indexOf('capture.stop')).toBeLessThan(w.tap.order.indexOf('capture.detach'));
+    expect(w.tap.order.indexOf('capture.detach')).toBeLessThan(w.tap.order.lastIndexOf('frame:jarvis.live.share'));
     expect(r.share()).toEqual({ source: 'camera', label: 'Camera', state: 'stopped' });
     expect(r.choices()).toEqual(['camera', 'screen']);
     expect(await c.live.state()).toMatchObject({ mode: 'live' });
@@ -3587,6 +3596,40 @@ describe.skipIf(!hostReserve)('Windows Live client: video chosen in the middle o
     await quiet();
     expect(screen.track.readyState).toBe('ended');
     expect(r.counts.ended).toBe(1);
+  }, TEST_MS);
+
+  it('a Stop the host never confirms still ends the camera chosen mid-call on this PC before the host is told, the call stays, Dan is told it was not confirmed, and he can choose again', async () => {
+    const c = await chain();
+    const { w } = c;
+    const r = renderer(c);
+    await ready(r);
+    const camera = r.makeFeed('camera');
+    await r.controller.startVideo(camera);
+    await until(() => results(w).length === 1, 'the start result');
+
+    const dropped = w.tap.dropped;
+    w.tap.dropNext('jarvis.live.control.result');
+    const stopping = r.controller.stopVideo();
+    await until(() => w.tap.dropped === dropped + 1, 'the confirmation to be lost');
+    expect(camera.track.readyState).toBe('ended');
+    expect(r.replaced).toEqual([camera.track, null]);
+    expect(w.tap.order.indexOf('capture.stop')).toBeLessThan(w.tap.order.lastIndexOf('frame:jarvis.live.share'));
+    expect(r.share()).toEqual({ source: 'camera', label: 'Camera', state: 'stopped' });
+    w.clock.advance(5000);
+    await stopping;
+    expect(r.note()).toBe(liveMessages.videoStopUnconfirmed);
+    expect(camera.stops).toBe(1);
+    expect(r.counts.ended).toBe(0);
+    expect(await c.live.state()).toMatchObject({ mode: 'live' });
+
+    const screen = r.makeFeed('screen');
+    await r.controller.startVideo(screen);
+    expect(r.share()).toEqual({ source: 'screen', label: 'Shared screen', state: 'running' });
+    expect(r.replaced).toEqual([camera.track, null, screen.track]);
+    expect(w.tap.sent.filter(frame => frame.type === 'jarvis.live.offer')).toHaveLength(1);
+    r.controller.stop();
+    await quiet();
+    expect(screen.track.readyState).toBe('ended');
   }, TEST_MS);
 
   it('the screen Dan selected before the press and a choice after a Stop of it share one offer: either source can be chosen after the Stop, since the host reserved both', async () => {

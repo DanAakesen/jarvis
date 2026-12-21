@@ -31,7 +31,7 @@
 // turn, before anything is written, and this call never names a grant again. Only then is the host told (`transport.unshare()`, which waits for its word and ends the call visibly when it cannot get it).
 // A tab is never shared during a call: re-sharing a tab is a new call. Dan's video is the renderer's (shared/live-voice.mjs) and is a separate grant from the tab: it stops the actual capture track first and only then tells the host
 // (`jarvis.live.share`), may resume it in the same epoch, and after the host withdrew consent needs a new call, because this client has no reconnect and a fresh offer is a new Live start. Taking the tab back does not end the video and ending the
-// video does not take the tab back: the host does neither for the other (it stops no work either), so each is stopped by its own control. A host that advertised `reserveVideo` (backend `5a0e48aaa`) is offered a video section with nothing captured, and
+// video does not take the tab back: the host does neither for the other (it stops no work either), so each is stopped by its own control. A host that advertised `reserveVideo` (backend `0bd7fdf63`, main `515948461`) is offered a video section with nothing captured, and
 // the started result names the sources Dan may then choose mid-call (`reserved`) only when the host negotiated the video; a call that reserved nothing, or whose answer took no video, is the ordinary audio call and offers no video control.
 import { lateReceiptType, refusals } from "../shared/voice-text-wire.mjs";
 

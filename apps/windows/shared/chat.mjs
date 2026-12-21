@@ -35,7 +35,7 @@ export const initialChat = {
   // `unknown` outcome, whether one stop may name it, the last stop asked of it) and `liveNote` the one note under the stop controls. All stay empty on every other call, and a line leaves only
   // on the host's own finish: a stop result is never a removal. `liveShare` is the Live call's continuous video (merged host `2b0cd93e3`), null when nothing is shared now: its source, the feed's label and
   // `running`, `stopped` (Dan stopped it: the capture ended on this PC and the call goes on) or `revoked` (the host withdrew consent: only a new call shares again). `liveVideo` is the sources Dan may still choose
-  // mid-call (camera, screen): only a call whose host advertised `reserveVideo` (backend `5a0e48aaa`) and negotiated the video has it; null on every other call, where nothing can be chosen after the offer.
+  // mid-call (camera, screen): only a call whose host advertised `reserveVideo` (backend `0bd7fdf63`, main `515948461`) and negotiated the video has it; null on every other call, where nothing can be chosen after the offer.
   liveCall: false,
   liveWork: /** @type {LiveWorkRow[]} */ ([]),
   liveNote: /** @type {string|null} */ (null),

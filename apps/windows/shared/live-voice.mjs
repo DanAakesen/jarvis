@@ -3,7 +3,7 @@
 //   - `createLivePeer`: the media peer the main process asks for (`owner:live-peer`: createOffer, applyAnswer, close). One audio sendrecv section and exactly one
 //     `oai-events` data channel that the device never writes to, the platform's default RTC configuration (no server-supplied ICE, no credential), and
 //     one non-trickle offer made once. A video section (sendonly) is added only for a feed Dan explicitly selected before the call whose source the host's entry takes (merged host `2b0cd93e3` `shares`),
-//     and the offer then names that `share`. A host whose entry advertised `reserveVideo` (backend `5a0e48aaa`) is also offered a sendonly video section that carries NO track (`reserveVideo: true`): nothing is captured until Dan
+//     and the offer then names that `share`. A host whose entry advertised `reserveVideo` (backend `0bd7fdf63`, main `515948461`) is also offered a sendonly video section that carries NO track (`reserveVideo: true`): nothing is captured until Dan
 //     chooses a source during the call. A second offer, an answer before an offer, a second answer and anything after close are refused, never replayed.
 //   - `createLiveVoice`: the shared Voice controls' Live path. It has the same shape as the Realtime hook's controls (start, stop, mute, sendText) and is reached
 //     only when `window.jarvisLive` exists, i.e. the private preview package or the unpackaged opt-in trial. It never holds a token, an account key, a grant, an epoch or a session id: the page
@@ -398,7 +398,7 @@ export function createLiveVoice({ live, prepareMicrophone, openMicrophone, creat
     callbacks.status(muted ? "Microphone muted" : mine.between ? "Reconnecting…" : "Listening");
   }
 
-  // ---- continuous video (merged host `2b0cd93e3`; mid-call choice: backend `5a0e48aaa`) ------------------------------------------------------------
+  // ---- continuous video (merged host `2b0cd93e3`; mid-call choice: backend `0bd7fdf63`, main `515948461`) ------------------------------------------------------------
   // Video begins only in the offer: the page's explicitly selected feed goes into it when the host's entry takes its source, and the offer then declares that one `share`. Here the call
   // only follows the share: Dan's Stop ends the actual capture track on this PC FIRST (the host cannot: ending a share changes only what it knows, never the provider's view of the track, and stops no work) and then tells the host
   // (`stopped`: the call, the tab's grant and any running work stay); `started` in the same epoch resumes it with a new capture of the

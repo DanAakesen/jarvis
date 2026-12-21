@@ -54,7 +54,7 @@
 //     revoked share back). It resolves only with the host's `jarvis.live.windows.unshared` for that request id (`ended` or `none`), which the host sends only after the app confirmed the revocation; an answer for
 //     another id is dropped. No answer within `controlWait`, a send that throws, or a close while it waits (the host's 1011 for a revocation it could not confirm) ENDS the call as `unshare_failed`: the frame is
 //     never sent twice and nothing is retried, so a share that may still be live is never left running behind a call that looks ordinary. A second unshare while one waits is the first one's answer.
-//   - VIDEO (merged host `2b0cd93e3`, backend `5a0e48aaa`): an entry that lists `shares` takes Dan's explicit camera or screen on the offer. `offer(sdp, context, share, reserve)` sends `share` only for a listed source and only with an active video section (and the section
+//   - VIDEO (merged host `2b0cd93e3`, reservation: backend `0bd7fdf63`, main `515948461`): an entry that lists `shares` takes Dan's explicit camera or screen on the offer. `offer(sdp, context, share, reserve)` sends `share` only for a listed source and only with an active video section (and the section
 //     only with the `share` or the reservation), so a host that listed none never sees either. An entry that also says `reserveVideo: true` takes `reserveVideo: true` on the offer: the video section is kept with nothing shared and Dan chooses camera or
 //     screen mid-call, the device announcing each `started` itself (a host that did not advertise it never sees the key). A video share is no grant of the browser: the tab's grant travels only with `windowsUnshare` (above), whatever `share` or `reserve` says. `ready` says whether the host negotiated
 //     the video. `share(source, "stopped")` only tells the host the device stopped its capture (the host stops no work and does not cut the provider's view of the track, which only the device's own stop does) and `started` in the same epoch
@@ -509,7 +509,7 @@ export function createLiveTransport({ origin, owner, emit = () => {}, connect = 
    * (`offerFrame`); a host that listed none (an older one) gets no `share` and no video, and an offer that would send either is refused HERE (`noVideo`), never sent. The declaration belongs to the epoch: a new offer says it again,
    * and the answer repeats it (`share`) so the caller can tell a share that was declared from one that was never offered. Whether the host negotiated the video is the answer's `video`.
    *
-   * `reserve` (backend `5a0e48aaa`) is `true` when the offer keeps a video section with nothing shared, so Dan can choose camera or screen mid-call: the device then announces `share(source, "started")` itself. It is sent only to a host whose
+   * `reserve` (backend `0bd7fdf63`, main `515948461`) is `true` when the offer keeps a video section with nothing shared, so Dan can choose camera or screen mid-call: the device then announces `share(source, "started")` itself. It is sent only to a host whose
    * entry advertised `reserveVideo: true` and only with an active video section; any other offer that asks for it is refused HERE (`noVideo`) and never sent, so a host that does not read the key never sees it. The answer repeats it (`reserveVideo`), and
    * it is the answer's `video` that says whether the reservation is usable: a reservation with `video: false` shares nothing.
    */
