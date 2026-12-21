@@ -111,6 +111,35 @@ describe('chat block buffer', () => {
     const given = finalizeChatBlock({ ...forecastInput, source: { label: 'Open-Meteo', issuedAt: '2026-11-15T08:00:00Z' } });
     expect(given.source.issuedAt).toBe('2026-11-15T08:00:00Z');
   });
+
+  it('leaves out a block an older round produced when a newer round takes its reply', () => {
+    const buffer = new ChatBlockBuffer();
+    const older = finalizeChatBlock({ ...forecastInput, title: 'Old date' });
+    const newer = finalizeChatBlock({ ...forecastInput, title: 'Corrected date' });
+    const unattributed = finalizeChatBlock({ ...forecastInput, title: 'No owner message' });
+    buffer.add('7', newer, Date.now(), '12');
+    buffer.add('7', older, Date.now(), '9');
+    buffer.add('7', unattributed);
+    const taken = buffer.takeFor('7', '12');
+    expect(taken.blocks.map(block => block.title)).toEqual(['Corrected date', 'No owner message']);
+    expect(taken.late).toBe(1);
+    expect(buffer.take('7')).toEqual([]);
+  });
+
+  it('keeps a block of the newer round when the older round only takes its own', () => {
+    const buffer = new ChatBlockBuffer();
+    buffer.add('7', finalizeChatBlock({ ...forecastInput, title: 'Newer' }), Date.now(), '12');
+    expect(buffer.takeFor('7', '9').blocks.map(block => block.title)).toEqual(['Newer']);
+  });
+
+  it('never rewrites a window of a newer round from an older round that settles later', () => {
+    const buffer = new ChatBlockBuffer();
+    const window = (title: string) => finalizeChatBlock({ version: 1, type: 'view', title, windowId: 'schedule', source: { label: 'Calendar' },
+      summary: title, data: { view: { version: 1, renderer: 'list', title, data: { items: [] }, source: { id: 'calendar', status: 'complete' } } } } as never);
+    expect(buffer.add('7', window('Corrected date'), Date.now(), '12')).toBe(true);
+    expect(buffer.add('7', window('Old date'), Date.now(), '9')).toBe(false);
+    expect(buffer.takeFor('7', '12').blocks.map(block => block.title)).toEqual(['Corrected date']);
+  });
 });
 
 describe('show_in_chat', () => {
@@ -303,6 +332,22 @@ describe('chat turn with blocks', () => {
     expect(done.data.blocks).toHaveLength(1);
     expect(messages.at(-1)).toMatchObject({ role: 'jarvis', text: 'Here is Friday in Copenhagen.' });
     expect(messages.at(-1)!.blocks).toEqual(done.data.blocks);
+  });
+
+  it('does not show an obsolete block an older round settled late under the reply of the corrected request', async () => {
+    const { app, turn, messages } = setup(async function* (server) {
+      server.chatBlocks.add('7', finalizeChatBlock({ ...forecastInput, title: 'Thursday (obsolete)' }), Date.now(), '3');
+      server.chatBlocks.add('7', finalizeChatBlock({ ...forecastInput, title: 'Friday (corrected)' }), Date.now(), '9');
+      yield 'Friday is mostly cloudy.';
+    });
+    for (let id = 1; id <= 8; id += 1) {
+      messages.push({ id: String(id), sessionId: '7', role: id % 2 ? 'dan' : 'jarvis', text: `Earlier ${id}`, model: null, at: new Date() } as ConversationMessage);
+    }
+    const done = (await turn()).at(-1)!;
+    expect(done.name).toBe('done');
+    expect((done.data.blocks as Array<{ title: string }>).map(block => block.title)).toEqual(['Friday (corrected)']);
+    expect((messages.at(-1)!.blocks as Array<{ title: string }>).map(block => block.title)).toEqual(['Friday (corrected)']);
+    expect(app.chatBlocks.take('7')).toEqual([]);
   });
 
   it('leaves a reply without blocks alone and drops blocks of a failed turn', async () => {

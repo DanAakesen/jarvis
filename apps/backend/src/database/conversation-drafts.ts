@@ -1,5 +1,6 @@
 import sql from 'mssql';
-import type { ConversationDraft } from '../core/conversation-store.js';
+import { noStoredDraft, sendDraft } from '../core/conversation-drafts.js';
+import { ConversationDraftAlreadySentError, type ConversationDraft } from '../core/conversation-store.js';
 import { databaseReadRequest } from './wake-retry.js';
 
 const emptyDraft: ConversationDraft = { text: '', revision: 0 };
@@ -11,13 +12,13 @@ export async function readDraft(pool: sql.ConnectionPool, owner: string): Promis
 }
 
 /** Serialize concurrent phone/web writes, including the first write when the owner has no row yet. */
-async function changeDraft(transaction: sql.Transaction, owner: string, text: string, expected: number, sending: boolean) {
+async function changeDraft(transaction: sql.Transaction, owner: string, text: string, expected: number) {
   const result = await transaction.request().input('owner', sql.UniqueIdentifier, owner)
     .query<ConversationDraft>(`SELECT draft_text AS text, revision FROM dbo.conversation_drafts WITH (UPDLOCK, HOLDLOCK)
       WHERE owner_object_id = @owner`);
   const previous = result.recordset[0] ?? emptyDraft;
   if (previous.revision !== expected) {
-    const alreadyApplied = !sending && expected < previous.revision && previous.text === text;
+    const alreadyApplied = expected < previous.revision && previous.text === text;
     return { applied: alreadyApplied, draft: previous };
   }
   if (text !== '' && previous.text === text) return { applied: true, draft: previous };
@@ -36,7 +37,7 @@ export async function writeDraft(pool: sql.ConnectionPool, owner: string, text: 
   const transaction = new sql.Transaction(pool);
   await transaction.begin();
   try {
-    const result = await changeDraft(transaction, owner, text, expected, false);
+    const result = await changeDraft(transaction, owner, text, expected);
     await transaction.commit();
     return result;
   } catch (error) {
@@ -45,7 +46,45 @@ export async function writeDraft(pool: sql.ConnectionPool, owner: string, text: 
   }
 }
 
-export async function consumeDraft(transaction: sql.Transaction, draft: { owner: string; revision: number }) {
+/**
+ * Runs in the transaction that stores the sent message, under the owner's draft row lock, so two sends of one revision, from
+ * either route or device, cannot both commit. Throws `ConversationDraftAlreadySentError`; the caller rolls the message back.
+ */
+export async function consumeDraft(
+  transaction: sql.Transaction,
+  draft: { owner: string; revision: number },
+  messageId: string,
+) {
+  const result = await transaction.request().input('owner', sql.UniqueIdentifier, draft.owner)
+    .query<{ text: string; revision: number; sentRevision: number | null; sentMessageId: string | null }>(
+      `SELECT draft_text AS text, revision, sent_revision AS sentRevision, CONVERT(varchar(20), sent_message_id) AS sentMessageId
+      FROM dbo.conversation_drafts WITH (UPDLOCK, HOLDLOCK) WHERE owner_object_id = @owner`);
+  const row = result.recordset[0];
+  const decision = sendDraft(row ?? noStoredDraft, draft.revision, messageId);
+  if ('refused' in decision) {
+    const { sentRevision, messageId: acceptedId } = decision.refused;
+    const accepted = acceptedId === undefined ? undefined : await acceptedMessage(transaction, acceptedId);
+    throw new ConversationDraftAlreadySentError(draft.revision, sentRevision, accepted);
+  }
+  const next = decision.next;
+  if (!next) return;
   // Even an empty draft gets a new revision after send, so an earlier in-flight edit cannot resurrect it.
-  await changeDraft(transaction, draft.owner, '', draft.revision, true);
+  const write = transaction.request().input('owner', sql.UniqueIdentifier, draft.owner)
+    .input('text', sql.NVarChar(sql.MAX), next.text).input('revision', sql.Int, next.revision)
+    .input('sentRevision', sql.Int, next.sentRevision)
+    .input('sentMessageId', sql.BigInt, next.sentMessageId === null ? null : BigInt(next.sentMessageId));
+  if (row) {
+    await write.query(`UPDATE dbo.conversation_drafts SET draft_text = @text, revision = @revision,
+      sent_revision = @sentRevision, sent_message_id = @sentMessageId WHERE owner_object_id = @owner`);
+  } else {
+    await write.query(`INSERT dbo.conversation_drafts (owner_object_id, draft_text, revision, sent_revision, sent_message_id)
+      VALUES (@owner, @text, @revision, @sentRevision, @sentMessageId)`);
+  }
+}
+
+async function acceptedMessage(transaction: sql.Transaction, messageId: string) {
+  const result = await transaction.request().input('id', sql.BigInt, BigInt(messageId))
+    .query<{ sessionId: string }>('SELECT CONVERT(varchar(20), jarvis_session_id) AS sessionId FROM dbo.messages WHERE id = @id');
+  const sessionId = result.recordset[0]?.sessionId;
+  return sessionId === undefined ? { messageId } : { messageId, sessionId };
 }

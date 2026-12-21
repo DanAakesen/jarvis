@@ -18,6 +18,7 @@ import { appleMapsGuidance, generatedViewValidationOptions, proseViewGuidance } 
 import { htmlDeliveryId, isHtmlAppView, voiceWindowSourceItemId } from './html-delivery.js';
 import { markTurnVisual, nativeResultTurn, visualAnswerRule } from './native-results.js';
 import { ToolFailure, ToolRefusal, type JarvisTool } from './tool-registry.js';
+import { isNewerMessage } from './work-context.js';
 
 const pendingTtlMs = 15 * 60 * 1000;
 
@@ -33,8 +34,11 @@ declare module 'fastify' {
  */
 export class ChatBlockBuffer {
   private readonly pending = new Map<string, { blocks: ChatBlock[]; at: number }>();
+  // The owner message each block answers. A steered turn runs one round per owner message and shares this buffer.
+  private readonly answers = new WeakMap<ChatBlock, string>();
 
-  add(sessionId: string, block: ChatBlock, now = Date.now()): boolean {
+  /** `turnId` is the owner message the producing tool call was attributed to; without it the block belongs to whichever reply takes it. */
+  add(sessionId: string, block: ChatBlock, now = Date.now(), turnId?: string): boolean {
     for (const [key, entry] of this.pending) {
       if (now - entry.at > pendingTtlMs) this.pending.delete(key);
     }
@@ -42,13 +46,20 @@ export class ChatBlockBuffer {
     if (block.type === 'view' && block.windowId) {
       const index = entry.blocks.findIndex(existing => existing.type === 'view' && existing.windowId === block.windowId);
       if (index >= 0) {
-        entry.blocks[index] = { ...block, id: entry.blocks[index]!.id };
+        const existing = entry.blocks[index]!;
+        const kept = this.answers.get(existing);
+        // A window of a newer round is never rewritten by an older round that settles after it.
+        if (turnId !== undefined && kept !== undefined && isNewerMessage(kept, turnId)) return false;
+        const replacement = { ...block, id: existing.id };
+        entry.blocks[index] = replacement;
+        if (turnId !== undefined) this.answers.set(replacement, turnId);
         entry.at = now;
         return true;
       }
     }
     if (entry.blocks.length >= chatBlockLimits.blocksPerMessage) return false;
     entry.blocks.push(block);
+    if (turnId !== undefined) this.answers.set(block, turnId);
     entry.at = now;
     this.pending.set(sessionId, entry);
     return true;
@@ -65,6 +76,20 @@ export class ChatBlockBuffer {
     const blocks = this.pending.get(sessionId)?.blocks ?? [];
     this.pending.delete(sessionId);
     return blocks;
+  }
+
+  /**
+   * Takes what the reply for owner message `turnId` may show. A block from an older round of the same turn that settled late
+   * (its round was aborted by a correction, so its answer is obsolete) is left out and counted, never shown under the newer reply.
+   * Blocks without an owner message and blocks of this or a newer round are kept.
+   */
+  takeFor(sessionId: string, turnId: string): { blocks: ChatBlock[]; late: number } {
+    const all = this.take(sessionId);
+    const blocks = all.filter(block => {
+      const answered = this.answers.get(block);
+      return answered === undefined || !isNewerMessage(turnId, answered);
+    });
+    return { blocks, late: all.length - blocks.length };
   }
 
   discard(sessionId: string): void {
@@ -134,10 +159,11 @@ export async function deliverChatWindow(app: FastifyInstance, sessionId: string,
     if (!saved) throw new ToolFailure('The background window was not saved to Chat.');
     app.nowEventHub.publish({ type: 'refresh' });
   } else {
-    if (!app.chatBlocks.add(sessionId, block)) {
+    const nativeTurn = nativeResultTurn.getStore();
+    // The round that produced the window owns it, so a round that settles after a newer one cannot show it there.
+    if (!app.chatBlocks.add(sessionId, block, Date.now(), nativeTurn?.turnId)) {
       throw new ToolRefusal('The window could not be attached to this reply.');
     }
-    const nativeTurn = nativeResultTurn.getStore();
     if (nativeTurn) {
       app.nativeResults?.syncDeliveredChatWindow(nativeTurn.ownerId, nativeTurn.turnId, windowId, view, block);
     }
@@ -228,7 +254,7 @@ export const showInChatTool: JarvisTool = {
       throw new ToolRefusal(contractRefusal);
     }
     const block = finalizeChatBlock(input);
-    if (!app.chatBlocks.add(sessionId, block)) {
+    if (!app.chatBlocks.add(sessionId, block, Date.now(), typeof messageId === 'string' ? messageId : undefined)) {
       throw new ToolRefusal(`A reply holds at most ${chatBlockLimits.blocksPerMessage} blocks. Nothing more was shown.`);
     }
     const partial = (input as { source?: { status?: unknown } }).source?.status === 'partial';

@@ -8,6 +8,18 @@ export interface WindowsOriginInput {
   surface: WindowsSurface;
   tabId?: string;
 }
+/**
+ * How a Live call is named across the host: the server-side Live grant it was made under (`LiveGrantedToolCall.grantId`, minted
+ * per grant of Dan's and never reused), and its epoch and call id in that grant's ledger. Epoch and call id alone repeat across
+ * two overlapping grants of one owner, so a call is never named without its grant. This is not the Windows tab share `grant` of
+ * the origin, which is a different identity. Live cannot tell which device command a call started, so the host that dispatches
+ * the call states this on the turn's origin, and nothing a client sends can set it.
+ */
+export interface LiveWorkName {
+  readonly liveGrantId: string;
+  readonly epoch: number;
+  readonly callId: string;
+}
 export interface WindowsTurnOrigin {
   readonly mail?: import('../google/mail-selection.js').BoundMail;
   readonly clientId: string;
@@ -15,6 +27,8 @@ export interface WindowsTurnOrigin {
   readonly surface: WindowsSurface;
   readonly grant?: string;
   readonly tabId?: string;
+  /** The Live call this turn runs for, when it does: the device motion it starts is then reported back against that call. */
+  readonly liveWork?: LiveWorkName;
 }
 const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/iu;
 export function isWindowsClientId(value: unknown): value is string {
