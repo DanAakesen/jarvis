@@ -21,6 +21,14 @@ Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for 
 
 Add confirmed decisions here, newest first. When an entry is older than 14 days, keep a dated link to its text in Git history in the relevant [monthly index](#index-of-older-decisions). Preserve existing IDs and anchors; do not duplicate the text.
 
+### 2026-12-21 · Verify Live closure separately from End ([#2673](https://github.com/DanAakesen/jarvis/pull/2673))
+
+End returns immediately. If the control link is lost, the backend makes up to four attempts to close the orphaned session. Only Foundry’s `session.closed` confirms closure. Keep host elapsed time, provider-reported duration and billed cost separate. Azure aggregate usage provides a delayed cross-check.
+
+### 2026-12-21 · Keep a Realtime follow-up tied to its own words ([#2672](https://github.com/DanAakesen/jarvis/pull/2672))
+
+When a lookup resumes, a fresh `ask_jarvis` can serve one distinct unanswered request using Dan’s stored words. Ignore equivalent repeats and turns superseded by later executed work. Keep device controls bound to their original turn. Rephrasing may still cause a second write, and a short acknowledgement may trigger an extra reply. Track device evidence on [#2634](https://github.com/DanAakesen/jarvis/issues/2634).
+
 ### 2026-12-21 · Keep Live 1.2 opt-in ([#2669](https://github.com/DanAakesen/jarvis/pull/2669))
 
 Realtime remains the default. The separate Live route requires both trial deployments and an explicit Start from the client. A spoken lookup uses the provider transcript. History keeps the spoken request, omits the spoken answer and retains both sides of a typed exchange. End the call manually and verify provider closure separately.
