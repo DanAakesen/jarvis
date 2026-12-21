@@ -34,6 +34,7 @@ import {
   nativeResultTurn,
   readVerifiedCalendarIdentity,
   stageVerifiedCalendarEvents,
+  withoutRouteNotes,
 } from './native-results.js';
 import { startWorkPresentation } from './work-presentation.js';
 import { bindWindowsTurn, releaseWindowsTurn } from './windows-origin.js';
@@ -1980,6 +1981,8 @@ describe('server-derived nativeResults (#2588)', () => {
     phoneConnected = false;
     expect(voiceSolePhone.statusCode).toBe(200);
     expect(voiceSolePhone.json()).toMatchObject({ visual: true, confirmation: expect.stringContaining(calendarPhoneShownNote) });
+    // The note is for the model; what is left is the route's own sentence, which says nothing a screen did.
+    expect(withoutRouteNotes(voiceSolePhone.json().confirmation)).not.toContain('iPhone');
     expect(workspaceDelivered.slice(deliveredBeforePhone)).toEqual([
       expect.objectContaining({ operation: 'create', viewId: 'google-409', target: 'phone', view: expect.objectContaining({ renderer: 'list' }) }),
     ]);

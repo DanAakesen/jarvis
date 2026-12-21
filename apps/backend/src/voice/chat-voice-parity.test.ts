@@ -1149,5 +1149,36 @@ describe.concurrent('Chat and Voice behave the same for the same owner request',
       expect(voice.turns[0]!.failure).toBe(chat.turns[0]!.failure);
       expectParity(rows);
     }, 60_000);
+
+    const withUnreadableCalendar = (events: Record<string, unknown>[]) => async (_api: string, path: string) => {
+      if (path.includes('calendarList')) {
+        return { items: [
+          { id: 'fixture.owner@gmail.com', primary: true, accessRole: 'owner' },
+          { id: 'fixture@group.calendar.google.com', dataOwner: 'fixture.owner@gmail.com', accessRole: 'reader' },
+        ] };
+      }
+      if (path.includes('fixture%40group')) throw new GoogleApiError('forbidden', 403);
+      return { items: events };
+    };
+    const nextRead = [{ steps: [find('calendar next event'), call('calendar_next_event', {})] }];
+    const visit = { id: 'visit', summary: 'Visit', start: { dateTime: '2026-11-23T10:00:00+01:00' }, end: { dateTime: '2026-11-23T12:00:00+01:00' } };
+
+    it.each([
+      ['English', 'When is my next event?', [], /^I couldn't find your next event in the part of your calendar I read, so I can't say whether/u],
+      ['Danish', 'Hvornår er min næste aftale?', [visit], /^Den næste aftale, jeg fandt, er mandag den 23\. november, 10:00 til 12:00, Visit\. Nogle kalendere kunne ikke læses/u],
+    ])('S18k never calls the next event certain or none coming when a calendar could not be read, in both channels (%s)', async (language, question, events, words) => {
+      const { rows, chat, voice } = await runBoth({
+        title: `S18k: a next-event read with an unreadable calendar ends with no text (${language})`,
+        world: { google: withUnreadableCalendar(events) },
+        ...sequence([question]),
+        script: nextRead,
+      });
+      for (const observation of [chat, voice]) {
+        expect(observation.turns[0]).toMatchObject({ kind: 'receipt', reply: expect.stringMatching(words) });
+        expect(observation.turns[0]!.reply).not.toMatch(/nothing in your calendar|ikke noget i din kalender|Your next event|Din næste aftale er/u);
+      }
+      expect(voice.turns[0]!.reply).toBe(chat.turns[0]!.reply);
+      expectParity(rows);
+    }, 60_000);
   });
 });

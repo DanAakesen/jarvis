@@ -54,6 +54,8 @@ interface Wording {
   readonly cutOff: (events: number) => string;
   readonly partial: string;
   readonly nextEvent: (line: string) => string;
+  readonly nextEventFound: (line: string) => string;
+  readonly nextEventEarlier: string;
   readonly noNextEvent: (days: number) => string;
   readonly nextEventUnknown: (days: number) => string;
   readonly freeSummary: (slots: number, minutes: number, label: string) => string;
@@ -83,6 +85,8 @@ const wording: Record<CalendarReadoutLanguage, Wording> = {
     cutOff: events => `The list was cut off at ${events} events, so there may be more.`,
     partial: 'Some calendars could not be read, so this may be incomplete.',
     nextEvent: line => `Your next event is ${line}`,
+    nextEventFound: line => `The next event I found is ${line}`,
+    nextEventEarlier: 'Some calendars could not be read, so there may be an earlier one.',
     noNextEvent: days => `There is nothing in your calendar in the next ${days} days.`,
     nextEventUnknown: days =>
       `I couldn't find your next event in the part of your calendar I read, so I can't say whether there is one in the next ${days} days.`,
@@ -113,6 +117,8 @@ const wording: Record<CalendarReadoutLanguage, Wording> = {
     cutOff: events => `Listen blev afkortet ved ${events} aftaler, så der kan være flere.`,
     partial: 'Nogle kalendere kunne ikke læses, så det kan være ufuldstændigt.',
     nextEvent: line => `Din næste aftale er ${line}`,
+    nextEventFound: line => `Den næste aftale, jeg fandt, er ${line}`,
+    nextEventEarlier: 'Nogle kalendere kunne ikke læses, så der kan være en tidligere.',
     noNextEvent: days => `Der er ikke noget i din kalender de næste ${days} dage.`,
     nextEventUnknown: days =>
       `Jeg kunne ikke finde din næste aftale i den del af din kalender, jeg læste, så jeg kan ikke sige, om der er en inden for de næste ${days} dage.`,
@@ -191,10 +197,12 @@ function scopeLabel(scope: CalendarReadScope, words: Wording): { label: string; 
 function eventText(event: ReadEvent, timeZone: string, singleDay: boolean, words: Wording): string {
   let when: string;
   let day: string;
+  let spansDays: boolean;
   if (event.allDay) {
     day = dateLabel(event.start, words);
     const lastDay = dateLabel(event.end, words, -1);
-    when = lastDay === day || event.end <= event.start ? words.allDay : words.allDayTo(lastDay);
+    spansDays = lastDay !== day && event.end > event.start;
+    when = spansDays ? words.allDayTo(lastDay) : words.allDay;
   } else {
     const start = new Date(event.start);
     const end = new Date(event.end);
@@ -202,14 +210,19 @@ function eventText(event: ReadEvent, timeZone: string, singleDay: boolean, words
     const to = localParts(end > start ? new Date(end.getTime() - 1) : end, timeZone, words);
     const finish = localParts(end, timeZone, words);
     day = from.day;
-    when = from.key === to.key ? words.timeRange(from.time, finish.time) : words.timeRange(from.time, `${to.day} ${finish.time}`);
+    spansDays = from.key !== to.key;
+    when = spansDays ? words.timeRange(from.time, `${to.day} ${finish.time}`) : words.timeRange(from.time, finish.time);
   }
-  return singleDay ? `${when}, ${event.subject}` : `${day}, ${when}, ${event.subject}`;
+  // The day is left out only when the scope names it and the event stays inside it; an event that began on an earlier day keeps its start date.
+  return singleDay && !spansDays ? `${when}, ${event.subject}` : `${day}, ${when}, ${event.subject}`;
 }
+
+/** Ends a sentence with a full stop unless the text, such as an event title, already ends one. */
+const closed = (text: string) => (/[.!?…]$/u.test(text) ? text : `${text}.`);
 
 function eventLine(event: ReadEvent, timeZone: string, singleDay: boolean, words: Wording): string {
   const line = eventText(event, timeZone, singleDay, words);
-  return `${line.charAt(0).toUpperCase()}${line.slice(1)}.`;
+  return closed(`${line.charAt(0).toUpperCase()}${line.slice(1)}`);
 }
 
 /**
@@ -243,17 +256,21 @@ export function calendarReadout(result: unknown, scope: CalendarReadScope, langu
 export const nextEventLookAheadDays = 60;
 
 /**
- * The words for a successful "what is next" read. No event is "nothing" only when the search covered every event it could see; a search
- * that stopped at its own limit says it could not tell.
+ * The words for a successful "what is next" read. No event is "nothing" only when the search covered every event it could see, on every
+ * calendar; a search that stopped at its own limit or could not read a calendar says it could not tell, and a found event is then only
+ * the next one that was seen.
  */
 export function nextEventReadout(result: unknown, timeZone: string, language: CalendarReadoutLanguage = 'en'): string | undefined {
   if (!isRecord(result) || result.timeZone !== timeZone || !('event' in result)) return undefined;
   const words = wording[language] ?? wording.en;
+  const partial = result.partial === true;
   if (result.event === null) {
-    return result.truncated === true ? words.nextEventUnknown(nextEventLookAheadDays) : words.noNextEvent(nextEventLookAheadDays);
+    return result.truncated === true || partial ? words.nextEventUnknown(nextEventLookAheadDays) : words.noNextEvent(nextEventLookAheadDays);
   }
   const events = readEvents([result.event], words.noTitle);
-  return events?.length === 1 ? `${words.nextEvent(eventText(events[0]!, timeZone, false, words))}.` : undefined;
+  if (events?.length !== 1) return undefined;
+  const line = eventText(events[0]!, timeZone, false, words);
+  return partial ? `${closed(words.nextEventFound(line))} ${words.nextEventEarlier}` : closed(words.nextEvent(line));
 }
 
 /** The words for a successful free-time read: how many open stretches, and the first few by when they are. */
