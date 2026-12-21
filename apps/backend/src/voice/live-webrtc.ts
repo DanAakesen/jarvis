@@ -988,7 +988,8 @@ export function createLiveTransport(options: LiveTransportOptions): LiveTranspor
       const reason = typeof event.reason === 'string' ? event.reason : undefined;
       const final = record(event.usage);
       if (epoch.phase !== 'ended') end(epoch, (reason && FOUNDRY_CLOSE[reason]) || 'foundry_closed');
-      if (final) options.onLifecycle?.({ kind: 'usage', epoch: epoch.n, ...(reason ? { closeReason: reason } : {}), usage: final });
+      // Reported even when Foundry sent no `usage` or no `reason`: `session.closed` is the one per-session proof the paid session stopped.
+      options.onLifecycle?.({ kind: 'usage', epoch: epoch.n, closeReason: reason ?? 'unknown', usage: final ?? {} });
       epoch.closeTimer?.();
       epoch.closeTimer = undefined;
       if (epoch.link) closeQuietly(epoch.link);

@@ -673,21 +673,41 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
     };
 
     // Logged before the `finished` guard: Foundry's `session.closed` and a sideband drop often arrive after the call ended, and they are
-    // the only evidence of whether the paid session stopped.
+    // the only evidence of whether the paid session stopped. `callSeconds` is what this host measured from ready to the end, so Foundry's
+    // billed `seconds` and Azure's `RealtimeUsageTime` can be set against it; it is a cross-check, never proof by itself.
+    const readyAt = new Map<number, number>();
+    const callSecondsOf = new Map<number, number>();
     const logEpoch = (event: LiveLifecycleEvent) => {
-      if (event.kind === 'degraded') {
+      if (event.kind === 'ready') {
+        readyAt.set(event.epoch, clock.now());
+      } else if (event.kind === 'degraded') {
         log.warn({ outcome: 'dropped', epoch: event.epoch, ...(event.closeCode !== undefined ? { closeCode: event.closeCode } : {}) }, 'voice.live_entry.sideband');
       } else if (event.kind === 'recovered') {
         log.info({ outcome: 'recovered', epoch: event.epoch }, 'voice.live_entry.sideband');
       } else if (event.kind === 'ended') {
-        log.info({ reason: event.reason, epoch: event.epoch, closeSent: event.closeSent }, 'voice.live_entry.epoch_ended');
-      } else if (event.kind === 'usage' && event.closeReason !== undefined) {
-        const seconds = event.usage.seconds;
+        const started = readyAt.get(event.epoch);
+        if (started !== undefined) callSecondsOf.set(event.epoch, (clock.now() - started) / 1000);
+        const callSeconds = callSecondsOf.get(event.epoch);
         log.info({
-          reason: FOUNDRY_CLOSE_REASONS.has(event.closeReason) ? event.closeReason : 'other',
+          reason: event.reason,
           epoch: event.epoch,
-          ...(typeof seconds === 'number' ? { seconds } : {}),
-        }, 'voice.live_entry.session_closed');
+          closeSent: event.closeSent,
+          ...(callSeconds !== undefined ? { callSeconds } : {}),
+        }, 'voice.live_entry.epoch_ended');
+      } else if (event.kind === 'usage') {
+        const seconds = event.usage.seconds;
+        const provider = typeof seconds === 'number' ? { seconds } : {};
+        if (event.closeReason === undefined) {
+          log.info({ epoch: event.epoch, ...provider }, 'voice.live_entry.session_usage');
+        } else {
+          const callSeconds = callSecondsOf.get(event.epoch);
+          log.info({
+            reason: FOUNDRY_CLOSE_REASONS.has(event.closeReason) ? event.closeReason : event.closeReason === 'unknown' ? 'unknown' : 'other',
+            epoch: event.epoch,
+            ...provider,
+            ...(callSeconds !== undefined ? { callSeconds } : {}),
+          }, 'voice.live_entry.session_closed');
+        }
       }
     };
 

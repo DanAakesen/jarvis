@@ -1229,6 +1229,36 @@ describe('Live entry: the broker\'s grant on every envelope and one closer per o
     expect(harness.logs.some(line => line.includes(call.sessionId))).toBe(false);
   });
 
+  it('the log sets Foundry\'s own seconds beside the seconds this host measured, and a bare session.closed is still logged as the close it is', async () => {
+    const harness = await startHarness();
+    const device = harness.device();
+    const call = await enter(harness, device);
+    harness.clock.advance(60_000);
+    harness.service.emit(call.sessionId, { type: 'session.usage.updated', usage: { seconds: 60 } });
+    await until(() => harness.logged('voice.live_entry.session_usage') === 1, 'the cumulative usage');
+    harness.clock.advance(156_400);
+    device.end();
+    await closed(device);
+    await until(() => harness.closes(call.sessionId) === 1, 'session.close at Foundry');
+    harness.service.closeSession(call.sessionId, 'close_requested', { seconds: 216 });
+    await until(() => harness.logged('voice.live_entry.session_closed') === 1, 'the confirmed close');
+    const line = (message: string) => harness.logs.find(entry => entry.includes(`"msg":"${message}"`)) ?? '';
+    expect(line('voice.live_entry.session_usage')).toContain('"seconds":60');
+    expect(line('voice.live_entry.epoch_ended')).toContain('"callSeconds":216.4');
+    expect(line('voice.live_entry.session_closed')).toContain('"reason":"close_requested"');
+    expect(line('voice.live_entry.session_closed')).toContain('"seconds":216');
+    expect(line('voice.live_entry.session_closed')).toContain('"callSeconds":216.4');
+    expect(harness.logged('voice.live_entry.orphan_reported')).toBe(0);
+
+    const bare = await startHarness();
+    const other = bare.device();
+    const second = await enter(bare, other);
+    bare.service.emit(second.sessionId, { type: 'session.closed' });
+    await until(() => bare.logged('voice.live_entry.session_closed') === 1, 'the bare close');
+    expect(bare.logs.find(entry => entry.includes('"msg":"voice.live_entry.session_closed"'))).toContain('"reason":"unknown"');
+    expect(bare.logs.find(entry => entry.includes('"msg":"voice.live_entry.session_closed"'))).not.toContain('"seconds"');
+  });
+
   it('a teardown while a closer is running waits for it, once: the shutdown ends when Foundry confirms and the close is not repeated', async () => {
     const harness = await startHarness();
     const device = harness.device();
