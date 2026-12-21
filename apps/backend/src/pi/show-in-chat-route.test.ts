@@ -11,6 +11,7 @@ import { createConversationModule } from '../core/conversation.js';
 import type { ConversationStore } from '../core/conversation-store.js';
 import { createPiRoutes } from './routes.js';
 import { createPiTurnRegistry } from './turns.js';
+import { recoveryWords } from './tool-telling.js';
 import { createGoogleModule, travelLegIds } from '../google/tools.js';
 import { createFakeGoogle } from './conformance/groups/google-fake.testkit.js';
 import { NOW, TIME_ZONE, googleSeed } from './conformance/groups/google-seed.testkit.js';
@@ -393,6 +394,23 @@ describe('Apple Maps through the shared PI door', () => {
       confirmation: `Apple Maps found a route: 24 min by car, 18.4 km. Open it in Apple Maps: ${mapsUrl}` });
     expect(server.route).toHaveBeenCalledWith({ origin: 'Invented Hotel', destination: 'Invented Office' }, expect.any(AbortSignal));
     expect(app.chatBlocks.take('7')).toEqual([]);
+
+    // The words the owner gets if the model never writes its answer: Chat keeps the actionable link, a voice never reads it aloud.
+    const told = (turn: typeof grant, language: 'da' | 'en') =>
+      recoveryWords({ receipts: turn.receipts, language, unverified: false, effects: false });
+    expect(told(grant, 'en')).toMatchObject({
+      words: `Apple Maps found a route: 24 min by car, 18.4 km. Open it in Apple Maps: ${mapsUrl}`,
+      spoken: 'Apple Maps found a route: 24 min by car, 18.4 km.', answered: true,
+    });
+    const danish = registry.open({ ownerObjectId: config.auth.ownerObjectId, sessionId: '8', messageId: '43', signal: new AbortController().signal });
+    danish.language = 'da';
+    await tool('find_tools', { turn: danish.turn, query: 'apple maps' });
+    await tool('call_tool', { turn: danish.turn, name: 'apple_maps', arguments: { query: 'Invented Office', origin: 'Invented Hotel' } });
+    expect(told(danish, 'da')).toMatchObject({
+      words: `Apple Maps fandt en rute: 24 min i bil, 18,4 km. Åbn i Apple Maps: ${mapsUrl}`,
+      spoken: 'Apple Maps fandt en rute: 24 min i bil, 18,4 km.', answered: true,
+    });
+    expect(told(danish, 'da').spoken).not.toMatch(/https?:/u);
 
     const nearby = await tool('call_tool', { turn: grant.turn, name: 'apple_maps', arguments: { query: 'Invented Bakery', nearby: 'name' } });
     expect(nearby).toMatchObject({ outcome: 'refused', result: { refused: deviceOnlyRefusal } });

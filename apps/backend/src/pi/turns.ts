@@ -189,8 +189,14 @@ export interface PiTurnGrant {
     readonly answer?: string;
     /** Verified words that are true but not the answer, such as "Found 5 notes." A reply that only has these still needs its closing text. */
     readonly partial?: string;
+    /** A sentence holding a link that makes `answer` actionable (`JarvisTool.readoutLink`). Chat shows it after the answer; Voice never speaks it. */
+    readonly link?: string;
     /** An action that may have changed something the server could not confirm. `intent` completes "I tried to …" when the tool declares one. */
     readonly unresolved?: { readonly intent?: string };
+    /** The door saw a positive sign that this action changed something. An `answer` alone is not that proof. */
+    readonly changed?: boolean;
+    /** The module the tool belongs to, so a read can be told apart from a change in another module. Absent when the tool has none. */
+    readonly area?: string;
   }[];
   /** Bridge calls still in flight or with an unknown outcome (not cleanly answered by the remote service). */
   readonly remote: { unverified: number };

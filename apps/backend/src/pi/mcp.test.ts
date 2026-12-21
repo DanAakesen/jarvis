@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { Writable } from 'node:stream';
 import pino from 'pino';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { recoveryCopy } from '@jarvis/contracts';
 import { buildApp } from '../app.js';
 import { createPiAuth } from '../auth/pi-credential.js';
 import { loadConfig } from '../config.js';
@@ -9,6 +10,7 @@ import { createBrowserAgent, createBrowserAgentModule } from '../core/browser-ag
 import type { ConversationStore } from '../core/conversation-store.js';
 import type { PiActionReceiptStore } from '../database/pi-action-receipts.js';
 import { coreModule } from '../core/index.js';
+import { listReadout } from '../core/list-readout.js';
 import { createMemoryWebSearchStore, createWebSearchModule } from '../core/web-search.js';
 import { createApprovalInterpreter } from '../core/approval-interpreter.js';
 import { ToolFailure, ToolRefusal, type JarvisTool } from '../core/tool-registry.js';
@@ -18,7 +20,8 @@ import { createLogger } from '../logging.js';
 import { createGoogleModule } from '../google/tools.js';
 import { repositoryTools } from '../factory/repository-tools.js';
 import { createVaultModule } from '../vault/index.js';
-import { requestIdentity } from './mcp.js';
+import { observedWriteOutcome, requestIdentity } from './mcp.js';
+import { recoveryWords } from './tool-telling.js';
 import { createPiRoutes } from './routes.js';
 import { createPiTurnRegistry } from './turns.js';
 import { createRemoteMcpBridge, type RemoteMcpBridge } from './remote-mcp.js';
@@ -1516,7 +1519,7 @@ describe('PI MCP door: replayed requests, repeated actions and the call ledger',
     expect(grant.remote.unverified).toBe(0);
     expect(grant.receipts).toEqual([{
       confirmation: 'GitHub reported success for the "issue write" request.', action: true,
-      answer: 'GitHub reported success for the "issue write" request.',
+      answer: 'GitHub reported success for the "issue write" request.', changed: true,
     }]);
 
     await tool('call_tool', call(grant.turn, 'gh_issue_write', { step: 2 }));
@@ -2255,10 +2258,10 @@ describe('PI MCP door: replayed requests, repeated actions and the call ledger',
     await tool('call_tool', call(grant.turn, 'probe_uncertain_write', {}), as('c-4'));
 
     expect(grant.receipts).toEqual([
-      { confirmation: 'Saved the item.', action: true, answer: 'Saved the item.' },
-      { confirmation: 'Not done. The target does not exist.', action: true, failed: true },
-      { confirmation: 'Not done. The downstream service is unavailable.', action: true, failed: true },
-      { confirmation: 'The save may have gone through.', action: true, failed: true, unresolved: {} },
+      { confirmation: 'Saved the item.', action: true, area: 'probe', answer: 'Saved the item.', changed: true },
+      { confirmation: 'Not done. The target does not exist.', action: true, area: 'probe', failed: true },
+      { confirmation: 'Not done. The downstream service is unavailable.', action: true, area: 'probe', failed: true },
+      { confirmation: 'The save may have gone through.', action: true, area: 'probe', failed: true, unresolved: {} },
     ]);
   });
 
@@ -2296,9 +2299,9 @@ describe('PI MCP door: replayed requests, repeated actions and the call ledger',
     await tool('call_tool', call(grant.turn, 'probe_throwing', {}), as('r-2'));
     await tool('call_tool', call(grant.turn, 'probe_refused_read', {}), as('r-3'));
     expect(grant.receipts).toEqual([
-      { confirmation: 'Looked it up.', action: false, answer: words },
-      { confirmation: 'Looked it up.', action: false },
-      { confirmation: 'Not done. Not allowed.', action: false, failed: true },
+      { confirmation: 'Looked it up.', action: false, area: 'probe', answer: words },
+      { confirmation: 'Looked it up.', action: false, area: 'probe' },
+      { confirmation: 'Not done. Not allowed.', action: false, area: 'probe', failed: true },
     ]);
     expect(answered.text).not.toContain(words);
     expect(logged()).not.toContain(words);
@@ -2317,5 +2320,84 @@ describe('PI MCP door: replayed requests, repeated actions and the call ledger',
     unknown.discovered.add('probe_readable');
     await tool('call_tool', call(unknown.turn, 'probe_readable', {}), as('l-2'));
     expect(seen).toEqual(['da', undefined]);
+  });
+
+  it('tells a tool registered tomorrow with only a declared list, beside a write and a refused read, in both languages', async () => {
+    const listing = listReadout({
+      items: 'rows', noun: { en: { one: 'widget', many: 'widgets' }, da: { one: 'dims', many: 'dimser' } }, describe: row => [row.label],
+    });
+    const lookup: JarvisTool = {
+      ...counting('probe_widgets', { defaultEffect: 'read' }, () => ({ rows: [{ label: 'Blue widget', secret: 'ROW-SECRET' }, { label: 'Red\u200b' }], truncated: false })).tool,
+      readout: listing,
+    };
+    const emptyLookup: JarvisTool = { ...counting('probe_widgets_none', { defaultEffect: 'read' }, () => ({ rows: [], truncated: true })).tool, readout: listing };
+    const bareLookup = counting('probe_bare', { defaultEffect: 'read' }, () => ({ rows: [{ label: 'x' }] })).tool;
+    const refusedLookup: JarvisTool = {
+      ...counting('probe_refused', { defaultEffect: 'read' }).tool, readout: listing,
+      execute: async () => { throw new ToolRefusal('Not allowed.'); },
+    };
+    const write = counting('calendar_update_event', { defaultEffect: 'action' }, () => ({ saved: true }), meetingReceipt);
+    const { registry, tool } = setup([], { tools: [lookup, emptyLookup, bareLookup, refusedLookup, write.tool] });
+    const grant = open(registry);
+    for (const name of ['probe_widgets', 'probe_widgets_none', 'probe_bare', 'probe_refused', 'calendar_update_event']) grant.discovered.add(name);
+    await tool('call_tool', call(grant.turn, 'probe_widgets', {}), as('n-1'));
+    expect(grant.receipts).toHaveLength(1);
+    const found = (language: 'da' | 'en') => recoveryWords({ receipts: grant.receipts, language, unverified: false, effects: false });
+    expect(found('en')).toEqual({
+      words: 'I found 2 widgets. Blue widget. Red.', spoken: 'I found 2 widgets. Blue widget. Red.', told: true, answered: true, readSucceeded: true,
+    });
+    const danish = open(registry);
+    danish.language = 'da';
+    danish.discovered.add('probe_widgets');
+    await tool('call_tool', call(danish.turn, 'probe_widgets', {}), as('n-da'));
+    expect(recoveryWords({ receipts: danish.receipts, language: 'da', unverified: false, effects: false }).words).toBe('Jeg fandt 2 dimser. Blue widget. Red.');
+    await tool('call_tool', call(grant.turn, 'calendar_update_event', { text: 'Weekly sync' }), as('n-4'));
+    await tool('call_tool', call(grant.turn, 'probe_widgets_none', {}), as('n-2'));
+    expect(found('en').words).toContain("I couldn't see all of them, so I can't say there are no widgets.");
+    await tool('call_tool', call(grant.turn, 'probe_bare', {}), as('n-3'));
+    await tool('call_tool', call(grant.turn, 'probe_refused', {}), as('n-5'));
+    expect(grant.receipts).toHaveLength(5);
+    const mixed = found('en');
+    // The write is told first and never stands for the answer. The list read before it shares its module, so it may describe a state
+    // the write changed: it is still told, after a plain mark that it is from before. A read after the write is told as is, and a read
+    // with nothing to tell or a refused read is said once and plainly.
+    expect(mixed.words).toBe([
+      'I renamed the meeting "Weekly sync".',
+      "I couldn't see all of them, so I can't say there are no widgets.",
+      recoveryCopy.earlier.en,
+      'I found 2 widgets. Blue widget. Red.',
+      recoveryCopy.replyNotWritten.en,
+      recoveryCopy.generic.en,
+    ].join(' '));
+    expect(mixed).toMatchObject({ told: true, answered: false, readSucceeded: true });
+    expect(mixed.words).not.toMatch(/ROW-SECRET/u);
+    expect(grant.receipts.filter(receipt => receipt.action)).toHaveLength(1);
+  });
+});
+
+describe('what the door records for an action that only presents something', () => {
+  const presenter = { name: 'probe_present', receipt: undefined };
+  const view = { artifactId: 'a1', version: 1, confirmation: 'Showing it.' };
+  const observe = (over: { result?: unknown; outcome?: 'ok' | 'refused' | 'error'; unknown?: boolean; shown?: boolean; tool?: typeof presenter } = {}) =>
+    observedWriteOutcome(over.tool ?? presenter, 'action', over.outcome ?? 'ok', {}, 'result' in over ? over.result : view, over.unknown ?? false, over.shown);
+
+  it('settles a successful call whose presentation the route confirmed as visible, though its result has no write marker', () => {
+    expect(observe({ shown: true })).toMatchObject({ outcome: 'ok', changed: false });
+    expect(observe({ shown: true })).not.toHaveProperty('outcomeUnknown');
+  });
+
+  it.each([
+    ['a presentation the route did not confirm', {}],
+    ['a result that reports a partial status', { result: { ...view, status: 'partial' }, shown: true }],
+    ['an unverified status', { result: { ...view, status: 'unverified' }, shown: true }],
+    ['an error that says the work may have happened', { outcome: 'error' as const, unknown: true, shown: true }],
+  ])('stays unconfirmed for %s', (_name, over) => {
+    expect(observe(over)).toMatchObject({ outcomeUnknown: true });
+  });
+
+  it('keeps a tool that declares its own receipt to that declaration, shown or not', () => {
+    const declared = { name: 'probe_saved', receipt: meetingReceipt };
+    expect(observe({ tool: declared, result: { saved: true }, shown: true })).toMatchObject({ changed: true });
+    expect(observe({ tool: declared, result: {}, shown: true })).not.toHaveProperty('outcomeUnknown');
   });
 });

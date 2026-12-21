@@ -5,6 +5,7 @@ import { isCloud, isCloudEvent } from '../icloud/caldav.js';
 import { CalendarError } from '../icloud/credentials.js';
 import { calendarLocalTime, localDateTimeUtc, validDateParts } from '../calendar-time.js';
 import { calendarReadout, freeSlotsReadout, nextEventLookAheadDays, nextEventReadout } from './calendar-readout.js';
+import { mailDraftsReadout, mailSearchReadout } from './mail-readout.js';
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import type { FastifyRequest } from 'fastify';
@@ -2357,6 +2358,9 @@ export function createGoogleModule(
         additionalProperties: false,
       },
       sensitive: true,
+      readout: mailSearchReadout,
+      // Subjects and senders show what a search found, not what any message says.
+      searchEvidence: () => true,
       execute: async (raw, request, signal) => {
         const input = object(raw);
         if (input?.threadId === 'selected') {
@@ -2420,6 +2424,7 @@ export function createGoogleModule(
         additionalProperties: false,
       },
       sensitive: true,
+      readout: mailDraftsReadout,
       execute: async (raw, _request, signal) => {
         const maxResults = object(raw)?.maxResults ?? 5;
         if (typeof maxResults !== 'number' || !Number.isInteger(maxResults) ||

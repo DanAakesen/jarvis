@@ -634,12 +634,21 @@ function actionUnverified(turn: ResponseTurn, closed = false): boolean {
 }
 
 /**
+ * A call of a tool that only presents something and whose display Dan can see: showing it is all it did, so it is a settled result
+ * and never an effect that still has to be confirmed. A call the display never reached, or that failed or is unresolved, is not.
+ */
+const settledPresentation = (receipt: PiTurnGrant['receipts'][number]): boolean =>
+  receipt.action && receipt.presentationOnly === true && receipt.visual === true && !receipt.failed && !receipt.unresolved;
+
+/**
  * What this server's own door ledger proves, whatever the stream said: no action ran, is running or is in flight, and every
- * receipt is a read. A stream item that never closed cannot have changed anything then, because the door runs every Jarvis call.
+ * receipt is a read or a settled presentation. A stream item that never closed cannot have changed anything then, because the door
+ * runs every Jarvis call. Each settled presentation is one counted action and one action run, and every other one still counts.
  */
 function ledgerShowsReadsOnly(grant: PiTurnGrant): boolean {
-  return grant.actions.count === 0 && grant.actionRuns.length === 0 && grant.pushes.count === 0 && grant.remote.unverified === 0 &&
-    grant.requests.count === grant.requests.completed && grant.receipts.every(receipt => !receipt.action);
+  const presented = grant.receipts.filter(settledPresentation).length;
+  return grant.actions.count === presented && grant.actionRuns.length === presented && grant.pushes.count === 0 && grant.remote.unverified === 0 &&
+    grant.requests.count === grant.requests.completed && grant.receipts.every(receipt => !receipt.action || settledPresentation(receipt));
 }
 
 /**
@@ -659,10 +668,15 @@ function unexpectedFailure(error: unknown, turn: ResponseTurn | undefined, langu
   });
 }
 
-/** A visual Dan can see is the whole answer. An action is told in words, even when its receipt carries a visual, unless the tool only presents it. */
+/**
+ * A visual Dan can see is the whole answer only when it accounts for every call of the turn: each call produced a display itself
+ * (`visual`) or only presented one. Nothing records which earlier read a model-composed visual shows, so a read that produced no
+ * display of its own is a result of its own, told with or without words and never silenced by a display beside it. An action is told
+ * in words, even when its receipt carries a visual, unless the tool only presents it, and a failed call always is.
+ */
 function visualIsTheAnswer(grant: PiTurnGrant): boolean {
-  return grant.receipts.some(receipt => receipt.visual) &&
-    !grant.receipts.some(receipt => receipt.failed || (receipt.action && !(receipt.visual && receipt.presentationOnly)));
+  return grant.receipts.length > 0 && grant.receipts.every(receipt =>
+    !receipt.failed && !receipt.unresolved && receipt.visual === true && (!receipt.action || receipt.presentationOnly === true));
 }
 
 /** The kinds that stand for a turn which ended without the model's own answer; a cause such as a busy service keeps its own sentence. */
@@ -693,9 +707,11 @@ function withRecordedOutcome(error: PiGatewayError, turn: ResponseTurn | undefin
     : error.kind === 'cut_off' && grant.results.length > 0 ? 'cut_off_clean'
     : error.kind;
   if (!recovery.told && !recoveryKinds.has(kind)) return kind === error.kind ? error : new PiGatewayError(error.code, kind, { cause: error, detail: error.detail });
+  // Chat keeps the blocks of a turn only beside a told message, so a reply that was not written must not cost Dan the visual he can see.
+  const keepsVisual = kind === 'reply_not_written' && grant.receipts.some(receipt => receipt.visual) && !grant.receipts.some(receipt => receipt.failed);
   return new PiGatewayError(error.code, kind, {
     cause: error, detail: error.detail, words: recovery.words,
-    ...(recovery.told ? { receipt: recovery.words } : {}), ...(recovery.answered ? { answered: true } : {}),
+    ...(recovery.told || keepsVisual ? { receipt: recovery.spoken } : {}), ...(recovery.answered ? { answered: true } : {}),
   });
 }
 
@@ -1657,8 +1673,16 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
     let failure: PiGatewayError | undefined;
     let rounds = 1;
     let timeoutFailure: PiGatewayError | undefined;
+    // Text since the last tool call and whether a long reply was kept, outside the try so a failed turn can tell a visual-only answer.
+    let segment = '';
+    let retainedReply = false;
     // The owner's own words decide the language of everything said for him when the model does not answer.
     const ownerLanguage = detectLanguage([input.text]);
+    // A visual Dan can see, with only reads behind it and no words after it, is the answer however the turn ended: a stream that broke
+    // and a deadline that passed read the same, and neither is a failure he must hear about.
+    const displayedOnly = () => turn !== undefined && !retainedReply && !segment.trim() && visualIsTheAnswer(turn.grant) &&
+      !effectsPossible(turn, true) && !turn.grant.receipts.some(receipt => receipt.unresolved);
+    let deadlineNoticed = false;
     const deadlineFailure = () => {
       const hasSuccessfulReceipt = turn !== undefined && turn.grant.receipts.some(receipt => !receipt.failed);
       const actionPossible = turn !== undefined && (actionUnverified(turn) ||
@@ -1668,7 +1692,8 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
       }), turn, ownerLanguage);
     };
     const notifyDeadline = () => {
-      if (!timedOut()) return;
+      if (!timedOut() || displayedOnly()) return;
+      deadlineNoticed = true;
       const error = deadlineFailure();
       try { input.onTurnDeadline?.(error.spokenMessage); }
       catch { logStreamFailure('deadline_notice_failed', null); }
@@ -1825,9 +1850,7 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
       const text = formatTurn({
         ...(attachedContext === undefined ? {} : { context: attachedContext }), turn: grant.turn, now: now(), timeZone: options.timeZone, text: input.text, notes,
       });
-      let segment = '';
       let boundaries = 0;
-      let retainedReply = false;
       for await (const event of respond(conversationId, text, deadline, turn)) {
         spend.note(event);
         // The model has the message once the provider answers, so the overview is not sent again on the next turn.
@@ -1908,9 +1931,23 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
         // The conversation itself may be gone; forget it so the next message starts a new one.
         await options.store.dropConversation(options.owner, AbortSignal.timeout(5_000)).catch(() => {});
       }
-      if (outcome === 'timeout') throw failure = deadlineFailure();
+      if (outcome === 'timeout') {
+        failure = deadlineFailure();
+        // Only when Dan was not already told the turn timed out; the outcome stays a timeout for the record.
+        if (!deadlineNoticed && displayedOnly()) {
+          try { input.onVisualAnswer?.(); } catch { /* Observing the turn never changes it. */ }
+          return;
+        }
+        throw failure;
+      }
       if (outcome === 'failed' && !rejectedSelection) {
-        throw failure = withRecordedOutcome(error instanceof PiGatewayError ? error : unexpectedFailure(error, turn, ownerLanguage), turn, ownerLanguage);
+        const recovered = withRecordedOutcome(error instanceof PiGatewayError ? error : unexpectedFailure(error, turn, ownerLanguage), turn, ownerLanguage);
+        failure = recovered;
+        if (displayedOnly()) {
+          try { input.onVisualAnswer?.(); } catch { /* Observing the turn never changes it. */ }
+          return;
+        }
+        throw recovered;
       }
       throw error;
     } finally {

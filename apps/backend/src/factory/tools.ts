@@ -11,6 +11,9 @@ import type { ConversationMessage } from '../core/conversation-store.js';
 import { isPiCall, isPiWake, piWakeSource } from '../core/pi-authority.js';
 import { readAttachedOwnerMessage } from '../core/owner-message.js';
 import { taskStates, type TaskState } from './task-lifecycle.js';
+import { factoryTasksReadout } from './task-readout.js';
+import { factoryReleasesReadout } from './release-readout.js';
+import { factoryProjectsReadout } from './project-readout.js';
 import { projectFields, type Project, type UpdateProject } from './projects.js';
 import type { IssueWorkerChoice, TaskDetail, TaskListFilters, TaskRecord } from './task-store.js';
 import { readSettings, settingsOptions } from '../core/settings.js';
@@ -1192,6 +1195,7 @@ export const factoryTools: readonly JarvisTool[] = [
     description: 'List active Software Factory projects and their IDs for selecting a project. Use when Dan asks which projects exist.',
     inputSchema: { type: 'object', properties: {}, additionalProperties: false },
     reflexSafe: true,
+    readout: factoryProjectsReadout,
     execute: async (_input, request) => {
       const store = requireStore(request.server.projectStore, 'Project service');
       return (await store.list()).map(projectSummary);
@@ -1268,6 +1272,7 @@ export const factoryTools: readonly JarvisTool[] = [
     description: 'List Software Factory tasks using the same bounded filters as the Tasks API.',
     inputSchema: { type: 'object', properties: taskFiltersSchema, additionalProperties: false },
     reflexSafe: true,
+    readout: factoryTasksReadout,
     execute: async (input, request) => {
       const store = requireStore(request.server.taskStore, 'Task service');
       const filters = taskListFilters(input as TaskListInput);
@@ -1311,6 +1316,7 @@ export const factoryTools: readonly JarvisTool[] = [
       additionalProperties: false,
     },
     reflexSafe: true,
+    readout: factoryReleasesReadout,
     execute: async (input, request) => {
       const project = await activeProject((input as { projectId: string }).projectId, request);
       const store = requireStore(request.server.releaseViewStore, 'Release service');

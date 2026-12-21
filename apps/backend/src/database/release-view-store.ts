@@ -1,5 +1,6 @@
 import sql from 'mssql';
 import { databaseReadRequest } from './wake-retry.js';
+import { RELEASE_LIST_LIMIT } from '../factory/release-view.js';
 import type {
   DeploymentRecord, PullRequestRecord, ReleaseRecord, ReleaseViewStore, WorkflowRunRecord,
 } from '../factory/release-view.js';
@@ -40,7 +41,7 @@ export function createReleaseViewStore(pool: sql.ConnectionPool): ReleaseViewSto
     async read(projectId) {
       const requests = () => databaseReadRequest(pool).input('projectId', sql.BigInt, BigInt(projectId));
       const [releases, pullRequests, workflowRuns, deployments] = await Promise.all([
-        requests().query<ReleaseRow>(`SELECT TOP (50) CONVERT(varchar(19), r.id) AS id, version, sha, status,
+        requests().query<ReleaseRow>(`SELECT TOP (${RELEASE_LIST_LIMIT}) CONVERT(varchar(19), r.id) AS id, version, sha, status,
           created_at AS createdAt, released_at AS releasedAt
           FROM dbo.releases AS r WHERE r.project_id = @projectId ORDER BY r.created_at DESC, r.id DESC;`),
         requests().query<PullRequestRow>(`SELECT TOP (100) CONVERT(varchar(19), pr.id) AS id, pr.number,

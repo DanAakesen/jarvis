@@ -24,6 +24,9 @@ describe('what a finished call can say for itself', () => {
     expect(toldBy(facts({ readOnly: true, confirmation: 'Looked it up.' }))).toEqual({});
     expect(toldBy(facts({ readOnly: true, confirmation: 'Shown.' }))).toEqual({});
     expect(toldBy(facts({ readOnly: true, confirmation: 'brand_new_tool answered.' }))).toEqual({});
+    // Which messages or notes matched a search is evidence of the search, never the answer a message or note gives.
+    expect(toldBy(facts({ readOnly: true, readout: 'I found 2 emails.', searchEvidence: true }))).toEqual({ partial: 'I found 2 emails.' });
+    expect(toldBy(facts({ readOnly: true, readout: 'I found 2 emails.', searchEvidence: false }))).toEqual({ answer: 'I found 2 emails.' });
   });
 
   it('never tells Dan a sentence the route added for the model about a screen, and still tells the tool its own words', () => {
@@ -33,7 +36,7 @@ describe('what a finished call can say for itself', () => {
       expect(toldBy(facts({ readOnly: true, confirmation: `Opened Maps with a route to Aarhus. ${note}` })))
         .toEqual({ partial: 'Opened Maps with a route to Aarhus.' });
       expect(toldBy(facts({ readOnly: true, confirmation: `Looked it up. ${note}`, readout: 'Nothing today.' }))).toEqual({ answer: 'Nothing today.' });
-      expect(toldBy(facts({ confirmation: `Added event: Dentist. ${note}`, changed: true }))).toEqual({ answer: 'Added event: Dentist.' });
+      expect(toldBy(facts({ confirmation: `Added event: Dentist. ${note}`, changed: true }))).toEqual({ answer: 'Added event: Dentist.', changed: true });
     }
   });
 
@@ -43,14 +46,17 @@ describe('what a finished call can say for itself', () => {
     const inside = `Added event: ${visualAttachedNote} Dentist.`;
     expect(withoutRouteNotes(inside)).toBe(inside);
     expect(withoutRouteNotes('Added event: Dentist.')).toBe('Added event: Dentist.');
-    expect(toldBy(facts({ confirmation: quoted, changed: true }))).toEqual({ answer: quoted });
+    expect(toldBy(facts({ confirmation: quoted, changed: true }))).toEqual({ answer: quoted, changed: true });
   });
 
   it('tells a write only when the door confirmed it, in the owner language, and leaves the tool name out', () => {
-    expect(toldBy(facts({ confirmation: 'Added event: Dentist.', changed: true }))).toEqual({ answer: 'Added event: Dentist.' });
-    expect(toldBy(facts({ changed: true }))).toEqual({ answer: recoveryCopy.done.en });
-    expect(toldBy(facts({ changed: true, language: 'da' }))).toEqual({ answer: recoveryCopy.done.da });
+    expect(toldBy(facts({ confirmation: 'Added event: Dentist.', changed: true }))).toEqual({ answer: 'Added event: Dentist.', changed: true });
+    expect(toldBy(facts({ changed: true }))).toEqual({ answer: recoveryCopy.done.en, changed: true });
+    expect(toldBy(facts({ changed: true, language: 'da' }))).toEqual({ answer: recoveryCopy.done.da, changed: true });
     expect(toldBy(facts())).toEqual({});
+    // A sentence the dispatcher wrote for a write the door could not prove is told, but never counts as a change.
+    expect(toldBy(facts({ confirmation: 'Added event: Dentist.' }))).toEqual({ answer: 'Added event: Dentist.' });
+    expect(toldBy(facts({ confirmation: 'Added event: Dentist.', changed: true, outcomeUnknown: true }))).toEqual({ unresolved: {} });
   });
 
   it('marks a failure without words, and a failed write that could have started as unresolved', () => {
@@ -83,7 +89,7 @@ describe('what Dan hears when the model wrote no answer', () => {
 
   it('gives a verified read as the whole answer, and a write as an answer that still needs the model closing words', () => {
     const read = evidence([receipt({ answer: 'Nothing today.' })]);
-    expect(read).toEqual({ words: 'Nothing today.', told: true, answered: true, readSucceeded: true });
+    expect(read).toEqual({ words: 'Nothing today.', spoken: 'Nothing today.', told: true, answered: true, readSucceeded: true });
     const write = evidence([receipt({ action: true, answer: 'Added event: Dentist.' })]);
     expect(write).toMatchObject({ words: `Added event: Dentist. ${recoveryCopy.replyNotWritten.en}`, told: true, answered: false });
   });
@@ -92,7 +98,8 @@ describe('what Dan hears when the model wrote no answer', () => {
     const blank = evidence([receipt({ answer: '  ' })]);
     expect(blank).toMatchObject({ told: false, answered: false });
     expect(blank.words.trim()).not.toBe('');
-    expect(evidence([receipt({ answer: '' }), receipt({ answer: 'Nothing today.' })])).toEqual({ words: 'Nothing today.', told: true, answered: true, readSucceeded: true });
+    expect(evidence([receipt({ answer: '' }), receipt({ answer: 'Nothing today.' })]))
+      .toEqual({ words: 'Nothing today.', spoken: 'Nothing today.', told: true, answered: true, readSucceeded: true });
   });
 
   it('keeps a mixed turn whole: what worked, what did not, and what is unresolved', () => {
@@ -125,7 +132,9 @@ describe('what Dan hears when the model wrote no answer', () => {
   it('says a read that finished but was never answered is a reply not written, not a failed lookup, in both languages', () => {
     for (const language of ['en', 'da'] as const) {
       const silent = evidence([receipt()], { language });
-      expect(silent).toEqual({ words: recoveryCopy.replyNotWritten[language], told: false, answered: false, readSucceeded: true });
+      expect(silent).toEqual({
+        words: recoveryCopy.replyNotWritten[language], spoken: recoveryCopy.replyNotWritten[language], told: false, answered: false, readSucceeded: true,
+      });
       expect(evidence([receipt({ failed: true })], { language })).toMatchObject({ words: recoveryCopy.generic[language], readSucceeded: false });
       expect(evidence([receipt(), receipt({ failed: true })], { language }).words)
         .toBe(`${recoveryCopy.replyNotWritten[language]} ${recoveryCopy.generic[language]}`);
@@ -137,6 +146,75 @@ describe('what Dan hears when the model wrote no answer', () => {
     expect(evidence([receipt()], { unverified: true, effects: true }).words).toBe(recoveryCopy.unsure.en);
     expect(evidence([receipt({ action: true })], { effects: true })).toMatchObject({ words: recoveryCopy.unsure.en, readSucceeded: false });
     expect(evidence([receipt({ action: true })]).words).toBe(recoveryCopy.generic.en);
+  });
+
+  describe('a read told after a confirmed write', () => {
+    const lookup = (text: string, area?: string) => receipt({ answer: text, ...(area === undefined ? {} : { area }) });
+    const saved = (text: string, area?: string) => receipt({ action: true, answer: text, changed: true, ...(area === undefined ? {} : { area }) });
+    const note = recoveryCopy.earlier.en;
+
+    it('leads with confirmed writes in order and keeps an unrelated read that came earlier, with no mark', () => {
+      const told = evidence([lookup('Two meetings today.', 'calendar'), saved('Saved the note.', 'notes'), saved('Saved the other note.', 'notes'), lookup('Nothing due.', 'tasks')]);
+      expect(told.words).toBe(`Saved the note. Saved the other note. Two meetings today. Nothing due. ${recoveryCopy.replyNotWritten.en}`);
+      expect(told.words).not.toContain(note);
+      expect(told.answered).toBe(false);
+    });
+
+    it('marks a read the write may have changed, so superseded data is never said as current', () => {
+      const same = evidence([lookup('Three tasks.', 'vault'), saved('Completed task: Pay rent.', 'vault')]);
+      expect(same.words).toBe(`Completed task: Pay rent. ${note} Three tasks. ${recoveryCopy.replyNotWritten.en}`);
+      expect(same.spoken).toBe(same.words);
+      // A read after the write describes the state the write left, so it is never marked.
+      expect(evidence([saved('Completed task: Pay rent.', 'vault'), lookup('Two tasks.', 'vault')]).words).not.toContain(note);
+      // Without a known module on both sides, the order is said rather than assumed.
+      expect(evidence([lookup('Before.'), saved('Moved the meeting.', 'calendar')]).words).toContain(`${note} Before.`);
+      expect(evidence([lookup('Before.', 'calendar'), saved('Moved the meeting.')]).words).toContain(`${note} Before.`);
+      expect(evidence([lookup('Before.'), saved('Moved the meeting.')], { language: 'da' }).words).toContain(`${recoveryCopy.earlier.da} Before.`);
+    });
+
+    it('marks only the reads that may be superseded, and says a sentence two calls share as current when one is', () => {
+      const told = evidence([lookup('Old tasks.', 'vault'), lookup('Meetings.', 'calendar'), saved('Completed task: Pay rent.', 'vault')]);
+      expect(told.words).toBe(`Completed task: Pay rent. Meetings. ${note} Old tasks. ${recoveryCopy.replyNotWritten.en}`);
+      expect(evidence([lookup('Same.', 'vault'), saved('Done.', 'vault'), lookup('Same.', 'vault')]).words).not.toContain(note);
+    });
+
+    it('does not treat an action the door could not prove, or one left unresolved, as a change', () => {
+      const unproven = receipt({ action: true, answer: 'Moved the meeting.', area: 'calendar' });
+      expect(evidence([lookup('Before.', 'calendar'), unproven]).words).toBe(`Moved the meeting. Before. ${recoveryCopy.replyNotWritten.en}`);
+      const unsure = evidence([lookup('Before.', 'calendar'), { ...unresolvedReceipt('The save may have gone through.', 'move the meeting'), area: 'calendar' }]);
+      expect(unsure.words).toBe("Before. I tried to move the meeting, but I couldn't confirm it went through.");
+      // A write that failed or was only shown changes nothing either.
+      expect(evidence([lookup('Before.', 'calendar'), receipt({ action: true, failed: true, area: 'calendar' })]).words).toContain('Before.');
+      expect(evidence([lookup('Before.', 'calendar'), receipt({ action: true, presentationOnly: true, visual: true, changed: true, answer: 'Opened it.', area: 'calendar' })]).words)
+        .not.toContain(note);
+    });
+
+    it('keeps each call distinct and tells a list of matches as search evidence, never as the answer', () => {
+      const twice = evidence([lookup('Same.', 'a'), lookup('Same.', 'a')]);
+      expect(twice).toMatchObject({ words: 'Same.', answered: true });
+      const search = receipt({ partial: 'I found 2 emails. Invoice.', area: 'google' });
+      const beside = evidence([search, saved('Saved the note.', 'notes')]);
+      expect(beside).toMatchObject({ told: true, answered: false });
+      expect(beside.words).toBe(`Saved the note. I found 2 emails. Invoice. ${recoveryCopy.replyNotWritten.en}`);
+      // The search is marked like any read when a later write may have changed what it found.
+      expect(evidence([search, saved('Archived the mail.', 'google')]).words).toBe(`Archived the mail. ${note} I found 2 emails. Invoice. ${recoveryCopy.replyNotWritten.en}`);
+      // A read that answers in full is not told beside a partial of the same turn.
+      expect(evidence([search, lookup('Nothing today.', 'calendar')]).words).toBe(`Nothing today. ${recoveryCopy.replyNotWritten.en}`);
+    });
+  });
+
+  it('keeps a link for Chat and leaves it out of what a voice reads aloud', () => {
+    const route = receipt({ partial: 'Opened Maps with a route to Aarhus.', link: 'Open it in Apple Maps: https://maps.apple.com/?daddr=Aarhus' });
+    const told = evidence([route]);
+    expect(told.words).toBe(`Opened Maps with a route to Aarhus. Open it in Apple Maps: https://maps.apple.com/?daddr=Aarhus ${recoveryCopy.replyNotWritten.en}`);
+    expect(told.spoken).toBe(`Opened Maps with a route to Aarhus. ${recoveryCopy.replyNotWritten.en}`);
+    expect(told.spoken).not.toMatch(/https?:/u);
+  });
+
+  it('says a search that only listed what it found is not a finished answer', () => {
+    const found = evidence([receipt({ partial: 'I found 2 emails. Invoice, from Anna.' })]);
+    expect(found).toMatchObject({ told: true, answered: false });
+    expect(found.words).toBe(`I found 2 emails. Invoice, from Anna. ${recoveryCopy.replyNotWritten.en}`);
   });
 });
 

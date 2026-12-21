@@ -1,6 +1,9 @@
 import type { FastifyInstance } from 'fastify';
 import type { Project } from './projects.js';
 
+/** The most releases one read returns, newest first. A list this long may have more behind it. */
+export const RELEASE_LIST_LIMIT = 50;
+
 export interface ReleaseRecord {
   readonly id: string;
   readonly version: string;

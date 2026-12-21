@@ -6,14 +6,18 @@ export type PiErrorCode =
 /**
  * A failure with fixed, plain words for Dan (`userMessage` in Chat, `spokenMessage` in Voice; the same words, from `failureCopy` in
  * `@jarvis/contracts`, so a failure reads and sounds alike). Provider text never reaches them. A turn that ended without the model's
- * own answer carries `words` instead, built by the shared recovery in `tool-telling.ts` in the owner's language. The stable `code` and
- * the sanitised `detail` stay on the error for the log, the smoke and diagnostics.
+ * own answer carries `words` instead, built by the shared recovery in `tool-telling.ts` in the owner's language. When results are
+ * told, `words` is the Chat form and may hold the links that make a result actionable, and `receipt` is the spoken form without them.
+ * The stable `code` and the sanitised `detail` stay on the error for the log, the smoke and diagnostics.
  */
 export class PiGatewayError extends Error {
   readonly userMessage: string;
   readonly spokenMessage: string;
   readonly detail: string | undefined;
-  /** A final message backed by actual tool results, not an error string or model reply. Keep it out of diagnostics. */
+  /**
+   * The spoken form of a final message backed by actual tool results, not an error string or model reply, or the sentence that a reply
+   * was not written beside a visual Dan can see, so Chat stores it with that visual. Keep it out of diagnostics.
+   */
   readonly receipt: string | undefined;
   /** The receipt is the answer: a verified read told from its own result, with nothing changed and no step of the turn unverified. */
   readonly answered: boolean;

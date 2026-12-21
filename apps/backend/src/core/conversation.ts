@@ -1227,7 +1227,7 @@ return {
               if (roundController.signal.aborted) interrupted = true;
               else if (error instanceof PiGatewayError && error.receipt) {
                 receiptFailure = error;
-                partial = error.receipt;
+                partial = error.userMessage;
               } else if (piRequested) {
                 activationFailure = error instanceof Error ? error : new Error('PI activation failed');
               } else throw error;
