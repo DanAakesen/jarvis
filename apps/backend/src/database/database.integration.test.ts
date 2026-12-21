@@ -14,6 +14,7 @@ import { createInboxIndexStore } from './inbox-index-store.js';
 import { createInboxOpsStore } from './inbox-ops-store.js';
 import { createScreenFrameUsageStore, WATCH_FRAME_PENDING_COST_DKK } from './screen-usage-store.js';
 import { createUsageStore } from './usage-store.js';
+import { createLiveUsageStore } from './live-usage-store.js';
 import { createPiStore } from './pi-store.js';
 import { createNotesPreferencesStore } from './notes-preferences-store.js';
 import { createXPostStore } from './x-post-store.js';
@@ -1013,6 +1014,65 @@ describe('real SQL Server migration contract', () => {
         await pool.request().batch(down);
       }
       expect((await pool.request().query("SELECT OBJECT_ID(N'dbo.inbox_spend', N'U') AS id")).recordset).toEqual([{ id: null }]);
+    });
+  });
+  describe('GPT-Live usage (#2634)', () => {
+    it('folds ready, an unconfirmed end and the provider close of one provider session into a single confirmed row', async () => {
+      const schema = await readFile(new URL('../../../../db/migrations/0158_live_voice_calls.sql', import.meta.url), 'utf8');
+      const down = await readFile(new URL('../../../../db/migrations/down/0158_live_voice_calls.sql', import.meta.url), 'utf8');
+      await pool.request().batch(schema);
+      // The app's own store, which the Live entry host records through; synthetic ids only.
+      const record = createUsageStore(pool).recordLiveCall!;
+      const read = (from: Date | null, to: Date) => createLiveUsageStore(pool).liveUsage(from, to);
+      const providerSessionId = 'synthetic-live-session-0001';
+      const started = new Date('2026-12-01T10:00:00.000Z');
+      const at = (seconds: number) => new Date(started.getTime() + seconds * 1000);
+      const window = [new Date('2026-12-01T00:00:00.000Z'), new Date('2026-12-02T00:00:00.000Z')] as const;
+      try {
+        await record({ providerSessionId, jarvisSessionId: '1', epoch: 1, at: started });
+        expect(await read(...window)).toMatchObject({
+          calls: 1, providerSeconds: null, unreportedCalls: 1, unconfirmedCalls: 1, mayStillBeCharging: true,
+          recent: [{ closure: 'unconfirmed', endedAt: null, providerSeconds: null, providerSecondsFinal: false }],
+        });
+
+        // The host's own end is not the provider's word: the call stays unconfirmed with no provider seconds.
+        await record({ providerSessionId, jarvisSessionId: '1', epoch: 1, at: at(218), ended: true, elapsedSeconds: 218.5 });
+        expect(await read(...window)).toMatchObject({
+          calls: 1, providerSeconds: null, elapsedSeconds: 218.5, mayStillBeCharging: true,
+          recent: [{ closure: 'unconfirmed', endedAt: at(218).toISOString(), providerSeconds: null }],
+        });
+
+        // The provider's close arrives on the same id: the one row is confirmed with the final seconds. A duplicate close and a
+        // late unconfirmed observation change nothing.
+        const close = { providerSessionId, jarvisSessionId: '1', epoch: 1, at: at(220), ended: true, providerSeconds: 216, providerSecondsFinal: true, closure: 'confirmed' as const };
+        await record(close);
+        await record({ ...close, at: at(221), providerSeconds: 999 });
+        await record({ providerSessionId, jarvisSessionId: '1', epoch: 1, at: at(222), ended: true });
+        const usage = await read(...window);
+        expect(usage).toEqual({
+          model: 'gpt-live-1.2', calls: 1, providerSeconds: 216, unreportedCalls: 0, elapsedSeconds: 218.5,
+          cost: { status: 'unverified', usd: null, dkk: null }, unconfirmedCalls: 0, mayStillBeCharging: false,
+          recent: [{
+            jarvisSessionId: '1', epoch: 1, startedAt: started.toISOString(), endedAt: at(218).toISOString(),
+            elapsedSeconds: 218.5, providerSeconds: 216, providerSecondsFinal: true, closure: 'confirmed',
+          }],
+        });
+        expect(JSON.stringify(usage)).not.toContain(providerSessionId);
+        expect((await pool.request().query('SELECT COUNT(*) AS rows_, MIN(provider_seconds) AS seconds FROM dbo.live_voice_calls')).recordset)
+          .toEqual([{ rows_: 1, seconds: 216 }]);
+
+        // Window scope: the call counts in the period it started in; `from` is inclusive and `to` exclusive.
+        expect(await read(started, at(0.001))).toMatchObject({ calls: 1 });
+        expect(await read(started, started)).toBeUndefined();
+        expect(await read(at(0.001), window[1])).toBeUndefined();
+
+        // The rollback keeps the only record of what the provider reported.
+        await expect(pool.request().batch(down)).rejects.toThrow(/Live voice calls exist/);
+      } finally {
+        await pool.request().batch('DELETE FROM dbo.live_voice_calls;');
+        await pool.request().batch(down);
+      }
+      expect((await pool.request().query("SELECT OBJECT_ID(N'dbo.live_voice_calls', N'U') AS id")).recordset).toEqual([{ id: null }]);
     });
   });
   describe('PI conversation and turn ledger', () => {
