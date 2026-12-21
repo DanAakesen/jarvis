@@ -186,8 +186,10 @@ function stampsFor(view: PiSituationView, settings: ProactiveSettings, entry: Om
   if (!state || !Number.isFinite(Date.parse(item.expiresAt)) || Date.parse(item.expiresAt) <= at ||
       Date.parse(item.expiresAt) > at + maxAge || !refIds.length || new Set(refIds).size !== refIds.length) return;
   const stamps: string[] = [];
-  const text = item.headline + ' ' + item.body;
-  if (hasCredentialMarker(text) || privateCopy.test(text) || financialDetail.test(item.headline) ||
+  // The Lock Screen and widgets show the headline and highlights without opening Jarvis, so they carry the strictest rules.
+  const glance = [item.headline, ...item.highlights];
+  const text = [item.headline, item.body, ...item.highlights].join(' ');
+  if (hasCredentialMarker(text) || privateCopy.test(text) || glance.some(value => financialDetail.test(value)) ||
       !findingAllowed(settings, category, scope, hasTravelEvidence(text, []) ? ['travel'] : [])) return;
   const normalized = normalizeEvidence(text);
   const identifiers = [
@@ -209,7 +211,7 @@ function stampsFor(view: PiSituationView, settings: ProactiveSettings, entry: Om
     const facts = state.facts.filter(f => f.refIds.includes(id)).map(f => f.text);
     if (opposite && suggestionScopeWord([ref.label, ref.identity, ...facts].join(' '), opposite)) return;
     if (ref.source === 'mail' && [ref.label, ...facts].some(value => overlapsMail(normalized, normalizeEvidence(value)))) return;
-    if (['health', 'nutrition'].includes(ref.source) && /\d/u.test(item.headline)) return;
+    if (['health', 'nutrition'].includes(ref.source) && glance.some(value => /\d/u.test(value))) return;
     stamps.push(material(state, id, ref.materialHash!));
   }
   return stamps;

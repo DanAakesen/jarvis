@@ -457,4 +457,16 @@ describe('observed source text', () => {
     const trained = candidates(await f.service.plan(signal)).find((c: { source: string }) => c.source === 'health');
     expect(trained.evidence).toBe('Squat up six kilos since June.');
   });
+
+  it('keeps numbers, amounts, links and credentials out of the highlights a lock screen shows, as it does for the headline', async () => {
+    const { service, situation } = await quietDay();
+    const ref = (await situation.read(signal)).state!.refs.find(r => r.source === 'health')!;
+    const draft = { headline: 'Your squat keeps climbing', body: 'The progress since June is steady. Keep the next session light?',
+      highlights: ['squat'], expiresAt: '2026-07-14T19:00:00Z', category: 'status', scope: 'personal', refIds: [ref.id] };
+    const wake = (await service.prepare(await situation.read(signal), false, signal))!;
+    expect(wake.stage({ items: [draft] })).toBe(true);
+    for (const highlights of [['up 5 kilos'], ['squat', 'DKK 400'], ['see https://example.test/plan'], ['githubApiTokenValue=fixture-secret']]) {
+      expect(wake.stage({ items: [{ ...draft, highlights }] }), highlights.join(' ')).toBe(false);
+    }
+  });
 });
