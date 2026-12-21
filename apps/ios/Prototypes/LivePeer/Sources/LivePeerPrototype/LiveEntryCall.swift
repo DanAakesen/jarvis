@@ -57,10 +57,14 @@ public final class LiveEntryCall {
     }
 
     /// Dan starts a call. This is the only thing that opens a socket. `declaring` is the one source he shares on the offer;
-    /// the host starts it at `ready` and a host that does not advertise it gets an audio-only offer.
+    /// the host starts it at `ready` and a host that does not advertise it gets an audio-only offer. `reserving` keeps a
+    /// video section with nothing shared, so he can start either source from the "+" sheet during the call; a host that does
+    /// not advertise it gets the offer without it (with a declared source) or an audio-only offer.
     @discardableResult
-    public func start(offerVideo: Bool = false, declaring share: LiveShareSource? = nil) -> Task<Void, Never> {
-        session.begin(offerVideo: offerVideo, declaring: share)
+    public func start(
+        offerVideo: Bool = false, declaring share: LiveShareSource? = nil, reserving: Bool = false
+    ) -> Task<Void, Never> {
+        session.begin(offerVideo: offerVideo, declaring: share, reserving: reserving)
     }
 
     /// `whenPeerReleased` runs once the call's peer connection has been let go: when the host has heard the hangup (or a

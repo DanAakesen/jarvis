@@ -459,6 +459,156 @@ final class LivePeerSessionTests: XCTestCase {
         XCTAssertTrue(rig.media.isClosed)
     }
 
+    // MARK: Reserved video
+
+    private static let applied = #"{"status":"applied","stoppedCallIds":[]}"#
+
+    func testAReservedCallAttachesNothingAndStartsEitherSourceOnlyWhenDanAsksWhileALookupGoesOn() async {
+        let rig = await Rig.live(video: true, offerVideo: true, reserving: true)
+        XCTAssertEqual(rig.broker.shares, [nil] as [LiveShareSource?], "a reservation names no source")
+        XCTAssertEqual(rig.broker.reserves, [true])
+        XCTAssertEqual(rig.session.phase, .live)
+        XCTAssertNil(rig.media.attached)
+        XCTAssertTrue(rig.broker.sent.isEmpty, "nothing is asked of the host before Dan chooses")
+        XCTAssertTrue(rig.session.canStartShare(.camera))
+        XCTAssertTrue(rig.session.canStartShare(.screen))
+        rig.workStarted("d_watch", callId: "c_watch")
+
+        rig.session.startShare(.screen)
+        XCTAssertEqual(rig.broker.sent.map(\.control), [.share(.screen, started: true)], "the host is told before a track goes on the sender")
+        XCTAssertNil(rig.media.attached)
+        rig.answerLastControl(Self.applied)
+        XCTAssertEqual(rig.media.attached, .screen)
+        XCTAssertEqual(rig.session.activeShare, .screen)
+        XCTAssertEqual(rig.session.phase, .live)
+        XCTAssertTrue(rig.media.isMicrophoneEnabled)
+        XCTAssertEqual(Array(rig.session.work.keys), ["d_watch"])
+    }
+
+    func testSwitchingStopsTheFirstSourceBeforeAskingForTheSecondSoTheHostNeverSeesTwo() async {
+        let rig = await Rig.live(video: true, offerVideo: true, reserving: true)
+        rig.workStarted("d_watch", callId: "c_watch")
+        rig.session.startShare(.camera)
+        rig.answerLastControl(Self.applied)
+        XCTAssertEqual(rig.media.attached, .camera)
+
+        rig.session.startShare(.screen)
+        XCTAssertNil(rig.media.attached, "the camera leaves the sender before the screen is asked for")
+        XCTAssertNil(rig.session.activeShare)
+        XCTAssertEqual(
+            rig.broker.sent.map(\.control),
+            [.share(.camera, started: true), .share(.camera, started: false), .share(.screen, started: true)])
+        XCTAssertTrue(rig.events.contains(.releaseShare(.camera)), "the camera's owner is told to stop capturing")
+        rig.answerLastControl(Self.applied)
+        XCTAssertEqual(rig.media.attached, .screen)
+        XCTAssertEqual(rig.session.activeShare, .screen)
+
+        rig.session.startShare(.camera)
+        XCTAssertEqual(
+            rig.broker.sent.suffix(2).map(\.control), [.share(.screen, started: false), .share(.camera, started: true)])
+        rig.answerLastControl(Self.applied)
+        XCTAssertEqual(rig.media.attached, .camera)
+        XCTAssertEqual(rig.session.phase, .live)
+        XCTAssertTrue(rig.media.isMicrophoneEnabled)
+        XCTAssertEqual(Array(rig.session.work.keys), ["d_watch"], "a lookup runs through every switch")
+    }
+
+    func testAnAnswerThatArrivesAfterDanSwitchedAwayAttachesNothing() async {
+        let rig = await Rig.live(video: true, offerVideo: true, reserving: true)
+        rig.session.startShare(.camera)
+        let late = rig.broker.sent.count - 1
+        rig.session.startShare(.screen)
+        rig.answerLastControl(Self.applied, controlAt: late)
+        XCTAssertNil(rig.media.attached, "the camera was given up before the host answered")
+        XCTAssertNil(rig.session.activeShare)
+        rig.answerLastControl(Self.applied)
+        XCTAssertEqual(rig.media.attached, .screen)
+    }
+
+    func testStoppingAReservedShareDetachesAtOnceKeepsTheCallAndEitherSourceCanStartAgain() async {
+        let rig = await Rig.live(video: true, offerVideo: true, reserving: true)
+        rig.workStarted("d_watch", callId: "c_watch")
+        rig.session.startShare(.screen)
+        rig.answerLastControl(Self.applied)
+        rig.session.stopShare(.screen)
+        XCTAssertNil(rig.media.attached)
+        XCTAssertNil(rig.session.activeShare)
+        XCTAssertEqual(rig.broker.sent.last?.control, .share(.screen, started: false))
+        XCTAssertEqual(rig.events.last, .releaseShare(.screen))
+        XCTAssertEqual(rig.session.phase, .live)
+        XCTAssertTrue(rig.media.isMicrophoneEnabled)
+        XCTAssertTrue(rig.media.isPlaybackEnabled)
+        XCTAssertFalse(rig.media.isClosed)
+        XCTAssertEqual(Array(rig.session.work.keys), ["d_watch"])
+        XCTAssertTrue(rig.session.canStartShare(.camera))
+        XCTAssertTrue(rig.session.canStartShare(.screen))
+
+        rig.session.startShare(.camera)
+        rig.answerLastControl(Self.applied)
+        XCTAssertEqual(rig.media.attached, .camera)
+        XCTAssertEqual(rig.broker.reserves, [true], "no new offer and no new call: the same epoch carries the restart")
+    }
+
+    func testAReservedStartTheHostRefusesIsReportedOnceAndNeverRestartedOrSwappedForTheOtherSource() async {
+        let rig = await Rig.live(video: true, offerVideo: true, reserving: true)
+        rig.session.startShare(.camera)
+        rig.answerLastControl(#"{"status":"rejected","reason":"video_not_negotiated"}"#)
+        XCTAssertEqual(rig.events.filter { $0 == .shareRefused(.camera, .videoNotNegotiated) }.count, 1)
+        XCTAssertNil(rig.media.attached)
+        XCTAssertNil(rig.session.activeShare)
+        XCTAssertEqual(rig.broker.sent.map(\.control), [.share(.camera, started: true)], "nothing is retried and the screen is not tried instead")
+        XCTAssertEqual(rig.session.phase, .live)
+        XCTAssertEqual(rig.broker.offers.count, 1, "no new offer: the call is not restarted")
+    }
+
+    func testARevokedSourceOnAReservedCallStaysOffWhileTheOtherCanStillStart() async {
+        let rig = await Rig.live(video: true, offerVideo: true, reserving: true)
+        rig.session.startShare(.camera)
+        rig.answerLastControl(Self.applied)
+        rig.receive("share.revoke", #""source":"camera","reason":"revoked""#)
+        XCTAssertNil(rig.media.attached)
+        XCTAssertEqual(rig.session.withdrawnShares, [.camera])
+        XCTAssertFalse(rig.session.canStartShare(.camera))
+        XCTAssertTrue(rig.session.canStartShare(.screen))
+        rig.session.startShare(.camera)
+        XCTAssertEqual(rig.events.last, .shareRefused(.camera, .videoNotPermitted), "a withdrawn source is not asked for again")
+
+        rig.session.startShare(.screen)
+        rig.answerLastControl(Self.applied)
+        XCTAssertEqual(rig.media.attached, .screen)
+        XCTAssertEqual(rig.session.phase, .live)
+    }
+
+    func testACallWhoseOfferHadNoVideoSectionNeverGainsOne() async {
+        // Dan chose Off, the host answered audio only, or the host kept no reservation: nothing can be started mid-call.
+        let off = await Rig.live(video: false)
+        let audioOnly = await Rig.live(video: false, offerVideo: true, reserving: true)
+        let declared = await Rig.live(video: true, offerVideo: true, declaring: .camera)
+        for rig in [off, audioOnly] {
+            XCTAssertFalse(rig.session.canStartShare(.camera))
+            XCTAssertFalse(rig.session.canStartShare(.screen))
+            rig.session.startShare(.screen)
+            XCTAssertEqual(rig.events.last, .shareRefused(.screen, .videoNotPermitted))
+            XCTAssertTrue(rig.broker.sent.isEmpty)
+            XCTAssertNil(rig.media.attached)
+        }
+        XCTAssertTrue(declared.session.canStartShare(.camera))
+        XCTAssertFalse(declared.session.canStartShare(.screen), "a declared share is not a reservation")
+    }
+
+    func testAHostThatDeniesAReservationGetsAnAudioOnlyOfferWithoutOneAndDanIsNotToldOfAShareHeNeverAsked() async {
+        let rig = Rig()
+        rig.broker.replies = [.denied(.videoNotPermitted), Rig.ready()]
+        await rig.session.start(offerVideo: true, reserving: true)
+        XCTAssertEqual(rig.broker.reserves, [true, false])
+        XCTAssertEqual(rig.broker.shares, [nil, nil] as [LiveShareSource?])
+        XCTAssertEqual(rig.session.phase, .live)
+        XCTAssertFalse(rig.session.videoNegotiated)
+        XCTAssertFalse(rig.session.canStartShare(.camera))
+        XCTAssertFalse(rig.events.contains(.shareRefused(.camera, .videoNotPermitted)))
+        XCTAssertFalse(rig.events.contains(.shareRefused(.screen, .videoNotPermitted)))
+    }
+
     // MARK: Video state
 
     /// Follows a rig the way the app model does: the session's events in order, then what the session is sending, and, for
@@ -542,6 +692,31 @@ final class LivePeerSessionTests: XCTestCase {
         state.asked(.screen)
         state.sending(.screen)
         XCTAssertEqual(state.screen, .on)
+    }
+
+    func testSwitchingKeepsARunningSourceShownUntilItIsStoppedAndClearsOneThatWasNot() {
+        var state = LiveVideoState()
+        state.requested(.camera)
+        state.asked(.camera)
+        state.sending(.camera)
+        state.flow(.flowing)
+        XCTAssertEqual(state.camera, .on)
+
+        // Dan picks the screen: the camera keeps sending until the screen can take over, so a screen that cannot get ready
+        // costs him nothing.
+        state.requested(.screen)
+        XCTAssertEqual(state.camera, .on)
+        XCTAssertEqual(state.screen, .preparing)
+        state.stopped(.camera)
+        XCTAssertEqual(state.camera, .off)
+
+        // A source that ended with a problem is not running, so choosing the other one clears its message.
+        var failed = LiveVideoState()
+        failed.requested(.camera)
+        failed.blocked(.camera, .permissionDenied)
+        XCTAssertEqual(failed.camera, .problem(.permissionDenied))
+        failed.requested(.screen)
+        XCTAssertEqual(failed.camera, .off)
     }
 
     func testTheCameraPictureIsReadFromTheStatisticsAndOnlyBlamesAStageThatHasStopped() {

@@ -296,6 +296,71 @@ final class LiveEntryTests: XCTestCase {
         XCTAssertNil(off.media.attached)
     }
 
+    func testTheOfferReservesVideoOnlyWhenTheHostAdvertisedItAndASwitchIsWrittenAsStopThenStart() async {
+        let rig = EntryRig()
+        rig.nextSockets = [{ FakeLiveSocket(greeting: HostFrames.entry(shares: ["camera", "screen"], reserveVideo: true)) }]
+        let task = rig.start(offerVideo: true, reserving: true)
+        let socket = await rig.untilSocket()
+        await rig.untilSent(1, on: socket)
+        XCTAssertEqual(socket.sentObject(0)["reserveVideo"] as? Bool, true, "a JSON boolean, not a string")
+        XCTAssertNil(socket.sentObject(0)["share"], "a reservation names no source and asks for no capture")
+        XCTAssertTrue(rig.media.offers[0].contains("m=video"))
+        socket.push(HostFrames.ready(video: true))
+        await task.value
+        XCTAssertNil(rig.media.attached, "nothing is captured until Dan chooses")
+        XCTAssertEqual(socket.sentTypes, ["jarvis.live.offer"])
+        XCTAssertTrue(rig.session.canStartShare(.camera))
+        XCTAssertTrue(rig.session.canStartShare(.screen))
+
+        rig.session.startShare(.camera)
+        await rig.untilSent(2, on: socket)
+        rig.session.startShare(.screen)
+        await rig.untilSent(4, on: socket)
+        let writes = (1...3).map { index -> String in
+            let frame = socket.sentObject(index)
+            return "\(frame["type"] as? String ?? "")/\(frame["source"] as? String ?? "")/\(frame["state"] as? String ?? "")"
+        }
+        XCTAssertEqual(writes, [
+            "jarvis.live.share/camera/started", "jarvis.live.share/camera/stopped", "jarvis.live.share/screen/started",
+        ])
+        XCTAssertEqual(rig.session.phase, .live)
+        XCTAssertEqual(rig.sockets.count, 1, "a switch is not a new call")
+
+        // A host that does not advertise the reservation would end the entry on the unknown key: the offer keeps the
+        // declared source and no reservation, and the other source stays unavailable on that call.
+        let older = EntryRig()
+        older.nextSockets = [{ FakeLiveSocket(greeting: HostFrames.entry(shares: ["camera", "screen"])) }]
+        let olderTask = older.start(offerVideo: true, declaring: .camera, reserving: true)
+        let olderSocket = await older.untilSocket()
+        await older.untilSent(1, on: olderSocket)
+        XCTAssertNil(olderSocket.sentObject(0)["reserveVideo"])
+        XCTAssertEqual(olderSocket.sentObject(0)["share"] as? String, "camera")
+        olderSocket.push(HostFrames.ready(video: true))
+        await olderTask.value
+        XCTAssertEqual(older.media.attached, .camera)
+        XCTAssertFalse(older.session.canStartShare(.screen))
+
+        // Nothing declared and nothing to reserve with: the host would deny a video section nobody may use, so it is not
+        // sent. The audio-only offer follows on the same socket, silently, and no source can start on that call.
+        let bare = EntryRig()
+        bare.nextSockets = [{ FakeLiveSocket(greeting: HostFrames.entry(shares: ["camera", "screen"])) }]
+        let bareTask = bare.start(offerVideo: true, reserving: true)
+        let bareSocket = await bare.untilSocket()
+        await bare.untilSent(1, on: bareSocket)
+        XCTAssertEqual(bare.medias.count, 2)
+        XCTAssertTrue(bare.medias[0].offers[0].contains("m=video"))
+        XCTAssertFalse(bare.media.offers[0].contains("m=video"))
+        XCTAssertNil(bareSocket.sentObject(0)["reserveVideo"])
+        bareSocket.push(HostFrames.ready())
+        await bareTask.value
+        XCTAssertEqual(bare.session.phase, .live)
+        XCTAssertFalse(bare.session.canStartShare(.camera))
+        XCTAssertFalse(bare.session.canStartShare(.screen))
+        XCTAssertFalse(bare.events.contains(.shareRefused(.camera, .videoNotPermitted)))
+        XCTAssertFalse(bare.events.contains(.shareRefused(.screen, .videoNotPermitted)))
+        XCTAssertEqual(bareSocket.sentTypes, ["jarvis.live.offer"])
+    }
+
     func testStoppingTheChosenSourceWritesTheStoppedFrameForThatSourceAndOnlyThatSourceCanStartAgain() async throws {
         let rig = EntryRig()
         rig.nextSockets = [{ FakeLiveSocket(greeting: HostFrames.entry(shares: ["camera", "screen"])) }]
@@ -966,11 +1031,20 @@ final class LiveEntryTests: XCTestCase {
     // MARK: What the phone reads
 
     func testTheHostsOwnFramesDecodeAndAnythingElseIsIgnoredNotTrusted() throws {
-        XCTAssertEqual(try LiveEntryWire.decode(HostFrames.entry()), .entry(scope: "iphone", maxSdpChars: 65_536, shares: []))
+        XCTAssertEqual(
+            try LiveEntryWire.decode(HostFrames.entry()),
+            .entry(scope: "iphone", maxSdpChars: 65_536, shares: [], reservesVideo: false))
         XCTAssertEqual(
             try LiveEntryWire.decode(HostFrames.entry(shares: ["camera", "screen", "mic"])),
-            .entry(scope: "iphone", maxSdpChars: 65_536, shares: [.camera, .screen]),
+            .entry(scope: "iphone", maxSdpChars: 65_536, shares: [.camera, .screen], reservesVideo: false),
             "a source this build does not know is not one it can declare")
+        XCTAssertEqual(
+            try LiveEntryWire.decode(HostFrames.entry(shares: ["camera", "screen"], reserveVideo: true)),
+            .entry(scope: "iphone", maxSdpChars: 65_536, shares: [.camera, .screen], reservesVideo: true))
+        XCTAssertEqual(
+            try LiveEntryWire.decode(HostFrames.entry(shares: ["camera", "screen"], reserveVideo: false)),
+            .entry(scope: "iphone", maxSdpChars: 65_536, shares: [.camera, .screen], reservesVideo: false),
+            "only an advertised reservation is offered")
         XCTAssertEqual(try LiveEntryWire.decode(HostFrames.refused("fallback", "create_failed")), .refused(.fallback, reason: "create_failed"))
         XCTAssertEqual(
             try LiveEntryWire.decode(HostFrames.ended("end", session: nil, grant: nil)),

@@ -104,7 +104,7 @@ private struct LiveLenient<Value: Decodable>: Decodable {
     init(from decoder: Decoder) throws { value = try? Value(from: decoder) }
 }
 
-public enum LiveShareSource: String, Codable, Sendable { case camera, screen }
+public enum LiveShareSource: String, Codable, Sendable, CaseIterable { case camera, screen }
 
 public enum LiveStopTarget: Equatable, Sendable {
     /// Silences the device's own playback. The broker sends nothing to Foundry and touches no work (W5).
@@ -376,6 +376,19 @@ public struct LiveReady: Equatable, Sendable {
     public let sdpAnswer: String
     /// True only when the offer asked for video and the answer accepted it. Decided at the offer, not mid-call (W4).
     public let video: Bool
+    /// True when the offer this answer belongs to carried `reserveVideo` (the device wrote it; the host does not echo it).
+    /// With `video`, it means the one video section is open with nothing shared, so either source can start later. It is
+    /// never decoded from the wire.
+    public let reserved: Bool
+
+    public init(jarvisSessionId: String, grantId: String?, epoch: Int, sdpAnswer: String, video: Bool, reserved: Bool = false) {
+        self.jarvisSessionId = jarvisSessionId
+        self.grantId = grantId
+        self.epoch = epoch
+        self.sdpAnswer = sdpAnswer
+        self.video = video
+        self.reserved = reserved
+    }
 }
 
 /// What `connect` returns: ready, denied (do not retry as is) or fallback (use the existing Realtime path).

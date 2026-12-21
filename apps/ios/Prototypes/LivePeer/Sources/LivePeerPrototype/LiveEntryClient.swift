@@ -57,6 +57,10 @@ public final class LiveEntryClient: LiveBroker, LiveTypedChannel {
         var phase: Phase = .awaitingEntry
         var maxSdpChars = LiveEntryWire.maxOfferCharacters
         var shares: Set<LiveShareSource> = []
+        /// The entry advertised `reserveVideo`: the host knows the key, so writing it cannot end the entry.
+        var reservesVideo = false
+        /// The offer in flight (or the one this call was answered for) carried `reserveVideo`.
+        var sentReserve = false
         var stamp: LiveEntryStamp?
         var acceptsMicrophoneClaim = false
         var broken = false
@@ -107,6 +111,7 @@ public final class LiveEntryClient: LiveBroker, LiveTypedChannel {
     private var awaiter: CheckedContinuation<LiveConnectOutcome, Never>?
     private var pendingOffer: String?
     private var pendingShare: LiveShareSource?
+    private var pendingReserve = false
     private var opening: Int?
     private var connectSerial = 0
 
@@ -128,7 +133,7 @@ public final class LiveEntryClient: LiveBroker, LiveTypedChannel {
 
     // MARK: LiveBroker
 
-    public func connect(offerSDP: String, share: LiveShareSource?) async -> LiveConnectOutcome {
+    public func connect(offerSDP: String, share: LiveShareSource?, reserveVideo: Bool) async -> LiveConnectOutcome {
         // The next offer only after the previous one was answered or refused (L3). A socket that Dan ended while it was still
         // opening is not an offer in flight: it closes itself when it comes up, and a Start made since is not held for it.
         guard awaiter == nil, opening != connectSerial else { return .denied(.invalidOffer) }
@@ -154,6 +159,7 @@ public final class LiveEntryClient: LiveBroker, LiveTypedChannel {
             awaiter = continuation
             pendingOffer = offerSDP
             pendingShare = share
+            pendingReserve = reserveVideo
             deliverOffer(on: link)
         }
     }
@@ -294,16 +300,29 @@ public final class LiveEntryClient: LiveBroker, LiveTypedChannel {
         pendingOffer = nil
         let share = pendingShare
         pendingShare = nil
+        let wantsReserve = pendingReserve
+        pendingReserve = false
         // A host that does not advertise the source would end the entry on the unknown key, and without it refuses the
         // video: either way the offer is never sent. The entry stays open for the audio-only offer that follows.
         if let share, !link.shares.contains(share) {
             resolve(.denied(.videoNotPermitted))
             return
         }
-        guard sdp.utf16.count <= link.maxSdpChars, let text = try? LiveEntryWire.offer(sdp, share: share) else {
+        // `reserveVideo` goes only to a host that advertised it (an older one ends the entry on the unknown key). With a
+        // declared share the offer still goes without it; with nothing to declare, a video section nobody may use would be
+        // denied by the host, so it is not sent and the session offers audio only.
+        let reserve = wantsReserve && link.reservesVideo
+        if wantsReserve, !reserve, share == nil {
+            resolve(.denied(.videoNotPermitted))
+            return
+        }
+        guard sdp.utf16.count <= link.maxSdpChars,
+              let text = try? LiveEntryWire.offer(sdp, share: share, reserveVideo: reserve)
+        else {
             resolve(.denied(.invalidOffer))
             return
         }
+        link.sentReserve = reserve
         link.phase = .offering
         _ = link.outbound?.yield(Outbound(text: text, closesAfter: false, done: nil))
     }
@@ -338,14 +357,18 @@ public final class LiveEntryClient: LiveBroker, LiveTypedChannel {
             return false
         }
         switch frame {
-        case let .entry(_, max, shares):
+        case let .entry(_, max, shares, reservesVideo):
             guard link.phase == .awaitingEntry else { return true }
             link.maxSdpChars = max
             link.shares = shares
+            link.reservesVideo = reservesVideo
             link.phase = .idle
             deliverOffer(on: link)
-        case let .ready(ready):
-            guard link.phase == .offering, awaiter != nil, let grant = ready.grantId else { return true }
+        case let .ready(answered):
+            guard link.phase == .offering, awaiter != nil, let grant = answered.grantId else { return true }
+            let ready = LiveReady(
+                jarvisSessionId: answered.jarvisSessionId, grantId: grant, epoch: answered.epoch,
+                sdpAnswer: answered.sdpAnswer, video: answered.video, reserved: link.sentReserve)
             link.stamp = LiveEntryStamp(jarvisSessionId: ready.jarvisSessionId, grantId: grant, epoch: ready.epoch)
             link.acceptsMicrophoneClaim = false
             link.phase = .live

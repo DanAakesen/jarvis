@@ -85,14 +85,17 @@ final class FakeBroker: LiveBroker {
     private(set) var offers: [String] = []
     /// The `share` each offer declared, in the order the offers were made; nil is an audio-only offer.
     private(set) var shares: [LiveShareSource?] = []
+    /// Whether each offer asked for a video reservation, in the order the offers were made.
+    private(set) var reserves: [Bool] = []
     private(set) var sent: [LiveControlFrame] = []
     private var waiting: [CheckedContinuation<LiveConnectOutcome, Never>] = []
 
     var waitingCount: Int { waiting.count }
 
-    func connect(offerSDP: String, share: LiveShareSource?) async -> LiveConnectOutcome {
+    func connect(offerSDP: String, share: LiveShareSource?, reserveVideo: Bool) async -> LiveConnectOutcome {
         offers.append(offerSDP)
         shares.append(share)
+        reserves.append(reserveVideo)
         if holdsReplies { return await withCheckedContinuation { waiting.append($0) } }
         return replies.isEmpty ? .fallback("create_failed") : replies.removeFirst()
     }
@@ -283,22 +286,26 @@ final class Rig {
     }
 
     /// The answer carries a video section when `video` is true, the way the host's does, unless a test passes its own.
+    /// `reserved` is the host saying it kept the offer's video section for a source Dan starts later.
     static func ready(
-        epoch: Int = 1, video: Bool = false, session: String = "js-1", grantId: String? = "grant-1", answer: String? = nil
+        epoch: Int = 1, video: Bool = false, session: String = "js-1", grantId: String? = "grant-1", answer: String? = nil,
+        reserved: Bool = false
     ) -> LiveConnectOutcome {
         let audio = "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n"
         let sdp = answer ?? (video ? audio + "m=video 9 UDP/TLS/RTP/SAVPF 96\r\na=recvonly\r\n" : audio)
-        return .ready(LiveReady(jarvisSessionId: session, grantId: grantId, epoch: epoch, sdpAnswer: sdp, video: video))
+        return .ready(LiveReady(
+            jarvisSessionId: session, grantId: grantId, epoch: epoch, sdpAnswer: sdp, video: video, reserved: reserved))
     }
 
     /// A call that is already live.
     static func live(
         epoch: Int = 1, video: Bool = false, offerVideo: Bool = false, declaring share: LiveShareSource? = nil,
-        grantId: String? = "grant-1", typedOwner: String? = nil, typedOwnerEpoch: Int? = nil, answer: String? = nil
+        reserving: Bool = false, grantId: String? = "grant-1", typedOwner: String? = nil, typedOwnerEpoch: Int? = nil,
+        answer: String? = nil
     ) async -> Rig {
         let rig = Rig(typedOwner: typedOwner, typedOwnerEpoch: typedOwnerEpoch)
-        rig.broker.replies = [ready(epoch: epoch, video: video, grantId: grantId, answer: answer)]
-        await rig.session.start(offerVideo: offerVideo, declaring: share)
+        rig.broker.replies = [ready(epoch: epoch, video: video, grantId: grantId, answer: answer, reserved: reserving)]
+        await rig.session.start(offerVideo: offerVideo, declaring: share, reserving: reserving)
         return rig
     }
 

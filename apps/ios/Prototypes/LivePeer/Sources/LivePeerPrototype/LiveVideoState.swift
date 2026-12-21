@@ -23,8 +23,9 @@ public enum LiveVideoProblem: Equatable, Sendable {
     case broadcastBusy
 }
 
-/// What the camera and the screen are doing, as Dan sees it. One source runs at a time. The state is moved only by what
-/// Dan did and by what the session reported, so a capture that ends for any other reason is shown and never silent.
+/// What the camera and the screen are doing, as Dan sees it. One source sends at a time (the call has one video sender),
+/// though a source being switched away from may still show as running while the other gets ready. The state is moved only
+/// by what Dan did and by what the session reported, so a capture that ends for any other reason is shown and never silent.
 public struct LiveVideoState: Equatable, Sendable {
     public enum Status: Equatable, Sendable {
         case off
@@ -76,10 +77,12 @@ public struct LiveVideoState: Equatable, Sendable {
         source == .camera ? .screen : .camera
     }
 
-    /// Dan asked for a source. The other one is no longer wanted, so it is off from now on: ending it is the caller's
-    /// part, and its release is then not a problem.
+    /// Dan asked for a source. A source that is still running is left running: while he switches, the old one keeps sending
+    /// until the new one is ready, so cancelling or failing the new one costs him nothing, and ending the old one is the
+    /// caller's part (`stopped`), made once the new one can start. A source that is not running is shown as nothing.
     public mutating func requested(_ source: LiveShareSource) {
-        set(Self.other(source), .off)
+        let other = Self.other(source)
+        if !status(other).isBusy { set(other, .off) }
         set(source, .preparing)
     }
 

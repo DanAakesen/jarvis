@@ -11,7 +11,7 @@ enum LiveVoiceFailure: Equatable {
     case stopped, dropped, ended
 }
 
-/// What Voice says about the source the Live call was started with, when something needs saying.
+/// What Voice says about the camera or screen Dan asked for last, when something needs saying.
 struct LiveVoiceSourceNotice: Equatable {
     let text: String
     /// A source that is not on and will not start by itself, as against a picture that is not arriving yet.
@@ -65,13 +65,16 @@ final class LiveVoiceCall {
     @ObservationIgnored private var videoState = LiveVideoState()
     // What the camera's statistics last said (counts and the track's state), shown beside its status.
     @ObservationIgnored private var cameraReading: LiveVideoFlowSample?
-    // The source Dan started this call with (Chat's Video), nil for none: the only one it may share. The call declares it
-    // with the offer, and the host takes the declaration with the offer, so a call started without a source cannot have one
-    // added, and a call never shares any other source. Every call asks for its source again; it is never carried over.
+    // The source Dan asked for last: Chat's Video at the start of the call, then whichever he started from the "+" sheet.
+    // Voice's notice and the camera's counts are about this one. Nothing starts a source for him: a source starts only
+    // from his choice, and every call asks again; it is never carried over.
     @ObservationIgnored private var callShare: LiveShareSource?
-    // `videoSerial` names the camera or screen request still current; a stop or the end of the call voids it.
+    // `videoSerial` names the camera or screen request still being made ready; a cancel, a newer request or the end of the
+    // call voids it. A source that is already sending is not a request, so stopping it leaves a newer request alone.
     @ObservationIgnored private var videoSerial = 0
     @ObservationIgnored private var videoTask: Task<Void, Never>?
+    // `screenRun` names the screen share that is running, so its end is heard only while it is the one running.
+    @ObservationIgnored private var screenRun = 0
     // The screen hand-off lives as long as the model: the media is made again for every call, the feed it takes is the same.
     @ObservationIgnored private let screen = LiveVoiceScreen()
 
@@ -129,23 +132,36 @@ final class LiveVoiceCall {
         return call?.session.typedReplyNotices ?? []
     }
 
-    /// The live call has video: its source was declared with the offer and the host accepted it.
+    /// The live call has a video section: the host accepted the offer's video, with a source or with the reservation.
     var hasVideo: Bool {
         _ = revision
         return isLive && call?.session.videoNegotiated == true
     }
 
-    /// The source this call was started with, while a call is starting or running: the one Voice shows the status of.
-    var callSource: LiveShareSource? { isPreparing || isRunning ? callShare : nil }
-
-    /// What that source is doing.
-    var shareStatus: LiveVideoState.Status {
+    /// The call is live and the host did not take its video, so a camera or screen cannot be added to it. Only a new call
+    /// can have one, and nothing here starts it.
+    var lacksVideo: Bool {
         _ = revision
-        guard let source = callSource else { return .off }
-        return videoState.status(source)
+        return isLive && call?.session.videoNegotiated != true
     }
 
-    /// The host withdrew the source on this call. The consent was given with the offer, so only a new call can give it again.
+    /// The source Dan asked for last, while a call is starting or running: the one the notice is about.
+    var callSource: LiveShareSource? { isPreparing || isRunning ? callShare : nil }
+
+    /// What one source is doing.
+    func status(_ source: LiveShareSource) -> LiveVideoState.Status {
+        _ = revision
+        return isPreparing || isRunning ? videoState.status(source) : .off
+    }
+
+    /// What the source Dan asked for last is doing.
+    var shareStatus: LiveVideoState.Status {
+        guard let source = callSource else { return .off }
+        return status(source)
+    }
+
+    /// The host withdrew the source on this call. It stays withdrawn for the rest of the call, and the other one is not
+    /// put in its place.
     var shareWithdrawn: Bool {
         _ = revision
         guard let source = callShare else { return false }
@@ -185,17 +201,26 @@ final class LiveVoiceCall {
         }
     }
 
-    /// Dan stopped the source, or it stopped by itself, and the call still has it to give back.
-    var canStartShare: Bool {
-        guard let source = callSource, hasVideo, call?.session.declaredShare == source else { return false }
-        return !shareWithdrawn && !shareStatus.isBusy
+    /// The source can be started now, in this call: the call has video (the offer carried it and the host accepted it),
+    /// the host has not withdrawn the source, the source is not already running, and the call's own rules allow it.
+    /// Another source that is running does not stop it: Dan is switching.
+    func canStartShare(_ source: LiveShareSource) -> Bool {
+        guard hasVideo, call?.session.canStartShare(source) == true else { return false }
+        return !status(source).isBusy
     }
 
     // MARK: Dan's actions
 
-    /// Starts the call's source again in the same call, only because Dan asked. Never another source.
-    func startShare() {
-        guard canStartShare, let source = callShare else { return }
+    /// Starts the source in this call, only because Dan asked for it from the "+" sheet, and never another source in its
+    /// place. A source already running keeps running while the new one is made ready, and is stopped just before the new
+    /// one starts, so a switch that cannot start (permission off, a recording already running, Dan cancelling) loses nothing.
+    func startShare(_ source: LiveShareSource) {
+        guard canStartShare(source) else { return }
+        // A source still waiting for permission or the system's sheet has not reached the host: the newer choice replaces it.
+        for waiting in LiveShareSource.allCases where waiting != source && videoState.status(waiting) == .preparing {
+            stopSource(waiting)
+        }
+        callShare = source
         changeVideo { $0.requested(source) }
         videoSerial += 1
         let mine = videoSerial
@@ -203,18 +228,15 @@ final class LiveVoiceCall {
         videoTask = Task { [weak self] in await self?.prepareShare(source, serial: mine) }
     }
 
-    /// Stops the call's source at once, or cancels one that has not begun. The call goes on.
-    func stopShare() {
-        guard let source = callSource else { return }
-        let status = videoState.status(source)
-        guard status.isBusy else { return }
-        videoSerial += 1
-        videoTask?.cancel()
-        videoTask = nil
-        changeVideo { $0.stopped(source) }
-        // The host is told only of a share the phone had asked it for.
-        if status != .preparing { call?.session.stopShare(source) }
-        if source == .screen { screen.stop() }
+    /// Stops one source at once, or cancels one that has not begun. The call, its audio and anything it is looking up go on.
+    func stopShare(_ source: LiveShareSource) {
+        guard isPreparing || isRunning, videoState.status(source).isBusy else { return }
+        if videoState.status(source) == .preparing {
+            videoSerial += 1
+            videoTask?.cancel()
+            videoTask = nil
+        }
+        stopSource(source)
         refresh(force: true)
     }
 
@@ -330,22 +352,19 @@ final class LiveVoiceCall {
             guard current() else { return }
             // The source Dan chose is made ready before the offer: the host takes it with the offer, and it starts the
             // moment the call is ready. One that cannot be made ready is not declared, so the call goes on with audio only
-            // and says why. Another source is never put in its place.
+            // and says why, and so is one Dan cancels while it is made ready. Another source is never put in its place;
+            // either can still be started from the "+" sheet once the call is live.
             var declared: LiveShareSource?
+            changeVideo { $0.callEnded() }
             if let source = callShare {
                 videoSerial += 1
                 let video = videoSerial
-                changeVideo { next in
-                    next.callEnded()
-                    next.requested(source)
-                }
+                changeVideo { $0.requested(source) }
                 let ready = await makeReady(source, current: { current() && videoSerial == video })
-                guard current(), videoSerial == video else { return }
-                if ready {
+                guard current() else { return }
+                if ready, videoSerial == video {
                     changeVideo { $0.asked(source) }
-                    if source == .screen {
-                        screen.start { [weak self] in self?.screenBroadcastEnded(serial: video) }
-                    }
+                    if source == .screen { startScreen() }
                     declared = source
                 }
             }
@@ -375,11 +394,12 @@ final class LiveVoiceCall {
 
     /// A call that ended or fell back keeps its own session (and the presses it could not settle) for the next start while
     /// the signed-in session is the same one; anything else starts a new call. `share` is the one source the offer names,
-    /// or nil for a call that shares nothing.
+    /// or nil when Dan chose none. Every offer also reserves the video section, so either source can be started from the
+    /// "+" sheet during the call; a host that does not offer the reservation gets an audio-only call, said in the sheet.
     private func begin(baseURL: URL, epoch: Int, declaring share: LiveShareSource?) {
         if let existing = call, self.epoch == epoch, !isRunning {
             existing.session.stageLaunchOrigin(chatOrigin)
-            existing.start(offerVideo: share != nil, declaring: share)
+            existing.start(offerVideo: true, declaring: share, reserving: true)
             startPolling(serial: serial)
             refresh(force: true)
             return
@@ -416,7 +436,7 @@ final class LiveVoiceCall {
         fingerprint = ""
         startPolling(serial: mine)
         created.session.stageLaunchOrigin(chatOrigin)
-        created.start(offerVideo: share != nil, declaring: share)
+        created.start(offerVideo: true, declaring: share, reserving: true)
         refresh(force: true)
     }
 
@@ -444,8 +464,9 @@ final class LiveVoiceCall {
         case .typedHandoff(let offer):
             deliver(offer)
         case .releaseShare(.screen), .shareRefused(.screen, _):
-            // The share is over for any reason: the frames stop, and the system's recording ends with them.
-            screen.stop()
+            // The share is over for any reason: the frames stop, and the system's recording ends with them. A request for
+            // the screen that Dan has made since, and that is still being made ready, is not touched.
+            if !videoState.screen.isBusy { stopScreen() }
         default:
             break
         }
@@ -528,7 +549,7 @@ final class LiveVoiceCall {
                 // request now open may be the next attempt's.
                 guard current() else { return false }
                 if screen.occupant == .elsewhere {
-                    screen.stop()
+                    stopScreen()
                     changeVideo { $0.blocked(.screen, .broadcastBusy) }
                     return false
                 }
@@ -538,28 +559,49 @@ final class LiveVoiceCall {
         return current()
     }
 
-    /// Starts the call's source again in a call that declared it. The camera's permission was given before the offer, and
-    /// is asked again because Dan may have turned it off since; the screen needs its broadcast running. Then the host is
-    /// told the source has started.
+    /// Starts a source in this call. The camera's permission may have been turned off since the call began, so it is asked
+    /// again; the screen needs its broadcast running. When Dan is switching, the source that was sending is stopped now,
+    /// after the new one is ready and before the host is asked for it: the host records one source at a time, and one that
+    /// cannot get ready leaves the old one running. Then the host is told the new source has started.
     private func prepareShare(_ source: LiveShareSource, serial mine: Int) async {
         func current() -> Bool { videoSerial == mine && !Task.isCancelled }
         guard await makeReady(source, current: current), current() else { return }
         guard let session = call?.session, isLive else { return }
+        for other in LiveShareSource.allCases where other != source { stopSource(other) }
         changeVideo { $0.asked(source) }
-        if source == .screen {
-            screen.start { [weak self] in self?.screenBroadcastEnded(serial: mine) }
-        }
+        if source == .screen { startScreen() }
         session.startShare(source)
         refresh(force: true)
     }
 
+    private func startScreen() {
+        screenRun += 1
+        let run = screenRun
+        screen.start { [weak self] in self?.screenBroadcastEnded(run: run) }
+    }
+
+    private func stopScreen() {
+        screenRun += 1
+        screen.stop()
+    }
+
+    /// Ends one source: it shows as off at once, the host is told of a share it was asked for, and the system's recording
+    /// ends with the screen. Nothing else in the call is touched.
+    private func stopSource(_ source: LiveShareSource) {
+        let status = videoState.status(source)
+        guard status.isBusy else { return }
+        changeVideo { $0.stopped(source) }
+        // The host is told only of a share the phone had asked it for.
+        if status != .preparing { call?.session.stopShare(source) }
+        if source == .screen { stopScreen() }
+    }
+
     /// The system's broadcast stopped on its own (Dan used the red recording indicator, or the extension ended).
-    private func screenBroadcastEnded(serial mine: Int) {
-        guard videoSerial == mine, videoState.screen.isBusy else { return }
-        videoTask = nil
+    private func screenBroadcastEnded(run mine: Int) {
+        guard screenRun == mine, videoState.screen.isBusy else { return }
         changeVideo { $0.blocked(.screen, .broadcastEnded) }
         call?.session.stopShare(.screen)
-        screen.stop()
+        stopScreen()
         refresh(force: true)
     }
 
@@ -568,7 +610,7 @@ final class LiveVoiceCall {
         videoSerial += 1
         videoTask?.cancel()
         videoTask = nil
-        screen.stop()
+        stopScreen()
         changeVideo { $0.callEnded() }
     }
 

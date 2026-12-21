@@ -8,13 +8,13 @@ enum LiveVoiceCopy {
     static let ambiguous = "A reply may exist. Check the conversation in Chat."
     static let checkUsage = "Check Live usage"
     static let screenSheet = "Start the broadcast in the sheet iOS shows."
-    /// The one source a call can have is declared with the offer, so it is chosen before the call and not during it.
-    static let sourceAtStart = "Camera and screen are chosen before the call starts"
+    /// A call whose offer had no video section never gains one: the host decides it when it answers the offer.
+    static let noVideo = "This call has no video. Start a new call to share the camera or screen."
 
     static func name(_ source: LiveShareSource) -> String { source == .camera ? "Camera" : "Screen" }
 
     static func withdrawn(_ source: LiveShareSource) -> String {
-        "The host withdrew the \(name(source).lowercased()). End the call and start again to share it."
+        "Live withdrew the \(name(source).lowercased()) for this call. Start a new call to share it again."
     }
 
     // Only the camera is checked: a screen that is not changing sends no frames, and that is not a fault.

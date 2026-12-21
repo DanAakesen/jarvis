@@ -705,36 +705,37 @@ struct VoiceScreenView: View {
         return rows
     }
 
-    /// A Live call has the one source it was started with, declared with the offer: it can be stopped and started again
-    /// in the same call, and nothing else can be added to it. A call without a source says so in one disabled row.
-    /// Photo, switching camera and the speaker belong to the Realtime call's own audio and camera, so they are not here.
+    /// A Live call reserves a video section with its offer, so the camera and the screen are both here, each started only
+    /// when Dan chooses it. Starting one while the other is sending is a switch: the one sending stops first. Each row
+    /// stops its own source, and the call, its audio and anything it is looking up go on. A call whose host did not take
+    /// video says so in one disabled row: a new call is the only way to share, and nothing starts one. Photo, switching
+    /// camera and the speaker belong to the Realtime call's own audio and camera, so they are not here.
     private var livePlusRows: [VoicePlusRow] {
-        switch model.liveSource {
-        case .camera:
-            let isOn = model.liveShareIsBusy
+        if model.liveLacksVideo {
             return [VoicePlusRow(
-                id: "video",
-                title: voice(isOn ? .disableVideo : .enableVideo),
-                systemImage: isOn ? "video.slash" : "video",
-                isDisabled: !isOn && !model.liveCanStartShare
-            ) {
-                if isOn { model.stopLiveShare() } else { model.startLiveShare() }
-            }]
-        case .screen:
-            let isOn = model.liveShareIsBusy
-            return [VoicePlusRow(
-                id: "share",
-                title: voice(isOn ? .stopSharing : .shareScreen),
-                systemImage: isOn ? "stop.circle" : "rectangle.on.rectangle",
-                isDisabled: !isOn && !model.liveCanStartShare
-            ) {
-                if isOn { model.stopLiveShare() } else { model.startLiveShare() }
-            }]
-        case nil:
-            return [VoicePlusRow(
-                id: "source", title: LiveVoiceCopy.sourceAtStart, systemImage: "video.slash", isDisabled: true
+                id: "source", title: LiveVoiceCopy.noVideo, systemImage: "video.slash", isDisabled: true
             ) {}]
         }
+        let cameraOn = model.liveShareIsBusy(.camera)
+        let screenOn = model.liveShareIsBusy(.screen)
+        return [
+            VoicePlusRow(
+                id: "video",
+                title: voice(cameraOn ? .disableVideo : .enableVideo),
+                systemImage: cameraOn ? "video.slash" : "video",
+                isDisabled: !cameraOn && !model.liveCanStartShare(.camera)
+            ) {
+                if cameraOn { model.stopLiveShare(.camera) } else { model.startLiveShare(.camera) }
+            },
+            VoicePlusRow(
+                id: "share",
+                title: voice(screenOn ? .stopSharing : .shareScreen),
+                systemImage: screenOn ? "stop.circle" : "rectangle.on.rectangle",
+                isDisabled: !screenOn && !model.liveCanStartShare(.screen)
+            ) {
+                if screenOn { model.stopLiveShare(.screen) } else { model.startLiveShare(.screen) }
+            },
+        ]
     }
 
     private var minimizeGesture: some Gesture {

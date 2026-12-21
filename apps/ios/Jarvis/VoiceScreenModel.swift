@@ -1405,7 +1405,7 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
     /// Replies to typed messages that a Live call could not stand behind, one per message, until Dan dismisses them.
     var liveReplyNotices: [LiveReplyNotice] { callModel == .live ? live.replyNotices : [] }
 
-    /// What Voice says about the source a Live call was started with, when something needs saying.
+    /// What Voice says about the camera or screen Dan asked for last in a Live call, when something needs saying.
     var liveSourceNotice: LiveVoiceSourceNotice? { callModel == .live ? live.sourceNotice : nil }
 
     /// Moves each time a Live call asks for the system's broadcast sheet; the hidden picker on the Voice screen presents it.
@@ -1413,27 +1413,28 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
 
     /// Video and screen are shown as on only once the call's own evidence says so: while a picture is awaited or missing,
     /// the source notice carries the counts instead.
-    var liveShowsCamera: Bool { callModel == .live && live.callSource == .camera && live.shareStatus == .on }
-    var liveShowsScreen: Bool { callModel == .live && live.callSource == .screen && live.shareStatus == .on }
+    var liveShowsCamera: Bool { callModel == .live && live.status(.camera) == .on }
+    var liveShowsScreen: Bool { callModel == .live && live.status(.screen) == .on }
 
-    /// The call's source is preparing, starting, on or without a picture, so Dan can stop it.
-    var liveShareIsBusy: Bool { callModel == .live && live.shareStatus.isBusy }
+    /// The source is preparing, starting, on or without a picture, so Dan can stop it.
+    func liveShareIsBusy(_ source: LiveShareSource) -> Bool { callModel == .live && live.status(source).isBusy }
 
-    /// The one source this Live call declared with its offer, or nil for an audio-only call.
-    var liveSource: LiveShareSource? { callModel == .live ? live.callSource : nil }
+    /// The live call has no video section, so the "+" sheet says a new call is needed. A call whose host did not offer the
+    /// reservation, or answered the offer's video with audio only, never gets one.
+    var liveLacksVideo: Bool { callModel == .live && live.lacksVideo }
 
-    /// The call's source can be started again in this same call: Dan stopped it, or it stopped by itself, and the host
-    /// has not withdrawn it.
-    var liveCanStartShare: Bool { callModel == .live && live.canStartShare }
+    /// The source can be started now in this call: the video section is there, the host has not withdrawn the source, and
+    /// it is not already running. Another source that is running is switched away from, never added to.
+    func liveCanStartShare(_ source: LiveShareSource) -> Bool { callModel == .live && live.canStartShare(source) }
 
-    func startLiveShare() {
+    func startLiveShare(_ source: LiveShareSource) {
         guard callModel == .live, canUseControls else { return }
-        live.startShare()
+        live.startShare(source)
     }
 
-    func stopLiveShare() {
+    func stopLiveShare(_ source: LiveShareSource) {
         guard callModel == .live else { return }
-        live.stopShare()
+        live.stopShare(source)
     }
 
     /// A Live call that ended without Dan ending it: the usage page can show what the provider recorded for it.

@@ -4,7 +4,8 @@ import JarvisCore
 // The `/voice/live` entry as the host serves it (apps/backend/src/voice/live-entry.ts and live-entry-client.testkit.ts at
 // b02dbd236; its entry, typed and end frames are unchanged since c74e7717c, which stored a typed press as kind `turn`,
 // where b02dbd236 stores it as `voice` through `saveVoicePress`). The entry's `shares` and the offer's `share` follow
-// 07fb91b4b (backend #2691, under review). One authenticated socket carries the whole call: the
+// 07fb91b4b (backend #2691, under review); the entry's `reserveVideo` and the offer's `reserveVideo` follow 5a0e48aaa.
+// One authenticated socket carries the whole call: the
 // entry frame, the offer, `ready`, the closed controls,
 // the broker's frames, Dan's typed text and End. Nothing here reads a secret; the token only ever travels in the
 // `jarvis.auth.<token>` subprotocol of the opening request, like `/voice`.
@@ -52,7 +53,9 @@ public enum LiveEntryRefusal: String, Equatable, Sendable { case denied, fallbac
 public enum LiveEntryFrame: Equatable, Sendable {
     /// First frame of every socket. Nothing is minted until the offer. `shares` are the sources the host will take as Dan's
     /// declaration on an offer; a host that does not send it is an older one, and its offer never carries a `share`.
-    case entry(scope: String, maxSdpChars: Int, shares: Set<LiveShareSource>)
+    /// `reservesVideo` says the host takes `reserveVideo` on an offer (a video section kept with nothing shared); a host
+    /// that does not send it would end the entry on that key, so the phone never writes it there.
+    case entry(scope: String, maxSdpChars: Int, shares: Set<LiveShareSource>, reservesVideo: Bool)
     case ready(LiveReady)
     /// `denied` leaves the entry open for a corrected offer; `fallback` means no Live exists for this call.
     case refused(LiveEntryRefusal, reason: LiveCode)
@@ -84,7 +87,8 @@ enum LiveEntryWire {
             else { throw LiveEntryError.malformedFrame }
             // Only the two sources this build knows count; anything else the host lists is not something this phone can declare.
             let shares = (object["shares"] as? [String] ?? []).compactMap(LiveShareSource.init(rawValue:))
-            return .entry(scope: scope, maxSdpChars: max, shares: Set(shares))
+            return .entry(
+                scope: scope, maxSdpChars: max, shares: Set(shares), reservesVideo: object["reserveVideo"] as? Bool == true)
         case "jarvis.live.ready":
             guard let session = object["jarvisSessionId"] as? String, !session.isEmpty,
                   let grant = object["grantId"] as? String, !grant.isEmpty,
@@ -119,10 +123,13 @@ enum LiveEntryWire {
     }
 
     /// `share` is the one source Dan is sharing on this offer, and the only place the host reads that consent from. It is
-    /// left out for an audio-only offer and for a host that did not advertise it.
-    static func offer(_ sdp: String, share: LiveShareSource? = nil) throws -> String {
-        var fields = ["type": "jarvis.live.offer", "sdp": sdp]
+    /// left out for an audio-only offer and for a host that did not advertise it. `reserveVideo` keeps a send-only video
+    /// section with nothing shared and no consent; it is a JSON boolean (the host refuses any other type) and is written
+    /// only when true and only to a host whose entry advertised it.
+    static func offer(_ sdp: String, share: LiveShareSource? = nil, reserveVideo: Bool = false) throws -> String {
+        var fields: [String: Any] = ["type": "jarvis.live.offer", "sdp": sdp]
         if let share { fields["share"] = share.rawValue }
+        if reserveVideo { fields["reserveVideo"] = true }
         return try json(fields)
     }
 
@@ -135,7 +142,7 @@ enum LiveEntryWire {
         return text
     }
 
-    private static func json(_ value: [String: String]) throws -> String {
+    private static func json(_ value: [String: Any]) throws -> String {
         let data = try JSONSerialization.data(withJSONObject: value, options: [.sortedKeys])
         guard let text = String(data: data, encoding: .utf8) else { throw LiveEntryError.malformedFrame }
         return text

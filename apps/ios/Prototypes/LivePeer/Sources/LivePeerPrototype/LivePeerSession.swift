@@ -103,9 +103,12 @@ extension LiveMedia {
 
 @MainActor
 public protocol LiveBroker: AnyObject {
-    /// `share` is the one source Dan is sharing on this offer (the video the offer carries), nil for an audio-only offer. A
-    /// broker whose host does not take that declaration answers `.denied(.videoNotPermitted)` without sending the offer.
-    func connect(offerSDP: String, share: LiveShareSource?) async -> LiveConnectOutcome
+    /// `share` is the one source Dan is sharing on this offer (the video the offer carries), nil for an audio-only offer.
+    /// `reserveVideo` keeps the offer's video section with nothing shared, so a source can start later in the call. A broker
+    /// whose host does not take the declaration answers `.denied(.videoNotPermitted)` without sending the offer, and one
+    /// whose host does not take `reserveVideo` drops it when a share is declared. The `ready` it answers says whether the
+    /// reservation was sent (`LiveReady.reserved`).
+    func connect(offerSDP: String, share: LiveShareSource?, reserveVideo: Bool) async -> LiveConnectOutcome
     func send(_ frame: LiveControlFrame)
     /// Dan ended a call that is still connecting. A broker that can tell the host (an entry that has an End before
     /// `ready`) does so; the default does nothing, which is how the fixture broker and the existing tests behave.
@@ -119,7 +122,9 @@ public protocol LiveBroker: AnyObject {
 }
 
 extension LiveBroker {
-    public func connect(offerSDP: String) async -> LiveConnectOutcome { await connect(offerSDP: offerSDP, share: nil) }
+    public func connect(offerSDP: String) async -> LiveConnectOutcome {
+        await connect(offerSDP: offerSDP, share: nil, reserveVideo: false)
+    }
 
     public func cancelConnect() {}
 
@@ -280,11 +285,17 @@ public final class LivePeerSession {
     public private(set) var cameraFlow = LiveVideoFlow.checking
     /// The last counts and track state read for the camera, for the page to show beside its status. Counts only.
     public private(set) var cameraReading: LiveVideoFlowSample?
-    /// The one source this call's offer declared, which is the only consent Dan gave for video on it. A call shares that
-    /// source or none: a start for any other one is refused here and never sent. Nil for an audio-only call.
+    /// The one source this call's offer declared: Dan chose it before the call, the host starts it at `ready`, and it needs
+    /// no `started` from here. Nil for a call with nothing declared. With a reservation (`reservedVideo`) the call may share
+    /// either source later; without one, this is the only source it can ever share.
     public private(set) var declaredShare: LiveShareSource?
-    /// Sources the host withdrew on this call. It declared nothing for them any more, so a `started` would be refused and
-    /// would be answered by a second withdrawal: only a new call, whose offer declares the share again, can share it.
+    /// The call's offer reserved the one video section with nothing shared and the host answered it with video. Dan may then
+    /// start the camera or the screen from the "+" sheet, one at a time, and stop it again, without a new call. False for
+    /// an audio-only call, a call whose host does not take the reservation, and a call whose offer had no video section:
+    /// that call never gains one, and a new call is the only way to share on it.
+    public private(set) var reservedVideo = false
+    /// Sources the host withdrew on this call. It permits nothing more for them, so a `started` would be refused and
+    /// would be answered by a second withdrawal: only a new call can share one again.
     public private(set) var withdrawnShares: Set<LiveShareSource> = []
     public private(set) var work: [String: LiveWork] = [:]
     /// Lookups the host runs for messages Dan typed that this call has seen start, oldest call first. They have no
@@ -452,10 +463,12 @@ public final class LivePeerSession {
     // MARK: Handshake
 
     /// Offers audio, and video when asked. `share` is the one source Dan is sharing on this offer: the host takes the video
-    /// as his consent only with that declaration, and starts it at `ready` without a frame from here. A denial for video
-    /// is retried once as audio only. A late reply for a call Dan already ended or replaced is not applied; the session it
-    /// created is hung up instead.
-    public func start(offerVideo: Bool = false, declaring share: LiveShareSource? = nil) async {
+    /// as his consent only with that declaration, and starts it at `ready` without a frame from here. `reserving` keeps the
+    /// video section with nothing shared (only with `offerVideo`), so Dan can start either source later in the call; each
+    /// start is then his own act and a `started` from here. A denial for video is retried once as audio only (no
+    /// reservation either), so a host that cannot take the reservation still gives a working audio call. A late reply for a
+    /// call Dan already ended or replaced is not applied; the session it created is hung up instead.
+    public func start(offerVideo: Bool = false, declaring share: LiveShareSource? = nil, reserving: Bool = false) async {
         guard phase == .idle || phase == .ended || phase == .fellBack else { return }
         generation += 1
         callSerial += 1
@@ -471,6 +484,7 @@ public final class LivePeerSession {
         work = [:]
         activeShare = nil
         declaredShare = nil
+        reservedVideo = false
         withdrawnShares = []
         videoNegotiated = false
         answerVideo = .unknown
@@ -493,7 +507,8 @@ public final class LivePeerSession {
                     if mine == generation { fallBack(broken) }
                     return
                 }
-                outcome = await broker.connect(offerSDP: offer, share: withVideo ? declared : nil)
+                outcome = await broker.connect(
+                    offerSDP: offer, share: withVideo ? declared : nil, reserveVideo: withVideo && reserving)
             } catch {
                 attempt.close()
                 if mine == generation { fallBack(.localFailure) }
@@ -544,6 +559,8 @@ public final class LivePeerSession {
                 videoNegotiated = ready.video
                 answerVideo = withVideo ? LiveAnswerVideo(sdp: ready.sdpAnswer) : .unknown
                 declaredShare = withVideo ? declared : nil
+                // Only a reservation the host answered with video counts: an audio answer to a video offer reserved nothing.
+                reservedVideo = withVideo && ready.video && ready.reserved
                 // Declared and negotiated: the host starts this share at ready, so it is sending from the first frame and the
                 // phone sends no `started`. Set before the phase moves, so nothing reads a live call with the share missing.
                 let beginsShare = withVideo && ready.video ? declared : nil
@@ -567,8 +584,8 @@ public final class LivePeerSession {
     /// right after it always finds a call to end: `Task { await start() }` would not have run yet, and `hangUp()` does
     /// nothing while idle. The returned task finishes when the broker has answered or the call was ended.
     @discardableResult
-    public func begin(offerVideo: Bool = false, declaring share: LiveShareSource? = nil) -> Task<Void, Never> {
-        Task.immediate { await self.start(offerVideo: offerVideo, declaring: share) }
+    public func begin(offerVideo: Bool = false, declaring share: LiveShareSource? = nil, reserving: Bool = false) -> Task<Void, Never> {
+        Task.immediate { await self.start(offerVideo: offerVideo, declaring: share, reserving: reserving) }
     }
 
     /// Dan ends the call, or cancels one still connecting. The broker cannot cancel an in-flight connect: until its
@@ -1072,14 +1089,32 @@ public final class LivePeerSession {
         return true
     }
 
-    /// Asks the broker; the track is attached only when it answers `applied`. This is how Dan starts a share again in the
-    /// same epoch after he stopped it. Video that was not negotiated at the offer is refused (`video_not_negotiated`) and
-    /// needs a new call, and so does one the host withdrew or one the offer did not declare (nothing is sent for either).
+    /// Whether Dan may start `source` now: the call is live, the host answered the offer's video, the host has not withdrawn
+    /// the source, and either the offer declared it or the offer reserved the video section (then either source). A call
+    /// whose offer had no video section has neither, so it is never offered a start and a new call is the only way to share.
+    public func canStartShare(_ source: LiveShareSource) -> Bool {
+        acceptsAudio && videoNegotiated && mayShare(source)
+    }
+
+    private func mayShare(_ source: LiveShareSource) -> Bool {
+        !withdrawnShares.contains(source) && (declaredShare == source || reservedVideo)
+    }
+
+    /// Asks the broker; the track is attached only when it answers `applied`. This is how Dan starts a share mid-call on a
+    /// reserved video section, and how he starts one again in the same epoch after he stopped it. Starting the other source
+    /// while one shares is a switch, done as two explicit steps: the first source's capture is detached and the host told
+    /// it stopped, and only then is the second asked for, so the host never records two and this phone never sends one
+    /// while the host thinks it is another. Video that was not negotiated at the offer is refused
+    /// (`video_not_negotiated`) and needs a new call, and so does one the host withdrew or one the offer neither declared nor
+    /// reserved (nothing is sent for either). Nothing here restarts or substitutes a source on its own.
     public func startShare(_ source: LiveShareSource) {
         guard acceptsAudio else { onEvent(.shareRefused(source, .notLive)); return }
-        guard declaredShare == source, !withdrawnShares.contains(source) else {
+        guard mayShare(source) else {
             onEvent(.shareRefused(source, .videoNotPermitted))
             return
+        }
+        for other in LiveShareSource.allCases where other != source && (activeShare == other || hasPendingShare(of: other)) {
+            stopShare(other)
         }
         send(.share(source, started: true), pending: .share(source))
     }
@@ -1277,6 +1312,10 @@ public final class LivePeerSession {
         pending = pending.filter { if case .share(source) = $0.value { false } else { true } }
     }
 
+    private func hasPendingShare(of source: LiveShareSource) -> Bool {
+        pending.values.contains { if case .share(source) = $0 { true } else { false } }
+    }
+
     /// The broker withdrew a source. The track leaves the sender before anything else, the broker is told, and the
     /// capture owner is asked to stop. The ack is sent every time: it is what keeps the broker from ending the call. The
     /// source stays withdrawn until a new offer declares it.
@@ -1422,6 +1461,9 @@ public final class LivePeerSession {
         switch (request, result) {
         case let (.share(source), .applied):
             // Set first: a capture that fails inside `attachVideo` stops this share, and that stop must find it active.
+            // `startShare` already ended any other source, so this is only a guard: the one video sender carries one
+            // source, and the other's owner is told it was released.
+            if let other = activeShare, other != source { onEvent(.releaseShare(other)) }
             activeShare = source
             media?.attachVideo(source)
         case let (.share(source), .rejected(reason)):
