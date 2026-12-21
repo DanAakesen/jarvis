@@ -16,6 +16,11 @@ export const writeMessageVoteSql = `UPDATE message SET metadata = JSON_MODIFY(CO
       AND receipt.session_id = message.jarvis_session_id AND receipt.message_text IS NOT NULL
   );`;
 
+// The linked finding mirrors the outreach vote in its `feedback` column and nothing else. The caller declares @owner, @item
+// and @messageRating ('useful' | 'wrong'). A finding the owner's settings hide is not written, as `applyFeedback` refuses it.
+export const writeFindingVoteSql = (policy: string) => `UPDATE dbo.proactive_items SET feedback = @messageRating
+  WHERE owner_object_id = @owner AND id = @item AND (feedback IS NULL OR feedback <> @messageRating) ${policy};`;
+
 // Reads the vote of a proactive message: a linked Outreach rating wins over `piFeedback`, which may predate it or
 // be missing for a message rated on Outreach only. Needs `receipt` (dbo.pi_message) and `message` (dbo.messages) in scope.
 export const messageVoteApplySql = `OUTER APPLY (

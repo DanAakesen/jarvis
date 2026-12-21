@@ -1023,6 +1023,26 @@ describe('linked proactive feedback on SQL Server', () => {
   const removeFailure = (table: 'proactive_items' | 'messages') =>
     pool.request().batch(`DROP TRIGGER IF EXISTS dbo.trg_linked_feedback_fault;`).then(() => table);
   const injected = { number: 51999 };
+  const piStore = createPiStore(pool, store.settings.read);
+  const signal = new AbortController().signal;
+  const conversations = createConversationStore(pool);
+  // A delivered alert: a proactive chat message and its Outreach row, linked to the finding it came from.
+  const linkedMessage = async (itemId: string, at = new Date()) => {
+    const session = await conversations.createSession({ channel: 'chat', language: 'en', ownerObjectId: owner });
+    const stored = await conversations.addProactiveMessage!({
+      sessionId: session.id, text: 'Linked alert.', model: 'pi', language: 'en', ownerObjectId: owner, runId: randomUUID(),
+      textHash: randomBytes(32).toString('hex'), evidence: [], followUpIds: [], at, dayStart: new Date(at.getTime() - 86_400_000), maxMessages: 100,
+      outreachHistory: { tier: 'medium', title: 'Synthetic', why: 'Sent by PI', category: 'status', eventIds: [] },
+    });
+    if (stored.status !== 'stored' || !stored.outreachId) throw new Error('message was not stored');
+    await pool.request().input('id', sql.UniqueIdentifier, stored.outreachId).input('item', sql.UniqueIdentifier, itemId)
+      .query('UPDATE dbo.proactive_outreach SET item_id = @item WHERE id = @id;');
+    return { messageId: stored.message.id, outreachId: stored.outreachId };
+  };
+  const messageVote = async (messageId: string) => (await pool.request().input('id', sql.BigInt, BigInt(messageId))
+    .query<{ rating: string | null }>(`SELECT JSON_VALUE(metadata, '$.piFeedback.rating') AS rating FROM dbo.messages WHERE id = @id;`)).recordset[0]!.rating;
+  const voteOnMessage = (messageId: string, rating: 'useful' | 'wrong', who = owner) =>
+    piStore.recordProactiveMessageFeedback(who, messageId, rating, new Date(), signal);
 
   it('rates from either side, keeps a same-rating note, drops the note of a flip and ignores another owner', async () => {
     const finding = await newFinding();
@@ -1145,6 +1165,26 @@ describe('linked proactive feedback on SQL Server', () => {
     }
   });
 
+  it('keeps a vote on a confirmed-unlinked finding behind the finding\'s own freshness guard', async () => {
+    const finding = await newFinding();
+    const seen = (await items.get(finding.id, false))!;
+    expect(await outreach.rateUnlinked(finding.id, 'up', seen)).toBe(true);
+    expect(await feedbackOf(finding.id)).toBe('useful');
+    // The guard was read before that vote, so the same guard is now stale and nothing is overwritten.
+    expect(await outreach.rateUnlinked(finding.id, 'down', seen)).toBe(false);
+    expect(await feedbackOf(finding.id)).toBe('useful');
+    const current = (await items.get(finding.id, false))!;
+    expect(await outreach.rateUnlinked(finding.id, 'down', current)).toBe(true);
+    expect(await feedbackOf(finding.id)).toBe('wrong');
+    // A finding that gained a link since the guard was read is refused, not written.
+    const linked = await newFinding();
+    const before = (await items.get(linked.id, false))!;
+    const created = await linkedOutreach(linked.id);
+    await expect(outreach.rateUnlinked(linked.id, 'down', before)).rejects.toBeInstanceOf(OutreachRatingConflictError);
+    expect(await feedbackOf(linked.id)).toBeNull();
+    expect(await outreach.get(created.id)).toMatchObject({ rating: null });
+  });
+
   it('keeps a vote on an older outreach row on that row and leaves the finding with the newest row', async () => {
     const finding = await newFinding();
     const older = await linkedOutreach(finding.id, new Date(Date.now() - 60_000));
@@ -1192,33 +1232,104 @@ describe('linked proactive feedback on SQL Server', () => {
   });
 
   it('rolls back the outreach and the finding when the chat message write fails last', async () => {
-    const conversations = createConversationStore(pool);
-    const session = await conversations.createSession({ channel: 'chat', language: 'en', ownerObjectId: owner });
-    const at = new Date();
-    const stored = await conversations.addProactiveMessage!({
-      sessionId: session.id, text: 'Linked alert.', model: 'pi', language: 'en', ownerObjectId: owner, runId: randomUUID(),
-      textHash: randomBytes(32).toString('hex'), evidence: [], followUpIds: [], at, dayStart: new Date(at.getTime() - 86_400_000), maxMessages: 100,
-      outreachHistory: { tier: 'medium', title: 'Synthetic', why: 'Sent by PI', category: 'status', eventIds: [] },
-    });
-    if (stored.status !== 'stored' || !stored.outreachId) throw new Error('message was not stored');
     const finding = await newFinding();
-    await pool.request().input('id', sql.UniqueIdentifier, stored.outreachId).input('item', sql.UniqueIdentifier, finding.id)
-      .query('UPDATE dbo.proactive_outreach SET item_id = @item WHERE id = @id;');
-    const messageVote = async () => (await pool.request().input('id', sql.BigInt, BigInt(stored.message.id))
-      .query<{ rating: string | null }>(`SELECT JSON_VALUE(metadata, '$.piFeedback.rating') AS rating FROM dbo.messages WHERE id = @id;`)).recordset[0]!.rating;
+    const stored = await linkedMessage(finding.id);
+    const messageVoteOf = () => messageVote(stored.messageId);
     await outreach.rate(stored.outreachId, 'up', 'keep');
-    expect([await feedbackOf(finding.id), await messageVote()]).toEqual(['useful', 'useful']);
+    expect([await feedbackOf(finding.id), await messageVoteOf()]).toEqual(['useful', 'useful']);
     const before = await outreach.get(stored.outreachId);
-    await injectFailure('messages', `id = ${stored.message.id} AND JSON_VALUE(metadata, '$.piFeedback.rating') = N'wrong'`);
+    await injectFailure('messages', `id = ${stored.messageId} AND JSON_VALUE(metadata, '$.piFeedback.rating') = N'wrong'`);
     try {
       await expect(outreach.rate(stored.outreachId, 'down', 'lost')).rejects.toMatchObject(injected);
       expect(await outreach.get(stored.outreachId)).toEqual(before);
-      expect([await feedbackOf(finding.id), await messageVote()]).toEqual(['useful', 'useful']);
+      expect([await feedbackOf(finding.id), await messageVoteOf()]).toEqual(['useful', 'useful']);
     } finally {
       await removeFailure('messages');
     }
     expect(await outreach.rate(stored.outreachId, 'down', 'saved')).toMatchObject({ rating: 'down', ratingNote: 'saved' });
-    expect([await feedbackOf(finding.id), await messageVote()]).toEqual(['wrong', 'wrong']);
+    expect([await feedbackOf(finding.id), await messageVoteOf()]).toEqual(['wrong', 'wrong']);
+  });
+
+  it('carries a vote on the alert message to the finding it came from, keeping a same-rating note and dropping the note of a flip', async () => {
+    const finding = await newFinding();
+    const alert = await linkedMessage(finding.id);
+    expect(await voteOnMessage(alert.messageId, 'useful')).toBe(true);
+    expect(await outreach.get(alert.outreachId)).toMatchObject({ rating: 'up' });
+    expect([await feedbackOf(finding.id), await messageVote(alert.messageId)]).toEqual(['useful', 'useful']);
+    await outreach.rate(alert.outreachId, 'up', 'desktop note');
+    const rated = (await outreach.get(alert.outreachId))!;
+    expect(await voteOnMessage(alert.messageId, 'useful')).toBe(true);
+    expect(await outreach.get(alert.outreachId)).toEqual(rated);
+    expect(await voteOnMessage(alert.messageId, 'wrong')).toBe(true);
+    expect(await outreach.get(alert.outreachId)).toMatchObject({ rating: 'down', ratingNote: null });
+    expect([await feedbackOf(finding.id), await messageVote(alert.messageId)]).toEqual(['wrong', 'wrong']);
+    // A message that is not this owner's changes nothing anywhere.
+    expect(await voteOnMessage(alert.messageId, 'useful', randomUUID())).toBe(false);
+    expect([await feedbackOf(finding.id), await messageVote(alert.messageId)]).toEqual(['wrong', 'wrong']);
+  });
+
+  it('never lets a vote on an older alert message replace the feedback of the newest one', async () => {
+    const finding = await newFinding();
+    const older = await linkedMessage(finding.id, new Date(Date.now() - 60_000));
+    const newest = await linkedMessage(finding.id);
+    await outreach.rate(newest.outreachId, 'down', 'newer note');
+    expect(await voteOnMessage(older.messageId, 'useful')).toBe(true);
+    expect(await outreach.get(older.outreachId)).toMatchObject({ rating: 'up' });
+    expect(await outreach.get(newest.outreachId)).toMatchObject({ rating: 'down', ratingNote: 'newer note' });
+    expect([await feedbackOf(finding.id), await messageVote(older.messageId), await messageVote(newest.messageId)])
+      .toEqual(['wrong', 'useful', 'wrong']);
+    expect(await voteOnMessage(newest.messageId, 'useful')).toBe(true);
+    expect(await feedbackOf(finding.id)).toBe('useful');
+  });
+
+  it('writes no finding the owner\'s settings hide, and none without a settings reader, while the message and Outreach still keep the vote', async () => {
+    const original = await store.settings.read();
+    const hidden = await newFinding();
+    const alert = await linkedMessage(hidden.id);
+    try {
+      await store.settings.patch({ categories: { status: false } });
+      expect(await voteOnMessage(alert.messageId, 'wrong')).toBe(true);
+    } finally {
+      await store.settings.patch({ categories: original.categories, suggestionScope: original.suggestionScope });
+    }
+    expect(await outreach.get(alert.outreachId)).toMatchObject({ rating: 'down' });
+    expect(await messageVote(alert.messageId)).toBe('wrong');
+    expect(await feedbackOf(hidden.id)).toBeNull();
+    const unchecked = await newFinding();
+    const second = await linkedMessage(unchecked.id);
+    expect(await createPiStore(pool).recordProactiveMessageFeedback(owner, second.messageId, 'useful', new Date(), signal)).toBe(true);
+    expect(await outreach.get(second.outreachId)).toMatchObject({ rating: 'up' });
+    expect(await feedbackOf(unchecked.id)).toBeNull();
+  });
+
+  it('settles a message vote racing a finding-side or Outreach vote on one value, with no deadlock', async () => {
+    const finding = await newFinding();
+    const alert = await linkedMessage(finding.id);
+    for (let round = 0; round < 6; round += 1) {
+      await resetVote(alert.outreachId, finding.id);
+      await fulfilled([
+        voteOnMessage(alert.messageId, round % 2 ? 'useful' : 'wrong'),
+        outreach.rate(alert.outreachId, round % 2 ? 'down' : 'up', `desktop ${round}`),
+        outreach.rateByItem(finding.id, round % 2 ? 'up' : 'down'),
+      ], false);
+      const settled = (await outreach.get(alert.outreachId))!;
+      expect(await feedbackOf(finding.id)).toBe(settled.rating === 'up' ? 'useful' : 'wrong');
+    }
+  });
+
+  it('rolls back the message and Outreach vote when the finding write fails', async () => {
+    const finding = await newFinding();
+    const alert = await linkedMessage(finding.id);
+    await voteOnMessage(alert.messageId, 'useful');
+    const before = await outreach.get(alert.outreachId);
+    await injectFailure('proactive_items', `id = '${finding.id}' AND feedback = N'wrong'`);
+    try {
+      await expect(voteOnMessage(alert.messageId, 'wrong')).rejects.toMatchObject(injected);
+    } finally {
+      await removeFailure('proactive_items');
+    }
+    expect(await outreach.get(alert.outreachId)).toEqual(before);
+    expect([await feedbackOf(finding.id), await messageVote(alert.messageId)]).toEqual(['useful', 'useful']);
   });
 
   it('never writes a finding the owner\'s settings hide, by category, related category or suggestion scope', async () => {

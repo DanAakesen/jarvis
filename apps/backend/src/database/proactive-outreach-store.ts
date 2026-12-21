@@ -1,8 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import sql from 'mssql';
 import { databaseReadRequest } from './wake-retry.js';
-import { writeMessageVoteSql } from './proactive-message-vote.js';
-import { itemPolicySql } from './proactive-store.js';
+import { writeFindingVoteSql, writeMessageVoteSql } from './proactive-message-vote.js';
+import { feedbackGuardSql, itemPolicySql } from './proactive-store.js';
 import type { ProactiveSettings } from '../proactive/types.js';
 import { OutreachRatingConflictError, type OutreachStore } from '../proactive/events/outreach-store.js';
 import type { ChannelOutcome, OutreachRecord } from '../proactive/events/types.js';
@@ -32,10 +32,6 @@ const columns = `${columnNames.join(', ')}, CONVERT(varchar(19), message_id) AS 
 const outputColumns = `${columnNames.map((column) => `inserted.${column}`).join(', ')}, CONVERT(varchar(19), inserted.message_id) AS message_id`;
 // Raised inside the rating transaction when the vote changed since the client read it; the transaction is rolled back.
 const ratingConflictNumber = 51409;
-// The linked finding mirrors the outreach vote in its `feedback` column and nothing else. The caller declares @owner, @item
-// and @messageRating ('useful' | 'wrong'). A finding the owner's settings hide is not written, as `applyFeedback` refuses it.
-const writeFindingVoteSql = (policy: string) => `UPDATE dbo.proactive_items SET feedback = @messageRating
-  WHERE owner_object_id = @owner AND id = @item AND (feedback IS NULL OR feedback <> @messageRating) ${policy};`;
 // True when the vote held in @currentRating and @currentNote is not the one the client read (@guarded, @expectedRating, @expectedNote).
 // The CASE keeps a NULL comparison (a rated row against an expected "no vote") from turning the whole test UNKNOWN, which would pass it.
 const staleVoteSql = `@guarded = 1 AND CASE WHEN
@@ -120,6 +116,8 @@ export function createProactiveOutreachStore(
     async rate(id, rating, note, expected) {
       // One transaction, outreach row first: it locks the row that orders the vote, then the linked finding and the vote
       // on the linked chat message follow it, so a failure saves nothing and a concurrent vote from the other client waits.
+      // Every vote batch here sets READ COMMITTED: a pooled connection keeps the SERIALIZABLE level of an earlier transaction,
+      // and the unlocked pre-reads would then hold shared locks that deadlock with a concurrent vote's lock upgrade.
       const settings = await readSettings();
       const request = pool.request()
         .input('owner', sql.UniqueIdentifier, owner)
@@ -132,6 +130,7 @@ export function createProactiveOutreachStore(
       const policy = itemPolicySql(request, settings);
       try {
         const { recordset } = await request.query<OutreachRow>(`SET XACT_ABORT ON;
+          SET TRANSACTION ISOLATION LEVEL READ COMMITTED;
           BEGIN TRANSACTION;
           DECLARE @message bigint, @item uniqueidentifier, @latest uniqueidentifier, @voteAt datetime2(7), @messageRating nvarchar(8) = CASE @rating WHEN N'up' THEN N'useful' ELSE N'wrong' END;
           SELECT @item = item_id FROM dbo.proactive_outreach WHERE owner_object_id = @owner AND id = @id;
@@ -176,6 +175,7 @@ export function createProactiveOutreachStore(
       const policy = itemPolicySql(request, settings);
       try {
         const { recordset } = await request.query<{ linked: number }>(`SET XACT_ABORT ON;
+          SET TRANSACTION ISOLATION LEVEL READ COMMITTED;
           BEGIN TRANSACTION;
           DECLARE @currentRating nvarchar(8), @currentNote nvarchar(400), @latest uniqueidentifier;
           SELECT TOP (1) @latest = id, @currentRating = rating, @currentNote = rating_note
@@ -200,25 +200,27 @@ export function createProactiveOutreachStore(
       }
     },
 
-    async rateUnlinked(itemId, rating) {
+    async rateUnlinked(itemId, rating, guard) {
       // The range lock on this finding's outreach rows (empty or not) is held until the commit, so a link cannot be created
-      // between the absence check and the finding write.
+      // between the absence check and the finding write. The guard, when given, is part of that same UPDATE.
       const settings = await readSettings();
       const request = pool.request()
         .input('owner', sql.UniqueIdentifier, owner)
         .input('item', sql.UniqueIdentifier, itemId)
         .input('messageRating', sql.NVarChar(8), rating === 'up' ? 'useful' : 'wrong');
       const policy = itemPolicySql(request, settings);
+      const guardSql = guard ? feedbackGuardSql(request, guard) : '';
       try {
         const { recordset } = await request.query<{ found: number }>(`SET XACT_ABORT ON;
+          SET TRANSACTION ISOLATION LEVEL READ COMMITTED;
           BEGIN TRANSACTION;
           DECLARE @latest uniqueidentifier;
           SELECT TOP (1) @latest = id FROM dbo.proactive_outreach WITH (UPDLOCK, HOLDLOCK)
             WHERE owner_object_id = @owner AND item_id = @item ORDER BY created_at DESC;
           IF @latest IS NOT NULL THROW ${ratingConflictNumber}, N'outreach_rating_changed', 1;
-          ${writeFindingVoteSql(policy)}
-          DECLARE @found int = CASE WHEN EXISTS (SELECT 1 FROM dbo.proactive_items
-            WHERE owner_object_id = @owner AND id = @item ${policy}) THEN 1 ELSE 0 END;
+          UPDATE dbo.proactive_items SET feedback = @messageRating
+            WHERE owner_object_id = @owner AND id = @item ${policy} ${guardSql};
+          DECLARE @found int = @@ROWCOUNT;
           COMMIT TRANSACTION;
           SELECT @found AS found;`);
         return (recordset[0]?.found ?? 0) > 0;

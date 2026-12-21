@@ -2,6 +2,9 @@ import { recoveryCopy } from '@jarvis/contracts';
 import { describe, expect, it } from 'vitest';
 import { failureWords, recoveryWords, toldBy, unresolvedReceipt, type CallFacts } from './tool-telling.js';
 import { recoveryProblems } from './conformance/callable.testkit.js';
+import {
+  calendarPhoneRefusedNote, calendarPhoneShownNote, calendarPhoneUncertainNote, visualAttachedNote, withoutRouteNotes,
+} from '../core/native-results.js';
 import type { PiTurnGrant } from './turns.js';
 
 type Receipt = PiTurnGrant['receipts'][number];
@@ -21,6 +24,26 @@ describe('what a finished call can say for itself', () => {
     expect(toldBy(facts({ readOnly: true, confirmation: 'Looked it up.' }))).toEqual({});
     expect(toldBy(facts({ readOnly: true, confirmation: 'Shown.' }))).toEqual({});
     expect(toldBy(facts({ readOnly: true, confirmation: 'brand_new_tool answered.' }))).toEqual({});
+  });
+
+  it('never tells Dan a sentence the route added for the model about a screen, and still tells the tool its own words', () => {
+    for (const note of [visualAttachedNote, calendarPhoneShownNote, calendarPhoneRefusedNote, calendarPhoneUncertainNote]) {
+      expect(toldBy(facts({ readOnly: true, confirmation: `Looked it up. ${note}` }))).toEqual({});
+      expect(toldBy(facts({ readOnly: true, confirmation: `Looked it up. ${visualAttachedNote} ${note}` }))).toEqual({});
+      expect(toldBy(facts({ readOnly: true, confirmation: `Opened Maps with a route to Aarhus. ${note}` })))
+        .toEqual({ partial: 'Opened Maps with a route to Aarhus.' });
+      expect(toldBy(facts({ readOnly: true, confirmation: `Looked it up. ${note}`, readout: 'Nothing today.' }))).toEqual({ answer: 'Nothing today.' });
+      expect(toldBy(facts({ confirmation: `Added event: Dentist. ${note}`, changed: true }))).toEqual({ answer: 'Added event: Dentist.' });
+    }
+  });
+
+  it('strips only a note the route appended at the end, so a sentence or title that merely contains one stays as written', () => {
+    const quoted = `Added event: ${calendarPhoneShownNote}.`;
+    expect(withoutRouteNotes(quoted)).toBe(quoted);
+    const inside = `Added event: ${visualAttachedNote} Dentist.`;
+    expect(withoutRouteNotes(inside)).toBe(inside);
+    expect(withoutRouteNotes('Added event: Dentist.')).toBe('Added event: Dentist.');
+    expect(toldBy(facts({ confirmation: quoted, changed: true }))).toEqual({ answer: quoted });
   });
 
   it('tells a write only when the door confirmed it, in the owner language, and leaves the tool name out', () => {

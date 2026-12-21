@@ -71,6 +71,35 @@ describe('calendar readout', () => {
     ].join(' '));
   });
 
+  it('keeps the start date of an event that began on an earlier day when the read covers one day', () => {
+    const text = calendarReadout(read([
+      { subject: 'Conference', start: '2026-12-19', end: '2026-12-22', allDay: true },
+      timed('Night shift', '2026-12-19T21:00:00Z', '2026-12-20T05:00:00Z'),
+      timed('Standup', '2026-12-20T08:30:00Z', '2026-12-20T09:00:00Z'),
+    ]), sunday);
+    expect(text).toBe([
+      'You have 3 events today, Sunday 20 December.',
+      'Saturday 19 December, all day to Monday 21 December, Conference.',
+      'Saturday 19 December, 22:00 to Sunday 20 December 06:00, Night shift.',
+      '09:30 to 10:00, Standup.',
+    ].join(' '));
+    expect(calendarReadout(read([{ subject: 'Konference', start: '2026-12-19', end: '2026-12-22', allDay: true }]), sunday, 'da'))
+      .toContain('Lørdag den 19. december, hele dagen til mandag den 21. december, Konference.');
+  });
+
+  it('does not double the full stop after a title that already ends a sentence, and keeps the title as written', () => {
+    const text = calendarReadout(read([
+      timed('Retro?', '2026-12-20T09:00:00Z', '2026-12-20T09:30:00Z'),
+      timed('Q4 plan.', '2026-12-20T10:00:00Z', '2026-12-20T10:30:00Z'),
+      timed(`${'x'.repeat(70)}`, '2026-12-20T11:00:00Z', '2026-12-20T11:30:00Z'),
+      timed('Lunch', '2026-12-20T12:00:00Z', '2026-12-20T12:30:00Z'),
+    ]), sunday)!;
+    expect(text).toContain('10:00 to 10:30, Retro?');
+    expect(text).toContain(' 10:00 to 10:30, Retro? 11:00 to 11:30, Q4 plan. ');
+    expect(text).toContain(`12:00 to 12:30, ${'x'.repeat(59)}… 13:00 to 13:30, Lunch.`);
+    expect(text).not.toMatch(/\?\.|\.\.|…\./u);
+  });
+
   it('says how a search narrowed the answer', () => {
     const text = calendarReadout(read([timed('Dentist', '2026-12-20T13:00:00Z', '2026-12-20T14:00:00Z')]), { ...sunday, today: false, filtered: true });
     expect(text).toBe('Your calendar on Sunday 20 December has one event that matches that search. 14:00 to 15:00, Dentist.');
@@ -189,6 +218,23 @@ describe('next event and free time readouts', () => {
     ['an event without times', { timeZone, event: { subject: 'x', allDay: false } }],
   ])('gives no next-event words for %s', (_name, result) => {
     expect(nextEventReadout(result, timeZone)).toBeUndefined();
+  });
+
+  it('never calls the next event certain, or none coming, when a calendar could not be read', () => {
+    expect(nextEventReadout(next(standup, { partial: true }), timeZone)).toBe(
+      'The next event I found is Monday 21 December, 09:30 to 10:00, Standup. Some calendars could not be read, so there may be an earlier one.',
+    );
+    expect(nextEventReadout(next(standup, { partial: true }), timeZone, 'da')).toBe(
+      'Den næste aftale, jeg fandt, er mandag den 21. december, 09:30 til 10:00, Standup. Nogle kalendere kunne ikke læses, så der kan være en tidligere.',
+    );
+    for (const language of ['en', 'da'] as const) {
+      const none = nextEventReadout(next(null, { partial: true }), timeZone, language)!;
+      expect(none).toBe(nextEventReadout(next(null, { truncated: true }), timeZone, language));
+      expect(none).not.toBe(nextEventReadout(next(null), timeZone, language));
+    }
+    expect(nextEventReadout(next({ ...standup, subject: 'Lunch?' }, { partial: true }), timeZone))
+      .toContain('Lunch? Some calendars could not be read');
+    expect(nextEventReadout(next({ ...standup, subject: 'Lunch?' }), timeZone)).toBe('Your next event is Monday 21 December, 09:30 to 10:00, Lunch?');
   });
 
   it('lists the open stretches in the owner time zone, in both languages', () => {
