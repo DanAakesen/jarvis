@@ -102,6 +102,20 @@ const VALID_ITEM_PATTERN = /^[A-Za-z0-9_-]{1,128}$/u;
 const MAX_PROVIDER_EVENT_IDS = 4_096;
 const MAX_RESPONSE_BINDINGS = 1_024;
 
+/**
+ * Dan's words as a sameness key: case, spacing and sentence punctuation drop out (apostrophes vanish, other marks become a space).
+ * Digits, a decimal point or a colon between digits, and symbols such as $ % # - + / stay, so "-5" and "5" or "$5" and "5" differ.
+ */
+const spokenWords = (text: string): string => text
+  .normalize('NFKC')
+  .toLowerCase()
+  .replace(/[.,:;!?"'`´’‘“”()[\]{}«»¿¡]/g, (mark, at: number, whole: string) => {
+    if ("'`´’‘".includes(mark)) return '';
+    return '.,:'.includes(mark) && /\d/.test(whole[at - 1] ?? '') && /\d/.test(whole[at + 1] ?? '') ? mark : ' ';
+  })
+  .replace(/\s+/g, ' ')
+  .trim();
+
 type ActivityReason =
   | 'response_started' | 'response_completed' | 'pi_started' | 'pi_finished'
   | 'tool_started' | 'tool_settled' | 'announcement_sent' | 'output_audio'
@@ -144,6 +158,10 @@ interface InputGroup {
   replyUnavailable?: { reason: 'timeout' | 'ambiguous'; sent: boolean };
   persisted?: ConversationMessage;
   persistence?: Promise<ConversationMessage>;
+  /** The model's completed reply to this turn called no tool: nothing has run for it, and a later call may still be Dan's ask for it. */
+  answeredWithoutTool?: boolean;
+  /** The `request` argument of the PI or Windows call dispatched for this turn. The executor runs each of them at most once per turn. */
+  ranRequest?: string;
   answered?: boolean;
   /** A typed press's one stored answer has been written or found: any later reply of this press is its own message. */
   answerSaved?: boolean;
@@ -2898,6 +2916,7 @@ function registerVoiceRoute(
           dispatched: () => {
             slot.dispatched = true;
             slot.effectSent = true;
+            if (call.name === VOICE_TOOL_ASK_JARVIS || call.name === VOICE_TOOL_CONTROL_WINDOWS) ownerGroup.ranRequest = call.requestText ?? '';
             maiCounters.dispatches += 1;
           },
           ...(briefing ? {
@@ -2936,6 +2955,61 @@ function registerVoiceRoute(
       if (!silentVisualAnswer) scheduleSingleToolResume(batch);
     };
 
+    /**
+     * Whose words a call stands for. A call belongs to the turn its response is bound to. The one exception is a lookup made while a
+     * finished result is being spoken (a resume) for a turn whose own run already happened, and only when nothing makes it a repeat
+     * or a guess: it is `ask_jarvis` (device control and every other tool keep the turn they were bound to), and exactly one ask
+     * remains among Dan's later turns after those rules:
+     * - a turn is a candidate only if it was answered in speech without a tool, never ran, and came after the last turn that did run
+     *   (a later correction that ran already stands for it);
+     * - words already served (the stored words or the run request of the bound turn or any later turn that ran) are a repeat: the
+     *   call's `request` and a candidate's stored words are both compared with them, case, spacing and sentence punctuation aside;
+     * - turns with the same words are one ask, and the earliest is claimed; different asks cannot be told apart without reading what
+     *   they mean, which nothing here does, so none is claimed and the executor refuses the repeat.
+     * The claimed turn's own stored words then run, never the model's paraphrase, and the executor's once-per-turn guard stays what it is.
+     * A lone short acknowledgement ("Okay") Dan said while the work ran is one such candidate when the model restates the first ask in
+     * new words: telling it from an ask also needs the meaning, so its words run as an ordinary turn.
+     */
+    const ownerOfCalls = (binding: ResponseBinding, calls: readonly CompletedResponseFunctionCallEntry[]): InputGroup | undefined => {
+      const bound = binding.owner;
+      const call = calls[0];
+      if (!bound || binding.kind !== 'tool_resume' || calls.length !== 1 || call?.name !== VOICE_TOOL_ASK_JARVIS) return bound;
+      const hasRun = (group: InputGroup): boolean =>
+        group.ranRequest !== undefined || [...activeToolBatches].some(batch => batch.owner === group);
+      if (!hasRun(bound)) return bound;
+      const decide = (reason: 'same_request' | 'no_later_turn' | 'several_later_turns' | 'later_turn', later: number): void =>
+        log.info({ channel: 'voice', language, reason, laterTurns: later }, 'voice.resumed_call_owner');
+      const turns: InputGroup[] = [];
+      for (const entry of responseBindings.values()) {
+        if (entry.owner && entry.kind === 'owner_turn' && !turns.includes(entry.owner)) turns.push(entry.owner);
+      }
+      const start = turns.indexOf(bound);
+      if (start < 0) {
+        decide('no_later_turn', 0);
+        return bound;
+      }
+      const served = new Set<string>();
+      let lastRun = start;
+      turns.forEach((group, index) => {
+        if (index < start || !hasRun(group)) return;
+        lastRun = index;
+        for (const words of [spokenWords(group.text), spokenWords(group.ranRequest ?? '')]) if (words) served.add(words);
+      });
+      if (call.requestText !== undefined && served.has(spokenWords(call.requestText))) {
+        decide('same_request', 0);
+        return bound;
+      }
+      const later = turns.slice(lastRun + 1).filter(group => group.answeredWithoutTool && group.transcriptionFinalized &&
+        !group.transcriptionFailed && spokenWords(group.text) !== '' && !served.has(spokenWords(group.text)));
+      const asks = new Set(later.map(group => spokenWords(group.text)));
+      if (asks.size === 1) {
+        decide('later_turn', later.length);
+        return later[0];
+      }
+      decide(asks.size === 0 ? 'no_later_turn' : 'several_later_turns', later.length);
+      return bound;
+    };
+
     const dispatchCompletedResponseToolCalls = (event: Record<string, unknown>): void => {
       const extracted = extractCompletedResponseFunctionCalls(event);
       if (extracted.status !== 'completed') return;
@@ -2949,6 +3023,7 @@ function registerVoiceRoute(
       if (extracted.calls.length === 0) {
         const binding = extracted.responseId ? responseBindings.get(extracted.responseId) : undefined;
         if (binding?.kind === 'owner_turn' && !binding.cancelled) {
+          if (binding.owner) binding.owner.answeredWithoutTool = true;
           // Whether Realtime had a tool it could have used and answered in speech instead (flags only, no content).
           log.info({
             channel: 'voice',
@@ -2991,7 +3066,7 @@ function registerVoiceRoute(
       for (const call of freshCalls) handledToolCalls.add(call.callId);
 
       const responseId = extracted.responseId!;
-      const owner = existingBinding.owner;
+      const owner = ownerOfCalls(existingBinding, freshCalls);
       const batchEpoch = existingBinding.epoch;
       if (!owner) {
         for (const call of freshCalls) {
