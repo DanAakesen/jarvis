@@ -12,6 +12,7 @@ import { tone } from "../chat/FactoryDelivery";
 import { sampleJobs, sampleReleases, titleCase, validReleases, type Job, type Project } from "../chat/factory-data";
 import { useWorkspaceRead } from "../ui/useWorkspaceRead";
 import { advice, fallbackStages, floorRows, onTheLine, previewDelivery, stageIds, stageNames, validStatus, type Delivery, type FloorRow } from "./delivery";
+import { DeliveryPanel, useFactoryOverview } from "./DeliveryOverview";
 
 // Every state a task on the line can be in. A finished worker stays on the line until its pull request is merged or closed.
 const lineStates = ["Running", "NeedsAttention", "Paused", "PauseRequested", "Ready", "Done"];
@@ -81,9 +82,10 @@ function Track({ row, index }: { row: FloorRow; index: number }) {
 export function FloorView({ describe, layout, account, project, query, tick, onOpen, onReleases }: { describe: (task: string) => void; layout: PageLayout; account: string | null; project: Project; query: string; tick: number; onOpen: (id: string) => void; onReleases: () => void }) {
   const floor = useFloor(account, project.id);
   const shipped = useWorkspaceRead(account, "factoryReleases", { projectId: project.id }, sampleReleases, validReleases);
+  const overview = useFactoryOverview(account, project.id);
   useFactoryRefresh(floor.refresh);
   useFactoryRefresh(shipped.refresh);
-  useEffect(() => { if (tick) { floor.reload(); shipped.refresh(); } }, [tick]);
+  useEffect(() => { if (tick) { floor.reload(); shipped.refresh(); overview.refresh(); } }, [tick]);
   useEffect(() => {
     const changed = () => floor.reload();
     window.addEventListener("jarvis-factory-changed", changed);
@@ -131,6 +133,8 @@ export function FloorView({ describe, layout, account, project, query, tick, onO
         <div className="jv-kpi__value"><span className="num-lg">{costs.reduce((sum, cost) => sum + cost, 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</span><span className="jv-unit">kr</span></div>
         <div className="jv-kpi__foot"><span>The tasks shown here, all attempts</span></div></div>}
     </div></section></PanelSlot>
+
+    <PanelSlot title="Delivery" w={12}><DeliveryPanel read={overview} onOpen={onOpen} /></PanelSlot>
 
     <PanelSlot title="Active tasks" w={12}><section className="jv-panel jv-floorpanel" aria-label="Active tasks">
       <header className={"jv-panel__head" + (floor.loading && floor.tasks ? refreshLine : "")}><h3>Active tasks</h3><span className="jv-sub">from start to merged · furthest along first</span><span className="jv-grow" />
