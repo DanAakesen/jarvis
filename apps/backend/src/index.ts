@@ -229,6 +229,7 @@ import { createWatchCredentialStore, WatchCredentials } from './auth/watch-crede
 import { createImageGenerationModule } from './core/image-generation.js';
 import { WorkspaceArtifactStore } from './database/workspace-artifact-store.js';
 import { attachmentRetentionDays, ConversationAttachmentStore } from './database/conversation-attachment-store.js';
+import { AzureAppearanceBackdropStore } from './database/appearance-backdrop-store.js';
 import { WorkspaceHtmlArtifactStore } from './database/workspace-html-artifact-store.js';
 import { createHtmlViewModule } from './core/html-view.js';
 import { createWorkspacesModule } from './core/workspaces.js';
@@ -1039,6 +1040,9 @@ try {
       artifacts: workspaceArtifacts,
       retentionDays: attachmentRetentionDays(),
     })
+    : undefined;
+  const appearanceBackdrop = workspaceArtifactServiceClient
+    ? new AzureAppearanceBackdropStore(workspaceArtifactServiceClient.getContainerClient('artifacts'))
     : undefined;
   let factoryWorker: FactorySandboxPool | undefined;
   const clientFor = (agentName: string) => {
@@ -2091,6 +2095,7 @@ try {
     ...(ownerSessions ? { ownerSessions } : {}),
     ...(workspaceHtmlArtifactStore ? { workspaceHtmlArtifacts: workspaceHtmlArtifactStore } : {}),
     ...(conversationAttachments ? { conversationAttachments } : {}),
+    ...(appearanceBackdrop ? { appearanceBackdrop } : {}),
     ...(attachmentVision ? { attachmentVision } : {}),
     modules,
     ...(projectPolicyEvaluator ? {

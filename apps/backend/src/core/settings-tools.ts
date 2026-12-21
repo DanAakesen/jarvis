@@ -10,6 +10,8 @@ import { isRecord, receiptName, type ToolReceipt } from './tool-receipt.js';
 import { hasCredentialMarker } from './memory-policy.js';
 import { planWorkMirrorEmailChange } from '../google/calendar-mirror.js';
 import { readDeviceLocation } from '../proactive/sources/location.js';
+import { backdropPictureProblem, backdropPictureRemoved, pruneAfterBackdropSave } from './appearance-backdrop.js';
+import { isPiWake } from './pi-authority.js';
 
 const getSettingsSchema = {
   type: 'object',
@@ -78,11 +80,25 @@ export async function applySettingsPatch(
   if (!patch) throw new ToolRefusal(settingsPatchRefusal(value, catalogue, current));
 
   const summary = confirmationSummary(patch);
+  // A picture is only ever one the owner has stored; PI names it by its revision and never sends or reads its bytes.
+  const namedPictureProblem = await backdropPictureProblem(request.server.appearanceBackdrop, patch.appearance?.['backdrop-image']);
+  if (namedPictureProblem) throw new ToolRefusal(namedPictureProblem.error);
+  // Removing or replacing the saved picture deletes the owner's stored copy, so it follows the existing DELETE rule:
+  // never from a background check, and through the same owner interaction as any other PI delete.
+  const removal = backdropPictureRemoved(current.appearance['backdrop-image'], patch.appearance);
+  if (removal && isPiWake(request)) {
+    throw new ToolRefusal('A background check never deletes Dan’s saved backdrop picture. Nothing was changed.');
+  }
   const save = async () => {
     signal.throwIfAborted();
     const latest = await readSettings(store, catalogue);
     const acceptedPatch = validateSettingsPatch(value, catalogue, latest);
     if (!acceptedPatch) throw new ToolRefusal(settingsPatchRefusal(value, catalogue, latest));
+    const pictureProblem = await backdropPictureProblem(request.server.appearanceBackdrop, acceptedPatch.appearance?.['backdrop-image']);
+    if (pictureProblem) throw new ToolRefusal(pictureProblem.error);
+    // A removal that was not the one authorised above, because the saved picture changed meanwhile, is not carried out.
+    const removed = backdropPictureRemoved(latest.appearance['backdrop-image'], acceptedPatch.appearance);
+    if (removed !== null && removed !== removal) throw new ToolRefusal('The saved backdrop picture changed. Nothing was changed.');
     const embeddingModelChanged = acceptedPatch.roles?.embedding?.model !== undefined &&
       acceptedPatch.roles.embedding.model !== latest.roles.embedding.model;
     let workMirrorChanged: boolean;
@@ -101,13 +117,19 @@ export async function applySettingsPatch(
     publishSettingsChanged(request.server);
     if (embeddingModelChanged) await request.server.onEmbeddingModelChanged?.(request.server.backgroundJobs);
     if (workMirrorChanged) await request.server.onCalendarWorkMirrorChanged?.(request.server.backgroundJobs);
-    return readSettings(store, catalogue);
+    const saved = await readSettings(store, catalogue);
+    if (acceptedPatch.appearance && Object.keys(acceptedPatch.appearance).some((key) => key.startsWith('backdrop'))) {
+      await pruneAfterBackdropSave(request.server.appearanceBackdrop, saved.appearance['backdrop-image'], removed,
+        () => request.log.warn('appearance.backdrop_prune_failed'));
+    }
+    return saved;
   };
 
-  if (!summary) return save();
+  if (!summary && !removal) return save();
   const notifications = request.server.ownerInteractions;
   if (!notifications) throw new ToolRefusal('Action execution is unavailable; no settings were changed.');
-  return notifications.runRequested('other', summary, save, signal);
+  const actionSummary = [summary, removal ? 'Remove your saved backdrop picture.' : null].filter(Boolean).join(' ');
+  return notifications.runRequested(removal ? 'delete' : 'other', actionSummary, save, signal);
 }
 
 export const getCurrentLocationTool: JarvisTool = {

@@ -62,9 +62,27 @@ export declare const appearanceDefaults: Readonly<{
   theme: 'system'; accent: '#FFB45C'; 'accent-secondary': '#5F9FF9'; 'card-glow': 'primary';
   'card-glow-color': '#FFB45C'; gradient: 85; frost: 60; glass: 48;
   'app-icon': 'orange'; 'opening-screen': true; 'background-motion': true;
-  background: 'living-aurora'; glow: 1; motion: 'full'; radius: 24; density: 'cosy';
+  background: 'living-aurora'; backdrop: 'dots'; glow: 1; motion: 'full'; radius: 24; density: 'cosy';
   themes: readonly AppearanceTheme[];
 }>;
+
+export type BackdropMode = 'dots' | 'color' | 'image';
+export declare const backdropModes: readonly BackdropMode[];
+export declare const backdropImageRevisionPattern: string;
+export declare const backdropImageLimits: Readonly<{ uploadBytes: number; storedBytes: number; longestEdge: number; inputPixels: number }>;
+export declare const backdropContrast: Readonly<{ muted: 4.5; faint: 3 }>;
+export declare const backdropPalettes: Readonly<Record<'dark' | 'light', Readonly<{ page: string; muted: string; faint: string; worst: string }>>>;
+export declare function isBackdropRevision(value: unknown): value is string;
+export declare function isBackdropSelection(values: { backdrop?: unknown; 'backdrop-color'?: unknown; 'backdrop-image'?: unknown }): boolean;
+export declare function contrastRatio(first: string | readonly number[], second: string | readonly number[]): number;
+export declare function backdropPageAmount(worst: string, mode: 'dark' | 'light'): number;
+export declare function readableBackdropColor(color: string, mode: 'dark' | 'light'): string;
+export declare function backdropScrimOpacity(mode: 'dark' | 'light'): number;
+export declare const backdropVeilGrid: Readonly<{ longestEdge: 256; cell: 8 }>;
+export interface BackdropToneGrid { columns: number; rows: number; lightest: Uint8Array; darkest: Uint8Array }
+export interface BackdropVeil { columns: number; rows: number; alpha: Uint8Array }
+export declare function backdropToneGrid(rgba: ArrayLike<number>, width: number, height: number): BackdropToneGrid;
+export declare function backdropVeil(grid: BackdropToneGrid, mode: 'dark' | 'light'): BackdropVeil;
 
 export type AppearancePreferences = {
   theme: 'light' | 'dark' | 'system';
@@ -77,6 +95,9 @@ export type AppearancePreferences = {
   'card-glow-color'?: string;
   'surface-tint'?: string;
   background?: 'living-aurora' | 'daylight-studio';
+  backdrop?: BackdropMode;
+  'backdrop-color'?: string;
+  'backdrop-image'?: string;
   glow?: number;
   motion?: 'full' | 'calm' | 'reduced';
   radius?: number;
@@ -107,7 +128,7 @@ export interface AppearanceFieldDefinition {
 }
 export declare const appearanceFieldRegistry: Readonly<Record<keyof AppearancePreferences, AppearanceFieldDefinition>>;
 export declare const appearanceFieldSchemas: Readonly<Record<keyof AppearancePreferences, AppearanceFieldSchema>>;
-export declare const appearanceClearableKeys: readonly (AppearanceSurfaceKey | 'accent' | 'accent-secondary' | 'surface-tint' | 'card-glow-color' | 'theme-id')[];
+export declare const appearanceClearableKeys: readonly (AppearanceSurfaceKey | 'accent' | 'accent-secondary' | 'surface-tint' | 'card-glow-color' | 'theme-id' | 'backdrop-color' | 'backdrop-image')[];
 export declare function isAppearanceThemeId(value: unknown): value is string;
 export declare function isAppearanceTheme(value: unknown): value is AppearanceTheme;
 export declare function isAppearanceThemes(value: unknown): value is AppearanceTheme[];
@@ -115,7 +136,7 @@ export declare function isValidAppearanceThemeId(themeId: unknown, themes?: read
 export declare function isAppearanceFieldValue(key: string, value: unknown): boolean;
 export interface AppearanceSnapshot {
   appearance: AppearancePreferences;
-  effective: Required<Omit<AppearancePreferences, AppearanceSurfaceKey | 'surface-tint' | 'theme-id'>> & Record<AppearanceSurfaceKey | 'surface-tint' | 'theme-id', string | null>;
+  effective: Required<Omit<AppearancePreferences, AppearanceSurfaceKey | 'surface-tint' | 'theme-id' | 'backdrop-color' | 'backdrop-image'>> & Record<AppearanceSurfaceKey | 'surface-tint' | 'theme-id' | 'backdrop-color' | 'backdrop-image', string | null>;
   options: {
     orbPresets: typeof appearanceOrbPresets;
     builtInThemeAccents?: typeof appearanceBuiltInThemeAccents;
