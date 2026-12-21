@@ -12,6 +12,7 @@ import { createMemoryProactiveStore } from '../proactive/store.js';
 import { createMemoryPiSituationStore, createPiSituationService, type PiSituationService } from '../pi/situation.js';
 import { registerBriefingRoutes } from './briefing-routes.js';
 import { createHomeBriefing, homePromptMaxBytes, type BriefingStore } from './briefing.js';
+import { homeBriefingInstructionLimit } from './instructions.js';
 
 const signal = new AbortController().signal;
 const config = loadConfig({ STATIC_WEB_APP_ORIGIN: 'https://fixture.azurestaticapps.net' });
@@ -44,8 +45,9 @@ async function fixture() {
     },
   };
   const budget = vi.fn(async (): Promise<'ok' | 'budget'> => 'ok');
+  let saved = 'Use short sentences.';
   const create = (source: Pick<PiSituationService, 'read'> = situation) => createHomeBriefing({ store, situation: source,
-    settings: () => proactive.settings.read(), preference: async () => 'Use short sentences.', budget, now });
+    settings: () => proactive.settings.read(), instruction: async () => saved, budget, now });
   const service = create();
   const prepare = async (changed = false) => service.prepare(await situation.read(signal), changed, signal);
   const publish = async () => {
@@ -54,7 +56,8 @@ async function fixture() {
     await assessment!.publish(signal);
     return (await service.read(signal)).items[0]!;
   };
-  return { create, situation, service, budget, observe, prepare, publish, provider, item, proactive, set: (iso: string) => { at = new Date(iso); } };
+  return { create, situation, service, budget, observe, prepare, publish, provider, item, proactive,
+    set: (iso: string) => { at = new Date(iso); }, setInstruction: (text: string) => { saved = text; } };
 }
 
 it('serves only owner data, rejects private fields, serializes competing feedback and queues one refresh without reading providers', async () => {
@@ -392,6 +395,42 @@ it('keeps the encoded prompt within its byte bound however wide or escaped the e
     expect(Buffer.byteLength(JSON.stringify(plan.assessment.prompt))).toBeLessThanOrEqual(homePromptMaxBytes);
     expect(JSON.parse(plan.assessment.prompt).candidates).toHaveLength(1);
   }
+});
+
+it('sends the saved Home instruction whole as data on both paths, and nothing when it was cleared', async () => {
+  const { setInstruction, prepare, service } = await fixture();
+  const saved = 'Greet me by name.\nAsk me something. "Quoted" and 漢字.';
+  setInstruction(saved);
+  const review = JSON.parse((await prepare())!.prompt);
+  expect(review).toMatchObject({ instruction: saved });
+  expect(review).not.toHaveProperty('style');
+  const plan = await service.plan(signal);
+  expect(plan.kind).toBe('run');
+  if (plan.kind !== 'run') return;
+  const generated = JSON.parse(plan.assessment.prompt);
+  expect(generated).toMatchObject({ instruction: saved });
+  expect(generated).not.toHaveProperty('style');
+  // An empty saved instruction is a choice: both paths carry it as empty and add no wording of their own.
+  setInstruction('');
+  expect(JSON.parse((await prepare())!.prompt).instruction).toBe('');
+  const cleared = await service.plan(signal);
+  expect(cleared.kind).toBe('run');
+  if (cleared.kind === 'run') expect(JSON.parse(cleared.assessment.prompt).instruction).toBe('');
+});
+
+it('keeps a longest allowed instruction inside the prompt bound and never sends a credential in it', async () => {
+  for (const unit of ['x', '漢', '"']) {
+    const { setInstruction, service } = await fixture();
+    setInstruction(unit.repeat(homeBriefingInstructionLimit));
+    const plan = await service.plan(signal);
+    expect(plan.kind).toBe('run');
+    if (plan.kind !== 'run') continue;
+    expect(Buffer.byteLength(JSON.stringify(plan.assessment.prompt))).toBeLessThanOrEqual(homePromptMaxBytes);
+    expect(JSON.parse(plan.assessment.prompt).instruction).toBe(unit.repeat(homeBriefingInstructionLimit));
+  }
+  const { setInstruction, prepare } = await fixture();
+  setInstruction('Use api_key=sk-test-123456789012345678901234 in every item.');
+  expect(JSON.parse((await prepare())!.prompt).instruction).toBe('');
 });
 
 describe('observed source text', () => {

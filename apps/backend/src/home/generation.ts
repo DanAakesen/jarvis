@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type { HomeBriefingStatus } from '@jarvis/contracts';
 import { homePromptMaxBytes, type BriefingTrigger, type HomeBriefingService } from './briefing.js';
+import { homeFixedRules } from './instructions.js';
 import { effectiveProactiveBudget } from '../proactive/budget.js';
 import type { ProactiveStore } from '../proactive/store.js';
 import { dayKey, monthKey } from '../proactive/time.js';
@@ -274,17 +275,8 @@ export type HomeTickResult =
   | { result: 'empty' | 'published' | 'superseded' | 'skipped_stale' | 'failed'; trigger: BriefingTrigger; reason?: string }
   | { result: 'busy' };
 
-export const homeSystemPrompt = [
-  'You write the Home assessment for one person: what deserves their attention now, from verified evidence only.',
-  'Return at most 7 items. An empty list is correct when nothing deserves attention.',
-  'Each item cites 1 to 4 refIds copied exactly from the candidates. Never invent, quote or paraphrase a subject line, a sender,',
-  'an identifier, an address, a link or an amount. Describe what matters and what to do in plain words.',
-  'headline is at most 120 characters, body at most 400, highlights are one or two phrases of at most 64.',
-  'expiresAt is an ISO 8601 UTC time in the future and within 24 hours of now. Prefer the earliest expiry among the cited candidates.',
-  'scope is personal, work or unknown. category is one of the allowed categories.',
-  'Do not repeat items in prior that were dismissed or marked wrong. Follow the style note only for tone.',
-  'You have no tools. Do not ask questions. Do not address anyone. Output only the JSON object.',
-].join(' ');
+/** The fixed rules in `home/instructions.ts`, which Settings lists read-only. The person's saved instruction arrives as data in the user message. */
+export const homeSystemPrompt = homeFixedRules('generator').join(' ');
 
 export const homeResponseSchema = {
   name: 'home_assessment',

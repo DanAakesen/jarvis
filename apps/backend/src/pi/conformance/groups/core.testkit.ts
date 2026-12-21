@@ -102,6 +102,7 @@ export const coreGroup: GroupFactory = (context) => {
       { label: 'roles', arguments: { area: 'roles' } },
       { label: 'appearance', arguments: { area: 'appearance' } },
       { label: 'home brief', arguments: { area: 'homeBrief' } },
+      { label: 'home briefing', arguments: { area: 'homeBriefing' } },
     ],
     update_profile: [
       { label: 'update the owner profile', arguments: { aboutMe: 'Short project updates are useful.' },

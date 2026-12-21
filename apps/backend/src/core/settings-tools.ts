@@ -14,7 +14,7 @@ import { readDeviceLocation } from '../proactive/sources/location.js';
 const getSettingsSchema = {
   type: 'object',
   properties: {
-    area: { type: 'string', enum: ['identity', 'aboutMe', 'roles', 'voice', 'memory', 'calendar', 'timeouts', 'appearance', 'personality', 'decisions', 'homeBrief', 'location'] },
+    area: { type: 'string', enum: ['identity', 'aboutMe', 'roles', 'voice', 'memory', 'calendar', 'timeouts', 'appearance', 'personality', 'decisions', 'homeBrief', 'homeBriefing', 'location'] },
   },
   additionalProperties: false,
 } as const;
@@ -217,6 +217,7 @@ export const getSettingsTool: JarvisTool = {
       identity: [],
       aboutMe: [],
       homeBrief: [],
+      homeBriefing: ['homeBriefingFixed'],
       decisions: ['decisionProviders', 'decisionProviderModels'],
     } as const;
     if (area === undefined) return { settings, options, fields };

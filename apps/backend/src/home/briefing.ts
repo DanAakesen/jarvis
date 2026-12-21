@@ -5,6 +5,7 @@ import {
   type HomeBriefingFeedback, type HomeBriefingItem, type HomeBriefingRef, type HomeBriefingRefresh,
 } from '@jarvis/contracts';
 import { BriefingEvidence, containsIdentifier } from './briefing-evidence.js';
+import { homeBriefingInstructionLimit } from './instructions.js';
 import { hasCredentialMarker } from '../core/memory-policy.js';
 import { retainsObservedText, type PiSituationService, type PiSituationView } from '../pi/situation.js';
 import { copiesSubject, normalizeEvidence } from '../proactive/evidence-policy.js';
@@ -57,7 +58,8 @@ type Options = {
   situation: Pick<PiSituationService, 'read'>;
   settings(signal: AbortSignal): Promise<ProactiveSettings | null>;
   budget(settings: ProactiveSettings, at: Date): Promise<'budget' | 'unavailable' | 'ok'>;
-  preference(): Promise<string>;
+  /** The person's saved Home briefing instruction, verbatim. An empty string is a deliberate empty instruction, never a missing one. */
+  instruction(): Promise<string>;
   now(): Date;
   /** Called after a manual request is saved so an independent generator can act at once. It must not throw or block. */
   onRequested?(): void;
@@ -163,6 +165,9 @@ const expiryLead = 30 * 60_000;
 
 const oppositeScope = (settings: ProactiveSettings) =>
   settings.suggestionScope === 'all' ? undefined : settings.suggestionScope === 'personal' ? 'work' : 'personal';
+
+/** The saved instruction as the model reads it. A credential marker is never sent. The text is otherwise passed through unchanged. */
+const instructionData = (saved: string) => hasCredentialMarker(saved) ? '' : saved.slice(0, homeBriefingInstructionLimit);
 
 // The text-independent checks a ref must pass before an item may cite it or the generator may offer it.
 function refUsable(view: PiSituationView, settings: ProactiveSettings, ref: NonNullable<PiSituationView['state']>['refs'][number], at: number) {
@@ -307,10 +312,10 @@ export function createHomeBriefing(options: Options) {
     const due = localTimeLabel(at) >= '06:00' && (!previous || windowKey(previous) !== windowKey(at));
     const requested = state.pending && at.getTime() - state.requestedAt < maxAge;
     if (!requested && !due && (!changed || (previous && at.getTime() - previous.getTime() < 15 * minute))) return;
-    const preference = await options.preference();
+    const instruction = await options.instruction();
     signal.throwIfAborted();
     const prior = snap.entries.map(({ item, refIds }) => [refIds[0], item.headline, item.feedback]);
-    return build(snap, view, wake, JSON.stringify({ style: hasCredentialMarker(preference) ? '' : preference.slice(0, 300), prior }));
+    return build(snap, view, wake, JSON.stringify({ instruction: instructionData(instruction), prior }));
   }
   function build(snap: NonNullable<Awaited<ReturnType<typeof snapshot>>>, view: PiSituationView, wake: string | BriefingEvidence, prompt: string): BriefingAssessment {
     const { state, settings } = snap;
@@ -422,13 +427,12 @@ export function createHomeBriefing(options: Options) {
       assessment.stage({ items: [] });
       return { kind: 'empty', trigger, basis, requestedAt, assessment };
     }
-    const preference = await options.preference();
+    const instruction = instructionData(await options.instruction());
     signal.throwIfAborted();
     const prior = snap.entries.map(({ item, refIds }) => [refIds[0], item.headline, item.feedback]);
-    const style = hasCredentialMarker(preference) ? '' : preference.slice(0, 300);
     const summary = view.state?.summary.slice(0, 600) ?? '';
     const compose = (kept: typeof candidates, context = true) => JSON.stringify({
-      now: at.toISOString(), style, prior: context ? prior : [], summary: context ? summary : '', candidates: kept,
+      now: at.toISOString(), instruction, prior: context ? prior : [], summary: context ? summary : '', candidates: kept,
     });
     const fits = (prompt: string) => encodedBytes(prompt) <= homePromptMaxBytes;
     let kept = candidates;

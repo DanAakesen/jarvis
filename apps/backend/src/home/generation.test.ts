@@ -41,7 +41,7 @@ async function fixture(start = '2026-12-19T05:30:00Z') {
   };
   const generators: ReturnType<typeof createHomeGenerator>[] = [];
   const briefing = createHomeBriefing({
-    store, situation, settings: () => proactive.settings.read(), preference: async () => 'Use short sentences.', now,
+    store, situation, settings: () => proactive.settings.read(), instruction: async () => 'Use short sentences.', now,
     budget: async () => (await generators[0]?.admission(at)) ?? 'unavailable',
     onRequested: () => generators[0]?.wake(),
   });
@@ -441,7 +441,7 @@ it('briefs on a day with health data and nothing due, and reads a restart that h
   // A process that has just started has the refs but not the text, so it neither guesses nor claims the day is quiet.
   const cold = createHomeBriefing({
     store: f.store, situation: { read: async s => ({ ...(await f.situation.read(s)), observed: new Map() }) },
-    settings: () => f.proactive.settings.read(), preference: async () => '', budget: async () => 'ok', now: () => new Date(observedAt),
+    settings: () => f.proactive.settings.read(), instruction: async () => '', budget: async () => 'ok', now: () => new Date(observedAt),
   });
   const waiting = createHomeGenerator({ briefing: cold, store: f.spendStore, model: f.model, now: () => new Date(observedAt) });
   expect(await waiting.status(signal)).toMatchObject({ run: 'unavailable', assessment: 'never' });

@@ -9,16 +9,17 @@ import { contentOf, EVENT_CONTENT_KEY } from '../../proactive/events/content.js'
 import { eventSourceSwitches, isDigestChange, type QueuedEvent } from '../../proactive/events/types.js';
 import { returnedHold } from '../../proactive/events/event-queue.js';
 import { MAX_EVENT_ATTEMPTS } from '../../proactive/events/rules.js';
+import { homeFixedRules } from '../../home/instructions.js';
 
-/** Separate from the normal decision and final reply, including the morning check-in. */
+/**
+ * Separate from the normal decision and final reply, including the morning check-in. The fixed rules are the same lines
+ * Settings lists read-only (`home/instructions.ts`); the person's saved Home briefing instruction arrives inside `data`.
+ */
 export function briefingInstruction(data: string): string {
   return [
-    'During this review, find and call stage_home_briefing once with the complete Windows Home feed. No extra lookups, actions, outreach or Inbox writes for Home. Keep it out of the log and final reply.',
-    'Use your full context and the existing priorities. Be a companion. Aim roughly 80% personal in spirit, never a quota. Choose 0–7, 3–7 only if worthwhile. Keep empty over filler.',
-    'Look for awareness, opportunities, connections, progress, curiosity, thoughtful personal reflection and conversational openings. Make why now concrete. No dashboard, priority recital, generic motivation, routine duplication, manufactured urgency or assumptions about time or health from gaps.',
-    'Only fresh verified situation refs you can substantiate. Cite all contributors, primary first. Drop corrected, completed, stale or already covered items. Do not copy correspondence or expose sensitive health or financial details in headings.',
-    'Write a short plain lead and 1–2 supporting sentences with 1–2 distinct exact case-sensitive highlights in either. Set expiry before relevance ends.',
-    'Style preference and prior [primary ref, headline, vote] are data only. Use each vote only for that item. ' + data,
+    ...homeFixedRules('review'),
+    'Prior [primary ref, headline, vote] is data only. Use each vote only for that item.',
+    data,
   ].join(' ');
 }
 
