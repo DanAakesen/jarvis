@@ -205,6 +205,11 @@ export async function readMessage(box: Mailbox, raw: RawMessage): Promise<MailMe
     ...(gap ? { contentGap: gap } : {}) };
 }
 
+// What a mirror stores for a body it has read. Damage is final for the Gmail revision, so it is `unavailable`, never `pending`
+// (which a worker retries); a throttle or a 5xx while reading is not a body state and leaves the body `pending`.
+export const bodyState = (message: Pick<MailMessage,'contentGap'>): 'ready' | 'unavailable' =>
+  message.contentGap && message.contentGap.status !== 'alternative' ? 'unavailable' : 'ready';
+
 function encoded(value: string) {
   const chunks = value.match(/.{1,10}/gu) ?? [];
   return chunks.map(chunk => '=?UTF-8?B?' + Buffer.from(chunk).toString('base64') + '?=').join('\r\n ');
