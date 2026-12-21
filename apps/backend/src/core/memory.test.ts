@@ -451,6 +451,46 @@ describe('Personal Memory', () => {
     }
   });
 
+  it('tells a memory search, list and history by label, never by what a memory says, and marks what it could not see', async () => {
+    const fixture = memoryStore(new Map([['42', 'Remember my details.']]));
+    const source = { kind: 'conversation', messageId: '42' } as const;
+    fixture.records.set('1', record({ category: 'preference', key: 'appointments.time', content: 'Prefers afternoons, MEMORY-BODY-ONE.', source }));
+    fixture.records.set('2', record({ category: 'fact', key: 'home_city', content: 'Lives in Aarhus, MEMORY-BODY-TWO.', source }, '2'));
+    const module = createMemoryModule({ store: fixture.store });
+    const request = ownerRequest('42');
+    const told = async (name: string, input: Record<string, unknown>, language: 'da' | 'en') => {
+      const found = tool(module, name);
+      const result = await found.execute(input, request, AbortSignal.timeout(1_000));
+      expect(found.searchEvidence?.(result, input)).toBe(true);
+      return found.readout?.(result, input, language);
+    };
+
+    expect(await told('memory_list', {}, 'en')).toBe('I found 2 memories. Appointments time. Home city.');
+    expect(await told('memory_list', {}, 'da')).toBe('Jeg fandt 2 erindringer. Appointments time. Home city.');
+    expect(await told('memory_list', { limit: 1 }, 'en'))
+      .toBe('I found 1 memory. Appointments time. The list was cut off at 1 memory, so there may be more.');
+    expect(await told('memory_search', { query: 'appointments' }, 'en')).toBe('I found 1 memory. Appointments time.');
+    expect(await told('memory_search', { query: 'zzzzqqqq' }, 'en'))
+      .toBe("I couldn't see all of them, so I can't say there are no memories.");
+    expect(await told('memory_search', { query: 'zzzzqqqq' }, 'da'))
+      .toBe('Jeg kunne ikke se dem alle, så jeg kan ikke sige, at der ingen erindringer er.');
+    expect(await told('memory_history', { memoryId: '1' }, 'en')).toBe('I found 1 version. Version 1, changed Friday 20 November.');
+    expect(await told('memory_history', { memoryId: '1' }, 'da')).toBe('Jeg fandt 1 version. Version 1, ændret fredag den 20. november.');
+
+    // A record the tool withheld as a credential means the answer is incomplete, and an empty history is then never "none".
+    fixture.records.set('3', record({ category: 'preference', key: 'api_key', content: 'Provider value, MEMORY-BODY-THREE.', source }, '3'));
+    expect(await told('memory_list', {}, 'en'))
+      .toBe('I found 2 memories. Appointments time. Home city. Some of it could not be read, so this may be incomplete.');
+    expect(await told('memory_history', { memoryId: '3' }, 'en'))
+      .toBe("I couldn't see all of them, so I can't say there are no versions.");
+    for (const name of ['memory_list', 'memory_search', 'memory_history']) {
+      const found = tool(module, name);
+      const input = name === 'memory_search' ? { query: 'appointments' } : name === 'memory_history' ? { memoryId: '1' } : {};
+      const said = found.readout?.(await found.execute(input, request, AbortSignal.timeout(1_000)), input, 'en') ?? '';
+      expect(said).not.toMatch(/MEMORY-BODY|api_key/u);
+    }
+  });
+
   it('corrects the same identity and keeps revision history behind the new source', async () => {
     const fixture = memoryStore(new Map([
       ['42', 'Remember that I prefer afternoons.'],

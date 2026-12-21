@@ -4,6 +4,7 @@ import type { BackendModule } from '../modules.js';
 import { approvalDeciderFor } from '../core/approval-interpreter.js';
 import { ToolFailure, ToolRefusal, type JarvisTool } from '../core/tool-registry.js';
 import { listReadout } from '../core/list-readout.js';
+import { proactivePreferencesReadout } from './preferences-readout.js';
 import { attachedOwnerMessageId, readAttachedOwnerMessage } from '../core/owner-message.js';
 import type { ProactiveStore } from './store.js';
 import type { OutreachStore } from './events/outreach-store.js';
@@ -206,6 +207,7 @@ function preferencesTool(store: ProactiveStore, ownerObjectId: string): JarvisTo
       ? undefined
       : 'Proactive preferences can only be changed when Dan asks directly in Chat or Voice. Nothing was changed.'),
     sensitive: true,
+    readout: proactivePreferencesReadout,
     validateInput: (input) => parsePreferenceInput(input) !== undefined,
     explainInvalidInput: () => 'Use operation help or read, or update one paused boolean, category boolean or suggestionScope all, personal or work.',
     async execute(raw, request, signal) {
