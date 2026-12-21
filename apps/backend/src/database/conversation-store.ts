@@ -8,8 +8,8 @@ import { databaseReadRequest } from './wake-retry.js';
 import { defaultProactiveSettings } from '../proactive/store.js';
 import { effectiveDailyOutreachLimit } from '../proactive/preferences.js';
 import { consumeDraft, readDraft, writeDraft } from './conversation-drafts.js';
-import { claimSubmission, readSubmission, recordSubmission } from './conversation-submissions.js';
-import type { SubmissionKind } from '../core/conversation-submissions.js';
+import { claimSubmission, lockMessageReceipt, lockTypedAnswer, readSubmission, recordSubmission } from './conversation-submissions.js';
+import { decideTypedAnswer, typedAnswerSourceItemId, type SubmissionKind } from '../core/conversation-submissions.js';
 import type {
   ConversationChannel,
   ConversationHistoryMessage,
@@ -24,6 +24,7 @@ import type {
   ConversationToolCall,
   ConversationAttachmentReference,
   AddProactiveMessageResult,
+  TypedAnswerResult,
 } from '../core/conversation-store.js';
 import { InvalidConversationAttachmentsError } from '../core/conversation-store.js';
 import {
@@ -182,7 +183,7 @@ async function addComposerMessage(
   const transaction = new sql.Transaction(pool);
   await transaction.begin(sql.ISOLATION_LEVEL.SERIALIZABLE);
   try {
-    if (input.submission) await claimSubmission(transaction, input.submission);
+    if (input.submission) await claimSubmission(transaction, input.submission, input.sessionId);
     const messageResult = await transaction.request()
       .input('sessionId', sql.BigInt, BigInt(input.sessionId))
       .input('role', sql.NVarChar(16), input.role)
@@ -230,6 +231,56 @@ async function addComposerMessage(
     return messageFromRow(row);
   } catch (error) {
     try { await transaction.rollback(); } catch { /* Preserve the original message error. */ }
+    throw error;
+  }
+}
+
+/**
+ * The one Jarvis answer to a typed Voice press. The owner's receipt for the press message, read under its range lock, is the only
+ * authority for the owner and conversation; the answer's identity is derived from that message here, so a transport's own key
+ * decides nothing. Two attempts for one press serialize on that receipt: the second finds the first's message and stores nothing.
+ */
+async function addTypedAnswer(
+  pool: sql.ConnectionPool,
+  input: Parameters<NonNullable<ConversationStore['addTypedAnswer']>>[0],
+): Promise<TypedAnswerResult> {
+  if (!/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/iu.test(input.owner) || !validReplyToTurnId(input.requestMessageId) ||
+      !/^[1-9]\d{0,18}$/u.test(input.sessionId) || typeof input.text !== 'string' || input.text.trim() === '') {
+    throw new TypeError('Invalid typed answer');
+  }
+  const transaction = new sql.Transaction(pool);
+  await transaction.begin(sql.ISOLATION_LEVEL.SERIALIZABLE);
+  try {
+    const refusal = decideTypedAnswer(await lockMessageReceipt(transaction, input.owner, input.requestMessageId), input.sessionId);
+    if (refusal) {
+      await transaction.commit();
+      return { status: 'unavailable', reason: refusal };
+    }
+    const savedId = await lockTypedAnswer(transaction, input.sessionId, input.requestMessageId);
+    const result = savedId === undefined
+      ? await transaction.request()
+        .input('sessionId', sql.BigInt, BigInt(input.sessionId))
+        .input('text', sql.NVarChar(sql.MAX), input.text)
+        .input('model', sql.NVarChar(100), input.model)
+        .input('language', sql.NVarChar(8), input.language ?? null)
+        .input('answerKey', sql.NVarChar(128), typedAnswerSourceItemId(input.requestMessageId))
+        .input('metadata', sql.NVarChar(sql.MAX), JSON.stringify({ replyToTurnId: input.requestMessageId }))
+        .query<MessageRow>(`INSERT INTO dbo.messages
+            (jarvis_session_id, role, text, model, language, interrupted, source_item_id, metadata)
+          OUTPUT CONVERT(varchar(20), INSERTED.id) AS id,
+            CONVERT(varchar(20), INSERTED.jarvis_session_id) AS session_id,
+            INSERTED.role, INSERTED.text, INSERTED.model, INSERTED.at, INSERTED.metadata
+          SELECT id, N'jarvis', @text, @model, @language, 0, @answerKey, @metadata
+          FROM dbo.jarvis_sessions WHERE id = @sessionId;`)
+      : await transaction.request().input('id', sql.BigInt, BigInt(savedId))
+        .query<MessageRow>(`SELECT CONVERT(varchar(20), id) AS id, CONVERT(varchar(20), jarvis_session_id) AS session_id,
+            role, text, model, at, metadata FROM dbo.messages WHERE id = @id;`);
+    const row = result.recordset[0];
+    if (!row) throw new Error('The typed answer could not be stored.');
+    await transaction.commit();
+    return { status: savedId === undefined ? 'stored' : 'existing', message: messageFromRow(row) };
+  } catch (error) {
+    try { await transaction.rollback(); } catch { /* Preserve the original answer error. */ }
     throw error;
   }
 }
@@ -513,6 +564,7 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
     readDraft: owner => readDraft(pool, owner),
     writeDraft: (owner, text, revision) => writeDraft(pool, owner, text, revision),
     readSubmission: (owner, id) => readSubmission(pool, owner, id),
+    addTypedAnswer: input => addTypedAnswer(pool, input),
     async addMessage(input) {
       if (input.attachmentIds?.length || input.draft || input.submission) return addComposerMessage(pool, input);
       if (input.replyNotification) return addMessageWithReplyNotification(pool, input);

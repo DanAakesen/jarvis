@@ -8,7 +8,7 @@ import { failureCopy, recoveryCopy } from '@jarvis/contracts';
 import type { ConversationMessage, ConversationStore } from '../core/conversation-store.js';
 import { ConversationDraftAlreadySentError, ConversationSubmissionConflictError, ConversationSubmissionReceivedError } from '../core/conversation-store.js';
 import { noStoredDraft, sendDraft } from '../core/conversation-drafts.js';
-import { decideSubmission, type SubmissionReceipt } from '../core/conversation-submissions.js';
+import { decideSubmission, submissionPayloadHash, type SubmissionReceipt } from '../core/conversation-submissions.js';
 import { PiGatewayError } from './errors.js';
 import { createPiGateway, createUnconfiguredPiAgent } from './gateway.js';
 import { azureToolPrefix, createRemoteMcpBridge } from './remote-mcp.js';
@@ -43,9 +43,10 @@ function setup(options: {
       const { sessionId, role, text, model, replyToTurnId, submission } = input;
       const save = async () => {
         if (submission) {
-          const decision = decideSubmission(receipts.get(`${submission.owner}:${submission.id}`), submission.payloadHash);
+          const decision = decideSubmission(receipts.get(`${submission.owner}:${submission.id}`), submission.payloadHash,
+            submission.kind === 'voice' ? { sessionId } : undefined);
           if ('replay' in decision) throw new ConversationSubmissionReceivedError(decision.replay);
-          if ('conflict' in decision) throw new ConversationSubmissionConflictError();
+          if ('conflict' in decision) throw new ConversationSubmissionConflictError(decision.reason);
         }
         await options.beforeSave?.(text);
         const message = { id: String(messages.length + 1), sessionId, role, text, model, at: new Date(),
@@ -749,6 +750,117 @@ describe('PI is the default engine on the chat turn', () => {
         expect(sent(messages)).toEqual(['First request', 'Add oat milk']);
       });
 
+      it('notes the stop in view once per stored message, so a retry of a lost Send or Steer can never pin a later stop for it', async () => {
+        const running = gate();
+        const { app, turn } = setup({ piAgent: running.agent, submissions: true });
+        const noted = vi.spyOn(app.workContext, 'noteRequest');
+        const first = turn({ text: 'First request', submissionId: id });
+        await running.entered;
+        expect((await steer(app, { text: 'Add oat milk', submissionId: another })).statusCode).toBe(202);
+        expect(noted.mock.calls.map(([, messageId]) => messageId)).toEqual(['1', '2']);
+        // The responses were lost and Dan retries after another stop landed: both are identified from their receipts and stored nothing.
+        expect((await steer(app, { text: 'Add oat milk', submissionId: another })).json().code).toBe('submission_received');
+        running.finish();
+        await first;
+        expect((await turn({ text: 'First request', submissionId: id })).status).toBe(409);
+        expect(noted).toHaveBeenCalledTimes(2);
+      });
+
+      // The server's own view of Dan's stops is taken the moment a request arrives, before it waits for an earlier write or its own save.
+      describe('the stop in view when the request was accepted', () => {
+        const owner = config.auth.ownerObjectId;
+        const stopOn = (app: ReturnType<typeof setup>['app'], motionId: string) => app.workContext.recordScrollStop(owner, {
+          motion: { workspaceSessionId: 'ws-1', tabId: 'web-1', motionId }, stopId: `stop-${motionId}`,
+        });
+        const meant = (app: ReturnType<typeof setup>['app'], messageId: string, mayStopItself = false) => {
+          const requested = app.workContext.stopForRequest(owner, messageId, { mayStopItself });
+          return requested.kind === 'stop' ? requested.entry.stopId : requested.kind;
+        };
+        const dan = (messages: ConversationMessage[]) => messages.filter(message => message.role === 'dan');
+        // Holds the save of one text until released, so another tab can stop while that message is being stored.
+        const held = (text: string) => {
+          const saving = Promise.withResolvers<void>();
+          const released = Promise.withResolvers<void>();
+          return {
+            saving: saving.promise, release: () => released.resolve(),
+            beforeSave: async (saved: string) => { if (saved === text) { saving.resolve(); await released.promise; } },
+          };
+        };
+
+        it.each([true, false])('keeps it for a Send whose write is held while another tab stops (a stop was in view: %s)', async (inView) => {
+          const hold = held('Take that passage');
+          const { app, messages } = setup({ piAgent: answers, submissions: true, beforeSave: hold.beforeSave });
+          if (inView) stopOn(app, 'm1');
+          const sending = post(app, { text: 'Take that passage', submissionId: id });
+          await hold.saving;
+          stopOn(app, 'm2');
+          hold.release();
+          expect((await sending).statusCode).toBe(200);
+          const [asked] = dan(messages);
+          // The stop that was there, or that there was none, never the one that landed while the message was being saved.
+          expect(meant(app, asked!.id)).toBe(inView ? 'stop-m1' : 'none');
+          expect(meant(app, asked!.id, true)).toBe(inView ? 'moved' : 'none');
+          // A Send accepted after that stop is a new request and sees it.
+          expect((await post(app, { text: 'And again', submissionId: another })).statusCode).toBe(200);
+          expect(meant(app, dan(messages).at(-1)!.id)).toBe('stop-m2');
+        });
+
+        it.each([true, false])('keeps it for an addressed Steer and the Steer queued behind it (a stop was in view: %s)', async (inView) => {
+          const running = gate();
+          const hold = held('Add oat milk');
+          const { app, turn, messages } = setup({ piAgent: running.agent, submissions: true, beforeSave: hold.beforeSave });
+          // A request is accepted when this runs; the held write cannot tell the second Steer has arrived, so the spy does.
+          const accepted = vi.spyOn(app.workContext, 'acceptRequest');
+          if (inView) stopOn(app, 'm1');
+          const first = turn({ text: 'First request' });
+          await running.entered;
+          const steering = steer(app, { text: 'Add oat milk', submissionId: id });
+          await hold.saving;
+          const queued = steer(app, { text: 'Add soy milk', submissionId: another });
+          await vi.waitFor(() => expect(accepted).toHaveBeenCalledTimes(3));
+          stopOn(app, 'm2');
+          hold.release();
+          expect((await Promise.all([steering, queued])).map(result => result.statusCode)).toEqual([202, 202]);
+          const [root, oat, soy] = dan(messages);
+          expect([root, oat, soy].map(message => meant(app, message!.id))).toEqual(Array(3).fill(inView ? 'stop-m1' : 'none'));
+          expect(meant(app, soy!.id, true)).toBe(inView ? 'moved' : 'none');
+          // A Steer accepted after that stop is its own request and sees it.
+          expect((await steer(app, { text: 'Add almonds', submissionId: '00000000-0000-4000-8000-000000000003' })).statusCode).toBe(202);
+          expect(meant(app, dan(messages).at(-1)!.id)).toBe('stop-m2');
+          running.finish();
+          await first;
+        });
+
+        it('anchors nothing for a failed save or a duplicate of the press being stored, and a retry of the stored press keeps its stop', async () => {
+          const hold = held('Take that passage');
+          const { app, messages } = setup({
+            piAgent: answers, submissions: true,
+            beforeSave: async text => { if (text === 'Broken') throw new Error('storage unavailable'); await hold.beforeSave(text); },
+          });
+          const noted = vi.spyOn(app.workContext, 'noteRequest');
+          stopOn(app, 'm1');
+          // A failed save stores no message, so there is nothing for a stop to be bound to.
+          expect((await post(app, { text: 'Broken', submissionId: another })).statusCode).not.toBe(200);
+          expect([noted.mock.calls.length, messages.length]).toEqual([0, 0]);
+
+          const sending = post(app, { text: 'Take that passage', submissionId: id });
+          await hold.saving;
+          stopOn(app, 'm2');
+          const duplicate = await post(app, { text: 'Take that passage', submissionId: id });
+          expect([duplicate.statusCode, duplicate.json().code]).toEqual([409, 'chat_turn_active']);
+          expect(noted).not.toHaveBeenCalled();
+          hold.release();
+          expect((await sending).statusCode).toBe(200);
+          const [asked] = dan(messages);
+          expect(noted.mock.calls.map(([, messageId]) => messageId)).toEqual([asked!.id]);
+          // The response was lost and the press is retried after yet another stop: identified from its receipt, nothing pinned again.
+          stopOn(app, 'm3');
+          expect((await post(app, { text: 'Take that passage', submissionId: id })).json().code).toBe('submission_received');
+          expect(noted).toHaveBeenCalledTimes(1);
+          expect(meant(app, asked!.id)).toBe('stop-m1');
+        });
+      });
+
       it('answers a retry of a Send whose response was lost, on either route and even though its draft was consumed', async () => {
         const { app, turn, messages, saveDraft } = setup({ piAgent: answers, drafts: true, submissions: true });
         const revision = saveDraft('Book the table');
@@ -842,6 +954,27 @@ describe('PI is the default engine on the chat turn', () => {
         const asTurn = await post(app, { text: 'Add soy milk', submissionId: id });
         expect([asTurn.statusCode, asTurn.json()]).toEqual([409, conflict]);
         expect(sent(messages)).toEqual(['First request', 'Add oat milk']);
+      });
+
+      it('never replays a typed Voice press to Chat: the same ID is a conflict on both routes, with nothing stored', async () => {
+        const running = gate();
+        const { app, turn, messages, receipts } = setup({ piAgent: running.agent, submissions: true });
+        const first = turn({ text: 'First request' });
+        await running.entered;
+        // What the Realtime relay or the Live broker saved for the same ID and words, in this conversation.
+        receipts.set(`${config.auth.ownerObjectId}:${id.toLowerCase()}`, {
+          kind: 'voice', payloadHash: submissionPayloadHash('Add oat milk'), sessionId: '7', messageId: '9', turnId: '9',
+        });
+        const conflict = {
+          error: 'This submission ID was already used for different words. Nothing new was sent.', code: 'submission_conflict', submissionId: id,
+        };
+        const asSteer = await steer(app, { text: 'Add oat milk', submissionId: id });
+        expect([asSteer.statusCode, asSteer.json()]).toEqual([409, conflict]);
+        running.finish();
+        await first;
+        const asTurn = await post(app, { text: 'Add oat milk', submissionId: id });
+        expect([asTurn.statusCode, asTurn.json()]).toEqual([409, conflict]);
+        expect(sent(messages)).toEqual(['First request']);
       });
 
       it('burns no ID on a stale target or a stopping turn, so the same press can be retried explicitly', async () => {

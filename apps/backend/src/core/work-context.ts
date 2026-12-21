@@ -98,12 +98,32 @@ export type WorkContextEntry = ScrollStopEntry | ReplyEntry;
 /** Which stop an owner message means: the one it made itself, else the one in view when it arrived, never a stop that landed after. */
 export type RequestedStop =
   | { readonly kind: 'stop'; readonly entry: ScrollStopEntry }
-  /** No stop was in view when the message arrived, or the one that was has expired. */
+  /** No stop is known, or none was in view when the message arrived, or the one that was has expired. */
   | { readonly kind: 'none' }
   /** A stop landed after the message arrived that the message did not make, and it might have: it is not clear which one is meant. */
-  | { readonly kind: 'moved' };
+  | { readonly kind: 'moved' }
+  /** Stops are known, but this server holds nothing about which was in view when the message arrived (never noted, pushed out, expired, restarted or noted on another replica). */
+  | { readonly kind: 'unknown' };
 
 const maxRequests = 256;
+
+declare const requestViewBrand: unique symbol;
+
+/**
+ * The server's own record of which stop was in view, or that none was, at the instant an owner request was accepted, taken before
+ * any await of that request's own save. It is opaque and single-use: it is bound to the owner it was taken for, only the
+ * `WorkContext` that took it accepts it (so one from another process or replica is never valid), and it binds to at most one message.
+ */
+export interface RequestView {
+  readonly [requestViewBrand]: true;
+}
+
+/**
+ * `pinned`: the view is now the message's anchor. `kept`: the message already had one and it is unchanged. `refused`: nothing
+ * was anchored (a view this context did not take for this owner, a view already spent on another message, or a message id that is
+ * not an increasing integer or whose pin was dropped); the message stays `unknown` while stops are on record.
+ */
+export type RequestPin = 'pinned' | 'kept' | 'refused';
 
 function readPassage(anchor: unknown, digest: unknown): StoppedPassage | undefined {
   const anchorId = typeof anchor === 'object' && anchor !== null && !Array.isArray(anchor) ? (anchor as { id?: unknown }).id : undefined;
@@ -147,10 +167,16 @@ export function isNewerMessage(left: string | undefined, right: string | undefin
     /^[1-9]\d{0,18}$/u.test(left) && /^[1-9]\d{0,18}$/u.test(right) && BigInt(left) > BigInt(right);
 }
 
+const messageOrder = (messageId: string): bigint | undefined => /^[1-9]\d{0,18}$/u.test(messageId) ? BigInt(messageId) : undefined;
+
 export class WorkContext {
   private readonly owners = new Map<string, WorkContextEntry[]>();
   /** The newest stop in view (its ordinal, 0 for none) when each owner message arrived, by owner and message id. */
-  private readonly requests = new Map<string, { readonly at: number; readonly inView: number }>();
+  private readonly requests = new Map<string, { readonly at: number; readonly order: bigint; readonly inView: number }>();
+  /** What each accepted request saw, by the opaque view handed to its caller. `messageId` is set by the first message it is used for. */
+  private readonly views = new WeakMap<RequestView, { readonly owner: string; readonly inView: number; messageId?: string }>();
+  /** The newest message id whose pin was dropped. Ids only grow, so a message at or below it is never pinned late. */
+  private retiredThrough = 0n;
   private ordinal = 0;
   private readonly now: () => number;
   private readonly ttlMs: number;
@@ -201,17 +227,47 @@ export class WorkContext {
   }
 
   /**
-   * Pins the newest stop in view at the moment an owner message is stored, so the stop that message later means is the one Dan
-   * had in view when he asked, not whichever stop lands before a tool call runs. The first call for a message wins and a replay
-   * changes nothing. Only the server's own order of stops is used: never the text of the message and never a clock comparison.
+   * Takes the server's view of the owner's stops at the moment a request is accepted: call it first, before the request awaits
+   * anything (a lookup, an earlier write, its own save), because a stop that lands during that wait belongs to a later moment.
+   * The newest stop's server order, or that there is none, is held with the owner. Nothing is stored for a request that never
+   * saves, and the view can only be used with `noteRequest`.
    */
-  noteRequest(owner: string, messageId: string): void {
-    const key = `${owner.toLowerCase()}\u0000${messageId}`;
-    if (this.requests.has(key)) return;
+  acceptRequest(owner: string): RequestView {
+    const view = Object.freeze({}) as unknown as RequestView;
+    this.views.set(view, { owner: owner.toLowerCase(), inView: this.latestScrollStop(owner)?.ordinal ?? 0 });
+    return view;
+  }
+
+  /**
+   * Binds the view taken when an owner request was accepted to the one message that request stored, so the stop that message
+   * later means is the one Dan had in view when he asked, not whichever stop lands while the message is being saved or before a
+   * tool call runs. Call it only for the attempt that stored the message, never for a duplicate, replayed or failed save: it is
+   * the first successful message identity that takes the view, a view is spent by its first message, and the first pin of a
+   * message wins. Only the server's own order of stops is used: never the text of the message and never a clock comparison.
+   *
+   * A pin taken late would claim whatever stop is newest by then, so a message whose pin was dropped (expired or pushed out) is
+   * never pinned again, and a message id that has no order is not pinned at all. Such a message stays unknown.
+   */
+  noteRequest(owner: string, messageId: string, view: RequestView): RequestPin {
+    const held = this.views.get(view);
+    if (!held || held.owner !== owner.toLowerCase()) return 'refused';
+    const key = `${held.owner}\u0000${messageId}`;
+    if (held.messageId !== undefined) return held.messageId === messageId && this.requests.has(key) ? 'kept' : 'refused';
+    held.messageId = messageId;
+    if (this.requests.has(key)) return 'kept';
+    const order = messageOrder(messageId);
+    if (order === undefined || order <= this.retiredThrough) return 'refused';
     const at = this.now();
-    for (const [held, request] of this.requests) if (at - request.at > this.ttlMs) this.requests.delete(held);
-    this.requests.set(key, { at, inView: this.latestScrollStop(owner)?.ordinal ?? 0 });
-    while (this.requests.size > maxRequests) this.requests.delete(this.requests.keys().next().value!);
+    for (const [other, request] of this.requests) if (at - request.at > this.ttlMs) this.retire(other);
+    this.requests.set(key, { at, order, inView: held.inView });
+    while (this.requests.size > maxRequests) this.retire(this.requests.keys().next().value!);
+    return 'pinned';
+  }
+
+  private retire(key: string): void {
+    const request = this.requests.get(key);
+    if (request && request.order > this.retiredThrough) this.retiredThrough = request.order;
+    this.requests.delete(key);
   }
 
   /**
@@ -219,19 +275,19 @@ export class WorkContext {
    * the one. Otherwise it is the stop in view when the message arrived, and a stop that landed since is not taken in its place:
    * when the message may itself have stopped something (a Windows turn, whose own stop the broker reports without a turn) it is
    * `moved`, since the new stop may be its own or another tab's; for a message that cannot stop a scroll the earlier stop stays.
-   * A message no transport noted has no anchor, and the newest stop is returned as before.
+   * A message this server holds no pin for cannot say which stop was in view, so while any stop is known it is `unknown`: the
+   * newest stop is never assumed to be the one meant.
    */
   stopForRequest(owner: string, messageId: string, options: { readonly mayStopItself: boolean }): RequestedStop {
     const stops = this.fresh(owner).filter((entry): entry is ScrollStopEntry => entry.kind === 'scroll_stop');
     const made = [...stops].reverse().find(entry => entry.revision === messageId);
     if (made) return { kind: 'stop', entry: made };
-    const newest = stops.at(-1);
     const request = this.requests.get(`${owner.toLowerCase()}\u0000${messageId}`);
-    if (!request) return newest ? { kind: 'stop', entry: newest } : { kind: 'none' };
+    if (!request) return stops.length > 0 ? { kind: 'unknown' } : { kind: 'none' };
     if (request.inView === 0) return { kind: 'none' };
     const inView = stops.find(entry => entry.ordinal === request.inView);
     if (!inView) return { kind: 'none' };
-    if (newest?.ordinal === request.inView || !options.mayStopItself) return { kind: 'stop', entry: inView };
+    if (stops.at(-1)?.ordinal === request.inView || !options.mayStopItself) return { kind: 'stop', entry: inView };
     return { kind: 'moved' };
   }
 
