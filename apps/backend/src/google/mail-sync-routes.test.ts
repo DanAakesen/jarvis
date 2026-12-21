@@ -22,7 +22,8 @@ async function setup(over: Partial<MailSyncModuleOptions> = {}, bound = true) {
   const gmail = fakeGmail(email);
   const store = memoryMailSyncStore();
   const sent: string[] = [];
-  const accounts = { ownsAccount: async (id: string, a: string) => bound && id === owner && a === account } as unknown as MailStore;
+  const owned = new Set([account]);
+  const accounts = { ownsAccount: async (id: string, a: string) => bound && id === owner && owned.has(a) } as unknown as MailStore;
   const mirror = createMailSyncModule({ google: gmail.google, store, accounts, quota: createQuota(1e9, 1e9, 1e9), cooldown: createCooldown(owner),
     engine: { autoDrive: false, gapMs: 0, recent: 30 }, ...over });
   const app = Fastify();
@@ -40,7 +41,7 @@ async function setup(over: Partial<MailSyncModuleOptions> = {}, bound = true) {
     }
     throw new Error('did not sync');
   };
-  return { app, gmail, store, accounts, mirror, refresh, settle, sent };
+  return { app, gmail, store, accounts, owned, mirror, refresh, settle, sent };
 }
 
 describe('Mail mirror routes', () => {
@@ -263,6 +264,69 @@ describe('Mail mirror routes', () => {
     await expect(port.state(AbortSignal.abort())).rejects.toBeDefined();
     const unbound = await setup({}, false);
     await expect(unbound.app.mailSync!.state()).rejects.toMatchObject({ reason: 'not_synced' });
+  });
+
+  it('pins reads to the linked mailbox: an offline switch from A to B never serves the still-fresh mirror of A', async () => {
+    const { app, gmail, owned, settle } = await setup();
+    gmail.fill(3);
+    await settle();
+    gmail.reset();
+    const port = app.mailSync!;
+    expect(mailSyncStateSchema.parse(await port.state())).toMatchObject({ accountId: account, recentReady: true, phase: 'idle' });
+    expect(gmail.count()).toBe(0);
+
+    // The owner links another Google account. A's mirror just synced and still looks fresh, and nothing has re-synced it yet.
+    const second = 'second@example.org';
+    const b = digest('mail', owner, second);
+    owned.add(b);
+    gmail.link(second);
+    await expect(port.state()).rejects.toMatchObject({ reason: 'not_synced' });
+    await expect(port.threads(account, { folder: 'inbox', limit: 10 } as never)).rejects.toMatchObject({ reason: 'account_changed' });
+    await expect(port.thread(account, 't0000')).rejects.toMatchObject({ reason: 'account_changed' });
+    expect((await app.inject({ url: '/mail/sync/threads?folder=inbox', headers })).json()).toMatchObject({ error: 'account_changed' });
+    expect((await app.inject({ url: '/mail/sync/threads/t0000', headers })).statusCode).toBe(409);
+    // The switch cost one profile call, then B is known without more.
+    expect(gmail.count('profile')).toBe(1);
+    gmail.reset();
+    await expect(port.state()).rejects.toMatchObject({ reason: 'not_synced' });
+    expect(gmail.count('profile')).toBe(0);
+
+    // B mirrors its own mailbox, and every reader now sees B only.
+    gmail.fill(2, 'b');
+    const headersB = { 'x-jarvis-mail-account': b };
+    for (let i = 0; i < 100; i++) {
+      await app.inject({ method: 'POST', url: '/mail/sync/refresh', headers: headersB, payload: { scope: 'full' } });
+      if (mailSyncStateSchema.parse((await app.inject({ url: '/mail/sync/state', headers: headersB })).json()).historyComplete) break;
+    }
+    expect(mailSyncStateSchema.parse(await port.state())).toMatchObject({ accountId: b, historyComplete: true });
+    const page = mailSyncPageSchema.parse(await port.threads(b, { folder: 'inbox', limit: 10 } as never));
+    expect(page.items.map(t => t.threadId).sort()).toEqual(['b0000', 'b0001']);
+    await expect(port.threads(account, { folder: 'inbox', limit: 10 } as never)).rejects.toMatchObject({ reason: 'account_changed' });
+  });
+
+  it('stops serving a mirror when the link is removed, and serves the last linked mailbox stale while Google cannot be reached', async () => {
+    const { app, gmail, settle } = await setup();
+    gmail.fill(2);
+    await settle();
+    const port = app.mailSync!;
+    const read = () => app.inject({ url: '/mail/sync/threads?folder=inbox', headers });
+
+    gmail.offline();
+    expect(mailSyncStateSchema.parse(await port.state()).accountId).toBe(account);
+    expect((await read()).statusCode).toBe(200);
+
+    gmail.disconnect();
+    await expect(port.state()).rejects.toMatchObject({ reason: 'reconnect' });
+    await expect(port.threads(account, { folder: 'inbox', limit: 10 } as never)).rejects.toMatchObject({ reason: 'reconnect' });
+    expect((await read()).json()).toMatchObject({ error: 'reconnect' });
+
+    // Reconnecting the same account over a new grant is confirmed again with one profile call.
+    gmail.online();
+    gmail.reset();
+    gmail.link(email, 'grant-new');
+    gmail.fill(2);
+    expect(mailSyncStateSchema.parse(await port.state()).accountId).toBe(account);
+    expect(gmail.count('profile')).toBe(1);
   });
 
   it('serves a thread with a damaged body: the readable messages stay, bodyStates agree with contentGap and the mirror says why', async () => {

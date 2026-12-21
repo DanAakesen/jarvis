@@ -6,6 +6,7 @@ import { message, readThread, summarize, matchesView, labels as readLabels } fro
 import { bodyState, envelope, readMessage, type RawMessage } from './mail-mime.js';
 import { needsReply, replyCandidate } from './mail-needs-reply.js';
 import { bindMailbox, check, cursor, fault, MailFault, OwnLimit, resume, type Mailbox } from './mail-session.js';
+import { connectionOf } from './mail-active.js';
 import { quotaUnits, createLimiter, type createCooldown, type Quota } from './mail-throttle.js';
 import { isTruncated, tokensFor } from './mail-sync-query.js';
 import type { KnownThread, MailSyncStore, MirrorMessage, MirrorThread, StreamName, StreamProgress, SyncState } from './mail-sync-types.js';
@@ -40,6 +41,8 @@ export interface MailSyncOptions {
   /** A thread that cannot be read as mail is skipped and reported here, with a short code and no content. */
   onSkip?: (account: string, threadId: string, code: string) => void;
   onError?: (account: string, code: string) => void;
+  /** Gmail confirmed `account` over this connection (the Google grant), so readers can pin to it without another profile call. */
+  onBound?: (connection: string | undefined, account: string) => void;
 }
 
 const leaseMs = 120_000;
@@ -412,6 +415,7 @@ export function createMailSync(options: MailSyncOptions) {
       const metered = quota.meter(session, 'sync');
       const paced: GmailSession = { ...metered, call: (path, opts) => limit(signal, () => metered.call(path, opts), quotaUnits(path, opts?.method) / 40) };
       const box = await bindMailbox(paced, owner, account);
+      options.onBound?.(connectionOf(session), account);
       state = await burst(box, account, state, scope, only);
       return hasWork(state) ? 'more' : 'idle';
     } catch (error) {

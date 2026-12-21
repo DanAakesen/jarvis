@@ -12,7 +12,8 @@ export interface FakeMessage {
 }
 const encoded = (data: string, short = false) => ({ data: Buffer.from(data).toString('base64url'), size: Buffer.byteLength(data) + (short ? 7 : 0) });
 
-export function fakeGmail(email = 'owner@example.org') {
+export function fakeGmail(initial = 'owner@example.org') {
+  let email = initial;
   const threads = new Map<string, FakeMessage[]>();
   const log: { id: number; type: 'messagesAdded' | 'messagesDeleted' | 'labelsAdded' | 'labelsRemoved'; threadId: string }[] = [];
   const calls: string[] = [];
@@ -88,9 +89,18 @@ export function fakeGmail(email = 'owner@example.org') {
   });
 
   const session = { call, scopes: ['https://www.googleapis.com/auth/gmail.modify'] };
-  const google = { openGmailSession: async () => session } as unknown as GoogleApiClient;
+  let grant = 'grant-a';
+  let opening: (() => unknown) | undefined;
+  const google = { openGmailSession: async () => { if (opening) throw opening(); return { ...session, grantKey: grant, cacheKey: 'token-' + grant }; } } as unknown as GoogleApiClient;
   return {
-    google, call, email, calls,
+    google, call, calls,
+    get email() { return email; },
+    /** The owner links another Google account: a new grant and an empty mailbox, as Gmail answers for it. */
+    link(next: string, nextGrant = 'grant-' + next) { email = next; grant = nextGrant; threads.clear(); },
+    /** Google refuses the link (`credentials-expired`) or cannot be reached (`unavailable`) when opening a session, until `online`. */
+    disconnect() { opening = () => new GoogleApiError('credentials-expired'); },
+    offline() { opening = () => new GoogleApiError('unavailable'); },
+    online() { opening = undefined; },
     /** Calls to one Gmail route since the last `reset`. */
     count: (route?: string) => route ? calls.filter(c => c === route || c.startsWith(route + '/')).length : calls.length,
     reset: () => { calls.length = 0; call.mockClear(); },

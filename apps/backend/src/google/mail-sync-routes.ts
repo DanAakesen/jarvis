@@ -1,7 +1,7 @@
 import type { FastifyReply, FastifyRequest } from 'fastify';
 import { z } from 'zod';
 import { mailHomeQuerySchema, mailIdSchema, mailSyncChangesQuerySchema, mailSyncNotificationSchema, mailSyncRefreshSchema,
-  mailThreadsQuerySchema, type MailDetail, type MailSyncChanges, type MailSyncDetail, type MailSyncLabels, type MailSyncPage, type MailSyncState } from '@jarvis/contracts';
+  mailThreadsQuerySchema, type MailDetail, type MailSyncChanges, type MailSyncDetail, type MailSyncLabels, type MailSyncPage } from '@jarvis/contracts';
 import type { BackendModule } from '../modules.js';
 import type { GoogleApiClient } from './api-client.js';
 import { bindMailbox, check, cursor, digest, fault, MailFault, MiB, resume } from './mail-session.js';
@@ -12,6 +12,7 @@ import type { MailStore } from './mail-store.js';
 import { createMailSync, attachmentLimit, maxSkipped, readSyncCursor, syncCursor, type MailSync, type MailSyncOptions } from './mail-sync-engine.js';
 import { folderQuery } from './mail-sync-query.js';
 import type { MailSyncPort } from './mail-sync-port.js';
+import { createActiveMailbox, type ActiveMailboxResolver } from './mail-active.js';
 import type { MailSyncStore, ThreadPage } from './mail-sync-types.js';
 
 const fileLimit = 25 * MiB;
@@ -109,45 +110,54 @@ export function createMailSyncModule(options: MailSyncModuleOptions): { module: 
       bodyStates: thread.messages.map(m => ({ messageId: m.messageId, state: m.state })) };
   };
   /** The in-process read port. It repeats the routes' checks, because a consumer is not a client holding the account header. */
-  const port = (sync: MailSync, owner: string): MailSyncPort => {
-    const own = async (account: string) => {
+  const port = (sync: MailSync, owner: string, active: ActiveMailboxResolver): MailSyncPort => {
+    // The linked mailbox, never the newest mirror: a mirror that synced a minute ago is wrong after an account switch.
+    const linked = async (signal?: AbortSignal) => {
+      const found = await active.resolve(signal ? AbortSignal.any([signal, AbortSignal.timeout(20_000)]) : AbortSignal.timeout(20_000));
+      check(found.state !== 'disconnected', 403, 'reconnect');
+      const account = found.state === 'active' ? found.account : found.last;
+      check(account, 503, 'unavailable');
+      return account;
+    };
+    const own = async (account: string, signal?: AbortSignal) => {
       input(mailIdSchema, account);
       check(await accounts.ownsAccount(owner, account), 409, 'account_changed');
+      check(account === await linked(signal), 409, 'account_changed');
     };
     return {
-      // The owner's mailbox is the owned mirror Gmail confirmed last. A mailbox that was replaced stops confirming and leaves `idle`, which consumers reject.
       async state(signal) {
         signal?.throwIfAborted();
-        let best: MailSyncState | undefined;
-        for (const account of await store.accounts(owner)) {
-          if (!await accounts.ownsAccount(owner, account)) continue;
-          const current = await sync.describe(account);
-          if (current.recentReady && current.lastSyncedAt && (!best || current.lastSyncedAt > best.lastSyncedAt!)) best = current;
-        }
-        check(best, 404, 'not_synced');
-        return best;
+        const account = await linked(signal);
+        check(await accounts.ownsAccount(owner, account), 404, 'not_synced');
+        await sync.ensure(account);
+        const current = await sync.describe(account);
+        check(current.recentReady && current.lastSyncedAt, 404, 'not_synced');
+        return current;
       },
       async threads(account, query, signal) {
         signal?.throwIfAborted();
-        await own(account);
+        await own(account, signal);
         const q = input(mailThreadsQuerySchema, query);
         return readPage(sync, account, q, [q.folder, q.labelId ?? '', q.q ?? '', q.limit]);
       },
       async thread(account, id, signal) {
         signal?.throwIfAborted();
-        await own(account);
+        await own(account, signal);
         return readDetail(sync, account, input(mailIdSchema, id));
       },
     };
   };
+  let active: ActiveMailboxResolver | undefined;
   const module: BackendModule = {
     id: 'mail-sync',
     tools: [],
     registerServices: app => {
       const owner = app.ownerObjectId;
       const make = options.engineFactory ?? createMailSync;
+      const resolver = active = createActiveMailbox({ google, owner, quota: options.quota });
       const sync = engine = make({
         owner, google, store, quota: options.quota, cooldown: options.cooldown, ...options.engine,
+        onBound: resolver.learn,
         onSkip: (_account, _thread, code) => app.log.warn({ code }, 'mail.sync_skip'),
         onError: (_account, code) => app.log.warn({ code }, 'mail.sync_error'),
       });
@@ -157,7 +167,7 @@ export function createMailSyncModule(options: MailSyncModuleOptions): { module: 
         previous?.(accountId, receipt);
         if (receipt.status === 'sent') sync.notify(accountId);
       };
-      app.decorate('mailSync', port(sync, owner));
+      app.decorate('mailSync', port(sync, owner, resolver));
       app.addHook('onReady', async () => { await sync.resume().catch(() => app.log.warn('mail.sync_resume_failed')); });
       app.addHook('onClose', async () => { sync.stop(); });
     },
@@ -178,10 +188,15 @@ export function createMailSyncModule(options: MailSyncModuleOptions): { module: 
           ...(err.code === 429 ? { retryAfterSeconds: err.retryAfterSeconds } : {}) });
       });
 
-      // A mailbox the owner has not bound answers 409 account_changed, exactly like the Gmail-backed routes.
+      // A mailbox the owner has not bound, or that is no longer the linked one, answers 409 account_changed, exactly like the Gmail-backed routes.
+      // Offline the link cannot be checked: the mailbox last seen active is served stale, and with none known the owner's binding decides.
       const owned = async (req: FastifyRequest) => {
         const account = input(mailIdSchema, req.headers['x-jarvis-mail-account']);
         check(await accounts.ownsAccount(owner, account), 409, 'account_changed');
+        const found = await active!.resolve(AbortSignal.any([req.signal, AbortSignal.timeout(20_000)]));
+        check(found.state !== 'disconnected', 403, 'reconnect');
+        const linked = found.state === 'active' ? found.account : found.last;
+        check(!linked || linked === account, 409, 'account_changed');
         return account;
       };
       const state = (account: string) => readState(sync, account);
