@@ -353,8 +353,8 @@ export function DesktopSettings({controller}:{controller:AppearanceController}) 
       {visible==="Models"&&matchesPi&&<PiModelSettings account={account} draft={piDraft} refreshToken={piRefresh}/>}
       {visible==="Voice"&&<VoiceServerSettings account={account} draft={voiceDraft} refreshToken={voiceRefresh}/>}
       <fieldset className="jv-setfields settings-fields" disabled={busy}>{fieldLists()}</fieldset>
-      {homeFixed?.format.length?<Rules title="Home format rules" note="Fixed. The shape and size of a briefing. Your instruction cannot change them." lines={homeFixed.format}/>:null}
-      {homeFixed?.privacy.length?<Rules title="Home privacy rules" note="Fixed. Your instruction works within these rules." lines={homeFixed.privacy}/>:null}
+      {homeFixed?.format.length?<Rules title="Home format rules" note="Fixed text included in the relevant briefing prompt." lines={homeFixed.format}/>:null}
+      {homeFixed?.privacy.length?<Rules title="Home privacy rules" note="Fixed text included in the relevant briefing prompt." lines={homeFixed.privacy}/>:null}
       {homeFixed?.checks.length?<Rules title="Home checks" note="Fixed. What the server verifies before an item shows." lines={homeFixed.checks}/>:null}
       {homeFixed?.instruction.length?<Rules title="Home instruction" note="Fixed. What happens to the text you save." lines={homeFixed.instruction}/>:null}
       {visible==="Voice"&&<VoiceLocalSettings/>}
