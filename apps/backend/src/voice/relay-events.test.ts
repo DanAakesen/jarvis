@@ -44,6 +44,7 @@ import { createLogger } from '../logging.js';
 import type { PiVoiceAgent } from './pi-voice.js';
 import { createVoiceRelayModule, VOICE_SUBPROTOCOL, type VoiceWorkControl, type VoiceWorkControlHost } from './relay.js';
 import { VOICE_SETTINGS_STORAGE_KEY } from './settings.js';
+import type { VoiceToolIdentity, VoiceToolSettlement } from './tool-contract.js';
 import {
   GPT_REALTIME_DEPLOYMENT,
   MAI_TRANSCRIBE_DEPLOYMENT,
@@ -58,6 +59,26 @@ const cleanups: Array<() => Promise<void>> = [];
 let clock = createVirtualClock();
 let liveSockets: WebSocket[] = [];
 
+// Lets one test hand the relay a settlement carrying a different identity than the one it issued; unset, the real executor runs untouched.
+const executorHook = vi.hoisted(() => ({
+  tamper: undefined as undefined | ((settlement: VoiceToolSettlement) => VoiceToolSettlement),
+}));
+vi.mock('./tool-execution.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('./tool-execution.js')>();
+  return {
+    ...actual,
+    createVoiceToolExecutor: (host: Parameters<typeof actual.createVoiceToolExecutor>[0]) => {
+      const executor = actual.createVoiceToolExecutor(host);
+      return {
+        execute: async (run: Parameters<typeof executor.execute>[0]) => {
+          const settlement = await executor.execute(run);
+          return executorHook.tamper ? executorHook.tamper(settlement) : settlement;
+        },
+      };
+    },
+  };
+});
+
 beforeEach(() => {
   clock = createVirtualClock();
   liveSockets = [];
@@ -65,6 +86,7 @@ beforeEach(() => {
 
 afterEach(async () => {
   holdCreates = false;
+  executorHook.tamper = undefined;
   await Promise.all(cleanups.splice(0).map(cleanup => cleanup()));
 });
 
@@ -769,6 +791,85 @@ describe('GPT-Realtime 2.1 authoritative Voice relay', () => {
     });
     expect(reflexSpy).not.toHaveBeenCalled();
     expect(relay.browser.readyState).toBe(WebSocket.OPEN);
+  });
+
+  it('keeps an earlier lookup running when a second utterance arrives in the same interruption epoch: each call is answered once, under its own call id', async () => {
+    // Interrupting the reply is off, so the second utterance arrives in the same barge-in epoch as the first. A newer utterance
+    // does not end an earlier lookup (only a stop, a revocation or the session ending does), and neither answer replaces the other.
+    let releaseFirst!: () => void;
+    const firstGate = new Promise<void>((resolve) => { releaseFirst = resolve; });
+    const piTexts: string[] = [];
+    let firstFinished = false;
+    const relay = await startRelay(storeFor('7021'), {
+      async *stream(input) {
+        piTexts.push(input.text);
+        if (piTexts.length === 1) {
+          try {
+            await firstGate;
+            yield 'Late first answer';
+          } finally {
+            firstFinished = true;
+          }
+          return;
+        }
+        yield 'Second answer';
+      },
+    }, undefined, { interruptResponse: false });
+
+    relay.browser.send(JSON.stringify({ type: 'jarvis.microphone.active' }));
+    relay.sendUpstream({ type: 'input_audio_buffer.speech_started', item_id: 'item_same_1' });
+    await relay.commitTurn('item_same_1');
+    relay.sendMai({ type: 'conversation.item.input_audio_transcription.completed', transcript: 'First question' });
+    relay.sendUpstream(completedToolResponse('call_first', VOICE_TOOL_ASK_JARVIS, { request: 'First question' }, 'resp_first'));
+    await until(() => piTexts.length === 1, 'first PI turn started');
+
+    relay.sendUpstream({ type: 'input_audio_buffer.speech_started', item_id: 'item_same_2' });
+    await relay.commitTurn('item_same_2');
+    relay.sendMai({ type: 'conversation.item.input_audio_transcription.completed', transcript: 'Second question' });
+    relay.sendUpstream(completedToolResponse('call_second', VOICE_TOOL_ASK_JARVIS, { request: 'Second question' }, 'resp_second'));
+    await until(() => functionOutputs(relay.upstreamEvents).some(o => o.callId === 'call_second'), 'second PI output');
+    await until(() => relay.upstreamEvents.some(e => e.type === 'response.create'), 'resume of the second batch');
+
+    releaseFirst();
+    await until(() => firstFinished, 'first PI stream unwound');
+    await until(() => functionOutputs(relay.upstreamEvents).some(o => o.callId === 'call_first'), 'first PI output');
+    await settle(liveSockets);
+
+    const outputs = functionOutputs(relay.upstreamEvents);
+    expect(outputs).toHaveLength(2);
+    expect(outputs.find(o => o.callId === 'call_first')?.payload).toEqual({ ok: true, outcome: 'ok', answer: 'Late first answer' });
+    expect(outputs.find(o => o.callId === 'call_second')?.payload).toEqual({ ok: true, outcome: 'ok', answer: 'Second answer' });
+    expect(piTexts).toEqual(['First question', 'Second question']);
+  });
+
+  it.each([
+    ['another call id', (identity: VoiceToolIdentity) => ({ ...identity, callId: 'call_other' })],
+    ['another response id', (identity: VoiceToolIdentity) => ({ ...identity, responseId: 'resp_other' })],
+    ['a delegation id it was never issued', (identity: VoiceToolIdentity) => ({ ...identity, delegationId: 'item_delegation_999' })],
+    ['no response id', (identity: VoiceToolIdentity) => ({ callId: identity.callId })],
+  ])('never hands a slot a result carrying %s: it fails under its own call id and resumes once', async (_label, tamper) => {
+    executorHook.tamper = (settlement) => settlement.status === 'output'
+      ? { ...settlement, identity: tamper(settlement.identity) }
+      : settlement;
+    const relay = await startRelay(storeFor('7022'), {
+      async *stream() { yield 'Foreign answer'; },
+    });
+
+    relay.browser.send(JSON.stringify({ type: 'jarvis.microphone.active' }));
+    relay.sendUpstream({ type: 'input_audio_buffer.speech_started', item_id: 'item_ident_1' });
+    await relay.commitTurn('item_ident_1');
+    relay.sendMai({ type: 'conversation.item.input_audio_transcription.completed', transcript: 'Check my agenda' });
+    relay.sendUpstream(completedToolResponse('call_mine', VOICE_TOOL_ASK_JARVIS, { request: 'Check my agenda' }, 'resp_mine'));
+    await until(() => functionOutputs(relay.upstreamEvents).length > 0, 'failure output');
+    await until(() => relay.upstreamEvents.some(e => e.type === 'response.create'), 'single resume');
+    await settle(liveSockets);
+
+    expect(functionOutputs(relay.upstreamEvents)).toEqual([{
+      callId: 'call_mine',
+      payload: { ok: false, error: 'That request could not be completed right now.' },
+    }]);
+    expect(JSON.stringify(relay.upstreamEvents)).not.toContain('Foreign answer');
+    expect(relay.upstreamEvents.filter(e => e.type === 'response.create')).toHaveLength(1);
   });
 
   it('rejects an unknown response.done without consuming the next utterance and never re-runs PI for a resumed response with a new call ID (R4)', async () => {
@@ -2107,6 +2208,37 @@ describe('GPT-Realtime 2.1 authoritative Voice relay', () => {
       expect(relay.received.filter(e => e.type === 'jarvis.voice.response.completed')).toHaveLength(1);
       expect(writes.filter(w => w.role === 'jarvis')).toHaveLength(1);
       expect(writes[0]?.text).toBe('First half before pause, second half after pause.');
+    });
+
+    it('answers a malformed or unsupported tool call with a refusal correlated to its call id, with no effect', async () => {
+      const piInputs: ConversationAgentInput[] = [];
+      const reflexSpy = vi.fn();
+      const relay = await startRelay(
+        storeFor('754'),
+        { async *stream(input) { piInputs.push(input); yield 'unused'; } },
+        undefined,
+        { reflexClassifier: { classify: reflexSpy } },
+      );
+      relay.browser.send(JSON.stringify({ type: 'jarvis.microphone.active' }));
+
+      relay.sendUpstream({ type: 'input_audio_buffer.speech_started', item_id: 'item_bad_1' });
+      await relay.commitTurn('item_bad_1');
+      relay.sendMai({ type: 'conversation.item.input_audio_transcription.completed', transcript: 'What is the weather' });
+      relay.sendUpstream(completedToolResponse('call_bad_1', VOICE_TOOL_ASK_JARVIS, { location: 'Seattle' }, 'resp_bad_1'));
+      await until(() => functionOutputs(relay.upstreamEvents).some(o => o.callId === 'call_bad_1'), 'malformed call output');
+      expect(functionOutputs(relay.upstreamEvents).find(o => o.callId === 'call_bad_1')?.payload)
+        .toMatchObject({ ok: false, status: 'invalid_arguments' });
+
+      relay.sendUpstream({ type: 'input_audio_buffer.speech_started', item_id: 'item_bad_2' });
+      await relay.commitTurn('item_bad_2');
+      relay.sendMai({ type: 'conversation.item.input_audio_transcription.completed', transcript: 'Weather in Seattle' });
+      relay.sendUpstream(completedToolResponse('call_bad_2', 'get_weather', { request: 'Seattle' }, 'resp_bad_2'));
+      await until(() => functionOutputs(relay.upstreamEvents).some(o => o.callId === 'call_bad_2'), 'unsupported call output');
+      expect(functionOutputs(relay.upstreamEvents).find(o => o.callId === 'call_bad_2')?.payload)
+        .toEqual({ ok: false, error: 'Unsupported voice tool: get_weather' });
+
+      expect(piInputs).toHaveLength(0);
+      expect(reflexSpy).not.toHaveBeenCalled();
     });
 
     it('executes multiple read-only calls with one single resume, refuses mixed/ambiguous mutations without executing, and distinguishes cancelled_before_dispatch', async () => {

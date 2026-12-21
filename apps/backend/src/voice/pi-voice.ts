@@ -25,7 +25,11 @@ export interface PiVoiceTurn {
   /** The stored owner message of this utterance; PI's tools attribute their writes to it. */
   readonly messageId: string;
   readonly sessionId: string;
-  /** Realtime function call identifier correlated with this voice turn. */
+  /**
+   * The id spoken commentary is addressed under: the outer GPT-Live delegation id when the Voice model supplied one, otherwise
+   * the Realtime function call id (Realtime has no outer delegation and never speaks it). It is not the id a tool result is
+   * submitted under, and a call id is never a Live `delegation_id`.
+   */
   readonly delegationId?: string;
   readonly proactiveContext?: string | undefined;
   /** Bounded preceding Voice conversation turns (Dan's actual speech and Jarvis's completed replies) for follow-up continuity. */
