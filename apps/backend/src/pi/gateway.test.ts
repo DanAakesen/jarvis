@@ -1785,6 +1785,38 @@ describe('PI gateway', () => {
           });
           expect(JSON.stringify(seen.logs)).not.toContain('private refusal');
         });
+
+        // A provider chooses these strings and any of them can look like a short plain token, so a sentinel that has the shape of an id must not be logged as sent.
+        const opaque = ['resp_0f3a9c1d2b7e4a65', 'msg_private-id.1', 'sk-live-private-token', 'rent_due_on_friday', 'tok_9f8e7d6c5b4a3210'];
+        const loggedText = (logs: Array<[string, Record<string, unknown>]>) => JSON.stringify(logs.filter(([event]) => event === 'pi.turn'));
+
+        it('logs a status, stop reason, message phase or event type that is not a known word as other, never as sent', async () => {
+          const seen = logged();
+          const [status, phase, reason, , event] = opaque;
+          const odd = frame({ type: event, note: 'private' });
+          const closedWithPhase = frame({
+            type: 'response.output_item.done', output_index: 2,
+            item: { type: 'message', id: 'msg_2', role: 'assistant', status: 'completed', phase: opaque[3], content: [{ type: 'output_text', text: reply, annotations: [] }] },
+          });
+          const terminal = frame({ type: 'response.completed', response: {
+            status, incomplete_details: { reason },
+            output: [{ type: 'message', id: 'msg_2', phase, content: [{ type: 'output_text', text: reply }] }],
+            usage: { input_tokens: 100, input_tokens_details: { cached_tokens: 0 }, output_tokens: 5 },
+          } });
+          const { gateway, registry } = setup([call => readThen(registry, [odd, closedWithPhase], terminal)(call)], { log: seen.log });
+          expect(await ask(gateway, 'chat')).toEqual(['Checking.', { type: 'acknowledgment', text: 'Checking.' }, reply]);
+          expect(seen.turn()).toMatchObject({ outcome: 'ok', finalStatus: 'other', finalReason: 'other', finalMessagePhases: ['other'], finalEvents: expect.arrayContaining(['other', 'response.completed']) });
+          for (const word of opaque) expect(loggedText(seen.logs)).not.toContain(word);
+        });
+
+        it('logs a provider error code that is not a known word as other, while the error itself is unchanged', async () => {
+          const seen = logged();
+          const code = opaque[0]!;
+          const { gateway } = setup([() => sse(created, failedFrame(code))], { log: seen.log });
+          await expect(ask(gateway, 'chat')).rejects.toMatchObject({ detail: code });
+          expect(seen.turn()).toMatchObject({ outcome: 'failed', failureDetail: 'other' });
+          for (const word of opaque) expect(loggedText(seen.logs)).not.toContain(word);
+        });
       });
     });
 

@@ -13,6 +13,7 @@ import { PiGatewayError } from './errors.js';
 import { failureWords, recoveryWords } from './tool-telling.js';
 import { detectLanguage } from '../proactive/language.js';
 import { isBrainFailureDetail, type BrainGatewayStage } from './brain/outcomes.js';
+import { incompleteReasonWord, messagePhaseWord, responseStatusWord, streamEventWord, turnFailureDetail } from './turn-log-words.js';
 import {
   conservativeUnverifiedPiCapDkk,
   ESTIMATED_PROMPT_TOKENS,
@@ -384,7 +385,7 @@ const isObject = (value: unknown): value is Record<string, unknown> => typeof va
 /** A server label or tool name from the provider, kept short and plain before it reaches a log or a report. */
 const label = (value: unknown): string => typeof value === 'string' && /^[A-Za-z0-9_.-]{1,64}$/u.test(value) ? value : '';
 
-/** A harness event or item type kept to one plain lowercase token before it reaches a log; anything else is `other`. */
+/** A harness item type, tool name or server label kept to one plain lowercase token before it reaches a log; anything else is `other`. Event types, statuses, stop reasons and message phases use the fixed lists in `turn-log-words.ts` instead. */
 const harnessLabel = (value: unknown): string | undefined =>
   typeof value !== 'string' ? undefined : /^[a-z0-9_.-]{1,64}$/u.test(value) ? value : 'other';
 const harnessListLimit = 25;
@@ -1086,7 +1087,7 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
               phase.trace.sawModelActivity = true;
             }
           }
-          remember(phase.eventTypes, harnessLabel(type));
+          remember(phase.eventTypes, streamEventWord(type));
           if (!isQuietEvent(type, payload)) phase.sawOutput = true;
           // The text a closing event carries: a finished text part, or a finished content part of that kind.
           const closedText = type === 'response.output_text.done' ? payload.text
@@ -1166,7 +1167,7 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
               laterOutput(slot);
               // A closed message carries its text: it is the only place that has it when the response streamed no text events for it.
               if (item.type === 'message') {
-                remember(phase.final.messagePhases, harnessLabel(item.phase));
+                remember(phase.final.messagePhases, messagePhaseWord(item.phase));
                 for (const [part, text] of textParts(item)) yield* gained('item_done', unstreamed(slot, part, text, true));
               }
             }
@@ -1192,7 +1193,7 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
                 if (isObject(entry) && entry.type === 'mcp_call') noteMcp(entry, entry.status === 'completed' || entry.output != null);
                 if (!isObject(entry) || entry.type !== 'message') continue;
                 messages += 1;
-                remember(phase.final.messagePhases, harnessLabel(entry.phase));
+                remember(phase.final.messagePhases, messagePhaseWord(entry.phase));
                 if (!Array.isArray(entry.content)) continue;
                 refusals += entry.content.filter(content => isObject(content) && content.type === 'refusal').length;
                 const slot = slotFor(entry.id, position);
@@ -1203,8 +1204,8 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
               }
               Object.assign(phase.final, { outputItems: payload.response.output.length, messages, textParts: textPartsSeen, refusals });
             }
-            phase.final.status = harnessLabel(payload.response.status) ?? null;
-            phase.final.reason = isObject(payload.response.incomplete_details) ? harnessLabel(payload.response.incomplete_details.reason) ?? null : null;
+            phase.final.status = responseStatusWord(payload.response.status) ?? null;
+            phase.final.reason = isObject(payload.response.incomplete_details) ? incompleteReasonWord(payload.response.incomplete_details.reason) ?? null : null;
             break;
           } else if (type === 'response.failed' || type === 'response.incomplete' || type === 'error') {
             const { code, error, output } = streamError(payload, type);
@@ -1974,7 +1975,7 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
         activationId: grant?.activation?.id ?? null,
         rounds, clientItems, nativeCalls,
         ...finalFields(finalShape),
-        ...(failure ? { failureKind: failure.kind, ...(failure.detail ? { failureDetail: failure.detail } : {}) } : {}),
+        ...(failure ? { failureKind: failure.kind, ...(failure.detail ? { failureDetail: turnFailureDetail(failure.detail) } : {}) } : {}),
         ...(contextAttachmentEvaluated ? { contextAttached, contextResent, ...(conversationPrefix ? { sessionPrefix: conversationPrefix } : {}) } : {}),
         ...(memoryRecall ? { memoryRecall } : {}),
         personalContextTools: (grant?.results ?? [])

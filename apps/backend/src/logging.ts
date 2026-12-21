@@ -27,6 +27,7 @@ import { azureUsageFailures, azureUsagePeriods } from './operations/azure-cost.j
 import { foundryJsonCompletionFailureReasons } from './core/approval-interpreter-foundry.js';
 import { foundryAgentIdPattern } from './core/foundry-agents.js';
 import { piSettingsSyncFailureReasons } from './pi/settings.js';
+import { isTurnFailureDetail, piIncompleteReasons, piMessagePhases, piResponseStatuses, piStreamEventTypes } from './pi/turn-log-words.js';
 
 // This is the external export boundary, replaced by an offline sink in tests.
 export interface TelemetrySink {
@@ -1386,18 +1387,20 @@ function safeFields(input: Record<string, unknown>, historical = false): Record<
       if (typeof input.sessionPrefix === 'string' && /^[a-f0-9]{8}$/u.test(input.sessionPrefix)) fields.sessionPrefix = input.sessionPrefix;
       // Which of the fixed failure sentences ended the turn and the gateway's own short reason; the words themselves never reach the log.
       if (typeof input.failureKind === 'string' && Object.hasOwn(failureCopy, input.failureKind)) fields.failureKind = input.failureKind;
-      if (typeof input.failureDetail === 'string' && /^[A-Za-z0-9_.:-]{1,64}$/u.test(input.failureDetail)) fields.failureDetail = input.failureDetail;
-      // What the last response held, never its words: the provider's status and stop reason, how many items, messages, text parts and refusals the completed output had, the message phases and event types seen, and which events gave the reply its text.
-      const finalToken = (value: unknown): value is string => typeof value === 'string' && /^[a-z0-9_.-]{1,64}$/u.test(value);
-      if (finalToken(input.finalStatus)) fields.finalStatus = input.finalStatus;
-      if (finalToken(input.finalReason)) fields.finalReason = input.finalReason;
+      if (typeof input.failureDetail === 'string' && isTurnFailureDetail(input.failureDetail)) fields.failureDetail = input.failureDetail;
+      // What the last response held, never its words: the provider's status and stop reason, how many items, messages, text parts and refusals the completed output had, the message phases and event types seen, and which events gave the reply its text. Statuses, reasons, phases and event types are kept only when they are on the fixed lists; a provider's own token, even a plain one, never reaches the log.
+      if (typeof input.finalStatus === 'string' && piResponseStatuses.has(input.finalStatus)) fields.finalStatus = input.finalStatus;
+      if (typeof input.finalReason === 'string' && piIncompleteReasons.has(input.finalReason)) fields.finalReason = input.finalReason;
       for (const key of ['finalOutputItems', 'finalMessages', 'finalTextParts', 'finalRefusals']) {
         const value = input[key];
         if (typeof value === 'number' && Number.isInteger(value) && value >= 0 && value <= 10_000) fields[key] = value;
       }
-      for (const key of ['finalMessagePhases', 'finalEvents']) {
-        if (Array.isArray(input[key])) fields[key] = input[key].filter(finalToken).slice(0, 25);
-      }
+      const listed = (key: string, words: ReadonlySet<string>) => {
+        const value = input[key];
+        if (Array.isArray(value)) fields[key] = value.filter((word): word is string => typeof word === 'string' && words.has(word)).slice(0, 25);
+      };
+      listed('finalMessagePhases', piMessagePhases);
+      listed('finalEvents', piStreamEventTypes);
       if (Array.isArray(input.finalTextFrom)) {
         fields.finalTextFrom = input.finalTextFrom.filter((source): source is string => typeof source === 'string' && piFinalTextSources.has(source));
       }

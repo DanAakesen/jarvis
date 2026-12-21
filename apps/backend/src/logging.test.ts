@@ -646,10 +646,23 @@ describe('structured log export', () => {
     const kept = JSON.parse(records[1]!) as Record<string, unknown>;
     expect(kept).toMatchObject({ finalMessagePhases: ['final_answer'], finalTextFrom: ['item_done'], finalEvents: ['response.completed'] });
     for (const key of ['finalStatus', 'finalReason', 'finalOutputItems', 'finalMessages', 'finalTextParts', 'finalRefusals']) expect(kept).not.toHaveProperty(key);
+    // A token-shaped value is not a known word: an id or a name the provider chose must not pass for one.
+    const sentinels = ['resp_0f3a9c1d2b7e4a65', 'msg_private-id.1', 'sk-live-private-token', 'rent_due_on_friday', 'response.private_token'];
+    logger.info({
+      channel: 'chat', outcome: 'failed', failureDetail: sentinels[0], finalStatus: sentinels[1], finalReason: sentinels[2],
+      finalMessagePhases: [sentinels[3], 'final_answer'], finalEvents: [sentinels[4], 'response.completed', ...sentinels],
+    }, 'pi.turn');
+    const sentinelRecord = JSON.parse(records[2]!) as Record<string, unknown>;
+    expect(sentinelRecord).toMatchObject({ finalMessagePhases: ['final_answer'], finalEvents: ['response.completed'] });
+    for (const key of ['failureDetail', 'finalStatus', 'finalReason']) expect(sentinelRecord).not.toHaveProperty(key);
+    for (const sentinel of sentinels) expect(records[2]).not.toContain(sentinel);
+    // The safe category the gateway maps unknowns to is kept.
+    logger.info({ channel: 'chat', outcome: 'failed', failureDetail: 'other', finalStatus: 'other', finalReason: 'other', finalMessagePhases: ['other'], finalEvents: ['other'] }, 'pi.turn');
+    expect(JSON.parse(records[3]!)).toMatchObject({ failureDetail: 'other', finalStatus: 'other', finalReason: 'other', finalMessagePhases: ['other'], finalEvents: ['other'] });
     // The same fields on another event are not exported.
     logger.info({ channel: 'voice', outcome: 'ok', ...shape }, 'voice.pi_turn');
-    expect(JSON.parse(records[2]!)).not.toHaveProperty('finalStatus');
-    expect(JSON.parse(records[2]!)).not.toHaveProperty('finalTextFrom');
+    expect(JSON.parse(records[4]!)).not.toHaveProperty('finalStatus');
+    expect(JSON.parse(records[4]!)).not.toHaveProperty('finalTextFrom');
   });
 
   it('exports only the bounded fields of a weather.phase and drops places, queries and anything else', () => {
