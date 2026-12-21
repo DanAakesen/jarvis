@@ -81,6 +81,20 @@
 .search-panel.jv-record { background: var(--surface); border-inline-start: 1px solid var(--line); box-shadow: var(--shadow-float); }
 .search-panel.jv-record .search-detail { display: flex; flex-direction: column; padding: 0; overflow: hidden; line-height: inherit; }
 .jv-record .jv-lib-detail { flex: 1; border: 0; border-radius: 0; box-shadow: none; background: transparent; } .jv-record .jv-lib-detail::after { display: none; }
+/* A note opened from Home: the same editor in a compact dialog over the page, with a light dim, so Home keeps its layout behind it. */
+.jv-note-float { position: absolute; inset: 0; z-index: 8; display: grid; place-items: center; padding: var(--space-4); }
+.jv-note-float__scrim { position: absolute; inset: 0; background: color-mix(in srgb, var(--surface-sunken) 38%, transparent); animation: jv-lib-fade var(--jv-base, .2s) both; }
+.jv-note-float__panel { position: relative; display: flex; flex-direction: column; width: min(700px, 100%); height: min(100%, max(72%, 440px)); min-height: 0; overflow: hidden; outline: 0;
+  background: color-mix(in srgb, var(--surface-raised) 96%, transparent); box-shadow: var(--shadow-float), 0 0 0 1px var(--line-strong); animation: jv-lib-rise var(--jv-base, .2s) var(--jv-ease, ease) both; }
+.jv-note-float__panel > .jv-lib-note { flex: none; border-bottom: 1px solid var(--line); }
+.jv-note-float__panel > .jv-lib-detail { flex: 1; min-height: 0; border: 0; border-radius: 0; box-shadow: none; background: transparent; } .jv-note-float__panel > .jv-lib-detail::after { display: none; }
+.jv-note-float__panel > .jv-lib-detail > .jv-panel__head { padding-right: var(--space-3); }
+@keyframes jv-lib-rise { from { opacity: 0; transform: translateY(8px) scale(.99); } }
+@container (max-width: 620px) { .jv-note-float { padding: var(--space-2); } .jv-note-float__panel { width: 100%; height: 100%; } }
+@media (max-height: 560px) { .jv-note-float__panel { height: 100%; } }
+html[data-transparency=solid] .jv-note-float__panel { background: var(--surface-raised); -webkit-backdrop-filter: none; backdrop-filter: none; }
+.jv-note-float[data-reduced] :is(.jv-note-float__scrim, .jv-note-float__panel), html[data-motion=reduced] :is(.jv-note-float__scrim, .jv-note-float__panel) { animation: none; }
+@media (prefers-reduced-motion: reduce) { .jv-note-float__scrim, .jv-note-float__panel { animation: none; } }
 /* The open record: a title, a label and value grid, and the actions in the foot. */
 .jv-lib-detail > .jv-panel__head { flex-wrap: wrap; row-gap: 4px; padding-block: 6px; min-height: 40px; }
 .jv-lib-detail > .jv-panel__head .jv-sub { flex: 0 1 auto; }
@@ -188,10 +202,13 @@ button.jv-lib-twist:hover { color: var(--ink); } .jv-lib-twist svg { transition:
 /* Narrow windows: the columns give way first, then the open record takes the place of the lists. */
 @container (max-width: 1120px) { .jv-lib-folders { width: 190px; } .jv-lib-notes { width: 250px; } .jv-lib-page .jv-pagehead > .jv-sub { display: none; } }
 @container library (max-width: 900px) {
-  .jv-notes-page .jv-lib-cols.has-detail > :not(.jv-lib-detail), .jv-notes-page .jv-lib-cols:not(.has-detail) > .jv-lib-detail { display: none; }
+  .jv-notes-page .jv-lib-cols.has-detail > .jv-lib-folders, .jv-notes-page .jv-lib-cols:not(.has-detail) > .jv-lib-detail { display: none; }
   .jv-lib-notes { flex: 1; width: auto; }
-  .jv-notes-page .jv-note-focus { display: none; }
+  .jv-notes-page .has-detail > .jv-lib-notes { flex: 0 0 232px; }
   .jv-lib-page .jv-pagehead { flex-wrap: wrap; }
+}
+@container library (max-width: 690px) {
+  .jv-notes-page .jv-lib-cols.has-detail > :not(.jv-lib-detail), .jv-notes-page .jv-note-focus { display: none; }
 }
 @container library (max-width: 780px) {
   .jv-tasks-page .jv-lib-cols.has-detail > :not(.jv-lib-detail), .jv-tasks-page .jv-lib-cols:not(.has-detail) > .jv-lib-detail { display: none; }

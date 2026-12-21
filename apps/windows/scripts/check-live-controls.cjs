@@ -1,0 +1,626 @@
+// Offline, rendered: the optional Live trial's controls as Dan sees and uses them. The real Electron window (hidden from creation, never shown or focused), the real
+// Windows page (src/chat: Interactive thread, compact browser summary, Manual voice screen and the call bar on another page), the real optional-Live preload
+// (window.jarvisLive) and the real Live controller (shared/live-voice.mjs) around a SYNTHETIC main process: the owner:live-* channels answer what this script says,
+// no host, no relay, no account, no network and no device. Until its last two steps there is no RTCPeerConnection (the peer's offer is never asked for). The microphone is an oscillator stream that is
+// never played. Keyboard presses go through Chromium's in-process input pipeline of the hidden page with renderer focus emulation (the debugger protocol), never the
+// operating system's input or focus. It proves, on the rendered controls: Mute microphone as the only mute of a Live call (there is no speaker control), Stop all work and End beside it, in order, with the running count;
+// the work list (stoppable line, two lines that share a name with a disabled and explained Stop, a lookup shown as "Outcome unknown" with no Stop, a long name kept to its
+// row), the exact stop each button sends and the one note it leaves (and the device's own report as its own word); the stops disabled and explained while reconnecting;
+// the uncertainty notice (an ambiguous reply stays until the verified answer's row of the SAME conversation is in History; another conversation's row and a timeout never
+// clear it); keyboard use (Tab order, Enter and Space, focus kept, a visible focus ring, disabled stops skipped, Mute by key); the fixed Voice band and the composer
+// holding every control, with nothing clipped, covered or off screen, in the Interactive thread, the compact browser summary, Manual and the call bar, at two window
+// sizes; text contrast of the state words; and that the conversation and an unrelated draft are still there after End; that the Live entry is an explicit press that starts
+// nothing by itself, can start another call after End, and leaves ordinary Voice as the Realtime path.
+// Its last two steps run on one more Live call and then on Usage. The call gets a SYNTHETIC peer connection (an offer with a documentation-range candidate, no network) and a synthetic remote track
+// that a recorded speaker element "plays" (play and pause are recorded, never run: no audio device is opened and nothing is audible). On that call Mute microphone is the only mute, the muted
+// microphone stays disabled, one typed message goes to the same call, and the synthetic playback is neither paused, detached nor restarted. Then the Usage page: Jarvis estimates → the Live voice panel
+// is drawn for each shared fixture case (tests/fixtures/live-usage.fixtures.json, served unchanged at its own period; only the page's first, unasserted read at its default period has the period set), and a call with no end seen shows an unknown provider duration and an unknown charge, never 0.
+// Not covered: a real peer, host or device, audible audio, real Live usage from a host, production ids and the light theme. Build first (vite build) and run with Electron: npx electron scripts/check-live-controls.cjs
+const {run}=require("./chat-harness.cjs");
+const fixtureCases=require("../tests/fixtures/live-usage.fixtures.json").cases;
+
+const live={starts:0,stops:0,settles:0,running:false,controls:[],staged:[],next:[],texts:[],textResult:{status:"unconfirmed"}};
+// The report `usage` answers, by fixture case name; null until the Usage step, so nothing earlier reads it.
+const usageState={name:null,reads:[]};
+const longName="reconcile_calendar_travel_and_mail_commitments_this_week";
+const dockControls=".jv-dock .jv-ic-voice-controls";
+const unsure="Message saved. We could not confirm its reply, and one may exist. Check this conversation.";
+const unanswered="Message saved. No reply received.";
+
+// Runs inside the page: reads what the owner sees and measures where it is drawn. It presses nothing.
+function pageProbe(){
+  const box=b=>({l:Math.round(b.left),t:Math.round(b.top),r:Math.round(b.right),b:Math.round(b.bottom),w:Math.round(b.width),h:Math.round(b.height)});
+  const name=e=>e.getAttribute("aria-label")||e.textContent.trim();
+  const tag=e=>e.tagName.toLowerCase()+(typeof e.className==="string"&&e.className?"."+e.className.split(" ")[0]:"");
+  const all=sel=>[...document.querySelectorAll(sel)];
+  const one=sel=>document.querySelector(sel);
+  const shown=e=>{const b=e.getBoundingClientRect();return b.width>0&&b.height>0&&!e.closest(".jv-sr");};
+  const color=value=>{
+    let m=/^rgba?\(([^)]+)\)$/.exec(value);
+    if(m){const n=m[1].split(/[\s,/]+/).filter(Boolean).map(Number);return {r:n[0],g:n[1],b:n[2],a:n.length>3?n[3]:1};}
+    m=/^color\(srgb ([^)]+)\)$/.exec(value);
+    if(m){const n=m[1].split(/[\s/]+/).filter(Boolean).map(Number);return {r:n[0]*255,g:n[1]*255,b:n[2]*255,a:n.length>3?n[3]:1};}
+    return null;
+  };
+  const over=(top,under)=>({r:top.r*top.a+under.r*(1-top.a),g:top.g*top.a+under.g*(1-top.a),b:top.b*top.a+under.b*(1-top.a),a:1});
+  const lum=c=>{const f=v=>{v/=255;return v<=0.03928?v/12.92:Math.pow((v+0.055)/1.055,2.4);};return 0.2126*f(c.r)+0.7152*f(c.g)+0.0722*f(c.b);};
+  window.__lv={
+    viewport:()=>({w:innerWidth,h:innerHeight}),
+    box:sel=>{const e=one(sel);return e?box(e.getBoundingClientRect()):null;},
+    buttons:scope=>all(scope+" button").filter(shown).map(b=>({label:name(b),disabled:b.disabled,pressed:b.getAttribute("aria-pressed")})),
+    work:()=>all(".jv-livework__row").map(r=>{
+      const stop=r.querySelector(".jv-livework__stop");
+      return {phase:r.dataset.phase,tool:r.querySelector(".jv-livework__tool")?.textContent??"",kind:r.querySelector(".jv-livework__kind")?.textContent??"",
+        states:[...r.querySelectorAll(".jv-livework__state")].map(s=>s.textContent),unknownTitle:r.querySelector(".jv-livework__state.is-unknown")?.title??null,
+        stop:stop?{label:stop.getAttribute("aria-label"),disabled:stop.disabled}:null};
+    }),
+    words:()=>({note:one(".jv-livework__note")?.textContent??"",caption:one(".jv-ic-voice__caption")?.textContent??"",state:one(".jv-ic-voice__state")?.textContent??"",
+      barState:one(".jv-vbar__text")?.textContent??"",barSmall:one(".jv-vbar small")?.textContent??"",barStatus:one(".jv-vbar .jv-sr[role=status]")?.textContent??""}),
+    notices:()=>all(".jv-unanswered").map(e=>({id:e.dataset.unanswered,owner:e.closest("[data-message]")?.dataset.message??(e.closest(".jv-ic-compact")?"compact":null),text:e.textContent.trim(),
+      role:e.getAttribute("role"),hidden:!!e.closest("[aria-hidden=true]")||getComputedStyle(e).display==="none"||e.getClientRects().length===0})),
+    active:()=>{
+      const a=document.activeElement;
+      if(!a||a===document.body)return null;
+      const s=getComputedStyle(a);
+      return {label:name(a),tag:a.tagName,focusVisible:a.matches(":focus-visible"),outline:s.outlineStyle,outlineWidth:parseFloat(s.outlineWidth)};
+    },
+    focus:sel=>{const e=one(sel);if(!e||e.disabled)return false;e.focus();return document.activeElement===e;},
+    scrollBottom:()=>{const e=one(".jv-chatscroll");if(e)e.scrollTop=e.scrollHeight;return !!e;},
+    scroll:sel=>{const e=one(sel);return e?{sh:e.scrollHeight,ch:e.clientHeight}:null;},
+    fit:(sel,skip)=>{
+      const root=one(sel);
+      if(!root)return null;
+      const r=root.getBoundingClientRect(),out=[];
+      for(const e of root.querySelectorAll("*")){
+        if(e.closest(".jv-sr")||(skip&&e.closest(skip))||(e instanceof SVGElement&&e.tagName!=="svg")||e.parentElement instanceof SVGElement)continue;
+        const b=e.getBoundingClientRect();
+        if(!b.width&&!b.height)continue;
+        if(b.left<r.left-1||b.right>r.right+1||b.top<r.top-1||b.bottom>r.bottom+1)out.push({el:tag(e),text:name(e).slice(0,40),box:box(b)});
+      }
+      return {root:box(r),sw:root.scrollWidth,cw:root.clientWidth,sh:root.scrollHeight,ch:root.clientHeight,n:out.length,outside:out.slice(0,6)};
+    },
+    inView:(sel,rootSel)=>{
+      const r=one(rootSel)?.getBoundingClientRect();
+      if(!r)return null;
+      return all(sel).filter(shown).map(e=>{const b=e.getBoundingClientRect();return {el:tag(e),text:name(e).slice(0,48),in:b.top>=r.top-1&&b.bottom<=r.bottom+1&&b.left>=r.left-1&&b.right<=r.right+1,top:Math.round(b.top-r.top),bottom:Math.round(b.bottom-r.top)};});
+    },
+    hit:sel=>all(sel).filter(shown).map(e=>{
+      const b=e.getBoundingClientRect(),x=b.left+b.width/2,y=b.top+b.height/2;
+      if(x<0||y<0||x>innerWidth||y>innerHeight)return {label:name(e).slice(0,48),ok:false,why:"off screen"};
+      const top=document.elementFromPoint(x,y);
+      return {label:name(e).slice(0,48),ok:top===e||e.contains(top),why:top===e||e.contains(top)?"":tag(top)};
+    }),
+    sizes:sel=>{
+      const items=all(sel).filter(shown).map(e=>{const b=e.getBoundingClientRect();return {label:name(e).slice(0,40),w:Math.round(b.width),h:Math.round(b.height)};});
+      return {n:items.length,minW:Math.min(...items.map(i=>i.w)),minH:Math.min(...items.map(i=>i.h)),items};
+    },
+    trunc:sel=>{const e=one(sel);return e?{sw:e.scrollWidth,cw:e.clientWidth,w:Math.round(e.getBoundingClientRect().width),title:e.title,text:e.textContent}:null;},
+    reveal:sel=>{const e=one(sel);if(!e)return false;e.scrollIntoView({block:"center"});return true;},
+    // What the Usage page's Live voice panel says and where it is drawn.
+    live:()=>{
+      const e=one('section[aria-label="Live voice"].is-live');
+      if(!e)return null;
+      const flat=t=>(t??"").replace(/\s+/g," ").trim();
+      return {head:flat(e.querySelector(".jv-panel__head")?.textContent),text:flat(e.textContent),note:flat(e.querySelector(".jv-usage-note")?.textContent),foot:flat(e.querySelector(".jv-panel__foot")?.textContent),
+        kpis:all('section[aria-label="Live voice"].is-live .jv-kpi').map(k=>({label:flat(k.querySelector(".jv-kpi__label")?.textContent),value:flat(k.querySelector(".jv-kpi__value")?.textContent),foot:flat(k.querySelector(".jv-kpi__foot")?.textContent)})),
+        rows:[...e.querySelectorAll("tbody tr")].map(r=>[...r.children].map(c=>flat(c.textContent))),box:box(e.getBoundingClientRect())};
+    },
+    contrast:sel=>{
+      const e=one(sel);
+      if(!e)return null;
+      const layers=[];
+      let opaque=false;
+      for(let n=e;n;n=n.parentElement){
+        const c=color(getComputedStyle(n).backgroundColor);
+        if(!c)return {ratio:null,why:"background "+getComputedStyle(n).backgroundColor};
+        if(c.a>0){layers.push(c);if(c.a>=1){opaque=true;break;}}
+      }
+      if(!opaque){
+        // The page is painted by a backdrop layer, so the text sits on the page token.
+        const probe=document.createElement("div");
+        probe.style.background="var(--page)";
+        (e.closest(".jv")??document.body).appendChild(probe);
+        const page=color(getComputedStyle(probe).backgroundColor);
+        probe.remove();
+        if(!page||page.a<1)return {ratio:null,why:"no opaque background behind the text"};
+        layers.push(page);
+      }
+      let bg=layers.pop();
+      for(const layer of layers.reverse())bg=over(layer,bg);
+      const fg0=color(getComputedStyle(e).color);
+      if(!fg0)return {ratio:null,why:"colour "+getComputedStyle(e).color};
+      const a=lum(over(fg0,bg)),b=lum(bg);
+      return {ratio:Math.round((Math.max(a,b)+0.05)/(Math.min(a,b)+0.05)*100)/100};
+    },
+  };
+  return true;
+}
+
+// Runs inside the page, only for the mic-only step: a synthetic peer connection and a recorded speaker, so a Live call gets its offer and a remote track with no network, no audio device
+// and no real playback. play and pause are recorded for the element that holds a stream and never run; the original methods are put back by `restore`.
+function mediaStubs(){
+  const log=[],streams=[],attached=new WeakMap(),playing=new WeakMap(),elements=[];
+  const original={connection:window.RTCPeerConnection,getUserMedia:navigator.mediaDevices.getUserMedia,play:HTMLMediaElement.prototype.play,pause:HTMLMediaElement.prototype.pause,
+    srcObject:Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype,"srcObject")};
+  const microphone=original.getUserMedia.bind(navigator.mediaDevices);
+  navigator.mediaDevices.getUserMedia=async(...args)=>{const stream=await microphone(...args);streams.push(stream);return stream;};
+  class SyntheticConnection{
+    constructor(){this.iceGatheringState="complete";this.localDescription=null;this.remoteDescription=null;this.ontrack=null;window.__pc=this;}
+    addTransceiver(){return {};}
+    createDataChannel(label){return {label,close(){}};}
+    async createOffer(){return {type:"offer",sdp:"v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\na=candidate:1 1 udp 2113937151 192.0.2.1 9 typ host\r\n"};}
+    async setLocalDescription(description){this.localDescription=description;}
+    async setRemoteDescription(description){this.remoteDescription=description;}
+    addEventListener(){}
+    removeEventListener(){}
+    close(){}
+  }
+  window.RTCPeerConnection=SyntheticConnection;
+  Object.defineProperty(HTMLMediaElement.prototype,"srcObject",{configurable:true,
+    get(){return attached.get(this)??null;},
+    set(value){
+      const before=attached.get(this)??null;
+      attached.set(this,value??null);
+      if(value&&!elements.includes(this))elements.push(this);
+      if(value)log.push("attach");else if(before)log.push("detach");
+    }});
+  HTMLMediaElement.prototype.play=function(){if(attached.get(this)){playing.set(this,true);log.push("play");}return Promise.resolve();};
+  HTMLMediaElement.prototype.pause=function(){if(attached.get(this)){playing.set(this,false);log.push("pause");}};
+  window.__media={
+    // A synthetic remote track from an oscillator that is never connected to an output device, handed to the call's peer the way the browser hands it Jarvis's audio.
+    async remote(){
+      const context=new AudioContext(),tone=context.createOscillator(),out=context.createMediaStreamDestination();
+      tone.connect(out);tone.start();void context.resume().catch(()=>false);
+      const stream=out.stream,track=stream.getAudioTracks()[0];
+      window.__remote={context,tone,stream,track};
+      window.__pc.ontrack({track,streams:[stream]});
+      return !!track;
+    },
+    state(){
+      const call=streams.at(-1),remote=window.__remote,speaker=remote&&elements.find(e=>attached.get(e)===remote.stream);
+      return {calls:streams.length,mic:call?call.getAudioTracks().map(t=>({enabled:t.enabled,live:t.readyState==="live"})):[],
+        remote:remote?{enabled:remote.track.enabled,live:remote.track.readyState==="live"}:null,speaker:speaker?{playing:!!playing.get(speaker)}:null,log:[...log]};
+    },
+    restore(){
+      window.RTCPeerConnection=original.connection;navigator.mediaDevices.getUserMedia=original.getUserMedia;
+      HTMLMediaElement.prototype.play=original.play;HTMLMediaElement.prototype.pause=original.pause;Object.defineProperty(HTMLMediaElement.prototype,"srcObject",original.srcObject);
+      const remote=window.__remote;
+      if(remote){remote.tone.stop();void remote.context.close();}
+      return true;
+    },
+  };
+  return true;
+}
+
+run({name:"live-controls",native:true,live:true,timeout:600000,workspace:(op,input)=>{
+  if(op==="noteTree")return {directories:[]};
+  if(usageState.name&&op==="usage"){usageState.reads.push({name:usageState.name,period:input.period});return {...fixtureCases[usageState.name],period:input.period};}
+  // The Usage page opens on the Azure bill: it is answered as unavailable, since this check is about Jarvis's own estimates.
+  if(usageState.name&&op==="azureBill")return {period:input.period,groupBy:input.groupBy,timeZone:"Europe/Copenhagen",today:"2026-07-14",bill:{status:"unavailable",reason:"Not used by this check.",checkedAt:"2026-07-14T12:00:00.000Z"}};
+  return undefined;
+},handlers:()=>({
+  "owner:live-start":()=>{live.starts++;live.running=true;return {status:"started",mode:"live"};},
+  "owner:live-state":()=>({mode:live.running?"live":"idle"}),
+  "owner:live-stop":()=>{live.stops++;live.running=false;return {};},
+  "owner:live-control":request=>{live.controls.push(request);return live.next.length?live.next.shift():{status:"nothing_running"};},
+  "owner:live-settle":()=>{live.settles++;return {verdicts:[],answers:live.staged.map(a=>({...a}))};},
+  "owner:live-text":(id,text)=>{live.texts.push({id,text});return {...live.textResult};},
+  "owner:live-forget":()=>({}),
+})},async h=>{
+  const {p,expect,press,until,sleep,rows,make,wc,failures,calls,voiceEvent}=h;
+  const measured={};
+  const lv=(fn,...args)=>wc.executeJavaScript("window.__lv."+fn+"("+args.map(a=>JSON.stringify(a??null)).join(",")+")");
+  const step=async(name,fn)=>{try{await fn();}catch(error){failures.push(name+" threw: "+(error?.message||error));}};
+  const is=(label,value,ok)=>expect(label,async()=>value,ok,0);
+  const send=event=>wc.send("owner:live-event",event);
+  const work=(phase,fields)=>send({type:"live.work",phase,...fields});
+  const last=()=>live.controls.at(-1);
+  const refresh=()=>wc.executeJavaScript("window.dispatchEvent(new Event('focus'))");
+  // A device report on the long lookup: it renews the one note (it clears after ten seconds) on whichever surface is showing.
+  const renewNote=async()=>{work("effect",{callId:"typed_1002",effect:"device_not_stopped"});await sleep(250);};
+  const names=list=>list.map(b=>b.label);
+  const wordsOf=async()=>lv("words");
+
+  // A real key through the hidden page's input pipeline, never the operating system's.
+  const tab=async shift=>{const modifiers=shift?["shift"]:[];wc.sendInputEvent({type:"keyDown",keyCode:"Tab",modifiers});wc.sendInputEvent({type:"keyUp",keyCode:"Tab",modifiers});await sleep(350);};
+  const enter=async()=>{wc.sendInputEvent({type:"keyDown",keyCode:"Enter"});wc.sendInputEvent({type:"char",keyCode:"\r"});wc.sendInputEvent({type:"keyUp",keyCode:"Enter"});await sleep(250);};
+  const space=async()=>{wc.sendInputEvent({type:"keyDown",keyCode:"Space"});wc.sendInputEvent({type:"char",keyCode:" "});wc.sendInputEvent({type:"keyUp",keyCode:"Space"});await sleep(250);};
+
+  await step("setup",async()=>{
+    await wc.executeJavaScript("("+pageProbe.toString()+")()");
+    rows.push(make("dan","What is on my calendar tomorrow?"),make("jarvis","You have two meetings: planning at 10:00 and a review at 14:30."));
+    await h.openChat("interactive");
+    await h.stubMicrophone();
+  });
+
+  await step("before the call",async()=>{
+    const before=await wc.executeJavaScript(`({live:typeof window.jarvisLive,win:typeof window.jarvisWindow,extra:document.querySelectorAll('.jv-livework,.jv-ic-voice-controls,.jv-ic-voice,.jv-vbar').length,
+      voice:!!document.querySelector('.jv-dock [data-slot=voice]'),entry:[...document.querySelectorAll('.jv-dock button')].filter(b=>b.getAttribute('aria-label')==='Start a Live call').map(b=>b.textContent.trim()),
+      textarea:Math.round(document.querySelector('.jv-dock textarea').getBoundingClientRect().width),preview:document.body.innerText.includes('Preview')})`);
+    measured.before=before;
+    await is("the Live preload is present and, before a call, the composer offers Voice and one explicit Live entry and no Live control, work line or call bar is drawn",before,
+      s=>s.live==="object"&&s.win==="object"&&s.extra===0&&s.voice&&s.entry.length===1&&s.entry[0]==="Live");
+    await is("nothing started by itself: no Live start, no Realtime start and no microphone before a press",{live:live.starts,realtime:calls.start,mic:await p("mic")},s=>s.live===0&&s.realtime===0&&!s.mic);
+    await is("the page reads as connected (no Preview label) and has a conversation",{preview:before.preview,turns:(await p("turns")).length},s=>!s.preview&&s.turns>=2);
+  });
+
+  await step("start the call",async()=>{
+    await press("Start a Live call",".jv-dock");
+    await until(async()=>live.starts===1&&await wc.executeJavaScript("!!document.querySelector('.jv-ic-voice')&&!!document.querySelector('.jv-ic-voice-controls')"),"the live call");
+    send({type:"jarvis.voice.input_text.ready",maxChars:4000});
+    await sleep(300);
+    // The composer offers Voice only while its field is empty, so the unrelated draft is written during the call and must survive it.
+    await p("type","Remember to call the dentist");
+    await sleep(200);
+    const buttons=await lv("buttons",dockControls),order=["Mute microphone","Stop all work","End voice and return to typing"].map(l=>names(buttons).findIndex(n=>n.startsWith(l)));
+    measured.dockButtons=buttons;
+    await is("Stop all work sits in the composer between Mute microphone and End, in that order, enabled, and the microphone is the only mute (no speaker control)",{order,buttons},
+      s=>s.order.every(i=>i>=0)&&s.order.every((v,i,a)=>i===0||v>a[i-1])&&s.buttons.filter(b=>/^Stop/.test(b.label)).every(b=>!b.disabled)&&s.buttons.filter(b=>/^Stop/.test(b.label)).length===1&&!s.buttons.some(b=>/speaker|Hear Jarvis/i.test(b.label))&&s.buttons.some(b=>b.label==="Mute microphone"&&b.pressed==="false"));
+    await is("the call starts through the synthetic main once and the draft and conversation are untouched",{starts:live.starts,field:(await p("field"))?.value,turns:(await p("turns")).length},
+      s=>s.starts===1&&s.field==="Remember to call the dentist"&&s.turns>=2);
+  });
+
+  await step("work list",async()=>{
+    work("started",{callId:"call_a",delegationId:"del_1",tool:"search_mail"});
+    work("started",{callId:"call_b",delegationId:"del_2",tool:"fetch_calendar"});
+    work("started",{callId:"call_c",delegationId:"del_2",tool:"fetch_calendar"});
+    work("started",{callId:"typed_1001",tool:"find_answer"});
+    work("ended",{callId:"typed_1001",outcome:"unknown"});
+    work("started",{callId:"typed_1002",tool:longName});
+    const shared="Stop fetch_calendar is unavailable: another item shares its name. Use Stop all work.";
+    const list=await expect("the work list shows five lines in order: one stoppable, two that share a name (Stop disabled and explained), a lookup whose outcome is unknown (no Stop) and a long name",()=>lv("work"),
+      r=>r.length===5&&r.map(x=>x.phase).join()==="running,running,running,unknown,running"
+        &&r[0].tool==="search_mail"&&r[0].kind==="Work"&&r[0].stop?.label==="Stop search_mail"&&!r[0].stop.disabled
+        &&r[1].stop?.label===shared&&r[1].stop.disabled&&r[2].stop?.label===shared&&r[2].stop.disabled
+        &&r[3].tool==="find_answer"&&r[3].kind==="Lookup"&&r[3].states.join()==="Outcome unknown"&&r[3].stop===null&&/not known/.test(r[3].unknownTitle??"")
+        &&r[4].tool===longName&&r[4].kind==="Lookup"&&r[4].stop?.label==="Stop "+longName&&!r[4].stop.disabled);
+    measured.work=list;
+    const buttons=await lv("buttons",dockControls),words=await wordsOf();
+    await is("Stop all work says how many lines run (four) in the composer and in the band",{label:buttons.find(b=>/^Stop all/.test(b.label))?.label,state:words.state},s=>s.label==="Stop all work, 4 running"&&/4 running/.test(s.state));
+    const contrast={unknown:await lv("contrast",".jv-livework__state.is-unknown"),state:await lv("contrast",".jv-livework__row .jv-livework__state"),tool:await lv("contrast",".jv-livework__tool")};
+    measured.contrast=contrast;
+    await is("the state words are readable (contrast at least 4.5 where measurable)",contrast,c=>Object.values(c).every(v=>v&&(v.ratio===null||v.ratio>=4.5)));
+  });
+
+  await step("reconnecting",async()=>{
+    send({type:"live.phase",phase:"between"});
+    await expect("while reconnecting Stop all work is disabled and says why; Mute microphone is local and stays available",async()=>({dock:await lv("buttons",dockControls),rows:await lv("work")}),
+      s=>s.dock.filter(b=>/^Stop/.test(b.label)).length===1&&s.dock.filter(b=>/^Stop/.test(b.label)).every(b=>b.disabled&&/unavailable while reconnecting to Jarvis$/.test(b.label))
+        &&s.dock.some(b=>b.label==="Mute microphone"&&!b.disabled)&&s.rows[0].stop.disabled&&/unavailable while reconnecting/.test(s.rows[0].stop.label),4000);
+    send({type:"live.phase",phase:"live"});
+    send({type:"jarvis.voice.input_text.ready",maxChars:4000});
+    await expect("when the call is back Stop all work is enabled again with its plain label",async()=>({dock:await lv("buttons",dockControls),rows:await lv("work")}),
+      s=>s.dock.filter(b=>/^Stop/.test(b.label)).length===1&&s.dock.filter(b=>/^Stop/.test(b.label)).every(b=>!b.disabled&&!/unavailable/.test(b.label))&&s.rows[0].stop.label==="Stop search_mail"&&!s.rows[0].stop.disabled,4000);
+  });
+
+  await step("stops by pointer",async()=>{
+    live.next=[{status:"applied",receipt:{calls:[{effect:"requested"}]}}];
+    await press("Stop search_mail",".jv-livework");
+    await expect("Stop on one line sends that delegation only and says a stop was sent, not that movement stopped",async()=>({c:last(),words:await wordsOf(),row:(await lv("work"))[0]}),
+      s=>s.c?.kind==="stop_work"&&s.c.delegationId==="del_1"&&Object.keys(s.c).length===2&&s.words.note==="Stop sent for search_mail. Movement is not confirmed."&&s.row.states.includes("Stop sent")&&s.row.phase==="running");
+    live.next=[{status:"unconfirmed",reason:"send_failed"}];
+    await press("Stop all work, 4 running",dockControls);
+    await expect("Stop all work asks for all work and an unsent stop says so",async()=>({c:last(),words:await wordsOf()}),
+      s=>s.c?.kind==="stop"&&s.c.target==="all_work"&&s.words.note==="The stop could not be sent. Work may still be running.");
+    live.next=[{status:"nothing_running"}];
+    await press("Stop "+longName,".jv-livework");
+    await expect("Stop on the long lookup is addressed by its call id and the answer names the outcome as unknown",async()=>({c:last(),words:await wordsOf(),row:(await lv("work"))[4]}),
+      s=>s.c?.kind==="stop_retained"&&s.c.callId==="typed_1002"&&s.words.note===longName+": Jarvis found nothing running. Outcome unknown."&&s.row.states.includes("Nothing running")&&s.row.phase==="running");
+    work("effect",{callId:"call_a",delegationId:"del_1",effect:"device_not_stopped"});
+    await expect("a device's own report is its own word on the line and in the note",async()=>({words:await wordsOf(),row:(await lv("work"))[0]}),
+      s=>s.words.note==="Device reports it did not stop: search_mail."&&s.row.states.includes("Device reports it did not stop"));
+    measured.controls=live.controls.map(c=>({...c}));
+  });
+
+  await step("the uncertainty notice",async()=>{
+    const stored=async row=>{rows.push(row);await refresh();await until(async()=>(await p("turns")).some(t=>t.id===row.id),"row "+row.id);};
+    const gone=async id=>(await lv("notices")).every(n=>n.id!==id);
+    const A=make("dan","Book the 7 am train",{channel:"voice"});
+    await stored(A);
+    live.staged.push({messageId:A.id,answerMessageId:"7001",sessionId:"900"});
+    send({type:"jarvis.voice.reply.unavailable",messageId:A.id,reason:"ambiguous"});
+    await expect("an ambiguous reply shows the uncertainty on its message, as a status that does not say the reply is lost",()=>lv("notices"),
+      n=>n.length===1&&n[0].id===A.id&&n[0].owner===A.id&&n[0].text===unsure&&n[0].role==="status"&&!n[0].hidden);
+    await sleep(700);
+    await is("a located answer id with no such row in History clears nothing",await lv("notices"),n=>n.length===1&&n[0].id===A.id&&n[0].text===unsure);
+    rows.push(make("jarvis","The 7:12 train is booked.",{id:"7001",sessionId:"900",channel:"voice"}));
+    await refresh();
+    await expect("once the verified answer's row is in the original conversation the notice clears and the answer is shown",async()=>({gone:await gone(A.id),shown:(await p("turns")).some(t=>t.id==="7001")}),s=>s.gone&&s.shown,8000);
+    const B=make("dan","Add milk to my list",{channel:"voice"});
+    await stored(B);
+    live.staged.push({messageId:B.id,answerMessageId:"7002",sessionId:"901"});
+    send({type:"jarvis.voice.reply.unavailable",messageId:B.id,reason:"ambiguous"});
+    await expect("a second ambiguous reply shows its own notice",()=>lv("notices"),n=>n.length===1&&n[0].id===B.id&&n[0].text===unsure);
+    rows.push(make("jarvis","Added milk.",{id:"7002",sessionId:"900",channel:"voice"}));
+    await refresh();
+    await until(async()=>(await p("turns")).some(t=>t.id==="7002"),"row 7002");
+    await sleep(700);
+    await is("an answer row of ANOTHER conversation never clears the notice",await lv("notices"),n=>n.length===1&&n[0].id===B.id&&n[0].owner===B.id&&n[0].text===unsure);
+    const C=make("dan","Cancel my 3 pm",{channel:"voice"});
+    await stored(C);
+    send({type:"jarvis.voice.reply.unavailable",messageId:C.id,reason:"timeout"});
+    await expect("a timeout shows its own text on its own message beside the other notice",()=>lv("notices"),
+      n=>n.length===2&&n.some(x=>x.id===B.id&&x.owner===B.id&&x.text===unsure)&&n.some(x=>x.id===C.id&&x.owner===C.id&&x.text===unanswered&&x.role==="status"&&!x.hidden));
+    measured.noticeContrast={uncertain:await lv("contrast",".jv-unanswered")};
+    measured.settles=live.settles;
+  });
+
+  await step("keyboard",async()=>{
+    if(!wc.debugger.isAttached())wc.debugger.attach("1.3");
+    await wc.debugger.sendCommand("Emulation.setFocusEmulationEnabled",{enabled:true});
+    const active=()=>lv("active");
+    await is("Mute takes keyboard focus",await lv("focus",dockControls+' [aria-label="Mute microphone"]'),ok=>ok===true);
+    // Share and Camera sit between Mute and the stops; they are only passed through, never pressed (that would ask the synthetic main for capture sources).
+    const walk=[];
+    for(let i=0;i<4;i++){await tab();walk.push(await active());}
+    await is("Tab walks the composer's controls in the order they are drawn, each with a visible focus ring, and reaches Stop all work with the count and End; there is no speaker control",walk,
+      w=>w.map(a=>a?.label).join("|")==="Share window or screen|Live camera|Stop all work, 4 running|End voice and return to typing"&&w.every(a=>a.focusVisible&&a.outline!=="none"&&a.outlineWidth>=1.5));
+    await tab(true);
+    await is("Shift+Tab goes back to Stop all work",await active(),a=>/^Stop all work/.test(a?.label??""));
+    live.next=[{status:"applied",receipt:{calls:[{effect:"requested"},{effect:"never_started"}]}}];
+    const all=live.controls.length;
+    await space();
+    await expect("Space on Stop all work stops all work once, with the plain count in the note, and focus stays",async()=>({n:live.controls.length-all,c:last(),words:await wordsOf(),a:await active()}),
+      s=>s.n===1&&s.c?.kind==="stop"&&s.c.target==="all_work"&&s.words.note==="Stop sent for 2 items, 1 never started. Movement is not confirmed."&&/^Stop all work/.test(s.a?.label??""));
+    await is("a line's Stop takes keyboard focus",await lv("focus",'.jv-livework__stop[aria-label="Stop search_mail"]'),ok=>ok===true);
+    await tab();
+    await is("Tab from the first line's Stop skips the two disabled Stops and the lookup with no Stop, and lands on the long lookup's Stop",await active(),a=>a?.label==="Stop "+longName&&a.focusVisible&&a.outline!=="none");
+    live.next=[{status:"applied",receipt:{calls:[{effect:"requested"}]}}];
+    await enter();
+    await expect("Enter on the line's Stop sends that call's stop and marks only that line",async()=>({c:last(),words:await wordsOf(),row:(await lv("work"))[4],a:await active()}),
+      s=>s.c?.kind==="stop_retained"&&s.c.callId==="typed_1002"&&s.words.note==="Stop sent for "+longName+". Movement is not confirmed."&&s.row.states.includes("Stop sent")&&s.a?.label==="Stop "+longName);
+    await lv("focus",dockControls+' [aria-label="Mute microphone"]');
+    await space();
+    await expect("Space on Mute mutes (pressed, and the band says Muted)",async()=>({b:(await lv("buttons",dockControls)).find(x=>/microphone$/.test(x.label)),w:await wordsOf()}),s=>s.b?.label==="Unmute microphone"&&s.b.pressed==="true"&&/Muted/.test(s.w.state));
+    await enter();
+    await expect("Enter on Unmute unmutes",async()=>(await lv("buttons",dockControls)).find(x=>/microphone$/.test(x.label)),b=>b?.label==="Mute microphone"&&b.pressed==="false");
+  });
+
+  // Where each surface draws the controls and what it shows beside them, at the current window size.
+  const thread=async tag=>{
+    await renewNote();
+    await lv("scrollBottom");await sleep(250);
+    const m={vp:await lv("viewport"),band:await lv("fit",".jv-dock > .jv-ic-voice"),dock:await lv("fit",".jv-dock",".jv-ic-voice"),work:await lv("fit",".jv-livework"),block:await lv("box",".jv-ic-voice-work"),
+      textarea:await lv("box",".jv-dock textarea"),dockBox:await lv("box",".jv-dock"),sizes:await lv("sizes",dockControls+" button, .jv-livework__stop"),
+      hits:await lv("hit",dockControls+" button:not(:disabled), .jv-livework__stop:not(:disabled)"),tool:await lv("trunc",".jv-livework__row:last-child .jv-livework__tool"),words:await wordsOf()};
+    measured[tag]=m;
+    await is(tag+": the fixed Voice band keeps its height and nothing in it is clipped",{h:m.band?.root.h,n:m.band?.n,out:m.band?.outside,sh:m.band?.sh,ch:m.band?.ch},s=>s.h===82&&s.n===0&&s.sh<=s.ch+1);
+    await is(tag+": the composer holds every control, inside the window, with a usable text field",{dock:m.dock?.n,out:m.dock?.outside,r:m.dockBox?.r,l:m.dockBox?.l,vw:m.vp.w,field:m.textarea?.w},s=>s.dock===0&&s.l>=0&&s.r<=s.vw&&s.field>=200);
+    await is(tag+": every control is at least 24 by 24 and is the element a click reaches (nothing covers it)",{min:[m.sizes.minW,m.sizes.minH],bad:m.hits.filter(x=>!x.ok)},s=>s.min[0]>=24&&s.min[1]>=24&&s.bad.length===0&&m.hits.length>=6);
+    await is(tag+": the work list fits its own width, and the thread's work block ends above the band",{n:m.work?.n,out:m.work?.outside,block:m.block?.b,band:m.band?.root.t},s=>s.n===0&&s.block<=s.band+1);
+    await is(tag+": a long lookup name is cut to its row and its full name stays in the title",{title:m.tool?.title},s=>s.title===longName);
+  };
+  const compact=async tag=>{
+    await renewNote();
+    const m={vp:await lv("viewport"),band:await lv("fit",".jv-dock > .jv-ic-voice"),box:await lv("box",".jv-ic-compact"),bandBox:await lv("box",".jv-dock > .jv-ic-voice"),browser:await lv("box",".jv-ic-browser"),scroll:await lv("scroll",".jv-ic-compact"),
+      seen:await lv("inView",".jv-ic-compact .jv-livework__row, .jv-ic-compact .jv-livework__note, .jv-ic-compact .jv-unanswered, .jv-ic-compact__row button",".jv-ic-compact"),
+      hits:await lv("hit",dockControls+" button:not(:disabled)"),sizes:await lv("sizes",dockControls+" button")};
+    measured[tag]=m;
+    await is(tag+": the browser-mode band keeps its smaller fixed height and nothing in it is clipped",{h:m.band?.root.h,n:m.band?.n,out:m.band?.outside},s=>s.h===58&&s.n===0);
+    await is(tag+": the browser sits above the summary and the summary ends above the band",{browser:m.browser?.b,c:m.box?.b,top:m.box?.t,band:m.bandBox?.t,browserH:m.browser?.h},s=>s.browser<=s.top+1&&s.c<=s.band+1);
+    await is(tag+": the composer's controls are all reachable",{n:m.hits.length,bad:m.hits.filter(x=>!x.ok),min:[m.sizes.minW,m.sizes.minH]},s=>s.n>=4&&s.bad.length===0&&s.min[0]>=24&&s.min[1]>=24);
+    await is(tag+": the summary shows the notice and the note without scrolling",{notice:m.seen.filter(x=>/unanswered/.test(x.el)),note:m.seen.filter(x=>/note/.test(x.el))},s=>s.notice.length===1&&s.notice.every(x=>x.in)&&s.note.length===1&&s.note.every(x=>x.in));
+    await is(tag+": every work line and its Stop is visible without scrolling the summary",{rows:m.seen.filter(x=>/livework__row/.test(x.el)).length,hidden:m.seen.filter(x=>!x.in),scroll:m.scroll},s=>s.rows===5&&s.hidden.length===0);
+  };
+  const manual=async tag=>{
+    await renewNote();
+    const m={vp:await lv("viewport"),view:await lv("fit",".voice-view"),controls:await lv("fit",".voice-controls"),
+      seen:await lv("inView",".voice-view .jv-livework__row, .voice-view .jv-livework__note, .voice-controls button",".voice-view"),hits:await lv("hit",".voice-controls button:not(:disabled), .voice-view .jv-livework__stop:not(:disabled)"),
+      sizes:await lv("sizes",".voice-controls button, .voice-view .jv-livework__stop"),words:await lv("work")};
+    measured[tag]=m;
+    await is(tag+": the Manual voice screen shows the work list and the stops",{rows:m.words.length,hits:m.hits.length},s=>s.rows===5&&s.hits>=5);
+    await is(tag+": the controls and work are inside the screen, uncovered and at least 24 by 24",{seen:m.seen.filter(x=>!x.in),bad:m.hits.filter(x=>!x.ok),min:[m.sizes.minW,m.sizes.minH]},s=>s.seen.length===0&&s.bad.length===0&&s.min[0]>=24&&s.min[1]>=24);
+  };
+  const bar=async tag=>{
+    await renewNote();
+    const m={vp:await lv("viewport"),fit:await lv("fit",".jv-vbar"),box:await lv("box",".jv-vbar"),hits:await lv("hit",".jv-vbar button:not(:disabled)"),sizes:await lv("sizes",".jv-vbar button"),words:await wordsOf(),
+      small:await lv("trunc",".jv-vbar small"),buttons:await lv("buttons",".jv-vbar")};
+    measured[tag]=m;
+    await is(tag+": the call bar is inside the window with every control and no clipped content",{l:m.box?.l,r:m.box?.r,vw:m.vp.w,n:m.fit?.n,out:m.fit?.outside},s=>s.l>=0&&s.r<=s.vw&&s.n===0);
+    await is(tag+": the bar has Mute, Stop all work and End and no speaker control, each uncovered and at least 24 by 24",{names:names(m.buttons),bad:m.hits.filter(x=>!x.ok),min:[m.sizes.minW,m.sizes.minH]},
+      s=>["Mute microphone","Stop all work","End voice"].every(l=>s.names.some(n=>n.startsWith(l)))&&!s.names.some(n=>/speaker|Hear Jarvis/i.test(n))&&s.bad.length===0&&s.min[0]>=24&&s.min[1]>=24);
+    await is(tag+": the bar says how many run and carries the note, with the whole note for a screen reader",{state:m.words.barState,small:m.words.barSmall,status:m.words.barStatus},
+      s=>/4 running/.test(s.state)&&s.small.length>0&&/^Device reports it did not stop: /.test(s.status)&&s.status.includes(longName));
+  };
+
+  await step("Interactive thread at the full size",async()=>{await h.resize(1360,940);await thread("thread-1360");});
+  await step("compact browser summary at the full size",async()=>{
+    await press("Show browser");
+    await until(()=>wc.executeJavaScript("!!document.querySelector('.jv-ic-compact')"),"compact summary");
+    await sleep(300);
+    await compact("compact-1360");
+    await press("Close browser");
+    await until(()=>wc.executeJavaScript("!!document.querySelector('.jv-chatscroll')"),"the thread is back");
+  });
+  await step("Manual voice screen at the full size",async()=>{await press("Manual",".jv-mode-switch");await until(()=>wc.executeJavaScript("!!document.querySelector('.voice-view')"),"Manual voice view");await sleep(300);await manual("manual-1360");});
+  await step("call bar on another page at the full size",async()=>{
+    await press("Notes",".jv-rail");
+    await until(()=>wc.executeJavaScript("!!document.querySelector('.jv-vbar')"),"call bar");
+    await sleep(300);
+    await bar("bar-1360");
+    const active=()=>lv("active");
+    await lv("focus",'.jv-vbar [aria-label="Mute microphone"]');
+    await tab();
+    await is("in the call bar, Tab goes Mute to Stop all work to End",await (async()=>{const out=[(await active())?.label];await tab();out.push((await active())?.label);return out;})(),
+      o=>/^Stop all work/.test(o[0]??"")&&o[1]==="End voice");
+  });
+  await step("call bar at the narrow size",async()=>{await h.resize(760,680);await bar("bar-760");});
+  await step("Manual voice screen at the narrow size",async()=>{
+    await press("Chat",".jv-rail");
+    await until(()=>wc.executeJavaScript("!!document.querySelector('.voice-view')"),"Manual voice view");
+    await sleep(300);
+    await manual("manual-760");
+  });
+  await step("Interactive thread at the narrow size",async()=>{
+    await press("Interactive",".jv-mode-switch");
+    await until(()=>wc.executeJavaScript("!!document.querySelector('.jv-chatscroll')&&!!document.querySelector('.jv-ic-voice')"),"Interactive thread");
+    await sleep(300);
+    await thread("thread-760");
+  });
+  await step("compact browser summary at the narrow size",async()=>{
+    await press("Show browser");
+    await until(()=>wc.executeJavaScript("!!document.querySelector('.jv-ic-compact')"),"compact summary");
+    await sleep(300);
+    await compact("compact-760");
+    await press("Close browser");
+    await until(()=>wc.executeJavaScript("!!document.querySelector('.jv-chatscroll')"),"the thread is back");
+  });
+
+  await step("End",async()=>{
+    await h.resize(1360,940);
+    await press("End voice and return to typing",dockControls);
+    await expect("End ends the call once, and the controls, work list and band are gone",async()=>({stops:live.stops,left:await wc.executeJavaScript("document.querySelectorAll('.jv-livework,.jv-ic-voice,.jv-ic-voice-controls,.jv-vbar').length"),
+      buttons:names(await lv("buttons",".jv-dock")).filter(n=>/^(Stop|Mute speaker|Hear Jarvis again)/.test(n))}),s=>s.stops===1&&s.left===0&&s.buttons.length===0);
+    await expect("the conversation, the answer located for the verified press and Dan's unrelated draft are all still there",async()=>({turns:(await p("turns")).map(t=>t.text),field:(await p("field"))?.value}),
+      s=>s.turns.some(t=>t.includes("What is on my calendar tomorrow?"))&&s.turns.some(t=>t.includes("The 7:12 train is booked."))&&s.turns.some(t=>t.includes("Cancel my 3 pm"))&&s.field==="Remember to call the dentist");
+  });
+
+  await step("another deliberate Live start, and ordinary Voice after it",async()=>{
+    // After End the composer shows both entries again once its field is empty; Live starts only by a press and again by another press, and Voice is still the Realtime path.
+    await p("type","");
+    await expect("after End the composer offers Voice and Live again",async()=>({voice:await p("rect",".jv-dock [data-slot=voice]"),entry:names(await lv("buttons",".jv-dock")).filter(n=>n==="Start a Live call").length}),s=>!!s.voice&&s.entry===1);
+    const before={live:live.starts,realtime:calls.start};
+    await press("Start a Live call",".jv-dock");
+    await until(async()=>live.starts===2&&await wc.executeJavaScript("!!document.querySelector('.jv-ic-voice-controls')"),"the second live call");
+    await is("a second press starts a second Live call once and never opens Realtime",{before,starts:live.starts,realtime:calls.start,stops:live.stops},s=>s.before.live===1&&s.starts===2&&s.realtime===0&&s.stops===1);
+    await press("End voice and return to typing",dockControls);
+    await expect("the second End ends only that call and the controls are gone",async()=>({stops:live.stops,left:await wc.executeJavaScript("document.querySelectorAll('.jv-livework,.jv-ic-voice,.jv-ic-voice-controls,.jv-vbar').length")}),s=>s.stops===2&&s.left===0);
+    // The ordinary Voice press is Realtime on its own: one owner:voice-start, no Live start.
+    await p("type","");
+    await wc.executeJavaScript("document.querySelector('.jv-dock [data-slot=voice]').click()");
+    await expect("ordinary Voice starts Realtime once and does not open Live",async()=>({realtime:calls.start,starts:live.starts}),s=>s.realtime===1&&s.starts===2,8000);
+    voiceEvent("jarvis.session.ready",{});
+    await expect("the Realtime call has its own band and no Live stop controls",async()=>({voice:await p("voice"),stops:names(await lv("buttons",".jv-dock")).filter(n=>/^(Stop (Jarvis|all)|Mute speaker|Hear Jarvis again)/.test(n)).length}),s=>s.voice&&s.stops===0);
+    await press("End voice and return to typing");
+    await expect("End ends the Realtime call through the Realtime stop, not the Live one",async()=>({stop:calls.stop,live:live.stops,voice:await p("voice")}),s=>s.stop===1&&s.live===2&&!s.voice);
+  });
+
+  await step("mic-only Live call: one typed send while muted, during synthetic playback",async()=>{
+    const base={starts:live.starts,stops:live.stops,controls:live.controls.length,texts:live.texts.length,realtime:calls.start};
+    const media=()=>wc.executeJavaScript("window.__media.state()");
+    const micButton=async()=>(await lv("buttons",dockControls)).find(x=>/microphone$/.test(x.label));
+    await wc.executeJavaScript("("+mediaStubs.toString()+")()");
+    live.textResult={status:"accepted"};
+    try{
+      await p("type","");
+      await press("Start a Live call",".jv-dock");
+      await until(async()=>live.starts===base.starts+1&&await wc.executeJavaScript("!!document.querySelector('.jv-ic-voice-controls')"),"the Live call for the typed send");
+      send({type:"jarvis.voice.input_text.ready",maxChars:4000});
+      await sleep(300);
+      // As the real main does for a Live start: ask the call's peer for its one offer, then hand it the host's answer.
+      const ask=request=>new Promise(resolve=>{
+        const listener=(_event,result)=>{if(result?.id!==request.id)return;clearTimeout(timer);wc.ipc.removeListener("owner:live-peer-result",listener);resolve(result);};
+        const timer=setTimeout(()=>{wc.ipc.removeListener("owner:live-peer-result",listener);resolve(null);},5000);
+        wc.ipc.on("owner:live-peer-result",listener);
+        wc.send("owner:live-peer",request);
+      });
+      const offer=await ask({id:1,op:"offer"}),answer=await ask({id:2,op:"answer",sdp:"v=0\r\n"});
+      await is("the call's synthetic peer makes its one offer, with a route, and takes the host's answer",{offer:offer?.ok===true&&typeof offer.sdp==="string"&&/^a=candidate:/m.test(offer.sdp),answer:answer?.ok===true},s=>s.offer&&s.answer);
+      await wc.executeJavaScript("window.__media.remote()");
+      await expect("Jarvis's synthetic voice plays on the call's one speaker element, from an enabled, live remote track",media,
+        s=>s.speaker?.playing===true&&s.remote?.enabled===true&&s.remote.live&&s.log.join()==="attach,play"&&s.calls===1);
+      const dock=await lv("buttons",".jv-dock"),everywhere=await lv("buttons","body");
+      const hasSpeakerWords=await wc.executeJavaScript("/Mute speaker|Hear Jarvis again/i.test(document.body.innerText+' '+[...document.querySelectorAll('[aria-label],[title]')].map(e=>(e.getAttribute('aria-label')||'')+' '+e.title).join(' '))");
+      measured.mic={before:{dock:names(dock),playback:(await media()).log}};
+      await is("Mute microphone is the only mute rendered, and it is not pressed: no speaker toggle and no way to pause or silence Jarvis anywhere in the window",
+        {mutes:dock.filter(b=>/^(Mute|Unmute)\b/.test(b.label)).map(b=>b.label+":"+b.pressed),speaker:everywhere.filter(b=>/speaker|hear jarvis|stop speech|pause jarvis/i.test(b.label)).map(b=>b.label),hasSpeakerWords},
+        s=>s.mutes.length===1&&s.mutes[0]==="Mute microphone:false"&&s.speaker.length===0&&!s.hasSpeakerWords);
+      await press("Mute microphone",dockControls);
+      await expect("Mute microphone mutes the microphone only: pressed, the band says Muted, every track of the call's microphone is disabled and still live, and Jarvis keeps playing",
+        async()=>({b:await micButton(),w:await wordsOf(),m:await media()}),
+        s=>s.b?.label==="Unmute microphone"&&s.b.pressed==="true"&&/Muted/.test(s.w.state)&&s.m.mic.length>0&&s.m.mic.every(t=>!t.enabled&&t.live)&&s.m.speaker?.playing===true&&s.m.log.join()==="attach,play");
+      const typed="Typed once while muted, with Jarvis still talking";
+      await until(()=>p("type",typed),"type the message");
+      await sleep(250);
+      await expect("while the microphone is muted the composer offers the Voice send of the same call, and no Chat send",async()=>({voice:await p("has","Send to Jarvis in Voice"),chat:await p("has","Send message")}),s=>s.voice&&!s.chat);
+      // A Live uncertainty from the earlier notice step stays across a new call by design, so the send is compared with what was there before it.
+      const noticesBefore=(await lv("notices")).map(n=>n.id+"|"+n.text).sort().join();
+      await press("Send to Jarvis in Voice");
+      await expect("one typed send reaches the same call, once, with that text",async()=>live.texts.slice(base.texts),t=>t.length===1&&t[0].text===typed&&typeof t[0].id==="string"&&t[0].id!=="");
+      // Time for a second send, a stop, a restart or a pause to show up if the send caused one.
+      await sleep(800);
+      await is("the send touched nothing else of the call: still one send, one microphone, no Live or Realtime start or stop, and no stop request",
+        {texts:live.texts.length-base.texts,mics:(await media()).calls,starts:live.starts-base.starts,stops:live.stops-base.stops,controls:live.controls.length-base.controls,realtime:calls.start-base.realtime},
+        s=>s.texts===1&&s.mics===1&&s.starts===1&&s.stops===0&&s.controls===0&&s.realtime===0);
+      const after=await media(),button=await micButton();
+      measured.mic.after={button,media:after};
+      await is("after the send the microphone is still muted and Jarvis's playback went on: no pause, no detach and no restart of the speaker, and the remote track is untouched",
+        {button,mic:after.mic,remote:after.remote,speaker:after.speaker,playback:after.log.join()},
+        s=>s.button?.label==="Unmute microphone"&&s.button.pressed==="true"&&s.mic.length>0&&s.mic.every(t=>!t.enabled&&t.live)&&s.remote?.enabled===true&&s.remote.live&&s.speaker?.playing===true&&s.playback==="attach,play");
+      await expect("the accepted message cleared the draft and raised no alert or reply notice of its own: the notices are the same as before the send",
+        async()=>({field:(await p("field"))?.value,alert:await p("alert"),notices:(await lv("notices")).map(n=>n.id+"|"+n.text).sort().join()}),
+        s=>s.field===""&&s.alert.length===0&&s.notices===noticesBefore);
+      await press("End voice and return to typing",dockControls);
+      await expect("End ends this one call once and its controls are gone",async()=>({stops:live.stops-base.stops,left:await wc.executeJavaScript("document.querySelectorAll('.jv-livework,.jv-ic-voice,.jv-ic-voice-controls,.jv-vbar').length")}),s=>s.stops===1&&s.left===0);
+    }finally{
+      live.textResult={status:"unconfirmed"};
+      if(live.running)await p("click","End voice and return to typing",dockControls).catch(()=>false);
+      await wc.executeJavaScript("window.__media.restore()").catch(()=>false);
+    }
+  });
+
+  await step("Usage: the Jarvis estimates view and its Live voice panel",async()=>{
+    const panel='section[aria-label="Live voice"].is-live',flat=value=>(value??"").replace(/\s+/g,""),kpi=(v,i)=>v?.kpis[i]??{};
+    const noMoney=v=>!/\b0[.,]00\b|\bDKK\b|\bUSD\b/.test(v.text);
+    // The charge is never an amount: the figure is exactly "Not known" and the foot says where it can be seen.
+    const unknownCharge=v=>kpi(v,3).label==="Actual charge"&&kpi(v,3).value==="Not known"&&/Only the Azure bill shows it/.test(kpi(v,3).foot)&&noMoney(v);
+    const cases=[
+      {name:"endedUnconfirmed",what:"two calls ended in Jarvis, the provider has confirmed neither: a reported but not final duration, the charge not known, and a call that may still be open is a possibility",
+        ok:v=>v&&kpi(v,0).label==="Provider-reported time"&&flat(kpi(v,0).value)==="4min22s"&&/Not final, may still grow · 2 calls/.test(kpi(v,0).foot)&&kpi(v,1).label==="Elapsed in Jarvis"&&flat(kpi(v,1).value)==="4min51s"
+          &&flat(kpi(v,2).value)==="0of2calls"&&/2 without a provider receipt/.test(kpi(v,2).foot)&&unknownCharge(v)&&/possibility, not a charge/.test(v.note)
+          &&v.rows.length===2&&v.rows.every(r=>/Ended in Jarvis/.test(r[2])&&/Provider has not confirmed/.test(r[2])&&/not final/.test(r[3]))&&/Provider-reported time is not billed time/.test(v.foot)},
+      {name:"neverReported",what:"a call whose end was never seen and never reported: provider duration unknown, elapsed unknown, charge unknown, never zero",
+        ok:v=>v&&kpi(v,0).value==="–"&&/No figure reported · 1 call/.test(kpi(v,0).foot)&&kpi(v,1).value==="–"&&/No call end seen in Jarvis/.test(kpi(v,1).foot)&&flat(kpi(v,2).value)==="0of1call"
+          &&/1 without a provider receipt/.test(kpi(v,2).foot)&&unknownCharge(v)&&/possibility, not a charge/.test(v.note)
+          &&v.rows.length===1&&v.rows[0][1]==="Not seen"&&/No end seen/.test(v.rows[0][2])&&/May still be open/.test(v.rows[0][2])&&v.rows[0][3]==="No figure"&&v.rows[0][4]==="No figure"},
+      {name:"partlyReported",what:"one call without a provider figure: the total is a lower bound and one row says No figure",
+        ok:v=>v&&kpi(v,0).label==="Provider-reported time, at least"&&flat(kpi(v,0).value)==="3min36s"&&/1 of 2 calls not reported, so a lower bound/.test(kpi(v,0).foot)&&unknownCharge(v)
+          &&v.rows.length===2&&v.rows[0][3]==="No figure"&&/3 min 36 s/.test(v.rows[1][3])},
+      {name:"orphanUnconfirmed",what:"a provider session the host reported as orphaned, with no receipt: nothing known about its length or charge",
+        ok:v=>v&&kpi(v,0).value==="–"&&unknownCharge(v)&&v.rows.length===1&&/Orphaned/.test(v.rows[0][2])&&/Host reported it orphaned, no receipt/.test(v.rows[0][2])},
+      {name:"providerConfirmed",what:"the provider confirmed every call: closure confirmed, no may-still-be-open note, and still no amount, since only the Azure bill shows a charge",
+        ok:v=>v&&flat(kpi(v,2).value)==="2of2calls"&&/Provider confirmed every call/.test(kpi(v,2).foot)&&/Final · 2 calls/.test(kpi(v,0).foot)&&unknownCharge(v)&&v.note===""
+          &&v.rows.length===2&&v.rows.every(r=>/Closed/.test(r[2]))},
+      {name:"olderBackend",what:"a server that does not report Live voice: an honest empty state that says it is not a zero figure, and no tiles",
+        ok:v=>v&&v.kpis.length===0&&/No Live voice reported/.test(v.text)&&/This is not a zero figure/.test(v.text)&&noMoney(v)},
+    ];
+    // Every asserted read is at the fixtures' own period, so each case is served exactly as the shared file has it. The page's first read, at its default period, is the one that
+    // carries a fixture with only its period set to the one asked for (and is not asserted).
+    const fixturePeriod="30d",readsAt=()=>usageState.reads.filter(r=>r.period===fixturePeriod);
+    measured.live={};
+    usageState.name=cases[0].name;
+    await press("Usage",".jv-rail");
+    await until(()=>wc.executeJavaScript("!!document.querySelector('[role=group][aria-label=\"Usage view\"]')"),"the Usage page");
+    await press("Jarvis estimates",'[role=group][aria-label="Usage view"]');
+    await press("30 days",'[aria-label="Period"]');
+    await until(()=>readsAt().length>=1,"the first read at the fixtures' period");
+    await sleep(400);
+    for(const c of cases){
+      if(c!==cases[0]){
+        usageState.name=c.name;
+        const before=readsAt().length;
+        await press("Refresh usage",".jv-pagehead");
+        await until(()=>readsAt().length>before,"a fresh read for "+c.name);
+        await sleep(400);
+      }
+      const seen=await expect("Usage / Jarvis estimates / Live voice, "+c.name+": "+c.what,async()=>{await lv("reveal",panel);return lv("live");},c.ok,12000);
+      if(seen){const {text,...kept}=seen;measured.live[c.name]=kept;}
+      if(c===cases[0]){
+        // The panel was just scrolled to the centre; let any smooth scroll settle before measuring where it is drawn.
+        await sleep(500);
+        await lv("reveal",panel);
+        await sleep(300);
+        const placed=await lv("live"),fit=await lv("fit",panel),view=await lv("viewport");
+        measured.liveFit={box:placed?.box,fit:fit&&{sw:fit.sw,cw:fit.cw,n:fit.n,outside:fit.outside},view};
+        await is("the Live voice panel is drawn inside the window, with content and no sideways overflow",{box:placed?.box,view,fit:fit&&{sw:fit.sw,cw:fit.cw}},
+          s=>!!s.box&&s.box.w>0&&s.box.h>0&&s.box.l>=0&&s.box.r<=s.view.w+1&&s.box.b>0&&s.box.t<s.view.h&&s.fit&&s.fit.sw<=s.fit.cw+1);
+      }
+    }
+    measured.usageReads=usageState.reads;
+    await is("the synthetic server was asked for each case in turn at the fixtures' period, so what was drawn is what each fixture says",
+      [...new Set(readsAt().map(r=>r.name))],names=>names.length===cases.length&&cases.every((c,i)=>names[i]===c.name));
+  });
+
+  console.log("measured "+JSON.stringify(measured));
+  console.log("controls "+JSON.stringify(live.controls)+" starts "+live.starts+" stops "+live.stops+" settles "+live.settles+" texts "+live.texts.length);
+});

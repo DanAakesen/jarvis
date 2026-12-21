@@ -1,14 +1,22 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { GeneratedView, WorkspaceCommand, WorkspaceSettingsSection, WorkspaceSnapshot } from "@jarvis/contracts";
 import { factoryLocation, resolveFactory, type FactoryLocation } from "./factory-navigation";
 import type { Project } from "./factory-data";
 import type { Destination } from "./DesktopNavigation";
+import { createWorkspaceControl, workspacePage } from "../control/workspace-control.mjs";
+import { panelSnapshot } from "./panel-snapshot.mjs";
+import { capabilities, showData } from "../control/useGuidedView";
+import { calendarSequence } from "./calendar-changes.mjs";
+import { createSeen, exactVersion } from "./html-identity.mjs";
 
-export type ResultWindow={id:string;view:GeneratedView;minimised:boolean;pinned:boolean};
+export type ResultWindow={id:string;view:GeneratedView;minimised:boolean;pinned:boolean;/** Set only by a workspace create or update command; a view opened from history or a context panel never offers actions on its events. */trusted?:boolean;/** The calendar change counter when this view was drawn, so a later confirmed change can mark a schedule stale. */shown?:number;/** How many times Jarvis updated this document live; each update draws it again. */revision?:number;/** The archived revision a history window was opened at. A live window follows the latest and has none. */version?:number;/** The server's identity for this live Voice document (the id its archived `voice-window` block also carries, and the revision), set only by a negotiated create or update of the current session and dropped when the session ends or an update arrives without one. */delivery?:{id:string;artifactVersion:number}};
+/** What a live document reports once it is truly drawn: its window, artifact, owner, draw and the revision the server confirmed it returned. */
+export type LiveShown={artifactId:string;owner:string|null;revision:number;version:number};
 type Display={windows:ResultWindow[];front:string|null;focusRevision?:number;panelOpen:boolean};
 const empty=():Display=>({windows:[],front:null,panelOpen:false});
 export type PanelController={
   windows:WorkspaceSnapshot["windows"];
+  preferredWebId:string|null;
   focus:(id:string)=>boolean;
   close:(id:string)=>void;
   arrange:(split:boolean,ids?:string[])=>boolean;
@@ -19,7 +27,7 @@ type Route=(id:Destination)=>void;
 
 const categories: Partial<Record<WorkspaceSettingsSection,string>> = {
   jarvis:"Models", personality:"Instructions", voice:"Voice", memory:"Memory",
-  projects:"Project defaults", routines:"Routines", credentials:"Account",
+  projects:"Project defaults", credentials:"Account",
 };
 function settingsSection(): WorkspaceSettingsSection | undefined {
   const group = document.querySelector<HTMLElement>("[data-settings-category]")?.dataset.settingsCategory;
@@ -33,24 +41,45 @@ function routeFor(command:Extract<WorkspaceCommand,{operation:"navigate"}>):Dest
   return routes[command.page];
 }
 
-function snapshot(display:Display,page:Surface,panel:PanelController|null):WorkspaceSnapshot {
-  const aliases:Record<string,string>={widget:"home",appearance:"settings",calendar:"daily",chat:"home",tasks:"notes",search:"knowledge"};
+function snapshot(display:Display,page:Surface,panel:PanelController|null,controlContext:WorkspaceSnapshot["controlContext"]):WorkspaceSnapshot {
+  // A page the contract cannot name sends no view, never a wrong one; controlContext still names the surface.
+  const name=workspacePage(page) as NonNullable<WorkspaceSnapshot["view"]>["page"]|undefined;
   return {device:{kind:"desktop",label:"Jarvis Windows"},contextPanelOpen:page==="chat"&&display.panelOpen,
-    view:{page:(aliases[page]??page) as NonNullable<WorkspaceSnapshot["view"]>["page"],...(page==="factory"?factoryLocation():{}),...(page==="appearance"?{section:"appearance" as const}:page==="settings"?{section:settingsSection()}:{}),...(page==="chat"&&display.panelOpen&&panel?.active?{focusedViewId:panel.active}:{})},
-    windows:[...display.windows.map(w=>({viewId:w.id,title:w.view.title,state:w.minimised?"minimised" as const:"open" as const,placement:"auto" as const,pinned:w.pinned,front:page==="chat"&&display.panelOpen&&panel?.active===w.id&&!w.minimised})),...(panel?.windows??[]).map(w=>({...w,front:page==="chat"&&display.panelOpen&&panel?.active===w.viewId}))].slice(0,32)};
+    ...(name?{view:{page:name,...(page==="factory"?factoryLocation():{}),...(page==="appearance"?{section:"appearance" as const}:page==="settings"?{section:settingsSection()}:{}),...(page==="chat"&&display.panelOpen&&panel?.active?{focusedViewId:panel.active}:{})}}:{}),
+    windows:panelSnapshot(display.windows.map(w=>({viewId:w.id,title:w.view.title,state:w.minimised?"minimised" as const:"open" as const,placement:"auto" as const,pinned:w.pinned})),
+      panel?.windows??[],page==="chat"&&display.panelOpen?panel?.active??null:null,panel?.preferredWebId??null),
+    ...(controlContext?{controlContext}:{})};
 }
-export function useWorkspaceDisplay(account:string|null,page:Surface,navigate:Route,voice=false) {
+export function useWorkspaceDisplay(account:string|null,page:Surface,navigate:Route,voice=false,dirty=()=>false,reduced=false) {
+  const guard=useRef({dirty,reduced});
+  useLayoutEffect(()=>{guard.current={dirty,reduced};});
+  const editing=()=>guard.current.dirty()||!!document.querySelector(".jv-home-page.is-editing, dialog[open], [aria-modal=true]");
   const [display,setDisplay]=useState<Display>(empty),[status,setStatus]=useState<"connecting"|"connected"|"offline">("connecting");
   const latest=useRef({page,navigate}),current=useRef(display);
   useEffect(()=>{latest.current={page,navigate};},[page,navigate]);
   const change=useCallback((next:Display)=>{current.current=next;setDisplay(next);},[]);
   const panel=useRef<PanelController|null>(null);
+  const [control]=useState(()=>createWorkspaceControl());
+  // Before the pages offer their items in this commit, so nothing from another account or page survives a change.
+  useLayoutEffect(()=>{control.setAccount(account);control.setSurface(page);},[control,account,page]);
   const channel=useRef<{lease:string;publish:()=>void}|null>(null);
-  const openView=useCallback((id:string,view:GeneratedView)=>{
+  // What each live document reports once it is drawn; a document that unmounts, reloads or fails reports nothing.
+  const [shown,setShown]=useState<ReadonlyMap<string,LiveShown>>(()=>new Map());
+  const reportShown=useCallback((id:string,info:LiveShown|null)=>setShown(previous=>{
+    const had=previous.get(id);
+    if(!info?!had:had&&had.artifactId===info.artifactId&&had.owner===info.owner&&had.revision===info.revision&&had.version===info.version)return previous;
+    const next=new Map(previous);
+    if(info)next.set(id,info);else next.delete(id);
+    return next;
+  }),[]);
+  const openView=useCallback((id:string,view:GeneratedView,trusted=false,version?:number,delivery?:ResultWindow["delivery"])=>{
     const values=current.current.windows;
     if(!values.some(v=>v.id===id)&&values.length+(panel.current?.windows.length??0)>=32)throw Error("Close a result to open another.");
     const previous=values.find(v=>v.id===id);
-    const next={id,view,minimised:false,pinned:previous?.pinned??false};
+    // A live update of a document is a new draw of it, even though its artifact ID stays the same. Reopening from history changes nothing.
+    const redraw=trusted&&view.renderer==="html-app"&&previous?.view.renderer==="html-app";
+    // An update without an identity never keeps the old one: the window then holds a revision nobody has named.
+    const next={id,view,minimised:false,pinned:previous?.pinned??false,trusted,shown:calendarSequence(),revision:(previous?.revision??0)+(redraw?1:0),...(trusted?{}:{version:exactVersion(version)}),...(trusted&&view.renderer==="html-app"&&delivery?{delivery}:{})};
     const windows=previous?values.map(v=>v.id===id?next:v):[...values,next];
     change({focusRevision:(current.current.focusRevision??0)+1,panelOpen:true,windows,front:id});
     if(latest.current.page!=="chat") latest.current.navigate("chat");
@@ -61,25 +90,42 @@ export function useWorkspaceDisplay(account:string|null,page:Surface,navigate:Ro
   useEffect(()=>{
     const api=window.jarvisWindow;change(empty());setStatus(api?"connecting":"connected");
     if(!api||!account)return;
-    const lease=crypto.randomUUID(),aborted=new Set<string>();
-    let alive=true,ready=false,queue=Promise.resolve();
+    const lease=crypto.randomUUID(),aborted=new Set<string>(),applied=createSeen();
+    let alive=true,ready=false,queue=Promise.resolve(),epoch=0;
+    // A delivery identity belongs to one workspace session: when it ends or another begins, every live view loses it and its archived answer comes back.
+    const forget=()=>{
+      const values=current.current.windows;
+      if(values.some(v=>v.delivery))change({...current.current,windows:values.map(({delivery:_gone,...rest})=>rest)});
+    };
     async function publish(){
       if(!alive||!ready)return;
       try {
-        await api!.publishWorkspace(lease,snapshot(current.current,latest.current.page,panel.current),latest.current.page==="widget"?"widget":"desktop");
+        const desktop=latest.current.page!=="widget";
+        const context=account?{...control.context(),version:2,...(desktop?{showData:capabilities()}:{})}:undefined;
+        await api!.publishWorkspace(lease,snapshot(current.current,latest.current.page,panel.current,context as WorkspaceSnapshot["controlContext"]),desktop?"desktop":"widget");
         if(alive && ready)setStatus("connected");
       } catch { if(alive && ready)setStatus("offline"); }
     }
     channel.current={lease,publish};
-    async function apply(cmd:WorkspaceCommand,until:number){
-      const valid=()=>alive&&ready&&!aborted.has(cmd.commandId)&&Date.now()<until;
+    async function apply(cmd:WorkspaceCommand,until:number,born:number,delivery?:ResultWindow["delivery"]){
+      // A command that began in an earlier session never applies, binds an identity or acknowledges in a later one.
+      const valid=()=>alive&&ready&&born===epoch&&!aborted.has(cmd.commandId)&&Date.now()<until;
       if(!valid())return;
-      let factory:FactoryLocation|undefined, requested=false;
+      let factory:FactoryLocation|undefined, requested=false, applies=false, expectedRevision="";
       let reason="",expectedBrowser="",expectedLayout:boolean|undefined,expectedView="",expectedPage:Destination|undefined,expectedPanel:boolean|undefined;
       const values=current.current.windows;
       try{
+        const dirty=editing;
+        if((cmd.operation==="navigate"||cmd.operation==="conversation")&&dirty())
+          throw Error("Finish the current edit or dialog before switching views.");
         const isBrowser="viewId" in cmd && panel.current?.windows.some(w=>w.viewId===cmd.viewId);
-        if(isBrowser && (cmd.operation==="show"||cmd.operation==="restore"||cmd.operation==="focus")){
+        if(cmd.operation==="show-data"){
+          await showData(control,cmd,latest.current.navigate,valid,()=>guard.current.dirty(),guard.current.reduced);
+        }else if(cmd.operation==="control"){
+          // Only the page's own handler acts, once; the receipt waits for the state it produced.
+          const refused=await control.execute(cmd,{valid,dirty,wait:()=>new Promise(resolve=>setTimeout(resolve,35))});
+          if(refused)throw Error(refused);
+        }else if(isBrowser && (cmd.operation==="show"||cmd.operation==="restore"||cmd.operation==="focus")){
           if(!panel.current?.focus(cmd.viewId))throw Error("The browser tab has closed.");
           change({...current.current,panelOpen:true});expectedBrowser=cmd.viewId;latest.current.navigate("chat");
         }else if(isBrowser && cmd.operation==="close"){
@@ -90,7 +136,13 @@ export function useWorkspaceDisplay(account:string|null,page:Surface,navigate:Ro
             // The browser opens independently. Chat retains the tool outcome.
             if(cmd.viewId.startsWith("browserTask_")&&cmd.view.renderer==="text"&&cmd.view.source.id==="now")break;
             if(cmd.operation==="update"&&!values.some(v=>v.id===cmd.viewId))throw Error("The requested view is closed.");
-            openView(cmd.viewId,cmd.view);expectedView=cmd.viewId;break;
+            // A document command the server delivers twice draws it once: it is acknowledged again, never applied again.
+            if(cmd.view.renderer==="html-app"){
+              applies=true;
+              if(!applied.has(cmd.commandId)||!values.some(v=>v.id===cmd.viewId))openView(cmd.viewId,cmd.view,true,undefined,delivery);
+              expectedRevision=String(current.current.windows.find(v=>v.id===cmd.viewId)?.revision??0);
+            }else openView(cmd.viewId,cmd.view,true);
+            expectedView=cmd.viewId;break;
           case "focus":case "show":case "restore":
             if(!focus(cmd.viewId))throw Error("The requested view is closed.");
             expectedView=cmd.viewId;break;
@@ -155,7 +207,8 @@ export function useWorkspaceDisplay(account:string|null,page:Surface,navigate:Ro
             else if(expectedView){
               const el=document.querySelector<HTMLElement>('[data-result-id="'+CSS.escape(expectedView)+'"]');
               if(el?.dataset.renderStatus==="error")throw Error("The requested content could not be displayed.");
-              visible=!!el?.getClientRects().length&&el.dataset.renderStatus==="ready";
+              // A redrawn document is "ready" only once the new draw has loaded, never the one it replaced.
+              visible=!!el?.getClientRects().length&&el.dataset.renderStatus==="ready"&&(!expectedRevision||el.dataset.artifactRevision===expectedRevision);
             }else {
               const matchesPage=!expectedPage||document.querySelector(".desktop-page-content")?.getAttribute("data-destination")===expectedPage;
               const panel=document.getElementById("chat-side-panel");
@@ -187,6 +240,7 @@ export function useWorkspaceDisplay(account:string|null,page:Surface,navigate:Ro
           if(!visible)throw Error("The view did not open before the command expired.");
         }
       }catch(e){reason=e instanceof Error?e.message:"The command could not be applied.";}
+      if(applies&&!reason)applied.add(cmd.commandId);
       if(valid()){
         try{await api!.acknowledgeWorkspace(lease,cmd.commandId,!reason,reason||undefined);}catch{if(alive)setStatus("offline");}
         void publish();
@@ -195,15 +249,16 @@ export function useWorkspaceDisplay(account:string|null,page:Surface,navigate:Ro
     }
     const unsubscribe=api.onWorkspaceEvent(event=>{
       if(!alive)return;
-      if(event.type==="ready"){ready=true;setStatus("connected");void publish();return;}
-      if(event.type==="disconnected"){ready=false;setStatus("offline");return;}
+      if(event.type==="ready"){epoch++;forget();ready=true;setStatus("connected");void publish();return;}
+      if(event.type==="disconnected"){epoch++;forget();ready=false;setStatus("offline");return;}
       if(event.type==="cancel"&&event.id){aborted.add(event.id);return;}
-      if(event.type==="command"&&event.command&&event.expiresAt){const cmd=event.command,end=event.expiresAt;queue=queue.catch(()=>{}).then(()=>apply(cmd,end));}
+      if(event.type==="command"&&event.command&&event.expiresAt){const cmd=event.command,end=event.expiresAt,born=epoch,delivery=event.delivery;queue=queue.catch(()=>{}).then(()=>apply(cmd,end,born,delivery));}
       if(event.type==="now"||event.type==="board"||event.type==="job")window.dispatchEvent(new CustomEvent("jarvis-workspace-update",{detail:event.type}));
     });
     void api.connectWorkspace(lease).catch(()=>{if(alive)setStatus("offline");});
     return ()=>{alive=false;ready=false;channel.current=null;unsubscribe();void api.disconnectWorkspace(lease).catch(()=>{});};
-  },[account,change]);
+  },[account,change,control]);
+  useEffect(()=>control.subscribe(()=>{void channel.current?.publish();}),[control]);
   useEffect(()=>{
     const before=current.current;
     if(!voice||!before.windows.some(w=>!w.minimised))return;
@@ -232,6 +287,6 @@ export function useWorkspaceDisplay(account:string|null,page:Surface,navigate:Ro
       window.removeEventListener("jarvis-factory-visible",report);
     };
   },[]);
-  return {display,status,openView,focus,close,panel,showBrowser:()=>{change({...current.current,panelOpen:true});latest.current.navigate("chat");},publishPanel:()=>channel.current?.publish(),setPanel:(open:boolean)=>change({...current.current,panelOpen:open})};
+  return {control,display,status,dirty:editing,lease:()=>channel.current?.lease,shown,reportShown,openView,focus,close,panel,showBrowser:()=>{change({...current.current,panelOpen:true});latest.current.navigate("chat");},publishPanel:()=>channel.current?.publish(),setPanel:(open:boolean)=>change({...current.current,panelOpen:open})};
 }
 export type WorkspaceDisplay=ReturnType<typeof useWorkspaceDisplay>;

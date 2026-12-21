@@ -3,9 +3,12 @@ import {
   useEffect,
   useRef,
   useState,
+  useSyncExternalStore,
+  type ReactNode,
   type RefObject,
 } from "react";
-import { Camera, X, Image, File } from "@phosphor-icons/react";
+import { Camera, X, Image, File, ChatCircle } from "@phosphor-icons/react";
+import { currentFollowUp, forgetFollowUp, subscribeFollowUp } from "../home/briefing-store.mjs";
 import { ComposerBar } from "./ComposerBar";
 import { ComposerDock } from "./ComposerDock";
 import { VoiceBar } from "./VoiceBar";
@@ -14,6 +17,7 @@ import { CameraCapture } from "./CameraCapture";
 import { fileTypes, photoTypes } from "../../shared/attachments.mjs";
 import { Button, IconButton } from "../design/Buttons";
 import type { PreviewChat } from "./usePreviewChat";
+import { gateNotice, refusals } from "../../shared/voice-text-wire.mjs";
 
 // The behaviour of every composer: the draft, dictation, attachments, visual input, send, steer and stop.
 // ComposerDock draws it for Home, Chat and the open widget; ComposerBar draws the one line of the widget's mini bar.
@@ -23,22 +27,44 @@ export function ChatComposer({
   full,
   composer,
   onVoice,
+  onLive,
   onSend,
   onOpenVoice,
   bar,
+  onActivity,
+  inlineVoice,
+  voiceBand,
+  typeDuringCall,
 }: {
   chat: PreviewChat;
   reduced: boolean;
   full: boolean;
   composer: RefObject<HTMLTextAreaElement | null>;
   onVoice: () => void;
+  /** Starts the explicit Live call where Live exists (the private preview). Without it the press sends the Live start itself. */
+  onLive?: () => void;
   onSend?: () => void;
   /** Shows the voice screen of the running call. Without it the bar of a minimised call cannot open voice. */
   onOpenVoice?: () => void;
   /** The ask field of the widget's mini bar: one line, no attachments. */
   bar?: boolean;
+  /** Fires on real typing so the shared Chat field can respond gently. */
+  onActivity?: () => void;
+  /** Inline voice controls rendered inside the composer bar in Interactive mode so typing to the call stays available. */
+  inlineVoice?: ReactNode;
+  /** Interactive Voice status band at the top of the composer, so the floating field never covers it. */
+  voiceBand?: ReactNode;
+  /** The full Chat window keeps its composer during a call: Send and Enter then message the call itself, never a Chat turn. */
+  typeDuringCall?: boolean;
 }) {
-  const { state, dispatch, busy } = chat;
+  const { state, dispatch } = chat;
+  // Steer and Stop belong to a typed Chat turn. A Voice call that is speaking or thinking is not one.
+  const busy = chat.turnBusy;
+  // In a live call, Send and Enter are a message to that call: its own session, never a Chat turn, whatever the microphone does.
+  const inVoice = chat.live && state.voice;
+  const voiceHint = !inVoice ? "" : state.voiceSend === "sending" ? "Sending to Jarvis…" : state.voiceText === "connecting" ? "Voice is connecting. Typing opens when it is ready."
+    : state.voiceText === "reconnecting" ? "Voice is reconnecting. Your draft stays here." : state.voiceText === "waiting" ? refusals.waiting : state.voiceText === "briefing" ? refusals.briefing : state.micWait ? gateNotice : "";
+  const voiceBlocked = inVoice && (state.voiceText !== "ready" || state.voiceSend === "sending");
   const [more, setMore] = useState(false);
   const visual=useVisualFeed();
   const [camera,setCamera]=useState(false);
@@ -60,8 +86,18 @@ export function ChatComposer({
     el.focus({preventScroll:true});
     el.setSelectionRange(result.start,result.end);
   },[dictating,composer,chat.dictationResult]);
-  const sendLabel = busy && chat.live ? "Steer reply" : "Send message";
-  const slot = busy && !(chat.live && text.trim()) ? "stop" : text.trim() ? "send" : "voice";
+  // A running reply, this app's own or one it only follows, is never steered by Send or Enter: only the explicit action below
+  // does, for the exact reply shown here. In a Voice call Send is the call's own message and this does not apply.
+  const running = chat.live && !inVoice ? chat.runningTurn : null;
+  const steer = running && !dictating && text.trim() ? () => chat.steerReply(running.id) : null;
+  const sendLabel = inVoice ? "Send to Jarvis in Voice" : "Send message";
+  // While Ask Jarvis dictation runs, the Dock's trailing button is Send, not Voice: it finishes the dictation and sends the final text.
+  // The widget's mini bar keeps finishing only, and a turn that cannot be steered keeps its Stop.
+  const dictationSend = dictating && !bar && !(busy && !chat.live);
+  const slot = dictationSend ? "send" : busy && !(inVoice && text.trim()) ? "stop" : text.trim() ? "send" : "voice";
+  // The finished dictation sends through the one normal path below, from the latest render, and never after this composer is gone.
+  const alive = useRef(true), sendFinal = useRef<(value: string) => void>(() => {});
+  useEffect(() => { alive.current = true; return () => { alive.current = false; }; }, []);
   const focusComposer = useCallback(
     (element: HTMLTextAreaElement | null) => {
       composer.current = element;
@@ -82,19 +118,28 @@ export function ChatComposer({
     window.addEventListener("pointerdown", outside);
     return () => window.removeEventListener("pointerdown", outside);
   }, [more]);
-  const send = () => {
-    if(dictating){dispatch({type:"finish-dictation"});return;}
-    if ((busy && !chat.live) || !text.trim()) return;
+  const submit = (value: string) => {
+    if ((busy && !chat.live) || !value.trim()) return;
+    if(inVoice){dispatch({type:"send",text:value});onSend?.();return;}
     if(visual.starting)return;
     try{
       const frame=visual.sample();
       visual.setError("");
-      dispatch({type:"send",text,visual:frame});
+      dispatch({type:"send",text:value,visual:frame});
     }catch(error){
       visual.setError(error instanceof Error?error.message:"Preview unavailable.");
       return;
     }
     onSend?.();
+  };
+  sendFinal.current = value => { if (alive.current) submit(value); };
+  const send = () => {
+    if(dictating){
+      if(dictationSend)dispatch({type:"finish-dictation",submit:(value:string)=>sendFinal.current(value)});
+      else dispatch({type:"finish-dictation"});
+      return;
+    }
+    submit(text);
   };
   const menuItems=[{ label: "Photos", Icon: Image },{ label: "Camera", Icon: Camera },{ label: "Files", Icon: File },...visual.actions];
   function choose(label:string){
@@ -108,12 +153,19 @@ export function ChatComposer({
     original:state.draft,start:composer.current.selectionStart,end:composer.current.selectionEnd
   }:undefined });
   const picked=<input hidden ref={picker} type="file" multiple onChange={event=>{chat.attachments.add(Array.from(event.currentTarget.files??[]));event.currentTarget.value="";}}/>;
+  // The Home message a follow-up is about. It is shown so the owner sees it, and nothing is sent with it until they send.
+  const followUp=useSyncExternalStore(subscribeFollowUp,currentFollowUp);
   const notices=<>
+      {followUp&&<div className="composer-files" aria-label="Home message for this follow-up"><span><ChatCircle size={14}/>{followUp.headline}<IconButton label="Remove the Home message" onClick={()=>forgetFollowUp()}><X size={12}/></IconButton></span></div>}
       {!!chat.attachments.items.length&&<div className="composer-files" aria-label="Files to send">{chat.attachments.items.map(item=><span key={item.key}><File size={14}/>{item.file.name}<IconButton disabled={chat.attachments.uploading} label={"Remove "+item.file.name} onClick={()=>chat.attachments.clear([item.key])}><X size={12}/></IconButton></span>)}</div>}
       {chat.attachments.error&&<p role="alert">{chat.attachments.error}</p>}
       {chat.attachments.uploading&&<span role="status" className="jv-wait">Attaching files…</span>}
+      {voiceHint&&<span role="status" className="jv-wait">{voiceHint}</span>}
       {chat.conflict && <div role="alert">Your draft changed on another device. <Button type="button" onClick={()=>chat.chooseDraft(false)}>Use other draft</Button><Button type="button" onClick={()=>chat.chooseDraft(true)}>Keep mine</Button><details><summary>Compare</summary><p>{chat.conflict.text}</p></details></div>}
-      {chat.error && <div className="composer-sync" role="status"><span>{chat.error}</span>
+      {steer && <div className="composer-sync" role="status"><span>Jarvis is still answering. Enter and Send do not change that reply.</span>
+        <Button type="button" variant="quiet" onClick={steer}>Steer this reply</Button>
+      </div>}
+      {chat.error && <div className="composer-sync" role={state.voice?"alert":"status"}><span>{chat.error}</span>
         {chat.retrySync&&<Button type="button" variant="quiet" onClick={chat.retrySync}>Reconnect</Button>}
       </div>}
   </>;
@@ -125,13 +177,15 @@ export function ChatComposer({
     ended.current=false;
     composer.current?.focus({preventScroll:true});
   },[state.voice,composer]);
-  if(state.voice)return <VoiceBar chat={chat} compact={bar} onOpen={onOpenVoice} onEnd={()=>{ended.current=true;dispatch({type:"voice",active:false});}}/>;
+  if(state.voice&&!inlineVoice&&!typeDuringCall)return <VoiceBar chat={chat} compact={bar} onOpen={onOpenVoice} onEnd={()=>{ended.current=true;dispatch({type:"voice",active:false});}}/>;
   if(camera)return <CameraCapture onClose={()=>setCamera(false)} onPhoto={file=>chat.attachments.add([file])}/>;
   if(bar)return <ComposerBar bind={element=>{composer.current=element;}} text={text} busy={busy} live={chat.live} dictating={dictating} slot={slot} sendLabel={sendLabel}
-    send={send} stop={()=>dispatch({type:"stop"})} voice={onVoice} toggleDictation={toggleDictation} cancelDictation={()=>dispatch({type:"cancel-capture"})}
+    send={send} steer={steer ?? undefined} stop={()=>dispatch({type:"stop"})} voice={onVoice} toggleDictation={toggleDictation} cancelDictation={()=>dispatch({type:"cancel-capture"})}
     draft={value=>dispatch({type:"draft",text:value})} problem={chat.error||chat.attachments.error||""}/>;
-  return <ComposerDock id={full?"home-message":"widget-message"} field={composer} bind={focusComposer} text={text} busy={busy} live={chat.live} dictating={dictating} slot={slot} sendLabel={sendLabel}
+  return <ComposerDock id={full?"home-message":"widget-message"} field={composer} bind={focusComposer} text={text} busy={busy} live={chat.live} dictating={dictating} dictationSend={dictationSend} slot={slot} sendLabel={sendLabel}
     more={more} setMore={setMore} plus={plus} menu={menu} menuItems={menuItems} choose={choose} menuDisabled={chat.attachments.items.length>=5||chat.attachments.uploading}
     send={send} stop={()=>dispatch({type:"stop"})} voice={onVoice} toggleDictation={toggleDictation} cancelDictation={()=>dispatch({type:"cancel-capture"})}
-    draft={value=>dispatch({type:"draft",text:value})} paste={files=>chat.attachments.add(files)} reduced={reduced}>{visual.controls}{picked}{notices}</ComposerDock>;
+    liveStart={chat.liveEntry?(onLive??(()=>dispatch({type:"live",active:true}))):undefined}
+    draft={value=>{onActivity?.();dispatch({type:"draft",text:value});}} paste={files=>chat.attachments.add(files)} reduced={reduced}
+    inlineVoice={inlineVoice} voiceActive={state.voice} voiceBand={voiceBand} sendBlocked={voiceBlocked?(voiceHint||"Jarvis is confirming your last message."):undefined} placeholder={inlineVoice||state.voice?"Message Jarvis in Voice":undefined}>{visual.controls}{picked}{notices}</ComposerDock>;
 }

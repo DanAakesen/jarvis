@@ -5,6 +5,8 @@ import { CaretLeft, CaretRight } from "@phosphor-icons/react";
 import { Failed, Fresh } from "../design/Widget";
 import { Loading, refreshDim, refreshLine, type LoadShape } from "../design/Loading";
 import { addDays, daysBetween, weekStart } from "../home/home-data.mjs";
+import { monthName } from "../chat/health-data";
+import { windowBounds } from "./guided-health.mjs";
 import { sessionsOf, withoutOutliers } from "./health-math.mjs";
 import { standingWord, type Tone } from "../design/standing.mjs";
 import { useHealth, useMetric, useRows, useTrainingTargets, useWorkoutLog, valuesOf, yearOf, type Read } from "./health-read";
@@ -66,21 +68,24 @@ export const average = (values: (number | null)[]) => { const list = known(value
 export function useWindow() {
   const { today, span } = useHealth();
   return useMemo(() => {
-    const year = yearOf(today), days = year.slice(-span), first = year.length - days.length;
-    const groups: number[][] = [];
-    if (span < 365) days.forEach((_, i) => groups.push([first + i]));
-    else year.forEach((day, i) => { if (!i || weekStart(day) === day) groups.push([]); groups.at(-1)!.push(i); });
+    const bounds = windowBounds(today, span), { year, days, first, last, end, from, to, bounded, month } = bounds;
     const weekly = span === 365;
+    const groups: number[][] = [];
+    if (!weekly) days.forEach((_, i) => groups.push([first + i]));
+    else year.forEach((day, i) => { if (!i || weekStart(day) === day) groups.push([]); groups.at(-1)!.push(i); });
+    const text = weekly ? "year" : month ? monthName(month) : span + " days";
     return {
-      year, days, first, weekly, per: weekly ? "week" : "day",
+      year, days, first, last, end, from, to, bounded, weekly, per: weekly ? "week" : "day",
       labels: groups.map(group => (weekly ? "Week of " : "") + dayText(year[group[0]], !weekly)), axis: groups.map(group => dayText(year[group[0]])),
       /** One figure per column from a year of daily values: the day's value, or the mean of the week's known days. */
       fold: (values: (number | null)[]) => groups.map(group => average(group.map(i => values[i]))),
       /** The period's part of a year of daily values. */
-      cut: <T,>(values: T[]) => values.slice(first),
+      cut: <T,>(values: T[]) => first < 0 ? [] : values.slice(first, end),
       /** The same number of days just before the period, for a comparison; null when the year that is loaded does not reach that far back. */
-      before: (values: (number | null)[]) => !weekly && first >= days.length ? { name: "The " + span + " days before", values: values.slice(first - days.length, first) } : null,
-      text: span === 365 ? "year" : span + " days",
+      before: (values: (number | null)[]) => !weekly && first >= days.length && days.length > 0 ? { name: "The " + days.length + " days before", values: values.slice(first - days.length, first) } : null,
+      text,
+      inPeriod: bounded ? "in " + text : "in the last " + text,
+      heading: bounded ? text : "last " + text,
     };
   }, [today, span]);
 }
@@ -90,7 +95,7 @@ let muscle = "", muscleFresh = false;
 const muscleWatchers = new Set<() => void>();
 export function useMusclePick() {
   const value = useSyncExternalStore(change => { muscleWatchers.add(change); return () => { muscleWatchers.delete(change); }; }, () => muscle);
-  return [value, (next: string) => { muscle = next; muscleFresh = !!next; muscleWatchers.forEach(change => change()); }] as const;
+  return [value, (next: string, scroll = true) => { muscle = next; muscleFresh = scroll && !!next; muscleWatchers.forEach(change => change()); }] as const;
 }
 /** True once after a group was tapped, so the log comes into view for that tap and not on every visit. */
 export const takeMusclePick = () => { const fresh = muscleFresh; muscleFresh = false; return fresh; };
@@ -98,10 +103,11 @@ export const takeMusclePick = () => { const fresh = muscleFresh; muscleFresh = f
 /** Synced workouts and logged sessions as one list, with the weekly targets. */
 export function useTraining() {
   const workouts = useRows("daily.health.workouts"), log = useWorkoutLog(), targets = useTrainingTargets();
-  const sessions = useMemo(() => workouts.data && log.data ? sessionsOf(workouts.data.items, log.data.items) : [], [workouts.data, log.data]);
+  const activities = useMemo(() => workouts.data && log.data ? sessionsOf(workouts.data.items, log.data.items, true) : [], [workouts.data, log.data]);
+  const sessions = useMemo(() => activities.filter(s => s.kind !== "other"), [activities]);
   // The highest heart rate any synced workout reached in the year stands in for the maximum heart rate; the app stores none.
-  const peak = useMemo(() => Math.max(0, ...sessions.map(s => s.max ?? 0)), [sessions]);
-  return { workouts, log, targets, sessions, peak, gymTarget: targets.data?.targets.gymSessionsPerWeek ?? null, runTarget: targets.data?.targets.runSessionsPerWeek ?? null, reads: [workouts, log, targets] };
+  const peak = useMemo(() => Math.max(0, ...activities.map(s => s.max ?? 0)), [activities]);
+  return { workouts, log, targets, sessions, activities, peak, gymTarget: targets.data?.targets.gymSessionsPerWeek ?? null, runTarget: targets.data?.targets.runSessionsPerWeek ?? null, reads: [workouts, log, targets] };
 }
 export type Session = ReturnType<typeof useTraining>["sessions"][number];
 

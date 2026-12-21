@@ -1,4 +1,4 @@
-import { inspectOrFollow } from "./panel-reading.mjs";
+import { inspectOrFollow, readStoppedPassage, stopReadingScript, verifyStoppedPassage } from "./panel-reading.mjs";
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { readdir, rm } from "node:fs/promises";
@@ -38,7 +38,8 @@ export function browserProfile(root, key) {
 const helperErrors={url:"Enter an HTTP or HTTPS address.",load:"The browser could not load this address.",full:"Close a browser tab to open another."};
 const plain=error=>Error(helperErrors[error?.code]??error?.message??"The browser could not do that.");
 
-export function registerPanelBrowser({window,owns,allowed,ipcMain,userData,profile=()=>null,scale=()=>1,startHost=startBrowserHost,gate=restartGate()}) {
+/** `onShareChange` hears that a tab's share began or ended, so a live Voice call can update what its server holds. */
+export function registerPanelBrowser({window,owns,allowed,ipcMain,userData,profile=()=>null,scale=()=>1,startHost=startBrowserHost,gate=restartGate(),onShareChange=()=>{}}) {
   const tabs=new Map();
   const awaitingView=new Map();
   const root=join(userData,"browser");
@@ -88,7 +89,7 @@ export function registerPanelBrowser({window,owns,allowed,ipcMain,userData,profi
     return previous?previous.stop():Promise.resolve();
   }
   function add(id,h,start){
-    const tab={id,host:h,attached:false,focused:false,bounds:null,error:"",grant:null,url:"",title:"",back:false,forward:false,loading:false};
+    const tab={id,host:h,attached:false,focused:false,bounds:null,error:"",grant:null,url:"",title:"",back:false,forward:false,loading:false,readable:false};
     tabs.set(id,tab);
     tab.ready=h.ready.then(start).catch(error=>{
       if(tabs.get(id)===tab){close(id);send({id,error:plain(error).message});}
@@ -108,7 +109,18 @@ export function registerPanelBrowser({window,owns,allowed,ipcMain,userData,profi
     try{return await tab.host.request(name,{...fields,tab:tab.id},timeout);}catch(error){throw plain(error);}
   }
   const publish=(id,tab)=>send({id,shared:!!tab.grant,url:tab.url,title:tab.title,back:tab.back,forward:tab.forward,loading:tab.loading,error:tab.error});
+  // A page animation runs in the isolated WebView world after its start receipt.
+  // Keep the originating signal alive and cancel it even without another model turn.
+  function stopMotion(tab,notify=true){
+    if(!tab.motion)return;
+    const {signal,cancel,onEnded}=tab.motion;
+    tab.motion=null;
+    signal.removeEventListener("abort",cancel);
+    onEnded?.();
+    if(notify&&tab.host.alive)void op(tab,"evaluate",{script:stopReadingScript}).catch(()=>{});
+  }
   function hide(tab){
+    stopMotion(tab);
     if(!tab.attached)return;
     tab.attached=false;
     void op(tab,"hide").catch(()=>{});
@@ -117,10 +129,11 @@ export function registerPanelBrowser({window,owns,allowed,ipcMain,userData,profi
   }
   function close(id){
     const tab=tabs.get(id);if(!tab)return;
+    stopMotion(tab);
     awaitingView.get(id)?.(false);
     tab.shareLife?.abort();
-    if(tab.grant)send({id,shared:false});
     tabs.delete(id);
+    if(tab.grant){send({id,shared:false});onShareChange();}
     if(tab.host.alive)void tab.ready.then(()=>tab.host.request("close",{tab:id})).catch(()=>{});
     if(tab.focused)focusApp();
     // An idle helper holds a WebView2 browser process; it starts again with the next tab.
@@ -145,11 +158,15 @@ export function registerPanelBrowser({window,owns,allowed,ipcMain,userData,profi
       const png=event.png;
       if(typeof png==="string"&&png.length<=21848&&(!png||/^iVBORw0KGgo[a-zA-Z0-9+/]*={0,2}$/.test(png)))send({id,favicon:png});
     }else if(event.type==="state"){
+      if(event.url!==tab.url){
+        stopMotion(tab);
+        tab.lastSharedRead=tab.readingStart=undefined;
+      }
       tab.url=typeof event.url==="string"?event.url.slice(0,8192):"";
       tab.title=typeof event.title==="string"?event.title.slice(0,1000):"";
-      tab.back=event.back===true;tab.forward=event.forward===true;tab.loading=event.loading===true;
+      tab.back=event.back===true;tab.forward=event.forward===true;tab.loading=event.loading===true;tab.readable=event.readable===true;
       publish(id,tab);
-    }else if(event.type==="failed"){tab.error="This page could not be loaded.";publish(id,tab);}
+    }else if(event.type==="failed"){tab.readable=false;tab.error="This page could not be loaded.";publish(id,tab);}
     else if(event.type==="focus"){tab.focused=event.focused===true;if(tab.focused&&tab.attached)send({id,focused:true});}
     else if(event.type==="focus-out")focusApp();
     else if(event.type==="closing"){close(id);send({id,closed:true});}
@@ -176,17 +193,33 @@ export function registerPanelBrowser({window,owns,allowed,ipcMain,userData,profi
   const lanes=tabLanes();
   const ended=signal=>new Promise((_,reject)=>signal.addEventListener("abort",()=>reject(Error("The browser operation expired.")),{once:true}));
   /** One command from the server. The commands of a tab run one at a time, in the order they came. */
-  async function runDecision(command, signal) {
+  async function runDecision(command, signal, onEnded, onStopped) {
     const {tabId:id} = command;
     if (!tabPattern.test(id) || Date.now() >= command.expiresAt || signal.aborted) throw Error("The browser operation expired.");
     // Refused at once, before anything is started: there is no pane in the widget, and no room past the tab limit.
-    if(command.kind==="open"&&command.create){
+    if(command.kind==="open"){
       if(!allowed())throw Error("Open the full Jarvis window to browse.");
-      if(tabs.size>=16&&!tabs.has(id))throw Error("Close a browser tab to open another.");
+      if(command.create&&tabs.size>=16&&!tabs.has(id))throw Error("Close a browser tab to open another.");
     }
+    const scroll=command.kind==="act"&&command.input?.action==="scroll";
+    const tabAtRequest=tabs.get(id);
+    if(scroll&&command.input.mode==="stop"){
+      // Stop must not wait behind an inspection or start a previously queued animation.
+      if(!command.grant||tabAtRequest?.grant!==command.grant)throw Error("Sharing ended for this tab.");
+      if(command.input.tabId!==id||!/^[a-f0-9-]{36}$/i.test(command.input.snapshotId)||
+         command.input.direction!==undefined||command.input.elementIndex!==undefined)throw Error("Invalid page action.");
+      // The page consumes its snapshot on act. Retain the last shared read and
+      // the reading session's start reference so stop never needs another read.
+      if(command.input.snapshotId!==tabAtRequest.lastSharedRead&&command.input.snapshotId!==tabAtRequest.readingStart)
+        throw Error("The page changed.");
+      tabAtRequest.stopEpoch=(tabAtRequest.stopEpoch??0)+1;
+      return decide(command,signal,signal,undefined,onStopped);
+    }
+    const epoch=tabAtRequest?.stopEpoch;
     return lanes(id,command.kind==="open",signal,async replaced=>{
+      if(scroll&&command.input.mode==="continuous"&&epoch!==tabAtRequest?.stopEpoch)throw Error("The browser operation expired.");
       // Send only a status for this pane. Never echo the instruction, input, or page data to the UI.
-      const result=decide(command,signal,replaced);
+      const result=decide(command,signal,replaced,onEnded);
       const tab=tabs.get(id);
       if(!tab||command.grant&&command.grant!==tab.grant)return result;
       const token=Symbol();
@@ -198,7 +231,28 @@ export function registerPanelBrowser({window,owns,allowed,ipcMain,userData,profi
       }
     });
   }
-  async function decide(command, signal, replaced) {
+  /** Waits until the renderer has placed the tab in the pane. With a token, only bounds the renderer sent for that
+   *  reveal count, so a placement from before it (a pane that was already closing) cannot stand in for it. */
+  function awaitView(id,signal,expiresAt,token,announce){
+    let finish=()=>{};
+    const shown=new Promise(resolve=>{
+      finish=(value,seen)=>{
+        if(value&&token&&seen!==token)return;
+        if(awaitingView.get(id)!==finish)return;
+        awaitingView.delete(id);
+        clearTimeout(timer);
+        signal.removeEventListener("abort",cancel);
+        resolve(value);
+      };
+      const cancel=()=>finish(false);
+      const timer=setTimeout(cancel,Math.min(8000,Math.max(0,expiresAt-Date.now())));
+      awaitingView.set(id,finish);
+      signal.addEventListener("abort",cancel,{once:true});
+      if(signal.aborted)cancel();else announce();
+    });
+    return {shown,cancel:()=>finish(false)};
+  }
+  async function decide(command, signal, replaced, onEnded, onStopped) {
     const {tabId:id} = command;
     if (Date.now() >= command.expiresAt) throw Error("The browser operation expired.");
     let tab=tabs.get(id);
@@ -207,44 +261,129 @@ export function registerPanelBrowser({window,owns,allowed,ipcMain,userData,profi
     if(command.kind==="open") {
       const url=externalWebUrl(command.url);
       if(!url)throw Error("Invalid browser address.");
+      if(tab&&!command.create)stopMotion(tab);
       if(command.create) {
         if(tab)throw Error("Tab already exists.");
         tab=create(id);
-        const shown=await new Promise(resolve=>{
-          const finish=value=>{
-            if(!awaitingView.delete(id))return;
-            clearTimeout(timer);
-            signal.removeEventListener("abort",cancel);
-            resolve(value);
-          };
-          const cancel=()=>finish(false);
-          const timer=setTimeout(cancel,Math.min(8000,Math.max(0,command.expiresAt-Date.now())));
-          awaitingView.set(id,finish);
-          signal.addEventListener("abort",cancel,{once:true});
-          send({id,openUrl:url});
-        });
+        const shown=await awaitView(id,signal,command.expiresAt,null,()=>send({id,openUrl:url})).shown;
         if(!shown){close(id);send({id,closed:true});throw Error("The browser pane did not open.");}
+        return navigateShown(id,tab,url,command,signal,replaced,null);
       }
-      if(!tab || tabs.get(id)!==tab || !allowed() || signal.aborted || Date.now()>=command.expiresAt)throw Error("The originating tab is unavailable.");
-      // An earlier page that failed to load must not keep the pane on its error.
-      if(tab.error){tab.error="";publish(id,tab);}
-      const loaded=op(tab,"navigate",{url,wait:true},30000);
-      loaded.catch(()=>{});
-      // The wait ends with the command (expired, cancelled, sharing ended) or when a newer open takes the tab; the page itself may still finish loading.
-      await Promise.race([loaded,ended(signal),new Promise((_,reject)=>replaced.addEventListener("abort",()=>reject(Error("A newer address replaced this one.")),{once:true}))]);
-      signal.throwIfAborted();
-      return {tabId:id};
+      // An existing tab, also a blank or hidden one, is brought into view first: the pane opens on it from any page,
+      // in place of a result, and the address bar drops a draft or an old error. The tab, its history and its share stay.
+      if(!tab)throw Error("The originating tab is unavailable.");
+      const token=randomUUID(),view=awaitView(id,AbortSignal.any([signal,replaced]),command.expiresAt,token,()=>send({id,reveal:token,revealUrl:url}));
+      try{
+        // A tab already in view is navigated at once; it still has to be in view, or come back into view, before success.
+        if(!tab.attached&&!await view.shown)throw Error(tabs.get(id)===tab?"The browser pane did not open.":"The originating tab is unavailable.");
+        view.cancel();
+        return await navigateShown(id,tab,url,command,signal,replaced,token);
+      }catch(error){
+        // Nothing is closed. The pane shows the tab as it really is again, unless a newer address now owns it.
+        if(tabs.get(id)===tab&&!replaced.aborted)publish(id,tab);
+        throw replaced.aborted?Error("A newer address replaced this one."):error;
+      }finally{view.cancel();}
     }
     if(!tab || !allowed())throw Error("The originating tab is unavailable.");
-    // A page still loading (the owner typed an address, a link was followed) is read when it has arrived, within the time the command has.
-    while(tab.loading&&tabs.get(id)===tab&&!signal.aborted&&Date.now()<command.expiresAt-1500)await new Promise(resolve=>setTimeout(resolve,100));
+    return readOrAct(id,tab,command,signal,onEnded,onStopped);
+  }
+  /** Navigates a tab that is in the pane, once, and succeeds only when the page loaded in that same tab and the tab is
+   *  still in the pane then. `token` is the reveal's, or null for a tab this command created. */
+  async function navigateShown(id,tab,url,command,signal,replaced,token){
+    const live=()=>tabs.get(id)===tab && allowed() && !signal.aborted && !replaced.aborted && Date.now()<command.expiresAt;
+    if(!live() || !tab.attached)throw Error("The originating tab is unavailable.");
+    // An earlier page that failed to load must not keep the pane on its error.
+    tab.error="";
+    const loaded=op(tab,"navigate",{url,wait:true},30000);
+    loaded.catch(()=>{});
+    // The wait ends with the command (expired, cancelled, sharing ended) or when a newer open takes the tab; the page itself may still finish loading.
+    await Promise.race([loaded,ended(signal),new Promise((_,reject)=>replaced.addEventListener("abort",()=>reject(Error("A newer address replaced this one.")),{once:true}))]);
+    signal.throwIfAborted();
+    if(tabs.get(id)!==tab)throw Error("The originating tab is unavailable.");
+    // An earlier placement is not enough: the owner may have left the pane while the page loaded. A pane that is only
+    // placing the tab again (its address changed) gets a moment, within the command's time.
+    if(!tab.attached&&!await awaitView(id,AbortSignal.any([signal,replaced]),Math.min(command.expiresAt,Date.now()+1000),token,()=>{}).shown){
+      signal.throwIfAborted();
+      throw Error(tabs.get(id)===tab?"The browser pane did not open.":"The originating tab is unavailable.");
+    }
+    signal.throwIfAborted();
+    if(!live() || !tab.attached)throw Error("The originating tab is unavailable.");
+    return {tabId:id};
+  }
+  async function readOrAct(id,tab,command,signal,onEnded,onStopped){
+    const sameAddress=(a,b)=>{try{return new URL(a).href===new URL(b).href;}catch{return false;}};
+    const scroll=command.kind==="act"&&command.input?.action==="scroll";
+    const continuous=scroll&&command.input.mode==="continuous", stopping=scroll&&command.input.mode==="stop";
+    const epoch=tab.stopEpoch;
+    if(continuous&&(!command.grant||!tab.attached))throw Error("Sharing ended for this tab.");
+    if(command.kind==="act"&&!(scroll&&command.input.mode==="stop"))stopMotion(tab);
+    // A page still loading subresources is read once its main document is ready, within the time the command has.
+    while(!stopping&&tab.loading&&!tab.readable&&tabs.get(id)===tab&&!signal.aborted&&Date.now()<command.expiresAt-1500)await new Promise(resolve=>setTimeout(resolve,100));
     const page={url:()=>tabs.get(id)===tab?tab.url:"",closed:()=>tabs.get(id)!==tab,
       evaluate:script=>op(tab,"evaluate",{script},10000),load:url=>op(tab,"navigate",{url,wait:true},30000),
       input:events=>op(tab,"input",{events},10000)};
-    const result=await inspectOrFollow(id,page,command,signal);
     signal.throwIfAborted();
-    if(tabs.get(id)!==tab||!allowed())throw Error("The originating tab is unavailable.");
-    return result;
+    if(continuous&&(!tab.attached||epoch!==tab.stopEpoch))throw Error("The originating tab is unavailable.");
+    const previous=tab.motion;
+    if(scroll&&command.input.mode!=="stop"){
+      const cancel=()=>stopMotion(tab);
+      tab.motion={signal,cancel,id:command.id};
+      signal.addEventListener("abort",cancel,{once:true});
+    }
+    let keep=false,stopped;
+    try{
+      const result=await inspectOrFollow(id,page,command,signal,stopping?found=>{stopped=found;}:undefined);
+      signal.throwIfAborted();
+      if(command.kind==="inspect"&&command.grant&&command.grant===tab.grant){
+        tab.lastSharedRead=result.snapshotId;
+      }
+      // The place of this stop is only reported while the tab, the share and its address are still the ones it was read in.
+      const place=stopped&&tabs.get(id)===tab&&tab.grant===command.grant&&allowed()&&sameAddress(stopped.url,tab.url)?stopped:undefined;
+      if(stopping&&previous===tab.motion)stopMotion(tab,false);
+      if(place&&typeof onStopped==="function")onStopped({tabId:id,motionId:previous?.id,stopId:command.id,grant:command.grant,...place});
+      if(tabs.get(id)!==tab||!allowed()||continuous&&(!tab.motion||epoch!==tab.stopEpoch))throw Error("The originating tab is unavailable.");
+      keep=continuous;
+      if(continuous){
+        tab.readingStart=command.input.snapshotId;
+        // One awaited promise in the existing isolated world. A stop before
+        // attachment has already removed the session. Never poll page state.
+        const motion=tab.motion;
+        motion.onEnded=onEnded;
+        const script="(()=>{const s=globalThis.jarvisReadingScroll;return s?.snapshotId==="+JSON.stringify(tab.readingStart)+"?s.ended:true;})()";
+        void op(tab,"evaluate",{script},24*60*60*1000).then(()=>{
+          if(tab.motion===motion)stopMotion(tab,false);
+        },()=>{
+          if(tab.motion===motion)stopMotion(tab);
+        });
+      }
+      return result;
+    }finally{
+      if(tab.motion?.signal===signal&&!keep)stopMotion(tab,continuous);
+    }
+  }
+  /** Whether the passage a stop recorded is still there, for the one tab it was recorded on: "current", "changed",
+   *  "no-passage" or "unavailable" (see `verifyStoppedPassage`). A hidden, closed or unshared tab is unavailable. */
+  async function verifyPassage(id,record){
+    const tab=typeof id==="string"?tabs.get(id):undefined;
+    if(!tab||!allowed()||!tab.grant||!tab.attached||record?.tabId!==id)return "unavailable";
+    const grant=tab.grant;
+    const page={url:()=>tabs.get(id)===tab?tab.url:"",closed:()=>tabs.get(id)!==tab||tab.grant!==grant,
+      evaluate:script=>op(tab,"evaluate",{script},10000)};
+    return verifyStoppedPassage(page,record);
+  }
+  /** The text of the passage a stop recorded, only while everything it was recorded under still stands: this tab, shown
+   *  in the pane, under the very share grant the stop was made with (a new grant, even for the same tab, is another
+   *  share), at the same address and load of the page, with the same anchor and text digest. All of it is checked again
+   *  after the page answered, and the text returned is the one the answer carried. Anything else is `undefined`, with no
+   *  reason: what failed is not told, and neither text nor address is kept or logged here. */
+  async function resolvePassage(id,record){
+    const tab=typeof id==="string"?tabs.get(id):undefined;
+    const standing=()=>tabs.get(id)===tab&&allowed()&&tab.attached&&!!tab.grant&&tab.grant===record.grant&&!tab.shareLife?.signal.aborted;
+    if(!tab||record?.tabId!==id||typeof record.grant!=="string"||!record.passage||!standing())return undefined;
+    const page={url:()=>tabs.get(id)===tab?tab.url:"",closed:()=>!standing(),
+      evaluate:script=>op(tab,"evaluate",{script},10000)};
+    const read=await readStoppedPassage(page,record);
+    return read.state==="current"&&standing()?read.text:undefined;
   }
   ipcMain.handle("panel:browser",async(event,id,action,value)=>{
     if(!owns(event)||typeof id!=="string"||!tabPattern.test(id))throw Error("Invalid browser tab.");
@@ -254,25 +393,29 @@ export function registerPanelBrowser({window,owns,allowed,ipcMain,userData,profi
     if(!allowed()&&!(action==="share"&&value===false))throw Error("Open desktop Chat to browse.");
     if(action==="share"){
       if(!tab || value&&!tab.attached || typeof value!=="boolean")throw Error("Open this tab to share it.");
+      stopMotion(tab);
       tab.shareLife?.abort();
+      tab.lastSharedRead=tab.readingStart=undefined;
       tab.shareLife=value?new AbortController():null;
       tab.grant=value ? randomUUID() : null;
-      send({id,shared:!!tab.grant});return;
+      send({id,shared:!!tab.grant});onShareChange();return;
     }
     if(action==="register"){if(!tab)create(id);return;}
     if(action==="navigate"){
       const url=externalWebUrl(value);if(!url)throw Error("Enter an HTTP or HTTPS address.");
       tab??=create(id);tab.error="";
+      stopMotion(tab);
       await op(tab,"navigate",{url});
       return;
     }
     if(!tab)return;
+    if(["back","forward","reload"].includes(action))stopMotion(tab);
     if(action==="bounds"){
       const bounds=fitPanelBounds(value,window.getContentSize(),window.webContents.getZoomFactor());
       if(!bounds){hide(tab);return;}
       tab.bounds=bounds;tab.attached=true;
       await place(tab);
-      awaitingView.get(id)?.(true);
+      awaitingView.get(id)?.(true,typeof value?.reveal==="string"?value.reveal:undefined);
     }else if(action==="back"&&tab.back)await op(tab,"back");
     else if(action==="forward"&&tab.forward)await op(tab,"forward");
     else if(action==="reload"){tab.error="";await op(tab,"reload");}
@@ -286,11 +429,21 @@ export function registerPanelBrowser({window,owns,allowed,ipcMain,userData,profi
     const title=tab.title.replace(/[\x00-\x1f\x7f-\x9f]/g," ").trim().slice(0,200)||new URL(url).hostname;
     return {screenDescription:"The owner shared the Jarvis panel tab on "+new URL(url).hostname+".",sharedWindowTitle:title,windowsTab:{id,grant:tab.grant}};
   }
+  /** Ends one grant at once: what still runs under it stops, and a command that names it is refused. The tab stays
+   *  shared, under a new grant, because Dan did not stop sharing it; only the holder of the old grant (a Voice call
+   *  that moved to another tab or ended) loses it. */
+  function revokeShare(id,grant){
+    const tab=tabs.get(id);
+    if(!tab?.grant||tab.grant!==grant)return;
+    tab.shareLife.abort();
+    tab.lastSharedRead=tab.readingStart=undefined;
+    tab.shareLife=new AbortController();tab.grant=randomUUID();
+  }
   /** Ends the helper when the app quits; a throwaway profile is deleted. */
   function shutdown(){
     clearTimeout(idle);
     const previous=current;
     void stopHost().then(()=>previous&&!previous.remember?rm(previous.dir,{recursive:true,force:true,maxRetries:5,retryDelay:200}):undefined).catch(()=>{});
   }
-  return {reset,runDecision,sharedContext,shutdown,relayout,hideAll:()=>{for(const tab of tabs.values())hide(tab);}};
+  return {reset,runDecision,verifyPassage,resolvePassage,sharedContext,revokeShare,shutdown,relayout,hideAll:()=>{for(const tab of tabs.values())hide(tab);}};
 }

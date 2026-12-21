@@ -1,0 +1,234 @@
+// Runs the Windows Live WebRTC prototype against the real backend broker `src/voice/live-webrtc.ts` at a pinned revision, offline and hidden.
+//   node scripts/check-live-webrtc.mjs [<backend revision>]   (default: JARVIS_LIVE_REV or the revision below)
+// It exports that revision of the backend with `git archive` into a throwaway folder, links the dependencies already installed in the main
+// checkout, first runs the revision's own live-webrtc.test.ts unmodified (the broker is intact), then adds scripts/live-webrtc/live-webrtc-windows.fixture.ts
+// as a test and runs it with the backend's own Vitest (which only lets a test reach loopback). The fixture starts scripts/live-webrtc/peer-host.cjs,
+// a hidden, offscreen, muted Electron window whose page holds real Chromium RTCPeerConnections with synthetic audio and video.
+// REAL: the broker (unmodified, through its injected ports), the Chromium peers, their SDP, transceivers, replaceTrack and close, and every counter,
+// timing and level measured in the page. SIMULATED: the transport between the peers (an in-page pipe, no ICE, no UDP, no network), Foundry and its
+// sideband, the provider's speech, the broker's clock and the tools. No camera, microphone, screen, recording, audible output, credential or outside
+// host is used, nothing is saved, installed, pushed or sent, and the folder is removed afterwards. It is not part of any build or of CI.
+//
+//   node scripts/check-live-webrtc.mjs --typed [<backend revision>]   (default revision 595ec3317)
+// The typed-text check. It also copies this checkout's real Windows voice transport (electron/voice-transport.mjs, shared/voice-text-wire.mjs) and
+// scripts/live-webrtc/live-typed-path.mjs into the folder, runs the revision's own live-webrtc.test.ts unmodified, then scripts/live-webrtc/live-typed-windows.fixture.ts,
+// which replays the revision's live-handshake.fixture.json through the real Windows client and types a correction over the real transport.
+// REAL: everything above, the Windows voice transport and its wire module, and a loopback WebSocket from the transport to the relay. SIMULATED: the relay and
+// host binding that sit behind that socket (the app has no such host yet), the provider, Foundry, History and the follow-up reply.
+//
+//   node scripts/check-live-webrtc.mjs --handoff [<backend revision>] [--contracts <revision>]   (default backend fc93067a5, contracts 54b3cfb70)
+// The typed-handoff check (v2): "speak, type once, carry on aloud in one Live call". 0a535c8b0 REMOVES the context-only append: a Send is one saved message, one existing
+// Jarvis turn on the broker's ask lane, one stored text answer and at most one `session.commentary.append` of that answer; speech stays unknown. fc93067a5 (the default)
+// adds the handshake on top of it, unchanged for typed: `ready` carries jarvisSessionId, grantId and epoch on connect and on every resume, so a hangup or a stop is addressable
+// from `ready` alone; a close the broker could not confirm is reported as an orphan; and the pinned live-handshake.fixture.json (SHA-256 verified here) is the shared entry the clients replay.
+// It runs, unmodified, the revision's live-webrtc.test.ts, live-handshake.test.ts, live-typed-input.test.ts and live-typed-outbound.test.ts (the broker and the host module are intact),
+// then the --typed suite above (live-typed-windows.fixture.ts, which at fc93067a5 replays the 25-step live-handshake.fixture.json: immediate hangup, stale epoch, wrong grant and
+// retained work), then scripts/live-webrtc/live-handoff-windows.fixture.ts. That file replays the revision's
+// live-typed-handoff.fixture.json (v2) through the real Windows voice transport, with the revision's own live-typed-input.ts as the host module behind a loopback
+// WebSocket, and drives the real broker in one continuity test. The typed schemas come from `--contracts` (54b3cfb70 knows microphoneSuspended; 0a535c8b0's and fc93067a5's own
+// contracts do not): that revision's packages/contracts replaces the backend revision's in the export. Without an explicit backend revision it is the pair above.
+// REAL: the Windows voice transport and wire module, the revision's host module and broker (unmodified), the pinned contracts, the Chromium peers and a loopback WebSocket.
+// SIMULATED: the relay and sign-in, History and the shared-storage receipt on its rows (no store provides it today), Foundry and its acknowledgements, the provider,
+// every injected frame, and the host binding (live-typed-path.mjs).
+//
+//   node scripts/check-live-webrtc.mjs --offline [<backend revision>] [--contracts <revision>]   (same defaults as --handoff)
+// The same pair WITHOUT Chromium: no Electron is looked up or started (LIVE_WEBRTC_CHROMIUM=0). It runs the pinned live-trial-config, live-foundry-trial, live-webrtc,
+// live-handshake, live-typed-input and live-typed-outbound tests unmodified (the broker, the trial ports and the host module are intact and agree with the contracts), then only the
+// scripted replay of live-handoff-windows.fixture.ts and the device adapter's own checks (live-device-adapter.js in a plain Node vm). Skipped: live-typed-windows.fixture.ts,
+// the trial tests and the broker tests, which need the hidden Electron host.
+//
+//   node scripts/check-live-webrtc.mjs --trial [<backend revision>] [--contracts <revision>]   (same defaults as --handoff)
+// The explicit Live trial through the shared Voice controls. It runs, unmodified, the revision's live-trial-config.test.ts and live-foundry-trial.test.ts (the strict loopback
+// Foundry service, the trial session body and the trial ports are intact), then the whole --handoff suite above as a regression, in which the same live-handoff-windows.fixture.ts
+// also runs its trial tests: the pinned broker over the REAL trial ports against the strict service, the device handlers on the Chromium peers, and
+// `createLiveTrialControls` (live-typed-path.mjs) as the Voice start, End and typed-text controls.
+// REAL: the pinned trial builder, ports and strict loopback service (a real HTTP and WebSocket server on 127.0.0.1), the broker, the host module, the Windows voice transport.
+// SIMULATED: the authenticated host (grant, the stamped hangup, closing an orphaned session), the relay and History, Foundry's behaviour and the
+// provider's speech, Realtime (a spy), and the trial controls themselves (a prototype of what Voice would do, not the shipped hook).
+//
+//   node scripts/check-live-webrtc.mjs --client [<backend revision>] [--contracts <revision>]   (default host cb339f209, the Live trial candidate whose apps/backend is origin/main 0189047f0's; no Chromium)
+// The actual Windows client of the optional Live call, against the authenticated host. The oracle is the pinned live-entry-client.testkit.ts (cb339f209), live-typed-client.testkit.ts (a04ce632a) and
+// live-foundry-fake.testkit.ts (c74e7717c); the host is cb339f209 itself, which holds all of them, the press binding (saveVoicePress binds a press to the owner, the original conversation, kind voice, its id and one hash),
+// the broker's typed lookup `typed_<messageId>` with its stop by `all_work` and its one outcome, and the return after a lost socket. A lost socket keeps the conversation open on the host for that return; the Windows client never
+// returns (it ends honestly and a deliberate new Start is a new call, which ends the kept conversation); a press the store cannot take is a definitive `rejected` receipt on a call that stays open. `--only <file part>` and
+// `--grep <test name>` narrow a run for debugging and are never a verdict. The three testkits must be byte-identical (git blob) at their commit and at the revision under test, and the host's live-entry.test.ts must be the pinned
+// blob, or the run stops. The runner derives the host's own harness (everything before the first top-level describe of live-entry.test.ts) as live-entry-harness.test.ts, runs
+// the host's own live-entry.test.ts, live-webrtc.test.ts, live-typed-input.test.ts and live-typed-outbound.test.ts unmodified, then scripts/live-webrtc/live-client-windows.fixture.ts, which drives electron/live-transport.mjs and electron/live-trial.mjs over a real loopback
+// /voice/live WebSocket, and the app's own main/preload binding (owner-service, live-trial-main, both preloads) over a fake IPC bus. REAL: the host app, its authentication (a Windows
+// owner-session token, the Windows scope header, both subprotocols), grant, epochs, broker, typed press path and the shared receipt rules; the Windows transport, wire module and
+// socket; the main/preload handlers; the host revision's strict contracts. SIMULATED: the owner token, the media (a fake peer, no ICE or DTLS), Foundry, the in-memory store, the work turn,
+// Realtime (a spy), History, the Electron module and IPC bus, the workspace feed, the socket loss (a clean close) and every frame the rig injects or forges. No Electron or Chromium is looked up.
+// Known host baseline: none at cb339f209. Any failure of the host's own unmodified live-entry.test.ts stops the run (knownHostDefects below is empty).
+import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, rmdirSync, statSync, symlinkSync, copyFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const windows = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+const args = process.argv.slice(2);
+const option = name => { const at = args.indexOf(name); return at < 0 ? undefined : args[at + 1]; };
+const trial = args.includes("--trial");
+const offline = args.includes("--offline");
+const handoff = trial || offline || args.includes("--handoff");
+const client = args.includes("--client");
+const typed = handoff || args.includes("--typed");
+const noChromium = offline || client;
+const positional = args.filter((arg, at) => !arg.startsWith("--") && !["--contracts", "--only", "--grep"].includes(args[at - 1]))[0] || process.env.JARVIS_LIVE_REV;
+// A debugging aid, never part of a verdict: run only the test files whose name contains `--only`, and in them only the tests whose name matches `--grep`.
+const only = option("--only");
+const grep = option("--grep");
+const revision = positional || (client ? "cb339f209" : handoff ? "fc93067a5" : typed ? "595ec3317" : "650458f5d");
+// The oracle: each testkit the Windows client is checked against lives at the commit named here, and the host revision must carry the very same bytes (git blob ids). The entry client
+// (it names the owner of the device, binds a typed send to the conversation of the call it left on and returns to the conversation a lost socket kept) and its host's own live-entry.test.ts are cb339f209's;
+// the Foundry fake is c74e7717c's and the typed client is a04ce632a's (it adds the History binding of a press: the full storage binding, read as the owner). The host's own live-entry.test.ts is pinned too, because the runner
+// cuts its harness out of it. cb339f209 is the Live trial candidate; its apps/backend is origin/main 0189047f0's (tree 12af691ce79f), so 0189047f0 passes the same check. It holds the broker, the typed lookup and the press binding
+// itself: the lookup tests and the broker's own tests run. Its live-entry.test.ts keeps the conversation of a lost socket open for a return and answers a press the store cannot take with a definitive refusal.
+// A revision whose entry client is not the pinned bytes is refused. Known host baseline: tests of the host's own live-entry.test.ts that fail with no Windows code involved, reported as HOST BASELINE and never allowed to hide
+// another failure; there are none at cb339f209.
+const ENTRY_TESTKIT = "apps/backend/src/voice/live-entry-client.testkit.ts";
+const oracle = {
+  name: "cb339f209",
+  commit: "cb339f209",
+  testkits: {
+    [ENTRY_TESTKIT]: { commit: "cb339f209", blob: "fc35f510e138c7866c126b56b84a62eb1ceee3b1" },
+    "apps/backend/src/voice/live-typed-client.testkit.ts": { commit: "a04ce632a", blob: "a15e016c370eda1cacd9a65f4f1758e92ee50640" },
+    "apps/backend/src/voice/live-foundry-fake.testkit.ts": { commit: "c74e7717c", blob: "c1202f80572d2eefc097d0a58ef560dd4d92ad74" },
+  },
+  host: { file: "apps/backend/src/voice/live-entry.test.ts", blob: "3386d847d44f6ac4cbc79fe5f0a89ff08964fe94" },
+  knownHostDefects: [],
+};
+let blobOfHostTest;
+// The v2 pair: 0a535c8b0's and fc93067a5's own contracts do not know microphoneSuspended, so their typed schemas come from 54b3cfb70 (no packages/contracts file changed between them).
+// Another backend revision keeps its own contracts.
+const contractsRevision = option("--contracts") || (handoff && ["0a535c8b0", "fc93067a5"].includes(revision) ? "54b3cfb70" : undefined);
+// The shared entry fc93067a5 pins. If the revision under test is that commit, its fixture must be these exact bytes (hashed raw, never through a text conversion).
+const HANDSHAKE_PIN = { commit: "fc93067a5", file: "apps/backend/src/voice/live-handshake.fixture.json", sha256: "BE00D743CE8ED286396041EEF49495A57F0CB58A6BA8423EBFD79D44084DD696" };
+const git = (...args) => spawnSync("git", args, { cwd: windows, encoding: "utf8" });
+const common = git("rev-parse", "--path-format=absolute", "--git-common-dir").stdout.trim();
+const mainCheckout = dirname(common);
+const modules = process.env.JARVIS_NODE_MODULES || join(mainCheckout, "node_modules");
+if (!existsSync(join(modules, "vitest"))) throw new Error(`No installed dependencies at ${modules}; set JARVIS_NODE_MODULES.`);
+const electron = noChromium ? undefined : [process.env.LIVE_WEBRTC_ELECTRON, join(windows, "node_modules", "electron", "dist", "electron.exe"), join(mainCheckout, "apps", "windows", "node_modules", "electron", "dist", "electron.exe")]
+  .find(path => path && existsSync(path));
+if (!noChromium && !electron) throw new Error("No installed Electron; set LIVE_WEBRTC_ELECTRON.");
+const sha = git("rev-parse", "--verify", `${revision}^{commit}`);
+if (sha.status !== 0) throw new Error(`Backend revision ${revision} is not in this repository.`);
+if (client) {
+  const blob = (rev, file) => { const found = git("rev-parse", "--verify", `${rev}:${file}`); return found.status === 0 ? found.stdout.trim() : `missing at ${rev}`; };
+  for (const [file, { commit, blob: pinned }] of Object.entries(oracle.testkits)) {
+    const atOracle = blob(commit, file);
+    const atHost = blob(revision, file);
+    if (atOracle !== pinned || atHost !== pinned) throw new Error(`${file} is ${atOracle} at ${commit} and ${atHost} at ${revision}, not the pinned ${pinned}.`);
+  }
+  const hostBlob = blob(revision, oracle.host.file);
+  if (sha.stdout.trim().startsWith(oracle.commit) && hostBlob !== oracle.host.blob) throw new Error(`${oracle.host.file} at ${revision} is ${hostBlob}, not the pinned ${oracle.host.blob}.`);
+  blobOfHostTest = hostBlob;
+  console.log(`oracle ${oracle.name}: testkits identical at their pinned commits and ${revision}; host ${oracle.host.file} blob ${hostBlob}${hostBlob === oracle.host.blob ? " (pinned)" : " (NOT the pinned host revision: the harness cut is unverified)"}`);
+}
+if (sha.stdout.trim().startsWith(HANDSHAKE_PIN.commit)) {
+  const pinned = spawnSync("git", ["show", `${HANDSHAKE_PIN.commit}:${HANDSHAKE_PIN.file}`], { cwd: windows, maxBuffer: 64 * 1024 * 1024 });
+  const actual = pinned.status === 0 ? createHash("sha256").update(pinned.stdout).digest("hex").toUpperCase() : "unreadable";
+  if (actual !== HANDSHAKE_PIN.sha256) throw new Error(`${HANDSHAKE_PIN.file} at ${HANDSHAKE_PIN.commit} hashes to ${actual}, not the pinned ${HANDSHAKE_PIN.sha256}.`);
+  console.log(`pinned ${HANDSHAKE_PIN.file} verified, SHA-256 ${actual}`);
+}
+const contractsSha = contractsRevision ? git("rev-parse", "--verify", `${contractsRevision}^{commit}`) : undefined;
+if (contractsSha && contractsSha.status !== 0) throw new Error(`Contracts revision ${contractsRevision} is not in this repository.`);
+
+const root = mkdtempSync(join(tmpdir(), "jarvis-live-webrtc-"));
+const links = [];
+const link = (target, path) => { symlinkSync(target, path, "junction"); links.push(path); };
+let code = 1;
+try {
+  const archive = spawnSync("git", ["archive", "--format=tar", `--output=${join(root, "backend.tar")}`, revision, "apps/backend", "packages/contracts", "package.json", "tsconfig.base.json", "agents"], { cwd: resolve(windows, "..", "..") });
+  if (archive.status !== 0) throw new Error(String(archive.stderr));
+  const untar = spawnSync("tar", ["-xf", "backend.tar"], { cwd: root });
+  if (untar.status !== 0) throw new Error(String(untar.stderr));
+  if (contractsRevision) {
+    // Replace the contracts folder as a whole, so the export never mixes two revisions of the package.
+    rmSync(join(root, "packages", "contracts"), { recursive: true, force: true });
+    const contracts = spawnSync("git", ["archive", "--format=tar", `--output=${join(root, "contracts.tar")}`, contractsRevision, "packages/contracts"], { cwd: resolve(windows, "..", "..") });
+    if (contracts.status !== 0) throw new Error(String(contracts.stderr));
+    const unpack = spawnSync("tar", ["-xf", "contracts.tar"], { cwd: root });
+    if (unpack.status !== 0) throw new Error(String(unpack.stderr));
+  }
+  mkdirSync(join(root, "node_modules", "@jarvis"), { recursive: true });
+  for (const name of readdirSync(modules)) {
+    if (name === "@jarvis" || !statSync(join(modules, name)).isDirectory()) continue;
+    link(join(modules, name), join(root, "node_modules", name));
+  }
+  link(join(root, "packages", "contracts"), join(root, "node_modules", "@jarvis", "contracts"));
+  link(modules, join(root, "packages", "contracts", "node_modules"));
+  const voice = join(root, "apps", "backend", "src", "voice");
+  if (!client) copyFileSync(join(windows, "scripts", "live-webrtc", "live-webrtc-support.ts"), join(voice, "live-webrtc-support.ts"));
+  if (!typed && !client) copyFileSync(join(windows, "scripts", "live-webrtc", "live-webrtc-windows.fixture.ts"), join(voice, "live-webrtc-windows.test.ts"));
+  if (client) {
+    // The Windows client modules come from this checkout. The host's own harness is cut out of the host's own test, never rewritten here.
+    const into = join(root, "apps", "windows");
+    mkdirSync(join(into, "scripts", "live-webrtc"), { recursive: true });
+    cpSync(join(windows, "electron"), join(into, "electron"), { recursive: true });
+    cpSync(join(windows, "shared"), join(into, "shared"), { recursive: true });
+    copyFileSync(join(windows, "scripts", "live-webrtc", "live-typed-path.mjs"), join(into, "scripts", "live-webrtc", "live-typed-path.mjs"));
+    const host = readFileSync(join(voice, "live-entry.test.ts"), "utf8");
+    const cut = host.search(/^describe\(/mu);
+    if (cut < 0 || !host.includes("async function startHarness(") || !host.includes("async function enter(")) throw new Error("live-entry.test.ts no longer has the harness shape the client check cuts out.");
+    // Named *.test.ts because it is test code cut out of a test file: the host's own "imported by nothing in production code" guard skips test files, and the cut harness imports live-entry.
+    writeFileSync(join(voice, "live-entry-harness.test.ts"), `${host.slice(0, cut)}\nexport { startHarness, enter, closed, offerSdp, quiet, types, typedId, windowsToken, iphoneToken, ownerId, cleanups, manualClock, TYPED };\nexport type { Harness };\n`);
+    copyFileSync(join(windows, "scripts", "live-webrtc", "live-client-windows.fixture.ts"), join(voice, "live-client-windows.test.ts"));
+  }
+  if (typed) {
+    // The real Windows transport and wire module come from this checkout; live-typed-path.mjs keeps its relative imports (../../electron, ../../shared).
+    const into = join(root, "apps", "windows");
+    mkdirSync(join(into, "scripts", "live-webrtc"), { recursive: true });
+    cpSync(join(windows, "electron"), join(into, "electron"), { recursive: true });
+    cpSync(join(windows, "shared"), join(into, "shared"), { recursive: true });
+    copyFileSync(join(windows, "scripts", "live-webrtc", "live-typed-path.mjs"), join(into, "scripts", "live-webrtc", "live-typed-path.mjs"));
+    // The device adapter core is plain script text; the handoff fixture runs it in a Node vm (no DOM, no RTC).
+    copyFileSync(join(windows, "scripts", "live-webrtc", "live-device-adapter.js"), join(into, "scripts", "live-webrtc", "live-device-adapter.js"));
+    if (!offline) copyFileSync(join(windows, "scripts", "live-webrtc", "live-typed-windows.fixture.ts"), join(voice, "live-typed-windows.test.ts"));
+  }
+  if (handoff) copyFileSync(join(windows, "scripts", "live-webrtc", "live-handoff-windows.fixture.ts"), join(voice, "live-handoff-windows.test.ts"));
+  console.log(`backend ${sha.stdout.trim()} (${revision}), contracts ${contractsSha ? `${contractsSha.stdout.trim()} (${contractsRevision})` : "from the backend revision"}, Windows ${git("rev-parse", "HEAD").stdout.trim()}, ${noChromium ? `no Chromium (${client ? "client" : "offline"})` : `Electron ${electron}`}`);
+  const vitest = (file, capture = false) => {
+    const run = spawnSync(process.execPath, [join(modules, "vitest", "vitest.mjs"), "run", "--reporter=verbose", ...(grep ? ["-t", grep] : []), file], {
+      cwd: join(root, "apps", "backend"),
+      ...(capture ? { encoding: "utf8", maxBuffer: 256 * 1024 * 1024 } : { stdio: "inherit" }),
+      env: noChromium
+        ? { ...process.env, LIVE_WEBRTC_CHROMIUM: "0", LIVE_CLIENT_LOOKUPS: client ? "1" : "0" }
+        : { ...process.env, LIVE_WEBRTC_ELECTRON: electron, LIVE_WEBRTC_HOST: join(windows, "scripts", "live-webrtc", "peer-host.cjs") },
+    });
+    if (capture) { process.stdout.write(run.stdout ?? ""); process.stderr.write(run.stderr ?? ""); }
+    return { status: run.status ?? 1, out: `${run.stdout ?? ""}` };
+  };
+  // The pinned broker's own tests first, unmodified: they prove the broker under test is the one the revision shipped.
+  const present = file => existsSync(join(voice, file));
+  const files = (client
+    ? ["live-entry.test.ts", ...["live-webrtc.test.ts", "live-typed-input.test.ts", "live-typed-outbound.test.ts"].filter(present), "live-client-windows.test.ts"]
+    : offline
+    ? ["live-trial-config.test.ts", "live-foundry-trial.test.ts", "live-webrtc.test.ts", "live-handshake.test.ts", "live-typed-input.test.ts", "live-typed-outbound.test.ts", "live-handoff-windows.test.ts"].filter(present)
+    : handoff
+      ? [...(trial ? ["live-trial-config.test.ts", "live-foundry-trial.test.ts"] : []), "live-webrtc.test.ts", ...["live-handshake.test.ts"].filter(present), "live-typed-input.test.ts", "live-typed-outbound.test.ts", "live-typed-windows.test.ts", "live-handoff-windows.test.ts"]
+      : ["live-webrtc.test.ts", typed ? "live-typed-windows.test.ts" : "live-webrtc-windows.test.ts"]).filter(file => !only || file.includes(only));
+  code = 0;
+  for (const file of files) {
+    if (client && file === "live-entry.test.ts") {
+      // The host's own test, unmodified. A failure listed as a known host defect of the pinned oracle is reported (HOST BASELINE) and any other failure stops the run.
+      const { status, out } = vitest(`src/voice/${file}`, true);
+      const failed = out.split(/\r?\n/u).filter(line => /^\s*×\s+src\/voice\/live-entry\.test\.ts >/u.test(line));
+      const unknown = failed.filter(line => !oracle.knownHostDefects.some(known => line.includes(known)));
+      if (status !== 0 && (failed.length === 0 || unknown.length > 0 || blobOfHostTest !== oracle.host.blob)) { code = status || 1; break; }
+      if (failed.length) console.warn(`\nHOST BASELINE: ${failed.length} failure(s) in the host's own unmodified ${file} at ${oracle.commit}, none of them in the Windows client: ${oracle.knownHostDefects.join(" | ")}\n`);
+      continue;
+    }
+    code = vitest(`src/voice/${file}`).status;
+    if (code) break;
+  }
+} finally {
+  // Junctions first, so nothing is ever deleted through them. Electron's helper processes can outlive the host for a moment while they still hold
+  // their working folder, so the removal is retried.
+  for (const path of links.reverse()) { try { rmdirSync(path); } catch {} }
+  try { rmSync(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 500 }); }
+  catch (error) { console.warn(`Could not remove ${root}: ${error.code ?? error}`); }
+}
+process.exit(code);

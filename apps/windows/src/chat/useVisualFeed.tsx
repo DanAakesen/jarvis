@@ -112,7 +112,7 @@ export function useVisualFeed(voice=false) {
   return {actions,controls,stop,sample,setError,starting,source:feed?.source};
 }
 
-export function VoiceSharing({slot}:{slot:HTMLElement|null}) {
+export function VoiceSharing({slot,preview}:{slot:HTMLElement|null;preview?:HTMLElement|null}) {
   const feed=useVisualFeed(true);
   const api=window.jarvisWindow;
   const ref=useRef(feed);ref.current=feed;
@@ -132,5 +132,5 @@ export function VoiceSharing({slot}:{slot:HTMLElement|null}) {
   // The two share buttons sit with the other voice controls; the picker and the preview stay at the top of the stage.
   return <>{slot&&createPortal(feed.actions.map(({Icon,label,run})=>
     <IconButton key={label} label={label} aria-pressed={feed.source===(label==="Live camera"?"camera":"screen")} disabled={feed.starting||!!feed.source} onClick={()=>void run()}><Icon size={19}/></IconButton>),slot)}
-    <div className="voice-visual">{feed.controls}</div></>;
+    {preview?createPortal(feed.controls,preview):<div className="voice-visual">{feed.controls}</div>}</>;
 }

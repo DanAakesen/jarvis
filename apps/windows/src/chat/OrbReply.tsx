@@ -147,7 +147,7 @@ export function OrbReply({
           </>
         )}
         <span className="jv-grow" />
-        {chat.busy && <button type="button" className="jv-icon-btn jv-icon-btn--sm" aria-label="Stop reply" title="Stop reply" onClick={() => chat.dispatch({ type: "stop" })}><Stop size={14} aria-hidden="true" /></button>}
+        {chat.turnBusy && <button type="button" className="jv-icon-btn jv-icon-btn--sm" aria-label="Stop reply" title="Stop reply" onClick={() => chat.dispatch({ type: "stop" })}><Stop size={14} aria-hidden="true" /></button>}
         <button type="button" className="jv-icon-btn jv-icon-btn--sm" aria-label="Dismiss reply rows" title="Dismiss" onClick={() => chat.dispatch({ type: "dismiss-reply" })}><X size={14} aria-hidden="true" /></button>
       </div>
     </motion.aside>

@@ -28,13 +28,87 @@ export function periodStart(period, today) {
   return period === "Day" ? today : addDays(today, period === "Week" ? -6 : -29);
 }
 
-/** The backend's own rule for the weekly training counts (proactive/sources/context.ts): a run, a gym session, or neither.
- * @param {unknown} text @returns {"run"|"gym"|null} */
-export function sessionKind(text) {
-  const value = String(text ?? "").toLowerCase();
-  if (/running|\brun\b/.test(value)) return "run";
-  if (/strength|gym|chest|back_biceps|arms_shoulders|legs_core/.test(value)) return "gym";
+const activityKey = text => String(text ?? "").trim().toLowerCase().replace(/^hkworkoutactivitytype/, "")
+  .replace(/[^a-z0-9]/g, "").replace(/^(?:init)?(?:rawvalue|healthkit)([0-9]+)$/, "$1").replaceAll("strenght", "strength");
+
+/** Only an ambiguous source type may defer to the watch identifier. */
+export function sessionKind(text, identifier = undefined) {
+  let key = activityKey(text);
+  if (/^(?:other|3000|unknown|treadmill)?$/.test(key)) key = activityKey(identifier);
+  if (/^(37|runs|(?:outdoor|indoor|trail|track|treadmill)?run(?:ning)?)$/.test(key)) return "run";
+  if (/^(20|50|chest|back|arms|legs|chesttricepscore|backbicepscore|armsshoulders|legscore|gym(?:workout|session)?|weighttraining|weightlifting|strength|(?:traditional|functional)?strengthtraining)$/.test(key)) return "gym";
   return null;
+}
+
+const splits = new Set(["chest","back","arms","legs","chest_triceps_core","back_biceps_core","arms_shoulders","legs_core"]);
+const excluded = /(?:^|[^\p{L}\p{N}])(?:walk|walking|walks|gå|gåtur|hike|hiking|cycle|cycling|bike|biking|swim|swimming|hiit|cross\s*training|core\s*training|yoga|pilates|rowing|elliptical|stair\s*climbing|stairmaster|mobility|stretch|stretching|sauna)(?:$|[^\p{L}\p{N}])/iu;
+
+export function loggedKind(row) {
+  const groups = Array.isArray(row.muscleGroups) ? row.muscleGroups.filter(g => typeof g === "string" && g.trim()) : [];
+  if (groups.some(g => g.trim().toLowerCase() !== "cardio")) return "gym";
+  const type = String(row.sessionType ?? "").trim().toLowerCase();
+  if (splits.has(type) || type === "gym" || type === "strength") return "gym";
+  const cardio = groups.length > 0 || type === "cardio";
+  if (!cardio && type && type !== "other") return sessionKind(type);
+  const title = String(row.title ?? "").replace(/([a-z0-9])([A-Z])/g, "$1 $2").replace(/strenght/gi, "strength");
+  if (excluded.test(title)) return null;
+  const words = title.toLowerCase().split(/[^\p{L}\p{N}]+/u);
+  if (words.some(w => /^(run|running|løb|løbetur)$/.test(w))) return "run";
+  if (cardio) return null;
+  if (words.some(w => /^(strength|weighttraining|weightlifting|styrke|styrketræning)$/.test(w)) || /\bweight\s+training\b/i.test(title)) return "gym";
+  return words.includes("gym") && !/\b(to|from|til|fra)\s+(the\s+)?gym\b/i.test(title) ? "gym" : null;
+}
+
+const number = value => typeof value === "number" && Number.isFinite(value) ? value : null;
+
+/** Every training session, oldest first. Each watch row pairs once with the nearest unused
+ * manual entry of its kind strictly less than two hours away.
+ * @param {Record<string,unknown>[]} synced rows of daily.health.workouts
+ * @param {{id?:string,sessionType?:string,title?:string,muscleGroups?:string[],startedAt:string,durationMinutes?:number|null,deletedAt?:string|null}[]} logged */
+export function sessionsOf(synced, logged, includeActivities = false) {
+  /** @type {{id:string,logId?:string,name:string,kind:"gym"|"run"|"other",day:string,at:number,minutes:number|null,activeKcal:number|null,avg:number|null,max:number|null,km:number|null,synced:boolean}[]} */
+  const sessions = [];
+  const seen = new Set();
+  for (const row of synced) {
+    const at = Date.parse(String(row.start_at)), day = String(row.workout_date ?? "").slice(0, 10);
+    const raw = String(row.workout_type ?? "").trim() || row.activity_identifier;
+    const kind = sessionKind(raw, row.activity_identifier);
+    if ((!kind && !includeActivities) || (row.id != null && seen.has(row.id)) || !day) continue;
+    seen.add(row.id);
+    const seconds = number(row.duration_seconds), metres = number(row.distance_value);
+    sessions.push({
+      id: String(row.id), name: String(raw ?? "Other"), kind: kind ?? "other", day, at,
+      minutes: seconds === null ? null : seconds / 60, activeKcal: row.active_energy_unit === "kcal" ? number(row.active_energy_value) : null,
+      avg: number(row.avg_heart_rate), max: number(row.max_heart_rate),
+      km: metres === null || row.distance_unit !== "m" ? null : metres / 1000, synced: true,
+    });
+  }
+  const manual = [];
+  for (const row of logged) {
+    const at = Date.parse(row.startedAt), kind = loggedKind(row) ?? "other";
+    if (row.deletedAt || !Number.isFinite(at) || (kind === "other" && !includeActivities)) continue;
+    manual.push({ id: String(row.id), logId: row.id, name: row.sessionType ?? "Other", kind, day: dayKey(new Date(at)), at, minutes: number(row.durationMinutes), activeKcal: null, avg: null, max: null, km: null, synced: false });
+  }
+  // Match watch rows in source order. Keep the log day and the measured metrics.
+  const unused = new Set(manual);
+  for (const watch of sessions) {
+    if (watch.kind === "other") continue;
+    let nearest, distance = 7_200_000;
+    for (const entry of unused) {
+      const delta = Math.abs(entry.at - watch.at);
+      if (entry.kind === watch.kind && delta < distance) {
+        nearest = entry;
+        distance = delta;
+      }
+    }
+    if (nearest) {
+      unused.delete(nearest);
+      watch.logId = nearest.logId;
+      watch.day = nearest.day;
+    }
+  }
+  sessions.push(...unused);
+  return sessions.sort((a, b) => a.day.localeCompare(b.day) || a.at - b.at);
 }
 
 /** Sessions between two days. A logged session counts only when no synced session of the same kind starts within two hours of it.
@@ -42,24 +116,7 @@ export function sessionKind(text) {
  * @param {{sessionType:string,startedAt:string,deletedAt?:string|null}[]} logged rows of the workout log
  * @param {string} from @param {string} to */
 export function countSessions(synced, logged, from, to) {
-  /** @type {{kind:"run"|"gym",at:number}[]} */
-  const sessions = [];
-  const seen = new Set();
-  for (const row of synced) {
-    const kind = sessionKind(row.workout_type ?? row.activity_identifier), day = String(row.workout_date ?? "").slice(0, 10);
-    if (!kind || day < from || day > to || seen.has(row.id)) continue;
-    seen.add(row.id);
-    sessions.push({ kind, at: Date.parse(String(row.start_at)) });
-  }
-  const measured = sessions.slice();
-  for (const row of logged) {
-    const kind = sessionKind(row.sessionType), at = Date.parse(row.startedAt);
-    if (!kind || row.deletedAt || !Number.isFinite(at)) continue;
-    const day = dayKey(new Date(at));
-    if (day < from || day > to) continue;
-    if (measured.some(s => s.kind === kind && Math.abs(s.at - at) <= 2 * 3_600_000)) continue;
-    sessions.push({ kind, at });
-  }
+  const sessions = sessionsOf(synced, logged).filter(s => s.day >= from && s.day <= to);
   return { gym: sessions.filter(s => s.kind === "gym").length, run: sessions.filter(s => s.kind === "run").length };
 }
 

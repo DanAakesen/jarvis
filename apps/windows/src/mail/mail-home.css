@@ -1,0 +1,40 @@
+/* The Home Mail widget. Rows follow the Notes rows: tokens only, hairlines between rows, no coloured side borders. */
+[data-widget="mail"] .jv-mailw-row { position: relative; display: flex; align-items: stretch; border-bottom: 1px solid var(--line); min-width: 0; }
+[data-widget="mail"] .jv-mailw-row:last-child { border-bottom: 0; }
+[data-widget="mail"] .jv-mailw-row:hover, [data-widget="mail"] .jv-mailw-row:focus-within { background: var(--fill-control); }
+.jv-mailw-open { flex: 1; min-width: 0; display: flex; align-items: flex-start; gap: var(--space-3); padding: var(--space-2) var(--jv-pad); border: 0; background: none; text-align: left; color: inherit; }
+.jv-mailw-text { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+.jv-mailw-top { display: grid; grid-template-columns: 14px minmax(0, 1fr) auto; align-items: center; column-gap: var(--space-2); min-width: 0; }
+.jv-mailw-top b { min-width: 0; font-size: 13px; font-weight: 450; color: var(--ink-muted); }
+.jv-mailw-row.is-unread .jv-mailw-top b { font-weight: 660; color: var(--ink); }
+.jv-mailw-top time { font-size: 12px; color: var(--ink-faint); white-space: nowrap; font-variant-numeric: tabular-nums; }
+.jv-mailw-row.is-unread .jv-mailw-top time { color: var(--accent-ink); font-weight: 570; }
+.jv-mailw-top .jv-mail-ind { align-self: center; }
+.jv-mailw-subject { font-size: 13px; color: var(--ink-muted); }
+.jv-mailw-row.is-unread .jv-mailw-subject { font-weight: 600; color: var(--ink); }
+.jv-mailw-preview { font-size: 12px; color: var(--ink-faint); }
+.jv-mailw-row.is-unread .jv-mailw-preview { color: var(--ink-muted); }
+.jv-mailw-subject, .jv-mailw-preview { padding-left: calc(14px + var(--space-2)); }
+[data-widget="mail"] .jv-mailw-row.is-unread { background: color-mix(in srgb, var(--accent) 5%, transparent); }
+[data-widget="mail"] .jv-mailw-row.is-unread:hover, [data-widget="mail"] .jv-mailw-row.is-unread:focus-within { background: color-mix(in srgb, var(--accent) 9%, transparent); }
+.jv-mailw-quick { position: absolute; right: var(--space-2); bottom: var(--space-1); display: flex; gap: 2px; opacity: 0; transition: opacity calc(var(--jv-fast, .12s) * var(--jv-motion, 1)); }
+[data-widget="mail"] .jv-mailw-row:hover .jv-mailw-quick, [data-widget="mail"] .jv-mailw-row:focus-within .jv-mailw-quick { opacity: 1; }
+.jv-mailw-status { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.jv-mailw-count { flex: none; }
+html[data-motion=reduced] .jv-mailw-quick { transition: none; }
+@media (hover: none) { .jv-mailw-quick { opacity: 1; position: static; align-items: center; padding-right: var(--space-2); } }
+@media (prefers-reduced-motion: reduce) { .jv-mailw-quick { transition: none; } }
+
+/* The four-way choice stays beside the title when it fits and wraps below it before it can push the buttons out. */
+.jv-widget[data-widget="mail"] { container-type: inline-size; min-width: 0; }
+[data-widget="mail"] .jv-panel__head { flex-wrap: wrap; }
+[data-widget="mail"] .jv-panel__head h3 { max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
+[data-widget="mail"] .jv-panel__head .jv-seg { min-width: 0; }
+[data-widget="mail"] .jv-scroll { overflow-x: hidden; }
+[data-widget="mail"] .jv-panel__foot { white-space: nowrap; min-width: 0; }
+[data-widget="mail"] .jv-panel__foot .jv-link { flex: none; }
+@container (max-width: 480px) {
+  [data-widget="mail"] .jv-panel__head { gap: var(--space-1); padding-block: var(--space-1); }
+  [data-widget="mail"] .jv-panel__head .jv-seg { order: 5; flex-basis: 100%; }
+  [data-widget="mail"] .jv-panel__head .jv-seg button { flex: 1; padding-inline: var(--space-1); }
+}

@@ -1,0 +1,686 @@
+/* Horizon Chat: one living backdrop behind both full-window Chat modes.
+   Manual is a compact, quiet transcript. Interactive reads one exchange at a time over the same thread.
+   Studio opens real results beside the reading column. Colours, radii and motion come from the shared tokens. */
+
+.jv.jv-chat:not(.jv-chat--widget) {
+  --pad: clamp(18px, 6.6cqw, 104px);
+  --studio-w: clamp(340px, 42cqw, 660px);
+  --horizon-ease: cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+/* Backdrop ------------------------------------------------------------------------------------- */
+.jv .jv-ic-field canvas {
+  position: absolute;
+  display: block;
+  transition: opacity 0.5s var(--horizon-ease, ease);
+}
+
+.jv .jv-ic-field__sky {
+  inset: 0;
+  width: 100%;
+  height: 100%;
+}
+
+.jv .jv-ic-field__lake {
+  left: 0;
+  bottom: 0;
+  width: 100%;
+  height: 38%;
+}
+
+.jv .jv-ic-field[data-dimmed="true"] canvas {
+  opacity: 0.38;
+}
+
+/* Manual keeps the same scene behind a dense transcript, so it sits quieter than in Interactive */
+.jv.jv-chat:not(.is-interactive) .jv-ic-field:not([data-dimmed="true"]) canvas {
+  opacity: 0.55;
+}
+
+/* Layout wrappers stay out of the way unless Studio needs two columns */
+.jv .jv-stage,
+.jv .jv-reading {
+  display: contents;
+}
+
+.jv.jv-chat:has(.jv-ic-studio) .jv-stage {
+  display: flex;
+  flex: 1 1 auto;
+  min-height: 0;
+  min-width: 0;
+}
+
+.jv.jv-chat:has(.jv-ic-studio) .jv-reading {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 0;
+  min-width: 0;
+  min-height: 0;
+}
+
+/* Header ---------------------------------------------------------------------------------------- */
+.jv.jv-chat.has-ic-field > .jv-pagehead {
+  padding: 14px 108px 10px var(--pad);
+  gap: var(--space-3);
+}
+
+.jv.jv-chat.has-ic-field > .jv-pagehead h1 {
+  font-size: 22px;
+  line-height: 28px;
+  font-weight: 560;
+  letter-spacing: -0.02em;
+}
+
+.jv .jv-mode-switch {
+  padding: 3px;
+  background: color-mix(in srgb, var(--surface-raised) 55%, transparent);
+  border-color: var(--line-strong);
+  -webkit-backdrop-filter: blur(10px);
+  backdrop-filter: blur(10px);
+}
+
+.jv .jv-mode-switch button {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 6px 13px;
+  font-size: 12.5px;
+}
+
+.jv .jv-mode-switch button[aria-pressed="true"] {
+  background: var(--fill-selected);
+  box-shadow: none;
+}
+
+.jv .jv-mode-switch button svg {
+  color: var(--accent-ink);
+}
+
+/* Exchange navigation (Interactive) ------------------------------------------------------------ */
+.jv .jv-ic-nav {
+  position: relative;
+  z-index: 3;
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 34px;
+  padding: 2px var(--pad) 0;
+  color: var(--ink-muted);
+  font-size: 13px;
+}
+
+.jv .jv-ic-nav__btn {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 30px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: var(--radius-pill);
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: color 140ms ease, background-color 140ms ease;
+}
+
+.jv .jv-ic-nav__btn:hover:not(:disabled) {
+  background: var(--fill-control);
+  color: var(--ink);
+}
+
+.jv .jv-ic-nav__btn:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+.jv .jv-ic-nav__btn.is-accent,
+.jv .jv-ic-nav__btn[aria-pressed="true"] {
+  color: var(--accent-ink);
+}
+
+.jv .jv-ic-nav__btn[aria-pressed="true"] {
+  background: var(--accent-soft);
+}
+
+.jv .jv-ic-nav__btn:focus-visible,
+.jv .jv-ic-history__list button:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 1px;
+}
+
+.jv .jv-ic-nav__pos {
+  padding: 0 6px;
+  color: var(--ink-faint);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.jv .jv-ic-nav__rule {
+  flex: 1 1 24px;
+  height: 1px;
+  background: linear-gradient(90deg, var(--line-strong), transparent);
+}
+
+.jv .jv-ic-history {
+  position: relative;
+}
+
+.jv .jv-ic-history__list {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  z-index: 12;
+  display: flex;
+  flex-direction: column;
+  width: min(420px, calc(100cqw - 36px));
+  max-height: min(60vh, 460px);
+  overflow-y: auto;
+  padding: 6px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--jv-r-card);
+  background: var(--surface-raised);
+  box-shadow: var(--shadow-float);
+  scrollbar-width: thin;
+  animation: jv-ic-pop 0.18s var(--horizon-ease) both;
+}
+
+.jv .jv-ic-history__list button {
+  appearance: none;
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  width: 100%;
+  padding: 8px 10px;
+  border: 0;
+  border-radius: var(--jv-r-control);
+  background: transparent;
+  color: var(--ink);
+  font: inherit;
+  font-size: 13px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.jv .jv-ic-history__list button:hover {
+  background: var(--fill-control);
+}
+
+.jv .jv-ic-history__list button[aria-current="true"] {
+  background: var(--accent-soft);
+  color: var(--accent-ink);
+}
+
+.jv .jv-ic-history__list button small {
+  margin-left: auto;
+  flex: none;
+  color: var(--ink-faint);
+  font-size: 11.5px;
+}
+
+.jv .jv-ic-history__list .jv-ic-history__more {
+  justify-content: center;
+  color: var(--accent-ink);
+}
+
+@keyframes jv-ic-pop {
+  from { opacity: 0; transform: translateY(-4px); }
+}
+
+/* Shared thread -------------------------------------------------------------------------------- */
+.jv.jv-chat.has-ic-field .jv-chatscroll {
+  padding-inline: var(--pad);
+  padding-bottom: 150px;
+  overflow-anchor: auto;
+  /* Only the lines that slide under the composer fade; the top edge stays crisp so a readable line is never dimmed. */
+  -webkit-mask-image: linear-gradient(to bottom, black 0, black calc(100% - 130px), transparent calc(100% - 48px));
+  mask-image: linear-gradient(to bottom, black 0, black calc(100% - 130px), transparent calc(100% - 48px));
+}
+
+.jv.jv-chat.has-ic-field .jv-dock {
+  --jv-r-surface: 26px;
+  width: min(760px, calc(100% - 2 * var(--pad)));
+  min-width: min(100%, 340px);
+  border-color: color-mix(in srgb, var(--accent) 26%, var(--line-strong));
+  border-radius: 26px;
+  -webkit-backdrop-filter: blur(16px);
+  backdrop-filter: blur(16px);
+  transition: border-color 0.2s ease, left 0.42s var(--horizon-ease), width 0.42s var(--horizon-ease), bottom var(--jv-slow, 0.3s) var(--jv-ease, ease);
+}
+
+.jv.jv-chat.has-ic-field .jv-dock.is-focus {
+  border-color: color-mix(in srgb, var(--accent) 58%, var(--line-strong));
+}
+
+.jv.jv-chat.is-interactive .jv-dock {
+  width: min(900px, calc(100% - 2 * var(--pad)));
+}
+
+/* Manual ---------------------------------------------------------------------------------------- */
+.jv.jv-chat.has-ic-field:not(.is-interactive) .jv-thread {
+  max-width: 760px;
+  gap: 6px;
+  font-size: 15px;
+  line-height: 24px;
+}
+
+.jv.jv-chat:not(.is-interactive) .jv-turn.is-user {
+  margin-top: 18px;
+  gap: 6px;
+}
+
+.jv.jv-chat:not(.is-interactive) .jv-turn.is-user:first-child {
+  margin-top: 0;
+}
+
+.jv.jv-chat.has-ic-field:not(.is-interactive) .jv-bubble {
+  max-width: min(34em, 84%);
+  padding: 9px 15px;
+  border-radius: 20px 20px 6px 20px;
+  background: color-mix(in srgb, var(--surface-raised) 84%, transparent);
+  border: 1px solid var(--line);
+  font-size: 15px;
+  line-height: 22px;
+  color: var(--ink);
+}
+
+.jv.jv-chat.has-ic-field:not(.is-interactive) .jv-reply {
+  max-width: min(100%, 44em);
+  gap: 6px;
+  padding: 4px 0 8px;
+}
+
+.jv.jv-chat.has-ic-field:not(.is-interactive) .jv-reply-head {
+  gap: 8px;
+  min-height: 24px;
+  font-size: 13px;
+}
+
+.jv.jv-chat.has-ic-field:not(.is-interactive) .jv-reply-head > b {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--ink);
+  font-weight: 600;
+}
+
+.jv.jv-chat.has-ic-field:not(.is-interactive) .jv-reply-head > b::before {
+  content: "";
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft), 0 0 12px 1px color-mix(in srgb, var(--accent) 55%, transparent);
+}
+
+.jv.jv-chat.has-ic-field:not(.is-interactive) .jv-reply .jarvis-markdown {
+  max-width: 38em;
+  font-size: 15px;
+  line-height: 1.62;
+  color: color-mix(in srgb, var(--ink) 90%, transparent);
+}
+
+.jv.jv-chat.has-ic-field:not(.is-interactive) .jv-reply .jarvis-markdown > p.jv-lead {
+  margin-bottom: 8px;
+  font-size: 16.5px;
+  line-height: 1.45;
+  font-weight: 580;
+  letter-spacing: -0.012em;
+  color: var(--ink);
+}
+
+.jv.jv-chat.has-ic-field:not(.is-interactive) .jv-reply .jarvis-markdown a {
+  color: var(--accent-ink);
+}
+
+.jv.jv-chat .jv-divider {
+  justify-content: center;
+  margin: 10px 0 4px;
+  font-size: 11.5px;
+  letter-spacing: 0.02em;
+}
+
+.jv.jv-chat .jv-divider::before {
+  background: linear-gradient(90deg, transparent, var(--line));
+}
+
+.jv.jv-chat .jv-divider::after {
+  background: linear-gradient(270deg, transparent, var(--line));
+}
+
+.jv.jv-chat .jv-turn.is-arriving.is-reply {
+  animation: jv-ic-arrive 0.42s var(--horizon-ease) both;
+}
+
+@keyframes jv-ic-arrive {
+  from { opacity: 0; transform: translateY(10px); }
+}
+
+/* Interactive: one spacious transcript. Every loaded turn uses the same type and width, so a turn never changes when a newer one arrives. */
+.jv.jv-chat.is-interactive .jv-thread {
+  max-width: 900px;
+  gap: clamp(14px, 1.8cqw, 26px);
+  padding-top: clamp(4px, 1.4cqw, 22px);
+  font-size: clamp(16px, 0.6cqw + 11px, 19px);
+  line-height: 1.5;
+}
+
+.jv.jv-chat.is-interactive .jv-turn.is-user {
+  margin-top: clamp(6px, 1cqw, 16px);
+}
+
+.jv.jv-chat.is-interactive .jv-turn.is-user:first-child {
+  margin-top: 0;
+}.jv.jv-chat.is-interactive .jv-bubble {
+  max-width: min(32em, 86%);
+  padding: 0.62em 1.05em;
+  border-radius: 1.5em 1.5em 0.4em 1.5em;
+  background: color-mix(in srgb, var(--surface-raised) 86%, transparent);
+  border: 1px solid var(--line);
+  font-size: 0.82em;
+  line-height: 1.45;
+  color: var(--ink);
+}
+
+.jv.jv-chat.is-interactive .jv-reply {
+  max-width: 100%;
+  gap: clamp(8px, 1.2cqw, 16px);
+}
+
+.jv.jv-chat.is-interactive .jv-reply-head {
+  gap: 12px;
+  min-height: 44px;
+  font-size: 0.95em;
+}
+
+.jv.jv-chat.is-interactive .jv-reply-head > b {
+  font-size: 1.05em;
+  font-weight: 620;
+  letter-spacing: -0.015em;
+}
+
+/* Time and Copy sit beside the name, inside the reading column, so the sun and the horizon never sit behind them. */
+.jv.jv-chat.has-ic-field .jv-reply-head .jv-reply-meta {
+  color: var(--ink-muted);
+  font-size: 12.5px;
+}
+
+.jv.jv-chat.is-interactive .jv-reply-head .jv-reply-meta {
+  opacity: 1;
+  margin-left: 0;
+}
+
+.jv.jv-chat.is-interactive .jv-ic-mini-orb {
+  width: 44px;
+  height: 44px;
+}
+
+.jv.jv-chat.is-interactive .jv-ic-mini-orb__canvas {
+  transform: translate(-50%, -50%) scale(0.52);
+}
+
+.jv.jv-chat.is-interactive .jv-reply .jarvis-markdown {
+  max-width: 36em;
+  font-size: 1em;
+  line-height: 1.56;
+  color: color-mix(in srgb, var(--ink) 88%, transparent);
+  overflow-wrap: anywhere;
+}
+
+.jv.jv-chat.is-interactive .jv-reply .jarvis-markdown > p:first-child {
+  font-size: inherit;
+  line-height: inherit;
+}
+
+.jv.jv-chat.is-interactive .jv-reply .jarvis-markdown > p {
+  margin: 0 0 0.85em;
+}
+
+.jv.jv-chat.is-interactive .jv-reply .jarvis-markdown > :is(table, pre, .md-table, figure) {
+  max-width: min(100%, 52em);
+}
+
+.jv.jv-chat.is-interactive .jv-reply .jarvis-markdown :is(h1, h2, h3, h4) {
+  margin: 1em 0 0.35em;
+  color: var(--ink);
+  font-size: 1.12em;
+  font-weight: 600;
+  line-height: 1.3;
+}
+
+.jv.jv-chat.is-interactive .jv-reply .jarvis-markdown > p.jv-lead {
+  max-width: min(100%, 24em);
+  margin: 0.1em 0 0.55em;
+  font-size: clamp(22px, 1.4cqw + 14px, 32px);
+  font-weight: 520;
+  line-height: 1.2;
+  letter-spacing: -0.03em;
+  text-wrap: balance;
+  color: var(--ink);
+}
+
+.jv.jv-chat.is-interactive .jv-reply .jarvis-markdown > p.jv-lead.jv-lead--long {
+  max-width: min(100%, 30em);
+  font-size: clamp(19px, 0.9cqw + 13px, 25px);
+  line-height: 1.3;
+  letter-spacing: -0.022em;
+}
+
+.jv.jv-chat.is-interactive .jv-reply .jarvis-markdown > p.jv-lead .jv-lead__b {
+  color: var(--accent-ink);
+}
+
+.jv.jv-chat.is-interactive .jv-reply .jarvis-markdown a {
+  color: var(--accent-ink);
+  text-decoration-color: color-mix(in srgb, var(--accent) 55%, transparent);
+  text-underline-offset: 0.2em;
+}
+
+.jv .jv-time {
+  color: var(--accent-ink);
+  font-weight: 580;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+/* Insights and Activity sit quietly between the name row and the answer */
+.jv.jv-chat.is-interactive .jv-ic-insights {
+  max-width: 36em;
+  margin: 2px 0 6px;
+}
+
+.jv.jv-chat:not(.is-interactive) .jv-activity {
+  max-width: 38em;
+}
+
+/* Actions and sources ------------------------------------------------------------------------- */
+.jv.jv-chat.has-ic-field .jv-reply-actions .jv-btn {
+  height: 34px;
+  padding: 0 14px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-pill);
+  background: color-mix(in srgb, var(--surface-raised) 82%, transparent);
+  color: var(--ink);
+  -webkit-backdrop-filter: blur(8px);
+  backdrop-filter: blur(8px);
+}
+
+.jv.jv-chat.has-ic-field .jv-reply-actions .jv-btn:hover {
+  background: var(--fill-selected);
+}
+
+.jv.jv-chat.has-ic-field .jv-reply-actions .jv-btn svg {
+  color: var(--accent-ink);
+}
+
+.jv.jv-chat.has-ic-field .jv-reply-links {
+  max-width: 36em;
+}
+
+.jv.jv-chat.has-ic-field .jv-reply-links summary {
+  padding: 6px 10px;
+  margin-left: 0;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-pill);
+  background: color-mix(in srgb, var(--surface-raised) 60%, transparent);
+}
+
+.jv.jv-chat.has-ic-field .jv-reply-links[open] {
+  padding: 4px;
+  border: 1px solid var(--line);
+  border-radius: var(--jv-r-card);
+  background: color-mix(in srgb, var(--surface-raised) 84%, transparent);
+}
+
+.jv.jv-chat.has-ic-field .jv-reply-links[open] summary {
+  border-color: transparent;
+  background: transparent;
+}
+
+.jv.jv-chat.has-ic-field .jv-reply-links button {
+  margin-left: 0;
+  padding: 7px 10px;
+}
+
+/* Studio ---------------------------------------------------------------------------------------- */
+.jv.jv-chat:has(.jv-ic-studio) .jv-ic-nav {
+  padding-right: 12px;
+}
+
+.jv .jv-ic-studio {
+  position: relative;
+  z-index: 2;
+  flex: 0 0 var(--studio-w);
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  margin: 0 18px 18px 0;
+  overflow: hidden;
+  border: 1px solid var(--line-strong);
+  border-radius: 22px;
+  background: color-mix(in srgb, var(--surface) 76%, transparent);
+  -webkit-backdrop-filter: blur(14px);
+  backdrop-filter: blur(14px);
+  box-shadow: var(--shadow-card);
+  animation: jv-ic-studio-in 0.46s var(--horizon-ease) both;
+}
+
+@keyframes jv-ic-studio-in {
+  from { flex-basis: 0; margin-left: -18px; opacity: 0; }
+}
+
+.jv .jv-ic-studio__bar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 48px;
+  padding: 6px 10px 6px 18px;
+  border-bottom: 1px solid var(--line);
+  font-size: 13px;
+}
+
+.jv .jv-ic-studio__bar b {
+  font-size: 14px;
+  font-weight: 620;
+  color: var(--ink);
+}
+
+.jv .jv-ic-studio__bar span:not(.jv-grow) {
+  color: var(--ink-faint);
+  font-size: 12px;
+}
+
+.jv .jv-ic-studio__body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  padding: 14px 16px 20px;
+  scrollbar-width: thin;
+}
+
+.jv.jv-chat:has(.jv-ic-studio) > .jv-dock {
+  left: calc((100% - var(--studio-w) - 18px) / 2);
+  width: min(900px, calc(100% - var(--studio-w) - 18px - 2 * var(--pad)));
+  min-width: 300px;
+}
+
+@container conversation (max-width: 860px) {
+  .jv.jv-chat:has(.jv-ic-studio) .jv-stage {
+    position: relative;
+  }
+
+  .jv .jv-ic-studio {
+    position: absolute;
+    inset: 0 14px 96px;
+    margin: 0;
+    flex: none;
+    background: color-mix(in srgb, var(--surface) 94%, transparent);
+  }
+
+  .jv.jv-chat:has(.jv-ic-studio) > .jv-dock {
+    left: 50%;
+    width: min(760px, calc(100% - 2 * var(--pad)));
+    min-width: 0;
+  }
+}
+
+/* Browser beside conversation keeps the same backdrop */
+.jv.jv-chat.has-ic-field .jv-ic-workspace {
+  padding-inline: var(--pad);
+}
+
+/* Narrow ---------------------------------------------------------------------------------------- */
+/* The message count gives way before the header squeezes it into a cut-off fragment. */
+@container conversation (max-width: 860px) {
+  .jv.jv-chat.has-ic-field > .jv-pagehead .jv-sub {
+    display: none;
+  }
+}
+
+@container conversation (max-width: 640px) {
+  .jv .jv-ic-nav__btn {
+    padding: 0 7px;
+  }
+
+  .jv .jv-ic-nav__btn:not(.is-accent):not([aria-pressed]):not([aria-expanded]) {
+    font-size: 0;
+    gap: 0;
+  }
+
+  .jv .jv-ic-nav__btn:not(.is-accent):not([aria-pressed]):not([aria-expanded]) svg {
+    width: 16px;
+    height: 16px;
+  }
+
+  .jv.jv-chat.is-interactive .jv-reply .jarvis-markdown {
+    max-width: none;
+  }
+}
+
+/* Motion ---------------------------------------------------------------------------------------- */
+html[data-motion="reduced"] .jv .jv-ic-field canvas,
+html[data-motion="reduced"] .jv .jv-ic-studio,
+html[data-motion="reduced"] .jv .jv-ic-history__list,
+html[data-motion="reduced"] .jv.jv-chat .jv-turn {
+  animation: none;
+  transition: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .jv .jv-ic-field canvas,
+  .jv .jv-ic-studio,
+  .jv .jv-ic-history__list,
+  .jv.jv-chat .jv-turn {
+    animation: none;
+    transition: none;
+  }
+}

@@ -1,0 +1,301 @@
+// The wire of the optional Live entry (`/voice/live`) as the Windows client speaks it, in this one module so a contract change lands here and
+// nowhere else. Pin: backend 56fb60c66 (the host `live-entry.ts` with the typed press storage of b39e68d24 and the device's stopped-motion
+// receipt of 0be5e8d7c), the broker of 7ff62c2f3 on d7609e19f on 7ad4ddd9c on 02325b73a (the typed lookup `typed_<messageId>`, retained across an epoch, stopped by a
+// grant-wide `all_work`, and ended by `failed` when its executor failed), the reference client rules of c74e7717c `live-entry-client.testkit.ts` (blob 71939adc) and a04ce632a
+// `live-typed-client.testkit.ts` (blob a15e016c, the History binding of a press), the broker handshake of fc93067a5 (`ready` carries
+// jarvisSessionId, grantId and epoch; the hangup `requestId` is optional). Typed frames are voice-text-wire.mjs's and travel on this same socket
+// unchanged and unstamped.
+//
+// Work has one of two executors, and the EXECUTOR is what the frame says, never what its call id looks like: a frame with a `delegationId` is provider work (any
+// call id, even one that starts with `typed_`), and a frame with NONE is a lookup Dan typed, whose call id must then be `typed_<messageId>` (the broker's W14). A
+// lookup with another call id, or a `delegationId` that is null or empty, is malformed and is never repaired or completed with an invented id. The same call id and
+// epoch can name one provider call and one lookup, so an identity is the epoch, the call id AND the executor: it is that for `work.started`, `work.finished`,
+// `work.effect`, each `session.resumed.retained[]` item and each `receipt.calls[]` entry of a control result (two lines for one epoch and call id are valid only when
+// the executors differ). `failed` is a lookup outcome only: a provider call that fails is still `answered` on the wire, so a provider `failed` is malformed.
+//
+// Nothing here is a provider command. A client frame is one of: `jarvis.live.offer {sdp}`, `jarvis.live.end`, a stamped control
+// (`stop`, `share`, `hangup`: the grant, session and epoch of the latest `ready`) or a typed frame. Every decoder returns a fresh object holding only
+// the fields it knows, or null; nothing is repaired. The renderer never sees a grant or an epoch: `publicEvent` is the one way a frame leaves main.
+
+export const liveRoute = "/voice/live";
+export const liveMaxSdpChars = 65536;
+export const liveScope = "windows";
+
+export const liveTypes = Object.freeze({
+  entry: "jarvis.live.entry",
+  offer: "jarvis.live.offer",
+  ready: "jarvis.live.ready",
+  refused: "jarvis.live.refused",
+  end: "jarvis.live.end",
+  ended: "jarvis.live.ended",
+  stop: "jarvis.live.stop",
+  share: "jarvis.live.share",
+  hangup: "jarvis.live.hangup",
+  controlResult: "jarvis.live.control.result",
+  state: "jarvis.live.state",
+  sessionEnded: "jarvis.live.session.ended",
+  sessionResumed: "jarvis.live.session.resumed",
+  workStarted: "jarvis.live.work.started",
+  workFinished: "jarvis.live.work.finished",
+  workEffect: "jarvis.live.work.effect",
+  shareRevoke: "jarvis.live.share.revoke",
+});
+export const controlTypes = Object.freeze([liveTypes.stop, liveTypes.share, liveTypes.hangup]);
+/** The terminal outcome of a typed lookup whose executor threw, answered `ok:false` or timed out (7ff62c2f3). It says the lookup did not succeed and nothing about an effect. */
+export const lookupFailed = "failed";
+
+const requestIdPattern = /^[A-Za-z0-9_-]{1,128}$/;
+export const validRequestId = value => typeof value === "string" && requestIdPattern.test(value);
+const name = value => typeof value === "string" && value.length > 0 && value.length <= 200;
+const epochOf = value => Number.isInteger(value) && value > 0;
+export const validBinding = value => !!value && name(value.jarvisSessionId) && name(value.grantId) && epochOf(value.epoch);
+const stamp = frame => ({ jarvisSessionId: frame.jarvisSessionId, grantId: frame.grantId, epoch: frame.epoch });
+
+const typedCallPattern = /^typed_[A-Za-z0-9_-]{1,122}$/;
+/** The call id of a lookup Dan typed on the host (`typed_<messageId>`, within the broker's 128 characters). */
+export const isTypedCall = callId => typeof callId === "string" && typedCallPattern.test(callId);
+/** The executor is the explicit evidence: a delegation id means the provider's work, none means a lookup. The call id never decides it. */
+export const executorOf = item => (item.delegationId === undefined ? "lookup" : "provider");
+/** A lookup has no delegation id at all (not null, not empty) and the call id of a typed message; provider work has a delegation id. */
+const identified = item => (item.delegationId === undefined ? isTypedCall(item.callId) : name(item.delegationId));
+const identity = item => (item.delegationId === undefined ? {} : { delegationId: item.delegationId });
+/** One work identity: epoch, call id and executor. Two executors may share the first two, and that is two works. */
+export const workKey = item => `${item.epoch}:${item.callId}:${executorOf(item)}`;
+/** The typed message a lookup answers (`typed_<messageId>`), for one notice per message and for nothing else: it never says who the executor is. */
+export const lookupMessageId = callId => (isTypedCall(callId) ? callId.slice("typed_".length) : undefined);
+/**
+ * A lookup the host says is no longer running, with no word on how it ended (its `work.finished` never came): it leaves the running list and nothing is claimed about it.
+ * It is neither a success nor a failure, neither a stop nor a delivery, and it says nothing about a device. A later exact `work.finished` for it refines it once.
+ */
+export const lookupEnded = callId => ({ type: "live.work", phase: "ended", callId, outcome: "unknown" });
+
+/** The frame that opens the entry: nothing is minted yet. Another scope than `windows` is not for this client. */
+export function validEntry(frame) {
+  if (frame?.type !== liveTypes.entry || frame.experimental !== true || frame.scope !== liveScope) return null;
+  return Number.isInteger(frame.maxSdpChars) && frame.maxSdpChars > 0 ? { maxSdpChars: frame.maxSdpChars } : null;
+}
+
+/** The answer and the identity of one epoch. */
+export function validLiveReady(frame) {
+  if (frame?.type !== liveTypes.ready || !validBinding(frame)) return null;
+  if (typeof frame.sdpAnswer !== "string" || frame.sdpAnswer.length === 0 || frame.sdpAnswer.length > 200_000 || typeof frame.video !== "boolean") return null;
+  return { binding: stamp(frame), sdpAnswer: frame.sdpAnswer, video: frame.video };
+}
+
+/** `denied` leaves the entry open for a corrected offer; `fallback` means no Live exists and the ordinary Voice route is the one to use. */
+export function validRefused(frame) {
+  if (frame?.type !== liveTypes.refused || !["denied", "fallback"].includes(frame.status)) return null;
+  return typeof frame.reason === "string" && frame.reason.length > 0 && frame.reason.length <= 64 ? { status: frame.status, reason: frame.reason } : null;
+}
+
+export function validEnded(frame) {
+  if (frame?.type !== liveTypes.ended || typeof frame.reason !== "string" || frame.reason.length === 0 || frame.reason.length > 64) return null;
+  return {
+    reason: frame.reason,
+    ...(name(frame.jarvisSessionId) ? { jarvisSessionId: frame.jarvisSessionId } : {}),
+    ...(name(frame.grantId) ? { grantId: frame.grantId } : {}),
+  };
+}
+
+const resultStatuses = new Set(["applied", "nothing_running", "rejected"]);
+const receiptCall = call => !!call && epochOf(call.epoch) && name(call.callId) && name(call.tool) && typeof call.effect === "string" && call.effect.length > 0 && call.effect.length <= 64 && identified(call);
+/**
+ * The host's receipt of a stop (`scope`, `workTouched`, the calls it touched), or null when any part is malformed. A call is named by its ORIGINAL epoch, call id and
+ * executor: a provider call and a lookup that share an epoch and call id keep BOTH lines (the host dedupes only `stoppedCallIds`), the same executor twice is ambiguous,
+ * and `effect` is the host's word ("unconfirmed" means dispatched and stopped, device unknown; "never_started" means queued): it is never taken for a device Stop.
+ */
+function validStopReceipt(receipt) {
+  if (!receipt || typeof receipt !== "object" || !["playback", "work"].includes(receipt.scope) || typeof receipt.workTouched !== "boolean") return null;
+  if (!Array.isArray(receipt.calls) || receipt.calls.length > 64 || !receipt.calls.every(receiptCall)) return null;
+  if (new Set(receipt.calls.map(workKey)).size !== receipt.calls.length) return null;
+  return { scope: receipt.scope, workTouched: receipt.workTouched, calls: receipt.calls.map(call => ({ epoch: call.epoch, callId: call.callId, ...identity(call), tool: call.tool, effect: call.effect })) };
+}
+/** The host's answer to one control. It is matched by request id (or by `for`, when none was sent) before any stale check. */
+export function validControlResult(frame) {
+  if (frame?.type !== liveTypes.controlResult || !controlTypes.includes(frame.for)) return null;
+  if (frame.requestId !== undefined && !validRequestId(frame.requestId)) return null;
+  const result = frame.result;
+  if (!result || !resultStatuses.has(result.status)) return null;
+  if (result.status === "rejected" && (typeof result.reason !== "string" || result.reason.length === 0 || result.reason.length > 64)) return null;
+  const receipt = result.status === "applied" && result.receipt !== undefined ? validStopReceipt(result.receipt) : undefined;
+  if (result.status === "applied" && result.receipt !== undefined && !receipt) return null;
+  return {
+    for: frame.for,
+    ...(frame.requestId ? { requestId: frame.requestId } : {}),
+    result: {
+      status: result.status,
+      ...(result.status === "rejected" ? { reason: result.reason } : {}),
+      ...(Array.isArray(result.stoppedCallIds) ? { stoppedCallIds: result.stoppedCallIds.filter(name) } : {}),
+      ...(receipt ? { receipt } : {}),
+      ...(result.duplicate === true ? { duplicate: true } : {}),
+    },
+  };
+}
+/** What may leave main: the receipt names a call by call id (and delegation id when it has one) and never by epoch. */
+export function publicResult(result) {
+  const { receipt, ...rest } = result;
+  return receipt ? { ...rest, receipt: { scope: receipt.scope, workTouched: receipt.workTouched, calls: receipt.calls.map(({ epoch, ...call }) => call) } } : rest;
+}
+
+const retainedWork = item => item && epochOf(item.epoch) && name(item.callId) && name(item.tool) && identified(item);
+const kept = item => ({ epoch: item.epoch, callId: item.callId, ...identity(item), tool: item.tool });
+
+/**
+ * A frame the broker stamped with the grant, session and epoch it was made in, or null. Its `binding` is what the stale rule compares;
+ * the rest is what it says. `control.result` is not one of these: it is matched by its request id first.
+ */
+export function validBroker(frame) {
+  if (!frame || !validBinding(frame)) return null;
+  const binding = stamp(frame);
+  switch (frame.type) {
+    case liveTypes.state:
+      return frame.state === "live" || frame.state === "degraded" ? { type: frame.type, binding, state: frame.state } : null;
+    case liveTypes.sessionEnded:
+      // The retained call ids are provider work the session end left running; a lookup is listed by `session.resumed` only, so a call id here never names one.
+      return typeof frame.reason === "string" && frame.reason.length > 0 && frame.reason.length <= 64 && typeof frame.reconnectable === "boolean"
+        && Array.isArray(frame.retainedCallIds) && frame.retainedCallIds.length <= 64 && frame.retainedCallIds.every(name)
+        ? { type: frame.type, binding, reason: frame.reason, reconnectable: frame.reconnectable, retainedCallIds: [...frame.retainedCallIds] } : null;
+    case liveTypes.sessionResumed:
+      // Provider work and lookups running past an epoch, each once per executor: two entries for one epoch, call and executor are ambiguous. A lookup is older than the epoch that resumes it.
+      return Array.isArray(frame.retained) && frame.retained.length <= 64 && frame.retained.every(retainedWork)
+        && new Set(frame.retained.map(workKey)).size === frame.retained.length
+        && frame.retained.every(item => executorOf(item) === "provider" || item.epoch < frame.epoch)
+        ? { type: frame.type, binding, retained: frame.retained.map(kept) } : null;
+    case liveTypes.workStarted:
+      return name(frame.callId) && name(frame.tool) && identified(frame)
+        ? { type: frame.type, binding, ...identity(frame), callId: frame.callId, tool: frame.tool } : null;
+    case liveTypes.workFinished:
+      // `failed` is the outcome of a lookup whose executor failed or timed out. A provider call never ends that way, so it is not repaired into one.
+      return name(frame.callId) && identified(frame) && typeof frame.outcome === "string" && frame.outcome.length <= 64
+        && (frame.outcome !== lookupFailed || frame.delegationId === undefined)
+        ? { type: frame.type, binding, ...identity(frame), callId: frame.callId, outcome: frame.outcome } : null;
+    case liveTypes.workEffect:
+      // A lookup is never device motion: its effect decodes (so it is counted, not lost) and the ledger, which never starts one, judges it `unknown`.
+      return name(frame.callId) && identified(frame) && typeof frame.effect === "string" && frame.effect.length <= 64
+        ? { type: frame.type, binding, ...identity(frame), callId: frame.callId, effect: frame.effect, ...(name(frame.receiptId) ? { receiptId: frame.receiptId } : {}) } : null;
+    case liveTypes.shareRevoke:
+      return ["camera", "screen"].includes(frame.source) && typeof frame.reason === "string" && frame.reason.length <= 64
+        ? { type: frame.type, binding, source: frame.source, reason: frame.reason } : null;
+    default:
+      return null;
+  }
+}
+
+/** The one offer of an epoch. The host reads only `type` and `sdp`, and refuses anything else. */
+export function offerFrame(sdp) {
+  if (typeof sdp !== "string" || !sdp.startsWith("v=0") || sdp.length > liveMaxSdpChars) return null;
+  return { type: liveTypes.offer, sdp };
+}
+
+export const endFrame = () => ({ type: liveTypes.end });
+
+/** The one effect that proves a physical Stop, and the one that says it did not happen. Any other string is another valid effect and proves nothing. */
+export const deviceEffects = Object.freeze({ stopped: "device_stopped", notStopped: "device_not_stopped" });
+
+/**
+ * The motion this run has seen start, so a later effect frame is judged against a start and not against the call that is still open. A record is
+ * bound to the call's ORIGINAL epoch, its call id and its delegation id, and nothing but an effect frame ever concludes it: `work.finished`, a cancel,
+ * a timeout, `session.ended`, a lost transport and a control result say nothing about the device, so none of them touches a record, and an effect
+ * after any of them is still judged. One receipt id (the host's stopId) proves one stop: it is accepted once per run, for one call.
+ *
+ * `judge` takes a decoded `work.effect` broker frame and returns `{ ok, verdict }`. A frame that is not `ok` is dropped by the caller and never
+ * reaches the renderer. The verdicts: `unknown` (no such start at that epoch and call), `mismatch` (another delegation), `other` (an effect that is neither
+ * of the two: valid, and it concludes nothing), `duplicate` (the call is already concluded, or the receipt was used), `unreceipted` (a `device_stopped` with
+ * no receipt id), `stopped` and `not_stopped`.
+ */
+export function createMotionLedger() {
+  const motion = new Map();
+  const receipts = new Set();
+  const key = (epoch, callId) => `${epoch}:${callId}`;
+  return {
+    start(epoch, callId, delegationId) {
+      if (!epochOf(epoch) || !name(callId) || !name(delegationId) || motion.has(key(epoch, callId))) return;
+      motion.set(key(epoch, callId), { delegationId });
+    },
+    has: (epoch, callId) => motion.has(key(epoch, callId)),
+    judge(frame) {
+      // A lookup is not device motion, whatever epoch and call id it shares with a provider call that is.
+      if (frame.delegationId === undefined) return { ok: false, verdict: "unknown" };
+      const record = motion.get(key(frame.binding.epoch, frame.callId));
+      if (!record) return { ok: false, verdict: "unknown" };
+      if (record.delegationId !== frame.delegationId) return { ok: false, verdict: "mismatch" };
+      if (frame.effect !== deviceEffects.stopped && frame.effect !== deviceEffects.notStopped) return { ok: true, verdict: "other" };
+      if (record.receiptId !== undefined || record.notStopped) return { ok: false, verdict: "duplicate" };
+      if (frame.effect === deviceEffects.notStopped) { record.notStopped = true; return { ok: true, verdict: "not_stopped" }; }
+      if (frame.receiptId === undefined) return { ok: false, verdict: "unreceipted" };
+      if (receipts.has(frame.receiptId)) return { ok: false, verdict: "duplicate" };
+      record.receiptId = frame.receiptId;
+      receipts.add(frame.receiptId);
+      return { ok: true, verdict: "stopped" };
+    },
+    /** The call ids whose Stop the device receipted. */
+    stopped: () => [...motion].filter(([, record]) => record.receiptId !== undefined).map(([at]) => at.slice(at.indexOf(":") + 1)),
+  };
+}
+
+const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+/**
+ * Whether one History page proves a message the client was unsure about is stored (a04ce632a `history_binding`, the rule of the typed-client testkit). It is the
+ * whole storage binding and nothing else: the page was read as `owner`, one message is on the call's original conversation, has kind `voice`, carries
+ * `submissionId` equal to the client's own message id (a UUID, compared without regard to case), carries a `sourceTurnId`, and has a message id of its own.
+ * The same words, an entry with no binding, another kind, conversation, owner or id, or no entry never settle it. Two different messages for one id are `ambiguous`.
+ * Windows asks one thing more than the reference client: the one message must also show Dan's own words (trimmed), or it is a `conflict` and the doubt stays.
+ * `saved` is storage and nothing more: it does not say the press was dispatched, injected or spoken.
+ */
+export function historyVerdict(page, { owner, conversationId, id, text }) {
+  const none = { status: "not_found" };
+  if (!name(owner) || !name(conversationId) || !name(id) || typeof text !== "string") return none;
+  if (!page || typeof page !== "object" || page.owner !== owner || !Array.isArray(page.messages)) return none;
+  const own = id.toLowerCase();
+  const stored = new Map();
+  for (const message of page.messages) {
+    if (!message || typeof message !== "object" || !name(message.messageId) || message.conversationId !== conversationId || message.submissionKind !== "voice") continue;
+    const submission = typeof message.submissionId === "string" ? message.submissionId.toLowerCase() : "";
+    if (!uuidPattern.test(submission) || submission !== own || !name(message.sourceTurnId)) continue;
+    stored.set(message.messageId, message);
+  }
+  if (stored.size === 0) return none;
+  if (stored.size > 1) return { status: "ambiguous" };
+  const [[messageId, message]] = stored;
+  return typeof message.text === "string" && message.text.trim() === text.trim() ? { status: "saved", messageId } : { status: "conflict", messageId };
+}
+
+/**
+ * The rows of the server's `GET /conversation/history` page as `historyVerdict` reads them. The route names a stored message `id` and its conversation `sessionId`
+ * (and carries `text`, `submissionId`, `submissionKind` and `sourceTurnId` under the names `historyVerdict` already uses); the binding of a04ce632a names them
+ * `messageId` and `conversationId`. This is that rename and nothing else: a row that is not an object is dropped, a field is never invented, and anything that is
+ * not an array is null so that a malformed page settles nothing.
+ */
+export function historyMessages(rows) {
+  if (!Array.isArray(rows)) return null;
+  return rows.filter(row => row && typeof row === "object").map(({ id, sessionId, messageId: _messageId, conversationId: _conversationId, ...rest }) => ({ ...rest, messageId: id, conversationId: sessionId }));
+}
+
+export const stopTargets = Object.freeze({
+  speech: () => ({ kind: "speech" }),
+  allWork: () => ({ kind: "all_work" }),
+  work: delegationId => (name(delegationId) ? { kind: "work", delegationId } : null),
+  retainedWork: (epoch, callId) => (epochOf(epoch) && name(callId) ? { kind: "retained_work", epoch, callId } : null),
+});
+
+/** A control stamped with the latest `ready`. The request id is left out when none is given: a hangup needs none. */
+export function controlFrame(type, binding, fields = {}, requestId) {
+  if (!controlTypes.includes(type) || !validBinding(binding)) return null;
+  if (requestId !== undefined && !validRequestId(requestId)) return null;
+  return { type, jarvisSessionId: binding.jarvisSessionId, grantId: binding.grantId, epoch: binding.epoch, ...(requestId === undefined ? {} : { requestId }), ...fields };
+}
+
+/** What may leave main for the renderer: no grant, no epoch and no session identity. Retained work is named by its call id only. */
+export function publicEvent(frame) {
+  switch (frame.type) {
+    case liveTypes.state: return { type: "live.state", state: frame.state };
+    case liveTypes.sessionEnded: return { type: "live.session.ended", reason: frame.reason, reconnectable: frame.reconnectable, retained: frame.retainedCallIds };
+    case liveTypes.sessionResumed: return { type: "live.session.resumed", retained: frame.retained.map(({ callId, tool, ...rest }) => ({ callId, ...identity(rest), tool })) };
+    case liveTypes.workStarted: return { type: "live.work", phase: "started", callId: frame.callId, ...identity(frame), tool: frame.tool };
+    case liveTypes.workFinished: return { type: "live.work", phase: "finished", callId: frame.callId, ...identity(frame), outcome: frame.outcome };
+    case liveTypes.workEffect: return { type: "live.work", phase: "effect", callId: frame.callId, ...identity(frame), effect: frame.effect, ...(frame.receiptId ? { receiptId: frame.receiptId } : {}) };
+    case liveTypes.shareRevoke: return { type: "live.share.revoke", source: frame.source, reason: frame.reason };
+    default: return null;
+  }
+}

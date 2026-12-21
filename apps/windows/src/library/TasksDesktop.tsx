@@ -8,16 +8,13 @@ import { ArrowLeft, ArrowUpRight, Briefcase, House, CalendarBlank, Flag, Bell, C
 import { formatDate, localDate, type Library, type Scope, type Task } from "./useLibrary";
 import { DeleteRecord, ListState, MoveButtons, Seg, useChange, VaultFresh, type RecordPane } from "./DesktopParts";
 import { weekStrip } from "./task-week.mjs";
+import { doneShown, groupNames, groupOf, taskList } from "./task-list.mjs";
+import { useControl, useControlPart, useVisibleKeys, type ControlItem } from "../control/useWorkspaceControl";
+import { useGuidedView } from "../control/useGuidedView";
+import { resolveTasksGuide } from "../control/guided-data-views.mjs";
 import "../design/library.css";
 
-export const groupNames = ["Pinned", "Overdue", "Today", "Upcoming", "No date", "Completed"] as const;
-export function groupOf(task: Task, today: string) {
-  if (task.done) return "Completed";
-  if (!task.due) return "No date";
-  return task.due === today ? "Today" : task.due < today ? "Overdue" : "Upcoming";
-}
-// Completed tasks pile up, so the group starts short and opens on request.
-const doneShown = 5;
+export { groupNames, groupOf };
 
 export function dueText(task: Task, today: string) {
   if (!task.due) return "No date";
@@ -199,21 +196,11 @@ export function TasksDesktop({ library, showSource }: { library: Library; showSo
     setAdding("");
   }
 
-  const needle = query.trim().toLowerCase();
-  const scoped = tasks.rows.filter(task => scope === "All" || taskScope(task) === scope);
-  const matching = scoped.filter(task => [task.title, sourceName(task.noteId)].some(text => text.toLowerCase().includes(needle)));
-  const active = matching.filter(task => !task.done);
+  const pins = library.prefs.pinnedTaskIds;
+  const { needle, matching, active, filtered, groups, matchesDay } = taskList({ rows: tasks.rows, scope, scopeOf: taskScope, sourceName, query, day, today,
+    sort: library.prefs.taskSort, pinned: library.taskPinned, pinRank: task => pins.indexOf(library.taskPinId(task)), allDone });
   const open = active.length;
   const tiles = [...weekStrip(matching, today), { key: "undated", date: "", today: false, count: active.filter(t => !t.due).length, foot: "" }];
-  const matchesDay = (task: Task, key: string) => key === "undated" ? !task.due : key === "overdue" ? !!task.due && task.due < today : task.due === key;
-  const filtered = matching
-    .filter(task => !day || !task.done && matchesDay(task, day))
-    .sort((a, b) => a.due.localeCompare(b.due) || a.time.localeCompare(b.time));
-  if (library.prefs.taskSort === "priority") {
-    const ranks: Record<string, number> = { High: 0, Medium: 1, Normal: 2 };
-    filtered.sort((a, b) => ranks[a.priority] - ranks[b.priority]);
-  }
-  const pins = library.prefs.pinnedTaskIds;
   function reorder(visible: string[]) {
     // Pinned tasks hidden by the scope or the search keep their place; only the shown ones trade places.
     const shown = new Set(visible);
@@ -223,13 +210,45 @@ export function TasksDesktop({ library, showSource }: { library: Library; showSo
   const pending = [...tasks.edits.values()].filter(edit => edit.draft.id !== draft?.id);
   const chosen = tiles.find(tile => tile.key === day);
   const chosenName = !chosen ? "" : chosen.key === "undated" ? "without a date" : chosen.key === "overdue" ? "overdue" : "due " + (chosen.today ? "today" : dayLabel(chosen.date));
+  const openEdit = (id: string) => { setScope("All"); tasks.setQuery(""); setDay(""); tasks.open(id); };
+
+  // Voice and Chat can point at what is on screen: the scope choices, then the rows in the order drawn and in sight.
+  const scroller = useRef<HTMLDivElement>(null);
+  const opened = (id: string) => (state: { surface: string; parts: Record<string, any> }) => state.surface === "tasks" && state.parts.tasks?.selected === id;
+  const rows: ControlItem[] = [
+    ...pending.map(edit => ({ key: "task-edit:" + edit.draft.id, label: "Unsaved task · " + (edit.draft.title || "Untitled task"), action: "open" as const, run: () => openEdit(edit.draft.id), check: opened(edit.draft.id) })),
+    ...groups.flatMap(group => group.shown.map(task => ({ key: "task:" + task.id, label: group.name + " · " + name(task), action: "open" as const, run: () => tasks.open(task.id), check: opened(task.id) }))),
+  ];
+  const visible = useVisibleKeys(scroller, rows.map(row => row.key).join("\n"));
+  useControlPart(useControl(), "tasks", [
+    ...(["All", "Work", "Personal"] as Scope[]).map(value => ({ key: "scope:" + value, label: "Task scope · " + value + (value === scope ? " (shown)" : ""), action: "select" as const,
+      run: () => setScope(value), check: (state: { parts: Record<string, any> }) => state.parts.tasks?.scope === value })),
+    ...rows.filter(row => visible.has(row.key)),
+  ], { scope, selected: draft?.id ?? null });
+  useGuidedView("tasks", request => resolveTasksGuide(request, {
+    signedOut: library.remote && !library.account,
+    loading: library.loading,
+    error: !!library.error && tasks.rows.length === 0,
+    scope,
+    day,
+    query,
+    today: localDate(),
+    groups,
+    filteredCount: filtered.length,
+    listElement: list.current,
+    groupElement: groupName => Array.from(scroller.current?.querySelectorAll<HTMLElement>('[role="group"]') ?? []).find(el => el.getAttribute("aria-label") === groupName) ?? null,
+  }, {
+    setScope,
+    setDay,
+    clearQuery: () => tasks.setQuery(""),
+  }));
 
   function row(task: Task, pinnedIds?: string[]) {
     const selected = task.id === anchor?.id, late = !task.done && !!task.due && task.due < today;
     return <div className={"jv-task" + (selected ? " is-selected" : "")} key={task.id} data-done={task.done}>
       <button type="button" className="jv-check" role="checkbox" aria-checked={task.done} aria-label={`${task.done ? "Reopen" : "Complete"} task: ${task.title}`} onClick={event => tick(event.currentTarget, !task.done, () => { void toggleTask(task.id); })}>
         <Check weight="bold" aria-hidden="true" /></button>
-      <button type="button" className="jv-task__open" data-record-id={task.id} aria-current={selected || undefined} aria-label={`Open task: ${task.title}`} onClick={() => tasks.open(task.id)}>
+      <button type="button" className="jv-task__open" data-record-id={task.id} data-control-key={"task:" + task.id} aria-current={selected || undefined} aria-label={`Open task: ${task.title}`} onClick={() => tasks.open(task.id)}>
         <span className="jv-task-summary">
           <span className="jv-row">
             <Priority task={task} />
@@ -281,26 +300,23 @@ export function TasksDesktop({ library, showSource }: { library: Library; showSo
     </section>
     <div className={"jv-lib-cols" + (draft ? " has-detail" : "")}>
       <section ref={list} className="jv-panel jv-lib-list" aria-label="Tasks">
-        <div className="jv-panel__body jv-panel__body--flush jv-scroll">
+        <div ref={scroller} className="jv-panel__body jv-panel__body--flush jv-scroll">
           {chosen && <div className="jv-row jv-day-choice"><span>Open tasks {chosenName}</span><span className="jv-grow" />
             <button type="button" className="jv-btn jv-btn--sm jv-btn--ghost" onClick={() => setDay("")}>Show every day<X size={12}/></button></div>}
           {order.error && <p className="jv-lib-note" role="alert">{order.error}</p>}
           {!!pending.length && <><div className="jv-ghead"><span>Unsaved changes</span><span className="jv-count">{pending.length}</span></div>
             {pending.map(edit => <div className="jv-task" key={edit.draft.id}><PencilSimple className="jv-task__pin" aria-hidden="true" />
-              <button type="button" className="jv-task__open" onClick={() => { setScope("All"); tasks.setQuery(""); setDay(""); tasks.open(edit.draft.id); }}>
+              <button type="button" className="jv-task__open" data-control-key={"task-edit:" + edit.draft.id} onClick={() => openEdit(edit.draft.id)}>
                 <span className="jv-task__title jv-trunc">{edit.draft.title || "Untitled task"}</span><span className="jv-grow" /><span className="jv-task__meta">{edit.anchor ? "Edited" : "New"}</span></button></div>)}</>}
-          {groupNames.map(name => {
-            const rows = filtered.filter(task => library.taskPinned(task) ? name === "Pinned" : groupOf(task, today) === name);
-            if (!rows.length) return null;
-            const pinnedGroup = name === "Pinned", short = name === "Completed" && !allDone && !needle && rows.length > doneShown;
-            if (pinnedGroup) rows.sort((a, b) => pins.indexOf(library.taskPinId(a)) - pins.indexOf(library.taskPinId(b)));
+          {groups.map(({ name, rows, shown }) => {
+            const pinnedGroup = name === "Pinned";
             const ids = pinnedGroup && ordering ? rows.map(task => library.taskPinId(task)) : undefined;
             return <div key={name} role="group" aria-label={name}>
               <div className="jv-ghead"><span>{name}</span><span className="jv-count">{rows.length}</span><span className="jv-grow" />
                 {pinnedGroup && rows.length > 1 && <button type="button" className="jv-btn jv-btn--sm jv-btn--ghost" aria-pressed={ordering} onClick={() => setOrdering(!ordering)}>{ordering ? "Done" : "Pinned order"}</button>}
                 {name === "Completed" && !needle && rows.length > doneShown && <button type="button" className="jv-btn jv-btn--sm jv-btn--ghost" aria-expanded={allDone} onClick={() => setAllDone(!allDone)}>{allDone ? "Show fewer" : "Show all " + rows.length}</button>}
               </div>
-              {(short ? rows.slice(0, doneShown) : rows).map(task => row(task, ids))}
+              {shown.map(task => row(task, ids))}
             </div>;
           })}
           {!filtered.length && <ListState library={library}>

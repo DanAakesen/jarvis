@@ -1,17 +1,43 @@
+import {PageReadContext} from "../ui/useWorkspaceRead";
 import { notify } from "../design/Feedback";
 import { usePageState, usePageTopic } from "../design/PageMemory";
-import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type DragEvent, type MouseEvent, type PointerEvent } from "react";
+import { Fragment, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type DragEvent, type MouseEvent, type PointerEvent } from "react";
 import { ArrowsClockwise, CalendarBlank, CaretLeft, CaretRight, CheckCircle, Clock, MagnifyingGlass, MagnifyingGlassMinus, MagnifyingGlassPlus, MapPin, PencilSimple, Plus, WarningCircle, X } from "@phosphor-icons/react";
 import type { Library } from "../library/useLibrary";
 import { previewCalendar, replacePreviewCalendar, type CalendarEntry as Entry } from "./calendar-data";
 import { online } from "../ui/connectivity";
-import { eventPayload, useEventDraft } from "./EventDraft";
+import { useEventDraft, type Draft } from "./EventDraft";
+import { recordCalendarChange } from "./calendar-changes.mjs";
 import { dayKey, fieldTime } from "../../shared/event-time.mjs";
 import { addDays, bookedMinutes, daysBetween, length, onDay, placeInDay, weekStart } from "../home/home-data.mjs";
 import { Empty, Failed, Loading } from "../design/Widget";
 import { EventDialog } from "../calendar/EventDialog";
 import { isoWeek, lanes, moved } from "../calendar/calendar-layout.mjs";
+import {
+  allowsDeferredRetry,
+  applyUnsavedNonDateEditsToSeries,
+  buildDeleteRequest,
+  buildSaveRequest,
+  detailReadRequest,
+  editRestriction,
+  isReadOnlyEvent,
+  isRepeatingOccurrence,
+  masterReadRequest,
+  parseFreshDetail,
+  parseFreshMaster,
+  unconfirmedRecurringMessage,
+  type EditScope,
+} from "../calendar/recurring-edit.mjs";
+import {
+  formatAvailabilityDuration,
+  formatAvailabilityRange,
+  placeAvailabilitySlot,
+  type VerifiedCalendarAvailability,
+} from "../calendar/calendar-availability.mjs";
+import { useGuidedView } from "../control/useGuidedView";
+import { resolveCalendarGuide } from "../control/guided-data-views.mjs";
 import "../design/calendar.css";
+import "../calendar/calendar-availability.css";
 
 type Period = "Day" | "Week" | "Month" | "Agenda";
 type Read = { key: string; events: Entry[]; loading: boolean; error: string; truncated: boolean };
@@ -55,30 +81,85 @@ function serverKnowsMirror() { try { return localStorage.getItem(mirrorSeen) ===
 /** The events of one period. A reload of the same period keeps what is shown until the new answer arrives. */
 function useEvents(account: string | null, from: string, to: string, version: number): Read {
   const api = window.jarvisWindow, key = (account ?? "") + from + to;
-  const [state, setState] = useState<Read>(() => ({ key, events: api ? [] : previewCalendar(), loading: !!api && !!account, error: "", truncated: false }));
+  const reads=useContext(PageReadContext);
+  const params={from:at(from).toISOString(),to:at(to).toISOString()};
+  const slot=reads.key(account,"calendar",JSON.stringify(params));
+  type CalendarData={events:Entry[];truncated?:boolean};
+  const valid=(data:CalendarData)=>Array.isArray(data?.events);
+  const [state,setState]=useState<Read>(()=>{
+    const copy=api?reads.peek(slot,valid):undefined;
+    return {key,events:api?copy?.events??[]:previewCalendar(),loading:!!api&&!!account,error:"",truncated:!!copy?.truncated};
+  });
+  const lastVersion=useRef(version);
   useEffect(() => {
     if (!api) { setState({ key, events: previewCalendar(), loading: false, error: "", truncated: false }); return; }
     if (!account) { setState({ key, events: [], loading: false, error: "Sign in to load your calendar.", truncated: false }); return; }
     let active = true;
     setState(previous => ({ key, events: previous.key === key ? previous.events : [], loading: true, error: "", truncated: previous.key === key && previous.truncated }));
-    api.workspace<{ events: Entry[]; truncated?: boolean }>("calendar", { from: at(from).toISOString(), to: at(to).toISOString() }).then(data => {
+    const force=lastVersion.current!==version;
+    lastVersion.current=version;
+    void reads.read(slot,()=>api.workspace<CalendarData>("calendar",params),valid,force).then(data => {
       if (!Array.isArray(data?.events)) throw new Error("Jarvis returned an incomplete calendar. Refresh to try again.");
       if (data.events.some(e => typeof e.workMirror === "boolean")) try { localStorage.setItem(mirrorSeen, "1"); } catch { /* Asked again next read. */ }
       if (active) setState({ key, events: data.events, loading: false, error: "", truncated: !!data.truncated });
     }).catch(e => { if (active) setState({ key, events: [], loading: false, error: e instanceof Error ? e.message : "Could not load the calendar.", truncated: false }); });
     return () => { active = false; };
-  }, [api, account, key, from, to, version]);
+  }, [api, account, key, from, to, version, reads, slot]);
   return state.key === key ? state : { key, events: [], loading: true, error: "", truncated: false };
 }
 
-/** Creating, editing and deleting one event: the draft, its save with the event's ETag, the offline queue and the dialog. */
+type DetailState = {
+  key: string;
+  status: "idle" | "loading" | "ready" | "error";
+  error: string;
+};
+const EMPTY_DETAIL: DetailState = { key: "", status: "ready", error: "" };
+
+type SeriesState = {
+  key: string;
+  status: "idle" | "loading" | "ready" | "error";
+  error: string;
+  baseline?: Entry;
+  draft?: Draft;
+  initial?: Draft;
+  touched: boolean;
+  skippedScheduleEdit: boolean;
+};
+const EMPTY_SERIES: SeriesState = { key: "", status: "idle", error: "", touched: false, skippedScheduleEdit: false };
+const seriesKeyOf = (e: { id: string; recurringEventId?: string; calendarId?: string }) =>
+  `${e.id}\n${e.recurringEventId ?? ""}\n${e.calendarId ?? ""}`;
+const entryToDraft = (e: Entry, editScope?: EditScope): Draft => ({
+  ...e,
+  original: e,
+  start: e.allDay ? e.start.slice(0, 10) : fieldTime(new Date(e.start)),
+  end: e.allDay ? e.end.slice(0, 10) : fieldTime(new Date(e.end)),
+  fresh: false,
+  ...(editScope ? { editScope } : {}),
+});
+
+/** Creating, editing and deleting one event (or a recurring series): the draft, fresh detail and master reads, its
+ *  save with the target's ETag, the offline queue for standalone events, single-occurrence delete and the dialog. */
 export function useEventEditor(account: string | null, selected: string) {
   const api = window.jarvisWindow;
   const { draft, initial, begin, setDraft, busy, setBusy, error, setError, revision, snapshot, accepted, pending, syncingId, enqueue, update } = useEventDraft();
   const [confirmDelete, setConfirmDelete] = useState(false), [quiet, setQuiet] = useState(false);
+  const [scopeChoice, setScopeChoice] = useState<EditScope>("this");
+  const [detail, setDetail] = useState<DetailState>(EMPTY_DETAIL);
+  const [series, setSeries] = useState<SeriesState>(EMPTY_SERIES);
+  const [ambiguousLock, setAmbiguousLock] = useState(false);
+  const occurrenceRef = useRef<{ key: string; draft: Draft; initial: Draft | null } | null>(null);
+  const detailSeq = useRef(0);
+  const masterSeq = useRef(0);
   // A work calendar is set up when Settings has its address; the address itself is never shown here.
   const workCalendar = useRef(false);
   useEffect(() => {
+    detailSeq.current += 1;
+    masterSeq.current += 1;
+    occurrenceRef.current = null;
+    setDetail(EMPTY_DETAIL);
+    setSeries(EMPTY_SERIES);
+    setScopeChoice("this");
+    setAmbiguousLock(false);
     workCalendar.current = false;
     if (!api || !account) return;
     let active = true;
@@ -89,9 +170,53 @@ export function useEventEditor(account: string | null, selected: string) {
     return () => { active = false; };
   }, [api, account]);
   const [refused, setRefused] = useState<{ subject: string; message: string } | null>(null);
+  const isRecurring = !!draft && (isRepeatingOccurrence(draft) || Boolean(draft.occurrenceAnchor?.recurringEventId));
+  const activeScope: EditScope = isRecurring ? scopeChoice : "this";
+  useEffect(() => {
+    if (!draft) {
+      detailSeq.current += 1;
+      masterSeq.current += 1;
+      occurrenceRef.current = null;
+      setDetail(EMPTY_DETAIL);
+      setSeries(EMPTY_SERIES);
+      setScopeChoice("this");
+      setAmbiguousLock(false);
+      return;
+    }
+    if (draft.editScope && draft.editScope !== scopeChoice && (isRepeatingOccurrence(draft) || draft.occurrenceAnchor?.recurringEventId)) {
+      setScopeChoice(draft.editScope);
+    }
+    if (draft.editScope === "series" && draft.occurrenceAnchor?.recurringEventId) {
+      const key = seriesKeyOf(draft.occurrenceAnchor);
+      if (!occurrenceRef.current || occurrenceRef.current.key !== key) {
+        const occDraft = entryToDraft(draft.occurrenceAnchor, "this");
+        occurrenceRef.current = { key, draft: occDraft, initial: occDraft };
+      }
+      setDetail({ key, status: "ready", error: "" });
+      setSeries(prev => prev.key === key && prev.status === "ready"
+        ? prev
+        : { key, status: "ready", error: "", baseline: draft.original, draft, initial: initial ?? draft, touched: true, skippedScheduleEdit: false });
+    }
+  }, [draft?.id, draft?.editScope]);
+
+  function resetRecurring() {
+    detailSeq.current += 1;
+    masterSeq.current += 1;
+    occurrenceRef.current = null;
+    setDetail(EMPTY_DETAIL);
+    setSeries(EMPTY_SERIES);
+    setScopeChoice("this");
+    setAmbiguousLock(false);
+  }
   /** A change made on the calendar itself, a move or a new length: saved at once, without the dialog. When the save is
    *  refused the event stays where it was and the page says why. */
-  function saveNow(next: Parameters<typeof begin>[0]) { setError(""); setRefused(null); setConfirmDelete(false); setQuiet(true); begin(next, true); }
+  function saveNow(next: Parameters<typeof begin>[0]) {
+    setError(""); setRefused(null); setConfirmDelete(false); resetRecurring();
+    const restriction = editRestriction(next);
+    if (restriction) { setRefused({ subject: next.subject, message: restriction }); return; }
+    setQuiet(true);
+    begin(isRepeatingOccurrence(next) ? { ...next, editScope: "this" } : next, true);
+  }
   useEffect(() => {
     if (!quiet) return;
     if (!draft) setQuiet(false);
@@ -102,65 +227,324 @@ export function useEventEditor(account: string | null, selected: string) {
   const notice = refused && <p className="jv-calalert" role="alert"><WarningCircle size={16} aria-hidden="true" /><span><b>“{refused.subject}” was not changed.</b> {refused.message}</span>
     <button type="button" className="jv-icon-btn jv-icon-btn--sm" aria-label="Dismiss" onClick={() => setRefused(null)}><X size={14} aria-hidden="true" /></button></p>;
   function create(slot?: { start: string; end: string; allDay?: boolean }) {
-    setError(""); setConfirmDelete(false);
+    setError(""); setConfirmDelete(false); resetRecurring();
     begin({ id: newId(), subject: "", start: slot?.start ?? selected + "T09:00", end: slot?.end ?? selected + "T10:00", allDay: slot?.allDay ?? false, fresh: true,
       // A new event goes to the work calendar unless the owner turns it off, as the server does by itself.
       ...(workCalendar.current && serverKnowsMirror() ? { workMirror: true } : {}) });
   }
+  async function loadDetail(
+    selectedEntry: Entry,
+    options: { required: boolean; targetScope?: EditScope },
+  ) {
+    const key = seriesKeyOf(selectedEntry);
+    const seq = ++detailSeq.current;
+    if (!api) {
+      setDetail({ key, status: "ready", error: "" });
+      return;
+    }
+    if (!account) {
+      if (options.required) setDetail({ key, status: "error", error: "Sign in to load the latest event details." });
+      return;
+    }
+    if (!online()) {
+      if (options.required) setDetail({ key, status: "error", error: "Connect to the internet to load the latest event details before editing." });
+      return;
+    }
+    if (options.required) setDetail({ key, status: "loading", error: "" });
+    try {
+      const response = await api.workspace("calendarEvent", detailReadRequest(selectedEntry));
+      if (detailSeq.current !== seq) return;
+      const parsed = parseFreshDetail(response, selectedEntry);
+      if (options.required) {
+        const scopeForDraft: EditScope = options.targetScope === "following" ? "following" : "this";
+        const freshDraft: Draft = {
+          ...parsed.draft,
+          editScope: scopeForDraft,
+          ...(scopeForDraft === "following" && series.key === key && series.baseline?.recurrence
+            ? { seriesRecurrence: series.baseline.recurrence }
+            : {}),
+        };
+        occurrenceRef.current = { key, draft: freshDraft, initial: freshDraft };
+        setAmbiguousLock(false);
+        setDetail({ key, status: "ready", error: "" });
+        update({ draft: freshDraft, initial: freshDraft, error: "" });
+      } else {
+        const state = snapshot();
+        if (!state.draft || state.draft.id !== selectedEntry.id) return;
+        const untouched = !!state.initial && JSON.stringify(state.draft) === JSON.stringify(state.initial);
+        const freshInitial: Draft = parsed.draft;
+        const freshDraft: Draft = untouched
+          ? freshInitial
+          : {
+              ...state.draft,
+              etag: parsed.baseline.etag,
+              original: parsed.baseline,
+              calendarId: parsed.baseline.calendarId,
+              readOnly: parsed.baseline.readOnly,
+              source: parsed.baseline.source,
+              transparency: parsed.baseline.transparency,
+            };
+        setDetail({ key, status: "ready", error: "" });
+        update({ draft: freshDraft, initial: freshInitial });
+      }
+    } catch (e) {
+      if (detailSeq.current !== seq) return;
+      if (options.required) {
+        setDetail({
+          key,
+          status: "error",
+          error: e instanceof Error ? e.message : "Could not load the latest event details.",
+        });
+      }
+    }
+  }
   function open(e: Entry) {
+    setError(""); setConfirmDelete(false); resetRecurring();
+    const recurring = isRepeatingOccurrence(e);
+    const next = entryToDraft(e, recurring ? "this" : undefined);
+    if (recurring) occurrenceRef.current = { key: seriesKeyOf(e), draft: next, initial: next };
+    begin(next);
+    // Read-only events (such as iCloud repeating occurrences) stay visibly read-only without needing a fresh write ETag.
+    if (editRestriction(e)) return;
+    if (recurring) {
+      void loadDetail(e, { required: true, targetScope: "this" });
+    } else if (api && account && online()) {
+      void loadDetail(e, { required: false });
+    }
+  }
+  async function loadMaster(
+    occurrence: Entry,
+    options: { applyToDialog: boolean; currentOccurrenceDraft?: Draft; currentOccurrenceInitial?: Draft | null },
+  ) {
+    const key = seriesKeyOf(occurrence);
+    const seq = ++masterSeq.current;
+    if (!api) {
+      if (options.applyToDialog) setSeries({ key, status: "error", error: "Series editing requires a connected calendar server.", touched: false, skippedScheduleEdit: false });
+      return;
+    }
+    if (!account) {
+      if (options.applyToDialog) setSeries({ key, status: "error", error: "Sign in to load the full series.", touched: false, skippedScheduleEdit: false });
+      return;
+    }
+    if (!online()) {
+      if (options.applyToDialog) setSeries({ key, status: "error", error: "Connect to the internet to load the full series before editing.", touched: false, skippedScheduleEdit: false });
+      return;
+    }
+    if (options.applyToDialog) setSeries({ key, status: "loading", error: "", touched: false, skippedScheduleEdit: false });
+    try {
+      const response = await api.workspace("calendarEvent", masterReadRequest(occurrence));
+      if (masterSeq.current !== seq) return;
+      const parsed = parseFreshMaster(response, occurrence.recurringEventId!, occurrence.calendarId);
+      const restriction = editRestriction(parsed.baseline);
+      if (restriction) throw new Error(restriction);
+      const masterInitial: Draft = { ...parsed.draft, occurrenceAnchor: occurrence };
+      if (options.applyToDialog) {
+        const merged = applyUnsavedNonDateEditsToSeries(masterInitial, options.currentOccurrenceDraft, options.currentOccurrenceInitial);
+        const seriesDraft = merged.draft as Draft;
+        setSeries({ key, status: "ready", error: "", baseline: parsed.baseline, draft: seriesDraft, initial: masterInitial, touched: false, skippedScheduleEdit: merged.skippedScheduleEdit });
+        update({ draft: seriesDraft, initial: masterInitial, error: "" });
+      } else {
+        setSeries({ key, status: "ready", error: "", baseline: parsed.baseline, draft: masterInitial, initial: masterInitial, touched: false, skippedScheduleEdit: false });
+        const current = snapshot().draft;
+        if (current && current.id === occurrence.id && current.editScope === "following" && !current.recurrenceEdited && parsed.baseline.recurrence) {
+          const enriched: Draft = { ...current, seriesRecurrence: parsed.baseline.recurrence };
+          if (occurrenceRef.current?.key === key) {
+            occurrenceRef.current = {
+              ...occurrenceRef.current,
+              draft: enriched,
+              initial: occurrenceRef.current.initial ? { ...occurrenceRef.current.initial, seriesRecurrence: parsed.baseline.recurrence } : null,
+            };
+          }
+          const currentInitial = snapshot().initial;
+          update({
+            draft: enriched,
+            initial: currentInitial?.id === occurrence.id ? { ...currentInitial, seriesRecurrence: parsed.baseline.recurrence } : currentInitial,
+          });
+        }
+      }
+    } catch (e) {
+      if (masterSeq.current !== seq) return;
+      if (options.applyToDialog) {
+        setSeries({ key, status: "error", error: e instanceof Error ? e.message : "Could not load the repeating series.", touched: false, skippedScheduleEdit: false });
+      }
+    }
+  }
+  function chooseScope(nextScope: EditScope) {
+    const current = snapshot().draft;
+    if (!current || busy || ambiguousLock || !isRecurring || nextScope === activeScope) return;
+    setConfirmDelete(false); setError("");
+    const occAnchor = occurrenceRef.current?.draft.original ?? current.occurrenceAnchor ?? current.original;
+    const key = occAnchor ? seriesKeyOf(occAnchor) : "";
+    if (activeScope === "series") {
+      setSeries(prev => prev.status === "ready" ? { ...prev, draft: current } : prev);
+    } else if (occurrenceRef.current) {
+      occurrenceRef.current = { ...occurrenceRef.current, draft: current };
+    }
+    setScopeChoice(nextScope);
+    if (nextScope === "this") {
+      if (series.status === "loading") masterSeq.current += 1;
+      const base = occurrenceRef.current?.draft ?? (occAnchor ? entryToDraft(occAnchor, "this") : current);
+      const nextDraft: Draft = { ...base, editScope: "this", recurrence: undefined, recurrenceEdited: false };
+      if (occurrenceRef.current) occurrenceRef.current = { ...occurrenceRef.current, draft: nextDraft };
+      update({ draft: nextDraft, initial: occurrenceRef.current?.initial ?? null, error: "" });
+      return;
+    }
+    if (nextScope === "following") {
+      if (series.status === "loading") masterSeq.current += 1;
+      const base = occurrenceRef.current?.draft ?? (occAnchor ? entryToDraft(occAnchor, "following") : current);
+      const nextDraft: Draft = {
+        ...base,
+        editScope: "following",
+        ...(series.key === key && series.baseline?.recurrence ? { seriesRecurrence: series.baseline.recurrence } : {}),
+      };
+      if (occurrenceRef.current) occurrenceRef.current = { ...occurrenceRef.current, draft: nextDraft };
+      update({ draft: nextDraft, initial: occurrenceRef.current?.initial ?? null, error: "" });
+      if (occAnchor && (series.status === "idle" || series.key !== key) && api && account && online()) {
+        void loadMaster(occAnchor, { applyToDialog: false });
+      }
+      return;
+    }
+    // Switching to "series": reuse an already-edited series draft from this dialog session, otherwise perform a fresh master read.
+    if (series.status === "ready" && series.key === key && series.touched && series.draft) {
+      update({ draft: series.draft, initial: series.initial ?? null, error: "" });
+      return;
+    }
+    if (!occAnchor) {
+      setSeries({ key, status: "error", error: "Could not locate this event's repeating series.", touched: false, skippedScheduleEdit: false });
+      return;
+    }
+    void loadMaster(occAnchor, {
+      applyToDialog: true,
+      currentOccurrenceDraft: occurrenceRef.current?.draft,
+      currentOccurrenceInitial: occurrenceRef.current?.initial,
+    });
+  }
+  function retryDetail() {
+    const current = snapshot().draft;
+    if (!current || busy) return;
+    const occAnchor = occurrenceRef.current?.draft.original ?? current.occurrenceAnchor ?? current.original;
+    if (!occAnchor) return;
     setError(""); setConfirmDelete(false);
-    begin({ ...e, original: e, start: e.allDay ? e.start.slice(0, 10) : fieldTime(new Date(e.start)), end: e.allDay ? e.end.slice(0, 10) : fieldTime(new Date(e.end)), fresh: false });
+    void loadDetail(occAnchor, { required: true, targetScope: activeScope === "following" ? "following" : "this" });
+  }
+  function retrySeries() {
+    const current = snapshot().draft;
+    if (!current || busy) return;
+    const occAnchor = occurrenceRef.current?.draft.original ?? current.occurrenceAnchor ?? current.original;
+    if (!occAnchor) return;
+    setError(""); setConfirmDelete(false); setAmbiguousLock(false);
+    void loadMaster(occAnchor, {
+      applyToDialog: true,
+      currentOccurrenceDraft: occurrenceRef.current?.draft,
+      currentOccurrenceInitial: occurrenceRef.current?.initial,
+    });
+  }
+  function changeDraft(next: Draft) {
+    if (isRecurring) {
+      if (activeScope === "series") {
+        setSeries(prev => prev.status === "ready" ? { ...prev, draft: next, touched: true } : prev);
+      } else if (occurrenceRef.current) {
+        occurrenceRef.current = { ...occurrenceRef.current, draft: next };
+      }
+    }
+    setDraft(next);
   }
   async function commit(remove = false) {
     if (!draft || snapshot().busy || snapshot().draft !== draft) return;
+    if (!quiet && isRecurring && detail.status !== "ready") return;
+    if (ambiguousLock) return;
+    if (!remove && isRecurring && activeScope === "series" && series.status !== "ready") return;
     setBusy(true); setError("");
     try {
-      const payload = remove ? draft : eventPayload(draft);
+      if (remove) {
+        // Deletion is always scoped to the single clicked occurrence — never broadened to following or the series master.
+        const deleteTarget = isRecurring ? (occurrenceRef.current?.draft ?? draft.occurrenceAnchor ?? draft) : draft;
+        const req = buildDeleteRequest(deleteTarget);
+        if (api) {
+          if (!account) throw new Error("Sign in to save changes.");
+          await api.workspace(req.op, req.input);
+        } else {
+          replacePreviewCalendar(previewCalendar().filter(e => e.id !== deleteTarget.id));
+        }
+        setConfirmDelete(false); resetRecurring(); accepted(); recordCalendarChange(deleteTarget);
+        notify("Event deleted");
+        return;
+      }
+      const req = buildSaveRequest(draft);
       if (api) {
         if (!account) throw new Error("Sign in to save changes.");
-        if (!remove && !online()) { await enqueue(draft); return; }
-        if (remove) await api.workspace("deleteEvent", { id: draft.id, etag: draft.etag });
-        else await api.workspace(draft.fresh ? "createEvent" : "saveEvent", { ...payload, id: draft.id, ...(draft.fresh ? {} : { etag: draft.etag }) });
+        if (!online()) {
+          if (!allowsDeferredRetry(draft)) throw new Error("Connect to the internet to save changes to a repeating event.");
+          await enqueue(draft);
+          resetRecurring();
+          return;
+        }
+        await api.workspace(req.op, req.input);
       } else {
-        const { recurrence: _rule, ...fields } = payload as Entry;
+        const { recurrence: _rule, scope: _scope, ...fields } = req.input as Entry & { scope?: string };
         const place = (draft.location ?? "").trim();
-        const next = [...previewCalendar().filter(e => e.id !== draft.id), ...(remove ? [] : [{ ...fields, id: draft.id, etag: '"preview"', ...(place ? { location: place } : {}) }])];
+        const next = [...previewCalendar().filter(e => e.id !== draft.id), { ...fields, id: draft.id, etag: '"preview"', ...(place ? { location: place } : {}) }];
         replacePreviewCalendar(next);
       }
-      setConfirmDelete(false); accepted();
-      notify(remove ? "Event deleted" : draft.fresh ? "Event created" : "Event saved");
+      setConfirmDelete(false); resetRecurring(); accepted(); recordCalendarChange(draft);
+      notify(draft.fresh ? "Event created" : activeScope === "following" ? "This and following events saved" : activeScope === "series" ? "Entire series saved" : "Event saved");
     } catch (e) {
       const message = e instanceof Error ? e.message : "Could not confirm the event.";
       if (!remove && account && message.includes("server could not confirm the change")) {
-        try { await enqueue(draft); } catch { setError("Could not save this event on this PC."); }
+        if (!allowsDeferredRetry(draft)) {
+          // Recurring writes (especially scope: "following" splits) must never be auto-retried after an ambiguous network drop.
+          setAmbiguousLock(true);
+          setError(unconfirmedRecurringMessage(activeScope));
+        } else {
+          try { await enqueue(draft); resetRecurring(); } catch { setError("Could not save this event on this PC."); }
+        }
       } else setError(message);
     } finally { setBusy(false); }
   }
   /** A copy under a new identity: it no longer belongs to the event, or the series, it was made from. */
-  const copy = () => draft && { ...draft, id: newId(), fresh: true, etag: undefined, original: undefined, recurringEventId: undefined };
+  const copy = () => draft && {
+    ...draft,
+    id: newId(),
+    fresh: true,
+    etag: undefined,
+    original: undefined,
+    recurringEventId: undefined,
+    editScope: undefined,
+    recurrenceEdited: undefined,
+    seriesRecurrence: undefined,
+    occurrenceAnchor: undefined,
+    readOnly: undefined,
+    recurrence: undefined,
+  };
+  const seriesStartLabel = series.status === "ready" && series.baseline ? when(series.baseline) : "";
 
   const queue = pending.length > 0 && <section className="jv-panel jv-panel--plain calendar-pending" aria-label="Local calendar changes">
     <header className="jv-panel__head"><h3>Waiting to sync</h3><span className="jv-count">{pending.length}</span></header>
     <div className="jv-panel__body jv-panel__body--flush">
       {pending.map(({ draft: event, review }) => <button type="button" className="jv-dayrow" key={event.id} disabled={event.id === syncingId || !!draft}
-        onClick={() => { begin(event, true); setError(review ?? ""); }}>
+        onClick={() => { resetRecurring(); begin(event, true); setError(review ?? ""); }}>
         <time><CalendarBlank size={15} aria-hidden="true" /></time>
         <span><b>{event.subject}</b><small>{event.id === syncingId ? "Syncing" : review ? "Review changes" : "Waiting to sync"}</small></span>
       </button>)}
     </div>
   </section>;
-  const editor = draft && !quiet && <EventDialog draft={draft} initial={initial} change={setDraft} busy={busy} error={error} confirming={confirmDelete}
+  const editor = draft && !quiet && <EventDialog draft={draft} initial={initial} change={changeDraft} busy={busy} error={error} confirming={confirmDelete}
     review={pending.some(item => item.draft.id === draft.id && !!item.review)}
-    save={() => void commit()} discard={() => { setError(""); setConfirmDelete(false); setDraft(null); }}
+    isRecurring={isRecurring} scope={activeScope} chooseScope={chooseScope}
+    detailStatus={detail.status} detailError={detail.error} retryDetail={retryDetail}
+    seriesStatus={series.status} seriesError={series.error} seriesStartLabel={seriesStartLabel}
+    seriesSkippedSchedule={series.skippedScheduleEdit} retrySeries={retrySeries}
+    saveBlocked={ambiguousLock}
+    save={() => void commit()} discard={() => { setError(""); setConfirmDelete(false); resetRecurring(); setDraft(null); }}
     remove={() => { if (confirmDelete) void commit(true); else setConfirmDelete(true); }}
-    duplicate={() => { const next = copy(); if (next) { setConfirmDelete(false); begin(next, true); } }}
-    keepAsNew={() => { const next = copy(); if (next) update({ draft: next, initial: null, pending: pending.filter(item => item.draft.id !== draft.id), error: "" }); }} />;
+    duplicate={() => { const next = copy(); if (next) { setConfirmDelete(false); resetRecurring(); begin(next, true); } }}
+    keepAsNew={() => { const next = copy(); if (next) { resetRecurring(); update({ draft: next, initial: null, pending: pending.filter(item => item.draft.id !== draft.id), error: "" }); } }} />;
   return { draft, begin, saveNow, setConfirmDelete, busy, create, open, editor, queue, notice, revision };
 }
 
 /** Calendar: the personal calendar as day, week, month and agenda, with the day's tasks from Jarvis beside the events.
  *  Events are created, edited, moved and deleted here; tasks open in their own editor and are never written to the calendar. */
-export function DesktopCalendar({ account, library, openTask, createTask }: { account: string | null; library: Library; openTask: (id: string) => void; createTask: (date: string) => void }) {
+export function DesktopCalendar({ account, library, openTask, createTask, incoming, consumed }: { incoming?:Entry; consumed?:()=>void; account: string | null; library: Library; openTask: (id: string) => void; createTask: (date: string) => void }) {
   const api = window.jarvisWindow;
   const [period, setPeriod] = usePageState<Period>("period", "Week"), [selected, setSelected] = usePageState("day", dayKey(new Date()));
   const [filter, setFilter] = usePageState("filter", ""), [picked, setPicked] = usePageState("event", ""), [revision, setRevision] = useState(0);
@@ -169,6 +553,11 @@ export function DesktopCalendar({ account, library, openTask, createTask }: { ac
   const editor = useEventEditor(account, selected);
   const { draft, busy } = editor;
   const scroller = useRef<HTMLDivElement>(null);
+  const mainPanel = useRef<HTMLElement>(null);
+  const agendaPanel = useRef<HTMLElement>(null);
+  const availabilityPanel = useRef<HTMLDivElement>(null);
+  const availabilityVersion = useRef(0);
+  const [availability, setAvailability] = useState<VerifiedCalendarAvailability | null>(null);
   const dragged = useRef<{ item: Entry; from: string; grab: number } | null>(null);
   // While an event is dragged: which one, and on the hour grid the slot it would land in (in quarter hours from midnight).
   const [dragging, setDragging] = useState("");
@@ -208,14 +597,62 @@ export function DesktopCalendar({ account, library, openTask, createTask }: { ac
   const pickedEvent = visible.find(e => e.id === picked);
   usePageTopic([period, selected, pickedEvent?.subject].filter(Boolean).join(" · "));
   const locked = !!api && !account;
+  const activeAvailability = availability && !locked && period === "Day" && selected === availability.day && filter === "" &&
+    !main.error && !main.truncated && version === availabilityVersion.current && now.getTime() < availability.endMs
+    ? availability : null;
+  useEffect(() => { setAvailability(null); }, [account]);
+  useEffect(() => { if (availability && !activeAvailability) setAvailability(null); }, [availability, activeAvailability]);
+  // Bring the first verified free period into view on the Day grid when server availability arrives.
+  useLayoutEffect(() => {
+    if (!activeAvailability?.slots.length) return;
+    const grid = scroller.current?.querySelector<HTMLElement>(".jv-cal");
+    if (!grid || !scroller.current) return;
+    const firstSlot = placeAvailabilitySlot(activeAvailability.slots[0], activeAvailability);
+    scroller.current.scrollTop = Math.max(0, grid.offsetHeight / 24 * Math.max(0, firstSlot.from - 0.75));
+  }, [activeAvailability?.key]);
+  useGuidedView("calendar", request => resolveCalendarGuide(request, {
+    locked,
+    hasDraft: !!draft,
+    period,
+    selected,
+    filter,
+    picked,
+    today: dayKey(new Date()),
+    now: Date.now(),
+    loading: main.loading,
+    error: !!main.error,
+    truncated: main.truncated,
+    availabilityKey: activeAvailability?.key ?? null,
+    mainElement: mainPanel.current,
+    agendaElement: agendaPanel.current,
+    availabilityElement: availabilityPanel.current,
+  }, {
+    setPeriod,
+    setSelected,
+    clearFilter: () => setFilter(""),
+    clearPicked: () => setPicked(""),
+    setAvailability: next => { availabilityVersion.current = version; setAvailability(next); },
+    clearAvailability: () => setAvailability(null),
+  }));
 
   function move(direction: number) {
     const d = at(selected);
+    setAvailability(null);
     setPicked("");
     if (period === "Month") setSelected(dayKey(new Date(d.getFullYear(), d.getMonth() + direction, 1)));
     else setSelected(addDays(selected, direction * (period === "Day" ? 1 : period === "Week" ? 7 : 28)));
   }
   function pick(event: Entry, day?: string) { setPicked(event.id); if (day) setSelected(day); }
+  const openedLink=useRef<Entry|null>(null);
+  useEffect(()=>{
+    if(!incoming||openedLink.current===incoming)return;
+    openedLink.current=incoming;
+    consumed?.();
+    if(draft||busy){notify("Finish the current event before opening another.");return;}
+    setSelected(incoming.allDay?incoming.start.slice(0,10):dayKey(new Date(incoming.start)));
+    setFilter("");
+    edit(incoming);
+  },[incoming]);
   function edit(event: Entry) { setPicked(event.id); editor.open(event); }
   /** A new one-hour event where an empty part of a day column was double-clicked, on the half hour. Dragging marks any other length. */
   function createAt(day: string, e: MouseEvent<HTMLElement>) {
@@ -260,7 +697,7 @@ export function DesktopCalendar({ account, library, openTask, createTask }: { ac
       className: "jv-ev__edge jv-ev__edge--" + edge, "aria-hidden": true,
       // The drag is followed on the window, so it keeps going when the pointer leaves the thin edge or the event is drawn again.
       onPointerDown: (e: PointerEvent<HTMLElement>) => {
-        if (e.button !== 0 || locked || busy || draft) return;
+        if (e.button !== 0 || locked || busy || draft || isReadOnlyEvent(item)) return;
         e.stopPropagation(); e.preventDefault();
         const column = e.currentTarget.closest<HTMLElement>(".jv-cal__day")!;
         let now = { id: item.id, day, a, b };
@@ -290,7 +727,7 @@ export function DesktopCalendar({ account, library, openTask, createTask }: { ac
   const hhmm = (q: number) => String(Math.floor(q / 4) % 24).padStart(2, "0") + ":" + String(q % 4 * 15).padStart(2, "0");
   function dragProps(item: Entry, from: string) {
     return {
-      draggable: !draft && !busy && !locked,
+      draggable: !draft && !busy && !locked && !isReadOnlyEvent(item),
       onDragStart: (e: DragEvent<HTMLElement>) => {
         dragged.current = { item, from, grab: e.clientY - e.currentTarget.getBoundingClientRect().top };
         e.dataTransfer.effectAllowed = "move";
@@ -321,7 +758,7 @@ export function DesktopCalendar({ account, library, openTask, createTask }: { ac
   function moveProps(item: Entry, from: string, start: number, length: number) {
     return {
       onPointerDown: (e: PointerEvent<HTMLElement>) => {
-        if (e.button !== 0 || locked || busy || draft || item.readOnly) return;
+        if (e.button !== 0 || locked || busy || draft || isReadOnlyEvent(item)) return;
         const grid = e.currentTarget.closest<HTMLElement>(".jv-cal")!, scroll = scroller.current;
         const column = e.currentTarget.closest<HTMLElement>(".jv-cal__day")!, box = column.getBoundingClientRect();
         const len = Math.max(1, Math.round(length * 4)), grab = e.clientY - (box.top + start / 24 * box.height), x = e.clientX, y = e.clientY;
@@ -420,6 +857,16 @@ export function DesktopCalendar({ account, library, openTask, createTask }: { ac
           const carried = moving?.timed && moving.day === day ? visible.find(e => e.id === moving.id) : undefined;
           return <div key={day} className={"jv-cal__day calendar-day" + (day === today ? " is-today" : "") + (moving ? " is-moving" : "")} role="group" aria-label={full(day)} data-day={day}
             {...dropProps(day)} {...spanProps(day)} onDoubleClick={e => createAt(day, e)}>
+            {single && activeAvailability?.day === day && activeAvailability.slots.map(slot => {
+              const placed = placeAvailabilitySlot(slot, activeAvailability);
+              const range = formatAvailabilityRange(slot, activeAvailability);
+              const duration = formatAvailabilityDuration(slot.durationMinutes);
+              return <div key={"free:" + slot.start + "/" + slot.end} className={"jv-ev is-free" + (placed.length <= .6 ? " is-short" : "")}
+                aria-hidden="true" data-free-slot={slot.start + "/" + slot.end}
+                style={vars({ "--s": placed.from, "--d": placed.length, "--c": 0, "--n": 1 })}>
+                <span>Free {range}</span><small>{duration}</small>
+              </div>;
+            })}
             {marked?.day === day && marked.a !== marked.b && <div className="jv-cal__new" aria-hidden="true" style={vars({ "--s": Math.min(marked.a, marked.b) / 4, "--d": Math.abs(marked.b - marked.a) / 4 })}>
               {hhmm(Math.min(marked.a, marked.b))} – {hhmm(Math.max(marked.a, marked.b))}</div>}
             {timed.map(({ e, slot }) => { const lane = place.get(e.id);
@@ -531,7 +978,7 @@ export function DesktopCalendar({ account, library, openTask, createTask }: { ac
   function dayPanel() {
     const scheduled = on(selected), due = tasksOn(selected), booked = scheduled.reduce((sum, e) => sum + bookedMinutes(e, selected), 0);
     const open = due.filter(t => !t.done).length;
-    return <section className="jv-panel calendar-agenda" aria-label="Selected day">
+    return <section ref={agendaPanel} className="jv-panel calendar-agenda" aria-label="Selected day">
       <header className="jv-panel__head"><h3>{fmt(selected, { weekday: "short", day: "numeric", month: "long" })}</h3>
         <span className="jv-sub">{scheduled.length} {scheduled.length === 1 ? "event" : "events"}{open ? " · " + open + (open === 1 ? " task" : " tasks") : ""}</span><span className="jv-grow" />
         <button type="button" className="jv-icon-btn jv-icon-btn--sm" aria-label="New event on this day" disabled={locked} onClick={() => editor.create()}><Plus size={15} aria-hidden="true" /></button>
@@ -549,6 +996,41 @@ export function DesktopCalendar({ account, library, openTask, createTask }: { ac
       {booked > 0 && <footer className="jv-panel__foot">{length(booked)} booked</footer>}
     </section>;
   }
+  function availabilityBand(item: VerifiedCalendarAvailability) {
+    const count = item.slots.length;
+    const minimum = formatAvailabilityDuration(item.minimumMinutes);
+    return <div ref={availabilityPanel} className="jv-calfree" role="region" aria-label="Verified free periods"
+      data-availability-day={item.day} data-availability-state={count ? "slots" : "empty"}>
+      <div className="jv-calfree__head">
+        <h3>{count ? "Free periods" : "No free periods"}</h3>
+        {count > 0 && <span className="jv-count">{count}</span>}
+        <span className="jv-calfree__meta">Personal calendar · Minimum {minimum} · {item.timeZone}</span>
+        <span className="jv-grow" />
+        <button type="button" className="jv-icon-btn jv-icon-btn--sm" aria-label="Clear free periods" onClick={() => setAvailability(null)}><X size={14} aria-hidden="true" /></button>
+      </div>
+      {count > 0 ? <div className="jv-calfree__list" role="list" aria-label="Verified free intervals">
+        {item.slots.map(slot => {
+          const range = formatAvailabilityRange(slot, item);
+          const duration = formatAvailabilityDuration(slot.durationMinutes);
+          return <button type="button" key={slot.start + "/" + slot.end} role="listitem" className="jv-calfree__slot"
+            title={locked ? range + " · " + duration : "Click to jump to time · Double-click to create event"}
+            onClick={() => {
+              const placed = placeAvailabilitySlot(slot, item);
+              const grid = scroller.current?.querySelector<HTMLElement>(".jv-cal");
+              if (grid && scroller.current) scroller.current.scrollTop = Math.max(0, grid.offsetHeight / 24 * Math.max(0, placed.from - 0.75));
+            }}
+            onDoubleClick={() => {
+              if (!locked && !draft) editor.create({ start: fieldTime(new Date(slot.startMs)), end: fieldTime(new Date(slot.endMs)) });
+            }}>
+            <time>{range}</time>
+            <small>{duration}</small>
+          </button>;
+        })}
+      </div> : <p className="jv-calfree__empty">
+        No verified free period of at least {minimum} on {fmt(item.day, { weekday: "long", day: "numeric", month: "long" })} in your personal calendar.
+      </p>}
+    </div>;
+  }
 
   return <div className="jv jv-page jv-calendar-page" style={vars({ "--hour": hour + "px" })}>
     <header className="jv-pagehead" inert={!!draft}>
@@ -557,14 +1039,14 @@ export function DesktopCalendar({ account, library, openTask, createTask }: { ac
         <button type="button" className="jv-icon-btn jv-icon-btn--fill" aria-label="Previous period" onClick={() => move(-1)}><CaretLeft size={15} aria-hidden="true" /></button>
         <strong>{label}</strong>
         <button type="button" className="jv-icon-btn jv-icon-btn--fill" aria-label="Next period" onClick={() => move(1)}><CaretRight size={15} aria-hidden="true" /></button>
-        <button type="button" className="jv-btn" onClick={() => setSelected(dayKey(new Date()))}>Today</button>
+        <button type="button" className="jv-btn" onClick={() => { setAvailability(null); setSelected(dayKey(new Date())); }}>Today</button>
       </div>
       <span className="jv-grow" />
       {(period === "Day" || period === "Week") && <div className="jv-seg" role="group" aria-label="Zoom">
         <button type="button" aria-label="Zoom out: show more hours" title="Show more hours" disabled={hour === zooms[0]} onClick={() => zoom(-1)}><MagnifyingGlassMinus size={14} aria-hidden="true" /></button>
         <button type="button" aria-label="Zoom in: show fewer hours" title="Show fewer hours" disabled={hour === zooms.at(-1)} onClick={() => zoom(1)}><MagnifyingGlassPlus size={14} aria-hidden="true" /></button>
       </div>}
-      <div className="jv-seg" role="group" aria-label="Calendar view">{periods.map(p => <button type="button" key={p} aria-pressed={p === period} onClick={() => setPeriod(p)}>{p}</button>)}</div>
+      <div className="jv-seg" role="group" aria-label="Calendar view" data-control="choice">{periods.map(p => <button type="button" key={p} aria-pressed={p === period} onClick={() => setPeriod(p)}>{p}</button>)}</div>
       <label className="jv-field jv-calsearch"><MagnifyingGlass size={15} aria-hidden="true" />
         <input type="search" aria-label="Filter this calendar period" placeholder="Search this period" value={filter} onChange={e => setFilter(e.target.value)} /></label>
       <button type="button" className="jv-btn" aria-label="New task on selected date" disabled={locked} onClick={() => createTask(selected)}><Plus size={15} aria-hidden="true" />Task</button>
@@ -572,7 +1054,8 @@ export function DesktopCalendar({ account, library, openTask, createTask }: { ac
     </header>
     {editor.notice}
     <div className="jv-calcols" inert={!!draft}>
-      <section className={"jv-panel jv-calmain" + (main.loading ? " jv-refresh jv-refresh--top" : "")} aria-label={period + " view"} aria-busy={main.loading}>
+      <section ref={mainPanel} className={"jv-panel jv-calmain" + (main.loading ? " jv-refresh jv-refresh--top" : "")} aria-label={period + " view"} aria-busy={main.loading}>
+        {!main.error && activeAvailability && availabilityBand(activeAvailability)}
         {main.error ? <Failed what="the calendar" error={main.error} retry={() => setRevision(n => n + 1)} />
           : period === "Month" ? monthGrid() : period === "Agenda" ? agenda() : timeGrid()}
         {main.truncated && <footer className="jv-panel__foot">Some events are outside the server’s result limit. Choose a shorter period.</footer>}

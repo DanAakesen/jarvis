@@ -1,0 +1,67 @@
+/* A calendar answer in Chat: days side by side on a wide result, a day list on a narrow one. The width comes from the section's own container. */
+.inline-results:has(.inline-calendar) {width:min(100%,880px)}
+.inline-calendar {display:grid;gap:10px;padding:14px 16px}
+.inline-calendar[aria-busy=true] {opacity:.96}
+.cal-head {display:flex;flex-wrap:wrap;align-items:baseline;justify-content:space-between;gap:4px 12px}
+.cal-head h3 {margin:0}
+.cal-zone {color:var(--ink-muted);font-size:12px}
+.cal-note {margin:0;color:var(--ink-muted);font-size:12.5px}
+.cal-retry {border:0;background:none;padding:0;font:inherit;color:var(--accent);cursor:pointer;text-decoration:underline}
+.cal-retry:focus-visible {outline:2px solid var(--accent);outline-offset:2px}
+.cal-disclosure {display:flex;align-items:center;gap:8px;width:100%;padding:6px 2px;border:0;background:none;font:inherit;color:var(--ink);cursor:pointer;text-align:left}
+.cal-disclosure small {margin-left:auto;color:var(--ink-muted);font-size:12px}
+.cal-disclosure svg {flex:none;color:var(--ink-muted)}
+.cal-disclosure[aria-expanded="true"] svg {transform:rotate(90deg)}
+.cal-disclosure:focus-visible {outline:2px solid var(--accent);outline-offset:2px}
+.cal-legacy {display:grid;gap:6px}
+
+.cal-week {display:grid;gap:6px;min-width:0}
+.cal-week+.cal-week {margin-top:6px;padding-top:10px;border-top:1px solid var(--line)}
+.cal-heads {display:none}
+.cal-bars,.cal-cells ul {list-style:none;margin:0;padding:0}
+.cal-bars {display:grid;gap:4px;grid-auto-rows:min-content}
+.cal-bars li,.cal-cells li {min-width:0}
+.cal-cells {display:grid;gap:8px}
+.cal-cell {min-width:0}
+.cal-cell.is-empty {display:none}
+.cal-cell__day {margin:0 0 4px;font-size:12.5px;font-weight:560;color:var(--ink-muted)}
+.cal-cell ul {display:grid;gap:4px}
+
+.cal-ev {display:grid;grid-template-columns:auto 1fr;align-items:baseline;gap:2px 8px;width:100%;min-width:0;padding:6px 9px;border:1px solid var(--line);border-radius:var(--jv-r-control,10px);background:var(--surface);color:var(--ink);font:inherit;font-size:13px;line-height:1.35;text-align:start;cursor:pointer}
+.cal-ev time {grid-column:1;color:var(--ink-muted);font-size:11.5px;font-variant-numeric:tabular-nums;white-space:nowrap}
+.cal-ev__name {grid-column:2;display:flex;align-items:center;gap:5px;min-width:0;font-weight:540;overflow-wrap:anywhere}
+.cal-ev__name svg {flex:none;color:var(--ink-faint)}
+.cal-ev small {grid-column:2;color:var(--ink-muted);font-size:11.5px;overflow-wrap:anywhere}
+.cal-ev:not(:has(time)) {grid-template-columns:1fr}
+.cal-ev:not(:has(time)) :is(.cal-ev__name,small) {grid-column:1}
+.cal-ev:hover:not(:disabled) {background:var(--fill-selected);color:var(--accent)}
+.cal-ev:focus-visible {outline:2px solid var(--accent);outline-offset:2px}
+.cal-ev:disabled {cursor:progress;opacity:.7}
+.cal-ev.is-static {cursor:default}
+.cal-ev.is-static:hover {background:var(--surface);color:var(--ink)}
+.cal-ev--bar.is-static:hover {background:color-mix(in srgb,var(--accent) 16%,var(--surface))}
+.inline-calendar.is-panel {padding:0}
+.cal-bars li {grid-column:1}
+.cal-ev--bar {border-color:transparent;background:color-mix(in srgb,var(--accent) 16%,var(--surface))}
+.cal-ev--bar.is-open-start {border-start-start-radius:2px;border-end-start-radius:2px}
+.cal-ev--bar.is-open-end {border-start-end-radius:2px;border-end-end-radius:2px}
+
+@container (min-width:640px) {
+  .cal-week {grid-template-columns:repeat(var(--cal-cols),minmax(0,1fr));column-gap:6px;row-gap:4px}
+  .cal-week.is-day {grid-template-columns:minmax(0,1fr)}
+  .cal-heads,.cal-bars,.cal-cells {display:grid;grid-template-columns:subgrid;grid-column:1/-1}
+  .cal-heads span {display:flex;flex-direction:column;align-items:center;gap:1px;padding:4px 0;border-bottom:1px solid var(--line);color:var(--ink-muted);font-size:11.5px;font-variant-numeric:tabular-nums}
+  .cal-heads b {color:var(--ink);font-size:12.5px;font-weight:560}
+  .cal-week.is-day .cal-heads span {align-items:flex-start}
+  .cal-bars li {grid-column:calc(var(--col) + 1) / span var(--span);grid-row:var(--lane)}
+  .cal-ev--bar time {display:none}
+  .cal-cells {gap:6px}
+  .cal-cell.is-empty {display:block}
+  .cal-cell__day {position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);margin:0}
+  .cal-ev {grid-template-columns:1fr;font-size:12.5px;padding:5px 7px}
+  .cal-ev time,.cal-ev__name,.cal-ev small {grid-column:1}
+}
+
+@media (prefers-reduced-motion:no-preference) {
+  .cal-ev {transition:background-color .15s ease,color .15s ease}
+}

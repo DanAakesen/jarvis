@@ -1,0 +1,23 @@
+/* A temporary pointer to the actual data. It never takes focus, captures a click or changes layout. */
+.jv-notes-page .body-field { position: relative; }
+.jv-note-change {
+  position: absolute; inset-inline: 0; pointer-events: none; border-radius: var(--jv-r-control);
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 55%, transparent);
+}
+@media (prefers-reduced-motion: no-preference) {
+  html:not([data-motion=reduced]) .jv-note-change { animation: jv-guide-fade 4s ease both; }
+}
+.jv-guide-ring {
+  position: fixed; pointer-events: none; z-index: 98; border-radius: 12px;
+  color: var(--guide-color, var(--accent));
+  box-shadow: inset 0 0 0 2px currentColor, inset 0 0 16px color-mix(in srgb, currentColor 18%, transparent);
+}
+.jv-guide-ring svg { width: 100%; height: 100%; display: block; }
+.jv-guide-ring rect { x: 2px; y: 2px; width: calc(100% - 4px); height: calc(100% - 4px); fill: none; stroke: currentColor; stroke-width: 2px; }
+@media (prefers-reduced-motion: no-preference) {
+  .jv-guide-ring[data-motion=on] { animation: jv-guide-fade 4s ease both; }
+  .jv-guide-ring[data-motion=on] rect { stroke-dasharray: 1; animation: jv-guide-trace .56s ease-out both; }
+}
+@keyframes jv-guide-trace { from { stroke-dashoffset: 1; } to { stroke-dashoffset: 0; } }
+@keyframes jv-guide-fade { 0% { opacity: .3; } 12%, 82% { opacity: 1; } 100% { opacity: 0; } }

@@ -70,7 +70,7 @@ export function Widget({ sub, count, fresh, controls, footer, flush, busy, child
             onBlur={e => finish(e.currentTarget.value)}
             onKeyDown={e => { e.stopPropagation(); if (e.key === "Enter") finish(e.currentTarget.value); if (e.key === "Escape") finish(null); }} />
         : <h3 onDoubleClick={startRename} title="Double-click to rename">{widget.title}</h3>}
-      {!renaming && <button type="button" className="jv-icon-btn jv-icon-btn--sm jv-widget__edit" aria-label={"Rename " + widget.title} onClick={startRename}><PencilSimple size={13} aria-hidden="true" /></button>}
+      {widget.editing && !renaming && <button type="button" className="jv-icon-btn jv-icon-btn--sm jv-widget__edit" aria-label={"Rename " + widget.title} onClick={startRename}><PencilSimple size={13} aria-hidden="true" /></button>}
       {sub && <span className="jv-sub">{sub}</span>}
       {count !== undefined && <span className="jv-count">{count}</span>}
       <span className="jv-grow" />
@@ -82,7 +82,8 @@ export function Widget({ sub, count, fresh, controls, footer, flush, busy, child
     </header>
     {children && <div className={"jv-panel__body" + (flush ? " jv-panel__body--flush" : "") + (busy ? refreshDim : "")}
       onClickCapture={widget.editing && current ? e => {
-        const chart = (e.target as HTMLElement).closest<HTMLElement>(".jv-svg, .jv-chart, .jv-split, .jv-heat");
+        // A compact tile may have no room to draw its sparkline. Edit its chart from the tile itself.
+        const chart = (e.target as HTMLElement).closest<HTMLElement>(".jv-svg, .jv-chart, .jv-split, .jv-heat, .jv-kpi[data-chart]");
         if (chart) { e.preventDefault(); e.stopPropagation(); setChartAt({ anchor: chart, part: chart.closest<HTMLElement>("[data-chart]")?.dataset.chart }); }
       } : undefined}>{children}</div>}
     {footer && <footer className="jv-panel__foot">{footer}</footer>}

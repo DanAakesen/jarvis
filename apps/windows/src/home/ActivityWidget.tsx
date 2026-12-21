@@ -1,5 +1,6 @@
 import { Roll } from "../design/Roll";
-import { useCallback, useContext, useState, type ReactNode } from "react";
+import { useGuidedView } from "../control/useGuidedView";
+import { useCallback, useContext, useRef, useState, type ReactNode } from "react";
 import { Barbell, BowlFood, Fire, Footprints, Heartbeat, Moon, PersonSimpleRun, Scales } from "@phosphor-icons/react";
 import { Chart, HeatDays, Spark, swap, tone, type ChartType, type Mark } from "../design/charts";
 import { clock, Failed, Fresh, Widget, WidgetContext } from "../design/Widget";
@@ -148,7 +149,23 @@ export function ActivityWidget({ account, today, period, setPeriod, openHealth, 
   };
   const stepValues = series(steps, "metric_date", row => row.value ?? row.avg_value, window), stepWeek = series(steps, "metric_date", row => row.value ?? row.avg_value, week);
   const stepTarget = targets?.dailySteps ?? null;
-  const stepNow = period === "Day" ? latest(stepValues) : mean(stepValues), stepAverage = mean(stepWeek);
+  const stepNow = period === "Day" ? stepValues.at(-1) ?? null : mean(stepValues), stepAverage = mean(stepWeek);
+  const pendingPeriod = useRef<object | null>(null);
+  useGuidedView("steps", request => {
+    if (!show("steps")) throw Error("The Steps tile is hidden.");
+    const choice = { today:"Day", week:"Week", month:"Month" } as const;
+    const span = request.period ?? "today";
+    if (!(span in choice)) throw Error("That period is unavailable in Activity.");
+    const next = choice[span as keyof typeof choice];
+    if (steps.loading) return null;
+    if (steps.error || !steps.data) throw Error("Steps could not be loaded.");
+    if (period !== next) {
+      if (pendingPeriod.current !== request) { pendingPeriod.current = request; setPeriod(next); }
+      return null;
+    }
+    if (stepNow === null) throw Error("No steps synced for that period.");
+    return document.querySelector<HTMLElement>('.jv-home-page .jv-kpi[data-chart="steps"]');
+  });
   const sleepValue = (row: Row) => row.total_sleep_hours ?? row.asleep_hours;
   const sleepValues = series(sleep, "sleep_date", sleepValue, window);
   const sleepNow = period === "Day" ? latest(sleepValues) : mean(sleepValues);
@@ -186,7 +203,7 @@ export function ActivityWidget({ account, today, period, setPeriod, openHealth, 
 
   return <Widget sub="against your targets" flush
     fresh={failed ? <Fresh state="failed">Not loaded</Fresh> : synced ? <Fresh state={stale ? "partial" : undefined}>{(stale ? "Partly loaded · " : "") + "Health " + clock(synced)}</Fresh> : stale ? <Fresh state="partial">Partly loaded</Fresh> : undefined}
-    controls={<div className="jv-seg" role="group" aria-label="Period">{(["Day", "Week", "Month"] as const).map(p =>
+    controls={<div className="jv-seg" role="group" aria-label="Activity period" data-control="choice">{(["Day", "Week", "Month"] as const).map(p =>
       <button type="button" key={p} aria-pressed={p === period} onClick={() => setPeriod(p)}>{p}</button>)}</div>}>
     {failed ? <Failed what="activity" error={steps.error!} retry={() => [steps, sleep, workouts, logged, training, budget, burned, basal, meals, resting, variability].forEach(read => read.refresh())} />
     : <div className={"jv-kpis jv-kpis--fit" + (roomy ? " jv-kpis--roomy" : "") + tight + (tiles.tileWidth < 130 ? " jv-kpis--narrow" : "")} ref={watch} style={{ "--cols": tiles.columns } as React.CSSProperties}>

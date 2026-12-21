@@ -1,0 +1,31 @@
+.chat-view-full[data-dock] { flex-direction:row; }
+.voice-dock { flex:none; position:relative; border-right:1px solid var(--line); background:color-mix(in srgb,var(--surface) 30%,transparent); }
+.voice-dock-head,.voice-pill,.voice-context {display:flex;align-items:center;gap:6px;min-width:0;}
+.voice-dock-head {position:relative;z-index:3;padding:12px;font-size:14px;}
+.voice-dock time,.voice-pill time {color:var(--ink-muted);font-size:12px;font-variant-numeric:tabular-nums;}
+.voice-dock-head time {margin-right:auto;}
+.voice-dock .voice-view {padding:0 10px 24px;}
+.voice-dock .voice-controls {flex-wrap:wrap;margin-top:auto;}
+.voice-dock .voice-transcript {max-height:none;min-height:44px;padding:14px 6px;}
+.voice-dock .voice-transcript p {font-size:14px;color:var(--ink);}
+.voice-dock .chat-activity,.voice-pill button:first-child {color:var(--accent);}
+.voice-dock .voice-hangup,.voice-pill .voice-hangup {color:var(--critical);background:color-mix(in srgb,var(--critical) 12%,transparent);border-radius:50%;}
+.voice-resize {position:absolute;inset:0 -9px 0 auto;width:18px;z-index:5;cursor:col-resize;touch-action:none;}
+.voice-resize:is(:hover,:focus-visible,:active)::after {content:"";position:absolute;inset:0 8px;background:var(--accent);box-shadow:0 0 10px var(--accent);opacity:.65;}
+[data-dock=compact] :is(.voice-dock-head,.voice-controls) {flex-direction:column;gap:6px;}
+[data-dock=compact] .voice-dock :is(.voice-transcript,.chat-activity,.chat-footnote,.voice-controls>.jv-btn) {display:none;}
+[data-dock=compact] .voice-dock .voice-controls {margin:auto 0;}
+[data-dock=compact] .voice-dock .chat-orb-anchor {width:60px;top:125px;}
+[data-dock=compact] .voice-dock .voice-orb-space {flex-basis:160px;}
+.voice-pill {justify-content:center;align-self:center;border:1px solid var(--line);border-radius:30px;padding:2px 6px;background:var(--surface);max-width:100%;}
+.voice-pill button:first-child,.voice-pill span {min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
+.voice-context {flex-wrap:wrap;justify-content:center;}
+.voice-context:empty {display:none;}
+.voice-context>* {max-width:100%;min-width:0;}
+.voice-live-caption {color:var(--ink-muted);font-size:14px;overflow-wrap:anywhere;}
+[data-dock] .jv-chatscroll {padding-bottom:32px;}
+
+.voice-dock[hidden] {display:none;}
+.voice-dock .voice-controls .jv-icon-btn {width:36px;min-height:36px;height:36px;}
+.voice-dock .voice-controls {gap:4px;}
+.voice-dock .voice-transcript {box-sizing:border-box;}

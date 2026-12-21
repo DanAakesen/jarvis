@@ -21,9 +21,12 @@ export function VaultFresh({ library }: { library: Library }) {
 /** Set when the record is shown in the pane beside a page and not on its own page: where Back leads (when it differs from closing), the record's own page, and closing the pane. */
 export type RecordPane = { back?: { label: string; go: () => void }; open: { label: string; go: () => void }; close: () => void };
 
-/** A segmented choice. The value is always one of the options, so it has no empty state. */
-export function Seg<T extends string>({ label, value, options, onChange }: { label: string; value: T; options: readonly (T | [T, string])[]; onChange: (value: T) => void }) {
-  return <div className="jv-seg" role="group" aria-label={label}>
+/**
+ * A segmented choice. The value is always one of the options, so it has no empty state. `control` offers the options to
+ * Voice and Chat; set it only where a choice changes what is shown, never a record or a saved preference.
+ */
+export function Seg<T extends string>({ label, value, options, onChange, control }: { label: string; value: T; options: readonly (T | [T, string])[]; onChange: (value: T) => void; control?: boolean }) {
+  return <div className="jv-seg" role="group" aria-label={label} data-control={control ? "choice" : undefined}>
     {options.map(option => {
       const [id, text] = typeof option === "string" ? [option, option] : option;
       return <button type="button" key={id} aria-pressed={value === id} onClick={() => onChange(id)}>{text}</button>;
@@ -34,11 +37,16 @@ export function Seg<T extends string>({ label, value, options, onChange }: { lab
 /** Delete asks once in place before it removes the open record. */
 export function DeleteRecord({ kind, title, library }: { kind: "note" | "task"; title: string; library: Library }) {
   const [confirm, setConfirm] = useState(false);
-  if (!confirm) return <button type="button" className="jv-icon-btn jv-icon-btn--sm" aria-label={"Delete " + kind} title={"Delete " + kind} onClick={() => setConfirm(true)}><Trash size={14} aria-hidden="true" /></button>;
-  return <div className="jv-lib-confirm" role="group" aria-label={"Delete " + kind + " confirmation"}>
+  // Keep returns the keyboard to the delete button, so it does not fall back to the page.
+  const trash = useRef<HTMLButtonElement>(null), asked = useRef(false);
+  useEffect(() => { if (confirm) asked.current = true; else if (asked.current) { asked.current = false; trash.current?.focus({ preventScroll: true }); } }, [confirm]);
+  if (!confirm) return <button ref={trash} type="button" className="jv-icon-btn jv-icon-btn--sm" aria-label={"Delete " + kind} title={"Delete " + kind} onClick={() => setConfirm(true)}><Trash size={14} aria-hidden="true" /></button>;
+  // Escape answers Keep, so it never closes the dialog or pane around the question.
+  return <div className="jv-lib-confirm" role="group" aria-label={"Delete " + kind + " confirmation"}
+    onKeyDown={event => { if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); setConfirm(false); } }}>
     <span className="jv-trunc">Delete “{title || "this " + kind}”?</span>
     <button type="button" className="jv-btn jv-btn--sm jv-btn--danger" disabled={library.saving} onClick={() => void library.deleteRecord(kind)}>Delete</button>
-    <button type="button" className="jv-btn jv-btn--sm" onClick={() => setConfirm(false)}>Keep</button>
+    <button type="button" className="jv-btn jv-btn--sm" autoFocus onClick={() => setConfirm(false)}>Keep</button>
   </div>;
 }
 

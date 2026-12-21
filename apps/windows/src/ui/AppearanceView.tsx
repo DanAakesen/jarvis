@@ -53,7 +53,7 @@ function FinishPreview({values}: {values: AppearanceValues}) {
   </div>;
 }
 
-export function AppearanceView({controller:c}:{controller:AppearanceController}) {
+export function AppearanceView({controller:c,embedded=false}:{controller:AppearanceController;embedded?:boolean}) {
   const draft=c.drafts.appearance;
   const changes=useSyncExternalStore(draft.subscribe,draft.get), setChanges=draft.set;
   const [message,setMessage]=useState("");
@@ -156,10 +156,9 @@ export function AppearanceView({controller:c}:{controller:AppearanceController})
   }
   const count=Object.keys(changes).length;
   const shown=(v:AppearanceValue)=><>{isHex(v)&&<i style={{backgroundColor:v}}/>}{v===null?"Default":String(v)}</>;
-  return <div className="jv jv-page jv-settings-page jv-appearance-page">
-    <header className="jv-pagehead"><h1>Appearance</h1>{profile&&(window.jarvisWindow?<span className="jv-fresh">Synced</span>:<span className="jv-fresh is-stale">Sample data</span>)}</header>
-    <div className="jv-settings"><div className="jv-settings__pane"><div className="jv-settings__form">
+  const content=<div className="jv-settings__form jv-appearance-page">
       <div className="jv-settings__body appearance-page">
+        {embedded&&<div className="jv-sethead"><h2>Appearance</h2></div>}
         {c.error && <p className="jv-setalert" role="alert"><WarningCircle/>{c.error} <button type="button" className="jv-btn jv-btn--sm" onClick={()=>void c.refresh()}>Retry</button></p>}
         {clashes.map(key=>{
           const remote=profile?.appearance[key]??null;
@@ -221,6 +220,10 @@ export function AppearanceView({controller:c}:{controller:AppearanceController})
         <button type="button" className="jv-btn" disabled={!count} onClick={()=>{setChanges({});setMessage("");}}>Discard changes</button>
         <button type="button" className="jv-btn jv-btn--primary" disabled={!!clashes.length||!count||c.saving} onClick={()=>void save()}><Check/>Save</button>
       </footer>
-    </div></div></div>
+    </div>;
+  if(embedded)return content;
+  return <div className="jv jv-page jv-settings-page jv-appearance-page">
+    <header className="jv-pagehead"><h1>Appearance</h1>{profile&&(window.jarvisWindow?<span className="jv-fresh">Synced</span>:<span className="jv-fresh is-stale">Sample data</span>)}</header>
+    <div className="jv-settings"><div className="jv-settings__pane">{content}</div></div>
   </div>;
 }

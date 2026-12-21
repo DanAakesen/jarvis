@@ -326,10 +326,10 @@ line.jv-grid { stroke: var(--grid); stroke-width: 1; shape-rendering: crispEdges
 .jv-widget h3 { padding: 2px 4px; margin: 0 -4px; border-radius: var(--jv-r-tiny); outline: 0; cursor: text; }
 .jv-widget h3[contenteditable="true"], .jv-widget h3.is-renaming { background: var(--fill-field); box-shadow: 0 0 0 1px var(--focus); }
 .jv-widget__grip { position: absolute; left: 0; top: 50%; width: 10px; height: 14px; margin-top: -7px; color: var(--ink-faint); opacity: 0; cursor: grab; transition: opacity var(--jv-fast); }
-.jv-widget__edit { width: 0; margin-left: calc(var(--space-2) * -1); opacity: 0; overflow: hidden; transition: opacity var(--jv-fast); } .jv-widget__edit svg { width: 13px; height: 13px; }
+.jv-widget__edit { display: none; } .jv-widget__edit svg { width: 13px; height: 13px; }
 .jv-widget__more { opacity: 1; }
 .jv-widget:hover .jv-widget__grip, .jv-widget.is-hover .jv-widget__grip, .is-editing .jv-widget__grip, .jv-widget:hover .jv-widget__more, .jv-widget.is-hover .jv-widget__more, .jv-widget:focus-within .jv-widget__more { opacity: 1; }
-.jv-widget:hover .jv-widget__edit, .jv-widget.is-hover .jv-widget__edit, .jv-widget:focus-within .jv-widget__edit, .is-editing .jv-widget__edit { width: 22px; height: 22px; margin-left: -4px; opacity: 1; overflow: visible; }
+.is-editing .jv-widget__edit { display: inline-grid; width: 22px; height: 22px; margin-left: -4px; }
 .jv-widget__size { position: absolute; right: 3px; bottom: 3px; z-index: 2; width: 10px; height: 10px; border-right: 2px solid var(--ink-faint); border-bottom: 2px solid var(--ink-faint); border-bottom-right-radius: 4px; cursor: nwse-resize; }
 .jv-widget__size:hover, .jv-widget__size:focus-visible { border-color: var(--accent-ink); }
 .jv-widget__size[data-corner=sw] { right: auto; left: 3px; transform: scaleX(-1); cursor: nesw-resize; }
@@ -470,6 +470,7 @@ html[data-motion=reduced] :is(.jv-loading__shape, .jv-ph--wait, .jv-kpi:has(.jv-
 .jv-dock__row textarea::placeholder { color: var(--ink-faint); }
 .jv-dock__row .jv-icon-btn { width: 36px; height: 36px; border-radius: calc(var(--jv-r-surface) - 6px); }
 .jv-dock__row .jv-icon-btn:disabled { opacity: .4; cursor: not-allowed; }
+.jv-dock__row .jv-dock__live { flex: none; margin-bottom: 4px; }
 .jv-dock__plus svg { transition: transform var(--jv-fast); } .jv-dock.is-open .jv-dock__plus svg { transform: rotate(45deg); }
 .jv-dock__menu { position: absolute; left: 0; bottom: calc(100% + 8px); z-index: 6; border: 1px solid var(--line); }
 .jv-dock__extras { display: flex; flex-direction: column; gap: 4px; padding: 0 var(--space-1); font-size: 12px; color: var(--ink-muted); }
@@ -498,6 +499,21 @@ button.jv-vbar__open:hover .jv-vbar__mark::before { box-shadow: inset 0 0 0 1.5p
 .jv-vbar__btn:hover { background: var(--fill-selected); }
 .jv-vbar__btn[aria-pressed=true] { color: var(--caution); }
 .jv-vbar__btn.is-end { padding: 0 12px 0 10px; } .jv-vbar__btn.is-end svg { color: var(--critical); }
+.jv-vbar__btn:disabled { opacity: .5; cursor: default; } .jv-vbar__btn:disabled:hover { background: var(--fill-control); }
+.jv-vbar__text b .jv-vbar__work { font-style: normal; font-weight: 400; font-size: 12px; color: var(--ink-muted); }
+/* The Live trial's work list and the note about the last stop asked (LiveControls.tsx). Plain rows: the state is in words, a stopped-looking colour is never the only sign. */
+.jv-livework { display: flex; flex-direction: column; align-self: center; gap: var(--space-1); min-width: 0; max-width: min(100%, 460px); pointer-events: auto; }
+.jv-livework__list { display: flex; flex-direction: column; gap: 2px; margin: 0; padding: 0; list-style: none; }
+.jv-livework__row { display: flex; align-items: center; gap: var(--space-2); min-width: 0; min-height: 24px; font-size: 12px; line-height: 16px; color: var(--ink-muted); }
+.jv-livework__tool { flex: 0 1 auto; max-width: 14em; color: var(--ink); }
+.jv-livework__kind, .jv-livework__state { flex: none; white-space: nowrap; }
+.jv-livework__kind { color: var(--ink-faint); }
+.jv-livework__state.is-unknown { color: var(--caution); }
+.jv-livework__stop { margin-left: auto; flex: none; }
+.jv-livework__note { margin: 0; font-size: 12px; line-height: 16px; color: var(--ink-muted); overflow-wrap: anywhere; }
+.jv-livework__note:empty { display: none; }
+/* In a narrow surface, such as the Manual voice dock, the words wrap under the name so a line's Stop is never pushed outside it. */
+@container (max-width: 500px) { .jv-livework__row { flex-wrap: wrap; row-gap: 0; } }
 /* In the widget's mini bar the call is one row high and fills the room of the ask field. */
 .jv-vbar.is-compact { position: static; transform: none; flex: 1; min-width: 0; width: auto; min-height: 0; padding: 0; border: 0; background: none; box-shadow: none; -webkit-backdrop-filter: none; backdrop-filter: none; gap: 2px; }
 .jv-vbar.is-compact .jv-vbar__mark { width: 32px; height: 32px; } .jv-vbar.is-compact .jv-vbar__mark::before { inset: 2px; }
@@ -574,3 +590,7 @@ html[data-transparency=solid] .jv-table th { background: var(--surface-sunken); 
 html[data-density=compact] .jv { --jv-density: .8; } html[data-density=standard] .jv { --jv-density: 1; } html[data-density=spacious] .jv { --jv-density: 1.12; }
 /* A name typed inside a menu, such as the name of a layout. */
 .jv-menu-form { display: flex; align-items: center; gap: var(--space-2); padding: 2px var(--space-2) 6px; } .jv-menu-form .jv-field { flex: 1; min-width: 0; height: 28px; }
+
+/* Chromium paints its own blue-grey inset after native suggestions. */
+.jv .jv-field:has(input:autofill) { background: var(--surface); }
+.jv input:autofill { -webkit-text-fill-color: var(--ink); box-shadow: inset 0 0 0 1000px var(--surface); caret-color: var(--ink); }

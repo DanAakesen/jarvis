@@ -1,0 +1,46 @@
+// The renderer side of the optional Live trial. It is NOT the default preload: main registers it as a second preload only in a private preview package (built with
+// --live-preview) or an unpackaged run that sets JARVIS_WINDOWS_LIVE_TRIAL=1 (main.mjs), so without that nothing here exists and `window.jarvisLive` is undefined. It exposes scoped controls over the
+// `owner:live-*` channels (electron/live-trial-main.mjs) and nothing else: no token, no account key, no grant, no epoch, no session id and no generic IPC.
+// The page supplies the media peer (`providePeer`: an object with createOffer, applyAnswer and close); main asks it for the one offer and hands it the host's answer.
+const { contextBridge, ipcRenderer } = require("electron");
+
+const plain = error => new Error(String(error?.message ?? error).replace(/^Error invoking remote method '[^']+': (?:Error: )?/, ""));
+const call = (channel, ...args) => ipcRenderer.invoke(channel, ...args).catch(error => { throw plain(error); });
+const subscribe = (channel, callback) => {
+  const listener = (_event, value) => callback(value);
+  ipcRenderer.on(channel, listener);
+  return () => ipcRenderer.removeListener(channel, listener);
+};
+
+let media;
+const operations = new Set(["offer", "answer", "close"]);
+ipcRenderer.on("owner:live-peer", async (_event, request) => {
+  if (!request || !Number.isInteger(request.id) || !operations.has(request.op)) return;
+  if (request.op === "close") {
+    try { media?.close(); } catch { /* the device is gone already */ }
+    return;
+  }
+  try {
+    if (!media) throw new Error("No media peer.");
+    if (request.op === "offer") ipcRenderer.send("owner:live-peer-result", { id: request.id, ok: true, sdp: await media.createOffer() });
+    else { await media.applyAnswer(request.sdp); ipcRenderer.send("owner:live-peer-result", { id: request.id, ok: true }); }
+  } catch {
+    ipcRenderer.send("owner:live-peer-result", { id: request.id, ok: false });
+  }
+});
+
+contextBridge.exposeInMainWorld("jarvisLive", {
+  providePeer: peer => { media = peer; },
+  start: () => call("owner:live-start"),
+  stop: () => call("owner:live-stop"),
+  sendText: (clientMessageId, text) => call("owner:live-text", clientMessageId, text),
+  stopSpeech: () => call("owner:live-control", { kind: "stop", target: "speech" }),
+  stopAllWork: () => call("owner:live-control", { kind: "stop", target: "all_work" }),
+  stopWork: delegationId => call("owner:live-control", { kind: "stop_work", delegationId }),
+  stopRetained: callId => call("owner:live-control", { kind: "stop_retained", callId }),
+  share: (source, state) => call("owner:live-control", { kind: "share", source, state }),
+  state: () => call("owner:live-state"),
+  settleFromHistory: () => call("owner:live-settle"),
+  forget: clientMessageId => call("owner:live-forget", clientMessageId),
+  onEvent: callback => subscribe("owner:live-event", callback),
+});
