@@ -89,6 +89,45 @@ test("a vault file with front matter and a title round-trips through the editor,
   }
 });
 
+test("a travel note with a photo, a wikilink, a task and an escaped pipe is saved and reopened with only the edits changed", () => {
+  const table = ["| Place | City | Country | Idea |", "| --- | --- | --- | --- |", "| Elbphilharmonie | Hamburg | Germany | Concert night |", "| Bar \\| Grill | Paris | France | a \\| b |"];
+  const file = ["---", "type: trip", "tags: [travel]", "---", "# Trips", "", "![[trip/hamburg.jpg]]", "", "![Harbour](attachments/Hamburg%20harbour.png)", "",
+    "Packing: see [[Packing list|bags]] and [web](https://example.com/a_b).", "", "- [ ] Book flights 📅 2026-02-01", "- [x] Passport ✅ 2026-01-02", "", ...table, "", "Notes below.", ""].join("\n");
+  const parts = openMarkdown(file, "Personal/trips.md");
+  assert.equal(editedMarkdown(parts, parts.title, parts.body), file, "opening changes nothing");
+
+  let state = stateOf(parts.body);
+  assert.equal(serializeNote(state.doc), parts.body, "the editor does not convert on open");
+  state = state.apply(state.tr.insertText("Hamburg (harbour)", find(state, "Hamburg"), find(state, "Hamburg") + 7));
+  state = run(place(state, "Paris"), edit.rowBelow);
+  state = run(place(state, "Concert"), edit.columnRight);
+  let at = -1;
+  state.doc.descendants((node, pos) => { if (at < 0 && node.type === schema.nodes.list_item && node.textContent.startsWith("Book flights")) at = pos; });
+  state = state.apply(edit.toggleTaskAt(state, at));
+
+  const saved = editedMarkdown(parts, parts.title, serializeNote(state.doc));
+  const reopened = openMarkdown(saved, "Personal/trips.md");
+  assert.equal(reopened.head, parts.head, "front matter is untouched");
+  assert.equal(reopened.title, parts.title);
+  const lines = reopened.body.split("\n");
+  const kept = lines.filter(line => !line.startsWith("|"));
+  assert.deepEqual(kept, parts.body.split("\n").filter(line => !line.startsWith("|")).map(line => line === "- [ ] Book flights 📅 2026-02-01" ? "- [x] Book flights 📅 2026-02-01" : line),
+    "photo, wikilink, link and the other tasks stay as written; only the ticked box changed");
+  const rows = lines.filter(line => line.startsWith("|"));
+  assert.equal(rows.length, 5);
+  assert.equal(new Set(widths(rows)).size, 1, "every row has the same number of cells");
+  assert.equal(widths(rows)[0], 7, "five cells and the two outer pipes");
+  assert.match(rows[1], /^\| --- \| --- \| --- \| --- \| --- \|$/);
+  assert.match(rows[2], /Hamburg \(harbour\)/);
+  assert.match(rows[3], /Bar \\\| Grill/, "an escaped pipe stays one cell");
+  assert.match(rows[3], /a \\\| b/);
+  assert.equal(rows[4], "|  |  |  |  |  |", "the new row sits below the row the cursor was in");
+  assert.equal(serializeNote(stateOf(reopened.body).doc), reopened.body, "saving again changes nothing");
+
+  while (undo(state, tr => { state = state.apply(tr); }));
+  assert.equal(editedMarkdown(parts, parts.title, serializeNote(state.doc)), file, "undo returns every byte");
+});
+
 test("typing [ ] on a plain line starts a task list, and after - it ticks the item", () => {
   const rule = blockRules().at(-1);
   const state = stateOf("[ ] Passport\n\nplain\n");

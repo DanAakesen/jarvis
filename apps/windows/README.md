@@ -99,9 +99,11 @@ mark replaces that one component.
 In the widget, notes and tasks are edited in place (`src/library/WidgetLibrary.tsx`); there are no separate edit pages.
 
 - **Notes** lists unsaved drafts, pinned notes and all notes, filtered by the folder chips or the search. A note opens
-  in the widget: back to the list, a switch between reading and Markdown, pin, delete, the folder, the text, and
-  buttons that insert a task line, a heading, a list item, a note link or bold. **New note** is at the bottom.
-- **The Notes page, the Home note overlay and the Chat side panel** share one document you type in
+  in the widget as the same document you type in as on the Notes page (below), with the formatting toolbar at the foot
+  (it wraps to a second row at the widget's width), back to the list, pin, delete and the folder. With the Vault
+  connected, and for a new note, Discard and Save appear (Ctrl+Enter saves); in the browser sample it saves as you
+  write. There is no switch between reading and Markdown. **New note** is at the bottom.
+- **The Notes page, the widget Notes tab, the Home note overlay and the Chat side panel** share one document you type in
   (`src/library/NoteEditor.tsx`, `NoteToolbar.tsx`, `NoteTableControls.tsx`, `src/library/note-doc/`). There is no
   Edit or Read switch and no Markdown to write: headings, bold, italic, strikethrough, links, lists, tasks, quotes, code and
   real tables show as formatted text and are edited where they are. Hovering a row or column boundary of a table shows a

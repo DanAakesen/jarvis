@@ -89,7 +89,8 @@ export function NoteDetail({ library, note, existing, pane, onFocusChange }: { l
   const pinned = library.remote ? library.prefs.pinnedNotePaths.includes(note.id) : note.pinned;
   const changed = existing && library.remote && (note.title !== anchor?.title || note.body !== anchor?.body || note.folder !== anchor?.folder);
   const unsaved = !existing || notes.edits.has(note.id);
-  const tasks = library.tasks.items.filter(task => task.noteId === note.id);
+  // While the note has unsaved edits the text is the only task state: the boxes in it are edits that Save writes, and the list below would show the vault's older copy.
+  const tasks = unsaved ? [] : library.tasks.items.filter(task => task.noteId === note.id);
   const openTasks = tasks.filter(task => !task.done).length;
   const head = note.parts?.head.trim() ?? "";
 
@@ -100,7 +101,6 @@ export function NoteDetail({ library, note, existing, pane, onFocusChange }: { l
     ticked.current = false;
     if (library.remote && existing && !notes.edits.has(note.id)) void notes.open(note.id);
   }, [library.revision]);
-  const locked = library.remote && notes.edits.has(note.id);
 
   function submit() {
     if (!existing) {
@@ -186,7 +186,7 @@ export function NoteDetail({ library, note, existing, pane, onFocusChange }: { l
       </div>
       {tasks.length > 0 && <section className="jv-doc" aria-label="Tasks in this note"><h3>Tasks</h3>
         {tasks.map(task => <div className="jv-doc__task" key={task.id} data-done={task.done}>
-          <button type="button" className="jv-check" role="checkbox" aria-checked={task.done} disabled={locked} title={locked ? "Save or discard the note changes first" : undefined}
+          <button type="button" className="jv-check" role="checkbox" aria-checked={task.done}
             aria-label={(task.done ? "Reopen task: " : "Complete task: ") + task.title} onClick={() => { ticked.current = true; library.toggleTask(task.id); }}><Check weight="bold" aria-hidden="true" /></button>
           <span>{task.title}</span><span className="jv-task__meta">{task.done ? "Done" : task.due ? formatDate(task.due) + (task.time ? " · " + task.time : "") : "No date"}</span></div>)}
       </section>}

@@ -3,12 +3,12 @@ import { Loading } from "../design/Loading";
 import { tick } from "../design/motion";
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { DateInput, DateTimeInput, TimeInput } from "../design/DateInput";
-import { ArrowUpRight, Bell, CaretLeft, Check, CheckCircle, CheckSquare, FileText, FolderSimple, Link, ListBullets, MagnifyingGlass, NoteBlank, PencilSimple, Plus, PushPin, TextB, TextH, WarningCircle, X } from "@phosphor-icons/react";
+import { ArrowUpRight, Bell, CaretLeft, Check, CheckCircle, FileText, FolderSimple, MagnifyingGlass, NoteBlank, PencilSimple, Plus, PushPin, WarningCircle, X } from "@phosphor-icons/react";
 import { resolveNoteLink } from "../../shared/markdown-links.mjs";
-import { MarkdownText } from "../ui/MarkdownText";
 import { DeleteRecord } from "./DesktopParts";
 import { gymSession, liftError, readLifts, sessions, sessionTitle } from "./gym-note";
-import { markLine, wrapSelection } from "./note-marks.mjs";
+import { NoteEditor, type NoteEditorApi } from "./NoteEditor";
+import { NoteToolbar } from "./NoteToolbar";
 import { firstLine, folderName, parent } from "./NotesDesktop";
 import { dueText, groupNames, groupOf } from "./TasksDesktop";
 import { localDate, type Library, type Note, type Scope, type Task } from "./useLibrary";
@@ -38,23 +38,15 @@ function Search({ label, query, change, close }: { label: string; query: string;
   </>;
 }
 
-/** A note, written in the list's place. The back link returns to the list; an unsaved edit stays in the list until it is saved or discarded. */
+/** A note, written in the list's place as the same one document the Notes page edits. The back link returns to the list; an unsaved edit stays in the list until it is saved or discarded. */
 function WidgetNote({ library, note, existing }: { library: Library; note: Note; existing: boolean }) {
   const { notes } = library;
   const { anchor } = notes;
-  const title = useRef<HTMLInputElement>(null), body = useRef<HTMLTextAreaElement>(null);
+  const title = useRef<HTMLInputElement>(null);
   const titleBeforeTyping = useRef(note.title);
-  const caret = useRef<[number, number] | null>(null);
-  const [reading, setReading] = useState(false);
+  const [editor, setEditor] = useState<NoteEditorApi | null>(null);
   const [linkError, setLinkError] = useState("");
   useLayoutEffect(() => { if (!existing) title.current?.focus({ preventScroll: true }); }, [existing, note.id]);
-  // A toolbar mark rewrites the text; the caret goes back to where the writing continues.
-  useLayoutEffect(() => {
-    if (!caret.current || !body.current) return;
-    body.current.focus();
-    body.current.setSelectionRange(...caret.current);
-    caret.current = null;
-  });
 
   const lifts = readLifts(note), session = gymSession(note);
   const problem = lifts.map(lift => liftError(lift.values)).find(Boolean);
@@ -76,33 +68,19 @@ function WidgetNote({ library, note, existing }: { library: Library; note: Note;
       notes.create();
     } else if (changed) library.saveNote();
   }
-  function mark(edit: (text: string, start: number, end: number) => { text: string; start: number; end: number }) {
-    const field = body.current;
-    if (!field) return;
-    const next = edit(note.body, field.selectionStart, field.selectionEnd);
-    caret.current = [next.start, next.end];
-    notes.change({ ...note, body: next.text });
-  }
   function openLink(target: string) {
     const path = resolveNoteLink(target, note.id, notes.items);
     if (path) { setLinkError(""); library.openSource(path); }
     else setLinkError("This link does not identify a unique note in your vault.");
   }
   const back = existing ? library.backFromNote : notes.discard;
-  const marks = [
-    { label: "Task line", text: "Task", Icon: CheckSquare, run: () => mark((text, start) => markLine(text, start, "- [ ] ")) },
-    { label: "Heading", Icon: TextH, run: () => mark((text, start) => markLine(text, start, "## ")) },
-    { label: "List item", Icon: ListBullets, run: () => mark((text, start) => markLine(text, start, "- ")) },
-    { label: "Link to a note", Icon: Link, run: () => mark((text, start, end) => wrapSelection(text, start, end, "[[", "]]")) },
-    { label: "Bold", Icon: TextB, run: () => mark((text, start, end) => wrapSelection(text, start, end, "**")) },
-  ];
 
   return <form className="jv-wlib" aria-label={existing ? note.title || "Note" : "New note"} inert={library.saving || undefined}
     onSubmit={event => { event.preventDefault(); submit(); }}
     onKeyDown={event => {
       if (event.nativeEvent.isComposing) return;
       if (event.key === "Enter" && (event.ctrlKey || event.metaKey || event.target === title.current)) { event.preventDefault(); submit(); }
-      else if (existing && event.key === "Escape" && (event.target === title.current || event.target instanceof HTMLTextAreaElement)) {
+      else if (existing && event.key === "Escape" && (event.target === title.current || event.target instanceof Element && event.target.closest(".jv-note-editor"))) {
         event.preventDefault(); event.stopPropagation();
         if (changed) library.saveNote(); else { notes.finishTitle(titleBeforeTyping.current); library.backFromNote(); }
       }
@@ -112,8 +90,6 @@ function WidgetNote({ library, note, existing }: { library: Library; note: Note;
       {unsaved ? <span className="jv-wg__state"><PencilSimple size={12} aria-hidden="true" /> {existing ? "Unsaved changes" : "Not saved yet"}</span>
         : !library.remote && <span className="jv-wg__state">Sample note</span>}
       <span className="jv-grow" />
-      {existing && <button type="button" className={"jv-icon-btn" + (reading ? " is-on" : "")} aria-pressed={reading} aria-label="Read the note" title={reading ? "Back to writing" : "Read the note"} onClick={() => setReading(!reading)}>
-        <FileText size={15} aria-hidden="true" /></button>}
       {existing && <button type="button" className={"jv-icon-btn" + (pinned ? " is-on" : "")} aria-pressed={pinned} aria-label={pinned ? "Unpin note" : "Pin note"} title={pinned ? "Unpin note" : "Pin note"}
         onClick={() => library.remote ? void library.preference({ op: pinned ? "unpinNote" : "pinNote", path: note.id }) : library.togglePreviewNotePin(note)}>
         <PushPin size={15} weight={pinned ? "fill" : "regular"} aria-hidden="true" /></button>}
@@ -123,7 +99,7 @@ function WidgetNote({ library, note, existing }: { library: Library; note: Note;
       {library.noteConflict?.id === note.id && <div className="jv-wg__warn" role="alert"><p>{library.noteConflict.message}</p>
         <details><summary>Current server copy</summary><pre>{library.noteConflict.content ?? "The note is unavailable."}</pre></details>
         <div className="jv-row"><button type="button" className="jv-btn jv-btn--sm" onClick={library.stageConflictCopy}>Keep my edits as a new note</button></div></div>}
-      <input ref={title} className="jv-titlein record-name" aria-label="Note title" value={note.title} required maxLength={180} placeholder="Note title" readOnly={reading}
+      <input ref={title} className="jv-titlein record-name" aria-label="Note title" value={note.title} required maxLength={180} placeholder="Note title"
         onChange={event => notes.change({ ...note, title: event.target.value })}
         onFocus={event => { titleBeforeTyping.current = event.currentTarget.value; }}
         onBlur={() => notes.finishTitle(titleBeforeTyping.current)} />
@@ -148,16 +124,13 @@ function WidgetNote({ library, note, existing }: { library: Library; note: Note;
         </div>)}
         {problem && <small role="status">{problem}</small>}
       </div>}
-      {reading ? <>
-        {note.body.trim() ? <MarkdownText notePath={library.remote?anchor?.id:undefined} source={note.body} onNote={openLink} /> : <p className="jv-faint">This note has no text yet.</p>}
-        {linkError && <p className="jv-faint" role="status">{linkError}</p>}
-      </> : <label className="body-field" style={{ display: "contents" }}><span className="jv-sr">Note body</span>
-        <textarea ref={body} className="jv-area" placeholder="Write a note…" value={note.body} onChange={event => notes.change({ ...note, body: event.target.value })} /></label>}
+      <div className="body-field">
+        <NoteEditor value={note.body} notePath={library.remote ? anchor?.id : undefined} onChange={body => { setLinkError(""); notes.change({ ...note, body }); }} onOpenNote={openLink} onProblem={setLinkError} onReady={setEditor} />
+      </div>
+      {linkError && <p className="jv-faint" role="status">{linkError}</p>}
     </div>
-    {(!reading || library.remote) && <div className="jv-wg__bar">
-      {!reading && <div className="jv-row" role="group" aria-label="Add to the note" style={{ gap: 4 }}>
-        {marks.map(({ label, text, Icon, run }) => <button type="button" key={label} aria-label={label} title={label} onClick={run}><Icon size={14} aria-hidden="true" />{text}</button>)}
-      </div>}
+    <NoteToolbar editor={editor} />
+    {(!existing || library.remote) && <div className="jv-wg__bar">
       <span className="jv-grow" />
       {existing ? <>
         {notes.edits.has(note.id) && <button type="button" className="jv-btn jv-btn--sm jv-btn--ghost" onClick={() => { notes.discard(); library.refresh(); }}>Discard</button>}

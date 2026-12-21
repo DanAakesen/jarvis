@@ -33,7 +33,9 @@ void app.whenReady().then(async()=>{
  await click("Folder: Work");await click("Folder: Work/Projects");await delay(160);
  await run(()=>document.querySelector('.jv-wlib [aria-label="Open note: Release review"]').click());
  await delay(300);
- assert(await run(()=>!!document.querySelector('.jv-wlib .body-field textarea:not([readonly])')));
+ assert(await run(()=>!!document.querySelector('.jv-wlib .body-field .jv-note-editor[contenteditable=true]')&&!!document.querySelector('.jv-wlib [role=toolbar][aria-label=Formatting]')&&!document.querySelector('.jv-wlib [aria-label="Read the note"]')&&!document.querySelector('.jv-wlib textarea')));
+ // The widget note is the same document as the page (no textarea, no Read switch) and fits the narrow widget.
+ assert(await run(()=>{const editor=document.querySelector('.jv-wlib .jv-note-editor'),box=editor.getBoundingClientRect(),host=document.querySelector('.jv-wlib');return box.width>150&&box.right<=host.getBoundingClientRect().right+1;}),"The widget note document fits the widget");
  await click("Chat");await click("Expand to full app");await delay(750);
  await click("Home");await delay(600);
 
