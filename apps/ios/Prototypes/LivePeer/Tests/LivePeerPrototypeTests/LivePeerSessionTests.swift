@@ -601,6 +601,89 @@ final class LivePeerSessionTests: XCTestCase {
         XCTAssertEqual(unreadable.observe(sample(0, 0), now: at(62)), .checking)
     }
 
+    func testASenderWithoutALiveTrackIsNamedBeforeAnyCountEvenWhileBytesStillMove() {
+        let start = ContinuousClock.now
+        func at(_ seconds: Int) -> ContinuousClock.Instant { start.advanced(by: .seconds(seconds)) }
+        func reading(_ track: LiveVideoTrackState, _ n: Int = 0) -> LiveVideoFlowSample {
+            LiveVideoFlowSample(captured: n * 15, encoded: n * 15, sentBytes: n * 1_000, track: track)
+        }
+
+        let faults: [(LiveVideoTrackState, LiveVideoFault)] = [(.detached, .noTrack), (.ended, .noTrack), (.disabled, .trackOff)]
+        for (track, fault) in faults {
+            var watch = LiveVideoFlowWatch(window: .seconds(6))
+            XCTAssertEqual(watch.observe(reading(track), now: at(0)), .checking)
+            XCTAssertEqual(watch.observe(reading(track), now: at(5)), .checking, "\(track) is not blamed before the window")
+            XCTAssertEqual(watch.observe(reading(track), now: at(8)), .fault(fault), "\(track)")
+        }
+
+        // A switched-off track still sends black frames, so every count moves and the picture is still not there.
+        var black = LiveVideoFlowWatch(window: .seconds(6))
+        for second in stride(from: 0, through: 4, by: 2) { _ = black.observe(reading(.disabled, second), now: at(second)) }
+        XCTAssertEqual(black.observe(reading(.disabled, 10), now: at(8)), .fault(.trackOff))
+        XCTAssertEqual(black.observe(reading(.live, 12), now: at(10)), .flowing, "switched on again, the picture counts")
+
+        // A track that was attached in time is never blamed.
+        var attached = LiveVideoFlowWatch(window: .seconds(6))
+        _ = attached.observe(reading(.detached), now: at(0))
+        _ = attached.observe(reading(.live), now: at(3))
+        XCTAssertEqual(attached.observe(reading(.live), now: at(8)), .fault(.noCapture))
+    }
+
+    func testTheHostsAnswerIsReadForItsVideoDirectionAndNothingOfItIsKept() {
+        let audio = "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=sendrecv\r\n"
+        func answer(_ video: String) -> LiveAnswerVideo { LiveAnswerVideo(sdp: audio + video) }
+
+        XCTAssertEqual(answer("m=video 9 UDP/TLS/RTP/SAVPF 96\r\na=recvonly\r\n"), .receiving)
+        XCTAssertEqual(answer("m=video 9 UDP/TLS/RTP/SAVPF 96\r\na=sendrecv\r\n"), .receiving)
+        XCTAssertEqual(answer("m=video 9 UDP/TLS/RTP/SAVPF 96\n"), .receiving, "no direction: the session's applies, sendrecv")
+        XCTAssertEqual(answer("m=video 0 UDP/TLS/RTP/SAVPF 96\r\na=recvonly\r\n"), .notReceiving, "port 0 is a refused section")
+        XCTAssertEqual(answer("m=video 9 UDP/TLS/RTP/SAVPF 96\r\na=sendonly\r\n"), .notReceiving)
+        XCTAssertEqual(answer("m=video 9 UDP/TLS/RTP/SAVPF 96\r\na=inactive\r\n"), .notReceiving)
+        XCTAssertEqual(LiveAnswerVideo(sdp: "v=0\r\na=recvonly\r\nm=video 9 RTP/SAVPF 96\r\n"), .receiving)
+        XCTAssertEqual(LiveAnswerVideo(sdp: "v=0\r\na=sendonly\r\nm=video 9 RTP/SAVPF 96\r\n"), .notReceiving)
+        // The audio section's direction is not the video section's.
+        XCTAssertEqual(LiveAnswerVideo(sdp: "m=audio 9 RTP/SAVPF 111\r\na=inactive\r\nm=video 9 RTP/SAVPF 96\r\na=recvonly\r\n"), .receiving)
+        XCTAssertEqual(LiveAnswerVideo(sdp: audio), .missing)
+        XCTAssertEqual(answer("m=video x RTP/SAVPF 96\r\n"), .unknown)
+        XCTAssertEqual(LiveAnswerVideo(sdp: "v=0"), .unknown)
+        XCTAssertEqual(LiveAnswerVideo(sdp: ""), .unknown)
+
+        XCTAssertTrue(LiveAnswerVideo.notReceiving.refusesVideo)
+        XCTAssertTrue(LiveAnswerVideo.missing.refusesVideo)
+        XCTAssertFalse(LiveAnswerVideo.receiving.refusesVideo)
+        XCTAssertFalse(LiveAnswerVideo.unknown.refusesVideo, "an answer that cannot be read is no evidence against the video")
+    }
+
+    func testAnAnswerThatDoesNotReceiveVideoIsNamedAtOnceAndKeepsTheLastCountsForThePage() async {
+        let start = ContinuousClock.now
+        let refused = await Rig.live(
+            video: true, offerVideo: true, declaring: .camera,
+            answer: "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\nm=video 0 UDP/TLS/RTP/SAVPF 96\r\na=inactive\r\n")
+        XCTAssertEqual(refused.session.answerVideo, .notReceiving)
+        refused.media.flowSamples = [sample(10, 1_000)]
+        await refused.session.checkCameraFlow(now: start)
+        XCTAssertEqual(refused.session.cameraFlow, .fault(.notAccepted))
+        XCTAssertEqual(refused.media.flowReads, 0, "no count can make a refused section receive")
+
+        let open = await Rig.live(video: true, offerVideo: true, declaring: .camera)
+        XCTAssertEqual(open.session.answerVideo, .receiving)
+        open.media.flowSamples = [
+            LiveVideoFlowSample(captured: 10, encoded: 9, sentBytes: 1_000, track: .live), sample(40, 9_000),
+        ]
+        XCTAssertNil(open.session.cameraReading)
+        await open.session.checkCameraFlow(now: start)
+        XCTAssertEqual(
+            open.session.cameraReading, LiveVideoFlowSample(captured: 10, encoded: 9, sentBytes: 1_000, track: .live))
+        await open.session.checkCameraFlow(now: start.advanced(by: .seconds(2)))
+        XCTAssertEqual(open.session.cameraFlow, .flowing)
+        XCTAssertEqual(open.session.cameraReading?.sentBytes, 9_000)
+        open.session.stopShare(.camera)
+        XCTAssertNil(open.session.cameraReading, "the counts of one share say nothing about the next")
+
+        let audioOnly = await Rig.live(video: false, offerVideo: false)
+        XCTAssertEqual(audioOnly.session.answerVideo, .unknown)
+    }
+
     func testTheSessionReadsTheCameraOnceASecondOnlyWhileItIsSharedAndForgetsItWhenItStops() async {
         let start = ContinuousClock.now
         let rig = await Rig.live(video: true, offerVideo: true, declaring: .camera)

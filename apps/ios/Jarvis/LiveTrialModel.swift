@@ -56,6 +56,8 @@ final class LiveTrialModel {
     @ObservationIgnored private var fingerprint = ""
     @ObservationIgnored private var chatOrigin: VoiceHeldPress.LaunchOrigin?
     @ObservationIgnored private var videoState = LiveVideoState()
+    // What the camera's statistics last said (counts and the track's state), shown beside its status.
+    @ObservationIgnored private var cameraReading: LiveVideoFlowSample?
     // The source this call was started with: the only one it may share. It is the choice as it was at Start.
     @ObservationIgnored private var callShare: LiveShareSource?
     // `videoSerial` names the camera or screen request still current; a stop or the end of the call voids it.
@@ -140,6 +142,14 @@ final class LiveTrialModel {
         _ = revision
         guard let source = callShare else { return false }
         return call?.session.withdrawnShares.contains(source) == true
+    }
+
+    /// What the camera's statistics last said, while the camera is starting, on or without a picture: counts and the
+    /// track's state, never a frame or anything of the call.
+    var cameraFacts: LiveVideoFlowSample? {
+        _ = revision
+        guard callSource == .camera, shareStatus.isBusy else { return nil }
+        return cameraReading
     }
 
     /// Dan stopped the source, or it stopped by itself, and the call still has it to give back.
@@ -602,6 +612,11 @@ final class LiveTrialModel {
         ].joined(separator: "|")
         changeVideo { $0.sending(session.activeShare) }
         if session.activeShare == .camera { changeVideo { $0.flow(session.cameraFlow) } }
+        let reading = session.activeShare == .camera ? session.cameraReading : nil
+        if reading != cameraReading {
+            cameraReading = reading
+            revision += 1
+        }
         if force || current != fingerprint {
             fingerprint = current
             revision += 1

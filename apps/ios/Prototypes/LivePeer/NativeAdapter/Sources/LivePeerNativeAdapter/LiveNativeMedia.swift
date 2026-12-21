@@ -9,8 +9,9 @@ import WebRTC
 // Checked: every WebRTC symbol used here was read in the 159.0.0 ios-arm64 headers (names, argument labels, nullability,
 // which delegate methods are required), and one unsigned Simulator build (arm64 and x86_64, Swift language mode 5,
 // Actions run 50705108915 on scratch commit b5995a7f4) resolved 159.0.0 and compiled this file with no diagnostics
-// under Prototypes/LivePeer. This file's text has changed since only in comments, apart from `videoFlowSample()` and its
-// statistics helpers at the end, which have never been compiled against the library and were checked only for syntax
+// under Prototypes/LivePeer. This file's text has changed since only in comments, apart from `videoFlowSample()`, the
+// `videoTrackState()` that reads the sender's track (`readyState`, `isEnabled`) and the statistics helpers at the end,
+// which have never been compiled against the library and were checked only for syntax
 // (their names, labels and nullability follow the library's published `RTCPeerConnection` and `RTCStatistics`
 // headers, not the 159.0.0 slice). Not checked, and nothing below has
 // run: a device-slice build, Swift 6 language mode, manual audio ownership on a device, interruption and route
@@ -285,12 +286,21 @@ public final class LiveNativeMedia: LiveMedia {
         videoSender?.track = nil
     }
 
-    /// The camera's picture as the library counts it: frames the camera handed over, frames encoded and video bytes sent.
-    /// Nil when the call is closed, has no video sender or the library does not answer in time.
+    /// The camera's picture as the library counts it: frames the camera handed over, frames encoded and video bytes sent,
+    /// with the state of the sender's track at the moment of the reading. Counts and one state only. Nil when the call is
+    /// closed, has no video sender or the library does not answer in time.
     public func videoFlowSample() async -> LiveVideoFlowSample? {
         guard !closed, videoSender != nil, let peer else { return nil }
-        guard let records = await readStatistics(peer) else { return nil }
-        return LiveVideoFlowSample(records)
+        guard let records = await readStatistics(peer), !closed else { return nil }
+        var sample = LiveVideoFlowSample(records)
+        sample.track = videoTrackState()
+        return sample
+    }
+
+    private func videoTrackState() -> LiveVideoTrackState {
+        guard let track = videoSender?.track else { return .detached }
+        if track.readyState == .ended { return .ended }
+        return track.isEnabled ? .live : .disabled
     }
 
     /// Stops the call's audio and hands it back while the peer connection stays up. The session calls this the moment Dan

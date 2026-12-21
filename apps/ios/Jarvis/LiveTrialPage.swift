@@ -48,10 +48,31 @@ private enum LiveTrialCopy {
     // Only the camera is checked: a screen that is not changing sends no frames, and that is not a fault.
     static func noPicture(_ fault: LiveVideoFault) -> String {
         switch fault {
+        case .notAccepted: "Live did not take the camera's video in the call. Live cannot see anything."
+        case .noTrack: "The camera is not attached to the call. Live cannot see anything."
+        case .trackOff: "The camera's video is switched off in the call. Live cannot see anything."
         case .noCapture: "The camera is not giving a picture. Live cannot see anything."
         case .notEncoded: "The picture is not being prepared to send. Live cannot see anything."
         case .notSent: "The picture is not leaving this iPhone. Live cannot see anything."
         }
+    }
+
+    // Counts and the track's state only, with a dash for a number the library did not give. No frame and no call text.
+    static func cameraFacts(_ sample: LiveVideoFlowSample) -> String {
+        func count(_ value: Int?) -> String { value.map { $0.formatted() } ?? "-" }
+        func bytes(_ value: Int?) -> String {
+            value.map { Int64($0).formatted(.byteCount(style: .file)) } ?? "-"
+        }
+        var parts = [
+            "Captured \(count(sample.captured))", "encoded \(count(sample.encoded))", "sent \(bytes(sample.sentBytes))",
+        ]
+        switch sample.track {
+        case .detached: parts.append("no track")
+        case .disabled: parts.append("track off")
+        case .ended: parts.append("track ended")
+        case .live, nil: break
+        }
+        return parts.joined(separator: " · ")
     }
 
     static func problem(_ problem: LiveVideoProblem, _ source: LiveShareSource) -> String {
@@ -162,7 +183,7 @@ struct JarvisSettingsLiveTrialPage: View {
         let name = LiveTrialCopy.name(source)
         return JarvisSettingsRow(
             title: name,
-            note: status == .preparing && source == .screen ? LiveTrialCopy.screenSheet : nil,
+            note: shareNote(status, source),
             error: shareProblem(status, source)
         ) {
             JarvisThemeHStack(spacing: .small) {
@@ -214,6 +235,12 @@ struct JarvisSettingsLiveTrialPage: View {
         case .noPicture: LiveTrialCopy.noPictureTitle
         case .problem: LiveTrialCopy.notOn
         }
+    }
+
+    private func shareNote(_ status: LiveVideoState.Status, _ source: LiveShareSource) -> String? {
+        if status == .preparing && source == .screen { return LiveTrialCopy.screenSheet }
+        guard source == .camera, let facts = model.cameraFacts else { return nil }
+        return LiveTrialCopy.cameraFacts(facts)
     }
 
     private func shareProblem(_ status: LiveVideoState.Status, _ source: LiveShareSource) -> String? {

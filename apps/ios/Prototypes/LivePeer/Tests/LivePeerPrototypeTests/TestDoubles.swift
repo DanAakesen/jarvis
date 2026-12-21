@@ -282,19 +282,22 @@ final class Rig {
             onEvent: { [unowned self] in events.append($0) })
     }
 
-    static func ready(epoch: Int = 1, video: Bool = false, session: String = "js-1", grantId: String? = "grant-1") -> LiveConnectOutcome {
-        .ready(LiveReady(
-            jarvisSessionId: session, grantId: grantId, epoch: epoch,
-            sdpAnswer: "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n", video: video))
+    /// The answer carries a video section when `video` is true, the way the host's does, unless a test passes its own.
+    static func ready(
+        epoch: Int = 1, video: Bool = false, session: String = "js-1", grantId: String? = "grant-1", answer: String? = nil
+    ) -> LiveConnectOutcome {
+        let audio = "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n"
+        let sdp = answer ?? (video ? audio + "m=video 9 UDP/TLS/RTP/SAVPF 96\r\na=recvonly\r\n" : audio)
+        return .ready(LiveReady(jarvisSessionId: session, grantId: grantId, epoch: epoch, sdpAnswer: sdp, video: video))
     }
 
     /// A call that is already live.
     static func live(
         epoch: Int = 1, video: Bool = false, offerVideo: Bool = false, declaring share: LiveShareSource? = nil,
-        grantId: String? = "grant-1", typedOwner: String? = nil, typedOwnerEpoch: Int? = nil
+        grantId: String? = "grant-1", typedOwner: String? = nil, typedOwnerEpoch: Int? = nil, answer: String? = nil
     ) async -> Rig {
         let rig = Rig(typedOwner: typedOwner, typedOwnerEpoch: typedOwnerEpoch)
-        rig.broker.replies = [ready(epoch: epoch, video: video, grantId: grantId)]
+        rig.broker.replies = [ready(epoch: epoch, video: video, grantId: grantId, answer: answer)]
         await rig.session.start(offerVideo: offerVideo, declaring: share)
         return rig
     }

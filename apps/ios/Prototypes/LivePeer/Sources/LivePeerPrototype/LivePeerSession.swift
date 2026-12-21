@@ -261,6 +261,9 @@ public final class LivePeerSession {
 
     public private(set) var phase: LivePhase = .idle
     public private(set) var videoNegotiated = false
+    /// What the host's answer says about the call's video: only a verdict, never the answer's text. Unknown for an audio-only
+    /// call or an answer that cannot be read.
+    public private(set) var answerVideo = LiveAnswerVideo.unknown
     public private(set) var activeShare: LiveShareSource? {
         didSet {
             guard activeShare != oldValue else { return }
@@ -268,12 +271,15 @@ public final class LivePeerSession {
             flowWatch = LiveVideoFlowWatch()
             lastFlowRead = nil
             cameraFlow = .checking
+            cameraReading = nil
             flowGeneration += 1
         }
     }
     /// What the camera's picture is doing while the camera is the active share: `flowing` only once video bytes are seen
     /// leaving the phone. The host's `video` flag and an approved share say only that the camera was accepted.
     public private(set) var cameraFlow = LiveVideoFlow.checking
+    /// The last counts and track state read for the camera, for the page to show beside its status. Counts only.
+    public private(set) var cameraReading: LiveVideoFlowSample?
     /// The one source this call's offer declared, which is the only consent Dan gave for video on it. A call shares that
     /// source or none: a start for any other one is refused here and never sent. Nil for an audio-only call.
     public private(set) var declaredShare: LiveShareSource?
@@ -467,6 +473,7 @@ public final class LivePeerSession {
         declaredShare = nil
         withdrawnShares = []
         videoNegotiated = false
+        answerVideo = .unknown
         isPlaybackCut = false
         forgetTypedDelivery()
         setPhase(.connecting)
@@ -535,6 +542,7 @@ public final class LivePeerSession {
                 identity = (ready.jarvisSessionId, ready.epoch)
                 grant = ready.grantId
                 videoNegotiated = ready.video
+                answerVideo = withVideo ? LiveAnswerVideo(sdp: ready.sdpAnswer) : .unknown
                 declaredShare = withVideo ? declared : nil
                 // Declared and negotiated: the host starts this share at ready, so it is sending from the first frame and the
                 // phone sends no `started`. Set before the phase moves, so nothing reads a live call with the share missing.
@@ -1089,9 +1097,14 @@ public final class LivePeerSession {
 
     /// Reads the camera's statistics and updates `cameraFlow`. The screen calls it on every refresh while the camera is the
     /// active share; it reads at most once a second, never twice at once, and drops a reading that finished after the share
-    /// changed. It does nothing for a screen share, which legitimately sends no frames while the screen is still.
+    /// changed. It does nothing for a screen share, which legitimately sends no frames while the screen is still. A host
+    /// answer that does not receive video is named at once, without a reading: no count can change that.
     public func checkCameraFlow(now: ContinuousClock.Instant = .now) async {
         guard activeShare == .camera, !isReadingFlow, let media else { return }
+        if answerVideo.refusesVideo {
+            cameraFlow = .fault(.notAccepted)
+            return
+        }
         if let last = lastFlowRead, now - last < Self.flowReadInterval { return }
         lastFlowRead = now
         isReadingFlow = true
@@ -1099,6 +1112,7 @@ public final class LivePeerSession {
         let sample = await media.videoFlowSample()
         isReadingFlow = false
         guard generation == flowGeneration, activeShare == .camera else { return }
+        if let sample { cameraReading = sample }
         cameraFlow = flowWatch.observe(sample, now: now)
     }
 
