@@ -419,6 +419,75 @@ describe('a correction while the provider runs Jarvis tools itself, through the 
   });
 });
 
+/** A tool that writes, so a turn's audit rows and repeat ledger show which press each call is credited to. */
+function holds() {
+  const ran: string[] = [];
+  const tool: JarvisTool = {
+    name: 'slot_hold',
+    description: 'Hold a free slot in the calendar. Keyword: slot.',
+    inputSchema: { type: 'object', properties: { day: { type: 'string' } }, required: ['day'], additionalProperties: false },
+    execution: { defaultEffect: 'action' },
+    execute: async input => { ran.push((input as { day: string }).day); return { held: (input as { day: string }).day }; },
+  };
+  return { tool, ran };
+}
+
+describe('a correction carried to a client-owned round, with the root press still the grant', () => {
+  it('credits every call to the root message, keeps one repeat ledger across rounds, and gives each carried correction only its own receipt', async () => {
+    const hold = holds();
+    const reached = gate();
+    const release = gate();
+    let root = '';
+    const { turns, registry, responses, begins, records, door, handed, written, voiceLogs } = world({
+      tools: [hold.tool],
+      replies: [
+        async call => {
+          root = turnOf(call);
+          await door.find(root, 'slot_hold');
+          await door.call(root, 'slot_hold', { day: 'monday' });
+          reached.open();
+          await release.opened;
+          return sse(created('resp_1'), ...managed('mcp_1', 'call_tool'), ...clientCall('lookup', 'call_1'), completed);
+        },
+        // The second round: the model retries the earlier write and then makes the new one. Both ride the root's own turn reference.
+        async () => {
+          await door.call(root, 'slot_hold', { day: 'monday' });
+          await door.call(root, 'slot_hold', { day: 'tuesday' });
+          return sse(created('resp_2'), ...managed('mcp_2', 'call_tool'), ...managed('mcp_3', 'call_tool'), ...message('Held Tuesday.'), completed);
+        },
+      ],
+    });
+    const a = turns.run(running('42', 'call-a', 'Hold a slot'));
+    await reached.opened;
+    const first = turns.correct({ ...correct, messageId: 'c1', text: 'Not Monday' });
+    const second = turns.correct({ ...correct, messageId: 'c2', text: 'Make it Tuesday' });
+    // Only an explicit Send is a new press: a third message that is its own turn would wait for this one, not join it.
+    release.open();
+
+    expect(await a).toMatchObject({ outcome: 'ok', reply: 'Held Tuesday.' });
+    expect(await first.outcome).toEqual({ status: 'delivered', round: 2, messageId: 'c1', rootMessageId: '42', text: 'Not Monday' });
+    expect(await second.outcome).toEqual({ status: 'delivered', round: 2, messageId: 'c2', rootMessageId: '42', text: 'Make it Tuesday' });
+
+    // One grant for the root press, and no second turn: the corrections are two items of the one follow-up request.
+    expect(begins).toEqual(['42']);
+    expect(responses()).toHaveLength(2);
+    const [, followUp] = responses();
+    expect(followUp!.body!.input.slice(1).map(item => (item as { role: string }).role)).toEqual(['user', 'user']);
+    // Every write is audited under the root's stored message; neither correction's id is anywhere in the audit.
+    expect(records).toEqual(['monday', 'monday', 'tuesday'].map(() => ({ messageId: '42', tool: 'slot_hold' })));
+    expect(hold.ran).toEqual(['monday', 'monday', 'tuesday']);
+    // The ledger of the one grant spans both rounds, so the retried write is recognised as a repeat; only that call is.
+    const repeats = written.join('').split('\n').filter(line => line.includes('pi.mcp_tool'))
+      .map(line => JSON.parse(line) as { tool: string; sameArgsRepeat: boolean })
+      .filter(line => line.tool === 'slot_hold').map(line => line.sameArgsRepeat);
+    expect(repeats).toEqual([false, true, false]);
+    // The correction's own words reach only the provider's follow-up request, never a tool result, the audit or a log.
+    expect(JSON.stringify([handed, records, written, voiceLogs])).not.toMatch(/Not Monday|Make it Tuesday/u);
+    expect(JSON.stringify(records)).not.toMatch(/c1|c2/u);
+    expect(registry.size).toBe(0);
+  });
+});
+
 describe('a second explicit Send while a lookup is pending, run as its own ordinary Voice turn', () => {
   const second = running('43', 'call-b', words);
 
