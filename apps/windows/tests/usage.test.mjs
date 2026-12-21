@@ -428,7 +428,7 @@ test("GitHub usage stores no answer for a finished month and ignores answers for
  forgetGitHubUsage();
 });
 
-// Shared with iPhone and the backend: copied from the contracts fixture (packages/contracts/src/live-usage.fixtures.json at 6280991b6).
+// Shared with iPhone and the backend: copied from the contracts fixture (packages/contracts/src/live-usage.fixtures.json as on main at 46507a38a, last changed by 6280991b6).
 const liveFixture=JSON.parse(readFileSync(new URL("./fixtures/live-usage.fixtures.json",import.meta.url),"utf8")).cases;
 const liveOf=name=>{const view=parseLiveUsage(liveFixture[name].liveUsage);assert.equal(view.state,"ok",name);return view;};
 test("the Live fixture copy matches the contracts one when the contracts carry it",()=>{
