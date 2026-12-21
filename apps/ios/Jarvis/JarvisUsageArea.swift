@@ -1,9 +1,10 @@
 import JarvisCore
 import SwiftUI
 
-/// Usage page in the approved iPhone design: Overview, Breakdown and Limits tabs plus period
-/// picker and refresh in the bottom floating bar, passive freshness in the header, DKK/USD
-/// currency switch, stacked spend and token charts, model table, share bars, and Proactive limits.
+/// Usage page in the approved iPhone design (ScreenPhoneUsage): Azure, Tasks and agents, and GitHub tabs plus period
+/// picker and refresh in the bottom floating bar, passive freshness in the header. Azure shows the bill against the
+/// budget (#2300); Tasks and agents is the `/usage` report (spend and token charts, models, breakdown); GitHub holds
+/// every limit in one place (GitHub, Proactive) and what was counted in the period.
 struct JarvisUsageArea: View {
     let client: JarvisUsageClient?
     var proactiveClient: JarvisProactiveClient? = nil
@@ -13,9 +14,9 @@ struct JarvisUsageArea: View {
     var fixedNow: Date? = nil
 
     private enum Tab: String, CaseIterable, Identifiable {
-        case overview
-        case breakdown
-        case limits
+        case azure
+        case tasks
+        case github
 
         var id: String { rawValue }
     }
@@ -28,8 +29,14 @@ struct JarvisUsageArea: View {
     @Environment(\.jarvisDesign) private var design
     @Environment(\.jarvisTheme) private var theme
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
-    @State private var tab: Tab = .overview
+    @State private var tab: Tab = .azure
+    @State private var azurePeriod: JarvisUsagePeriod = .thirtyDays
+    @State private var azureGroupBy = "service"
+    @State private var providers = JarvisProviderUsageStore()
+    @State private var providerReloadToken = 0
+    @State private var providerForce = false
     @State private var period: JarvisUsagePeriod = .default
     @State private var currency: JarvisUsageCurrency = .dkk
     @State private var breakdownTab: JarvisUsageBreakdownTab = .feature
@@ -97,40 +104,15 @@ struct JarvisUsageArea: View {
                                 )
                             }
                             .accessibilityIdentifier("usage.unconfigured")
-                        } else if isInitialLoading {
-                            loadingSkeleton.jarvisTypeBoundary()
-                        } else if case .failed(let failure) = load, summary == nil {
-                            JarvisPanel {
-                                JarvisFailureNotice(
-                                    title: failureTitle(failure),
-                                    message: text(failure.localizationKey),
-                                    actionTitle: canRetry(failure) ? text(.retry) : nil,
-                                    action: canRetry(failure) ? { triggerReload(force: true) } : nil
-                                )
-                            }
-                            .accessibilityIdentifier("usage.error")
-                        } else if let summary {
-                            if let refreshFailure {
-                                JarvisStatusBanner(
-                                    systemImage: refreshFailure == .offline || refreshFailure == .timedOut
-                                        ? "wifi.slash" : "exclamationmark.triangle",
-                                    title: failureTitle(refreshFailure),
-                                    message: text(.refreshFailedShowingSaved),
-                                    isBad: refreshFailure != .offline && refreshFailure != .timedOut,
-                                    actionTitle: text(.retry),
-                                    action: { triggerReload(force: true) }
-                                )
-                                .accessibilityIdentifier("usage.refreshFailed")
-                            }
-
+                        } else {
                             // Each tab is its own type (#2454): as one type this page overflowed the phone's stack.
                             switch tab {
-                            case .overview:
-                                overviewBody(summary).jarvisTypeBoundary()
-                            case .breakdown:
-                                breakdownBody(summary).jarvisTypeBoundary()
-                            case .limits:
-                                limitsBody(summary).jarvisTypeBoundary()
+                            case .azure:
+                                azureBody.jarvisTypeBoundary()
+                            case .tasks:
+                                tasksBody.jarvisTypeBoundary()
+                            case .github:
+                                githubBody.jarvisTypeBoundary()
                             }
                         }
                     }
@@ -141,8 +123,7 @@ struct JarvisUsageArea: View {
                 }
                 .accessibilityIdentifier("usage.scroll")
                 .refreshable {
-                    triggerReload(force: true)
-                    if tab == .limits { proactiveReloadToken += 1 }
+                    refreshCurrentTab()
                 }
             },
             footer: {
@@ -152,14 +133,21 @@ struct JarvisUsageArea: View {
         .task(id: LoadKey(period: period, token: reloadToken)) {
             await reload()
         }
-        .task(id: "\(tab == .limits)-\(proactiveReloadToken)") {
-            if tab == .limits {
+        .task(id: "\(tab == .github)-\(proactiveReloadToken)") {
+            if tab == .github {
                 await loadProactiveStatus(force: true)
             }
+        }
+        .task(id: "\(tab.rawValue)-\(azurePeriod.rawValue)-\(azureGroupBy)-\(providerReloadToken)") {
+            await loadProviders()
         }
         .onChange(of: scenePhase) { _, phase in
             if phase == .active, let loadedScope, loadedScope != reportScope {
                 reloadToken += 1
+            }
+            // Back in front: read Azure or GitHub again only when what is held is older than the server's cache.
+            if phase == .active, tab != .tasks {
+                providerReloadToken += 1
             }
         }
     }
@@ -168,7 +156,9 @@ struct JarvisUsageArea: View {
 
     @ViewBuilder
     private var headerFreshness: some View {
-        if client == nil || isInitialLoading {
+        if tab != .tasks {
+            providerFreshness
+        } else if client == nil || isInitialLoading {
             EmptyView()
         } else if let refreshFailure {
             JarvisFreshness(
@@ -194,38 +184,188 @@ struct JarvisUsageArea: View {
             JarvisFloatingBarTabs(
                 title: JarvisDestination.usage.localizedTitle(language: language),
                 items: [
-                    JarvisTabItem(tag: Tab.overview, title: text(.overview)),
-                    JarvisTabItem(tag: Tab.breakdown, title: text(.usageBreakdown)),
-                    JarvisTabItem(tag: Tab.limits, title: text(.usageTabLimits)),
+                    JarvisTabItem(tag: Tab.azure, title: "Azure"),
+                    JarvisTabItem(tag: Tab.tasks, title: "Tasks and agents"),
+                    JarvisTabItem(tag: Tab.github, title: "GitHub"),
                 ],
                 selection: $tab,
                 isHug: true
             )
             JarvisFloatingBarSeparator()
-            JarvisFloatingBarMenu(
-                title: periodShortLabel(period),
-                systemImage: "calendar",
-                showsTitle: true,
-                isActive: period != .default,
-                identifier: "usage.period"
-            ) {
-                Picker(text(.usageRangeLabel), selection: $period) {
-                    ForEach(JarvisUsagePeriod.designSelectablePeriods) { option in
-                        Text(periodFullLabel(option)).tag(option)
+            if tab == .azure {
+                JarvisFloatingBarMenu(
+                    title: periodShortLabel(azurePeriod),
+                    systemImage: "calendar",
+                    showsTitle: true,
+                    isActive: azurePeriod != .thirtyDays,
+                    identifier: "usage.azure.period"
+                ) {
+                    Picker(text(.usageRangeLabel), selection: $azurePeriod) {
+                        ForEach(JarvisUsageClient.azurePeriods) { option in
+                            Text(periodFullLabel(option)).tag(option)
+                        }
                     }
                 }
+            } else {
+                periodMenu
             }
             JarvisFloatingBarButton(
                 title: text(.refresh),
                 systemImage: "arrow.clockwise",
-                isDisabled: isRefreshing || client == nil,
+                isDisabled: client == nil || (tab == .tasks && isRefreshing),
                 identifier: "usage.refresh"
             ) {
-                triggerReload(force: true)
-                if tab == .limits { proactiveReloadToken += 1 }
+                refreshCurrentTab()
             }
         }
         .jarvisPadding(.bottom, .small)
+    }
+
+    private var periodMenu: some View {
+        JarvisFloatingBarMenu(
+            title: periodShortLabel(period),
+            systemImage: "calendar",
+            showsTitle: true,
+            isActive: period != .default,
+            identifier: "usage.period"
+        ) {
+            Picker(text(.usageRangeLabel), selection: $period) {
+                ForEach(JarvisUsagePeriod.designSelectablePeriods) { option in
+                    Text(periodFullLabel(option)).tag(option)
+                }
+            }
+        }
+    }
+
+    // MARK: Tabs
+
+    private var providerFormat: JarvisProviderUsageFormat {
+        JarvisProviderUsageFormat(language: language, now: now)
+    }
+
+    private var azureKey: JarvisProviderUsageStore.AzureKey {
+        JarvisProviderUsageStore.AzureKey(period: azurePeriod, groupBy: azureGroupBy)
+    }
+
+    private var azureBody: some View {
+        JarvisAzureUsageTab(
+            store: providers,
+            key: azureKey,
+            format: providerFormat,
+            onGroupBy: { azureGroupBy = $0 },
+            onRetry: { reloadProviders() }
+        )
+    }
+
+    /// The `/usage` report as before: Overview, then Breakdown when there is anything to split.
+    @ViewBuilder
+    private var tasksBody: some View {
+        if isInitialLoading {
+            loadingSkeleton
+        } else if case .failed(let failure) = load, summary == nil {
+            JarvisPanel {
+                JarvisFailureNotice(
+                    title: failureTitle(failure),
+                    message: text(failure.localizationKey),
+                    actionTitle: canRetry(failure) ? text(.retry) : nil,
+                    action: canRetry(failure) ? { triggerReload(force: true) } : nil
+                )
+            }
+            .accessibilityIdentifier("usage.error")
+        } else if let summary {
+            JarvisThemeVStack(alignment: .leading, spacing: .medium) {
+                if let refreshFailure {
+                    JarvisStatusBanner(
+                        systemImage: refreshFailure == .offline || refreshFailure == .timedOut
+                            ? "wifi.slash" : "exclamationmark.triangle",
+                        title: failureTitle(refreshFailure),
+                        message: text(.refreshFailedShowingSaved),
+                        isBad: refreshFailure != .offline && refreshFailure != .timedOut,
+                        actionTitle: text(.retry),
+                        action: { triggerReload(force: true) }
+                    )
+                    .accessibilityIdentifier("usage.refreshFailed")
+                }
+                overviewBody(summary).jarvisTypeBoundary()
+                if !summary.isEmpty {
+                    breakdownBody(summary).jarvisTypeBoundary()
+                }
+            }
+            .jarvisRefreshing(isRefreshing && refreshFailure == nil)
+        }
+    }
+
+    /// Every limit in one place: GitHub's, then Proactive's, then what the `/usage` report counted in the period.
+    private var githubBody: some View {
+        JarvisThemeVStack(alignment: .leading, spacing: .medium) {
+            JarvisGitHubUsageSection(store: providers, format: providerFormat, onRetry: { reloadProviders() })
+                .jarvisTypeBoundary()
+            if proactiveClient != nil {
+                proactiveLimitsPanel.jarvisTypeBoundary()
+            }
+            if let summary {
+                countedInPanel(summary).jarvisTypeBoundary()
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var providerFreshness: some View {
+        let fetchedAt = tab == .azure
+            ? providers.azure[azureKey]?.value.flatMap { Self.azureFetchedAt($0) }
+            : providers.github.value.flatMap { Self.partFetchedAt($0) }
+        let failed = tab == .azure ? providers.azure[azureKey]?.failure : providers.github.failure
+        if let failed, failed != .unavailable {
+            JarvisFreshness(
+                state: failed == .offline || failed == .timedOut ? .stale : .failed,
+                text: failed == .offline || failed == .timedOut ? text(.statusOfflineShort) : text(.statusErrorShort)
+            )
+        } else if let fetchedAt, let date = JarvisUsageDates.instant(fetchedAt) {
+            let lifetime = tab == .azure ? JarvisUsageFreshness.azureLifetime : JarvisUsageFreshness.githubLifetime
+            let isOld = now.timeIntervalSince(date) > lifetime * 2
+            JarvisFreshness(state: isOld ? .stale : .live, text: formatted(.updatedAt, shortTime(date)))
+        }
+    }
+
+    private static func azureFetchedAt(_ usage: JarvisAzureUsage) -> String? {
+        partFetchedAt(usage.bill) ?? partFetchedAt(usage.budget)
+    }
+
+    private static func partFetchedAt<Value>(_ part: JarvisUsagePart<Value>) -> String? {
+        if case .ok(_, let fetchedAt, _, _) = part { return fetchedAt }
+        return nil
+    }
+
+    private func refreshCurrentTab() {
+        switch tab {
+        case .azure:
+            reloadProviders()
+        case .tasks:
+            triggerReload(force: true)
+        case .github:
+            reloadProviders()
+            proactiveReloadToken += 1
+            triggerReload(force: true)
+        }
+    }
+
+    private func reloadProviders() {
+        providerForce = true
+        providerReloadToken += 1
+    }
+
+    private func loadProviders() async {
+        guard let client else { return }
+        let force = providerForce
+        providerForce = false
+        switch tab {
+        case .azure:
+            await providers.loadAzure(azureKey, client: client, force: force, now: now)
+        case .github:
+            await providers.loadGitHub(client: client, force: force, now: now)
+        case .tasks:
+            break
+        }
     }
 
     // MARK: Loading skeleton
@@ -289,9 +429,13 @@ struct JarvisUsageArea: View {
         let maxValue = sourceBuckets.map(\.total).max() ?? 0
         let headline = spendHeadline(summary)
 
+        // At accessibility text sizes the currency chips go under the total instead of squeezing it (#2389).
+        let heroLayout = dynamicTypeSize.isAccessibilitySize
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: theme.spacing.small))
+            : AnyLayout(HStackLayout(alignment: .top, spacing: theme.spacing.medium))
         return JarvisPanel {
             JarvisThemeVStack(alignment: .leading, spacing: .medium) {
-                HStack(alignment: .top, spacing: theme.spacing.medium) {
+                heroLayout {
                     JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
                         Text(headline.value)
                             .jarvisType(.numXL)
@@ -619,13 +763,9 @@ struct JarvisUsageArea: View {
 
     // MARK: Limits tab
 
-    private func limitsBody(_ summary: JarvisUsageSummary) -> some View {
+    private func countedInPanel(_ summary: JarvisUsageSummary) -> some View {
         let totals = summary.totals(in: nil)
         return JarvisThemeVStack(alignment: .leading, spacing: .medium) {
-            if proactiveClient != nil {
-                proactiveLimitsPanel
-            }
-
             JarvisPanel(title: formatted(.usageCountedIn, periodFullLabel(period).lowercased())) {
                 VStack(alignment: .leading, spacing: 0) {
                     JarvisKeyValueRow(

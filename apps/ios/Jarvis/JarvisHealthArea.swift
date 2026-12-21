@@ -156,6 +156,8 @@ struct JarvisHealthArea: View {
     @State private var refreshVersion = 0
     @State private var pendingMeal: JarvisManualMeal?
     @State private var mealSheetPresented = false
+    /// A quick action from Home (#2523) waiting for this page; cleared once acted on or when the page is left.
+    @Binding private var quickAction: JarvisQuickAction?
     @State private var mealScan = JarvisMealScan()
     @State private var mealReceipt: Double?
     @State private var todayMeals: [JarvisMealLogPage.Meal] = []
@@ -205,8 +207,10 @@ struct JarvisHealthArea: View {
         gymModel: JarvisTodayModel? = nil,
         onSyncAppleHealth: (() async -> JarvisHealthSyncState?)? = nil,
         onSyncScale: ((JarvisHealthClient) async throws -> Bool)? = nil,
-        onMealPhoto: ((Data) -> Void)? = nil
+        onMealPhoto: ((Data) -> Void)? = nil,
+        quickAction: Binding<JarvisQuickAction?> = .constant(nil)
     ) {
+        _quickAction = quickAction
         self.client = client
         self.language = language
         self.observeRefreshEvents = observeRefreshEvents
@@ -238,6 +242,20 @@ struct JarvisHealthArea: View {
         page
         .tint(JarvisPalette.shared.primaryColor)
         .onAppear { goals = JarvisHealthGoals.load() }
+        // Log meal and Log workout from Home open the same sheets as this page's buttons (#2523).
+        .task(id: quickAction) {
+            switch quickAction {
+            case .logMeal?:
+                quickAction = nil
+                if client != nil { mealSheetPresented = true }
+            case .logWorkout?:
+                quickAction = nil
+                if gymModel != nil { newWorkoutPresented = true }
+            default:
+                break
+            }
+        }
+        .onDisappear { if quickAction == .scanMeal { quickAction = nil } }
         .environment(\.locale, language.locale)
         .task(id: "\(periodPreset.rawValue)-\(refreshVersion)") {
             await loadDashboard(force: refreshVersion > 0)
@@ -357,8 +375,9 @@ struct JarvisHealthArea: View {
         _ = await (dashboard, pending, lifts, workouts, steps, activity, meals)
     }
 
+    /// Scan meal from Home starts on the Nutrition tab, where its button is.
     private var page: some View {
-        JarvisHealthPage(snapshot: snapshot, actions: actions)
+        JarvisHealthPage(snapshot: snapshot, actions: actions, tab: quickAction == .scanMeal ? .nutrition : .overview)
     }
 
     private var snapshot: JarvisHealthSnapshot {
@@ -385,6 +404,7 @@ struct JarvisHealthArea: View {
         value.mealsFailed = mealsFailed
         value.mealReceipt = mealReceipt
         value.mealScan = client == nil ? nil : mealScan
+        value.scanRequested = quickAction == .scanMeal
         value.syncState = healthSyncState
         value.scaleRefreshFailed = scaleRefreshFailed
         value.liftWriteFailed = liftWriteFailed
@@ -433,6 +453,7 @@ struct JarvisHealthArea: View {
         }
         value.loadAllBody = { await loadAllBody() }
         value.photo = onMealPhoto
+        value.scanRequestHandled = { if quickAction == .scanMeal { quickAction = nil } }
         return value
     }
 

@@ -132,7 +132,7 @@ struct JarvisActivitySheet: View {
             ) { Task { await model.refreshActivity() } }
             .accessibilityIdentifier("activity.error")
         } else if model.nowFeed == nil && presentation.isEmpty {
-            JarvisLoadingView(title: copy(.activityLoading))
+            JarvisLoadingPlaceholder(shape: .rows(4), label: copy(.activityLoading), isInset: true)
                 .accessibilityIdentifier("notifications.loading")
         } else {
             if let error = model.activityError {

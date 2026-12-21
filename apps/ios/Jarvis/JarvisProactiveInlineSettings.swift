@@ -288,7 +288,8 @@ struct JarvisProactiveInlineSettings<Review: View>: View {
         HStack {
             Text(label)
             Spacer(minLength: 0)
-            if case .loading = load { JarvisLoadingView().accessibilityHidden(true) }
+            // The loading rule (#2424): the value's shape while it loads, not dots.
+            if case .loading = load { JarvisSkeletonLine(width: JarvisSwiftUITheme.baseline.size.statMinimumWidth) }
             else { Text("—").foregroundStyle(JarvisTextTone.secondary.style) }
         }
         .frame(minHeight: JarvisSwiftUITheme.baseline.size.touchTarget)

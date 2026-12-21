@@ -52,6 +52,8 @@ struct JarvisTodayScreen: View {
     /// Set by the Dictate widget or control; Home starts listening and clears it.
     @Binding var startCapture: Bool
     var onOpenChat: () -> Void = {}
+    /// The + above Dictate (#2523): the root opens the page that owns the action.
+    var onQuickAction: (JarvisQuickAction) -> Void = { _ in }
 
     @State private var healthSyncState: JarvisHealthSyncState?
     @State private var listExpanded = false
@@ -610,6 +612,11 @@ struct JarvisTodayScreen: View {
                         isDisabled: fixtureMode || dictation.isListening || dictation.isTranscribing,
                         onStart: startCaptureNow
                     )
+                    // The + stands above Dictate without moving the composer row (#2523).
+                    .overlay(alignment: .top) {
+                        JarvisQuickActionsButton(isDisabled: capture.isBusy, onAction: onQuickAction)
+                            .alignmentGuide(.top) { $0[.bottom] + JarvisChatScreenMetrics.chatComposerSpacing }
+                    }
                 }
             )
         }

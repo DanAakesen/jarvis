@@ -181,7 +181,14 @@ struct JarvisTodayActivityCard: View {
     private func missingFoot(_ isLoading: Bool, _ failure: JarvisTodayFailure?, _ name: String) -> some View {
         let canRetry = !isLoading && (failure == .failed || failure == .offline)
         return HStack(spacing: theme.spacing.xSmall) {
-            Text(missing(isLoading, failure, name))
+            // The loading rule (#2424): a still-loading tile shows a shaped bar, not the word.
+            if isLoading {
+                HStack { JarvisSkeletonLine(width: theme.size.statMinimumWidth * 0.8) }
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel(missing(isLoading, failure, name))
+            } else {
+                Text(missing(isLoading, failure, name))
+            }
             if canRetry {
                 JarvisIconButton(title: copy(.retry), systemImage: "arrow.clockwise", identifier: "today.activity.retry") {
                     Task { await model.refresh(force: true) }

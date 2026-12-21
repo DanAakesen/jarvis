@@ -244,6 +244,12 @@ struct JarvisHealthNutritionTab: View {
             .ignoresSafeArea()
         }
         .photosPicker(isPresented: $pickingPhoto, selection: $pickedPhoto, matching: .images)
+        // Scan meal from Home (#2523): the same choice as the button, once the button would be enabled.
+        .task(id: snapshot.scanRequested && canScan && snapshot.mealScan?.isLocked != true) {
+            guard snapshot.scanRequested, canScan, snapshot.mealScan?.isLocked != true else { return }
+            actions.scanRequestHandled()
+            choosingPhotoSource = true
+        }
         .onChange(of: pickedPhoto) { _, item in
             guard let item else { return }
             pickedPhoto = nil

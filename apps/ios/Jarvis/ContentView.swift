@@ -35,6 +35,8 @@ struct ContentView: View {
     private let settingsClient: JarvisSettingsClient?
     @State private var notesClient: JarvisNotesClient?
     @State private var notesSelectedTab: JarvisNotesTab = .notes
+    /// A quick action from Home waiting for its page; the page clears it.
+    @State private var quickAction: JarvisQuickAction?
     @State private var pendingSettingsPage: JarvisSettingsPageID?
     @State private var healthClient: JarvisHealthClient?
     @State private var usageClient: JarvisUsageClient?
@@ -524,12 +526,14 @@ struct ContentView: View {
                 capture: dictateCapture,
                 captureDictation: captureDictation,
                 startCapture: $dictateRequested,
-                onOpenChat: { navigate(to: .chat) }
+                onOpenChat: { navigate(to: .chat) },
+                onQuickAction: openQuickAction
             )
         } else if destination == .calendar {
             JarvisCalendarPage(
                 source: chatClient.map(JarvisBackendCalendarSource.init(client:)), language: language,
-                openRequest: $calendarOpenRequest
+                openRequest: $calendarOpenRequest,
+                quickAction: $quickAction
             ) {
                 await todayModel.refresh(force: true)
             }
@@ -548,7 +552,8 @@ struct ContentView: View {
                 client: notesClient,
                 language: language,
                 onRetryConfiguration: { notesClient = Self.makeNotesClient(fixtureMode: fixtureMode) },
-                selectedTab: $notesSelectedTab
+                selectedTab: $notesSelectedTab,
+                quickAction: $quickAction
             )
         } else if destination == .health {
             JarvisHealthArea(
@@ -564,7 +569,8 @@ struct ContentView: View {
                 onMealPhoto: { photo in
                     chatHandoff = JarvisChatHandoff(text: "", mealPhoto: photo)
                     navigate(to: .chat)
-                }
+                },
+                quickAction: $quickAction
             )
         } else if destination == .usage {
             JarvisUsageArea(
@@ -646,6 +652,23 @@ struct ContentView: View {
             bottom: max(geometry.bottom, window.bottom),
             trailing: max(geometry.trailing, window.trailing)
         )
+    }
+
+    /// A quick action from Home (#2523) opens the page that owns it; the page opens its own sheet or screen.
+    private func openQuickAction(_ action: JarvisQuickAction) {
+        quickAction = action
+        switch action {
+        case .newTask:
+            notesSelectedTab = .tasks
+            navigate(to: .notes)
+        case .newNote:
+            notesSelectedTab = .notes
+            navigate(to: .notes)
+        case .newEvent:
+            navigate(to: .calendar)
+        case .logMeal, .scanMeal, .logWorkout:
+            navigate(to: .health)
+        }
     }
 
     private func openNotification(_ notification: JarvisNotificationTarget) {

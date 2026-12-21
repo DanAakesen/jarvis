@@ -284,7 +284,7 @@ private struct ChatImageArtifact: View {
     }
 
     private var loading: some View {
-        JarvisLoadingView(title: JarvisWorkspaceLocalization.string(.loadingImage, language: language))
+        JarvisLoadingPlaceholder(shape: .block, label: JarvisWorkspaceLocalization.string(.loadingImage, language: language))
             .frame(maxWidth: .infinity, minHeight: JarvisChatBlockMetrics.emptyStateHeight)
     }
 

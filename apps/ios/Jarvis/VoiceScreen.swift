@@ -257,9 +257,11 @@ struct VoiceScreenView: View {
         case .idle, .connecting: return voice(.connectingJarvis)
         case .listening:
             if !model.isAudioReady { return voice(.openingMicrophone) }
-            return voice(model.isMuted ? .microphoneMuted : .listening)
+            if model.isMuted { return voice(.microphoneMuted) }
+            return voice(model.isRunningTool ? .acting : .listening)
         case .thinking: return voice(model.isRunningTool ? .acting : .thinking)
-        case .speaking: return voice(model.isRunningTool ? .acting : .speaking)
+        // Speaking keeps priority over a running tool, on the orb and in the words.
+        case .speaking: return voice(.speaking)
         case .reconnecting: return voice(.reconnecting) + "…"
         case .failed: return voice(.voiceStopped)
         case .ended: return voice(.ended)

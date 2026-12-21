@@ -70,7 +70,7 @@ struct HTMLAppRenderer: View {
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
             } else if artifact?.id.caseInsensitiveCompare(artifactId) != .orderedSame {
-                JarvisLoadingView(title: text(.htmlAppLoading))
+                JarvisLoadingPlaceholder(shape: .block, label: text(.htmlAppLoading))
                     .frame(maxWidth: .infinity, minHeight: GeneratedHTMLMetrics.failureMinimumHeight)
             }
         }

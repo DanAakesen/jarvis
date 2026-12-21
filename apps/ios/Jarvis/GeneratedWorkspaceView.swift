@@ -717,7 +717,7 @@ private struct ImageRenderer: View {
                                 .foregroundStyle(JarvisTextTone.secondary.style)
                                 .frame(maxWidth: .infinity, minHeight: GeneratedWorkspaceMetrics.emptyStateHeight)
                         case .empty:
-                            JarvisLoadingView(title: text(.loadingImage))
+                            JarvisLoadingPlaceholder(shape: .block, label: text(.loadingImage))
                                 .frame(maxWidth: .infinity, minHeight: GeneratedWorkspaceMetrics.emptyStateHeight)
                         @unknown default:
                             Label(text(.imageUnavailable), systemImage: "photo")

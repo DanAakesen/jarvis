@@ -1,11 +1,24 @@
 import JarvisCore
 import SwiftUI
 
+/// How old the saved snapshot is, in words (#2389: the system's relative style printed "Saved 2sec" on the Watch).
 struct WatchSnapshotAge: View {
     let date: Date
     var body: some View {
-        (Text("Saved") + Text(" ") + Text(date, style: .relative))
-            .watchType(.small).foregroundStyle(WatchColor.inkMuted).lineLimit(1)
+        TimelineView(.periodic(from: .now, by: 30)) { context in
+            Text(Self.text(saved: date, now: context.date))
+                .watchType(.small).foregroundStyle(WatchColor.inkMuted).lineLimit(1)
+        }
+    }
+
+    static func text(saved: Date, now: Date) -> String {
+        let age = now.timeIntervalSince(saved)
+        if age < 60 { return "Saved just now" }
+        if age < 3600 { return "Saved \(Int(age / 60)) min ago" }
+        if Calendar.current.isDate(saved, inSameDayAs: now) {
+            return "Saved at \(saved.formatted(date: .omitted, time: .shortened))"
+        }
+        return "Saved \(saved.formatted(.dateTime.day().month(.abbreviated)))"
     }
 }
 

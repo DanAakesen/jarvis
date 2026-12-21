@@ -27,6 +27,8 @@ struct JarvisHealthSnapshot {
     var mealReceipt: Double?
     /// The open Scan meal, owned by the Health area so a tab switch keeps it; nil where scanning is not offered.
     var mealScan: JarvisMealScan?
+    /// Scan meal was asked for from Home (#2523): the Nutrition tab opens its photo choice once scanning is ready.
+    var scanRequested = false
     var syncState: JarvisHealthSyncState?
     var scaleRefreshFailed = false
     var liftWriteFailed = false
@@ -65,6 +67,8 @@ struct JarvisHealthActions {
     var loadMoreLifts: () -> Void = {}
     var retryLifts: () -> Void = {}
     var loadAllBody: () async -> Void = {}
+    /// The Nutrition tab has opened the photo choice that Home asked for.
+    var scanRequestHandled: () -> Void = {}
     var photo: ((Data) -> Void)?
     /// A meal was saved outside the Log meal sheet (Scan meal): show its receipt and read today again.
     var mealSaved: (JarvisManualMeal) async -> Void = { _ in }

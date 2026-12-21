@@ -135,8 +135,8 @@ extension JarvisNotesArea {
                     retry: loadRetryUnavailable ? nil : refreshCurrent
                 )
             } else {
-                JarvisLoadingView(title: copy.loading)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                JarvisLoadingPlaceholder(shape: .text(6), label: copy.loading, isInset: true)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
             }
         }
     }
