@@ -67,8 +67,9 @@ export interface VoiceToolRequest extends VoiceToolIdentity {
   /**
    * The spoken utterance. One tool kind may act on it (a second kind is refused), and `ask_jarvis` and `control_windows` run at
    * most once per utterance, so a resumed response with a new call id never repeats them. `navigate_jarvis_ui` may legitimately
-   * repeat within its own utterance. For a fresh call in a resume, the adapter names the utterance it answers: Realtime uses Dan's
-   * oldest later turn that was answered without a tool, and otherwise the same turn, which this guard then refuses.
+   * repeat within its own utterance. For a fresh `ask_jarvis` call in a resume, the adapter names the utterance it answers: Realtime
+   * uses Dan's one later turn that was answered without a tool and never ran, when the call's `request` is not a repeat of the one
+   * that turn already ran, and otherwise the same turn, which this guard then refuses.
    */
   readonly turnId: string;
   /** Dan's own final words, never the model's paraphrase and never partial text. */

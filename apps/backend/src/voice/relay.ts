@@ -146,8 +146,8 @@ interface InputGroup {
   persistence?: Promise<ConversationMessage>;
   /** The model's completed reply to this turn called no tool: nothing has run for it, and a later call may still be Dan's ask for it. */
   answeredWithoutTool?: boolean;
-  /** PI or Windows control was dispatched for this turn. The executor runs each of them at most once per turn. */
-  ranOnceTool?: boolean;
+  /** The `request` argument of the PI or Windows call dispatched for this turn. The executor runs each of them at most once per turn. */
+  ranRequest?: string;
   answered?: boolean;
   /** A typed press's one stored answer has been written or found: any later reply of this press is its own message. */
   answerSaved?: boolean;
@@ -2902,7 +2902,7 @@ function registerVoiceRoute(
           dispatched: () => {
             slot.dispatched = true;
             slot.effectSent = true;
-            if (call.name === VOICE_TOOL_ASK_JARVIS || call.name === VOICE_TOOL_CONTROL_WINDOWS) ownerGroup.ranOnceTool = true;
+            if (call.name === VOICE_TOOL_ASK_JARVIS || call.name === VOICE_TOOL_CONTROL_WINDOWS) ownerGroup.ranRequest = call.requestText ?? '';
             maiCounters.dispatches += 1;
           },
           ...(briefing ? {
@@ -2942,20 +2942,29 @@ function registerVoiceRoute(
     };
 
     /**
-     * Whose words a call stands for. A call belongs to the turn its response is bound to, except one made while a finished
-     * result is being spoken (a resume) for a turn whose own PI or Windows run already happened: that call is a fresh ask, and the
-     * only thing it can mean is a later turn of Dan's that the model answered in speech and never ran. It takes that turn, the oldest
-     * one, so PI runs on Dan's own stored words for it and the executor's once-per-turn guard stays what it is. With no such turn
-     * the call stays with the turn it was bound to and the executor refuses the repeat. The model's `request` text decides nothing.
+     * Whose words a call stands for. A call belongs to the turn its response is bound to. The one exception is a lookup made while a
+     * finished result is being spoken (a resume) for a turn whose own run already happened, and only when nothing makes it a repeat
+     * or a guess: it is `ask_jarvis` (device control and every other tool keep the turn they were bound to), its `request` is not
+     * the one that turn already ran, and exactly one later turn of Dan's was answered in speech without a tool and never ran. That
+     * turn's own stored words then run, never the model's paraphrase, and the executor's once-per-turn guard stays what it is.
+     * Several such turns (a cancel or a correction beside the ask, say) cannot be told apart without reading the words, which
+     * nothing here does, so none is claimed and the executor refuses the repeat.
      */
     const ownerOfCalls = (binding: ResponseBinding, calls: readonly CompletedResponseFunctionCallEntry[]): InputGroup | undefined => {
       const bound = binding.owner;
-      if (!bound || binding.kind !== 'tool_resume' || calls.length !== 1) return bound;
-      const name = calls[0]!.name;
-      if (name !== VOICE_TOOL_ASK_JARVIS && name !== VOICE_TOOL_CONTROL_WINDOWS) return bound;
+      const call = calls[0];
+      if (!bound || binding.kind !== 'tool_resume' || calls.length !== 1 || call?.name !== VOICE_TOOL_ASK_JARVIS) return bound;
       const hasRun = (group: InputGroup): boolean =>
-        group.ranOnceTool === true || [...activeToolBatches].some(batch => batch.owner === group);
+        group.ranRequest !== undefined || [...activeToolBatches].some(batch => batch.owner === group);
       if (!hasRun(bound)) return bound;
+      const decide = (reason: 'same_request' | 'no_later_turn' | 'several_later_turns' | 'later_turn', later: number): void =>
+        log.info({ channel: 'voice', language, reason, laterTurns: later }, 'voice.resumed_call_owner');
+      const sameRequest = (a: string, b: string): boolean => a.trim().replace(/\s+/g, ' ').toLowerCase() === b.trim().replace(/\s+/g, ' ').toLowerCase();
+      if (bound.ranRequest !== undefined && call.requestText !== undefined && sameRequest(call.requestText, bound.ranRequest)) {
+        decide('same_request', 0);
+        return bound;
+      }
+      const later: InputGroup[] = [];
       let passedBound = false;
       for (const candidate of responseBindings.values()) {
         const group = candidate.owner;
@@ -2964,9 +2973,14 @@ function registerVoiceRoute(
           passedBound = true;
           continue;
         }
-        if (passedBound && !candidate.cancelled && group.answeredWithoutTool && !hasRun(group) &&
-            group.transcriptionFinalized && !group.transcriptionFailed && group.text.trim()) return group;
+        if (passedBound && group.answeredWithoutTool && !hasRun(group) &&
+            group.transcriptionFinalized && !group.transcriptionFailed && group.text.trim()) later.push(group);
       }
+      if (later.length === 1) {
+        decide('later_turn', 1);
+        return later[0];
+      }
+      decide(later.length === 0 ? 'no_later_turn' : 'several_later_turns', later.length);
       return bound;
     };
 
