@@ -38,6 +38,12 @@ export interface PiVoiceTurn {
   readonly voiceConversationContext?: string | undefined;
   readonly voiceSurface?: 'carplay';
   readonly windowsOrigin?: WindowsTurnOrigin;
+  /**
+   * The Live call this turn belongs to, the same for iPhone and Windows. The host that owns the Live call supplies it from its own
+   * state, never from a caller's fresh origin or text, and never the call id. Only a correction that carries the identical grant
+   * and epoch can name the turn, so a Live call that was replaced or advanced cannot correct what an earlier one started.
+   */
+  readonly live?: PiVoiceLiveIdentity;
   readonly mail?: MailSnapshot;
   readonly homeBriefing?: import('../home/briefing.js').BriefingTurn;
   /**
@@ -148,6 +154,14 @@ export interface PiVoiceCorrection {
   readonly windowsOrigin?: WindowsTurnOrigin;
   readonly phoneOrigin?: PhoneTurnOrigin;
   readonly windowsScopeUnbound?: { readonly ownerId: string };
+  /** The Live grant and epoch the turn was started under (see `PiVoiceTurn.live`). One that differs, or is missing or added, is refused. */
+  readonly live?: PiVoiceLiveIdentity;
+}
+
+/** What identifies one Live call's authority on either platform. It is compared, never kept, logged or returned as received. */
+export interface PiVoiceLiveIdentity {
+  readonly liveGrantId: string;
+  readonly epoch: number;
 }
 
 /** Why a correction was held but could not reach its turn: nothing was sent to the provider for it, so it was not delivered. */
@@ -246,11 +260,11 @@ function createCorrection(input: PiVoiceCorrection, origin: string): Correction 
   return correction;
 }
 
-type OriginIdentity = (origin: Pick<PiVoiceTurn, 'voiceSurface' | 'windowsOrigin' | 'phoneOrigin' | 'windowsScopeUnbound'>) => string;
+type OriginIdentity = (origin: Pick<PiVoiceTurn, 'voiceSurface' | 'windowsOrigin' | 'phoneOrigin' | 'windowsScopeUnbound' | 'live'>) => string;
 
 /**
  * The identity a correction must share with the turn it names: owner and session, the tab and its share grant, and for a Live call
- * the Live grant and its epoch (never the call id, which every call has of its own). A new share of the same tab has a new grant,
+ * the Live grant and its epoch on either platform (never the call id, which every call has of its own). A new share of the same tab has a new grant,
  * so it is a different origin and cannot reach, or be answered from, what an earlier share held. Mail is
  * the turn's own captured authority and is not compared. The identity is a digest keyed with a secret that lives only in this
  * connection's memory, so the grant is compared but never kept, logged or returned as it was received.
@@ -266,6 +280,7 @@ function originIdentity(salt: Buffer): OriginIdentity {
       phone ? [phone.ownerId, phone.ownerSessionId ?? null] : null,
       origin.voiceSurface ?? null,
       origin.windowsScopeUnbound?.ownerId ?? null,
+      origin.live ? [origin.live.liveGrantId, origin.live.epoch] : null,
     ])).digest('base64url');
   };
 }

@@ -754,6 +754,53 @@ describe('PI voice turns', () => {
       expect(turns.correct({ ...ask('A', 'c1'), windowsOrigin: { ...origin, liveWork: live } }).admission).toBe('duplicate');
     });
 
+    it('names an iPhone Live correction by the same trusted Live grant and epoch, with no raw grant in the receipt or the logs', async () => {
+      const live = { liveGrantId: randomUUID(), epoch: 7 };
+      const held = gate();
+      const carried: string[] = [];
+      const { turns, logs } = setup(correctable(async function* (input) {
+        await held.opened;
+        const items = input.continuation!.take(2);
+        carried.push(...items.map(item => item.text));
+        input.continuation!.settle(items, 'accepted');
+        yield 'ok';
+      }));
+      const a = turns.run({ ...turn, messageId: 'A', phoneOrigin: phone, live });
+      // A phone has no Live name of its own: only the identity the host supplies for the Live call separates one call from the next.
+      const same = turns.correct({ ...ask('A', 'c1'), phoneOrigin: phone, live: { ...live } });
+      const newGrant = turns.correct({ ...ask('A', 'c2'), phoneOrigin: phone, live: { ...live, liveGrantId: randomUUID() } });
+      const newEpoch = turns.correct({ ...ask('A', 'c3'), phoneOrigin: phone, live: { ...live, epoch: 8 } });
+      const dropped = turns.correct({ ...ask('A', 'c4'), phoneOrigin: phone });
+      const otherPhone = turns.correct({ ...ask('A', 'c5'), phoneOrigin: { ...phone, ownerSessionId: 'phone-2' }, live });
+      expect([same, newGrant, newEpoch, dropped, otherPhone].map(ticket => ticket.admission))
+        .toEqual(['admitted', 'refused', 'refused', 'refused', 'refused']);
+      held.open();
+      await a;
+      expect(await same.outcome).toMatchObject({ status: 'delivered', round: 2 });
+      for (const ticket of [newGrant, newEpoch, dropped, otherPhone]) {
+        expect(await ticket.outcome).toMatchObject({ status: 'refused', reason: 'origin_mismatch', text: 'make it Tuesday' });
+      }
+      expect(carried).toEqual(['make it Tuesday']);
+
+      // After the turn is over, a resend from a later Live call, a changed epoch or no Live identity still gets no receipt.
+      const later = [
+        turns.correct({ ...ask('A', 'c1'), phoneOrigin: phone, live: { ...live, liveGrantId: randomUUID() } }),
+        turns.correct({ ...ask('A', 'c1'), phoneOrigin: phone, live: { ...live, epoch: 8 } }),
+        turns.correct({ ...ask('A', 'c1'), phoneOrigin: phone }),
+        turns.correct({ ...ask('A', 'c1', 'Wednesday'), phoneOrigin: phone, live: { ...live, epoch: 8 } }),
+      ];
+      for (const ticket of later) expect(await ticket.outcome).toMatchObject({ status: 'refused', reason: 'origin_mismatch' });
+      expect(turns.correct({ ...ask('A', 'c1'), phoneOrigin: phone, live: { ...live } })).toMatchObject({ admission: 'duplicate', outcome: same.outcome });
+
+      // A Live call that was not there when the turn started cannot add itself to it.
+      const plain = turns.run({ ...turn, messageId: 'B', phoneOrigin: phone });
+      const added = turns.correct({ ...ask('B', 'c6'), phoneOrigin: phone, live });
+      expect(await added.outcome).toMatchObject({ status: 'refused', reason: 'origin_mismatch' });
+      await plain;
+      expect(JSON.stringify([await same.outcome, await newGrant.outcome, ...await Promise.all(later.map(ticket => ticket.outcome)), logs]))
+        .not.toContain(live.liveGrantId);
+    });
+
     it('refuses a correction when the agent cannot take one, and gives the turn no hook', async () => {
       const inputs: Array<{ continuation?: unknown }> = [];
       const hold = gate();
