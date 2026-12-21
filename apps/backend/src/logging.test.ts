@@ -254,7 +254,7 @@ describe('structured log export', () => {
     expect(records.join('')).not.toContain('private');
   });
 
-  it('exports only counts and the language for a stopped lookup, a covered result and an unsaved typed turn', () => {
+  it('exports only counts and the language for a stopped lookup, a covered result, an unsaved typed turn and a correction', () => {
     const records: string[] = [];
     const output = new Writable({ write(chunk: Buffer, _encoding, done) { records.push(chunk.toString()); done(); } });
     const logger = createLogger({ logLevel: 'info' }, undefined, output);
@@ -263,7 +263,12 @@ describe('structured log export', () => {
     logger.warn({ failure: 'private failure', language: 'en' }, 'voice.typed_press_unsaved');
     logger.warn({ outcome: 'unrecorded', failure: 'private failure', messageId: 'private', language: 'da' }, 'voice.typed_press_undispatched');
     logger.info({ outcome: 'already_saved', textLength: 5, messageId: 'private' }, 'voice.typed_input');
-    const [stopped, covered, unsaved, undispatched, saved] = records.map((record) => JSON.parse(record));
+    logger.info({ admission: 'admitted', outcome: 'too_late', reason: 'turn_ended', text: 'private words', rootMessageId: 'private', language: 'en' }, 'voice.typed_correction');
+    const [stopped, covered, unsaved, undispatched, saved, correction] = records.map((record) => JSON.parse(record));
+    expect(correction).toEqual({
+      level: 30, time: expect.any(Number), service: 'jarvis-backend', msg: 'voice.typed_correction',
+      admission: 'admitted', outcome: 'too_late', reason: 'turn_ended', language: 'en',
+    });
     expect(stopped).toEqual({ level: 30, time: expect.any(Number), service: 'jarvis-backend', msg: 'voice.work_stopped', stopped: 2, language: 'da' });
     expect(covered).toEqual({ level: 30, time: expect.any(Number), service: 'jarvis-backend', msg: 'voice.resume_covered', covered: 1, language: 'en' });
     expect(unsaved).toEqual({ level: 40, time: expect.any(Number), service: 'jarvis-backend', msg: 'voice.typed_press_unsaved', language: 'en' });

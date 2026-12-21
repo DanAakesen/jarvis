@@ -5,7 +5,8 @@ import type { VisualContext } from '../core/visual-context.js';
 import { rememberFastPathAnswer, startWindowsVoiceFastPath, takeFastPathAnswer, type WindowsVoiceFastPathOptions } from '../core/reflex.js';
 import { executeUiNavigationToolRequest } from '../ui-navigation/tool.js';
 import type { IphoneVoiceVision } from './iphone-vision.js';
-import type { PiVoiceTurns } from './pi-voice.js';
+import type { WindowsTurnOrigin } from '../core/windows-origin.js';
+import type { PiVoiceCorrection, PiVoiceTurns } from './pi-voice.js';
 import type { resolveVoiceScopeFromRequest } from './settings.js';
 import {
   VOICE_TOOL_ASK_JARVIS,
@@ -45,15 +46,36 @@ export interface VoiceToolHost {
   formatVoiceConversationContext(turnId: string): string | undefined;
 }
 
+/**
+ * The origin identity of a Voice turn, as `PiVoiceTurns` compares it: the surface, the Windows origin (with its tab and share grant),
+ * the iPhone that asked, or an unvalidated Windows scope. A PI run is started under it and a correction to that run is checked
+ * against it, so both come from this one function and a drift between them cannot make two different origins look equal.
+ */
+export function voiceTurnOrigin(
+  host: Pick<VoiceToolHost, 'app' | 'ownerId' | 'ownerSessionId' | 'voiceScope'>,
+  from: { readonly windowsOrigin: WindowsTurnOrigin | undefined; readonly carPlay: boolean },
+): Pick<PiVoiceCorrection, 'voiceSurface' | 'windowsOrigin' | 'phoneOrigin' | 'windowsScopeUnbound'> {
+  const { windowsOrigin, carPlay } = from;
+  // The owner session of this connection is the same one its iPhone's workspace stream uses, so it names the phone that asked.
+  const phoneOrigin = !windowsOrigin && host.voiceScope !== 'windows' && !carPlay
+    ? host.app.workspaceCommands.phoneVoiceOrigin(host.ownerId, host.ownerSessionId, host.voiceScope === 'iphone') : undefined;
+  return {
+    ...(carPlay ? { voiceSurface: 'carplay' as const } : {}),
+    ...(windowsOrigin ? { windowsOrigin } : {}),
+    ...(!windowsOrigin && host.voiceScope === 'windows' ? { windowsScopeUnbound: { ownerId: host.ownerId } } : {}),
+    ...(phoneOrigin ? { phoneOrigin } : {}),
+  };
+}
+
 // What a tool body decides; execute() puts the request's identity on it.
 type Outcome = Omit<VoiceToolOutputSettlement, 'identity'> | typeof abandoned;
 
 const output = (value: VoiceToolOutput, visualAnswer = false): Outcome => ({
-  status: 'output',
+  kind: 'output',
   output: value,
   visualAnswer,
 });
-const abandoned = { status: 'abandoned' } as const;
+const abandoned = { kind: 'abandoned' } as const;
 
 export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor {
   const { app, request: ownerRequest, log, clock, language, ownerId, piTurns } = host;
@@ -278,9 +300,7 @@ export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor 
       const earlierAnswer = takeFastPathAnswer(ownerId, 'voice', request.sessionId);
       const screenNote = dispatchOrigin ? app.workspaceCommands.windowsScreen(dispatchOrigin) : undefined;
       const voiceConversationContext = host.formatVoiceConversationContext(request.turnId);
-      // The owner session of this connection is the same one its iPhone's workspace stream uses, so it names the phone that asked.
-      const phoneOrigin = !dispatchOrigin && host.voiceScope !== 'windows' && !request.carPlay
-        ? app.workspaceCommands.phoneVoiceOrigin(ownerId, host.ownerSessionId, host.voiceScope === 'iphone') : undefined;
+      const turnOrigin = voiceTurnOrigin(host, { windowsOrigin: dispatchOrigin, carPlay: request.carPlay });
       run.dispatched();
       piRunStarted = true;
       const result = await piTurns.run({
@@ -291,12 +311,10 @@ export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor 
         // Commentary is addressed to the outer delegation when the provider supplied one (GPT-Live), never to the call inside it;
         // a Realtime call has no outer delegation, so it stays addressed by its call id.
         delegationId: request.delegationId ?? request.callId,
-        ...(request.carPlay ? { voiceSurface: 'carplay' as const } : {}),
-        ...(dispatchOrigin ? { windowsOrigin: dispatchOrigin, windowsOwnerRequest: ownerRequest } : {}),
+        ...turnOrigin,
+        ...(dispatchOrigin ? { windowsOwnerRequest: ownerRequest } : {}),
         ...(homeBriefing ? { homeBriefing } : {}),
         ...(request.mail ? { mail: request.mail } : {}),
-        ...(!dispatchOrigin && host.voiceScope === 'windows' ? { windowsScopeUnbound: { ownerId } } : {}),
-        ...(phoneOrigin ? { phoneOrigin } : {}),
         ...(screenNote ? { windowsScreen: screenNote } : {}),
         ...(uiNavigationContext ? { uiNavigationContext } : {}),
         ...(earlierAnswer ? { fastPath: { note: earlierAnswer } } : {}),
@@ -361,7 +379,7 @@ export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor 
           return refuseVoiceToolCall({ ...request, name: String(request.tool) }, 'unsupported_tool');
       }
       // A result that outlived its identity is never handed to the model.
-      if (outcome.status === 'abandoned' || !run.isCurrent()) return abandoned;
+      if (outcome.kind === 'abandoned' || !run.isCurrent()) return abandoned;
       return { ...outcome, identity: voiceToolIdentity(request) };
     },
   };

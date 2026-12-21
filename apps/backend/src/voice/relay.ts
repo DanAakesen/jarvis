@@ -1,5 +1,5 @@
 import { briefingTurn } from '../home/briefing.js';
-import { homeBriefingRefSchema, type HomeBriefingRef, mailSelectionSchema, voiceInputTextMaxChars } from '@jarvis/contracts';
+import { homeBriefingRefSchema, type HomeBriefingRef, type HomeBriefingVoiceStatus, mailSelectionSchema, voiceInputTextMaxChars } from '@jarvis/contracts';
 import type { MailSnapshot } from '../google/mail-selection.js';
 import { WindowsVoiceVision } from './windows-vision.js';
 import {
@@ -39,6 +39,7 @@ import { createPiVoiceTurns, type PiVoiceAgent } from './pi-voice.js';
 import type { OwnerGreetingContinuity, SpokenGreetingBrief } from '../pi/greeting-continuity.js';
 import { isVoiceServerToolName, refuseVoiceToolCall, voiceToolIdentity, voiceToolIdentityMatches } from './tool-contract.js';
 import { scrollMotionAtCue } from '../core/reflex.js';
+import { createVoiceCorrections } from './correction.js';
 import { createVoiceToolExecutor } from './tool-execution.js';
 import {
   buildRealtimeSessionMutableUpdate,
@@ -205,6 +206,8 @@ interface OutputGroup {
   storedText?: string;
   /** The press already had its answer: that stored message stands, and this reply never overwrites it. */
   adopted?: boolean;
+  /** The provider ended this reply with `response.done` completed and no tool call: the only proof it is a finished answer. */
+  finalReply?: boolean;
   /** The tail of this group's write chain: writes of one group run in request order and always store the latest text. */
   persisting?: Promise<void>;
   lastPersistedAt: number;
@@ -253,6 +256,13 @@ export interface VoiceRelayOptions {
    * outside the relay can stop a lookup, and only the session ending or its own authorization ending does.
    */
   readonly workControl?: VoiceWorkControlHost;
+  /**
+   * Lets a typed Send name the running lookup it corrects (`joins`) and advertises that on `control.ready`. Default false, and no
+   * production host sets it: the running turn can take a correction only at a follow-up request, which a managed Voice tool call
+   * has none of, so every correction would end `too_late`. A client must never be told to offer it until a turn that consumes
+   * one is verified.
+   */
+  readonly typedCorrections?: boolean;
 }
 
 /**
@@ -429,6 +439,7 @@ function registerVoiceRoute(
   transcriptionModel?: string,
   metadataEchoVerified = false,
   workControl?: VoiceRelayOptions['workControl'],
+  typedCorrections = false,
 ): void {
   app.get('/voice', { websocket: true }, (browser, request) => {
     const controller = new AbortController();
@@ -768,9 +779,14 @@ function registerVoiceRoute(
       browser.send(serialized, (error) => callback?.(error));
     };
 
+    // A frame to the client, never a tool result: its `status` is the wire contract's own word for the Home briefing step.
+    const sendBriefingStatus = (status: HomeBriefingVoiceStatus['status']) => {
+      sendClient({ type: 'jarvis.voice.home_briefing', status });
+    };
+
     const rejectBriefing = (status: 'stale' | 'unavailable') => {
       if (!termination.isActive) return;
-      sendClient({ type: 'jarvis.voice.home_briefing', status });
+      sendBriefingStatus(status);
       closeSession(1008, 'Home briefing unavailable', false);
     };
 
@@ -1159,9 +1175,10 @@ function registerVoiceRoute(
       pendingAnnouncementTimer = undefined;
     };
 
-    const finishOutputGroup = (group: OutputGroup, terminal: 'completed' | 'cancelled' = 'completed') => {
+    const finishOutputGroup = (group: OutputGroup, terminal: 'completed' | 'cancelled' = 'completed', finalReply = false) => {
       if (group.completed) return;
       group.completed = true;
+      if (terminal === 'completed' && finalReply) group.finalReply = true;
       if (group.providerResponseId) {
         if (completedOutputResponseIds.size >= MAX_PROVIDER_EVENT_IDS) {
           const oldest = completedOutputResponseIds.values().next().value;
@@ -1233,9 +1250,11 @@ function registerVoiceRoute(
             }
             const press = group.answers;
             // A typed press has one stored answer, derived from its stored message: a second write for it, from a retry or another
-            // adapter, finds that answer instead of adding one. Any later reply of the same press (a spoken lookup result) is
-            // its own message. A store that cannot derive it (no such method) keeps the relay's own write.
-            const pressAnswer = press?.typed && press.persisted && !press.answerSaved && group.announcementSource === null
+            // adapter, finds that answer instead of adding one. Only a reply the provider ended as completed with no tool call can be
+            // it: a spoken preamble before a lookup, a partial one, a cancelled or disconnected one and a wall-clock close are earlier
+            // output and are stored as their own messages. Any later reply of the same press (a spoken lookup result) is its own
+            // message. A store that cannot derive it (no such method) keeps the relay's own write.
+            const pressAnswer = group.finalReply && press?.typed && press.persisted && !press.answerSaved && group.announcementSource === null
               ? await saveTypedAnswer(store, {
                 owner: ownerObjectId,
                 sessionId,
@@ -1444,6 +1463,8 @@ function registerVoiceRoute(
         });
       },
     });
+
+    const corrections = createVoiceCorrections({ app, ownerId: ownerObjectId, ownerSessionId, voiceScope, piTurns });
 
     const requestGracefulEnd = (reason: string, notifyClient = true) => {
       if (!termination.isActive) return;
@@ -2110,16 +2131,19 @@ function registerVoiceRoute(
 
     // Typed owner text (Windows and iPhone scopes): one accepted turn per client message ID for this connection. `origin` and `mail` are
     // the pieces of the press's context (as `voicePressContext` shapes them) that the press was stored with.
-    const typedTurns = new Map<string, { hash: string; messageId?: string; origin?: string; mail?: string }>();
+    const typedTurns = new Map<string, { hash: string; messageId?: string; joins?: string; origin?: string; mail?: string }>();
     // IDs whose last attempt on this call ended without a stored outcome (refused, conflicting, unavailable or lost). The same ID again
     // is a retry reconciling an old receipt, which never cuts the sound of a newer response: only an attempt that stores the press does.
     const unsettledPresses = new Set<string>();
     const TYPED_UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u;
     const TYPED_EVENT_KEYS = new Set([
       'type', 'clientMessageId', 'text', 'windowsOrigin', 'windowsTabGrant', 'mailSelection', 'microphoneSuspended',
+      ...(typedCorrections ? ['joins'] : []),
     ]);
     // The iPhone has no Windows origin, tab grant or Mail selection to bind, so any of them is an invalid frame.
-    const IPHONE_TYPED_EVENT_KEYS = new Set(['type', 'clientMessageId', 'text', 'microphoneSuspended']);
+    const IPHONE_TYPED_EVENT_KEYS = new Set(['type', 'clientMessageId', 'text', 'microphoneSuspended', ...(typedCorrections ? ['joins'] : [])]);
+    // `joins` is the stored message ID of the running lookup the owner chose to correct. It is never filled in by the relay.
+    const TYPED_JOINS_PATTERN = /^[1-9]\d{0,18}$/u;
     const contextPiece = (context: ReturnType<typeof voicePressContext>, key: 'windowsOrigin' | 'mailSelection'): string | undefined =>
       context?.[key] === undefined ? undefined : JSON.stringify(context[key]);
     // A retry of a known ID that names the context again must name the one the press was stored with: the text hash alone does not
@@ -2173,7 +2197,8 @@ function registerVoiceRoute(
       if (
         typeof rawText !== 'string' || rawText.length > voiceInputTextMaxChars || /\p{Surrogate}/u.test(rawText) ||
         !rawText.trim() || !Object.keys(event).every(key => allowedKeys.has(key)) ||
-        (event.microphoneSuspended !== undefined && typeof event.microphoneSuspended !== 'boolean')
+        (event.microphoneSuspended !== undefined && typeof event.microphoneSuspended !== 'boolean') ||
+        (event.joins !== undefined && !(typeof event.joins === 'string' && TYPED_JOINS_PATTERN.test(event.joins)))
       ) {
         if (awaitingReceipt) {
           closeSession(1008, 'Invalid voice event');
@@ -2183,9 +2208,11 @@ function registerVoiceRoute(
       }
       const text = rawText.trim();
       const hash = createHash('sha256').update(text).digest('hex');
+      const joins = typeof event.joins === 'string' ? event.joins : undefined;
       const known = typedTurns.get(clientMessageId);
       if (known) {
-        if (known.hash !== hash || retryChangesContext(event, known)) {
+        // A retry that names another lookup, or that adds or drops the lookup its ID was first sent with, is not the same press.
+        if (known.hash !== hash || retryChangesContext(event, known) || known.joins !== joins) {
           // While the first turn is still being saved its receipt is pending for this id; a rejection under the
           // same id could be taken for that receipt, so the outcome is left unknown by closing the call.
           if (known.messageId === undefined) {
@@ -2299,6 +2326,7 @@ function registerVoiceRoute(
       const mailPiece = contextPiece(pressContext, 'mailSelection');
       typedTurns.set(clientMessageId, {
         hash,
+        ...(joins === undefined ? {} : { joins }),
         ...(originPiece === undefined ? {} : { origin: originPiece }),
         ...(mailPiece === undefined ? {} : { mail: mailPiece }),
       });
@@ -2308,6 +2336,7 @@ function registerVoiceRoute(
         sessionId: pressSessionId,
         text,
         ...(pressContext ? { context: pressContext } : {}),
+        ...(joins === undefined ? {} : { joins }),
         sourceItemId: groupId,
       };
       const pressFailed = (outcome: 'conflict' | 'unavailable', failure?: unknown): void => {
@@ -2403,13 +2432,58 @@ function registerVoiceRoute(
           }, 'voice.typed_press_undispatched'),
           () => log.warn({ outcome: 'unrecorded', language }, 'voice.typed_press_undispatched'),
         );
+      /**
+       * A stored correction is Dan's words about a lookup that is still running; it is never a new turn. Nothing is sent to the model, no
+       * response is created and nothing is spoken for it. The receipt says the words are stored, the same fact as for any press, and no
+       * more: whether the lookup took them is decided later by the consumer and is never waited on here, so the sound of an answer
+       * and Stop are untouched by it. The words stay in History whatever that outcome is.
+       */
+      const correctStoredPress = (message: ConversationMessage, rootMessageId: string): void => {
+        unsettledPresses.delete(clientMessageId);
+        if (reconciling) cutForPress();
+        try {
+          const attempt = corrections.correct({
+            messageId: message.id,
+            rootMessageId,
+            sessionId: message.sessionId,
+            text,
+            windowsOrigin: resolveDispatchWindowsOrigin(originAtPress),
+            carPlay,
+            mail: mailAtPress,
+          });
+          if ('refused' in attempt) {
+            log.info({ admission: 'refused', outcome: 'refused', reason: attempt.refused, language }, 'voice.typed_correction');
+          } else {
+            const { ticket } = attempt;
+            log.info({ admission: ticket.admission, language }, 'voice.typed_correction');
+            void ticket.outcome.then(
+              (outcome) => log.info({
+                outcome: outcome.status, ...('reason' in outcome ? { reason: outcome.reason } : {}), language,
+              }, 'voice.typed_correction'),
+              () => log.warn({ outcome: 'unknown', language }, 'voice.typed_correction'),
+            );
+          }
+        } catch (error) {
+          log.warn({ failure: safeFailure(error), outcome: 'unknown', language }, 'voice.typed_correction');
+        }
+        log.info({ outcome: 'accepted', textLength: text.length, channel: 'voice', scope: voiceScope, language }, 'voice.typed_input');
+        typedTurns.get(clientMessageId)!.messageId = message.id;
+        app.nowEventHub.publish({ type: 'refresh' });
+        sendClient({
+          type: 'jarvis.voice.input_text.receipt',
+          clientMessageId: rawId,
+          status: 'accepted',
+          messageId: message.id,
+        });
+      };
       const settlePress = (saved: VoicePressSave): Promise<void> | void => {
         // A `sendUpstream` that returned false, a socket that failed later, a `saved` replay, a save that threw (the commit may have
-        // happened) and a reply that never came are none of this case: they are not marked.
+        // happened) and a reply that never came are none of this case: they are not marked. A correction is never handed to the model
+        // by design, so it is not marked either.
         if (controller.signal.aborted || !termination.isActive) {
-          return saved.status === 'stored' ? recordNeverDispatched(saved.message) : undefined;
+          return saved.status === 'stored' && joins === undefined ? recordNeverDispatched(saved.message) : undefined;
         }
-        if (saved.status === 'stored') return dispatchStoredPress(saved.message);
+        if (saved.status === 'stored') return joins === undefined ? dispatchStoredPress(saved.message) : correctStoredPress(saved.message, joins);
         if (saved.status === 'saved') {
           // The press is already stored (a lost ack, or a retry on another connection of this conversation). Storage is the only
           // thing that is known: the stored ids are echoed, and nothing is sent upstream, because whether the model heard or
@@ -2426,7 +2500,8 @@ function registerVoiceRoute(
           log.info({ outcome: 'already_saved', channel: 'voice', scope: voiceScope, language }, 'voice.typed_input');
           return;
         }
-        pressFailed(saved.status === 'conflict' ? 'conflict' : 'unavailable');
+        // A correction that named a lookup the store does not back (not this owner's unanswered press here) stores nothing and frees the ID.
+        pressFailed(saved.status === 'conflict' || saved.status === 'join_refused' ? 'conflict' : 'unavailable');
       };
       typedPressSaving = true;
       const pressWrite = (async () => {
@@ -2771,6 +2846,8 @@ function registerVoiceRoute(
 
         // The identity this slot was issued under. A Realtime call carries its call id and response id and no outer delegation id.
         const issuedIdentity = voiceToolIdentity({ callId: call.callId, responseId: call.responseId ?? batch.responseId });
+        // The Mail selection a lookup starts with is kept while it runs: a typed correction to it is checked against that selection.
+        const untrackCorrections = call.name === VOICE_TOOL_ASK_JARVIS ? corrections.track(message.id, ownerGroup.mail) : undefined;
         const settlement = await toolExecutor.execute({
           request: {
             tool: call.name,
@@ -2815,8 +2892,8 @@ function registerVoiceRoute(
               return turn;
             },
           } : {}),
-        });
-        if (settlement.status === 'abandoned') return;
+        }).finally(() => untrackCorrections?.());
+        if (settlement.kind === 'abandoned') return;
         // A result for any other call, response or delegation is never handed to this slot: it fails like any tool error and
         // each unanswered slot gets the generic failure under its own call id.
         if (!voiceToolIdentityMatches(settlement.identity, issuedIdentity)) throw new Error('voice_tool_identity_mismatch');
@@ -3004,7 +3081,9 @@ function registerVoiceRoute(
               acceptsMicrophoneSuspended: true,
             });
           }
-          if (workStopAllowed) sendClient({ type: 'jarvis.voice.control.ready', workStop: true });
+          if (workStopAllowed) {
+            sendClient({ type: 'jarvis.voice.control.ready', workStop: true, ...(typedCorrections ? { joins: true } : {}) });
+          }
           if (sessionId && statusAnnouncer) {
             unregisterVisionVoice = visionWatch?.registerVoice(
               sessionId,
@@ -3276,7 +3355,10 @@ function registerVoiceRoute(
           delta: event.delta,
           eventId: eventId ?? `${group.id}:${group.nextEventSequence++}`,
         });
-        if (group.text.trim() && clock.now() - group.lastPersistedAt >= OUTPUT_PERSIST_BOUND_MS) {
+        // A typed press's answer is written once, when the provider ends the reply: a partial text stored first would be a second
+        // message for it or a finished answer that never finished. A reply cut or lost before then is stored as it ends.
+        const mayBePressAnswer = group.answers?.typed === true && !group.answers.answerSaved && group.announcementSource === null;
+        if (!mayBePressAnswer && group.text.trim() && clock.now() - group.lastPersistedAt >= OUTPUT_PERSIST_BOUND_MS) {
           group.lastPersistedAt = clock.now();
           void persistOutput(group);
         }
@@ -3383,7 +3465,13 @@ function registerVoiceRoute(
           responseCancelSentForId = undefined;
         }
         if (activeOutput && (!doneResponseId || !activeOutput.providerResponseId || activeOutput.providerResponseId === doneResponseId)) {
-          finishOutputGroup(activeOutput, staleOrCancelledDone ? 'cancelled' : terminal);
+          // Only this event proves a finished answer: completed, current, and ended without a tool call (a spoken preamble before a
+          // lookup ends with one). A cancel, a stale response, a close or a timer never does.
+          finishOutputGroup(
+            activeOutput,
+            staleOrCancelledDone ? 'cancelled' : terminal,
+            terminal === 'completed' && !staleOrCancelledDone && extractCompletedResponseFunctionCalls(event).calls.length === 0,
+          );
           if (terminal === 'completed' && !staleOrCancelledDone) {
             app.systemStatusReader.recordEvidence('foundry.voice', {
               status: 'ok',
@@ -3723,7 +3811,7 @@ function registerVoiceRoute(
             .then(item => {
               if (!termination.isActive) return false;
               if (typeof item === 'string') { rejectBriefing(item); return false; }
-              sendClient({ type: 'jarvis.voice.home_briefing', status: 'bound' });
+              sendBriefingStatus('bound');
               return true;
             }).catch(() => { rejectBriefing('unavailable'); return false; });
           pendingBriefing = { ref: ref.data, origin: event.windowsOrigin, bound };
@@ -3951,6 +4039,7 @@ export function createVoiceRelayModule(options: VoiceRelayOptions): BackendModul
         options.transcriptionModel,
         options.metadataEchoVerified === true,
         options.workControl,
+        options.typedCorrections === true,
       );
     },
   };

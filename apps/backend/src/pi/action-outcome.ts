@@ -45,6 +45,8 @@ const UNCHANGED_STATUSES: ReadonlySet<string> = new Set([
 /** Statuses that say work was requested, queued or started, not finished. */
 const REQUESTED_OR_QUEUED_STATUSES: ReadonlySet<string> = new Set([
   'requested', 'queued', 'pending', 'dispatched', 'rerun_requested', 'accepted', 'running', 'building', 'pausing',
+  // A Voice correction the provider answered: it was handed over, and that does not say the answer used it.
+  'delivered',
 ]);
 /** Statuses that ask the owner for confirmation, consent, choice or more information before acting. */
 const AWAITING_CONFIRMATION_STATUSES: ReadonlySet<string> = new Set([
@@ -55,13 +57,19 @@ const AWAITING_CONFIRMATION_STATUSES: ReadonlySet<string> = new Set([
 /** Statuses that say only part of the work succeeded. */
 const PARTIAL_STATUSES: ReadonlySet<string> = new Set(['partial', 'degraded']);
 /** Statuses that say a change was attempted and may have happened without proof. */
-const UNVERIFIED_STATUSES: ReadonlySet<string> = new Set(['unverified', 'opened_unverified', 'unknown', 'interrupted', 'unconfirmed']);
+const UNVERIFIED_STATUSES: ReadonlySet<string> = new Set([
+  'unverified', 'opened_unverified', 'unknown', 'interrupted', 'unconfirmed',
+  // A Voice call cut off after its request went out: an effect may already exist.
+  'interrupted_after_dispatch',
+]);
 /** Statuses that say the action or read definitely did not succeed. */
 const NOT_DONE_STATUSES: ReadonlySet<string> = new Set([
   'conflict', 'cancelled', 'canceled', 'declined', 'rejected', 'refused', 'blocked', 'unavailable',
   'failed', 'failure', 'timeout', 'error', 'not_attempted', 'not_found', 'not_complete', 'not_completed', 'mismatch', 'down',
   'daily_limit', 'limit', 'invalid_range', 'session_missing', 'too_large', 'no_text', 'unreadable',
   'unsupported', 'not_configured', 'unsafe_content', 'label_failed', 'not_stopped',
+  // What the Voice relay hands the model when it refuses or cancels a call before anything ran, and a Voice correction no turn took.
+  'cancelled_before_dispatch', 'refused_ambiguous', 'transcription_unavailable', 'uncorrelated_turn', 'invalid_arguments', 'too_late',
 ]);
 
 const ALREADY_PREFIX = /^already_/u;

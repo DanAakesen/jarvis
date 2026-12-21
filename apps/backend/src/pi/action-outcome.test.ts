@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { about, clipGraphemes, type ToolReceipt } from '../core/tool-receipt.js';
-import { boundedConfirmation, MAX_ACTION_CONFIRMATION_CHARACTERS, receiptOutcome, unconfirmedOutcome } from './action-outcome.js';
+import { boundedConfirmation, classifyResultStatus, MAX_ACTION_CONFIRMATION_CHARACTERS, receiptOutcome, unconfirmedOutcome } from './action-outcome.js';
 
 /** A declaration for an invented tool: only a result that says `saved: true` is a change. */
 const receipt: ToolReceipt = {
@@ -75,6 +75,16 @@ describe('unconfirmedOutcome', () => {
   it('says what was attempted and that it may have happened, and does not name an internal tool', () => {
     expect(unconfirmedOutcome(receipt, input).confirmation).toBe(
       'I tried to save the note "Weekly plan", but I could not confirm that it went through. It may have happened, so please check.');
+  });
+});
+
+describe('classifyResultStatus for Voice results', () => {
+  it('never counts a refused, cut-off or merely handed-over Voice result as done', () => {
+    for (const status of ['cancelled_before_dispatch', 'refused_ambiguous', 'transcription_unavailable', 'uncorrelated_turn', 'invalid_arguments', 'too_late']) {
+      expect(classifyResultStatus(status), status).toBe('not_done');
+    }
+    expect(classifyResultStatus('interrupted_after_dispatch')).toBe('unverified');
+    expect(classifyResultStatus('delivered')).toBe('requested_or_queued');
   });
 });
 

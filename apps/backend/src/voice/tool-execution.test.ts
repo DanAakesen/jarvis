@@ -141,7 +141,7 @@ describe('Voice tool execution boundary', () => {
     const first = await executor.execute(run(fx, request()).run);
     const second = await executor.execute(run(fx, request({ callId: 'call-2' })).run);
 
-    expect(first).toMatchObject({ status: 'output', visualAnswer: false, output: { ok: true, answer: 'Done.' } });
+    expect(first).toMatchObject({ kind: 'output', visualAnswer: false, output: { ok: true, answer: 'Done.' } });
     expect(fx.piRuns).toHaveLength(1);
     expect(fx.piRuns[0]).toMatchObject({
       text: 'what is on my calendar',
@@ -152,7 +152,7 @@ describe('Voice tool execution boundary', () => {
     });
     expect(fx.piRuns[0]).not.toHaveProperty('windowsOrigin');
     expect(fx.phoneVoiceOrigin).toHaveBeenCalledWith('owner-1', 'owner-session-1', true);
-    expect(second).toMatchObject({ status: 'output', output: { status: 'already_executed', doNotRetry: true } });
+    expect(second).toMatchObject({ kind: 'output', output: { status: 'already_executed', doNotRetry: true } });
   });
 
   it('routes a Windows-origin turn to Windows and never names a phone', async () => {
@@ -172,7 +172,7 @@ describe('Voice tool execution boundary', () => {
 
     const settlement = await executor.execute(run(fx, request({ tool: VOICE_TOOL_CONTROL_WINDOWS })).run);
 
-    expect(settlement).toMatchObject({ status: 'output', output: { ok: false, status: 'unavailable' } });
+    expect(settlement).toMatchObject({ kind: 'output', output: { ok: false, status: 'unavailable' } });
     expect(startWindowsVoiceFastPath).not.toHaveBeenCalled();
     expect(fx.events).not.toContain('dispatched');
   });
@@ -186,8 +186,8 @@ describe('Voice tool execution boundary', () => {
     const first = await executor.execute(run(fx, req).run);
     const resumed = await executor.execute(run(fx, { ...req, callId: 'call-2' }).run);
 
-    expect(first).toMatchObject({ status: 'output', output: { uncertainEffect: true, outcomeUnknown: true, doNotRetry: true } });
-    expect(resumed).toMatchObject({ status: 'output', output: { status: 'already_executed', outcomeUnknown: true } });
+    expect(first).toMatchObject({ kind: 'output', output: { uncertainEffect: true, outcomeUnknown: true, doNotRetry: true } });
+    expect(resumed).toMatchObject({ kind: 'output', output: { status: 'already_executed', outcomeUnknown: true } });
     expect(startWindowsVoiceFastPath).toHaveBeenCalledTimes(1);
     expect(fx.events.filter((event) => event === 'dispatched')).toHaveLength(1);
   });
@@ -224,7 +224,7 @@ describe('Voice tool execution boundary', () => {
       run(fx, request({ tool: VOICE_TOOL_CONTROL_WINDOWS, callId: 'call-2', windowsOrigin })).run,
     );
 
-    expect(settlement).toMatchObject({ status: 'output', output: { status: 'refused_ambiguous' } });
+    expect(settlement).toMatchObject({ kind: 'output', output: { status: 'refused_ambiguous' } });
     expect(startWindowsVoiceFastPath).not.toHaveBeenCalled();
   });
 
@@ -234,7 +234,7 @@ describe('Voice tool execution boundary', () => {
     const { run: staleRun, supersede } = run(fx, request());
     supersede();
 
-    expect(await executor.execute(staleRun)).toEqual({ status: 'abandoned' });
+    expect(await executor.execute(staleRun)).toEqual({ kind: 'abandoned' });
     expect(fx.piRuns).toHaveLength(0);
     expect(fx.events).not.toContain('dispatched');
   });
@@ -246,12 +246,12 @@ describe('Voice tool execution boundary', () => {
     const stale = run(fx, request({ tool: VOICE_TOOL_CONTROL_WINDOWS, windowsOrigin }));
     stale.supersede();
 
-    expect(await executor.execute(stale.run)).toEqual({ status: 'abandoned' });
+    expect(await executor.execute(stale.run)).toEqual({ kind: 'abandoned' });
     expect(startWindowsVoiceFastPath).not.toHaveBeenCalled();
 
     // The stale request took no claim on the turn for Windows control, so PI may still act on the same utterance.
     expect(await executor.execute(run(fx, request({ callId: 'call-2', windowsOrigin })).run))
-      .toMatchObject({ status: 'output', output: { ok: true, answer: 'Done.' } });
+      .toMatchObject({ kind: 'output', output: { ok: true, answer: 'Done.' } });
     expect(fx.piRuns).toHaveLength(1);
   });
 
@@ -262,8 +262,8 @@ describe('Voice tool execution boundary', () => {
     const navigate = (callId: string) =>
       executor.execute(run(fx, request({ tool: VOICE_TOOL_NAVIGATE_JARVIS_UI, callId })).run);
 
-    expect(await navigate('call-1')).toMatchObject({ status: 'output', output: { ok: true, outcome: 'navigated' } });
-    expect(await navigate('call-2')).toMatchObject({ status: 'output', output: { ok: true, outcome: 'navigated' } });
+    expect(await navigate('call-1')).toMatchObject({ kind: 'output', output: { ok: true, outcome: 'navigated' } });
+    expect(await navigate('call-2')).toMatchObject({ kind: 'output', output: { ok: true, outcome: 'navigated' } });
     expect(executeUiNavigationToolRequest).toHaveBeenCalledTimes(2);
     expect(vi.mocked(executeUiNavigationToolRequest).mock.calls.map(([call]) => call.turnId)).toEqual(['turn-1', 'turn-1']);
   });
@@ -274,7 +274,7 @@ describe('Voice tool execution boundary', () => {
 
     const settlement = await executor.execute(run(fx, request(), { resolveBriefing: () => Promise.resolve('abandon') }).run);
 
-    expect(settlement).toEqual({ status: 'abandoned' });
+    expect(settlement).toEqual({ kind: 'abandoned' });
     expect(fx.piRuns).toHaveLength(0);
     expect(fx.events).not.toContain('dispatched');
   });
@@ -290,7 +290,7 @@ describe('Voice tool execution boundary', () => {
     supersede();
     fx.releasePi();
 
-    expect(await pending).toEqual({ status: 'abandoned' });
+    expect(await pending).toEqual({ kind: 'abandoned' });
     expect((fx.host.app as unknown as { uiNavigation: { clearPinnedSnapshot: ReturnType<typeof vi.fn> } })
       .uiNavigation.clearPinnedSnapshot).toHaveBeenCalledWith('owner-1', 'turn-1');
   });
@@ -304,8 +304,8 @@ describe('Voice tool execution boundary', () => {
 
     const [lookupResult, otherResult] = await Promise.all([executor.execute(lookup.run), executor.execute(other.run)]);
 
-    expect(lookupResult).toEqual({ status: 'abandoned' });
-    expect(otherResult).toMatchObject({ status: 'output', output: { ok: true } });
+    expect(lookupResult).toEqual({ kind: 'abandoned' });
+    expect(otherResult).toMatchObject({ kind: 'output', output: { ok: true } });
   });
 
   it('answers a result under the call, response and outer delegation identity it was asked under, and under no other', async () => {
@@ -320,10 +320,10 @@ describe('Voice tool execution boundary', () => {
     const bare = await executor.execute(run(fx, request({ callId: 'call_789', turnId: 'turn-2' })).run);
 
     expect(full).toMatchObject({
-      status: 'output',
+      kind: 'output',
       identity: { callId: 'call_123', responseId: 'resp_123', delegationId: 'item_delegation_456' },
     });
-    expect(bare).toMatchObject({ status: 'output', identity: { callId: 'call_789' } });
+    expect(bare).toMatchObject({ kind: 'output', identity: { callId: 'call_789' } });
     expect((bare as { identity: object }).identity).not.toHaveProperty('responseId');
     expect((bare as { identity: object }).identity).not.toHaveProperty('delegationId');
     // A call without an outer delegation (Realtime) keeps addressing its commentary by its call id, as before.
@@ -338,7 +338,7 @@ describe('Voice tool execution boundary', () => {
     const settlement = await executor.execute(run(fx, request(ids)).run);
 
     // The result stays under the nested call (what a function_call_output names), with the outer delegation kept beside it.
-    expect(settlement).toMatchObject({ status: 'output', identity: ids });
+    expect(settlement).toMatchObject({ kind: 'output', identity: ids });
     // The PI turn, and so any commentary a Live adapter speaks for it, is addressed to the outer delegation, never the call.
     const spoken: Array<{ text: string; delegationId: string | undefined }> = [];
     const turns = createPiVoiceTurns({
@@ -361,7 +361,7 @@ describe('Voice tool execution boundary', () => {
 
     for (const incomplete of [{ text: '  ' }, { messageId: '' }, { turnId: '' }]) {
       expect(await executor.execute(run(fx, request({ ...identity, ...incomplete })).run)).toEqual({
-        status: 'output',
+        kind: 'output',
         identity,
         visualAnswer: false,
         output: { ok: false, status: 'invalid_arguments', error: 'Invalid arguments for voice tool: ask_jarvis' },
@@ -369,7 +369,7 @@ describe('Voice tool execution boundary', () => {
     }
 
     expect(await executor.execute(run(fx, request({ ...identity, tool: 'get_weather' as never })).run)).toEqual({
-      status: 'output',
+      kind: 'output',
       identity,
       visualAnswer: false,
       output: { ok: false, error: 'Unsupported voice tool: get_weather' },
@@ -385,7 +385,7 @@ describe('Voice tool execution boundary', () => {
     const executor = createVoiceToolExecutor(fx.host);
 
     expect(await executor.execute(run(fx, request()).run)).toMatchObject({
-      status: 'output',
+      kind: 'output',
       visualAnswer: true,
       output: { visual: 'shown' },
     });
@@ -397,7 +397,7 @@ describe('Voice tool execution boundary', () => {
 
     const settlement = await executor.execute(run(fx, request({ tool: VOICE_TOOL_NAVIGATE_JARVIS_UI })).run);
 
-    expect(settlement).toMatchObject({ status: 'output', output: { ok: false, outcome: 'unsupported' } });
+    expect(settlement).toMatchObject({ kind: 'output', output: { ok: false, outcome: 'unsupported' } });
     expect(executeUiNavigationToolRequest).not.toHaveBeenCalled();
     expect(fx.events).not.toContain('dispatched');
   });
@@ -412,7 +412,7 @@ describe('Voice tool execution boundary', () => {
       return { ok: true, outcome: 'navigated' } as never;
     });
 
-    expect(await executor.execute(nav.run)).toEqual({ status: 'abandoned' });
+    expect(await executor.execute(nav.run)).toEqual({ kind: 'abandoned' });
     expect(fx.events.at(-1)).toBe('state:finished');
   });
 });

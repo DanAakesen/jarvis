@@ -101,6 +101,8 @@ export interface ParityWorld {
   readonly store: MemoryConversationStore;
   readonly piStore: ReturnType<typeof createMemoryPiStore>;
   readonly gateway: PiGateway;
+  /** The agent the Voice relay was given: the real gateway's stream, tapped. It claims a correction only when the gateway does. */
+  readonly voiceAgent: PiVoiceAgent;
   readonly foundry: ScriptedFoundry<ParityWorld>;
   /** Every structured log record the backend wrote, after the real logger's allowlist. */
   readonly logs: Array<Record<string, unknown>>;
@@ -275,6 +277,8 @@ export async function createParityWorld(options: WorldOptions = {}): Promise<Par
 
   const tapped: PiVoiceAgent = {
     warm: (signal) => gateway.warm(signal),
+    // Only what the real gateway says: a correction is never claimed to be taken here when the gateway does not take one.
+    ...(gateway.takesCorrections === true ? { takesCorrections: true as const } : {}),
     async *stream(input, authorization, signal) {
       const tap = { messageId: input.messageId, channel: input.channel ?? 'chat', chunks: [] as ConversationAgentChunk[] };
       taps.push(tap);
@@ -668,7 +672,7 @@ export async function createParityWorld(options: WorldOptions = {}): Promise<Par
   }
 
   Object.assign(world, {
-    app, store, piStore, gateway, foundry, logs, activity, begun, grants, usage, googleCalls, replyPushes, taps, persona, daily, today, tomorrow,
+    app, store, piStore, gateway, voiceAgent: tapped, foundry, logs, activity, begun, grants, usage, googleCalls, replyPushes, taps, persona, daily, today, tomorrow,
     registrySize: () => registry.size, mcp, chat, openVoice,
     grantFacts: (): GrantFacts[] => grants.map(grant => ({
       ownerObjectId: grant.ownerObjectId, sessionId: grant.sessionId, messageId: grant.messageId,

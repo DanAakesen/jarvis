@@ -114,8 +114,9 @@ export interface VoiceToolRun {
 
 export type VoiceToolOutput = Readonly<Record<string, unknown>>;
 
+/** `kind` names how the executor settled a call. It is not the tool's own result, which is `output` and carries its own `status`. */
 export interface VoiceToolOutputSettlement {
-  readonly status: 'output';
+  readonly kind: 'output';
   /** The identity the request carried, so the result is handed back under the provider's own call, response and delegation. */
   readonly identity: VoiceToolIdentity;
   readonly output: VoiceToolOutput;
@@ -123,7 +124,7 @@ export interface VoiceToolOutputSettlement {
   readonly visualAnswer: boolean;
 }
 
-export type VoiceToolSettlement = VoiceToolOutputSettlement | { readonly status: 'abandoned' };
+export type VoiceToolSettlement = VoiceToolOutputSettlement | { readonly kind: 'abandoned' };
 
 export interface VoiceToolExecutor {
   execute(run: VoiceToolRun): Promise<VoiceToolSettlement>;
@@ -140,7 +141,7 @@ export function refuseVoiceToolCall(
   reason: VoiceToolRefusal,
 ): VoiceToolOutputSettlement {
   return {
-    status: 'output',
+    kind: 'output',
     identity: voiceToolIdentity(call),
     output: reason === 'invalid_arguments'
       ? { ok: false, status: 'invalid_arguments', error: `Invalid arguments for voice tool: ${call.name}` }

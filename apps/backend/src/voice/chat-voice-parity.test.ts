@@ -838,6 +838,14 @@ describe.concurrent('Chat and Voice behave the same for the same owner request',
       expectParity(rows);
     }, 90_000);
 
+    it('the Voice agent takes a correction exactly when the real gateway does', async () => {
+      const world = await createParityWorld();
+      try {
+        expect(world.gateway.takesCorrections).toBe(true);
+        expect(world.voiceAgent.takesCorrections).toBe(world.gateway.takesCorrections);
+      } finally { await world.close(); }
+    }, 30_000);
+
     it.each(['voice', 'chat'] as const)('a %s reply in flight lets the other channel queue without losing either request', async (firstChannel) => {
       const otherEntered = Promise.withResolvers<void>();
       const world = await createParityWorld({
