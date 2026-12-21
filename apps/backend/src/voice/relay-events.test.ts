@@ -14,9 +14,13 @@ import { createPiAuth } from '../auth/pi-credential.js';
 import type { ConversationAgentInput } from '../core/chat-agent.js';
 import { createDecisionResolver } from '../core/decision-provider.js';
 import {
+  activeScrollMotion,
   createJevReflexClassifier,
   type ReflexClassifier,
 } from '../core/reflex.js';
+import { stopSharedScrollForTurn } from '../core/scroll-stop.js';
+import type { RequestedStop } from '../core/work-context.js';
+import type { FastifyRequest } from 'fastify';
 import type { ToolCallStore } from '../core/tool-calls.js';
 import type { AppleMapsServer } from '../core/apple-maps-server.js';
 import { ToolFailure, type JarvisTool, type RegisteredTool } from '../core/tool-registry.js';
@@ -6983,5 +6987,218 @@ describe('work that keeps running when Dan interrupts the audio', () => {
       expect(outputOf(relay, 'retry')).toMatchObject({ ok: false, outcome: 'duplicate_write_blocked', doNotRetry: true });
       expect(pi.ran).toEqual(['save that']);
     });
+  });
+
+  // Joined with the stop view each owner message pins (core/work-context) and the execution boundary's job validity.
+  describe('joined with the stop each owner message means', () => {
+    type Stored = { id: string; role: string; text: string };
+    /** Message ids are decimal numbers here, as the database's are, so the work context can order and pin them. */
+    const numberedStore = (sessionId: string, writes: Stored[]) => {
+      const inner = storeFor(sessionId);
+      let next = 8_000;
+      return {
+        ...inner,
+        addMessage: async (input: Parameters<ConversationStore['addMessage']>[0]) => {
+          const stored = (await inner.addMessage(input))!;
+          const message = { ...stored, id: String(next += 1) };
+          writes.push({ id: message.id, role: message.role, text: message.text });
+          return message;
+        },
+      } as unknown as ConversationStore;
+    };
+    const motion = (motionId: string) => ({ workspaceSessionId: 'ws-1', tabId: 'tab-1', motionId });
+
+    it('pins the stop in view once, when each spoken and typed owner message is first stored and before dispatch, so a later message or stop never attaches to an earlier lookup', async () => {
+      const writes: Stored[] = [];
+      const work = workHost();
+      const live: { relay?: Relay } = {};
+      const resolved: Array<{ messageId: string; stop: RequestedStop }> = [];
+      const pi = lookups({ 'Read the passage': 'The passage says hello.' }, {
+        'Read the passage': input => {
+          resolved.push({
+            messageId: input.messageId,
+            stop: live.relay!.app.workContext.stopForRequest(live.relay!.owner, input.messageId, { mayStopItself: true }),
+          });
+        },
+      });
+      const relay = await startRelay(numberedStore('wk10', writes), pi.agent, undefined, { headers: windowsHeaders, workControl: work.host });
+      live.relay = relay;
+      const context = relay.app.workContext;
+      const pinned: Array<{ id: string; dispatched: number }> = [];
+      const noteRequest = context.noteRequest.bind(context);
+      vi.spyOn(context, 'noteRequest').mockImplementation((owner, id) => {
+        pinned.push({ id, dispatched: pi.ran.length });
+        noteRequest(owner, id);
+      });
+
+      micOn(relay);
+      await ask(relay, 'read', 'Read the passage');
+      await until(() => pi.ran.length === 1, 'lookup started');
+      const first = writes[0]!.id;
+      expect(writes).toMatchObject([{ role: 'dan', text: 'Read the passage' }]);
+      expect(pinned).toEqual([{ id: first, dispatched: 0 }]);
+
+      // A stop lands after the request began, Dan types something unrelated, and a stop his own typed turn made follows.
+      context.recordScrollStop(relay.owner, { motion: motion('m1'), stopId: 'stop-1' });
+      expect(await types(relay, 'And in Tokyo?')).toMatchObject({ status: 'accepted' });
+      const second = writes.find(write => write.text === 'And in Tokyo?')!.id;
+      expect(pinned).toEqual([{ id: first, dispatched: 0 }, { id: second, dispatched: 1 }]);
+      context.recordScrollStop(relay.owner, {
+        motion: motion('m2'), stopId: 'stop-2', sessionId: 'wk10', channel: 'voice', revision: second, chainId: second,
+      });
+      created(relay, 0, 'resp_typed');
+      speakAudio(relay, 'resp_typed');
+      finishReply(relay, 'resp_typed', 'It is 9 p.m. there.');
+
+      pi.finish('Read the passage');
+      await until(() => outputOf(relay, 'read') !== undefined, 'lookup answered');
+      await until(() => creates(relay).length === 2, 'lookup result spoken');
+      reply(relay, 1, 'resp_resume', 'The passage says hello.');
+      await settle(liveSockets);
+
+      // The lookup, resolving its stop at tool time, finds none: neither stop was in view when its own message was stored.
+      expect(resolved).toEqual([{ messageId: first, stop: { kind: 'none' } }]);
+      expect(context.stopForRequest(relay.owner, first, { mayStopItself: false })).toEqual({ kind: 'none' });
+      expect(context.stopForRequest(relay.owner, second, { mayStopItself: true })).toMatchObject({ kind: 'stop', entry: { stopId: 'stop-2' } });
+      // Writing, resuming and speaking the first message again never pinned it, or any message, a second time.
+      expect(pinned).toHaveLength(2);
+      expect(writes.filter(write => write.role === 'dan')).toHaveLength(2);
+      expect(pi.ran).toEqual(['Read the passage']);
+    });
+
+    it.each(['spoken', 'typed'] as const)('cuts a playing reply by %s input as audio only: the lookup keeps running and its late result is handed over once and spoken as its own response', async (how) => {
+      const work = workHost();
+      const sessionId = `wk11-${how}`;
+      const pi = lookups({ 'Check the gauge': 'The gauge is at 42 percent.' });
+      const relay = await startRelay(storeFor(sessionId), pi.agent, undefined, { headers: windowsHeaders, workControl: work.host });
+      micOn(relay);
+      await ask(relay, 'gauge', 'Check the gauge');
+      await until(() => pi.ran.length === 1, 'lookup started');
+      await speaks(relay, 'item_time', 'What time is it');
+      relay.sendUpstream({ type: 'response.created', response: { id: 'resp_playing' } });
+      speakAudio(relay, 'resp_playing');
+      await until(() => relay.received.some(e => e.type === 'jarvis.voice.response.started'), 'reply playing');
+
+      // The client's response ids are the relay's own, one per spoken response.
+      const playingId = relay.received.find(e => e.type === 'jarvis.voice.audio.delta')?.responseId as string;
+      expect(playingId).toMatch(/^voice_/);
+      if (how === 'spoken') await speaks(relay, 'item_cut', 'Actually, never mind');
+      else expect(await types(relay, 'Actually, never mind')).toMatchObject({ status: 'accepted' });
+      // The client is told to stop playing that one response. Nothing is asked of the lookup, and a late frame of the cut reply is dropped.
+      expect(relay.received.filter(e => e.type === 'jarvis.voice.response.cancelled').map(e => e.responseId)).toEqual([playingId]);
+      expect(relay.upstreamEvents.some(e => e.type === 'response.cancel')).toBe(true);
+      expect(pi.aborted('Check the gauge')).toBe(false);
+      expect(work.controls.get(sessionId)!.activeWork()).toEqual([target('gauge')]);
+      const before = relay.received.length;
+      speakAudio(relay, 'resp_playing');
+      relay.sendUpstream({ type: 'response.done', response: { id: 'resp_playing', status: 'cancelled' } });
+      await settle(liveSockets);
+      expect(relay.received.slice(before)).toEqual([]);
+
+      const resumeIndex = how === 'typed' ? 1 : 0;
+      if (how === 'typed') {
+        await until(() => creates(relay).length === 1, 'typed reply created after the cut response ended');
+        created(relay, 0, 'resp_cut');
+      } else {
+        relay.sendUpstream({ type: 'response.created', response: { id: 'resp_cut' } });
+      }
+      speakAudio(relay, 'resp_cut');
+      pi.finish('Check the gauge');
+      await until(() => outputOf(relay, 'gauge') !== undefined, 'lookup result handed over');
+      expect(outputOf(relay, 'gauge')).toEqual({ ok: true, outcome: 'ok', answer: 'The gauge is at 42 percent.' });
+      finishReply(relay, 'resp_cut', 'Okay.');
+      await until(() => creates(relay).length === resumeIndex + 1, 'lookup result spoken after the newer reply');
+      reply(relay, resumeIndex, 'resp_gauge', 'The gauge is at 42 percent.');
+      // A repeat of the finished call neither runs the lookup again nor hands over a second result.
+      relay.sendUpstream(completedToolResponse('call_gauge', VOICE_TOOL_ASK_JARVIS, { request: 'Check the gauge' }, 'resp_duplicate'));
+      await settle(liveSockets);
+
+      const audioIds = relay.received.filter(e => e.type === 'jarvis.voice.audio.delta').map(e => e.responseId);
+      expect(audioIds).toHaveLength(3);
+      expect(new Set(audioIds).size).toBe(3);
+      expect(audioIds[0]).toBe(playingId);
+      expect(functionOutputs(relay.upstreamEvents).filter(o => o.callId === 'call_gauge')).toHaveLength(1);
+      expect(creates(relay)).toHaveLength(resumeIndex + 1);
+      expect(pi.ran).toEqual(['Check the gauge']);
+      expect(work.controls.get(sessionId)!.activeWork()).toEqual([]);
+    });
+
+    it('stops only the scroll Dan named, confirmed by the app, while the lookup an audio cut left running finishes and is told once', async () => {
+      const writes: Stored[] = [];
+      const work = workHost();
+      const pi = lookups({ 'Who organized the meeting?': 'Anders Berg organized it.' });
+      const relay = await startRelay(numberedStore('wk12', writes), pi.agent, undefined, { headers: windowsHeaders, workControl: work.host });
+      const owner = relay.owner;
+      const lease = crypto.randomUUID();
+      const tabId = `web-${crypto.randomUUID()}`;
+      const grant = crypto.randomUUID();
+      const connection = relay.broker.connect(owner, () => true, false, lease);
+      relay.broker.updateSnapshot(owner, connection.sessionId, {
+        device: { kind: 'desktop' }, windows: [{ viewId: tabId, title: 'Forecast' }], contextPanelOpen: true,
+      } as WorkspaceSnapshot, lease);
+      const frames: WindowsBrowserFrame[] = [];
+      relay.broker.windowsBrowser.connect(owner, connection.sessionId, (frame) => {
+        if (frame.kind === 'cancel') return true;
+        frames.push(frame);
+        // The app confirms each command, as the real client does.
+        setImmediate(() => relay.broker.windowsBrowser.receipt(owner, connection.sessionId, frame.id, frame.tabId, true,
+          { acted: true, action: 'scroll', scrollState: frame.kind === 'act' && frame.input.mode === 'stop' ? 'stopped' : 'running' }));
+        return true;
+      });
+      const origin: WindowsTurnOrigin = { ownerId: owner, clientId: lease, surface: 'browser', tabId, grant };
+      relay.broker.recordWindowsBrowserSnapshot(origin, tabId, { supportsContinuousScroll: true, snapshotId: 'snap-stop', url: 'https://www.dr.dk/' });
+      await relay.broker.requestWindowsBrowser(origin, {
+        kind: 'act', tabId,
+        input: { tabId, snapshotId: 'snap-stop', elementIndex: 0, action: 'scroll', direction: 'down', mode: 'continuous' },
+      }, new AbortController().signal);
+      const stopFrames = () => frames.filter(frame => frame.kind === 'act' && frame.input.mode === 'stop');
+
+      micOn(relay);
+      await ask(relay, 'meeting', 'Who organized the meeting?');
+      await until(() => pi.ran.length === 1, 'lookup started');
+      await speaks(relay, 'item_cut', 'Stop scrolling');
+
+      // The targeted stop is the core operation for the scroll Dan named; the relay offers no wire command for it and the audio cut did not make it.
+      // Core's stop needs the app's own browser tool and owner; the offline relay app registers neither, so a thin server stands in for both.
+      const server = Object.create(relay.app, {
+        ownerObjectId: { value: owner },
+        jarvisTools: { value: { get: (name: string) => name === 'browser_do' ? { name, reflexSafe: true, execute: async () => undefined } : undefined } },
+      });
+      const request = {
+        principal: { objectId: owner }, routeOptions: { url: '/voice/relay' }, compileValidationSchema: () => () => true,
+        log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() }, server, requireSharedScreenContext: true,
+        sharedScreenContext: { screenDescription: 'The owner shared the tab.', windowsTab: { id: tabId, grant } },
+      } as unknown as FastifyRequest;
+      const classifier: ReflexClassifier = {
+        classify: async (_text, targets) => ({
+          addressed: true, intent: 'action', confidence: 0.96, needsConfirmation: false, wholeRequest: true,
+          target: targets.find(({ choice }) => choice === 'browser_shared_scroll_stop') ?? null,
+        }),
+      };
+      const named = activeScrollMotion(request, origin)!;
+      expect(named).toMatchObject({ tabId });
+      expect(stopFrames()).toHaveLength(0);
+      const turnId = crypto.randomUUID();
+      const turn = { text: 'Stop scrolling', origin, turnId, signal: new AbortController().signal, expectedMotion: named };
+      expect(await stopSharedScrollForTurn(request, classifier, turn)).toMatchObject({ status: 'stopped' });
+      expect(await stopSharedScrollForTurn(request, classifier, turn)).toMatchObject({ status: 'stopped', replayed: true });
+      expect(stopFrames()).toHaveLength(1);
+      expect(relay.app.workContext.entries(owner)).toMatchObject([{ kind: 'scroll_stop', motion: named }]);
+
+      // Only the scroll ended: the lookup was not aborted, asked again or cancelled upstream, and still answers once.
+      expect(pi.aborted('Who organized the meeting?')).toBe(false);
+      expect(work.controls.get('wk12')!.activeWork()).toEqual([target('meeting')]);
+      expect(functionOutputs(relay.upstreamEvents)).toEqual([]);
+      pi.finish('Who organized the meeting?');
+      await until(() => outputOf(relay, 'meeting') !== undefined, 'lookup answered');
+      expect(outputOf(relay, 'meeting')).toEqual({ ok: true, outcome: 'ok', answer: 'Anders Berg organized it.' });
+      expect(pi.ran).toEqual(['Who organized the meeting?']);
+      // The stop landed after the lookup's own message was stored, so it is not the one that message means.
+      expect(relay.app.workContext.stopForRequest(owner, writes[0]!.id, { mayStopItself: true })).toEqual({ kind: 'none' });
+    });
+
+    // Core's begin-request hook is outstanding: the pin is taken once the write completes, so a stop that lands while the message
+    // is still being written is sampled into its view. When the hook exists, the view taken before the wait is bound here.
+    it.todo('binds a request to the stop view it began with when a stop lands while its own message is still being written');
   });
 });

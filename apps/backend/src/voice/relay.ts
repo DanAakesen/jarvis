@@ -1566,6 +1566,9 @@ function registerVoiceRoute(
           sourceItemId: group.id,
         }));
         if (!message) throw new Error('Voice owner message was not stored');
+        // The stop in view for this message is pinned once, where it is first stored and before any tool call can resolve a stop
+        // for it, as Chat does. The group's memoised persistence means a retry never pins again, and a later message never reuses it.
+        app.workContext?.noteRequest(ownerObjectId, message.id);
         group.persisted = message;
         app.nowEventHub.publish({ type: 'refresh' });
         return message;
