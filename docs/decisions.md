@@ -21,6 +21,12 @@ Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for 
 
 Add confirmed decisions here, newest first. When an entry is older than 14 days, keep a dated link to its text in Git history in the relevant [monthly index](#index-of-older-decisions). Preserve existing IDs and anchors; do not duplicate the text.
 
+### 2026-12-21 · Separate Voice playback, active work and delivery ([#2668](https://github.com/DanAakesen/jarvis/pull/2668))
+
+Speaking or typing interrupts playback. A dispatched lookup continues until completion or an explicit Stop for that lookup on a supporting relay. Voice and Chat share tool execution and result handling.
+
+Store a typed Voice request before dispatch. Only a completed final answer links to that request. History checks are read-only and a retry is a new press. Migrations 0155–0157 preserve evidence of undispatched requests and earlier draft versions so a late receipt cannot resend old text or remove a later edit.
+
 ### 2026-12-21 · Keep visuals and recover tool results in Chat and Voice ([#2666](https://github.com/DanAakesen/jarvis/pull/2666))
 
 When the closing reply is missing, Chat and Voice use the tool's declared owner-facing fields (`readout`, `listReadout` or `searchEvidence`). Model notes and free text stay out of the summary. Memory results use keys or categories only. Search matches are partial evidence, so an empty search cannot establish absence. Day labels use Copenhagen time.
