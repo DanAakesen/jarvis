@@ -6610,10 +6610,11 @@ describe('a verified read when the model wrote no final text', () => {
     });
 
     // The defaults of the shared recovery: no tool declares anything for these, and none of them may sound like a finished answer.
-    // A successful read whose tool declares no readout is told as a failure today (about 150 reads); widening readouts changes that row.
+    // A successful read whose tool declares no readout (73 of the 90 reads) is told as a reply that was not written, never as a failed lookup,
+    // and still goes out as a failure for the speaker; widening readouts moves a tool out of that row.
     it.each([
       ['a read that failed', ['notes_down'], /^That didn't work\.$/u],
-      ['a read whose tool has no words of its own', ['notes_plain_read'], /^That didn't work\.$/u],
+      ['a read whose tool has no words of its own', ['notes_plain_read'], /^I couldn't finish writing the reply\.$/u],
       ['a write that may or may not have gone through', ['notes_save'], /couldn't confirm whether that went through/u],
       ['a verified read beside a write that may not have gone through', ['notes_open_count', 'notes_save'], /You have 3 open notes\..*couldn't confirm whether that went through/u],
       ['a verified read beside a read that failed', ['notes_open_count', 'notes_down'], /You have 3 open notes\..*That didn't work\./u],

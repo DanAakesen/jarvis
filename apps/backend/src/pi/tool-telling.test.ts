@@ -69,7 +69,7 @@ describe('what Dan hears when the model wrote no answer', () => {
     const blank = evidence([receipt({ answer: '  ' })]);
     expect(blank).toMatchObject({ told: false, answered: false });
     expect(blank.words.trim()).not.toBe('');
-    expect(evidence([receipt({ answer: '' }), receipt({ answer: 'Nothing today.' })])).toEqual({ words: 'Nothing today.', told: true, answered: true });
+    expect(evidence([receipt({ answer: '' }), receipt({ answer: 'Nothing today.' })])).toEqual({ words: 'Nothing today.', told: true, answered: true, readSucceeded: true });
   });
 
   it('keeps a mixed turn whole: what worked, what did not, and what is unresolved', () => {
