@@ -189,14 +189,16 @@ export function createMailSyncModule(options: MailSyncModuleOptions): { module: 
       });
 
       // A mailbox the owner has not bound, or that is no longer the linked one, answers 409 account_changed, exactly like the Gmail-backed routes.
-      // Offline the link cannot be checked: the mailbox last seen active is served stale, and with none known the owner's binding decides.
+      // Offline the link cannot be checked: only the mailbox this process last saw confirmed is served stale. With none (a cold restart offline)
+      // the answer is 503 unavailable, like the port: an old owner binding or account header is not proof that this mailbox is the linked one.
       const owned = async (req: FastifyRequest) => {
         const account = input(mailIdSchema, req.headers['x-jarvis-mail-account']);
         check(await accounts.ownsAccount(owner, account), 409, 'account_changed');
         const found = await active!.resolve(AbortSignal.any([req.signal, AbortSignal.timeout(20_000)]));
         check(found.state !== 'disconnected', 403, 'reconnect');
         const linked = found.state === 'active' ? found.account : found.last;
-        check(!linked || linked === account, 409, 'account_changed');
+        check(linked, 503, 'unavailable');
+        check(linked === account, 409, 'account_changed');
         return account;
       };
       const state = (account: string) => readState(sync, account);

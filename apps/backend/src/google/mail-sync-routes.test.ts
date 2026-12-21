@@ -4,6 +4,8 @@ import Fastify from 'fastify';
 import { mailSyncChangesQuerySchema, mailSyncChangesSchema, mailSyncDetailSchema, mailSyncPageSchema, mailSyncRefreshedSchema, mailSyncStateSchema } from '@jarvis/contracts';
 import { createMailSyncModule, type MailSyncModuleOptions } from './mail-sync-routes.js';
 import { syncCursor } from './mail-sync-engine.js';
+import { createGoogleApiClient } from './api-client.js';
+import { createGoogleTokenProvider } from './oauth.js';
 import { memoryMailSyncStore } from './mail-sync-memory.js';
 import { fakeGmail } from './mail-sync-testkit.js';
 import { digest } from './mail-session.js';
@@ -327,6 +329,102 @@ describe('Mail mirror routes', () => {
     gmail.fill(2);
     expect(mailSyncStateSchema.parse(await port.state()).accountId).toBe(account);
     expect(gmail.count('profile')).toBe(1);
+  });
+
+  it('after a cold restart with Google unreachable answers 503 unavailable instead of trusting the owner binding or an old header', async () => {
+    const before = await setup();
+    before.gmail.fill(2);
+    await before.settle();
+    // A new process: the persisted mirror and the owner binding are there, nothing is pinned or confirmed, and Google cannot be reached.
+    const { app, gmail } = await setup({ store: before.store });
+    gmail.offline();
+    gmail.reset();
+    const port = app.mailSync!;
+    await expect(port.state()).rejects.toMatchObject({ code: 503, reason: 'unavailable' });
+    await expect(port.threads(account, { folder: 'inbox', limit: 10 } as never)).rejects.toMatchObject({ code: 503, reason: 'unavailable' });
+    await expect(port.thread(account, 't0000')).rejects.toMatchObject({ code: 503, reason: 'unavailable' });
+    for (const url of ['/mail/sync/state', '/mail/sync/threads?folder=inbox', '/mail/sync/home?filter=all', '/mail/sync/threads/t0000', '/mail/sync/labels', '/mail/sync/changes?cursor=x']) {
+      const reply = await app.inject({ url, headers });
+      expect([url, reply.statusCode, reply.json().error]).toEqual([url, 503, 'unavailable']);
+    }
+    expect((await app.inject({ method: 'POST', url: '/mail/sync/refresh', headers, payload: { scope: 'bodies' } })).statusCode).toBe(503);
+    expect(gmail.count('threads') + gmail.count('messages')).toBe(0);
+
+    // Once Google answers, the linked mailbox is confirmed and served again.
+    gmail.online();
+    expect((await app.inject({ url: '/mail/sync/state', headers })).statusCode).toBe(200);
+    expect(mailSyncStateSchema.parse(await port.state()).accountId).toBe(account);
+  });
+
+  it('with the real token cache, sees a relink or a revoked grant only when the cached access token refreshes', async () => {
+    const clock = { now: 1_800_000_000_000 };
+    let refreshToken = 'refresh-token-a';
+    let network: 'ok' | 'down' | 'invalid_grant' = 'ok';
+    let refreshes = 0;
+    let revoked = 0;
+    const tokens = createGoogleTokenProvider({
+      getCredentials: async () => ({ clientId: 'fixture-client', clientSecret: 'fixture-secret', refreshToken }),
+      onInvalidGrant: async () => { revoked++; },
+      now: () => clock.now,
+      fetch: async () => {
+        refreshes++;
+        if (network === 'down') throw new TypeError('offline');
+        if (network === 'invalid_grant') return Response.json({ error: 'invalid_grant' }, { status: 400 });
+        return Response.json({ access_token: 'access-' + refreshes, expires_in: 3600, scope: 'https://www.googleapis.com/auth/gmail.modify' });
+      },
+    });
+    const real = createGoogleApiClient({ tokens, fetch: async () => { throw new Error('Gmail is served by the fake'); } });
+    const { app, gmail, owned, settle } = await setup();
+    // The session identity (grant and token generation) comes from the real provider; the mailbox it reads is the fake Gmail.
+    const fake = gmail.google.openGmailSession!;
+    gmail.google.openGmailSession = async signal => {
+      const session = await real.openGmailSession!(signal);
+      return { ...await fake(signal), grantKey: session.grantKey, cacheKey: session.cacheKey };
+    };
+    gmail.fill(2);
+    await settle();
+    const port = app.mailSync!;
+    const minutes = (n: number) => { clock.now += n * 60_000; };
+    const inbox = { folder: 'inbox', limit: 10 } as never;
+    expect(refreshes).toBe(1);
+
+    // Within the hour the cached token answers: a network outage is not noticed, and neither is a relink.
+    network = 'down';
+    minutes(30);
+    const second = 'second@example.org';
+    const b = digest('mail', owner, second);
+    owned.add(b);
+    gmail.link(second);
+    refreshToken = 'refresh-token-b';
+    gmail.reset();
+    expect(mailSyncStateSchema.parse(await port.state()).accountId).toBe(account);
+    expect(mailSyncPageSchema.parse(await port.threads(account, inbox)).items).toHaveLength(2);
+    expect((await app.inject({ url: '/mail/sync/threads?folder=inbox', headers })).statusCode).toBe(200);
+    expect([refreshes, gmail.count('profile')]).toEqual([1, 0]);
+
+    // The cached token ends: the new grant is read, B is confirmed with one profile call and A is no longer served.
+    network = 'ok';
+    minutes(31);
+    await expect(port.state()).rejects.toMatchObject({ reason: 'not_synced' });
+    await expect(port.threads(account, inbox)).rejects.toMatchObject({ reason: 'account_changed' });
+    expect((await app.inject({ url: '/mail/sync/threads?folder=inbox', headers })).json()).toMatchObject({ error: 'account_changed' });
+    expect([refreshes, gmail.count('profile')]).toEqual([2, 1]);
+
+    // Google refuses the stored token on the next refresh: reconnect, the grant is reported once, and no mirror is served.
+    network = 'invalid_grant';
+    minutes(61);
+    await expect(port.state()).rejects.toMatchObject({ reason: 'reconnect' });
+    expect((await app.inject({ url: '/mail/sync/threads?folder=inbox', headers: { 'x-jarvis-mail-account': b } })).json()).toMatchObject({ error: 'reconnect' });
+    expect(revoked).toBeGreaterThanOrEqual(1);
+
+    // A refresh that cannot reach Google confirms nothing, so after a disconnect nothing is served either.
+    network = 'down';
+    await expect(port.state()).rejects.toMatchObject({ code: 503, reason: 'unavailable' });
+    expect((await app.inject({ url: '/mail/sync/state', headers: { 'x-jarvis-mail-account': b } })).statusCode).toBe(503);
+
+    // Reconnecting reads the new grant and confirms B again.
+    network = 'ok';
+    expect((await app.inject({ url: '/mail/sync/state', headers: { 'x-jarvis-mail-account': b } })).statusCode).toBe(200);
   });
 
   it('serves a thread with a damaged body: the readable messages stay, bodyStates agree with contentGap and the mirror says why', async () => {

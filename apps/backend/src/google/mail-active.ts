@@ -20,7 +20,9 @@ export const connectionOf = (session: Pick<GmailSession, 'cacheKey' | 'grantKey'
 /**
  * Names the owner's active mailbox without trusting the mirror's own freshness. A mirror that synced a minute ago is still the
  * wrong one after the owner links another Google account. The answer is pinned to the connection (grant), so it costs one Gmail
- * profile call per connection and none on later reads; a new or removed connection is seen on the next read.
+ * profile call per connection and none on later reads. A relinked or removed connection is seen only when the token provider next
+ * refreshes its access token (it caches one for up to an hour and reads the credentials only then), not on the next read.
+ * After a restart nothing is pinned or confirmed: while Google cannot be reached no mailbox is known (`last` is undefined).
  */
 export function createActiveMailbox(options: { google: GoogleApiClient | undefined; owner: string; quota: Quota }) {
   let pinned: { connection: string; account: string } | undefined;
