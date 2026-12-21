@@ -4,6 +4,7 @@ import {
   appendPassageToChatDraft, appendToChatDraft, holdsPassage, noStoredDraft, registerConversationDraftRoutes, sendDraft,
 } from './conversation-drafts.js';
 import type { ConversationStore } from './conversation-store.js';
+import { draftHandoffDigest } from './draft-handoff.js';
 
 it('appends a passage to the shared draft without sending, overwriting or duplicating', async () => {
   const owner = 'owner';
@@ -111,6 +112,13 @@ it('claims an append only for the write it made, and reports words already there
     outcome: 'added', draft: { text: 'To: Bo\n\nstart\n\nart', revision: 4 }, start: 'To: Bo\n\nstart'.length + 2,
   });
   expect(writeDraft).toHaveBeenLastCalledWith('o', 'To: Bo\n\nstart\n\nart', 3, { exact: true });
+  // With a handoff the stop, the passage digest and where it starts go into the very write that makes the revision.
+  draft.revision = 4;
+  expect(await appendPassageToChatDraft(store, 'o', 'new words', () => true, 4, { id: 'stop-7' })).toMatchObject({ outcome: 'added', draft: { revision: 5 } });
+  expect(writeDraft).toHaveBeenLastCalledWith('o', 'To: Bo\n\nstart\n\nart\n\nnew words', 4, {
+    exact: true, handoff: { id: 'stop-7', digest: draftHandoffDigest('new words'), start: 'To: Bo\n\nstart\n\nart'.length + 2 },
+  });
+  Object.assign(draft, { text: 'To: Bo\n\nstart\n\nart', revision: 4 });
   // The same words saved by another device between this read and write are theirs: present, never added, nothing claimed.
   store.readDraft.mockImplementationOnce(async () => ({ text: 'To: Bo\n\nstart', revision: 3 }));
   expect(await appendPassageToChatDraft(store, 'o', 'art', () => true, 3)).toEqual({ outcome: 'present', draft: { text: 'To: Bo\n\nstart\n\nart', revision: 4 } });
@@ -144,6 +152,40 @@ it('keeps the passage alone when a send of the revision before it commits, only 
   expect(sendDraft({ ...noStoredDraft, text: 'P', revision: 3, sentRevision: 1, sentMessageId: '9' }, 1, '10', proof)).toEqual({
     refused: { sentRevision: 1, messageId: '9' },
   });
+  // An older revision names the message that holds the newer sent revision, not a copy of its own.
+  expect(sendDraft({ ...noStoredDraft, text: '', revision: 4, sentRevision: 3, sentMessageId: '9' }, 1, '10')).toEqual({
+    refused: { sentRevision: 3, sentMessageId: '9' },
+  });
+});
+
+it('refuses the intermediate composite once the revision it was built from was sent, by identity alone', () => {
+  const composite = { text: 'A\n\nP', revision: 2, sentRevision: null, sentMessageId: null, handoffRevision: 2 };
+  const proof = (_draft: unknown, sent: number) => (sent === 1 ? 'P' : undefined);
+  // A at 1 is sent after the passage made revision 2: P stays at 3 and revision 2 is superseded.
+  const cut = sendDraft(composite, 1, '9', proof);
+  expect(cut).toEqual({ next: { text: 'P', revision: 3, sentRevision: 1, sentMessageId: '9', supersededRevision: 2 } });
+  const afterCut = { ...(cut as { next: NonNullable<typeof composite> }).next, handoffRevision: 2 };
+  // The stale composite is refused with the message that holds A and the revision the draft is at now. Nothing is recorded.
+  expect(sendDraft(afterCut, 2, '10', proof)).toEqual({ refused: { sentRevision: 1, sentMessageId: '9', currentRevision: 3 } });
+  // The current draft, a new message and any other older revision are not held back, and no text is compared.
+  expect(sendDraft(afterCut, 3, '10', proof)).toMatchObject({ next: { text: '', revision: 4, sentRevision: 3, sentMessageId: '10' } });
+  expect(sendDraft(afterCut, 0, '10', proof)).toEqual({ next: null });
+  // Dan edited on top of the composite before A was sent: the composite is still superseded, and his edit is kept untouched.
+  const edited = { ...composite, text: 'A\n\nP\n\nB', revision: 3 };
+  const kept = sendDraft(edited, 1, '9', proof);
+  expect(kept).toEqual({ next: { text: 'A\n\nP\n\nB', revision: 3, sentRevision: 1, sentMessageId: '9', supersededRevision: 2 } });
+  expect(sendDraft({ ...edited, sentRevision: 1, sentMessageId: '9', supersededRevision: 2 }, 2, '10', proof)).toEqual({
+    refused: { sentRevision: 1, sentMessageId: '9', currentRevision: 3 },
+  });
+  // A passage that was not the revision after the sent one supersedes nothing, and an ordinary edit never does.
+  expect(sendDraft({ ...edited, handoffRevision: 5 }, 1, '9', proof)).toEqual({ next: { text: 'A\n\nP\n\nB', revision: 3, sentRevision: 1, sentMessageId: '9' } });
+  expect(sendDraft({ text: 'A\n\nP', revision: 2, sentRevision: null, sentMessageId: null }, 1, '9')).toEqual({
+    next: { text: 'A\n\nP', revision: 2, sentRevision: 1, sentMessageId: '9' },
+  });
+  // The opposite order: sending the composite first clears the draft, and a send of A is then at or before the sent revision.
+  const first = sendDraft(composite, 2, '9', proof) as { next: typeof composite };
+  expect(first.next).toMatchObject({ text: '', revision: 3, sentRevision: 2 });
+  expect(sendDraft({ ...first.next, handoffRevision: 2 }, 1, '10', proof)).toEqual({ refused: { sentRevision: 2, sentMessageId: '9' } });
 });
 
 it('serves private draft text only to its owner and returns the winning revision on conflict', async () => {

@@ -262,6 +262,10 @@ const steerConflictResponse = {
     kind: { type: 'string', enum: ['turn', 'steer'] },
     draftRevision: draftRevisionSchema,
     sentRevision: draftRevisionSchema,
+    sentMessageId: idSchema,
+    sentSessionId: idSchema,
+    currentRevision: draftRevisionSchema,
+    reason: { type: 'string', enum: ['superseded_composite'] },
     own: { type: 'boolean' },
   },
   required: ['error'],
@@ -412,6 +416,10 @@ return {
       ...(error.messageId === undefined ? {} : { messageId: error.messageId }),
       ...(error.sessionId === undefined ? {} : { sessionId: error.sessionId }),
       ...(error.messageId !== undefined && recoverableTurns.has(error.messageId) ? { turnId: error.messageId } : {}),
+      ...(error.sentMessageId === undefined ? {} : { sentMessageId: error.sentMessageId }),
+      ...(error.sentSessionId === undefined ? {} : { sentSessionId: error.sentSessionId }),
+      // The refused revision was the sent one plus a passage, so only `sentMessageId` holds its words, and the draft moved on.
+      ...(error.currentRevision === undefined ? {} : { reason: 'superseded_composite' as const, currentRevision: error.currentRevision }),
     });
     // A client's ID for one Send or Steer counts only for the owner, on a store that keeps receipts. It is echoed so a client can tell
     // an upgraded backend from an older one that ignores the field.

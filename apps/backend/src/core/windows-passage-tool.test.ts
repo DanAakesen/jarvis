@@ -59,6 +59,12 @@ afterEach(async () => {
 /** The real app and tool route, with Dan's shared draft, his iPhone and a connected Windows app that has stopped a scroll on a passage. */
 async function setup(options: { readonly draft?: { readonly text: string; readonly revision: number }; readonly stopped?: boolean } = {}) {
   const draft = { text: '', revision: 0, ...options.draft };
+  /** The provenance the store keeps beside the draft row: it names the revision it was written with, and counts only while the draft is that revision. */
+  let held: { revision: number; id: string; digest: string; start: number } | undefined;
+  const current = () => ({
+    text: draft.text, revision: draft.revision,
+    ...(held?.revision === draft.revision ? { handoff: { id: held.id, digest: held.digest, start: held.start } } : {}),
+  });
   /** Runs once, right after the draft is read and before it is written: the share can end in that window. */
   const afterDraftRead: Array<() => void> = [];
   const sent: string[] = [];
@@ -70,18 +76,23 @@ async function setup(options: { readonly draft?: { readonly text: string; readon
       })) satisfies ConversationMessage[],
     }),
     readDraft: async () => {
-      const read = { text: draft.text, revision: draft.revision };
+      const read = current();
       afterDraftRead.splice(0).forEach((action) => action());
       return read;
     },
     // Like the SQL store: a retried save of the words already stored at a later revision reads as applied, unless the caller asked for an exact write.
-    writeDraft: async (_owner: string, text: string, expectedRevision: number, options?: { exact?: boolean }) => {
+    // Only an exact write can carry provenance, and it lands in the same step as the revision it describes.
+    writeDraft: async (
+      _owner: string, text: string, expectedRevision: number,
+      options?: { exact?: boolean; handoff?: { id: string; digest: string; start: number } },
+    ) => {
       if (expectedRevision !== draft.revision) {
         const alreadyApplied = !options?.exact && expectedRevision < draft.revision && text === draft.text;
-        return { applied: alreadyApplied, draft: { text: draft.text, revision: draft.revision } };
+        return { applied: alreadyApplied, draft: current() };
       }
       Object.assign(draft, { text, revision: expectedRevision + 1 });
-      return { applied: true, draft: { text: draft.text, revision: draft.revision } };
+      if (options?.exact && options.handoff) held = { revision: draft.revision, ...options.handoff };
+      return { applied: true, draft: current() };
     },
   } as unknown as ConversationStore;
   /** What Dan does on the iPhone: no `addMessage` exists on the store, so the tool itself can never send. */
