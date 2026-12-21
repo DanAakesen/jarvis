@@ -1,9 +1,10 @@
 import { describe, expect, it, vi } from 'vitest';
+import type { FastifyRequest } from 'fastify';
 import type { ReflexClassification, ReflexClassifier, ReflexTarget } from '../core/reflex.js';
 import type { TurnScrollStopResult } from '../core/scroll-stop.js';
 import type { StopMotion } from '../core/work-context.js';
 import {
-  confirmedStopClassifier, createVisualConditions, judgeWithClassifier,
+  confirmedStopClassifier, createVisualConditions, judgeWithClassifier, scrollStopReaction,
   type ConditionJudge, type ModelObservation, type Verdict, type VisualSource, type VisualWatchRequest,
 } from './live-visual-condition.js';
 import type { LiveLifecycleEvent } from './live-webrtc.js';
@@ -81,26 +82,26 @@ describe('a visual condition for a Live share', () => {
     expect(calls.at(-1)).toMatchObject({ words, observation: 'The Pricing heading is at the top of the page.', source: 'screen', action: 'stop_scroll' });
     expect(result).toMatchObject({ evidence: { words, observation: { text: 'The Pricing heading is at the top of the page.' } } });
 
-    // The watch is spent: a later report of the same page stops nothing.
+    // The watch is spent: a later report of the same page is only noted, so it stops nothing.
     expect(conditions.active()).toEqual([]);
-    expect(await conditions.observe(report(watch.id, 'The Pricing heading is at the top of the page.'))).toEqual({ status: 'ignored', reason: 'no_watch' });
+    expect(await conditions.observe(report(watch.id, 'The Pricing heading is at the top of the page.'))).toEqual({ status: 'noted', why: 'no_watch' });
     expect(stopScroll).toHaveBeenCalledTimes(1);
   });
 
-  it('never judges a call that is not an observation of the armed watch, so a silent or unrelated call is never evidence', async () => {
+  it('never judges a call that is not an observation for the armed watch, so a silent or unrelated call is never evidence', async () => {
     const { conditions, arm, report, calls, stopScroll, state } = rig({ answers: { 'Pricing is on screen.': 'met' } });
-    const early = report('w1', 'Pricing is on screen.');
-    expect(await conditions.observe(early)).toEqual({ status: 'ignored', reason: 'no_watch' });
+    // With no request at all, a report is accepted and noted: it needs no registration and judges nothing.
+    expect(await conditions.observe(report('w1', 'Pricing is on screen.'))).toEqual({ status: 'noted', why: 'no_watch' });
 
     const watch = arm();
-    const refused: Array<[ModelObservation, string]> = [
-      [report(watch.id, ''), 'empty'],
-      [report(watch.id, '   \n'), 'empty'],
-      [report('another-watch', 'Pricing is on screen.'), 'wrong_watch'],
-      [report(watch.id, 'Pricing is on screen.', { epoch: epoch - 1 }), 'stale_epoch'],
-      [report(watch.id, 'Pricing is on screen.', { source: 'camera' }), 'no_watch'],
+    const refused: Array<[ModelObservation, unknown]> = [
+      [report(watch.id, ''), { status: 'ignored', reason: 'empty' }],
+      [report(watch.id, '   \n'), { status: 'ignored', reason: 'empty' }],
+      [report('another-watch', 'Pricing is on screen.'), { status: 'noted', why: 'other_watch' }],
+      [report(watch.id, 'Pricing is on screen.', { epoch: epoch - 1 }), { status: 'ignored', reason: 'stale_epoch' }],
+      [report(watch.id, 'Pricing is on screen.', { source: 'camera' }), { status: 'noted', why: 'no_watch' }],
     ];
-    for (const [observation, reason] of refused) expect(await conditions.observe(observation)).toEqual({ status: 'ignored', reason });
+    for (const [observation, result] of refused) expect(await conditions.observe(observation)).toEqual(result);
     expect(calls).toEqual([]);
     expect(stopScroll).not.toHaveBeenCalled();
 
@@ -110,9 +111,9 @@ describe('a visual condition for a Live share', () => {
     expect(await conditions.observe(first)).toEqual({ status: 'ignored', reason: 'duplicate_call' });
     expect(calls).toHaveLength(1);
 
-    // A real observation of a share that has ended is no evidence either, and costs no judge call.
+    // A report of a share that has ended is no evidence either, and costs no judge call.
     state.sharing.delete('screen');
-    expect(await conditions.observe(report(watch.id, 'Pricing is on screen.'))).toEqual({ status: 'dropped', reason: 'share_ended' });
+    expect(await conditions.observe(report(watch.id, 'Pricing is on screen.'))).toEqual({ status: 'ignored', reason: 'not_sharing' });
     expect(calls).toHaveLength(1);
     expect(stopScroll).not.toHaveBeenCalled();
   });
@@ -154,11 +155,11 @@ describe('a visual condition for a Live share', () => {
     expect(await conditions.observe(report(first.id, 'Pricing is on screen.'))).toMatchObject({ status: 'met', reaction: { stop: { status: 'stopped' } } });
 
     state.motion = M2;
-    expect(await conditions.observe(report(first.id, 'Pricing is on screen.'))).toEqual({ status: 'ignored', reason: 'no_watch' });
+    expect(await conditions.observe(report(first.id, 'Pricing is on screen.'))).toEqual({ status: 'noted', why: 'no_watch' });
     expect(stopScroll).toHaveBeenCalledTimes(1);
 
     const second = arm({ turnId: 'turn-2', action: { kind: 'stop_scroll', motion: M2 } });
-    expect(await conditions.observe(report(first.id, 'Pricing is on screen.'))).toEqual({ status: 'ignored', reason: 'wrong_watch' });
+    expect(await conditions.observe(report(first.id, 'Pricing is on screen.'))).toEqual({ status: 'noted', why: 'other_watch' });
     expect(await conditions.observe(report(second.id, 'Pricing is on screen.'))).toMatchObject({
       status: 'met', reaction: { scopedTo: M2, stop: { outcome: { motion: M2 } } },
     });
@@ -206,7 +207,7 @@ describe('a visual condition for a Live share', () => {
     expect(stopScroll).not.toHaveBeenCalled();
     expect(calls.at(-1)).toMatchObject({ source: 'camera', words: 'Say hi when I wave.' });
 
-    expect(await conditions.observe(report(camera.id, 'Dan is waving at the camera.', { source: 'camera' }))).toEqual({ status: 'ignored', reason: 'no_watch' });
+    expect(await conditions.observe(report(camera.id, 'Dan is waving at the camera.', { source: 'camera' }))).toEqual({ status: 'noted', why: 'no_watch' });
     expect(respond).toHaveBeenCalledTimes(1);
     expect(conditions.active()).toEqual([screen]);
 
@@ -226,15 +227,15 @@ describe('a visual condition for a Live share', () => {
     expect(calls[0]!.signal.aborted).toBe(true);
     slow.resolve('met');
     expect(await pending).toEqual({ status: 'dropped', reason: 'replaced' });
-    expect(await conditions.observe(report(first.id, 'x'))).toEqual({ status: 'ignored', reason: 'wrong_watch' });
+    expect(await conditions.observe(report(first.id, 'x'))).toEqual({ status: 'noted', why: 'other_watch' });
 
     expect(conditions.cancel('unknown')).toBe(false);
     expect(conditions.cancel(second.id)).toBe(true);
-    expect(await conditions.observe(report(second.id, 'x'))).toEqual({ status: 'ignored', reason: 'no_watch' });
+    expect(await conditions.observe(report(second.id, 'x'))).toEqual({ status: 'noted', why: 'no_watch' });
 
     const third = arm({ turnId: 'turn-3' });
     expect(conditions.epochChanged(epoch + 1)).toBe(1);
-    expect(await conditions.observe(report(third.id, 'x'))).toEqual({ status: 'ignored', reason: 'no_watch' });
+    expect(await conditions.observe(report(third.id, 'x'))).toEqual({ status: 'ignored', reason: 'stale_epoch' });
     expect(conditions.register({ source: 'screen', epoch, turnId: 'turn-4', words, action: { kind: 'stop_scroll', motion: M1 } }))
       .toEqual({ status: 'refused', reason: 'stale_epoch' });
 
@@ -319,7 +320,7 @@ describe('a visual condition for a Live share', () => {
     // A revoked share ends the same way, and Dan sharing again in the same epoch is a new request, not the old one.
     const revoked = arm({ turnId: 'turn-2' });
     conditions.lifecycle(live({ kind: 'share', epoch, source: 'screen', state: 'revoked' }));
-    expect(await conditions.observe(report(revoked.id, 'Pricing is on screen.'))).toEqual({ status: 'ignored', reason: 'no_watch' });
+    expect(await conditions.observe(report(revoked.id, 'Pricing is on screen.'))).toEqual({ status: 'noted', why: 'no_watch' });
     const again = arm({ turnId: 'turn-3' });
     expect(conditions.active()).toEqual([again]);
 
@@ -327,7 +328,7 @@ describe('a visual condition for a Live share', () => {
     conditions.lifecycle(live({ kind: 'ended', epoch, reason: 'replaced', reconnectable: false, closeSent: true, unfinishedCallIds: [], retainedCallIds: [] }));
     conditions.lifecycle(live({ kind: 'ready', epoch: epoch + 1, video: true, providerSessionId: 'provider-2' }));
     expect(conditions.active()).toEqual([]);
-    expect(await conditions.observe(report(again.id, 'Pricing is on screen.'))).toEqual({ status: 'ignored', reason: 'no_watch' });
+    expect(await conditions.observe(report(again.id, 'Pricing is on screen.'))).toEqual({ status: 'ignored', reason: 'stale_epoch' });
     expect(conditions.register({ source: 'screen', epoch, turnId: 'turn-4', words, action: { kind: 'stop_scroll', motion: M1 } }))
       .toEqual({ status: 'refused', reason: 'stale_epoch' });
     const next = arm({ epoch: epoch + 1, turnId: 'turn-5' });
@@ -357,7 +358,7 @@ describe('a visual condition for a Live share', () => {
       const watch = arm();
       expect(await conditions.observe(report(watch.id, 'Pricing is on screen.'))).toMatchObject({ status: 'met', reaction: { action: 'stop_scroll', stop: receipt } });
       expect(conditions.active()).toEqual([]);
-      expect(await conditions.observe(report(watch.id, 'Pricing is on screen.'))).toEqual({ status: 'ignored', reason: 'no_watch' });
+      expect(await conditions.observe(report(watch.id, 'Pricing is on screen.'))).toEqual({ status: 'noted', why: 'no_watch' });
       expect(stopScroll).toHaveBeenCalledTimes(1);
     }
   });
@@ -377,6 +378,87 @@ describe('a visual condition for a Live share', () => {
     const next = arm({ turnId: 'turn-2' });
     expect(await conditions.observe(report(next.id, 'met'))).toMatchObject({ status: 'met', reaction: { stop: { status: 'unconfirmed', outcomeUnknown: true } } });
     expect(conditions.active()).toEqual([]);
+  });
+});
+
+describe('what Jarvis notices on a share without being asked', () => {
+  it('accepts a report with no request and no registration, notes it, and moves nothing: it judges nothing and grants no control', async () => {
+    const { conditions, report, calls, stopScroll, respond } = rig({ answers: { 'A pricing page is on screen.': 'met' } });
+    expect(conditions.active()).toEqual([]);
+    expect(await conditions.observe({ source: 'screen', epoch, callId: 'unprompted-1', text: 'A pricing page is on screen.' })).toEqual({ status: 'noted', why: 'no_watch' });
+    expect(await conditions.observe({ source: 'camera', epoch, callId: 'unprompted-2', text: 'Someone walked into the room.' })).toEqual({ status: 'noted', why: 'no_watch' });
+    expect(await conditions.observe(report('made-up-watch', 'A pricing page is on screen.'))).toEqual({ status: 'noted', why: 'no_watch' });
+    // Even a "met"-sounding report is no authority: nothing was judged, so nothing was stopped or answered.
+    expect(calls).toEqual([]);
+    expect(stopScroll).not.toHaveBeenCalled();
+    expect(respond).not.toHaveBeenCalled();
+    expect(conditions.active()).toEqual([]);
+  });
+
+  it('judges an unprompted report only against the armed watch of its own source, once, and notes the other source\'s reports', async () => {
+    const { conditions, arm, calls, stopScroll } = rig({ answers: { 'Pricing is on screen.': 'met' } });
+    arm();
+    expect(await conditions.observe({ source: 'camera', epoch, callId: 'c1', text: 'Pricing is on screen.' })).toEqual({ status: 'noted', why: 'no_watch' });
+    expect(calls).toEqual([]);
+    // No watch id named: the report is still read against the one watch Dan armed on this source.
+    expect(await conditions.observe({ source: 'screen', epoch, callId: 's1', text: 'The navigation bar.' })).toEqual({ status: 'waiting', verdict: 'not_met' });
+    expect(await conditions.observe({ source: 'screen', epoch, callId: 's2', text: 'Pricing is on screen.' })).toMatchObject({ status: 'met', reaction: { stop: { status: 'stopped' } } });
+    expect(await conditions.observe({ source: 'screen', epoch, callId: 's3', text: 'Pricing is on screen.' })).toEqual({ status: 'noted', why: 'no_watch' });
+    expect(calls.map((call) => call.observation)).toEqual(['The navigation bar.', 'Pricing is on screen.']);
+    expect(stopScroll).toHaveBeenCalledTimes(1);
+  });
+
+  it('drops a report that was formed before its share stopped, was revoked or changed, or its call ended, by the scene it arrived in', async () => {
+    const { conditions } = rig();
+    const arrived = (source: VisualSource) => conditions.stamp(source);
+    const fresh = (source: VisualSource, scene: number, callId: string): ModelObservation => ({ source, epoch, callId, text: 'Something happened.', scene });
+
+    const screen = arrived('screen');
+    const camera = arrived('camera');
+    expect(await conditions.observe(fresh('screen', screen, 'a'))).toEqual({ status: 'noted', why: 'no_watch' });
+
+    // A stop of the screen share changes the screen's scene and leaves the camera's alone.
+    conditions.lifecycle({ kind: 'share', epoch, source: 'screen', state: 'stopped' });
+    expect(await conditions.observe(fresh('screen', screen, 'b'))).toEqual({ status: 'ignored', reason: 'stale_scene' });
+    expect(await conditions.observe(fresh('camera', camera, 'c'))).toEqual({ status: 'noted', why: 'no_watch' });
+
+    // The same share starting again, or being revoked, is another scene.
+    const restarted = arrived('screen');
+    conditions.lifecycle({ kind: 'share', epoch, source: 'screen', state: 'started' });
+    expect(await conditions.observe(fresh('screen', restarted, 'd'))).toEqual({ status: 'ignored', reason: 'stale_scene' });
+    const again = arrived('screen');
+    conditions.lifecycle({ kind: 'share', epoch, source: 'screen', state: 'revoked' });
+    expect(await conditions.observe(fresh('screen', again, 'e'))).toEqual({ status: 'ignored', reason: 'stale_scene' });
+
+    // A replacement moves every source to a new scene; so does a lost session.
+    const before = { screen: arrived('screen'), camera: arrived('camera') };
+    conditions.lifecycle({ kind: 'ready', epoch: epoch + 1, video: true, providerSessionId: 'provider-2' });
+    expect(await conditions.observe({ ...fresh('screen', before.screen, 'f'), epoch: epoch + 1 })).toEqual({ status: 'ignored', reason: 'stale_scene' });
+    expect(await conditions.observe({ ...fresh('camera', before.camera, 'g'), epoch: epoch + 1 })).toEqual({ status: 'ignored', reason: 'stale_scene' });
+    expect(await conditions.observe({ ...fresh('camera', arrived('camera'), 'h'), epoch: epoch + 1 })).toEqual({ status: 'noted', why: 'no_watch' });
+
+    // The end of the call closes everything: no report is accepted, stamped or not.
+    const last = arrived('camera');
+    conditions.end();
+    expect(await conditions.observe({ ...fresh('camera', last, 'i'), epoch: epoch + 1 })).toEqual({ status: 'ignored', reason: 'closed' });
+  });
+
+  it('arms one watch for one request: a repeat in the same verified turn never arms another, even after the first was spent', async () => {
+    const { conditions, arm, report, stopScroll } = rig({ answers: { 'Pricing is on screen.': 'met' } });
+    const first = arm();
+    expect(conditions.register({ source: 'screen', epoch, turnId: 'turn-1', words, action: { kind: 'stop_scroll', motion: M1 } }))
+      .toEqual({ status: 'refused', reason: 'already_registered', watchId: first.id });
+    expect(conditions.active()).toEqual([first]);
+
+    expect(await conditions.observe(report(first.id, 'Pricing is on screen.'))).toMatchObject({ status: 'met' });
+    expect(conditions.register({ source: 'screen', epoch, turnId: 'turn-1', words, action: { kind: 'stop_scroll', motion: M1 } }))
+      .toEqual({ status: 'refused', reason: 'already_registered', watchId: first.id });
+    expect(conditions.active()).toEqual([]);
+    expect(await conditions.observe(report(first.id, 'Pricing is on screen.'))).toEqual({ status: 'noted', why: 'no_watch' });
+    expect(stopScroll).toHaveBeenCalledTimes(1);
+
+    // Another request of Dan's, in another turn, is a new watch.
+    expect(arm({ turnId: 'turn-2' }).id).not.toBe(first.id);
   });
 });
 
@@ -435,5 +517,47 @@ describe('the stop after a confirmed match', () => {
     });
     expect(await classifier.classify('Scroll until Pricing, then stop.', [], signal)).toBeNull();
     expect(await classifier.classify('Scroll until Pricing, then stop.', [stop, other], signal)).toBeNull();
+  });
+
+  it('sends no stop and no request at all when the share\'s origin is gone, and answers revoked', async () => {
+    const reaction = scrollStopReaction({ request: {} as FastifyRequest, origin: () => undefined });
+    const watch = { id: 'w1', source: 'screen', epoch, turnId: 'turn-1', words, action: { kind: 'stop_scroll', motion: M1 } } as const;
+    expect(await reaction(watch, new AbortController().signal)).toEqual({ status: 'not_stopped', reason: 'revoked' });
+  });
+});
+
+describe('what the caller of an observation can see and cancel', () => {
+  it('tells the caller once, just before the reaction, and only for a met verdict; a hook that throws never prevents the reaction', async () => {
+    const { conditions, arm, report, stopScroll } = rig({ answers: { 'Pricing is on screen.': 'met' } });
+    const watch = arm();
+    const beforeReaction = vi.fn(() => { throw new Error('the caller broke'); });
+    expect(await conditions.observe(report(watch.id, 'A hero banner.'), { beforeReaction })).toEqual({ status: 'waiting', verdict: 'not_met' });
+    expect(beforeReaction).not.toHaveBeenCalled();
+    expect(await conditions.observe(report(watch.id, 'Pricing is on screen.'), { beforeReaction })).toMatchObject({ status: 'met' });
+    expect(beforeReaction).toHaveBeenCalledTimes(1);
+    expect(stopScroll).toHaveBeenCalledTimes(1);
+  });
+
+  it('abandons a report whose caller was stopped before or while the judge worked: nothing is spent, so the watch is still Dan\'s', async () => {
+    const slow = deferred<Verdict>();
+    const { conditions, arm, report, calls, stopScroll } = rig({ answers: { 'Pricing is on screen.': slow.promise } });
+    const watch = arm();
+
+    const early = new AbortController();
+    early.abort();
+    expect(await conditions.observe(report(watch.id, 'Pricing is on screen.'), { signal: early.signal })).toEqual({ status: 'abandoned' });
+    expect(calls).toEqual([]);
+
+    const late = new AbortController();
+    const pending = conditions.observe(report(watch.id, 'Pricing is on screen.'), { signal: late.signal });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(calls).toHaveLength(1);
+    late.abort();
+    expect(calls[0]!.signal.aborted).toBe(true);
+    slow.resolve('met');
+    expect(await pending).toEqual({ status: 'abandoned' });
+    expect(stopScroll).not.toHaveBeenCalled();
+    expect(conditions.active()).toEqual([watch]);
   });
 });

@@ -227,6 +227,12 @@ LiveTransportOptions,
    * logged and never reaches the broker. Orphan closes attach their own sideband and are not observed.
    */
   readonly observeProvider?: (event: Readonly<Record<string, unknown>>) => void;
+  /**
+   * Every lifecycle event of this grant's transport (share started, stopped or revoked, an epoch ended, the call ended), seen after
+   * the host's own handling, for a join that keeps state tied to the shared source. Observation only: a throw is logged and goes no
+   * further, and it cannot change what the transport or the client sees.
+   */
+  readonly onLifecycle?: (event: LiveLifecycleEvent) => void;
 };
 
 export interface LiveEntryBindContext {
@@ -254,6 +260,8 @@ export interface LiveEntryBindContext {
    * SPOKEN requests only; a typed turn never carries it (`bindContext` refuses typed context).
    */
   readonly windowsOrigin?: () => WindowsTurnOrigin | undefined;
+  /** Whether Dan is sharing this source right now (camera or screen), read from the transport's own record and never from a frame. False before the transport exists. */
+  readonly sharing: (source: LiveShareSource) => boolean;
 }
 
 /**
@@ -271,8 +279,8 @@ export interface LiveWindowsOriginPort {
 export interface LiveEntryHostOptions {
   /** Provider ports. Loopback only unless the host that built them opted out; this module never builds them. */
   readonly ports: LiveFoundryTrialPorts;
-  /** Authored by the server alone (`createLiveTrialSessionConfig`); it never sees the device. */
-  readonly sessionConfig: (grant: LiveCallGrant) => Readonly<Record<string, unknown>>;
+  /** Authored by the server alone (`createLiveTrialSessionConfig`); it never sees the device. It may read a saved setting first. */
+  readonly sessionConfig: (grant: LiveCallGrant) => Readonly<Record<string, unknown>> | Promise<Readonly<Record<string, unknown>>>;
   readonly bind: (context: LiveEntryBindContext) => LiveEntryBindings;
   /** Validates and binds a Windows typed frame's `windowsOrigin`, `windowsTabGrant` and `mailSelection`. Default: refuse any of them. */
   readonly bindContext?: (context: LiveTypedContext) => string | undefined;
@@ -980,6 +988,7 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
           anchorRequest,
           request: connection.request,
           windowsOrigin: windowsOriginNow,
+          sharing: source => transport?.snapshot().sharing.includes(source) ?? false,
         });
         if (verified) {
           log.info({ scope, outcome: 'bound', why: verified.origin.grant ? 'shared_tab' : 'origin_only' }, 'voice.live_entry.windows_context');
@@ -1026,7 +1035,7 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
             cancel(identity, tool);
           };
         }
-        const { observeProvider, ...transportBindings } = bindings;
+        const { observeProvider, onLifecycle: observeLifecycle, ...transportBindings } = bindings;
         // Every provider event also reaches the typed input, which reads only transcript fragments, so a stored answer's spoken append
         // can be measured whether or not the trial supplied `observeProvider`. Nothing it does changes what the transport sees.
         const sideband: LiveSidebandPort = {
@@ -1057,7 +1066,13 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
           sessionConfig: options.sessionConfig,
           client: frame => { hold(() => { send(frame); }); },
           // The usage hook sees every event first: Foundry's `session.closed` often arrives after the call ended, and `lifecycle` drops it then.
-          onLifecycle: event => { recorder.lifecycle(event); lifecycle(event); },
+          onLifecycle: event => {
+            recorder.lifecycle(event);
+            lifecycle(event);
+            if (observeLifecycle) {
+              try { observeLifecycle(event); } catch (error) { log.warn({ where: 'observe_lifecycle', failure: safeFailure(error) }, 'voice.live_entry.error'); }
+            }
+          },
           // The broker reports each orphan once and runs the host's ONE closer for it; the host records it (one row per provider session)
           // and logs it without the id.
           onOrphan: sessionId => { recorder.orphanReported(sessionId); log.warn({ scope }, 'voice.live_entry.orphan_reported'); },

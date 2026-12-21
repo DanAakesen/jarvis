@@ -9,6 +9,8 @@ import {
   type LiveDelegationAdapterOptions,
   type LiveOwnerWords,
   type LiveOwnerWordsResult,
+  type LiveSideTool,
+  type LiveSideToolRun,
 } from './live-delegation.js';
 import {
   VOICE_TOOL_ASK_JARVIS,
@@ -18,6 +20,7 @@ import {
   voiceToolIdentity,
   type VoiceToolExecutor,
   type VoiceToolIdentity,
+  type VoiceToolOutput,
   type VoiceToolRun,
   type VoiceToolSettlement,
 } from './tool-contract.js';
@@ -1172,5 +1175,173 @@ describe('Foundry Live adapter: urgent input on a slow read, with a clock', () =
     await adapter.idle();
     expect(frames.map(f => f.item?.call_id)).toEqual(['call_a']);
     expect(outputOf(frames[0]!)).toMatchObject({ status: 'interrupted_after_dispatch' });
+  });
+});
+
+describe('Foundry Live adapter: Live-only side tools (G11)', () => {
+  const OBSERVE = 'report_observation';
+  const WATCH = 'watch_for_change';
+  const observation = (text: string) => ({ source: 'screen', observation: text });
+
+  function sideHarness(tools: readonly LiveSideTool[], overrides: Parameters<typeof harness>[0] = {}) {
+    return harness({ sideTools: tools, ...overrides });
+  }
+
+  it('answers a tool that needs no owner words with no words, no executor and no new speech, then continues once', async () => {
+    const seen: LiveSideToolRun[] = [];
+    const fx = sideHarness([{ name: OBSERVE, needsOwnerWords: false, run: input => { seen.push(input); return { ok: true, status: 'noted' }; } }]);
+    fx.adapter.receive(created('item_d', 'responses', 'resp_1'));
+    fx.adapter.receive(toolCall('item_d', 'call_1', OBSERVE, observation('The page shows Pricing.')));
+    await settle();
+    // Held with the rest of its call set until the response closes it.
+    expect(seen).toEqual([]);
+    expect(fx.frames).toEqual([]);
+    fx.adapter.receive(completed('item_d'));
+    await fx.adapter.idle();
+
+    expect(seen).toHaveLength(1);
+    expect(seen[0]).toMatchObject({ arguments: observation('The page shows Pricing.'), identity: { callId: 'call_1', delegationId: 'item_d', responseId: 'resp_1' } });
+    expect(seen[0]!.owner).toBeUndefined();
+    expect(fx.resolveOwnerWords).not.toHaveBeenCalled();
+    expect(fx.runs).toEqual([]);
+    expect(fx.frames).toEqual([
+      { type: 'response.item.create', item: { type: 'function_call_output', call_id: 'call_1', output: JSON.stringify({ ok: true, status: 'noted' }) } },
+      { type: 'response.create' },
+    ]);
+  });
+
+  it('gives a tool that needs Dan\'s words only his verified words, and refuses when the host has none', async () => {
+    const seen: Array<string | undefined> = [];
+    const fx = sideHarness([{ name: WATCH, needsOwnerWords: true, run: input => { seen.push(input.owner?.text); return { ok: true, status: 'armed' }; } }]);
+    fx.adapter.receive(created('item_d', 'responses'));
+    fx.adapter.receive(toolCall('item_d', 'call_1', WATCH, { source: 'screen', then: 'stop_scroll', words: 'the model\'s own wording' }));
+    fx.adapter.receive(completed('item_d'));
+    await fx.adapter.idle();
+    expect(seen).toEqual(['Dan’s own final words']);
+    expect(JSON.stringify(fx.resolveOwnerWords.mock.calls[0])).not.toContain('own wording');
+
+    const none = sideHarness([{ name: WATCH, needsOwnerWords: true, run: () => { throw new Error('must not run'); } }]);
+    none.resolveOwnerWords.mockReturnValueOnce({ kind: 'uncorrelated' });
+    none.adapter.receive(created('item_n', 'responses'));
+    none.adapter.receive(toolCall('item_n', 'call_n', WATCH, { source: 'screen', then: 'stop_scroll' }));
+    none.adapter.receive(completed('item_n'));
+    await none.adapter.idle();
+    expect(none.outputs().map(outputOf)).toEqual([expect.objectContaining({ ok: false, status: 'uncorrelated_turn' })]);
+  });
+
+  it('refuses arguments that are not a JSON object without running the tool', async () => {
+    const run = vi.fn(() => ({ ok: true }));
+    const fx = sideHarness([{ name: OBSERVE, needsOwnerWords: false, run }]);
+    fx.adapter.receive(created('item_d', 'responses'));
+    fx.adapter.receive({
+      type: 'response.event',
+      delegation_id: 'item_d',
+      event: { type: 'response.output_item.done', item: { type: 'function_call', call_id: 'call_bad', name: OBSERVE, arguments: '[1, 2' } },
+    });
+    fx.adapter.receive(completed('item_d'));
+    await fx.adapter.idle();
+    expect(run).not.toHaveBeenCalled();
+    expect(fx.outputs().map(outputOf)).toEqual([
+      refuseVoiceToolCall({ callId: 'call_bad', delegationId: 'item_d', name: OBSERVE }, 'invalid_arguments').output,
+    ]);
+  });
+
+  it('reads what the host saw when the call arrived, before the set closes, and hands it to the run', async () => {
+    let scene = 'one';
+    const arrivedAt: unknown[] = [];
+    const fx = sideHarness([{
+      name: OBSERVE,
+      needsOwnerWords: false,
+      arrive: () => scene,
+      run: input => { arrivedAt.push(input.arrived); return { ok: true }; },
+    }]);
+    fx.adapter.receive(created('item_d', 'responses'));
+    fx.adapter.receive(toolCall('item_d', 'call_1', OBSERVE, observation('x')));
+    scene = 'two';
+    fx.adapter.receive(completed('item_d'));
+    await fx.adapter.idle();
+    expect(arrivedAt).toEqual(['one']);
+  });
+
+  it('runs next to ask_jarvis in one call set, each answered under its own id, with one continue', async () => {
+    const fx = sideHarness([{ name: OBSERVE, needsOwnerWords: false, run: () => ({ ok: true, status: 'noted' }) }]);
+    fx.adapter.receive(created('item_d', 'responses'));
+    fx.adapter.receive(toolCall('item_d', 'call_ask'));
+    fx.adapter.receive(toolCall('item_d', 'call_obs', OBSERVE, observation('x')));
+    fx.adapter.receive(completed('item_d'));
+    await fx.adapter.idle();
+    expect(fx.outputs().map(f => f.item.call_id).sort()).toEqual(['call_ask', 'call_obs']);
+    expect(fx.runs.map(run => run.request.callId)).toEqual(['call_ask']);
+    expect(fx.continues()).toHaveLength(1);
+  });
+
+  it('refuses a name that is a Voice tool or is given twice, at construction', () => {
+    const tool = (name: string): LiveSideTool => ({ name, needsOwnerWords: false, run: () => ({ ok: true }) });
+    const executor: VoiceToolExecutor = { execute: () => Promise.resolve({ kind: 'abandoned' }) };
+    const make = (tools: readonly LiveSideTool[]) => () => createLiveDelegationAdapter({
+      executor, send: () => undefined, resolveOwnerWords: () => ({ kind: 'uncorrelated' }), sideTools: tools,
+    });
+    expect(make([tool(VOICE_TOOL_ASK_JARVIS)])).toThrow('live_side_tool_name_invalid');
+    expect(make([tool(OBSERVE), tool(OBSERVE)])).toThrow('live_side_tool_name_invalid');
+    expect(make([tool(OBSERVE), tool(WATCH)])).not.toThrow();
+  });
+
+  it('answers a call stopped before it acted as cancelled, and after it acted as an uncertain effect, once, with no late answer', async () => {
+    const release: Array<() => void> = [];
+    const fx = sideHarness([
+      { name: OBSERVE, needsOwnerWords: false, run: () => new Promise<VoiceToolOutput>(resolve => { release.push(() => resolve({ ok: true, status: 'late' })); }) },
+      {
+        name: WATCH,
+        needsOwnerWords: false,
+        run: input => { input.dispatched(); return new Promise<VoiceToolOutput>(resolve => { release.push(() => resolve({ ok: true, status: 'late' })); }); },
+      },
+    ]);
+    fx.adapter.receive(created('item_d', 'responses'));
+    fx.adapter.receive(toolCall('item_d', 'call_before', OBSERVE, observation('x')));
+    fx.adapter.receive(toolCall('item_d', 'call_after', WATCH, { source: 'screen', then: 'respond' }));
+    fx.adapter.receive(completed('item_d'));
+    await settle();
+    expect(release).toHaveLength(2);
+
+    expect(fx.adapter.supersede().sort()).toEqual(['call_after', 'call_before']);
+    expect(fx.outputs().map(outputOf)).toEqual(expect.arrayContaining([
+      expect.objectContaining({ status: 'cancelled_before_dispatch' }),
+      expect.objectContaining({ status: 'interrupted_after_dispatch' }),
+    ]));
+    // The host's stop hook hears only about the call that acted.
+    expect(fx.stopped.map(identity => identity.callId)).toEqual(['call_after']);
+    for (const done of release) done();
+    await fx.adapter.idle();
+    expect(fx.outputs()).toHaveLength(2);
+  });
+
+  it('answers a failed tool once, and marks an uncertain effect only when it had acted', async () => {
+    const fx = sideHarness([
+      { name: OBSERVE, needsOwnerWords: false, run: () => { throw new Error('boom'); } },
+      { name: WATCH, needsOwnerWords: false, run: input => { input.dispatched(); throw new Error('boom'); } },
+    ]);
+    fx.adapter.receive(created('item_d', 'responses'));
+    fx.adapter.receive(toolCall('item_d', 'call_a', OBSERVE, observation('x')));
+    fx.adapter.receive(toolCall('item_d', 'call_b', WATCH, { source: 'screen', then: 'respond' }));
+    fx.adapter.receive(completed('item_d'));
+    await fx.adapter.idle();
+    const byCall = new Map(fx.outputs().map(frame => [frame.item.call_id as string, outputOf(frame)]));
+    expect(byCall.get('call_a')).toMatchObject({ ok: false, status: 'failed' });
+    expect(byCall.get('call_a')).not.toHaveProperty('uncertainEffect');
+    expect(byCall.get('call_b')).toMatchObject({ ok: false, status: 'failed', uncertainEffect: true, doNotRetry: true });
+    expect(fx.errors).toHaveLength(2);
+  });
+
+  it('keeps nothing of a side tool after the session ends: detach stops it and no late answer is sent', async () => {
+    let finish: () => void = () => undefined;
+    const fx = sideHarness([{ name: OBSERVE, needsOwnerWords: false, run: () => new Promise<VoiceToolOutput>(resolve => { finish = () => resolve({ ok: true }); }) }]);
+    fx.adapter.receive(created('item_d', 'responses'));
+    fx.adapter.receive(toolCall('item_d', 'call_1', OBSERVE, observation('x')));
+    fx.adapter.receive(completed('item_d'));
+    await settle();
+    expect(fx.adapter.detach(() => true)).toEqual([]);
+    finish();
+    await fx.adapter.idle();
+    expect(fx.frames).toEqual([]);
   });
 });

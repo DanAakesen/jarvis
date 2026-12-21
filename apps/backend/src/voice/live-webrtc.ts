@@ -7,6 +7,7 @@ import {
   type LiveDetachedCall,
   type LiveOwnerWords,
   type LiveOwnerWordsResult,
+  type LiveSideTool,
   type LiveToolCall,
 } from './live-delegation.js';
 import { VOICE_TOOL_ASK_JARVIS, type VoiceToolExecutor, type VoiceToolOutput, type VoiceToolRun, type VoiceToolSettlement } from './tool-contract.js';
@@ -554,10 +555,15 @@ export interface LiveTransportOptions extends Pick<LiveDelegationAdapterOptions,
   readonly sideband: LiveSidebandPort;
   readonly clock: LiveClock;
   readonly bounds: LiveBounds;
-  /** Authored by the server alone, per grant; nothing from the device reaches the session object. */
-  readonly sessionConfig: (grant: LiveCallGrant) => Readonly<Record<string, unknown>>;
+  /** Authored by the server alone, per grant; nothing from the device reaches the session object. It may read a saved setting first. */
+  readonly sessionConfig: (grant: LiveCallGrant) => Readonly<Record<string, unknown>> | Promise<Readonly<Record<string, unknown>>>;
   readonly client: (frame: LiveFrame) => void;
   readonly executor: VoiceToolExecutor;
+  /**
+   * The Live-only function tools of one session epoch (G11 of the delegation adapter), built when that epoch opens so each knows its
+   * own epoch number. They never reach `executor`.
+   */
+  readonly sideTools?: (epoch: number) => readonly LiveSideTool[];
   /** G1, with the grant and epoch added. Dan's own words and their source, never the model's paraphrase. */
   readonly resolveOwnerWords: (call: LiveGrantedToolCall, signal: AbortSignal) => Promise<LiveOwnerWordsResult> | LiveOwnerWordsResult;
   /** Delegations whose work depends on a shared source and ends with it. The host knows this; the transport does not guess. */
@@ -1208,6 +1214,7 @@ export function createLiveTransport(options: LiveTransportOptions): LiveTranspor
       ...(options.continuation ? { continuation: options.continuation } : {}),
       ...(options.afterSupersede ? { afterSupersede: options.afterSupersede } : {}),
       ...(options.stopRunningWork ? { stopRunningWork: options.stopRunningWork } : {}),
+      ...(options.sideTools ? { sideTools: options.sideTools(n) } : {}),
       onError: error => options.onError?.(error, 'tool'),
     });
     const epoch: Epoch = {
@@ -1424,7 +1431,12 @@ export function createLiveTransport(options: LiveTransportOptions): LiveTranspor
     const created = await bounded(
       clock,
       bounds.createMs,
-      signal => options.session.create({ session: options.sessionConfig(grant), sdpOffer: offer.sdp }, signal),
+      signal => {
+        // A saved setting may have to be read first; a plain config is used at once, as before.
+        const config = options.sessionConfig(grant);
+        const create = (session: Readonly<Record<string, unknown>>) => options.session.create({ session, sdpOffer: offer.sdp }, signal);
+        return config instanceof Promise ? config.then(create) : create(config);
+      },
       late => orphan(late.sessionId),
     );
     if (hasEnded(epoch)) {

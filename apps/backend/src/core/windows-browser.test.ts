@@ -4059,7 +4059,7 @@ describe('the real Windows Chat turn for a web destination', () => {
           expect(watch.action).toMatchObject({ motion: { motionId: chat.motionId } });
 
           expect(await conditions.observe(report(watch.id, 'A hero banner and a sign-up form.'))).toEqual({ status: 'waiting', verdict: 'not_met' });
-          expect(await conditions.observe(report('not-this-watch', 'The Pricing heading is at the top.'))).toEqual({ status: 'ignored', reason: 'wrong_watch' });
+          expect(await conditions.observe(report('not-this-watch', 'The Pricing heading is at the top.'))).toEqual({ status: 'noted', why: 'other_watch' });
           expect(await conditions.observe(report(watch.id, '  '))).toEqual({ status: 'ignored', reason: 'empty' });
           expect(stopFrames(chat)).toEqual([]);
 
@@ -4071,7 +4071,7 @@ describe('the real Windows Chat turn for a web destination', () => {
           });
           expect(chat.app.workContext.entries(chat.owner).filter(({ kind }) => kind === 'scroll_stop')).toMatchObject([{ motion: { motionId: chat.motionId }, stopId }]);
 
-          expect(await conditions.observe(report(watch.id, 'The Pricing heading is at the top.'))).toEqual({ status: 'ignored', reason: 'no_watch' });
+          expect(await conditions.observe(report(watch.id, 'The Pricing heading is at the top.'))).toEqual({ status: 'noted', why: 'no_watch' });
           expect(stopScroll).toHaveBeenCalledTimes(1);
           expect(stopFrames(chat)).toHaveLength(1);
         });
@@ -4085,7 +4085,7 @@ describe('the real Windows Chat turn for a web destination', () => {
           await startScroll(chat);
           const restarted = activeScrollMotion(request, origin)!;
           expect(restarted.motionId).not.toBe(chat.motionId);
-          expect(await conditions.observe(report(first.id, 'Pricing is on screen.'))).toEqual({ status: 'ignored', reason: 'no_watch' });
+          expect(await conditions.observe(report(first.id, 'Pricing is on screen.'))).toEqual({ status: 'noted', why: 'no_watch' });
           expect(stopFrames(chat)).toHaveLength(1);
 
           const second = arm('turn-2');
@@ -4167,7 +4167,7 @@ describe('the real Windows Chat turn for a web destination', () => {
           const unsureWatch = unsure.arm('turn-1');
           expect(await unsure.conditions.observe(unsure.report(unsureWatch.id, 'Pricing is on screen.')))
             .toMatchObject({ status: 'met', reaction: { stop: { status: 'unconfirmed', outcomeUnknown: true } } });
-          expect(await unsure.conditions.observe(unsure.report(unsureWatch.id, 'Pricing is on screen.'))).toEqual({ status: 'ignored', reason: 'no_watch' });
+          expect(await unsure.conditions.observe(unsure.report(unsureWatch.id, 'Pricing is on screen.'))).toEqual({ status: 'noted', why: 'no_watch' });
           expect(stopFrames(uncertain)).toHaveLength(1);
           expect(uncertain.app.workContext.entries(uncertain.owner)).toEqual([]);
 
@@ -4178,7 +4178,7 @@ describe('the real Windows Chat turn for a web destination', () => {
           expect(await waiting.conditions.observe(waiting.report(busyWatch.id, 'Pricing is on screen.')))
             .toMatchObject({ status: 'met', reaction: { stop: { status: 'not_stopped', reason: 'tab_busy' } } });
           await expect(read).resolves.toMatchObject({ snapshotId: expect.any(String) });
-          expect(await waiting.conditions.observe(waiting.report(busyWatch.id, 'Pricing is on screen.'))).toEqual({ status: 'ignored', reason: 'no_watch' });
+          expect(await waiting.conditions.observe(waiting.report(busyWatch.id, 'Pricing is on screen.'))).toEqual({ status: 'noted', why: 'no_watch' });
           expect(stopFrames(busy)).toEqual([]);
         });
       });
