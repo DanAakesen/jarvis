@@ -17,7 +17,7 @@ This skill replaces `docs/ui/style-guide.md` and the look described in `.agents/
 4. No one-sided colour borders: no coloured stripe on one edge of a card, row, tile or event.
 5. No emoji. No placeholder or invented data in the product: show real data, a dash, or an honest empty state.
 6. As little text as possible; one title per panel.
-7. iPhone: nothing to press at the top of a page. Tabs, toggles and search float in a bar above the bottom navigation. The header holds only the title and passive information. Home and Chat keep one magnifier in the header.
+7. iPhone: nothing to press at the top of a page. Tabs, toggles and search float in a bar above the bottom navigation. The header holds only the title and passive information. Home and Chat keep one magnifier in the header, and Home adds one Edit button beside it (#2689).
 8. Calendar and Notes replace Apple's apps: full create, edit and delete, inline editing, repeats.
 9. Health: a session has no list of exercises; nutrition exists only on days he logged. Do not draw what the data does not have.
 10. No travel or driving Live Activities.

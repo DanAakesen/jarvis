@@ -287,7 +287,8 @@ struct JarvisReorderItem: Identifiable, Equatable {
 }
 
 /// Reorder pins or folders: drag handles plus Move up / Move down actions. The order is display metadata; no file
-/// is moved or rewritten. VoiceOver focus stays on the row that was moved.
+/// is moved or rewritten. VoiceOver focus stays on the row that was moved. With `onCancel` the top button cancels
+/// and Done confirms, so the owner can keep the order as a draft until Done (Home, #2689).
 struct JarvisReorderSheet: View {
     let title: String
     let identifierPrefix: String
@@ -295,13 +296,14 @@ struct JarvisReorderSheet: View {
     let items: [JarvisReorderItem]
     let onChanged: ([String]) -> Void
     let onClose: () -> Void
+    let onCancel: (() -> Void)?
 
     @State private var order: [String]
     @AccessibilityFocusState private var focusedPath: String?
 
     init(
         title: String, identifierPrefix: String, copy: JarvisNotesCopy, items: [JarvisReorderItem],
-        onChanged: @escaping ([String]) -> Void, onClose: @escaping () -> Void
+        onChanged: @escaping ([String]) -> Void, onClose: @escaping () -> Void, onCancel: (() -> Void)? = nil
     ) {
         self.title = title
         self.identifierPrefix = identifierPrefix
@@ -309,6 +311,7 @@ struct JarvisReorderSheet: View {
         self.items = items
         self.onChanged = onChanged
         self.onClose = onClose
+        self.onCancel = onCancel
         _order = State(initialValue: items.map(\.path))
     }
 
@@ -319,7 +322,7 @@ struct JarvisReorderSheet: View {
             HStack {
                 Text(title).font(JarvisFont.font(.title, weight: .semibold)).accessibilityAddTraits(.isHeader)
                 Spacer()
-                JarvisSheetCloseButton(title: copy.done, action: onClose)
+                JarvisSheetCloseButton(title: onCancel == nil ? copy.done : copy.cancel, action: onCancel ?? onClose)
             }
             JarvisList(customRowBackgrounds: true) {
                 ForEach(order, id: \.self) { path in
