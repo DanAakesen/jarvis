@@ -363,6 +363,8 @@ final class WatchConnection: NSObject, ObservableObject, WCSessionDelegate {
             if let brief = old.brief, value.brief == nil || brief.generatedAt > value.brief!.generatedAt {
                 value.brief = brief
             }
+            // The Home briefing is replaced, never kept longer than the iPhone says: the copy handed over last wins.
+            value.homeBriefing = WatchHomeBriefing.newer(incoming.homeBriefing, old.homeBriefing)
             if retained { value.generatedAt = old.generatedAt }
         }
         guard let bounded = try? value.bounded(), let data = try? JSONEncoder().encode(bounded),

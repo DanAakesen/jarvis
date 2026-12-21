@@ -71,6 +71,9 @@ final class JarvisWatchBridge: NSObject, WCSessionDelegate, VoiceLiveActivityCon
     private var playbackDrops = 0
     private var dashboardSnapshot: WatchDashboardSnapshot?
     private var dashboardBrief: WatchBriefSummary?
+    /// The Home briefing store's latest copy, as the glance reads it. The store is the one holder; this only carries
+    /// its last hand-over into every dashboard snapshot the Watch receives.
+    private var homeBriefing: WatchHomeBriefing?
     private var publishingDashboard = false
     private var credential: WatchDictationCredential?
     private var credentialRefresh: Task<Void, Never>?
@@ -172,7 +175,7 @@ final class JarvisWatchBridge: NSObject, WCSessionDelegate, VoiceLiveActivityCon
             WCSession.default.sendMessage(cleared, replyHandler: nil, errorHandler: { _ in })
         }
         stopDictation()
-        dashboardSnapshot = nil; dashboardBrief = nil
+        dashboardSnapshot = nil; dashboardBrief = nil; homeBriefing = nil
         chatTask?.cancel(); chatTask = nil
         for item in eventInFlight.values { item.timeout.cancel() }
         eventInFlight.removeAll(); eventQueue.removeAll(); eventDeliveryAttempts.removeAll()
@@ -469,6 +472,7 @@ final class JarvisWatchBridge: NSObject, WCSessionDelegate, VoiceLiveActivityCon
             var value = try await dashboard(client: client)
             guard epoch == generation else { throw WatchFailure.signInRequired }
             if let dashboardBrief, dashboardBrief.isCurrent(at: Date()) { value.brief = dashboardBrief }
+            value.homeBriefing = homeBriefing
             value = try value.bounded()
             dashboardSnapshot = value
             let data = try encode(value)
@@ -484,6 +488,7 @@ final class JarvisWatchBridge: NSObject, WCSessionDelegate, VoiceLiveActivityCon
             dashboardBrief = value
             if var snapshot = dashboardSnapshot, snapshot.isCurrent(at: Date()) {
                 snapshot.brief = value
+                snapshot.homeBriefing = homeBriefing
                 snapshot = try snapshot.bounded()
                 dashboardSnapshot = snapshot
                 publishContext(dashboard: try encode(snapshot))
@@ -1055,9 +1060,23 @@ final class JarvisWatchBridge: NSObject, WCSessionDelegate, VoiceLiveActivityCon
         defer { publishingDashboard = false }
         guard var dashboard = try? await dashboard(client: client), epoch == generation else { return }
         if let dashboardBrief, dashboardBrief.isCurrent(at: Date()) { dashboard.brief = dashboardBrief }
+        dashboard.homeBriefing = homeBriefing
         guard let bounded = try? dashboard.bounded(), let dashboardData = try? encode(bounded) else { return }
         dashboardSnapshot = bounded
         publishContext(dashboard: dashboardData)
+    }
+    /// The Home briefing store changed: a read, a dismissal, a replacement, an expiry or a sign-out. The Watch gets the
+    /// new copy at once, merged into the dashboard snapshot last sent, so it never keeps showing a message the iPhone
+    /// no longer shows. Nothing is read again and no model runs. Before the Watch has asked for a dashboard, or when
+    /// nobody is signed in, the copy waits for the next snapshot.
+    func homeBriefingChanged(_ section: JarvisWidgetSnapshot.Section<JarvisHomeBriefingWidgetData>) {
+        homeBriefing = WatchHomeBriefing(section: section, sentAt: Date())
+        guard client != nil, var snapshot = dashboardSnapshot, WCSession.default.activationState == .activated,
+              WCSession.default.isPaired, WCSession.default.isWatchAppInstalled else { return }
+        snapshot.homeBriefing = homeBriefing
+        guard let bounded = try? snapshot.bounded(), let data = try? encode(bounded) else { return }
+        dashboardSnapshot = bounded
+        publishContext(dashboard: data)
     }
     private func positiveTarget(_ value: Double?) -> Int? {
         guard let value, value.isFinite, value > 0, value < 1_000_000 else { return nil }

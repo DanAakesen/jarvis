@@ -69,6 +69,13 @@ import SwiftUI
                                 carbsGoalGrams: 250, fatGoalGrams: 70, proteinGoalGrams: 130)
         value.brief = .init(text: "Your design review starts soon. Bring your notes.",
                            highlights: ["design review"], generatedAt: now)
+        value.homeBriefing = WatchHomeBriefing(
+            section: .init(status: .ok, value: JarvisHomeBriefingWidgetData(
+                generatedAt: now, state: .ready, serverGeneratedAt: now,
+                entries: [JarvisHomeBriefingWidgetData.Entry(
+                    id: "fixture-home", revision: "1", headline: "Design review is next.",
+                    highlights: ["Design review"], expiresAt: now.addingTimeInterval(3600))])),
+            sentAt: now)
         value.sourceUpdatedAt["notes"] = now
         return value
     }

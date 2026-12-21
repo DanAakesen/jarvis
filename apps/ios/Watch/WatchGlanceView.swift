@@ -4,7 +4,8 @@ import WatchKit
 
 /// The Watch glance: the large time over the orb, a short briefing, today's steps as a cumulative graph and the open
 /// tasks. It reads the same dashboard and health snapshots as the rest of Home and invents nothing; what the
-/// snapshots do not carry is left out or shown as a dash. The wording and the freshness rules are `WatchGlance`
+/// snapshots do not carry is left out or shown as a dash. The briefing message is the iPhone's current Home briefing
+/// message, not the Daily brief. The wording and the freshness rules are `WatchGlance`
 /// (JarvisCore); this file draws them. Where each part leads is `configuration`, so the navigation can change
 /// without touching the layout.
 struct WatchGlanceView: View {
@@ -130,10 +131,6 @@ struct WatchGlanceView: View {
             }
             if briefing.isEmpty {
                 Text("Briefing unavailable").watchType(.caption).foregroundStyle(WatchColor.inkMuted).lineLimit(1)
-            }
-            if let asOf = briefing.headlineAsOf {
-                Text("As of \(asOf.formatted(.dateTime.hour().minute()))")
-                    .watchType(.small).foregroundStyle(WatchColor.inkFaint).lineLimit(1)
             }
         }
         .padding(.horizontal, CGFloat(WatchDesignMetrics.gap))

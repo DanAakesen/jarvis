@@ -125,17 +125,19 @@ public extension JarvisWidgetEntry {
         /// Not read yet, a failed, overdue or unconfirmed read, or messages that ran out here: no message is drawn as
         /// current and nothing is claimed about the briefing; the line points to the app.
         case notCurrent
-    }
 
-    var briefingGlance: BriefingGlance {
-        switch briefing {
-        case .content(let data, let isStale):
-            if !isStale, let first = data.entries.first { return .current(first) }
-            return .notCurrent
-        case .empty: return .empty
-        case .loading, .error, .offline: return .notCurrent
+        /// The one rule for "which message is current", shared by every surface that draws the briefing.
+        public init(_ state: JarvisWidgetViewState<JarvisHomeBriefingWidgetData>) {
+            switch state {
+            case .content(let data, let isStale):
+                if !isStale, let first = data.entries.first { self = .current(first) } else { self = .notCurrent }
+            case .empty: self = .empty
+            case .loading, .error, .offline: self = .notCurrent
+            }
         }
     }
+
+    var briefingGlance: BriefingGlance { BriefingGlance(briefing) }
 
     /// The tap target: exactly the message drawn, else the briefing as it is now.
     var briefingLink: URL {

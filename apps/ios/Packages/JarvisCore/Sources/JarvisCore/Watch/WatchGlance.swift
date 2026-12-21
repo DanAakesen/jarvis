@@ -3,7 +3,8 @@ import Foundation
 /// What the Watch glance says: the steps so far today, the tasks still open, and a short briefing. Worked out from
 /// the health and dashboard snapshots the iPhone already sends and nothing else, so no part is invented: a part the
 /// snapshots do not carry (or carry for another day, or after a sign-out) is nil and the screen leaves it out or
-/// shows a dash. Pure values, so the wording and the freshness rules are testable without a screen.
+/// shows a dash. The briefing message is the iPhone's Home briefing (`WatchDashboardSnapshot.homeBriefing`), not the
+/// Daily brief. Pure values, so the wording and the freshness rules are testable without a screen.
 ///
 /// The time, the date and the Watch's own battery are local to the Watch and are not part of this value.
 public struct WatchGlance: Equatable, Sendable {
@@ -53,13 +54,12 @@ public struct WatchGlance: Equatable, Sendable {
             case unavailable
         }
 
-        /// The first sentence of the iPhone's Home brief.
+        /// The headline of the iPhone's current Home briefing message, whole. The screen limits it to its lines.
         public let headline: String?
-        /// The brief's highlighted terms that appear in `headline`.
+        /// The message's highlighted terms that appear in `headline`.
         public let highlights: [String]
-        /// When the brief was written, set only when it is older than `WatchBriefSummary.isCurrent` allows.
-        public let headlineAsOf: Date?
         public let next: Next
+        /// The dashboard (the agenda) is current; the Home briefing message has its own rule.
         public let isCurrent: Bool
 
         /// "Design review · in 12 min", "Design review · Now" or "Nothing planned"; nil when the agenda is unknown.
@@ -72,7 +72,7 @@ public struct WatchGlance: Equatable, Sendable {
             }
         }
 
-        /// Nothing at all to say: no brief and no agenda.
+        /// Nothing at all to say: no current message and no agenda.
         public var isEmpty: Bool { headline == nil && next == .unavailable }
     }
 
@@ -97,7 +97,7 @@ public struct WatchGlance: Equatable, Sendable {
             session = .signedOut
             steps = nil
             tasks = nil
-            briefing = Briefing(headline: nil, highlights: [], headlineAsOf: nil, next: .unavailable, isCurrent: false)
+            briefing = Briefing(headline: nil, highlights: [], next: .unavailable, isCurrent: false)
             return
         }
         session = .signedIn
@@ -150,36 +150,18 @@ public struct WatchGlance: Equatable, Sendable {
 
         var headline: String?
         var highlights: [String] = []
-        var asOf: Date?
-        // An older day's brief says nothing about today, and one dated ahead of the clock cannot be trusted
-        // (`WatchBriefSummary.isCurrent` already treats it so).
-        if let brief = dashboard?.brief, brief.state == "generated",
-           brief.generatedAt <= now, calendar.isDate(brief.generatedAt, inSameDayAs: now),
-           let sentence = firstSentence(of: brief.text) {
-            headline = sentence
-            highlights = brief.highlights.filter { !$0.isEmpty && sentence.contains($0) }
-            asOf = brief.isCurrent(at: now) ? nil : brief.generatedAt
-        }
-        return Briefing(headline: headline, highlights: highlights, headlineAsOf: asOf, next: next,
-                        isCurrent: dashboard?.isCurrent(at: now) ?? false)
-    }
-
-    /// The first sentence of `text`, whole. The screen limits it to its lines and ends it with an ellipsis, so no
-    /// character count is chosen here.
-    public static func firstSentence(of text: String) -> String? {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return nil }
-        var end = trimmed.endIndex
-        var index = trimmed.startIndex
-        while index < trimmed.endIndex {
-            let next = trimmed.index(after: index)
-            if ".!?。！？".contains(trimmed[index]), next == trimmed.endIndex || trimmed[next].isWhitespace {
-                end = next
-                break
+        // The message is the iPhone's Home briefing, never the Daily brief (`dashboard.brief`), and it is shown only
+        // while that briefing says it is current: not dismissed, replaced or expired, read recently and without a
+        // failure, and for the signed-in account (a sign-out drops the snapshot).
+        if case .current(let entry)? = dashboard?.homeBriefing?.message(at: now) {
+            let text = entry.headline.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !text.isEmpty {
+                headline = text
+                highlights = entry.highlights.filter { !$0.isEmpty && text.contains($0) }
             }
-            index = next
         }
-        return String(trimmed[..<end])
+        return Briefing(headline: headline, highlights: highlights, next: next,
+                        isCurrent: dashboard?.isCurrent(at: now) ?? false)
     }
 }
 
