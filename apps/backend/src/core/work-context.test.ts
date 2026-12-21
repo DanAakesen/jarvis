@@ -135,6 +135,26 @@ describe('work context', () => {
       now = 1001;
       expect(context.stopForRequest(owner, '21', { mayStopItself: false })).toEqual({ kind: 'none' });
     });
+
+    it('returns the newest stop for a message whose note expired or was evicted, because it no longer has an anchor', () => {
+      let now = 0;
+      const context = new WorkContext({ now: () => now, ttlMs: 1000 });
+      context.recordScrollStop(owner, { motion, stopId: 's1' });
+      context.noteRequest(owner, '20');
+      now = 600;
+      context.recordScrollStop(owner, { motion: second, stopId: 's2' });
+      // The note was made while s1 was in view and s1 has expired; once the note is purged the newest stop is meant, not nothing.
+      now = 1001;
+      context.noteRequest(owner, '30');
+      expect(context.stopForRequest(owner, '20', { mayStopItself: false })).toMatchObject({ kind: 'stop', entry: { stopId: 's2' } });
+
+      now = 1100;
+      context.noteRequest(owner, '40');
+      context.recordScrollStop(owner, { motion: { ...motion, motionId: 'm3' }, stopId: 's3' });
+      expect(context.stopForRequest(owner, '40', { mayStopItself: false })).toMatchObject({ kind: 'stop', entry: { stopId: 's2' } });
+      for (let id = 100; id < 400; id += 1) context.noteRequest(owner, String(id));
+      expect(context.stopForRequest(owner, '40', { mayStopItself: false })).toMatchObject({ kind: 'stop', entry: { stopId: 's3' } });
+    });
   });
 
   it('tells every session about a stop no turn claimed, then stops telling the session whose turn claims it, keeping what was already told', () => {
