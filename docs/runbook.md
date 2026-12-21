@@ -52,6 +52,13 @@ The checked-in `JARVIS_OWNER_SESSION_ENABLED` pin is **true** in [Bicep](../infr
 - **Disable/re-enable:** Change the deployment pin through a reviewed PR and Deploy, not a portal override. Off mode returns 404 on the session routes and a new process attempts one revoke of retained sessions. Check `owner_session.boot_revoke` before turning it back on; a failed attempt needs an authorised retry by restarting the off revision. Off/on overlap can revoke newly minted sessions.
 - **Verify:** After enabling, the owner signs in with Entra and checks mint/revoke in the intended client. A web client that cached a 404 may wait before minting again.
 
+## Mail mirror (migration 0159)
+
+- **Startup:** The backend applies [0159](../db/migrations/0159_mail_sync.sql) before it listens, like every migration, so a revision that reads the tables never serves without them. On a database without mirror rows the start-up resume finds no account, schedules nothing and makes no Gmail call. Deploy alone imports nothing.
+- **Activation:** The first import for an account starts on the first owner-authenticated read that reaches the mirror: any `/mail/sync/*` call from Windows or iPhone, or a PI `mail_search` (Chat and Voice included) that goes through the in-process port. That read makes one Gmail profile call, creates the account's state row and begins the backfill in the background under the shared Gmail quota and cooldown. Windows on `main` probes `/mail/sync/state` when Mail opens, so opening Mail on a Windows build with the mirror starts it. Until the mirror is complete a PI search reads Gmail as before. After the first import every restart resumes the existing mirrors about half a second apart, again under the same quota. Nothing runs for an account Dan has not opened or searched.
+- **Check:** `GET /mail/sync/state` shows `phase`, `counts` and `nextAttemptAt`; 404 `not_synced` means the linked mailbox has not been mirrored yet, 503 `unavailable` that Google cannot be reached and no mailbox is confirmed.
+- **Rollback:** Rolling back the application is safe: an older revision ignores the tables, so rows stay and the mirror resumes when a newer revision runs. To stop a running mirror, roll the revision back; there is no switch. The [down script](../db/migrations/down/0159_mail_sync.sql) drops all nine tables and loses nothing Gmail does not hold; run it only when no revision that reads them is serving, in descending order (0159 before 0158). A relink or revoke takes effect at the next access-token refresh or after a restart; see [Rotate credentials](#rotate-credentials).
+
 ## Roll back a deployment
 
 ### Backend Container Apps revision
