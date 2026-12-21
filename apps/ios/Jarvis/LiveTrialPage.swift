@@ -83,7 +83,8 @@ struct JarvisSettingsLiveTrialPage: View {
             placeholder: voice(.typedPlaceholder),
             text: Binding(get: { model.draft }, set: { model.setDraft($0) }),
             isBusy: model.isSending,
-            onSend: { model.send() }
+            onSend: { model.send() },
+            hideKeyboardTitle: voice(.hideKeyboard)
         )
         if !model.isTypingAvailable {
             JarvisNote(title: voice(.typedReconnecting))

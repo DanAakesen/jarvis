@@ -225,6 +225,7 @@
 "voice.typedReconnecting" = "Send is off until the call confirms typing is ready. Your message is kept.";
 "voice.typedUnanswered" = "Message saved. No reply received.";
 "voice.typedTooLong" = "That message is too long. Shorten it and send it again.";
+"voice.hideKeyboard" = "Hide keyboard";
 "voice.workLookup" = "Lookup";
 "voice.workStop" = "Stop";
 "voice.workStopping" = "Stopping. Waiting for Jarvis to confirm.";

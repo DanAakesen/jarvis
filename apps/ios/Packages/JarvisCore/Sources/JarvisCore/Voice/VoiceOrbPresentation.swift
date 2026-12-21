@@ -72,6 +72,8 @@ public struct VoiceStageLayout: Equatable, Sendable {
     /// Where the window starts and how tall it is. Only used while a window is shown.
     public var windowTop: Double
     public var windowHeight: Double
+    /// False only while the keyboard is up and the captions would not fit above the typed composer.
+    public var showsCaptions = true
 
     public static let columnTopInset = 30.0
     public static let columnGap = 6.0
@@ -194,6 +196,38 @@ public struct VoiceStageLayout: Equatable, Sendable {
             }
         }
         return layout
+    }
+
+    /// The stage while the keyboard is up: the design sizes never shrink in `fitting`, so a keyboard taller than the
+    /// space under the controls pushed the typed composer and Send below it. This packs the orb, the state line and the
+    /// captions into `availableHeight` (the same span `fitting` takes, from the top of the column to the top of the
+    /// controls) and never exceeds it unless the state line alone does not fit. The state line keeps its height, the
+    /// orb shrinks from its design size (no smaller than `minimumOrbDiameterWithWindow` while there is room for it)
+    /// and the captions keep their compact floor; when the floor and the smallest orb do not both fit, the captions
+    /// are left out until the keyboard is down. No window is laid out, so `windowHeight` is zero.
+    public static func compact(
+        captionsVisible: Bool,
+        availableHeight: Double,
+        maximumOrbDiameter: Double,
+        stateLineHeight: Double = stateHeight,
+        compactCaptionsMinimumHeight: Double = compactCaptionsMinHeight
+    ) -> VoiceStageLayout {
+        let available = availableHeight.isFinite ? max(0, availableHeight) : 0
+        let state = stateLineHeight.isFinite ? max(stateHeight, stateLineHeight) : stateHeight
+        let captionsFloor = compactCaptionsMinimumHeight.isFinite
+            ? max(compactCaptionsMinHeight, compactCaptionsMinimumHeight)
+            : compactCaptionsMinHeight
+        let designOrb = make(hasWindow: false, captionsVisible: captionsVisible).orbDiameter
+        let ceiling = min(designOrb, maximumOrbDiameter.isFinite ? max(0, maximumOrbDiameter) : designOrb)
+        let withoutCaptions = available - columnGap - state
+        var showsCaptions = captionsVisible
+        var orbRoom = withoutCaptions - (stateToCaptionsGap + captionsFloor)
+        if showsCaptions, orbRoom < min(minimumOrbDiameterWithWindow, ceiling) {
+            showsCaptions = false
+        }
+        if !showsCaptions { orbRoom = withoutCaptions }
+        return .init(orbDiameter: max(0, min(ceiling, orbRoom)), orbTopMargin: 0, orbBottomMargin: 0, orbOpacity: 1,
+                     orbBlur: 0, windowTop: 0, windowHeight: 0, showsCaptions: showsCaptions)
     }
 
     /// Captions on: the orb is 320 pt; a window covers it and the orb dims to 16 % with a 1.5 pt blur while it keeps

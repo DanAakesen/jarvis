@@ -1048,6 +1048,9 @@ struct JarvisComposer<MenuContent: View>: View {
     let onSend: () -> Void
     var onVoice: (() -> Void)?
     var onStop: (() -> Void)?
+    /// Set where the field is not at the screen's foot to scroll clear of the keyboard: while the field is focused a
+    /// button with this label puts the keyboard away and leaves the draft as it is.
+    var hideKeyboardTitle: String?
     let menu: MenuContent
     @FocusState private var isFocused: Bool
     @State private var lights = JarvisComposerLightsDriver()
@@ -1057,7 +1060,7 @@ struct JarvisComposer<MenuContent: View>: View {
 
     init(placeholder: String, text: Binding<String>, isBusy: Bool = false, isAnimated: Bool = true,
          onSend: @escaping () -> Void, onVoice: (() -> Void)? = nil, onStop: (() -> Void)? = nil,
-         @ViewBuilder menu: () -> MenuContent) {
+         hideKeyboardTitle: String? = nil, @ViewBuilder menu: () -> MenuContent) {
         self.placeholder = placeholder
         _text = text
         self.isBusy = isBusy
@@ -1065,6 +1068,7 @@ struct JarvisComposer<MenuContent: View>: View {
         self.onSend = onSend
         self.onVoice = onVoice
         self.onStop = onStop
+        self.hideKeyboardTitle = hideKeyboardTitle
         self.menu = menu()
     }
 
@@ -1087,6 +1091,12 @@ struct JarvisComposer<MenuContent: View>: View {
                 .padding(.horizontal, 4)
                 .frame(minHeight: 36)
                 .accessibilityIdentifier("composer.field")
+            if isFocused, let hideKeyboardTitle {
+                JarvisComposerIconButton(
+                    title: hideKeyboardTitle, systemImage: "keyboard.chevron.compact.down",
+                    identifier: "composer.keyboard.hide", action: { isFocused = false }
+                )
+            }
             trailing
         }
         .padding(6)
@@ -1116,9 +1126,10 @@ struct JarvisComposer<MenuContent: View>: View {
 
 extension JarvisComposer where MenuContent == EmptyView {
     init(placeholder: String, text: Binding<String>, isBusy: Bool = false, isAnimated: Bool = true,
-         onSend: @escaping () -> Void, onVoice: (() -> Void)? = nil, onStop: (() -> Void)? = nil) {
+         onSend: @escaping () -> Void, onVoice: (() -> Void)? = nil, onStop: (() -> Void)? = nil,
+         hideKeyboardTitle: String? = nil) {
         self.init(placeholder: placeholder, text: text, isBusy: isBusy, isAnimated: isAnimated, onSend: onSend,
-                  onVoice: onVoice, onStop: onStop, menu: { EmptyView() })
+                  onVoice: onVoice, onStop: onStop, hideKeyboardTitle: hideKeyboardTitle, menu: { EmptyView() })
     }
 }
 

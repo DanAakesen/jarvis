@@ -155,7 +155,17 @@ struct VoiceTypedComposer: View {
                 isRimAnimated: !fixtureMode,
                 onSubmit: { model.sendTypedMessage() },
                 header: { EmptyView() },
-                leading: { EmptyView() },
+                leading: {
+                    if isFocused.wrappedValue {
+                        // Puts the keyboard away and nothing else: the draft stays, nothing is sent, the call goes on.
+                        JarvisComposerIconButton(
+                            title: voice(.hideKeyboard),
+                            systemImage: "keyboard.chevron.compact.down",
+                            identifier: "voice.keyboard.hide",
+                            action: { isFocused.wrappedValue = false }
+                        )
+                    }
+                },
                 actions: {
                     JarvisComposerTrailingButton(
                         slot: .send,

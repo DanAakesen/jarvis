@@ -13,3 +13,23 @@ public enum VoiceFooterLayout {
         return max(0, bottomMargin - max(0, bottomInset))
     }
 }
+
+/// Keeps the typed composer and Send above the keyboard. The stage can lay out taller than the screen leaves it, which
+/// pushed the footer under the keyboard; whatever the cause, the footer is lifted by exactly the part of it that the
+/// keyboard covers, and by nothing when it is clear.
+public enum VoiceKeyboardLayout {
+    /// The keyboard's top edge in screen points, from its end frame; nil while it is down (its frame starts at the
+    /// bottom of the screen) or when the frame is not a number.
+    public static func keyboardTop(endFrameMinY: Double, screenHeight: Double) -> Double? {
+        guard endFrameMinY.isFinite, screenHeight.isFinite, endFrameMinY < screenHeight - 1 else { return nil }
+        return max(0, endFrameMinY)
+    }
+
+    /// How far to raise a footer whose bottom edge is `footerBottom` so it clears a keyboard that starts at
+    /// `keyboardTop` (both in screen points). Overlap under a point is noise and lifts nothing.
+    public static func footerLift(footerBottom: Double, keyboardTop: Double?) -> Double {
+        guard let keyboardTop, footerBottom.isFinite else { return 0 }
+        let overlap = footerBottom - keyboardTop
+        return overlap >= 1 ? overlap : 0
+    }
+}

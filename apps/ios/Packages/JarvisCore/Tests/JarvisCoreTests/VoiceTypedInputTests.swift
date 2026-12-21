@@ -40,6 +40,45 @@ final class VoiceTypedInputTests: XCTestCase {
         XCTAssertEqual(margin(composer: false, inset: 336), 0)
     }
 
+    func testTheStageWithTheKeyboardUpNeverExceedsTheSpaceAboveTheComposer() {
+        for available in stride(from: 0.0, through: 700.0, by: 7.0) {
+            for captions in [true, false] {
+                let stage = VoiceStageLayout.compact(
+                    captionsVisible: captions, availableHeight: available, maximumOrbDiameter: 361
+                )
+                let captionsBlock = stage.showsCaptions
+                    ? VoiceStageLayout.stateToCaptionsGap + VoiceStageLayout.compactCaptionsMinHeight : 0
+                let used = stage.orbDiameter + VoiceStageLayout.columnGap + VoiceStageLayout.stateHeight + captionsBlock
+                // Nothing is laid out taller than the space, unless the state line alone is already taller.
+                if available >= VoiceStageLayout.columnGap + VoiceStageLayout.stateHeight {
+                    XCTAssertLessThanOrEqual(used, available, "captions \(captions), available \(available)")
+                }
+                XCTAssertGreaterThanOrEqual(stage.orbDiameter, 0)
+                XCTAssertEqual(stage.windowHeight, 0)
+                XCTAssertTrue(captions || !stage.showsCaptions)
+            }
+        }
+        // Room left over is not used for anything bigger than the design orb, and the captions give way to the orb
+        // when only one of them fits.
+        XCTAssertEqual(
+            VoiceStageLayout.compact(captionsVisible: true, availableHeight: 900, maximumOrbDiameter: 361).orbDiameter,
+            VoiceStageLayout.make(hasWindow: false, captionsVisible: true).orbDiameter
+        )
+        let tight = VoiceStageLayout.compact(captionsVisible: true, availableHeight: 150, maximumOrbDiameter: 361)
+        XCTAssertFalse(tight.showsCaptions)
+        XCTAssertGreaterThanOrEqual(tight.orbDiameter, VoiceStageLayout.minimumOrbDiameterWithWindow)
+    }
+
+    func testTheFooterRisesByTheOverlapWithTheKeyboardAndOtherwiseStaysPut() {
+        XCTAssertEqual(VoiceKeyboardLayout.footerLift(footerBottom: 852, keyboardTop: 536), 316)
+        XCTAssertEqual(VoiceKeyboardLayout.footerLift(footerBottom: 536, keyboardTop: 536), 0)
+        XCTAssertEqual(VoiceKeyboardLayout.footerLift(footerBottom: 500, keyboardTop: 536), 0)
+        XCTAssertEqual(VoiceKeyboardLayout.footerLift(footerBottom: 852, keyboardTop: nil), 0)
+        // A keyboard that is down has its frame at the bottom of the screen, so it is no keyboard.
+        XCTAssertNil(VoiceKeyboardLayout.keyboardTop(endFrameMinY: 852, screenHeight: 852))
+        XCTAssertEqual(VoiceKeyboardLayout.keyboardTop(endFrameMinY: 536, screenHeight: 852), 536)
+    }
+
     // MARK: Wire
 
     func testSendCarriesOnlyTheIdAndTheText() throws {

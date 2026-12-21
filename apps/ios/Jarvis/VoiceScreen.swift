@@ -2,6 +2,7 @@ import AVFoundation
 import JarvisCore
 import ReplayKit
 import SwiftUI
+import UIKit
 
 enum VoiceScreenMetrics {
     static let voiceControlBottomInset: CGFloat = 24
@@ -14,6 +15,20 @@ enum VoiceScreenMetrics {
     static let voiceVideoEntranceScale: CGFloat = 0.92
     static let voiceMinimizeSpringResponse: CGFloat = 0.38
     static let voiceMinimizeSpringDamping: CGFloat = 0.9
+    /// The stage's own coordinate space, so the footer's top edge is measured where the stage ends.
+    static let stageSpace = "voice.stage"
+}
+
+/// Keeps a layer mounted, with its state, while it is not shown: the windows during typing with the keyboard up.
+private struct VoiceStageHidden: ViewModifier {
+    let isHidden: Bool
+
+    func body(content: Content) -> some View {
+        content
+            .opacity(isHidden ? 0 : 1)
+            .allowsHitTesting(!isHidden)
+            .accessibilityHidden(isHidden)
+    }
 }
 
 struct VoiceScreenView: View {
@@ -44,6 +59,13 @@ struct VoiceScreenView: View {
     /// The state line as laid out, taller at large text, so the window under it never overlaps it.
     @State private var stateLineHeight: CGFloat?
     @State private var typedFocused = false
+    /// Where the keyboard's top edge is on the screen while it is up; nil while it is down. The stage packs into the
+    /// room above the typed composer only then.
+    @State private var keyboardTop: CGFloat?
+    /// The footer's bottom edge on the screen and its top edge in the stage, after any lift, so the stage and the
+    /// lift both follow where the footer really is.
+    @State private var footerBottom: CGFloat = 0
+    @State private var footerTop: CGFloat?
     @ScaledMetric(relativeTo: .body) private var scaledCaptionOlderSize = JarvisFont.readable(VoiceDesign.captionOlderSize)
     @ScaledMetric(relativeTo: .body) private var scaledCaptionCurrentSize = JarvisFont.readable(VoiceDesign.captionCurrentSize)
 
@@ -51,14 +73,19 @@ struct VoiceScreenView: View {
         GeometryReader { geometry in
             let insets = geometry.safeAreaInsets
             let size = geometry.size
-            let layout = stageLayout(size: size, insets: insets)
+            let fitted = stageLayout(size: size, insets: insets)
+            let packed = keyboardTop != nil
+            let layout = packed ? keyboardStageLayout(size: size, insets: insets) : fitted
+            let lift = CGFloat(VoiceKeyboardLayout.footerLift(
+                footerBottom: Double(footerBottom), keyboardTop: keyboardTop.map(Double.init)
+            ))
             ZStack(alignment: .top) {
                 // The control row is the stage's floating footer (`jarvisPageFooter`, the bottom inset pages use
-                // for floating controls): the orb, captions and windows lay out in the height above it.
-                ZStack(alignment: .top) {
-                    column(layout: layout, size: size)
-                    windowLayer(layout: layout, size: size, insets: insets)
-                    videoWindowLayer(layout: layout)
+                // for floating controls): the orb, captions and windows lay out in the height above it. The stage
+                // is an overlay on a base that takes the room the footer leaves, so a stage taller than that room
+                // runs on under the footer instead of pushing the footer, the typed composer and Send down.
+                Color.clear.overlay(alignment: .top) {
+                    stage(layout: layout, fitted: fitted, hidesWindows: packed && !expandedWindow, size: size, insets: insets)
                 }
                 .jarvisPageFooter {
                     // Its own view (see `VoiceFooter`): built inline, the footer's builders ran inside this body.
@@ -75,6 +102,12 @@ struct VoiceScreenView: View {
                         onEnd: endVoice
                     )
                     .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { controlsBlock = $0 }
+                    // Whatever of the footer the keyboard covers, so Send and the field are never under it.
+                    .padding(.bottom, lift)
+                    .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).maxY } action: { footerBottom = $0 }
+                    .onGeometryChange(for: CGFloat.self) {
+                        $0.frame(in: .named(VoiceScreenMetrics.stageSpace)).minY
+                    } action: { footerTop = $0 }
                 }
                 if showsPlus {
                     plusLayer
@@ -86,7 +119,7 @@ struct VoiceScreenView: View {
                         isPaused: model.isCameraInterrupted,
                         canSwitch: model.canSwitchCamera,
                         area: size,
-                        bottomClearance: controlsTopClearance(insets: insets),
+                        bottomClearance: controlsTopClearance(insets: insets, size: size),
                         onExpand: { videoExpanded = true },
                         onStop: { Task { await model.stopCamera() } },
                         onSwitch: { model.switchCamera() }
@@ -95,11 +128,19 @@ struct VoiceScreenView: View {
                 }
             }
             .frame(width: size.width, height: size.height)
+            .coordinateSpace(name: VoiceScreenMetrics.stageSpace)
             .jarvisAnimation(VoiceDesign.fadeAnimation, value: showsPlus)
+            .jarvisAnimation(VoiceDesign.fadeAnimation, value: packed)
             .jarvisAnimation(VoiceScreenMetrics.videoMotion, value: videoMode)
             .jarvisAnimation(VoiceScreenMetrics.videoMotion, value: model.sharedPhoto != nil)
         }
         .toolbar(.hidden, for: .navigationBar)
+        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillChangeFrameNotification)) { note in
+            keyboardTop = Self.keyboardTop(from: note)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { _ in
+            keyboardTop = nil
+        }
         .onAppear {
             showsPlus = model.screenshotOpensPlus
             videoExpanded = model.screenshotVideoExpanded
@@ -205,12 +246,79 @@ struct VoiceScreenView: View {
         return .fitting(
             hasWindow: windowPresent || fillsSlot,
             captionsVisible: model.isCaptionsEnabled,
-            availableHeight: Double(size.height - controlsTopClearance(insets: insets) - VoiceDesign.columnTopInset),
+            availableHeight: Double(
+                size.height - controlsTopClearance(insets: insets, size: size) - VoiceDesign.columnTopInset
+            ),
             maximumOrbDiameter: Double(size.width - 2 * VoiceDesign.columnSideInset),
             windowContentHeight: windowPresent && !fillsSlot ? windowContentHeight.map(Double.init) : nil,
             stateLineHeight: stateLineHeight.map(Double.init) ?? VoiceStageLayout.stateHeight,
             compactCaptionsMinimumHeight: compactCaptionsMinimumHeight
         )
+    }
+
+    /// While the keyboard is up the orb, state line and captions pack into the room above the typed composer, so the
+    /// field and Send keep it. The windows give way until the keyboard is put away.
+    private func keyboardStageLayout(size: CGSize, insets: EdgeInsets) -> VoiceStageLayout {
+        .compact(
+            captionsVisible: model.isCaptionsEnabled && !isError,
+            availableHeight: Double(
+                size.height - controlsTopClearance(insets: insets, size: size) - VoiceDesign.columnTopInset
+            ),
+            maximumOrbDiameter: Double(size.width - 2 * VoiceDesign.columnSideInset),
+            stateLineHeight: stateLineHeight.map(Double.init) ?? VoiceStageLayout.stateHeight,
+            compactCaptionsMinimumHeight: compactCaptionsMinimumHeight
+        )
+    }
+
+    /// The keyboard's top edge in screen points from a frame-change notification, nil once it is down.
+    private static func keyboardTop(from note: Notification) -> CGFloat? {
+        guard let frame = (note.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? NSValue)?.cgRectValue else {
+            return nil
+        }
+        let screen = note.object as? UIScreen
+        let screenHeight = screen?.bounds.height ?? UIApplication.shared.connectedScenes
+            .compactMap { ($0 as? UIWindowScene)?.screen.bounds.height }.first
+        guard let screenHeight else { return nil }
+        return VoiceKeyboardLayout.keyboardTop(
+            endFrameMinY: Double(frame.minY), screenHeight: Double(screenHeight)
+        ).map { CGFloat($0) }
+    }
+
+    /// The orb, captions and windows. With the keyboard up the windows are kept (their state survives) but not shown,
+    /// and a tap or a swipe down on the stage puts the keyboard away instead of minimising the call.
+    private func stage(
+        layout: VoiceStageLayout, fitted: VoiceStageLayout, hidesWindows: Bool, size: CGSize, insets: EdgeInsets
+    ) -> some View {
+        ZStack(alignment: .top) {
+            column(layout: layout, size: size)
+            keyboardDismissLayer
+            windowLayer(layout: fitted, size: size, insets: insets)
+                .modifier(VoiceStageHidden(isHidden: hidesWindows))
+            videoWindowLayer(layout: fitted)
+                .modifier(VoiceStageHidden(isHidden: hidesWindows))
+        }
+    }
+
+    /// Over the stage while the field has the keyboard: any tap, and a swipe down, only puts the keyboard away. The
+    /// draft stays, nothing is sent and the call goes on; the stage's own gestures wait until the keyboard is down.
+    @ViewBuilder
+    private var keyboardDismissLayer: some View {
+        if typedFocused {
+            Color.clear
+                .contentShape(Rectangle())
+                .onTapGesture { typedFocused = false }
+                .gesture(
+                    DragGesture(minimumDistance: VoiceScreenMetrics.voiceVerticalSwipeDistance)
+                        .onEnded { value in
+                            let direction = VoiceVerticalSwipe(
+                                translation: value.translation,
+                                minimumDistance: VoiceScreenMetrics.voiceVerticalSwipeDistance
+                            )
+                            if direction == .down { typedFocused = false }
+                        }
+                )
+                .accessibilityHidden(true)
+        }
     }
 
     // MARK: Video
@@ -402,10 +510,10 @@ struct VoiceScreenView: View {
                     action: minimizeVoice
                 ))
 
-                if showsCaptionsArea {
+                if showsCaptionsArea && layout.showsCaptions {
                     VoiceCaptionsView(
                         model: model,
-                        isCompactForWindow: windowPresent,
+                        isCompactForWindow: windowPresent || keyboardTop != nil,
                         compactMinHeight: CGFloat(compactCaptionsMinimumHeight)
                     )
                         .opacity(isReconnecting ? VoiceDesign.captionsReconnectingOpacity : 1)
@@ -423,6 +531,7 @@ struct VoiceScreenView: View {
         .accessibilityHidden(expandedWindow)
         .jarvisAnimation(VoiceDesign.fadeAnimation, value: expandedWindow)
         .jarvisAnimation(VoiceDesign.fadeAnimation, value: showsCaptionsArea)
+        .jarvisAnimation(VoiceDesign.fadeAnimation, value: layout.showsCaptions)
     }
 
     @ViewBuilder
@@ -464,7 +573,7 @@ struct VoiceScreenView: View {
     @ViewBuilder
     private func windowLayer(layout: VoiceStageLayout, size: CGSize, insets: EdgeInsets) -> some View {
         if let workspaceRuntime {
-            let controlsBlock = controlsTopClearance(insets: insets)
+            let controlsBlock = controlsTopClearance(insets: insets, size: size)
             let maximum = expandedWindow
                 ? max(0, size.height - controlsBlock) : CGFloat(layout.windowHeight)
             VStack(spacing: 0) {
@@ -486,10 +595,12 @@ struct VoiceScreenView: View {
         }
     }
 
-    /// From the bottom of the safe area to the top of the control row, plus the gap above it: the measured footer
-    /// once it is laid out, its drawn size before.
-    private func controlsTopClearance(insets: EdgeInsets) -> CGFloat {
-        controlsBlock
+    /// From the bottom of the stage to the top of the control row, plus the gap above it: the measured footer once it
+    /// is laid out, its drawn size before. While the keyboard is up it is the footer's measured top instead, which
+    /// follows the footer wherever the keyboard leaves it.
+    private func controlsTopClearance(insets: EdgeInsets, size: CGSize) -> CGFloat {
+        if keyboardTop != nil, let footerTop { return max(0, size.height - footerTop) }
+        return controlsBlock
             ?? max(0, VoiceDesign.controlBottom - insets.bottom) + VoiceDesign.controlSize + VoiceDesign.controlGap
     }
 
