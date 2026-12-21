@@ -403,9 +403,8 @@ final class SharedChatDraftTests: XCTestCase {
         var sending = try storedDraft(draftBefore, revision: 3)
         sending.beginSubmission()
         sending.edit("follow-up")
-        sending.acceptedSubmission(revision: 3)
         sending.observe(vouched)
-        XCTAssertEqual(sending.text, "follow-up")
+        XCTAssertEqual(sending.text, "follow-up", "A send nobody confirmed yet is not proof that the passage came after it")
         XCTAssertEqual(sending.conflict?.text, draftAfter)
 
         var open = try storedDraft(draftBefore, revision: 3)
@@ -558,5 +557,416 @@ final class SharedChatDraftTests: XCTestCase {
             XCTAssertEqual(SharedChatDraftHandoff.sha256Hex(Array(words.utf8)), digest, words)
             XCTAssertEqual(SharedChatDraftHandoff.portableSHA256(Array(words.utf8)).map { String(format: "%02x", $0) }.joined(), digest, words)
         }
+    }
+
+    // MARK: One send of A, a stopped passage P and the next draft B, on a phone against the backend's draft rules
+
+    /// The backend's draft rules reduced to what a phone can observe: a compare-and-set save, a send that consumes the
+    /// draft it names, and a stopped passage added to the draft (pinned to the revision Windows saw, or to none). The
+    /// handoff mark names exactly the revision the append made and lives in memory only. A send keeps only the passage
+    /// when that mark proves the stored draft is the sent revision plus the passage, and otherwise leaves the draft as
+    /// it is. Every read, save and message is counted.
+    private final class DraftServer {
+        private(set) var text: String
+        private(set) var revision: Int
+        private var mark: (revision: Int, base: Int, passage: String)?
+        private(set) var reads = 0
+        private(set) var saves = 0
+        private(set) var appliedSaves = 0
+        private(set) var sent: [String] = []
+
+        init(text: String, revision: Int) {
+            self.text = text
+            self.revision = revision
+        }
+
+        func read() -> SharedChatDraftSnapshot {
+            reads += 1
+            return view()
+        }
+
+        private func view() -> SharedChatDraftSnapshot {
+            guard let mark, mark.revision == revision else { return .init(text: text, revision: revision) }
+            let digest = SharedChatDraftHandoff.sha256Hex(Array(mark.passage.utf8))
+            return .init(text: text, revision: revision, handoff: .init(id: "stop-1", baseRevision: mark.base, digest: digest))
+        }
+
+        func save(_ saved: String, expected: Int) -> (applied: Bool, draft: SharedChatDraftSnapshot) {
+            saves += 1
+            guard expected == revision else { return (false, view()) }
+            text = saved
+            revision += 1
+            mark = nil
+            appliedSaves += 1
+            return (true, view())
+        }
+
+        @discardableResult
+        func addPassage(_ passage: String, pinnedTo pinned: Int? = nil) -> Bool {
+            if let pinned, pinned != revision { return false }
+            mark = (revision + 1, revision, passage)
+            text = text.isEmpty ? passage : text + "\n\n" + passage
+            revision += 1
+            return true
+        }
+
+        func send(_ message: String, namingDraft draftRevision: Int?, proving: Bool = true) {
+            sent.append(message)
+            guard let draftRevision else { return }
+            if draftRevision == revision {
+                text = ""
+                revision += 1
+                mark = nil
+            } else if proving, let proof = mark, proof.revision == revision, proof.base == draftRevision, revision == draftRevision + 1 {
+                text = proof.passage
+                revision += 1
+                mark = nil
+            }
+        }
+    }
+
+    /// What `JarvisSharedChatDraft` does, step by step: sync is suspended from the press until the ticket closes (a save
+    /// already under way is the one thing that still lands), the revision of a clearing send is read after that save and,
+    /// once a receipt was seen, from a reread that must be empty, a ticket closes by applying the box's text and
+    /// persisting, and a rebuilt process restores the last persisted state and the box. The app glue is not compiled
+    /// here; this mirrors its calls into the state, which is what carries the behaviour.
+    private final class Phone {
+        struct Ticket { let text: String; let mayClear: Bool }
+        let server: DraftServer
+        private(set) var state = SharedChatDraftState()
+        private(set) var editor = ""
+        private(set) var shown: [String] = []
+        private var persisted = Data()
+        private var persistedEditor = ""
+        private var tickets = 0
+        private var saveUnderWay: (() -> Void)?
+
+        init(_ server: DraftServer) {
+            self.server = server
+            state.observe(server.read())
+            editor = state.text
+            persist()
+        }
+
+        private func persist() {
+            persisted = try! JSONEncoder().encode(state)
+            persistedEditor = editor
+        }
+
+        private func show() {
+            guard tickets == 0, editor != state.text else { return }
+            editor = state.text
+            persistedEditor = editor
+            shown.append(editor)
+        }
+
+        func type(_ text: String) {
+            editor = text
+            state.edit(text)
+            persist()
+        }
+
+        func refresh() {
+            guard tickets == 0 else { return }
+            if let text = state.pending, state.conflict == nil, !state.awaitingClear {
+                let result = server.save(text, expected: state.base.revision)
+                if result.applied { state.acknowledgeWrite(result.draft, submitted: text) } else { state.observe(result.draft) }
+            } else {
+                state.observe(server.read())
+            }
+            persist()
+            show()
+        }
+
+        func settle() { for _ in 0..<4 { refresh() } }
+
+        /// A read that was answered late, after newer ones.
+        func read(_ late: SharedChatDraftSnapshot) {
+            guard tickets == 0 else { return }
+            state.observe(late)
+            persist()
+            show()
+        }
+
+        /// A save the phone started before the press: the server applied it, and its answer is still on the way.
+        func beginSave() {
+            guard let text = state.pending, state.conflict == nil, !state.awaitingClear, tickets == 0 else { return }
+            let result = server.save(text, expected: state.base.revision)
+            saveUnderWay = { [unowned self] in
+                if result.applied { self.state.acknowledgeWrite(result.draft, submitted: text) } else if self.tickets == 0 { self.state.observe(result.draft) }
+                if self.tickets == 0 { self.persist(); self.show() }
+            }
+        }
+
+        func press() -> Ticket {
+            let ticket = Ticket(text: editor, mayClear: state.conflict == nil)
+            tickets += 1
+            state.beginSubmission()
+            editor = ""
+            persistedEditor = ""
+            return ticket
+        }
+
+        func revision(for ticket: Ticket) -> Int? {
+            guard ticket.mayClear else { return nil }
+            saveUnderWay?()
+            saveUnderWay = nil
+            if state.awaitingClear {
+                let remote = server.read()
+                guard remote.text.isEmpty else { return nil }
+                state.observe(remote)
+            }
+            return state.base.revision
+        }
+
+        func finish(draftRevision: Int?, received: Bool) {
+            tickets -= 1
+            if received, let draftRevision { state.acceptedSubmission(revision: draftRevision) }
+            if tickets == 0 {
+                if !editor.isEmpty { state.edit(editor) }
+                persist()
+            }
+        }
+
+        @discardableResult
+        func merge(_ previewed: SharedChatDraftMerge) -> Bool {
+            let joined = state.merge(previewed)
+            persist()
+            show()
+            return joined
+        }
+
+        func rebuild() {
+            state = try! JSONDecoder().decode(SharedChatDraftState.self, from: persisted)
+            editor = persistedEditor
+            tickets = 0
+            saveUnderWay = nil
+            if !editor.isEmpty { state.edit(editor) }
+            show()
+        }
+    }
+
+    private enum PassageOrder: CaseIterable {
+        /// The stop reaches the draft before the send consumes it, and the backend proves the send (only P stays).
+        case beforeTheSend
+        /// The same, but the backend cannot prove the send: the draft stays whole with its mark.
+        case beforeTheSendUnproven
+        /// The send consumed the draft first; the stop pinned to it is refused and lands later on the empty draft.
+        case afterTheSend
+        /// The same, and the phone read the emptied draft before the stop landed.
+        case afterThePhoneReadTheClearedDraft
+    }
+
+    private enum Rebuild { case beforeTheReceipt, afterTheReceipt }
+
+    private let other = "To: Ann Lund\n\nA different follow-up about the offsite."
+
+    /// Press Send on `draftBefore`, let the backend add the stopped passage around the server's consume, optionally type
+    /// a next draft while the send is under way, deliver or lose the receipt, and let the phone settle.
+    private func sendA(_ order: PassageOrder, typing next: [String] = [], received: Bool = true, rebuild: Rebuild? = nil) -> Phone {
+        let server = DraftServer(text: draftBefore, revision: 3)
+        let phone = Phone(server)
+        let ticket = phone.press()
+        let revision = phone.revision(for: ticket)
+        XCTAssertEqual(revision, 3)
+        let (reads, saves) = (server.reads, server.saves)
+        if order == .beforeTheSend || order == .beforeTheSendUnproven { XCTAssertTrue(server.addPassage(passage, pinnedTo: 3)) }
+        for text in next { phone.type(text) }
+        phone.refresh()
+        XCTAssertEqual(server.reads, reads, "Sync is suspended while the send is under way")
+        XCTAssertEqual(server.saves, saves, "Sync is suspended while the send is under way")
+        server.send(ticket.text, namingDraft: revision, proving: order != .beforeTheSendUnproven)
+        if order == .afterTheSend {
+            XCTAssertFalse(server.addPassage(passage, pinnedTo: 3), "A stop pinned to the sent draft is refused once it was consumed")
+            server.addPassage(passage, pinnedTo: server.revision)
+        }
+        if rebuild == .beforeTheReceipt { phone.rebuild() } else { phone.finish(draftRevision: revision, received: received) }
+        if rebuild == .afterTheReceipt { phone.rebuild() }
+        if order == .afterThePhoneReadTheClearedDraft {
+            phone.refresh()
+            server.addPassage(passage, pinnedTo: server.revision)
+        }
+        phone.settle()
+        XCTAssertEqual(server.sent, [draftBefore], "The message went out once: nothing the phone does posts it again")
+        return phone
+    }
+
+    private func count(of block: String, in text: String) -> Int { text.components(separatedBy: block).count - 1 }
+
+    func testAProvenSendLeavesOnlyTheStoppedPassageWhicheverWayTheBackendAddedIt() {
+        for (order, saved) in [(PassageOrder.beforeTheSend, 0), (.beforeTheSendUnproven, 1), (.afterTheSend, 0), (.afterThePhoneReadTheClearedDraft, 0)] {
+            let phone = sendA(order)
+            XCTAssertEqual(phone.state.text, passage, "\(order)")
+            XCTAssertEqual(phone.editor, passage, "\(order)")
+            XCTAssertNil(phone.state.conflict, "\(order)")
+            XCTAssertEqual(phone.server.text, passage, "\(order): the server keeps the passage once")
+            XCTAssertEqual(phone.server.appliedSaves, saved, "\(order): only an unproven send needs the passage saved on its own")
+            XCTAssertFalse(phone.shown.contains { $0.contains(draftBefore) }, "\(order): the sent draft is never put back in the box")
+        }
+    }
+
+    func testANextDraftTypedDuringTheSendKeepsItsRecipientAndTheStoppedPassageIsAddedOnceOrAsked() throws {
+        // The owner's new draft (with its own recipient) and the same words typed again, also after typing something else.
+        for (typed, keystrokes) in [(other, [other]), (draftBefore, [draftBefore]), (draftBefore, ["x", draftBefore])] {
+            for order in PassageOrder.allCases {
+                let phone = sendA(order, typing: keystrokes)
+                let both = typed + "\n\n" + passage
+                let silently = order == .beforeTheSendUnproven || order == .afterThePhoneReadTheClearedDraft
+                XCTAssertEqual(phone.state.text, silently ? both : typed, "\(order)")
+                XCTAssertEqual(phone.state.conflict == nil, silently, "\(order)")
+                if silently {
+                    XCTAssertEqual(phone.server.text, both, "\(order): saved against the revision the phone read")
+                    // Words that are already the server's draft need no save.
+                    let alreadyThere = order == .beforeTheSendUnproven && typed == draftBefore
+                    XCTAssertEqual(phone.server.appliedSaves, alreadyThere ? 0 : 1, "\(order)")
+                } else {
+                    // Nothing proves what the other draft is, so no save overwrote it and both stay for the owner.
+                    XCTAssertEqual(phone.state.conflict?.text, passage, "\(order)")
+                    XCTAssertEqual(phone.server.text, passage, "\(order)")
+                    XCTAssertEqual(phone.server.appliedSaves, 0, "\(order)")
+                    XCTAssertEqual(phone.state.base.revision, 3, "\(order)")
+                    let preview = try XCTUnwrap(phone.state.mergePreview, "\(order)")
+                    XCTAssertEqual(preview, SharedChatDraftMerge(text: both, revision: phone.server.revision))
+                    XCTAssertTrue(phone.merge(preview))
+                    phone.settle()
+                    XCTAssertEqual(phone.server.text, both, "\(order): saved once the owner joined both")
+                    XCTAssertEqual(phone.server.appliedSaves, 1, "\(order)")
+                }
+                XCTAssertEqual(phone.state.text, both, "\(order)")
+                XCTAssertEqual(count(of: passage, in: phone.state.text), 1, "\(order)")
+                XCTAssertEqual(count(of: typed, in: phone.state.text), 1, "\(order)")
+            }
+        }
+    }
+
+    func testASendWhoseReceiptNeverCameIsReadTheOrdinaryWayWithNothingSentOrOverwritten() throws {
+        for order in [PassageOrder.beforeTheSend, .afterTheSend] {
+            let quiet = sendA(order, received: false)
+            XCTAssertEqual(quiet.state.text, passage, "\(order): the draft the server holds is adopted")
+            XCTAssertEqual(quiet.server.saves, 0, "\(order)")
+
+            let typed = sendA(order, typing: [other], received: false)
+            XCTAssertEqual(typed.state.text, other, "\(order)")
+            XCTAssertEqual(typed.state.conflict?.text, passage, "\(order)")
+            XCTAssertEqual(typed.server.text, passage, "\(order)")
+            XCTAssertEqual(typed.server.saves, 1, "\(order): the one save was refused, never applied")
+            XCTAssertEqual(typed.server.appliedSaves, 0, "\(order)")
+            XCTAssertEqual(typed.state.mergePreview?.text, other + "\n\n" + passage, "\(order)")
+        }
+        // Nothing says the draft was stored, so the draft the server still holds (A with the passage) is read as it is
+        // and never sent; typing something else keeps both.
+        let unproven = sendA(.beforeTheSendUnproven, received: false)
+        XCTAssertEqual(unproven.state.text, draftAfter)
+        XCTAssertEqual(unproven.server.appliedSaves, 0)
+        let typed = sendA(.beforeTheSendUnproven, typing: [other], received: false)
+        XCTAssertEqual(typed.state.text, other)
+        XCTAssertEqual(typed.state.conflict?.text, draftAfter)
+        XCTAssertEqual(typed.server.appliedSaves, 0)
+    }
+
+    func testAnOlderReadOfTheDraftThePassageWasAddedToNeverBringsBackTheSentDraftInEitherOrder() throws {
+        func run(typing next: [String], staleFirst: Bool) -> Phone {
+            let server = DraftServer(text: draftBefore, revision: 3)
+            let phone = Phone(server)
+            let ticket = phone.press()
+            let revision = phone.revision(for: ticket)
+            server.addPassage(passage, pinnedTo: 3)
+            let stale = server.read()
+            for text in next { phone.type(text) }
+            server.send(ticket.text, namingDraft: revision)
+            phone.finish(draftRevision: revision, received: true)
+            if staleFirst { phone.read(stale) }
+            phone.refresh()
+            let settled = phone.state
+            if !staleFirst {
+                phone.read(stale)
+                XCTAssertEqual(phone.state, settled, "A read older than the newest one changes nothing")
+            }
+            phone.settle()
+            return phone
+        }
+        for staleFirst in [false, true] {
+            let quiet = run(typing: [], staleFirst: staleFirst)
+            XCTAssertEqual(quiet.state.text, passage, "stale first: \(staleFirst)")
+            XCTAssertNil(quiet.state.pending)
+            XCTAssertEqual(quiet.server.text, passage)
+            XCTAssertEqual(quiet.server.appliedSaves, 0)
+            XCTAssertFalse(quiet.shown.contains { $0.contains(draftBefore) })
+
+            let typed = run(typing: [other], staleFirst: staleFirst)
+            // An older read first has already carried the passage into the owner's draft; either way it appears once.
+            XCTAssertEqual(typed.state.text, staleFirst ? other + "\n\n" + passage : other, "stale first: \(staleFirst)")
+            XCTAssertEqual(typed.state.conflict?.text, passage, "The newest draft is the one the owner chooses about")
+            XCTAssertEqual(typed.state.mergePreview?.text, other + "\n\n" + passage, "The passage once, after the owner's draft")
+            XCTAssertEqual(typed.server.text, passage)
+            XCTAssertEqual(typed.server.appliedSaves, 0)
+            XCTAssertTrue(typed.merge(try XCTUnwrap(typed.state.mergePreview)))
+            typed.settle()
+            XCTAssertEqual(typed.server.text, other + "\n\n" + passage)
+            XCTAssertEqual(typed.server.appliedSaves, 1)
+        }
+    }
+
+    func testALateReceiptAfterTheDraftMovedOnOrWhileAChoiceIsOpenChangesNothingAndARefreshDuringTheChoiceDoesNotEither() {
+        // The receipt for the send of revision 3 reaches the state only after the draft is already revision 5.
+        let moved = sendA(.beforeTheSend, received: false)
+        var late = moved.state
+        late.acceptedSubmission(revision: 3)
+        XCTAssertEqual(late, moved.state)
+
+        // Or while the owner's next draft and the passage wait for a choice.
+        let open = sendA(.beforeTheSend, typing: [other], received: false)
+        XCTAssertNotNil(open.state.conflict)
+        var choosing = open.state
+        choosing.acceptedSubmission(revision: 3)
+        XCTAssertEqual(choosing, open.state, "A receipt never starts a clear while a choice is open")
+        let (state, saves) = (open.state, open.server.saves)
+        for _ in 0..<3 { open.refresh() }
+        XCTAssertEqual(open.state, state, "A background refresh changes nothing while the choice is open")
+        XCTAssertEqual(open.server.saves, saves)
+    }
+
+    func testARebuiltProcessContinuesTheSamePathBeforeOrAfterTheReceiptAndKeepsEveryVersion() {
+        // After the receipt: the clear in progress and the box are restored, and the same read gives the same answer.
+        let asked = sendA(.beforeTheSend, typing: [other], rebuild: .afterTheReceipt)
+        XCTAssertEqual(asked.state.text, other)
+        XCTAssertEqual(asked.state.conflict?.text, passage)
+        XCTAssertEqual(asked.server.appliedSaves, 0)
+        let unproven = sendA(.beforeTheSendUnproven, rebuild: .afterTheReceipt)
+        XCTAssertEqual(unproven.state.text, passage)
+        XCTAssertEqual(unproven.server.text, passage)
+        XCTAssertFalse(unproven.shown.contains { $0.contains(draftBefore) })
+
+        // Before the receipt only the draft the server holds is known: it is read the ordinary way, and nothing is sent.
+        let quiet = sendA(.beforeTheSend, rebuild: .beforeTheReceipt)
+        XCTAssertEqual(quiet.state.text, passage)
+        XCTAssertEqual(quiet.server.appliedSaves, 0)
+        let typed = sendA(.beforeTheSend, typing: [other], rebuild: .beforeTheReceipt)
+        XCTAssertEqual(typed.state.text, other)
+        XCTAssertEqual(typed.state.conflict?.text, passage)
+        XCTAssertEqual(typed.server.text, passage, "The next draft never overwrote the passage")
+        XCTAssertEqual(typed.server.appliedSaves, 0)
+    }
+
+    func testASaveAlreadyUnderWayWhenSendIsPressedMovesTheBaseBeforeTheSendNamesTheDraft() {
+        let server = DraftServer(text: draftBefore, revision: 3)
+        let phone = Phone(server)
+        let words = draftBefore + " Thanks."
+        phone.type(words)
+        phone.beginSave()
+        let ticket = phone.press()
+        XCTAssertEqual(ticket.text, words)
+        let revision = phone.revision(for: ticket)
+        XCTAssertEqual(revision, 4, "The send names the draft that save made, not the older one")
+        server.addPassage(passage, pinnedTo: 4)
+        server.send(ticket.text, namingDraft: revision)
+        phone.finish(draftRevision: revision, received: true)
+        phone.settle()
+        XCTAssertEqual(server.sent, [words])
+        XCTAssertEqual(server.text, passage)
+        XCTAssertEqual(server.appliedSaves, 1, "Only the save that was already under way")
+        XCTAssertEqual(phone.state.text, passage)
+        XCTAssertNil(phone.state.conflict)
+        XCTAssertFalse(phone.shown.contains { $0.contains(words) })
     }
 }

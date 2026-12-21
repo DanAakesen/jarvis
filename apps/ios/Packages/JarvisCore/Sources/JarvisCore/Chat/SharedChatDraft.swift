@@ -49,7 +49,12 @@ public struct SharedChatDraftState: Codable, Equatable, Sendable {
     /// passage (see `holds`): words the owner pasted say nothing about this stop, so they are never taken as proof that it
     /// was joined, and both versions stay.
     public mutating func observe(_ remote: SharedChatDraftSnapshot) {
-        guard remote.revision >= base.revision else { return }
+        // A read older than the base, or older than the draft an open choice already holds, arrived out of order.
+        guard remote.revision >= max(base.revision, conflict?.revision ?? 0) else { return }
+        if let passage = passageBehindSentDraft(in: remote) {
+            continueAfterSentDraft(remote, passage: passage)
+            return
+        }
         let joined = joinedPassage(from: remote)
         let remote = remote.plain
         let sentAndCleared = awaitingClear && remote.revision > base.revision && remote.text.isEmpty
@@ -72,6 +77,37 @@ public struct SharedChatDraftState: Codable, Equatable, Sendable {
         } else {
             conflict = remote
         }
+    }
+
+    /// The passage a verified handoff mark names on the very next revision after the draft whose send the server just
+    /// accepted, or nil. That draft is stored as a message, so the mark is proof that everything after it is the stopped
+    /// passage and nothing of what was sent: text, revision, base and digest say so, never a comparison of words.
+    /// Without the mark (another replica, a restart, a later revision) nothing is known beyond the revisions, and the
+    /// ordinary reading below keeps both versions. An open choice is never dissolved by this.
+    private func passageBehindSentDraft(in remote: SharedChatDraftSnapshot) -> String? {
+        guard awaitingClear, conflict == nil else { return nil }
+        return remote.handoff?.passage(in: remote, after: base)
+    }
+
+    /// The sent draft is never staged again: the draft the server holds is the sent text plus the passage, so only the
+    /// passage is carried on, as a normal edit against that revision (the next save replaces the server's copy of the sent
+    /// text, and one that already moved on is simply read back). The owner's newer edit keeps first place and the passage
+    /// is added once, after a blank line. An edit that already holds the passage is no proof about this stop, so both
+    /// versions stay under the usual choice, whose joined preview keeps the passage once.
+    private mutating func continueAfterSentDraft(_ remote: SharedChatDraftSnapshot, passage: String) {
+        awaitingClear = false
+        if let local = pending, !Self.isBlank(local) {
+            if Self.holds(passage, in: local) {
+                conflict = remote.plain
+                return
+            }
+            pending = local + "\n\n" + passage
+        } else {
+            pending = passage
+        }
+        base = remote.plain
+        conflict = nil
+        if pending == base.text { pending = nil }
     }
 
     /// The owner's unsent edit with a verified passage added, or nil when this draft is not one to join on its own. The
@@ -157,6 +193,8 @@ public struct SharedChatDraftState: Codable, Equatable, Sendable {
     }
 
     public mutating func acknowledgeWrite(_ remote: SharedChatDraftSnapshot, submitted: String) {
+        // A result older than what this device already read never moves the base back.
+        guard remote.revision >= base.revision else { return }
         base = remote.plain
         if pending == submitted { pending = nil }
         conflict = nil
@@ -181,7 +219,9 @@ public struct SharedChatDraftState: Codable, Equatable, Sendable {
     }
 
     public mutating func acceptedSubmission(revision: Int) {
-        guard base.revision == revision else { return }
+        // A receipt that arrives after the draft moved on, or while a choice between two drafts is open, proves nothing
+        // about what the box holds now: the choice and the edit stay exactly as they are.
+        guard base.revision == revision, conflict == nil else { return }
         // Acceptance alone does not say whether another client won the draft CAS.
         // Confirm the new base before publishing anything typed during the send.
         awaitingClear = true
