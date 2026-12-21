@@ -1518,7 +1518,7 @@ try {
       situation: piSituationService,
       settings: async signal => (await piStore.readBrainSwitch(config.auth.ownerObjectId, signal)).enabled
         ? proactiveStore.settings.read() : null,
-      preference: async () => (await readSettings(settingsStore)).homeBrief.instruction,
+      instruction: async () => (await readSettings(settingsStore)).homeBriefing.instruction,
       now: () => new Date(),
       // Home has its own admission (sublimit inside the shared cap); it no longer waits on the PI daily allowance.
       budget: async (_settings, at) => homeGenerator ? homeGenerator.admission(at) : 'unavailable',

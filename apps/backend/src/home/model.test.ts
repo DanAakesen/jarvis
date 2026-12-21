@@ -1,7 +1,8 @@
 import { expect, it, vi } from 'vitest';
 import { fallbackModelCatalogue, routineModel } from '../core/model-catalog.js';
 import { createFoundryHomeModel } from './model.js';
-import { homeLimits } from './generation.js';
+import { homeLimits, homeSystemPrompt } from './generation.js';
+import { homeBriefingInstructionLimit } from './instructions.js';
 
 const catalogue = fallbackModelCatalogue();
 const signal = new AbortController().signal;
@@ -107,6 +108,20 @@ it('sends the quoted model and output limit even if the catalogue changes afterw
   const body = JSON.parse(String((f.fetcher.mock.calls[0] as unknown as [unknown, RequestInit])[1].body)) as Record<string, unknown>;
   expect(body.model).toBe(routineModel);
   expect(body.max_completion_tokens).toBe(homeLimits.outputTokens);
+});
+
+it('sends the fixed rules as the system message and the saved instruction in the user message, priced from the same request', async () => {
+  const f = build();
+  const user = JSON.stringify({ now: '2026-07-14T05:30:00Z', instruction: 'Greet me. 漢字', prior: [], summary: '', candidates: [] });
+  const quote = await quoted(f, user);
+  await f.model.complete(user, quote, signal);
+  const body = JSON.parse(String((f.fetcher.mock.calls[0] as unknown as [unknown, RequestInit])[1].body)) as { messages: { role: string; content: string }[] };
+  expect(body.messages).toEqual([{ role: 'system', content: homeSystemPrompt }, { role: 'user', content: user }]);
+  expect(homeSystemPrompt).not.toMatch(/Do not ask questions|Do not address anyone/);
+  expect(JSON.parse(body.messages[1]!.content).instruction).toBe('Greet me. 漢字');
+  // The longest allowed instruction in the widest script still fits one request.
+  const widest = JSON.stringify({ instruction: '漢'.repeat(homeBriefingInstructionLimit) });
+  expect(await f.model.quote(widest, signal)).not.toBe('too_large');
 });
 
 it('lets a catalogue failure surface before anything is reserved', async () => {
