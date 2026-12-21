@@ -140,6 +140,8 @@ interface InputGroup {
   answered?: boolean;
   /** A typed press's one stored answer has been written or found: any later reply of this press is its own message. */
   answerSaved?: boolean;
+  /** The stored message of the earlier press the owner named for this typed press. Its words belong to that turn, so the store keeps no answer of its own for it. */
+  readonly joinsMessageId?: string;
   /** Waiting for the response.create that answers this group: a provider-started response must not take it. */
   claimed?: boolean;
   nextEventSequence: number;
@@ -1227,7 +1229,8 @@ function registerVoiceRoute(
             // A typed press has one stored answer, derived from its stored message: a second write for it, from a retry or another
             // adapter, finds that answer instead of adding one. Any later reply of the same press (a spoken lookup result) is
             // its own message. A store that cannot derive it (no such method) keeps the relay's own write.
-            const pressAnswer = press?.typed && press.persisted && !press.answerSaved && group.announcementSource === null
+            const pressAnswer = press?.typed && press.persisted && !press.answerSaved && group.announcementSource === null &&
+              press.joinsMessageId === undefined
               ? await saveTypedAnswer(store, {
                 owner: ownerObjectId,
                 sessionId,
@@ -2097,16 +2100,18 @@ function registerVoiceRoute(
     };
 
     // Typed owner text (Windows and iPhone scopes): one accepted turn per client message ID for this connection.
-    const typedTurns = new Map<string, { hash: string; messageId?: string }>();
+    const typedTurns = new Map<string, { hash: string; messageId?: string; joins?: string }>();
     // IDs whose last attempt on this call ended without a stored outcome (refused, conflicting, unavailable or lost). The same ID again
     // is a retry reconciling an old receipt, which never cuts the sound of a newer response: only an attempt that stores the press does.
     const unsettledPresses = new Set<string>();
     const TYPED_UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u;
+    // `joins` is the stored message ID of the earlier press the owner chose to correct. It is never filled in by the relay.
     const TYPED_EVENT_KEYS = new Set([
-      'type', 'clientMessageId', 'text', 'windowsOrigin', 'windowsTabGrant', 'mailSelection', 'microphoneSuspended',
+      'type', 'clientMessageId', 'text', 'windowsOrigin', 'windowsTabGrant', 'mailSelection', 'microphoneSuspended', 'joins',
     ]);
     // The iPhone has no Windows origin, tab grant or Mail selection to bind, so any of them is an invalid frame.
-    const IPHONE_TYPED_EVENT_KEYS = new Set(['type', 'clientMessageId', 'text', 'microphoneSuspended']);
+    const IPHONE_TYPED_EVENT_KEYS = new Set(['type', 'clientMessageId', 'text', 'microphoneSuspended', 'joins']);
+    const TYPED_JOINS_PATTERN = /^[1-9]\d{0,18}$/u;
     const typedInputAllowed = (voiceScope === 'windows' || voiceScope === 'iphone') && !optedIn;
     // True once an accepted typed turn carried the binding; the first audio then must not bind again.
     let typedBound = false;
@@ -2143,7 +2148,8 @@ function registerVoiceRoute(
       if (
         typeof rawText !== 'string' || rawText.length > voiceInputTextMaxChars || /\p{Surrogate}/u.test(rawText) ||
         !rawText.trim() || !Object.keys(event).every(key => allowedKeys.has(key)) ||
-        (event.microphoneSuspended !== undefined && typeof event.microphoneSuspended !== 'boolean')
+        (event.microphoneSuspended !== undefined && typeof event.microphoneSuspended !== 'boolean') ||
+        (event.joins !== undefined && !(typeof event.joins === 'string' && TYPED_JOINS_PATTERN.test(event.joins)))
       ) {
         if (awaitingReceipt) {
           closeSession(1008, 'Invalid voice event');
@@ -2153,9 +2159,12 @@ function registerVoiceRoute(
       }
       const text = rawText.trim();
       const hash = createHash('sha256').update(text).digest('hex');
+      const joins = typeof event.joins === 'string' ? event.joins : undefined;
       const known = typedTurns.get(clientMessageId);
       if (known) {
-        if (known.hash !== hash) {
+        // A retry that names another press, or names one for an ID first sent on its own, is not the same press; one that names
+        // none asserts nothing and is the same press. The store applies the same rule across connections.
+        if (known.hash !== hash || (joins !== undefined && known.joins !== joins)) {
           // While the first turn is still being saved its receipt is pending for this id; a rejection under the
           // same id could be taken for that receipt, so the outcome is left unknown by closing the call.
           if (known.messageId === undefined) {
@@ -2228,7 +2237,7 @@ function registerVoiceRoute(
       // cut, the persistence queue or anything else this press awaits, and kept for this request alone. It is bound to the stored
       // message only where this attempt stores it.
       const requestView = app.workContext?.acceptRequest(ownerObjectId);
-      typedTurns.set(clientMessageId, { hash });
+      typedTurns.set(clientMessageId, { hash, ...(joins === undefined ? {} : { joins }) });
       // Whatever spoken turn is still queued here is one the gate released (nothing was heard, or the provider has gone
       // quiet): drop it so no later provider reply is taken for an answer to it. The cut follows with it: a new Send stops the
       // sound at once and never waits for storage, while a retry of an ID that earlier ended without a stored outcome only
@@ -2270,6 +2279,7 @@ function registerVoiceRoute(
         sessionId: pressSessionId,
         text,
         ...(pressContext ? { context: pressContext } : {}),
+        ...(joins === undefined ? {} : { joins }),
         sourceItemId: groupId,
       };
       const pressFailed = (outcome: 'conflict' | 'unavailable', failure?: unknown): void => {
@@ -2302,6 +2312,7 @@ function registerVoiceRoute(
           typed: true,
           persisted: message,
           persistence: Promise.resolve(message),
+          ...(joins === undefined ? {} : { joinsMessageId: joins }),
           nextEventSequence: 0,
         };
         // The stop in view is bound here, once, where this attempt stored the press and before anything can act on it, to the view
@@ -2366,7 +2377,10 @@ function registerVoiceRoute(
           log.info({ outcome: 'already_saved', channel: 'voice', scope: voiceScope, language }, 'voice.typed_input');
           return;
         }
-        pressFailed(saved.status === 'conflict' ? 'conflict' : 'unavailable');
+        // A correction the store refuses (not this owner's unanswered press of this conversation) stores nothing and leaves the ID
+        // free: the draft stays with Dan, and he decides whether to send it on its own. Nothing is inferred or redirected here.
+        if (saved.status === 'join_refused') log.info({ joinRefused: saved.reason, channel: 'voice', scope: voiceScope, language }, 'voice.typed_input');
+        pressFailed(saved.status === 'conflict' || saved.status === 'join_refused' ? 'conflict' : 'unavailable');
       };
       typedPressSaving = true;
       void (async () => {
@@ -2424,6 +2438,22 @@ function registerVoiceRoute(
       }
     };
 
+    // The lookups a device may name in `jarvis.voice.work.stop`: the ones running in this call, announced whenever that set changes.
+    // Only a Windows or iPhone call may send the stop, so only those are told. An older relay never sends this frame, which is how a
+    // device knows it has no id to name.
+    const workStopAllowed = (voiceScope === 'windows' || voiceScope === 'iphone') && !optedIn;
+    let announcedWork = '[]';
+    const publishWork = (): void => {
+      if (!workStopAllowed || !providerReady || controller.signal.aborted || !termination.isActive) return;
+      const work = [...activeToolBatches].flatMap(batch => batch.slots
+        .filter(slot => slot.entry.name === VOICE_TOOL_ASK_JARVIS && !slot.settled)
+        .map(slot => ({ callId: slot.entry.callId, responseId: batch.responseId })));
+      const signature = JSON.stringify(work);
+      if (signature === announcedWork) return;
+      announcedWork = signature;
+      sendClient({ type: 'jarvis.voice.work.active', work });
+    };
+
     /** Ends one batch: its calls get their one tool output, its PI turns stop and nothing is spoken for it. */
     const stopBatch = (batch: ActiveToolBatch): void => {
       activeToolBatches.delete(batch);
@@ -2432,6 +2462,7 @@ function registerVoiceRoute(
         if (slot.entry.name === VOICE_TOOL_ASK_JARVIS) piTurns.cancel(slot.entry.callId);
       }
       settleSupersededToolBatch(batch);
+      publishWork();
     };
 
     /**
@@ -2469,6 +2500,42 @@ function registerVoiceRoute(
       [...new Set([...activeToolBatches, ...owedResumes])].flatMap(batch => batch.slots
         .filter(slot => slot.entry.name === VOICE_TOOL_ASK_JARVIS)
         .map(slot => ({ callId: slot.entry.callId, responseId: batch.responseId, delegationId: slot.entry.callId })));
+
+    /**
+     * A device's stop of one lookup: `{ type: 'jarvis.voice.work.stop', callId, responseId? }` with the ids it was sent in
+     * `jarvis.voice.work.active`. It is this connection's own `stopWork`, so the owner and conversation are the ones this call was
+     * authenticated and created with, and the device supplies neither. It is only the lookup: it cuts no audio, stops no scroll,
+     * sends no Windows control and corrects no message. An id that names nothing running (finished, already stopped, another
+     * call's) stops nothing and is told so; nothing is retried.
+     */
+    const receiveWorkStop = (event: Record<string, unknown>): void => {
+      if (!workStopAllowed) {
+        closeSession(1008, 'Unsupported voice event');
+        return;
+      }
+      const answer = (
+        status: 'stopped' | 'not_running' | 'rejected',
+        ids: { callId?: string; responseId?: string },
+        reason?: 'invalid' | 'not_ready',
+      ): void => sendClient({ type: 'jarvis.voice.work.stop.result', status, ...ids, ...(reason ? { reason } : {}) });
+      const { callId, responseId } = event;
+      if (
+        !Object.keys(event).every(key => key === 'type' || key === 'callId' || key === 'responseId') ||
+        typeof callId !== 'string' || !VALID_ITEM_PATTERN.test(callId) ||
+        (responseId !== undefined && !(typeof responseId === 'string' && VALID_ITEM_PATTERN.test(responseId)))
+      ) {
+        answer('rejected', {}, 'invalid');
+        return;
+      }
+      const ids = { callId, ...(responseId === undefined ? {} : { responseId }) };
+      if (!providerReady || !sessionId) {
+        answer('rejected', ids, 'not_ready');
+        return;
+      }
+      const stopped = stopWork(ids) > 0;
+      log.info({ outcome: stopped ? 'stopped' : 'not_running', channel: 'voice', scope: voiceScope, language }, 'voice.work_stop_request');
+      answer(stopped ? 'stopped' : 'not_running', ids);
+    };
 
     // Nothing Jarvis would be talking over: Dan is not speaking, no turn waits for its reply and no response or create is ahead.
     const resumeQuiet = (): boolean =>
@@ -2796,6 +2863,7 @@ function registerVoiceRoute(
       };
       activeToolBatches.add(batch);
       refreshActivity('tool_started');
+      publishWork();
       const work = runCompletedToolBatch(
         batch,
         AbortSignal.any([controller.signal, batchController.signal]),
@@ -2813,7 +2881,10 @@ function registerVoiceRoute(
       toolTasks.add(work);
       void work.finally(() => {
         toolTasks.delete(work);
-        if (activeToolBatches.delete(batch)) refreshActivity('tool_settled');
+        if (activeToolBatches.delete(batch)) {
+          refreshActivity('tool_settled');
+          publishWork();
+        }
       });
     };
 
@@ -3651,6 +3722,10 @@ function registerVoiceRoute(
       }
       if (event.type === 'jarvis.voice.input_text') {
         receiveTypedInput(event);
+        return;
+      }
+      if (event.type === 'jarvis.voice.work.stop') {
+        receiveWorkStop(event);
         return;
       }
       if (receiveUiNavigationClientEvent(event)) return;
