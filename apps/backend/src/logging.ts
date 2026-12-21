@@ -126,11 +126,14 @@ const ownerSessionEvents = new Set([
   'owner_session.boot_revoke',
 ]);
 
-// The experimental, opt-in Live trial host entry: a call opened, an offer answered, a call ended, a Foundry session the broker reported
-// as orphaned and how its one close ended, how a typed press and its answer were saved, and what a device stop receipt came to.
+// The experimental, opt-in Live trial host entry: a call opened, an offer answered, a call ended, the Foundry sideband dropping or
+// recovering, an epoch ending, Foundry's cumulative usage and its `session.closed`, a Foundry session the broker reported as orphaned
+// and how each attempt and its close ended, how a typed press and its answer were saved, and what a device stop receipt came to.
 const liveEntryEvents = new Set([
   'voice.live_entry.opened', 'voice.live_entry.offer', 'voice.live_entry.ended', 'voice.live_entry.failed',
-  'voice.live_entry.orphan_reported', 'voice.live_entry.orphan_closed', 'voice.live_entry.orphan_unconfirmed',
+  'voice.live_entry.orphan_reported', 'voice.live_entry.orphan_attempt', 'voice.live_entry.orphan_closed',
+  'voice.live_entry.orphan_unconfirmed', 'voice.live_entry.sideband', 'voice.live_entry.epoch_ended',
+  'voice.live_entry.session_usage', 'voice.live_entry.session_closed',
   'voice.live_entry.error', 'voice.live_entry.typed_error', 'voice.live_entry.send_failed',
   'voice.live_entry.close_failed', 'voice.live_entry.conversation_end_failed', 'voice.live_entry.typed_saved',
   'voice.live_entry.typed_refused', 'voice.live_entry.typed_answer', 'voice.live_entry.device_stop',
@@ -458,7 +461,17 @@ function safeFields(input: Record<string, unknown>, historical = false): Record<
     }
     if (typeof input.failure === 'string' && /^[A-Za-z0-9_]{1,60}$/u.test(input.failure)) fields.failure = input.failure;
     if (Number.isSafeInteger(input.epoch) && Number(input.epoch) >= 1 && Number(input.epoch) <= 1_000) fields.epoch = input.epoch;
-    for (const key of ['video', 'session'] as const) {
+    // How a close went: the attempt number, the HTTP status Foundry refused an attach with, the sideband's WebSocket close code, the
+    // seconds Foundry reported (`seconds`, cumulative) and the seconds this host measured (`callSeconds`). Numbers only, never a body or a header.
+    if (Number.isSafeInteger(input.attempt) && Number(input.attempt) >= 1 && Number(input.attempt) <= 10) fields.attempt = input.attempt;
+    if (Number.isSafeInteger(input.attempts) && Number(input.attempts) >= 1 && Number(input.attempts) <= 10) fields.attempts = input.attempts;
+    if (Number.isSafeInteger(input.httpStatus) && Number(input.httpStatus) >= 100 && Number(input.httpStatus) <= 599) fields.httpStatus = input.httpStatus;
+    if (Number.isSafeInteger(input.closeCode) && Number(input.closeCode) >= 1_000 && Number(input.closeCode) <= 4_999) fields.closeCode = input.closeCode;
+    for (const key of ['seconds', 'callSeconds'] as const) {
+      const value = input[key];
+      if (typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 86_400) fields[key] = Math.round(value * 10) / 10;
+    }
+    for (const key of ['video', 'session', 'closeSent'] as const) {
       if (typeof input[key] === 'boolean') fields[key] = input[key];
     }
     return fields;

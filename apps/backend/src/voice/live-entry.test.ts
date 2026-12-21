@@ -1173,7 +1173,7 @@ describe('Live entry: the broker\'s grant on every envelope and one closer per o
     expect(outcomes(harness)).toBe(2);
   });
 
-  it('a close Foundry never confirms is reported unconfirmed once: the broker\'s own timer reports the orphan, the one closer ends at its deadline, and End did not wait for either', async () => {
+  it('a close Foundry never confirms is retried on the reattach schedule and then reported unconfirmed once: End did not wait, and nothing says closed', async () => {
     const harness = await startHarness();
     const device = harness.device();
     const call = await enter(harness, device);
@@ -1183,19 +1183,124 @@ describe('Live entry: the broker\'s grant on every envelope and one closer per o
     expect(device.of('jarvis.live.ended')).toEqual([{ type: 'jarvis.live.ended', reason: 'end', jarvisSessionId: call.jarvisSessionId, grantId: call.grantId }]);
     await until(() => harness.closes(call.sessionId) === 1, 'session.close at Foundry');
     expect(harness.logged('voice.live_entry.orphan_reported')).toBe(0);
+    expect(harness.logged('voice.live_entry.epoch_ended')).toBe(1);
 
-    // Step by step: moving the manual clock past the closer's own attach deadline would make its attach the failure instead.
-    await advanceUntil(harness, PROPOSED_LIVE_BOUNDS.closeMs, () => harness.logged('voice.live_entry.orphan_reported') === 1, 'the broker\'s close deadline');
-    await until(() => harness.closes(call.sessionId) === 2, 'the closer\'s own session.close');
-    expect(outcomes(harness)).toBe(0);
-    await advanceUntil(harness, PROPOSED_LIVE_BOUNDS.closeMs, () => outcomes(harness) === 1, 'the closer\'s close deadline');
+    // Small steps: one jump past an attach deadline would make that attach the failure instead of the missing confirmation.
+    const step = (check: () => boolean, what: string) => advanceUntil(harness, 250, check, what);
+    await step(() => harness.logged('voice.live_entry.orphan_reported') === 1, 'the broker\'s close deadline');
+    // One attempt, then one more after each reattach delay: a close that was sent but never confirmed is asked for again.
+    for (let attempt = 1; attempt <= PROPOSED_LIVE_BOUNDS.reattachDelaysMs.length + 1; attempt += 1) {
+      await step(() => harness.closes(call.sessionId) === 1 + attempt, `the closer's session.close, attempt ${attempt}`);
+      expect(outcomes(harness)).toBe(0);
+      await step(() => harness.logged('voice.live_entry.orphan_attempt') === attempt, `the closer's close deadline, attempt ${attempt}`);
+    }
+    await until(() => outcomes(harness) === 1, 'the unconfirmed outcome');
     await quiet();
     expect(harness.logged('voice.live_entry.orphan_reported')).toBe(1);
     expect(unconfirmed(harness, 'no_confirmation')).toBe(1);
+    expect(harness.logs.some(line => line.includes('"msg":"voice.live_entry.orphan_unconfirmed"') && line.includes('"attempts":4'))).toBe(true);
     expect(harness.logged('voice.live_entry.orphan_closed')).toBe(0);
-    // The broker's own session.close, then the one closer's: two requests for one session, from two owners that never both start one.
-    expect(harness.closes(call.sessionId)).toBe(2);
+    // The broker's own session.close, then one per closer attempt.
+    expect(harness.closes(call.sessionId)).toBe(1 + PROPOSED_LIVE_BOUNDS.reattachDelaysMs.length + 1);
     expect(harness.store.ended).toHaveLength(1);
+  });
+
+  it('a hangup that lands after the sideband dropped is closed by a retried orphan close, and the log tells a session Foundry closed from one it did not', async () => {
+    const harness = await startHarness();
+    const device = harness.device();
+    const call = await enter(harness, device);
+    harness.service.dropSideband(call.sessionId);
+    await device.waitFor(() => device.of('jarvis.live.state').some(frame => frame.state === 'degraded'), 'the degraded state');
+    expect(harness.logs.some(line => line.includes('"msg":"voice.live_entry.sideband"') && line.includes('"outcome":"dropped"') && line.includes('"closeCode":1006'))).toBe(true);
+
+    // The first attach to put the close on is refused, the second is let through: the incident's shape.
+    harness.service.failNextAttach(503);
+    device.end();
+    await closed(device);
+    await until(() => harness.logged('voice.live_entry.orphan_reported') === 1, 'the orphan');
+    await until(() => harness.logs.some(line => line.includes('"msg":"voice.live_entry.orphan_attempt"') && line.includes('"why":"attach_rejected"') && line.includes('"httpStatus":503')), 'the refused first attempt');
+    expect(harness.closes(call.sessionId)).toBe(0);
+    expect(outcomes(harness)).toBe(0);
+    await advanceUntil(harness, 250, () => harness.closes(call.sessionId) === 1, 'the retry after the first reattach delay');
+    harness.service.closeSession(call.sessionId, 'close_requested', { seconds: 46 });
+    await until(() => harness.logged('voice.live_entry.orphan_closed') === 1, 'the close to be confirmed');
+    expect(harness.logs.some(line => line.includes('"msg":"voice.live_entry.orphan_closed"') && line.includes('"attempts":2'))).toBe(true);
+    // Foundry's own reason and provider-reported duration are on the line that says the session is closed, as on a sideband close.
+    expect(harness.logs.some(line => line.includes('"msg":"voice.live_entry.orphan_closed"') && line.includes('"reason":"close_requested"') && line.includes('"seconds":46'))).toBe(true);
+    expect(harness.logged('voice.live_entry.orphan_unconfirmed')).toBe(0);
+    expect(harness.logs.some(line => line.includes(call.sessionId))).toBe(false);
+  });
+
+  it('a device lost while the sideband is down still gets its Foundry session closed: one orphan, one confirmed closer, and the conversation kept for its return', async () => {
+    const harness = await startHarness();
+    const device = harness.device();
+    const call = await enter(harness, device);
+    harness.service.dropSideband(call.sessionId);
+    await device.waitFor(() => device.of('jarvis.live.state').some(frame => frame.state === 'degraded'), 'the degraded state');
+    device.close();
+    await until(() => harness.logged('voice.live_entry.orphan_reported') === 1, 'the orphan');
+    await until(() => harness.closes(call.sessionId) === 1, 'the closer\'s session.close');
+    expect(outcomes(harness)).toBe(0);
+    harness.service.closeSession(call.sessionId, 'close_requested', { seconds: 30 });
+    await until(() => harness.logged('voice.live_entry.orphan_closed') === 1, 'the close to be confirmed');
+    await quiet();
+    expect(harness.logged('voice.live_entry.orphan_reported')).toBe(1);
+    expect(harness.closes(call.sessionId)).toBe(1);
+    expect(unconfirmed(harness, 'no_confirmation') + unconfirmed(harness, 'attach_timeout')).toBe(0);
+    expect(harness.logs.some(line => line.includes('"msg":"voice.live_entry.orphan_closed"') && line.includes('"seconds":30'))).toBe(true);
+    expect(harness.store.ended).toEqual([]);
+  });
+
+  it('an End while the sideband attach is still in flight closes the Foundry session once: the device never gets ready, and the late link is dropped', async () => {
+    const harness = await startHarness();
+    const gate = harness.holdNextAttach();
+    harness.gates.push(gate);
+    const device = harness.device();
+    await device.waitFor(() => device.state() === 'entry', 'the entry frame');
+    device.offer(offerSdp(1));
+    await until(() => harness.service.sessionIds().length === 1, 'the Foundry session');
+    const sessionId = harness.sid();
+    device.end();
+    await closed(device);
+    await until(() => harness.closes(sessionId) === 1, 'the closer\'s session.close');
+    harness.service.closeSession(sessionId, 'close_requested', { seconds: 15 });
+    await until(() => harness.logged('voice.live_entry.orphan_closed') === 1, 'the close to be confirmed');
+    gate.release();
+    await quiet(75);
+    expect(device.of('jarvis.live.ready')).toEqual([]);
+    expect(harness.closes(sessionId)).toBe(1);
+    expect(harness.logged('voice.live_entry.orphan_reported')).toBe(1);
+    expect(outcomes(harness)).toBe(1);
+  });
+
+  it('the log sets Foundry\'s own seconds beside the seconds this host measured, and a bare session.closed is still logged as the close it is', async () => {
+    const harness = await startHarness();
+    const device = harness.device();
+    const call = await enter(harness, device);
+    harness.clock.advance(60_000);
+    harness.service.emit(call.sessionId, { type: 'session.usage.updated', usage: { seconds: 60 } });
+    await until(() => harness.logged('voice.live_entry.session_usage') === 1, 'the cumulative usage');
+    harness.clock.advance(156_400);
+    device.end();
+    await closed(device);
+    await until(() => harness.closes(call.sessionId) === 1, 'session.close at Foundry');
+    harness.service.closeSession(call.sessionId, 'close_requested', { seconds: 216 });
+    await until(() => harness.logged('voice.live_entry.session_closed') === 1, 'the confirmed close');
+    const line = (message: string) => harness.logs.find(entry => entry.includes(`"msg":"${message}"`)) ?? '';
+    expect(line('voice.live_entry.session_usage')).toContain('"seconds":60');
+    expect(line('voice.live_entry.epoch_ended')).toContain('"callSeconds":216.4');
+    expect(line('voice.live_entry.session_closed')).toContain('"reason":"close_requested"');
+    expect(line('voice.live_entry.session_closed')).toContain('"seconds":216');
+    expect(line('voice.live_entry.session_closed')).toContain('"callSeconds":216.4');
+    expect(harness.logged('voice.live_entry.orphan_reported')).toBe(0);
+
+    const bare = await startHarness();
+    const other = bare.device();
+    const second = await enter(bare, other);
+    bare.service.emit(second.sessionId, { type: 'session.closed' });
+    await until(() => bare.logged('voice.live_entry.session_closed') === 1, 'the bare close');
+    expect(bare.logs.find(entry => entry.includes('"msg":"voice.live_entry.session_closed"'))).toContain('"reason":"unknown"');
+    expect(bare.logs.find(entry => entry.includes('"msg":"voice.live_entry.session_closed"'))).not.toContain('"seconds"');
   });
 
   it('a teardown while a closer is running waits for it, once: the shutdown ends when Foundry confirms and the close is not repeated', async () => {

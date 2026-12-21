@@ -30,8 +30,9 @@ const never = new AbortController().signal;
 function handlers() {
   const events: Array<Record<string, unknown>> = [];
   const dropped: string[] = [];
-  const value: LiveSidebandHandlers = { event: event => { events.push(event); }, dropped: reason => { dropped.push(reason); } };
-  return { value, events, dropped };
+  const codes: Array<number | undefined> = [];
+  const value: LiveSidebandHandlers = { event: event => { events.push(event); }, dropped: (reason, code) => { dropped.push(reason); codes.push(code); } };
+  return { value, events, dropped, codes };
 }
 
 describe('Foundry Live trial transport: where it may point', () => {
@@ -153,12 +154,27 @@ describe('Foundry Live trial transport: sideband', () => {
     expect((errors[0] as Error).message).toBe('host bug');
   });
 
+  it('reports the WebSocket close code of a sideband the service dropped, and none for one the host closed', async () => {
+    const { sessionId } = await created();
+    const lost = handlers();
+    await ports().sideband.attach(sessionId, lost.value, never);
+    service.dropSideband(sessionId);
+    await until(() => lost.dropped.length === 1, 'the drop');
+    expect(lost.codes).toEqual([1006]);
+
+    const closed = handlers();
+    const link = await ports().sideband.attach(sessionId, closed.value, never);
+    link.close();
+    await until(() => !service.attached(sessionId), 'the host close');
+    expect(closed.dropped).toEqual([]);
+  });
+
   it('refuses an attach the service refuses, a bad session id and an abort, without a secret in the error', async () => {
     const { sessionId } = await created();
     service.failNextAttach(503);
-    await expect(ports().sideband.attach(sessionId, handlers().value, never)).rejects.toThrow('live_sideband_unavailable');
-    await expect(ports().sideband.attach('fs_unknown', handlers().value, never)).rejects.toThrow('live_sideband_unavailable');
-    await expect(ports({ credential: () => ({ [FAKE_API_KEY_HEADER]: 'wrong-key' }) }).sideband.attach(sessionId, handlers().value, never)).rejects.toThrow('live_sideband_unavailable');
+    await expect(ports().sideband.attach(sessionId, handlers().value, never)).rejects.toThrow('live_sideband_http_503');
+    await expect(ports().sideband.attach('fs_unknown', handlers().value, never)).rejects.toThrow(/^live_sideband_http_4\d\d$/u);
+    await expect(ports({ credential: () => ({ [FAKE_API_KEY_HEADER]: 'wrong-key' }) }).sideband.attach(sessionId, handlers().value, never)).rejects.toThrow(/^live_sideband_http_4\d\d$/u);
     await expect(ports().sideband.attach('../escape', handlers().value, never)).rejects.toThrow('live_sideband_session_invalid');
     expect(service.unauthorized).toEqual([`/openai/v1/live/sessions/${sessionId}/attach`]);
 

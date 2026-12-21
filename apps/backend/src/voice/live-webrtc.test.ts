@@ -431,6 +431,24 @@ describe('Foundry Live WebRTC transport broker (offline)', () => {
     expect(r.lifecycle.map(event => event.kind)).toEqual(['ready', 'degraded', 'recovered']);
   });
 
+  it('hands the sideband\'s WebSocket close code to the degraded lifecycle event, and none when the link gave none', async () => {
+    const r = rig();
+    await r.ready();
+    const first = r.live();
+    first.down = true;
+    first.handlers.dropped('socket closed', 1006);
+    expect(r.lifecycle.find(event => event.kind === 'degraded')).toMatchObject({ kind: 'degraded', closeCode: 1006 });
+
+    r.clock.advance(PROPOSED_LIVE_BOUNDS.reattachDelaysMs[0]!);
+    await settle();
+    const second = r.live();
+    second.down = true;
+    second.handlers.dropped('socket closed');
+    const degraded = r.lifecycle.filter(event => event.kind === 'degraded');
+    expect(degraded).toHaveLength(2);
+    expect(degraded[1]).not.toHaveProperty('closeCode');
+  });
+
   it('applies a typed stop at once during an outage, queues its cancelled answer, and withholds the late result', async () => {
     const r = rig();
     await r.ready();
@@ -1210,7 +1228,7 @@ describe('Foundry Live orphan cleanup in the broker lifetime (offline)', () => {
 
   it('closes a session whose sideband never attached, and one that attached late, each once, and keeps an unconfirmed close unconfirmed', async () => {
     const asked: string[] = [];
-    const r = rig({ closeOrphan: id => { asked.push(id); return Promise.resolve({ status: 'unconfirmed', why: 'attach_failed' }); } });
+    const r = rig({ closeOrphan: id => { asked.push(id); return Promise.resolve({ status: 'unconfirmed', why: 'attach_timeout' }); } });
     r.foundry.modes.attach.push('fail');
     expect(await r.transport.connect({ sdp: AUDIO })).toEqual({ status: 'fallback', reason: 'sideband_unavailable' });
     await r.transport.settled();
@@ -1228,7 +1246,7 @@ describe('Foundry Live orphan cleanup in the broker lifetime (offline)', () => {
     expect(r.foundry.attachHeld[0]!.link.closed).toBe(true);
     expect(asked).toEqual(['fs-1', 'fs-2']);
     expect(r.orphans).toEqual(['fs-1', 'fs-2']);
-    expect(r.settledOrphans.map(entry => entry.outcome)).toEqual([{ status: 'unconfirmed', why: 'attach_failed' }, { status: 'unconfirmed', why: 'attach_failed' }]);
+    expect(r.settledOrphans.map(entry => entry.outcome)).toEqual([{ status: 'unconfirmed', why: 'attach_timeout' }, { status: 'unconfirmed', why: 'attach_timeout' }]);
     expect(r.transport.snapshot().orphanCloses.every(entry => entry.status === 'unconfirmed')).toBe(true);
   });
 
@@ -1260,7 +1278,7 @@ describe('Foundry Live orphan cleanup in the broker lifetime (offline)', () => {
 
   it('keeps a silent close unconfirmed and closes that session once, however many later paths touch it, even a late session.closed', async () => {
     const asked: string[] = [];
-    const r = rig({ closeOrphan: id => { asked.push(id); return Promise.resolve({ status: 'unconfirmed', why: 'attach_failed' }); } });
+    const r = rig({ closeOrphan: id => { asked.push(id); return Promise.resolve({ status: 'unconfirmed', why: 'attach_timeout' }); } });
     await r.ready();
     expect(r.control({ type: 'jarvis.live.hangup' })).toEqual({ status: 'applied', stoppedCallIds: [] });
     const silent = r.foundry.links[0]!;
@@ -1277,8 +1295,8 @@ describe('Foundry Live orphan cleanup in the broker lifetime (offline)', () => {
     await r.transport.settled();
     expect(r.orphans).toEqual(['fs-1']);
     expect(asked).toEqual(['fs-1']);
-    expect(r.settledOrphans).toEqual([{ sessionId: 'fs-1', outcome: { status: 'unconfirmed', why: 'attach_failed' } }]);
-    expect(r.transport.snapshot().orphanCloses).toEqual([{ sessionId: 'fs-1', status: 'unconfirmed', why: 'attach_failed' }]);
+    expect(r.settledOrphans).toEqual([{ sessionId: 'fs-1', outcome: { status: 'unconfirmed', why: 'attach_timeout' } }]);
+    expect(r.transport.snapshot().orphanCloses).toEqual([{ sessionId: 'fs-1', status: 'unconfirmed', why: 'attach_timeout' }]);
     expect(r.deviceOf('jarvis.live.session.ended')).toHaveLength(1);
   });
 
