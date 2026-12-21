@@ -1595,8 +1595,61 @@ export interface FactoryBoardUpdate {
   projectId: string;
   version: number;
 }
+export const factoryOverviewTones: readonly ['needs_dan', 'working', 'queued', 'done'];
+export const factoryOverviewStepIds: readonly [
+  'queued', 'coding', 'pull_request', 'checks', 'review', 'merged', 'released',
+];
+export type FactoryOverviewTone = typeof factoryOverviewTones[number];
+export type FactoryOverviewStepId = typeof factoryOverviewStepIds[number];
+export interface FactoryOverviewStep {
+  id: FactoryOverviewStepId;
+  state: 'complete' | 'current' | 'pending' | 'needs_dan' | 'unknown';
+  detail: string | null;
+}
+export interface FactoryOverviewRollout {
+  status: 'verified' | 'pending' | 'failed' | 'unknown' | 'not_required';
+  basis: 'exact' | 'later_release' | 'no_deploy_run' | 'none';
+  sha: string | null;
+  detail: string;
+}
+export interface FactoryOverviewItem {
+  issue: { number: number; url: string; title: string };
+  taskId: string | null;
+  worker: 'Jarvis' | 'Copilot' | 'CopilotLocal' | 'Codex' | 'Dan' | null;
+  priority: 'high' | 'normal' | 'low' | null;
+  area: { name: string; source: 'label' | 'branch' | 'title' } | null;
+  milestone: string | null;
+  phase: string | null;
+  tone: FactoryOverviewTone;
+  headline: string;
+  action: string | null;
+  steps: FactoryOverviewStep[];
+  pr: { number: number; url: string; draft: boolean; checks: 'none' | 'pending' | 'passing' | 'failing' } | null;
+  rollout: FactoryOverviewRollout | null;
+  updatedAt: string;
+  evidenceAt: string;
+  stale: boolean;
+}
+export interface FactoryOverviewDrift {
+  kind: 'task_issue' | 'task_pull_request' | 'missed_event';
+  issue: number | null;
+  detail: string;
+}
+export interface FactoryOverview {
+  project: { id: string; repo: string };
+  generatedAt: string;
+  reconciledAt: string | null;
+  reason: 'request' | 'event' | 'reconcile';
+  stale: boolean;
+  doneWindowHours: number;
+  counts: { needsDan: number; working: number; queued: number; done: number; total: number };
+  items: FactoryOverviewItem[];
+  truncated: boolean;
+  drift: FactoryOverviewDrift[];
+}
 export function isFactoryBoard(value: unknown): value is FactoryBoard;
 export function isFactoryBoardUpdate(value: unknown): value is FactoryBoardUpdate;
+export function isFactoryOverview(value: unknown): value is FactoryOverview;
 export function isTaskEventRecord(value: unknown): value is TaskEventRecord;
 export function isTaskEventMessage(value: unknown): value is TaskEventMessage;
 export function isNowSseEvent(

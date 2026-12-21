@@ -223,7 +223,7 @@ declare module 'fastify' {
     githubIssueClient: GitHubIssueClient | null;
     factoryBoardReader: FactoryBoardReader;
     factoryBoardCache: FactoryBoardCache;
-    publishFactoryBoardChange(projectId: string, origin: 'task_event' | 'github_webhook' | 'factory_action', reqId?: string): void;
+    publishFactoryBoardChange(projectId: string, origin: 'task_event' | 'github_webhook' | 'factory_action' | 'reconcile', reqId?: string): void;
     githubRepositoryCatalog: GitHubRepositoryCatalog | null;
     taskController: TaskController | null;
     eventHub: TaskEventHub;
@@ -414,7 +414,7 @@ export function buildApp(config: BackendConfig, logger: Logger = createLogger(co
   const factoryBoardVersions = new Map<string, number>();
   app.decorate('publishFactoryBoardChange', (
     projectId: string,
-    origin: 'task_event' | 'github_webhook' | 'factory_action',
+    origin: 'task_event' | 'github_webhook' | 'factory_action' | 'reconcile',
     reqId?: string,
   ) => {
     const version = (factoryBoardVersions.get(projectId) ?? 0) + 1;

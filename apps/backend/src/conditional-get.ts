@@ -14,7 +14,7 @@ export const cacheableGetRoutes: ReadonlySet<string> = new Set([
   '/vault/tasks',
   '/factory/projects',
   '/factory/board',
-  '/daily/capabilities',
+  '/factory/overview',
   '/daily/training-targets',
   '/daily/nutrition-targets',
   '/proactive/status',

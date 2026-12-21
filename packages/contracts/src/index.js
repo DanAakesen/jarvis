@@ -2702,6 +2702,100 @@ export function isFactoryBoardUpdate(value) {
     Number.isSafeInteger(value.version) && value.version > 0;
 }
 
+export const factoryOverviewTones = Object.freeze(['needs_dan', 'working', 'queued', 'done']);
+export const factoryOverviewStepIds = Object.freeze([
+  'queued', 'coding', 'pull_request', 'checks', 'review', 'merged', 'released',
+]);
+const overviewStepStates = ['complete', 'current', 'pending', 'needs_dan', 'unknown'];
+const overviewRolloutStatuses = ['verified', 'pending', 'failed', 'unknown', 'not_required'];
+const overviewRolloutBases = ['exact', 'later_release', 'no_deploy_run', 'none'];
+const overviewWorkers = ['Jarvis', 'Copilot', 'CopilotLocal', 'Codex', 'Dan'];
+const overviewDriftKinds = ['task_issue', 'task_pull_request', 'missed_event'];
+
+function hasExactKeys(value, keys) {
+  return isObject(value) && Object.keys(value).length === keys.length &&
+    keys.every((key) => Object.hasOwn(value, key));
+}
+
+function isOverviewStep(value, index) {
+  return hasExactKeys(value, ['id', 'state', 'detail']) &&
+    value.id === factoryOverviewStepIds[index] &&
+    overviewStepStates.includes(value.state) &&
+    (value.detail === null || boundedString(value.detail, 200, 1));
+}
+
+function isOverviewRollout(value) {
+  return hasExactKeys(value, ['status', 'basis', 'sha', 'detail']) &&
+    overviewRolloutStatuses.includes(value.status) &&
+    overviewRolloutBases.includes(value.basis) &&
+    (value.sha === null || typeof value.sha === 'string' && /^[0-9a-f]{40}$/i.test(value.sha)) &&
+    boundedString(value.detail, 200, 1);
+}
+
+function isOverviewItem(value) {
+  if (!hasExactKeys(value, [
+    'issue', 'taskId', 'worker', 'priority', 'area', 'milestone', 'phase', 'tone', 'headline', 'action',
+    'steps', 'pr', 'rollout', 'updatedAt', 'evidenceAt', 'stale',
+  ])) return false;
+  const { issue, pr, area } = value;
+  return hasExactKeys(issue, ['number', 'url', 'title']) &&
+    Number.isSafeInteger(issue.number) && issue.number > 0 &&
+    safeHttpsUrl(issue.url, githubHosts) &&
+    boundedString(issue.title, 500, 1) &&
+    (value.taskId === null || isTaskEventId(value.taskId)) &&
+    (value.worker === null || overviewWorkers.includes(value.worker)) &&
+    (value.priority === null || ['high', 'normal', 'low'].includes(value.priority)) &&
+    (area === null || hasExactKeys(area, ['name', 'source']) &&
+      boundedString(area.name, 40, 1) && ['label', 'branch', 'title'].includes(area.source)) &&
+    (value.milestone === null || boundedString(value.milestone, 200, 1)) &&
+    (value.phase === null || typeof value.phase === 'string' && /^P\d{1,2}$/.test(value.phase)) &&
+    factoryOverviewTones.includes(value.tone) &&
+    boundedString(value.headline, 200, 1) &&
+    // The action is the only place red may ask something of Dan.
+    (value.tone === 'needs_dan' ? boundedString(value.action, 300, 1) : value.action === null) &&
+    Array.isArray(value.steps) && (value.steps.length === 0 || value.steps.length === factoryOverviewStepIds.length) &&
+    value.steps.every(isOverviewStep) &&
+    (pr === null || hasExactKeys(pr, ['number', 'url', 'draft', 'checks']) &&
+      Number.isSafeInteger(pr.number) && pr.number > 0 &&
+      safeHttpsUrl(pr.url, githubHosts) &&
+      typeof pr.draft === 'boolean' &&
+      ['none', 'pending', 'passing', 'failing'].includes(pr.checks)) &&
+    (value.rollout === null || isOverviewRollout(value.rollout)) &&
+    validIsoDateTime(value.updatedAt) &&
+    validIsoDateTime(value.evidenceAt) &&
+    typeof value.stale === 'boolean';
+}
+
+export function isFactoryOverview(value) {
+  if (!hasExactKeys(value, [
+    'project', 'generatedAt', 'reconciledAt', 'reason', 'stale', 'doneWindowHours', 'counts', 'items',
+    'truncated', 'drift',
+  ])) return false;
+  const { project, counts } = value;
+  return hasExactKeys(project, ['id', 'repo']) &&
+    isTaskEventId(project.id) &&
+    boundedString(project.repo, 140, 3) && /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(project.repo) &&
+    validIsoDateTime(value.generatedAt) &&
+    (value.reconciledAt === null || validIsoDateTime(value.reconciledAt)) &&
+    ['request', 'event', 'reconcile'].includes(value.reason) &&
+    typeof value.stale === 'boolean' &&
+    Number.isSafeInteger(value.doneWindowHours) && value.doneWindowHours > 0 && value.doneWindowHours <= 24 * 14 &&
+    hasExactKeys(counts, ['needsDan', 'working', 'queued', 'done', 'total']) &&
+    ['needsDan', 'working', 'queued', 'done', 'total'].every((key) =>
+      Number.isSafeInteger(counts[key]) && counts[key] >= 0 && counts[key] <= 10_000) &&
+    counts.total === counts.needsDan + counts.working + counts.queued + counts.done &&
+    Array.isArray(value.items) && value.items.length <= 150 && value.items.length <= counts.total &&
+    value.items.every(isOverviewItem) &&
+    new Set(value.items.map((item) => item.issue.number)).size === value.items.length &&
+    typeof value.truncated === 'boolean' &&
+    (value.truncated || value.items.length === counts.total) &&
+    Array.isArray(value.drift) && value.drift.length <= 100 &&
+    value.drift.every((entry) => hasExactKeys(entry, ['kind', 'issue', 'detail']) &&
+      overviewDriftKinds.includes(entry.kind) &&
+      (entry.issue === null || Number.isSafeInteger(entry.issue) && entry.issue > 0) &&
+      boundedString(entry.detail, 300, 1));
+}
+
 export function isNowSseEvent(value, options = {}) {
   if (!isObject(value) || Object.keys(value).length !== 2 ||
     !Object.keys(value).every((key) => ['event', 'data'].includes(key)) ||

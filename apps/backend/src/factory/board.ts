@@ -77,6 +77,7 @@ export interface FactoryBoardIssue {
   readonly blockedBy: readonly number[];
   readonly blockedByCount: number;
   readonly body: string | null;
+  readonly milestone?: string;
 }
 
 export interface FactoryBoardPullRequestSource {
@@ -173,6 +174,7 @@ function issueFromGitHub(value: unknown): FactoryBoardIssue | null {
     throw new FactoryBoardReadError('source', 'invalid_response');
   }
   const url = githubUrl(issue.html_url);
+  const milestoneTitle = record(issue.milestone)?.title;
   const labelNames = labels.map((label) => {
     const name = record(label)?.name;
     if (typeof name !== 'string' || name.length > 100) throw new FactoryBoardReadError('source', 'invalid_response');
@@ -191,6 +193,8 @@ function issueFromGitHub(value: unknown): FactoryBoardIssue | null {
     blockedBy: [],
     blockedByCount: (dependency?.blocked_by as number | undefined) ?? 0,
     body: body as string | null,
+    ...(typeof milestoneTitle === 'string' && milestoneTitle.length > 0 && milestoneTitle.length <= 200
+      ? { milestone: milestoneTitle } : {}),
   };
 }
 

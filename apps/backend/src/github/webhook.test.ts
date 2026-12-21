@@ -200,6 +200,20 @@ describe('GitHub webhook signals for the proactive queue', () => {
     await app.close();
   });
 
+  it('refreshes the Factory board when a production deployment status arrives, so the overview can turn green', async () => {
+    const { app, post, publishBoard } = await build();
+    const payload = {
+      repository,
+      deployment: { id: 7, sha: 'a'.repeat(40), environment: 'production' },
+      deployment_status: { state: 'success', created_at: '2026-05-01T10:00:00Z' },
+    };
+    await post('deployment_status', payload, 'deploy-1');
+    await post('deployment_status', payload, 'deploy-1');
+    expect(publishBoard).toHaveBeenCalledTimes(1);
+    expect(publishBoard).toHaveBeenCalledWith('project-1', 'github_webhook', expect.any(String));
+    await app.close();
+  });
+
   it('is subscribed to every event the receiver acts on in the App manifest', () => {
     const manifest = JSON.parse(readFileSync(new URL('../../../../docs/github-app-manifest.json', import.meta.url), 'utf8')) as {
       default_events: string[];
