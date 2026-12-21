@@ -1,5 +1,6 @@
 import type { MailLabel, MailThread } from '@jarvis/contracts';
 import type { ChangeRead, Counts, DraftRow, KnownThread, MailSyncStore, MirrorThread, StoredFile, SyncState, ThreadPage, ThreadQuery } from './mail-sync-types.js';
+import { isTruncated } from './mail-sync-query.js';
 
 interface Account {
   state: SyncState;
@@ -135,6 +136,12 @@ export function memoryMailSyncStore(): MailSyncStore {
       const a = need(id);
       const messages = [...a.threads.values()].flatMap(t => t.messages);
       return { threads: a.threads.size, messages: messages.length, bodiesUnavailable: messages.filter(m => m.state === 'unavailable').length, files: a.files.size };
+    },
+    async recoverable(id, limit, cursor) {
+      return [...need(id).threads.values()].filter(t => t.messages.some(isTruncated))
+        .sort((x, y) => y.at - x.at || (x.threadId < y.threadId ? 1 : -1))
+        .filter(t => !cursor || t.at < cursor.at || (t.at === cursor.at && t.threadId < cursor.id))
+        .slice(0, limit).map(t => ({ at: t.at, id: t.threadId }));
     },
 
     async file(id, messageId, attachmentId): Promise<StoredFile | undefined> {

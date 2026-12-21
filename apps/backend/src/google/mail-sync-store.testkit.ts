@@ -6,12 +6,13 @@ import type { MailSyncStore, MirrorThread, ThreadQuery } from './mail-sync-types
 
 /** A thread as the engine stores it, with only what a test needs to vary. */
 export function mirrorThread(id: string, at: number, extra: { labels?: string[]; subject?: string; text?: string; from?: string; needsReply?: boolean;
-  attachment?: string; historyId?: string; state?: 'ready' | 'unavailable' } = {}): MirrorThread {
+  attachment?: string; historyId?: string; state?: 'ready' | 'unavailable'; gap?: 'incomplete' | 'invalid' | 'unsupported_encoding' | 'too_large' } = {}): MirrorThread {
   const labelIds = extra.labels ?? ['INBOX'];
   const from = { name: '', email: extra.from ?? 'friend@example.org' };
   const base = { threadId: id, revision: `r-${id}-${extra.historyId ?? '1'}`, subject: extra.subject ?? `Subject ${id}`, from, at: new Date(at).toISOString(), labelIds };
   const message: MailMessage = { ...base, messageId: `${id}-m1`, to: [], cc: [], replyTo: [], text: extra.text ?? `Body ${id}`,
-    attachments: extra.attachment ? [{ id: `${id}-a1`, name: extra.attachment, mimeType: 'application/pdf', size: 4 }] : [] };
+    attachments: extra.attachment ? [{ id: `${id}-a1`, name: extra.attachment, mimeType: 'application/pdf', size: 4 }] : [],
+    ...(extra.gap ? { contentGap: { status: 'unavailable' as const, parts: [{ part: 'text' as const, reason: extra.gap }] } } : {}) };
   const summary: MailThread = { ...base, messageId: message.messageId, snippet: message.text, unread: labelIds.includes('UNREAD'), starred: false, important: false,
     hasAttachments: message.attachments.length > 0, count: 1 };
   return { threadId: id, historyId: extra.historyId ?? '1', summary, at, needsReply: extra.needsReply ?? false, waiting: false, askMessageId: null, asks: false,
@@ -129,6 +130,22 @@ export function describeMailSyncStoreContract(name: string, open: () => Promise<
       expect(await store.remove(b, 'shared')).toBe(false);
       expect(await store.counts(b)).toMatchObject({ threads: 0, messages: 0, files: 0 });
       expect(await store.counts(a)).toMatchObject({ threads: 1, messages: 1, files: 1 });
+    });
+
+    it('lists only threads with a truncated body for revalidation, newest first, after a cursor, per account', async () => {
+      const { store, a, account } = await ready();
+      const b = account();
+      await store.init(b, freshState());
+      await store.put(a, mirrorThread('t1', 1000, { state: 'unavailable', gap: 'incomplete' }), 1);
+      await store.put(a, mirrorThread('t2', 3000, { state: 'unavailable', gap: 'incomplete' }), 1);
+      await store.put(a, mirrorThread('t3', 2000, { state: 'unavailable', gap: 'unsupported_encoding' }), 1);
+      await store.put(a, mirrorThread('t4', 4000), 1);
+      await store.put(a, mirrorThread('t5', 500, { state: 'unavailable', gap: 'incomplete' }), 1);
+      await store.put(b, mirrorThread('t6', 9000, { state: 'unavailable', gap: 'incomplete' }), 1);
+      expect((await store.recoverable(a, 10)).map(r => r.id)).toEqual(['t2', 't1', 't5']);
+      expect((await store.recoverable(a, 1)).map(r => r.id)).toEqual(['t2']);
+      expect((await store.recoverable(a, 10, { at: 3000, id: 't2' })).map(r => r.id)).toEqual(['t1', 't5']);
+      expect((await store.recoverable(b, 10)).map(r => r.id)).toEqual(['t6']);
     });
 
     it('stores full bodies and unavailable markers, files with a size budget, and labels', async () => {

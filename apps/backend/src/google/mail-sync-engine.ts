@@ -7,12 +7,12 @@ import { bodyState, envelope, readMessage, type RawMessage } from './mail-mime.j
 import { needsReply, replyCandidate } from './mail-needs-reply.js';
 import { bindMailbox, check, cursor, fault, MailFault, OwnLimit, resume, type Mailbox } from './mail-session.js';
 import { quotaUnits, createLimiter, type createCooldown, type Quota } from './mail-throttle.js';
-import { tokensFor } from './mail-sync-query.js';
+import { isTruncated, tokensFor } from './mail-sync-query.js';
 import type { KnownThread, MailSyncStore, MirrorMessage, MirrorThread, StreamName, StreamProgress, SyncState } from './mail-sync-types.js';
 
 type Cooldown = ReturnType<typeof createCooldown>;
 export type Outcome = 'more' | 'idle' | 'wait';
-export type RefreshScope = 'changes' | 'recent' | 'full';
+export type RefreshScope = 'changes' | 'recent' | 'full' | 'bodies';
 
 export interface MailSyncOptions {
   owner: string;
@@ -49,6 +49,9 @@ const aliasTtl = 10 * 60_000;
 const maxPending = 5000;
 const maxBackoff = 15 * 60_000;
 const minForced = 10_000;
+// An explicit `bodies` refresh re-reads at most this many threads and no more often than every `minRevalidate`, so a deterministic or persistent fault cannot turn Refresh into a retry loop.
+const revalidateBatch = 20;
+const minRevalidate = 60_000;
 const changeKeep = 10_000;
 const attachmentBudget = 512 * 1024 * 1024;
 const historyTypes = ['messageAdded', 'messageDeleted', 'labelAdded', 'labelRemoved'];
@@ -102,12 +105,14 @@ export function createMailSync(options: MailSyncOptions) {
   const ensured = new Set<string>();
   const lastChecked = new Map<string, number>();
   const lastForced = new Map<string, number>();
+  const lastRevalidated = new Map<string, number>();
+  const revalidateAfter = new Map<string, { at: number; id: string }>();
   const aliasCache = new Map<string, { set: Set<string>; expires: number }>();
   const counted = new Map<string, { at: number; value: Awaited<ReturnType<MailSyncStore['counts']>> }>();
   const stopper = new AbortController();
   const stamp = (ms: number) => new Date(ms).toISOString();
 
-  interface Context { drafts: boolean; changed: number; recentOnly: boolean }
+  interface Context { drafts: boolean; changed: number; recentOnly: boolean; revalidate?: boolean }
 
   async function aliases(box: Mailbox): Promise<ReadonlySet<string>> {
     const cached = aliasCache.get(box.accountId);
@@ -147,17 +152,20 @@ export function createMailSync(options: MailSyncOptions) {
       return;
     }
     const historyId = history ?? entries.reduce((max, m) => newer(m.historyId, max) ? m.historyId : max, entries[0]!.historyId);
-    if (known && known.historyId === historyId) { await store.stamp(account, [id], sweep); return; }
+    if (known && known.historyId === historyId && !ctx.revalidate) { await store.stamp(account, [id], sweep); return; }
     const stored = known ? await store.thread(account, id) : undefined;
     const storedBy = new Map(stored?.messages.map(m => [m.messageId, m]));
+    // A revalidation re-reads only truncated bodies, whatever the revision; other damage is final for its revision.
     const wanted = (m: RawMessage) => {
       const s = storedBy.get(m.id);
+      if (ctx.revalidate) return s !== undefined && isTruncated(s);
       return !s || (s.state === 'unavailable' && s.historyId !== m.historyId);
     };
     const raws = new Map<string, RawMessage>();
     if (!known) for (const m of entries) raws.set(m.id, m);
     else {
       const need = entries.filter(wanted);
+      if (ctx.revalidate && !need.length) { await store.stamp(account, [id], sweep); return; }
       if (need.length === 1) {
         const raw = await message(box, need[0]!.id);
         check(raw.threadId === id);
@@ -301,6 +309,22 @@ export function createMailSync(options: MailSyncOptions) {
     return store.patch(account, { streams, recentReady: ready, stage: ready ? 'history' : 'recent' });
   }
 
+  /** Explicit Refresh only: re-reads threads whose body was cut short, a few at a time, so a transient truncated read does not stay a permanent gap. */
+  async function revalidate(box: Mailbox, account: string, state: SyncState, ctx: Context) {
+    if (now() - (lastRevalidated.get(account) ?? -Infinity) < minRevalidate) return;
+    lastRevalidated.set(account, now());
+    let rows = await store.recoverable(account, revalidateBatch, revalidateAfter.get(account));
+    if (!rows.length && revalidateAfter.has(account)) rows = await store.recoverable(account, revalidateBatch);
+    const last = rows.at(-1);
+    if (last && rows.length >= revalidateBatch) revalidateAfter.set(account, last); else revalidateAfter.delete(account);
+    if (!rows.length) return;
+    const ids = rows.map(r => r.id);
+    const knownThreads = await store.known(account, ids);
+    ctx.revalidate = true;
+    try { await settledMap(ids, id => syncThread(box, account, id, knownThreads.get(id), ctx, state.sweep)); }
+    finally { ctx.revalidate = false; }
+  }
+
   async function burst(box: Mailbox, account: string, start: SyncState, scope: RefreshScope | 'poll', only: boolean): Promise<SyncState> {
     let state = start;
     const ctx: Context = { drafts: false, changed: 0, recentOnly: false };
@@ -309,6 +333,7 @@ export function createMailSync(options: MailSyncOptions) {
     else if (!state.historyId) state = await store.patch(account, { historyId: resume(box.accountId, box.syncCursor) });
     else if (scope !== 'poll' || now() - (lastChecked.get(account) ?? 0) >= 5000) state = await incremental(box, account, state);
     if (scope === 'recent' && !only) await list(box, account, state, 'all', null, ctx);
+    if (scope === 'bodies') await revalidate(box, account, state, ctx);
     for (;;) {
       if (now() > deadline) break;
       if (state.pending.length) { state = await drain(box, account, state, ctx); continue; }
@@ -430,7 +455,11 @@ export function createMailSync(options: MailSyncOptions) {
     },
     async refresh(account: string, scope: RefreshScope, waitMs = 2000) {
       await this.ensure(account);
-      const task = run(account, { scope, force: true, only: scope === 'changes' });
+      const task = (async () => {
+        // A revalidation must not be swallowed by a poll that is already running.
+        if (scope === 'bodies') await running.get(account)?.catch(() => undefined);
+        return run(account, { scope, force: true, only: scope === 'changes' || scope === 'bodies' });
+      })();
       await Promise.race([task.catch(() => undefined), new Promise(resolve => setTimeout(resolve, waitMs).unref())]);
     },
     /** A write or a notification says Gmail changed: read the history soon, and never wait longer than `waitMs` for it. */

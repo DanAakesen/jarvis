@@ -277,4 +277,71 @@ describe('mail sync engine', () => {
     for (let i = 0; i < 20 && (await sync.run(account)) === 'more'; i++);
     expect((await store.thread(account, 't1'))!.messages[0]).toMatchObject({ state: 'ready' });
   });
+
+  it('revalidates a truncated body only on an explicit refresh, in bounded steps, never on poll or open', async () => {
+    const { gmail, store, sync, clock, settle } = setup();
+    gmail.send('cut', { text: 'transient', damage: 'text' });
+    gmail.send('ok', { text: 'fine' });
+    await sync.ensure(account);
+    await settle();
+    const body = async () => (await store.thread(account, 'cut'))!.messages[0]!;
+    expect(await body()).toMatchObject({ state: 'unavailable' });
+
+    // Gmail now serves the whole part at the same revision. Polls, opens and plain forced refreshes do not look again.
+    gmail.threads.get('cut')![0]!.damage = undefined;
+    gmail.reset();
+    for (let i = 0; i < 3; i++) { clock.now += 6 * 60_000; await settle(sync, { force: true }); await store.thread(account, 'cut'); }
+    expect(gmail.calls.filter(c => c.includes('cut') || c.startsWith('messages'))).toEqual([]);
+    expect(await body()).toMatchObject({ state: 'unavailable' });
+
+    // One explicit refresh reads the thread and the one message again, and the body becomes ready.
+    gmail.reset();
+    await sync.run(account, { scope: 'bodies', force: true, only: true });
+    expect(gmail.count('threads/cut')).toBe(1);
+    expect(gmail.calls.filter(c => c.startsWith('messages')).length).toBe(1);
+    expect(gmail.count('threads/ok')).toBe(0);
+    expect(await body()).toMatchObject({ state: 'ready' });
+    expect((await body()).message.text).toBe('transient');
+    expect((await body()).message.contentGap).toBeUndefined();
+    const state = (await store.state(account))!;
+    expect((await store.changes(account, state.generation, 0, 50)).changed).toContain('cut');
+
+    // Nothing left to recover: a later refresh makes no Gmail read for bodies.
+    gmail.reset();
+    clock.now += 2 * 60_000;
+    await sync.run(account, { scope: 'bodies', force: true, only: true });
+    expect(gmail.count('threads/cut') + gmail.count('messages')).toBe(0);
+  });
+
+  it('does not turn Refresh into a retry loop when the part stays cut or Gmail fails', async () => {
+    const { gmail, store, sync, clock, settle } = setup();
+    gmail.send('cut', { text: 'still cut', damage: 'text' });
+    await sync.ensure(account);
+    await settle();
+    const reads = () => gmail.calls.filter(c => c === 'threads/cut' || c.startsWith('messages')).length;
+
+    gmail.reset();
+    await sync.run(account, { scope: 'bodies', force: true, only: true });
+    expect(reads()).toBe(2);
+    expect((await store.thread(account, 'cut'))!.messages[0]).toMatchObject({ state: 'unavailable' });
+
+    // Repeated taps inside the minimum interval cost nothing.
+    gmail.reset();
+    for (let i = 0; i < 5; i++) { clock.now += 5_000; await sync.run(account, { scope: 'bodies', force: true, only: true }); }
+    expect(reads()).toBe(0);
+
+    // After the interval it looks once more and still keeps the damage visible, without being skipped or stored as ready.
+    clock.now += 60_000;
+    await sync.run(account, { scope: 'bodies', force: true, only: true });
+    expect(reads()).toBe(2);
+    expect((await store.thread(account, 'cut'))!.messages[0]).toMatchObject({ state: 'unavailable' });
+
+    // A Gmail failure while revalidating leaves the stored body untouched and backs off.
+    clock.now += 60_000;
+    gmail.fail(() => new GoogleApiError('uncertain'));
+    expect(await sync.run(account, { scope: 'bodies', force: true, only: true })).toBe('wait');
+    gmail.fail(undefined);
+    expect((await store.thread(account, 'cut'))!.messages[0]).toMatchObject({ state: 'unavailable' });
+    expect((await sync.describe(account)).nextAttemptAt).not.toBeNull();
+  });
 });

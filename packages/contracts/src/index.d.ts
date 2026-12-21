@@ -2115,7 +2115,7 @@ export interface MailSyncState {
   syncCursor: string | null; lastSyncedAt: string | null; nextAttemptAt: string | null;
   notifications: { state: 'off'|'watching'|'expired'; expiresAt: string | null }; error: string | null;
 }
-export interface MailSyncRefresh { scope: 'changes'|'recent'|'full' }
+export interface MailSyncRefresh { scope: 'changes'|'recent'|'full'|'bodies' }
 export interface MailSyncRefreshed { state: MailSyncState }
 export interface MailSyncPage extends MailPage { source: 'mirror'; complete: boolean; unsupported: string[] }
 export interface MailSyncDetail extends MailDetail {

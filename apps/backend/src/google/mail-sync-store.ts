@@ -299,6 +299,20 @@ export function sqlMailSyncStore(pool: sql.ConnectionPool): MailSyncStore {
       const r = result.recordset[0]!;
       return { threads: r.threads, messages: r.messages, bodiesUnavailable: r.unavailable, files: r.files };
     },
+    async recoverable(account, limit, cursor) {
+      const request = req(account).input('top', sql.Int, limit);
+      let more = '';
+      if (cursor) {
+        request.input('cat', sql.BigInt, cursor.at).input('cid', id, cursor.id);
+        more = ' AND (t.at_ms<@cat OR (t.at_ms=@cat AND t.thread_id<@cid))';
+      }
+      const result = await request.query<{ at_ms: number | string; thread_id: string }>(
+        `SELECT TOP (@top) t.at_ms,t.thread_id FROM dbo.mail_threads t WHERE t.account_id=@account${more} AND EXISTS (
+           SELECT 1 FROM dbo.mail_messages m WHERE m.account_id=t.account_id AND m.thread_id=t.thread_id AND m.body_state='unavailable'
+             AND EXISTS (SELECT 1 FROM OPENJSON(m.message_json,'$.contentGap.parts') WITH (reason varchar(32) '$.reason') p WHERE p.reason='incomplete'))
+         ORDER BY t.at_ms DESC,t.thread_id DESC`);
+      return result.recordset.map(r => ({ at: Number(r.at_ms), id: r.thread_id }));
+    },
 
     async file(account, messageId, attachmentId): Promise<StoredFile | undefined> {
       const result = await req(account).input('message', id, messageId).input('attachment', id, attachmentId).query<{ data: Buffer }>(

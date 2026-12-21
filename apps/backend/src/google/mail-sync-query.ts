@@ -1,9 +1,13 @@
 import type { MailMessage, MailThread, MailThreadsQuery } from '@jarvis/contracts';
-import type { ThreadQuery, Token, TokenKind } from './mail-sync-types.js';
+import type { MirrorMessage, ThreadQuery, Token, TokenKind } from './mail-sync-types.js';
 
 const maxToken = 48;
 const textTokens = 120;
 const maxFilters = 8;
+
+/** A body stored unavailable because a part came back shorter or longer than Gmail declared. Unlike invalid, unsupported or too large parts, a repeated read can succeed. */
+export const isTruncated = (m: Pick<MirrorMessage, 'state' | 'message'>) =>
+  m.state === 'unavailable' && (m.message.contentGap?.parts.some(p => p.reason === 'incomplete') ?? false);
 
 export function words(text: string): string[] {
   return text.normalize('NFC').toLowerCase().split(/[^\p{L}\p{N}]+/u).filter(w => w.length > 0 && w.length <= maxToken && (w.length > 1 || /\d/u.test(w)));

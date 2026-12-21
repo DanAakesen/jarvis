@@ -132,6 +132,8 @@ export interface MailSyncStore {
   threadOfMessage(account: string, messageId: string): Promise<string | undefined>;
   changes(account: string, generation: number, after: number, limit: number): Promise<ChangeRead>;
   counts(account: string): Promise<Counts>;
+  /** Threads holding a body that was stored unavailable because a part was incomplete (possibly a transient truncated read), newest first, after `cursor`. */
+  recoverable(account: string, limit: number, cursor?: { at: number; id: string }): Promise<{ at: number; id: string }[]>;
 
   file(account: string, messageId: string, attachmentId: string): Promise<StoredFile | undefined>;
   putFile(account: string, messageId: string, attachmentId: string, data: Buffer, budget: number): Promise<void>;

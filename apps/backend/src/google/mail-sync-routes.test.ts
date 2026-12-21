@@ -221,6 +221,26 @@ describe('Mail mirror routes', () => {
     expect(detail.messages[1]!.from.email).toBe('friend@example.org');
   });
 
+  it('lets an explicit refresh recover a truncated body and leaves opens to the mirror', async () => {
+    const { app, gmail, settle } = await setup();
+    gmail.send('t1', { text: 'was cut', damage: 'text' });
+    await settle();
+    const detail = async () => mailSyncDetailSchema.parse((await app.inject({ url: '/mail/sync/threads/t1', headers })).json());
+    expect((await detail()).bodyStates[0]!.state).toBe('unavailable');
+    gmail.threads.get('t1')![0]!.damage = undefined;
+    gmail.reset();
+    for (let i = 0; i < 3; i++) await detail();
+    expect(gmail.count()).toBe(0);
+    const bad = await app.inject({ method: 'POST', url: '/mail/sync/refresh', headers, payload: { scope: 'everything' } });
+    expect(bad.statusCode).toBe(400);
+    const res = await app.inject({ method: 'POST', url: '/mail/sync/refresh', headers, payload: { scope: 'bodies' } });
+    expect(res.statusCode).toBe(200);
+    const after = await detail();
+    expect(after.bodyStates[0]!.state).toBe('ready');
+    expect(after.messages[0]!.text).toBe('was cut');
+    expect(after.messages[0]!.contentGap).toBeUndefined();
+  });
+
   it('keeps the mirror cursor opaque and valid for the strict schemas, and reports one list snapshot on every page', async () => {
     const { app, gmail, settle, mirror } = await setup();
     gmail.fill(10);

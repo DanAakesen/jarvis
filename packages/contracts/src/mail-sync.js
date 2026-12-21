@@ -33,7 +33,8 @@ export const mailSyncStateSchema = z.strictObject({
   error: z.string().nullable(), // Short stable code (throttled, unavailable, reconnect), never message text.
 });
 
-export const mailSyncRefreshSchema = z.strictObject({ scope: z.enum(['changes', 'recent', 'full']).default('changes') });
+// `bodies` re-reads messages whose body was stored as unavailable because Gmail returned an incomplete (possibly transient) part. Explicit only, bounded and rate limited.
+export const mailSyncRefreshSchema = z.strictObject({ scope: z.enum(['changes', 'recent', 'full', 'bodies']).default('changes') });
 export const mailSyncRefreshedSchema = z.strictObject({ state: mailSyncStateSchema });
 
 const fresh = {
