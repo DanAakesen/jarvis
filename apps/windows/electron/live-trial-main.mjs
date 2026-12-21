@@ -47,8 +47,13 @@ const named = value => typeof value === "string" && value.length > 0 && value.le
  * lookup(path)                -> the authenticated GET of one press by its own id (/conversation/submissions/{id}); a response for 404, 409 and 503, a throw for a lost connection; absent without it
  * epoch()                     -> an opaque, synchronous name of the signed-in session, compared and never read: an answer that comes back after it changed settles nothing
  * origin, transport          the Live origin and the transport's own options (connect, timers)
+ * windows                    `{ shared(captured), resolve(captured), revoke(tabId, grant), holds(tabId, grant) }`, for a tab Dan explicitly shared; absent means no share can be named (the offer is then exactly `{type, sdp}`):
+ *                            `shared` -> `{ tabId, title }` of the tab THIS press shared (the composer's media intent, never the current focus) or nothing, synchronously; `resolve` -> `{ origin: {sessionId, surface,
+ *                            tabId?}, grant? }` for that same capture, or throws; `revoke` releases a grant; `holds` says whether the browser panel still shares that tab under that grant (a port without it cannot share:
+ *                            the call is the ordinary one). The trial calls `resolve` only for a share and only when the entry advertised `windowsContext` and `windowsUnshare`. The returned `shareChanged()` is how the
+ *                            panel's own stop reaches an open call (owner-service `voiceContextChanged`).
  */
-export function registerLiveTrial({ ipcMain, owns, send, origin, owner, takeMedia, realtime, history, lookup, epoch, transport: transportOptions = {}, after = afterTimer, peerWait = 30000 }) {
+export function registerLiveTrial({ ipcMain, owns, send, origin, owner, takeMedia, realtime, history, lookup, epoch, windows, transport: transportOptions = {}, after = afterTimer, peerWait = 30000 }) {
   // The account the next start was checked for: the transport reads it once, so a call is made for exactly the account that was checked.
   let pinned;
   let media;
@@ -77,6 +82,8 @@ export function registerLiveTrial({ ipcMain, owns, send, origin, owner, takeMedi
     transport,
     peer,
     realtime: { start: () => realtime.start(media), stop: () => realtime.stop(), sendText: (id, text) => realtime.sendText(id, text) },
+    // The context is read from the capture this start was granted (`media`), which is spent when the start returns: a call never takes another one.
+    ...(windows ? { windows: { shared: () => (media ? windows.shared(media) : undefined), resolve: async () => { const captured = media; if (!captured) throw new Error(trialRefusals.control); return windows.resolve(captured); }, revoke: (tabId, grant) => windows.revoke(tabId, grant), ...(typeof windows.holds === "function" ? { holds: (tabId, grant) => windows.holds(tabId, grant) } : {}) } } : {}),
   });
 
   /** The account a start, a message or History is for. It is checked here and is never handed to the renderer. */
@@ -201,6 +208,8 @@ export function registerLiveTrial({ ipcMain, owns, send, origin, owner, takeMedi
     mode: () => trial.mode(),
     /** The call ends and the device stops; what is in doubt stays (a sleep, a lock or a lost window is not a sign-out). */
     end: () => { void trial.stop().catch(() => undefined); },
+    /** The browser panel's share changed: a share the open call holds and the panel no longer does is taken back (local stop first, then the host). Never throws and never waits for the host. */
+    shareChanged: () => { void trial.shareChanged().catch(() => undefined); },
     /** Sign-out: the call ends, nothing is armed, and no doubt survives for the next account. */
     reset() {
       trial.reset();

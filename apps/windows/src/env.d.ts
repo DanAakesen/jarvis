@@ -134,7 +134,7 @@ interface Window {
   /** The optional Live trial's controls (electron/live-trial-preload.cjs): present only in the unpackaged run that opts in, absent everywhere else. */
   jarvisLive?: {
     providePeer:(peer:{createOffer:()=>Promise<string>;applyAnswer:(sdp:string)=>Promise<void>;close:()=>void})=>void;
-    start:()=>Promise<{status:"started";mode:"live";video:boolean}|{status:"started";mode:"realtime";fallback?:string}|{status:"refused";reason?:string;message?:string}|{status:"busy";mode?:string}|{status:"ended";mode?:string;reason?:string}>;
+    start:()=>Promise<{status:"started";mode:"live";video:boolean;sharing?:"taken"|"unavailable"}|{status:"started";mode:"realtime";fallback?:string}|{status:"refused";reason?:string;message?:string}|{status:"busy";mode?:string}|{status:"ended";mode?:string;reason?:string}>;
     stop:()=>Promise<{status:string;mode?:string}>;
     sendText:(clientMessageId:string,text:string)=>Promise<{status:"accepted";messageId:string}|{status:"rejected";reason:"invalid"|"not_ready"|"busy"|"unavailable"|"conflict"}|{status:"unconfirmed"}>;
     stopSpeech:()=>Promise<unknown>;

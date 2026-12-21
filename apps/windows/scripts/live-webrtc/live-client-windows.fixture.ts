@@ -1,6 +1,6 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
 // The Windows CLIENT of the optional Live call, against the authenticated host. Copied by scripts/check-live-webrtc.mjs --client into a throwaway export
-// of the backend at cb339f209 (the tree of origin/main 0189047f0, which carries the broker, the typed lookup and the press binding itself) as src/voice/live-client-windows.test.ts, next to the host's own unmodified live-entry.test.ts and a copy of apps/windows/{electron,shared}.
+// of the backend at cb339f209 (the tree of origin/main 0189047f0, which carries the broker, the typed lookup and the press binding itself), at 1247e32a5 (which also takes the Windows origin but does not say so), at b871710ab (which says so in its entry frame: `windowsContext: true`) or at d6ba0e83d (which also lets Dan take the shared tab back: `windowsUnshare: true`) as src/voice/live-client-windows.test.ts, next to the host's own unmodified live-entry.test.ts and a copy of apps/windows/{electron,shared}.
 // It never runs from this folder and is not part of any build. It needs no Chromium: the media is a fake peer and nothing is captured, recorded or heard.
 //
 // Task: Dan enters and ends ONE authenticated optional Live call from Windows, can stop it at once, switch between Voice providers, and never loses an uncertain
@@ -58,16 +58,31 @@
 // `jarvis.voice.input_text` frame (the controller never reads the mute), and no cancel, stop or interrupt frame is sent, so typing neither silences Jarvis nor stops running work. What the host does with the typed
 // text is its own: it is SAVED, then answered as one Jarvis turn whose answer is STORED and handed to the same session as `session.commentary.append` (accepted for injection, never "heard"); Dan's own text is
 // never appended, so it is not read aloud. That the live model SPEAKS the appended answer is the host's unverified assumption (W13): this rig sees the frame at the fake Foundry, never audio.
+// The shared tab (the last describes): Dan can refer to the browser tab he explicitly shared in a Live call without losing the conversation, and can stop sharing it without losing the call. The FIRST offer may carry `windowsOrigin {sessionId, surface, tabId?}` and
+// `windowsTabGrant`, and only when the host's own entry frame said it takes the origin (`windowsContext: true`, b871710ab) AND lets Dan take the tab back (`windowsUnshare: true`, d6ba0e83d; the runner sets LIVE_CLIENT_CONTEXT=1 and LIVE_CLIENT_UNSHARE=1 for that host only)
+// AND Dan shared a tab for this press. Everything else is exactly `{type, sdp}`: no share names nothing (where Dan is, and a typed turn, never travel without a share), and a share on a host that did not advertise both flags is an ordinary call that says
+// `sharing: "unavailable"` (cb339f209 ends the call for any extra key, LIVE_CLIENT_STRICT=1; 1247e32a5 takes the fields but never says so; b871710ab takes the origin but cannot end the share, so a grant is never given to it). The grant is the browser panel's own for Dan's
+// Share, fresh per call (releasing it mints the tab's next), released once at every exit of the call. A reconnect repeats the same context or names none and never another (refused before the wire); a context the host cannot verify is its own `denied`
+// (`windows_context_unavailable`), never retried without it.
+// Stopping the share: the panel's own Share off (or closing the tab) is heard by the app (`onShareChange`, wired to owner-service `voiceContextChanged`), the local access ends in that same turn, and only then `jarvis.live.windows.unshare {requestId}` is sent once;
+// `jarvis.live.windows.unshared {requestId, status: 'ended' | 'none'}` is believed only for that request, and the call goes on. No answer, a lost socket or the host's 1011 ends the call visibly (`unshare_failed`); nothing is resent. A share is not started again
+// in the same call, and a reconnect never names the ended grant.
+// REAL against d6ba0e83d: its entry flags, verification against its own workspace broker, binding, spoken origin on the work it dispatches, revocation with the call, the unshare request, its confirmation of the revocation and its 1011 refusal; and, for the browser panel,
+// the app's own registerPanelBrowser (a real tab model with its grants and its share and close paths, over a fake WebView2 helper), registerOwnerService, registerLiveTrial and both preloads, joined by the IPC bus. SIMULATED: the helper process, the workspace feed's answers behind
+// main (a stub that applies the feed's own two rules over the real panel), Dan's spoken words (the host test's own `voiceAsk`, a synthetic transcript), Dan's click (the real preload's `panelBrowser(tab, "share", false)`) and an older host (the entry frame with a flag removed, on
+// the host under test). Never proven here: Electron's own main process, a real WebView2 helper, the real workspace feed, a real Windows app or Chromium tab.
 import { voiceInputTextReadySchema, voiceInputTextReceiptSchema, voiceInputTextSchema, voiceReplyUnavailableSchema } from '@jarvis/contracts';
 import { describe, expect, it, vi } from 'vitest';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { EventEmitter } from 'node:events';
+import { PassThrough } from 'node:stream';
 import { until } from './live-foundry-fake.testkit.js';
 import { cleanups, enter, manualClock, offerSdp, ownerId, quiet, startHarness, TYPED, typedId, windowsToken } from './live-entry-harness.test.js';
 // @ts-expect-error The Windows modules are plain ESM JavaScript.
-import { createLiveTransport } from '../../../windows/electron/live-transport.mjs';
+import { createLiveTransport, liveRefusals } from '../../../windows/electron/live-transport.mjs';
 // @ts-expect-error The Windows modules are plain ESM JavaScript.
 import { createLiveTrial } from '../../../windows/electron/live-trial.mjs';
 // @ts-expect-error The Windows modules are plain ESM JavaScript.
@@ -77,11 +92,17 @@ import { lateReceiptType, receiptType, receiptWaitMs, refusals, rejectionText } 
 // @ts-expect-error The Windows modules are plain ESM JavaScript.
 import { createLivePeer, createLiveVoice, liveMessages, liveStopMessages } from '../../../windows/shared/live-voice.mjs';
 // @ts-expect-error The Windows modules are plain ESM JavaScript.
+import { contextKey, offerContext, offerFrame } from '../../../windows/shared/live-wire.mjs';
+// @ts-expect-error The Windows modules are plain ESM JavaScript.
 import { createTypedComposer } from '../../../windows/scripts/live-webrtc/live-typed-path.mjs';
 // @ts-expect-error The Windows modules are plain ESM JavaScript.
 import { registerOwnerService } from '../../../windows/electron/owner-service.mjs';
 // @ts-expect-error The Windows modules are plain ESM JavaScript.
 import { registerLiveTrial, trialRefusals } from '../../../windows/electron/live-trial-main.mjs';
+// @ts-expect-error The Windows modules are plain ESM JavaScript.
+import { lineDecoder, startBrowserHost } from '../../../windows/electron/browser-host.mjs';
+// @ts-expect-error The Windows modules are plain ESM JavaScript.
+import { registerPanelBrowser } from '../../../windows/electron/panel-browser.mjs';
 
 // The Electron main process is not in the export: `electron` is a fake with the one IPC bus, so the REAL owner service, the REAL trial entry and the REAL preloads
 // (preload.cjs and live-trial-preload.cjs, run as sandboxed preloads against a fake `require('electron')`) talk to each other as they do in the app. The workspace
@@ -97,18 +118,39 @@ vi.mock('electron', () => ({
   desktopCapturer: {},
   dialog: {},
 }));
+// The Windows context of a press (the Windows origin tests at the end): `capture` is what the composer's press captures, and `resolve`, `grant` and `pruned` are the feed's own answers for the Live origin.
+// SIMULATED: the feed's real rules (lease, snapshot, the workspace's voice-tab flag, the shared tab's own grant) belong to the Realtime path and are not proven again here.
+const feedStub = vi.hoisted(() => ({
+  capture: { lease: 'lease-1', surface: 'desktop' } as Record<string, unknown>,
+  resolve: undefined as undefined | ((captured: unknown) => unknown),
+  grant: undefined as undefined | ((captured: unknown) => unknown),
+  pruned: 0,
+}));
 vi.mock('../../../windows/electron/workspace-feed.mjs', () => ({
-  workspaceFeed: () => new Proxy({ captureOrigin: () => ({ lease: 'lease-1', surface: 'desktop' }) } as Record<string | symbol, unknown>, { get: (feed, key) => (key in feed ? feed[key] : () => undefined) }),
+  workspaceFeed: () => new Proxy({
+    captureOrigin: () => ({ ...feedStub.capture }),
+    resolveOrigin: async (captured: unknown) => feedStub.resolve?.(captured),
+    liveGrant: (captured: unknown) => feedStub.grant?.(captured),
+    pruneStops: () => { feedStub.pruned += 1; },
+  } as Record<string | symbol, unknown>, { get: (feed, key) => (key in feed ? feed[key] : () => undefined) }),
 }));
 
 type Frame = Record<string, unknown>;
 const TEST_MS = 30_000;
+// What the host under test says in its entry frame, set by the runner from the pinned oracle: `hostAdvertises` is `windowsContext: true` (b871710ab), `hostUnshare` is `windowsUnshare: true` (d6ba0e83d); a share is named only when BOTH are said (`hostShares`).
+// `hostStrict` is a host that ENDS a call for an offer key it does not know (cb339f209).
+const hostAdvertises = process.env.LIVE_CLIENT_CONTEXT === '1';
+const hostUnshare = process.env.LIVE_CLIENT_UNSHARE === '1';
+const hostShares = hostAdvertises && hostUnshare;
+const hostStrict = process.env.LIVE_CLIENT_STRICT === '1';
 const id = (n: number) => typedId(500 + n);
 const BAD_SDP = 'v=0\r\no=- 9 1 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n';
 
 // The rig between the Windows transport and the host: it hands the transport a real WebSocket (connectVoiceWebSocket, as main does), records every frame in both
 // directions, and can drop one inbound frame type, inject a frame as if the host sent it, forge a frame as if a hostile renderer wrote it, or close the socket.
-function makeTap(port: number) {
+// `hostEntry` bends the one entry frame the host sends: SIMULATED, a flag set to `undefined` is an older host that does not advertise it and one set to `true` a host that says it does.
+type HostEntry = { windowsContext?: unknown; windowsUnshare?: unknown };
+function makeTap(port: number, hostEntry?: HostEntry) {
   const sent: Frame[] = [];
   const received: Frame[] = [];
   const injected: Frame[] = [];
@@ -125,10 +167,20 @@ function makeTap(port: number) {
     const entry = { real, listeners: [] as Array<(event: { data: unknown }) => void> };
     sockets.push(entry);
     real.addEventListener('message', (event: { data: unknown }) => {
-      const frame = parse(event.data);
+      let frame = parse(event.data);
       if (dropping === frame.type) { dropping = undefined; lost += 1; return; }
+      const bent = hostEntry !== undefined && frame.type === 'jarvis.live.entry';
+      if (bent) {
+        frame = { ...frame };
+        for (const flag of ['windowsContext', 'windowsUnshare'] as const) {
+          if (!(flag in hostEntry)) continue;
+          if (hostEntry[flag] === undefined) delete frame[flag];
+          else frame[flag] = hostEntry[flag];
+        }
+      }
       received.push(frame);
-      for (const listener of entry.listeners) listener(event);
+      const forwarded = bent ? { data: JSON.stringify(frame) } : event;
+      for (const listener of entry.listeners) listener(forwarded);
     });
     return {
       get readyState() { return real.readyState as number; },
@@ -161,9 +213,10 @@ function makeTap(port: number) {
 }
 
 // SIMULATED owner: what main would hand the transport. `ownerId` is the account History is read as; without it nothing is ever settled.
-async function world(options: Parameters<typeof startHarness>[0] = {}, supply: Frame = { token: windowsToken, ownerId }) {
+type WindowsPort = { shared?(): { tabId: string; title: string } | undefined; resolve(): Promise<Frame | undefined>; revoke(tabId: string, grant: string): void; holds?(tabId: string, grant: string): boolean };
+async function world(options: Parameters<typeof startHarness>[0] = {}, supply: Frame = { token: windowsToken, ownerId }, windows?: WindowsPort, hostEntry?: HostEntry) {
   const harness = await startHarness(options);
-  const tap = makeTap(harness.port);
+  const tap = makeTap(harness.port, hostEntry);
   const clock = manualClock();
   const events: Frame[] = [];
   const ended: string[] = [];
@@ -190,16 +243,16 @@ async function world(options: Parameters<typeof startHarness>[0] = {}, supply: F
     sendText: vi.fn(async (_id: string, _text: string): Promise<Frame> => ({ status: 'accepted', messageId: 'realtime-1' })),
     subscribe: (listener: (event: Frame) => void) => { listeners.add(listener); return () => listeners.delete(listener); },
   };
-  const trial = createLiveTrial({ transport, peer, realtime, onEnded: (reason: string) => { ended.push(reason); } });
+  const trial = createLiveTrial({ transport, peer, realtime, windows, onEnded: (reason: string) => { ended.push(reason); } });
   cleanups.push(() => { trial.disarm(); transport.reset(); });
   return { harness, tap, clock, events, ended, state, transport, peer, realtime, trial, get calls() { return state.calls; } };
 }
 type World = Awaited<ReturnType<typeof world>>;
 
-/** One armed start through the trial, the way Dan's Voice start would use it, then everything the host needs to be a live call with typed text. */
-async function enterLive(w: World) {
+/** One armed start through the trial, the way Dan's Voice start would use it, then everything the host needs to be a live call with typed text. `extra` is what the started result adds (`sharing`). */
+async function enterLive(w: World, extra: Frame = {}) {
   w.trial.arm();
-  expect(await w.trial.start()).toEqual({ status: 'started', mode: 'live', video: false });
+  expect(await w.trial.start()).toEqual({ status: 'started', mode: 'live', video: false, ...extra });
   w.state.calls += 1;
   const sid = w.harness.sid();
   await until(() => w.harness.service.attached(sid), 'the sideband');
@@ -303,7 +356,7 @@ describe('Windows Live client: enter, ready and the immediate hangup', () => {
     expect(grant.origin).toBe('windows');
     // The main process authenticates: the owner session token and the Windows scope go on the socket, and nowhere else.
     expect(w.tap.connects).toEqual([{ url: 'wss://jarvis.test/voice/live', protocols: ['jarvis.voice.v2', `jarvis.auth.${windowsToken}`], headers: { 'x-jarvis-voice-scope': 'windows' } }]);
-    expect(w.tap.received[0]).toEqual({ type: 'jarvis.live.entry', experimental: true, scope: 'windows', maxSdpChars: 65536 });
+    expect(w.tap.received[0]).toEqual({ type: 'jarvis.live.entry', experimental: true, scope: 'windows', maxSdpChars: 65536, ...(hostAdvertises ? { windowsContext: true } : {}), ...(hostUnshare ? { windowsUnshare: true } : {}) });
     expect(w.tap.sent).toEqual([{ type: 'jarvis.live.offer', sdp: expect.stringContaining('v=0') }]);
     expect(w.peer.answers).toEqual([expect.stringContaining('v=0')]);
     expect(w.transport.state()).toMatchObject({ phase: 'live', bound: true, staleDropped: 0 });
@@ -346,7 +399,7 @@ describe('Windows Live client: enter, ready and the immediate hangup', () => {
 describe('Windows Live client: End before any stamped frame', () => {
   it('End after the entry and before the offer is one unstamped frame: nothing is minted, no stamped control is sent', async () => {
     const w = await world();
-    expect(await w.transport.start()).toEqual({ status: 'entry' });
+    expect(await w.transport.start()).toEqual({ status: 'entry', windowsContext: hostAdvertises, windowsUnshare: hostUnshare });
     // No binding yet: a control is refused locally and sends nothing.
     expect(await w.transport.stop({ kind: 'speech' })).toEqual({ status: 'rejected', reason: 'not_live', local: true });
     expect(w.tap.sent).toEqual([]);
@@ -1759,13 +1812,50 @@ describe('Windows Live client: switching Voice providers and falling back', () =
   }, TEST_MS);
 });
 
+/**
+ * The REAL browser panel (electron/panel-browser.mjs) behind a fake WebView2 helper, as tests/panel-browser.test.mjs builds it: the window only records what the panel sends the page, and the helper answers every request and lets
+ * the test say what the page reports. SIMULATED: the window and the helper program. The tab model, its grants, its share and close paths and its `onShareChange` are the app's own.
+ */
+function realPanel(userData: string, onShareChange: () => void) {
+  const events: Frame[] = [];
+  const helpers: Array<{ written: Array<Record<string, unknown>>; say(message: Frame): void }> = [];
+  const window = { isDestroyed: () => false, getContentSize: () => [1000, 700], getNativeWindowHandle: () => Buffer.alloc(8), on() {}, webContents: { send: (_channel: string, value: Frame) => { events.push(value); }, focus() {}, getZoomFactor: () => 1 } };
+  const panel = registerPanelBrowser({
+    window,
+    owns: (event: { sender?: string }) => event.sender === 'owner-window',
+    allowed: () => true,
+    userData,
+    onShareChange,
+    ipcMain: { handle: (name: string, fn: (event: unknown, ...args: unknown[]) => unknown) => { ipc.handlers.set(name, fn); } },
+    startHost: (options: Frame) => startBrowserHost({ ...options, spawn: () => {
+      const child: any = new EventEmitter();
+      const written: Array<Record<string, unknown>> = [];
+      child.stdin = new PassThrough();
+      child.stdout = new PassThrough();
+      child.kill = () => child.emit('exit', 1);
+      child.stdin.on('finish', () => child.emit('exit', 0));
+      child.stdin.on('data', lineDecoder((message: Record<string, unknown>) => {
+        written.push(message);
+        child.stdout.write(`${JSON.stringify({ type: 'reply', id: message.id, ok: true, value: null })}\n`);
+      }));
+      helpers.push({ written, say: message => child.stdout.write(`${JSON.stringify(message)}\n`) });
+      setImmediate(() => child.stdout.write(`${JSON.stringify({ type: 'ready' })}\n`));
+      return child;
+    } }),
+  });
+  return { panel, events, helpers };
+}
+
 // The trial through the REAL owner service and the REAL preloads. `chain()` registers electron/owner-service.mjs against the fake `electron` above, hands it the trial
 // entry exactly as main.mjs does (`liveTrial`), loads preload.cjs and live-trial-preload.cjs as the renderer would, and joins them with one IPC bus. The session is a
 // file in a temp userData folder; the host is the real loopback host of `world()`. SIMULATED: the Electron IPC bus, the workspace feed (a stub), a second account (an
 // override of the owner port: a real account switch needs a Microsoft sign-in), History (the port returns a page projected from the host's store), and the network
 // (every request that is not loopback is answered 204 and recorded, so nothing leaves the machine and a Realtime start would be seen).
-async function chain(options: { session?: Frame | null; inject?: boolean; ownHistory?: boolean } = {}) {
-  const w = await world();
+async function chain(options: { session?: Frame | null; inject?: boolean; ownHistory?: boolean; world?: Parameters<typeof startHarness>[0]; legacy?: boolean; revokeShare?: (id: string, grant: string) => void; sharedTab?: (id: string, grant?: string) => unknown; panel?: boolean } = {}) {
+  const w = await world(options.world, undefined, undefined, options.legacy ? { windowsContext: undefined, windowsUnshare: undefined } : undefined);
+  feedStub.capture = { lease: 'lease-1', surface: 'desktop' };
+  feedStub.resolve = feedStub.grant = undefined;
+  feedStub.pruned = 0;
   ipc.handlers.clear();
   ipc.listeners.clear();
   const dir = mkdtempSync(join(tmpdir(), 'jarvis-live-chain-'));
@@ -1816,11 +1906,17 @@ async function chain(options: { session?: Frame | null; inject?: boolean; ownHis
   const seen: unknown[] = [];
   const inRenderer = new Map<string, Set<(event: unknown, value: unknown) => void>>();
   const send = (channel: string, value: unknown) => { seen.push([channel, value]); for (const listener of inRenderer.get(channel) ?? []) listener({}, value); };
-  const service = registerOwnerService({
+  // `panel` is the REAL browser panel (electron/panel-browser.mjs) behind a fake WebView2 helper: main hands its `sharedContext` and `revokeShare` to the owner service and its share changes to `voiceContextChanged`, exactly as main.mjs does.
+  let service: any;
+  const browser = options.panel ? realPanel(dir, () => service?.voiceContextChanged()) : undefined;
+  const revokeShare = options.revokeShare || browser ? (tabId: string, grant: string) => { options.revokeShare?.(tabId, grant); browser?.panel.revokeShare(tabId, grant); } : undefined;
+  service = registerOwnerService({
     owns: (event: { sender?: string }) => event.sender === 'owner-window',
     userData: dir,
     send,
     artifacts: { html() {}, clear() {} },
+    ...(revokeShare ? { revokeShare } : {}),
+    ...(browser ? { sharedTab: browser.panel.sharedContext } : options.sharedTab ? { sharedTab: options.sharedTab } : {}),
     liveTrial: options.inject === false ? undefined : (ports: Frame) => registerLiveTrial({ ...ports, after: w.clock.after, transport: { connect: w.tap.connect }, ...(options.ownHistory ? {} : { history }), owner: async () => (account === undefined ? (ports.owner as () => Promise<Frame | null>)() : account) }),
   });
 
@@ -1856,9 +1952,9 @@ async function chain(options: { session?: Frame | null; inject?: boolean; ownHis
     exposed.jarvisLive.onEvent((event: Frame) => w.events.push(event));
     exposed.jarvisLive.providePeer(w.peer);
   }
-  cleanups.push(() => { try { service.close(); } catch { /* the window is gone already */ } globalThis.fetch = realFetch; globalThis.WebSocket = realSocket; rmSync(dir, { recursive: true, force: true }); });
+  cleanups.push(() => { try { service.close(); } catch { /* the window is gone already */ } try { browser?.panel.shutdown(); } catch { /* the helper is gone already */ } globalThis.fetch = realFetch; globalThis.WebSocket = realSocket; rmSync(dir, { recursive: true, force: true }); });
   return {
-    w, win: exposed.jarvisWindow, live: exposed.jarvisLive, exposed, service, call, history, read, seen, outbound, sockets, route, served, looked, asRoute,
+    w, win: exposed.jarvisWindow, live: exposed.jarvisLive, exposed, service, call, history, read, seen, outbound, sockets, route, served, looked, asRoute, browser,
     /** SIMULATED: the account the owner port reports; undefined is the real session. */
     as(value: Frame | null | undefined) { account = value; },
     foreign: (channel: string, ...args: unknown[]) => call('other-window', channel, ...args),
@@ -2664,5 +2760,833 @@ describe.skipIf(!lookupHost)('Windows Live trial: a typed lookup through main an
     await until(() => r.rows().length === 0, 'the late finish to take the line off');
     expect({ errors: r.errors, unavailable: r.unavailable, active: r.controller.active() }).toEqual({ errors: [], unavailable: [], active: true });
     expectNoAuthority(w, r.patches, r.errors, c.seen);
+  }, TEST_MS);
+});
+
+// ---- The shared tab on the first offer ------------------------------------------------------------------------------------------------------------------------------
+// Dan refers to the browser tab he explicitly shared in a Live call and can stop sharing it without losing the conversation. The first offer of a call may name the tab (`windowsOrigin {sessionId, surface: 'browser', tabId}` and its
+// `windowsTabGrant`), but only when the host's own entry frame said it takes them AND takes the share back (`windowsContext: true` and `windowsUnshare: true`, d6ba0e83d; the runner sets LIVE_CLIENT_CONTEXT=1 and LIVE_CLIENT_UNSHARE=1 for that
+// host and for no other) and Dan shared a tab for this press. No share names nothing, and a share on a host that did not say both (b871710ab says only the first) is an ordinary call that says `sharing: "unavailable"`: older hosts never see
+// a key or a frame they do not know (cb339f209 ENDS a call for an offer key, LIVE_CLIENT_STRICT=1). When Dan stops sharing in the browser panel the local access ends at once and the host is sent `jarvis.live.windows.unshare`; its word
+// (`unshared`) comes only after the app confirmed, and a failure ends the call visibly. REAL on d6ba0e83d: the entry flags, the host's own verification against its own workspace broker (a connected app under a client id, with a snapshot that lists
+// its tabs), its binding, its spoken origin on the work it dispatches, its revocation of the grant with the call and on an unshare, its refusal and its close; the Windows wire module, transport, trial and main binding, and (the panel chain
+// tests) the REAL browser panel (electron/panel-browser.mjs, behind a fake WebView2 helper and window) and the REAL owner service. SIMULATED: the Windows app (the `windows` port of the trial in the other tests answers what the press shared and
+// captured and records each release, and a release mints the tab's next grant, as revokeShare does), the workspace feed's answers behind main (a stub that applies the feed's two rules over the real panel), Dan's spoken words (the host test's
+// own `voiceAsk`, which injects the provider's call), and an older host (the entry frame with a flag removed, or put on). Never proven here: the real Electron main process (main.mjs), the real WebView2 helper, the real workspace feed, a real
+// Windows app, a real Chromium tab, and what a provider does with the origin.
+const windowsClient = '7c1f1c4e-0a3b-4f5d-9e2a-3b6d8c0f1a21';
+const bareClient = '2e6b0b64-8f1d-4c53-a7e9-4d0a6c1b9e32';
+const tabOne = 'web-00000000-0000-4000-8000-000000000001';
+const tabTwo = 'web-00000000-0000-4000-8000-000000000002';
+const tabGrant = '3a9d2f4e-6b1c-4e7a-8d5f-0c2b7a9e1d44';
+const nextGrant = '5c1e8a77-2d4b-4a39-9f60-7e3d1b2c4a58';
+const stranger = '00000000-0000-0000-0000-000000000099';
+/** What the trial's `windows.resolve` answers: the origin of the press and, for a tab Dan explicitly shared, its grant. */
+const originNamed = (sessionId: string, tabId?: string, grant?: string): Frame => ({
+  origin: { sessionId, surface: tabId ? 'browser' : 'desktop', ...(tabId ? { tabId } : {}) },
+  ...(grant ? { grant } : {}),
+});
+/** What a context looks like on the wire. */
+const desktopOf = (sessionId: string): Frame => ({ windowsOrigin: { sessionId, surface: 'desktop' } });
+const sharedOf = (sessionId: string, tabId = tabOne, grant = tabGrant): Frame => ({ windowsOrigin: { sessionId, surface: 'browser', tabId }, windowsTabGrant: grant });
+const nothingMade = (w: World) => [w.harness.store.created.length, w.harness.binds.length, w.harness.service.creates.length];
+const offersSent = (w: World) => w.tap.sent.filter(frame => frame.type === 'jarvis.live.offer');
+/** The tab the press shared, as the trial's `windows.shared` names it. */
+const sharedTab = (tabId = tabOne) => ({ tabId, title: 'Tab one' });
+/** The entry of a host that takes the shared page and the share back, one that says nothing, and the two that say only one of the two (b871710ab says the first): SIMULATED, for the tests that must run on any host. */
+const advertising = { windowsContext: true, windowsUnshare: true };
+const silent = { windowsContext: undefined, windowsUnshare: undefined };
+const contextOnly = { windowsContext: true, windowsUnshare: undefined };
+const unshareOnly = { windowsContext: undefined, windowsUnshare: true };
+
+/**
+ * Dan's Windows app as the host's workspace broker holds it (connected under its own client id, with a snapshot that lists one open tab) and the port main hands the trial.
+ * `press.shared` is the tab the press shared (a tab by default; nothing for a press that shared none), `press.resolve` is what the capture of the press resolves to; `press.revoked` records each release, and a release mints
+ * the tab's next grant (`press.grant()`), as the panel's revokeShare does. `press.panelShares` is whether the panel still shares the tab under the grant it gave (`windows.holds`): `stopSharing()` is Dan turning Share off in the panel,
+ * which ends it for that grant and tells the trial, as the panel's own stop does through the owner service. SIMULATED: the panel itself is the REAL one in the panel chain tests below.
+ */
+async function originWorld() {
+  const press = {
+    asked: 0,
+    issued: 0,
+    panelShares: true,
+    revoked: [] as Array<[string, string]>,
+    shared: sharedTab() as ReturnType<typeof sharedTab> | undefined,
+    resolve: (async () => undefined) as () => Promise<Frame | undefined>,
+    grant: () => [tabGrant, nextGrant][press.issued]!,
+  };
+  const windows = {
+    shared: () => press.shared,
+    resolve: async () => { press.asked += 1; return press.resolve(); },
+    revoke: (tabId: string, grant: string) => { press.revoked.push([tabId, grant]); press.issued += 1; w.tap.order.push('windows.revoke'); },
+    holds: (_tabId: string, grant: string) => press.panelShares && grant === press.grant(),
+  };
+  const w = await world({ boundOrigin: true }, undefined, windows);
+  /** Dan turns Share off in the panel and the panel reports it: the shared tab is no longer held under the grant it gave. */
+  const stopSharing = () => { press.panelShares = false; return w.trial.shareChanged(); };
+  const workspace = w.harness.app.workspaceCommands;
+  const connect = (owner: string, client: string) => {
+    const connection = workspace.connect(owner, () => true, false, client);
+    cleanups.push(() => { connection.close(); });
+    return connection;
+  };
+  const app = connect(ownerId, windowsClient);
+  const show = (tabs: ReadonlyArray<{ viewId: string; title: string; state?: string }>) =>
+    workspace.updateSnapshot(ownerId, app.sessionId, { device: { kind: 'desktop' }, windows: tabs, contextPanelOpen: false } as never, windowsClient);
+  expect(show([{ viewId: tabOne, title: 'Tab one' }])).toBe(true);
+  return { w, press, app, show, connect, workspace, stopSharing, channel: workspace.windowsBrowser };
+}
+
+/** One more spoken ask in the call; resolves with the origin the host handed the executor for it. */
+async function spokenOrigin(w: World, sessionId: string, n: number) {
+  w.harness.voiceAsk(sessionId, `delegation-${n}`, `call-${n}`);
+  await until(() => w.harness.started.length === n, `the work turn of call-${n}`);
+  return w.harness.started[n - 1]!.request.windowsOrigin;
+}
+
+describe('Windows Live client: the shared tab on the first offer is the host\'s exact shape, and nothing new is sent unless Dan shared a tab and the host said it takes one', () => {
+  it('a call that shares nothing sends exactly {type, sdp}, never asks for a context, and a context offered later on that call is refused before the wire', async () => {
+    const resolve = vi.fn(async (): Promise<Frame | undefined> => originNamed(windowsClient, tabOne, tabGrant));
+    const w = await world({}, undefined, { shared: () => undefined, resolve, revoke() {} });
+    await enterLive(w);
+    expect(w.tap.sent).toEqual([{ type: 'jarvis.live.offer', sdp: expect.stringContaining('v=0') }]);
+    expect(Object.keys(w.tap.sent[0]!)).toEqual(['type', 'sdp']);
+    expect(resolve).not.toHaveBeenCalled();
+
+    // A call that began with no context is never given one (a host that does not take it would end the call), and a host that did not say it takes one is never sent one.
+    const sent = w.tap.sent.length;
+    await expect(w.transport.offer(offerSdp(2), desktopOf(windowsClient))).rejects.toThrow(hostAdvertises ? liveRefusals.invalidOffer : liveRefusals.noContext);
+    expect(w.tap.sent).toHaveLength(sent);
+    expect(w.transport.state()).toMatchObject({ phase: 'live', bound: true });
+    expect(await w.transport.offer(offerSdp(2))).toMatchObject({ status: 'ready' });
+    expect(Object.keys(w.tap.sent.at(-1)!)).toEqual(['type', 'sdp']);
+    await w.trial.stop();
+  }, TEST_MS);
+
+  it.each([
+    ['says nothing', silent, false, false],
+    ['says it does not', { windowsContext: false, windowsUnshare: false }, false, false],
+    ['says only that it takes the shared page (b871710ab)', contextOnly, true, false],
+    ['says only that it takes the share back', unshareOnly, false, true],
+    ['says both', advertising, true, true],
+  ])('the entry frame of a host that %s is read once, and a tab is shared only when it says both', async (_name, hostEntry, context, unshare) => {
+    const w = await world({}, undefined, undefined, hostEntry);
+    expect(await w.transport.start()).toEqual({ status: 'entry', windowsContext: context, windowsUnshare: unshare });
+    // A host that does not say it takes the page refuses a context here, before the wire, and one that cannot take the share back refuses a grant: it never sees a key it may end the call for.
+    if (!context) {
+      await expect(w.transport.offer(offerSdp(1), sharedOf(windowsClient))).rejects.toThrow(liveRefusals.noContext);
+      await expect(w.transport.offer(offerSdp(1), desktopOf(windowsClient))).rejects.toThrow(liveRefusals.noContext);
+    } else if (!unshare) {
+      await expect(w.transport.offer(offerSdp(1), sharedOf(windowsClient))).rejects.toThrow(liveRefusals.noShare);
+    }
+    expect(w.tap.sent).toEqual([]);
+    // Nothing to take back is asked of a host that cannot: no frame is written, and the answer says why.
+    if (!unshare) {
+      expect(await w.transport.unshare()).toEqual({ status: 'rejected', reason: 'unsupported', local: true });
+      expect(w.tap.sent).toEqual([]);
+    }
+    await w.transport.end();
+  }, TEST_MS);
+
+  it.each(['windowsContext', 'windowsUnshare'].flatMap(flag => [['the text yes', 'yes'], ['the number 1', 1], ['null', null], ['a list', [true]]].map(([name, value]) => [flag, name, value] as const)))(
+    'an entry whose %s is %s is a malformed entry: the call ends as failed and no offer is sent', async (flag, _name, value) => {
+      const w = await world({}, undefined, undefined, { [flag]: value });
+      expect(await w.transport.start()).toEqual({ status: 'ended', reason: 'failed' });
+      expect(offersSent(w)).toEqual([]);
+      expect(w.transport.state().bound).toBe(false);
+    }, TEST_MS);
+
+  it.each([
+    ['a desktop origin', desktopOf(windowsClient), desktopOf(windowsClient)],
+    ['a widget origin', { windowsOrigin: { sessionId: windowsClient.toUpperCase(), surface: 'widget' } }, { windowsOrigin: { sessionId: windowsClient.toUpperCase(), surface: 'widget' } }],
+    ['a shared browser tab', sharedOf(windowsClient), sharedOf(windowsClient)],
+    ['a browser tab that is not shared', { windowsOrigin: { sessionId: windowsClient, surface: 'browser', tabId: tabOne } }, { windowsOrigin: { sessionId: windowsClient, surface: 'browser', tabId: tabOne } }],
+    ['an origin with words the host never reads', { ...desktopOf(windowsClient), ownerId, jarvisSessionId: 'x', windowsTabGrant: undefined }, desktopOf(windowsClient)],
+  ])('%s is sent as the host reads it, as a fresh object with the known fields only', (_name, context, wire) => {
+    const frame = offerFrame(BAD_SDP, context);
+    expect(frame).toEqual({ type: 'jarvis.live.offer', sdp: BAD_SDP, ...wire });
+    expect(frame.windowsOrigin).not.toBe((context as Frame).windowsOrigin);
+    expect(contextKey(context)).toEqual(contextKey(wire));
+  });
+
+  it.each([
+    ['an app session that is not a UUID', { windowsOrigin: { sessionId: 'not-a-uuid', surface: 'desktop' } }],
+    ['an origin that says who it belongs to', { windowsOrigin: { sessionId: windowsClient, surface: 'desktop', ownerId } }],
+    ['an origin of another surface', { windowsOrigin: { sessionId: windowsClient, surface: 'phone' } }],
+    ['a desktop origin that names a tab', { windowsOrigin: { sessionId: windowsClient, surface: 'desktop', tabId: tabOne } }],
+    ['a browser origin with no tab', { windowsOrigin: { sessionId: windowsClient, surface: 'browser' } }],
+    ['a browser origin with a tab that is not a web tab', { windowsOrigin: { sessionId: windowsClient, surface: 'browser', tabId: 'tab-1' } }],
+    ['a share with no origin', { windowsTabGrant: tabGrant }],
+    ['a share on a desktop origin', { ...desktopOf(windowsClient), windowsTabGrant: tabGrant }],
+    ['a share that is not a grant', { ...sharedOf(windowsClient), windowsTabGrant: 'share-grant-1' }],
+    ['an origin that is a list', { windowsOrigin: [windowsClient] }],
+    ['a context that is a list', [desktopOf(windowsClient)]],
+    ['a context that is text', 'desktop'],
+  ])('%s is not a context the client will send: nothing is built and nothing is written to the wire', (_name, context) => {
+    expect(offerContext(context)).toBeNull();
+    expect(offerFrame(BAD_SDP, context)).toBeNull();
+    expect(contextKey(context)).toBeUndefined();
+  });
+
+  it('a context that names nothing is no context: the offer is exactly {type, sdp}', () => {
+    for (const context of [undefined, {}, { windowsOrigin: undefined, windowsTabGrant: undefined }]) {
+      expect(offerContext(context)).toBeUndefined();
+      expect(offerFrame(BAD_SDP, context)).toEqual({ type: 'jarvis.live.offer', sdp: BAD_SDP });
+    }
+  });
+
+  it.each([
+    ['throws', async (): Promise<Frame | undefined> => { throw new Error('the port failed'); }, []],
+    ['answers nothing', async (): Promise<Frame | undefined> => undefined, []],
+    ['answers no origin', async (): Promise<Frame | undefined> => ({ grant: tabGrant }), []],
+    ['answers a desktop origin, which is not the tab Dan shared', async (): Promise<Frame | undefined> => originNamed(windowsClient), []],
+    ['answers the shared tab with no grant', async (): Promise<Frame | undefined> => originNamed(windowsClient, tabOne), []],
+    ['answers another tab than the one Dan shared', async (): Promise<Frame | undefined> => originNamed(windowsClient, tabTwo, tabGrant), [[tabTwo, tabGrant]]],
+  ])('a shared tab whose context %s is an honest refusal before the offer: nothing is sent, nothing is retried without it, the grant it came with is released once, and nothing else starts', async (_name, resolve, expected) => {
+    const asked = { count: 0 };
+    const released: unknown[] = [];
+    // SIMULATED: a host that advertises (the flag forced on this entry), which is safe on any host because nothing is ever offered to it.
+    const w = await world({}, undefined, { shared: () => sharedTab(), resolve: async () => { asked.count += 1; return resolve(); }, revoke: (...args) => { released.push(args); }, holds: () => true }, advertising);
+    w.trial.arm();
+    expect(await w.trial.start()).toEqual({ status: 'refused', reason: 'windows_context_unavailable' });
+    expect(asked.count).toBe(1);
+    expect(w.tap.sent.map(frame => String(frame.type))).toEqual(['jarvis.live.end']);
+    expect(w.peer.closes).toBe(1);
+    expect(released).toEqual(expected);
+    expect(w.trial.mode()).toBe('idle');
+    expect(w.realtime.start).not.toHaveBeenCalled();
+    expect(w.harness.service.creates).toEqual([]);
+    expect(w.transport.state().bound).toBe(false);
+  }, TEST_MS);
+
+  it.each([
+    ['says nothing (an older host)', silent],
+    ['says only that it takes the shared page (b871710ab)', contextOnly],
+    ['says only that it takes the share back', unshareOnly],
+  ])('a share on a host that %s is the ordinary call: exactly {type, sdp}, no context is asked for, nothing is held, Dan is told it is unavailable, and there is nothing to take back', async (_name, hostEntry) => {
+    const resolve = vi.fn(async (): Promise<Frame | undefined> => originNamed(windowsClient, tabOne, tabGrant));
+    const released: unknown[] = [];
+    // SIMULATED: an older host, which is the entry frame of the host under test with a flag removed (the strict host really ends a call for an extra key; the call here stays up).
+    const w = await world({}, undefined, { shared: () => sharedTab(), resolve, revoke: (...args) => { released.push(args); }, holds: () => true }, hostEntry);
+    await enterLive(w, { sharing: 'unavailable' });
+    expect(resolve).not.toHaveBeenCalled();
+    expect(offersSent(w)).toEqual([{ type: 'jarvis.live.offer', sdp: expect.stringContaining('v=0') }]);
+    expect(Object.keys(offersSent(w)[0]!)).toEqual(['type', 'sdp']);
+    expect(nothingMade(w)).toEqual([1, 1, 1]);
+    // The panel stopping a share Live never took changes nothing: no frame, no release, the call goes on.
+    expect(await w.trial.shareChanged()).toEqual({ status: 'none' });
+    expect(w.tap.sent.map(frame => String(frame.type))).toEqual(['jarvis.live.offer']);
+    await w.trial.stop();
+    expect(released).toEqual([]);
+    expectNoAuthority(w);
+  }, TEST_MS);
+
+  it('a port that cannot say whether the panel still shares the tab never offers one: the share is unavailable and nothing is asked or sent', async () => {
+    const resolve = vi.fn(async (): Promise<Frame | undefined> => originNamed(windowsClient, tabOne, tabGrant));
+    const w = await world({}, undefined, { shared: () => sharedTab(), resolve, revoke() {} }, advertising);
+    await enterLive(w, { sharing: 'unavailable' });
+    expect(resolve).not.toHaveBeenCalled();
+    expect(offersSent(w)).toEqual([{ type: 'jarvis.live.offer', sdp: expect.stringContaining('v=0') }]);
+    await w.trial.stop();
+  }, TEST_MS);
+
+  it('a context the wire module refuses is never sent, and the share it came with is released once', async () => {
+    const released: unknown[] = [];
+    const w = await world({}, undefined, { shared: () => sharedTab(), resolve: async () => originNamed('not-a-uuid', tabOne, tabGrant), revoke: (...args) => { released.push(args); }, holds: () => true }, advertising);
+    w.trial.arm();
+    expect(await w.trial.start()).toEqual({ status: 'refused', reason: 'offer_refused' });
+    expect(offersSent(w)).toEqual([]);
+    expect(w.tap.sent.map(frame => String(frame.type))).toEqual(['jarvis.live.end']);
+    expect(released).toEqual([[tabOne, tabGrant]]);
+    expect(w.peer.closes).toBe(1);
+    expect(w.trial.mode()).toBe('idle');
+  }, TEST_MS);
+
+  it('Stop while the context is being resolved ends the start: no offer is sent and the share the press named is released once', async () => {
+    const released: unknown[] = [];
+    let answer!: (value: Frame) => void;
+    const w = await world({}, undefined, { shared: () => sharedTab(), resolve: () => new Promise<Frame>(resolve => { answer = resolve; }), revoke: (...args) => { released.push(args); }, holds: () => true }, advertising);
+    w.trial.arm();
+    const starting = w.trial.start();
+    await until(() => answer !== undefined, 'the context to be asked for');
+    const stopped = w.trial.stop();
+    answer(originNamed(windowsClient, tabOne, tabGrant));
+    expect(await starting).toEqual({ status: 'ended', mode: 'starting' });
+    await stopped;
+    expect(offersSent(w)).toEqual([]);
+    expect(released).toEqual([[tabOne, tabGrant]]);
+    expect(w.trial.mode()).toBe('idle');
+    expect(w.harness.service.creates).toEqual([]);
+  }, TEST_MS);
+});
+
+// The page half alone, on a stub of `jarvisLive` (SIMULATED: every host answer): the sharing row is drawn only for what the host took, and a refused page is never retried without it.
+describe('Windows Live trial: the page shows the shared tab only when the host took it, and never starts Live again without it', () => {
+  function page(result: Frame, tab: Frame | null | undefined = { id: tabOne, title: 'Tab one' }) {
+    const patches: Frame[] = [];
+    const errors: string[] = [];
+    const shared: Array<Frame | null> = [];
+    const live = { providePeer() {}, start: vi.fn(async () => result), stop: vi.fn(async () => ({ status: 'ended' })), state: async () => ({ mode: 'live' }), settleFromHistory: async () => ({ verdicts: [] }) };
+    const track = { enabled: true, stop() {} };
+    const controller = createLiveVoice({
+      live, prepareMicrophone: async () => tab, openMicrophone: async () => ({ getTracks: () => [track], getAudioTracks: () => [track] }), createPeer: () => ({ setMuted() {}, muted: () => false, close() {} }),
+      callbacks: { patch: (values: Frame) => { patches.push(values); }, status: () => undefined, ended: () => undefined, error: (message: string) => { if (message) errors.push(message); }, shared: (value: Frame | null) => { shared.push(value); } },
+      after: () => () => undefined,
+    });
+    return { controller, live, patches, errors, shared };
+  }
+
+  it('gives the sharing row only for a call that says `taken` with the tab the press shared, and takes it back with the call', async () => {
+    const taken = page({ status: 'started', mode: 'live', video: false, sharing: 'taken' });
+    expect(await taken.controller.start()).toBe('live');
+    expect(taken.shared).toEqual([{ id: tabOne, title: 'Tab one' }]);
+    taken.controller.stop();
+    expect(taken.shared).toEqual([{ id: tabOne, title: 'Tab one' }, null]);
+
+    // No share, a tab the page cannot name, and a call that did not take it draw no row.
+    for (const [result, tab] of [[{ status: 'started', mode: 'live', video: false }, { id: tabOne, title: 'Tab one' }], [{ status: 'started', mode: 'live', video: false, sharing: 'taken' }, null], [{ status: 'started', mode: 'live', video: false, sharing: 'taken' }, { id: tabOne }]] as const) {
+      const none = page({ ...result }, tab as Frame | null);
+      expect(await none.controller.start()).toBe('live');
+      none.controller.stop();
+      expect(none.shared).toEqual([]);
+    }
+  }, TEST_MS);
+
+  it('a host that cannot take the shared page leaves the call ordinary and says so, with no row, and a refused page shows its own message and starts nothing else', async () => {
+    const unavailable = page({ status: 'started', mode: 'live', video: false, sharing: 'unavailable' });
+    expect(await unavailable.controller.start()).toBe('live');
+    expect(unavailable.shared).toEqual([]);
+    expect(unavailable.patches.filter(values => 'liveNote' in values).at(-1)?.liveNote).toBe(liveMessages.sharingUnavailable);
+    expect(unavailable.errors).toEqual([]);
+
+    const refused = page({ status: 'refused', reason: 'windows_context_unavailable' });
+    expect(await refused.controller.start()).toBe('failed');
+    expect(refused.errors).toEqual([liveMessages.context]);
+    expect(refused.shared).toEqual([]);
+    expect(refused.live.start).toHaveBeenCalledTimes(1);
+    expect(refused.controller.active()).toBe(false);
+  }, TEST_MS);
+
+  it('a call the host closed because it could not confirm the unshare ends on the page with its own message and the row goes with it; the call is not started again', async () => {
+    const taken = page({ status: 'started', mode: 'live', video: false, sharing: 'taken' });
+    expect(await taken.controller.start()).toBe('live');
+    expect(taken.shared).toEqual([{ id: tabOne, title: 'Tab one' }]);
+    // SIMULATED: main's own event, with main idle by then.
+    taken.live.state = async () => ({ mode: 'idle' });
+    taken.controller.receive({ type: 'live.ended', reason: 'unshare_failed' });
+    await until(() => !taken.controller.active(), 'the call to end on the page');
+    expect(taken.errors).toEqual([liveMessages.unshare]);
+    expect(taken.shared.at(-1)).toBeNull();
+    expect(taken.live.start).toHaveBeenCalledTimes(1);
+  }, TEST_MS);
+});
+
+describe.skipIf(!hostStrict)('Windows Live client: a host that does not know the shared-tab keys', () => {
+  it('ends the call for the extra field a client could send, which is why none is ever sent to a host that did not advertise it', async () => {
+    const w = await world();
+    w.trial.arm();
+    const entry = await w.transport.start();
+    expect(entry.status).toBe('entry');
+    // SIMULATED: a client that sent the field anyway, written on the real socket as a buggy renderer would.
+    w.tap.forge({ type: 'jarvis.live.offer', sdp: offerSdp(1), ...sharedOf(windowsClient) });
+    await until(() => liveEnded(w).length === 1, 'the host to end the call');
+    expect(nothingMade(w)).toEqual([0, 0, 0]);
+    expect(w.transport.state().bound).toBe(false);
+  }, TEST_MS);
+});
+
+describe.skipIf(!hostShares)('Windows Live client: the shared tab against a host that takes it and takes it back', () => {
+  it('a press that shared nothing is the ordinary call on this host too: the offer is exactly {type, sdp}, no context is asked for, the words carry no origin and the host logs none', async () => {
+    const { w, press } = await originWorld();
+    press.shared = undefined;
+    const { sid } = await enterLive(w);
+    expect(Object.keys(w.tap.sent[0]!)).toEqual(['type', 'sdp']);
+    expect(press.asked).toBe(0);
+    expect(await spokenOrigin(w, sid, 1)).toBeUndefined();
+    expect(loggedAll(w, 'voice.live_entry.windows_context')).toBe(0);
+    await w.trial.stop();
+    expect(press.revoked).toEqual([]);
+  }, TEST_MS);
+
+  it('a shared tab sends its grant on the one offer, the call carries the tab and the grant, and the end releases it once: the host revokes it with the call and the next call sends the tab\'s fresh grant, never the old one', async () => {
+    const { w, press, app, channel } = await originWorld();
+    press.resolve = async () => originNamed(app.sessionId, tabOne, press.grant());
+    const first = await enterLive(w, { sharing: 'taken' });
+    expect(w.tap.sent).toEqual([{ type: 'jarvis.live.offer', sdp: expect.any(String), windowsOrigin: { sessionId: app.sessionId, surface: 'browser', tabId: tabOne }, windowsTabGrant: tabGrant }]);
+    expect(channel.isRevoked(tabGrant)).toBe(false);
+    expect(await spokenOrigin(w, first.sid, 1)).toEqual({ clientId: windowsClient, ownerId, surface: 'browser', tabId: tabOne, grant: tabGrant, liveWork: { liveGrantId: first.grant.grantId, epoch: 1, callId: 'call-1' } });
+    expect(loggedAll(w, 'voice.live_entry.windows_context', '"why":"shared_tab"')).toBe(1);
+    expect(w.harness.logs.join('\n')).not.toContain(tabGrant);
+    expect(press.revoked).toEqual([]);
+
+    await w.trial.stop();
+    expect(press.revoked).toEqual([[tabOne, tabGrant]]);
+    await until(() => channel.isRevoked(tabGrant), 'the host to revoke the share with the call');
+
+    const before = w.tap.sent.length;
+    const second = await enterLive(w, { sharing: 'taken' });
+    expect(w.tap.sent[before]).toMatchObject({ type: 'jarvis.live.offer', windowsOrigin: { sessionId: app.sessionId, surface: 'browser', tabId: tabOne }, windowsTabGrant: nextGrant });
+    expect(JSON.stringify(w.tap.sent.slice(before))).not.toContain(tabGrant);
+    expect(await spokenOrigin(w, second.sid, 2)).toMatchObject({ surface: 'browser', tabId: tabOne, grant: nextGrant });
+    await w.trial.stop();
+    expect(press.revoked).toEqual([[tabOne, tabGrant], [tabOne, nextGrant]]);
+    expectNoAuthority(w);
+    expect(JSON.stringify(w.events)).not.toMatch(new RegExp(`${tabGrant}|${nextGrant}|${app.sessionId}`, 'u'));
+  }, TEST_MS);
+
+  it('a call the host ends releases the share too, once: a lost socket, and the end of the call by Dan', async () => {
+    const { w, press, app } = await originWorld();
+    press.resolve = async () => originNamed(app.sessionId, tabOne, press.grant());
+    const { sid } = await enterLive(w, { sharing: 'taken' });
+    w.tap.loseSocket();
+    await expectEnded(w, sid, 'disconnected', { retained: true });
+    expect(press.revoked).toEqual([[tabOne, tabGrant]]);
+    // The call is over: a second End finds nothing to release.
+    expect(await w.trial.stop()).toEqual({ status: 'idle' });
+    expect(press.revoked).toEqual([[tabOne, tabGrant]]);
+  }, TEST_MS);
+
+  // Taking the tab back mid-call meets in the trial. DEVICE: the browser panel clears its own grant when Dan turns Share off or closes the tab and says so (the REAL panel does that in the chain tests below; here the panel is
+  // `press.panelShares`); the trial stops its own access in that same turn. HOST: `jarvis.live.windows.unshare` is answered only after the app confirmed the grant revoked. A grant the host revokes on its own is simply gone from the next ask.
+  it('a share the host revokes mid-call is gone from the next ask while the call keeps its tab and its name, and the call stays up', async () => {
+    const { w, press, app, channel } = await originWorld();
+    press.resolve = async () => originNamed(app.sessionId, tabOne, press.grant());
+    const { sid, grant } = await enterLive(w, { sharing: 'taken' });
+    expect((await spokenOrigin(w, sid, 1))?.grant).toBe(tabGrant);
+    w.harness.held.get('call-1')!('Done.');
+    await until(() => w.tap.received.filter(frame => frame.type === 'jarvis.live.work.finished').length === 1, 'the first ask to finish');
+
+    channel.revokeGrant(tabGrant);
+    expect(await spokenOrigin(w, sid, 2)).toEqual({ clientId: windowsClient, ownerId, surface: 'browser', tabId: tabOne, liveWork: { liveGrantId: grant.grantId, epoch: 1, callId: 'call-2' } });
+    expect(w.transport.state()).toMatchObject({ phase: 'live', bound: true });
+    await w.trial.stop();
+    expect(press.revoked).toEqual([[tabOne, tabGrant]]);
+  }, TEST_MS);
+
+  it('Dan stopping the share mid-call: the local access stops before the one frame is written, the host revokes the grant and says so once, the next spoken ask names the tab without the grant, a typed turn names nothing, and the call and its name go on', async () => {
+    const { w, press, app, channel, stopSharing } = await originWorld();
+    press.resolve = async () => originNamed(app.sessionId, tabOne, press.grant());
+    const { sid, grant } = await enterLive(w, { sharing: 'taken' });
+    expect((await spokenOrigin(w, sid, 1))?.grant).toBe(tabGrant);
+    w.harness.held.get('call-1')!('Done.');
+    await until(() => w.tap.received.filter(frame => frame.type === 'jarvis.live.work.finished').length === 1, 'the first ask to finish');
+    const sent = w.tap.sent.length;
+
+    const stopping = stopSharing();
+    // In the same turn, before anything is awaited: the grant is released, then the frame is written, and it names no grant.
+    expect(press.revoked).toEqual([[tabOne, tabGrant]]);
+    expect(w.tap.order.slice(-2)).toEqual(['windows.revoke', 'frame:jarvis.live.windows.unshare']);
+    expect(w.tap.sent).toHaveLength(sent + 1);
+    const frame = w.tap.sent.at(-1)!;
+    expect(frame).toEqual({ type: 'jarvis.live.windows.unshare', requestId: expect.stringMatching(/^live-\d+$/u) });
+    expect(await stopping).toEqual({ status: 'ended' });
+    expect(w.tap.received.filter(received => received.type === 'jarvis.live.windows.unshared')).toEqual([{ type: 'jarvis.live.windows.unshared', requestId: frame.requestId, status: 'ended' }]);
+    expect(channel.isRevoked(tabGrant)).toBe(true);
+    expect(await spokenOrigin(w, sid, 2)).toEqual({ clientId: windowsClient, ownerId, surface: 'browser', tabId: tabOne, liveWork: { liveGrantId: grant.grantId, epoch: 1, callId: 'call-2' } });
+    w.harness.held.get('call-2')!('Done.');
+    await until(() => w.tap.received.filter(received => received.type === 'jarvis.live.work.finished').length === 2, 'the second ask to finish');
+    expect(w.transport.state()).toMatchObject({ phase: 'live', bound: true });
+    expect(w.ended).toEqual([]);
+
+    // Nothing is left to end: no second frame, from the panel or from the transport, and Stop sharing again changes nothing.
+    expect(await stopSharing()).toEqual({ status: 'none' });
+    expect(await w.transport.unshare()).toEqual({ status: 'none', local: true });
+    expect(w.tap.sent.filter(each => each.type === 'jarvis.live.windows.unshare')).toHaveLength(1);
+    expect(press.revoked).toEqual([[tabOne, tabGrant]]);
+
+    // A typed turn carries no origin and no grant, and nothing after the first offer ever names the grant.
+    expect(await w.trial.sendText(id(1), 'Read me the first paragraph.')).toMatchObject({ status: 'accepted' });
+    expect(JSON.stringify(w.tap.sent.slice(1))).not.toContain(tabGrant);
+    expect(w.tap.sent.at(-1)).not.toHaveProperty('windowsOrigin');
+    expect(loggedAll(w, 'voice.live_entry.windows_context', '"outcome":"unshared"')).toBe(1);
+    expect(w.harness.logs.join('\n')).not.toContain(tabGrant);
+    expectNoAuthority(w);
+    expect(JSON.stringify(w.events)).not.toContain(tabGrant);
+
+    // The end of the call finds nothing held: the grant is not released a second time.
+    await w.trial.stop();
+    expect(press.revoked).toEqual([[tabOne, tabGrant]]);
+  }, TEST_MS);
+
+  it('an unshare sent while the offer is still opening the call ends the share the offer carried before the call is ready, and the next ask names no grant', async () => {
+    const { w, app, channel } = await originWorld();
+    expect(await w.transport.start()).toMatchObject({ status: 'entry', windowsContext: true, windowsUnshare: true });
+    const offering = w.transport.offer(offerSdp(1), sharedOf(app.sessionId));
+    const unsharing = w.transport.unshare();
+    expect(w.tap.sent.map(frame => String(frame.type))).toEqual(['jarvis.live.offer', 'jarvis.live.windows.unshare']);
+    expect(await unsharing).toEqual({ status: 'ended' });
+    expect(await offering).toMatchObject({ status: 'ready' });
+    expect(channel.isRevoked(tabGrant)).toBe(true);
+    const sid = w.harness.sid();
+    await until(() => w.harness.service.attached(sid), 'the sideband');
+    const asked = await spokenOrigin(w, sid, 1);
+    expect(asked).toMatchObject({ surface: 'browser', tabId: tabOne });
+    expect(asked).not.toHaveProperty('grant');
+    expect(w.transport.state()).toMatchObject({ phase: 'live', bound: true });
+    await w.transport.end();
+  }, TEST_MS);
+
+  it.each([
+    ['before any offer', async () => undefined],
+    ['on a call that carries the desktop and no tab', async (w: World, app: { sessionId: string }) => { expect(await w.transport.offer(offerSdp(1), desktopOf(app.sessionId))).toMatchObject({ status: 'ready' }); }],
+  ])('an unshare %s has nothing to end: the host says none, the entry stays open, and the call can still be offered on without a tab', async (_name, prepare) => {
+    const { w, app, channel } = await originWorld();
+    expect(await w.transport.start()).toMatchObject({ status: 'entry', windowsUnshare: true });
+    await prepare(w, app);
+    expect(await w.transport.unshare()).toEqual({ status: 'none' });
+    expect(channel.isRevoked(tabGrant)).toBe(false);
+    expect(w.ended).toEqual([]);
+    expect(await w.transport.offer(offerSdp(2), desktopOf(app.sessionId))).toMatchObject({ status: 'ready' });
+    await w.transport.end();
+  }, TEST_MS);
+
+  it('a host that cannot confirm the revocation closes the call (1011): it ends visibly as unshare_failed, the local grant was released first, and nothing is resent, reconnected or retried without the share', async () => {
+    const released: unknown[] = [];
+    let shared = true;
+    // The host's own failing port: it never confirms the grant revoked.
+    const port = { resolve: () => ({ clientId: windowsClient, ownerId, surface: 'browser', tabId: tabOne, grant: tabGrant }), isRevoked: () => false, revoke: () => undefined };
+    const w: World = await world({ boundOrigin: true, windowsOrigin: port as never }, undefined, {
+      shared: () => sharedTab(),
+      resolve: async () => originNamed(windowsClient, tabOne, tabGrant),
+      revoke: (tabId, grant) => { released.push([tabId, grant]); w.tap.order.push('windows.revoke'); },
+      holds: () => shared,
+    });
+    const { sid } = await enterLive(w, { sharing: 'taken' });
+    shared = false;
+    const stopping = w.trial.shareChanged();
+    expect(released).toEqual([[tabOne, tabGrant]]);
+    expect(w.tap.order.slice(-2)).toEqual(['windows.revoke', 'frame:jarvis.live.windows.unshare']);
+    expect(await stopping).toEqual({ status: 'failed', reason: 'unshare_failed' });
+    await expectEnded(w, sid, 'unshare_failed');
+    expect(w.tap.received.some(frame => frame.type === 'jarvis.live.windows.unshared')).toBe(false);
+    expect(w.tap.sent.map(frame => String(frame.type))).toEqual(['jarvis.live.offer', 'jarvis.live.windows.unshare']);
+    expect(loggedAll(w, 'voice.live_entry.windows_context', '"outcome":"unconfirmed"')).toBe(1);
+    expect(w.transport.state().bound).toBe(false);
+    expect(released).toEqual([[tabOne, tabGrant]]);
+    expectNoAuthority(w);
+  }, TEST_MS);
+
+  it('a host that never answers the unshare ends the call visibly as unshare_failed after the wait, with End sent once and no second unshare', async () => {
+    const { w, press, app, channel, stopSharing } = await originWorld();
+    press.resolve = async () => originNamed(app.sessionId, tabOne, press.grant());
+    const { sid } = await enterLive(w, { sharing: 'taken' });
+    const dropped = w.tap.dropped;
+    w.tap.dropNext('jarvis.live.windows.unshared');
+    const stopping = stopSharing();
+    await until(() => w.tap.dropped === dropped + 1, 'the answer to be lost');
+    expect(w.ended).toEqual([]);
+    w.clock.advance(60_000);
+    expect(await stopping).toEqual({ status: 'failed', reason: 'unshare_failed' });
+    await expectEnded(w, sid, 'unshare_failed');
+    expect(w.tap.sent.map(frame => String(frame.type))).toEqual(['jarvis.live.offer', 'jarvis.live.windows.unshare', 'jarvis.live.end']);
+    // The local access had stopped at the press of Stop sharing, and the host revoked the grant with the call it ended.
+    expect(press.revoked).toEqual([[tabOne, tabGrant]]);
+    await until(() => channel.isRevoked(tabGrant), 'the host to revoke the grant with the call');
+  }, TEST_MS);
+
+  it('after an unshare a reconnect of the call may say nothing and nothing else: an offer that names the ended grant, the tab without its grant or any origin is refused before the wire, because the host compares the whole context', async () => {
+    const { w, press, app, stopSharing } = await originWorld();
+    press.resolve = async () => originNamed(app.sessionId, tabOne, press.grant());
+    await enterLive(w, { sharing: 'taken' });
+    expect(await stopSharing()).toEqual({ status: 'ended' });
+    const sent = w.tap.sent.length;
+    const browserOnly = { windowsOrigin: { sessionId: app.sessionId, surface: 'browser', tabId: tabOne } };
+    for (const context of [sharedOf(app.sessionId), sharedOf(app.sessionId, tabOne, nextGrant), browserOnly, desktopOf(app.sessionId), sharedOf(stranger)]) {
+      await expect(w.transport.offer(offerSdp(2), context)).rejects.toThrow(liveRefusals.shareEnded);
+    }
+    expect(w.tap.sent).toHaveLength(sent);
+    expect(w.transport.state()).toMatchObject({ phase: 'live', bound: true });
+
+    expect(await w.transport.offer(offerSdp(2))).toMatchObject({ status: 'ready' });
+    expect(w.tap.sent.at(-1)).toEqual({ type: 'jarvis.live.offer', sdp: expect.any(String) });
+    expect(w.harness.binds).toHaveLength(1);
+    const current = w.harness.sid();
+    await until(() => w.harness.service.attached(current), 'the sideband of the new epoch');
+    const asked = await spokenOrigin(w, current, 1);
+    expect(asked).toMatchObject({ surface: 'browser', tabId: tabOne, liveWork: { epoch: 2 } });
+    expect(asked).not.toHaveProperty('grant');
+    expect(w.tap.sent.filter(frame => frame.type === 'jarvis.live.windows.unshare')).toHaveLength(1);
+    await w.trial.stop();
+    expect(press.revoked).toEqual([[tabOne, tabGrant]]);
+  }, TEST_MS);
+
+  it('an unshare before a call exists asks nothing and sends nothing, and a double press of Stop sharing writes one frame', async () => {
+    const idle = await originWorld();
+    expect(await idle.w.transport.unshare()).toEqual({ status: 'closed' });
+    expect(await idle.stopSharing()).toEqual({ status: 'none' });
+    expect(idle.w.tap.sent).toEqual([]);
+    expect(idle.w.tap.connects).toEqual([]);
+
+    const { w, press, app, stopSharing } = await originWorld();
+    press.resolve = async () => originNamed(app.sessionId, tabOne, press.grant());
+    await enterLive(w, { sharing: 'taken' });
+    const first = stopSharing();
+    const second = w.transport.unshare();
+    expect(await Promise.all([first, second])).toEqual([{ status: 'ended' }, { status: 'ended' }]);
+    expect(w.tap.sent.filter(frame => frame.type === 'jarvis.live.windows.unshare')).toHaveLength(1);
+    await w.trial.stop();
+  }, TEST_MS);
+
+  it.each([
+    ['an app session the broker does not hold', tabOne, (o: Awaited<ReturnType<typeof originWorld>>) => originNamed(stranger, tabOne, o.press.grant())],
+    ['a tab the app\'s snapshot does not list', tabTwo, (o: Awaited<ReturnType<typeof originWorld>>) => originNamed(o.app.sessionId, tabTwo, o.press.grant())],
+    ['a tab the app has minimised', tabOne, (o: Awaited<ReturnType<typeof originWorld>>) => {
+      o.show([{ viewId: tabOne, title: 'Tab one', state: 'minimised' }]);
+      return originNamed(o.app.sessionId, tabOne, o.press.grant());
+    }],
+    ['an app that has reported no snapshot yet', tabOne, (o: Awaited<ReturnType<typeof originWorld>>) => originNamed(o.connect(ownerId, bareClient).sessionId, tabOne, o.press.grant())],
+    ['another owner\'s app, which lists the very tab', tabOne, (o: Awaited<ReturnType<typeof originWorld>>) => {
+      const theirs = o.connect(stranger, windowsClient);
+      o.workspace.updateSnapshot(stranger, theirs.sessionId, { device: { kind: 'desktop' }, windows: [{ viewId: tabOne, title: 'Tab one' }], contextPanelOpen: false } as never, windowsClient);
+      return originNamed(theirs.sessionId, tabOne, o.press.grant());
+    }],
+  ])('%s: Live is refused honestly, nothing is created, the call is not retried without the context, the share is released once, and a corrected press then enters', async (_name, shared, pick) => {
+    const o = await originWorld();
+    const { w, press, app, show } = o;
+    press.shared = sharedTab(shared);
+    const context = pick(o) as Frame;
+    press.resolve = async () => context;
+    w.trial.arm();
+    expect(await w.trial.start()).toEqual({ status: 'refused', reason: 'windows_context_unavailable' });
+    expect(w.tap.sent.map(frame => String(frame.type))).toEqual(['jarvis.live.offer', 'jarvis.live.end']);
+    expect(w.tap.received.filter(frame => frame.type === 'jarvis.live.refused')).toEqual([{ type: 'jarvis.live.refused', status: 'denied', reason: 'windows_context_unavailable' }]);
+    expect(nothingMade(w)).toEqual([0, 0, 0]);
+    expect(w.peer.closes).toBe(1);
+    expect(w.trial.mode()).toBe('idle');
+    expect(w.realtime.start).not.toHaveBeenCalled();
+    expect(press.revoked).toEqual(context.grant ? [[(context.origin as Frame).tabId, context.grant]] : []);
+    expect(loggedAll(w, 'voice.live_entry.offer', '"reason":"windows_context_unavailable"')).toBe(1);
+
+    // Dan presses Live again: a new press, a new context (the tab's next grant), a new call.
+    show([{ viewId: tabOne, title: 'Tab one' }]);
+    press.shared = sharedTab();
+    press.resolve = async () => originNamed(app.sessionId, tabOne, press.grant());
+    await enterLive(w, { sharing: 'taken' });
+    expect(nothingMade(w)).toEqual([1, 1, 1]);
+    expect(offersSent(w)).toHaveLength(2);
+    expect(offersSent(w)[1]).toMatchObject({ windowsTabGrant: nextGrant });
+    await w.trial.stop();
+  }, TEST_MS);
+
+  it('a reconnect of the call may repeat its context or say nothing and keeps the origin it was bound with, and one that names another or adds one is refused before the wire', async () => {
+    const { w, press, app } = await originWorld();
+    press.resolve = async () => originNamed(app.sessionId, tabOne, press.grant());
+    const { grant } = await enterLive(w, { sharing: 'taken' });
+    const sent = w.tap.sent.length;
+    for (const other of [sharedOf(app.sessionId, tabTwo), sharedOf(app.sessionId, tabOne, nextGrant), desktopOf(app.sessionId), sharedOf(stranger)]) {
+      await expect(w.transport.offer(offerSdp(2), other)).rejects.toThrow(liveRefusals.invalidOffer);
+    }
+    expect(w.tap.sent).toHaveLength(sent);
+    expect(w.transport.state()).toMatchObject({ phase: 'live', bound: true });
+
+    expect(await w.transport.offer(offerSdp(2), sharedOf(app.sessionId))).toMatchObject({ status: 'ready' });
+    expect(await w.transport.offer(offerSdp(3))).toMatchObject({ status: 'ready' });
+    expect(w.harness.binds).toHaveLength(1);
+    expect(w.tap.received.filter(frame => frame.type === 'jarvis.live.ready').map(frame => frame.epoch)).toEqual([1, 2, 3]);
+    const current = w.harness.sid();
+    await until(() => w.harness.service.attached(current), 'the sideband of the last epoch');
+    expect(await spokenOrigin(w, current, 1)).toMatchObject({ surface: 'browser', tabId: tabOne, grant: tabGrant, liveWork: { liveGrantId: grant.grantId, epoch: 3 } });
+    await w.trial.stop();
+    expect(press.revoked).toEqual([[tabOne, tabGrant]]);
+  }, TEST_MS);
+});
+
+describe('Windows Live trial: the Windows context through main', () => {
+  const sharedCapture = () => ({ lease: 'lease-1', surface: 'browser', tabId: tabOne, share: { sharedWindowTitle: 'Tab one', windowsTab: { id: tabOne, grant: tabGrant } } });
+
+  it('a press that shared nothing resolves nothing and sends the one offer exactly as before: only type and sdp', async () => {
+    const c = await chain();
+    await enterChained(c, 1);
+    expect(c.w.tap.sent).toEqual([{ type: 'jarvis.live.offer', sdp: expect.stringContaining('v=0') }]);
+    expect(Object.keys(c.w.tap.sent[0]!)).toEqual(['type', 'sdp']);
+    expect(feedStub.pruned).toBe(0);
+    expectNoAuthority(c.w, c.seen);
+  }, TEST_MS);
+
+  it('a shared tab on a host that does not advertise the context is an ordinary call: the feed is never asked, the offer is only type and sdp, and the page is told Live cannot use the tab', async () => {
+    const asked: unknown[] = [];
+    const released: unknown[] = [];
+    const c = await chain({ legacy: true, revokeShare: (tabId, grant) => { released.push([tabId, grant]); } });
+    feedStub.capture = sharedCapture();
+    feedStub.resolve = (captured: unknown) => { asked.push(captured); return undefined; };
+    feedStub.grant = () => tabGrant;
+    await c.win.prepareMicrophone();
+    expect(await c.live.start()).toEqual({ status: 'started', mode: 'live', video: false, sharing: 'unavailable' });
+    expect(asked).toEqual([]);
+    expect(c.w.tap.sent).toEqual([{ type: 'jarvis.live.offer', sdp: expect.stringContaining('v=0') }]);
+    expect(Object.keys(c.w.tap.sent[0]!)).toEqual(['type', 'sdp']);
+    await until(() => c.w.harness.service.attached(c.w.harness.sid()), 'the sideband');
+    expectNoAuthority(c.w, c.seen);
+    expect(JSON.stringify(c.seen)).not.toContain(tabGrant);
+    await c.live.stop();
+    expect(released).toEqual([]);
+    expect(feedStub.pruned).toBe(0);
+  }, TEST_MS);
+
+  it.skipIf(!hostShares)('a shared tab on a host that takes it and takes it back: main asks the feed once, for the capture of the press and never for the focus a later look shows, sends its answer on the one offer and releases the tab\'s grant when Dan ends the call', async () => {
+    const asked: unknown[] = [];
+    const released: unknown[] = [];
+    let app = '';
+    const c = await chain({ world: { boundOrigin: true }, revokeShare: (tabId, grant) => { released.push([tabId, grant]); }, sharedTab: (tabId, grant) => (grant === tabGrant ? { windowsTab: { id: tabId, grant } } : undefined) });
+    const press = sharedCapture();
+    feedStub.capture = press;
+    feedStub.resolve = (captured: unknown) => { asked.push(captured); return { sessionId: app, surface: 'browser', tabId: tabOne }; };
+    feedStub.grant = () => tabGrant;
+    const workspace = c.w.harness.app.workspaceCommands;
+    const connection = workspace.connect(ownerId, () => true, false, windowsClient);
+    cleanups.push(() => { connection.close(); });
+    app = connection.sessionId;
+    expect(workspace.updateSnapshot(ownerId, app, { device: { kind: 'desktop' }, windows: [{ viewId: tabOne, title: 'Tab one' }], contextPanelOpen: false } as never, windowsClient)).toBe(true);
+
+    await c.win.prepareMicrophone();
+    // Dan moves on after the press: the capture is the one the press made.
+    feedStub.capture = { lease: 'lease-2', surface: 'desktop' };
+    expect(await c.live.start()).toEqual({ status: 'started', mode: 'live', video: false, sharing: 'taken' });
+    expect(asked).toEqual([press]);
+    expect(c.w.tap.sent).toEqual([{ type: 'jarvis.live.offer', sdp: expect.stringContaining('v=0'), windowsOrigin: { sessionId: app, surface: 'browser', tabId: tabOne }, windowsTabGrant: tabGrant }]);
+    await until(() => c.w.harness.service.attached(c.w.harness.sid()), 'the sideband');
+    // The page is told what happened, never which app session or which grant.
+    expectNoAuthority(c.w, c.seen);
+    expect(JSON.stringify(c.seen)).not.toMatch(new RegExp(`${tabGrant}|${app}`, 'u'));
+    expect(released).toEqual([]);
+
+    await c.live.stop();
+    expect(released).toEqual([[tabOne, tabGrant]]);
+    expect(feedStub.pruned).toBe(1);
+  }, TEST_MS);
+
+  it.skipIf(!hostShares)('a shared tab and a feed that cannot name the press: Live is refused honestly, nothing reaches the wire as an offer and nothing is retried without the tab', async () => {
+    const c = await chain({ world: { boundOrigin: true } });
+    feedStub.capture = sharedCapture();
+    await c.win.prepareMicrophone();
+    expect(await c.live.start()).toEqual({ status: 'refused', reason: 'windows_context_unavailable' });
+    expect(c.w.tap.sent.filter(frame => frame.type === 'jarvis.live.offer')).toEqual([]);
+    expect(c.w.harness.service.creates).toEqual([]);
+    expect(await c.live.state()).toMatchObject({ mode: 'idle' });
+    expect(c.outbound).toEqual([]);
+    expectNoAuthority(c.w, c.seen);
+  }, TEST_MS);
+});
+
+// The chain that was missing: the panel's own stop to the host's own answer. Everything between the page's `panelBrowser` call and the host's socket is the app's code: preload.cjs, the REAL browser panel (electron/panel-browser.mjs: its tabs, its
+// share and close paths, its grants, its `onShareChange`), owner-service.mjs (`holds`, `voiceContextChanged`, `revokeShare`), live-trial-main.mjs, live-trial.mjs, live-transport.mjs, a real WebSocket and the host's real Live entry and workspace broker.
+// SIMULATED, and named as such: the WebView2 helper (a fake child process) and the page it reports, the Electron IPC bus and its window, and the workspace feed, which a stub replaces with the two rules the real one applies to a Live call (workspace-feed.mjs
+// `captureOrigin`: the press captures the panel's share of the tab; `liveGrant`: that grant is handed on only while the panel still shares the tab under it).
+describe.skipIf(!hostShares)('Windows Live trial: Dan takes a shared tab back in the REAL browser panel and the real host stops naming it', () => {
+  async function sharedCall() {
+    const released: Array<[string, string]> = [];
+    const mark: { c?: Chain } = {};
+    const c = await chain({ world: { boundOrigin: true }, panel: true, revokeShare: (tabId, grant) => { released.push([tabId, grant]); mark.c?.w.tap.order.push('windows.revoke'); } });
+    mark.c = c;
+    const panel: any = c.browser!.panel;
+    // Dan opens the tab, it is placed and loaded, and he turns Share on, all through the page's own bridge.
+    await c.win.panelBrowser(tabOne, 'navigate', 'https://example.com/');
+    await c.win.panelBrowser(tabOne, 'bounds', { x: 10, y: 20, width: 100, height: 50 });
+    c.browser!.helpers[0]!.say({ type: 'state', tab: tabOne, url: 'https://example.com/', title: 'Example', back: false, forward: false, loading: false, readable: true });
+    await quiet();
+    await c.win.panelBrowser(tabOne, 'share', true);
+    const grant: string = panel.sharedContext(tabOne).windowsTab.grant;
+    const workspace = c.w.harness.app.workspaceCommands;
+    const connection = workspace.connect(ownerId, () => true, false, windowsClient);
+    cleanups.push(() => { connection.close(); });
+    expect(workspace.updateSnapshot(ownerId, connection.sessionId, { device: { kind: 'desktop' }, windows: [{ viewId: tabOne, title: 'Tab one' }], contextPanelOpen: false } as never, windowsClient)).toBe(true);
+    feedStub.capture = { lease: 'lease-1', surface: 'browser', tabId: tabOne, share: panel.sharedContext(tabOne) };
+    feedStub.resolve = () => ({ sessionId: connection.sessionId, surface: 'browser', tabId: tabOne });
+    feedStub.grant = (captured: any) => {
+      const held = captured?.share?.windowsTab?.grant;
+      return held && panel.sharedContext(captured.tabId, held)?.windowsTab.grant === held ? held : undefined;
+    };
+    await c.win.prepareMicrophone();
+    expect(await c.live.start()).toEqual({ status: 'started', mode: 'live', video: false, sharing: 'taken' });
+    const sid = c.w.harness.sid();
+    await until(() => c.w.harness.service.attached(sid), 'the sideband');
+    await until(() => c.w.events.filter(event => event.type === `${TYPED}.ready`).length === 1, 'typed ready');
+    return { c, panel, grant, released, sid, connection, channel: workspace.windowsBrowser };
+  }
+  const finished = (c: Chain, n: number) => until(() => c.w.tap.received.filter(frame => frame.type === 'jarvis.live.work.finished').length === n, `ask ${n} to finish`);
+
+  it('the panel\'s own share is what the first offer names, and ending the call renews the tab\'s grant while the tab stays shared', async () => {
+    const { c, panel, grant, released, connection } = await sharedCall();
+    expect(c.w.tap.sent).toEqual([{ type: 'jarvis.live.offer', sdp: expect.stringContaining('v=0'), windowsOrigin: { sessionId: connection.sessionId, surface: 'browser', tabId: tabOne }, windowsTabGrant: grant }]);
+    expect(released).toEqual([]);
+    await c.live.stop();
+    expect(released).toEqual([[tabOne, grant]]);
+    // The panel's revokeShare gave the still-shared tab a new grant: the one the call held is dead, and the page was never told either.
+    const renewed = panel.sharedContext(tabOne);
+    expect(renewed.windowsTab.grant).not.toBe(grant);
+    expect(panel.sharedContext(tabOne, grant)).toBeUndefined();
+    expectNoAuthority(c.w, c.seen);
+    expect(JSON.stringify(c.seen)).not.toContain(grant);
+  }, TEST_MS);
+
+  it.each([
+    ['turns Share off', (c: Chain) => c.win.panelBrowser(tabOne, 'share', false)],
+    ['closes the tab', (c: Chain) => c.win.panelBrowser(tabOne, 'close')],
+  ])('Dan %s mid-call: the grant is released and the one unshare frame is on the wire before the panel call returns, the host revokes it and says so, the call goes on, and the next spoken ask names the tab and no grant', async (_how, take) => {
+    const { c, panel, grant, released, sid, channel } = await sharedCall();
+    expect((await spokenOrigin(c.w, sid, 1))?.grant).toBe(grant);
+    c.w.harness.held.get('call-1')!('Done.');
+    await finished(c, 1);
+    const sent = c.w.tap.sent.length;
+
+    await take(c);
+    expect(panel.sharedContext(tabOne)).toBeUndefined();
+    expect(released).toEqual([[tabOne, grant]]);
+    expect(c.w.tap.order.slice(-2)).toEqual(['windows.revoke', 'frame:jarvis.live.windows.unshare']);
+    expect(c.w.tap.sent).toHaveLength(sent + 1);
+    const frame = c.w.tap.sent.at(-1)!;
+    expect(frame).toEqual({ type: 'jarvis.live.windows.unshare', requestId: expect.stringMatching(/^live-\d+$/u) });
+    await until(() => c.w.tap.received.some(received => received.type === 'jarvis.live.windows.unshared'), 'the host to answer');
+    expect(c.w.tap.received.filter(received => received.type === 'jarvis.live.windows.unshared')).toEqual([{ type: 'jarvis.live.windows.unshared', requestId: frame.requestId, status: 'ended' }]);
+    expect(channel.isRevoked(grant)).toBe(true);
+    expect(await c.live.state()).toMatchObject({ mode: 'live' });
+    expect(liveEnded(c.w)).toEqual([]);
+
+    const asked = await spokenOrigin(c.w, sid, 2);
+    expect(asked).toMatchObject({ surface: 'browser', tabId: tabOne, liveWork: { callId: 'call-2' } });
+    expect(asked).not.toHaveProperty('grant');
+    expect(loggedAll(c.w, 'voice.live_entry.windows_context', '"outcome":"unshared"')).toBe(1);
+    expect(JSON.stringify([c.seen, c.w.harness.logs])).not.toContain(grant);
+    expectNoAuthority(c.w, c.seen);
+
+    await c.live.stop();
+    expect(released).toEqual([[tabOne, grant]]);
+    expect(c.w.tap.sent.filter(each => each.type === 'jarvis.live.windows.unshare')).toHaveLength(1);
+  }, TEST_MS);
+
+  it('Share on again in the same call is a new grant the call never learned: nothing is sent, the next ask still names no grant, and only a new call can use it', async () => {
+    const { c, panel, grant, sid, channel } = await sharedCall();
+    await c.win.panelBrowser(tabOne, 'share', false);
+    await until(() => c.w.tap.received.some(received => received.type === 'jarvis.live.windows.unshared'), 'the host to answer');
+    const sent = c.w.tap.sent.length;
+    await c.win.panelBrowser(tabOne, 'share', true);
+    await quiet();
+    const again: string = panel.sharedContext(tabOne).windowsTab.grant;
+    expect(again).not.toBe(grant);
+    expect(c.w.tap.sent).toHaveLength(sent);
+    expect(channel.isRevoked(again)).toBe(false);
+    const asked = await spokenOrigin(c.w, sid, 1);
+    expect(asked).toMatchObject({ surface: 'browser', tabId: tabOne });
+    expect(asked).not.toHaveProperty('grant');
+    expect(await c.live.state()).toMatchObject({ mode: 'live' });
+    expect(JSON.stringify(c.seen)).not.toContain(again);
+    await c.live.stop();
+  }, TEST_MS);
+
+  it('a share that begins and ends on another tab leaves the call and its tab alone', async () => {
+    const { c, panel, grant, released, sid } = await sharedCall();
+    const other = 'web-00000000-0000-4000-8000-000000000002';
+    await c.win.panelBrowser(other, 'navigate', 'https://example.org/');
+    await c.win.panelBrowser(other, 'bounds', { x: 10, y: 20, width: 100, height: 50 });
+    c.browser!.helpers[0]!.say({ type: 'state', tab: other, url: 'https://example.org/', title: 'Other', back: false, forward: false, loading: false, readable: true });
+    await quiet();
+    await c.win.panelBrowser(other, 'share', true);
+    await c.win.panelBrowser(other, 'share', false);
+    await quiet();
+    expect(c.w.tap.sent.filter(frame => frame.type === 'jarvis.live.windows.unshare')).toEqual([]);
+    expect(released).toEqual([]);
+    expect(panel.sharedContext(tabOne, grant)?.windowsTab.grant).toBe(grant);
+    expect((await spokenOrigin(c.w, sid, 1))?.grant).toBe(grant);
+    await c.live.stop();
   }, TEST_MS);
 });

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { devicePreferences, subscribeDevicePreferences } from "../ui/device-preferences";
 import { createLivePeer, createLiveVoice } from "../../shared/live-voice.mjs";
 import type { useDesktopVoice } from "./useDesktopVoice";
@@ -18,12 +18,30 @@ const after=(ms:number,run:()=>void)=>{const timer=window.setTimeout(run,ms);ret
  * unpackaged run that opts in (electron/live-trial-preload.cjs); without it this returns the Realtime controls unchanged and `liveEntry` is false. With it, ordinary Voice
  * (`start`) is always Realtime. A Live call starts only from the explicit `startLive`, once per press: an unavailable Live is reported and nothing else starts. A running
  * call is controlled by whichever path owns it. The grant, the epoch and the token never reach this page.
+ *
+ * A tab Dan shared is shown as "Sharing" only while a Live call holds it (the host took it: shared/live-voice.mjs `shared`), through the same `sharedTab` and `stopSharing` the Realtime
+ * controls use. "Stop sharing" ends the share in the browser panel at once (the panel then refuses the old grant), and the row clears when the panel says the share or the tab is gone.
  */
 export type LiveTrial=Realtime&{controls:LiveControls|null;liveEntry:boolean;startLive:()=>Promise<void>};
 export function useLiveTrialVoice(owner:string|null,callbacks:Callbacks,realtime:Realtime):LiveTrial{
   const live=window.jarvisLive,api=window.jarvisWindow;
   const sink=useRef(callbacks);sink.current=callbacks;
   const shipped=useRef(realtime);shipped.current=realtime;
+  const [sharedTab,setSharedTab]=useState<{id:string;title:string}|null>(null);
+  // Tabs whose share ended since the press began, so a share that ended during the setup is never shown afterwards.
+  const ended=useRef(new Set<string>());
+  useEffect(()=>api?.onPanelBrowser?.(e=>{
+    if(e.closed||e.shared===false)ended.current.add(e.id);
+    setSharedTab(tab=>{
+      if(!tab||tab.id!==e.id)return tab;
+      if(e.closed||e.shared===false)return null;
+      return e.title&&e.title!==tab.title?{...tab,title:e.title}:tab;
+    });
+  }),[api]);
+  function stopSharing(){
+    if(!sharedTab||!api)return;
+    void api.panelBrowser(sharedTab.id,"share",false).catch(()=>sink.current.error("Could not stop sharing. End the call to disconnect."));
+  }
   const controller=useMemo(()=>{
     if(!live||!api||!owner)return null;
     const speaker=new Audio();
@@ -48,7 +66,9 @@ export function useLiveTrialVoice(owner:string|null,callbacks:Callbacks,realtime
       after,
       callbacks:{
         patch:values=>sink.current.patch(values),status:text=>sink.current.status(text),error:text=>sink.current.error(text),ended:()=>sink.current.ended(),
-        late:receipt=>sink.current.late?.(receipt),unavailable:notice=>sink.current.unavailable?.(notice),began:()=>sink.current.began?.(),answered:found=>sink.current.answered?.(found)
+        late:receipt=>sink.current.late?.(receipt),unavailable:notice=>sink.current.unavailable?.(notice),answered:found=>sink.current.answered?.(found),
+        began:()=>{ended.current.clear();sink.current.began?.();},
+        shared:tab=>setSharedTab(tab&&!ended.current.has(tab.id)?tab:null)
       }
     });
     return {control,speaker,unwatch:subscribeDevicePreferences(volume)};
@@ -71,6 +91,9 @@ export function useLiveTrialVoice(owner:string|null,callbacks:Callbacks,realtime
     ...realtime,
     controls,
     liveEntry:true,
+    // A Live call's tab is Live's; otherwise the Realtime hook's own.
+    sharedTab:sharedTab??realtime.sharedTab,
+    stopSharing:()=>{if(sharedTab)stopSharing();else shipped.current.stopSharing();},
     async startLive(){
       if(control.active())return;
       await control.start();

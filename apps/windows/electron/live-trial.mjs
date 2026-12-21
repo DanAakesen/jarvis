@@ -13,22 +13,64 @@
 // A provider switch is End, then the other start. What survives it is Dan's: the typed draft lives with the composer, and a message whose outcome is unknown
 // stays unknown. It is sent again only on the provider that has it in doubt, and only on that connection (each transport enforces that); the other provider
 // refuses it, because a second send there could save it twice. It is NOT one conversation: a Live call opens its own conversation on the host.
+//
+// The Windows context is a second port, and it is only ever for a tab Dan explicitly shared: `windows: { shared(), resolve(), revoke(tabId, grant), holds(tabId, grant) }`. `shared()` says, synchronously and
+// before anything else, which tab the press shared (`{ tabId, title }`), or nothing. No share means nothing is resolved, nothing is named and the offer is exactly `{type, sdp}`: where Dan
+// is, and a typed turn, never travel without a share. A share is named only when this call's entry frame advertised BOTH `windowsContext: true` (b871710ab) and `windowsUnshare: true` (d6ba0e83d, a share Dan can
+// take back; shared/live-wire.mjs `validEntry`, the host's own signals); a host that did not gets the ordinary call with exactly the offer it knew before, and the result says `sharing: "unavailable"` so Dan is told that Live
+// cannot use the tab. When it did, the context is resolved once per call, from the capture of the press (never from the current focus), after the entry and the peer's offer and before the one offer;
+// it is never recomputed, retried or dropped to make a call start: a context that cannot be resolved (the share ended, or no grant), or one the host denies, is an honest refusal
+// (`windows_context_unavailable`) and Dan presses Live again for a new one. The grant it holds (the browser tab Dan shared) is released once on every way out of the call, which also mints a fresh
+// one for the tab that stays shared, so no call, and no later one, reuses another's grant. `sharing: "taken"` on a started call says only that the host accepted the offer that named it.
+//
+// Dan can take the tab back and keep the call: the browser panel's own stop (or closing the tab) is reported by owner-service as `shareChanged()`, and a tab whose grant the panel no longer holds (`windows.holds`,
+// which is also false for a share that was ended and started again: a share is one call's) is unshared. The local stop comes first and is immediate: the held grant is dropped and released in the same
+// turn, before anything is written, and this call never names a grant again. Only then is the host told (`transport.unshare()`, which waits for its word and ends the call visibly when it cannot get it).
+// A share is never started during a call: re-sharing is a new call.
 import { lateReceiptType, refusals } from "../shared/voice-text-wire.mjs";
 
-export function createLiveTrial({ transport, peer, realtime, onEnded = () => {} }) {
+const windowsContextRefusal = "windows_context_unavailable";
+
+export function createLiveTrial({ transport, peer, realtime, windows, onEnded = () => {} }) {
   let armed = false;
   let mode = "idle";
   let starting;
   let ending = false;
   let peerOpen = false;
+  // The tab and grant this call holds, if Dan shared a tab: released exactly once.
+  let held;
+  // Dan took the tab back during this call: no grant is named again, and the call does not say it took one.
+  let unshared = false;
   // id -> the provider that has this message in doubt.
   const suspect = new Map();
 
+  const release = () => {
+    const grant = held;
+    held = undefined;
+    if (grant) try { windows.revoke(grant.tabId, grant.grant); } catch { /* the share is gone already */ }
+  };
+  /** Every way out of a call stops the device and releases what the call held, so the two go together. */
   const closePeer = () => {
+    release();
     if (!peerOpen) return;
     peerOpen = false;
     try { peer.close(); } catch { /* the device is gone already */ }
   };
+
+  /** Dan took his tab back: the local access stops in this turn, then the host is told and its word awaited. A failure ends the call (the transport has already ended it and `live.ended` below does the usual teardown). */
+  async function unshare() {
+    unshared = true;
+    release();
+    return transport.unshare().catch(() => ({ status: "failed" }));
+  }
+  /** Whether the panel still shares this tab under this very grant. A port that cannot say, or one that throws, says no: the safe direction is a share that is over. */
+  const holds = share => { try { return windows?.holds?.(share.tabId, share.grant) === true; } catch { return false; } };
+  /** The panel says a share changed: if the tab this call holds is no longer the one the panel shares under that grant, Dan stopped it. */
+  function shareChanged() {
+    const share = held;
+    if (!share || unshared || holds(share)) return Promise.resolve({ status: "none" });
+    return unshare();
+  }
 
   transport.subscribe(event => {
     if (event.type === lateReceiptType) { suspect.delete(event.clientMessageId); return; }
@@ -45,6 +87,9 @@ export function createLiveTrial({ transport, peer, realtime, onEnded = () => {} 
   }
 
   async function begin() {
+    unshared = false;
+    // The tab this press shared, read before any await: the one share this call may name, never the current focus.
+    const shared = windows?.shared?.();
     let entry;
     try { entry = await transport.start(); } catch (error) { mode = "idle"; return { status: "refused", reason: "entry_failed", message: error?.message }; }
     if (entry.status !== "entry") { mode = "idle"; return { status: "refused", reason: entry.reason }; }
@@ -54,8 +99,21 @@ export function createLiveTrial({ transport, peer, realtime, onEnded = () => {} 
     try { peerOpen = true; sdp = await peer.createOffer(); } catch { return leave({ status: "refused", reason: "offer_failed" }); }
     if (ending) return leave({ status: "ended", mode: "starting" });
 
+    let context;
+    // "unavailable": Dan shared a tab and this host cannot take it AND let him take it back (both entry flags), or this port cannot tell when the panel stops it. The call is the ordinary one and Dan is told.
+    let sharing = shared && !(entry.windowsContext === true && entry.windowsUnshare === true && typeof windows.holds === "function") ? "unavailable" : undefined;
+    if (shared && !sharing) {
+      let named;
+      try { named = await windows.resolve(); } catch { named = undefined; }
+      if (named?.grant && named.origin?.tabId) held = { tabId: named.origin.tabId, grant: named.grant };
+      if (ending) return leave({ status: "ended", mode: "starting" });
+      // The shared tab and its grant together, or nothing: a share that ended, moved or lost its grant (Dan may have stopped it while it was being resolved) is refused, never sent without the grant.
+      if (named?.grant && named.origin?.surface === "browser" && named.origin.tabId === shared.tabId && holds(held)) context = { windowsOrigin: named.origin, windowsTabGrant: named.grant };
+      if (!context) return leave({ status: "refused", reason: windowsContextRefusal });
+    }
+
     let answer;
-    try { answer = await transport.offer(sdp); } catch { return leave({ status: "refused", reason: "offer_refused" }); }
+    try { answer = await transport.offer(sdp, context); } catch { return leave({ status: "refused", reason: "offer_refused" }); }
     if (answer.status === "ready") {
       if (ending) return leave({ status: "ended", mode: "starting" });
       try { await peer.applyAnswer(answer.sdpAnswer); } catch {
@@ -66,7 +124,7 @@ export function createLiveTrial({ transport, peer, realtime, onEnded = () => {} 
       }
       if (ending) return leave({ status: "ended", mode: "starting" });
       mode = "live";
-      return { status: "started", mode: "live", video: answer.video };
+      return { status: "started", mode: "live", video: answer.video, ...(context && !unshared ? { sharing: "taken" } : sharing ? { sharing } : {}) };
     }
     closePeer();
     if (answer.status === "denied") return leave({ status: "refused", reason: answer.reason });
@@ -161,5 +219,7 @@ export function createLiveTrial({ transport, peer, realtime, onEnded = () => {} 
     },
     /** Sign-out or a new account: nothing armed and no doubt survives. The call itself is ended by the transport's own reset. */
     reset: () => { armed = false; suspect.clear(); },
+    /** The browser panel says a share changed (the tab's Share was turned off, or the tab closed): the shared tab Live holds is taken back if the panel no longer holds it. */
+    shareChanged,
   };
 }

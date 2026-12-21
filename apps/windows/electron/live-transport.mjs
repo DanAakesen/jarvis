@@ -2,7 +2,9 @@
 // scope header and typed-text rules it reuses): the owner session token, the call's grant and its epoch never reach the renderer. The renderer is handed
 // events without a grant or an epoch (`publicEvent` in shared/live-wire.mjs) and the answer SDP only as the result of `offer()`.
 //
-// One call per socket. `start()` opens the entry (nothing is minted, nothing is paid), `offer(sdp)` mints the grant and returns the host's answer, and the latest
+// One call per socket. `start()` opens the entry (nothing is minted, nothing is paid), `offer(sdp, context?)` mints the grant and returns the host's answer (the optional context is the
+// Windows origin of the first offer, and the tab Dan shared only when the entry frame advertised `windowsContext: true` AND `windowsUnshare: true`: shared/live-wire.mjs `offerContext`), `unshare()`
+// takes that tab back while the call goes on (`jarvis.live.windows.unshare`, answered by `jarvis.live.windows.unshared` only after the host confirmed the grants revoked), and the latest
 // `jarvis.live.ready` is the binding every stamped control is built from. There is no reconnect: a lost socket ends the call, and the next `start()` is a new
 // entry with a new grant. Everything is checked against the reference client rules of c74e7717c `live-entry-client.testkit.ts` and a04ce632a
 // `live-typed-client.testkit.ts` (pin: shared/live-wire.mjs), and is stricter where a mistake would cost Dan a message or a call:
@@ -47,10 +49,15 @@
 //     uncertainty). That press is kept with the voice submission UUID, the owner and the decimal conversation id of its call, so the Voice answer can be looked up later by an exact lookup
 //     (see electron/live-trial-main.mjs). `answered` is the executor's success and no proof of delivery or speech, `stopped` (Dan's own stop) and `session_ended` (abandoned or superseded work) are no failure, and
 //     none of them ends the call or touches other work.
+//   - UNSHARE: Dan takes his tab back and keeps the call. `unshare()` is one unstamped frame, `jarvis.live.windows.unshare {requestId}`, sent only to a host whose entry advertised `windowsUnshare: true` (an older host ends
+//     the entry for it); it names no grant. From the moment it is called this call never sends a grant again (a later offer that names one, or repeats the context a grant came with, is refused HERE, `shareEnded`, so a reconnect cannot bring a
+//     revoked share back). It resolves only with the host's `jarvis.live.windows.unshared` for that request id (`ended` or `none`), which the host sends only after the app confirmed the revocation; an answer for
+//     another id is dropped. No answer within `controlWait`, a send that throws, or a close while it waits (the host's 1011 for a revocation it could not confirm) ENDS the call as `unshare_failed`: the frame is
+//     never sent twice and nothing is retried, so a share that may still be live is never left running behind a call that looks ordinary. A second unshare while one waits is the first one's answer.
 // Nothing here is a provider command, and nothing says the call was heard: no playback or speech frame exists on this wire.
 import { WINDOWS_VOICE_SCOPE_HEADER, connectVoiceWebSocket } from "./voice-transport.mjs";
 import { inputTextFrame, inputTextReadyType, interruptsResponse, lateReceiptType, receiptType, receiptWaitMs, refusals, replyUnavailableType, validReady as validTypedReady, validReceipt, validReplyUnavailable } from "../shared/voice-text-wire.mjs";
-import { controlFrame, createMotionLedger, endFrame, executorOf, historyVerdict, liveRoute, liveTypes, lookupEnded, lookupFailed, lookupMessageId, offerFrame, publicEvent, publicResult, stopTargets, validBroker, validControlResult, validEnded, validEntry, validLiveReady, validRefused, validRequestId, workKey } from "../shared/live-wire.mjs";
+import { contextKey, controlFrame, createMotionLedger, endFrame, executorOf, historyVerdict, liveRoute, liveTypes, lookupEnded, lookupFailed, lookupMessageId, offerFrame, publicEvent, publicResult, stopTargets, unshareFrame, validBroker, validControlResult, validEnded, validEntry, validLiveReady, validRefused, validRequestId, validUnshared, workKey } from "../shared/live-wire.mjs";
 
 export const liveRefusals = Object.freeze({
   signedOut: "Sign in to start Live.",
@@ -58,12 +65,19 @@ export const liveRefusals = Object.freeze({
   running: "A Live call is already running.",
   notReady: "Live is not ready for an offer yet.",
   invalidOffer: "That offer cannot be sent to Live.",
+  noContext: "This Jarvis host does not take the shared page.",
+  noShare: "This Jarvis host cannot take the shared page back.",
+  shareEnded: "The shared page was stopped for this call.",
 });
 
 const afterTimer = (ms, run) => { const timer = setTimeout(run, ms); return () => clearTimeout(timer); };
 const closeCodes = new Map([[1008, "unauthorized"], [1012, "shutdown"], [1011, "failed"]]);
 const retainedKey = (epoch, callId) => `${epoch}:${callId}`;
 const sameBinding = (a, b) => !!a && !!b && a.jarvisSessionId === b.jarvisSessionId && a.grantId === b.grantId && a.epoch === b.epoch;
+/** Whether a context key names a shared tab's grant. The host compares a reconnect's context with the first one whole, grant included, so a call that was bound with a grant can repeat nothing once Dan stopped sharing. */
+const holdsShare = key => key !== undefined && JSON.parse(key)[3] !== null;
+// The ends that are about the call and not about an unshare: these become `unshare_failed` while an unshare is waiting for the host's word.
+const unshareLost = new Set(["failed", "disconnected", "timeout"]);
 
 export function createLiveTransport({ origin, owner, emit = () => {}, connect = connectVoiceWebSocket, receiptWait = receiptWaitMs, controlWait = 5000, endWait = 3000, entryWait = 15000, offerWait = 45000, after = afterTimer }) {
   const url = new URL(liveRoute, origin);
@@ -209,9 +223,13 @@ export function createLiveTransport({ origin, owner, emit = () => {}, connect = 
   /** The one terminal step. Whatever was waiting is settled, a typed message in flight is in doubt, and the renderer hears of the end once. */
   function finish(current, reason) {
     if (current.finished) return;
+    // A close or a lost socket while Dan's unshare waits for the host is the unshare that failed (the host closes 1011 for a revocation it could not confirm): the call ends visibly as that.
+    const unsharing = current.unsharing;
+    current.unsharing = undefined;
+    if (unsharing && unshareLost.has(reason)) reason = "unshare_failed";
     current.finished = true;
     current.reason = reason;
-    for (const cancel of [current.entryTimer, current.offerTimer, current.endTimer]) cancel?.();
+    for (const cancel of [current.entryTimer, current.offerTimer, current.endTimer, unsharing?.cancel]) cancel?.();
     if (pending?.ws === current.ws) settleText({ status: "unconfirmed" });
     settleControls(current, { status: "unconfirmed" });
     const result = { status: "ended", reason };
@@ -222,6 +240,7 @@ export function createLiveTransport({ origin, owner, emit = () => {}, connect = 
     try { if (current.ws && current.ws.readyState <= 1) current.ws.close(1000, "Live ended"); } catch { /* the socket is gone already */ }
     notify({ type: "live.ended", reason });
     for (const resolve of waiting) resolve?.(result);
+    unsharing?.resolve({ status: reason === "unshare_failed" ? "failed" : "closed", reason });
   }
   /** A frame this client cannot use ends the call: End goes first when a socket is open, so the host does not keep a call nobody holds. */
   function fail(current, reason) {
@@ -264,6 +283,7 @@ export function createLiveTransport({ origin, owner, emit = () => {}, connect = 
       case liveTypes.refused: return onRefused(current, frame);
       case liveTypes.ended: return onEnded(current, frame);
       case liveTypes.controlResult: return onControlResult(current, frame);
+      case liveTypes.windowsUnshared: return onUnshared(current, frame);
       case inputTextReadyType: return onTypedReady(current, frame);
       case receiptType: return textReceipt(frame, ws);
       case replyUnavailableType: return replyUnavailable(frame, ws);
@@ -274,11 +294,24 @@ export function createLiveTransport({ origin, owner, emit = () => {}, connect = 
   function onEntry(current, frame) {
     if (current.phase !== "connecting") return;
     current.entryTimer?.();
-    if (!validEntry(frame)) { fail(current, "failed"); return; }
+    const entry = validEntry(frame);
+    if (!entry) { fail(current, "failed"); return; }
+    current.windowsContext = entry.windowsContext;
+    current.windowsUnshare = entry.windowsUnshare;
     phase(current, "entry");
     const resolve = current.starting;
     current.starting = undefined;
-    resolve?.({ status: "entry" });
+    resolve?.({ status: "entry", windowsContext: entry.windowsContext, windowsUnshare: entry.windowsUnshare });
+  }
+
+  /** The host's word that Dan's share is ended, after the app confirmed it. Only the answer to the pending request counts; anything else is not about this unshare and is dropped. */
+  function onUnshared(current, frame) {
+    const answer = validUnshared(frame);
+    const waiting = current.unsharing;
+    if (!answer || !waiting || answer.requestId !== waiting.requestId) return;
+    current.unsharing = undefined;
+    waiting.cancel();
+    waiting.resolve({ status: answer.status });
   }
 
   function onRefused(current, frame) {
@@ -304,6 +337,7 @@ export function createLiveTransport({ origin, owner, emit = () => {}, connect = 
     if (before && (before.jarvisSessionId !== ready.binding.jarvisSessionId || before.grantId !== ready.binding.grantId || ready.binding.epoch <= before.epoch)) { fail(current, "failed"); return; }
     current.offerTimer?.();
     current.binding = ready.binding;
+    if (!before) current.contextKey = current.offering.key;
     const resolve = current.offering.resolve;
     current.offering = undefined;
     phase(current, "live");
@@ -448,21 +482,58 @@ export function createLiveTransport({ origin, owner, emit = () => {}, connect = 
   }
 
   // ---- offer, controls, end ---------------------------------------------------------------------------------------------------------------------------
-  /** Sends the one offer of an epoch. Resolves `ready` (with the answer), `denied` (the entry stays open), `fallback` (no Live: use Realtime) or `ended`. */
-  async function offer(sdp) {
+  /**
+   * Sends the one offer of an epoch. Resolves `ready` (with the answer), `denied` (the entry stays open), `fallback` (no Live: use Realtime) or `ended`.
+   * `context` is optional (`offerContext`, shared/live-wire.mjs) and is only ever the words of the first offer. The Windows origin is sent only when this call's entry advertised `windowsContext: true`, and a
+   * shared tab's grant only when it advertised `windowsUnshare: true` too (Dan can take it back): for a host that did not, a context is refused HERE (`noContext`, `noShare`) and never sent, so an older host never
+   * sees a key it ends the call for. Once Dan unshared, no offer of this call names a grant again and a call that was bound with one repeats no context at all (`shareEnded`: the host compares a reconnect's context with the
+   * first one whole, so the only offer it takes for such a call is one that names none). Once a call is bound, an offer may repeat the context it was bound with or name none, and
+   * one that names another or adds one is refused HERE and never sent, so a call is never silently retargeted. Nothing is kept of it but its key.
+   */
+  async function offer(sdp, context) {
     const current = live();
     if (!current) return { status: "closed", reason: "idle" };
     if (current.ending) return { status: "ended", reason: "end" };
     if (current.offering || !["entry", "live", "between"].includes(current.phase)) throw new Error(liveRefusals.notReady);
-    const frame = offerFrame(sdp);
+    const frame = offerFrame(sdp, context);
     if (!frame) throw new Error(liveRefusals.invalidOffer);
+    const key = contextKey(frame);
+    if (key !== undefined && current.windowsContext !== true) throw new Error(liveRefusals.noContext);
+    if (frame.windowsTabGrant !== undefined && current.windowsUnshare !== true) throw new Error(liveRefusals.noShare);
+    if (current.unshared && key !== undefined && (frame.windowsTabGrant !== undefined || holdsShare(current.contextKey))) throw new Error(liveRefusals.shareEnded);
+    if (current.binding && key !== undefined && key !== current.contextKey) throw new Error(liveRefusals.invalidOffer);
     const from = current.phase;
     try { current.ws.send(JSON.stringify(frame)); } catch { fail(current, "disconnected"); return { status: "ended", reason: "disconnected" }; }
     return new Promise(resolve => {
-      current.offering = { resolve, from };
+      current.offering = { resolve, from, key };
       current.offerTimer = after(offerWait, () => fail(current, "timeout"));
       phase(current, "offering");
     });
+  }
+
+  /**
+   * Dan took his shared tab back and keeps the call. One frame, `jarvis.live.windows.unshare {requestId}`, sent at once and never again; it names no grant. Resolves `ended` or `none` only with the host's
+   * `jarvis.live.windows.unshared` for that request id, which the host sends only after the app confirmed every grant revoked. A host that did not advertise `windowsUnshare` is sent nothing (an older one ends
+   * the entry for the frame) and the answer is a local `rejected`: such a host was never offered a grant. From the call to this method no offer names a grant (`offer`), so a reconnect cannot bring the share back.
+   * A send that fails, no answer within `controlWait` or a close while it waits ends the call as `unshare_failed` (`finish`); there is no silent retry and no ordinary call is left running on a share that may
+   * still be live. A second call while one waits is the first one's answer, and one after it was answered finds nothing left to end.
+   */
+  function unshare() {
+    const current = live();
+    if (!current || current.ending || current.phase === "connecting") return Promise.resolve({ status: "closed" });
+    if (current.windowsUnshare !== true) return Promise.resolve({ status: "rejected", reason: "unsupported", local: true });
+    if (current.unsharing) return current.unsharing.promise;
+    if (current.unshared) return Promise.resolve({ status: "none", local: true });
+    current.unshared = true;
+    const waiting = { requestId: nextRequest(), cancel: () => {} };
+    waiting.promise = new Promise(resolve => { waiting.resolve = resolve; });
+    waiting.cancel = after(controlWait, () => { if (current.unsharing === waiting) fail(current, "unshare_failed"); });
+    current.unsharing = waiting;
+    try {
+      if (current.ws?.readyState !== 1) throw new Error("closed");
+      current.ws.send(JSON.stringify(unshareFrame(waiting.requestId)));
+    } catch { fail(current, "unshare_failed"); }
+    return waiting.promise;
   }
 
   /** A stamped control. Resolves with the host's answer, `unconfirmed` when none came, or a local `rejected` when no call is bound (nothing is sent). `check` judges the decoded answer; `learn` is told of an answer that matched this exact pending request, with the binding it was sent under. */
@@ -583,7 +654,7 @@ export function createLiveTransport({ origin, owner, emit = () => {}, connect = 
   }
 
   return {
-    start, offer, end, hangup, stop, stopRetained, share, sendText, forget, settleFromHistory, doubtIds, doubtFor, settleStored, unsureIds, unsureFor, answered, reset,
+    start, offer, unshare, end, hangup, stop, stopRetained, share, sendText, forget, settleFromHistory, doubtIds, doubtFor, settleStored, unsureIds, unsureFor, answered, reset,
     subscribe: listener => { listeners.add(listener); return () => listeners.delete(listener); },
     /** What the renderer may know: the stage and counts. Never a grant, an epoch or a session id. */
     state: () => ({ call: run?.n, phase: run?.phase ?? "idle", bound: !!run?.binding, typedReady: !!run?.typedReady, retained: run ? [...run.retained.values()].filter(item => !item.finished).map(item => item.callId) : [], lookups: run ? [...run.lookups.values()].filter(item => !item.finished && !item.ended).map(item => item.callId) : [], unknown: run ? [...run.lookups.values()].filter(item => item.ended && !item.finished).map(item => item.callId) : [], stopped: run?.motion.stopped() ?? [], effectsRejected: run?.effectsRejected ?? 0, staleDropped: run?.stale ?? 0 }),

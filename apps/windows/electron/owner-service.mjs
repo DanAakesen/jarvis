@@ -167,9 +167,18 @@ export function registerOwnerService({ owns, userData, send, artifacts, closeDoc
   handle("pc-settings-change",patch=>pcHost.change(patch));
   const voice=createVoiceTransport({origin,owner:current,request:ownerRequest,origins:feed,revokeShare:(id,grant)=>{revokeShare?.(id,grant);feed.pruneStops();},emit:event=>send("owner:voice-event",event)});
   // The optional Live trial (electron/live-trial-main.mjs) exists only when main injects it; it gets the session, the one-shot media intent and the shipped Voice path
-  // as ports, so its token, account key and grant stay in this process.
+  // as ports, so its token, account key and grant stay in this process. `windows` is the Windows context of the press and is only for a tab Dan explicitly shared: `shared` names that tab, and
+  // `resolve` returns the same origin and the same explicitly shared tab grant that Realtime resolves for its own call (`voice-transport.mjs` `contextOf`), released the same way when the call ends.
+  // The trial names it on the first offer only when the host's entry frame advertised `windowsContext` and `windowsUnshare` (live-trial.mjs). `holds` is how the trial learns that Dan took the tab back: the panel
+  // no longer shares that tab under that grant (its Share was turned off or started again, or the tab closed), which `voiceContextChanged` below reports to the open call.
   const live=liveTrial?.({
     ipcMain,owns,send,origin,
+    windows:{
+      shared:captured=>captured?.share?{tabId:captured.tabId,title:captured.share.sharedWindowTitle}:undefined,
+      resolve:async captured=>({origin:await feed.resolveOrigin(captured),grant:feed.liveGrant(captured)}),
+      revoke:(id,grant)=>{revokeShare?.(id,grant);feed.pruneStops();},
+      holds:(id,grant)=>sharedTab?.(id,grant)?.windowsTab?.grant===grant
+    },
     owner:async()=>{const s=await current();return s?{token:s.token,ownerId:typeof s.ownerKey==="string"?s.ownerKey:undefined}:null;},
     takeMedia:()=>{
       const intent=voiceIntent;voiceIntent=undefined;
@@ -481,5 +490,6 @@ export function registerOwnerService({ owns, userData, send, artifacts, closeDoc
     const res = await ownerRequest("PATCH", "/settings", {settings:{appearance:changes}});
     await res.body?.cancel();
   });
-  return {stopMedia,takeDisplay,voiceContextChanged:()=>{feed.pruneStops();void voice.refresh();},canShare:()=>!!selectedDisplay&&Date.now()<displayUntil,canUseCamera:()=>Date.now()<cameraUntil,canUseMicrophone:()=>Date.now()<micUntil,browserKey:()=>session?createHash("sha256").update(session.ownerKey||session.token).digest("hex"):null,close:()=>clearDevices(true)};
+  // A share began or ended in the panel. Local first: the grants Jarvis holds are pruned, then an open Live call takes back a tab the panel no longer shares (the host is told after the local stop), then Realtime refreshes.
+  return {stopMedia,takeDisplay,voiceContextChanged:()=>{feed.pruneStops();live?.shareChanged?.();void voice.refresh();},canShare:()=>!!selectedDisplay&&Date.now()<displayUntil,canUseCamera:()=>Date.now()<cameraUntil,canUseMicrophone:()=>Date.now()<micUntil,browserKey:()=>session?createHash("sha256").update(session.ownerKey||session.token).digest("hex"):null,close:()=>clearDevices(true)};
 }

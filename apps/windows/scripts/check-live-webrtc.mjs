@@ -46,8 +46,8 @@
 // SIMULATED: the authenticated host (grant, the stamped hangup, closing an orphaned session), the relay and History, Foundry's behaviour and the
 // provider's speech, Realtime (a spy), and the trial controls themselves (a prototype of what Voice would do, not the shipped hook).
 //
-//   node scripts/check-live-webrtc.mjs --client [<backend revision>] [--contracts <revision>]   (default host cb339f209, the Live trial candidate whose apps/backend is origin/main 0189047f0's; no Chromium)
-// The actual Windows client of the optional Live call, against the authenticated host. The oracle is the pinned live-entry-client.testkit.ts (cb339f209), live-typed-client.testkit.ts (a04ce632a) and
+//   node scripts/check-live-webrtc.mjs --client [<backend revision>] [--contracts <revision>]   (default host cb339f209, the Live trial candidate whose apps/backend is origin/main 0189047f0's; 1247e32a5 takes the Windows origin without saying so; b871710ab says so in its entry frame; d6ba0e83d also lets Dan take the shared tab back; no Chromium)
+// The actual Windows client of the optional Live call, against the authenticated host. The oracle is the pinned live-entry-client.testkit.ts (cb339f209, or 1247e32a5, b871710ab and d6ba0e83d for the hosts that take the Windows origin), live-typed-client.testkit.ts (a04ce632a) and
 // live-foundry-fake.testkit.ts (c74e7717c); the host is cb339f209 itself, which holds all of them, the press binding (saveVoicePress binds a press to the owner, the original conversation, kind voice, its id and one hash),
 // the broker's typed lookup `typed_<messageId>` with its stop by `all_work` and its one outcome, and the return after a lost socket. A lost socket keeps the conversation open on the host for that return; the Windows client never
 // returns (it ends honestly and a deliberate new Start is a new call, which ends the kept conversation); a press the store cannot take is a definitive `rejected` receipt on a call that stays open. `--only <file part>` and
@@ -58,7 +58,8 @@
 // owner-session token, the Windows scope header, both subprotocols), grant, epochs, broker, typed press path and the shared receipt rules; the Windows transport, wire module and
 // socket; the main/preload handlers; the host revision's strict contracts. SIMULATED: the owner token, the media (a fake peer, no ICE or DTLS), Foundry, the in-memory store, the work turn,
 // Realtime (a spy), History, the Electron module and IPC bus, the workspace feed, the socket loss (a clean close) and every frame the rig injects or forges. No Electron or Chromium is looked up.
-// Known host baseline: none at cb339f209. Any failure of the host's own unmodified live-entry.test.ts stops the run (knownHostDefects below is empty).
+// Known host baseline: none at cb339f209, 1247e32a5, b871710ab or d6ba0e83d. Any failure of the host's own unmodified live-entry.test.ts stops the run (knownHostDefects below is empty). Only a host whose entry frame advertises BOTH `windowsContext: true`
+// (b871710ab) and `windowsUnshare: true` (d6ba0e83d) runs the fixture's shared-tab tests (LIVE_CLIENT_CONTEXT=1 and LIVE_CLIENT_UNSHARE=1); on the older hosts the same fixture proves that the client sends nothing new and says so to Dan, because cb339f209 ends a call that carries an extra field (LIVE_CLIENT_STRICT=1).
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, rmdirSync, statSync, symlinkSync, copyFileSync, writeFileSync } from "node:fs";
@@ -88,17 +89,54 @@ const revision = positional || (client ? "cb339f209" : handoff ? "fc93067a5" : t
 // A revision whose entry client is not the pinned bytes is refused. Known host baseline: tests of the host's own live-entry.test.ts that fail with no Windows code involved, reported as HOST BASELINE and never allowed to hide
 // another failure; there are none at cb339f209.
 const ENTRY_TESTKIT = "apps/backend/src/voice/live-entry-client.testkit.ts";
-const oracle = {
-  name: "cb339f209",
-  commit: "cb339f209",
-  testkits: {
-    [ENTRY_TESTKIT]: { commit: "cb339f209", blob: "fc35f510e138c7866c126b56b84a62eb1ceee3b1" },
-    "apps/backend/src/voice/live-typed-client.testkit.ts": { commit: "a04ce632a", blob: "a15e016c370eda1cacd9a65f4f1758e92ee50640" },
-    "apps/backend/src/voice/live-foundry-fake.testkit.ts": { commit: "c74e7717c", blob: "c1202f80572d2eefc097d0a58ef560dd4d92ad74" },
+const TYPED_TESTKIT = { "apps/backend/src/voice/live-typed-client.testkit.ts": { commit: "a04ce632a", blob: "a15e016c370eda1cacd9a65f4f1758e92ee50640" }, "apps/backend/src/voice/live-foundry-fake.testkit.ts": { commit: "c74e7717c", blob: "c1202f80572d2eefc097d0a58ef560dd4d92ad74" } };
+// Four oracles, because the entry client testkit changed with the host that takes the Windows origin on the first offer (1247e32a5), that host's entry frame says so only from b871710ab on (`windowsContext: true`) and only from d6ba0e83d does it
+// also let Dan take the shared tab back (`windowsUnshare: true`; its testkits are unchanged from b871710ab's, only its own live-entry.test.ts differs):
+// a revision is judged against the oracle named by its own commit first, and otherwise against the first whose testkits it carries byte for byte, newest first. `context` and `unshare` are what the host's entry frame advertises (LIVE_CLIENT_CONTEXT=1 and
+// LIVE_CLIENT_UNSHARE=1 run the fixture's shared-tab tests; the others prove that the client then sends nothing new, and says so to Dan), `strict` is a host that ENDS a call for an offer key it does not know (LIVE_CLIENT_STRICT=1 runs the fixture's proof of why none is sent).
+const oracles = [
+  {
+    name: "d6ba0e83d",
+    commit: "d6ba0e83d",
+    context: true,
+    unshare: true,
+    strict: false,
+    testkits: { [ENTRY_TESTKIT]: { commit: "d6ba0e83d", blob: "8d3195d860fa2cd363da0ec5dd02b24c0f82e367" }, ...TYPED_TESTKIT },
+    host: { file: "apps/backend/src/voice/live-entry.test.ts", blob: "aab148e4c81a0ee5cd3abb778110acd15ad95b30" },
+    knownHostDefects: [],
   },
-  host: { file: "apps/backend/src/voice/live-entry.test.ts", blob: "3386d847d44f6ac4cbc79fe5f0a89ff08964fe94" },
-  knownHostDefects: [],
-};
+  {
+    name: "b871710ab",
+    commit: "b871710ab",
+    context: true,
+    unshare: false,
+    strict: false,
+    testkits: { [ENTRY_TESTKIT]: { commit: "b871710ab", blob: "8d3195d860fa2cd363da0ec5dd02b24c0f82e367" }, ...TYPED_TESTKIT },
+    host: { file: "apps/backend/src/voice/live-entry.test.ts", blob: "215aa9a5d0bf6cf3bd0d616a787f636ba76dda88" },
+    knownHostDefects: [],
+  },
+  {
+    name: "1247e32a5",
+    commit: "1247e32a5",
+    context: false,
+    unshare: false,
+    strict: false,
+    testkits: { [ENTRY_TESTKIT]: { commit: "1247e32a5", blob: "8d3195d860fa2cd363da0ec5dd02b24c0f82e367" }, ...TYPED_TESTKIT },
+    host: { file: "apps/backend/src/voice/live-entry.test.ts", blob: "0766b2673c6947747e81f7896d9e2390a73d88e7" },
+    knownHostDefects: [],
+  },
+  {
+    name: "cb339f209",
+    commit: "cb339f209",
+    context: false,
+    unshare: false,
+    strict: true,
+    testkits: { [ENTRY_TESTKIT]: { commit: "cb339f209", blob: "fc35f510e138c7866c126b56b84a62eb1ceee3b1" }, ...TYPED_TESTKIT },
+    host: { file: "apps/backend/src/voice/live-entry.test.ts", blob: "3386d847d44f6ac4cbc79fe5f0a89ff08964fe94" },
+    knownHostDefects: [],
+  },
+];
+let oracle;
 let blobOfHostTest;
 // The v2 pair: 0a535c8b0's and fc93067a5's own contracts do not know microphoneSuspended, so their typed schemas come from 54b3cfb70 (no packages/contracts file changed between them).
 // Another backend revision keeps its own contracts.
@@ -117,15 +155,23 @@ const sha = git("rev-parse", "--verify", `${revision}^{commit}`);
 if (sha.status !== 0) throw new Error(`Backend revision ${revision} is not in this repository.`);
 if (client) {
   const blob = (rev, file) => { const found = git("rev-parse", "--verify", `${rev}:${file}`); return found.status === 0 ? found.stdout.trim() : `missing at ${rev}`; };
-  for (const [file, { commit, blob: pinned }] of Object.entries(oracle.testkits)) {
-    const atOracle = blob(commit, file);
-    const atHost = blob(revision, file);
-    if (atOracle !== pinned || atHost !== pinned) throw new Error(`${file} is ${atOracle} at ${commit} and ${atHost} at ${revision}, not the pinned ${pinned}.`);
+  const refused = [];
+  // The oracle named by the revision's own commit is judged first, so two hosts that share their testkits (1247e32a5 and b871710ab) are never mistaken for one another.
+  const named = oracles.filter(candidate => sha.stdout.trim().startsWith(candidate.commit));
+  for (const candidate of [...named, ...oracles.filter(other => !named.includes(other))]) {
+    const mismatches = Object.entries(candidate.testkits).flatMap(([file, { commit, blob: pinned }]) => {
+      const atOracle = blob(commit, file);
+      const atHost = blob(revision, file);
+      return atOracle !== pinned || atHost !== pinned ? [`${file} is ${atOracle} at ${commit} and ${atHost} at ${revision}, not the pinned ${pinned}`] : [];
+    });
+    if (mismatches.length === 0) { oracle = candidate; break; }
+    refused.push(`oracle ${candidate.name}: ${mismatches.join("; ")}`);
   }
+  if (!oracle) throw new Error(`No pinned oracle matches ${revision}.\n${refused.join("\n")}`);
   const hostBlob = blob(revision, oracle.host.file);
   if (sha.stdout.trim().startsWith(oracle.commit) && hostBlob !== oracle.host.blob) throw new Error(`${oracle.host.file} at ${revision} is ${hostBlob}, not the pinned ${oracle.host.blob}.`);
   blobOfHostTest = hostBlob;
-  console.log(`oracle ${oracle.name}: testkits identical at their pinned commits and ${revision}; host ${oracle.host.file} blob ${hostBlob}${hostBlob === oracle.host.blob ? " (pinned)" : " (NOT the pinned host revision: the harness cut is unverified)"}`);
+  console.log(`oracle ${oracle.name}: testkits identical at their pinned commits and ${revision}; host ${oracle.host.file} blob ${hostBlob}${hostBlob === oracle.host.blob ? " (pinned)" : " (NOT the pinned host revision: the harness cut is unverified)"}; the host's entry frame ${oracle.context && oracle.unshare ? "advertises windowsContext and windowsUnshare, so the shared-tab tests run" : oracle.context ? "advertises windowsContext but not windowsUnshare, so a shared tab cannot be taken back and the client must send nothing new" : "does not advertise windowsContext, so the client must send nothing new"}${oracle.strict ? "; it ends a call that carries a key it does not know" : ""}`);
 }
 if (sha.stdout.trim().startsWith(HANDSHAKE_PIN.commit)) {
   const pinned = spawnSync("git", ["show", `${HANDSHAKE_PIN.commit}:${HANDSHAKE_PIN.file}`], { cwd: windows, maxBuffer: 64 * 1024 * 1024 });
@@ -195,7 +241,7 @@ try {
       cwd: join(root, "apps", "backend"),
       ...(capture ? { encoding: "utf8", maxBuffer: 256 * 1024 * 1024 } : { stdio: "inherit" }),
       env: noChromium
-        ? { ...process.env, LIVE_WEBRTC_CHROMIUM: "0", LIVE_CLIENT_LOOKUPS: client ? "1" : "0" }
+        ? { ...process.env, LIVE_WEBRTC_CHROMIUM: "0", LIVE_CLIENT_LOOKUPS: client ? "1" : "0", LIVE_CLIENT_CONTEXT: client && oracle?.context ? "1" : "0", LIVE_CLIENT_UNSHARE: client && oracle?.unshare ? "1" : "0", LIVE_CLIENT_STRICT: client && oracle?.strict ? "1" : "0" }
         : { ...process.env, LIVE_WEBRTC_ELECTRON: electron, LIVE_WEBRTC_HOST: join(windows, "scripts", "live-webrtc", "peer-host.cjs") },
     });
     if (capture) { process.stdout.write(run.stdout ?? ""); process.stderr.write(run.stderr ?? ""); }

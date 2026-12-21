@@ -13,7 +13,9 @@
 // `work.effect`, each `session.resumed.retained[]` item and each `receipt.calls[]` entry of a control result (two lines for one epoch and call id are valid only when
 // the executors differ). `failed` is a lookup outcome only: a provider call that fails is still `answered` on the wire, so a provider `failed` is malformed.
 //
-// Nothing here is a provider command. A client frame is one of: `jarvis.live.offer {sdp}`, `jarvis.live.end`, a stamped control
+// Nothing here is a provider command. A client frame is one of: `jarvis.live.offer {sdp}` (and, only when the entry frame advertised BOTH `windowsContext: true` (b871710ab) and `windowsUnshare: true` (d6ba0e83d)
+// and Dan shared a tab, the Windows `windowsOrigin` and `windowsTabGrant`: `offerContext`), `jarvis.live.windows.unshare {requestId?}` (Dan stopped sharing: it names no grant, session or epoch, `unshareFrame`),
+// `jarvis.live.end`, a stamped control
 // (`stop`, `share`, `hangup`: the grant, session and epoch of the latest `ready`) or a typed frame. Every decoder returns a fresh object holding only
 // the fields it knows, or null; nothing is repaired. The renderer never sees a grant or an epoch: `publicEvent` is the one way a frame leaves main.
 
@@ -39,6 +41,8 @@ export const liveTypes = Object.freeze({
   workFinished: "jarvis.live.work.finished",
   workEffect: "jarvis.live.work.effect",
   shareRevoke: "jarvis.live.share.revoke",
+  windowsUnshare: "jarvis.live.windows.unshare",
+  windowsUnshared: "jarvis.live.windows.unshared",
 });
 export const controlTypes = Object.freeze([liveTypes.stop, liveTypes.share, liveTypes.hangup]);
 /** The terminal outcome of a typed lookup whose executor threw, answered `ok:false` or timed out (7ff62c2f3). It says the lookup did not succeed and nothing about an effect. */
@@ -69,10 +73,15 @@ export const lookupMessageId = callId => (isTypedCall(callId) ? callId.slice("ty
  */
 export const lookupEnded = callId => ({ type: "live.work", phase: "ended", callId, outcome: "unknown" });
 
-/** The frame that opens the entry: nothing is minted yet. Another scope than `windows` is not for this client. */
+/**
+ * The frame that opens the entry: nothing is minted yet. Another scope than `windows` is not for this client. `windowsContext: true` is the host's only signal that
+ * the first offer may name the Windows origin (b871710ab), and `windowsUnshare: true` its only signal that it answers `jarvis.live.windows.unshare` (d6ba0e83d). A host without a flag sends no key (or `false`), so
+ * a missing key is "not advertised" and never a guess, and a key of any other kind is a malformed entry. Extra keys are ignored. A tab Dan shared may be named only by a host that advertised BOTH.
+ */
 export function validEntry(frame) {
   if (frame?.type !== liveTypes.entry || frame.experimental !== true || frame.scope !== liveScope) return null;
-  return Number.isInteger(frame.maxSdpChars) && frame.maxSdpChars > 0 ? { maxSdpChars: frame.maxSdpChars } : null;
+  for (const flag of [frame.windowsContext, frame.windowsUnshare]) if (flag !== undefined && typeof flag !== "boolean") return null;
+  return Number.isInteger(frame.maxSdpChars) && frame.maxSdpChars > 0 ? { maxSdpChars: frame.maxSdpChars, windowsContext: frame.windowsContext === true, windowsUnshare: frame.windowsUnshare === true } : null;
 }
 
 /** The answer and the identity of one epoch. */
@@ -181,13 +190,72 @@ export function validBroker(frame) {
   }
 }
 
-/** The one offer of an epoch. The host reads only `type` and `sdp`, and refuses anything else. */
-export function offerFrame(sdp) {
+const clientId = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+const isClientId = value => typeof value === "string" && clientId.test(value);
+
+/**
+ * Where Dan is, as the FIRST offer of a call may name it, once the entry advertised `windowsContext: true` (b871710ab; `isWindowsOriginInput` and `readOfferContext`): `windowsOrigin
+ * {sessionId, surface, tabId?}` and, only for a browser tab he explicitly shares, `windowsTabGrant` (named only when the entry advertised `windowsUnshare: true` too, d6ba0e83d: a share Dan can take back). The shape is exactly the host's, so a shape the host would end the call
+ * for is refused here and never sent: the Windows app's session and a desktop or widget surface with no tab, or a browser surface with a `web-` tab id; a grant only on a browser tab. It returns a fresh
+ * object with the known fields only, `undefined` for no context, and null for one that cannot be sent. It is the app's own words, never a permission: the host verifies them, and a context the
+ * host does not hold is `denied`. Nothing here invents a field, a signal or a credential: the grant is the one the browser panel issued for Dan's Share. Whether a host takes it is the transport's
+ * to decide from the entry frame, never this module's.
+ */
+export function offerContext(context) {
+  if (context === undefined) return undefined;
+  if (!context || typeof context !== "object" || Array.isArray(context)) return null;
+  const { windowsOrigin: origin, windowsTabGrant: grant } = context;
+  if (origin === undefined && grant === undefined) return undefined;
+  if (!origin || typeof origin !== "object" || Array.isArray(origin) || !Object.keys(origin).every(key => ["sessionId", "surface", "tabId"].includes(key)) || !isClientId(origin.sessionId)) return null;
+  const browser = origin.surface === "browser";
+  const placed = browser
+    ? typeof origin.tabId === "string" && origin.tabId.startsWith("web-") && isClientId(origin.tabId.slice(4))
+    : (origin.surface === "desktop" || origin.surface === "widget") && origin.tabId === undefined;
+  if (!placed || (grant !== undefined && (!browser || !isClientId(grant)))) return null;
+  return {
+    windowsOrigin: { sessionId: origin.sessionId, surface: origin.surface, ...(browser ? { tabId: origin.tabId } : {}) },
+    ...(grant === undefined ? {} : { windowsTabGrant: grant }),
+  };
+}
+
+/** What a context says, so that a repeat of it can be told from a change. Words only, never a permission. */
+export const contextKey = context => {
+  const named = offerContext(context);
+  return named ? JSON.stringify([named.windowsOrigin.sessionId, named.windowsOrigin.surface, named.windowsOrigin.tabId ?? null, named.windowsTabGrant ?? null]) : undefined;
+};
+
+/**
+ * The one offer of an epoch. A host that did not advertise `windowsContext` on its entry reads only `type` and `sdp` (an older one ends the call for any other key), so this
+ * frame names a context only when the caller learned from the entry that the host takes it; the transport refuses a context otherwise, and a call that names none is exactly
+ * `{type, sdp}`. A host that advertised it also reads `windowsOrigin` and `windowsTabGrant` (`offerContext`).
+ */
+export function offerFrame(sdp, context) {
   if (typeof sdp !== "string" || !sdp.startsWith("v=0") || sdp.length > liveMaxSdpChars) return null;
-  return { type: liveTypes.offer, sdp };
+  const named = offerContext(context);
+  if (named === null) return null;
+  return { type: liveTypes.offer, sdp, ...(named ?? {}) };
 }
 
 export const endFrame = () => ({ type: liveTypes.end });
+
+/**
+ * Dan stopped sharing his tab and keeps the call (d6ba0e83d). The host reads only `type` and an optional `requestId`: it names no grant, session or epoch, because it revokes
+ * every share of this entry and is never stale, and an older host ends the entry for the unknown frame, so the transport sends it only when the entry advertised `windowsUnshare: true`. Null for a request id the host would refuse.
+ */
+export function unshareFrame(requestId) {
+  if (requestId !== undefined && !validRequestId(requestId)) return null;
+  return { type: liveTypes.windowsUnshare, ...(requestId === undefined ? {} : { requestId }) };
+}
+
+/**
+ * The host's answer to an unshare, sent only after the app confirmed the grants are revoked: `ended` (a share was ended) or `none` (there was none to end: never shared, origin only, or ended already).
+ * It never echoes a grant. Anything else, or a request id that is not a valid one, is malformed; an extra key is ignored and never passed on.
+ */
+export function validUnshared(frame) {
+  if (frame?.type !== liveTypes.windowsUnshared || (frame.status !== "ended" && frame.status !== "none")) return null;
+  if (frame.requestId !== undefined && !validRequestId(frame.requestId)) return null;
+  return { status: frame.status, ...(frame.requestId === undefined ? {} : { requestId: frame.requestId }) };
+}
 
 /** The one effect that proves a physical Stop, and the one that says it did not happen. Any other string is another valid effect and proves nothing. */
 export const deviceEffects = Object.freeze({ stopped: "device_stopped", notStopped: "device_not_stopped" });

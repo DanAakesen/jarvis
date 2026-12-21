@@ -25,6 +25,9 @@ export const liveMessages = Object.freeze({
   confirm: "Could not confirm the end of voice.",
   route: "Live could not find a route to Jarvis. Check the network and try again.",
   microphone: "Live needs the microphone.",
+  context: "Live could not use the shared page. Share it again, or stop sharing and start Live without it.",
+  sharingUnavailable: "Live cannot use the page you shared with this host.",
+  unshare: "Live ended because Jarvis could not confirm it stopped using the page you shared.",
 });
 
 /**
@@ -67,6 +70,7 @@ const CANDIDATE = /^a=candidate:/mu;
 const deliberateEnd = new Set(["end", "hangup", "reset", "signed_out"]);
 const WORK_LIMIT = 128;
 const NOTE_MS = 10_000;
+const windowsContextReason = "windows_context_unavailable";
 const idle = Object.freeze({ voice: false, input: "typing", muted: false, voicePhase: "idle", voiceWork: null, voiceText: null, voiceSend: null, micWait: false, transcript: "", liveCall: false, liveWork: Object.freeze([]), liveNote: null });
 
 const plural = (count, word) => `${count} ${word}${count === 1 ? "" : "s"}`;
@@ -175,6 +179,7 @@ export function createLivePeer({ RTCPeerConnection, stream, onRemote, after, gat
  * @property {(notice: {messageId: string, reason: "timeout" | "ambiguous"}) => void} [unavailable]
  * @property {(found: {messageId: string, answerMessageId: string, sessionId: string}) => void} [answered] main's exact lookup located the answer of a press called ambiguous: its ids, to be found in the original History
  * @property {() => void} [began]
+ * @property {(tab: {id: string, title: string} | null) => void} [shared] the tab the Live call took, for the visible "Sharing" row: given only once the host accepted the offer that named it, and `null` when the call is over
  */
 
 /**
@@ -200,6 +205,7 @@ export function createLiveVoice({ live, prepareMicrophone, openMicrophone, creat
     if (run !== mine) return false;
     run = null;
     release(mine);
+    if (mine.shared) { mine.shared = false; callbacks.shared?.(null); }
     callbacks.patch(idle);
     callbacks.status("");
     return true;
@@ -231,7 +237,7 @@ export function createLiveVoice({ live, prepareMicrophone, openMicrophone, creat
     const state = await live.state().catch(() => null);
     if (run !== mine || state?.mode === "live") return;
     teardown(mine);
-    if (!deliberateEnd.has(reason)) callbacks.error(liveMessages.ended);
+    if (!deliberateEnd.has(reason)) callbacks.error(reason === "unshare_failed" ? liveMessages.unshare : liveMessages.ended);
     callbacks.ended();
     void settle();
   }
@@ -246,7 +252,8 @@ export function createLiveVoice({ live, prepareMicrophone, openMicrophone, creat
     try {
       await leaving;
       if (run !== mine) return "stopped";
-      await prepareMicrophone();
+      // The tab Dan shared for this press, if any; whether Live took it is only known from the started result.
+      const tab = await prepareMicrophone();
       if (run !== mine) return "stopped";
       const stream = await openMicrophone();
       if (run !== mine) { for (const track of stream.getTracks()) track.stop(); return "stopped"; }
@@ -264,6 +271,9 @@ export function createLiveVoice({ live, prepareMicrophone, openMicrophone, creat
         }
         callbacks.patch({ voiceText: mine.ready ? "ready" : "waiting", liveCall: true });
         callbacks.status("Listening");
+        // The row is shown only for what the host took: "taken" is the host's own acceptance of the offer that named the tab, and the title is the page's own words.
+        if (result.sharing === "taken" && tab && typeof tab.id === "string" && typeof tab.title === "string") { mine.shared = true; callbacks.shared?.({ id: tab.id, title: tab.title }); }
+        else if (result.sharing === "unavailable") callbacks.patch({ liveNote: liveMessages.sharingUnavailable });
         void settle();
         return "live";
       }
@@ -273,8 +283,8 @@ export function createLiveVoice({ live, prepareMicrophone, openMicrophone, creat
         return fail(mine, liveMessages.start);
       }
       if (result?.status === "busy") return fail(mine, liveMessages.ending);
-      // The host has no Live for this call: nothing else starts and Dan chooses Voice himself.
-      if (result?.status === "refused") return fail(mine, result.unavailable === true ? liveMessages.unavailable : liveMessages.start);
+      // The host has no Live for this call: nothing else starts and Dan chooses Voice himself. A shared page the host would not take is its own refusal, never retried without the page.
+      if (result?.status === "refused") return fail(mine, result.unavailable === true ? liveMessages.unavailable : result.reason === windowsContextReason ? liveMessages.context : liveMessages.start);
       teardown(mine);
       return "stopped";
     } catch (error) {
