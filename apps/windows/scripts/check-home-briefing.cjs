@@ -130,6 +130,23 @@ const setup = (async () => {
                 panel: { radius: parseFloat(getComputedStyle(section).borderTopLeftRadius), filled: getComputedStyle(section).backgroundColor !== 'rgba(0, 0, 0, 0)' },
             };
         },
+        // Where the message sits in the panel: its inset against the page's panel padding, how much of the width it uses (the width the stage has left once a scrollbar takes its share) and whether the first control's glyph stands on the same edge.
+        textRoom() {
+            const section = q('[data-widget=briefing]'), box = section.getBoundingClientRect(), stage = q('.jv-briefing__stage');
+            const msg = q('.jv-briefing__msg:not(.is-leaving)'), lead = msg.querySelector('.jv-briefing__lead'), body = msg.querySelector('.jv-briefing__body');
+            const probe = document.createElement('div'); probe.style.cssText = 'position:absolute;visibility:hidden;width:var(--jv-pad)'; section.appendChild(probe);
+            const pad = probe.getBoundingClientRect().width; probe.remove();
+            const border = parseFloat(getComputedStyle(section).borderLeftWidth), glyph = q('.jv-briefing__head button svg');
+            const leadBox = lead.getBoundingClientRect(), bodyBox = body && body.getBoundingClientRect(), stageBox = stage.getBoundingClientRect();
+            const lines = el => el ? Math.round(el.getBoundingClientRect().height / parseFloat(getComputedStyle(el).lineHeight)) : 0;
+            return {
+                pad, inset: leadBox.left - box.left - border, rightInset: box.right - border - stageBox.right,
+                glyphOffset: glyph ? glyph.getBoundingClientRect().left - leadBox.left : null,
+                leadWidth: leadBox.width, bodyWidth: bodyBox ? bodyBox.width : 0, bodyFont: body ? parseFloat(getComputedStyle(body).fontSize) : 0,
+                text: stage.clientWidth, leadLines: lines(lead), bodyLines: lines(body),
+                leadEnd: Math.round(leadBox.right - box.left), card: Math.round(box.width),
+            };
+        },
         // The whole widget as the owner sees it: where each control is, whether anything covers or clips it, and how readable it is at rest.
         layout() {
             const section = q('[data-widget=briefing]'), box = section.getBoundingClientRect();
@@ -592,7 +609,7 @@ const check = async () => {
     // The actual Home grid, with its two siblings, seven messages, Chat and Voice, at the narrowest and a wide widget, in both themes.
     const order = ['Previous message', 'Message 1 of 7', 'Message 2 of 7', 'Message 3 of 7', 'Message 4 of 7', 'Message 5 of 7', 'Message 6 of 7', 'Message 7 of 7', 'Next message', 'Pause rotation',
         'Good message', 'Not helpful', 'Dismiss this message', 'Continue in Chat', 'Talk about this', 'Look again', 'Home options'];
-    const seen = [];
+    const seen = [], roomSeen = [];
     for (const wide of [false, true]) for (const theme of ['dark', 'light']) for (const long of [false, true]) {
         const name = (wide ? 'wide' : '320') + '-' + theme + '-' + (long ? 'long' : 'short');
         await run('fx.reset()');
@@ -625,12 +642,43 @@ const check = async () => {
         if (!long) assert.ok(!seven.scrolls, name + ': the short message fits: ' + words);
         else assert.ok(await run('(()=>{const s=fx.stage();s.scrollTop=s.scrollHeight;const b=document.querySelector(".jv-briefing__msg:not(.is-leaving) .jv-briefing__body").getBoundingClientRect(),r=s.getBoundingClientRect();return b.bottom<=r.bottom+1;})()'), name + ': the end of the long message can be reached');
         await run('fx.stage().scrollTop=0');
+        const room = await run('fx.textRoom()'), roomWords = name + ': ' + JSON.stringify(room);
+        assert.ok(Math.abs(room.inset - room.pad) <= .5 && Math.abs(room.rightInset - room.pad) <= .5, name + ': the message sits on the same panel padding as the other widgets, on both sides: ' + roomWords);
+        assert.ok(room.leadWidth >= room.text - 1 && room.bodyWidth >= Math.min(room.text, 64 * room.bodyFont) - 1, name + ': the message uses the width the panel gives it: ' + roomWords);
+        assert.ok(room.glyphOffset !== null && Math.abs(room.glyphOffset) <= 3, name + ': the first control stands on the same edge as the text: ' + roomWords);
+        roomSeen.push(name + ' inset ' + room.inset + ' lead ' + Math.round(room.leadWidth) + ' body ' + Math.round(room.bodyWidth) + ' of ' + Math.round(room.text));
         await shot('grid-' + name, expected);
         seen.push(name + ' ' + seven.width + 'x' + seven.height + ' reading ' + seven.stageHeight);
     }
     await resize(1200, 420);
     await run('fx.theme("dark")');
     pass('The real Home grid with siblings, 7 messages and Chat and Voice (' + seen.join(', ') + '): previous, dots with an elongated accent pill, next, pause, then the actions; every control inside, uncovered, legible at rest and hit-sized; no sideways scroll and no contact with the siblings');
+    pass('Text room (' + roomSeen.join(', ') + '): the message starts on the shared panel padding, runs to the padding on the right, spans the panel width up to 64 em for the supporting text, and the first control stands on the same edge');
+
+    // Enlarged text on Windows is the desktop window's zoom (Ctrl and +, up to 200 %), which narrows the page in CSS pixels. The widget at its narrowest and at its widest still reads without clipping.
+    for (const zoom of [1.5, 2]) {
+        await run('fx.reset()');
+        await run('fx.many(3)');
+        await run('fx.theme("dark")');
+        window.webContents.setZoomFactor(zoom);
+        await resize(1400, 900);
+        await sleep(250);
+        await run('fx.mount({grid:true,width:' + Math.floor(1400 / zoom - 40) + '})');
+        await until('fx.lead()');
+        await run('fx.click("Message 3 of 3")');
+        await settled('Your sister lands at six.');
+        const big = await run('fx.layout()'), bigRoom = await run('fx.textRoom()'), bigWords = 'zoom ' + zoom + ': ' + JSON.stringify([big, bigRoom]);
+        assert.ok(!big.sideScroll && big.barInside && big.apart && big.top, bigWords + ' nothing clips or scrolls sideways');
+        for (const control of big.controls) assert.ok(control.inside && control.reachable, bigWords + ' ' + control.label + ' inside and uncovered');
+        assert.ok(Math.abs(bigRoom.inset - bigRoom.pad) <= .5 && bigRoom.leadWidth >= bigRoom.text - 1, bigWords + ' the message keeps the panel padding and the width');
+        assert.ok(await run('(()=>{const s=fx.stage();s.scrollTop=s.scrollHeight;const b=document.querySelector(".jv-briefing__msg:not(.is-leaving) .jv-briefing__body").getBoundingClientRect(),r=s.getBoundingClientRect();return b.bottom<=r.bottom+1;})()'), bigWords + ' the end of the long message can be reached');
+        await run('fx.stage().scrollTop=0');
+        await shot('zoom-' + Math.round(zoom * 100), 'Your sister lands at six.');
+        window.webContents.setZoomFactor(1);
+        pass('Enlarged text at ' + Math.round(zoom * 100) + ' % zoom: widget ' + big.width + ' px wide, padding kept, nothing clips, the long message reachable');
+    }
+    window.webContents.setZoomFactor(1);
+    await resize(1200, 420);
 
     // 15. The header: feedback, dismiss and the panel's actions stand in one compact row above the message, and the message keeps the rest of the panel.
     const oneOrder = ['Good message', 'Not helpful', 'Dismiss this message', 'Continue in Chat', 'Talk about this', 'Look again', 'Home options'];
