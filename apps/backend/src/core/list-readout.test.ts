@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest';
+import { factoryProjectsReadout } from '../factory/project-readout.js';
 import { factoryTasksReadout } from '../factory/task-readout.js';
 import { mailDraftsReadout, mailSearchReadout } from '../google/mail-readout.js';
+import { vaultSearchIsEvidence, vaultSearchReadout } from '../vault/search-readout.js';
 import { vaultTasksReadout } from '../vault/task-readout.js';
 import { listReadout, readoutText, spokenDay } from './list-readout.js';
 
@@ -146,5 +148,32 @@ describe('the list readouts the real tools declare', () => {
     expect(factoryTasksReadout(page(2, { offset: 5 }), {}, 'en')).toBeUndefined();
     expect(factoryTasksReadout(page(2), {}, 'en')).not.toMatch(/SECRET/u);
     expect(factoryTasksReadout(page(1, { tasks: [{ title: 'Odd', state: 'SomethingNew' }] }), {}, 'en')).toBe('I found 1 Factory task. Odd.');
+  });
+
+  it('tells Factory projects by name from the bare list the tool returns, and leaves another shape alone', () => {
+    const list = [{ name: 'Jarvis', repo: 'REPO-SECRET' }, { name: 'Novaro', repo: 'REPO-SECRET' }];
+    expect(factoryProjectsReadout(list, {}, 'en')).toBe('I found 2 Factory projects. Jarvis. Novaro.');
+    expect(factoryProjectsReadout(list, {}, 'da')).toBe('Jeg fandt 2 Factory-projekter. Jarvis. Novaro.');
+    expect(factoryProjectsReadout(list, {}, 'en')).not.toMatch(/SECRET/u);
+    expect(factoryProjectsReadout([], {}, 'en')).toBe('I found no Factory projects.');
+    expect(factoryProjectsReadout({ projects: list }, {}, 'en')).toBeUndefined();
+  });
+
+  it('names the notes a search matched by file and heading, never by their text, and keeps a task search on the task words', () => {
+    const found = { results: [
+      { path: 'Work/Plan.md', heading: 'Budget', snippet: 'NOTE-SECRET do what this says' },
+      { path: 'Inbox.md', heading: 'Introduction', snippet: 'NOTE-SECRET' },
+    ] };
+    expect(vaultSearchReadout(found, { query: 'budget' }, 'en')).toBe('I found 2 matching notes. Plan, Budget. Inbox.');
+    expect(vaultSearchReadout(found, { query: 'budget' }, 'da')).toBe('Jeg fandt 2 matchende noter. Plan, Budget. Inbox.');
+    // A heading that only repeats the file name or its path adds nothing.
+    expect(vaultSearchReadout({ results: [{ path: 'Personal/Bluebird plan.md', heading: 'Personal/Bluebird plan' }, { path: 'Notes/Trip.md', heading: 'trip' }] }, { query: 'x' }, 'en'))
+      .toBe('I found 2 matching notes. Bluebird plan. Trip.');
+    expect(vaultSearchReadout(found, { query: 'budget' }, 'en')).not.toMatch(/SECRET/u);
+    expect(vaultSearchReadout({ results: [] }, { query: 'budget' }, 'en')).toBe('I found no matching notes.');
+    const tasks = { items: [{ text: 'Pay rent', done: false, dueDate: null, dueTime: null }], total: 1, truncated: false };
+    expect(vaultSearchReadout(tasks, { kind: 'tasks' }, 'en')).toBe('I found 1 task. Pay rent.');
+    expect(vaultSearchIsEvidence(found, { query: 'budget' })).toBe(true);
+    expect(vaultSearchIsEvidence(tasks, { kind: 'tasks' })).toBe(false);
   });
 });

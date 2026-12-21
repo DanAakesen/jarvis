@@ -251,18 +251,19 @@ describe('daily reads and writes through the existing MCP door', () => {
       const said = apple.readout!(call.result, { query: 'station', nearby: 'category', mode: 'walking' }, 'en');
       expect(said).toBeTruthy();
       expect(turn.grant.receipts).toEqual([expect.objectContaining({ action: false, answer: said })]);
-      expect(recoveryWords({ receipts: turn.grant.receipts, language: 'en', unverified: false, effects: false })).toEqual({ words: said, told: true, answered: true, readSucceeded: true });
+      expect(recoveryWords({ receipts: turn.grant.receipts, language: 'en', unverified: false, effects: false })).toEqual({ words: said, spoken: said, told: true, answered: true, readSucceeded: true });
       expect(turn.grant.actions.count).toBe(0);
     } finally { turn.close(); }
   });
 
   describe('a read that finished and left no model words, through the real handlers', () => {
     let messageId = 9400;
-    // The last value is what Dan hears when the model wrote nothing: the tool's own verified words, only what its dispatcher said, or nothing.
+    // The last value is what Dan hears when the model wrote nothing: the tool's own verified words, a list that only says what a search
+    // found (never that a message was read), only what its dispatcher said, or nothing.
     const reads: readonly [string, string, Record<string, unknown>, string, 'answer' | 'partial' | 'silent'][] = [
       ['a Factory task list', 'list_tasks', {}, 'which tasks are running right now', 'answer'],
       ['an empty Factory task search', 'list_tasks', { search: 'nothing matches this' }, 'is there a task about the moon', 'answer'],
-      ['Mail', 'mail_search', { query: 'from:anna invoice' }, 'find the email from Anna about the invoice', 'answer'],
+      ['Mail', 'mail_search', { query: 'from:anna invoice' }, 'find the email from Anna about the invoice', 'partial'],
       ['Mail drafts', 'mail_list_drafts', {}, 'which drafts do I have', 'answer'],
       ['Dan\'s own tasks', 'vault_search', { kind: 'tasks' }, 'what are my open tasks', 'answer'],
       ['Notes', 'vault_search', { query: 'reading list' }, 'find my reading list note', 'partial'],
@@ -270,7 +271,8 @@ describe('daily reads and writes through the existing MCP door', () => {
       ['Calendar, nothing ahead', 'calendar_next_event', { after: '2027-06-01T00:00:00+02:00' }, 'what is my next event after the summer holiday', 'answer'],
       ['Calendar, free time', 'calendar_find_free_slots', { startDateTime: '2026-11-23T08:00:00+01:00', endDateTime: '2026-11-23T18:00:00+01:00', durationMinutes: 60 }, 'when am I free for an hour', 'answer'],
       ['Maps', 'apple_maps', { query: 'station', nearby: 'category', mode: 'walking' }, 'find the nearest station', 'answer'],
-      ['a read no tool has declared words for', 'list_projects', {}, 'which projects do I have', 'silent'],
+      ['a Factory project list', 'list_projects', {}, 'which projects do I have', 'answer'],
+      ['a read no tool has declared words for', 'list_releases', { projectId: '1' }, 'what releases does jarvis have', 'silent'],
     ];
 
     it.each(reads)('%s is told as a finished read and never as a failure, in both languages', async (_name, tool, args, text, told) => {
@@ -311,7 +313,7 @@ describe('daily reads and writes through the existing MCP door', () => {
         const refused = await world.client.call(turn, 'vault_search', { kind: 'notes' });
         expect(refused.outcome).toBe('refused');
         const failedOnly = recoveryWords({ receipts: turn.grant.receipts, language: 'en', unverified: false, effects: false });
-        expect(failedOnly).toEqual({ words: recoveryCopy.generic.en, told: false, answered: false, readSucceeded: false });
+        expect(failedOnly).toEqual({ words: recoveryCopy.generic.en, spoken: recoveryCopy.generic.en, told: false, answered: false, readSucceeded: false });
         expect((await world.client.call(turn, 'list_tasks', {})).outcome).toBe('ok');
         const said = turn.grant.receipts.find(receipt => receipt.answer !== undefined)!.answer!;
         for (const language of ['en', 'da'] as const) {

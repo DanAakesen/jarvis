@@ -114,7 +114,8 @@ function tools(options: Parameters<typeof scriptedGoogle>[0] = {}, settingsStore
     }
   };
   const readout = (name: string, result: unknown, input: Json, language?: 'da' | 'en') => module.tools.find((tool) => tool.name === name)!.readout?.(result, input, language);
-  return { call, calls, events, readout };
+  const evidence = (name: string, result: unknown, input: Json) => module.tools.find((tool) => tool.name === name)!.searchEvidence?.(result, input);
+  return { call, calls, events, readout, evidence };
 }
 
 const writes = (calls: readonly Call[]) => calls.filter((call) => call.method !== 'GET');
@@ -693,6 +694,12 @@ describe('the words for a next event or free time the model never answered', () 
     expect(readout('calendar_find_free_slots', result, { startDateTime: 'soon', endDateTime: 'later' })).toBeUndefined();
     expect(readout('calendar_find_free_slots', { event: null }, dayWindow)).toBeUndefined();
     expect(readout('calendar_next_event', { slots: [] }, {})).toBeUndefined();
+  });
+
+  it('keeps a mail search as evidence of the search, never as what a message says, and a calendar answer as the answer', () => {
+    const { evidence } = tools();
+    expect(evidence('mail_search', { messages: [] }, { query: 'invoice' })).toBe(true);
+    expect(evidence('calendar_next_event', { event: null }, {})).toBeUndefined();
   });
 });
 

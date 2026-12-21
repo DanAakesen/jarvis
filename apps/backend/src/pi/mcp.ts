@@ -137,11 +137,25 @@ function toolReportsNotDone(result: unknown): boolean {
   return isRecord(result) && classifyResultStatus(result.status) === 'not_done';
 }
 
-/** The owner-facing readout of a read, which never fails the call it describes. */
-function readoutOf(tool: Pick<RegisteredTool, 'readout'>, result: unknown, args: unknown, language: 'da' | 'en' | undefined): string | undefined {
+/** What a read can say for itself when no reply was written: its words, the link Chat adds to them and whether they are only search evidence. */
+interface ReadoutFacts {
+  readonly words: string;
+  readonly link?: string;
+  readonly evidence: boolean;
+}
+
+/** The owner-facing readout of a read, which never fails the call it describes. A failing link or evidence check never drops the words. */
+function readoutOf(
+  tool: Pick<RegisteredTool, 'readout' | 'readoutLink' | 'searchEvidence'>, result: unknown, args: unknown, language: 'da' | 'en' | undefined,
+): ReadoutFacts | undefined {
   try {
-    const text = tool.readout?.(result, args, language)?.trim();
-    return text ? text : undefined;
+    const words = tool.readout?.(result, args, language)?.trim();
+    if (!words) return undefined;
+    let link: string | undefined;
+    try { link = tool.readoutLink?.(result, args, language)?.trim() || undefined; } catch { link = undefined; }
+    let evidence = false;
+    try { evidence = tool.searchEvidence?.(result, args) === true; } catch { evidence = true; }
+    return { words, ...(link ? { link } : {}), evidence };
   } catch { return undefined; }
 }
 
@@ -1069,9 +1083,10 @@ export function createPiMcpRoutes(options: {
           if (!grant.brain && !grant.smoke) {
             const notDone = toolReportsNotDone(parsed.result);
             const confirmation = typeof parsed.confirmation === 'string' ? parsed.confirmation : '';
+            const readout = outcome === 'ok' && readOnly && !notDone ? readoutOf(tool, parsed.result, input.arguments, grant.language) : undefined;
             const told = toldBy({
               tool: tool.name, readOnly, outcome, notDone, confirmation,
-              readout: outcome === 'ok' && readOnly && !notDone ? readoutOf(tool, parsed.result, input.arguments, grant.language) : undefined,
+              readout: readout?.words, searchEvidence: readout?.evidence === true,
               changed: observed.changed === true, outcomeUnknown: observed.outcomeUnknown === true || outcomeUnknown,
               intent: tool.receipt ? intentOf(tool.receipt, input.arguments) : undefined,
               language: grant.language ?? 'en',
@@ -1082,6 +1097,7 @@ export function createPiMcpRoutes(options: {
                 confirmation,
                 action: effect === 'action',
                 ...told,
+                ...(readout?.link && told.answer !== undefined ? { link: readout.link } : {}),
                 // Set by the route only for a visual the owner can see; see core/index.ts.
                 ...(outcome === 'ok' && parsed.visual === true ? { visual: true } : {}),
                 ...(tool.presentationOnly ? { presentationOnly: true } : {}),

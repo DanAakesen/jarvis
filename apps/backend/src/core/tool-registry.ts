@@ -62,6 +62,17 @@ export interface JarvisTool {
    */
   readonly readout?: (result: unknown, input: unknown, language?: 'da' | 'en') => string | undefined;
   /**
+   * A sentence with a link that makes the readout actionable, such as the Apple Maps link of a server lookup. Chat shows it after the
+   * readout and Voice never speaks it, because a link read aloud is noise. Return undefined when the result has no link of its own.
+   * It must not throw.
+   */
+  readonly readoutLink?: (result: unknown, input: unknown, language?: 'da' | 'en') => string | undefined;
+  /**
+   * True when the readout lists what a search matched, not what a match says, such as the subjects of a mail search. It is still told
+   * when no reply was written, but never as the complete answer, because a list of matches does not show that any of them was read.
+   */
+  readonly searchEvidence?: (result: unknown, input: unknown) => boolean;
+  /**
    * Why a background wake may not make this call with these arguments, or undefined when it may. PI's tool door checks it before the
    * call runs or is stubbed, so a rehearsal refuses what a real wake would; the tool checks it again itself.
    */

@@ -1617,14 +1617,14 @@ describe('PI gateway', () => {
           });
         });
 
-        it('tells the action beside the read, and says it could not confirm while a call stays open', async () => {
+        it('tells the action and not a read it made stale, and says it could not confirm while a call stays open', async () => {
           const { gateway, registry } = setup([call => readThen(registry, grant => {
             grant.actions.count += 1;
             grant.receipts.push({ confirmation: 'Added event.', action: true, answer: 'Added event.' });
           })(call)]);
           await expect(ask(gateway, 'chat')).rejects.toMatchObject({
             kind: 'cut_off',
-            receipt: `${answer} Added event. ${recoveryCopy.replyNotWritten.en} ${recoveryCopy.unsure.en}`,
+            receipt: `Added event. ${recoveryCopy.replyNotWritten.en} ${recoveryCopy.unsure.en}`,
             answered: false,
           });
         });
@@ -1941,6 +1941,45 @@ describe('PI gateway', () => {
       ])('still fails with no reply for %s, so it is told in words', async (_name, receipts) => {
         const { gateway, registry } = setup([call => progressOnly(registry, receipts)(call)]);
         await expect(stream(gateway)).rejects.toMatchObject({ detail: 'no_final_reply' });
+      });
+
+      describe('when the provider stream breaks after the visual', () => {
+        const broke = (registry: ReturnType<typeof setup>['registry'], receipts: PiTurnGrant['receipts'], wordsAfter?: string) =>
+          (call: Call) => {
+            const grant = registry.resolve(turnOf(call))!;
+            grant.results.push({ tool: 'show_in_chat', outcome: 'ok' });
+            grant.receipts.push(...receipts);
+            const item = { type: 'mcp_call', id: 'mcp_1', name: 'call_tool', server_label: 'jarvis' };
+            return sse(frame({ type: 'response.output_item.added', item }),
+              frame({ type: 'response.output_item.done', item: { ...item, status: 'completed' } }),
+              ...(wordsAfter ? [delta(wordsAfter)] : []),
+              frame({ type: 'response.failed', response: { error: { code: 'server_error', message: 'private provider text' } } }));
+          };
+        const shown = { confirmation: 'Shown in Chat.', action: false, visual: true };
+
+        it('ends the turn without an error when only the visual was shown and no words came, as a clean turn would', async () => {
+          const { gateway, registry } = setup([call => broke(registry, [shown])(call)]);
+          const { visual } = await stream(gateway);
+          expect(visual).toHaveBeenCalledTimes(1);
+        });
+
+        it('does not call the answer a visual when words followed it before the break', async () => {
+          const { gateway, registry } = setup([call => broke(registry, [shown], 'Here are your tasks.')(call)]);
+          const visual = vi.fn();
+          await (async () => {
+            for await (const chunk of gateway.stream({ messageId: '42', sessionId: '7', text: 'show my tasks', onVisualAnswer: visual }, 'Bearer x', new AbortController().signal)) void chunk;
+          })().catch(() => undefined);
+          expect(visual).not.toHaveBeenCalled();
+        });
+
+        it.each([
+          ['an action ran beside it', [{ confirmation: 'Completed task: Pay rent.', action: true }, shown]],
+          ['a write was left unresolved beside it', [{ confirmation: 'Not confirmed.', action: true, unresolved: {} }, shown]],
+        ])('still fails in words when %s', async (_name, receipts) => {
+          const { gateway, registry } = setup([call => broke(registry, receipts)(call)]);
+          const failure = await stream(gateway).catch((caught: unknown) => caught);
+          expect(failure).toBeInstanceOf(PiGatewayError);
+        });
       });
 
       it('never hands the model-directed note of a visual to Dan as a fallback confirmation', async () => {

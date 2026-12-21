@@ -194,7 +194,7 @@ describe.concurrent('Chat and Voice behave the same for the same owner request',
       const path = 'Personal/Bluebird plan.md';
       const details = 'Bring a thermos and meet at the north gate at nine.';
       const content = `# Bluebird plan\n\n${details}`;
-      const expected = lateRateLimit ? `Found 1 vault note. Read vault note: ${path}. ${failureCopy.reply_not_written.chat}` : details;
+      const expected = lateRateLimit ? `I found 1 matching note. Bluebird plan. Read vault note: ${path}. ${failureCopy.reply_not_written.chat}` : details;
       const { rows, chat, voice, chatWorld, voiceWorld } = await runBoth({
         title: `S2a: find a note and read it${lateRateLimit ? ' before an upstream failure' : ''}`,
         ...sequence(['Find my Bluebird plan note and tell me what is inside.']),
@@ -1041,7 +1041,8 @@ describe.concurrent('Chat and Voice behave the same for the same owner request',
     }, 60_000);
 
     it('S18f does not replay an accepted native stream after a write; Dan gets the saved receipt instead of partial model text', async () => {
-      const expected = `I found 1 task. Pay rent, due Monday 21 December. Completed task: Pay rent. ${failureCopy.reply_not_written.chat}`;
+      // The lookup that found the task ran before the write that completed it, so it describes a state that is gone and the write is told alone.
+      const expected = `Completed task: Pay rent. ${failureCopy.reply_not_written.chat}`;
       const { rows, chat, voice, chatWorld, voiceWorld } = await runBoth({
         title: 'S18f: an accepted response is rate limited after completing a task',
         ...taskSequence,
@@ -1086,7 +1087,7 @@ describe.concurrent('Chat and Voice behave the same for the same owner request',
         ],
       });
       for (const observation of [chat, voice]) expect(observation.turns[0]).toMatchObject({
-        kind: 'receipt', reply: `I found 1 task. Pay rent, due Monday 21 December. Completed task: Pay rent. ${failureCopy.reply_not_written.chat}`,
+        kind: 'receipt', reply: `Completed task: Pay rent. ${failureCopy.reply_not_written.chat}`,
       });
       for (const world of [chatWorld, voiceWorld]) {
         expect(world.foundry.requests.filter(request => request.kind !== 'warmup').map(request => request.kind)).toEqual(['turn', 'follow_up', 'follow_up', 'follow_up']);

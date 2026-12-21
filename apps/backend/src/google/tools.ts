@@ -2359,6 +2359,8 @@ export function createGoogleModule(
       },
       sensitive: true,
       readout: mailSearchReadout,
+      // Subjects and senders show what a search found, not what any message says.
+      searchEvidence: () => true,
       execute: async (raw, request, signal) => {
         const input = object(raw);
         if (input?.threadId === 'selected') {

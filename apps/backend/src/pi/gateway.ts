@@ -695,7 +695,7 @@ function withRecordedOutcome(error: PiGatewayError, turn: ResponseTurn | undefin
   if (!recovery.told && !recoveryKinds.has(kind)) return kind === error.kind ? error : new PiGatewayError(error.code, kind, { cause: error, detail: error.detail });
   return new PiGatewayError(error.code, kind, {
     cause: error, detail: error.detail, words: recovery.words,
-    ...(recovery.told ? { receipt: recovery.words } : {}), ...(recovery.answered ? { answered: true } : {}),
+    ...(recovery.told ? { receipt: recovery.spoken } : {}), ...(recovery.answered ? { answered: true } : {}),
   });
 }
 
@@ -1713,6 +1713,9 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
     let firstTextMs: number | null = null;
     let outcome: PiTurnRecord['outcome'] | undefined;
     let sawText = false;
+    // Text since the last tool call and whether a long reply was kept, outside the try so a failed turn can tell a visual-only answer.
+    let segment = '';
+    let retainedReply = false;
     const spend = createSpendTracker();
     let clientItems = 0;
     let nativeCalls = 0;
@@ -1825,9 +1828,7 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
       const text = formatTurn({
         ...(attachedContext === undefined ? {} : { context: attachedContext }), turn: grant.turn, now: now(), timeZone: options.timeZone, text: input.text, notes,
       });
-      let segment = '';
       let boundaries = 0;
-      let retainedReply = false;
       for await (const event of respond(conversationId, text, deadline, turn)) {
         spend.note(event);
         // The model has the message once the provider answers, so the overview is not sent again on the next turn.
@@ -1910,7 +1911,15 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
       }
       if (outcome === 'timeout') throw failure = deadlineFailure();
       if (outcome === 'failed' && !rejectedSelection) {
-        throw failure = withRecordedOutcome(error instanceof PiGatewayError ? error : unexpectedFailure(error, turn, ownerLanguage), turn, ownerLanguage);
+        const recovered = withRecordedOutcome(error instanceof PiGatewayError ? error : unexpectedFailure(error, turn, ownerLanguage), turn, ownerLanguage);
+        failure = recovered;
+        // A visual Dan can see, with only reads behind it and no words after it, is the answer: the same as a turn that ended cleanly.
+        if (turn && !retainedReply && !segment.trim() && visualIsTheAnswer(turn.grant) && !effectsPossible(turn, true) &&
+            !turn.grant.receipts.some(receipt => receipt.unresolved)) {
+          try { input.onVisualAnswer?.(); } catch { /* Observing the turn never changes it. */ }
+          return;
+        }
+        throw recovered;
       }
       throw error;
     } finally {

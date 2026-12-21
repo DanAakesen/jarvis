@@ -2343,30 +2343,31 @@ describe('PI MCP door: replayed requests, repeated actions and the call ledger',
     await tool('call_tool', call(grant.turn, 'probe_widgets', {}), as('n-1'));
     expect(grant.receipts).toHaveLength(1);
     const found = (language: 'da' | 'en') => recoveryWords({ receipts: grant.receipts, language, unverified: false, effects: false });
-    expect(found('en')).toEqual({ words: 'I found 2 widgets. Blue widget. Red.', told: true, answered: true, readSucceeded: true });
+    expect(found('en')).toEqual({
+      words: 'I found 2 widgets. Blue widget. Red.', spoken: 'I found 2 widgets. Blue widget. Red.', told: true, answered: true, readSucceeded: true,
+    });
     const danish = open(registry);
     danish.language = 'da';
     danish.discovered.add('probe_widgets');
     await tool('call_tool', call(danish.turn, 'probe_widgets', {}), as('n-da'));
     expect(recoveryWords({ receipts: danish.receipts, language: 'da', unverified: false, effects: false }).words).toBe('Jeg fandt 2 dimser. Blue widget. Red.');
+    await tool('call_tool', call(grant.turn, 'calendar_update_event', { text: 'Weekly sync' }), as('n-4'));
     await tool('call_tool', call(grant.turn, 'probe_widgets_none', {}), as('n-2'));
     expect(found('en').words).toContain("I couldn't see all of them, so I can't say there are no widgets.");
     await tool('call_tool', call(grant.turn, 'probe_bare', {}), as('n-3'));
-    await tool('call_tool', call(grant.turn, 'calendar_update_event', { text: 'Weekly sync' }), as('n-4'));
     await tool('call_tool', call(grant.turn, 'probe_refused', {}), as('n-5'));
     expect(grant.receipts).toHaveLength(5);
     const mixed = found('en');
-    // The verified reads come first, the write is told but never stands for the answer, and a read with nothing to tell or a
-    // refused read is said once and plainly.
+    // The write is told first and never stands for the answer. The list read before it describes a state the write changed, so it is
+    // not told; a read after it is, and a read with nothing to tell or a refused read is said once and plainly.
     expect(mixed.words).toBe([
-      'I found 2 widgets. Blue widget. Red.',
-      "I couldn't see all of them, so I can't say there are no widgets.",
       'I renamed the meeting "Weekly sync".',
+      "I couldn't see all of them, so I can't say there are no widgets.",
       recoveryCopy.replyNotWritten.en,
       recoveryCopy.generic.en,
     ].join(' '));
     expect(mixed).toMatchObject({ told: true, answered: false, readSucceeded: true });
-    expect(mixed.words).not.toMatch(/ROW-SECRET/u);
+    expect(mixed.words).not.toMatch(/ROW-SECRET|Blue widget/u);
     expect(grant.receipts.filter(receipt => receipt.action)).toHaveLength(1);
   });
 });

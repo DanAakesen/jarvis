@@ -27,57 +27,115 @@ export interface ToolCallStore {
   recordHealthMcp?(call: HealthMcpAuditRecord): Promise<void>;
 }
 
+type MapsLanguage = 'da' | 'en';
+type MapsResult = Partial<AppleMapsReceipt> & {
+  presentation?: string; cardDisplay?: string; source?: string; mapsUrl?: unknown;
+  route?: { mode?: unknown; durationSeconds?: unknown; distanceMeters?: unknown };
+};
+
 /** Only facts the iPhone can return in the lookup receipt, independent of presenting the card. */
-export function appleMapsMatchSummary(receipt: AppleMapsReceipt): string {
+function matchWords(receipt: AppleMapsReceipt, language: MapsLanguage): string {
+  const da = language === 'da';
   if (receipt.nearest === true && receipt.matches === 1) {
-    if (receipt.originSource === 'precise_iphone') return 'Apple Maps used your precise iPhone location to find the closest match it returned.';
-    if (receipt.originSource === 'provided_address') return 'Apple Maps used your starting address to find the closest match it returned.';
-    return 'Apple Maps identified the closest match it returned.';
+    if (receipt.originSource === 'precise_iphone') {
+      return da ? 'Apple Maps brugte din præcise iPhone-position til at finde det nærmeste resultat.'
+        : 'Apple Maps used your precise iPhone location to find the closest match it returned.';
+    }
+    if (receipt.originSource === 'provided_address') {
+      return da ? 'Apple Maps brugte din startadresse til at finde det nærmeste resultat.'
+        : 'Apple Maps used your starting address to find the closest match it returned.';
+    }
+    return da ? 'Apple Maps fandt det nærmeste resultat.' : 'Apple Maps identified the closest match it returned.';
   }
-  const count = receipt.matches === 1 ? 'one match' : `${receipt.matches} matches`;
   const radius = receipt.nearbyRadiusMeters;
-  return `Apple Maps found ${count}${radius ? ` within ${radius / 1000} km` : ''}.`;
+  const kilometres = radius ? String(radius / 1000).replace('.', da ? ',' : '.') : '';
+  if (da) return `Apple Maps fandt ${receipt.matches === 1 ? 'ét sted' : `${receipt.matches} steder`}${radius ? ` inden for ${kilometres} km` : ''}.`;
+  return `Apple Maps found ${receipt.matches === 1 ? 'one match' : `${receipt.matches} matches`}${radius ? ` within ${kilometres} km` : ''}.`;
 }
 
-function duration(seconds: number): string {
+export function appleMapsMatchSummary(receipt: AppleMapsReceipt): string {
+  return matchWords(receipt, 'en');
+}
+
+function duration(seconds: number, language: MapsLanguage): string {
   const minutes = Math.max(1, Math.round(seconds / 60));
-  return minutes < 60 ? `${minutes} min` : `${Math.floor(minutes / 60)} h${minutes % 60 ? ` ${minutes % 60} min` : ''}`;
+  if (minutes < 60) return `${minutes} min`;
+  const hours = Math.floor(minutes / 60);
+  const rest = minutes % 60 ? ` ${minutes % 60} min` : '';
+  return language === 'da' ? `${hours} ${hours === 1 ? 'time' : 'timer'}${rest}` : `${hours} h${rest}`;
+}
+
+function distance(meters: number, language: MapsLanguage): string {
+  if (meters < 1000) return `${Math.round(meters / 10) * 10} m`;
+  const kilometres = (meters / 1000).toFixed(1);
+  return `${language === 'da' ? kilometres.replace('.', ',') : kilometres} km`;
 }
 
 /** A server result carries the route or places itself; the link opens them in Apple Maps. */
-function confirmServerMaps(result: { matches?: unknown; mapsUrl?: unknown; route?: { mode?: unknown; durationSeconds?: unknown; distanceMeters?: unknown } }): string {
-  const link = typeof result.mapsUrl === 'string' && result.mapsUrl.startsWith('https://maps.apple.com/') ? ` Open it in Apple Maps: ${result.mapsUrl}` : '';
+function serverMapsWords(result: MapsResult, language: MapsLanguage): string {
+  const da = language === 'da';
   const route = result.route;
   if (route && typeof route.durationSeconds === 'number' && typeof route.distanceMeters === 'number') {
-    const km = route.distanceMeters < 1000 ? `${Math.round(route.distanceMeters / 10) * 10} m` : `${(route.distanceMeters / 1000).toFixed(1)} km`;
-    return `Apple Maps found a route: ${duration(route.durationSeconds)} ${route.mode === 'walking' ? 'on foot' : 'by car'}, ${km}.${link}`;
+    const how = route.mode === 'walking' ? (da ? 'til fods' : 'on foot') : (da ? 'i bil' : 'by car');
+    const facts = `${duration(route.durationSeconds, language)} ${how}, ${distance(route.distanceMeters, language)}`;
+    return da ? `Apple Maps fandt en rute: ${facts}.` : `Apple Maps found a route: ${facts}.`;
   }
   if (typeof result.matches === 'number' && result.matches >= 1) {
-    return `Apple Maps found ${result.matches === 1 ? 'one match' : `${result.matches} matches`}.${link}`;
+    if (da) return `Apple Maps fandt ${result.matches === 1 ? 'ét sted' : `${result.matches} steder`}.`;
+    return `Apple Maps found ${result.matches === 1 ? 'one match' : `${result.matches} matches`}.`;
   }
-  return 'Apple Maps found no matches.';
+  return da ? 'Apple Maps fandt ingen steder.' : 'Apple Maps found no matches.';
 }
 
-export function confirmAppleMaps(result: unknown): string {
-  const receipt = result as (AppleMapsReceipt & { presentation?: string; cardDisplay?: string; source?: string }) | null;
-  if (receipt?.source === 'server') return confirmServerMaps(receipt);
+/** What a Maps lookup found, in the owner's language and without any link, so it can be spoken as it is read. */
+export function appleMapsWords(result: unknown, language: MapsLanguage): string {
+  const da = language === 'da';
+  const receipt = result as MapsResult | null;
+  if (receipt?.source === 'server') return serverMapsWords(receipt, language);
   if (receipt?.matches === 0) {
-    if (receipt.reason === 'needs_origin') return 'Apple Maps needs a starting address.';
-    if (receipt.reason === 'expired_lookup' || receipt.reason === 'invalid_choice') return 'That map selection is no longer available.';
+    if (receipt.reason === 'needs_origin') return da ? 'Apple Maps skal bruge en startadresse.' : 'Apple Maps needs a starting address.';
+    if (receipt.reason === 'expired_lookup' || receipt.reason === 'invalid_choice') {
+      return da ? 'Det kortvalg er ikke længere tilgængeligt.' : 'That map selection is no longer available.';
+    }
     if (receipt.reason === 'no_matches') {
       const radius = receipt.nearbyRadiusMeters;
-      return radius ? `Apple Maps found no matches within ${radius / 1000} km.` : 'Apple Maps found no matches.';
+      const kilometres = radius ? String(radius / 1000).replace('.', da ? ',' : '.') : '';
+      if (da) return radius ? `Apple Maps fandt ingen steder inden for ${kilometres} km.` : 'Apple Maps fandt ingen steder.';
+      return radius ? `Apple Maps found no matches within ${kilometres} km.` : 'Apple Maps found no matches.';
     }
   }
   if (!receipt || !Number.isInteger(receipt.matches) || !receipt.matches || receipt.matches < 1 || receipt.matches > 3) {
-    return 'Apple Maps could not return a place for this lookup.';
+    return da ? 'Apple Maps kunne ikke finde et sted til den forespørgsel.' : 'Apple Maps could not return a place for this lookup.';
   }
-  const found = appleMapsMatchSummary(receipt);
-  if (receipt.cardDisplay === 'attached' || receipt.presentation === 'Map attached to the reply.') return `${found} A map card is attached to this reply.`;
-  if (receipt.cardDisplay === 'displayed_archive_unconfirmed') return `${found} The map opened on your iPhone. Saving it in Chat could not be confirmed.`;
-  if (receipt.cardDisplay === 'unconfirmed') return `${found} Your iPhone did not confirm opening the map.`;
-  if (receipt.cardDisplay === 'displayed' || receipt.presentation === 'Map shown on the phone.') return `${found} See the map on your iPhone.`;
-  return `${found} The map could not be shown.`;
+  const found = matchWords(receipt as AppleMapsReceipt, language);
+  if (receipt.cardDisplay === 'attached' || receipt.presentation === 'Map attached to the reply.') {
+    return `${found} ${da ? 'Et kort er vedhæftet svaret.' : 'A map card is attached to this reply.'}`;
+  }
+  if (receipt.cardDisplay === 'displayed_archive_unconfirmed') {
+    return `${found} ${da ? 'Kortet blev åbnet på din iPhone. Jeg kunne ikke bekræfte, at det blev gemt i Chat.'
+      : 'The map opened on your iPhone. Saving it in Chat could not be confirmed.'}`;
+  }
+  if (receipt.cardDisplay === 'unconfirmed') {
+    return `${found} ${da ? 'Din iPhone bekræftede ikke, at kortet blev åbnet.' : 'Your iPhone did not confirm opening the map.'}`;
+  }
+  if (receipt.cardDisplay === 'displayed' || receipt.presentation === 'Map shown on the phone.') {
+    return `${found} ${da ? 'Se kortet på din iPhone.' : 'See the map on your iPhone.'}`;
+  }
+  return `${found} ${da ? 'Kortet kunne ikke vises.' : 'The map could not be shown.'}`;
+}
+
+/** The sentence that makes a server lookup actionable in Chat. It holds a link, so it is never spoken. A lookup that found nothing has none. */
+export function appleMapsLink(result: unknown, language: MapsLanguage): string | undefined {
+  const receipt = result as MapsResult | null;
+  if (receipt?.source !== 'server' || typeof receipt.mapsUrl !== 'string' || !receipt.mapsUrl.startsWith('https://maps.apple.com/')) return undefined;
+  return `${language === 'da' ? 'Åbn i Apple Maps' : 'Open it in Apple Maps'}: ${receipt.mapsUrl}`;
+}
+
+/** The sentence the model sees: the words, then the link that opens a server lookup in Apple Maps. */
+export function confirmAppleMaps(result: unknown): string {
+  const words = appleMapsWords(result, 'en');
+  const link = appleMapsLink(result, 'en');
+  return link ? `${words} ${link}` : words;
 }
 
 const lookedItUp = 'Looked it up.';
