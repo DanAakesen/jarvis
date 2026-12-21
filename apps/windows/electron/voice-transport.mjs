@@ -3,6 +3,7 @@ import { createVoiceTiming } from "./voice-timing.mjs";
 import { validMailSelection } from "../shared/mail-routes.mjs";
 import { validRef, validVoiceStatus } from "../shared/home-briefing-wire.mjs";
 import { acceptsSuspendedMicrophone, gateType, inputTextFrame, inputTextReadyType, interruptsResponse, lateReceiptType, receiptType, receiptWaitMs, refusals, replyUnavailableType, validReady, validReceipt, validReplyUnavailable } from "../shared/voice-text-wire.mjs";
+import { controlReadyType, pairKey, stopFrame, validControlReady, validStopResult, validWorkActive, workActiveType, workRefusals, workStopResultType, workStopWaitMs } from "../shared/voice-work-wire.mjs";
 
 export const WINDOWS_VOICE_SCOPE_HEADER = Object.freeze({ "x-jarvis-voice-scope": "windows" });
 // A call about one Home message opts in on its own new connection, in addition to the Windows scope. The message itself is
@@ -21,7 +22,7 @@ export function connectVoiceWebSocket(url, protocols, headers = WINDOWS_VOICE_SC
   return new WebSocket(url, { protocols, headers: { ...headers } });
 }
 
-export function createVoiceTransport({ origin, owner, emit, origins, request, revokeShare=()=>{}, connect=connectVoiceWebSocket, diagnostics, receiptWait=receiptWaitMs }) {
+export function createVoiceTransport({ origin, owner, emit, origins, request, revokeShare=()=>{}, connect=connectVoiceWebSocket, diagnostics, receiptWait=receiptWaitMs, stopWait=workStopWaitMs }) {
   const timing=createVoiceTiming(diagnostics);
   // Typed text on this call's socket: one message waits for its receipt at a time. A message whose receipt never came is
   // `unconfirmed` and its outcome unknown. It is only sent again on the same connection and under the same id (the server
@@ -69,6 +70,36 @@ export function createVoiceTransport({ origin, owner, emit, origins, request, re
     const {clientMessageId:id,...rest}=receipt;
     if(textPending?.id===id){settleText(rest);return;}
     if(unconfirmed.get(id)?.ws===ws){unconfirmed.delete(id);if(rest.status==="accepted")accept(rest.messageId,ws);emit({...rest,clientMessageId:id,type:lateReceiptType});}
+  }
+  // Stopping one running lookup. `workStop` is this connection's own `jarvis.voice.control.ready`, never anything else; `work` is the set the
+  // server last announced (replaced whole, `[]` clears it) and the only pairs a stop may name; `stops` holds each stop that waits for its own
+  // result, by pair and connection. Everything here is cleared when the connection drops or the call ends, so a reconnect, a replacement or a
+  // Home call starts with no capability and nothing to stop, and nothing is ever sent again for a stop whose result did not come.
+  let workStop=false,work=[];
+  const stops=new Map();
+  function settleStop(key,result){
+    const held=stops.get(key);if(!held)return;
+    stops.delete(key);clearTimeout(held.timer);held.resolve(result);
+  }
+  function clearWork(){
+    workStop=false;work=[];
+    for(const key of [...stops.keys()])settleStop(key,{status:"unconfirmed"});
+  }
+  /** A result counts only on the connection that sent the stop and for the exact pair it names. `invalid` names no pair, so it settles the
+   *  one stop this connection has open and nothing when there is more than one; any other result (stale, unknown pair, other connection) is dropped. */
+  function stopResult(event,ws){
+    const result=validStopResult(event);if(!result)return;
+    let key;
+    if(result.callId!==undefined){
+      if(result.responseId===undefined)return;
+      key=pairKey(result.callId,result.responseId);
+    }else{
+      const open=[...stops].filter(([,held])=>held.ws===ws);
+      if(open.length!==1)return;
+      key=open[0][0];
+    }
+    if(stops.get(key)?.ws!==ws)return;
+    settleStop(key,{status:result.status,...(result.reason?{reason:result.reason}:{})});
   }
   let socket=null, epoch=0, ready=false, ending=false, timer, reconnectTimer, attempts=0, running=false;
   // The server starts every connection muted and ends it on audio that comes before `jarvis.microphone.active`; `micActive` is per connection.
@@ -157,7 +188,7 @@ let captured,wire,connected=false,micActive=false;
     revokeHeld();
     captured=wire=bound=boundOn=offered=brief=undefined;optIn=false;connected=false;updates=false;revision=0;mailHeld=null;
     timingHandshake=false;audioSent=false;
-    settleText({status:"unconfirmed"});unconfirmed.clear();accepted.clear();textInput=false;suspendedOk=false;typedBound=false;gate=undefined;
+    settleText({status:"unconfirmed"});unconfirmed.clear();accepted.clear();textInput=false;suspendedOk=false;typedBound=false;gate=undefined;clearWork();
     ++epoch;running=false;ending=false;ready=false;
     clearTimeout(timer);clearTimeout(reconnectTimer);
     const previous=socket;socket=null;
@@ -229,7 +260,7 @@ let captured,wire,connected=false,micActive=false;
         // ready event, so a server that does not answer with the capability never gets one frame of audio.
         if(optIn&&(event.homeBriefingVersion!==1||!next)){finish("failed",briefingVoiceRefusals.capability);return;}
         clearTimeout(timer);ready=true;attempts=0;
-        textInput=false;suspendedOk=false;
+        textInput=false;suspendedOk=false;clearWork();
         updates=!optIn&&event.windowsVoiceContextUpdates===true&&!!next;
         vision=!optIn&&event.windowsVision&&next?event.sessionId:undefined;
         timingHandshake=!optIn&&timing.enabled&&!audioSent&&event.timingVersion===1&&!!next;
@@ -247,6 +278,19 @@ let captured,wire,connected=false,micActive=false;
           textInput=true;suspendedOk=acceptsSuspendedMicrophone(event);
           emit({type:inputTextReadyType,maxChars:event.maxChars,interruptResponse:interruptsResponse(event),acceptsMicrophoneSuspended:suspendedOk});
         }
+        return;
+      } else if(event.type===controlReadyType){
+        // Its own frame, once per call. Only this exact shape on this connection allows a stop: `input_text.ready` and `session.ready` never do, a
+        // Home call never has it, and `joins` (never advertised) is dropped here, so the renderer cannot learn or use it.
+        if(ready&&!ending&&!optIn&&validControlReady(event)){workStop=true;emit({type:controlReadyType,workStop:true});}
+        return;
+      } else if(event.type===workActiveType){
+        // The announced set replaces the held one whole, and `[]` clears it. Anything else, or a set before this connection's capability, changes nothing.
+        const next=ready&&!ending&&!optIn&&workStop?validWorkActive(event):null;
+        if(next){work=next;emit({type:workActiveType,work:next.map(pair=>({...pair}))});}
+        return;
+      } else if(event.type===workStopResultType){
+        if(ready&&!ending&&!optIn&&workStop)stopResult(event,ws);
         return;
       } else if(event.type===receiptType){
         if(ready&&!ending)textReceipt(event,ws);
@@ -280,7 +324,7 @@ let captured,wire,connected=false,micActive=false;
     ws.addEventListener("error",()=>{if(socket===ws)ws.close();});
     ws.addEventListener("close",e=>{
       if(socket!==ws)return;
-      cancelCapture();vision=undefined;socket=null;ready=false;updates=false;textInput=false;suspendedOk=false;typedBound=false;offered=undefined;timingHandshake=false;audioSent=false;micActive=false;clearTimeout(timer);
+      cancelCapture();vision=undefined;socket=null;ready=false;updates=false;textInput=false;suspendedOk=false;typedBound=false;offered=undefined;timingHandshake=false;audioSent=false;micActive=false;clearTimeout(timer);clearWork();
       settleText({status:"unconfirmed"});
       if(ending){finish("ended");return;}
       if(e.code===1008){finish("failed",optIn?briefingVoiceRefusals.unavailable:"Voice authorization failed. Check your account.");return;}
@@ -391,12 +435,38 @@ let captured,wire,connected=false,micActive=false;
       },receiptWait)};
     });
   }
+  /** Stops ONE announced lookup of the running call, over its own socket. Resolves with the server's own answer for that pair and connection
+   *  (`stopped`, `not_running`, or `rejected` with its reason) or `unconfirmed`; throws, having sent nothing, when this connection cannot take
+   *  it: no capability from this connection's `control.ready` (an older server, a Home call), a pair the server did not announce, or no ready
+   *  call. It never touches audio, the microphone, a share, the scroll, another lookup or any message, and it is never sent again for a lookup
+   *  whose result did not come. A second request for a pair that is already waiting shares the one frame. */
+  function stopWork(callId,responseId){
+    const frame=stopFrame(callId,responseId);
+    if(!frame)throw new Error(workRefusals.invalid);
+    if(!running||ending)throw new Error(workRefusals.idle);
+    if(optIn)throw new Error(workRefusals.briefing);
+    if(!ready||socket?.readyState!==1)throw new Error(attempts>0?workRefusals.reconnecting:workRefusals.connecting);
+    if(!workStop)throw new Error(workRefusals.capability);
+    const key=pairKey(callId,responseId);
+    if(!work.some(pair=>pairKey(pair.callId,pair.responseId)===key))throw new Error(workRefusals.notRunning);
+    const earlier=stops.get(key);
+    if(earlier?.ws===socket)return earlier.promise;
+    const ws=socket,held={ws};
+    held.promise=new Promise(resolve=>{
+      held.resolve=resolve;
+      held.timer=setTimeout(()=>{if(stops.get(key)===held)settleStop(key,{status:"unconfirmed"});},stopWait);
+    });
+    stops.set(key,held);
+    try{ws.send(JSON.stringify(frame));}
+    catch{stops.delete(key);clearTimeout(held.timer);throw new Error(workRefusals.reconnecting);}
+    return held.promise;
+  }
   function stop(){
     cancelCapture();
     if(!running)return;
     if(!socket||socket.readyState!==1){finish("ended");return;}
     if(ending)return;
-    ending=true;ready=false;clearTimeout(timer);revokeHeld();settleText({status:"unconfirmed"});
+    ending=true;ready=false;clearTimeout(timer);revokeHeld();settleText({status:"unconfirmed"});clearWork();
     timing.sessionStopRequested();
     socket.send(JSON.stringify({type:"jarvis.session.end"}));
     timer=setTimeout(()=>finish("failed","Voice ended locally. The server did not confirm the end."),15000);
@@ -406,5 +476,5 @@ let captured,wire,connected=false,micActive=false;
     mail=validMailSelection(value)?{accountId:value.accountId,threadId:value.threadId,messageId:value.messageId,revision:value.revision}:null;
     if(!optIn&&mailKey(mail)!==mailKey(mailHeld))void refresh();
   }
-  return {start,send,sendText,stop,reset,refresh,selectMail};
+  return {start,send,sendText,stopWork,stop,reset,refresh,selectMail};
 }

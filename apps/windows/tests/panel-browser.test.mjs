@@ -210,7 +210,7 @@ test("reading motion is local to the visible share and stops with its session, g
     userData: mkdtempSync(join(tmpdir(), "panel-browser-")), ipcMain: { handle: (_channel, fn) => { call = fn; } },
     startHost: options => startBrowserHost({ ...options, spawn: () => {
       fake = helper(m => m.op !== "evaluate" ? null : m.script.includes("s.ended") ? new Promise(()=>{}) : m.script.includes('(...["inspect",') ?
-        (hold ? heldRead : {url,snapshotId:input.snapshotId,elements:[]}) : true);
+        (hold ? heldRead : {url,snapshotId:input.snapshotId,elements:[]}) : m.script.includes('(...["stop",') ? {moved:false} : true);
       setImmediate(() => fake.say({type:"ready"}));
       return fake.child;
     } }) });
@@ -239,7 +239,9 @@ test("reading motion is local to the visible share and stops with its session, g
     const stop=()=>panel.runDecision({kind:"act",tabId:tab,grant:grant(),expiresAt:Date.now()+5000,
       input:{tabId:tab,snapshotId:input.snapshotId,action:"scroll",mode:"stop"}},new AbortController().signal);
     try {
-      for(let i=0;i<2;i++)assert.equal((await stop()).scrollState,"stopped");
+      // The first stop cancels the start still waiting behind the read; with nothing left to cancel, the next one is refused.
+      assert.equal((await stop()).scrollState,"stopped");
+      await assert.rejects(stop(),/Nothing was moving/);
     } finally {
       releaseRead({url,snapshotId:input.snapshotId,elements:[]});
       await Promise.all([read,blocked]);
@@ -263,4 +265,160 @@ test("reading motion is local to the visible share and stops with its session, g
     await start();
     await call(owner,tab,"navigate","https://example.com/next");await tick();assert.equal(stops(),5);
   } finally { await panel.reset(); }
+});
+
+test("an owner Stop is credited only for what it cancelled and names only the motion that was confirmed and had moved", async () => {
+  const { stopReadingScript } = await import("../electron/panel-reading.mjs");
+  const { browserReason } = await import("../electron/browser-reasons.mjs");
+  const owner = {}, tab = "web-" + crypto.randomUUID(), url = "https://example.com/article", uuid = () => crypto.randomUUID();
+  // `reading` is what the page answers a lookup with, `latest` the lookup the owner's pane last completed: a stop carries that one.
+  let call, fake, reading = uuid(), latest = "", pageStop = { moved: false }, startAnswer = true, heldRead = null, release = () => {}, confirm = () => {};
+  const ends = [], heard = [];
+  const window = { isDestroyed: () => false, getContentSize: () => [1000, 700], getNativeWindowHandle: () => Buffer.alloc(8), on() {},
+    webContents: { send() {}, focus() {}, getZoomFactor: () => 1 } };
+  const panel = registerPanelBrowser({ window, owns: event => event === owner, allowed: () => true,
+    userData: mkdtempSync(join(tmpdir(), "panel-browser-")), ipcMain: { handle: (_channel, fn) => { call = fn; } },
+    startHost: options => startBrowserHost({ ...options, spawn: () => {
+      fake = helper(m => {
+        if (m.op !== "evaluate") return null;
+        if (m.script.includes("s.ended")) return new Promise(done => ends.push(done));
+        if (m.script.includes('(...["inspect",')) return heldRead ?? { url, snapshotId: reading, elements: [] };
+        if (m.script.includes('(...["stop",')) return pageStop;
+        if (m.script.includes('(...["continuous",')) return startAnswer;
+        return true;
+      });
+      setImmediate(() => fake.say({ type: "ready" }));
+      return fake.child;
+    } }) });
+  await call(owner, tab, "navigate", url);
+  fake.say({ type: "state", tab, url, loading: false, readable: true });
+  await call(owner, tab, "bounds", { x: 1, y: 1, width: 800, height: 500 });
+  await call(owner, tab, "share", true);
+  const grant = () => panel.sharedContext(tab).windowsTab.grant, deadline = () => Date.now() + 5000;
+  const look = async () => {
+    reading = uuid();
+    const read = await panel.runDecision({ kind: "inspect", tabId: tab, grant: grant(), expiresAt: deadline() }, new AbortController().signal);
+    latest = read.snapshotId;
+    return read;
+  };
+  const begin = (id, key = grant()) => panel.runDecision({ kind: "act", id, tabId: tab, grant: key, expiresAt: deadline(),
+    input: { action: "scroll", mode: "continuous", direction: "down", elementIndex: 0, tabId: tab, snapshotId: latest } },
+    new AbortController().signal, () => heard.push(["ended", id]));
+  const halt = (id, { key = grant(), at = latest } = {}) => panel.runDecision({ kind: "act", id, tabId: tab, grant: key, expiresAt: deadline(),
+    input: { tabId: tab, snapshotId: at, action: "scroll", mode: "stop" } }, new AbortController().signal, undefined, place => heard.push(["stopped", place]));
+  const evals = name => fake.written.filter(m => m.op === "evaluate" && m.script.includes('(...["' + name + '",')).length;
+  const hardStops = () => fake.written.filter(m => m.op === "evaluate" && m.script === stopReadingScript).length;
+  const take = () => heard.splice(0);
+  const refused = async (run, message, reason) => {
+    const error = await run.then(() => null, caught => caught);
+    assert.match(error?.message ?? "credited", message);
+    assert.equal(browserReason(error), reason);
+  };
+  // What the page's own stop answers for a motion it cancelled: the snapshot the motion began with, whether it had moved, and the top edge.
+  const cancelled = (started, over = {}) => ({ moved: true, started, began: true, url, load: "load-1", anchor: { id: "top-" + started.slice(0, 4) }, text: "The line at the top edge.", ...over });
+  const running = { acted: true, action: "scroll", scrollState: "running" }, stopped = { acted: true, action: "scroll", scrollState: "stopped" };
+  const placeKeys = ["grant", "load", "motionId", "passage", "stopId", "tabId", "url"];
+  try {
+    // Nothing moving: refused with a reason that clears nothing the broker keeps, never credited, never named.
+    await look();
+    await refused(halt(uuid()), /Nothing was moving/, "failed");
+    assert.deepEqual([evals("stop"), take()], [1, []]);
+
+    // A motion that ended on its own before the stop arrived: its end was told once, and the stop finds nothing to cancel.
+    const early = uuid();
+    await look();
+    assert.deepEqual(await begin(early), running);
+    await tick(); ends.at(-1)(true); await tick();
+    assert.deepEqual(take(), [["ended", early]]);
+    await refused(halt(uuid()), /Nothing was moving/, "failed");
+    assert.deepEqual([evals("stop"), take()], [2, []]);
+
+    // A motion replaced by the next one: a lookup between does not touch it, the replaced one ends once, and a stop that
+    // still carries the replaced one's snapshot is refused without touching the page or the motion that runs now.
+    const [replaced, current] = [uuid(), uuid()];
+    await look(); const old = latest;
+    await begin(replaced); await tick();
+    await look();
+    assert.deepEqual([take(), hardStops()], [[], 0]);
+    await begin(current); await tick();
+    assert.deepEqual([take(), hardStops()], [[["ended", replaced]], 1]);
+    await refused(halt(uuid(), { at: old }), /page changed/, "page_changed");
+    assert.deepEqual([evals("stop"), take()], [2, []]);
+    // The stop with the newest lookup cancels the motion that runs now and names it, never the replaced one.
+    pageStop = cancelled(latest);
+    const stopId = uuid();
+    assert.deepEqual(await halt(stopId), stopped);
+    const [gone, said] = take();
+    assert.deepEqual(gone, ["ended", current]);
+    assert.deepEqual(Object.keys(said[1]).sort(), placeKeys);
+    assert.deepEqual({ ...said[1], passage: undefined }, { tabId: tab, motionId: current, stopId, grant: grant(), url, load: "load-1", passage: undefined });
+    assert.deepEqual(said[1].passage.anchor, { id: "top-" + latest.slice(0, 4) });
+    assert.match(said[1].passage.digest, /^[a-f0-9]{32}$/);
+    assert.ok(!JSON.stringify(said[1]).includes("The line at the top edge."));
+
+    // Active and exact but with no readable anchor: credited and named, with no passage.
+    const bare = uuid();
+    await look(); await begin(bare); await tick();
+    pageStop = cancelled(latest, { anchor: null, text: "" });
+    assert.deepEqual(await halt(uuid()), stopped);
+    const [, bareSaid] = take();
+    assert.deepEqual([bareSaid[1].motionId, bareSaid[1].passage, Object.keys(bareSaid[1]).sort()], [bare, null, placeKeys]);
+
+    // A start that was sent and is not confirmed yet is cancelled by the owner's Stop at once, credited and never named, even if
+    // the page had moved: it does not wait for the start, retarget the next motion or hide the Stop. The start ends as expired.
+    const [before, pending] = [uuid(), uuid()];
+    await look(); await begin(before); await tick();
+    const acked = ends.length;
+    startAnswer = new Promise(done => { confirm = () => done(true); });
+    await look();
+    const late = begin(pending).then(() => "started", error => error.message);
+    await tick();
+    assert.deepEqual(take(), [["ended", before]]);
+    pageStop = cancelled(latest);
+    assert.deepEqual(await halt(uuid()), stopped);
+    assert.deepEqual(take(), []);
+    confirm(); startAnswer = true;
+    assert.equal(await late, "The browser operation expired.");
+    await tick();
+    assert.deepEqual([take(), ends.length], [[], acked]);
+
+    // A start still waiting in the line behind a lookup is cancelled by the Stop too: credited, never named, one time only.
+    // The lookup survives, and the queued start never reaches the page.
+    await look();
+    heldRead = new Promise(done => { release = () => done({ url, snapshotId: reading, elements: [] }); });
+    const lookup = look();
+    await tick();
+    const queued = begin(uuid()).then(() => "started", error => error.message), sent = evals("continuous");
+    await tick();
+    pageStop = { moved: false };
+    assert.deepEqual(await halt(uuid()), stopped);
+    await refused(halt(uuid()), /Nothing was moving/, "failed");
+    assert.deepEqual(take(), []);
+    release(); heldRead = null;
+    assert.equal((await lookup).snapshotId, reading);
+    assert.equal(await queued, "The browser operation expired.");
+    assert.equal(evals("continuous"), sent);
+
+    // The next movement works and is the one a later stop names.
+    const next = uuid();
+    await look();
+    assert.deepEqual(await begin(next), running); await tick();
+    pageStop = cancelled(latest);
+    await halt(uuid());
+    assert.equal(take().at(-1)[1].motionId, next);
+
+    // A new share: the old holder's Stop is refused before the page, cancels nothing and credits nothing, and the motion of the new share keeps going.
+    const [kept, fresh] = [uuid(), uuid()], oldGrant = grant();
+    await look(); await begin(kept); await tick();
+    panel.revokeShare(tab, oldGrant); await tick();
+    assert.deepEqual(take(), [["ended", kept]]);
+    const asked = evals("stop");
+    await refused(halt(uuid(), { key: oldGrant }), /Sharing ended/, "sharing_ended");
+    await look(); await begin(fresh); await tick();
+    await refused(halt(uuid(), { key: oldGrant }), /Sharing ended/, "sharing_ended");
+    assert.deepEqual([evals("stop") - asked, take()], [0, []]);
+    pageStop = cancelled(latest);
+    await halt(uuid());
+    assert.equal(take().at(-1)[1].motionId, fresh);
+  } finally { confirm(); release(); await panel.reset(); }
 });

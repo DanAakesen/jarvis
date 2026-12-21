@@ -390,7 +390,7 @@ test("Interactive Chat wiring enforces Voice safety, zero duplicate hosts/insigh
   assert.match(insightsTimeline, /<JarvisOrb\b/);
 
   // One failure, one notice: the Voice header strip leaves chat.error to the composer's notice, and both Insights surfaces share one count.
-  const voiceContext = chatView.match(/className="voice-context"[\s\S]*?<\/div>}<\/div>}/);
+  const voiceContext = chatView.match(/className="voice-context"[\s\S]*?<VoiceLookups chat=\{chat\}\/><\/div>}/);
   assert.ok(voiceContext, "the full-Chat Voice context strip is rendered");
   assert.doesNotMatch(voiceContext[0], /chat\.error/);
   const manualActivity = readFileSync(new URL("../src/chat/ManualActivity.tsx", import.meta.url), "utf8");

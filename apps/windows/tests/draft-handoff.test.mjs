@@ -38,7 +38,10 @@ test("an unsent edit joins the passage once, and anything uncertain stays a conf
   const proof={id:"stop-1",passage};
   const local="Book the dentist and bring the card";
   assert.equal(joinPassage(local,base,remote,proof,[]),`${local}\n\n${passage}`);
-  assert.equal(joinPassage("",{text:"Old",revision:4},remote,proof,[]),passage);
+  // An edit that no longer continues the text the passage was added to (a cleared box, another recipient) would put the passage into a different message.
+  assert.equal(joinPassage("",{text:"Old",revision:4},remote,proof,[]),null);
+  assert.equal(joinPassage("Mail to Bo: book the dentist",base,remote,proof,[]),null);
+  assert.equal(joinPassage("Book the dentist and bring the card",base,remote,proof,[],true),null);
   // The same stop never joins twice, and words Dan already has in the box are his own, not this stop.
   assert.equal(joinPassage(local,base,remote,proof,["stop-0","stop-1"]),null);
   assert.equal(joinPassage(`Notes: ${passage}`,base,remote,proof,[]),null);

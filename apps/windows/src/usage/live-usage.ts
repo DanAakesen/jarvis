@@ -10,8 +10,8 @@ export type LiveUsage = {
   model: string; calls: number; providerSeconds: number | null; unreportedCalls: number; elapsedSeconds: number | null; cost: LiveCost;
   unconfirmedCalls: number; mayStillBeCharging: boolean; recent: LiveCall[];
 };
-/** Absent is not zero: the key is missing when no Live call started in the period and from servers that predate it, so the two cannot be told apart. */
-export type LiveUsageView = { state: "absent" } | { state: "unreadable"; reason: string } | ({ state: "ok" } & LiveUsage);
+/** Absent is not zero: the key is missing when no Live call started in the period and from servers that predate it, so the two cannot be told apart. `unavailable` is different: the server's Live read failed, so the figures are unknown. */
+export type LiveUsageView = { state: "absent" } | { state: "unavailable" } | { state: "unreadable"; reason: string } | ({ state: "ok" } & LiveUsage);
 
 /** The server sends at most the 20 newest calls; the totals count every call. */
 export const liveRecentLimit = 20;
@@ -30,10 +30,15 @@ function readCall(raw: unknown): LiveCall | null {
   return { jarvisSessionId, epoch, startedAt, endedAt, elapsedSeconds, providerSeconds, providerSecondsFinal, closure };
 }
 
-/** Reads `liveUsage` from a usage report. A key that is missing is `absent`; one that is not understood is `unreadable`, so nothing is guessed and the rest of the report is unaffected. */
-export function parseLiveUsage(raw: unknown): LiveUsageView {
-  if (raw === undefined || raw === null) return { state: "absent" };
+/** Reads `liveUsage` from a usage report, with the report's `liveUsageUnavailable`. A key that is missing is `absent`; `liveUsageUnavailable: true` without `liveUsage` is `unavailable` (the server's Live read failed); one that is not understood is `unreadable`, so nothing is guessed and the rest of the report is unaffected. */
+export function parseLiveUsage(raw: unknown, unavailable?: unknown): LiveUsageView {
   const bad = (reason: string): LiveUsageView => ({ state: "unreadable", reason });
+  if (unavailable !== undefined && unavailable !== null) {
+    // The contract sends the flag only as true and never beside liveUsage.
+    if (unavailable !== true) return bad("the unavailable flag is not true");
+    return raw === undefined || raw === null ? { state: "unavailable" } : bad("figures came with the unavailable flag");
+  }
+  if (raw === undefined || raw === null) return { state: "absent" };
   if (!object(raw)) return bad("it is not an object");
   const { model, calls, providerSeconds, unreportedCalls, elapsedSeconds, cost, unconfirmedCalls, mayStillBeCharging, recent } = raw;
   if (typeof model !== "string" || !model) return bad("no model");

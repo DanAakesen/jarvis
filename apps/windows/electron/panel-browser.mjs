@@ -216,7 +216,10 @@ export function registerPanelBrowser({window,owns,allowed,ipcMain,userData,profi
       return decide(command,signal,signal,undefined,onStopped);
     }
     const epoch=tabAtRequest?.stopEpoch;
-    return lanes(id,command.kind==="open",signal,async replaced=>{
+    // Until it is confirmed or refused, a start is one an owner Stop cancels (see `readOrAct`), also while it waits in the line.
+    const starting=scroll&&command.input.mode==="continuous"&&command.grant?tabAtRequest:undefined, startKey=Symbol();
+    if(starting)(starting.starts??=new Map()).set(startKey,command.grant);
+    const run=lanes(id,command.kind==="open",signal,async replaced=>{
       if(scroll&&command.input.mode==="continuous"&&epoch!==tabAtRequest?.stopEpoch)throw Error("The browser operation expired.");
       // Send only a status for this pane. Never echo the instruction, input, or page data to the UI.
       const result=decide(command,signal,replaced,onEnded);
@@ -230,6 +233,7 @@ export function registerPanelBrowser({window,owns,allowed,ipcMain,userData,profi
         if(tabs.get(id)===tab&&tab.operation===token){tab.operation=null;send({id,operation:""});}
       }
     });
+    return starting?run.finally(()=>starting.starts.delete(startKey)):run;
   }
   /** Waits until the renderer has placed the tab in the pane. With a token, only bounds the renderer sent for that
    *  reveal count, so a placement from before it (a pane that was already closing) cannot stand in for it. */
@@ -315,6 +319,10 @@ export function registerPanelBrowser({window,owns,allowed,ipcMain,userData,profi
     const scroll=command.kind==="act"&&command.input?.action==="scroll";
     const continuous=scroll&&command.input.mode==="continuous", stopping=scroll&&command.input.mode==="stop";
     const epoch=tab.stopEpoch;
+    // Besides a motion that is running, a stop cancels the starts of this share that were sent and are not confirmed yet.
+    // This runs in the same turn as the stop's check, so no start can finish in between; each is cancelled once.
+    let cancelsStart=false;
+    if(stopping&&tab.starts)for(const [token,grant] of tab.starts)if(grant===command.grant){tab.starts.delete(token);cancelsStart=true;}
     if(continuous&&(!command.grant||!tab.attached))throw Error("Sharing ended for this tab.");
     if(command.kind==="act"&&!(scroll&&command.input.mode==="stop"))stopMotion(tab);
     // A page still loading subresources is read once its main document is ready, within the time the command has.
@@ -323,24 +331,31 @@ export function registerPanelBrowser({window,owns,allowed,ipcMain,userData,profi
       evaluate:script=>op(tab,"evaluate",{script},10000),load:url=>op(tab,"navigate",{url,wait:true},30000),
       input:events=>op(tab,"input",{events},10000)};
     signal.throwIfAborted();
-    if(continuous&&(!tab.attached||epoch!==tab.stopEpoch))throw Error("The originating tab is unavailable.");
+    if(continuous&&!tab.attached)throw Error("The originating tab is unavailable.");
+    // An owner Stop that came after this start was sent wins: the start is refused as expired, which clears nothing the broker keeps.
+    if(continuous&&epoch!==tab.stopEpoch)throw Error("The browser operation expired.");
     const previous=tab.motion;
     if(scroll&&command.input.mode!=="stop"){
       const cancel=()=>stopMotion(tab);
-      tab.motion={signal,cancel,id:command.id};
+      // `acked` is set once the page has confirmed the start; a stop names a motion only after that.
+      tab.motion={signal,cancel,id:command.id,continuous,snapshot:continuous?command.input.snapshotId:"",acked:false};
       signal.addEventListener("abort",cancel,{once:true});
     }
     let keep=false,stopped;
     try{
-      const result=await inspectOrFollow(id,page,command,signal,stopping?found=>{stopped=found;}:undefined);
+      const result=await inspectOrFollow(id,page,command,signal,stopping?found=>{stopped=found;}:undefined,cancelsStart);
       signal.throwIfAborted();
       if(command.kind==="inspect"&&command.grant&&command.grant===tab.grant){
         tab.lastSharedRead=result.snapshotId;
       }
       // The place of this stop is only reported while the tab, the share and its address are still the ones it was read in.
-      const place=stopped&&tabs.get(id)===tab&&tab.grant===command.grant&&allowed()&&sameAddress(stopped.url,tab.url)?stopped:undefined;
+      const place=stopped&&tabs.get(id)===tab&&tab.grant===command.grant&&allowed()&&sameAddress(stopped.url,tab.url)?
+        {url:stopped.url,load:stopped.load,passage:stopped.passage}:undefined;
+      // The stop is credited whatever it cancelled, but it names a motion only when it cancelled the one that was
+      // confirmed here and had moved the page. A start still waiting for its first movement is never named.
+      const named=!!stopped&&stopped.began&&previous?.continuous&&previous.acked&&previous.snapshot===stopped.started;
       if(stopping&&previous===tab.motion)stopMotion(tab,false);
-      if(place&&typeof onStopped==="function")onStopped({tabId:id,motionId:previous?.id,stopId:command.id,grant:command.grant,...place});
+      if(place&&named&&typeof onStopped==="function")onStopped({tabId:id,motionId:previous.id,stopId:command.id,grant:command.grant,...place});
       if(tabs.get(id)!==tab||!allowed()||continuous&&(!tab.motion||epoch!==tab.stopEpoch))throw Error("The originating tab is unavailable.");
       keep=continuous;
       if(continuous){
@@ -348,6 +363,7 @@ export function registerPanelBrowser({window,owns,allowed,ipcMain,userData,profi
         // One awaited promise in the existing isolated world. A stop before
         // attachment has already removed the session. Never poll page state.
         const motion=tab.motion;
+        motion.acked=true;
         motion.onEnded=onEnded;
         const script="(()=>{const s=globalThis.jarvisReadingScroll;return s?.snapshotId==="+JSON.stringify(tab.readingStart)+"?s.ended:true;})()";
         void op(tab,"evaluate",{script},24*60*60*1000).then(()=>{
@@ -357,6 +373,10 @@ export function registerPanelBrowser({window,owns,allowed,ipcMain,userData,profi
         });
       }
       return result;
+    }catch(error){
+      // A start the owner's Stop cancelled before its first movement ends as expired, not as unavailable.
+      if(continuous&&epoch!==tab.stopEpoch&&!signal.aborted)throw Error("The browser operation expired.");
+      throw error;
     }finally{
       if(tab.motion?.signal===signal&&!keep)stopMotion(tab,continuous);
     }

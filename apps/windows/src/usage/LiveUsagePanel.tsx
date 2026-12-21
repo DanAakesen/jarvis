@@ -50,6 +50,8 @@ export function LiveUsagePanel({ view, period, currency, wholePeriod, showAzure 
   const head = (sub: string) => <header className="jv-panel__head"><h3>Live voice</h3><span className="jv-sub">{sub}</span></header>;
   if (view.state === "absent") return <section className="jv-panel is-live" aria-label="Live voice">{head(period + " · UTC")}
     <Empty icon={<Waveform aria-hidden="true" />} title="No Live voice reported">No Live call started in this period, or this server does not report Live voice yet. This is not a zero figure.</Empty></section>;
+  if (view.state === "unavailable") return <section className="jv-panel is-live" aria-label="Live voice">{head(period + " · UTC")}
+    <Empty icon={<WarningCircle aria-hidden="true" />} title="Live usage unavailable">The server could not read its Live voice figures just now, so they are unknown. This is not zero and not "no calls". The rest of Usage is unaffected.</Empty></section>;
   if (view.state === "unreadable") return <section className="jv-panel is-live" aria-label="Live voice">{head(period + " · UTC")}
     <Empty icon={<WarningCircle aria-hidden="true" />} title="Live voice figures not shown">The server sent Live voice figures that could not be read ({view.reason}). The rest of Usage is unaffected.</Empty></section>;
   if (view.calls === 0) return <section className="jv-panel is-live" aria-label="Live voice">{head(view.model + " · " + period + " · UTC")}

@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import vm from "node:vm";
 import { inspectOrFollow, readStoppedPassage, stopReadingScript, verifyStoppedPassage } from "../electron/panel-reading.mjs";
+import { browserReason } from "../electron/browser-reasons.mjs";
 
 /** A tab whose page script answers what the test says; it records what reached the page and any real input. */
 function page(answer) {
@@ -115,27 +116,42 @@ test("permission, grant-hash, expiry and secret boundaries hold at the Node boun
   assert.equal(keysTab.sent.length, 2);
 });
 
-test("a stop that ended a motion reports the page's own anchor as a digest; one without an anchor, or with nothing moving, claims no passage or nothing", async () => {
+test("a stop credits only a motion it cancelled and reports the page's own anchor as a digest; one without an anchor claims no passage, and nothing moving is refused, not credited", async () => {
   const heard = async answer => {
     const seen = [], tab = page(() => answer);
     const receipt = await inspectOrFollow("web-a", tab, { kind: "act", grant: "grant", input: { tabId: "web-a", snapshotId, action: "scroll", mode: "stop" }, expiresAt: Date.now() + 5000 }, signal, place => seen.push(place));
     return { receipt, seen };
   };
-  const found = await heard({ moved: true, url: "https://example.com/", load: "17", anchor: { id: "line-120" }, text: "Meeting notes" });
+  const found = await heard({ moved: true, started: snapshotId, began: true, url: "https://example.com/", load: "17", anchor: { id: "line-120" }, text: "Meeting notes" });
   assert.deepEqual(found.receipt, { acted: true, action: "scroll", scrollState: "stopped" });
   assert.equal(found.seen.length, 1);
-  assert.deepEqual(Object.keys(found.seen[0]).sort(), ["load", "passage", "url"]);
+  assert.deepEqual(Object.keys(found.seen[0]).sort(), ["began", "load", "passage", "started", "url"]);
+  assert.equal(found.seen[0].started, snapshotId);
+  assert.equal(found.seen[0].began, true);
   assert.equal(found.seen[0].passage.anchor.id, "line-120");
   assert.match(found.seen[0].passage.digest, /^[0-9a-f]{32}$/);
   assert.equal(JSON.stringify(found.seen[0]).includes("Meeting notes"), false);
 
-  const bare = await heard({ moved: true, url: "https://example.com/", load: "17", anchor: null, text: "" });
+  const bare = await heard({ moved: true, started: snapshotId, began: true, url: "https://example.com/", load: "17", anchor: null, text: "" });
   assert.equal(bare.receipt.scrollState, "stopped");
   assert.equal(bare.seen[0].passage, null);
 
-  const idle = await heard(true);
-  assert.equal(idle.receipt.scrollState, "stopped");
-  assert.deepEqual(idle.seen, []);
+  // A start that had not moved the page yet is cancelled all the same: credited, and the observer is told it never began.
+  const waiting = await heard({ moved: true, started: snapshotId, began: false, url: "https://example.com/", load: "17", anchor: null, text: "" });
+  assert.equal(waiting.receipt.scrollState, "stopped");
+  assert.equal(waiting.seen[0].began, false);
+
+  // Nothing was moving (idle, the motion ended before the stop arrived, or only a one-shot glide): no credit, no observer, and a
+  // plain refusal that no fixed reason names, so the broker's state for a motion still going is not cleared by it.
+  for (const answer of [{ moved: false }, true, { moved: "yes" }]) {
+    const seen = [];
+    await assert.rejects(inspectOrFollow("web-a", page(() => answer), { kind: "act", grant: "grant", input: { tabId: "web-a", snapshotId, action: "scroll", mode: "stop" }, expiresAt: Date.now() + 5000 }, signal, place => seen.push(place)), error => {
+      assert.equal(error.message, "Nothing was moving.");
+      assert.equal(browserReason(error, signal), "failed");
+      return true;
+    });
+    assert.deepEqual(seen, []);
+  }
 
   const record = { url: "https://example.com/", load: "17", passage: found.seen[0].passage };
   const at = seen => ({ url: () => "https://example.com/", closed: () => false, evaluate: async () => seen });
@@ -229,16 +245,15 @@ test("continuous and stop scroll enforce shared-grant, index, mode and abort bou
   await assert.rejects(act(page(() => ({ edge: true })), { action: "scroll", mode: "continuous", direction: "down", elementIndex: 0 }, "grant"), /unavailable/);
   await assert.rejects(act(page(() => null), { action: "scroll", mode: "continuous", direction: "down", elementIndex: 0 }, "grant"), /The page changed/);
 
-  // Idempotent stop on a shared tab succeeds with a syntactically valid (even stale) UUID snapshotId and no direction/index.
-  const stopTab = page(() => true);
-  for (let i = 0; i < 2; i++) {
-    const res = await inspectOrFollow("web-a", stopTab, {
-      kind: "act", grant: "grant",
-      input: { tabId: "web-a", snapshotId: "22222222-2222-4222-8222-222222222222", action: "scroll", mode: "stop" },
-      expiresAt: Date.now() + 5000,
-    }, signal);
-    assert.deepEqual(res, { acted: true, action: "scroll", scrollState: "stopped" });
-  }
+  // A stop on a shared tab needs only a syntactically valid (even stale) UUID snapshotId and no direction/index. It is credited when
+  // a motion was cancelled and refused when nothing was moving.
+  const stopInput = { tabId: "web-a", snapshotId: "22222222-2222-4222-8222-222222222222", action: "scroll", mode: "stop" };
+  let nothing = false;
+  const stopTab = page(() => nothing ? { moved: false } : { moved: true, started: snapshotId, began: true, url: "https://example.com/", load: "17", anchor: null, text: "" });
+  const stopNow = () => inspectOrFollow("web-a", stopTab, { kind: "act", grant: "grant", input: stopInput, expiresAt: Date.now() + 5000 }, signal);
+  assert.deepEqual(await stopNow(), { acted: true, action: "scroll", scrollState: "stopped" });
+  nothing = true;
+  await assert.rejects(stopNow(), /Nothing was moving/);
   assert.equal(stopTab.scripts.length, 2);
   assert.equal(stopTab.scripts[0][0], "stop");
   assert.equal(stopTab.scripts[0][2], -1);
@@ -614,23 +629,47 @@ test("continuous reading scroll glides ~30px/s, runs one loop at a time, stops c
   assert.ok(world.inner.scrollTop > 5, "new inner loop should advance");
   assert.equal(world.outer.scrollTop, 0, "outer scroll area must not move when inner is targeted");
 
-  // mode="stop" with syntactically valid (already-consumed/stale) snapshotId and no index stops immediately and is idempotent.
+  // mode="stop" with syntactically valid (already-consumed/stale) snapshotId and no index stops immediately; a second stop has nothing to stop.
+  const heard = [];
   const stopRes = await inspectOrFollow("web-a", world.pageObj, {
     kind: "act", grant,
     input: { tabId: "web-a", snapshotId: midSnap.snapshotId, action: "scroll", mode: "stop" },
     expiresAt: Date.now() + 5000,
-  }, signal);
+  }, signal, place => heard.push(place));
   assert.deepEqual(stopRes, { acted: true, action: "scroll", scrollState: "stopped" });
-  const stopAgain = await inspectOrFollow("web-a", world.pageObj, {
+  assert.equal(heard.length, 1);
+  assert.equal(heard[0].began, true, "the inner loop had moved the page");
+  assert.equal(heard[0].started, midSnap.snapshotId, "the stop names the snapshot the cancelled motion began with");
+  await assert.rejects(inspectOrFollow("web-a", world.pageObj, {
     kind: "act", grant,
     input: { tabId: "web-a", snapshotId: midSnap.snapshotId, action: "scroll", mode: "stop" },
     expiresAt: Date.now() + 5000,
-  }, signal);
-  assert.deepEqual(stopAgain, { acted: true, action: "scroll", scrollState: "stopped" });
+  }, signal, place => heard.push(place)), /Nothing was moving/);
+  assert.equal(heard.length, 1, "a stop with nothing moving observes nothing");
   assert.equal(world.activeRafs(), 0);
   assert.equal(world.activeListeners(), 0);
   assert.equal(world.activeObservers(), 0);
   assert.equal(world.timerCalls(), 0);
+
+  // A start that has not moved the page yet is cancelled by a stop, credited as a cancellation and reported as never begun.
+  const snap3 = await inspect();
+  const waiting = inspectOrFollow("web-a", world.pageObj, {
+    kind: "act", grant,
+    input: { tabId: "web-a", snapshotId: snap3.snapshotId, action: "scroll", mode: "continuous", direction: "down", elementIndex: 0 },
+    expiresAt: Date.now() + 5000,
+  }, signal);
+  const cancelled = waiting.then(() => "started", error => error.message);
+  const snap3Stop = await inspectOrFollow("web-a", world.pageObj, {
+    kind: "act", grant,
+    input: { tabId: "web-a", snapshotId: snap3.snapshotId, action: "scroll", mode: "stop" },
+    expiresAt: Date.now() + 5000,
+  }, signal, place => heard.push(place));
+  assert.deepEqual(snap3Stop, { acted: true, action: "scroll", scrollState: "stopped" });
+  assert.equal(heard.length, 2);
+  assert.equal(heard[1].began, false);
+  assert.equal(heard[1].started, snap3.snapshotId);
+  assert.equal(await cancelled, "This action is unavailable in the Jarvis reading pane.", "the start this stop cancelled is refused");
+  assert.equal(world.activeRafs(), 0);
 
   // stopReadingScript returns false when idle, and true + immediate full cleanup when active.
   assert.equal(await world.pageObj.evaluate(stopReadingScript), false);

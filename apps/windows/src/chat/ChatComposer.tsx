@@ -17,6 +17,7 @@ import { CameraCapture } from "./CameraCapture";
 import { fileTypes, photoTypes } from "../../shared/attachments.mjs";
 import { Button, IconButton } from "../design/Buttons";
 import type { PreviewChat } from "./usePreviewChat";
+import type { PickerTicket } from "./useAttachments";
 import { gateNotice, refusals } from "../../shared/voice-text-wire.mjs";
 
 // The behaviour of every composer: the draft, dictation, attachments, visual input, send, steer and stop.
@@ -69,8 +70,20 @@ export function ChatComposer({
   const visual=useVisualFeed();
   const [camera,setCamera]=useState(false);
   const picker=useRef<HTMLInputElement>(null);
+  const pickerTicket=useRef<PickerTicket|undefined>(undefined);
+  const pickerLate=useRef<AbortController|null>(null);
   function pick(photos:boolean){
     const input=picker.current;if(!input)return;
+    const ticket=pickerTicket.current=chat.attachments.begin();
+    // The chooser can answer after this composer was left (the screen changed while it was open). React no longer hears that answer, so
+    // the element's own listener takes it, for the one message it was opened for: the ticket refuses a changed account or Home message.
+    pickerLate.current?.abort();
+    const late=pickerLate.current=new AbortController();
+    const add=chat.attachments.add;
+    input.addEventListener("change",()=>{
+      if(input.isConnected)return;
+      add(Array.from(input.files??[]),ticket);input.value="";
+    },{once:true,signal:late.signal});
     input.accept=Object.keys(photos?photoTypes:fileTypes).map(key=>"."+key).join(",");setMore(false);input.click();
   }
   const menu = useRef<HTMLDivElement>(null);
@@ -89,7 +102,7 @@ export function ChatComposer({
   // A running reply, this app's own or one it only follows, is never steered by Send or Enter: only the explicit action below
   // does, for the exact reply shown here. In a Voice call Send is the call's own message and this does not apply.
   const running = chat.live && !inVoice ? chat.runningTurn : null;
-  const steer = running && !dictating && text.trim() ? () => chat.steerReply(running.id) : null;
+  const steer = running && !chat.stopping && !dictating && text.trim() ? () => chat.steerReply(running.id) : null;
   const sendLabel = inVoice ? "Send to Jarvis in Voice" : "Send message";
   // While Ask Jarvis dictation runs, the Dock's trailing button is Send, not Voice: it finishes the dictation and sends the final text.
   // The widget's mini bar keeps finishing only, and a turn that cannot be steered keeps its Stop.
@@ -152,7 +165,7 @@ export function ChatComposer({
   const toggleDictation=()=>dispatch(dictating?{ type: "finish-dictation" }:{ type:"capture", input:"dictation",selection:composer.current?{
     original:state.draft,start:composer.current.selectionStart,end:composer.current.selectionEnd
   }:undefined });
-  const picked=<input hidden ref={picker} type="file" multiple onChange={event=>{chat.attachments.add(Array.from(event.currentTarget.files??[]));event.currentTarget.value="";}}/>;
+  const picked=<input hidden ref={picker} type="file" multiple onChange={event=>{chat.attachments.add(Array.from(event.currentTarget.files??[]),pickerTicket.current);pickerTicket.current=undefined;event.currentTarget.value="";}}/>;
   // The Home message a follow-up is about. It is shown so the owner sees it, and nothing is sent with it until they send.
   const followUp=useSyncExternalStore(subscribeFollowUp,currentFollowUp);
   const notices=<>
@@ -165,6 +178,18 @@ export function ChatComposer({
       {steer && <div className="composer-sync" role="status"><span>Jarvis is still answering. Enter and Send do not change that reply.</span>
         <Button type="button" variant="quiet" onClick={steer}>Steer this reply</Button>
       </div>}
+      {!!chat.kept.length&&<ul className="composer-kept" aria-label="Messages Jarvis did not confirm, oldest first">{chat.kept.map((request,index)=>{
+        const name=(request.kind==="steer"?"Follow-up ":"Message ")+(index+1)+": "+request.text;
+        return <li key={request.id}>
+          <span className="composer-kept-body"><span className="composer-kept-text">{name}</span>
+            {(!!request.files.length||!!request.context)&&<span>{[request.context,...request.files].filter(Boolean).join(", ")}</span>}
+            {!request.canRetry&&!!request.why&&<span>{request.why}</span>}</span>
+          <span className="composer-kept-actions">
+            <Button type="button" variant="quiet" disabled={!request.canRetry} title={request.why||undefined} aria-label={"Send again, "+name+(request.why?" (unavailable: "+request.why+")":"")} onClick={()=>chat.retryHeld(request.id)}>Send again</Button>
+            <Button type="button" variant="quiet" aria-label={"Dismiss, "+name+". It is not sent and not looked for again."} onClick={()=>chat.dismissHeld(request.id)}>Dismiss</Button>
+          </span>
+        </li>;
+      })}</ul>}
       {chat.error && <div className="composer-sync" role={state.voice?"alert":"status"}><span>{chat.error}</span>
         {chat.retrySync&&<Button type="button" variant="quiet" onClick={chat.retrySync}>Reconnect</Button>}
       </div>}

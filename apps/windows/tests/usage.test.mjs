@@ -428,13 +428,21 @@ test("GitHub usage stores no answer for a finished month and ignores answers for
  forgetGitHubUsage();
 });
 
-// Shared with iPhone and the backend: copied from the contracts fixture (packages/contracts/src/live-usage.fixtures.json at b7d85145e).
+// Shared with iPhone and the backend: copied from the contracts fixture (packages/contracts/src/live-usage.fixtures.json at 6280991b6).
 const liveFixture=JSON.parse(readFileSync(new URL("./fixtures/live-usage.fixtures.json",import.meta.url),"utf8")).cases;
 const liveOf=name=>{const view=parseLiveUsage(liveFixture[name].liveUsage);assert.equal(view.state,"ok",name);return view;};
 test("the Live fixture copy matches the contracts one when the contracts carry it",()=>{
  const shared=new URL("../../../packages/contracts/src/live-usage.fixtures.json",import.meta.url);
  if(existsSync(shared))assert.deepEqual(JSON.parse(readFileSync(shared,"utf8")).cases,liveFixture);
- assert.deepEqual(Object.keys(liveFixture),["olderBackend","endedUnconfirmed","providerConfirmed","partlyReported","neverReported","orphanUnconfirmed"]);
+ assert.deepEqual(Object.keys(liveFixture),["olderBackend","unavailable","endedUnconfirmed","providerConfirmed","partlyReported","neverReported","orphanUnconfirmed"]);
+});
+test("a failed Live read is unavailable, never absent, zero or no calls, and a flag beside figures is not believed",()=>{
+ const {unavailable,olderBackend}=liveFixture;
+ assert.equal(unavailable.liveUsageUnavailable,true);
+ assert.deepEqual(parseLiveUsage(unavailable.liveUsage,unavailable.liveUsageUnavailable),{state:"unavailable"});
+ assert.deepEqual(parseLiveUsage(olderBackend.liveUsage,olderBackend.liveUsageUnavailable),{state:"absent"});
+ for(const flag of [false,"true",1,{}])assert.equal(parseLiveUsage(undefined,flag).state,"unreadable",String(flag));
+ assert.equal(parseLiveUsage(liveFixture.endedUnconfirmed.liveUsage,true).state,"unreadable");
 });
 test("Live usage that is absent or not understood is never a zero figure and never touches the model figures",()=>{
  for(const raw of [liveFixture.olderBackend.liveUsage,undefined,null])assert.deepEqual(parseLiveUsage(raw),{state:"absent"});
@@ -483,7 +491,7 @@ test("a call without a provider receipt may still be open: only the provider's r
  assert.deepEqual(liveOf("partlyReported").recent.map(c=>callState(c).key),["ended","closed"]);
 });
 test("a Live charge is an amount only when the server verified or estimated one, in the picked currency, and is never derived",()=>{
- for(const name of Object.keys(liveFixture).slice(1))assert.equal(chargeAmount(liveOf(name).cost,"dkk"),null,name);
+ for(const name of Object.keys(liveFixture).filter(n=>n!=="olderBackend"&&n!=="unavailable"))assert.equal(chargeAmount(liveOf(name).cost,"dkk"),null,name);
  assert.equal(chargeAmount({status:"unverified",usd:1,dkk:7},"dkk"),null,"an unverified amount is unknown");
  assert.deepEqual(chargeAmount({status:"estimated",usd:.5,dkk:null},"dkk"),{value:.5,unit:"USD",estimated:true});
  assert.deepEqual(chargeAmount({status:"measured",usd:.5,dkk:3.4},"dkk"),{value:3.4,unit:"DKK",estimated:false});

@@ -142,7 +142,7 @@ function UsageEstimates({ account, openTask, initialExtra, switcher, showAzure }
   const read = useWorkspaceRead(account, "usage", { period }, sample, check);
   const report = read.data;
   // Live voice is read apart from the entries, the totals and the chart: it never feeds them.
-  const live = useMemo(() => parseLiveUsage(report?.liveUsage), [report]);
+  const live = useMemo(() => parseLiveUsage(report?.liveUsage, report?.liveUsageUnavailable), [report]);
   useEffect(() => { if (report) setReadAt(new Date()); }, [report]);
 
   const costs = report ? costState(report, period) : null;

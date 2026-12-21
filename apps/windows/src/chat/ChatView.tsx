@@ -64,6 +64,19 @@ function ReplyUnavailable({id,state}:{id:string;state:PreviewChat["state"]}){
   return notice?<p className="jv-unanswered" role="status" data-unanswered={id}><Info aria-hidden="true"/><span>{notice}</span></p>:null;
 }
 
+/** The lookups the running call announced: one row each, with its own Stop. Only the announced pair goes to the server; the number is just a label. A stop ends that lookup and nothing else. */
+function VoiceLookups({chat}:{chat:PreviewChat}){
+  const {lookups}=chat;
+  return <>{lookups.map((row,index)=>{
+    const name=lookups.length>1?`lookup ${index+1}`:"lookup";
+    const text=row.state==="stopped"?`Stopped ${name}`:row.state==="finished"?`Finished ${name}`:row.state==="stopping"?`Stopping ${name}…`:`Running ${name}`;
+    return <div className="voice-sharing" key={row.callId+" "+row.responseId} role="status" data-lookup={row.state}>
+      <span>{text}</span>
+      {(row.state==="running"||row.state==="stopping")&&<Button variant="quiet" disabled={row.state==="stopping"} aria-label={`Stop ${name}`} onClick={()=>void chat.stopLookup(row.callId,row.responseId)}>Stop</Button>}
+    </div>;
+  })}</>;
+}
+
 function VoiceElapsed({since}:{since:number|null}){
   const [now,tick]=useState(Date.now);
   useEffect(()=>{
@@ -546,7 +559,7 @@ export function ChatView({
         <IconButton label="Close Chat beside page" onClick={beside.close}><X size={15}/></IconButton>
       </>}
     </header>}
-    {full&&state.voice&&<div className="voice-context" ref={setPreviewSlot}>{chat.sharedTab&&<div className="voice-sharing"><span>Sharing · {chat.sharedTab.title}</span><Button variant="quiet" onClick={chat.stopSharing}>Stop sharing</Button></div>}</div>}
+    {full&&state.voice&&<div className="voice-context" ref={setPreviewSlot}>{chat.sharedTab&&<div className="voice-sharing"><span>Sharing · {chat.sharedTab.title}</span><Button variant="quiet" onClick={chat.stopSharing}>Stop sharing</Button></div>}<VoiceLookups chat={chat}/></div>}
     {voiceDocked&&dock.mode==="hidden"&&<VoiceDock.Header chat={chat} restore={dock.restore}/> }
     {beside&&!state.voice&&<div className="jv-context-choice">
       <span className="jv-trunc" title={contextLine}>{contextLine.slice(1,-1)}</span>
@@ -751,6 +764,7 @@ export function ChatView({
               <span title={chat.sharedTab.title}>Sharing · {chat.sharedTab.title}</span>
               <Button variant="quiet" onClick={chat.stopSharing}>Stop sharing</Button>
             </div>}
+            {!full&&<VoiceLookups chat={chat}/>}
             <div className="voice-controls">
               <IconButton className="voice-cc" label={captions?"Hide captions":"Show captions"} aria-pressed={captions} onClick={toggleCaptions}><ClosedCaptioning size={20} /></IconButton>
               <IconButton

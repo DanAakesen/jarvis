@@ -1393,3 +1393,237 @@ test("typing on a call that already heard the user, or whose binding is taken, c
     assert.deepEqual(audioFrames(socket).at(-1), audio);
   } finally { voice.reset(); }
 });
+
+// ---- Stopping one running lookup (local pin 86f720d28; withdrawn `joins` 16dc06243) --------------------------------------------------
+import { controlReadyType, workActiveType, validControlReady, validWorkActive, validStopResult, stopFrame, lookupsAfterActive, lookupsAfterStop, lookupStateAfter, stopNotice } from "../shared/voice-work-wire.mjs";
+
+const controlReady = { type: controlReadyType, workStop: true };
+const pair = (n = 1) => ({ callId: "call_" + n, responseId: "resp_" + n });
+const active = (...work) => ({ type: workActiveType, work });
+const stopResult = (fields, status = "stopped") => ({ type: "jarvis.voice.work.stop.result", status, ...fields });
+const stopFrames = socket => socket.sent.filter(frame => frame.type === "jarvis.voice.work.stop");
+const workEvents = events => events.filter(e => e.type === workActiveType || e.type === controlReadyType || e.type === "jarvis.voice.work.stop.result");
+/** An ordinary call over fresh stand-in sockets, one per connection, so a reconnect and a replaced call are real ones. `home` adds the origin a Home call needs. */
+function workCall({ home = false, ...options } = {}) {
+  const sockets = [], events = [];
+  const origins = home ? { captureOrigin: () => capture, resolveOrigin: async () => where, liveGrant: () => "grant-1" } : undefined;
+  const voice = createVoiceTransport({ origin: "https://jarvis.example", owner: async () => ({ token: "example-token" }), origins, emit: e => events.push(e),
+    connect: () => { const socket = new Socket(); sockets.push(socket); return socket; }, ...options });
+  const ready = (n = 0) => { sockets[n].receive(sessionReady); sockets[n].receive(textReady); sockets[n].receive(controlReady); };
+  return { sockets, events, voice, ready };
+}
+
+test("a lookup can be stopped only after this connection's own control.ready: never from input_text.ready, a malformed frame or a Home call", async () => {
+  const { sockets, events, voice, ready } = workCall();
+  const p = pair();
+  try {
+    await voice.start();
+    sockets[0].receive(sessionReady); sockets[0].receive(textReady);
+    sockets[0].receive(active(p));
+    assert.throws(() => voice.stopWork(p.callId, p.responseId), /cannot stop a single lookup/, "input_text.ready is not the capability");
+    for (const bad of [{ ...controlReady, workStop: "true" }, { ...controlReady, workStop: false }, { type: controlReadyType }, { ...controlReady, extra: 1 }, { ...controlReady, joins: false }, { ...controlReady, joins: "yes" }]) sockets[0].receive(bad);
+    sockets[0].receive(active(p));
+    assert.throws(() => voice.stopWork(p.callId, p.responseId), /cannot stop a single lookup/);
+    assert.deepEqual(workEvents(events), [], "nothing about it reaches the renderer before the capability");
+    sockets[0].receive({ ...controlReady, joins: true });
+    assert.deepEqual(events.at(-1), controlReady, "`joins` is never passed on");
+    assert.throws(() => voice.stopWork(p.callId, p.responseId), /not running any more/, "the announced set is still empty");
+    sockets[0].receive(active(p));
+    assert.throws(() => voice.stopWork("call_9", "resp_9"), /not running any more/, "a pair the server did not announce");
+    assert.throws(() => voice.stopWork("call 1", "resp_1"), /could not name/);
+    assert.throws(() => voice.stopWork(p.callId), /could not name/, "both ids always go");
+    assert.equal(stopFrames(sockets[0]).length, 0);
+    assert.equal(sockets[0].sent.length, 0, "nothing at all was sent");
+  } finally { voice.reset(); }
+  // A Home call about one message has no lookup to stop, and a later ordinary call gets the capability again.
+  const home = workCall({ home: true });
+  try {
+    await home.voice.start(capture, ref);
+    home.sockets[0].receive(capable); home.sockets[0].receive(controlReady); home.sockets[0].receive(active(p));
+    assert.throws(() => home.voice.stopWork(p.callId, p.responseId), /Home message/);
+    assert.deepEqual(workEvents(home.events), [], "a Home call never shows a lookup");
+    assert.equal(home.sockets[0].sent.length, 0);
+    home.voice.reset();
+    await home.voice.start();
+    home.ready(1); home.sockets[1].receive(active(p));
+    const stopping = home.voice.stopWork(p.callId, p.responseId);
+    assert.deepEqual(stopFrames(home.sockets[1]), [{ type: "jarvis.voice.work.stop", ...p }]);
+    assert.equal(stopFrames(home.sockets[0]).length, 0, "nothing reached the old call");
+    home.sockets[1].receive(stopResult(p));
+    assert.deepEqual(await stopping, { status: "stopped" });
+  } finally { home.voice.reset(); }
+});
+
+test("two lookups are stopped one at a time by their own pair, and only a result for this connection and that pair settles one", async () => {
+  const { sockets, events, voice, ready } = workCall();
+  const a = pair(1), b = pair(2);
+  try {
+    await voice.start(); ready();
+    const socket = sockets[0];
+    socket.receive(active(a, b));
+    assert.deepEqual(events.at(-1), active(a, b));
+    const first = voice.stopWork(a.callId, a.responseId);
+    assert.deepEqual(stopFrames(socket), [{ type: "jarvis.voice.work.stop", ...a }], "the pair exactly as announced, and only that one");
+    assert.equal(voice.stopWork(a.callId, a.responseId), first, "a second press while it waits shares the one frame");
+    assert.equal(stopFrames(socket).length, 1);
+    let settled = false;
+    void first.then(() => { settled = true; });
+    // Not this pair, not this response, no response, malformed, or the other lookup: none of these is a result for the first one.
+    for (const wrong of [stopResult({ callId: a.callId, responseId: "resp_x" }), stopResult({ callId: a.callId }), stopResult(b), stopResult({ callId: "call_9", responseId: "resp_9" }),
+      stopResult({ ...a, extra: 1 }), stopResult(a, "done"), stopResult({ ...a, reason: "x" }), stopResult({ ...a, responseId: "bad id" })]) socket.receive(wrong);
+    await settle();
+    assert.equal(settled, false);
+    socket.receive(stopResult(a));
+    assert.deepEqual(await first, { status: "stopped" });
+    const second = voice.stopWork(b.callId, b.responseId);
+    assert.deepEqual(stopFrames(socket).map(({ callId }) => callId), [a.callId, b.callId]);
+    socket.receive(stopResult(b, "not_running"));
+    assert.deepEqual(await second, { status: "not_running" });
+    assert.deepEqual(workEvents(events).map(e => e.type), [controlReadyType, workActiveType], "a result is carried by the promise, never forwarded");
+    // The announced array replaces the set; `[]` clears it, and then nothing can be stopped.
+    socket.receive(active(a)); socket.receive(active(b));
+    assert.throws(() => voice.stopWork(a.callId, a.responseId), /not running any more/);
+    socket.receive(active());
+    assert.deepEqual(events.at(-1), active());
+    assert.throws(() => voice.stopWork(b.callId, b.responseId), /not running any more/);
+    socket.receive({ type: workActiveType, work: [a, { callId: "bad id", responseId: "r" }] });
+    socket.receive({ type: workActiveType, work: [a], extra: 1 });
+    assert.deepEqual(events.at(-1), active(), "an invalid announcement changes nothing");
+  } finally { voice.reset(); }
+});
+
+test("a rejected stop says which kind, a result that never comes is unconfirmed, and a late result is dropped and never resent", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { sockets, events, voice, ready } = workCall({ stopWait: 500 });
+  const a = pair(1), b = pair(2);
+  try {
+    await voice.start(); ready();
+    const socket = sockets[0];
+    socket.receive(active(a, b));
+    const notReady = voice.stopWork(a.callId, a.responseId);
+    socket.receive(stopResult(a, "rejected"));
+    await settle();
+    socket.receive(stopResult({ ...a, reason: "not_ready" }, "rejected"));
+    assert.deepEqual(await notReady, { status: "rejected", reason: "not_ready" });
+    // `invalid` names no pair: it settles the one stop this connection has open, and nothing when two are open.
+    const invalid = voice.stopWork(a.callId, a.responseId);
+    socket.receive(stopResult({ reason: "invalid" }, "rejected"));
+    assert.deepEqual(await invalid, { status: "rejected", reason: "invalid" });
+    const one = voice.stopWork(a.callId, a.responseId), two = voice.stopWork(b.callId, b.responseId);
+    socket.receive(stopResult({ reason: "invalid" }, "rejected"));
+    socket.receive(stopResult({ ...a, reason: "invalid" }, "rejected"));
+    t.mock.timers.tick(500);
+    assert.deepEqual([await one, await two], [{ status: "unconfirmed" }, { status: "unconfirmed" }]);
+    const frames = stopFrames(socket).length;
+    // The result arrives after the wait: nothing settles, nothing shows, and Jarvis does not send the stop again by itself.
+    socket.receive(stopResult(a));
+    t.mock.timers.tick(5000);
+    await settle();
+    assert.equal(stopFrames(socket).length, frames);
+    assert.deepEqual(workEvents(events).map(e => e.type), [controlReadyType, workActiveType]);
+    // Dan's own second press on the same connection is a new frame for the same pair, and it still needs its own result.
+    const again = voice.stopWork(a.callId, a.responseId);
+    assert.equal(stopFrames(socket).length, frames + 1);
+    socket.receive(stopResult(a));
+    assert.deepEqual(await again, { status: "stopped" });
+  } finally { voice.reset(); }
+});
+
+test("a stop cuts no audio and sends nothing else: audio, playback and a later reply pass as before, and no result is forwarded", async () => {
+  const { sockets, events, voice, ready } = workCall();
+  const a = pair(1), b = pair(2);
+  try {
+    await voice.start(); ready();
+    const socket = sockets[0];
+    voice.send(mic); voice.send(audio);
+    socket.receive({ type: "jarvis.voice.response.started", responseId: "reply_1" });
+    socket.receive(active(a, b));
+    const before = socket.sent.length, seen = events.length;
+    const stopping = voice.stopWork(a.callId, a.responseId);
+    assert.deepEqual(socket.sent.slice(before), [{ type: "jarvis.voice.work.stop", ...a }], "exactly one frame: no microphone, audio, playback, share or context frame");
+    // While it waits: the microphone keeps streaming, a playback end goes through, and the server's own audio events reach the renderer untouched.
+    voice.send(audio); voice.send({ type: "jarvis.voice.playback.completed", responseId: "reply_1", audible: true });
+    socket.receive({ type: "jarvis.voice.audio.delta", responseId: "reply_1", delta: "AAAA" });
+    socket.receive({ type: "jarvis.voice.response.cancelled", responseId: "reply_1" });
+    assert.deepEqual(socket.sent.slice(before + 1).map(frame => frame.type), ["jarvis.voice.input_audio.append", "jarvis.voice.playback.completed"]);
+    assert.deepEqual(events.slice(seen).map(e => e.type), ["jarvis.voice.audio.delta", "jarvis.voice.response.cancelled"]);
+    assert.deepEqual(workEvents(events.slice(seen)), [], "the stop changed no announced set by itself");
+    socket.receive(stopResult(a));
+    assert.deepEqual(await stopping, { status: "stopped" });
+    assert.equal(events.length, seen + 2, "the result is not forwarded");
+    // The other lookup is unrelated work: it is still announced, still stoppable, and a replacement set removes only what it leaves out.
+    socket.receive(active(b));
+    const other = voice.stopWork(b.callId, b.responseId);
+    socket.receive(stopResult(b));
+    assert.deepEqual(await other, { status: "stopped" });
+    // A typed message goes the same way, on the same socket, with no stop frame beside it.
+    const { id, text } = typed();
+    const sent = voice.sendText(id, text);
+    socket.receive(accepted(id));
+    assert.equal((await sent).status, "accepted");
+    assert.deepEqual(stopFrames(socket).map(({ callId }) => callId), [a.callId, b.callId]);
+  } finally { voice.reset(); }
+});
+
+test("a reconnect and ending the call clear the capability and the set, settle a waiting stop unconfirmed and send nothing to the new connection", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { sockets, voice, ready } = workCall();
+  const a = pair(1);
+  const reconnect = async () => { sockets.at(-1).close(); t.mock.timers.tick(1000); await settle(); };
+  try {
+    await voice.start(); ready(0);
+    sockets[0].receive(active(a));
+    const waiting = voice.stopWork(a.callId, a.responseId);
+    await reconnect();
+    assert.deepEqual(await waiting, { status: "unconfirmed" });
+    assert.equal(sockets.length, 2);
+    assert.throws(() => voice.stopWork(a.callId, a.responseId), /reconnecting/, "the new connection has not advertised it");
+    sockets[1].receive(sessionReady); sockets[1].receive(textReady);
+    sockets[1].receive(active(a));
+    assert.throws(() => voice.stopWork(a.callId, a.responseId), /cannot stop a single lookup/, "a set before this connection's own control.ready counts for nothing");
+    sockets[1].receive(controlReady);
+    assert.throws(() => voice.stopWork(a.callId, a.responseId), /not running any more/, "the old set did not survive");
+    sockets[0].receive(stopResult(a));
+    assert.equal(stopFrames(sockets[1]).length, 0, "no stop was sent into the fresh call");
+    // An older server on the next connection never advertises it, so a stop is refused locally and no unsupported frame goes out.
+    await reconnect();
+    sockets[2].receive(sessionReady); sockets[2].receive(textReady); sockets[2].receive(active(a));
+    assert.throws(() => voice.stopWork(a.callId, a.responseId), /cannot stop a single lookup/);
+    assert.equal(sockets.reduce((count, socket) => count + stopFrames(socket).length, 0), 1, "the one frame ever sent went to the first connection");
+    sockets[2].receive(controlReady); sockets[2].receive(active(a));
+    const last = voice.stopWork(a.callId, a.responseId);
+    voice.stop();
+    assert.deepEqual(await last, { status: "unconfirmed" });
+    assert.throws(() => voice.stopWork(a.callId, a.responseId), /Start Voice/);
+  } finally { voice.reset(); }
+});
+
+test("the work-stop wire accepts only the pinned shapes, and the shown set follows the announced one", () => {
+  const a = pair(1), b = pair(2);
+  assert.equal(validControlReady(controlReady), true);
+  assert.equal(validControlReady({ ...controlReady, joins: true }), true, "tolerated and never used");
+  for (const bad of [null, [], "x", { type: controlReadyType }, { ...controlReady, workStop: 1 }, { ...controlReady, joins: 1 }, { ...controlReady, x: 1 }, { ...controlReady, type: "jarvis.voice.input_text.ready" }]) assert.equal(validControlReady(bad), false);
+  assert.deepEqual(validWorkActive(active(a, b, a)), [a, b], "a repeated pair counts once");
+  assert.deepEqual(validWorkActive(active()), []);
+  for (const bad of [{ type: workActiveType }, { type: workActiveType, work: "x" }, { ...active(a), extra: 1 }, active({ callId: "c" }), active({ ...a, extra: 1 }), active({ callId: "bad id", responseId: "r" }), active(a, null)]) assert.equal(validWorkActive(bad), null);
+  assert.equal(validWorkActive(active(...Array.from({ length: 201 }, (_, i) => pair(i)))), null);
+  assert.deepEqual(stopFrame(a.callId, a.responseId), { type: "jarvis.voice.work.stop", ...a });
+  assert.equal(stopFrame(a.callId, undefined), null);
+  assert.deepEqual(validStopResult(stopResult(a)), { status: "stopped", ...a });
+  assert.deepEqual(validStopResult(stopResult({ callId: a.callId }, "not_running")), { status: "not_running", callId: a.callId });
+  assert.deepEqual(validStopResult(stopResult({ ...a, reason: "not_ready" }, "rejected")), { status: "rejected", reason: "not_ready", ...a });
+  assert.deepEqual(validStopResult(stopResult({ reason: "invalid" }, "rejected")), { status: "rejected", reason: "invalid" });
+  for (const bad of [stopResult({}), stopResult({ ...a, reason: "not_ready" }), stopResult({ reason: "not_ready" }, "rejected"), stopResult(a, "rejected"), stopResult({ ...a, reason: "invalid" }, "rejected"), stopResult({ reason: "other" }, "rejected"), stopResult(a, "ok")]) assert.equal(validStopResult(bad), null);
+  // The shown rows follow the announcement; a stop that waits stays waiting, a result moves only its own row, anything but a correlated end leaves it running.
+  const shown = lookupsAfterActive([], [a, b]);
+  assert.deepEqual(shown.map(row => row.state), ["running", "running"]);
+  const waiting = lookupsAfterStop(shown, a.callId, a.responseId, "stopping");
+  assert.deepEqual(lookupsAfterActive(waiting, [b, a]).map(row => [row.callId, row.state]), [[b.callId, "running"], [a.callId, "stopping"]]);
+  assert.deepEqual(lookupsAfterActive(waiting, []), []);
+  assert.deepEqual(lookupsAfterStop(waiting, "call_9", "resp_9", "stopped"), waiting);
+  assert.deepEqual([lookupStateAfter({ status: "stopped" }), lookupStateAfter({ status: "not_running" }), lookupStateAfter({ status: "unconfirmed" }), lookupStateAfter({ status: "rejected" })], ["stopped", "finished", "running", "running"]);
+  assert.equal(stopNotice({ status: "stopped" }), "");
+  assert.match(stopNotice({ status: "rejected", reason: "not_ready" }), /Nothing was stopped/);
+  assert.match(stopNotice({ status: "unconfirmed" }), /may still be running/);
+  assert.equal(stopNotice({ status: "unconfirmed", stale: true }), "", "a result for an ended call says nothing");
+});

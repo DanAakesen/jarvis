@@ -4,6 +4,7 @@ import { attachmentForm, attachmentType, validAttachmentId } from "../shared/att
 import { locateDevice, createDictation, dictationLanguages } from "./dictation.mjs";
 import { createVoiceTransport } from "./voice-transport.mjs";
 import { createChatTransport } from "./chat-transport.mjs";
+import { lookupSubmission, voiceExpectation } from "../shared/submission-lookup.mjs";
 import {libraryRecovery} from "./library-recovery.mjs";
 import { preferenceOutbox } from "./preference-outbox.mjs";
 import { checkNowRefusal, linkedFeedbackOperations, linkedFeedbackRefusal, workspaceRequest } from "./workspace-request.mjs";
@@ -223,6 +224,14 @@ export function registerOwnerService({ owns, userData, send, artifacts, closeDoc
   handle("voice-stop",voice.stop);
   ipcMain.on("owner:voice-frame",(event,frame)=>{if(owns(event))voice.send(frame);});
   handle("voice-text",(clientMessageId,text,signal)=>voice.sendText(clientMessageId,text,signal?.microphoneSuspended===true?{microphoneSuspended:true}:undefined));
+  // Stops one lookup the running call announced, by the exact pair. It sends nothing else and nothing again; the transport throws when this connection did not advertise it.
+  handle("voice-work-stop",(callId,responseId)=>voice.stopWork(callId,responseId));
+  // One owner-scoped, read-only lookup of one typed Voice press by its own id, over the conversation that call confirmed (never the Chat that may have taken over). It sends no words and
+  // opens no call. The signed-in session is the epoch: an answer that arrives after the account changed is stale and settles nothing. Whatever it cannot prove is `unknown`, never a refusal.
+  handle("voice-lookup",async(id,held)=>{
+    await current().catch(()=>null);
+    return lookupSubmission({read:path=>ownerRequest("GET",path,undefined,undefined,[404,409,503]),epoch:()=>session?.token??null},id,voiceExpectation(held));
+  });
   handle("workspace-connect",async lease=>{if(!await current())throw Error("Sign in to connect your workspace.");await pcHost?.start();feed.start(lease);});
   handle("workspace-disconnect",lease=>feed.stop(lease));
   // A live call revokes a grant Dan moved away from at once, and tells its server where he is once this snapshot reached it.
@@ -317,6 +326,7 @@ export function registerOwnerService({ owns, userData, send, artifacts, closeDoc
   handle("mail-selection",value=>{voice.selectMail(value);});
   handle("chat-send",chat.send);
   handle("chat-resume",chat.resume);
+  handle("chat-find",chat.find);
   handle("chat-stop",chat.stop);
   handle("chat-steer",chat.steer);
   handle("account", async () => {

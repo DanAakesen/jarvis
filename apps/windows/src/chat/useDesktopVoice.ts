@@ -3,13 +3,17 @@ import { useEffect, useRef, useState } from "react";
 import { browserAudio, type VoiceAudio } from "./voice-audio";
 import { mailTurnSubmitted, mailVoiceToolFinished } from "../mail/useMailBackground";
 import { gateDropped, gateNotice, inputTextReadyType, interruptsResponse, refusals, validReady, validReplyUnavailable } from "../../shared/voice-text-wire.mjs";
+import { validStoredId } from "../../shared/submission-history.mjs";
+import { controlReadyType, lookupStateAfter, lookupsAfterActive, lookupsAfterStop, stopNotice, validControlReady, validWorkActive, workActiveType, workRefusals } from "../../shared/voice-work-wire.mjs";
 
 export type LateReceipt={clientMessageId:string;status:"accepted"|"rejected";messageId?:string;reason?:string};
 export type ReplyUnavailable={messageId:string;reason:"timeout"|"ambiguous"};
 type Callbacks={patch:(values:Record<string,unknown>)=>void;status:(s:string)=>void;error:(s:string)=>void;ended:()=>void;late?:(receipt:LateReceipt)=>void;unavailable?:(notice:ReplyUnavailable)=>void;began?:()=>void};
-/** `refused`: nothing was sent, the draft is safe to keep and send again. `unconfirmed`: the server may hold it. */
-export type VoiceTextResult={status:"accepted"|"rejected"|"unconfirmed"|"refused";messageId?:string;reason?:string;message?:string;stale?:boolean};
-type Run={audio:VoiceAudio;off:()=>void;muted:boolean;ready:boolean;id:string;response:string;captions:ReturnType<typeof inputCaptions>;finished:boolean;played:boolean;own:boolean;acked:boolean;opened:boolean;tools:Set<string>;started:number;briefing:boolean;text:boolean;gate:boolean;reconnected:boolean;interrupt:boolean;micSent:boolean;phase:string;stale:Map<string,{played:boolean;acked:boolean}>;pending:Map<string,{finished:boolean}>;unconfirmed:{id:string;ids:Set<string>}|null;retire:(ids:Set<string>)=>void};
+/** `refused`: nothing was sent, the draft is safe to keep and send again. `unconfirmed`: the server may hold it. `sessionId`: the conversation the call had confirmed when the message was sent, if it named one. */
+export type VoiceTextResult={status:"accepted"|"rejected"|"unconfirmed"|"refused";messageId?:string;reason?:string;message?:string;stale?:boolean;sessionId?:string};
+type Run={audio:VoiceAudio;off:()=>void;muted:boolean;ready:boolean;session:string|undefined;id:string;response:string;captions:ReturnType<typeof inputCaptions>;finished:boolean;played:boolean;own:boolean;acked:boolean;opened:boolean;tools:Set<string>;started:number;briefing:boolean;text:boolean;workStop:boolean;gate:boolean;reconnected:boolean;interrupt:boolean;micSent:boolean;phase:string;stale:Map<string,{played:boolean;acked:boolean}>;pending:Map<string,{finished:boolean}>;unconfirmed:{id:string;ids:Set<string>}|null;retire:(ids:Set<string>)=>void};
+/** One lookup the running call announced, by the pair the server named. `stopping` waits for its own result; nothing else is ever a result. */
+export type VoiceLookup={callId:string;responseId:string;state:"running"|"stopping"|"stopped"|"finished"};
 // The relay names a running tool step only by an opaque id. Ids stay in memory to dedupe events, never in the UI.
 const MAX_TRACKED_TOOLS=200;
 export function useDesktopVoice(owner:string|null,callbacks:Callbacks) {
@@ -17,6 +21,7 @@ export function useDesktopVoice(owner:string|null,callbacks:Callbacks) {
   const active=useRef<Run|null>(null);
   const api=window.jarvisWindow;
   const [sharedTab,setSharedTab]=useState<{id:string;title:string}|null>(null);
+  const [lookups,setLookups]=useState<VoiceLookup[]>([]);
   useEffect(()=>api?.onPanelBrowser?.(e=>setSharedTab(tab=>{
     if(!tab||tab.id!==e.id)return tab;
     if(e.closed||e.shared===false)return null;
@@ -28,7 +33,7 @@ export function useDesktopVoice(owner:string|null,callbacks:Callbacks) {
   }
   function release(run:Run){
     if(active.current!==run)return;
-    setSharedTab(null);active.current=null;run.off();run.audio.dispose();
+    setSharedTab(null);setLookups([]);active.current=null;run.off();run.audio.dispose();
   }
   function stop(){
     const run=active.current;
@@ -43,7 +48,7 @@ export function useDesktopVoice(owner:string|null,callbacks:Callbacks) {
   useEffect(()=>api?.onMediaStop(stop),[api]);
   async function start(homeBriefingRef?:{id:string;revision:string}){
     if(!api||!owner||active.current)return;
-    const run:Run={audio:browserAudio(),off:()=>{},muted:false,ready:false,id:"",response:"",captions:inputCaptions(),finished:false,played:false,own:false,acked:false,opened:false,tools:new Set(),started:0,briefing:!!homeBriefingRef,text:false,gate:false,reconnected:false,interrupt:false,micSent:false,phase:"idle",stale:new Map(),pending:new Map(),unconfirmed:null,retire:()=>{}};
+    const run:Run={audio:browserAudio(),off:()=>{},muted:false,ready:false,session:undefined,id:"",response:"",captions:inputCaptions(),finished:false,played:false,own:false,acked:false,opened:false,tools:new Set(),started:0,briefing:!!homeBriefingRef,text:false,workStop:false,gate:false,reconnected:false,interrupt:false,micSent:false,phase:"idle",stale:new Map(),pending:new Map(),unconfirmed:null,retire:()=>{}};
     active.current=run;
     const patch=(data:Record<string,unknown>)=>{if(active.current===run)sink.current.patch(data);};
     const status=(text:string)=>{if(active.current===run)sink.current.status(text);};
@@ -119,7 +124,8 @@ export function useDesktopVoice(owner:string|null,callbacks:Callbacks) {
       if(active.current!==run)return;
       switch(e.type){
         case "jarvis.session.ready":
-          run.ready=true;run.micSent=false;run.text=false;run.interrupt=false;patch({voiceText:run.briefing?"briefing":"waiting"});status(run.muted?"Microphone muted":"Listening");
+          // The conversation the call confirmed. Kept only to compare with History for a typed message whose answer was lost; a server that names none leaves that message unprovable.
+          run.ready=true;run.micSent=false;run.text=false;run.workStop=false;setLookups([]);run.interrupt=false;run.session=typeof e.sessionId==="string"&&validStoredId(e.sessionId)?e.sessionId:undefined;patch({voiceText:run.briefing?"briefing":"waiting"});status(run.muted?"Microphone muted":"Listening");
           void run.audio.open(audio=>{if(active.current===run&&run.ready&&!run.muted&&run.micSent)api.voiceFrame({type:"jarvis.voice.input_audio.append",audio});}).then(()=>{
             if(active.current===run&&run.ready){api.voiceFrame({type:run.muted?"jarvis.microphone.muted":"jarvis.microphone.active"});run.micSent=true;}
           }).catch(()=>fail("Could not open the microphone."));
@@ -185,6 +191,14 @@ export function useDesktopVoice(owner:string|null,callbacks:Callbacks) {
         // The server takes typed messages once its provider is ready, which can be after the microphone opened.
         case inputTextReadyType:
           if(!run.briefing&&validReady(e)){run.text=true;run.interrupt=interruptsResponse(e);patch({voiceText:"ready"});}break;
+        // Its own capability, never taken from `input_text.ready`. A Home call never has it; `joins` is never read.
+        case controlReadyType:
+          if(!run.briefing&&validControlReady(e))run.workStop=true;break;
+        // The announced set replaces what is shown; `[]` clears it. Main already validated it, and it is checked again here before it is shown.
+        case workActiveType:{
+          const next=run.workStop&&!run.briefing?validWorkActive(e):null;
+          if(next)setLookups(shown=>lookupsAfterActive(shown,next));break;
+        }
         // The first typed message is binding the call, so the microphone waits for the answer (main drops, never queues, audio).
         case "jarvis.voice.input_gate":
           run.gate=e.waiting===true;patch({micWait:run.gate});
@@ -202,8 +216,8 @@ export function useDesktopVoice(owner:string|null,callbacks:Callbacks) {
         case "jarvis.voice.tool.started":toolEvent(e,true);break;
         case "jarvis.voice.tool.finished":toolEvent(e,false);break;
         case "reconnecting":
-          run.tools.clear();run.started=0;run.reconnected=true;run.text=false;run.gate=false;patch({voiceText:"reconnecting",micWait:false});
-          run.ready=false;run.id="";run.finished=true;run.interrupt=false;run.stale.clear();run.pending.clear();run.unconfirmed=null;phase("idle");patch({voiceWork:null});run.captions=inputCaptions();run.audio.detachInput();run.audio.stopPlayback();status("Reconnecting…");break;
+          run.tools.clear();run.started=0;run.reconnected=true;run.text=false;run.workStop=false;setLookups([]);run.gate=false;patch({voiceText:"reconnecting",micWait:false});
+          run.ready=false;run.session=undefined;run.id="";run.finished=true;run.interrupt=false;run.stale.clear();run.pending.clear();run.unconfirmed=null;phase("idle");patch({voiceWork:null});run.captions=inputCaptions();run.audio.detachInput();run.audio.stopPlayback();status("Reconnecting…");break;
         case "failed":fail(String(e.message??"Voice connection failed."));break;
         case "ended":run.opened=false;stop();break;
         // What the voice server holds: a shared tab shows here only once the server took it.
@@ -247,13 +261,14 @@ export function useDesktopVoice(owner:string|null,callbacks:Callbacks) {
     // Read live for this one Send and kept nowhere: the open microphone's own track says the system or source paused it right now. A manual
     // mute, a missing or ended track and a missing signal all leave it out; main adds it to the frame only when this connection advertised it.
     const suspended=run.micSent&&!run.muted&&run.audio.captureSuspended()===true;
+    const session=run.session;
     try{
       const result=await (suspended?api.sendVoiceText(clientMessageId,text,{microphoneSuspended:true}):api.sendVoiceText(clientMessageId,text));
       // The call ended or the account changed while it waited: nothing here may claim the message arrived.
-      if(active.current!==run)return {status:"unconfirmed",stale:true};
+      if(active.current!==run)return session?{status:"unconfirmed",stale:true,sessionId:session}:{status:"unconfirmed",stale:true};
       if(result.status==="accepted"&&run.interrupt)run.retire(earlier);
       else if(result.status==="unconfirmed")run.unconfirmed={id:clientMessageId,ids:earlier};
-      return result;
+      return session?{...result,sessionId:session}:result;
     }catch(e){
       return active.current===run?refused(e instanceof Error?e.message:refusals.connecting):{status:"refused",stale:true,message:refusals.changed};
     }
@@ -262,5 +277,26 @@ export function useDesktopVoice(owner:string|null,callbacks:Callbacks) {
     const audio=active.current?.audio;
     return {input:audio?.inputLevel()??0,playback:audio?.playbackLevel()??0};
   }
-  return {start,stop,mute,levels,sharedTab,stopSharing,sendText};
+  /** The conversation the running call has confirmed, if it named one. */
+  const session=()=>active.current?.session;
+  /** Stops ONE lookup the running call announced and nothing else: no audio is cut, no scroll or other work stops, no message is changed or sent again.
+   *  A row ends only on a result that main correlated to this call's connection and this exact pair; a refusal, a lost, late or stale result leaves it running. */
+  async function stopLookup(callId:string,responseId:string){
+    const run=active.current;
+    const row=lookups.find(entry=>entry.callId===callId&&entry.responseId===responseId);
+    if(!api||!run||run.briefing||!run.workStop||!row||row.state!=="running")return;
+    setLookups(shown=>lookupsAfterStop(shown,callId,responseId,"stopping"));
+    try{
+      const result=await api.stopVoiceWork(callId,responseId);
+      // The call ended, restarted or the account changed while it waited: nothing here may claim that a lookup stopped.
+      if(active.current!==run)return;
+      setLookups(shown=>lookupsAfterStop(shown,callId,responseId,lookupStateAfter(result)));
+      sink.current.error(stopNotice(result));
+    }catch(e){
+      if(active.current!==run)return;
+      setLookups(shown=>lookupsAfterStop(shown,callId,responseId,"running"));
+      sink.current.error(e instanceof Error&&e.message?e.message:workRefusals.connecting);
+    }
+  }
+  return {start,stop,mute,levels,sharedTab,stopSharing,sendText,session,lookups,stopLookup};
 }

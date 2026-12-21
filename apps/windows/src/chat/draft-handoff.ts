@@ -37,11 +37,49 @@ export async function verifiedPassage(base: Draft | null, remote: Draft, marker:
   return digest === handoff.digest ? { id: handoff.id, passage } : null;
 }
 
-/** Dan's unsent edit followed by the passage, joined the way the backend joins a passage onto a draft. Null when it would not be a safe join. */
-export function joinPassage(local: string, base: Draft, remote: Draft, passage: Passage, seen: readonly string[]): string | null {
-  if (seen.includes(passage.id) || local === remote.text || local === base.text) return null;
-  // The same words already in the box are Dan's own, not this stop, so they stay a conflict instead of being doubled.
-  if (local.includes(passage.passage)) return null;
+const wordCharacter = /[\p{L}\p{N}_]/u;
+
+/**
+ * Whether Dan's text already holds the passage whole: on lines of its own, or, for a passage of several words, between characters
+ * that are not part of a word. One short word inside another word or inside a sentence proves nothing about this stop.
+ */
+function holds(local: string, passage: string): boolean {
+  const several = /\s/.test(passage);
+  for (let at = local.indexOf(passage); at >= 0; at = local.indexOf(passage, at + 1)) {
+    const end = at + passage.length;
+    const before = local.slice(at === 0 ? 0 : local.lastIndexOf("\n", at - 1) + 1, at);
+    const lineEnd = local.indexOf("\n", end);
+    const after = local.slice(end, lineEnd < 0 ? local.length : lineEnd);
+    if (!before.trim() && !after.trim()) return true;
+    if (several && !wordCharacter.test(local[at - 1] ?? "") && !wordCharacter.test(local[end] ?? "")) return true;
+  }
+  return false;
+}
+
+/**
+ * Whether Dan's edit still continues the text the passage was added to: that text stays its start, up to a whole character, so an
+ * accent or emoji modifier typed after the last letter counts as an edit of it. Equivalent spellings of a letter match, as on iPhone.
+ */
+function continues(local: string, base: string): boolean {
+  const text = local.normalize("NFC");
+  const start = base.normalize("NFC");
+  if (!text.startsWith(start)) return false;
+  for (const { index } of new Intl.Segmenter().segment(text)) if (index >= start.length) return index === start.length;
+  return text.length === start.length;
+}
+
+/**
+ * Dan's unsent edit followed by the passage, joined the way the backend joins a passage onto a draft. Null when it would not be a safe
+ * join, so both drafts stay for Dan to choose: the edit no longer continues the text the passage was added to (another recipient, a
+ * deleted line, an edit inside it or a cleared box would put the passage into a different message), this stop was already joined (by
+ * its id, never by its words), the edit already holds the passage whole, or a draft choice is already open (it stays until Dan makes it,
+ * however his box has changed since, as on iPhone). A draft that moved on after the stop fails the marker check before this runs.
+ */
+export function joinPassage(local: string, base: Draft, remote: Draft, passage: Passage, seen: readonly string[], choiceOpen = false): string | null {
+  if (choiceOpen || seen.includes(passage.id) || local === remote.text || local === base.text) return null;
+  if (base.text.trim() && !continues(local, base.text)) return null;
+  const wanted = passage.passage.trim();
+  if (!wanted || holds(local, wanted)) return null;
   const joined = local.trim() ? `${local}\n\n${passage.passage}` : passage.passage;
   return joined.length > draftLimit ? null : joined;
 }

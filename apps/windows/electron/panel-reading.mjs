@@ -367,7 +367,7 @@ function readPage(operation, snapshotId, index, options) {
 
       let finish;
       const ended=new Promise(done=>{finish=done;});
-      const session={kind:continuous?"continuous":"step",stop,ended,snapshotId,capture:()=>passageAt(scroller)};
+      const session={kind:continuous?"continuous":"step",stop,ended,snapshotId,capture:()=>passageAt(scroller),began:()=>moved};
       globalThis.jarvisReadingScroll=session;
 
       const on=(node,type,fn,opts)=>{node.addEventListener(type,fn,opts);listeners.push([node,type,fn,opts]);};
@@ -619,12 +619,14 @@ function readPage(operation, snapshotId, index, options) {
   }
   if(operation==="stop"){
     if(!options.shared)return null;
-    // Only a motion that is still going has a place it stopped at. A stop with nothing moving changes nothing.
+    // Only a motion that is still going has a place it stopped at. A stop with nothing moving changes nothing and says so.
+    // `started` is the receipt the cancelled motion began with and `began` whether that start had moved the page yet.
     const moving=globalThis.jarvisReadingScroll,held=moving?.kind==="continuous"&&typeof moving.capture==="function";
     let found=null;
     if(held)try{found=moving.capture();}catch{found=null;}
+    const began=held&&moving.began?.()===true,started=held&&typeof moving.snapshotId==="string"?moving.snapshotId:"";
     stopActiveScroll();
-    return held?{moved:true,url:location.href,load:String(performance.timeOrigin),anchor:found?{id:found.id}:null,text:found?found.text:""}:true;
+    return held?{moved:true,started,began,url:location.href,load:String(performance.timeOrigin),anchor:found?{id:found.id}:null,text:found?found.text:""}:{moved:false};
   }
   // The text under one anchor now, for a check that the stopped passage is still the one Dan stopped on.
   if(operation==="verify"){
@@ -709,6 +711,7 @@ function readPage(operation, snapshotId, index, options) {
 export const stopReadingScript = "(()=>{const s=globalThis.jarvisReadingScroll;if(!s||typeof s.stop!=='function')return false;s.stop('external');return true;})()";
 
 const unavailable = "This action is unavailable in the Jarvis reading pane.", changed = "The shared control changed.";
+const idle = "Nothing was moving.";
 const needsYes = "This step waits for the owner's yes.", refused = "Jarvis does not type there.", covers = "Something covers this control.";
 
 /** What a stop found, with the page's own ids only: the address, the load of the page (it changes on every reload or
@@ -719,7 +722,9 @@ const stoppedFrom = found => {
   const url = externalWebUrl(found.url), load = typeof found.load === "string" ? found.load.slice(0, 64) : "";
   const id = typeof found.anchor?.id === "string" && found.anchor.id.length <= 128 ? found.anchor.id : "";
   const text = typeof found.text === "string" ? found.text.slice(0, 4000) : "";
-  return { url: url ?? "", load, passage: id && text && url && load ? { anchor: { id }, digest: digestOf(text) } : null };
+  // `started` is the snapshot the cancelled motion began with, `began` whether it had moved the page: the caller names a stopped motion only from these.
+  return { url: url ?? "", load, started: typeof found.started === "string" ? found.started : "", began: found.began === true,
+    passage: id && text && url && load ? { anchor: { id }, digest: digestOf(text) } : null };
 };
 const sameAddress = (a, b) => { try { return new URL(a).href === new URL(b).href; } catch { return false; } };
 
@@ -757,7 +762,7 @@ export async function verifyStoppedPassage(page, record) {
  *  `input(events)` sends real clicks, text and keys to the page.
  *  Any tab is read, scrolled (the area under the chosen entry, else the page) and its links followed. Only in a tab the owner shared (`command.grant`) does Jarvis act:
  *  click a control, type into a field, choose in a list, press keys, type at the focus, and start/stop continuous reading scroll. */
-export async function inspectOrFollow(tabId, page, command, signal, observe) {
+export async function inspectOrFollow(tabId, page, command, signal, observe, cancelledStart = false) {
   const url = externalWebUrl(page.url());
   if (signal.aborted || !url || page.closed() || Date.now() >= command.expiresAt) throw Error("The requested page is unavailable.");
   const input = command.input, shared = !!command.grant;
@@ -777,7 +782,11 @@ export async function inspectOrFollow(tabId, page, command, signal, observe) {
     if (input.direction !== undefined || input.elementIndex !== undefined) throw Error("Invalid page action.");
     const stopped = await invoke("stop", input.snapshotId);
     if (!stopped) throw Error(unavailable);
-    // `observe` hears of a motion this very stop ended, and what the page showed at its top edge. The receipt stays as it was.
+    // Only a motion this very stop cancelled counts as stopped, and so does a start the caller says it cancelled before the
+    // page ever ran it. With neither there is nothing to credit, and the refusal uses no reason that clears what the broker
+    // keeps for a motion that is still going.
+    if (stopped.moved !== true && cancelledStart !== true) throw Error(idle);
+    // `observe` hears what the page showed at the top edge of the motion that was ended. The receipt stays as it was.
     if (typeof observe === "function" && stopped.moved === true) observe(stoppedFrom(stopped));
     return { acted: true, action: input.action, scrollState: "stopped" };
   }

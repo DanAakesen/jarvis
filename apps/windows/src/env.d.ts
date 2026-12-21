@@ -8,6 +8,19 @@ type AppearanceProfile = { appearance:AppearanceValues; effective:AppearanceValu
 }};
 type Edge = "left" | "right" | "top" | "bottom";
 type ArtifactRect = { x: number; y: number; width: number; height: number };
+/** The server's 409 draft_already_sent, validated in the transport. `exact` means this very revision was accepted (`messageId` then
+ *  names that message, when the server says); otherwise a newer revision was sent and this text was not stored. A steered message has no turn. */
+type DraftAlreadySent = { draftRevision:number; sentRevision:number; exact:boolean; messageId?:string; sessionId?:string; turnId?:string; inThisConversation?:boolean };
+/** The server's 409 draft_already_sent with `reason:"superseded_composite"`, validated in the transport: this text was a draft plus the passages written after it, an earlier
+ *  revision of the draft (`sentRevision`, message `sentMessageId`, which holds that earlier part only) was already sent and `currentRevision` is the draft that remains. `gap` is the
+ *  number of revisions between what was sent and this text: with one, the earlier part is the draft before the last passage; with more, which words the earlier message holds is not known.
+ *  Nothing was stored for this request. It is never evidence that this text was sent. */
+type DraftSuperseded = { draftRevision:number; sentRevision:number; currentRevision:number; gap:number; sentMessageId:string; sentSessionId?:string };
+/** The server's 409 submission_received for one Send or Steer press, validated in the transport against what this app posted, or the owner-scoped lookup of that press (contract ba8fd761e). It proves
+ *  the message is stored, never answered (`answered`: a stored answer is located in its original History, never that anything succeeded). `kind` says which route stored it (a lost Steer retried as a Send names "steer"). */
+type SubmissionReceived = { submissionId:string; kind:"turn"|"steer"; sessionId:string; messageId:string; sourceTurnId:string; turnId?:string; inThisConversation:boolean; answered?:boolean };
+/** One owner-scoped lookup answer: a stored press, or nothing proven (`unknown`: absent, a mismatch, unavailable, stale or unreadable; never a refusal, a resend or a clear). */
+type VoiceLookup = { state:"stored"; submissionId:string; kind:string; channel:string; sessionId:string; messageId:string; sourceTurnId:string; root:boolean; outcome:"answer_located"|"undispatched"|"stored_unknown"; answerMessageId?:string; dispatch?:"undispatched" } | { state:"unknown"; why:string };
 type WidgetSize = { width: number; height: number };
 type Placement = {
   anchor: { x: number; y: number };
@@ -37,6 +50,7 @@ interface Window {
     voiceFrame:(frame:Record<string,unknown>)=>void;
     sendVoiceText:(clientMessageId:string,text:string,signal?:{microphoneSuspended:true})=>Promise<{status:"accepted";messageId:string}|{status:"rejected";reason:"invalid"|"not_ready"|"busy"|"unavailable"|"conflict"}|{status:"unconfirmed"}>;
     onVoiceEvent:(callback:(event:Record<string,unknown>)=>void)=>()=>void;
+    stopVoiceWork:(callId:string,responseId:string)=>Promise<{status:"stopped"|"not_running"|"unconfirmed"}|{status:"rejected";reason:"not_ready"|"invalid"}>;
     readBrowserBookmarks:()=>Promise<import("./chat/BrowserBookmarks").BookmarkSnapshot>;
     panelBrowser:(id:string,action:"share"|"register"|"navigate"|"back"|"forward"|"reload"|"bounds"|"hide"|"close",value?:unknown)=>Promise<void>;
     onPanelBrowser:(cb:(event:{id:string;favicon?:string;operation?:"Reading"|"Interacting"|"Opening"|"";openUrl?:string;reveal?:string;revealUrl?:string;closed?:boolean;shared?:boolean;popup?:string;focused?:boolean;url?:string;title?:string;back?:boolean;forward?:boolean;loading?:boolean;error?:string})=>void)=>()=>void;
@@ -73,11 +87,15 @@ interface Window {
     uploadAttachment:(name:string,bytes:Uint8Array)=>Promise<{id:string;name:string;size:number}>;
     listDisplays:()=>Promise<{id:string;name:string}[]>;
     chooseDisplay:(id:string)=>Promise<void>;
-    sendChat:(text:string,revision?:number,attachmentIds?:string[],visual?:{source:"camera"|"screen";frame:string},mailSelection?:{accountId:string;threadId:string;messageId:string;revision:string},homeBriefingRef?:{id:string;revision:string})=>Promise<void>;
+    sendChat:(text:string,revision?:number,attachmentIds?:string[],visual?:{source:"camera"|"screen";frame:string},mailSelection?:{accountId:string;threadId:string;messageId:string;revision:string},homeBriefingRef?:{id:string;revision:string},submissionId?:string)=>Promise<void|{draftAlreadySent:DraftAlreadySent}|{draftSuperseded:DraftSuperseded}|{submissionReceived:SubmissionReceived}|{submissionConflict:{submissionId:string}}|{submissionUnproven:true}>;
     resumeChat:()=>Promise<boolean>;
+    /** Looks for a Send or Steer press by its own id on the owner's reads after its answer was lost. A hit proves storage only; null proves nothing. */
+    findChat:(submissionId:string)=>Promise<{submissionReceived:SubmissionReceived}|null>;
+    /** The owner-scoped, read-only lookup of one typed Voice press by its id (contract ba8fd761e): `held` is the original Voice conversation (never the Chat that took over) and, when known, the root. */
+    lookupVoice:(submissionId:string,held:{sessionId:string;root?:string})=>Promise<VoiceLookup>;
     stopChat:()=>Promise<void>;
-    steerChat:(text:string,revision:number|undefined,id:string|null,explicitTarget?:string)=>Promise<{id:string;text:string;at:string}>;
-    onChatEvent:(callback:(event:{turnId?:string;own?:boolean;name:string;data:Record<string,unknown> | null})=>void)=>()=>void;
+    steerChat:(text:string,revision:number|undefined,id:string|null,explicitTarget?:string,submissionId?:string)=>Promise<{id:string;text:string;at:string}|{draftAlreadySent:DraftAlreadySent}|{draftSuperseded:DraftSuperseded}|{submissionReceived:SubmissionReceived}|{submissionConflict:{submissionId:string}}|{submissionUnproven:true}>;
+    onChatEvent:(callback:(event:{turnId?:string;own?:boolean;echo?:"matched"|"absent"|"mismatch";name:string;data:Record<string,unknown> | null})=>void)=>()=>void;
     onAuthStage:(cb:(stage:"browser"|"exchanging"|"session"|"signed-in"|"failed")=>void)=>()=>void;
     account: () => Promise<{name:string} | null>;
     signIn: () => Promise<{name:string}>;

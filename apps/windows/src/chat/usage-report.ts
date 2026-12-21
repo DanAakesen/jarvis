@@ -7,7 +7,9 @@ export type Report = {period:string;from:string|null;to:string;totalEntries:stri
   /** How the server prices history. Anything but `historicalEstimates: "none"` (missing, malformed or unknown too) does not vouch for the amounts. */
   pricing?:unknown;
   /** GPT-Live 1.2 voice usage, kept apart from `entries` and every total. Absent from older servers and when no Live call started in the period; read only by `parseLiveUsage`. */
-  liveUsage?:unknown};
+  liveUsage?:unknown;
+  /** True only when the server's Live read failed: the Live figures are unknown, never zero. Sent without `liveUsage`; read only by `parseLiveUsage`. */
+  liveUsageUnavailable?:unknown};
 export const periods = { today:"Today", current_month:"This month", last_month:"Last month", "7d":"7 days", "30d":"30 days", "90d":"90 days", all:"All time" } as const;
 
 type Cost={period:string;dkk:number;usd?:number;estimatedEntries:number;unverifiedEntries?:number};
