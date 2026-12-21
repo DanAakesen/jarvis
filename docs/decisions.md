@@ -21,6 +21,20 @@ Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for 
 
 Add confirmed decisions here, newest first. When an entry is older than 14 days, keep a dated link to its text in Git history in the relevant [monthly index](#index-of-older-decisions). Preserve existing IDs and anchors; do not duplicate the text.
 
+### 2026-12-21 · Recover completed work when the closing reply is missing ([#2663](https://github.com/DanAakesen/jarvis/pull/2663))
+
+Chat and Voice use the same tool results when the model omits its closing reply. Report confirmed changes first, in call order. Keep unrelated reads. Mark an earlier result as predating a change if the change could have affected it. Mail and Notes searches prove a match only. Report incomplete lists as potentially cut off. Releases use the same list reader as other structured results.
+
+A visual can stand alone when every call supplied its own visible result or successfully presented one. A confirmed display settles a presentation-only call. It does not settle another read or prove a write. Preserve separate read results and uncertainty about failed, partial, running, staged or unconfirmed work. Apply the same rule at completion, on a broken stream and at the deadline. Keep the underlying timeout in the record.
+
+### 2026-12-21 · Keep one Chat message per Send or Steer ([#2664](https://github.com/DanAakesen/jarvis/pull/2664))
+
+A lost reply can leave Dan unsure whether to press Send again. Store the owner's optional `submissionId` with the message, attachments and draft update in one transaction. An explicit retry with the same ID and payload returns `409 submission_received` without starting work again. Reusing the ID for a different request returns `409 submission_conflict`. A refusal leaves the ID available. A new press can repeat the same words. Keep later edits and return `409 draft_already_sent` for the sent revision or an older one.
+
+Check the original turn ID after looking up the receipt so a targeted Steer cannot land on a replacement turn. A stopping turn accepts no more corrections. Show the press ID only to the owner in active turns and History. Match the Chat channel, session and press ID. A receipt proves storage. Delivery and the answer need separate evidence.
+
+Concurrent writers deadlocked in SQL testing. Take the owner's receipt lock first and release it with the transaction. A five-second lock timeout stores nothing and leaves the draft intact. Migrations 0152–0154 protect stored evidence on rollback. The [SQL Server 2022 checks](https://github.com/DanAakesen/jarvis/actions/runs/50733089624/job/156551513214) passed. The Voice storage code has no active transport in this release.
+
 ### 2026-12-21 · Recover tool answers, interrupt Voice and preserve Proactive votes ([#2660](https://github.com/DanAakesen/jarvis/pull/2660))
 
 Chat and Voice can receive a final answer without streamed text. Use that answer once. If it is missing, report only what the completed tools establish, without running them again. Keep failed reads brief and flag uncertainty when a write may have happened. Missing calendar sources leave both the next event and an empty day uncertain. Keep delivery instructions out of the answer and diagnostics limited to counts and recognized terms.
