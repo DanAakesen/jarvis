@@ -54,9 +54,10 @@
 //     revoked share back). It resolves only with the host's `jarvis.live.windows.unshared` for that request id (`ended` or `none`), which the host sends only after the app confirmed the revocation; an answer for
 //     another id is dropped. No answer within `controlWait`, a send that throws, or a close while it waits (the host's 1011 for a revocation it could not confirm) ENDS the call as `unshare_failed`: the frame is
 //     never sent twice and nothing is retried, so a share that may still be live is never left running behind a call that looks ordinary. A second unshare while one waits is the first one's answer.
-//   - VIDEO (07fb91b4b): an entry that lists `shares` takes Dan's explicit camera or screen on the offer. `offer(sdp, context, share)` sends `share` only for a listed source and only with an active video section (and the section
-//     only with the `share`), so a host that listed none never sees either; a `screen` share also lets the first offer name the shared tab's grant on a host without `windowsUnshare`. `ready` says whether the host negotiated
-//     the video. `share(source, "stopped")` ends only the share's dependent work and `started` in the same epoch resumes it. `jarvis.live.share.revoke` withdraws the consent for that epoch: `share(source, "started")` is then refused
+//   - VIDEO (merged host `2b0cd93e3`): an entry that lists `shares` takes Dan's explicit camera or screen on the offer. `offer(sdp, context, share)` sends `share` only for a listed source and only with an active video section (and the section
+//     only with the `share`), so a host that listed none never sees either. A video share is no grant of the browser: the tab's grant travels only with `windowsUnshare` (above), whatever `share` says. `ready` says whether the host negotiated
+//     the video. `share(source, "stopped")` only tells the host the device stopped its capture (the host stops no work and does not cut the provider's view of the track, which only the device's own stop does) and `started` in the same epoch
+//     resumes it. `jarvis.live.share.revoke` withdraws the consent for that epoch: `share(source, "started")` is then refused
 //     HERE (`revoked`) and only a new offer that declares the source can share again. The backend never sees a frame, so nothing here says the model perceived it.
 // Nothing here is a provider command, and nothing says the call was heard: no playback or speech frame exists on this wire.
 import { WINDOWS_VOICE_SCOPE_HEADER, connectVoiceWebSocket } from "./voice-transport.mjs";
@@ -497,12 +498,12 @@ export function createLiveTransport({ origin, owner, emit = () => {}, connect = 
   /**
    * Sends the one offer of an epoch. Resolves `ready` (with the answer), `denied` (the entry stays open), `fallback` (no Live: use Realtime) or `ended`.
    * `context` is optional (`offerContext`, shared/live-wire.mjs) and is only ever the words of the first offer. The Windows origin is sent only when this call's entry advertised `windowsContext: true`, and a
-   * shared tab's grant only when it advertised `windowsUnshare: true` too (Dan can take it back) or the offer declares a `screen` share the host takes (its cue is a stop scoped to that tab): for a host that did
+   * shared tab's grant only when it advertised `windowsUnshare: true` too (Dan can take it back), whatever video the offer declares: for a host that did
    * not, a context is refused HERE (`noContext`, `noShare`) and never sent, so an older host never sees a key it ends the call for. Once Dan unshared, no offer of this call names a grant again and a call that was bound with one repeats no context at all (`shareEnded`: the host compares a reconnect's context with the
    * first one whole, so the only offer it takes for such a call is one that names none). Once a call is bound, an offer may repeat the context it was bound with or name none, and
    * one that names another or adds one is refused HERE and never sent, so a call is never silently retargeted. Nothing is kept of it but its key.
    *
-   * `share` (07fb91b4b) is `camera` or `screen`, the one source Dan explicitly shares on THIS offer. It is sent only to a host whose entry listed that source in `shares` and only with an active video section in the SDP
+   * `share` (merged host `2b0cd93e3`) is `camera` or `screen`, the one source Dan explicitly shares on THIS offer. It is sent only to a host whose entry listed that source in `shares` and only with an active video section in the SDP
    * (`offerFrame`); a host that listed none (an older one) gets no `share` and no video, and an offer that would send either is refused HERE (`noVideo`), never sent. The declaration belongs to the epoch: a new offer says it again,
    * and the answer repeats it (`share`) so the caller can tell a share that was declared from one that was never offered. Whether the host negotiated the video is the answer's `video`.
    */
@@ -516,7 +517,7 @@ export function createLiveTransport({ origin, owner, emit = () => {}, connect = 
     if (frame.share !== undefined && !current.shares?.includes(frame.share)) throw new Error(liveRefusals.noVideo);
     const key = contextKey(frame);
     if (key !== undefined && current.windowsContext !== true) throw new Error(liveRefusals.noContext);
-    if (frame.windowsTabGrant !== undefined && current.windowsUnshare !== true && frame.share !== "screen") throw new Error(liveRefusals.noShare);
+    if (frame.windowsTabGrant !== undefined && current.windowsUnshare !== true) throw new Error(liveRefusals.noShare);
     if (current.unshared && key !== undefined && (frame.windowsTabGrant !== undefined || holdsShare(current.contextKey))) throw new Error(liveRefusals.shareEnded);
     if (current.binding && key !== undefined && key !== current.contextKey) throw new Error(liveRefusals.invalidOffer);
     const from = current.phase;
@@ -622,7 +623,7 @@ export function createLiveTransport({ origin, owner, emit = () => {}, connect = 
     return control(liveTypes.stop, { target: stopTargets.retainedWork(target.epoch, callId) }, nextRequest(), check, learn);
   }
   /**
-   * Dan's share of one video source, `started` or `stopped`, stamped like every control. `stopped` is always sent (it ends only the work that depends on the share, never the call), and a `started` in the epoch
+   * Dan's share of one video source, `started` or `stopped`, stamped like every control. `stopped` is always sent (it tells the host what the device did; the host stops no work and never ends the call for it), and a `started` in the epoch
    * the share was declared in resumes it. After the host withdrew consent for the source (`jarvis.live.share.revoke`) `started` is refused HERE and never sent: only a new offer that declares the source can share again.
    */
   function share(source, state) {

@@ -13,8 +13,8 @@
 // `work.effect`, each `session.resumed.retained[]` item and each `receipt.calls[]` entry of a control result (two lines for one epoch and call id are valid only when
 // the executors differ). `failed` is a lookup outcome only: a provider call that fails is still `answered` on the wire, so a provider `failed` is malformed.
 //
-// Nothing here is a provider command. A client frame is one of: `jarvis.live.offer {sdp}` (and `share`, 07fb91b4b: the one video source Dan explicitly shares, only when the entry advertised it in `shares` and the SDP has an active video section;
-// and, only when the entry frame advertised `windowsContext: true` (b871710ab) and either `windowsUnshare: true` (d6ba0e83d) or a `screen` share is declared, and Dan shared a tab, the Windows `windowsOrigin` and `windowsTabGrant`: `offerContext`),
+// Nothing here is a provider command. A client frame is one of: `jarvis.live.offer {sdp}` (and `share`, the one video source Dan explicitly shares, only when the entry advertised it in `shares` and the SDP has an active video section;
+// and, only when the entry frame advertised `windowsContext: true` (b871710ab) and `windowsUnshare: true` (d6ba0e83d), whatever `share` says, and Dan shared a tab, the Windows `windowsOrigin` and `windowsTabGrant`: `offerContext`),
 // `jarvis.live.windows.unshare {requestId?}` (Dan stopped sharing: it names no grant, session or epoch, `unshareFrame`),
 // `jarvis.live.end`, a stamped control
 // (`stop`, `share`, `hangup`: the grant, session and epoch of the latest `ready`) or a typed frame. Every decoder returns a fresh object holding only
@@ -76,9 +76,9 @@ export const lookupEnded = callId => ({ type: "live.work", phase: "ended", callI
 
 /**
  * The frame that opens the entry: nothing is minted yet. Another scope than `windows` is not for this client. `windowsContext: true` is the host's only signal that
- * the first offer may name the Windows origin (b871710ab), `windowsUnshare: true` its only signal that it answers `jarvis.live.windows.unshare` (d6ba0e83d) and `shares` (07fb91b4b) the only video sources
+ * the first offer may name the Windows origin (b871710ab), `windowsUnshare: true` its only signal that it answers `jarvis.live.windows.unshare` (d6ba0e83d) and `shares` (merged host `2b0cd93e3`) the only video sources
  * an offer may declare. A host without a flag sends no key (or `false`), so a missing key is "not advertised" and never a guess (a host with no `shares` takes no video at all), and a key of any other kind is a
- * malformed entry. Extra keys are ignored. A tab Dan shared may be named by a host that advertised `windowsContext` and either `windowsUnshare` or a `screen` share.
+ * malformed entry. Extra keys are ignored. A tab Dan shared may be named only by a host that advertised both `windowsContext` and `windowsUnshare`; `shares` never grants a tab.
  */
 export function validEntry(frame) {
   if (frame?.type !== liveTypes.entry || frame.experimental !== true || frame.scope !== liveScope) return null;
@@ -91,7 +91,7 @@ export function validEntry(frame) {
 }
 
 export const shareSources = Object.freeze(["camera", "screen"]);
-/** The video sources a host takes on an offer (07fb91b4b `shares`): `undefined` when the entry says nothing (a host that takes no video), a fresh list of unique sources, or null for anything else. */
+/** The video sources a host takes on an offer (merged host `2b0cd93e3` `shares`): `undefined` when the entry says nothing (a host that takes no video), a fresh list of unique sources, or null for anything else. */
 function sharesOf(value) {
   if (value === undefined) return undefined;
   if (!Array.isArray(value) || value.length > shareSources.length || !value.every(source => shareSources.includes(source)) || new Set(value).size !== value.length) return null;
@@ -246,7 +246,7 @@ export const hasActiveVideo = sdp => typeof sdp === "string" && [...sdp.matchAll
  * frame names a context only when the caller learned from the entry that the host takes it; the transport refuses a context otherwise, and a call that names none is exactly
  * `{type, sdp}`. A host that advertised it also reads `windowsOrigin` and `windowsTabGrant` (`offerContext`).
  *
- * `share` (07fb91b4b) is the ONE source Dan is explicitly sharing on this offer, `camera` or `screen`. It is declared exactly when the SDP carries an active video section and the host takes it
+ * `share` (merged host `2b0cd93e3`) is the ONE source Dan is explicitly sharing on this offer, `camera` or `screen`. It is declared exactly when the SDP carries an active video section and the host takes it
  * (the transport checks the entry's `shares`): a video section with no declaration is `video_not_permitted` on the host, and a declaration with no video would only claim a share that does not exist,
  * so neither is built. The declaration belongs to the offer, hence to its epoch: a new offer declares it again.
  */

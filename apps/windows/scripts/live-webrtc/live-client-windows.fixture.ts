@@ -59,8 +59,8 @@
 // text is its own: it is SAVED, then answered as one Jarvis turn whose answer is STORED and handed to the same session as `session.commentary.append` (accepted for injection, never "heard"); Dan's own text is
 // never appended, so it is not read aloud. That the live model SPEAKS the appended answer is the host's unverified assumption (W13): this rig sees the frame at the fake Foundry, never audio.
 // The shared tab (the last describes): Dan can refer to the browser tab he explicitly shared in a Live call without losing the conversation, and can stop sharing it without losing the call. The FIRST offer may carry `windowsOrigin {sessionId, surface, tabId?}` and
-// `windowsTabGrant`, and only when the host's own entry frame said it takes the origin (`windowsContext: true`, b871710ab) AND either lets Dan take the tab back (`windowsUnshare: true`, d6ba0e83d) or the share is a continuous `screen` video share (07fb91b4b, which advertises no `windowsUnshare`; the runner sets LIVE_CLIENT_CONTEXT=1, LIVE_CLIENT_UNSHARE=1 and LIVE_CLIENT_SHARES=1 for those hosts only)
-// AND Dan shared a tab for this press. Everything else is exactly `{type, sdp}`: no share names nothing (where Dan is, and a typed turn, never travel without a share), and a share on a host that did not advertise that is an ordinary call that says
+// `windowsTabGrant`, and only when the host's own entry frame said it takes the origin (`windowsContext: true`, b871710ab) AND lets Dan take the tab back (`windowsUnshare: true`, d6ba0e83d; the runner sets LIVE_CLIENT_CONTEXT=1 and LIVE_CLIENT_UNSHARE=1 for those hosts only)
+// AND Dan shared a tab for this press. A video share (`screen` included) is no grant of the browser and never names a tab on its own. Everything else is exactly `{type, sdp}` (plus `share` on a video offer): no share names nothing (where Dan is, and a typed turn, never travel without a share), and a share on a host that did not advertise that is an ordinary call that says
 // `sharing: "unavailable"` (cb339f209 ends the call for any extra key, LIVE_CLIENT_STRICT=1; 1247e32a5 takes the fields but never says so; b871710ab takes the origin but cannot end the share, so a grant is never given to it). The grant is the browser panel's own for Dan's
 // Share, fresh per call (releasing it mints the tab's next), released once at every exit of the call. A reconnect repeats the same context or names none and never another (refused before the wire); a context the host cannot verify is its own `denied`
 // (`windows_context_unavailable`), never retried without it.
@@ -71,11 +71,11 @@
 // the app's own registerPanelBrowser (a real tab model with its grants and its share and close paths, over a fake WebView2 helper), registerOwnerService, registerLiveTrial and both preloads, joined by the IPC bus. SIMULATED: the helper process, the workspace feed's answers behind
 // main (a stub that applies the feed's own two rules over the real panel), Dan's spoken words (the host test's own `voiceAsk`, a synthetic transcript), Dan's click (the real preload's `panelBrowser(tab, "share", false)`) and an older host (the entry frame with a flag removed, on
 // the host under test). Never proven here: Electron's own main process, a real WebView2 helper, the real workspace feed, a real Windows app or Chromium tab.
-// Continuous video (07fb91b4b, the last describes; skipped on a host whose entry frame lists no `shares`): the entry advertises `shares: ["camera","screen"]`, and only then may an OFFER with an active video section carry `share` (exactly when it has one, the same source as the
-// feed Dan selected before pressing Live). Sharing starts at `ready`. Stop sends `jarvis.live.share {source, state:'stopped'}` AFTER the local capture ended; `started` in the same epoch resumes it; `live.share.revoke` stops capture, is answered with `stopped` and never with `started`,
-// and only a NEW call (a fresh offer) shares again. A legacy host (no `shares`) gets the audio-only offer and Dan is told so. REAL on 07fb91b4b: the host's own entry, offer and video negotiation checks, its refusal of `started` for a source it did not permit (with its own revoke frame)
-// and its verification of the origin and grant on a screen share. SIMULATED: the fake peer and synthetic tracks (no capture, ICE or DTLS), and the revoke frame in the revoke case (nothing at that commit raises one outside its own tests). Whether the model perceives the video is Foundry's and
-// never proven here; the stop receipt bound to the tab is the existing feed's (see the host's share-cue tests and the Windows feed tests).
+// Continuous video (the merged host 2b0cd93e3, the last describes; skipped on a host whose entry frame lists no `shares`): the entry advertises `shares: ["camera","screen"]`, and only then may an OFFER with an active video section carry `share` (exactly when it has one, the same source as the
+// feed Dan selected before pressing Live). Sharing starts at `ready`. Stop ends the actual capture track on this PC FIRST and only then sends `jarvis.live.share {source, state:'stopped'}`: the host cannot end the capture (it changes only what the host knows, never the provider's view of the track), stops no work and keeps the call and the tab's grant;
+// `started` in the same epoch resumes it; `live.share.revoke` stops capture, is answered with `stopped` and never with `started`, and only a NEW call (a fresh offer) shares again. A legacy host (no `shares`) gets the audio-only offer and Dan is told so. A video share is no grant of the
+// browser: a tab is named only by a host that advertised `windowsContext` and `windowsUnshare`, and the merged host advertises no `windowsUnshare`. REAL on 2b0cd93e3: the host's own entry, offer and video negotiation checks and its refusal of `started` for a source it did not permit (with its own revoke frame).
+// SIMULATED: the fake peer and synthetic tracks (no capture, ICE or DTLS), and the revoke frame in the revoke case (the host has no caller for `revokeShare`). Whether the model perceives the video is Foundry's and never proven here.
 import { voiceInputTextReadySchema, voiceInputTextReceiptSchema, voiceInputTextSchema, voiceReplyUnavailableSchema } from '@jarvis/contracts';
 import { describe, expect, it, vi } from 'vitest';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -148,7 +148,7 @@ const hostAdvertises = process.env.LIVE_CLIENT_CONTEXT === '1';
 const hostUnshare = process.env.LIVE_CLIENT_UNSHARE === '1';
 const hostShares = hostAdvertises && hostUnshare;
 const hostStrict = process.env.LIVE_CLIENT_STRICT === '1';
-// `hostVideo` is `shares: ['camera', 'screen']` in the entry frame (07fb91b4b): an offer may declare what Dan shares. The hosts before it say nothing, and a client that declared a share to one would send a key it never read.
+// `hostVideo` is `shares: ['camera', 'screen']` in the entry frame (the merged host 2b0cd93e3): an offer may declare what Dan shares. The hosts before it say nothing, and a client that declared a share to one would send a key it never read.
 const hostVideo = process.env.LIVE_CLIENT_SHARES === '1';
 const hostShareKinds = hostVideo ? ['camera', 'screen'] : undefined;
 const id = (n: number) => typedId(500 + n);
@@ -2966,7 +2966,7 @@ describe('Windows Live client: the shared tab on the first offer is the host\'s 
     }
   });
 
-  // 07fb91b4b: `share` is declared exactly when the SDP carries an active video section, so neither a video the host would refuse nor a share that does not exist is ever built.
+  // Merged host 2b0cd93e3: `share` is declared exactly when the SDP carries an active video section, so neither a video the host would refuse nor a share that does not exist is ever built.
   it.each([
     ['audio only, nothing shared', BAD_SDP, undefined, { type: 'jarvis.live.offer', sdp: BAD_SDP }],
     ['a video section and the screen', BAD_SDP + 'm=video 9 UDP/TLS/RTP/SAVPF 96\r\n', 'screen', { type: 'jarvis.live.offer', sdp: BAD_SDP + 'm=video 9 UDP/TLS/RTP/SAVPF 96\r\n', share: 'screen' }],
@@ -3172,9 +3172,9 @@ describe('Windows Live client: continuous video the host does not take, or the c
   }, TEST_MS);
 });
 
-// 07fb91b4b (backend #2691): the host's entry advertises `shares: ['camera', 'screen']` and the first offer declares the ONE source Dan is sharing. The renderer is the REAL controller and peer over a fake RTCPeerConnection and a fake capture
+// The merged host (2b0cd93e3): its entry advertises `shares: ['camera', 'screen']` and the first offer declares the ONE source Dan is sharing. The renderer is the REAL controller and peer over a fake RTCPeerConnection and a fake capture
 // (the feed Dan selected before the press), through the real preload and main, against the real host. SIMULATED: the capture, the peer connection, and the host's own revoke frame (the real host sends one only when it refuses a `started` or withdraws a
-// declaration, which nothing in this revision does for a running call). Never proven here: a real capture, real media reaching Foundry, and whether the model perceives it.
+// declaration, which nothing in the host does for a running call). Never proven here: a real capture, real media reaching Foundry, and whether the model perceives it.
 describe.skipIf(!hostVideo)('Windows Live client: continuous video against the real host', () => {
   const shares = (w: World) => w.tap.sent.filter(frame => frame.type === 'jarvis.live.share');
   const results = (w: World) => w.tap.received.filter(frame => frame.type === 'jarvis.live.control.result');
@@ -3277,6 +3277,54 @@ describe.skipIf(!hostVideo)('Windows Live client: continuous video against the r
     await quiet();
   }, TEST_MS);
 
+  it('Stop ends the capture and nothing else: running provider work keeps running, no stop frame is sent for it, and the host cuts nothing of the call', async () => {
+    const c = await chain();
+    const { w } = c;
+    const r = renderer(c, { video: 'screen' });
+    await ready(r);
+    const sid = w.harness.sid();
+    w.harness.voiceAsk(sid, 'delegation-1', 'call-1');
+    await until(() => w.harness.started.length === 1, 'the provider work turn');
+    await until(() => r.rows().some(row => row.key === 'provider:call-1:delegation-1' && row.phase === 'running'), 'the work line');
+    const feed = r.selected.feed!;
+    const sent = w.tap.sent.length;
+
+    await r.controller.stopVideo();
+    expect(feed.track.readyState).toBe('ended');
+    expect(w.tap.sent.slice(sent).map(frame => frame.type)).toEqual(['jarvis.live.share']);
+    expect(w.tap.sent.some(frame => String(frame.type).startsWith('jarvis.live.stop'))).toBe(false);
+    await until(() => results(w).length === 1, 'the stop result');
+    expect(w.harness.started[0]!.signal.aborted).toBe(false);
+    expect(r.rows().map(row => [row.key, row.phase])).toEqual([['provider:call-1:delegation-1', 'running']]);
+    expect(await c.live.state()).toMatchObject({ mode: 'live' });
+
+    w.harness.held.get('call-1')!('Done.');
+    await until(() => r.rows().length === 0, 'the work to finish on its own');
+    r.controller.stop();
+    await quiet();
+  }, TEST_MS);
+
+  it('a Stop the host never confirms still ends the capture on this PC first, and Dan is told that Jarvis did not confirm it', async () => {
+    const c = await chain();
+    const { w } = c;
+    const r = renderer(c, { video: 'screen' });
+    await ready(r);
+    const feed = r.selected.feed!;
+    const dropped = w.tap.dropped;
+    w.tap.dropNext('jarvis.live.control.result');
+    const stopping = r.controller.stopVideo();
+    await until(() => w.tap.dropped === dropped + 1, 'the confirmation to be lost');
+    expect(feed.track.readyState).toBe('ended');
+    expect(r.share()).toEqual({ source: 'screen', label: 'Shared screen', state: 'stopped' });
+    w.clock.advance(5000);
+    await stopping;
+    expect(r.note()).toBe(liveMessages.videoStopUnconfirmed);
+    expect(feed.stops).toBe(1);
+    expect(await c.live.state()).toMatchObject({ mode: 'live' });
+    r.controller.stop();
+    await quiet();
+  }, TEST_MS);
+
   it('the host withdraws consent for the screen: the capture stops at once, the host is answered with `stopped` and never `started`, the call stays, and only a new call that declares the screen shares again', async () => {
     const c = await chain();
     const { w } = c;
@@ -3335,39 +3383,43 @@ describe.skipIf(!hostVideo)('Windows Live client: continuous video against the r
   }, TEST_MS);
 });
 
-// What the first offer carries for a tab Dan shared: a `screen` share names it (the grant needs no `windowsUnshare` from the host, which revokes it with the call), a camera does not. SIMULATED: the Windows app, the panel and the peer, as in
-// `originWorld`; the host is the real one. The scoped stop a cue triggers, and the receipt that says it stopped, are the host's (07fb91b4b) and the unchanged workspace feed's, which binds the receipt to the tab and its grant.
-describe.skipIf(!hostVideo || !hostAdvertises)('Windows Live client: a screen share names the tab Dan shared on the first offer', () => {
+// A video share is no grant of the browser. The tab and its grant travel on the first offer only for a host that advertised BOTH `windowsContext` and `windowsUnshare` (it can end the grant), whatever source the offer declares. The merged host (2b0cd93e3)
+// advertises `shares` and `windowsContext` but no `windowsUnshare`: a `screen` or `camera` is declared and nothing names the tab, nothing is asked of the app, no grant is taken and Dan is told the tab is unavailable. SIMULATED: the Windows app, the panel and the peer, as in
+// `originWorld`; the host is the real one. The video itself is the device's own capture (the renderer's feed), apart from the tab: stopping it is the controller's Stop above, and the host stops no work for it.
+describe.skipIf(!hostVideo || !hostAdvertises || hostUnshare)('Windows Live client: a video share on a host that cannot take the tab back names no tab', () => {
   const screen = (w: World, share: 'screen' | 'camera') => { w.state.sdp = () => ({ sdp: offerSdp(++w.state.versions, ['audio', 'video', 'application']), share }); };
 
-  it('the tab, its grant and the declaration travel on the first offer; stopping the share keeps the call and leaves the tab\'s own grant to the call that holds it, and the end releases it once', async () => {
-    const { w, press, app } = await originWorld();
-    press.resolve = async () => originNamed(app.sessionId, tabOne, press.grant());
-    screen(w, 'screen');
-    const { sid } = await enterLive(w, { video: true, share: 'screen', sharing: 'taken' });
-    expect(w.tap.sent).toEqual([{ type: 'jarvis.live.offer', sdp: expect.stringContaining('m=video 9 '), windowsOrigin: { sessionId: app.sessionId, surface: 'browser', tabId: tabOne }, windowsTabGrant: tabGrant, share: 'screen' }]);
-    expect(press.asked).toBe(1);
-    expect(w.peer.videos).toEqual([true]);
-    expect(await spokenOrigin(w, sid, 1)).toMatchObject({ surface: 'browser', tabId: tabOne, grant: tabGrant });
-
-    expect(await w.transport.share('screen', 'stopped')).toMatchObject({ status: 'applied' });
-    expect(press.revoked).toEqual([]);
-    expect(await w.transport.share('screen', 'started')).toMatchObject({ status: 'applied' });
-    expect(w.transport.state()).toMatchObject({ phase: 'live', bound: true });
-    await w.trial.stop();
-    expect(press.revoked).toEqual([[tabOne, tabGrant]]);
-    expect(JSON.stringify(w.events)).not.toMatch(new RegExp(`${tabGrant}|${app.sessionId}`, 'u'));
-  }, TEST_MS);
-
-  it.skipIf(hostUnshare)('a camera names no tab on a host that cannot take the tab back: the offer carries the declaration only, nothing is asked of the app and Dan is told the tab is unavailable', async () => {
+  it.each(['screen', 'camera'] as const)('a %s share on the real host: the offer carries the declaration only, nothing is asked of the app and no grant is taken, Dan is told the tab is unavailable, Stop still reaches the host and the call stays', async source => {
     const { w, press } = await originWorld();
     press.resolve = async () => originNamed(windowsClient, tabOne, press.grant());
-    screen(w, 'camera');
-    await enterLive(w, { video: true, share: 'camera', sharing: 'unavailable' });
-    expect(w.tap.sent).toEqual([{ type: 'jarvis.live.offer', sdp: expect.stringContaining('m=video 9 '), share: 'camera' }]);
+    screen(w, source);
+    const { sid } = await enterLive(w, { video: true, share: source, sharing: 'unavailable' });
+    expect(w.tap.sent).toEqual([{ type: 'jarvis.live.offer', sdp: expect.stringContaining('m=video 9 '), share: source }]);
+    expect(Object.keys(w.tap.sent[0]!)).toEqual(['type', 'sdp', 'share']);
     expect(press.asked).toBe(0);
+    expect(w.peer.videos).toEqual([true]);
+    expect(await spokenOrigin(w, sid, 1)).toBeUndefined();
+
+    expect(await w.transport.share(source, 'stopped')).toMatchObject({ status: 'applied' });
+    expect(await w.transport.unshare()).toEqual({ status: 'rejected', reason: 'unsupported', local: true });
+    expect(w.tap.sent.map(frame => frame.type)).toEqual(['jarvis.live.offer', 'jarvis.live.share']);
+    expect(w.transport.state()).toMatchObject({ phase: 'live', bound: true });
     await w.trial.stop();
     expect(press.revoked).toEqual([]);
+    expect(JSON.stringify(w.events)).not.toMatch(new RegExp(`${tabGrant}|${windowsClient}`, 'u'));
+  }, TEST_MS);
+});
+
+// Runs on every host: the entry is bent, so what the client refuses is proven where nothing can answer. A host that says it takes the page and the video but cannot take the tab back is never offered a grant, with or without a declared source.
+describe('Windows Live client: a video share never carries a tab grant to a host that cannot take it back', () => {
+  const video = ['audio', 'video', 'application'];
+  it.each(['screen', 'camera'] as const)('a %s offer with a grant is refused before the wire when the entry says `windowsContext` and `shares` but no `windowsUnshare`', async source => {
+    const w = await world({}, undefined, undefined, { windowsContext: true, windowsUnshare: undefined, shares: ['camera', 'screen'] });
+    expect(await w.transport.start()).toEqual({ status: 'entry', windowsContext: true, windowsUnshare: false, shares: ['camera', 'screen'] });
+    await expect(w.transport.offer(offerSdp(1, video), sharedOf(windowsClient), source)).rejects.toThrow(liveRefusals.noShare);
+    expect(w.tap.sent).toEqual([]);
+    expect(w.transport.state().bound).toBe(false);
+    await w.transport.end();
   }, TEST_MS);
 });
 

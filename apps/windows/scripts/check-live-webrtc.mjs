@@ -46,8 +46,8 @@
 // SIMULATED: the authenticated host (grant, the stamped hangup, closing an orphaned session), the relay and History, Foundry's behaviour and the
 // provider's speech, Realtime (a spy), and the trial controls themselves (a prototype of what Voice would do, not the shipped hook).
 //
-//   node scripts/check-live-webrtc.mjs --client [<backend revision>] [--contracts <revision>]   (default host cb339f209, the Live trial candidate whose apps/backend is origin/main 0189047f0's; 1247e32a5 takes the Windows origin without saying so; b871710ab says so in its entry frame; d6ba0e83d also lets Dan take the shared tab back; 07fb91b4b advertises shares and takes continuous video; no Chromium)
-// The actual Windows client of the optional Live call, against the authenticated host. The oracle is the pinned live-entry-client.testkit.ts (cb339f209, or 1247e32a5, b871710ab, d6ba0e83d and 07fb91b4b for the hosts that take the Windows origin), live-typed-client.testkit.ts (a04ce632a) and
+//   node scripts/check-live-webrtc.mjs --client [<backend revision>] [--contracts <revision>]   (default host cb339f209, the Live trial candidate whose apps/backend is origin/main 0189047f0's; 1247e32a5 takes the Windows origin without saying so; b871710ab says so in its entry frame; d6ba0e83d also lets Dan take the shared tab back; 2b0cd93e3 (merged) advertises shares and takes continuous video; no Chromium)
+// The actual Windows client of the optional Live call, against the authenticated host. The oracle is the pinned live-entry-client.testkit.ts (cb339f209, or 1247e32a5, b871710ab, d6ba0e83d and 2b0cd93e3 for the hosts that take the Windows origin), live-typed-client.testkit.ts (a04ce632a) and
 // live-foundry-fake.testkit.ts (c74e7717c); the host is cb339f209 itself, which holds all of them, the press binding (saveVoicePress binds a press to the owner, the original conversation, kind voice, its id and one hash),
 // the broker's typed lookup `typed_<messageId>` with its stop by `all_work` and its one outcome, and the return after a lost socket. A lost socket keeps the conversation open on the host for that return; the Windows client never
 // returns (it ends honestly and a deliberate new Start is a new call, which ends the kept conversation); a press the store cannot take is a definitive `rejected` receipt on a call that stays open. `--only <file part>` and
@@ -58,9 +58,9 @@
 // owner-session token, the Windows scope header, both subprotocols), grant, epochs, broker, typed press path and the shared receipt rules; the Windows transport, wire module and
 // socket; the main/preload handlers; the host revision's strict contracts. SIMULATED: the owner token, the media (a fake peer, no ICE or DTLS), Foundry, the in-memory store, the work turn,
 // Realtime (a spy), History, the Electron module and IPC bus, the workspace feed, the socket loss (a clean close) and every frame the rig injects or forges. No Electron or Chromium is looked up.
-// Known host baseline: none at cb339f209, 1247e32a5, b871710ab, d6ba0e83d or 07fb91b4b. Any failure of the host's own unmodified live-entry.test.ts stops the run (knownHostDefects below is empty). Only a host whose entry frame advertises BOTH `windowsContext: true`
+// Known host baseline: none at cb339f209, 1247e32a5, b871710ab, d6ba0e83d or 2b0cd93e3. Any failure of the host's own unmodified live-entry.test.ts stops the run (knownHostDefects below is empty). Only a host whose entry frame advertises BOTH `windowsContext: true`
 // (b871710ab) and `windowsUnshare: true` (d6ba0e83d) runs the fixture's shared-tab tests (LIVE_CLIENT_CONTEXT=1 and LIVE_CLIENT_UNSHARE=1); on the older hosts the same fixture proves that the client sends nothing new and says so to Dan, because cb339f209 ends a call that carries an extra field (LIVE_CLIENT_STRICT=1).
-// A host whose entry frame lists `shares` (07fb91b4b, LIVE_CLIENT_SHARES=1) also runs the fixture's video cases: a `screen` or `camera` offer, Stop and resume in one epoch, a revoke that is answered with `stopped`, and a screen share whose first offer names the shared tab (a screen share takes the tab grant without `windowsUnshare`); on every other host the client sends the audio-only offer.
+// A host whose entry frame lists `shares` (2b0cd93e3, LIVE_CLIENT_SHARES=1) also runs the fixture's video cases: a `screen` or `camera` offer, Stop and resume in one epoch with the real capture track ended first, a revoke that is answered with `stopped`; 2b0cd93e3 advertises no `windowsUnshare`, so a video share names no tab on it (the fixture proves the same on every host with a bent entry); on every other host the client sends the audio-only offer.
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, rmdirSync, statSync, symlinkSync, copyFileSync, writeFileSync } from "node:fs";
@@ -92,19 +92,19 @@ const revision = positional || (client ? "cb339f209" : handoff ? "fc93067a5" : t
 const ENTRY_TESTKIT = "apps/backend/src/voice/live-entry-client.testkit.ts";
 const TYPED_TESTKIT = { "apps/backend/src/voice/live-typed-client.testkit.ts": { commit: "a04ce632a", blob: "a15e016c370eda1cacd9a65f4f1758e92ee50640" }, "apps/backend/src/voice/live-foundry-fake.testkit.ts": { commit: "c74e7717c", blob: "c1202f80572d2eefc097d0a58ef560dd4d92ad74" } };
 // Five oracles, because the entry client testkit changed with the host that takes the Windows origin on the first offer (1247e32a5), that host's entry frame says so only from b871710ab on (`windowsContext: true`), only from d6ba0e83d does it
-// also let Dan take the shared tab back (`windowsUnshare: true`; its testkits are unchanged from b871710ab's, only its own live-entry.test.ts differs) and only 07fb91b4b advertises `shares` and takes video (its entry testkit and its own test differ):
+// also let Dan take the shared tab back (`windowsUnshare: true`; its testkits are unchanged from b871710ab's, only its own live-entry.test.ts differs) and only 2b0cd93e3 (the merge of the video host) advertises `shares` and takes video (its entry testkit and its own test differ):
 // a revision is judged against the oracle named by its own commit first, and otherwise against the first whose testkits it carries byte for byte, newest first. `context` and `unshare` are what the host's entry frame advertises (LIVE_CLIENT_CONTEXT=1 and
 // LIVE_CLIENT_UNSHARE=1 run the fixture's shared-tab tests; the others prove that the client then sends nothing new, and says so to Dan), `strict` is a host that ENDS a call for an offer key it does not know (LIVE_CLIENT_STRICT=1 runs the fixture's proof of why none is sent).
 const oracles = [
   {
-    name: "07fb91b4b",
-    commit: "07fb91b4b",
+    name: "2b0cd93e3",
+    commit: "2b0cd93e3",
     context: true,
     unshare: false,
     shares: true,
     strict: false,
-    testkits: { [ENTRY_TESTKIT]: { commit: "07fb91b4b", blob: "c9511f7f49b3a323ccdb294009d5692891cc8ddc" }, ...TYPED_TESTKIT },
-    host: { file: "apps/backend/src/voice/live-entry.test.ts", blob: "30fb134fe408ee097da9c6301ef85861b1c1b71f" },
+    testkits: { [ENTRY_TESTKIT]: { commit: "2b0cd93e3", blob: "c9511f7f49b3a323ccdb294009d5692891cc8ddc" }, ...TYPED_TESTKIT },
+    host: { file: "apps/backend/src/voice/live-entry.test.ts", blob: "b110f854fce66736017f8d81395088c3ca4e0ba5" },
     knownHostDefects: [],
   },
   {
@@ -183,7 +183,7 @@ if (client) {
   const hostBlob = blob(revision, oracle.host.file);
   if (sha.stdout.trim().startsWith(oracle.commit) && hostBlob !== oracle.host.blob) throw new Error(`${oracle.host.file} at ${revision} is ${hostBlob}, not the pinned ${oracle.host.blob}.`);
   blobOfHostTest = hostBlob;
-  console.log(`oracle ${oracle.name}: testkits identical at their pinned commits and ${revision}; host ${oracle.host.file} blob ${hostBlob}${hostBlob === oracle.host.blob ? " (pinned)" : " (NOT the pinned host revision: the harness cut is unverified)"}; the host's entry frame ${oracle.shares ? "advertises shares (camera, screen), so the video tests run; it " : "does not advertise shares, so the client must declare no video; it "}${oracle.context && oracle.unshare ? "advertises windowsContext and windowsUnshare, so the shared-tab tests run" : oracle.context ? `advertises windowsContext but not windowsUnshare, so a shared tab cannot be taken back and ${oracle.shares ? "only a screen share names it" : "the client must send nothing new"}` : "does not advertise windowsContext, so the client must send nothing new"}${oracle.strict ? "; it ends a call that carries a key it does not know" : ""}`);
+  console.log(`oracle ${oracle.name}: testkits identical at their pinned commits and ${revision}; host ${oracle.host.file} blob ${hostBlob}${hostBlob === oracle.host.blob ? " (pinned)" : " (NOT the pinned host revision: the harness cut is unverified)"}; the host's entry frame ${oracle.shares ? "advertises shares (camera, screen), so the video tests run; it " : "does not advertise shares, so the client must declare no video; it "}${oracle.context && oracle.unshare ? "advertises windowsContext and windowsUnshare, so the shared-tab tests run" : oracle.context ? `advertises windowsContext but not windowsUnshare, so a shared tab cannot be taken back and no tab is named${oracle.shares ? " (a video share grants none)" : " and the client must send nothing new"}` : "does not advertise windowsContext, so the client must send nothing new"}${oracle.strict ? "; it ends a call that carries a key it does not know" : ""}`);
 }
 if (sha.stdout.trim().startsWith(HANDSHAKE_PIN.commit)) {
   const pinned = spawnSync("git", ["show", `${HANDSHAKE_PIN.commit}:${HANDSHAKE_PIN.file}`], { cwd: windows, maxBuffer: 64 * 1024 * 1024 });

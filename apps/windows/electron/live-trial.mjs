@@ -17,9 +17,9 @@
 //
 // The Windows context is a second port, and it is only ever for a tab Dan explicitly shared: `windows: { shared(), resolve(), revoke(tabId, grant), holds(tabId, grant) }`. `shared()` says, synchronously and
 // before anything else, which tab the press shared (`{ tabId, title }`), or nothing. No share means nothing is resolved, nothing is named and the offer is exactly `{type, sdp}`: where Dan
-// is, and a typed turn, never travel without a share. A share is named only when this call's entry frame advertised `windowsContext: true` (b871710ab) AND either `windowsUnshare: true` (d6ba0e83d, a share Dan can
-// take back) or the offer declares a `screen` share the host takes (07fb91b4b: its cue is a stop scoped to that tab, and the app's stop receipt is bound to the grant; shared/live-wire.mjs `validEntry`, the host's own signals); a host that
-// did not gets the ordinary call with exactly the offer it knew before, and the result says `sharing: "unavailable"` so Dan is told that Live
+// is, and a typed turn, never travel without a share. A share is named only when this call's entry frame advertised `windowsContext: true` (b871710ab) AND `windowsUnshare: true` (d6ba0e83d, a share Dan can
+// take back; shared/live-wire.mjs `validEntry`, the host's own signals). Nothing else grants a tab: a video share, `screen` included, is Dan's picture and gives Jarvis no control of the browser, so a host that did not advertise both gets the ordinary call
+// with exactly the offer it knew before (a `screen` video is still declared, with no origin and no grant), and the result says `sharing: "unavailable"` so Dan is told that Live
 // cannot use the tab. When it did, the context is resolved once per call, from the capture of the press (never from the current focus), after the entry and the peer's offer and before the one offer;
 // it is never recomputed, retried or dropped to make a call start: a context that cannot be resolved (the share ended, or no grant), or one the host denies, is an honest refusal
 // (`windows_context_unavailable`) and Dan presses Live again for a new one. The grant it holds (the browser tab Dan shared) is released once on every way out of the call, which also mints a fresh
@@ -28,8 +28,9 @@
 // Dan can take the tab back and keep the call: the browser panel's own stop (or closing the tab) is reported by owner-service as `shareChanged()`, and a tab whose grant the panel no longer holds (`windows.holds`,
 // which is also false for a share that was ended and started again: a share is one call's) is unshared. The local stop comes first and is immediate: the held grant is dropped and released in the same
 // turn, before anything is written, and this call never names a grant again. Only then is the host told (`transport.unshare()`, which waits for its word and ends the call visibly when it cannot get it).
-// A tab is never shared during a call: re-sharing a tab is a new call. Dan's video is the renderer's (shared/live-voice.mjs): it stops local capture first and only then tells the host (`jarvis.live.share`), may resume it in the same
-// epoch, and after the host withdrew consent needs a new call, because this client has no reconnect and a fresh offer is a new Live start.
+// A tab is never shared during a call: re-sharing a tab is a new call. Dan's video is the renderer's (shared/live-voice.mjs) and is a separate grant from the tab: it stops the actual capture track first and only then tells the host
+// (`jarvis.live.share`), may resume it in the same epoch, and after the host withdrew consent needs a new call, because this client has no reconnect and a fresh offer is a new Live start. Taking the tab back does not end the video and ending the
+// video does not take the tab back: the host does neither for the other (it stops no work either), so each is stopped by its own control.
 import { lateReceiptType, refusals } from "../shared/voice-text-wire.mjs";
 
 const windowsContextRefusal = "windows_context_unavailable";
@@ -113,9 +114,9 @@ export function createLiveTrial({ transport, peer, realtime, windows, onEnded = 
     if (ending) return leave({ status: "ended", mode: "starting" });
 
     let context;
-    // "unavailable": Dan shared a tab and this host cannot take it (it advertised no `windowsContext`), cannot let him take it back (no `windowsUnshare`) while no `screen` share names it either, or this port cannot tell
+    // "unavailable": Dan shared a tab and this host cannot take it (it advertised no `windowsContext`), cannot let him take it back (no `windowsUnshare`, whatever video is declared), or this port cannot tell
     // when the panel stops it. The call is the ordinary one and Dan is told.
-    const takesTab = entry.windowsContext === true && typeof windows?.holds === "function" && (entry.windowsUnshare === true || share === "screen");
+    const takesTab = entry.windowsContext === true && entry.windowsUnshare === true && typeof windows?.holds === "function";
     let sharing = shared && !takesTab ? "unavailable" : undefined;
     if (shared && !sharing) {
       let named;
