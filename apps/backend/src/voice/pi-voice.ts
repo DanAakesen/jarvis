@@ -208,7 +208,8 @@ export interface PiVoiceTurns {
   /**
    * Runs a turn and returns its verified reply so the Realtime tool handler can send `function_call_output`. Turns started this way
    * do not cancel one another: the shared conversation runs them one after the other, and each ends only through `cancel`, its
-   * deadline or the session.
+   * deadline or the session. A saved message is one route: one already admitted as a correction (see `correct`) starts nothing, cancels
+   * nothing and answers `failed` with no tool run, and a second turn of a message that already started one is still allowed.
    */
   run(turn: PiVoiceTurn): Promise<PiVoiceTurnResult>;
   /** Stops the turn started for that delegation and says nothing more, or every turn in flight when none is named. */
@@ -218,8 +219,11 @@ export interface PiVoiceTurns {
    * starts no turn, cancels or replaces nothing (other turns of the connection are untouched) and speaks nothing, so Dan's first
    * audio interruption is not held up by it. The turn takes it at its next follow-up request to the provider; a turn that has no
    * such request, or that has already ended, never does. Only an `outcome` of `delivered` means the turn took it. Every other
-   * status leaves Dan's words with the caller, to keep for him; nothing is replayed. The outcomes live in this connection's memory:
-   * a caller that needs one after a reconnect stores it itself, and a reconnect never carries a correction to another turn.
+   * status leaves Dan's words with the caller, to keep for him; nothing is replayed. A saved message is one route, never both: one that
+   * already started as its own turn (waiting, running, cancelled or over) is refused as `conflict`, and once admitted it can never run
+   * as a turn here. A refusal claims nothing, so a message refused for another reason may still run as a turn. The outcomes live in
+   * this connection's memory: a caller that needs one after a reconnect stores it itself, and a reconnect never carries a correction
+   * to another turn.
    */
   correct(correction: PiVoiceCorrection): PiVoiceCorrectionTicket;
   /** Primes the shared conversation when the voice session opens, so the first turn does not pay the cold start alone. */
@@ -351,6 +355,10 @@ export function createPiVoiceTurns(options: PiVoiceTurnsOptions): PiVoiceTurns {
   const identity = originIdentity(randomBytes(32));
   // Every admitted correction of this connection by its message id, so a resend gets the same answer after its turn is gone.
   const admitted = new Map<string, Correction>();
+  // The stored messages this connection started as ordinary turns. A saved message is one route, its own turn or a correction of
+  // another, never both: each is claimed synchronously (before the conversation lock, a cancel or any other wait can intervene) and
+  // stays claimed after its turn waited, was cancelled or ended. A second turn of the same message is still one more tool call of it.
+  const started = new Set<string>();
   let running = 0;
 
   async function execute(
@@ -520,6 +528,14 @@ export function createPiVoiceTurns(options: PiVoiceTurnsOptions): PiVoiceTurns {
   }
 
   function launch(turn: PiVoiceTurn, speakResult: boolean): Promise<PiVoiceTurnResult> {
+    // A message already admitted as a correction never also runs: nothing starts, nothing is superseded or cancelled, nothing is
+    // logged or spoken, and no grant or origin is bound for it. Its words were offered to another turn and stay with that route.
+    if (admitted.has(turn.messageId)) {
+      return Promise.resolve({
+        outcome: 'failed', reply: failureWords(detectLanguage([turn.text]), false), acknowledged: false, hadToolActivity: false, writeReceipts: [],
+      });
+    }
+    started.add(turn.messageId);
     // A spoken turn replaces the spoken turn before it; a Realtime tool turn is independent work that only an explicit stop ends.
     if (speakResult) for (const [other, entry] of inFlight) if (entry.speaks) other.abort(superseded);
     const controller = new AbortController();
@@ -574,6 +590,8 @@ export function createPiVoiceTurns(options: PiVoiceTurnsOptions): PiVoiceTurns {
       if (!input.text.trim()) return refuse('empty');
       // The utterance that started a turn is that turn's request; saying it again is a resend, not a correction of it.
       if (input.messageId === input.rootMessageId) return refuse('conflict');
+      // A message that already started as its own turn, whether that turn is waiting, running, cancelled or over, is that turn's request.
+      if (started.has(input.messageId)) return refuse('conflict');
       const earlier = admitted.get(input.messageId);
       if (earlier) {
         // A resend from another origin, such as a new share of the same tab, never gets the receipt of the original, even once its turn is over.

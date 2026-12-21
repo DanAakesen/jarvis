@@ -528,3 +528,92 @@ describe('a second explicit Send while a lookup is pending, run as its own ordin
     expect(registry.size).toBe(0);
   });
 });
+
+describe('one route for each stored press, on the same ordinary route', () => {
+  it('refuses a correction under the id of a Send that waits, was cancelled while it waited, or already ran, and still holds a new one', async () => {
+    const lookup = lookups();
+    const { turns, registry, responses, calls, begins, records, door, expectWordsNowhere } = world({
+      tools: [lookup.tool],
+      replies: ['monday', 'tuesday'].map(day => async (call: Call) => {
+        const turn = turnOf(call);
+        await door.find(turn, 'slot_lookup');
+        await door.call(turn, 'slot_lookup', { day });
+        return sse(created(`resp_${day}`), ...managed(`mcp_${day}`, 'call_tool'), ...message(`${day} is free.`), completed);
+      }),
+    });
+    const a = turns.run(running('42', 'call-a', 'Find a slot'));
+    await lookup.started('monday');
+    // Both Sends were stored and pressed after the first: one waits on the conversation, the other is cancelled while it waits.
+    const waiting = turns.run(running('43', 'call-b', 'Next one'));
+    const cancelled = turns.run(running('44', 'call-d', 'Not that one'));
+    turns.cancel('call-d');
+    expect(await cancelled).toMatchObject({ outcome: 'cancelled' });
+
+    for (const id of ['43', '44']) {
+      const ticket = turns.correct({ ...correct, messageId: id });
+      expect(ticket.admission).toBe('refused');
+      expect(await ticket.outcome).toEqual({ status: 'refused', reason: 'conflict', messageId: id, rootMessageId: '42', text: words });
+    }
+    const held = turns.correct(correct);
+    expect(held.state()).toBe('held');
+    expect(begins).toEqual(['42']);
+    expect(registry.size).toBe(1);
+
+    lookup.finish('monday');
+    expect(await a).toMatchObject({ outcome: 'ok', reply: 'monday is free.' });
+    expect(await held.outcome).toEqual(tooLate('turn_ended'));
+    // The waiting Send runs once as its own turn. A Send that already ran is just as little a correction of it.
+    await lookup.started('tuesday');
+    const over = turns.correct({ ...correct, messageId: '42', rootMessageId: '43' });
+    expect(await over.outcome).toMatchObject({ status: 'refused', reason: 'conflict', messageId: '42', rootMessageId: '43' });
+    lookup.finish('tuesday');
+    expect(await waiting).toMatchObject({ outcome: 'ok', reply: 'tuesday is free.' });
+
+    expect(begins).toEqual(['42', '43']);
+    expect(records).toEqual([{ messageId: '42', tool: 'slot_lookup' }, { messageId: '43', tool: 'slot_lookup' }]);
+    expect(responses()).toHaveLength(2);
+    expect(calls.filter(call => call.url.includes('/cancel'))).toEqual([]);
+    expectWordsNowhere();
+    expect(registry.size).toBe(0);
+  });
+
+  it('never runs a correction it admitted as a turn, and stops no other turn for it, before or after the lookup ends', async () => {
+    const lookup = lookups();
+    const { turns, registry, responses, calls, begins, records, door, expectWordsNowhere } = world({
+      tools: [lookup.tool],
+      replies: [async call => {
+        const turn = turnOf(call);
+        await door.find(turn, 'slot_lookup');
+        await door.call(turn, 'slot_lookup', { day: 'monday' });
+        return sse(created('resp_1'), ...managed('mcp_1', 'call_tool'), ...message('Monday is free.'), completed);
+      }],
+    });
+    const a = turns.run(running('42', 'call-a', 'Find a slot'));
+    await lookup.started('monday');
+    const ticket = turns.correct(correct);
+    expect(ticket.state()).toBe('held');
+
+    // The same stored message now reaches the ordinary route, as a Realtime tool call and as a spoken turn that would replace the first.
+    const asTool = await turns.run(running('c1', 'call-c', words));
+    turns.start({ text: words, messageId: 'c1', sessionId: '7', startedAt: 0, live });
+    expect(asTool).toMatchObject({ outcome: 'failed', acknowledged: false, hadToolActivity: false, writeReceipts: [] });
+    expect(JSON.stringify(asTool)).not.toContain(words);
+    expect(begins).toEqual(['42']);
+    expect(registry.size).toBe(1);
+    expect(responses()).toHaveLength(1);
+
+    lookup.finish('monday');
+    expect(await a).toMatchObject({ outcome: 'ok', reply: 'Monday is free.' });
+    expect(await ticket.outcome).toEqual(tooLate('turn_ended'));
+    expect(await turns.run(running('c1', 'call-c', words))).toMatchObject({ outcome: 'failed' });
+
+    // Still one grant, one provider request, one audited call, nothing cancelled, and the managed no-boundary outcome is unchanged.
+    expect(begins).toEqual(['42']);
+    expect(records).toEqual([{ messageId: '42', tool: 'slot_lookup' }]);
+    expect(responses()).toHaveLength(1);
+    expect(calls.filter(call => call.url.includes('/cancel'))).toEqual([]);
+    expect(turns.correct(correct)).toMatchObject({ admission: 'duplicate', outcome: ticket.outcome });
+    expectWordsNowhere();
+    expect(registry.size).toBe(0);
+  });
+});

@@ -991,5 +991,118 @@ describe('PI voice turns', () => {
       expect(after).toEqual([]);
       expect(before).toEqual([]);
     });
+
+    describe('one route for each saved message', () => {
+      it('refuses a correction under the id of a message that already started as its own turn: running, cancelled or over', async () => {
+        const hold = gate();
+        const started: string[] = [];
+        const offered: string[] = [];
+        const { turns } = setup(correctable(async function* (input, _authorization, signal) {
+          started.push(input.messageId);
+          if (input.messageId === 'A') {
+            await hold.opened;
+            const items = input.continuation!.take(2);
+            offered.push(...items.map(item => item.id));
+            input.continuation!.settle(items, 'accepted');
+            yield 'A is done.';
+            return;
+          }
+          if (input.messageId === 'X') await untilStopped(signal);
+          if (input.messageId === 'W') await hold.opened;
+          yield input.messageId;
+        }));
+        const a = turns.run({ ...turn, messageId: 'A', delegationId: 'call-a' });
+        expect(await turns.run({ ...turn, messageId: 'D' })).toMatchObject({ outcome: 'ok', reply: 'D' });
+        const cancelled = turns.run({ ...turn, messageId: 'X', delegationId: 'call-x' });
+        turns.cancel('call-x');
+        expect(await cancelled).toMatchObject({ outcome: 'cancelled' });
+        const running = turns.run({ ...turn, messageId: 'W' });
+
+        for (const id of ['D', 'X', 'W']) {
+          const ticket = turns.correct(ask('A', id, `words of ${id}`));
+          expect(ticket.admission).toBe('refused');
+          expect(await ticket.outcome).toEqual({ status: 'refused', reason: 'conflict', messageId: id, rootMessageId: 'A', text: `words of ${id}` });
+        }
+        // A new message is still taken, and no refusal touched the turns of the connection.
+        const taken = turns.correct(ask('A', 'C'));
+        hold.open();
+        expect(await a).toMatchObject({ outcome: 'ok' });
+        expect(await running).toMatchObject({ outcome: 'ok', reply: 'W' });
+        expect(await taken.outcome).toMatchObject({ status: 'delivered', messageId: 'C' });
+        expect(offered).toEqual(['C']);
+        expect(started).toEqual(['A', 'D', 'X', 'W']);
+      });
+
+      it('never runs an admitted correction as a turn, cancels or replaces no other turn for it, and keeps its outcome', async () => {
+        const hold = gate();
+        const streamed: string[] = [];
+        const { turns, spoken, busy, logs } = setup(correctable(async function* (input) {
+          streamed.push(input.messageId);
+          await hold.opened;
+          const items = input.continuation!.take(2);
+          input.continuation!.settle(items, 'accepted');
+          yield `${input.messageId} is done.`;
+        }));
+        turns.start({ ...turn, messageId: 'A', delegationId: 'call-a' });
+        const ticket = turns.correct(ask('A', 'C'));
+        expect(ticket.admission).toBe('admitted');
+        const before = { busy: [...busy], logs: logs.length };
+
+        // The reverse race: the same saved message reaches the ordinary route after a turn took it for a correction.
+        const asTool = await turns.run({ ...turn, messageId: 'C', text: 'make it Tuesday', delegationId: 'call-c' });
+        expect(asTool).toEqual({ outcome: 'failed', reply: recoveryCopy.generic.en, acknowledged: false, hadToolActivity: false, writeReceipts: [] });
+        turns.start({ ...turn, messageId: 'C', text: 'make it Tuesday' });
+        expect(streamed).toEqual(['A']);
+        expect({ busy, logs: logs.length }).toEqual(before);
+        expect(ticket.state()).toBe('held');
+
+        hold.open();
+        expect(await ticket.outcome).toEqual({ status: 'delivered', round: 2, messageId: 'C', rootMessageId: 'A', text: 'make it Tuesday' });
+        await new Promise(resolve => setTimeout(resolve, 10));
+        // The spoken turn that started it was not replaced and said its answer once; the correction ran nowhere else.
+        expect(spoken).toEqual(['A is done.']);
+        expect(streamed).toEqual(['A']);
+        // Even over, the message cannot run, and a resend of the correction still gets the receipt it already had.
+        expect(await turns.run({ ...turn, messageId: 'C' })).toMatchObject({ outcome: 'failed', acknowledged: false });
+        expect(streamed).toEqual(['A']);
+        expect(turns.correct(ask('A', 'C'))).toMatchObject({ admission: 'duplicate', outcome: ticket.outcome });
+      });
+
+      it('does not limit a message to one tool call, treats identical words in distinct messages as distinct, and frees an id refused for another reason', async () => {
+        const hold = gate();
+        const streamed: string[] = [];
+        const offered: string[] = [];
+        const { turns } = setup(correctable(async function* (input) {
+          streamed.push(input.messageId);
+          if (input.messageId === 'A') {
+            await hold.opened;
+            const items = input.continuation!.take(2);
+            offered.push(...items.map(item => item.id));
+            input.continuation!.settle(items, 'accepted');
+          }
+          yield 'ok';
+        }));
+        // One press may call a tool more than once: each call is a turn of the same message.
+        const calls = [turns.run({ ...turn, messageId: 'T', delegationId: 'one' }), turns.run({ ...turn, messageId: 'T', delegationId: 'two' })];
+        expect((await Promise.all(calls)).map(result => result.outcome)).toEqual(['ok', 'ok']);
+        expect(streamed).toEqual(['T', 'T']);
+
+        const a = turns.run({ ...turn, messageId: 'A' });
+        const first = turns.correct(ask('A', 'C1', 'Tuesday'));
+        const second = turns.correct(ask('A', 'C2', 'Tuesday'));
+        expect([first.admission, second.admission]).toEqual(['admitted', 'admitted']);
+
+        // A message refused because there was nothing to correct was never held, so it is still free to be its own turn once.
+        const early = turns.correct(ask('gone', 'R'));
+        expect(await early.outcome).toMatchObject({ status: 'refused', reason: 'no_running_turn' });
+        expect(await turns.run({ ...turn, messageId: 'R' })).toMatchObject({ outcome: 'ok' });
+        expect(await turns.correct(ask('A', 'R')).outcome).toMatchObject({ status: 'refused', reason: 'conflict' });
+
+        hold.open();
+        await a;
+        expect(offered).toEqual(['C1', 'C2']);
+        expect([(await first.outcome).status, (await second.outcome).status]).toEqual(['delivered', 'delivered']);
+      });
+    });
   });
 });
