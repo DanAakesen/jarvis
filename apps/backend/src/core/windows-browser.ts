@@ -3,7 +3,7 @@ import type { FastifyBaseLogger, FastifyInstance } from 'fastify';
 import { readWindowsStoppedPassage, windowsPassageRequestSchema, type WindowsPassageReference } from '@jarvis/contracts';
 import { ToolFailure, ToolRefusal } from './tool-registry.js';
 import type { BrowserActionInput } from './browser-agent.js';
-import { assertWindowsActionsAllowed } from './windows-origin.js';
+import { assertWindowsActionsAllowed, type LiveWorkName } from './windows-origin.js';
 import { readStoppedPassage, type StopEvidence, type StopMotion } from './work-context.js';
 import { acceptResolvedPassage, type PassageRead, type StoppedPassageText } from './windows-passage.js';
 
@@ -79,8 +79,29 @@ export interface StoppedPassage {
   readonly reference: WindowsPassageReference;
 }
 
+/**
+ * What the app's accepted receipts say about one continuous motion, told only after the channel accepted the receipt: for
+ * the owner and session it was issued to, once, while its share stood. `started` names the motion (the start command's id) and
+ * the Live call that started it, if any. `stopped` names the motion the server recorded for that tab and share, which the
+ * receipt, if it names one, agrees with, and the stop command's own id. A refusal, a timeout, a cancel, a closed session or
+ * an ended share announces nothing, because none of them says what the motion is doing.
+ */
+export type WindowsMotionReceipt =
+  | { readonly kind: 'started'; readonly owner: string; readonly session: string; readonly tabId: string; readonly grant: string;
+      readonly motionId: string; readonly work?: LiveWorkName }
+  | { readonly kind: 'stopped'; readonly owner: string; readonly session: string; readonly tabId: string; readonly grant: string;
+      readonly motionId: string; readonly stopId: string };
+
 /** How an operation ended without its receipt, for the bounded diagnostic line. */
 type Ended = 'receipt' | 'timeout' | 'cancelled' | 'revoked' | 'disconnected';
+/**
+ * Whether a stop receipt's passage, when it names a motion, names the one the server recorded. A receipt that names no motion
+ * leaves the recorded one; one that names another, or names it in a form that cannot be read, is not that motion's stop.
+ */
+function namesMotion(claimed: unknown, motionId: string): boolean {
+  if (!claimed || typeof claimed !== 'object' || Array.isArray(claimed) || !('motionId' in claimed)) return true;
+  return (claimed as Record<string, unknown>).motionId === motionId;
+}
 /**
  * Fixed client receipt reason codes (`browser-reasons.mjs`) mapped to their `windows_browser.operation` outcome.
  * Client `cancelled` maps to `client_cancelled` so it stays distinguishable from server-side `cancelled`, and
@@ -108,7 +129,12 @@ const receiptReasons = new Map<string, string>([
 ]);
 /** Grants a Voice call revoked (unshared, switched, refused or ended), kept only to refuse their late use. */
 const maxRevokedGrants = 256;
-/** Bounded per-(owner, session, tabId, grant) shared-tab scroll capability and snapshot cache. */
+/**
+ * Bounded cache of per-(owner, session, tabId, grant) shared-tab snapshots that move nothing. An entry whose motion runs, or
+ * that has a command in flight, is the authoritative record of real work and is never evicted to make room: it ends with the
+ * motion (a stop, the app's own end, a newer start on the tab, a revoked share, a closed session, 24 hours), so what is
+ * exempt is bounded by what really moves, at most one motion per physical tab, and not by a number.
+ */
 const maxScrollStates = 64;
 /**
  * Confirmed stops that named a passage, per owner. Only a provisional memory ceiling, far above what one person stops in a
@@ -124,6 +150,7 @@ export const DEFAULT_CONTINUOUS_SCROLL_MAX_MS = 24 * 60 * 60 * 1000;
 export const DEFAULT_LAST_SCROLL_DIRECTION_MAX_MS = 3 * 60 * 1000;
 
 export const internalBrowserActionUnavailableMessage = 'That action is not available in this internal browser tab.';
+const staleMotionStopMessage = 'That motion is no longer the one moving on its tab, so no stop was sent.';
 
 function notPerformedReasonError(value: unknown): ToolRefusal | ToolFailure | undefined {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
@@ -181,6 +208,7 @@ export class WindowsBrowserChannel {
   private readonly stoppedPassages = new Map<string, Map<string, StoppedPassage & { ended: boolean }>>();
   /** Passage reads the app is answering right now, by owner, session, grant and stop; gone the moment the app has answered. */
   private readonly passageReads = new Map<string, PassageReadInFlight>();
+  private readonly motionListeners = new Set<(receipt: WindowsMotionReceipt) => void>();
   private readonly endedScrollOps = new Set<string>();
   private readonly now: () => number;
   private readonly continuousScrollMaxMs: number;
@@ -227,6 +255,53 @@ export class WindowsBrowserChannel {
 
   private scrollStateKey(owner: string, session: string, tabId: string, grant: string): string {
     return `${owner}\u0000${session}\u0000${tabId}\u0000${grant}`;
+  }
+
+  private motionExpired(entry: StoredScrollState): boolean {
+    return entry.continuousScrollActive &&
+      entry.continuousScrollStartedAtMs !== undefined &&
+      this.now() - entry.continuousScrollStartedAtMs >= this.continuousScrollMaxMs;
+  }
+
+  /**
+   * Drops the oldest entries that move nothing once more than `maxScrollStates` of them are held, so a snapshot of some other
+   * tab or share never makes the channel forget a motion that still runs, or the command still on its way for one.
+   */
+  private evictIdleScrollStates(): void {
+    const inFlight = new Set<string>();
+    for (const call of this.pending.values()) {
+      if (call.grant) inFlight.add(this.scrollStateKey(call.owner, call.session, call.tabId, call.grant));
+    }
+    const held = (key: string, entry: StoredScrollState) =>
+      inFlight.has(key) || (entry.continuousScrollActive && !this.motionExpired(entry));
+    let idle = 0;
+    for (const [key, entry] of this.scrollStates) if (!held(key, entry)) idle += 1;
+    for (const [key, entry] of this.scrollStates) {
+      if (idle <= maxScrollStates) return;
+      if (held(key, entry)) continue;
+      this.scrollStates.delete(key);
+      idle -= 1;
+    }
+  }
+
+  /**
+   * A tab moves one motion at a time, whichever share started it, so the start the app just confirmed ends the motion any other
+   * share still holds on that physical tab (owner, session and tab), the way the app's own end notice does. The older share can
+   * then neither be stopped as moving nor claim what moves now; its own stop and a late call of its start change nothing.
+   */
+  private endOtherSharesMotion(owner: string, session: string, tabId: string, grant: string): void {
+    for (const [key, entry] of this.scrollStates) {
+      if (entry.owner !== owner || entry.session !== session || entry.tabId !== tabId || entry.grant === grant) continue;
+      if (!entry.continuousScrollActive) continue;
+      if (entry.activeScrollOpId) this.rememberEndedScrollOp(owner, session, tabId, entry.grant, entry.activeScrollOpId);
+      const base = this.hasFreshScrollDirection(entry) ? entry : this.withoutScrollDirection(entry);
+      this.scrollStates.set(key, {
+        ...base,
+        continuousScrollActive: false,
+        activeScrollOpId: undefined,
+        continuousScrollStartedAtMs: undefined,
+      });
+    }
   }
 
   private endedScrollOpKey(owner: string, session: string, tabId: string, grant: string, opId: string): string {
@@ -283,6 +358,18 @@ export class WindowsBrowserChannel {
       if (entry.owner === owner && entry.session === session && entry.tabId === tabId) {
         this.scrollStates.delete(key);
       }
+    }
+  }
+
+  /**
+   * The app refused a command as "sharing ended" for this share, as it does for any share that is no longer the tab's current
+   * one. That says nothing of the page, so only this share's state and the stop it confirmed go: the motion and confirmed
+   * stop of the share that holds the tab now stay.
+   */
+  private forgetShare(owner: string, session: string, tabId: string, grant: string): void {
+    this.scrollStates.delete(this.scrollStateKey(owner, session, tabId, grant));
+    if (this.confirmedStops.get(this.confirmedStopKey(owner, session, tabId))?.grant === grant) {
+      this.forgetConfirmedStop(owner, session, tabId);
     }
   }
 
@@ -357,9 +444,7 @@ export class WindowsBrowserChannel {
         ? { continuousScrollStartedAtMs: existing.continuousScrollStartedAtMs }
         : {}),
     });
-    while (this.scrollStates.size > maxScrollStates) {
-      this.scrollStates.delete(this.scrollStates.keys().next().value!);
-    }
+    this.evictIdleScrollStates();
   }
 
   /**
@@ -402,6 +487,7 @@ export class WindowsBrowserChannel {
     return latest && { stopId: latest.stopId, grant: latest.grant, reference: latest.reference };
   }
 
+  /** True when the start was recorded and its motion is still running: not refused, and not already ended by the app's own notice. */
   private recordContinuousStartReceipt(
     owner: string,
     session: string,
@@ -409,15 +495,16 @@ export class WindowsBrowserChannel {
     grant: string,
     opId: string,
     direction: 'up' | 'down',
-  ): void {
-    if (this.revoked.has(grant)) return;
+  ): boolean {
+    if (this.revoked.has(grant)) return false;
     const connection = this.connections.get(session);
-    if (connection?.owner !== owner) return;
+    if (connection?.owner !== owner) return false;
     // A new motion leaves the page the last stop came to rest on.
     this.forgetConfirmedStop(owner, session, tabId);
     const key = this.scrollStateKey(owner, session, tabId, grant);
     const existing = this.scrollStates.get(key);
-    if (!existing) return;
+    if (!existing) return false;
+    this.endOtherSharesMotion(owner, session, tabId, grant);
     const alreadyEnded = this.hasEndedScrollOp(owner, session, tabId, grant, opId);
     const now = this.now();
     this.scrollStates.set(key, {
@@ -429,6 +516,53 @@ export class WindowsBrowserChannel {
       activeScrollOpId: alreadyEnded ? undefined : opId,
       continuousScrollStartedAtMs: alreadyEnded ? undefined : now,
     });
+    return !alreadyEnded;
+  }
+
+  /**
+   * Hears every continuous motion the app confirmed started or stopped, in the order its receipts were accepted, so a caller
+   * that tracks the work it started (Live's) can learn what the device itself did. A listener that throws never changes
+   * what the app answered: the receipt, the motion and the stored passage are settled before it is told.
+   */
+  observeMotions(listener: (receipt: WindowsMotionReceipt) => void): () => void {
+    this.motionListeners.add(listener);
+    return () => { this.motionListeners.delete(listener); };
+  }
+
+  private announceMotion(receipt: WindowsMotionReceipt): void {
+    for (const listener of [...this.motionListeners]) {
+      try { listener(receipt); } catch { /* The listener owns its own failure; the app's answer stands. */ }
+    }
+  }
+
+  /**
+   * Whether the motion the start command `motionId` began is, right now, the one moving on this tab under this share: not
+   * stopped, not ended by the app, not run out, not replaced by a newer start (from any caller), and its share not ended.
+   */
+  isMotionRunning(owner: string, session: string, tabId: string, grant: string, motionId: string): boolean {
+    if (this.scrollState(owner, session, tabId, grant)?.continuousScrollActive !== true) return false;
+    return this.scrollStates.get(this.scrollStateKey(owner, session, tabId, grant))?.lastContinuousStartOpId === motionId;
+  }
+
+  /**
+   * Sends the stop for one motion, and only if that motion is still the one moving at the moment of sending, even when the call
+   * that started it settled long ago. A stop frame names no motion, only the tab and the share, so a stop for older motion would
+   * stop the newer one: the check and the send are one step, with nothing awaited between them. Sending is all this does: it
+   * confirms nothing, and only the app's accepted receipt for the stop does (`observeMotions`).
+   */
+  async stopMotion(
+    owner: string,
+    target: { readonly session: string; readonly tabId: string; readonly grant: string; readonly motionId: string },
+    signal: AbortSignal,
+  ): Promise<unknown> {
+    const { session, tabId, grant, motionId } = target;
+    const entry = this.scrollStates.get(this.scrollStateKey(owner, session, tabId, grant));
+    if (!entry || !this.isMotionRunning(owner, session, tabId, grant, motionId)) {
+      throw new ToolRefusal(staleMotionStopMessage);
+    }
+    return this.request(owner, session, {
+      kind: 'act', tabId, input: { tabId, snapshotId: entry.snapshotId, action: 'scroll', mode: 'stop' },
+    }, signal, grant);
   }
 
   recordScrollAct(
@@ -594,24 +728,47 @@ export class WindowsBrowserChannel {
     return this.connections.get(session)?.owner === owner;
   }
 
+  /**
+   * A session id has one connection. One that connects again replaces the first and takes nothing of it: what the first started,
+   * was shown and had in flight ends as if it had closed, so the newer connection can neither stop, claim nor answer it, and no
+   * motion comes back unless the newer connection starts one. The disposer ends only the connection it was made for, once: a late
+   * or repeated close of a replaced connection changes nothing of the newer one.
+   */
   connect(owner: string, session: string, send: Sender): () => void {
-    this.connections.set(session, { owner, send });
+    const connection = { owner, send };
+    if (this.connections.has(session)) this.dropSession(session);
+    this.connections.set(session, connection);
     return () => {
-      this.connections.delete(session);
-      for (const [key, entry] of this.scrollStates) {
-        if (entry.session === session) this.scrollStates.delete(key);
-      }
-      for (const [key, record] of this.confirmedStops) {
-        if (record.session === session) this.confirmedStops.delete(key);
-      }
-      for (const key of this.endedScrollOps) {
-        if (key.includes(`\u0000${session}\u0000`)) this.endedScrollOps.delete(key);
-      }
-      for (const call of [...this.pending.values()]) if (call.session === session) call.settle(false, undefined, 'disconnected');
+      if (this.connections.get(session) === connection) this.dropSession(session);
     };
   }
 
-  async request(owner: string, session: string, request: WindowsBrowserRequest, signal: AbortSignal, grant?: string): Promise<unknown> {
+  private dropSession(session: string): void {
+    this.connections.delete(session);
+    for (const [key, entry] of this.scrollStates) {
+      if (entry.session === session) this.scrollStates.delete(key);
+    }
+    for (const [key, record] of this.confirmedStops) {
+      if (record.session === session) this.confirmedStops.delete(key);
+    }
+    for (const key of this.endedScrollOps) {
+      if (key.includes(`\u0000${session}\u0000`)) this.endedScrollOps.delete(key);
+    }
+    for (const call of [...this.pending.values()]) if (call.session === session) call.settle(false, undefined, 'disconnected');
+  }
+
+  /**
+   * `work` names the Live call the command runs for: a continuous scroll it starts is then reported by `observeMotions` against
+   * that call. It is never taken from the app, and without it the motion is simply not tied to any call.
+   */
+  async request(
+    owner: string,
+    session: string,
+    request: WindowsBrowserRequest,
+    signal: AbortSignal,
+    grant?: string,
+    work?: LiveWorkName,
+  ): Promise<unknown> {
     assertWindowsActionsAllowed(owner);
     signal.throwIfAborted();
     if (grant && this.isRevoked(grant)) {
@@ -665,7 +822,9 @@ export class WindowsBrowserChannel {
         const valueRecord = value && typeof value === 'object' && !Array.isArray(value)
           ? (value as Record<string, unknown>) : undefined;
         const reason = !success && ended === 'receipt' ? valueRecord?.reason : undefined;
-        if (reason === 'page_changed' || reason === 'sharing_ended' || reason === 'tab_unavailable') {
+        if (reason === 'sharing_ended' && grant) {
+          this.forgetShare(owner, session, request.tabId, grant);
+        } else if (reason === 'page_changed' || reason === 'sharing_ended' || reason === 'tab_unavailable') {
           this.clearScrollState(owner, session, request.tabId, grant);
         }
         if (
@@ -677,7 +836,11 @@ export class WindowsBrowserChannel {
           valueRecord.action === 'scroll' &&
           valueRecord.scrollState === 'running'
         ) {
-          this.recordContinuousStartReceipt(owner, session, request.tabId, grant, id, continuousScrollDirection);
+          if (this.recordContinuousStartReceipt(owner, session, request.tabId, grant, id, continuousScrollDirection)) {
+            this.announceMotion({
+              kind: 'started', owner, session, tabId: request.tabId, grant, motionId: id, ...(work ? { work } : {}),
+            });
+          }
         } else if (
           success &&
           grant &&
@@ -702,6 +865,10 @@ export class WindowsBrowserChannel {
             try {
               this.onScrollStopped?.({ owner, motion: running.motion, stopId: id, ...(evidence ? { evidence } : {}) });
             } catch { /* An observer never changes how the stop settled. */ }
+            // Live is told only when the receipt does not name another motion than the one the broker recorded.
+            if (namesMotion(valueRecord.stoppedPassage, motionId)) {
+              this.announceMotion({ kind: 'stopped', owner, session, tabId: request.tabId, grant, motionId, stopId: id });
+            }
           }
         }
         this.log?.info({

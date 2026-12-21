@@ -126,8 +126,20 @@ const ownerSessionEvents = new Set([
   'owner_session.boot_revoke',
 ]);
 
+// The experimental, opt-in Live trial host entry: a call opened, an offer answered, a call ended, a Foundry session the broker reported
+// as orphaned and how its one close ended, how a typed press and its answer were saved, and what a device stop receipt came to.
+const liveEntryEvents = new Set([
+  'voice.live_entry.opened', 'voice.live_entry.offer', 'voice.live_entry.ended', 'voice.live_entry.failed',
+  'voice.live_entry.orphan_reported', 'voice.live_entry.orphan_closed', 'voice.live_entry.orphan_unconfirmed',
+  'voice.live_entry.error', 'voice.live_entry.typed_error', 'voice.live_entry.send_failed',
+  'voice.live_entry.close_failed', 'voice.live_entry.conversation_end_failed', 'voice.live_entry.typed_saved',
+  'voice.live_entry.typed_refused', 'voice.live_entry.typed_answer', 'voice.live_entry.device_stop',
+  'voice.live_entry.typed_undispatched', 'voice.live_entry.typed_undispatched_failed', 'voice.live_entry.typed_stop',
+]);
+
 const events = new Set([
   ...failureEvents,
+  ...liveEntryEvents,
   'request.started', 'request.completed', 'request.origin_denied', 'request.auth_denied',
   ...ownerSessionEvents,
   'server.listening', 'server.stopping', 'server.stopped', 'server.failed',
@@ -434,6 +446,21 @@ function safeFields(input: Record<string, unknown>, historical = false): Record<
     if (['open', 'inspect', 'act'].includes(String(input.kind))) fields.kind = input.kind;
     if (typeof input.outcome === 'string' && windowsBrowserOutcomes.has(input.outcome)) fields.outcome = input.outcome;
     if (Number.isSafeInteger(input.ms) && Number(input.ms) >= 0 && Number(input.ms) <= 600_000) fields.ms = input.ms;
+    return fields;
+  }
+  // One Live trial entry step: our own fixed words, the scope, the epoch and an error class. Never a session, grant, device, offer or endpoint.
+  if (typeof input.msg === 'string' && liveEntryEvents.has(input.msg)) {
+    const fields: Record<string, unknown> = {};
+    if (input.scope === 'iphone' || input.scope === 'windows') fields.scope = input.scope;
+    for (const key of ['reason', 'outcome', 'why', 'where', 'dispatch'] as const) {
+      const value = input[key];
+      if (typeof value === 'string' && /^[a-z_]{1,40}$/u.test(value)) fields[key] = value;
+    }
+    if (typeof input.failure === 'string' && /^[A-Za-z0-9_]{1,60}$/u.test(input.failure)) fields.failure = input.failure;
+    if (Number.isSafeInteger(input.epoch) && Number(input.epoch) >= 1 && Number(input.epoch) <= 1_000) fields.epoch = input.epoch;
+    for (const key of ['video', 'session'] as const) {
+      if (typeof input[key] === 'boolean') fields[key] = input[key];
+    }
     return fields;
   }
   // A later Windows Voice context (#2553): only whether it was applied and why not; never the tab, origin or grant.

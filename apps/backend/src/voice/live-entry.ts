@@ -1,0 +1,1172 @@
+import { randomUUID } from 'node:crypto';
+import { isVoiceSettingsScope, mailSelectionSchema, type MailSelection } from '@jarvis/contracts';
+import type { FastifyBaseLogger, FastifyRequest } from 'fastify';
+import WebSocket from 'ws';
+import type { ConversationStore } from '../core/conversation-store.js';
+import {
+  markVoicePressUndispatched,
+  saveTypedAnswer,
+  saveVoicePress,
+  voicePressContext,
+  type VoicePressContext,
+} from '../core/voice-press.js';
+import { linkWindowsStopsToLive } from '../core/windows-live-effect.js';
+import { isWindowsOriginInput, type WindowsOriginInput } from '../core/windows-origin.js';
+import type { RequestPin, RequestView, WorkContext } from '../core/work-context.js';
+import type { BackendModule } from '../modules.js';
+import type { LiveFrame, LiveOwnerWordsResult } from './live-delegation.js';
+import {
+  bindLiveGrantStops,
+  liveWorkName,
+  type LiveGrantStops,
+  type LiveStopLinkFactory,
+} from './live-device-stop.js';
+import { closeLiveSession, type LiveFoundryTrialPorts } from './live-foundry-trial.js';
+import {
+  answeredFromTransport,
+  createLiveTypedInput,
+  type LiveTypedContext,
+  type LiveTypedInput,
+  type LiveTypedSave,
+  type LiveTypedScope,
+  type LiveTypedStoredReply,
+  type LiveTypedTurn,
+  type LiveTypedUndispatched,
+} from './live-typed-input.js';
+import {
+  createLiveTransport,
+  PROPOSED_LIVE_BOUNDS,
+  type LiveBounds,
+  type LiveCallGrant,
+  type LiveClock,
+  type LiveConnectResult,
+  type LiveGrantedToolCall,
+  type LiveLifecycleEvent,
+  type LiveOrphanOutcome,
+  type LiveSidebandPort,
+  type LiveTransport,
+  type LiveTransportOptions,
+} from './live-webrtc.js';
+import { dataSize, parseVoiceEvent } from './realtime-protocol.js';
+import { resolveVoiceScopeFromRequest } from './settings.js';
+import { VOICE_TOOL_ASK_JARVIS, type VoiceToolIdentity } from './tool-contract.js';
+
+/*
+ * The authenticated host entry to the GPT-Live trial: how Dan deliberately enters and ends ONE Live call from the iPhone or the
+ * Windows app on top of the existing authenticated Voice scope, and the smallest handshake both clients use.
+ *
+ * EXPERIMENTAL and OPT-IN. Only `live-entry-trial.ts` imports this module in production, and `index.ts` mounts that only when the
+ * Live trial deployments are configured (`config.liveTrial`): the Fastify module below registers nothing unless the host passes
+ * `enabled: true`, and a backend that is not given the module has no `/voice/live` route. The ordinary Realtime `/voice` route is
+ * neither read nor changed by it, so Realtime 2.1 stays the default and the only voice a client reaches by default.
+ *
+ * No authority comes from the client. The provider ports (credential, endpoint, deployment), the session config, the executor and
+ * Dan's verified words are injected by the host; the grant (Jarvis session, grant id, origin, device instance) is minted here from
+ * the authenticated socket and is never read from a frame. The client sends only an SDP offer, the closed controls the broker
+ * already allows, an End, and typed text.
+ *
+ * What each word means here, kept apart because they are different evidence:
+ *   delivery    a frame was sent to, or received from, a socket. It is not an effect.
+ *   persistence a typed turn saved to the conversation (the `accepted` receipt), and a Jarvis answer saved under
+ *               `typed-answer:<stored owner message id>` before it is voiced. Neither is "injected" and neither is "heard".
+ *   speech      never confirmed. Nothing in Live says a model spoke or Dan heard anything.
+ *   effect      only a device receipt reported through the broker's `reportEffect` says motion stopped. This module reports none of its own:
+ *               it only routes the Windows stop link's report, for the app's accepted stop receipt of a motion this grant's call started.
+ * `jarvis.live.ended` means the host stopped the call. The broker owns the Foundry session's cleanup: it sends `session.close` over its
+ * sideband and, for a session it could not close (created late, never attached, ended with no sideband, or never confirmed), runs the
+ * host's ONE `closeOrphan` (`closeLiveSession`), once per session, bounded by the injected clock. `onOrphan` is only observational.
+ * `settled()` and `shutdown()` wait for those closers. Whether Foundry confirmed (`closed`) or the host does not know (`unconfirmed`)
+ * is in the server log only, never claimed to the device.
+ *
+ * Typed text is always an answered turn (the broker's single ask lane); there is no context-only mode. Dan's typed message is saved
+ * ONCE through the shared Voice press storage (`saveVoicePress`), under his own press id (`clientMessageId`, which the broker hands
+ * to `persist`) and BEFORE any model or tool effect, and only a `stored` result may dispatch. The press hashes the context both
+ * transports share (`voicePressContext`: the Windows origin and Mail selection exactly as sent, never a grant, call or epoch), and
+ * the broker's `bindContext` still revalidates the current tab grant on every frame. A `saved` result (the same press, same
+ * conversation) proves STORAGE only: it is acknowledged with `existing: true` and the message it saved, nothing is dispatched,
+ * pinned or voiced for it, and it is never read as acceptance, dispatch, completion, speech or permission to replay. A definitive
+ * refusal (a reused id with other words, another context, conversation or explicit `joins` target; a context that is not the shared
+ * shape; a join or storage the store cannot take) stored nothing and resolves `{ refused }`: the typed input shows a `rejected`
+ * receipt (`conflict` or `unavailable`), frees the id and keeps the call open with the draft kept on the device, and nothing runs,
+ * is bound or is marked. A failure whose outcome is unknown (a lost acknowledgement, a thrown store error) is not a refusal: it
+ * rejects, which ends the call, and nothing is retried here. The broker remembers a press's context only for the life of its call,
+ * so after a host replacement (a return) the durable press evidence decides: the same words under the same context are `saved`,
+ * another context is a `conflict`, and a context left out of a retry hashes as another press (the store cannot recover the original).
+ * The Jarvis answer is stored once per press
+ * (`saveTypedAnswer`, inside the broker's ask lane) before it is voiced; an answer that already exists is kept in History and is
+ * not voiced again, because storage cannot say whether it was heard.
+ *
+ * A saved press that never ran. If the call ends while the save is still in flight (hangup, End or a lost socket), the typed input
+ * never hands the saved press to the model, and it names that press once through `onUndispatched`: only its first writer, only after the
+ * socket had closed, never for a `saved`, refused, rejected or run press. The entry then records it through the shared store
+ * (`markVoicePressUndispatched`, evidence only), so History can say the message was stored and never sent instead of leaving it as an
+ * unanswered message. The record never blocks or delays the call's end, retries nothing and starts nothing; a refused or failed record
+ * stays logged and the press stays unknown. A press whose send was attempted, whose receipt was lost or that no mark covers is unknown,
+ * never "sent". A press recorded this way that the client sends again is `saved`: it is acknowledged and never run. `acceptsJoins` is
+ * left off, so a correction (`joins`) is `invalid` with nothing stored until a Live consumer can take it into running work.
+ *
+ * The stop Dan had in view. When a typed frame arrives (before any await of its own save) the entry takes the opaque
+ * `WorkContext.acceptRequest` view for it, and binds it with `noteRequest(owner, message.id, view)` only for the attempt whose
+ * `saveVoicePress` returned `stored`. A `saved`, refused, conflicting or failed attempt never binds, so a slow first write cannot
+ * take a stop that landed meanwhile and a later fresh request sees it. Spoken words reach the host only at `resolveOwnerWords`,
+ * after transcription and long after Dan started speaking, and the broker offers no utterance-start hook: the entry therefore
+ * takes no view for speech. The join owner's bind context carries `acceptRequest()` and `anchorRequest(messageId, view)` for a
+ * spoken request, and a request that has no view stays unknown (a stop is never assumed to be the one meant).
+ *
+ * The device stop. The entry builds ONE stop binding per grant (`bindLiveGrantStops`) when the transport is made, on the app's own Windows
+ * channel (`linkWindowsStopsToLive(app.workspaceCommands.windowsBrowser, ...)`, unless the host injects `stopLink`), and closes it
+ * exactly once, before the transport is closed or revoked, when the grant ends for any reason (replaced, revoked, End, hangup, shutdown,
+ * failure, socket loss). A reconnect of the same grant, with a new epoch, keeps it: that grant is still authorized. A device receipt
+ * reaches only that grant's `transport.reportEffect` and only for the exact call (the link keeps the motions stamped with its own grant,
+ * and the report names that epoch and call); a receipt after the close is `not_stopped`. The Windows app's own Stop, which is the
+ * receipt route itself, is never intercepted, delayed or ended by this link, so it stays available before, during and after a Live call.
+ * On the Windows scope, `resolveOwnerWords` stamps `windowsOrigin.liveWork = liveWorkName(call)` on every call that carries a
+ * host-built origin of this owner: Live cannot say which tool moves a device, and an unstamped call can never be confirmed. Nothing a
+ * client sends is read as a stamp. The stamp is not a stop: Dan's tap-stop of the motion, cancelling a call that has not returned
+ * (`jarvis.live.stop`, which is the broker's own and is never sent to Realtime) and stopping unrelated work are different things, and
+ * only the device's own accepted receipt says the motion stopped. A stop that was refused, cancelled, late or cut off by a
+ * disconnect reports nothing. Nothing in the entry initiates a device stop: the host has no caller of `stops.stop` yet.
+ *
+ * Returning after a lost socket. A call is one socket's grant; the conversation it was in is not. A socket that closes without an End,
+ * after the client has learned the conversation id (the `ready` it sent, or the id a return offer named), ends only that call: its grant,
+ * Foundry session, stop link, runs and media consent are closed as for any end, and the conversation stays open and saved. A new socket
+ * then chooses between two intentions and the wire says which: `jarvis.live.offer {sdp}` is a NEW call (it ends the conversation a lost
+ * socket left open and starts another), and `jarvis.live.offer {sdp, jarvisSessionId}` is a RETURN to that conversation. A return is
+ * granted only to the same owner, the same device kind and the same login (owner session) that the host holds the conversation for, and
+ * only when it is retained after a lost socket or is held by a call whose socket is half open (which is replaced, not ended). Anything
+ * else (an unknown, ended, replaced, revoked or other login's conversation, another device kind, another active call) is refused with
+ * `jarvis.live.refused {status: "denied", reason: "conversation_unavailable"}`: nothing is created, replaced, ended or started, and
+ * there is no silent new conversation. The new connection gets its own grant, Foundry session, stop link and media consent from its own
+ * offer; the old grant's authority is never copied (its stop link reports `not_stopped`, its controls are `stale_grant`), and nothing is
+ * sent to a model or tool again. The same press sent again on the same conversation is `saved` and never runs twice. The host keeps at
+ * most one retained conversation, in memory, with no time bound: it ends when a new call starts, when a return takes it, or when the
+ * service stops. A restart or another replica loses it, and logout leaves it unreachable until the next new call.
+ *
+ * The stop of one typed lookup. The broker lists the Jarvis turn Dan typed as a host lookup under `typed_<messageId>` (no provider `delegationId`,
+ * no `responseId`) and Dan stops just that one from either device with `jarvis.live.stop {target: {kind: 'retained_work', epoch, callId}}`,
+ * at the epoch it started in, while other lookups, playback and a reconnect go on (a delegation stop, `speech` and a hangup never touch
+ * it; `all_work` stops it together with the grant's other work: queued is `never_started`, dispatched is `unconfirmed`, across epochs).
+ * The broker ends its own wait, withholds a late result (nothing is stored or voiced after it) and, only if the turn had
+ * been dispatched, calls the join's `stopRunningWork({callId}, tool)`; a turn still queued on the lane is never started and nothing is
+ * cancelled for it. The entry wraps that one callback so it can only reach the typed turn it ran itself: it keeps a record (grant, epoch,
+ * dispatched) of each typed turn it hands to the broker and forwards the cancel at most once, only for a record whose grant is still this
+ * call's, that was dispatched, and whose broker lookup agrees on epoch and tool and is `stopped`. A `typed_` id that no record of this
+ * grant backs is refused and logged (`voice.live_entry.typed_stop`); the prefix alone is never read as a turn. A provider call (it names
+ * its `delegationId` or `responseId`) passes through to the join unchanged and never reads or marks a typed record, so a provider call
+ * and a lookup that share an id (across epochs, or a lookup first in one epoch) are each cancelled once, by their own identity.
+ * The join's callback is the join owner's, and the entry is not an executor: it passes the exact identity (`{callId}` for a typed
+ * lookup, the full provider identity for a provider call) and never a global cancel. Which turn that aborts is the join's executor
+ * key, which this entry cannot see; in the consumer base (`16dc06243`) it is `delegationId ?? callId`, so a provider call and a lookup
+ * that share a `callId` have different keys unless a provider `delegationId` equals a typed id, and a join that cannot tell them apart
+ * must refuse rather than abort another turn. A stopped or cancelled turn is not a claim about the effect: the broker's receipt says
+ * `unconfirmed` (dispatched) or `never_started`.
+ * A turn that ignores its abort after the call was replaced, revoked or ended never starts its answer write (`grant_ended`): only a
+ * write already started is left to finish.
+ * The typed work frames carry no `delegationId`, and the iPhone and Windows decoders still require one on starts and completions, so
+ * until those owners handle the typed shape (current and resumed) a client does not decode them; nothing here invents one.
+ *
+ * Assumptions, all unverified against a real service: L1 one active Live entry per owner is enough (a second socket replaces the
+ * first); L2 a client that lost its socket sends a return offer once and never falls back to a new call unasked (a socket lost before
+ * `ready` has nothing to return to); L3 a client sends the next offer only after the previous one answered or refused.
+ */
+
+export const LIVE_ENTRY_ROUTE = '/voice/live';
+export const LIVE_ENTRY_MODULE_ID = 'voice-live-entry';
+export const LIVE_ENTRY_MAX_SDP_CHARS = 65_536;
+const MAX_MESSAGE_BYTES = 262_144;
+const MAX_HELD_FRAMES = 256;
+
+/** What the join owner supplies per grant: the existing Jarvis executor and Dan's verified words, never a new prompt or tool list. */
+export type LiveEntryBindings = Omit<
+LiveTransportOptions,
+| 'grant' | 'session' | 'sideband' | 'clock' | 'bounds' | 'sessionConfig' | 'client' | 'onLifecycle' | 'onOrphan' | 'closeOrphan'
+| 'onOrphanSettled' | 'onError'
+> & {
+  /**
+   * Every event this grant's Foundry sideband delivers, seen just before the broker reads it, for a join that must keep the provider's
+   * transcript of Dan's audio (the only record of his spoken words). Observation only: it cannot answer, stop or send, and a throw is
+   * logged and never reaches the broker. Orphan closes attach their own sideband and are not observed.
+   */
+  readonly observeProvider?: (event: Readonly<Record<string, unknown>>) => void;
+};
+
+export interface LiveEntryBindContext {
+  readonly ownerObjectId: string;
+  readonly scope: LiveTypedScope;
+  readonly store: ConversationStore;
+  readonly grant: LiveCallGrant;
+  /** Aborts when the entry ends, for any reason. */
+  readonly signal: AbortSignal;
+  /**
+   * The hooks for a spoken owner message. Call `acceptRequest()` when the request is accepted, before any await of its own storage,
+   * and keep the opaque view for that request only. Where the join owner's storage CREATES Dan's message (never for one it found
+   * already stored or one that failed), call `anchorRequest(messageId, view)` right after that write and before the words reach a
+   * tool. The shared `WorkContext` binds the view to the message and keeps the first pin; with no view nothing is pinned and the
+   * message stays unknown. The entry itself takes no view for speech, because the broker has no utterance-start hook.
+   */
+  readonly acceptRequest: () => RequestView | undefined;
+  readonly anchorRequest: (messageId: string, view: RequestView | undefined) => RequestPin | 'no_view';
+  /** The authenticated request of the socket that opened this call, for a join whose tools act for that owner session. Absent on a host built without one. */
+  readonly request?: FastifyRequest | undefined;
+}
+
+export interface LiveEntryHostOptions {
+  /** Provider ports. Loopback only unless the host that built them opted out; this module never builds them. */
+  readonly ports: LiveFoundryTrialPorts;
+  /** Authored by the server alone (`createLiveTrialSessionConfig`); it never sees the device. */
+  readonly sessionConfig: (grant: LiveCallGrant) => Readonly<Record<string, unknown>>;
+  readonly bind: (context: LiveEntryBindContext) => LiveEntryBindings;
+  /** Validates and binds a Windows typed frame's `windowsOrigin`, `windowsTabGrant` and `mailSelection`. Default: refuse any of them. */
+  readonly bindContext?: (context: LiveTypedContext) => string | undefined;
+  /**
+   * The Windows stop link. `createLiveEntryModule` supplies one per grant on `app.workspaceCommands.windowsBrowser` unless it is given
+   * another (`(binding, report) => linkWindowsStopsToLive(channel, binding, report)`); a host built directly has none unless it passes
+   * one. Built once per grant and closed once when it ends.
+   */
+  readonly stopLink?: LiveStopLinkFactory;
+  readonly clock?: LiveClock;
+  readonly bounds?: LiveBounds;
+  /** `answered` (default): saved text becomes one `ask_jarvis` turn on the broker's lane. `unsupported`: no typed input; it is never announced. */
+  readonly typed?: 'answered' | 'unsupported';
+  readonly newId?: () => string;
+}
+
+type LiveEntryLog = Pick<FastifyBaseLogger, 'info' | 'warn'>;
+
+export interface LiveEntryConnection {
+  readonly scope: LiveTypedScope;
+  readonly ownerObjectId: string;
+  /** The owner session this socket authenticated with; absent for an Entra token. A conversation is only ever returned to by the same one. */
+  readonly ownerSessionId?: string | undefined;
+  readonly store: ConversationStore;
+  /** The server's shared record of the stops Dan has in view. Absent: nothing is pinned (a request then stays unknown). */
+  readonly workContext?: Pick<WorkContext, 'acceptRequest' | 'noteRequest'>;
+  /** The authenticated request of this socket, handed to the join as it is. The entry itself reads nothing from it. */
+  readonly request?: FastifyRequest;
+  readonly log: LiveEntryLog;
+  readonly send: (frame: LiveFrame) => void;
+  readonly close: (code: number, reason: string) => void;
+}
+
+export interface LiveEntry {
+  /** One parsed JSON object from the authenticated socket. */
+  receive(frame: Readonly<Record<string, unknown>>): void;
+  /** The socket is gone: nothing more is sent, and the call ends. */
+  socketClosed(): void;
+  /** Dan's owner session was revoked. */
+  revoke(): void;
+  /**
+   * The service is stopping. Resolves after the call is closed and every orphan close the transport has started has ended. A Foundry
+   * create still pending past its deadline, and a close timer that has not fired yet, start their closer later and are not waited for.
+   */
+  shutdown(): Promise<void>;
+}
+
+export interface LiveEntryHost {
+  open(connection: LiveEntryConnection): LiveEntry;
+  /** Resolves when every transport's session cleanup (`settled()`) that this host has started has finished. */
+  idle(): Promise<void>;
+  /** Ends the one conversation a lost socket left open for its owner to return to, if there is one. Never rejects. */
+  endRetained(): Promise<void>;
+}
+
+export const systemLiveClock: LiveClock = {
+  now: () => performance.now(),
+  after(ms, run) {
+    const timer = setTimeout(run, ms);
+    timer.unref();
+    return () => clearTimeout(timer);
+  },
+};
+
+// The error class only: a message can carry an endpoint, a header or a provider's words.
+const safeFailure = (error: unknown): string => (error instanceof Error ? error.name.replace(/[^A-Za-z0-9_]/gu, '').slice(0, 60) || 'Error' : 'unknown');
+
+type EndReason =
+  | 'end' | 'hangup' | 'content' | 'replaced' | 'revoked' | 'shutdown' | 'failed' | 'refused' | 'invalid' | 'typed' | 'socket';
+
+// A reason the client is told about with `jarvis.live.ended`. A refused offer already said so, and a gone socket cannot hear.
+const NOTIFIED: ReadonlySet<EndReason> = new Set<EndReason>(['end', 'hangup', 'content', 'replaced', 'revoked', 'shutdown', 'failed']);
+const CLOSE: Readonly<Record<EndReason, readonly [number, string]>> = {
+  end: [1000, 'Live ended'],
+  hangup: [1000, 'Live ended'],
+  content: [1000, 'Live ended'],
+  replaced: [1000, 'Live replaced'],
+  revoked: [1008, 'Session ended'],
+  shutdown: [1012, 'Service restarting; reconnect'],
+  failed: [1011, 'Live failed'],
+  refused: [1000, 'Live refused'],
+  invalid: [1008, 'Invalid live event'],
+  typed: [1008, 'Invalid typed input'],
+  socket: [1000, 'Socket closed'],
+};
+const CONTROL_TYPES: ReadonlySet<string> = new Set(['jarvis.live.stop', 'jarvis.live.share', 'jarvis.live.hangup']);
+const TYPED = 'jarvis.voice.input_text';
+
+const hasOnlyKeys = (frame: Readonly<Record<string, unknown>>, allowed: readonly string[]) =>
+  Object.keys(frame).every(key => allowed.includes(key));
+
+const refuseWindowsContext = () => 'Typed context is not supported on a Live call';
+
+// An answer storage did not store as new. Named so the typed input's error log tells it apart from a thrown storage failure.
+class LiveTypedAnswerNotStored extends Error {
+  override readonly name = 'LiveTypedAnswerNotStored';
+  constructor(readonly outcome: string) { super(`Voice answer ${outcome}`); }
+}
+
+const isPromise = <T>(value: Promise<T> | T): value is Promise<T> =>
+  typeof value === 'object' && value !== null && typeof (value as { then?: unknown }).then === 'function';
+
+// A Jarvis conversation id as the store mints it. The client names one only to RETURN to it; the host decides whether that is allowed.
+const CONVERSATION_ID = /^[1-9][0-9]{0,18}$/u;
+
+// The call id the broker lists a host-typed lookup under (live-webrtc.ts W14, built in live-typed-input.ts): a namespace the provider's
+// own call ids never use. The entry never reads it as a permission: a stop reaches a turn only through a record of its own (below).
+const TYPED_CALL_PREFIX = 'typed_';
+
+// One typed Jarvis turn this entry handed to the broker for ONE grant, under the grant and epoch it was accepted for. It is what lets
+// `stopRunningWork` name that turn and no other: the broker's call carries only a call id and a tool.
+interface TypedTurn {
+  readonly grantId: string;
+  readonly epoch: number;
+  dispatched: boolean;
+  cancelled: boolean;
+}
+
+// The conversation a call holds and who it belongs to: the owner, the device kind and the owner session that opened it.
+interface LiveConversationRef {
+  readonly id: string;
+  readonly owner: string;
+  readonly scope: LiveTypedScope;
+  readonly ownerSession: string | undefined;
+}
+
+// The conversation of a call whose socket was lost after the client learned its id. The call itself is gone (grant, transport, stop
+// link and every run ended with the socket); only the conversation stays open, here, for its owner to return to.
+interface RetainedConversation extends LiveConversationRef {
+  readonly store: ConversationStore;
+  readonly log: LiveEntryLog;
+}
+
+interface ActiveCall {
+  /** Ends the call. With `handover` the conversation is not ended: the caller takes it over. */
+  replace(handover?: boolean): Promise<void>;
+  conversation(): LiveConversationRef | undefined;
+}
+
+export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHost {
+  const clock = options.clock ?? systemLiveClock;
+  const bounds = options.bounds ?? PROPOSED_LIVE_BOUNDS;
+  const newId = options.newId ?? randomUUID;
+  const typedMode = options.typed ?? 'answered';
+  // One active entry per owner (L1): a new first offer replaces it, and its work stops with it. At most ONE conversation is kept for a
+  // return after a lost socket, and only while no call is active: a new call, a return or a shutdown ends or takes it, so it never grows.
+  const slot: { active: ActiveCall | undefined; retained: RetainedConversation | undefined } = { active: undefined, retained: undefined };
+  const settling = new Set<Promise<void>>();
+
+  const endRetained = async (): Promise<void> => {
+    const retained = slot.retained;
+    slot.retained = undefined;
+    if (!retained) return;
+    try {
+      await retained.store.endSession(retained.id, { allowWallClockFallback: false });
+    } catch (error) {
+      retained.log.warn({ failure: safeFailure(error) }, 'voice.live_entry.conversation_end_failed');
+    }
+  };
+
+  // The broker owns every orphan close (`closeOrphan` below); the host only waits for what a transport has started. `settled()` never
+  // rejects and covers only the closers running when it is called, so it is called again once a connect attempt has ended.
+  const settle = (target: LiveTransport | undefined) => {
+    if (!target) return;
+    const run = target.settled();
+    settling.add(run);
+    void run.then(() => { settling.delete(run); });
+  };
+
+  const idle = async (): Promise<void> => {
+    while (settling.size > 0) await Promise.all([...settling]);
+  };
+
+  // The ONE close of a Foundry session the broker could not close (attach, `session.close`, wait for `session.closed`), bounded by
+  // the injected clock and never retried. `closed` is Foundry's own confirmation; anything else is `unconfirmed`.
+  const closeOrphan = (sessionId: string): Promise<LiveOrphanOutcome> =>
+    closeLiveSession(options.ports.sideband, sessionId, { clock, attachMs: bounds.attachMs, closeMs: bounds.closeMs });
+
+  const open = (connection: LiveEntryConnection): LiveEntry => {
+    const { scope, ownerObjectId, store, log } = connection;
+    const abort = new AbortController();
+    const held: Array<() => void> = [];
+    const inFlight = new Set<Promise<unknown>>();
+    let finished = false;
+    let opening = false;
+    let openingSdp: string | undefined;
+    let transport: LiveTransport | undefined;
+    let typed: LiveTypedInput | undefined;
+    let grant: LiveCallGrant | undefined;
+    let conversation: Promise<string> | undefined;
+    let teardown: Promise<void> = Promise.resolve();
+    let connecting = 0;
+    let connectSeq = 0;
+    let inFlightSdp: string | undefined;
+    // True while the broker answers a control the client just sent: its frames go out at once, in order, never held.
+    let immediate = false;
+    let pendingFinish: EndReason | undefined;
+    // True while the broker handles a `jarvis.live.hangup`: it stops the call's runs before it reports the end, and the call is final
+    // from the first of those callbacks, but `finish` waits for the control result. A receipt is HTTP and never lands inside that
+    // synchronous window, so a report made in it can only be the transport's own re-entry: it is refused, never recorded or sent.
+    let hangingUp = false;
+    // The conversation this call holds, set once the call has one. `returned` is true for a call that took one over: its client named it.
+    let own: LiveConversationRef | undefined;
+    let returned = false;
+    // True once a `ready` went out: the client then knows the conversation and may return to it.
+    let readySent = false;
+    // True when the call that replaces this one is taking its conversation over, so this call does not end it.
+    let handedOver = false;
+    const ownerKey = ownerObjectId.toLowerCase();
+    let stops: LiveGrantStops | undefined;
+    // The view taken when a typed frame arrived, for the one `persist` the broker calls synchronously inside that `receive`. It is
+    // spent there, before any await, so it belongs to that request only and a later write can never reuse it.
+    let accepting: { readonly id: string; readonly view: RequestView } | undefined;
+
+    const acceptRequest = (): RequestView | undefined => connection.workContext?.acceptRequest(ownerKey);
+    const anchorRequest = (messageId: string, view: RequestView | undefined): RequestPin | 'no_view' => {
+      if (view === undefined || !connection.workContext) return 'no_view';
+      return connection.workContext.noteRequest(ownerKey, messageId, view);
+    };
+
+    // The call's name on the host-built Windows origin, which is how a device receipt is later joined to this call (W15). Only the
+    // Windows scope and an origin built for THIS owner carry it, and every call that has such an origin does: Live cannot tell which
+    // tool moves a device, and an unstamped call can never be confirmed. Anything already on the origin is overwritten or, where
+    // this call may not carry one, removed: a name never comes from a client, and the transport accepts only this grant, epoch and call.
+    const stampLiveWork = (call: LiveGrantedToolCall, owner: LiveOwnerWordsResult): LiveOwnerWordsResult => {
+      if (owner.status !== 'final') return owner;
+      const origin = owner.words.windowsOrigin;
+      if (origin === undefined) return owner;
+      const unnamed = { ...origin };
+      delete unnamed.liveWork;
+      const trusted = scope === 'windows' && typeof origin.ownerId === 'string' && origin.ownerId.toLowerCase() === ownerKey;
+      return {
+        status: 'final',
+        words: { ...owner.words, windowsOrigin: trusted ? { ...unnamed, liveWork: liveWorkName(call) } : unnamed },
+      };
+    };
+
+    // What a press means besides its words, in the one shape both transports hash (`voicePressContext`): the Windows origin and the
+    // Mail selection exactly as the client sent them. The tab grant is a per-connection authorization that `bindContext` revalidates
+    // on every frame, so it is neither part of the press nor of its hash (neither are grant, call or epoch). A context the host's
+    // `bindContext` let through but that is not that shape is `malformed`, never silently dropped from the press's identity.
+    const pressContext = (context: LiveTypedContext): VoicePressContext | undefined | 'malformed' => {
+      let windowsOrigin: WindowsOriginInput | undefined;
+      let mailSelection: MailSelection | undefined;
+      if (context.windowsOrigin !== undefined) {
+        if (!isWindowsOriginInput(context.windowsOrigin)) return 'malformed';
+        windowsOrigin = context.windowsOrigin;
+      }
+      if (context.mailSelection !== undefined) {
+        const parsed = mailSelectionSchema.safeParse(context.mailSelection);
+        if (!parsed.success) return 'malformed';
+        mailSelection = parsed.data;
+      }
+      return voicePressContext({
+        ...(windowsOrigin ? { windowsOrigin } : {}),
+        ...(mailSelection ? { mailSelection } : {}),
+      });
+    };
+
+    // Dan's typed message is committed once, through the shared Voice press storage, under his press id and BEFORE any model or tool
+    // effect. Only `stored` may dispatch, and only that attempt binds the view taken when the frame arrived to the message it stored
+    // (a view is read before the first await below and never taken again here). `saved` proves storage only: the message is
+    // acknowledged as existing and nothing runs, is bound or is voiced for it, so a retry after a lost socket or a replaced host
+    // reconciles the receipt without a new turn. A DEFINITIVE refusal stored nothing and is resolved as `{ refused }`, which the typed
+    // input shows as a `rejected` receipt on a call that stays open: a reused id with other words or another context or conversation
+    // (`conflict`, and a context that is not the shared shape, which no retry can make the same press), and a press storage cannot
+    // take (`unavailable`, which includes a join it will not make). A failure whose outcome is unknown (a lost acknowledgement, a
+    // thrown store error) is NOT a refusal: it rejects, which ends the call, and nothing retries here.
+    const persistTurn = async (turn: LiveTypedTurn): Promise<LiveTypedSave> => {
+      const view = accepting?.id === turn.clientMessageId ? accepting.view : undefined;
+      accepting = undefined;
+      const context = pressContext(turn.context);
+      if (context === 'malformed') {
+        log.warn({ outcome: 'context' }, 'voice.live_entry.typed_refused');
+        return { refused: 'conflict' };
+      }
+      const result = await saveVoicePress(store, {
+        owner: ownerKey,
+        id: turn.clientMessageId,
+        sessionId: turn.jarvisSessionId,
+        text: turn.text,
+        ...(context ? { context } : {}),
+      });
+      if (result.status === 'stored') {
+        const pinned = anchorRequest(result.message.id, view);
+        log.info({ outcome: 'created', why: pinned }, 'voice.live_entry.typed_saved');
+        return { messageId: result.message.id };
+      }
+      if (result.status === 'saved') {
+        log.info({ outcome: 'replayed', ...(result.saved.dispatch ? { dispatch: result.saved.dispatch } : {}) }, 'voice.live_entry.typed_saved');
+        return { messageId: result.saved.messageId, existing: true };
+      }
+      log.warn(
+        { outcome: result.status, ...('reason' in result ? { reason: result.reason } : {}) },
+        'voice.live_entry.typed_refused',
+      );
+      return { refused: result.status === 'conflict' ? 'conflict' : 'unavailable' };
+    };
+
+    // The typed input names a press it saved after the call had ended, so no Jarvis turn was ever handed over. The store records that as
+    // evidence on Dan's own message and does nothing else: no retry, no dispatch, no new press. Nothing waits for it, as nothing waits for
+    // the press's own save, and a refusal (no press, already answered, no store) or a failure only leaves the press unknown.
+    const markUndispatched = (press: LiveTypedUndispatched): Promise<void> =>
+      markVoicePressUndispatched(store, {
+        owner: ownerKey,
+        sessionId: press.jarvisSessionId,
+        requestMessageId: press.messageId,
+      }).then(
+        result => {
+          log.info(
+            { outcome: result.status, ...(result.status === 'unavailable' ? { reason: result.reason } : {}) },
+            'voice.live_entry.typed_undispatched',
+          );
+        },
+        (error: unknown) => {
+          log.warn({ failure: safeFailure(error) }, 'voice.live_entry.typed_undispatched_failed');
+        },
+      );
+
+    // The Jarvis answer, stored once per press and before it is voiced. An answer that already exists (another run of the press, or a
+    // reply committed before this one finished) stays the answer in History and resolves `existing: true` with that message: the
+    // broker records it as stored and this run's text is never voiced on top of it, nor reported as a failure. Whether it was heard is
+    // unknown to storage. Every other refusal, and a store that throws, rejects, which voices nothing and which the broker reports once.
+    const storeAnswer = async (reply: LiveTypedStoredReply): Promise<{ readonly messageId: string; readonly existing?: true }> => {
+      // A write that has not started when the grant ends (replaced, revoked, End, lost socket) never starts: a turn that ignored its
+      // abort cannot write an answer into the conversation of an authority that is gone. A write already started is never cancelled.
+      if (finished) {
+        log.warn({ outcome: 'grant_ended' }, 'voice.live_entry.typed_answer');
+        throw new LiveTypedAnswerNotStored('grant_ended');
+      }
+      const result = await saveTypedAnswer(store, {
+        owner: ownerKey,
+        sessionId: reply.jarvisSessionId,
+        requestMessageId: reply.messageId,
+        text: reply.text,
+        model: null,
+      });
+      if (result.status === 'stored') {
+        log.info({ outcome: 'stored' }, 'voice.live_entry.typed_answer');
+        return { messageId: result.message.id };
+      }
+      if (result.status === 'existing') {
+        log.info({ outcome: 'existing' }, 'voice.live_entry.typed_answer');
+        return { messageId: result.message.id, existing: true };
+      }
+      log.warn(
+        { outcome: result.status, ...(result.status === 'unavailable' ? { reason: result.reason } : {}) },
+        'voice.live_entry.typed_answer',
+      );
+      throw new LiveTypedAnswerNotStored(result.status);
+    };
+
+    const send = (frame: LiveFrame) => {
+      if (finished) return;
+      try { connection.send(frame); } catch (error) { log.warn({ failure: safeFailure(error) }, 'voice.live_entry.send_failed'); }
+    };
+
+    // While a connect is in flight every frame about the call waits until its outcome frame is sent, so a frame about an epoch
+    // never reaches the client before that epoch's `jarvis.live.ready`.
+    const hold = (run: () => void) => {
+      if (connecting > 0 && !immediate) {
+        if (held.length >= MAX_HELD_FRAMES) {
+          finish('failed');
+          return;
+        }
+        held.push(run);
+        return;
+      }
+      run();
+    };
+    const release = () => {
+      const queued = held.splice(0);
+      for (const run of queued) {
+        if (finished) return;
+        run();
+      }
+    };
+
+    const endConversation = async (): Promise<void> => {
+      if (!conversation) return;
+      try {
+        const id = await conversation;
+        await store.endSession(id, { allowWallClockFallback: false });
+      } catch (error) {
+        log.warn({ failure: safeFailure(error) }, 'voice.live_entry.conversation_end_failed');
+      }
+    };
+
+    function finish(reason: EndReason, close?: { readonly code: number; readonly reason: string }): void {
+      if (finished) return;
+      finished = true;
+      // The grant's stop binding ends first, once and whatever ended the grant (replaced, revoked, End, failure, lost socket): nothing the
+      // transport does while it closes can then be joined to a device receipt, a receipt after this is `not_stopped`, and Dan's stop of
+      // its motion refuses. A reconnect of the same grant never reaches here, and the Windows app's own Stop is not this link's to end.
+      try {
+        stops?.close();
+      } catch (error) {
+        log.warn({ where: 'stop_link', failure: safeFailure(error) }, 'voice.live_entry.error');
+      }
+      abort.abort();
+      if (slot.active === entry) slot.active = undefined;
+      held.length = 0;
+      log.info({ reason, session: grant !== undefined }, 'voice.live_entry.ended');
+      try {
+        // The transport owns the Foundry session: it sends `session.close`, stops every call it started and runs the host's one
+        // `closeOrphan` for a session it could not close. A revoked grant is final, so a later connect on it is denied.
+        if (reason === 'revoked') transport?.revoke();
+        else transport?.close();
+      } catch (error) {
+        log.warn({ failure: safeFailure(error) }, 'voice.live_entry.close_failed');
+      }
+      settle(transport);
+      typed?.closeSocket();
+      const [code, text] = close ? [close.code, close.reason] as const : CLOSE[reason];
+      // A lost socket is the one end that leaves the conversation for its owner to return to, and only once the client has learned its id
+      // (a `ready` went out, or it named the id itself). End, hangup, content, a replacement, a revocation, a shutdown and a failure never
+      // do. It is recorded before anything awaits, so a return that arrives at once finds it; the call's own grant, transport, stop link
+      // and runs are closed above and are never carried over.
+      let retain = false;
+      if (reason === 'socket' && own !== undefined && (readySent || returned)) {
+        retain = true;
+        slot.retained = { ...own, store, log };
+      }
+      if (reason !== 'socket') {
+        try {
+          if (NOTIFIED.has(reason)) {
+            connection.send({
+              type: 'jarvis.live.ended',
+              reason,
+              ...(grant ? { jarvisSessionId: grant.jarvisSessionId, grantId: grant.grantId } : {}),
+            });
+          }
+        } catch { /* the socket is already gone */ }
+        try { connection.close(code, text); } catch { /* the socket is already gone */ }
+      }
+      teardown = retain || handedOver ? Promise.resolve() : endConversation();
+    }
+
+    const fail = (error: unknown) => {
+      log.warn({ failure: safeFailure(error) }, 'voice.live_entry.failed');
+      finish('failed');
+    };
+
+    const lifecycle = (event: LiveLifecycleEvent) => {
+      if (finished) return;
+      // Only these two end the whole call. Every other end of an epoch, `replaced` included, leaves the call open for a new offer.
+      if (event.kind === 'ended' && (event.reason === 'hangup' || event.reason === 'content')) {
+        const reason = event.reason;
+        hold(() => typed?.lifecycle(event));
+        if (immediate) pendingFinish = reason;
+        else finish(reason);
+        return;
+      }
+      hold(() => typed?.lifecycle(event));
+    };
+
+    const connect = async (sdp: string): Promise<void> => {
+      const active = transport;
+      if (!active || finished) return;
+      if (inFlightSdp === sdp) return;
+      inFlightSdp = sdp;
+      connectSeq += 1;
+      const seq = connectSeq;
+      connecting += 1;
+      const attempt = active.connect({ sdp });
+      inFlight.add(attempt);
+      let result: LiveConnectResult;
+      try {
+        result = await attempt;
+      } catch (error) {
+        connecting -= 1;
+        inFlight.delete(attempt);
+        settle(active);
+        fail(error);
+        return;
+      }
+      connecting -= 1;
+      inFlight.delete(attempt);
+      // A failed attach or a create that resolved after the end is an orphan the transport found while this attempt ran: its closer is
+      // already running, so waiting on it now covers it. A closer found later is covered by the next `settle` (the end, the shutdown).
+      settle(active);
+      // An End, a revocation or a newer offer took over while this one was in flight: its answer is for nobody.
+      if (finished) return;
+      if (seq !== connectSeq) return;
+      inFlightSdp = undefined;
+      if (result.status === 'ready') {
+        log.info({ outcome: 'ready', epoch: result.epoch, video: result.video }, 'voice.live_entry.offer');
+        readySent = true;
+        // The session, the grant and the epoch are the broker's own, on a first connect and on every resume.
+        send({
+          type: 'jarvis.live.ready',
+          jarvisSessionId: result.jarvisSessionId,
+          grantId: result.grantId,
+          epoch: result.epoch,
+          sdpAnswer: result.sdpAnswer,
+          video: result.video,
+        });
+        release();
+        return;
+      }
+      log.info({ outcome: result.status, reason: result.reason }, 'voice.live_entry.offer');
+      send({ type: 'jarvis.live.refused', status: result.status, reason: result.reason });
+      release();
+      // Nothing of Live exists for the device (or its grant is gone): it uses the ordinary Voice route.
+      if (result.status === 'fallback' || result.reason === 'replaced' || result.reason === 'revoked') finish('refused');
+    };
+
+    // The one answer to an offer that asks to return to a conversation this host cannot hand back: the entry stays open, nothing was
+    // created, replaced or ended, and Dan's client decides whether a NEW call is what he wants. It never starts one by itself.
+    const denyReturn = () => {
+      opening = false;
+      openingSdp = undefined;
+      log.info({ outcome: 'denied', reason: 'conversation_unavailable' }, 'voice.live_entry.offer');
+      send({ type: 'jarvis.live.refused', status: 'denied', reason: 'conversation_unavailable' });
+    };
+
+    // Whether `wanted` is a conversation this very owner, on this device kind and owner session, may return to: the one a lost socket
+    // left open, or the one of a call still held by a socket that has not been seen to close yet. Never another call's, never one that
+    // ended, and nothing a client says about itself decides it.
+    const claimReturn = (wanted: string): 'active' | 'retained' | undefined => {
+      const mine = (candidate: LiveConversationRef | undefined) =>
+        candidate !== undefined && candidate.id === wanted && candidate.owner === ownerKey && candidate.scope === scope &&
+        candidate.ownerSession === connection.ownerSessionId;
+      if (mine(slot.active?.conversation())) return 'active';
+      if (slot.active === undefined && mine(slot.retained)) return 'retained';
+      return undefined;
+    };
+
+    const begin = async (sdp: string, wanted: string | undefined): Promise<void> => {
+      try {
+        const source = wanted === undefined ? undefined : claimReturn(wanted);
+        if (wanted !== undefined && source === undefined) {
+          denyReturn();
+          return;
+        }
+        // A return takes the conversation before anything awaits, so a second return of it finds it taken.
+        if (wanted !== undefined) {
+          returned = true;
+          own = { id: wanted, owner: ownerKey, scope, ownerSession: connection.ownerSessionId };
+          conversation = Promise.resolve(wanted);
+          if (source === 'retained') slot.retained = undefined;
+        }
+        const previous = slot.active;
+        slot.active = entry;
+        if (previous) await previous.replace(source === 'active');
+        if (finished) return;
+        if (wanted === undefined) {
+          // A new call is Dan's choice of a new conversation, and ends the one a lost socket left open.
+          await endRetained();
+          if (finished) return;
+          conversation = store.createSession({ channel: 'voice', language: 'en', ownerObjectId }).then(session => String(session.id));
+        }
+        const jarvisSessionId = await conversation!;
+        if (finished) return;
+        own = { id: jarvisSessionId, owner: ownerKey, scope, ownerSession: connection.ownerSessionId };
+        const minted: LiveCallGrant = {
+          jarvisSessionId,
+          grantId: newId(),
+          origin: scope,
+          deviceInstanceId: newId(),
+          video: [],
+        };
+        grant = minted;
+        const bindings = options.bind({
+          ownerObjectId,
+          scope,
+          store,
+          grant: minted,
+          signal: abort.signal,
+          acceptRequest,
+          anchorRequest,
+          request: connection.request,
+        });
+        // The typed turns this grant handed to the broker, by the call id the broker lists them under, for as long as their run is open.
+        const typedTurns = new Map<string, TypedTurn>();
+        const refuseTypedStop = (why: string) => { log.warn({ outcome: 'refused', why }, 'voice.live_entry.typed_stop'); };
+        // The broker calls `stopRunningWork({callId}, tool)` once Dan's named stop ended a lookup it had already dispatched; its identity
+        // carries no grant, epoch or delegation. Dan's stop of a typed lookup reaches the join's cancel only for the typed turn THIS
+        // entry ran for THIS grant: its own record, dispatched, under the grant and epoch the broker's lookup names, and at most once.
+        // The call id's prefix is never enough: an id nothing of this grant backs is refused and cancels nothing. A provider call (it
+        // names its delegation or response) is the delegation adapter's own: it passes through whatever the call id is, and never reads
+        // or marks a typed record, so a provider call and a lookup that share a call id are each cancelled once, by their own identity.
+        function guardTypedStop(cancel: NonNullable<LiveEntryBindings['stopRunningWork']>): (identity: VoiceToolIdentity, tool: string) => void {
+          const refusal = (turn: TypedTurn, identity: VoiceToolIdentity, tool: string): string | undefined => {
+            if (tool !== VOICE_TOOL_ASK_JARVIS) return 'not_ask_jarvis';
+            if (turn.cancelled) return 'repeated';
+            if (!turn.dispatched) return 'not_dispatched';
+            const view = created.snapshot();
+            if (finished || hangingUp || transport !== created || turn.grantId !== minted.grantId || view.grantId !== minted.grantId) return 'grant_ended';
+            // The broker ended the lookup (`stopped`) before it called here, and only a dispatched one calls at all.
+            const lookup = view.lookups.find(item => item.callId === identity.callId);
+            if (!lookup || lookup.epoch !== turn.epoch || lookup.tool !== tool || !lookup.dispatched || lookup.outcome !== 'stopped') return 'lookup_mismatch';
+            return undefined;
+          };
+          return (identity, tool) => {
+            if (identity.delegationId !== undefined || identity.responseId !== undefined) {
+              cancel(identity, tool);
+              return;
+            }
+            const turn = typedTurns.get(identity.callId);
+            if (!turn) {
+              if (!identity.callId.startsWith(TYPED_CALL_PREFIX)) cancel(identity, tool);
+              else refuseTypedStop('unknown_turn');
+              return;
+            }
+            const why = refusal(turn, identity, tool);
+            if (why) {
+              refuseTypedStop(why);
+              return;
+            }
+            turn.cancelled = true;
+            log.info({ outcome: 'forwarded' }, 'voice.live_entry.typed_stop');
+            cancel(identity, tool);
+          };
+        }
+        const { observeProvider, ...transportBindings } = bindings;
+        const sideband: LiveSidebandPort = observeProvider
+          ? {
+            attach: (sessionId, handlers, signal) => options.ports.sideband.attach(sessionId, {
+              ...handlers,
+              event: event => {
+                try { observeProvider(event); } catch (error) { log.warn({ where: 'observe', failure: safeFailure(error) }, 'voice.live_entry.error'); }
+                handlers.event(event);
+              },
+            }, signal),
+          }
+          : options.ports.sideband;
+        const created: LiveTransport = createLiveTransport({
+          ...transportBindings,
+          ...(bindings.stopRunningWork ? { stopRunningWork: guardTypedStop(bindings.stopRunningWork) } : {}),
+          // The host's trusted words, with this call's name on the Windows origin when (and only when) this grant may stamp it.
+          resolveOwnerWords: (call, signal) => {
+            const resolved = bindings.resolveOwnerWords(call, signal);
+            return isPromise(resolved) ? resolved.then(owner => stampLiveWork(call, owner)) : stampLiveWork(call, resolved);
+          },
+          grant: minted,
+          session: options.ports.session,
+          sideband,
+          clock,
+          bounds,
+          sessionConfig: options.sessionConfig,
+          client: frame => { hold(() => { send(frame); }); },
+          onLifecycle: lifecycle,
+          // The broker reports each orphan once and runs the host's ONE closer for it; reporting here is observational only.
+          onOrphan: () => { log.warn({ scope }, 'voice.live_entry.orphan_reported'); },
+          closeOrphan,
+          onOrphanSettled: (_sessionId, outcome) => {
+            if (outcome.status === 'closed') log.info({ outcome: 'closed' }, 'voice.live_entry.orphan_closed');
+            else log.warn({ outcome: 'unconfirmed', why: outcome.why }, 'voice.live_entry.orphan_unconfirmed');
+          },
+          onError: (error, where) => { log.warn({ where, failure: safeFailure(error) }, 'voice.live_entry.error'); },
+        });
+        transport = created;
+        // ONE stop binding for this grant, before the first connect so no receipt can arrive earlier. It lives until the grant ends
+        // (`finish`); a reconnect of the same grant keeps it. A receipt reaches only this transport.
+        if (options.stopLink) {
+          stops = bindLiveGrantStops({
+            transport: { snapshot: () => created.snapshot(), reportEffect: report => hangingUp ? 'not_stopped' : created.reportEffect(report) },
+            link: options.stopLink,
+            onReport: (_report, outcome) => { log.info({ outcome }, 'voice.live_entry.device_stop'); },
+            onError: error => { log.warn({ where: 'stop_link', failure: safeFailure(error) }, 'voice.live_entry.error'); },
+          });
+        }
+        // The Jarvis turn for a saved typed message, on the transport's one ask lane. A message a `saved` press found already stored
+        // belongs to an earlier dispatch: the broker acknowledges it as existing and never runs it here a second time.
+        const answeredTurn = answeredFromTransport({
+          transport: () => transport,
+          signal: abort.signal,
+          isCurrent: () => !finished,
+          newEventId: newId,
+          store: storeAnswer,
+        });
+        // The same turn, recorded for the one thing the broker's stop cannot tell the join: which turn it was, for which grant and epoch.
+        // A record is made only for an id with no open record, so a reused id never replaces the turn Dan's stop must still reach, and it
+        // is dropped when its run settles. The broker settles a stopped lookup after it has called `stopRunningWork`, so a stop finds it.
+        const answered: typeof answeredTurn = {
+          ...answeredTurn,
+          run: (request, onDispatched, hold) => {
+            const callId = `${TYPED_CALL_PREFIX}${request.messageId}`;
+            if (typedTurns.has(callId)) return answeredTurn.run(request, onDispatched, hold);
+            const turn: TypedTurn = { grantId: request.grantId, epoch: request.epoch, dispatched: false, cancelled: false };
+            typedTurns.set(callId, turn);
+            return answeredTurn.run(request, () => { turn.dispatched = true; onDispatched(); }, hold).finally(() => {
+              if (typedTurns.get(callId) === turn) typedTurns.delete(callId);
+            });
+          },
+        };
+        typed = createLiveTypedInput({
+          scope,
+          jarvisSessionId,
+          persist: persistTurn,
+          onUndispatched: markUndispatched,
+          send: (frame, binding) => {
+            // The binding is the host's scoping and never leaves the server; a frame another call owns is not this socket's to send.
+            if (binding.jarvisSessionId !== jarvisSessionId || (binding.grantId !== undefined && binding.grantId !== minted.grantId)) return;
+            send(frame);
+          },
+          close: (code, reason) => { finish('typed', { code, reason }); },
+          bindContext: options.bindContext ?? refuseWindowsContext,
+          ...(typedMode === 'answered' ? { answered } : {}),
+          onError: error => { log.warn({ failure: safeFailure(error) }, 'voice.live_entry.typed_error'); },
+        });
+        await connect(sdp);
+      } catch (error) {
+        fail(error);
+      }
+    };
+
+    const offer = (frame: Readonly<Record<string, unknown>>) => {
+      const sdp = frame.sdp;
+      const wanted = frame.jarvisSessionId;
+      if (!hasOnlyKeys(frame, ['type', 'sdp', 'jarvisSessionId']) || typeof sdp !== 'string' || sdp.length === 0 || sdp.length > LIVE_ENTRY_MAX_SDP_CHARS) {
+        finish('invalid');
+        return;
+      }
+      // The optional `jarvisSessionId` is the client asking to RETURN to the conversation of a call it lost; without it the offer is a
+      // new call. It carries no authority: the host checks it against what it kept for this owner (`claimReturn`).
+      if (wanted !== undefined && (typeof wanted !== 'string' || !CONVERSATION_ID.test(wanted))) {
+        finish('invalid');
+        return;
+      }
+      if (transport) {
+        // A later offer on the same call is a reconnect: the same grant, a new epoch, the old epoch ended as `replaced`. It may name
+        // only this call's own conversation.
+        if (wanted !== undefined && wanted !== own?.id) {
+          finish('invalid');
+          return;
+        }
+        void connect(sdp);
+        return;
+      }
+      if (opening) {
+        // The same offer again while the call is opening is a retry; anything else waits for the answer (L3).
+        if (sdp !== openingSdp) finish('invalid');
+        return;
+      }
+      opening = true;
+      openingSdp = sdp;
+      void begin(sdp, wanted);
+    };
+
+    const control = (frame: Readonly<Record<string, unknown>>) => {
+      if (!transport) {
+        const requestId = typeof frame.requestId === 'string' && /^[A-Za-z0-9_-]{1,128}$/u.test(frame.requestId) ? frame.requestId : undefined;
+        send({
+          type: 'jarvis.live.control.result',
+          for: typeof frame.type === 'string' ? frame.type.slice(0, 64) : 'unknown',
+          ...(requestId ? { requestId } : {}),
+          result: { status: 'rejected', reason: 'not_live' },
+        });
+        return;
+      }
+      immediate = true;
+      hangingUp = frame.type === 'jarvis.live.hangup';
+      try {
+        transport.fromClient(frame);
+      } catch (error) {
+        fail(error);
+      } finally {
+        immediate = false;
+        hangingUp = false;
+      }
+      // A hangup or content close ends the call after its control result went out, not before.
+      const reason = pendingFinish;
+      pendingFinish = undefined;
+      if (reason) finish(reason);
+    };
+
+    const typedInput = (frame: Readonly<Record<string, unknown>>) => {
+      if (typed) {
+        // The request is accepted here, before any await of its own save, so the stop Dan has in view is the one on record NOW. The
+        // broker calls `persist` synchronously inside `receive`, which spends this view; a duplicate frame never calls it again.
+        const id = typeof frame.clientMessageId === 'string' ? frame.clientMessageId.toLowerCase() : undefined;
+        const view = id === undefined ? undefined : acceptRequest();
+        accepting = id !== undefined && view !== undefined ? { id, view } : undefined;
+        try {
+          typed.receive(frame);
+        } finally {
+          accepting = undefined;
+        }
+        return;
+      }
+      // No call yet: the client sends typed text only after a `jarvis.voice.input_text.ready`, which only a live epoch announces.
+      if (typeof frame.clientMessageId !== 'string') {
+        finish('invalid');
+        return;
+      }
+      send({ type: `${TYPED}.receipt`, clientMessageId: frame.clientMessageId, status: 'rejected', reason: 'not_ready' });
+    };
+
+    const entry: LiveEntry & ActiveCall = {
+      receive(frame) {
+        if (finished) return;
+        const type = frame.type;
+        if (type === 'jarvis.live.offer') offer(frame);
+        else if (type === 'jarvis.live.end') {
+          if (!hasOnlyKeys(frame, ['type'])) finish('invalid');
+          else finish('end');
+        } else if (typeof type === 'string' && CONTROL_TYPES.has(type)) control(frame);
+        else if (type === TYPED) typedInput(frame);
+        else finish('invalid');
+      },
+      socketClosed() {
+        finish('socket');
+      },
+      revoke() {
+        finish('revoked');
+      },
+      async shutdown() {
+        finish('shutdown');
+        await teardown;
+        await Promise.allSettled([...inFlight]);
+        // A create or an attach that ended after the first `settle` has started its closer by now.
+        settle(transport);
+        await idle();
+      },
+      async replace(handover = false) {
+        handedOver = handover;
+        finish('replaced');
+        await teardown;
+      },
+      conversation: () => own,
+    };
+
+    log.info({ scope }, 'voice.live_entry.opened');
+    send({ type: 'jarvis.live.entry', experimental: true, scope, maxSdpChars: LIVE_ENTRY_MAX_SDP_CHARS });
+    return entry;
+  };
+
+  return { open, idle, endRetained };
+}
+
+export interface LiveEntryModuleOptions extends LiveEntryHostOptions {
+  /** Nothing is registered unless this is exactly `true`. A production backend is never given this module. */
+  readonly enabled: boolean;
+}
+
+type LiveEntryApp = Parameters<BackendModule['registerRoutes']>[0];
+
+function closeSocket(socket: WebSocket, code: number, reason: string): void {
+  if (socket.readyState === WebSocket.OPEN) socket.close(code, reason);
+  else if (socket.readyState === WebSocket.CONNECTING) socket.terminate();
+}
+
+const firstHeaderValue = (raw: string | readonly string[] | undefined): string | undefined => {
+  if (typeof raw === 'string') return raw;
+  if (Array.isArray(raw)) return raw.find((entry): entry is string => typeof entry === 'string' && entry.trim().length > 0);
+  return undefined;
+};
+
+function registerLiveEntryRoute(app: LiveEntryApp, host: LiveEntryHost): void {
+  app.get(LIVE_ENTRY_ROUTE, { websocket: true }, (socket, request) => {
+    const log = request.log as FastifyBaseLogger;
+    if (app.isStopping) {
+      closeSocket(socket, 1012, 'Service restarting; reconnect');
+      return;
+    }
+    if (request.principal === null) {
+      closeSocket(socket, 1008, 'Unauthorized');
+      return;
+    }
+    const query = (request.query ?? {}) as Record<string, unknown>;
+    if (Object.keys(query).some(key => key !== 'scope')) {
+      closeSocket(socket, 1008, 'Unsupported voice query parameter');
+      return;
+    }
+    const rawScope = query.scope;
+    if (rawScope !== undefined && !isVoiceSettingsScope(rawScope)) {
+      closeSocket(socket, 1008, 'Invalid voice scope');
+      return;
+    }
+    const windowsHeader = firstHeaderValue(request.headers['x-jarvis-windows-client']);
+    const scope = resolveVoiceScopeFromRequest({
+      explicitScope: rawScope,
+      headerScope: firstHeaderValue(request.headers['x-jarvis-voice-scope']),
+      windowsClient: typeof windowsHeader === 'string' && windowsHeader.trim().length > 0,
+      deviceLabel: request.ownerSession?.deviceLabel,
+      userAgent: firstHeaderValue(request.headers['user-agent']),
+    });
+    const store = app.conversationStore;
+    if (!store) {
+      closeSocket(socket, 1011, 'Conversation storage unavailable');
+      return;
+    }
+    if (request.principal.objectId.toLowerCase() !== app.ownerObjectId.toLowerCase()) {
+      closeSocket(socket, 1008, 'Forbidden');
+      return;
+    }
+    // The grant's origin is the device kind, so a call that cannot say which device it is on is refused rather than guessed.
+    if (scope === 'shared') {
+      closeSocket(socket, 1008, 'Live needs an iPhone or Windows voice scope');
+      return;
+    }
+
+    const entry = host.open({
+      scope,
+      ownerObjectId: request.principal.objectId,
+      ownerSessionId: request.ownerSession?.id,
+      store,
+      workContext: app.workContext,
+      request,
+      log,
+      send: frame => {
+        if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify(frame));
+      },
+      close: (code, reason) => { closeSocket(socket, code, reason); },
+    });
+
+    const unregisterSessionConnection = request.ownerSession
+      ? app.ownerSessionConnections?.register(request.ownerSession.id, () => { entry.revoke(); }) ?? (() => {})
+      : () => {};
+    const shutdown = async () => { await entry.shutdown(); };
+    app.shutdownConnections.add(shutdown);
+
+    socket.on('message', (data, binary) => {
+      if (dataSize(data) > MAX_MESSAGE_BYTES) {
+        closeSocket(socket, 1009, 'Live message too large');
+        return;
+      }
+      const frame = parseVoiceEvent(data, binary);
+      if (!frame || typeof frame.type !== 'string') {
+        closeSocket(socket, 1008, 'Invalid live event');
+        return;
+      }
+      entry.receive(frame);
+    });
+    const gone = () => {
+      unregisterSessionConnection();
+      entry.socketClosed();
+      // A closer the broker already runs for this call keeps the shutdown hook until Foundry answers or the close deadline passes.
+      void shutdown().finally(() => { app.shutdownConnections.delete(shutdown); });
+    };
+    socket.once('close', gone);
+    socket.once('error', gone);
+  });
+}
+
+/** The opt-in Fastify module for `/voice/live`. Registers nothing unless `enabled` is exactly `true`. */
+export function createLiveEntryModule(options: LiveEntryModuleOptions): BackendModule {
+  return {
+    id: LIVE_ENTRY_MODULE_ID,
+    tools: [],
+    registerRoutes: async app => {
+      if (options.enabled !== true) return;
+      // The stop link is one per grant on the app's own Windows channel, unless the host injected another: the same channel that
+      // takes the Windows app's receipts, so a Stop the app makes itself is observed and never routed through this module.
+      const stopLink: LiveStopLinkFactory = options.stopLink ??
+        ((binding, report) => linkWindowsStopsToLive(app.workspaceCommands.windowsBrowser, binding, report));
+      const host = createLiveEntryHost({ ...options, stopLink });
+      registerLiveEntryRoute(app, host);
+      // A conversation a lost socket left open for its owner is not any connection's to end, so the app's own shutdown ends it.
+      app.shutdownConnections.add(() => host.endRetained());
+    },
+  };
+}

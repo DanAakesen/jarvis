@@ -32,12 +32,14 @@ import { classifyResultStatus } from '../pi/action-outcome.js';
 import { runFastPathToolCall } from './tool-origin.js';
 import { ToolFailure, ToolRefusal, type RegisteredTool } from './tool-registry.js';
 import {
+  BrowserTabBusyRefusal,
   DEFAULT_CONTINUOUS_SCROLL_MAX_MS,
   DEFAULT_LAST_SCROLL_DIRECTION_MAX_MS,
   WindowsBrowserChannel,
   type ObservedScrollStop,
   type WindowsBrowserFrame,
   type WindowsBrowserRequest,
+  type WindowsMotionReceipt,
 } from './windows-browser.js';
 import {
   bindWindowsTurn,
@@ -4265,6 +4267,452 @@ describe('the real Windows Chat turn for a web destination', () => {
     });
   });
 
+  describe('keeping the motion that moves while the channel holds other tabs and shares', () => {
+    const owner = 'owner-1';
+    const url = 'https://example.org/article';
+    const noSignal = () => new AbortController().signal;
+    type Held = ReturnType<typeof moving>;
+
+    function moving(options?: ConstructorParameters<typeof WindowsBrowserChannel>[0]) {
+      const channel = new WindowsBrowserChannel(options);
+      const frames: WindowsBrowserFrame[] = [];
+      const motions: WindowsMotionReceipt[] = [];
+      channel.observeMotions((receipt) => { motions.push(receipt); });
+      const join = (sessionId = randomUUID()) => ({
+        sessionId,
+        leave: channel.connect(owner, sessionId, (frame) => { frames.push(frame); return true; }),
+      });
+      const { sessionId: session, leave: disconnect } = join();
+      const share = (tab: string, shareGrant: string, inSession = session) =>
+        channel.recordSnapshot(owner, inSession, tab, shareGrant, { supportsContinuousScroll: true, snapshotId: 's1', url });
+      /** One scroll command under a share, sent now; the app's receipt for it is up to the test. */
+      const send = (tab: string, shareGrant: string, mode: 'continuous' | 'stop', inSession = session, signal: AbortSignal = noSignal()) => {
+        const pending = channel.request(owner, inSession, {
+          kind: 'act', tabId: tab, input: { action: 'scroll', snapshotId: 's1', mode, ...(mode === 'continuous' ? { direction: 'down' } : {}) },
+        } as WindowsBrowserRequest, signal, shareGrant);
+        const id = frames.at(-1)!.id;
+        const answer = () => channel.receipt(owner, inSession, id, tab, true, {
+          acted: true, action: 'scroll', scrollState: mode === 'continuous' ? 'running' : 'stopped',
+        });
+        return { id, pending, answer };
+      };
+      const answered = async (call: ReturnType<typeof send>) => {
+        call.answer();
+        await call.pending;
+        return call.id;
+      };
+      const start = (tab: string, shareGrant: string, inSession = session) => answered(send(tab, shareGrant, 'continuous', inSession));
+      const stop = (tab: string, shareGrant: string, inSession = session) => answered(send(tab, shareGrant, 'stop', inSession));
+      /** Snapshots of tabs and shares that move nothing, as the other tabs of a busy window do while a motion runs. */
+      const churn = (count: number) => Array.from({ length: count }, () => {
+        const tab = `web-${randomUUID()}`;
+        const shareGrant = randomUUID();
+        share(tab, shareGrant);
+        return { tab, shareGrant };
+      });
+      const stopMotion = (tab: string, shareGrant: string, motionId: string, inSession = session) => {
+        const sending = channel.stopMotion(owner, { session: inSession, tabId: tab, grant: shareGrant, motionId }, noSignal());
+        return { stopId: frames.at(-1)!.id, sending };
+      };
+      return { channel, frames, motions, session, join, disconnect, share, send, answered, start, stop, churn, stopMotion };
+    }
+    const running = (held: Held, tab: string, shareGrant: string, motionId: string, inSession = held.session) =>
+      held.channel.isMotionRunning(owner, inSession, tab, shareGrant, motionId);
+    const stopped = (held: Held) => held.motions.filter((receipt) => receipt.kind === 'stopped');
+
+    it('keeps a moving tab targetable through snapshots of 70 other tabs and shares, with its stop in flight too, and reports the accepted stop once', async () => {
+      const held = moving();
+      const { channel, session, motions, share, start, churn, stopMotion } = held;
+      const tab = `web-${randomUUID()}`;
+      const shareId = randomUUID();
+      share(tab, shareId);
+      const motionId = await start(tab, shareId);
+      churn(70);
+      expect(running(held, tab, shareId, motionId)).toBe(true);
+
+      const { stopId, sending } = stopMotion(tab, shareId, motionId);
+      churn(70);
+      expect(running(held, tab, shareId, motionId)).toBe(true);
+      expect(motions).toHaveLength(1);
+      const receipt = { acted: true, action: 'scroll', scrollState: 'stopped' };
+      expect(channel.receipt(owner, session, stopId, tab, true, receipt)).toBe(true);
+      await sending;
+      expect(channel.receipt(owner, session, stopId, tab, true, receipt)).toBe(false);
+      expect(motions).toEqual([
+        { kind: 'started', owner, session, tabId: tab, grant: shareId, motionId },
+        { kind: 'stopped', owner, session, tabId: tab, grant: shareId, motionId, stopId },
+      ]);
+      expect(running(held, tab, shareId, motionId)).toBe(false);
+    });
+
+    it('credits a stop only when the app accepted it: nothing moving is no stop, no readable anchor is still a stop, and a late reply of an older request clears no newer motion', async () => {
+      const held = moving();
+      const { channel, session, share, start, send, stop } = held;
+      const tab = `web-${randomUUID()}`;
+      const shareId = randomUUID();
+      share(tab, shareId);
+      await start(tab, shareId);
+
+      // The app refuses a stop with "Nothing was moving." as a plain failure, so no stop is credited or announced.
+      const idle = send(tab, shareId, 'stop');
+      const refused = expect(idle.pending).rejects.toMatchObject({ outcomeUnknown: true });
+      expect(channel.receipt(owner, session, idle.id, tab, false, { reason: 'failed' })).toBe(true);
+      await refused;
+      expect(stopped(held)).toEqual([]);
+
+      // A start the caller gave up on is answered late, after a newer motion began: the reply is dropped and the newer motion stays.
+      const giveUp = new AbortController();
+      const older = send(tab, shareId, 'continuous', session, giveUp.signal);
+      const gone = expect(older.pending).rejects.toMatchObject({ outcomeUnknown: true });
+      giveUp.abort();
+      await gone;
+      const newer = await start(tab, shareId);
+      expect(channel.receipt(owner, session, older.id, tab, false, { reason: 'page_changed' })).toBe(false);
+      expect(running(held, tab, shareId, newer)).toBe(true);
+
+      // A stop with no passage evidence, as the app sends it when the page has no readable anchor, ends the newer motion only.
+      const stopId = await stop(tab, shareId);
+      expect(stopped(held)).toEqual([{ kind: 'stopped', owner, session, tabId: tab, grant: shareId, motionId: newer, stopId }]);
+      expect(running(held, tab, shareId, newer)).toBe(false);
+    });
+
+    it('keeps the entry of a start that is still on its way to the app, so the motion it begins is named when its receipt comes', async () => {
+      const held = moving();
+      const { motions, session, share, send, churn } = held;
+      const tab = `web-${randomUUID()}`;
+      const shareId = randomUUID();
+      share(tab, shareId);
+      const call = send(tab, shareId, 'continuous');
+      churn(70);
+      call.answer();
+      await call.pending;
+      expect(motions).toEqual([{ kind: 'started', owner, session, tabId: tab, grant: shareId, motionId: call.id }]);
+      expect(running(held, tab, shareId, call.id)).toBe(true);
+    });
+
+    it('still forgets the oldest snapshots that move nothing, and counts a motion that ran out as one of them', async () => {
+      let nowMs = Date.parse('2026-05-01T10:00:00.000Z');
+      const held = moving({ now: () => nowMs, continuousScrollMaxMs: 60_000 });
+      const { channel, session, share, start, churn } = held;
+      const [oldest] = churn(1);
+      const tab = `web-${randomUUID()}`;
+      const shareId = randomUUID();
+      share(tab, shareId);
+      const motionId = await start(tab, shareId);
+      const others = churn(64);
+      const stands = (entry: { tab: string; shareGrant: string }) => channel.scrollState(owner, session, entry.tab, entry.shareGrant) !== undefined;
+      expect(stands(oldest!)).toBe(false);
+      expect(stands(others[0]!)).toBe(true);
+      expect(stands(others.at(-1)!)).toBe(true);
+      expect(running(held, tab, shareId, motionId)).toBe(true);
+
+      nowMs += 60_000;
+      const [newest] = churn(1);
+      expect(stands({ tab, shareGrant: shareId })).toBe(false);
+      expect(stands(others[0]!)).toBe(false);
+      expect(stands(others[1]!)).toBe(true);
+      expect(stands(newest!)).toBe(true);
+      expect(running(held, tab, shareId, motionId)).toBe(false);
+    });
+
+    it('lets a start under another share take the tab: the older share is neither moving nor stoppable, and it claims nothing of the newer motion', async () => {
+      const held = moving();
+      const { channel, frames, session, share, start, stopMotion } = held;
+      const tab = `web-${randomUUID()}`;
+      const first = randomUUID();
+      const second = randomUUID();
+      // The app takes a command only under the tab's current share, so the older share is used before the newer one is seen.
+      share(tab, first);
+      const older = await start(tab, first);
+      share(tab, second);
+      const newer = await start(tab, second);
+      expect(running(held, tab, first, older)).toBe(false);
+      expect(running(held, tab, second, newer)).toBe(true);
+      expect(channel.scrollState(owner, session, tab, first)?.continuousScrollActive).toBe(false);
+
+      const sent = frames.length;
+      await expect(stopMotion(tab, first, older).sending).rejects.toThrow(ToolRefusal);
+      expect(frames).toHaveLength(sent);
+      // The call that started the older motion records its own start again, late, and moves nothing.
+      channel.recordScrollAct(owner, session, tab, first, { mode: 'continuous', direction: 'down', scrollState: 'running' });
+      expect(running(held, tab, first, older)).toBe(false);
+      expect(stopped(held)).toEqual([]);
+      expect(running(held, tab, second, newer)).toBe(true);
+
+      const { stopId, sending } = stopMotion(tab, second, newer);
+      expect(channel.receipt(owner, session, stopId, tab, true, { acted: true, action: 'scroll', scrollState: 'stopped' })).toBe(true);
+      await sending;
+      expect(stopped(held)).toEqual([{ kind: 'stopped', owner, session, tabId: tab, grant: second, motionId: newer, stopId }]);
+    });
+
+    it('keeps the newer share\'s motion and confirmed stop when the app refuses an older share\'s command as it does any grant that is no longer the tab\'s', async () => {
+      const held = moving();
+      const { channel, frames, session, share, start, send, stopMotion } = held;
+      const tab = `web-${randomUUID()}`;
+      const first = randomUUID();
+      const second = randomUUID();
+      // The older share is not remembered here, so the app decides.
+      share(tab, second);
+      const newer = await start(tab, second);
+      const refuseOlderStop = async () => {
+        const call = send(tab, first, 'stop');
+        const refused = expect(call.pending).rejects.toThrow(/Sharing ended for this tab\. Ask Dan to share the tab again\./u);
+        expect(frames.at(-1)).toMatchObject({ kind: 'act', tabId: tab, grant: first });
+        expect(channel.receipt(owner, session, call.id, tab, false, { reason: 'sharing_ended' })).toBe(true);
+        await refused;
+      };
+
+      await refuseOlderStop();
+      expect(running(held, tab, second, newer)).toBe(true);
+      expect(stopped(held)).toEqual([]);
+
+      const { stopId, sending } = stopMotion(tab, second, newer);
+      expect(channel.receipt(owner, session, stopId, tab, true, { acted: true, action: 'scroll', scrollState: 'stopped' })).toBe(true);
+      await sending;
+      expect(channel.confirmedStop(owner, session, tab, second, newer)).toEqual({ stopId });
+      await refuseOlderStop();
+      expect(channel.confirmedStop(owner, session, tab, second, newer)).toEqual({ stopId });
+      expect(stopped(held)).toEqual([{ kind: 'stopped', owner, session, tabId: tab, grant: second, motionId: newer, stopId }]);
+    });
+
+    it('ends the older share even when the app already ended the newer motion, and never brings an ended motion back', async () => {
+      const held = moving();
+      const { channel, session, motions, share, start, send, answered } = held;
+      const tab = `web-${randomUUID()}`;
+      const first = randomUUID();
+      const second = randomUUID();
+      share(tab, first);
+      const older = await start(tab, first);
+      share(tab, second);
+      const newer = send(tab, second, 'continuous');
+      expect(channel.scrollEnded(owner, session, newer.id, tab)).toBe(true);
+      await answered(newer);
+      expect(running(held, tab, first, older)).toBe(false);
+      expect(running(held, tab, second, newer.id)).toBe(false);
+      expect(channel.scrollEnded(owner, session, older, tab)).toBe(false);
+      expect(motions).toEqual([{ kind: 'started', owner, session, tabId: tab, grant: first, motionId: older }]);
+    });
+
+    it('is not changed by a start under a share that ended, and a share that ends takes only its own motion', async () => {
+      const held = moving();
+      const { channel, session, share, start, send, stopMotion } = held;
+      const tab = `web-${randomUUID()}`;
+      const first = randomUUID();
+      const second = randomUUID();
+      const ended = randomUUID();
+      share(tab, first);
+      const older = await start(tab, first);
+      channel.revokeGrant(ended);
+      await expect(send(tab, ended, 'continuous').pending).rejects.toThrow(ToolRefusal);
+      expect(running(held, tab, first, older)).toBe(true);
+
+      share(tab, second);
+      const newer = await start(tab, second);
+      channel.revokeGrant(second);
+      expect(running(held, tab, second, newer)).toBe(false);
+      expect(running(held, tab, first, older)).toBe(false);
+      await expect(stopMotion(tab, second, newer).sending).rejects.toThrow(ToolRefusal);
+      await expect(stopMotion(tab, first, older).sending).rejects.toThrow(ToolRefusal);
+      expect(channel.scrollState(owner, session, tab, second)).toBeUndefined();
+    });
+
+    it('keeps the tab of another session that has the same id apart: its motion goes on and is stopped and reported on its own', async () => {
+      const held = moving();
+      const { channel, join, share, start, stop, churn } = held;
+      const { sessionId: sibling } = join();
+      const tab = `web-${randomUUID()}`;
+      const first = randomUUID();
+      const second = randomUUID();
+      share(tab, first);
+      share(tab, first, sibling);
+      const here = await start(tab, first);
+      const there = await start(tab, first, sibling);
+      share(tab, second);
+      const newer = await start(tab, second);
+      churn(70);
+      expect(running(held, tab, first, here)).toBe(false);
+      expect(running(held, tab, second, newer)).toBe(true);
+      expect(running(held, tab, first, there, sibling)).toBe(true);
+      expect(channel.scrollState(owner, sibling, tab, second)).toBeUndefined();
+
+      // The newer share took the tab in this session only, so the sibling's share is still asked of the app.
+      const stopId = await stop(tab, first, sibling);
+      expect(held.motions.filter((receipt) => receipt.kind === 'stopped')).toEqual([
+        { kind: 'stopped', owner, session: sibling, tabId: tab, grant: first, motionId: there, stopId },
+      ]);
+      expect(running(held, tab, second, newer)).toBe(true);
+    });
+
+    it('retains nothing across a disconnect: the lost motion is untargetable, and the same share names only what it starts next', async () => {
+      const held = moving();
+      const { channel, session, join, disconnect, share, start, churn, stopMotion } = held;
+      const tab = `web-${randomUUID()}`;
+      const shareId = randomUUID();
+      share(tab, shareId);
+      const motionId = await start(tab, shareId);
+      churn(70);
+      disconnect();
+      expect(channel.scrollState(owner, session, tab, shareId)).toBeUndefined();
+      expect(running(held, tab, shareId, motionId)).toBe(false);
+      await expect(stopMotion(tab, shareId, motionId).sending).rejects.toThrow(ToolRefusal);
+
+      join(session);
+      share(tab, shareId);
+      expect(running(held, tab, shareId, motionId)).toBe(false);
+      const next = await start(tab, shareId);
+      expect(running(held, tab, shareId, next)).toBe(true);
+      expect(running(held, tab, shareId, motionId)).toBe(false);
+    });
+
+    it('lets a stop that was given up be answered late, once or twice, with or without page evidence, without touching the scroll that started after it', async () => {
+      const held = moving();
+      const { channel, session, share, send, start, stop } = held;
+      const tab = `web-${randomUUID()}`;
+      const shareId = randomUUID();
+      share(tab, shareId);
+      const m1 = await start(tab, shareId);
+
+      const ctl = new AbortController();
+      const s1 = send(tab, shareId, 'stop', session, ctl.signal);
+      // The tab takes one operation at a time, so no scroll can start, or be answered, ahead of the stop that is out.
+      await expect(send(tab, shareId, 'continuous').pending).rejects.toThrow(BrowserTabBusyRefusal);
+      await expect(send(tab, shareId, 'stop').pending).rejects.toThrow(BrowserTabBusyRefusal);
+      ctl.abort();
+      await expect(s1.pending).rejects.toThrow();
+
+      const m2 = await start(tab, shareId);
+      expect(m2).not.toBe(m1);
+      const late = { acted: true, action: 'scroll', scrollState: 'stopped' };
+      const withPassage = { ...late, stoppedPassage: { tabId: tab, motionId: m1, stopId: s1.id, anchorId: 'p1' } };
+      for (const reply of [late, late, withPassage, withPassage]) {
+        expect(channel.receipt(owner, session, s1.id, tab, true, reply)).toBe(false);
+      }
+      expect(running(held, tab, shareId, m2)).toBe(true);
+      expect(running(held, tab, shareId, m1)).toBe(false);
+      expect(channel.confirmedStop(owner, session, tab, shareId, m1)).toBeUndefined();
+      expect(channel.confirmedStop(owner, session, tab, shareId, m2)).toBeUndefined();
+      expect(channel.stoppedPassage(owner, s1.id)).toBeUndefined();
+      expect(stopped(held)).toEqual([]);
+
+      // The newest stop is not blocked by any of it, and the share it ran under stands afterwards.
+      const newest = await stop(tab, shareId);
+      expect(stopped(held)).toEqual([{ kind: 'stopped', owner, session, tabId: tab, grant: shareId, motionId: m2, stopId: newest }]);
+      expect(channel.scrollState(owner, session, tab, shareId)).toMatchObject({ supportsContinuousScroll: true, snapshotId: 's1', continuousScrollActive: false });
+      expect(running(held, tab, shareId, await start(tab, shareId))).toBe(true);
+
+      channel.revokeGrant(shareId);
+      expect(channel.scrollState(owner, session, tab, shareId)).toBeUndefined();
+      await expect(send(tab, shareId, 'stop').pending).rejects.toThrow(ToolRefusal);
+    });
+
+    it('lets a stop for the older share that was given up be answered late, with or without the passage, without clearing the newer share\'s motion, its confirmed stop or its passage', async () => {
+      const held = moving();
+      const { channel, frames, session, share, start, send, stopMotion } = held;
+      const tab = `web-${randomUUID()}`;
+      const first = randomUUID();
+      const second = randomUUID();
+      const text = 'Budget risk: the Q3 forecast is 4% below plan.';
+      const digest = createHash('sha256').update(text).digest('hex').slice(0, 32);
+      const load = '1735689600000.5';
+      share(tab, first);
+      const m1 = await start(tab, first);
+      const ctl = new AbortController();
+      const s1 = send(tab, first, 'stop', session, ctl.signal);
+      // The app took the tab for the newer share while the older stop was out, and that stop was given up.
+      share(tab, second);
+      ctl.abort();
+      await expect(s1.pending).rejects.toThrow();
+      const m2 = await start(tab, second);
+
+      const late = { acted: true, action: 'scroll', scrollState: 'stopped' };
+      const olderPassage = { ...late, stoppedPassage: { tabId: tab, motionId: m1, load, anchor: { id: 'p7' }, digest } };
+      for (const reply of [late, olderPassage, olderPassage]) {
+        expect(channel.receipt(owner, session, s1.id, tab, true, reply)).toBe(false);
+      }
+      expect(running(held, tab, second, m2)).toBe(true);
+      expect(channel.confirmedStop(owner, session, tab, second, m2)).toBeUndefined();
+      expect(channel.stoppedPassage(owner, s1.id)).toBeUndefined();
+      expect(stopped(held)).toEqual([]);
+
+      const { stopId, sending } = stopMotion(tab, second, m2);
+      expect(channel.receipt(owner, session, stopId, tab, true, { ...late, stoppedPassage: { tabId: tab, motionId: m2, load, anchor: { id: 'p7' }, digest } })).toBe(true);
+      await sending;
+      const reference = { sessionId: session, stopId, motionId: m2, tabId: tab, load, anchor: { id: 'p7' }, digest };
+      const standing = { stopId, grant: second, reference };
+      expect(channel.stoppedPassage(owner, stopId)).toEqual(standing);
+
+      // Neither the old acknowledgement nor a repeat of it can clear the newer share's motion, its confirmed stop or its passage.
+      expect(channel.receipt(owner, session, s1.id, tab, true, olderPassage)).toBe(false);
+      const sent = frames.length;
+      expect(channel.confirmedStop(owner, session, tab, second, m2)).toEqual({ stopId, evidence: { tabId: tab, load, passage: { anchorId: 'p7', digest } } });
+      expect(channel.stoppedPassage(owner, stopId)).toEqual(standing);
+
+      const reading = channel.readPassage(owner, second, reference, noSignal());
+      expect(frames).toHaveLength(sent + 1);
+      const frame = frames.at(-1)!;
+      expect(frame).toMatchObject({ kind: 'passage', tabId: tab, grant: second, reference });
+      expect(channel.receipt(owner, session, frame.id, tab, true, { status: 'resolved', text })).toBe(true);
+      await expect(reading).resolves.toEqual({ status: 'resolved', text });
+    });
+
+    it('lets a connection that takes over a session id start clean, and a late or repeated close of the replaced one changes nothing of it', async () => {
+      const held = moving();
+      const { channel, session, join, disconnect: closeReplaced, share, start, send, stopMotion } = held;
+      const { sessionId: sibling } = join();
+      const tab = `web-${randomUUID()}`;
+      const shareId = randomUUID();
+      share(tab, shareId);
+      share(tab, shareId, sibling);
+      const lost = await start(tab, shareId);
+      const there = await start(tab, shareId, sibling);
+      const inFlight = send(tab, shareId, 'stop');
+      const abandoned = expect(inFlight.pending).rejects.toThrow(ToolFailure);
+
+      const frames: WindowsBrowserFrame[] = [];
+      const closeNewer = channel.connect(owner, session, (frame) => { frames.push(frame); return true; });
+      await abandoned;
+      expect(channel.hasPendingForSession(session)).toBe(false);
+      expect(channel.scrollState(owner, session, tab, shareId)).toBeUndefined();
+      expect(running(held, tab, shareId, lost)).toBe(false);
+      expect(channel.receipt(owner, session, inFlight.id, tab, true, { acted: true, action: 'scroll', scrollState: 'stopped' })).toBe(false);
+      expect(channel.scrollEnded(owner, session, lost, tab)).toBe(false);
+      await expect(stopMotion(tab, shareId, lost).sending).rejects.toThrow(ToolRefusal);
+      expect(frames).toEqual([]);
+
+      // Nothing of the replaced connection comes back with the same share: it starts nothing, and only its own start is a motion.
+      share(tab, shareId);
+      expect(channel.scrollState(owner, session, tab, shareId)?.continuousScrollActive).toBe(false);
+      const starting = channel.request(owner, session, {
+        kind: 'act', tabId: tab, input: { action: 'scroll', snapshotId: 's1', mode: 'continuous', direction: 'down' },
+      } as WindowsBrowserRequest, noSignal(), shareId);
+      const startId = frames.at(-1)!.id;
+      closeReplaced();
+      closeReplaced();
+      expect(channel.hasSession(owner, session)).toBe(true);
+      expect(channel.hasPendingForSession(session)).toBe(true);
+      expect(channel.receipt(owner, session, startId, tab, true, { acted: true, action: 'scroll', scrollState: 'running' })).toBe(true);
+      await starting;
+      expect(running(held, tab, shareId, startId)).toBe(true);
+      expect(running(held, tab, shareId, lost)).toBe(false);
+      expect(running(held, tab, shareId, there, sibling)).toBe(true);
+
+      const stopping = channel.stopMotion(owner, { session, tabId: tab, grant: shareId, motionId: startId }, noSignal());
+      const stopId = frames.at(-1)!.id;
+      closeReplaced();
+      expect(channel.receipt(owner, session, stopId, tab, true, { acted: true, action: 'scroll', scrollState: 'stopped' })).toBe(true);
+      await stopping;
+      expect(held.motions.filter((receipt) => receipt.kind === 'stopped')).toEqual([
+        { kind: 'stopped', owner, session, tabId: tab, grant: shareId, motionId: startId, stopId },
+      ]);
+      expect(running(held, tab, shareId, there, sibling)).toBe(true);
+
+      closeNewer();
+      closeNewer();
+      expect(channel.hasSession(owner, session)).toBe(false);
+      expect(running(held, tab, shareId, there, sibling)).toBe(true);
+    });
+  });
+
   it('handles model-driven browser completion, PI new-tab navigation state, single-action receipts, anti-duplicate click, and confirmed scroll-area contract (#2553)', async () => {
     // 1. PI browser_do with url + newTab:true opens a fresh unshared tab and passes navigatedUrl to planner so model-driven done verifies without phrase routing.
     const sharedTabId = 'web-' + randomUUID();
@@ -5262,10 +5710,10 @@ describe('the real Windows Chat turn for a web destination', () => {
       choice: `c_${i}`, tool: browserTool, arguments: { goal: `g${i}` },
     }));
     expect(await tightChoiceClassifier.classify('open', dummyTargets, AbortSignal.timeout(1_000)))
-      .toEqual({ failure: 'invalid_answer', provider: 'jev' });
+      .toMatchObject({ failure: 'invalid_answer', provider: 'jev' });
     const tightSizeClassifier = createJevReflexClassifier(async () => decisionTarget, capFetch, { maxRequestBytes: 64 });
     expect(await tightSizeClassifier.classify('open', dummyTargets.slice(0, 1), AbortSignal.timeout(1_000)))
-      .toEqual({ failure: 'invalid_answer', provider: 'jev' });
+      .toMatchObject({ failure: 'invalid_answer', provider: 'jev' });
     expect(capFetch).not.toHaveBeenCalled();
 
     const http400Classifier = createJevReflexClassifier(
@@ -5273,7 +5721,7 @@ describe('the real Windows Chat turn for a web destination', () => {
       (async () => new Response('too many options', { status: 400 })) as typeof fetch,
     );
     expect(await http400Classifier.classify('open', dummyTargets.slice(0, 1), AbortSignal.timeout(1_000)))
-      .toEqual({ failure: 'http_400', provider: 'jev' });
+      .toMatchObject({ failure: 'http_400', provider: 'jev' });
 
     const timeoutClassifier = createJevReflexClassifier(
       async () => decisionTarget,
@@ -5283,7 +5731,7 @@ describe('the real Windows Chat turn for a web destination', () => {
       { requestTimeoutMs: 25 },
     );
     expect(await timeoutClassifier.classify('open', dummyTargets.slice(0, 1), AbortSignal.timeout(5_000)))
-      .toEqual({ failure: 'timeout', provider: 'jev' });
+      .toMatchObject({ failure: 'timeout', provider: 'jev' });
 
     // 8. Independent `completes_goal` question + postcondition anti-repeat on unchanged click & scroll even when completesGoal is false.
     const plannerBodies: Array<Record<string, unknown>> = [];

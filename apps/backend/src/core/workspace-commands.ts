@@ -343,7 +343,7 @@ export class WorkspaceCommandBroker {
     } else if (request.kind === 'open' && request.create) {
       throw new ToolRefusal('A new internal browser tab is opened only when Dan asks for one or has none, fresh and without another tab’s share, so nothing was opened.');
     }
-    return this.windowsBrowser.request(origin.ownerId, connection.sessionId, request, signal, origin.grant);
+    return this.windowsBrowser.request(origin.ownerId, connection.sessionId, request, signal, origin.grant, origin.liveWork);
   }
 
   windowsBrowserScrollState(origin: WindowsTurnOrigin | undefined, tabId: string): SharedTabScrollState | undefined {
