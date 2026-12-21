@@ -106,10 +106,10 @@ struct JarvisChatPrependAnchor: Equatable {
 struct PendingVisualFrame {
     let source: VoiceScreenSource
     let jpeg: Data
-    /// Which share the frame came from (`ScreenShareSession.generation`). Nil for a frame that no share owns.
-    let share: Int?
+    /// The unique id of the broadcast the frame came from (`ScreenShareSession.shareID`). Nil for a frame that no share owns.
+    let share: String?
 
-    init(source: VoiceScreenSource, jpeg: Data, share: Int? = nil) {
+    init(source: VoiceScreenSource, jpeg: Data, share: String? = nil) {
         self.source = source
         self.jpeg = jpeg
         self.share = share
@@ -1040,8 +1040,9 @@ final class JarvisChatModel: ObservableObject {
     /// request of its own, decided here when the file arrives and never at the moment the picker opened, so a draft
     /// edited while a picker was open is never given a file it was not meant to have. The `ticket` says what the picker
     /// was opened for: a file that arrives after that choice was replaced is kept as a request of its own, and one that
-    /// arrives after the sign-in ended or the conversation changed is not attached anywhere and says so, so a slow
-    /// picker never loses a file in silence or hands it to another choice, conversation or account.
+    /// arrives after the sign-in ended is not attached anywhere and says so, and one that arrives after the conversation
+    /// changed is kept as a request of its own with the conversation it was picked for, never attached to the new one,
+    /// so a slow picker never loses a file in silence or hands it to another choice, conversation or account.
     func addAttachment(name: String, contentType: String, data: Data, ticket: ChatPickTicket? = nil) {
         let attachment = PendingChatAttachment(name: name, contentType: contentType, data: data)
         let placement = ChatPickPolicy.placement(
@@ -1052,6 +1053,9 @@ final class JarvisChatModel: ObservableObject {
             break
         case .keepOnItsOwn:
             if keepFileOnItsOwn(attachment), let key = placement.copyKey { turnNotice = chatCopy(key) }
+            return
+        case .keepApartFromConversation(let openedIn):
+            if keepFileOnItsOwn(attachment, openedIn: openedIn), let key = placement.copyKey { turnNotice = chatCopy(key) }
             return
         case .refuse:
             if let key = placement.copyKey { actionError = chatCopy(key) }
@@ -1081,13 +1085,13 @@ final class JarvisChatModel: ObservableObject {
     /// A file that nothing else holds, kept as a request of its own with a preview of its own. It joins no draft and no
     /// choice, and nothing is sent. False when it was refused, with the reason shown.
     @discardableResult
-    private func keepFileOnItsOwn(_ attachment: PendingChatAttachment) -> Bool {
+    private func keepFileOnItsOwn(_ attachment: PendingChatAttachment, openedIn: String? = nil) -> Bool {
         if let refusal = attachmentRefusal(attachment, alreadyThere: 0) {
             actionError = refusal
             return false
         }
         guard keepRequest(PendingDispatchedSubmission(
-            sessionID: sessionID, text: "", attachments: [attachment], visualFrame: nil,
+            sessionID: openedIn ?? sessionID, text: "", attachments: [attachment], visualFrame: nil,
             draftRevision: nil, priorServerMessageIDs: []
         )) != nil else {
             actionError = chatCopy(.pickSignedOut)
@@ -1429,6 +1433,27 @@ final class JarvisChatModel: ObservableObject {
         return id
     }
 
+    /// Keeps a request whose storage was never proven, whole, in the recovery owner (its press id and attempts, its
+    /// session, its files and its frame source), so it survives a rebuilt screen and model and is never sent again by
+    /// itself. It never goes back into the composer, so it is never a shared draft that Windows shows as unsent, and
+    /// what the owner types or attaches meanwhile is not touched. `fromPending` settles the unconfirmed slot in the
+    /// same step, so only the first resolver keeps it.
+    private func keepUnprovenRequest(
+        _ request: PendingDispatchedSubmission, notice: JarvisChatLocalizationKey, fromPending: Bool = false
+    ) {
+        let kept = PendingDispatchedSubmission(
+            sessionID: request.sessionID, text: request.text, attachments: request.attachments,
+            uploadedAttachmentIDs: request.uploadedAttachmentIDs, visualFrame: request.visualFrame,
+            draftRevision: nil, priorServerMessageIDs: [], failureMessage: chatCopy(notice), press: request.press
+        )
+        if fromPending, let turnRecovery {
+            _ = turnRecovery.keepPendingSubmissionApart(kept, epoch: sessionEpoch)
+            refreshKeptRequests()
+        } else {
+            keepRequest(kept)
+        }
+    }
+
     /// Changes a kept request where it stands, so it keeps its turn in line. False once it is gone.
     @discardableResult
     private func updateKeptRequest(id: UUID, _ change: (inout PendingDispatchedSubmission) -> Void) -> Bool {
@@ -1486,6 +1511,7 @@ final class JarvisChatModel: ObservableObject {
         guard ChatSteeringContinuationPolicy.keptRequestIsSendable(text: kept.text) else {
             return chatCopy(.keptRequestNeedsWords)
         }
+        if let reason = kept.failureMessage, !reason.isEmpty { return reason }
         return chatCopy(isSending ? .keptRequestWaits : .keptRequestApart)
     }
 
@@ -1702,6 +1728,11 @@ final class JarvisChatModel: ObservableObject {
         resumeTask = nil
         if fixtureMode { fixtureTurnUsed = true }
         let token = lifecycle.beginSubmission(sessionID: sessionID)
+        // A new request never settles the unconfirmed one before it. That one may be stored, so it is kept apart whole
+        // instead of being dropped; the history releases it once it names that request.
+        if let unresolved = pendingDispatchedSubmission ?? turnRecovery?.pendingSubmission(epoch: sessionEpoch) {
+            keepUnprovenRequest(unresolved, notice: ChatHeldPress.unprovenCopyKey(placement: .keptApart), fromPending: true)
+        }
         pendingDispatchedSubmission = nil
         turnRecovery?.clearRememberedTurn(epoch: sessionEpoch)
         turnRecovery?.clearPendingSubmission(epoch: sessionEpoch)
@@ -2201,16 +2232,19 @@ final class JarvisChatModel: ObservableObject {
             runningTurnMessageID: posted.turnMessageID,
             priorMessageIDs: posted.priorMessageIDs
         )
-        let placement = restoreUnsentFollowUp(
-            text: request.text, attachments: request.attachments, visualFrame: request.visualFrame,
-            draftRevision: request.draftRevision, sessionID: request.sessionID, intent: intent,
-            press: request.press
-        )
-        if let key = outcome.copyKey(placement: placement) {
-            actionError = chatCopy(key)
+        let reason: String
+        if let key = outcome.copyKey(placement: .keptApart) {
+            reason = chatCopy(key)
         } else {
-            actionError = failureNotice(error, placement: placement)
+            reason = failureNotice(error, placement: .keptApart)
         }
+        // The Steer was posted and its answer is lost, so nothing proves it was not stored, even when the history shows
+        // nothing yet. It is kept apart, whole, and never returns as an ordinary draft or goes out by itself.
+        keepRequest(PendingDispatchedSubmission(
+            sessionID: request.sessionID, text: request.text, attachments: request.attachments,
+            uploadedAttachmentIDs: request.uploadedAttachmentIDs, visualFrame: request.visualFrame,
+            draftRevision: nil, priorServerMessageIDs: [], failureMessage: reason, press: request.press
+        ))
     }
 
     func cancel() async {
@@ -3433,7 +3467,8 @@ final class JarvisChatModel: ObservableObject {
 
     /// The server answered about this press's id but the answer is not proof that this press was stored here (a
     /// different conversation, route or reply, or the same id with other words). Nothing is sent again and nothing is
-    /// assumed: the request goes back to its owner whole, with its id, and only the owner's own Send or Retry sends it.
+    /// assumed: the request is kept apart, whole, with its id, where the recovery owner holds it, and only the owner's
+    /// Retry sends it. It never returns to the composer, so it never becomes an ordinary shared draft.
     private func keepUnprovenSubmission(
         request: PendingDispatchedSubmission,
         submission: JarvisSharedChatDraft.Submission?,
@@ -3443,21 +3478,7 @@ final class JarvisChatModel: ObservableObject {
         let owns = registrationID.map { turnRecovery?.finishPreAckSubmission(id: $0, epoch: sessionEpoch) ?? true } ?? true
         guard isSessionValid, owns else { return }
         dismissTurnNotice()
-        let placement: ChatFailedRequestPlacement
-        if let steering {
-            placement = restoreUnsentFollowUp(
-                text: request.text, attachments: request.attachments, visualFrame: request.visualFrame,
-                draftRevision: request.draftRevision, sessionID: request.sessionID, intent: steering,
-                press: request.press
-            )
-        } else {
-            var failed = FailedTurn(text: request.text, attachments: request.attachments, visualFrame: request.visualFrame)
-            failed.restoredDraftRevision = restoreDraftIfUntouched(request)
-            failed.press = request.press
-            placement = failed.restoredDraftRevision != nil ? .backInComposer : .keptApart
-            failedTurn = failed
-        }
-        actionError = chatCopy(ChatHeldPress.unprovenCopyKey(placement: placement))
+        keepUnprovenRequest(request, notice: ChatHeldPress.unprovenCopyKey(placement: .keptApart))
         sharedDraft?.finish(submission, acceptedRevision: nil)
     }
 
@@ -3562,43 +3583,21 @@ final class JarvisChatModel: ObservableObject {
             if following.mayReplaceNotice { dismissTurnNotice() }
         case .activeTurnFound:
             // The reply being followed may answer this request or be another device's turn: the active-turn list did not
-            // name this press (an older server names none at all). Following it settles nothing, so the text goes back to
-            // its owner (the composer when untouched, otherwise apart) and is never sent again by itself. It rides on the
-            // action error, which outlives the reply's end, and Retry opens when the reply ends.
+            // name this press (an older server names none at all). Following it settles nothing, so the request is kept
+            // apart, whole, where the recovery owner holds it, and is never sent again by itself. Retry opens when the
+            // reply ends.
             guard let pending else { return }
-            clearPendingSubmissionRecovery()
-            var failed = FailedTurn(
-                text: pending.text,
-                attachments: pending.attachments,
-                visualFrame: pending.visualFrame
+            keepUnprovenAfterReconciliation(
+                pending, notice: ChatDispatchedSubmissionReconciliation.activeTurnCopyKey(placement: .keptApart)
             )
-            failed.restoredDraftRevision = restoreDraftIfUntouched(pending)
-            failed.press = pending.press
-            unconfirmedTurnID = nil
-            dismissTurnNotice()
-            failedTurn = failed
-            actionError = chatCopy(ChatDispatchedSubmissionReconciliation.activeTurnCopyKey(
-                placement: failed.restoredDraftRevision == nil ? .keptApart : .backInComposer
-            ))
         case .sameWordsFound:
             // The history did not name this press, so matching words never prove this device sent them: another device,
-            // an older server that stores no ids, or Dan repeating himself on purpose writes the same words. The text goes
-            // back to its owner (the composer when untouched, otherwise apart with Retry) and is never sent again by itself.
+            // an older server that stores no ids, or Dan repeating himself on purpose writes the same words. The request
+            // is kept apart, whole, and is never sent again by itself.
             guard let pending else { return }
-            clearPendingSubmissionRecovery()
-            var failed = FailedTurn(
-                text: pending.text,
-                attachments: pending.attachments,
-                visualFrame: pending.visualFrame
+            keepUnprovenAfterReconciliation(
+                pending, notice: ChatDispatchedSubmissionReconciliation.sameWordsCopyKey(placement: .keptApart)
             )
-            failed.restoredDraftRevision = restoreDraftIfUntouched(pending)
-            failed.press = pending.press
-            unconfirmedTurnID = nil
-            actionError = nil
-            turnNotice = chatCopy(ChatDispatchedSubmissionReconciliation.sameWordsCopyKey(
-                placement: failed.restoredDraftRevision == nil ? .keptApart : .backInComposer
-            ))
-            failedTurn = failed
             if isSessionValid && !lifecycle.isObservationSuspended {
                 _ = await refreshHistory(.afterTurn)
             }
@@ -3614,17 +3613,24 @@ final class JarvisChatModel: ObservableObject {
                 turnNotice = chatCopy(.turnUnconfirmed)
                 return
             }
-            clearPendingSubmissionRecovery()
-            var failed = FailedTurn(
-                text: pending.text,
-                attachments: pending.attachments,
-                visualFrame: pending.visualFrame
-            )
-            failed.restoredDraftRevision = restoreDraftIfUntouched(pending)
-            failed.press = pending.press
-            unconfirmedTurnID = nil
-            turnNotice = chatCopy(.turnUnconfirmed)
-            failedTurn = failed
+            // Nothing was found at the read, but the post may still be on its way to the server, so the request is kept
+            // apart under its own id and never returns as an ordinary draft.
+            keepUnprovenAfterReconciliation(pending, notice: ChatHeldPress.unprovenCopyKey(placement: .keptApart))
+        }
+    }
+
+    /// Settles the unconfirmed request by keeping it apart in the recovery owner, in the same step that empties the
+    /// unconfirmed slot, so a model rebuilt meanwhile never keeps it a second time. What the owner has typed or attached
+    /// since is not touched, and the words never reach the composer or the shared draft.
+    private func keepUnprovenAfterReconciliation(
+        _ pending: PendingDispatchedSubmission, notice: JarvisChatLocalizationKey
+    ) {
+        keepUnprovenRequest(pending, notice: notice, fromPending: true)
+        clearPendingSubmissionRecovery()
+        unconfirmedTurnID = nil
+        if ChatFollowingEffects(holdsFailedRequest: failedTurn != nil).mayReplaceNotice {
+            turnNotice = nil
+            actionError = nil
         }
     }
 
@@ -4053,6 +4059,7 @@ final class JarvisChatModel: ObservableObject {
             clearPendingSubmissionRecovery()
             dismissTurnNotice()
         }
+        releaseKeptRequestsStored(in: page)
         // One visible conversation, with transport-specific session IDs kept
         // separate so a typed reply never targets an ended voice session.
         if let latest = incoming.last(where: { $0.channel == .chat }),
@@ -4064,6 +4071,14 @@ final class JarvisChatModel: ObservableObject {
     private func addOrReplace(_ message: JarvisChatRow) {
         if let merged = ChatTranscript.merging([message], into: messages, by: \.order) {
             setMessages(merged)
+        }
+    }
+
+    /// A kept request that the stored history now names by its own press id was stored, so it is released without a
+    /// notice: its message is in the transcript. Words never release it, and an older server names no press at all.
+    private func releaseKeptRequestsStored(in page: ChatHistoryPage) {
+        for kept in keptRequests where kept.payload.press?.proof(in: page) != nil {
+            releaseKeptRequest(id: kept.id)
         }
     }
 

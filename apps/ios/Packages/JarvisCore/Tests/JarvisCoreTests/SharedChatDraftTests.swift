@@ -416,6 +416,36 @@ final class SharedChatDraftTests: XCTestCase {
         XCTAssertEqual(open.conflict?.text, draftAfter)
     }
 
+    func testAPassageThatOnlyAppearsInsideLongerWordsIsNeverCountedAsAlreadyJoined() throws {
+        // "ok" sits inside "book" and "Look": the owner's edit does not hold that passage, so it must not vanish.
+        let base = "Please book the room"
+        let edited = base + " today. Look at it."
+        var state = try storedDraft(base, revision: 3)
+        state.edit(edited)
+        state.observe(marked(base + "\n\nok", revision: 4, baseRevision: 3, passage: "ok"))
+        XCTAssertEqual(state.text, edited, "The owner's edit is untouched")
+        XCTAssertEqual(state.conflict?.text, base + "\n\nok", "The passage waits for a choice, it is not dropped")
+        XCTAssertEqual(state.base, .init(text: base, revision: 3), "The server revision is not taken over the passage")
+        XCTAssertEqual(state.mergePreview?.text, edited + "\n\nok", "Joining adds the passage once, after the owner's text")
+        XCTAssertEqual(state.mergePreview?.revision, 4)
+
+        // The same words as a paragraph of their own are the passage: it counts once and nothing asks.
+        var block = try storedDraft(base, revision: 3)
+        block.edit(base + "\n\nok\n\nThanks.")
+        block.observe(marked(base + "\n\nok", revision: 4, baseRevision: 3, passage: "ok"))
+        XCTAssertEqual(block.text, base + "\n\nok\n\nThanks.")
+        XCTAssertNil(block.conflict)
+
+        // The owner's edit that mentions the whole passage inside a longer paragraph is also not that block.
+        var inline = try storedDraft(draftBefore, revision: 3)
+        let inlineEdit = draftBefore + " " + passage + " Thanks."
+        inline.edit(inlineEdit)
+        inline.observe(marked(draftAfter, revision: 4, baseRevision: 3))
+        XCTAssertEqual(inline.text, inlineEdit)
+        XCTAssertEqual(inline.conflict?.text, draftAfter)
+        XCTAssertEqual(inline.base.revision, 3)
+    }
+
     func testAVouchedPassageIntoABlankDraftCountsOnceAndAMarkDecodesFromTheBackendBody() throws {
         // An empty draft on Windows: the whole text is the passage, and Danish letters hash as UTF-8 bytes.
         let danish = "Møde ✓ kl. 10 — årsregnskab 😀"
@@ -426,13 +456,14 @@ final class SharedChatDraftTests: XCTestCase {
         XCTAssertEqual(blank.base, .init(text: danish, revision: 2))
         XCTAssertNil(blank.conflict)
 
-        // A passage the edit already holds is not added twice.
+        // A passage the edit already holds as a whole block is not added twice.
         var held = try storedDraft(draftBefore, revision: 3)
-        let withIt = draftBefore + " " + passage + " Thanks."
+        let withIt = draftBefore + "\n\n" + passage + "\n\nThanks."
         held.edit(withIt)
         held.observe(marked(draftAfter, revision: 4, baseRevision: 3))
         XCTAssertEqual(held.text, withIt)
         XCTAssertNil(held.conflict)
+        XCTAssertEqual(held.base, .init(text: draftAfter, revision: 4))
 
         // The backend's own body, with and without a mark, and the digest of known words.
         let body = #"{"text":"a\n\nb","revision":7,"handoff":{"id":"stop-9","baseRevision":6,"digest":"\#(SharedChatDraftHandoff.sha256Hex([98]))"}}"#

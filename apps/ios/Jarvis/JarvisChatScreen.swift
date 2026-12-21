@@ -469,12 +469,12 @@ struct JarvisChatScreen: View {
             guard scenePhase != .background else { return }
             while !Task.isCancelled {
                 let previous = screenShare
-                let sharing = await screenShareBridge.readHeartbeat()
+                let heartbeat = await screenShareBridge.readHeartbeat()
                 guard !Task.isCancelled else { return }
                 // A start or stop during the file read takes precedence over the older observation.
                 if screenShare == previous {
                     var updated = previous
-                    updated.observe(isSharing: sharing)
+                    updated.observe(isSharing: heartbeat.isSharing, shareID: heartbeat.shareID)
                     if updated != previous { screenShare = updated }
                 }
                 do { try await Task.sleep(for: .seconds(1)) } catch { return }
@@ -1196,12 +1196,12 @@ struct JarvisChatScreen: View {
         }
         dictation.stop()
         if let source = liveSource {
-            guard let frame = screenShareBridge.latestFrame() else {
+            guard let shot = screenShareBridge.latestShareFrame() else {
                 model.actionError = copy(.screenFrameUnavailable)
                 return
             }
             sendRevision += 1
-            model.send(visualFrame: PendingVisualFrame(source: source, jpeg: frame, share: screenShare.generation))
+            model.send(visualFrame: PendingVisualFrame(source: source, jpeg: shot.jpeg, share: shot.shareID))
             return
         }
         sendRevision += 1
@@ -1213,12 +1213,12 @@ struct JarvisChatScreen: View {
     private func sendHandoffApart(_ text: String) {
         var frame: PendingVisualFrame?
         if let source = liveSource {
-            guard let jpeg = screenShareBridge.latestFrame() else {
+            guard let shot = screenShareBridge.latestShareFrame() else {
                 keepHandoffApart(text)
                 model.actionError = copy(.screenFrameUnavailable)
                 return
             }
-            frame = PendingVisualFrame(source: source, jpeg: jpeg, share: screenShare.generation)
+            frame = PendingVisualFrame(source: source, jpeg: shot.jpeg, share: shot.shareID)
         }
         sendRevision += 1
         model.sendHandoffApart(text, visualFrame: frame)
@@ -1231,11 +1231,12 @@ struct JarvisChatScreen: View {
         model.keepHandoffApart(text, visualFrame: carriedFrame)
     }
 
-    /// A share that is live, by its source and by which share it is: the frame is replaced by a new one only when a
-    /// request that carried it starts while that same share is still live.
+    /// A share that is live, by its source and by the unique id of the broadcast the owner is looking at. The frame is
+    /// replaced by a new one only when a request that carried it starts while that same broadcast is still live, even
+    /// after this screen was rebuilt; the id of a share this screen has not seen live is never guessed.
     private var carriedFrame: PendingVisualFrame? {
         liveSource.map {
-            PendingVisualFrame(source: $0, jpeg: screenShareBridge.latestFrame() ?? Data(), share: screenShare.generation)
+            PendingVisualFrame(source: $0, jpeg: Data(), share: screenShare.shareID)
         }
     }
 
@@ -1261,8 +1262,8 @@ struct JarvisChatScreen: View {
             model.startLiveStream(source: .screen) { VoiceScreenShareBridge().latestFrame() }
             // startLiveStream clears this, so it is set after it: a request that carried a frame takes a fresh one.
             model.liveFrame = {
-                VoiceScreenShareBridge().latestFrame().map {
-                    PendingVisualFrame(source: .screen, jpeg: $0, share: screenShare.generation)
+                VoiceScreenShareBridge().latestShareFrame().map {
+                    PendingVisualFrame(source: .screen, jpeg: $0.jpeg, share: $0.shareID)
                 }
             }
         } else {

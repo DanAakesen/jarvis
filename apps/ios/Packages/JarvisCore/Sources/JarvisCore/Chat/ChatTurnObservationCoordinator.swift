@@ -658,6 +658,18 @@ public struct ChatTurnRecoveryLedger<PendingPayload> {
         return keptRequests.keep(payload, id: id)
     }
 
+    /// Moves the unconfirmed post-dispatch submission into the kept requests in one step, so the request is in exactly
+    /// one place at every moment. Only the first caller gets an id: a second resolver (this model or a rebuilt one) finds
+    /// the slot already empty and keeps nothing, so one lost request is never kept twice. Nil when nothing is pending or
+    /// the epoch moved on.
+    @discardableResult
+    public mutating func keepPendingSubmissionApart(_ payload: PendingPayload, id: UUID = UUID(), epoch: Int) -> UUID? {
+        guard isCurrent(epoch: epoch), hasPendingSubmissionRecovery else { return nil }
+        pendingSubmission = nil
+        pendingSubmissionSessionID = nil
+        return keptRequests.keep(payload, id: id)
+    }
+
     @discardableResult
     public mutating func updateKeptRequest(id: UUID, epoch: Int, _ change: (inout PendingPayload) -> Void) -> Bool {
         guard isCurrent(epoch: epoch) else { return false }
@@ -827,6 +839,15 @@ public final class ChatTurnRecoveryStore<PendingPayload> {
     @discardableResult
     public func keepRequest(_ payload: PendingPayload, id: UUID = UUID(), epoch: Int) -> UUID? {
         guard let kept = ledger.keepRequest(payload, id: id, epoch: epoch) else { return nil }
+        notifyObservers()
+        return kept
+    }
+
+    /// Settles the unconfirmed submission by keeping it apart, whole, where a rebuilt screen and model read it again.
+    /// Nil when another resolver already took it or the epoch moved on, so the caller keeps nothing of its own.
+    @discardableResult
+    public func keepPendingSubmissionApart(_ payload: PendingPayload, id: UUID = UUID(), epoch: Int) -> UUID? {
+        guard let kept = ledger.keepPendingSubmissionApart(payload, id: id, epoch: epoch) else { return nil }
         notifyObservers()
         return kept
     }
@@ -1199,17 +1220,19 @@ public enum ChatSteeringContinuationPolicy {
         case unavailable
     }
 
-    /// `carriedShare` and `freshShare` say which share each frame came from. A request that carried a frame of one share
-    /// is not refreshed from a later share of the same kind: it is `.unavailable` and stays whole with the owner.
+    /// `carriedShare` and `freshShare` say which broadcast each frame came from. Once either names its share, both must
+    /// name the same one: a frame of one share is never refreshed from another or later share, nor from a frame whose
+    /// share is unknown, and the request stays `.unavailable` and whole with the owner. Only two frames that name no
+    /// share at all keep the plain rule that the kind of source matches.
     public static func carriedFrame(
         carried: VoiceScreenSource?,
         fresh: VoiceScreenSource?,
-        carriedShare: Int? = nil,
-        freshShare: Int? = nil
+        carriedShare: String? = nil,
+        freshShare: String? = nil
     ) -> CarriedFrame {
         guard let carried else { return .notCarried }
         guard fresh == carried else { return .unavailable }
-        if let carriedShare, carriedShare != freshShare { return .unavailable }
+        if (carriedShare != nil || freshShare != nil) && carriedShare != freshShare { return .unavailable }
         return .refreshed
     }
 

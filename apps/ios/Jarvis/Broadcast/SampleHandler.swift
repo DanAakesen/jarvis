@@ -11,16 +11,20 @@ final class SampleHandler: RPBroadcastSampleHandler {
     private let context = CIContext()
     private var lastFrameTime: TimeInterval = 0
     private var heartbeat: DispatchSourceTimer?
+    /// This broadcast's unique lifetime. It is the content of the live marker, so the app can tell this share's
+    /// frames from those of any other or later share.
+    private var shareToken = Data()
 
     override func broadcastStarted(withSetupInfo setupInfo: [String: NSObject]?) {
         guard let containerURL = VoiceScreenShareContract.containerURL() else { return }
+        shareToken = Data(UUID().uuidString.utf8)
         try? fileManager.removeItem(
             at: containerURL.appendingPathComponent(VoiceScreenShareContract.stopFileName)
         )
         try? fileManager.removeItem(
             at: containerURL.appendingPathComponent(VoiceScreenShareContract.frameFileName)
         )
-        try? Data().write(
+        try? shareToken.write(
             to: containerURL.appendingPathComponent(VoiceScreenShareContract.activeFileName),
             options: .atomic
         )
@@ -79,7 +83,7 @@ final class SampleHandler: RPBroadcastSampleHandler {
             return
         }
         lastFrameTime = now
-        try? Data().write(
+        try? shareToken.write(
             to: containerURL.appendingPathComponent(VoiceScreenShareContract.activeFileName),
             options: .atomic
         )

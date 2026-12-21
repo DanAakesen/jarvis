@@ -776,15 +776,25 @@ final class ChatTurnObservationCoordinatorTests: XCTestCase {
         XCTAssertEqual(place(ChatPickTicket(handoffID: choice, sessionID: "7"), choice: nil), .keepOnItsOwn)
         XCTAssertEqual(place(ChatPickTicket(handoffID: nil, sessionID: "7"), choice: newer), .keepOnItsOwn)
 
-        // Another conversation, or a sign-out, is refused with a way back, and nothing is attached.
-        XCTAssertEqual(place(ChatPickTicket(handoffID: choice, sessionID: "7"), choice: choice, session: "8"), .refuse(.conversationChanged))
-        XCTAssertEqual(place(ChatPickTicket(handoffID: nil, sessionID: "7"), choice: nil, session: nil), .refuse(.conversationChanged))
+        // Another conversation for the same signed-in owner keeps the file apart, for the conversation it was opened in
+        // and attached to neither; only a sign-out refuses it, with a way back.
+        XCTAssertEqual(
+            place(ChatPickTicket(handoffID: choice, sessionID: "7"), choice: choice, session: "8"),
+            .keepApartFromConversation(openedIn: "7")
+        )
+        XCTAssertEqual(
+            place(ChatPickTicket(handoffID: nil, sessionID: "7"), choice: nil, session: nil),
+            .keepApartFromConversation(openedIn: "7")
+        )
+        XCTAssertEqual(place(ChatPickTicket(handoffID: choice, sessionID: "7"), choice: choice, session: "8", valid: false), .refuse(.signedOut), "another account is isolated")
         XCTAssertEqual(place(ChatPickTicket(handoffID: choice, sessionID: "7"), choice: choice, valid: false), .refuse(.signedOut))
         XCTAssertEqual(place(nil, choice: nil, valid: false), .refuse(.signedOut), "not even a meal photo is kept after a sign-out")
 
         // Every word the owner can see for it is plain English that says what happened and what to do.
         let plain = #"\b(409|revision|server|HTTP|API|ticket)\b"#
-        let notices: [(Policy.Placement, Bool)] = [(.keepOnItsOwn, true), (.refuse(.signedOut), false), (.refuse(.conversationChanged), false)]
+        let notices: [(Policy.Placement, Bool)] = [
+            (.keepOnItsOwn, true), (.keepApartFromConversation(openedIn: "7"), true), (.refuse(.signedOut), false),
+        ]
         for (placement, apart) in notices {
             guard let key = placement.copyKey else { XCTFail("\(placement) needs a notice"); continue }
             let text = JarvisChatLocalization.string(key, language: .en)
@@ -880,6 +890,51 @@ final class ChatTurnObservationCoordinatorTests: XCTestCase {
         store.invalidate()
         XCTAssertEqual(store.keptRequests(epoch: 2), [])
         XCTAssertNil(store.keepRequest(second, epoch: 2))
+    }
+
+    @MainActor
+    func testAnUncertainPressIsKeptWholeInOneStepAndASecondResolverKeepsNothing() throws {
+        struct Request: Equatable {
+            let sessionID: String
+            let text: String
+            let attachmentNames: [String]
+            let press: ChatHeldPress
+        }
+        let store = ChatTurnRecoveryStore<Request>(initialEpoch: 1)
+        let press = ChatHeldPress.begin().posted(.init(kind: .turn, sessionID: "12"))
+        let lost = Request(sessionID: "12", text: "Yes, book it", attachmentNames: ["receipt.jpg"], press: press)
+
+        XCTAssertNil(store.keepPendingSubmissionApart(lost, epoch: 1), "nothing is unconfirmed, so nothing is kept")
+        let sendID = UUID()
+        XCTAssertTrue(store.beginPreAckSubmission(id: sendID, epoch: 1, task: Task<Void, Never> {}))
+        XCTAssertTrue(store.publishPendingSubmission(sessionID: "12", payload: lost, submissionID: sendID, epoch: 1))
+        XCTAssertNil(store.keepPendingSubmissionApart(lost, epoch: 2), "a model of another account session keeps nothing")
+        XCTAssertTrue(store.hasPendingSubmissionRecovery(epoch: 1), "and takes nothing")
+
+        // The first resolver moves it in one step; a second one, such as a rebuilt model, finds the slot empty.
+        let keptID = try XCTUnwrap(store.keepPendingSubmissionApart(lost, epoch: 1))
+        XCTAssertNil(store.keepPendingSubmissionApart(lost, epoch: 1), "one lost request is never kept twice")
+        XCTAssertFalse(store.hasPendingSubmissionRecovery(epoch: 1))
+        XCTAssertNil(store.pendingSubmission(epoch: 1))
+
+        // A screen and model rebuilt on the same account session read the same request, with its own press, conversation,
+        // files and words as they were. A deliberate identical send is a new press and never this one.
+        store.activate(epoch: 1)
+        let kept = try XCTUnwrap(store.keptRequests(epoch: 1).first)
+        XCTAssertEqual(kept.id, keptID)
+        XCTAssertEqual(kept.payload, lost)
+        XCTAssertNotEqual(ChatHeldPress.begin().id, kept.payload.press.id)
+        XCTAssertEqual(store.releaseKeptRequest(id: keptID, epoch: 1)?.text, "Yes, book it")
+        XCTAssertNil(store.releaseKeptRequest(id: keptID, epoch: 1), "released once")
+
+        // A sign-out or another account drops what was kept and refuses any late keeper.
+        let lateID = UUID()
+        XCTAssertTrue(store.beginPreAckSubmission(id: lateID, epoch: 1, task: Task<Void, Never> {}))
+        XCTAssertTrue(store.publishPendingSubmission(sessionID: "12", payload: lost, submissionID: lateID, epoch: 1))
+        XCTAssertNotNil(store.keepPendingSubmissionApart(lost, epoch: 1))
+        store.invalidate()
+        XCTAssertNil(store.keepPendingSubmissionApart(lost, epoch: 1))
+        XCTAssertTrue(store.keptRequests(epoch: 1).isEmpty)
     }
 
     func testOnlyAFailedRequestThatTheComposerDoesNotHoldIsKeptWhenANewTurnStarts() {
@@ -1093,30 +1148,45 @@ final class ChatTurnObservationCoordinatorTests: XCTestCase {
         XCTAssertEqual(carried(.screen, fresh: .camera), .unavailable)
     }
 
-    func testAFrameFromOneShareIsNeverRefreshedFromALaterShare() {
+    func testAFrameFromOneShareIsNeverRefreshedFromAnotherShareAndASurvivingShareKeepsItsIDAcrossARebuild() {
         var share = ScreenShareSession()
-        XCTAssertEqual(share.generation, 0)
+        XCTAssertNil(share.shareID)
         XCTAssertTrue(share.requestStart(extensionInstalled: true))
-        share.observe(isSharing: true)
+        share.observe(isSharing: true, shareID: "broadcast-A")
         XCTAssertEqual(share.state, .live)
-        let first = share.generation
-        share.observe(isSharing: true)
-        XCTAssertEqual(share.generation, first, "a heartbeat is not a new share")
+        XCTAssertEqual(share.shareID, "broadcast-A")
+        share.observe(isSharing: true, shareID: "broadcast-A")
+        XCTAssertEqual(share.shareID, "broadcast-A", "a heartbeat is not a new share")
+        share.observe(isSharing: true, shareID: nil)
+        XCTAssertEqual(share.shareID, "broadcast-A", "an unreadable id never replaces the known one")
+
+        // A screen rebuilt while the broadcast lives starts again from nothing and reads the same broadcast: same share.
+        var rebuilt = ScreenShareSession()
+        rebuilt.observe(isSharing: true, shareID: "broadcast-A")
+        XCTAssertEqual(rebuilt.shareID, share.shareID, "the id is the broadcast's, not the screen's")
+
+        // A broadcast that ended and a new one began between two observations is another share, even without a stop.
+        share.observe(isSharing: true, shareID: "broadcast-B")
+        XCTAssertEqual(share.shareID, "broadcast-B")
         share.requestStop()
+        XCTAssertNil(share.shareID, "no share is live")
         share.observe(isSharing: false)
         XCTAssertTrue(share.requestStart(extensionInstalled: true))
-        share.observe(isSharing: true)
-        XCTAssertNotEqual(share.generation, first, "a later share is another share")
+        share.observe(isSharing: true, shareID: "broadcast-C")
+        XCTAssertEqual(share.shareID, "broadcast-C", "a later share is another share")
+        share.observe(isSharing: false)
+        XCTAssertNil(share.shareID)
 
-        func taken(carriedShare: Int?, freshShare: Int?) -> ChatSteeringContinuationPolicy.CarriedFrame {
+        func taken(carriedShare: String?, freshShare: String?) -> ChatSteeringContinuationPolicy.CarriedFrame {
             ChatSteeringContinuationPolicy.carriedFrame(
                 carried: .screen, fresh: .screen, carriedShare: carriedShare, freshShare: freshShare
             )
         }
-        XCTAssertEqual(taken(carriedShare: first, freshShare: first), .refreshed)
-        XCTAssertEqual(taken(carriedShare: first, freshShare: share.generation), .unavailable, "the request stays whole")
-        XCTAssertEqual(taken(carriedShare: first, freshShare: nil), .unavailable)
-        XCTAssertEqual(taken(carriedShare: nil, freshShare: share.generation), .refreshed, "a frame no share owns keeps the old rule")
+        XCTAssertEqual(taken(carriedShare: "broadcast-A", freshShare: "broadcast-A"), .refreshed)
+        XCTAssertEqual(taken(carriedShare: "broadcast-A", freshShare: "broadcast-C"), .unavailable, "the request stays whole")
+        XCTAssertEqual(taken(carriedShare: "broadcast-A", freshShare: nil), .unavailable)
+        XCTAssertEqual(taken(carriedShare: nil, freshShare: "broadcast-C"), .unavailable, "a frame no share owns is not matched to a share")
+        XCTAssertEqual(taken(carriedShare: nil, freshShare: nil), .refreshed, "two frames that name no share keep the plain rule")
     }
 
     func testOnlyTheTurnThisDeviceSawAcceptedIsOwnAndTheRecordFollowsTheEpoch() {

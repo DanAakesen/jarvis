@@ -15,9 +15,11 @@ public struct ScreenShareSession: Equatable, Sendable {
     public static let startTimeout: TimeInterval = 20
 
     public private(set) var state: ScreenShareState = .idle
-    /// Which share this is: it counts up each time a share goes live. A frame says which share it came from, so a
-    /// request that carried a frame of one share never takes a frame of a later, unrelated share by accident.
-    public private(set) var generation = 0
+    /// The unique lifetime of the live broadcast, minted by the broadcast extension when it starts and read back from
+    /// its heartbeat. It is the same on every screen that observes that broadcast, so a screen rebuilt while the share
+    /// lives keeps it, and any other or later share has another one. Nil while no share is live or when the heartbeat
+    /// carried none.
+    public private(set) var shareID: String?
     private var startedAt: Date?
     private var awaitingBroadcastEnd = false
 
@@ -25,9 +27,9 @@ public struct ScreenShareSession: Equatable, Sendable {
 
     public var isBusy: Bool { state == .starting || state == .live }
 
-    private mutating func goLive() {
+    private mutating func goLive(shareID: String?) {
         state = .live
-        generation += 1
+        self.shareID = shareID
     }
 
     /// Returns true when the system broadcast picker should be presented now.
@@ -47,11 +49,15 @@ public struct ScreenShareSession: Equatable, Sendable {
     public mutating func requestStop() {
         guard isBusy else { return }
         state = .stopped
+        shareID = nil
         startedAt = nil
         awaitingBroadcastEnd = true
     }
 
-    public mutating func observe(isSharing: Bool, now: Date = Date()) {
+    /// `shareID` is the broadcast's own id read in the same heartbeat as `isSharing`. A live share that now reports a
+    /// different id is a new broadcast that began between two observations, so it is a new share; an unreadable id never
+    /// replaces the one already known.
+    public mutating func observe(isSharing: Bool, shareID: String? = nil, now: Date = Date()) {
         if awaitingBroadcastEnd {
             if !isSharing { awaitingBroadcastEnd = false }
             return
@@ -59,16 +65,21 @@ public struct ScreenShareSession: Equatable, Sendable {
         switch state {
         case .starting:
             if isSharing {
-                goLive()
+                goLive(shareID: shareID)
                 startedAt = nil
             } else if let startedAt, now.timeIntervalSince(startedAt) > Self.startTimeout {
                 state = .failed
                 self.startedAt = nil
             }
         case .live:
-            if !isSharing { state = .stopped }
+            if !isSharing {
+                state = .stopped
+                self.shareID = nil
+            } else if let shareID, shareID != self.shareID {
+                self.shareID = shareID
+            }
         case .idle, .stopped, .failed, .extensionMissing:
-            if isSharing { goLive() }
+            if isSharing { goLive(shareID: shareID) }
         }
     }
 }

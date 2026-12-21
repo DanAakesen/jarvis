@@ -97,7 +97,7 @@
 "chat.handoffPlusApart" = "Your draft in Chat has its own text or files, so what you pick from Home waits apart from it. Your draft is unchanged and nothing was sent. Use + here to add to that draft instead.";
 "chat.pickKeptApart" = "The message that file was picked for has changed, so the file waits apart from your draft. Your draft is unchanged and nothing was sent. Add it to a new message once your draft is sent or cleared.";
 "chat.pickSignedOut" = "You were signed out of Chat before that file arrived, so it was not added. Choose it again once you are signed in.";
-"chat.pickConversationChanged" = "Chat moved to a different conversation before that file arrived, so it was not added. Choose it again here.";
+"chat.pickConversationChanged" = "Chat moved to a different conversation before that file arrived, so it was not added to either one. It waits apart from your draft, which is unchanged, and nothing was sent. Add it to a new message once your draft is sent or cleared.";
 "chat.draftAlreadySent" = "This draft was already sent. Nothing was sent twice.";
 "chat.draftEditedAfterSent" = "The draft was already sent, so this edit was not. It is back in the box. Check Chat before sending it again.";
 "chat.draftEditedAfterSentApart" = "The draft was already sent, so this edit was not. It waits apart from your newer draft, which is unchanged. Check Chat before sending it again.";

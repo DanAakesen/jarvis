@@ -117,8 +117,6 @@ public enum ChatPickPolicy {
     public enum Refusal: Equatable, Sendable {
         /// The sign-in ended, or Chat was reset, so no unsent message of this Chat can hold the file.
         case signedOut
-        /// Chat moved to another conversation while the picker was open.
-        case conversationChanged
     }
 
     public enum Placement: Equatable, Sendable {
@@ -128,6 +126,10 @@ public enum ChatPickPolicy {
         /// The choice it was opened for is gone or replaced by another. The file is kept as a request of its own, apart
         /// from the draft and from the newer choice, for the owner's explicit action.
         case keepOnItsOwn
+        /// Chat moved to another conversation while the picker was open, and the owner is still signed in. The file was
+        /// picked for the conversation it was opened in, so it is kept as a request of its own, apart from the draft,
+        /// the old conversation and the new one. Nothing attaches it to either until the owner adds it.
+        case keepApartFromConversation(openedIn: String)
         /// Nothing can hold the file. It is not attached anywhere, and the notice says to choose it again.
         case refuse(Refusal)
 
@@ -136,8 +138,8 @@ public enum ChatPickPolicy {
             switch self {
             case .asOpened: nil
             case .keepOnItsOwn: .pickKeptApart
+            case .keepApartFromConversation: .pickConversationChanged
             case .refuse(.signedOut): .pickSignedOut
-            case .refuse(.conversationChanged): .pickConversationChanged
             }
         }
     }
@@ -151,7 +153,7 @@ public enum ChatPickPolicy {
     ) -> Placement {
         guard isSessionValid else { return .refuse(.signedOut) }
         guard let ticket else { return .asOpened }
-        if let opened = ticket.sessionID, opened != currentSessionID { return .refuse(.conversationChanged) }
+        if let opened = ticket.sessionID, opened != currentSessionID { return .keepApartFromConversation(openedIn: opened) }
         return ticket.handoffID == currentChoice ? .asOpened : .keepOnItsOwn
     }
 }

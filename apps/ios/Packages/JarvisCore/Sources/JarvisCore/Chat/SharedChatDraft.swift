@@ -74,23 +74,27 @@ public struct SharedChatDraftState: Codable, Equatable, Sendable {
 
     /// The owner's unsent edit with a verified passage added, or nil when this draft is not one to join on its own. The
     /// edit must still continue the draft the passage was added to (an edit that changed any of it, such as the
-    /// recipient, keeps asking), and a passage the edit already holds is not added twice.
+    /// recipient, keeps asking). A passage the edit already holds as a whole block is not added twice. The same words
+    /// inside a longer paragraph or another word are not that block: they cannot say whether the passage is there, so
+    /// the draft asks and both versions stay.
     private func joinedPassage(from remote: SharedChatDraftSnapshot) -> String? {
         guard !awaitingClear, conflict == nil, let local = pending, local != remote.text,
               let passage = remote.handoff?.passage(in: remote, after: base),
               Self.isBlank(base.text) || local.hasPrefix(base.text) else { return nil }
-        if local.contains(passage) { return local }
+        if Self.holds(passage, in: local) { return local }
+        if local.contains(passage) { return nil }
         return Self.isBlank(local) ? passage : local + "\n\n" + passage
     }
 
     /// What joining both versions would produce, shown to the owner before anything changes. The owner's text stays
     /// first and whole. When the other draft only continues what this device last saw after a blank line, that
     /// continuation is added; any other other-draft is added whole, so neither side is cut or reordered. There is
-    /// nothing to join when the other device cleared the draft or the owner's draft already holds the addition.
+    /// nothing to join when the other device cleared the draft or the owner's draft already holds the addition as a
+    /// whole block; the same words inside another paragraph or word are not that block and the addition is still added.
     public var mergePreview: SharedChatDraftMerge? {
         guard let conflict, let local = pending, !Self.isBlank(conflict.text) else { return nil }
         let addition = Self.addition(of: conflict.text, over: base.text, localIsBlank: Self.isBlank(local))
-        let merged = Self.isBlank(local) ? addition : local.contains(addition) ? local : local + "\n\n" + addition
+        let merged = Self.isBlank(local) ? addition : Self.holds(addition, in: local) ? local : local + "\n\n" + addition
         return SharedChatDraftMerge(text: merged, revision: conflict.revision)
     }
 
@@ -108,6 +112,13 @@ public struct SharedChatDraftState: Codable, Equatable, Sendable {
 
     private static func isBlank(_ text: String) -> Bool {
         text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    /// True when `text` holds `block` as whole paragraphs: all of it, or set off from the rest by blank lines.
+    private static func holds(_ block: String, in text: String) -> Bool {
+        guard !isBlank(block) else { return false }
+        return text == block || text.hasPrefix(block + "\n\n") || text.hasSuffix("\n\n" + block)
+            || text.contains("\n\n" + block + "\n\n")
     }
 
     private static func addition(of remote: String, over base: String, localIsBlank: Bool) -> String {
