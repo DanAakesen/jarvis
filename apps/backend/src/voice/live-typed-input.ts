@@ -23,7 +23,8 @@ import { VOICE_TOOL_ASK_JARVIS, type VoiceToolRun, type VoiceToolSettlement } fr
  *  - Nothing says an answer was heard: WebRTC audio is a media track, and there is no output-audio-done event. Four words are kept
  *    apart everywhere: SAVED (the receipt: Dan's message is persisted, nothing more), STORED (the Jarvis answer is persisted in the
  *    conversation, so Chat has it whatever Live does), INJECTED (Foundry acknowledged an append: accepted for injection, never
- *    "spoken") and HEARD (no signal exists, so speech is `unknown` once an answer was handed on and is never reported as heard).
+ *    "spoken") and HEARD (no signal exists, so it is never reported as heard: speech is `unknown` once an answer was handed on, and
+ *    at most the transcript evidence of T12).
  * ASSUMED, to be decided by a real session (Tn):
  *  T1 Nothing in this worktree consumes `jarvis.voice.input_text` as a Live typed turn, so the fixture is aligned to the contract
  *     text, its schemas and the iPhone (c41045da2, 00ff77641) and Windows (04b44a9ce) wire assumptions, not to a capture.
@@ -59,7 +60,14 @@ import { VOICE_TOOL_ASK_JARVIS, type VoiceToolRun, type VoiceToolSettlement } fr
  *     module does not know which frame that is; `bindContext` is the host's and a refusal closes the socket.
  *  T11 A typed turn answered through the existing Jarvis turn is `ask_jarvis` with `typed: true` on the transport's one ask lane (W14),
  *     text only: the Windows origin and Mail selection are bound by the host's `bindContext` and are not forwarded here.
- *  T12 A session-level `session.commentary.append` with no delegation open is assumed to be voiced by the live model. UNVERIFIED (W13).
+ *  T12 A session-level `session.commentary.append` with no delegation open (`delegation_id: null`) is assumed to be voiced by the live
+ *     model. UNVERIFIED (W13), and Dan's first real Live 1.2 call suggests it is NOT: three typed answers were stored and handed to Live
+ *     as exactly that frame and none was audible. Learn documents a `commentary.append` spoken only for a real client delegation, calls
+ *     a null one "general session context", and documents no event that makes the model speak, take a typed turn or cut playback.
+ *     So the host never claims it: the append stays, because Live keeps it as context, and the answer is in Chat either way. What the
+ *     host can know is recorded from arrival order only (no clock, no timeline): each handoff transition (`onOutcome`), and, once Foundry
+ *     acknowledged the append, whether model speech reached the sideband before Dan's next words or the end of the epoch
+ *     (`LiveTypedSpeechEvidence`). That is evidence about the call, never "heard" and never that the speech was this answer.
  *  T13 The store (`answered.store`) writes the Jarvis answer to the conversation once per turn, under an `answerKey` derived from the saved
  *     message id of Dan's turn. This module calls it once per host instance; making the write idempotent by that key across a
  *     reconnect (a new instance sees the same clientMessageId again, T6) is the store's job. Nothing in this worktree reads a store
@@ -134,7 +142,8 @@ import { VOICE_TOOL_ASK_JARVIS, type VoiceToolRun, type VoiceToolSettlement } fr
  *     (`epoch()`), is still the epoch the turn was accepted in and is still under the grant it was accepted in. Otherwise it is
  *     `not_delivered` with the reason, and it is never replayed. `handoff` is what happened to the append: queued, sent,
  *     acknowledged (accepted for injection), refused (Foundry's error), or not_delivered (confirmed not written). `speech` is
- *     `unknown` once an append may have reached Live, and nothing here ever reports it heard.
+ *     `unknown` once an append may have reached Live; after an acknowledgement it may become the transcript evidence of T12, and
+ *     nothing here ever reports it heard.
  * No second Realtime conversation, no automatic retry and no context-only path. Dan's spoken follow-up reaches delegated work through
  * the saved conversation, not through this hand-off, so that holds even when Live ignores what was injected.
  */
@@ -222,6 +231,31 @@ export type LiveTypedReplyState = 'none' | 'asked' | 'running' | 'stored' | 'sto
 export type LiveTypedHandoffState = 'none' | 'queued' | 'sent' | 'acknowledged' | 'refused' | 'not_delivered';
 export type LiveTypedNotDelivered = 'not_live' | 'session_changed' | 'grant_changed' | 'too_long' | 'unavailable' | 'session_ended';
 
+/**
+ * What the provider's own transcript showed after Foundry accepted a spoken append, in arrival order and with no clock (T12).
+ * `model_speech_seen`: a model transcript fragment arrived before Dan's next words; it does not say the model said THIS answer, and
+ * nothing says Dan heard it. `no_model_speech_seen`: Dan spoke first, or the epoch ended, with no model speech after the
+ * acknowledgement, in a call whose model speech does reach the sideband. `unobservable`: the same end, but this call never showed any
+ * model speech, so silence proves nothing. Never "heard".
+ */
+export type LiveTypedSpeechEvidence = 'model_speech_seen' | 'no_model_speech_seen' | 'unobservable';
+export type LiveTypedSpeechEnd = 'dan_spoke_first' | 'session_ended';
+
+/**
+ * What the host may record, with no text: one transition of a stored answer's spoken append (`handoff`), and, once, the evidence of
+ * the provider's transcript for it (`speech`). Observational only: nothing is retried or changed because of it.
+ */
+export type LiveTypedOutcome =
+  | {
+    readonly kind: 'handoff';
+    readonly epoch: number;
+    readonly state: Exclude<LiveTypedHandoffState, 'none'>;
+    readonly why?: LiveTypedNotDelivered;
+    /** Foundry's own error code for a refusal. */
+    readonly code?: string;
+  }
+  | { readonly kind: 'speech'; readonly epoch: number; readonly evidence: LiveTypedSpeechEvidence; readonly why?: LiveTypedSpeechEnd };
+
 /** The host's own scoping of a frame: never a payload key (T9). */
 export interface LiveTypedBinding {
   readonly jarvisSessionId: string;
@@ -247,8 +281,13 @@ export interface LiveTypedTurnView {
   readonly replySave?: 'new' | 'existing';
   readonly handoff: LiveTypedHandoffState;
   readonly why?: LiveTypedNotDelivered;
-  /** `unknown` once an append may have reached Live: no provider signal says it was spoken, and none says it was heard. */
-  readonly speech: 'none' | 'unknown';
+  /**
+   * `unknown` once an append may have reached Live: no provider signal says it was spoken, and none says it was heard. Once Foundry
+   * accepted it, the provider's transcript may add evidence (`LiveTypedSpeechEvidence`), still never "heard".
+   */
+  readonly speech: 'none' | 'unknown' | LiveTypedSpeechEvidence;
+  /** What ended the observation of silence; absent for `model_speech_seen`. */
+  readonly speechWhy?: LiveTypedSpeechEnd;
   /**
    * The `reply.unavailable` frame: only for a real no-reply timeout (`reply` `no_reply`) or for an answer whose store was rejected
    * (`reply` `store_failed`), and never when `reply` is `stored`. `withheld`: its call, socket or receipt was gone when it was due.
@@ -379,6 +418,8 @@ export interface LiveTypedInputOptions {
     /** `broker.appendSpoken`. Never "heard" (W13). */
     readonly speak: (content: string, eventId: string) => LiveContextOutcome;
   };
+  /** Each transition of a stored answer's spoken append and the provider-transcript evidence for it (T12). Never awaited; a throw goes to `onError`. */
+  readonly onOutcome?: (outcome: LiveTypedOutcome) => void;
   readonly onError?: (error: unknown) => void;
 }
 
@@ -387,6 +428,11 @@ export interface LiveTypedInput {
   receive(frame: Readonly<Record<string, unknown>>): void;
   /** The broker's lifecycle: a ready epoch says `ready` again; Foundry's answers to a spoken append, a recovery and an end are recorded. */
   lifecycle(event: LiveLifecycleEvent): void;
+  /**
+   * Every sideband event of the live session, in arrival order, read only for its transcript fragments: model speech and Dan's words.
+   * The one thing it can add is `LiveTypedSpeechEvidence` for an append Foundry acknowledged. Never throws on an event it does not read.
+   */
+  providerEvent(event: Readonly<Record<string, unknown>>): void;
   /** The Voice socket closed: no further frame is sent. Saves still in flight finish without a receipt. */
   closeSocket(): void;
   savedTurns(): readonly LiveTypedSavedTurn[];
@@ -438,6 +484,8 @@ interface Turn {
   replySave?: 'new' | 'existing';
   handoff: LiveTypedHandoffState;
   why?: LiveTypedNotDelivered;
+  speech?: LiveTypedSpeechEvidence;
+  speechWhy?: LiveTypedSpeechEnd;
   noReplyFrame: 'none' | 'sent' | 'withheld';
   noReplyReason?: 'timeout' | 'ambiguous';
   eventId?: string;
@@ -484,10 +532,33 @@ export function createLiveTypedInput(options: LiveTypedInputOptions): LiveTypedI
     options.close(code, reason);
   };
 
-  const notDelivered = (turn: Turn, why: LiveTypedNotDelivered) => {
-    turn.handoff = 'not_delivered';
-    turn.why = why;
+  const emit = (outcome: LiveTypedOutcome) => {
+    try {
+      options.onOutcome?.(outcome);
+    } catch (error) {
+      options.onError?.(error);
+    }
   };
+
+  const handoff = (turn: Turn, state: Exclude<LiveTypedHandoffState, 'none'>, detail: { readonly why?: LiveTypedNotDelivered; readonly code?: string } = {}) => {
+    turn.handoff = state;
+    if (detail.why) turn.why = detail.why;
+    emit({ kind: 'handoff', epoch: turn.epoch, state, ...detail });
+  };
+
+  const notDelivered = (turn: Turn, why: LiveTypedNotDelivered) => handoff(turn, 'not_delivered', { why });
+
+  // The epochs whose sideband has shown model speech at all: without it, no model speech after an append proves nothing (T12).
+  const modelSpoke = new Set<number>();
+
+  // The one evidence a turn gets, once: from the provider's transcript after Foundry accepted the append, never a clock.
+  const observed = (turn: Turn, evidence: LiveTypedSpeechEvidence, why?: LiveTypedSpeechEnd) => {
+    turn.speech = evidence;
+    if (why) turn.speechWhy = why;
+    emit({ kind: 'speech', epoch: turn.epoch, evidence, ...(why ? { why } : {}) });
+  };
+  const silentEnd = (turn: Turn, why: LiveTypedSpeechEnd) =>
+    observed(turn, modelSpoke.has(turn.epoch) ? 'no_model_speech_seen' : 'unobservable', why);
 
   // Hands one STORED answer to the live session it was asked in, once, and only to that session: live or degraded, the epoch and the
   // grant the turn was accepted under. Whatever the outcome, it is not retried and not replayed: the answer is in the conversation.
@@ -509,7 +580,7 @@ export function createLiveTypedInput(options: LiveTypedInputOptions): LiveTypedI
     if (outcome !== 'sent' && outcome !== 'queued') return notDelivered(turn, 'unavailable');
     turn.eventId = eventId;
     byEvent.set(eventId, turn);
-    turn.handoff = outcome;
+    handoff(turn, outcome);
   };
 
   // The one frame a Live typed turn can owe for "no reply" (T5): after the accepted receipt, on an open socket. A turn reaches it once: a
@@ -771,20 +842,41 @@ export function createLiveTypedInput(options: LiveTypedInputOptions): LiveTypedI
       if (event.kind === 'context') {
         const turn = byEvent.get(event.eventId);
         if (!turn || event.channel !== 'spoken' || turn.epoch !== event.epoch || turn.eventId !== event.eventId) return;
-        turn.handoff = event.status === 'acknowledged' ? 'acknowledged' : 'refused';
+        if (event.status === 'acknowledged') handoff(turn, 'acknowledged');
+        else handoff(turn, 'refused', event.code !== undefined ? { code: event.code } : {});
         return;
       }
       if (event.kind !== 'recovered' && event.kind !== 'ended') return;
       // One typed input is fed the lifecycle of the one transport its grant belongs to (T9): the epoch alone does not name a call.
       for (const turn of turns.values()) {
-        if (turn.epoch !== event.epoch || turn.handoff !== 'queued') continue;
+        if (turn.epoch !== event.epoch) continue;
+        // Accepted by Foundry and the epoch is over with no model speech after it: the observation ends here.
+        if (event.kind === 'ended' && turn.handoff === 'acknowledged' && !turn.speech) silentEnd(turn, 'session_ended');
+        if (turn.handoff !== 'queued') continue;
         if (event.kind === 'recovered') {
           // The broker flushes its wait queue right after this event; a flush that fails again is not told apart, so it stays `sent`.
-          turn.handoff = 'sent';
+          handoff(turn, 'sent');
         } else {
           // The broker clears its wait queue at the end without writing it: this one is known not to have reached Live.
           notDelivered(turn, 'session_ended');
         }
+      }
+    },
+
+    providerEvent(event) {
+      if (!answered) return;
+      const model = event.type === 'session.output_transcript.delta';
+      if (!model && event.type !== 'session.input_transcript.delta') return;
+      // An empty fragment is no speech from either side.
+      if (typeof event.delta !== 'string' || event.delta.trim().length === 0) return;
+      const epoch = answered.epoch();
+      if (epoch === undefined) return;
+      if (model) modelSpoke.add(epoch);
+      for (const turn of turns.values()) {
+        // Only an append Foundry accepted is watched: speech that arrived before the acknowledgement is not this append's.
+        if (turn.epoch !== epoch || turn.handoff !== 'acknowledged' || turn.speech) continue;
+        if (model) observed(turn, 'model_speech_seen');
+        else silentEnd(turn, 'dan_spoke_first');
       }
     },
 
@@ -813,7 +905,8 @@ export function createLiveTypedInput(options: LiveTypedInputOptions): LiveTypedI
           ...(turn.replySave ? { replySave: turn.replySave } : {}),
           handoff: turn.handoff,
           ...(turn.why ? { why: turn.why } : {}),
-          speech: turn.handoff === 'queued' || turn.handoff === 'sent' || turn.handoff === 'acknowledged' ? 'unknown' as const : 'none' as const,
+          speech: turn.speech ?? (turn.handoff === 'queued' || turn.handoff === 'sent' || turn.handoff === 'acknowledged' ? 'unknown' as const : 'none' as const),
+          ...(turn.speechWhy ? { speechWhy: turn.speechWhy } : {}),
           noReplyFrame: turn.noReplyFrame,
           ...(turn.noReplyReason ? { noReplyReason: turn.noReplyReason } : {}),
         })),
