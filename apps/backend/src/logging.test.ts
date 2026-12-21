@@ -254,6 +254,22 @@ describe('structured log export', () => {
     expect(records.join('')).not.toContain('private');
   });
 
+  it('exports only counts and the language for a stopped lookup, a covered result and an unsaved typed turn', () => {
+    const records: string[] = [];
+    const output = new Writable({ write(chunk: Buffer, _encoding, done) { records.push(chunk.toString()); done(); } });
+    const logger = createLogger({ logLevel: 'info' }, undefined, output);
+    logger.info({ stopped: 2, callId: 'call_private', language: 'da', channel: 'voice' }, 'voice.work_stopped');
+    logger.info({ covered: 1, text: 'private words', language: 'en' }, 'voice.resume_covered');
+    logger.warn({ failure: 'private failure', language: 'en' }, 'voice.typed_press_unsaved');
+    logger.info({ outcome: 'already_saved', textLength: 5, messageId: 'private' }, 'voice.typed_input');
+    const [stopped, covered, unsaved, saved] = records.map((record) => JSON.parse(record));
+    expect(stopped).toEqual({ level: 30, time: expect.any(Number), service: 'jarvis-backend', msg: 'voice.work_stopped', stopped: 2, language: 'da' });
+    expect(covered).toEqual({ level: 30, time: expect.any(Number), service: 'jarvis-backend', msg: 'voice.resume_covered', covered: 1, language: 'en' });
+    expect(unsaved).toEqual({ level: 40, time: expect.any(Number), service: 'jarvis-backend', msg: 'voice.typed_press_unsaved', language: 'en' });
+    expect(saved).toMatchObject({ msg: 'voice.typed_input', outcome: 'already_saved', textLength: 5 });
+    expect(records.join('')).not.toContain('private');
+  });
+
   it('exports only the estimated playback durations, the reason and whether the device played anything', () => {
     const records: string[] = [];
     const output = new Writable({ write(chunk: Buffer, _encoding, done) { records.push(chunk.toString()); done(); } });

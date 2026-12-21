@@ -13,6 +13,8 @@ import type { FastifyBaseLogger } from 'fastify';
 import WebSocket, { type RawData } from 'ws';
 import type { BackendModule } from '../modules.js';
 import type { ConversationMessage } from '../core/conversation-store.js';
+import { saveTypedAnswer, saveVoicePress, type VoicePressSave } from '../core/voice-press.js';
+import { typedPressContext } from './typed-press.js';
 import type { VisionWatchService } from '../vision/watch.js';
 import { createVoiceDiagnostics, VOICE_STARTUP_CLOSE_CODE } from './diagnostics.js';
 import { createVoiceCredentialCache } from './credential-cache.js';
@@ -91,8 +93,6 @@ const CLEAN_END_TIMEOUT_MS = 5_000;
 const VALID_ITEM_PATTERN = /^[A-Za-z0-9_-]{1,128}$/u;
 const MAX_PROVIDER_EVENT_IDS = 4_096;
 const MAX_RESPONSE_BINDINGS = 1_024;
-/** Independent lookups or drafts one call keeps running at once; a newer one beyond this stops the oldest. */
-const MAX_ACTIVE_TOOL_BATCHES = 4;
 
 type ActivityReason =
   | 'response_started' | 'response_completed' | 'pi_started' | 'pi_finished'
@@ -130,6 +130,8 @@ interface InputGroup {
   persisted?: ConversationMessage;
   persistence?: Promise<ConversationMessage>;
   answered?: boolean;
+  /** A typed press's one stored answer has been written or found: any later reply of this press is its own message. */
+  answerSaved?: boolean;
   /** Waiting for the response.create that answers this group: a provider-started response must not take it. */
   claimed?: boolean;
   nextEventSequence: number;
@@ -141,6 +143,8 @@ interface ResponseBinding {
   readonly epoch: number;
   readonly kind: 'owner_turn' | 'tool_resume' | 'announcement';
   cancelled: boolean;
+  /** A resume only: results that were already in the conversation when it was created, and so were in front of the model. */
+  covers?: readonly ActiveToolBatch[];
 }
 
 interface PendingToolCallSlot {
@@ -155,9 +159,11 @@ interface ActiveToolBatch {
   readonly owner: InputGroup;
   /** The barge-in epoch of the response that made the calls; older than the current one once Dan has cut the audio since. */
   readonly epoch: number;
-  /** Ends the batch: an explicit stop, the cap, or the session. Cutting the audio never aborts a lookup or draft. */
+  /** Ends the batch: a stop that names its lookup, a superseding control, revocation or the session. Cutting the audio never aborts a lookup or draft. */
   readonly controller: AbortController;
   readonly slots: PendingToolCallSlot[];
+  /** When its outputs were all in the conversation, on the clock of resume creates (see `resultClock`). */
+  outputsAt?: number;
 }
 
 interface VoiceHistoryEntry {
@@ -183,6 +189,8 @@ interface OutputGroup {
   requestedText: string;
   /** The text the store holds for this group. */
   storedText?: string;
+  /** The press already had its answer: that stored message stands, and this reply never overwrites it. */
+  adopted?: boolean;
   /** The tail of this group's write chain: writes of one group run in request order and always store the latest text. */
   persisting?: Promise<void>;
   lastPersistedAt: number;
@@ -228,16 +236,20 @@ export interface VoiceRelayOptions {
   /**
    * Lets a host that owns the call's controls (the Windows app, the iPhone, Live) cut the audio or stop one piece of independent
    * work. Told when a call's session exists and given the way back in; it must unregister when the call ends. Unset, nothing
-   * outside the relay can stop work, and only the session ending or a newer lookup beyond `MAX_ACTIVE_TOOL_BATCHES` does.
+   * outside the relay can stop a lookup, and only the session ending or its own authorization ending does.
    */
   readonly workControl?: VoiceWorkControlHost;
 }
 
-/** One piece of independent work, named by the identifiers the relay and the client already share. */
+/**
+ * One piece of independent work, named by the identifiers the relay and the client already share (the execution boundary's
+ * `VoiceToolIdentity`). Every field that is supplied must name the same lookup: a call that belongs to another response, or a
+ * delegation that is not the call's own, matches nothing, and a target with no field at all matches nothing.
+ */
 export interface VoiceWorkTarget {
-  /** The Realtime function call; for a lookup or draft this is also its delegation ID. */
+  /** The Realtime function call; for a lookup or draft this is also its delegation ID. Names exactly one lookup. */
   readonly callId?: string;
-  /** The response that made the call. */
+  /** The response that made the call. On its own it names every lookup that response made. */
   readonly responseId?: string;
   readonly delegationId?: string;
 }
@@ -246,15 +258,20 @@ export interface VoiceWorkControl {
   /** Lookups and drafts Jarvis is still working on, or has answered and not yet spoken, with the identifiers a stop can name. */
   readonly activeWork: () => readonly VoiceWorkTarget[];
   /**
-   * Stops the named work, or all of it, and returns how many pieces it stopped (work that has already answered and waits to be
-   * spoken counts). Each stopped call gets its one tool output with the effect reported as uncertain once a dispatch may have
-   * happened. Anything else keeps running, and the result of anything already answered stays stored.
+   * Stops the lookups and drafts the target names, or all of them, and returns how many it stopped (work that has already
+   * answered and waits to be spoken counts). Each stopped call gets its one tool output with the effect reported as uncertain
+   * once a dispatch may have happened, and what a lookup already wrote stays as it was written. Anything else keeps running. A
+   * Windows control, a scroll or the audio is never stopped here: Dan's own stop of a motion and cutting the sound are separate.
    */
   readonly stopWork: (target: VoiceWorkTarget | 'all') => number;
 }
 
 export interface VoiceWorkControlHost {
-  readonly register: (sessionId: string, control: VoiceWorkControl) => () => void;
+  /**
+   * `owner` is the authenticated owner of the call, as the relay resolved it: a host verifies that the caller of a stop is that
+   * owner and addresses the call by its session ID, never by an identifier the client alone supplies.
+   */
+  readonly register: (sessionId: string, control: VoiceWorkControl, owner: { readonly ownerId: string }) => () => void;
 }
 
 /** Time source for waits and timers in the voice relay. Tests supply one they advance by hand. */
@@ -299,6 +316,8 @@ interface CreateFlight {
   onAbandon?: () => void;
   /** The provider started a response of its own while this create was unanswered: the cause of a refusal. */
   providerResponseSeen?: boolean;
+  /** A resume only: the results already in the conversation when it was sent, on the clock of `scheduleSingleToolResume`. */
+  resultsInView?: number;
 }
 
 type SendResponseCreate = (flight: CreateFlight) => boolean;
@@ -526,11 +545,14 @@ function registerVoiceRoute(
     let microphoneMuted = true;
     let piBusy = false;
     let bargeInEpoch = 0;
-    // Independent lookups and drafts keep running while Dan cuts the audio; only a stop, the cap or the session ends them.
+    // Independent lookups and drafts keep running while Dan cuts the audio; only a stop that names them, an authorization that
+    // ends or the session ends them. How many run at once is not limited here.
     const activeToolBatches = new Set<ActiveToolBatch>();
     // Batches whose tool output went to the provider but whose spoken answer has not been requested yet. Cutting the audio
     // leaves them here, so a result Dan talked over is spoken at the next quiet moment and never lost.
     let owedResumes: ActiveToolBatch[] = [];
+    // Counts the batches whose outputs reached the conversation, so a resume knows which results it had in front of it.
+    let resultClock = 0;
     const runningTools = new Set<string>();
     let finalization: Promise<void> | undefined;
     let latestProactiveContext: string | undefined;
@@ -1177,7 +1199,7 @@ function registerVoiceRoute(
         .then(() => serializePersistence(async () => {
           // Read at write time: a write queued behind an older one stores the newest text and never reverts it.
           const text = group.text;
-          if (group.storedText === text) return;
+          if (group.storedText === text || group.adopted) return;
           if (!sessionId) throw new Error('Voice session was not created');
           if (group.messageId && store.updateMessage) {
             const updated = await store.updateMessage({
@@ -1191,7 +1213,25 @@ function registerVoiceRoute(
             if (persistedOutputGroups >= MAX_TRANSCRIPTS_PER_SESSION) {
               throw new Error('Voice transcript limit reached');
             }
-            const message = await store.addMessage({
+            const press = group.answers;
+            // A typed press has one stored answer, derived from its stored message: a second write for it, from a retry or another
+            // adapter, finds that answer instead of adding one. Any later reply of the same press (a spoken lookup result) is
+            // its own message. A store that cannot derive it (no such method) keeps the relay's own write.
+            const pressAnswer = press?.typed && press.persisted && !press.answerSaved && group.announcementSource === null
+              ? await saveTypedAnswer(store, {
+                owner: ownerObjectId,
+                sessionId,
+                requestMessageId: press.persisted.id,
+                text,
+                model: GPT_REALTIME_DEPLOYMENT,
+                language,
+              })
+              : undefined;
+            if (pressAnswer?.status === 'unavailable' && pressAnswer.reason !== 'no_store') {
+              throw new Error('Voice answer was refused for this press');
+            }
+            const stored = pressAnswer && pressAnswer.status !== 'unavailable' ? pressAnswer : undefined;
+            const message = stored?.message ?? await store.addMessage({
               sessionId,
               role: 'jarvis',
               text,
@@ -1199,6 +1239,13 @@ function registerVoiceRoute(
               sourceItemId: group.id,
             });
             if (!message) throw new Error('Voice transcript was not stored');
+            if (stored && press) press.answerSaved = true;
+            if (stored?.status === 'existing') {
+              group.adopted = true;
+              group.messageId = message.id;
+              group.storedText = message.text;
+              return;
+            }
             persistedOutputGroups += 1;
             group.messageId = message.id;
           }
@@ -1483,9 +1530,11 @@ function registerVoiceRoute(
     // turn is still owed its reply. A client that says its own capture is paused right now (Maps speech, a system
     // interruption; not a mute) is streaming no more speech, so open speech does not hold that one Send. The claim is
     // read per frame and kept nowhere, so it cannot go stale or outlive a reconnect.
+    // A typed press being saved is a turn already owed its reply, before its group exists: nothing else waits behind it as idle.
+    let typedPressSaving = false;
     const ownerInputBusyReason = (captureSuspended = false): 'mic_input' | 'unanswered_turn' | undefined =>
       !captureSuspended && speechIsLive() ? 'mic_input' :
-      unansweredInputQueue.some(group =>
+      typedPressSaving || unansweredInputQueue.some(group =>
         !group.boundToResponse && (group.typed === true || spokenTurnRelease(group) === undefined)) ? 'unanswered_turn' :
       undefined;
 
@@ -1957,12 +2006,12 @@ function registerVoiceRoute(
       return true;
     };
 
-    // Only a lookup or draft that has already started outlives the audio. A control that acts on the screen (Windows control,
-    // navigation) is tied to what Dan was looking at when he spoke, and a request still waiting for its transcript was never
-    // confirmed, so both stop when he talks over Jarvis.
+    // A lookup or draft that has already started outlives the audio, whatever else its response called: a Windows control or
+    // navigation is refused next to a lookup and never dispatched with it, so a dispatched lookup is the only thing the batch
+    // can still be doing. A control that acts on the screen is tied to what Dan was looking at when he spoke, and a request
+    // still waiting for its transcript was never confirmed, so both stop when he talks over Jarvis.
     const survivesPlaybackInterrupt = (batch: ActiveToolBatch): boolean =>
-      batch.slots.length > 0 && batch.slots.every(slot => slot.entry.name === VOICE_TOOL_ASK_JARVIS) &&
-      batch.slots.some(slot => slot.dispatched);
+      batch.slots.some(slot => slot.dispatched && slot.entry.name === VOICE_TOOL_ASK_JARVIS);
 
     // Work Dan can interrupt by speaking or typing: what is playing, queued or being created, and any control batch. A lookup or
     // draft is not part of it.
@@ -2170,46 +2219,85 @@ function registerVoiceRoute(
       if (currentInput && !currentInput.committed && !currentInput.boundToResponse) currentInput.createdEpoch = bargeInEpoch;
       startupGreeting.cancelPendingSend();
       startupGreeting.onOwnerInput();
-      const group: InputGroup = {
-        carPlay,
-        createdEpoch: bargeInEpoch,
-        ...(windowsOrigin ? { windowsOrigin } : {}),
-        ...(mail ? { mail } : {}),
-        id: `input_${randomUUID().replaceAll('-', '')}`,
-        text,
-        lastDeltaAt: clock.now(),
-        completedSent: true,
-        committed: true,
-        transcriptionFinalized: true,
-        transcriptionFailed: false,
-        transcriptionWaiters: [],
-        boundToResponse: false,
-        locked: false,
-        typed: true,
-        nextEventSequence: 0,
-      };
-      latestInput = group;
-      enqueueUnansweredInput(group);
-      recordVoiceHistory('dan', group.id, text);
-      limits.touch();
-      const [itemCreate, responseCreate] = buildTypedOwnerTextEvents(text);
-      // The item joins the conversation now so a later spoken turn is aware of it even if the reply is superseded;
-      // the response waits for any cancelled response to finish.
-      if (!sendUpstream(itemCreate!)) return;
-      group.claimed = true;
-      enqueueResponseCreate((flight) => {
-        flight.owner = group;
-        return sendUpstream(tagResponseCreate(responseCreate!, flight));
+      // Stopping the sound above never waits for storage. What follows is the press itself: the confirmed owner and this
+      // conversation, resolved once here, with the same client message ID and the words and the stable context that give them meaning.
+      // The origin and Mail selection are the ones this frame was authorized with; a later change to either never edits this press.
+      const pressSessionId = sessionId;
+      const originAtPress = windowsOrigin;
+      const mailAtPress = mail;
+      const groupId = `input_${randomUUID().replaceAll('-', '')}`;
+      const pressContext = typedPressContext({
+        ...(originAtPress ? { origin: originAtPress } : {}),
+        ...(mailAtPress ? { mailSelection: mailAtPress.selection } : {}),
       });
-      log.info({
-        outcome: 'accepted', textLength: text.length, channel: 'voice', scope: voiceScope, language,
-        ...(released.no_speech > 0 ? { releasedNoSpeech: released.no_speech } : {}),
-        ...(released.provider_quiet > 0 ? { releasedProviderQuiet: released.provider_quiet } : {}),
-        ...(stalledSpeech ? { releasedStalledSpeech: true } : {}),
-        ...(suspendedSpeech ? { releasedSuspendedSpeech: true } : {}),
-      }, 'voice.typed_input');
-      persistOwnerGroup(group, 'typed_input').then((message) => {
+      const press = {
+        owner: ownerObjectId,
+        id: clientMessageId,
+        sessionId: pressSessionId,
+        text,
+        ...(pressContext ? { context: pressContext } : {}),
+        sourceItemId: groupId,
+      };
+      const pressFailed = (outcome: 'conflict' | 'unavailable', failure?: unknown): void => {
+        // The draft is kept and nothing is sent to the model: no retry here, no independent dispatch and no success is claimed.
+        typedTurns.delete(clientMessageId);
+        if (failure !== undefined) log.warn({ failure: safeFailure(failure), language }, 'voice.typed_press_unsaved');
+        receipt(outcome);
+      };
+      const dispatchStoredPress = (message: ConversationMessage): void => {
+        const group: InputGroup = {
+          carPlay,
+          createdEpoch: bargeInEpoch,
+          ...(originAtPress ? { windowsOrigin: originAtPress } : {}),
+          ...(mailAtPress ? { mail: mailAtPress } : {}),
+          id: groupId,
+          text,
+          lastDeltaAt: clock.now(),
+          completedSent: true,
+          committed: true,
+          transcriptionFinalized: true,
+          transcriptionFailed: false,
+          transcriptionWaiters: [],
+          boundToResponse: false,
+          locked: true,
+          typed: true,
+          persisted: message,
+          persistence: Promise.resolve(message),
+          nextEventSequence: 0,
+        };
+        // The stop in view is pinned here, once, where the press is first stored and before anything can act on it.
+        // A press found already saved never reaches this function.
+        app.workContext?.noteRequest(ownerObjectId, message.id);
+        latestInput = group;
+        enqueueUnansweredInput(group);
+        recordVoiceHistory('dan', group.id, text);
+        limits.touch();
+        const [itemCreate, responseCreate] = buildTypedOwnerTextEvents(text);
+        // The item joins the conversation now so a later spoken turn is aware of it even if the reply is superseded;
+        // the response waits for any cancelled response to finish.
+        const sent = sendUpstream(itemCreate!);
+        if (sent) {
+          group.claimed = true;
+          enqueueResponseCreate((flight) => {
+            flight.owner = group;
+            return sendUpstream(tagResponseCreate(responseCreate!, flight));
+          });
+        } else {
+          // The turn is stored and will be shown, but the provider never received it: no reply is coming.
+          group.boundToResponse = true;
+          const index = unansweredInputQueue.indexOf(group);
+          if (index >= 0) unansweredInputQueue.splice(index, 1);
+          group.replyUnavailable = { reason: 'timeout', sent: false };
+        }
+        log.info({
+          outcome: 'accepted', textLength: text.length, channel: 'voice', scope: voiceScope, language,
+          ...(released.no_speech > 0 ? { releasedNoSpeech: released.no_speech } : {}),
+          ...(released.provider_quiet > 0 ? { releasedProviderQuiet: released.provider_quiet } : {}),
+          ...(stalledSpeech ? { releasedStalledSpeech: true } : {}),
+          ...(suspendedSpeech ? { releasedSuspendedSpeech: true } : {}),
+        }, 'voice.typed_input');
         typedTurns.get(clientMessageId)!.messageId = message.id;
+        app.nowEventHub.publish({ type: 'refresh' });
         sendClient({
           type: 'jarvis.voice.input_text.receipt',
           clientMessageId: rawId,
@@ -2218,9 +2306,40 @@ function registerVoiceRoute(
         });
         group.receiptMessageId = message.id;
         flushReplyUnavailable(group);
-      }, () => {
-        closeSession(1011, 'Voice turn could not be saved');
-      });
+      };
+      const settlePress = (saved: VoicePressSave): void => {
+        if (controller.signal.aborted || !termination.isActive) return;
+        if (saved.status === 'stored') return dispatchStoredPress(saved.message);
+        if (saved.status === 'saved') {
+          // The press is already stored (a lost ack, or a retry on another connection of this conversation). Storage is the only
+          // thing that is known: the stored ids are echoed, and nothing is sent upstream, because whether the model heard or
+          // answered it is not something the store can say.
+          const known = typedTurns.get(clientMessageId);
+          if (known) known.messageId = saved.saved.messageId;
+          sendClient({
+            type: 'jarvis.voice.input_text.receipt',
+            clientMessageId: rawId,
+            status: 'accepted',
+            messageId: saved.saved.messageId,
+          });
+          log.info({ outcome: 'already_saved', channel: 'voice', scope: voiceScope, language }, 'voice.typed_input');
+          return;
+        }
+        pressFailed(saved.status === 'conflict' ? 'conflict' : 'unavailable');
+      };
+      typedPressSaving = true;
+      void (async () => {
+        try {
+          // The press is committed before any model or tool effect, in order behind every earlier write of this conversation, and
+          // only its own `stored` outcome may dispatch. A call that ends first still finishes the save, which the end waits for.
+          settlePress(await serializePersistence(() => saveVoicePress(store, press)));
+        } catch (error) {
+          if (controller.signal.aborted || !termination.isActive) return;
+          pressFailed('unavailable', error);
+        } finally {
+          typedPressSaving = false;
+        }
+      })();
     };
 
     const sendFunctionCallOutputOnce = (
@@ -2275,16 +2394,21 @@ function registerVoiceRoute(
     };
 
     /**
-     * Stops independent work Dan named, or all of it. Only the named batches end: the rest keep running and keep their own
-     * outputs. A batch that has already answered and waits to be spoken is dropped from the queue instead. A resume already
-     * being created or spoken can be cut as audio but not stopped as work, because its result is already in the conversation.
+     * Stops the lookups and drafts a target names, or all of them. A lookup matches only when every field the target supplies
+     * names it (its call, the response that made it, its delegation, which for a Realtime call is the call itself), so a stale or
+     * mismatched identifier stops nothing and an empty target stops nothing. The siblings a lookup's response made go with it:
+     * they cannot run next to it, and each gets its one output. A Windows control, a scroll or the audio is not work this stops.
+     * A batch that has already answered and waits to be spoken is dropped from the queue instead. A resume already being created
+     * or spoken can be cut as audio but not stopped as work, because its result is already in the conversation.
      */
     const stopWork = (target: VoiceWorkTarget | 'all'): number => {
-      const matches = (batch: ActiveToolBatch): boolean => target === 'all' ||
-        (target.responseId !== undefined && batch.responseId === target.responseId) ||
-        batch.slots.some(slot =>
-          (target.callId !== undefined && slot.entry.callId === target.callId) ||
-          (target.delegationId !== undefined && slot.entry.callId === target.delegationId));
+      if (target !== 'all' && target.callId === undefined && target.responseId === undefined && target.delegationId === undefined) return 0;
+      const names = (batch: ActiveToolBatch, slot: PendingToolCallSlot): boolean => target === 'all' ||
+        ((target.callId === undefined || slot.entry.callId === target.callId) &&
+          (target.responseId === undefined || (batch.responseId === target.responseId && (slot.entry.responseId ?? batch.responseId) === target.responseId)) &&
+          (target.delegationId === undefined || slot.entry.callId === target.delegationId));
+      const matches = (batch: ActiveToolBatch): boolean =>
+        batch.slots.some(slot => slot.entry.name === VOICE_TOOL_ASK_JARVIS && names(batch, slot));
       const stopped = new Set<ActiveToolBatch>();
       for (const batch of [...activeToolBatches]) {
         if (!matches(batch)) continue;
@@ -2301,11 +2425,9 @@ function registerVoiceRoute(
     };
 
     const activeWork = (): VoiceWorkTarget[] =>
-      [...new Set([...activeToolBatches, ...owedResumes])].flatMap(batch => batch.slots.map(slot => ({
-        callId: slot.entry.callId,
-        responseId: batch.responseId,
-        ...(slot.entry.name === VOICE_TOOL_ASK_JARVIS ? { delegationId: slot.entry.callId } : {}),
-      })));
+      [...new Set([...activeToolBatches, ...owedResumes])].flatMap(batch => batch.slots
+        .filter(slot => slot.entry.name === VOICE_TOOL_ASK_JARVIS)
+        .map(slot => ({ callId: slot.entry.callId, responseId: batch.responseId, delegationId: slot.entry.callId })));
 
     // Nothing Jarvis would be talking over: Dan is not speaking, no turn waits for its reply and no response or create is ahead.
     const resumeQuiet = (): boolean =>
@@ -2353,6 +2475,7 @@ function registerVoiceRoute(
         // Spoken now, in the conversation as it stands, so it carries the current epoch; cutting the audio later still cancels it.
         pendingToolResumeEpoch = bargeInEpoch;
         flight.onAbandon = clearResume;
+        flight.resultsInView = resultClock;
         const sent = sendUpstream(tagResponseCreate({
           type: 'response.create',
           response: { output_modalities: ['audio'] },
@@ -2368,7 +2491,10 @@ function registerVoiceRoute(
     // The result is already in the conversation as a tool output; this is only the request to speak it.
     const scheduleSingleToolResume = (batch: ActiveToolBatch): void => {
       if (controller.signal.aborted || !termination.isActive || !providerReady || batch.controller.signal.aborted) return;
-      if (!owedResumes.includes(batch)) owedResumes.push(batch);
+      if (!owedResumes.includes(batch)) {
+        batch.outputsAt = (resultClock += 1);
+        owedResumes.push(batch);
+      }
       requestToolResume();
     };
 
@@ -2612,15 +2738,11 @@ function registerVoiceRoute(
         return;
       }
 
-      // Only work that cannot outlive Dan's audio is superseded here (Windows control, UI navigation); a lookup or draft
-      // keeps running next to the new turn, up to a small cap so a runaway session cannot pile up PI turns.
+      // Only work that cannot outlive Dan's audio is superseded here (Windows control, UI navigation, a lookup not yet started). A
+      // lookup or draft keeps running next to the new turn, however many there are: only a stop that names it, its authorization
+      // ending or the session ending stops it.
       for (const earlier of [...activeToolBatches]) {
         if (!survivesPlaybackInterrupt(earlier)) stopBatch(earlier);
-      }
-      while (activeToolBatches.size >= MAX_ACTIVE_TOOL_BATCHES) {
-        const oldest = activeToolBatches.values().next().value;
-        if (!oldest) break;
-        stopBatch(oldest);
       }
 
       const batchController = new AbortController();
@@ -2726,7 +2848,7 @@ function registerVoiceRoute(
             );
           }
           if (sessionId && workControl) {
-            unregisterWorkControl = workControl.register(sessionId, { activeWork, stopWork });
+            unregisterWorkControl = workControl.register(sessionId, { activeWork, stopWork }, { ownerId: ownerObjectId });
           }
           const flushedStatus = statusAnnouncer?.flush() ?? false;
           if (optedIn) {
@@ -2921,12 +3043,15 @@ function registerVoiceRoute(
             const resumeEpoch = pendingToolResumeEpoch ?? bargeInEpoch;
             pendingToolResumeOwner = undefined;
             pendingToolResumeEpoch = undefined;
+            const inView = flight?.resultsInView;
+            const covers = inView === undefined ? [] : owedResumes.filter(batch => batch.outputsAt !== undefined && batch.outputsAt <= inView);
             recordResponseBinding({
               responseId,
               owner: resumeOwner,
               epoch: resumeEpoch,
               kind: 'tool_resume',
               cancelled: resumeEpoch !== bargeInEpoch,
+              ...(covers.length > 0 ? { covers } : {}),
             });
           } else if (!providerInitiated && pendingAnnouncementSource !== null) {
             if (unansweredInputQueue.length > 0) {
@@ -3087,6 +3212,8 @@ function registerVoiceRoute(
         const staleOrCancelledDone = Boolean(
           doneBinding && (doneBinding.cancelled || doneBinding.epoch !== bargeInEpoch),
         );
+        const spokeAudio = activeOutput !== undefined && activeOutput.hasAudio &&
+          (!doneResponseId || !activeOutput.providerResponseId || activeOutput.providerResponseId === doneResponseId);
         if (!doneResponseId || doneResponseId === activeResponseId) {
           activeResponseId = undefined;
           responseCancelSentForId = undefined;
@@ -3105,6 +3232,17 @@ function registerVoiceRoute(
                 outcome: 'ok',
               },
             });
+          }
+        }
+        // A resume that was created with other results already in front of the model, and finished speaking without calling a tool,
+        // is the one spoken answer those results are owed: a second resume for them would say it again. Only that evidence is
+        // used. The provider does not say which results a reply mentioned, so nothing here reads the words.
+        if (terminal === 'completed' && !staleOrCancelledDone && spokeAudio && doneBinding?.covers &&
+            extractCompletedResponseFunctionCalls(event).calls.length === 0) {
+          const covered = doneBinding.covers.filter(batch => owedResumes.includes(batch));
+          if (covered.length > 0) {
+            owedResumes = owedResumes.filter(batch => !covered.includes(batch));
+            log.info({ covered: covered.length, channel: 'voice', language }, 'voice.resume_covered');
           }
         }
         dispatchCompletedResponseToolCalls(event);
