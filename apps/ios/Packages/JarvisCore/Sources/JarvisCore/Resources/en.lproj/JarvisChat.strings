@@ -105,6 +105,8 @@
 "chat.draftNewerSentApart" = "A newer version of this draft was already sent. This older text waits apart from your newer draft, which is unchanged. Check Chat before sending it again.";
 "chat.draftSentUnconfirmed" = "This draft was already sent, but Chat could not show it yet. Your text is back in the box. Check Chat before sending it again.";
 "chat.draftSentUnconfirmedApart" = "This draft was already sent, but Chat could not show it yet. The text waits apart from your newer draft, which is unchanged. Check Chat before sending it again.";
+"chat.submissionUnproven" = "Chat could not confirm which message this was, so nothing was sent again. Your text is back in the box. Check Chat before sending it again.";
+"chat.submissionUnprovenApart" = "Chat could not confirm which message this was, so nothing was sent again. It waits apart from your draft, which is unchanged. Check Chat before sending it again.";
 "chat.sharedDraft.mergeTitle" = "Both drafts together";
 "chat.sharedDraft.mergePreview" = "Preview both";
 "chat.sharedDraft.mergeConfirm" = "Add both to the draft";

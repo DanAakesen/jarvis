@@ -104,7 +104,8 @@ public final class JarvisChatClient: Sendable {
         attachmentIds: [String] = [],
         screenContext: String? = nil,
         visualContext: ChatVisualContext? = nil,
-        draftRevision: Int? = nil
+        draftRevision: Int? = nil,
+        submissionId: ChatSubmissionID? = nil
     ) async throws -> AsyncThrowingStream<ChatEvent, any Error> {
         try validateTurn(text: text, attachmentIds: attachmentIds, screenContext: screenContext)
         guard screenContext == nil || visualContext == nil else { throw JarvisChatClientError.invalidScreenContext }
@@ -114,7 +115,8 @@ public final class JarvisChatClient: Sendable {
             attachmentIds: attachmentIds.isEmpty ? nil : attachmentIds,
             screenContext: screenContext,
             visualContext: visualContext,
-            draftRevision: draftRevision
+            draftRevision: draftRevision,
+            submissionId: submissionId?.rawValue
         ))
         let response = try await client.performChatStream(
             method: .post,
@@ -124,6 +126,8 @@ public final class JarvisChatClient: Sendable {
         )
         if response.statusCode == 409 {
             let refused = try await Self.readBoundedBody(response)
+            // The server checks a stored press before every other refusal, so its answer is read first.
+            if let answer = Self.submissionAnswer(from: refused, sentID: submissionId) { throw answer }
             if let refusal = Self.draftRefusal(from: refused, sessionId: sessionId, requestedRevision: draftRevision) {
                 throw JarvisChatClientError.draftAlreadySent(refusal)
             }
@@ -195,18 +199,26 @@ public final class JarvisChatClient: Sendable {
     /// already sent throws `draftAlreadySent`: nothing was stored, and it is never read as "no turn is active". A reply
     /// that is still stopping throws `turnStopping`: nothing was stored either, and it is never sent again from here.
     /// The turn id goes in `X-Jarvis-Turn-Id`, so the server refuses a Steer meant for any other reply.
-    public func steerTurn(sessionId: String, text: String, turnId: String? = nil, draftRevision: Int? = nil) async throws -> ChatMessage? {
+    /// A press the server already stored throws `submissionReceived` (it proves storage only), and one whose id the
+    /// server holds for different words throws `submissionConflict`; both are read before any other refusal.
+    public func steerTurn(
+        sessionId: String, text: String, turnId: String? = nil, draftRevision: Int? = nil,
+        submissionId: ChatSubmissionID? = nil
+    ) async throws -> ChatMessage? {
         guard Self.validID(sessionId) else { throw JarvisChatClientError.invalidResponse }
         try validateTurn(text: text, attachmentIds: [], screenContext: nil)
         let response = try await client.performAuthenticatedRequest(
             method: .post,
             path: ["conversation", "sessions", sessionId, "steer"],
             headers: turnId.map { ["X-Jarvis-Turn-Id": $0] } ?? [:],
-            body: try encode(SteerTurnRequest(draftRevision: draftRevision, text: text)),
+            body: try encode(SteerTurnRequest(
+                draftRevision: draftRevision, text: text, submissionId: submissionId?.rawValue
+            )),
             idempotent: false,
             additionalSuccessStatuses: [409]
         )
         if response.statusCode == 409 {
+            if let answer = Self.submissionAnswer(from: response.body, sentID: submissionId) { throw answer }
             if let refusal = Self.draftRefusal(from: response.body, sessionId: sessionId, requestedRevision: draftRevision) {
                 throw JarvisChatClientError.draftAlreadySent(refusal)
             }
@@ -646,6 +658,36 @@ public final class JarvisChatClient: Sendable {
         )
     }
 
+    /// Decodes the server's answer about a press it already holds (HTTP 409, `submission_received` or
+    /// `submission_conflict`) for the id this request carried. Anything else, including an answer for another id, a
+    /// request sent without an id, an unknown kind or a receipt that contradicts itself, is not recognised and returns
+    /// nil, so the 409 keeps the meaning it had before the id existed. The conversation the answer names is carried
+    /// as is: whether it is the conversation the press was posted for is the press's check, not the route's.
+    static func submissionAnswer(from data: Data, sentID: ChatSubmissionID?) -> JarvisChatClientError? {
+        guard let sentID, data.count <= 16 * 1024,
+              let body = try? JSONDecoder().decode(SubmissionAnswerBody.self, from: data),
+              sentID.matches(body.submissionId)
+        else { return nil }
+        switch body.code {
+        case "submission_conflict":
+            return .submissionConflict(sentID)
+        case "submission_received":
+            guard let rawKind = body.kind, let kind = ChatSubmissionReceipt.Kind(rawValue: rawKind),
+                  let sessionId = body.sessionId, validID(sessionId),
+                  let messageId = body.messageId, validID(messageId),
+                  let sourceTurnId = body.sourceTurnId, validID(sourceTurnId)
+            else { return nil }
+            if kind == .turn, sourceTurnId != messageId { return nil }
+            if let turnId = body.turnId, !(validID(turnId) && turnId == sourceTurnId) { return nil }
+            return .submissionReceived(ChatSubmissionReceipt(
+                submissionID: sentID, kind: kind, sessionID: sessionId, messageID: messageId,
+                sourceTurnID: sourceTurnId, turnID: body.turnId
+            ))
+        default:
+            return nil
+        }
+    }
+
     private static func validUUID(_ value: String) -> Bool {
         value.range(
             of: #"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"#,
@@ -670,11 +712,22 @@ private struct SendTurnRequest: Encodable {
     let screenContext: String?
     let visualContext: ChatVisualContext?
     let draftRevision: Int?
+    let submissionId: String?
 }
 
 private struct PiFailureBody: Decodable {
     let error: String?
     let code: String?
+}
+
+private struct SubmissionAnswerBody: Decodable {
+    let code: String?
+    let submissionId: String?
+    let kind: String?
+    let sessionId: String?
+    let messageId: String?
+    let sourceTurnId: String?
+    let turnId: String?
 }
 
 private struct DraftAlreadySentBody: Decodable {
@@ -689,6 +742,7 @@ private struct DraftAlreadySentBody: Decodable {
 private struct SteerTurnRequest: Encodable {
     let draftRevision: Int?
     let text: String
+    let submissionId: String?
 }
 
 private struct ActiveTurnsResponse: Decodable {

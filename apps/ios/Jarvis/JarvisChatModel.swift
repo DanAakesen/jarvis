@@ -146,6 +146,9 @@ struct PendingDispatchedSubmission {
     let draftRevision: UUID?
     let priorServerMessageIDs: Set<String>
     let failureMessage: String?
+    /// The press this request belongs to, once any post has carried its id. A retry of this same held request sends
+    /// that id again, so the server can say it already stored it instead of storing it twice.
+    var press: ChatHeldPress?
 
     init(
         sessionID: String?,
@@ -155,7 +158,8 @@ struct PendingDispatchedSubmission {
         visualFrame: PendingVisualFrame?,
         draftRevision: UUID?,
         priorServerMessageIDs: Set<String>,
-        failureMessage: String? = nil
+        failureMessage: String? = nil,
+        press: ChatHeldPress? = nil
     ) {
         self.sessionID = sessionID
         self.text = text
@@ -165,9 +169,11 @@ struct PendingDispatchedSubmission {
         self.draftRevision = draftRevision
         self.priorServerMessageIDs = priorServerMessageIDs
         self.failureMessage = failureMessage
+        self.press = press
     }
 
-    /// The same request with one more file, for a file picked for a kept request.
+    /// The same request with one more file, for a file picked for a kept request. A request with another file is a
+    /// different message, so it is a new press.
     func adding(_ attachment: PendingChatAttachment) -> PendingDispatchedSubmission {
         PendingDispatchedSubmission(
             sessionID: sessionID, text: text, attachments: attachments + [attachment],
@@ -256,6 +262,8 @@ final class JarvisChatModel: ObservableObject {
         /// idempotency key) with the same conversation found answering. It is what lets an explicit Retry wait behind
         /// that reply. Without it, a bare 409 included, Retry stays with the owner and opens when the reply has ended.
         var busyRefusal: ChatSteeringContinuationPolicy.BusyRefusal?
+        /// The press this request was posted as, so an explicit Retry of this same request sends the same id.
+        var press: ChatHeldPress?
     }
     /// Requests set aside so no later send can overwrite, join or lose them: words handed over from Home or Search
     /// while a reply runs, and a failed request that only Retry held when a newer turn started. Oldest first, each its
@@ -265,6 +273,9 @@ final class JarvisChatModel: ObservableObject {
     private var localKeptRequests = ChatKeptRequestList<PendingDispatchedSubmission>()
     /// What the last hand-off from Home put in the composer, known by identity and never by its words.
     private var handoffClaim: ChatHandoffClaim?
+    /// A held press that went back into the composer, known by the composer's input session and never by its words, so
+    /// Send of exactly that text and those files keeps its id and any other text is a new press.
+    private var composerPressClaim: ChatPressClaim?
     /// Where the file a Home plus choice is still waiting for goes. Nil for the owner's own plus menu, whose files
     /// always join the draft in front of them.
     private var plusChoice: ChatPlusChoice?
@@ -1241,9 +1252,10 @@ final class JarvisChatModel: ObservableObject {
             return
         }
         let submission = sharedDraft?.beginSubmission()
+        let press = pressForComposer()
         let text = composerDraft.value.consume()
         startTurn(text: text, attachments: pendingAttachments, visualFrame: visualFrame,
-                  draftRevision: composerDraft.value.revision, submission: submission)
+                  draftRevision: composerDraft.value.revision, submission: submission, press: press)
     }
 
     private var composerCarriesRefusedRequest: Bool {
@@ -1450,7 +1462,7 @@ final class JarvisChatModel: ObservableObject {
     private var retryCandidate: FailedTurn? {
         if let failedTurn { return failedTurn }
         guard let kept = keptRequests.first?.payload else { return nil }
-        return FailedTurn(text: kept.text, attachments: kept.attachments, visualFrame: kept.visualFrame)
+        return FailedTurn(text: kept.text, attachments: kept.attachments, visualFrame: kept.visualFrame, press: kept.press)
     }
 
     var hasRetryCandidate: Bool { retryCandidate != nil }
@@ -1616,11 +1628,12 @@ final class JarvisChatModel: ObservableObject {
         if composerCarriesRefusedRequest {
             submission = sharedDraft?.beginSubmission()
             _ = composerDraft.value.consume()
+            composerPressClaim = nil
             draftRevision = composerDraft.value.revision
         }
         startTurn(
             text: turn.text, attachments: turn.attachments, visualFrame: frame, draftRevision: draftRevision,
-            submission: submission, retrying: source
+            submission: submission, retrying: source, press: turn.press
         )
     }
 
@@ -1634,6 +1647,7 @@ final class JarvisChatModel: ObservableObject {
         if composerCarriesRefusedRequest {
             submission = sharedDraft?.beginSubmission()
             _ = composerDraft.value.consume()
+            composerPressClaim = nil
             draftRevision = composerDraft.value.revision
         }
         let queuedIDs = Set(turn.attachments.map(\.id))
@@ -1643,7 +1657,8 @@ final class JarvisChatModel: ObservableObject {
         turnRecovery?.clearUndispatchedRetry(epoch: sessionEpoch)
         enqueueFollowUp(
             text: turn.text, attachments: turn.attachments, visualFrame: turn.visualFrame,
-            draftRevision: draftRevision, submission: submission, intent: .newTurnAfterRunningTurn
+            draftRevision: draftRevision, submission: submission, intent: .newTurnAfterRunningTurn,
+            press: turn.press
         )
     }
 
@@ -1660,7 +1675,8 @@ final class JarvisChatModel: ObservableObject {
               ) == .keepApart else { return }
         keepRequest(PendingDispatchedSubmission(
             sessionID: sessionID, text: failed.text, attachments: failed.attachments,
-            visualFrame: failed.visualFrame, draftRevision: nil, priorServerMessageIDs: []
+            visualFrame: failed.visualFrame, draftRevision: nil, priorServerMessageIDs: [],
+            press: failed.press
         ))
     }
 
@@ -1671,7 +1687,8 @@ final class JarvisChatModel: ObservableObject {
         draftRevision: UUID?,
         submission: JarvisSharedChatDraft.Submission? = nil,
         queuedAfterRefusal: Bool = false,
-        retrying: RetrySource? = nil
+        retrying: RetrySource? = nil,
+        press: ChatHeldPress? = nil
     ) {
         guard isSessionValid, !lifecycle.isSending, !hasActiveSharedPreAckSubmission else {
             sharedDraft?.finish(submission, acceptedRevision: nil)
@@ -1742,7 +1759,8 @@ final class JarvisChatModel: ObservableObject {
                 visualFrame: visualFrame,
                 draftRevision: draftRevision,
                 submission: submission,
-                queuedAfterRefusal: queuedAfterRefusal
+                queuedAfterRefusal: queuedAfterRefusal,
+                press: press
             )
         }
         recovery?.beginPreAckSubmission(id: submissionRegistrationID, epoch: epoch, task: task)
@@ -1765,11 +1783,13 @@ final class JarvisChatModel: ObservableObject {
             return
         }
         let submission = sharedDraft?.beginSubmission()
+        let press = pressForComposer()
         let text = composerDraft.value.consume()
         enqueueFollowUp(
             text: text, attachments: [], visualFrame: nil,
             draftRevision: intent == .steerRunningTurn ? nil : composerDraft.value.revision,
-            submission: submission, intent: intent, explicitTurnMessageID: explicitTurnMessageID
+            submission: submission, intent: intent, explicitTurnMessageID: explicitTurnMessageID,
+            press: press
         )
     }
 
@@ -1783,14 +1803,16 @@ final class JarvisChatModel: ObservableObject {
         draftRevision: UUID?,
         submission: JarvisSharedChatDraft.Submission?,
         intent: ChatSteeringContinuationPolicy.FollowUpIntent,
-        explicitTurnMessageID: String? = nil
+        explicitTurnMessageID: String? = nil,
+        press: ChatHeldPress? = nil
     ) {
         let followUpID = "local-\(UUID().uuidString)"
+        let initialPress = press ?? ChatHeldPress.begin()
         guard let client else {
             sharedDraft?.finish(submission, acceptedRevision: nil)
             let placement = restoreUnsentFollowUp(
                 text: text, attachments: attachments, visualFrame: visualFrame,
-                draftRevision: draftRevision, sessionID: sessionID, intent: intent
+                draftRevision: draftRevision, sessionID: sessionID, intent: intent, press: initialPress
             )
             actionError = followUpUnavailableCopy(placement)
             return
@@ -1819,6 +1841,7 @@ final class JarvisChatModel: ObservableObject {
             }
             var revision: Int?
             var postedSteer: PostedSteer?
+            var held = initialPress
             do {
                 let rootID: String?
                 if let knownRoot { rootID = knownRoot } else { rootID = await accepted?.value }
@@ -1849,6 +1872,7 @@ final class JarvisChatModel: ObservableObject {
                     activeTurnMessageID: self.activeMessageID
                 ) {
                     // From here the server may store the message without the phone ever hearing back.
+                    held = held.posted(.init(kind: .steer, sessionID: expectedSessionID, targetTurnID: rootID))
                     postedSteer = PostedSteer(
                         sessionID: expectedSessionID,
                         turnMessageID: rootID,
@@ -1861,7 +1885,8 @@ final class JarvisChatModel: ObservableObject {
                         sessionId: expectedSessionID,
                         text: text,
                         turnId: rootID,
-                        draftRevision: revision
+                        draftRevision: revision,
+                        submissionId: held.id
                     )
                     postedSteer = nil
                     if let saved {
@@ -1886,7 +1911,7 @@ final class JarvisChatModel: ObservableObject {
                     self.removeMessages(ids: [followUpID])
                     let placement = self.restoreUnsentFollowUp(
                         text: text, attachments: attachments, visualFrame: visualFrame,
-                        draftRevision: draftRevision, sessionID: pinnedSessionID, intent: intent
+                        draftRevision: draftRevision, sessionID: pinnedSessionID, intent: intent, press: held
                     )
                     self.actionError = self.followUpUnavailableCopy(placement)
                     return
@@ -1921,7 +1946,7 @@ final class JarvisChatModel: ObservableObject {
                         self.actionError = self.chatCopy(.retryFrameUnavailable)
                         self.restoreUnsentFollowUp(
                             text: text, attachments: attachments, visualFrame: visualFrame,
-                            draftRevision: draftRevision, sessionID: pinnedSessionID, intent: intent
+                            draftRevision: draftRevision, sessionID: pinnedSessionID, intent: intent, press: held
                         )
                         return
                     }
@@ -1932,7 +1957,8 @@ final class JarvisChatModel: ObservableObject {
                     self.startTurn(
                         text: text, attachments: attachments, visualFrame: frame,
                         draftRevision: draftRevision, submission: submission,
-                        queuedAfterRefusal: intent == .newTurnAfterRunningTurn
+                        queuedAfterRefusal: intent == .newTurnAfterRunningTurn,
+                        press: held
                     )
                     if intent == .newTurnAfterRunningTurn {
                         // Acceptance frees the line: a correction typed to this turn must not wait for its whole answer.
@@ -1957,6 +1983,43 @@ final class JarvisChatModel: ObservableObject {
                 ) else {
                     return
                 }
+                if let receipt = (error as? JarvisChatClientError)?.submissionReceipt {
+                    // The server had already stored this exact press. That proves storage only: nothing is sent again.
+                    await self.settleSubmissionReceived(
+                        receipt,
+                        request: PendingDispatchedSubmission(
+                            sessionID: pinnedSessionID,
+                            text: text,
+                            attachments: attachments,
+                            visualFrame: visualFrame,
+                            draftRevision: draftRevision,
+                            priorServerMessageIDs: [],
+                            press: held
+                        ),
+                        submission: submission,
+                        acceptedRevision: revision,
+                        registrationID: nil,
+                        steering: intent
+                    )
+                    return
+                }
+                if (error as? JarvisChatClientError)?.isSubmissionConflict == true {
+                    self.keepUnprovenSubmission(
+                        request: PendingDispatchedSubmission(
+                            sessionID: pinnedSessionID,
+                            text: text,
+                            attachments: attachments,
+                            visualFrame: visualFrame,
+                            draftRevision: draftRevision,
+                            priorServerMessageIDs: [],
+                            press: held
+                        ),
+                        submission: submission,
+                        registrationID: nil,
+                        steering: intent
+                    )
+                    return
+                }
                 if let refusal = (error as? JarvisChatClientError)?.draftRefusal {
                     // Nothing was stored. The stored message decides whether this correction was already sent; it is
                     // never sent again or queued.
@@ -1968,7 +2031,8 @@ final class JarvisChatModel: ObservableObject {
                             attachments: attachments,
                             visualFrame: visualFrame,
                             draftRevision: draftRevision,
-                            priorServerMessageIDs: []
+                            priorServerMessageIDs: [],
+                            press: held
                         ),
                         submission: submission,
                         acceptedRevision: revision,
@@ -1990,7 +2054,8 @@ final class JarvisChatModel: ObservableObject {
                             attachments: attachments,
                             visualFrame: visualFrame,
                             draftRevision: draftRevision,
-                            priorServerMessageIDs: []
+                            priorServerMessageIDs: [],
+                            press: held
                         ),
                         intent: intent
                     )
@@ -1998,7 +2063,7 @@ final class JarvisChatModel: ObservableObject {
                 }
                 let placement = self.restoreUnsentFollowUp(
                     text: text, attachments: attachments, visualFrame: visualFrame,
-                    draftRevision: draftRevision, sessionID: pinnedSessionID, intent: intent
+                    draftRevision: draftRevision, sessionID: pinnedSessionID, intent: intent, press: held
                 )
                 if (error as? JarvisChatClientError) == .turnStopping {
                     // The reply is still stopping: nothing was stored and the text is back with the owner, whole.
@@ -2018,7 +2083,7 @@ final class JarvisChatModel: ObservableObject {
             }
             let placement = self.restoreUnsentFollowUp(
                 text: text, attachments: attachments, visualFrame: visualFrame,
-                draftRevision: draftRevision, sessionID: pinnedSessionID, intent: intent
+                draftRevision: draftRevision, sessionID: pinnedSessionID, intent: intent, press: held
             )
             self.actionError = self.followUpUnavailableCopy(placement)
         }
@@ -2041,7 +2106,8 @@ final class JarvisChatModel: ObservableObject {
         visualFrame: PendingVisualFrame?,
         draftRevision: UUID?,
         sessionID: String?,
-        intent: ChatSteeringContinuationPolicy.FollowUpIntent
+        intent: ChatSteeringContinuationPolicy.FollowUpIntent,
+        press: ChatHeldPress? = nil
     ) -> ChatFailedRequestPlacement {
         if intent == .newTurnAfterRunningTurn, failedTurn == nil {
             var failed = FailedTurn(text: text, attachments: attachments, visualFrame: visualFrame)
@@ -2051,8 +2117,10 @@ final class JarvisChatModel: ObservableObject {
                 attachments: attachments,
                 visualFrame: visualFrame,
                 draftRevision: draftRevision,
-                priorServerMessageIDs: []
+                priorServerMessageIDs: [],
+                press: press
             ))
+            failed.press = press
             failedTurn = failed
             return failed.restoredDraftRevision == nil ? .keptApart : .backInComposer
         }
@@ -2069,10 +2137,11 @@ final class JarvisChatModel: ObservableObject {
         case .backInComposer:
             composerDraft.value.replace(with: text)
             pendingAttachments = attachments
+            claimComposer(for: press)
         case .keptApart:
             keepRequest(PendingDispatchedSubmission(
                 sessionID: sessionID, text: text, attachments: attachments, visualFrame: visualFrame,
-                draftRevision: nil, priorServerMessageIDs: []
+                draftRevision: nil, priorServerMessageIDs: [], press: press
             ))
         }
         return placement
@@ -2122,7 +2191,8 @@ final class JarvisChatModel: ObservableObject {
         )
         let placement = restoreUnsentFollowUp(
             text: request.text, attachments: request.attachments, visualFrame: request.visualFrame,
-            draftRevision: request.draftRevision, sessionID: request.sessionID, intent: intent
+            draftRevision: request.draftRevision, sessionID: request.sessionID, intent: intent,
+            press: request.press
         )
         if let key = outcome.copyKey(placement: placement) {
             actionError = chatCopy(key)
@@ -2433,6 +2503,7 @@ final class JarvisChatModel: ObservableObject {
                 visualFrame: undispatched.visualFrame
             )
             retry.restoredDraftRevision = restoreDraftIfUntouched(undispatched)
+            retry.press = undispatched.press
             failedTurn = retry
             if actionError == nil {
                 actionError = undispatched.failureMessage ?? Self.preDispatchCancellationMessage
@@ -2557,7 +2628,8 @@ final class JarvisChatModel: ObservableObject {
                         visualFrame: undispatched.visualFrame,
                         draftRevision: undispatched.draftRevision,
                         priorServerMessageIDs: [],
-                        failureMessage: Self.preDispatchCancellationMessage
+                        failureMessage: Self.preDispatchCancellationMessage,
+                        press: undispatched.press
                     )
                     _ = turnRecovery?.publishUndispatchedRetry(
                         retryPayload,
@@ -2797,15 +2869,18 @@ final class JarvisChatModel: ObservableObject {
         visualFrame: PendingVisualFrame?,
         draftRevision: UUID?,
         submission: JarvisSharedChatDraft.Submission?,
-        queuedAfterRefusal: Bool
+        queuedAfterRefusal: Bool,
+        press: ChatHeldPress?
     ) async {
+        var held = press ?? ChatHeldPress.begin()
         inFlightUndispatchedSubmission = PendingDispatchedSubmission(
             sessionID: sessionID,
             text: text,
             attachments: attachments,
             visualFrame: visualFrame,
             draftRevision: draftRevision,
-            priorServerMessageIDs: []
+            priorServerMessageIDs: [],
+            press: held
         )
         defer {
             inFlightDispatchedSubmission = nil
@@ -2816,7 +2891,7 @@ final class JarvisChatModel: ObservableObject {
             sentTurnAttachments = []
             finishObservingTurn(token: token)
         }
-        let retry = FailedTurn(text: text, attachments: attachments, visualFrame: visualFrame)
+        var retry = FailedTurn(text: text, attachments: attachments, visualFrame: visualFrame, press: held)
         guard let client else {
             discardOptimisticMessage()
             await handleSubmissionFailure(
@@ -2871,6 +2946,9 @@ final class JarvisChatModel: ObservableObject {
             guard isSessionValid else { throw CancellationError() }
             priorServerMessageIDs = Set(messages.filter { $0.sessionID == sessionID && $0.sessionID != "local" }.map(\.id))
             inFlightUndispatchedSubmission = nil
+            // From here the server may store the message without the phone ever hearing back.
+            held = held.posted(.init(kind: .turn, sessionID: sessionID))
+            retry.press = held
             inFlightDispatchedSubmission = PendingDispatchedSubmission(
                 sessionID: sessionID,
                 text: text,
@@ -2878,7 +2956,8 @@ final class JarvisChatModel: ObservableObject {
                 uploadedAttachmentIDs: attachmentIDs,
                 visualFrame: visualFrame,
                 draftRevision: draftRevision,
-                priorServerMessageIDs: priorServerMessageIDs
+                priorServerMessageIDs: priorServerMessageIDs,
+                press: held
             )
             lifecycle.markSubmissionDispatched(sessionID: sessionID, token: token)
             let events = try await client.sendTurn(
@@ -2886,7 +2965,8 @@ final class JarvisChatModel: ObservableObject {
                 text: text,
                 attachmentIds: attachmentIDs,
                 visualContext: visualContext,
-                draftRevision: sentRevision
+                draftRevision: sentRevision,
+                submissionId: held.id
             )
             try await consume(
                 events,
@@ -3009,7 +3089,8 @@ final class JarvisChatModel: ObservableObject {
                 uploadedAttachmentIDs: uploadedAttachmentIDs,
                 visualFrame: retry.visualFrame,
                 draftRevision: draftRevision,
-                priorServerMessageIDs: priorServerMessageIDs
+                priorServerMessageIDs: priorServerMessageIDs,
+                press: retry.press
             )
             if activePreAckSubmissionID == submissionRegistrationID {
                 activePreAckSubmissionID = nil
@@ -3034,7 +3115,8 @@ final class JarvisChatModel: ObservableObject {
                 uploadedAttachmentIDs: uploadedAttachmentIDs,
                 visualFrame: retry.visualFrame,
                 draftRevision: draftRevision,
-                priorServerMessageIDs: priorServerMessageIDs
+                priorServerMessageIDs: priorServerMessageIDs,
+                press: retry.press
             )
             if activePreAckSubmissionID == submissionRegistrationID {
                 activePreAckSubmissionID = nil
@@ -3065,7 +3147,8 @@ final class JarvisChatModel: ObservableObject {
                 visualFrame: retry.visualFrame,
                 draftRevision: draftRevision,
                 priorServerMessageIDs: [],
-                failureMessage: failureMessage
+                failureMessage: failureMessage,
+                press: retry.press
             )
             // The submission stays registered while this awaits the network, so the composer cannot send and a
             // recreated model keeps waiting instead of recovering the same refusal a second time. The running turn
@@ -3138,10 +3221,51 @@ final class JarvisChatModel: ObservableObject {
                     uploadedAttachmentIDs: uploadedAttachmentIDs,
                     visualFrame: retry.visualFrame,
                     draftRevision: draftRevision,
-                    priorServerMessageIDs: []
+                    priorServerMessageIDs: [],
+                    press: retry.press
                 ),
                 submission: submission,
                 acceptedRevision: sentRevision,
+                registrationID: submissionRegistrationID,
+                steering: nil
+            )
+        case .submissionReceived(let receipt):
+            if activePreAckSubmissionID == submissionRegistrationID {
+                activePreAckSubmissionID = nil
+            }
+            await settleSubmissionReceived(
+                receipt,
+                request: PendingDispatchedSubmission(
+                    sessionID: sessionID,
+                    text: retry.text,
+                    attachments: retry.attachments,
+                    uploadedAttachmentIDs: uploadedAttachmentIDs,
+                    visualFrame: retry.visualFrame,
+                    draftRevision: draftRevision,
+                    priorServerMessageIDs: [],
+                    press: retry.press
+                ),
+                submission: submission,
+                acceptedRevision: sentRevision,
+                registrationID: submissionRegistrationID,
+                steering: nil
+            )
+        case .submissionConflict:
+            if activePreAckSubmissionID == submissionRegistrationID {
+                activePreAckSubmissionID = nil
+            }
+            keepUnprovenSubmission(
+                request: PendingDispatchedSubmission(
+                    sessionID: sessionID,
+                    text: retry.text,
+                    attachments: retry.attachments,
+                    uploadedAttachmentIDs: uploadedAttachmentIDs,
+                    visualFrame: retry.visualFrame,
+                    draftRevision: draftRevision,
+                    priorServerMessageIDs: [],
+                    press: retry.press
+                ),
+                submission: submission,
                 registrationID: submissionRegistrationID,
                 steering: nil
             )
@@ -3161,7 +3285,8 @@ final class JarvisChatModel: ObservableObject {
                 visualFrame: retry.visualFrame,
                 draftRevision: draftRevision,
                 priorServerMessageIDs: [],
-                failureMessage: failureMessage
+                failureMessage: failureMessage,
+                press: retry.press
             )
             if lifecycle.isObservationSuspended {
                 // Single-owner handoff: if lease expiry already published this retry, this late unwind is a no-op
@@ -3242,11 +3367,13 @@ final class JarvisChatModel: ObservableObject {
             if let steering {
                 placement = restoreUnsentFollowUp(
                     text: request.text, attachments: request.attachments, visualFrame: request.visualFrame,
-                    draftRevision: request.draftRevision, sessionID: request.sessionID, intent: steering
+                    draftRevision: request.draftRevision, sessionID: request.sessionID, intent: steering,
+                    press: request.press
                 )
             } else {
                 var failed = FailedTurn(text: request.text, attachments: request.attachments, visualFrame: request.visualFrame)
                 failed.restoredDraftRevision = restoreDraftIfUntouched(request)
+                failed.press = request.press
                 placement = failed.restoredDraftRevision != nil ? .backInComposer : .keptApart
                 failedTurn = failed
             }
@@ -3254,6 +3381,72 @@ final class JarvisChatModel: ObservableObject {
             // After the text is back in the composer, so the shared draft sees it as the owner's newer edit.
             sharedDraft?.finish(submission, acceptedRevision: acceptedRevision)
         }
+    }
+
+    /// The server answered `submission_received`: it already stored a message under this press's id. That is proof of
+    /// storage only, and only when the answer names the conversation and route this press really posted to. Then the
+    /// words are in the conversation and nothing is sent again; the transcript is refreshed so the owner sees them, and
+    /// the reply is followed only when the server says it is still attachable. It never touches the composer, a newer
+    /// edit or newer attachments. Any other answer is not proof and keeps the whole request with its owner.
+    private func settleSubmissionReceived(
+        _ receipt: ChatSubmissionReceipt,
+        request: PendingDispatchedSubmission,
+        submission: JarvisSharedChatDraft.Submission?,
+        acceptedRevision: Int?,
+        registrationID: UUID?,
+        steering: ChatSteeringContinuationPolicy.FollowUpIntent?
+    ) async {
+        guard case .storedHere? = request.press?.verdict(for: receipt) else {
+            keepUnprovenSubmission(
+                request: request, submission: submission, registrationID: registrationID, steering: steering
+            )
+            return
+        }
+        let owns = registrationID.map { turnRecovery?.finishPreAckSubmission(id: $0, epoch: sessionEpoch) ?? true } ?? true
+        guard isSessionValid, owns else { return }
+        for attachment in request.attachments { uploadedAttachmentIDs[attachment.id] = nil }
+        sharedDraft?.finish(submission, acceptedRevision: acceptedRevision)
+        if failedTurn == nil { actionError = nil }
+        _ = await historyPageForDraftRefusal()
+        guard isSessionValid else { return }
+        if receipt.turnID != nil {
+            _ = await reattachActiveTurnIfNeeded(preferredSessionID: receipt.sessionID)
+            guard isSessionValid else { return }
+        }
+        if receipt.kind == .steer, activeMessageID == receipt.sourceTurnID {
+            turnMessageIDs.insert(receipt.messageID)
+        }
+        turnNotice = chatCopy(.draftAlreadySent)
+    }
+
+    /// The server answered about this press's id but the answer is not proof that this press was stored here (a
+    /// different conversation, route or reply, or the same id with other words). Nothing is sent again and nothing is
+    /// assumed: the request goes back to its owner whole, with its id, and only the owner's own Send or Retry sends it.
+    private func keepUnprovenSubmission(
+        request: PendingDispatchedSubmission,
+        submission: JarvisSharedChatDraft.Submission?,
+        registrationID: UUID?,
+        steering: ChatSteeringContinuationPolicy.FollowUpIntent?
+    ) {
+        let owns = registrationID.map { turnRecovery?.finishPreAckSubmission(id: $0, epoch: sessionEpoch) ?? true } ?? true
+        guard isSessionValid, owns else { return }
+        dismissTurnNotice()
+        let placement: ChatFailedRequestPlacement
+        if let steering {
+            placement = restoreUnsentFollowUp(
+                text: request.text, attachments: request.attachments, visualFrame: request.visualFrame,
+                draftRevision: request.draftRevision, sessionID: request.sessionID, intent: steering,
+                press: request.press
+            )
+        } else {
+            var failed = FailedTurn(text: request.text, attachments: request.attachments, visualFrame: request.visualFrame)
+            failed.restoredDraftRevision = restoreDraftIfUntouched(request)
+            failed.press = request.press
+            placement = failed.restoredDraftRevision != nil ? .backInComposer : .keptApart
+            failedTurn = failed
+        }
+        actionError = chatCopy(ChatHeldPress.unprovenCopyKey(placement: placement))
+        sharedDraft?.finish(submission, acceptedRevision: nil)
     }
 
     /// The conversation's newest page, which shows the message the refusal names. Applied to the transcript so the
@@ -3322,9 +3515,13 @@ final class JarvisChatModel: ObservableObject {
         case .deferred:
             return
         case .reattached:
-            clearPendingSubmissionRecovery()
-            failedTurn = nil
-            dismissTurnNotice()
+            let following = ChatFollowingEffects(
+                holdsFailedRequest: failedTurn != nil,
+                holdsPendingRequest: pendingDispatchedSubmission != nil
+                    || turnRecovery?.pendingSubmission(epoch: sessionEpoch) != nil
+            )
+            if following.releasesRecoveryFlag { clearPendingSubmissionRecovery() }
+            if following.mayReplaceNotice { dismissTurnNotice() }
         case .activeTurnFound:
             // The reply being followed may answer this request or be another device's turn: the active-turn list names no
             // submission. Following it settles nothing, so the text goes back to its owner (the composer when untouched,
@@ -3338,6 +3535,7 @@ final class JarvisChatModel: ObservableObject {
                 visualFrame: pending.visualFrame
             )
             failed.restoredDraftRevision = restoreDraftIfUntouched(pending)
+            failed.press = pending.press
             unconfirmedTurnID = nil
             dismissTurnNotice()
             failedTurn = failed
@@ -3356,6 +3554,7 @@ final class JarvisChatModel: ObservableObject {
                 visualFrame: pending.visualFrame
             )
             failed.restoredDraftRevision = restoreDraftIfUntouched(pending)
+            failed.press = pending.press
             unconfirmedTurnID = nil
             actionError = nil
             turnNotice = chatCopy(ChatDispatchedSubmissionReconciliation.sameWordsCopyKey(
@@ -3367,13 +3566,13 @@ final class JarvisChatModel: ObservableObject {
             }
         case .unknown:
             // Failed read or no positive correlation: keep recovery pending for the next activation without retry.
+            guard ChatFollowingEffects(holdsFailedRequest: failedTurn != nil).mayReplaceNotice else { return }
             actionError = nil
-            failedTurn = nil
             turnNotice = chatCopy(.turnUnconfirmed)
         case .absent:
             guard let pending else {
+                guard ChatFollowingEffects(holdsFailedRequest: failedTurn != nil).mayReplaceNotice else { return }
                 actionError = nil
-                failedTurn = nil
                 turnNotice = chatCopy(.turnUnconfirmed)
                 return
             }
@@ -3384,6 +3583,7 @@ final class JarvisChatModel: ObservableObject {
                 visualFrame: pending.visualFrame
             )
             failed.restoredDraftRevision = restoreDraftIfUntouched(pending)
+            failed.press = pending.press
             unconfirmedTurnID = nil
             turnNotice = chatCopy(.turnUnconfirmed)
             failedTurn = failed
@@ -3408,13 +3608,33 @@ final class JarvisChatModel: ObservableObject {
         if let revision = pending.draftRevision,
            composerDraft.value.restore(pending.text, revision: revision) {
             pendingAttachments = pending.attachments
+            claimComposer(for: pending.press)
             return revision
         }
         if composerDraft.value.restore(pending.text, revision: initialDraftRevision) {
             pendingAttachments = pending.attachments
+            claimComposer(for: pending.press)
             return initialDraftRevision
         }
         return nil
+    }
+
+    /// Remembers that the composer holds exactly the words and files of a request that may already be stored, so the
+    /// owner's next Send of it, untouched, carries the same submission id and any edit or new attachment starts a new one.
+    private func claimComposer(for press: ChatHeldPress?) {
+        composerPressClaim = press.map {
+            ChatPressClaim(press: $0, composer: composerDraft.value, attachmentIDs: pendingAttachments.map(\.id))
+        }
+    }
+
+    /// The press for a Send or Steer pressed from the composer. Read before the composer is consumed.
+    private func pressForComposer() -> ChatHeldPress {
+        defer { composerPressClaim = nil }
+        if let claim = composerPressClaim,
+           claim.holds(composer: composerDraft.value, attachmentIDs: pendingAttachments.map(\.id)) {
+            return claim.press
+        }
+        return ChatHeldPress.begin()
     }
 
     private func handleReattachFailure(
@@ -3541,10 +3761,16 @@ final class JarvisChatModel: ObservableObject {
             isCancelling = false
             isReconnecting = false
             syncLifecyclePublishedState()
-            dismissTurnNotice()
+            // Following a reply is observation: it settles nothing, so a request held for its owner keeps its notice.
+            let following = ChatFollowingEffects(holdsFailedRequest: failedTurn != nil)
+            if following.mayReplaceNotice {
+                dismissTurnNotice()
+            } else {
+                unconfirmedTurnID = nil
+            }
             statusLine = JarvisChatLocalization.string(.thinkingReconnecting, language: appLanguage)
             sendTask = Task { await self.reattach(turn, token: token) }
-            actionError = nil
+            if following.mayReplaceNotice { actionError = nil }
             return .attached
         } catch {
             if ChatSteeringContinuationPolicy.isAuthInvalidationError(error) {
@@ -3839,6 +4065,8 @@ final class JarvisChatModel: ObservableObject {
             // Only reached when the refusal could not be settled against the conversation (the app was away): the text
             // is kept and nothing proves it was sent.
             case .draftAlreadySent: chatCopy(.draftSentUnconfirmed)
+            // Likewise for an answer about a press that could not be settled: nothing is sent again, the text is kept.
+            case .submissionReceived, .submissionConflict: chatCopy(.submissionUnproven)
             default: chatCopy(.errTurn)
             }
         } else if let error = error as? JarvisNowFeedClientError,
