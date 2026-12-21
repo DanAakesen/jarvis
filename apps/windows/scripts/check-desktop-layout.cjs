@@ -167,15 +167,15 @@ void app.whenReady().then(async()=>{
    const panel=document.querySelector('.jv-note-float[data-origin="Home"] [role=dialog]'),stage=document.querySelector('.desktop-columns').getBoundingClientRect();
    if(!panel||document.querySelector('.search-panel'))return false;
    const box=panel.getBoundingClientRect();
-   return box.width<=720&&box.height<stage.height&&!!panel.querySelector('.jv-note-sheet [aria-label="Note view"]')&&!!panel.querySelector('[aria-label="Open in Notes"]')&&!!panel.querySelector('.jv-panel__foot');
+   return box.width<=720&&box.height<stage.height&&!!panel.querySelector('.jv-note-sheet .jv-note-editor')&&!!panel.querySelector('[aria-label="Open in Notes"]')&&!!panel.querySelector('.jv-panel__foot');
  }));
  assert.deepEqual(await homeBox(),homeBefore);
- await run(()=>[...document.querySelectorAll('.jv-note-float [aria-label="Note view"] button')].find(b=>b.textContent==='Edit').click());await delay(150);
- assert(await run(()=>!!document.querySelector('.jv-note-float .jv-lib-tools')&&!!document.querySelector('.jv-note-float .body-field textarea')));
+ // The note is already editable: no Edit or Read switch, and the formatting toolbar is there from the start.
+ assert(await run(()=>!!document.querySelector('.jv-note-float .jv-lib-tools')&&!!document.querySelector('.jv-note-float .jv-note-editor[contenteditable=true]')&&!document.querySelector('.jv-note-float [aria-label="Note view"]')));
  wc.sendInputEvent({type:'keyDown',keyCode:'Escape'});wc.sendInputEvent({type:'keyUp',keyCode:'Escape'});await delay(250);
  assert(await run(()=>!document.querySelector('.jv-note-float')&&!!document.activeElement?.matches('.jv-home .jv-note')));
  await click('New note');await delay(500);
- assert(await run(()=>document.querySelector('.jv-note-float[data-origin="Home"] textarea')&&!!document.querySelector('.jv-home')));
+ assert(await run(()=>document.querySelector('.jv-note-float[data-origin="Home"] .jv-note-editor')&&!!document.querySelector('.jv-home')));
  await click('Cancel');await delay(200);
  assert(await run(()=>!document.querySelector('.jv-note-float')&&!document.querySelector('.search-panel')));
  await click('Search');await delay(900);
@@ -364,8 +364,7 @@ void app.whenReady().then(async()=>{
      const note=title=>run(t=>document.querySelector('.jv-lib-notes [aria-label="Open note: '+t+'"]').click(),title);
      await click('Folder: Work/Projects');await delay(200);
      await note('Release review');await delay(320);
-     await run(()=>document.querySelector('.jv-notes-page [aria-label="Note view"] button').click());await delay(200);
-     assert(await run(()=>!!document.querySelector('.jv-notes-page .body-field textarea')));
+     assert(await run(()=>!!document.querySelector('.jv-notes-page .jv-note-editor[contenteditable=true]')&&!document.querySelector('.jv-notes-page [aria-label="Note view"]')));
      if(process.env.JARVIS_SEARCH_PREVIEW)require('node:fs').writeFileSync(process.env.JARVIS_SEARCH_PREVIEW+'tree.png',(await wc.capturePage()).toPNG());
      await click('Collapse Work');await delay(200);
      assert(await run(()=>!document.querySelector('[aria-label="Folder: Work/Projects"]')&&
@@ -382,40 +381,65 @@ void app.whenReady().then(async()=>{
      }
      await click("Folder: Work/Projects");await delay(200);
      assert(await run(()=>!!document.querySelector('.jv-lib-notes [aria-label="Open note: Release review"]')));
-     const original=await run(()=>document.querySelector(".jv-notes-page .body-field textarea").value);
-     const edit=async value=>run(text=>{
-       const field=document.querySelector(".jv-notes-page .body-field textarea");
-       Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype,"value").set.call(field,text);
-       field.dispatchEvent(new Event("input",{bubbles:true}));
-     },value);
-     await edit(original+" Test edit.");
+     // The editor is a document, not a textarea: type into it with the browser's own editing commands, as the keyboard would.
+     const markdown=()=>run(()=>document.querySelector(".jv-notes-page .jv-note-editor").noteMarkdown);
+     const caretAtEnd=async()=>{
+       await run(()=>{
+         const editor=document.querySelector(".jv-notes-page .jv-note-editor");
+         editor.focus();
+         const range=document.createRange();range.selectNodeContents(editor);range.collapse(false);
+         const selection=getSelection();selection.removeAllRanges();selection.addRange(range);
+       });
+       await delay(80);
+     };
+     const typeAtEnd=async lines=>{
+       await caretAtEnd();
+       for(const [index,line] of lines.entries()){
+         await run(([paragraph,text])=>{if(paragraph)document.execCommand("insertParagraph");if(text)document.execCommand("insertText",false,text);},[index>0,line]);
+       }
+       await delay(80);
+     };
+     const eraseAtEnd=async count=>{
+       await caretAtEnd();
+       for(let i=0;i<count;i++)await run(()=>document.execCommand("delete"));
+       await delay(80);
+     };
+     const original=await markdown();
+     await typeAtEnd([" Test edit."]);
+     assert.equal(await markdown(),original+" Test edit.");
      await click("Select Vault root");await delay(200);
      for(const title of ["Moving checklist","Release review"]){
        await note(title);
        await delay(200);
        assert.equal(await run(()=>document.querySelector(".jv-notes-page .record-name").value),title);
      }
-     assert.equal(await run(()=>document.querySelector(".jv-notes-page .body-field textarea").value),original+" Test edit.");
-     await edit(original);
+     assert.equal(await markdown(),original+" Test edit.");
+     await eraseAtEnd(" Test edit.".length);
+     assert.equal(await markdown(),original);
      await click("Open root note: Desk setup");await delay(200);
-     const draft="Writing\n".repeat(90)+"[[Release review]]";
-     await edit(draft);
+     await typeAtEnd(["",...Array(90).fill("Writing"),"[[Release review]]"]);
+     const draft=await markdown();
+     assert(draft.includes("[[Release review]]"),"A typed link stays a link");
      assert(await run(()=>document.querySelector('[aria-label="Focus on note"]').checkVisibility()));
      await click("Focus on note");await delay(300);
      const position=await run(()=>{
-       const field=document.querySelector(".jv-note-sheet textarea"), sheet=document.querySelector(".jv-lib-sheet");
-       field.focus();field.setSelectionRange(90,95);sheet.scrollTop=180;
-       return [sheet.scrollTop,field.scrollHeight-field.clientHeight];
+       const editor=document.querySelector(".jv-note-sheet .jv-note-editor"), sheet=document.querySelector(".jv-lib-sheet");
+       editor.focus();
+       const text=editor.querySelectorAll("p")[40].firstChild;
+       getSelection().setBaseAndExtent(text,1,text,5);sheet.scrollTop=180;
+       return [sheet.scrollTop,editor.scrollHeight-editor.clientHeight];
      });
+     await delay(100);
      assert(position[0]>0 && position[1]<=1,"The entire note should scroll as one document");
      await click("Links");await delay(120);
      await run(()=>document.querySelector(".jv-note-links button").click());await delay(220);
      assert.equal(await run(()=>document.querySelector(".jv-notes-page .record-name").value),"Release review");
      await click("Back to Desk setup");await delay(250);
      assert.deepEqual(await run(()=>{
-       const field=document.querySelector(".jv-note-sheet textarea");
-       return [field.value,field.selectionStart,field.selectionEnd,document.querySelector(".jv-lib-sheet").scrollTop];
-     }),[draft,90,95,position[0]]);
+       const editor=document.querySelector(".jv-note-sheet .jv-note-editor"), selection=getSelection();
+       const paragraph=selection.anchorNode?.parentElement?.closest("p");
+       return [editor.noteMarkdown,[...editor.querySelectorAll("p")].indexOf(paragraph),selection.anchorOffset,selection.focusOffset,document.querySelector(".jv-lib-sheet").scrollTop];
+     }),[draft,40,1,5,position[0]]);
      await click("Show folders and notes");
      console.log('Nested folders, root notes, linked drafts and reading position passed.');
    }

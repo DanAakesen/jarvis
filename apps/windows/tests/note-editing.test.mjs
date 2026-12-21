@@ -1,0 +1,186 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { EditorState, TextSelection } from "prosemirror-state";
+import { history, undo } from "prosemirror-history";
+import { tableEditing } from "prosemirror-tables";
+import { parseNote, serializeNote, schema } from "../src/library/note-doc/index.mjs";
+import * as edit from "../src/library/note-doc/commands.mjs";
+import { blockRules, edgeParagraphs, withEdges } from "../src/library/note-doc/plugins.mjs";
+import { openMarkdown, editedMarkdown } from "../shared/vault-note.mjs";
+
+const travel = `| Place | City | Country | Idea |
+| --- | --- | --- | --- |
+| Elbphilharmonie | Hamburg | Germany | Concert night |
+| Louvre | Paris | France | Art |`;
+const note = `Trips to plan\n\n${travel}\n\nNotes below.\n`;
+
+const stateOf = source => withEdges(EditorState.create({ doc: parseNote(source), plugins: [history(), tableEditing(), edgeParagraphs()] }));
+const run = (state, command) => { let next = state; assert.ok(command(state, tr => { next = next.apply(tr); }), "command applies"); return next; };
+const find = (state, text) => { let found = -1; state.doc.descendants((node, pos) => { if (found < 0 && node.isText && node.text.includes(text)) found = pos + node.text.indexOf(text); }); assert.ok(found >= 0, `${text} is in the document`); return found; };
+const place = (state, text, offset = 0) => state.apply(state.tr.setSelection(TextSelection.create(state.doc, find(state, text) + offset)));
+const select = (state, text) => state.apply(state.tr.setSelection(TextSelection.create(state.doc, find(state, text), find(state, text) + text.length)));
+const tablePos = state => { let at = -1; state.doc.forEach((node, pos) => { if (node.type === schema.nodes.table) at = pos; }); return at; };
+const table = markdown => markdown.split("\n").filter(line => line.startsWith("|"));
+const widths = lines => lines.map(line => line.split(/(?<!\\)\|/).length);
+
+test("a row inserted between the header and the first row keeps the table valid, and undo restores every byte", () => {
+  const start = stateOf(note);
+  const after = run(start, edit.insertRowAt(tablePos(start), 1));
+  const lines = table(serializeNote(after.doc));
+  assert.equal(lines.length, 5);
+  assert.equal(lines[2], "|  |  |  |  |");
+  assert.match(lines[3], /Elbphilharmonie/);
+  assert.equal(new Set(widths(lines)).size, 1);
+  assert.equal(serializeNote(after.doc).split("\n\n")[0], "Trips to plan", "text above is untouched");
+  assert.equal(after.selection.$from.parent.type, schema.nodes.table_cell, "the cursor is in the new row");
+  assert.equal(serializeNote(run(after, undo).doc), note);
+});
+
+test("a column can be inserted before the first, between and after the last, and the header row stays the header", () => {
+  const start = stateOf(note);
+  for (const index of [0, 2, 4]) {
+    const after = run(start, edit.insertColumnAt(tablePos(start), index));
+    const lines = table(serializeNote(after.doc));
+    assert.equal(new Set(widths(lines)).size, 1, `column ${index}`);
+    assert.equal(lines[1], "| --- | --- | --- | --- | --- |");
+    assert.equal(lines[0].split("|").filter(cell => cell.trim()).length, 4, "the new header cell is empty");
+    const cursor = after.selection.$from;
+    assert.equal(cursor.parent.type, schema.nodes.table_header);
+  }
+});
+
+test("a new row keeps the column alignment of the header", () => {
+  const start = stateOf("| a | b |\n| :--- | ---: |\n| 1 | 2 |\n");
+  const placed = run(place(start, "1"), edit.rowBelow);
+  assert.deepEqual(table(serializeNote(placed.doc))[1], "| :--- | ---: |");
+  const row = placed.doc.child(1).child(2);
+  assert.deepEqual([row.child(0).attrs.align, row.child(1).attrs.align], ["left", "right"]);
+});
+
+test("the header row is never moved: no row above it, and it cannot be deleted", () => {
+  const header = place(stateOf(note), "Place");
+  assert.equal(edit.rowAbove(header), false);
+  assert.equal(edit.removeRow(header), false);
+  assert.equal(edit.rowBelow(header), true);
+  const body = place(stateOf(note), "Louvre");
+  const gone = run(body, edit.removeRow);
+  assert.equal(table(serializeNote(gone.doc)).length, 3);
+});
+
+test("deleting a row or a column keeps the cursor in the table, where the removed one was", () => {
+  const afterRow = run(place(stateOf(note), "Louvre"), edit.removeRow);
+  assert.equal(afterRow.selection.$from.parent.textContent, "Elbphilharmonie", "the last row's neighbour above");
+  const middle = run(place(stateOf(note), "Hamburg"), edit.removeColumn);
+  assert.equal(middle.selection.$from.parent.textContent, "Germany", "the column that took its place");
+  const last = run(place(stateOf(note), "Idea"), edit.removeColumn);
+  assert.equal(last.selection.$from.parent.textContent, "Country");
+  assert.equal(new Set(widths(table(serializeNote(last.doc)))).size, 1);
+});
+
+test("a vault file with front matter and a title round-trips through the editor, changing only the edited cell", () => {
+  for (const eol of ["\n", "\r\n"]) {
+    const file = ["---", "type: trip", "---", "# Trips", "", ...travel.split("\n"), "", "Notes below.", ""].join(eol);
+    const parts = openMarkdown(file, "Personal/trips.md");
+    assert.equal(editedMarkdown(parts, parts.title, parts.body), file, "opening changes nothing");
+    let state = stateOf(parts.body);
+    assert.equal(serializeNote(state.doc), parts.body, "the editor does not convert on open");
+    state = state.apply(state.tr.insertText("Hamburg (harbour)", find(state, "Hamburg"), find(state, "Hamburg") + 7));
+    assert.equal(editedMarkdown(parts, parts.title, serializeNote(state.doc)), file.replace("Hamburg", "Hamburg (harbour)"));
+  }
+});
+
+test("typing [ ] on a plain line starts a task list, and after - it ticks the item", () => {
+  const rule = blockRules().at(-1);
+  const state = stateOf("[ ] Passport\n\nplain\n");
+  const typed = state.apply(rule.handler(state, "[ ] ".match(rule.match), 1, 5));
+  assert.equal(serializeNote(typed.doc), "- [ ] Passport\n\nplain\n");
+  const listed = stateOf("- [ ] Passport\n");
+  assert.equal(rule.handler(listed, "[x] ".match(rule.match), 3, 7), null, "an item that is a task already is left alone");
+  const heading = stateOf("# [ ] Title\n");
+  assert.equal(rule.handler(heading, "[ ] ".match(rule.match), 1, 5), null, "a heading is not turned into a list");
+});
+
+test("Tab adds a row after the last cell, Shift+Tab leaves the first cell to the browser, Enter walks down and out", () => {
+  let state = place(stateOf(note), "Art");
+  state = run(state, edit.tab(1));
+  assert.equal(table(serializeNote(state.doc)).length, 5, "a row was added");
+  assert.equal(edit.tab(-1)(place(stateOf(note), "Place")), false);
+
+  let walk = place(stateOf(note), "Hamburg");
+  walk = run(walk, edit.enterInCell);
+  assert.equal(walk.selection.$from.parent.textContent, "Paris", "Enter moves to the cell below");
+  walk = run(walk, edit.enterInCell);
+  assert.equal(walk.selection.$from.parent.type, schema.nodes.paragraph, "after the last row the cursor leaves the table");
+  assert.equal(walk.selection.$from.parent.textContent, "Notes below.");
+});
+
+test("a table inserted from the toolbar is a two column table the iPhone can read, with the cursor in its header", () => {
+  let state = stateOf("Intro\n\nOutro\n");
+  state = run(place(state, "Intro", 5), edit.insertTable);
+  assert.equal(state.selection.$from.parent.type, schema.nodes.table_header);
+  assert.equal(serializeNote(state.doc), "Intro\n\n|  |  |\n| --- | --- |\n|  |  |\n\nOutro\n");
+  assert.equal(edit.insertTable(state), false, "not inside a table");
+  assert.equal(serializeNote(parseNote(serializeNote(state.doc))), serializeNote(state.doc));
+});
+
+test("a note that starts or ends with a table keeps a line to type on, and the line is not written", () => {
+  const source = `${travel}\n`;
+  const state = stateOf(source);
+  assert.equal(state.doc.firstChild.type, schema.nodes.paragraph);
+  assert.equal(state.doc.lastChild.type, schema.nodes.paragraph);
+  assert.equal(serializeNote(state.doc), source);
+  const typed = state.apply(state.tr.insertText("Above", 1));
+  assert.equal(serializeNote(typed.doc), `Above\n\n${travel}\n`);
+});
+
+test("Enter in a task item starts a task, in a star list it stays a star list", () => {
+  let state = stateOf("* [ ] first\n* [x] second\n");
+  state = run(place(state, "second", 6), edit.enterInList);
+  state = state.apply(state.tr.insertText("third"));
+  assert.equal(serializeNote(state.doc), "* [ ] first\n* [x] second\n* [ ] third\n");
+});
+
+test("Tab nests a list item and Shift+Tab brings it back", () => {
+  const source = "- one\n- two\n- three\n";
+  let state = run(place(stateOf(source), "two"), edit.tab(1));
+  assert.equal(serializeNote(state.doc), "- one\n  - two\n- three\n");
+  state = run(state, edit.tab(-1));
+  assert.equal(serializeNote(state.doc), source);
+});
+
+test("the toolbar can turn a line into a list, a task list, a heading and back", () => {
+  let state = stateOf("Buy milk\n\nBuy bread\n");
+  state = run(place(state, "Buy milk"), edit.toggleList(schema.nodes.bullet_list));
+  assert.equal(serializeNote(state.doc), "- Buy milk\n\nBuy bread\n");
+  state = run(state, edit.toggleTaskList);
+  assert.equal(serializeNote(state.doc), "- [ ] Buy milk\n\nBuy bread\n");
+  state = run(state, edit.toggleTaskDone);
+  assert.equal(serializeNote(state.doc), "- [x] Buy milk\n\nBuy bread\n");
+  state = run(state, edit.toggleList(schema.nodes.ordered_list));
+  assert.equal(serializeNote(state.doc), "1. [x] Buy milk\n\nBuy bread\n");
+  state = run(state, edit.toggleList(schema.nodes.ordered_list));
+  assert.equal(serializeNote(state.doc), "Buy milk\n\nBuy bread\n", "out of the list the text is plain again");
+  state = run(place(state, "Buy bread"), edit.heading(2));
+  assert.equal(serializeNote(state.doc).split("\n\n")[1], "## Buy bread\n");
+  state = run(state, edit.heading(2));
+  assert.equal(serializeNote(state.doc).split("\n\n")[1], "Buy bread\n");
+});
+
+test("a link is set on the selection, changed, opened as text and removed again", () => {
+  let state = stateOf("Read the guide today.\n");
+  state = run(select(state, "guide"), edit.setLink("https://example.com/guide"));
+  assert.equal(serializeNote(state.doc), "Read the [guide](https://example.com/guide) today.\n");
+  state = run(place(state, "guide", 2), edit.setLink("notes/guide.md"));
+  assert.equal(serializeNote(state.doc), "Read the [guide](notes/guide.md) today.\n");
+  assert.equal(edit.currentLink(place(state, "guide", 2)).mark.attrs.href, "notes/guide.md");
+  state = run(place(state, "guide", 2), edit.removeLink);
+  assert.equal(serializeNote(state.doc), "Read the guide today.\n");
+});
+
+test("a link to a note wraps the selection in [[ ]]", () => {
+  let state = run(select(stateOf("Plan Hamburg soon.\n"), "Hamburg"), edit.noteLink);
+  assert.equal(serializeNote(state.doc), "Plan [[Hamburg]] soon.\n");
+  state = run(place(stateOf("Plan soon\n"), "Plan", 5), edit.noteLink);
+  assert.equal(serializeNote(state.doc), "Plan [[]]soon\n");
+  assert.equal(state.selection.from, find(state, "Plan") + 7);
+});

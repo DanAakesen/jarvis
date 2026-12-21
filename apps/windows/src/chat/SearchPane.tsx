@@ -5,7 +5,7 @@ import { motion } from "motion/react";
 import { ArrowLeft, ArrowUpRight, MagnifyingGlass, X } from "@phosphor-icons/react";
 import type { ConversationSearchHit } from "@jarvis/contracts";
 import { IconButton } from "../design/Buttons";
-import {NoteDetail,useNoteMode} from "../library/NotesDesktop";
+import {NoteDetail} from "../library/NotesDesktop";
 import {TaskDetail} from "../library/TasksDesktop";
 import type {RecordPane} from "../library/DesktopParts";
 import type {Library,Note,Task} from "../library/useLibrary";
@@ -23,7 +23,6 @@ export type Detail =
 type EditorProps={library:Library;source:(id:string)=>void;back:()=>void};
 // A note or a task is shown with the editor of its own page, which brings its own header; the pane adds only what leads out of it.
 function Record({detail,library,source,back,close,origin}:EditorProps & {detail:Exclude<Detail,{kind:"Conversation"}>;close:()=>void;origin?:string}){
-  const [mode,setMode]=useNoteMode();
   const opened=useRef(false);
   const draft=detail.kind==="Task"?library.tasks.draft:library.notes.draft;
   const id=detail.kind==="Task"?detail.task.id:detail.note.id;
@@ -44,7 +43,7 @@ function Record({detail,library,source,back,close,origin}:EditorProps & {detail:
       :<Loading shape="text" rows={6} bare/>}</div></section>;
   return detail.kind==="Task"
     ?<TaskDetail key={draft.id} library={library} task={library.tasks.draft!} existing={!!library.tasks.anchor} showSource={source} pane={pane}/>
-    :<NoteDetail key={draft.id} library={{...library,openSource:source}} note={library.notes.draft!} existing={!!library.notes.anchor} mode={mode} setMode={setMode} pane={pane}/>;
+    :<NoteDetail key={draft.id} library={{...library,openSource:source}} note={library.notes.draft!} existing={!!library.notes.anchor} pane={pane}/>;
 }
 function Content({detail,library,source,back}:EditorProps & {detail:Detail}){
   void library;void source;void back;

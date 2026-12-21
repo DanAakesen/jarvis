@@ -9,7 +9,7 @@ import { movedPath } from "./note-menu.mjs";
 import { openMarkdown, editedMarkdown, createNotePath } from "../../shared/vault-note.mjs";
 import { recordEdit, renameEdit } from "../control/workspace-control.mjs";
 
-type NotePosition = { scroll: number; start: number; end: number; mode: "read" | "edit"; focused: boolean };
+type NotePosition = { scroll: number; start: number; end: number; focused: boolean };
 export type Note = {
   sha?:string;
   parts?:ReturnType<typeof openMarkdown>;

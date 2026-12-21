@@ -1,0 +1,125 @@
+// The document model behind the Notes editor. Every block read from a note carries the exact Markdown it came from
+// (src) and a structural signature (sig) taken when it was read. A block whose signature still matches is written back
+// as its original source, so only what someone edited is ever rewritten.
+import { Schema } from "prosemirror-model";
+import { tableNodes } from "prosemirror-tables";
+
+const keep = { src: { default: null }, sig: { default: null }, gap: { default: null } };
+const bookkeeping = new Set(["src", "sig", "gap"]);
+
+const cells = tableNodes({
+  tableGroup: "block",
+  cellContent: "inline*",
+  cellAttributes: {
+    align: { default: null, getFromDOM: dom => dom.getAttribute("data-align"), setDOMAttr: (value, attrs) => { if (value) attrs["data-align"] = value; } },
+    src: { default: null }, sig: { default: null },
+    ci: { default: -1 }, from: { default: 0 }, to: { default: 0 },
+  },
+});
+
+function cellSpec(spec, tag) {
+  return {
+    ...spec,
+    toDOM(node) {
+      const attrs = { class: "jv-cell" };
+      if (node.attrs.align) attrs["data-align"] = node.attrs.align;
+      return [tag, attrs, 0];
+    },
+  };
+}
+
+export const schema = new Schema({
+  nodes: {
+    doc: { content: "block+", attrs: { lead: { default: "" }, tail: { default: "" }, eol: { default: "\n" } } },
+    paragraph: { group: "block", content: "inline*", attrs: keep, parseDOM: [{ tag: "p" }], toDOM: () => ["p", 0] },
+    heading: {
+      group: "block", content: "inline*", defining: true,
+      attrs: { ...keep, level: { default: 1 }, style: { default: "atx" }, under: { default: "" } },
+      parseDOM: [1, 2, 3, 4, 5, 6].map(level => ({ tag: "h" + level, attrs: { level } })),
+      toDOM: node => ["h" + node.attrs.level, 0],
+    },
+    blockquote: { group: "block", content: "block+", defining: true, attrs: keep, parseDOM: [{ tag: "blockquote" }], toDOM: () => ["blockquote", 0] },
+    bullet_list: { group: "block", content: "list_item+", attrs: { ...keep, loose: { default: false } }, parseDOM: [{ tag: "ul" }], toDOM: () => ["ul", 0] },
+    ordered_list: {
+      group: "block", content: "list_item+",
+      attrs: { ...keep, loose: { default: false }, start: { default: 1 }, same: { default: false } },
+      parseDOM: [{ tag: "ol" }],
+      toDOM: node => ["ol", { start: node.attrs.start === 1 ? undefined : node.attrs.start }, 0],
+    },
+    list_item: {
+      content: "block+", defining: true,
+      attrs: { ...keep, marker: { default: null }, k: { default: 0 }, task: { default: null }, n: { default: null } },
+      parseDOM: [{ tag: "li" }],
+      toDOM(node) {
+        const { task } = node.attrs;
+        if (task == null) return ["li", 0];
+        return ["li", { class: "jv-note-task", "data-checked": task === " " ? "false" : "true" },
+          ["input", { type: "checkbox", class: "jv-note-task__box", contenteditable: "false", tabindex: "-1", checked: task === " " ? undefined : "", "aria-label": "Task done" }], ["div", { class: "jv-note-task__body" }, 0]];
+      },
+    },
+    code_block: {
+      group: "block", content: "text*", marks: "", code: true, defining: true,
+      attrs: { ...keep, fence: { default: "```" }, info: { default: "" }, indented: { default: false } },
+      parseDOM: [{ tag: "pre", preserveWhitespace: "full" }],
+      toDOM: node => ["pre", { class: "jv-code", "data-lang": node.attrs.info || undefined }, ["code", 0]],
+    },
+    horizontal_rule: { group: "block", attrs: { ...keep, raw: { default: "---" } }, parseDOM: [{ tag: "hr" }], toDOM: () => ["hr"] },
+    // Markdown the editor does not draw (HTML, link definitions, footnotes, anything unknown) stays editable as source.
+    raw_block: {
+      group: "block", content: "text*", marks: "", code: true, defining: true,
+      attrs: { ...keep, kind: { default: "unknown" } },
+      parseDOM: [{ tag: "pre.jv-raw", preserveWhitespace: "full" }],
+      toDOM: node => ["pre", { class: "jv-raw", "data-kind": node.attrs.kind, title: "Markdown shown as written" }, 0],
+    },
+    table: { ...cells.table, attrs: { ...keep, div: { default: null } }, toDOM: () => ["table", { class: "jv-grid" }, ["tbody", 0]] },
+    table_row: { ...cells.table_row, attrs: { src: { default: null }, sig: { default: null }, n: { default: -1 } }, toDOM: () => ["tr", 0] },
+    table_cell: cellSpec(cells.table_cell, "td"),
+    table_header: cellSpec(cells.table_header, "th"),
+    text: { group: "inline" },
+    hard_break: {
+      group: "inline", inline: true, selectable: false, attrs: { raw: { default: null } },
+      parseDOM: [{ tag: "br" }], toDOM: () => ["br"],
+    },
+    soft_break: { group: "inline", inline: true, selectable: false, parseDOM: [{ tag: "br.jv-soft" }], toDOM: () => ["br", { class: "jv-soft" }] },
+    // Embeds, images, inline HTML and footnote marks: drawn as one piece, written back exactly as read.
+    raw_inline: {
+      group: "inline", inline: true, atom: true, selectable: true,
+      attrs: { raw: { default: "" }, kind: { default: "html" } },
+      parseDOM: [{ tag: "span[data-raw]", getAttrs: dom => ({ raw: dom.getAttribute("data-raw"), kind: dom.getAttribute("data-kind") || "html" }) }],
+      toDOM(node) {
+        const { raw, kind } = node.attrs;
+        const label = kind === "embed" ? raw.slice(3, -2).split("|")[0] : kind === "image" ? (/^!\[([^\]]*)\]/.exec(raw)?.[1] || "Image") : raw;
+        return ["span", { class: "jv-inline-raw", "data-kind": kind, "data-raw": raw, title: raw }, label];
+      },
+    },
+  },
+  marks: {
+    link: {
+      attrs: { kind: { default: "inline" }, href: { default: "" }, title: { default: null }, tail: { default: null } },
+      inclusive: false,
+      parseDOM: [{ tag: "a[href]", getAttrs: dom => ({ href: dom.getAttribute("href"), title: dom.getAttribute("title") }) }],
+      toDOM: mark => ["a", { href: mark.attrs.href, title: mark.attrs.title || undefined, class: "jv-link-mark" }, 0],
+    },
+    em: { attrs: { d: { default: "*" } }, parseDOM: [{ tag: "em" }, { tag: "i" }], toDOM: () => ["em", 0] },
+    strong: { attrs: { d: { default: "**" } }, parseDOM: [{ tag: "strong" }, { tag: "b" }], toDOM: () => ["strong", 0] },
+    strike: { attrs: { d: { default: "~~" } }, parseDOM: [{ tag: "s" }, { tag: "del" }], toDOM: () => ["s", 0] },
+    code: { parseDOM: [{ tag: "code" }], toDOM: () => ["code", 0] },
+    // A character written with a backslash or as an entity (\| , &amp;) keeps its original spelling.
+    lit: { attrs: { raw: { default: "" } }, inclusive: false, toDOM: () => ["span", { class: "jv-lit" }, 0] },
+  },
+});
+
+const sigs = new WeakMap();
+/** A string that changes whenever the content or look of a node changes; the stored source and gaps are not part of it. */
+export function sigOf(node) {
+  const known = sigs.get(node);
+  if (known !== undefined) return known;
+  const attrs = {};
+  for (const key in node.attrs) if (!bookkeeping.has(key)) attrs[key] = node.attrs[key];
+  let body = null;
+  if (node.isText) body = [node.text, node.marks.map(mark => [mark.type.name, mark.attrs])];
+  else if (!node.isLeaf) { body = []; node.forEach(child => body.push(sigOf(child))); }
+  const sig = JSON.stringify([node.type.name, attrs, body]);
+  sigs.set(node, sig);
+  return sig;
+}
