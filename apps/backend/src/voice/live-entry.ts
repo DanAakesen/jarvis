@@ -4,6 +4,7 @@ import type { FastifyBaseLogger, FastifyRequest } from 'fastify';
 import WebSocket from 'ws';
 import type { ConversationStore } from '../core/conversation-store.js';
 import { createLiveUsageRecorder, type LiveUsageSink } from '../core/live-usage.js';
+import { stopSharedScrollForTurn } from '../core/scroll-stop.js';
 import {
   markVoicePressUndispatched,
   saveTypedAnswer,
@@ -23,6 +24,7 @@ import {
   type LiveStopLinkFactory,
 } from './live-device-stop.js';
 import { closeLiveSession, type LiveFoundryTrialPorts } from './live-foundry-trial.js';
+import { createLiveShareCue } from './live-share-cue.js';
 import {
   answeredFromTransport,
   createLiveTypedInput,
@@ -45,6 +47,7 @@ import {
   type LiveLifecycleEvent,
   type LiveOrphanOutcome,
   type LiveSidebandPort,
+  type LiveShareSource,
   type LiveTransport,
   type LiveTransportOptions,
 } from './live-webrtc.js';
@@ -183,6 +186,18 @@ import { VOICE_TOOL_ASK_JARVIS, type VoiceToolIdentity } from './tool-contract.j
  * needs no frame: the shared executor derives it server-side. Not carried, so unproven rather than assumed: the Mail selection and later
  * tab or selection changes (they go stale in a long call and need a revisioned update frame), screenshots, UI navigation and draft
  * context, and any origin for a typed press (a typed lookup has no `delegationId`, so the Windows app cannot confirm a stamp for it).
+ *
+ * What Dan shares, and a cue he did not speak. An offer that carries video (a camera or a shared tab) is refused `video_not_permitted`
+ * unless it declares `share: "camera" | "screen"`, the ONE source Dan is explicitly sharing on THIS offer (the entry frame says
+ * `shares: ["camera","screen"]`, so a client that does not see it never sends one). The declaration is the consent: it is read from
+ * the offer, never from an earlier one or from a frame later, and the transport records it only for an answer that negotiated video
+ * (`snapshot().sharing`, the `share` lifecycle event). The grant is still minted with no media of its own. Revoking the source
+ * (`jarvis.live.share {state: "stopped"}`, a server revoke, a new offer without it, End) removes it and stops only the work that
+ * depended on it; the call, its audio and its other lookups go on. When Dan shares his tab and has already asked, in words the host
+ * verified, for work an `ask_jarvis` call carried, a later call that has no spoken request of its own (the model reacting to what it
+ * sees) is not answered "repeat that": `live-share-cue.ts` offers those same verified words to the existing scroll-stop Decision on
+ * this caller's authenticated request, and a stop reaches the Windows channel only when that Decision says so. Whether the model
+ * perceives the video, and whether it calls the tool on a cue, are Foundry's and cannot be observed here.
  *
  * Assumptions, all unverified against a real service: L1 one active Live entry per owner is enough (a second socket replaces the
  * first); L2 a client that lost its socket sends a return offer once and never falls back to a new call unasked (a socket lost before
@@ -372,6 +387,13 @@ interface VerifiedOfferContext {
   readonly key: string;
 }
 
+// An allow-list, not a pass-through: `share` names only what the transport knows how to declare. Anything else ends the entry as invalid.
+function readOfferShare(frame: Readonly<Record<string, unknown>>): LiveShareSource | undefined | 'invalid' {
+  const { share } = frame;
+  if (share === undefined) return undefined;
+  return share === 'camera' || share === 'screen' ? share : 'invalid';
+}
+
 function readOfferContext(frame: Readonly<Record<string, unknown>>, scope: LiveTypedScope): OfferContext | undefined | 'invalid' {
   const { windowsOrigin: origin, windowsTabGrant: tab } = frame;
   if (origin === undefined && tab === undefined) return undefined;
@@ -484,6 +506,7 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
     let finished = false;
     let opening = false;
     let openingSdp: string | undefined;
+    let openingShare: LiveShareSource | undefined;
     let transport: LiveTransport | undefined;
     // The Live usage hook for this call's grant. Its writes outlive the call (a close receipt and an orphan close arrive after it).
     let usageRecorder: ReturnType<typeof createLiveUsageRecorder> | undefined;
@@ -801,15 +824,17 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
       hold(() => typed?.lifecycle(event));
     };
 
-    const connect = async (sdp: string): Promise<void> => {
+    const connect = async (sdp: string, share: LiveShareSource | undefined): Promise<void> => {
       const active = transport;
       if (!active || finished) return;
-      if (inFlightSdp === sdp) return;
-      inFlightSdp = sdp;
+      // The same offer is the same SDP declaring the same share: a different declaration is not a retry.
+      const offered = `${share ?? ''}|${sdp}`;
+      if (inFlightSdp === offered) return;
+      inFlightSdp = offered;
       connectSeq += 1;
       const seq = connectSeq;
       connecting += 1;
-      const attempt = active.connect({ sdp });
+      const attempt = active.connect({ sdp, ...(share ? { share } : {}) });
       inFlight.add(attempt);
       let result: LiveConnectResult;
       try {
@@ -889,7 +914,7 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
       return undefined;
     };
 
-    const begin = async (sdp: string, wanted: string | undefined, verified: VerifiedOfferContext | undefined): Promise<void> => {
+    const begin = async (sdp: string, wanted: string | undefined, verified: VerifiedOfferContext | undefined, share: LiveShareSource | undefined): Promise<void> => {
       try {
         const source = wanted === undefined ? undefined : claimReturn(wanted);
         if (wanted !== undefined && source === undefined) {
@@ -990,6 +1015,24 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
           };
         }
         const { observeProvider, ...transportBindings } = bindings;
+        // What Dan shares can make a call with no spoken request into a scoped stop (live-share-cue.ts). It reads the transport's own
+        // share state, and its Decision and stop are the existing ones on the caller's authenticated request, so the host gains no
+        // authority of its own: with no Windows tab, no grant or no classifier it answers nothing and the ordinary `uncorrelated` stands.
+        const cue = createLiveShareCue({
+          sharing: () => created.snapshot().sharing,
+          stop: async ({ text, work, signal }) => {
+            const request = connection.request;
+            const classifier = request?.server.reflexClassifier;
+            const origin = windowsOriginNow();
+            if (scope !== 'windows' || !request || !classifier || !origin?.tabId || !origin.grant) return undefined;
+            return stopSharedScrollForTurn(request, classifier, {
+              text,
+              origin: { ...origin, liveWork: work },
+              turnId: `live-cue:${work.callId}`,
+              signal,
+            });
+          },
+        });
         // Every provider event also reaches the typed input, which reads only transcript fragments, so a stored answer's spoken append
         // can be measured whether or not the trial supplied `observeProvider`. Nothing it does changes what the transport sees.
         const sideband: LiveSidebandPort = {
@@ -1009,8 +1052,14 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
           ...(bindings.stopRunningWork ? { stopRunningWork: guardTypedStop(bindings.stopRunningWork) } : {}),
           // The host's trusted words, with this call's name on the Windows origin when (and only when) this grant may stamp it.
           resolveOwnerWords: (call, signal) => {
+            const settle = (owner: LiveOwnerWordsResult): LiveOwnerWordsResult | Promise<LiveOwnerWordsResult> => {
+              // A call with no spoken request, while Dan shares his tab, may be a visible cue for a stop he already asked for.
+              if (owner.kind === 'uncorrelated') return cue.resolve(call, signal).then(cued => cued ?? owner);
+              cue.remember(call, owner);
+              return stampLiveWork(call, owner);
+            };
             const resolved = bindings.resolveOwnerWords(call, signal);
-            return isPromise(resolved) ? resolved.then(owner => stampLiveWork(call, owner)) : stampLiveWork(call, resolved);
+            return isPromise(resolved) ? resolved.then(settle) : settle(resolved);
           },
           grant: minted,
           session: options.ports.session,
@@ -1020,7 +1069,7 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
           sessionConfig: options.sessionConfig,
           client: frame => { hold(() => { send(frame); }); },
           // The usage hook sees every event first: Foundry's `session.closed` often arrives after the call ended, and `lifecycle` drops it then.
-          onLifecycle: event => { recorder.lifecycle(event); lifecycle(event); },
+          onLifecycle: event => { recorder.lifecycle(event); cue.lifecycle(event); lifecycle(event); },
           // The broker reports each orphan once and runs the host's ONE closer for it; the host records it (one row per provider session)
           // and logs it without the id.
           onOrphan: sessionId => { recorder.orphanReported(sessionId); log.warn({ scope }, 'voice.live_entry.orphan_reported'); },
@@ -1103,7 +1152,7 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
           },
           onError: error => { log.warn({ failure: safeFailure(error) }, 'voice.live_entry.typed_error'); },
         });
-        await connect(sdp);
+        await connect(sdp, share);
       } catch (error) {
         fail(error);
       }
@@ -1112,7 +1161,14 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
     const offer = (frame: Readonly<Record<string, unknown>>) => {
       const sdp = frame.sdp;
       const wanted = frame.jarvisSessionId;
-      if (!hasOnlyKeys(frame, ['type', 'sdp', 'jarvisSessionId', 'windowsOrigin', 'windowsTabGrant']) || typeof sdp !== 'string' || sdp.length === 0 || sdp.length > LIVE_ENTRY_MAX_SDP_CHARS) {
+      if (!hasOnlyKeys(frame, ['type', 'sdp', 'jarvisSessionId', 'windowsOrigin', 'windowsTabGrant', 'share']) || typeof sdp !== 'string' || sdp.length === 0 || sdp.length > LIVE_ENTRY_MAX_SDP_CHARS) {
+        finish('invalid');
+        return;
+      }
+      // What Dan shares on THIS offer, or nothing. It is his own explicit declaration for the video this very SDP carries, never read
+      // from an earlier offer: the transport accepts it only for an answer that negotiated video, and a share needs a new offer.
+      const share = readOfferShare(frame);
+      if (share === 'invalid') {
         finish('invalid');
         return;
       }
@@ -1139,12 +1195,12 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
           finish('invalid');
           return;
         }
-        void connect(sdp);
+        void connect(sdp, share);
         return;
       }
       if (opening) {
         // The same offer again while the call is opening is a retry; anything else waits for the answer (L3).
-        if (sdp !== openingSdp || named?.key !== openingContext) finish('invalid');
+        if (sdp !== openingSdp || named?.key !== openingContext || share !== openingShare) finish('invalid');
         return;
       }
       // The context is checked before the call begins, because beginning replaces the call this owner already has: a context that does
@@ -1169,8 +1225,9 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
       }
       opening = true;
       openingSdp = sdp;
+      openingShare = share;
       openingContext = named?.key;
-      void begin(sdp, wanted, verified);
+      void begin(sdp, wanted, verified, share);
     };
 
     const control = (frame: Readonly<Record<string, unknown>>) => {
@@ -1260,13 +1317,15 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
 
     log.info({ scope }, 'voice.live_entry.opened');
     // `windowsContext` says this host can verify the Windows origin a first offer names. A client that does not see it names none: an older
-    // host ends the entry as invalid for the unknown offer key, and a host built without a verifier refuses it.
+    // host ends the entry as invalid for the unknown offer key, and a host built without a verifier refuses it. `shares` says an offer
+    // may declare the one source Dan shares (`share`), and a client that does not see it never sends one.
     send({
       type: 'jarvis.live.entry',
       experimental: true,
       scope,
       maxSdpChars: LIVE_ENTRY_MAX_SDP_CHARS,
       ...(scope === 'windows' && options.windowsOrigin ? { windowsContext: true } : {}),
+      shares: ['camera', 'screen'],
     });
     return entry;
   };

@@ -23,6 +23,8 @@ import {
 import { decideSubmission, decideTypedAnswer, decideUndispatched, typedAnswerSourceItemId, type SubmissionReceipt } from '../core/conversation-submissions.js';
 import { saveTypedAnswer, saveVoicePress, voicePressContext } from '../core/voice-press.js';
 import { registerNowRoutes } from '../core/now.js';
+import { createBrowserAgent, createBrowserAgentModule } from '../core/browser-agent.js';
+import type { ReflexClassifier } from '../core/reflex.js';
 import { registerWindowsBrowserReceipt } from '../core/windows-browser.js';
 import type { WindowsTurnOrigin } from '../core/windows-origin.js';
 import { createLogger } from '../logging.js';
@@ -337,6 +339,12 @@ interface HarnessOptions {
   readonly spokenOrigin?: (call: { readonly grantId: string }) => WindowsTurnOrigin;
   /** The join owner's spoken `resolveOwnerWords` puts on Dan's words the origin the host verified at the offer, as the trial entry does. */
   readonly boundOrigin?: boolean;
+  /** The words the join owner's spoken `resolveOwnerWords` hands the host for a call; default 'words of Dan'. */
+  readonly words?: (callId: string) => string;
+  /** A call the join owner finds no spoken request for (`uncorrelated`), as a call the model makes on something it saw. */
+  readonly unspoken?: (callId: string) => boolean;
+  /** Decision for the app's reflex classifier, and the `browser_do` tool its one scoped stop target is built from. */
+  readonly classifier?: ReflexClassifier;
   /** Replaces the module's own Windows origin verification. Left out, the module verifies on the app's own Windows channel. */
   readonly windowsOrigin?: LiveWindowsOriginPort;
   /** `false`: the join's cancel is recorded in `cancels` but does not end the held run, as a turn that ignores its cancel would. Default: it ends it. */
@@ -619,7 +627,9 @@ async function startHarness(options: HarnessOptions = {}): Promise<Harness> {
             else if (options.cancelEndsTurn !== false) abandoners.get(identity.callId)?.();
           },
           resolveOwnerWords: async call => {
+            if (options.unspoken?.(call.identity.callId)) return { kind: 'uncorrelated' };
             const item = `utterance-${call.identity.callId}`;
+            const words = options.words?.(call.identity.callId) ?? 'words of Dan';
             let messageId = spoken.get(item);
             if (messageId === undefined) {
               const view = context.acceptRequest();
@@ -629,7 +639,7 @@ async function startHarness(options: HarnessOptions = {}): Promise<Harness> {
                 wait.reached();
                 await wait.wait;
               }
-              const message = await store.store.addMessage({ sessionId: context.grant.jarvisSessionId, role: 'dan', text: 'words of Dan', model: null, sourceItemId: item });
+              const message = await store.store.addMessage({ sessionId: context.grant.jarvisSessionId, role: 'dan', text: words, model: null, sourceItemId: item });
               messageId = message!.id;
               spoken.set(item, messageId);
               context.anchorRequest(messageId, view);
@@ -637,7 +647,7 @@ async function startHarness(options: HarnessOptions = {}): Promise<Harness> {
             return {
               kind: 'final',
               words: {
-                turnId: `turn-${call.identity.callId}`, text: 'words of Dan', messageId, sessionId: context.grant.jarvisSessionId, carPlay: false, typed: false,
+                turnId: `turn-${call.identity.callId}`, text: words, messageId, sessionId: context.grant.jarvisSessionId, carPlay: false, typed: false,
                 ...(options.spokenOrigin ? { windowsOrigin: options.spokenOrigin(call) } : {}),
                 ...(options.boundOrigin && context.windowsOrigin?.() ? { windowsOrigin: context.windowsOrigin() } : {}),
               },
@@ -656,6 +666,13 @@ async function startHarness(options: HarnessOptions = {}): Promise<Harness> {
         registerWindowsBrowserReceipt(app);
       },
     });
+  }
+  if (options.classifier) {
+    // Only the reflexSafe `browser_do` tool is used: the one scoped stop target is built from it, and the stop itself is the Windows channel's.
+    modules.push(createBrowserAgentModule(createBrowserAgent(
+      { decide: async () => ({ operation: 'done' as const, confidence: 1 }) },
+      { generateText: async () => null, verifyCompletion: async () => ({ status: 'complete' as const }) },
+    )));
   }
   let upstream: WebSocketServer | undefined;
   if (options.voice) {
@@ -680,6 +697,7 @@ async function startHarness(options: HarnessOptions = {}): Promise<Harness> {
     conversationStore: store.store,
     piAgent: { warm: async () => undefined, async *stream() { yield 'unused'; } },
     modules,
+    ...(options.classifier ? { reflexClassifier: options.classifier } : {}),
   });
   await app.listen({ port: 0, host: '127.0.0.1' });
   const port = (app.server.address() as AddressInfo).port;
@@ -785,8 +803,8 @@ describe('Live entry: a valid entry and End, from an iPhone and from Windows', (
     const harness = await startHarness();
     const device = harness.device({ token, path: '/voice/live' });
     await device.waitFor(() => device.state() === 'entry', 'the entry frame');
-    // Only a Windows entry says it can verify an origin: the iPhone derives its own and its offer may name none.
-    expect(device.frames).toEqual([{ type: 'jarvis.live.entry', experimental: true, scope, maxSdpChars: LIVE_ENTRY_MAX_SDP_CHARS, ...(scope === 'windows' ? { windowsContext: true } : {}) }]);
+    // Only a Windows entry says it can verify an origin: the iPhone derives its own and its offer may name none. Both say an offer may declare what Dan shares.
+    expect(device.frames).toEqual([{ type: 'jarvis.live.entry', experimental: true, scope, maxSdpChars: LIVE_ENTRY_MAX_SDP_CHARS, shares: ['camera', 'screen'], ...(scope === 'windows' ? { windowsContext: true } : {}) }]);
     await quiet();
     // Delivery of the entry frame minted nothing: no conversation, no grant, no paid session.
     expect(harness.store.created).toEqual([]);
@@ -3450,6 +3468,190 @@ describe('Live entry: a device stop reaches Live through the app\'s own Windows 
     expect(harness.service.sessionIds()).toEqual([]);
     expect(harness.logged('voice.live_entry.failed')).toBe(1);
     await until(() => harness.store.ended.length === 1, 'the conversation to end');
+  });
+
+  // What Dan shares (live-share-cue.ts). SIMULATED here: what the model sees in the video and whether it then calls `ask_jarvis` with no
+  // new words of Dan's, and Decision's reading of his words. REAL here: the entry, the transport's consent and share state, the cue, the
+  // app's own Windows channel with its stop command and receipt, and the one executor lane. No frame of video is ever involved.
+  describe('what Dan shares: a cue he did not speak is a scoped stop and nothing more', () => {
+    const heading = 'Scroll down and stop when you see the Pricing heading.';
+    const lookup = 'Who organised yesterday\'s meeting?';
+    const sharedTab = tab(1);
+    const tabGrant = '3a9d2f4e-6b1c-4e7a-8d5f-0c2b7a9e1d44';
+    const video = ['audio', 'video', 'application'] as const;
+
+    /** `said` replaces the words kept for a call; every other call is the heading request, except calls 2 and 8, unrelated lookups. */
+    async function sharing(said: Readonly<Record<string, string>> = {}) {
+      const silent = new Set<string>();
+      const asked: string[] = [];
+      // Simulated Decision: Dan's words are a stop only when they say stop, and a question is never one.
+      const classifier: ReflexClassifier = {
+        classify: async (text, targets) => {
+          asked.push(text);
+          const stop = /\bstop\b/iu.test(text);
+          return {
+            addressed: true, intent: stop ? 'action' : 'question', confidence: 0.96, needsConfirmation: false, wholeRequest: stop,
+            target: stop ? targets.find(({ choice }) => choice === 'browser_shared_scroll_stop') ?? null : null,
+          };
+        },
+      };
+      const harness = await startHarness({
+        boundOrigin: true, windowsRoutes: true, classifier, words: id => said[id] ?? (id === 'call-2' || id === 'call-8' ? lookup : heading), unspoken: id => silent.has(id),
+      });
+      const app = await connectWindowsApp(harness);
+      expect(harness.app.workspaceCommands.updateSnapshot(
+        ownerId, app.sessionId, { device: { kind: 'desktop' }, windows: [{ viewId: sharedTab, title: 'Pricing' }], contextPanelOpen: false } as never, windowsClient,
+      )).toBe(true);
+      const device = windowsDevice(harness);
+      await device.waitFor(() => device.state() === 'entry', 'the entry frame');
+      return { harness, app, device, silent, asked, channel: harness.app.workspaceCommands.windowsBrowser };
+    }
+    type Sharing = Awaited<ReturnType<typeof sharing>>;
+
+    /** The offer Dan's Windows app sends: the shared tab, and `share` only when he is sharing it. */
+    async function join(w: Sharing, kinds: readonly string[], share?: 'screen') {
+      w.device.offer(offerSdp(1, kinds), {
+        windowsOrigin: { sessionId: w.app.sessionId, surface: 'browser', tabId: sharedTab }, windowsTabGrant: tabGrant, ...(share ? { share } : {}),
+      });
+      await w.device.waitFor(() => w.device.state() === 'live', 'jarvis.live.ready');
+      const sessionId = w.harness.sid();
+      await until(() => w.harness.service.attached(sessionId), 'the sideband');
+      return { ...w.device.binding()!, sessionId };
+    }
+
+    const ask = async (w: Sharing, live: { readonly sessionId: string }, n: number): Promise<Started> => {
+      const before = w.harness.started.length;
+      w.harness.voiceAsk(live.sessionId, `delegation-${n}`, `call-${n}`);
+      await until(() => w.harness.started.length > before, `the work turn of call-${n}`);
+      return w.harness.started[before]!;
+    };
+    const outputOf = async (w: Pick<Sharing, 'harness'>, live: { readonly sessionId: string }, n: number) => {
+      const find = () => w.harness.service.received(live.sessionId).find(frame => frame.type === 'response.item.create'
+        && (frame.item as { type?: string; call_id?: string }).type === 'function_call_output'
+        && (frame.item as { call_id?: string }).call_id === `call-${n}`);
+      await until(() => find() !== undefined, `the answer to call-${n}`);
+      return String((find()!.item as { output: unknown }).output);
+    };
+    /** A call the model makes on what it saw, with no new words of Dan's; the output it is handed back. */
+    const cue = (w: Pick<Sharing, 'harness' | 'silent'>, live: { readonly sessionId: string }, n: number) => {
+      w.silent.add(`call-${n}`);
+      w.harness.voiceAsk(live.sessionId, `delegation-${n}`, `call-${n}`);
+      return outputOf(w, live, n);
+    };
+    /** The executor starts a continuous scroll on the shared tab for the call, and the app confirms it is running. */
+    const startScroll = async (w: Sharing, run: Started) => {
+      const origin = run.request.windowsOrigin!;
+      w.channel.recordSnapshot(ownerId, w.app.sessionId, sharedTab, origin.grant, { supportsContinuousScroll: true, snapshotId: `snap-${sharedTab}`, url: 'https://example.test/pricing' });
+      const seen = w.app.frames.length;
+      const start = w.channel.request(ownerId, w.app.sessionId, {
+        kind: 'act', tabId: sharedTab, input: { tabId: sharedTab, snapshotId: `snap-${sharedTab}`, action: 'scroll', direction: 'down', mode: 'continuous' },
+      } as never, new AbortController().signal, origin.grant, origin.liveWork);
+      await until(() => w.app.frames.length > seen, 'the start command to reach the app');
+      expect(await post(w.harness, w.app, String(w.app.frames[seen]!.id), sharedTab, true, running)).toBe(204);
+      await start;
+    };
+    const stopFrames = (w: Sharing) => w.app.frames.filter(frame => frame.kind === 'act' && (frame.input as { mode?: string }).mode === 'stop');
+    const scrolling = (w: Sharing) => w.channel.scrollState(ownerId, w.app.sessionId, sharedTab, tabGrant)?.continuousScrollActive;
+
+    it('stops the scroll Dan asked to stop at a heading when a cue arrives with no new words, keeps the other lookup running, and ends that access with the share while the call stays', async () => {
+      const w = await sharing();
+      const { harness, device } = w;
+      const live = await join(w, video, 'screen');
+      expect(device.of('jarvis.live.entry')[0]).toMatchObject({ shares: ['camera', 'screen'] });
+
+      // 1. Dan asks, by voice, to scroll down and stop at the heading: his verified words, the shared tab and this call's name.
+      const first = await ask(w, live, 1);
+      expect(first.request).toMatchObject({ text: heading, windowsOrigin: { tabId: sharedTab, grant: tabGrant, liveWork: { callId: 'call-1' } } });
+      await startScroll(w, first);
+      harness.held.get('call-1')!('The page is scrolling.');
+      await device.waitFor(() => device.of('jarvis.live.work.finished').some(frame => frame.callId === 'call-1'), 'the scroll call to finish');
+      expect(scrolling(w)).toBe(true);
+
+      // 2. An unrelated lookup starts and keeps running.
+      const other = await ask(w, live, 2);
+      expect(other.request.text).toBe(lookup);
+
+      // 3. The cue: a call with NO new words of Dan's. The lookup's words are read first and are no stop; his own heading request is.
+      const stopped = cue(w, live, 3);
+      await until(() => stopFrames(w).length === 1, 'the stop command to reach the app');
+      expect(await post(harness, w.app, String(stopFrames(w)[0]!.id), sharedTab, true, stoppedReceipt)).toBe(204);
+      expect(JSON.parse(await stopped)).toMatchObject({ ok: true, status: 'stopped' });
+      expect(w.asked).toEqual([lookup, heading]);
+      expect(scrolling(w)).toBe(false);
+      // The cue ran no PI turn. A second call for the same sighting finds that request used up: it sends no second stop and says so.
+      expect(harness.started.map(run => run.callId)).toEqual(['call-1', 'call-2']);
+      expect(JSON.parse(await cue(w, live, 4))).toMatchObject({ ok: false, status: 'not_stopped' });
+      expect(stopFrames(w)).toHaveLength(1);
+
+      // The other lookup was neither cancelled nor finished by it, and it answers as it would have.
+      expect(other.signal.aborted).toBe(false);
+      expect(device.of('jarvis.live.work.finished').map(frame => frame.callId)).not.toContain('call-2');
+      harness.held.get('call-2')!('Priya organised it.');
+      await device.waitFor(() => device.of('jarvis.live.work.finished').some(frame => frame.callId === 'call-2' && frame.outcome === 'answered'), 'the other lookup to finish');
+
+      // 4. Dan asks again and the scroll runs again. A second lookup is running when he ends the share, which is not its end.
+      const again = await ask(w, live, 5);
+      await startScroll(w, again);
+      harness.held.get('call-5')!('The page is scrolling.');
+      await device.waitFor(() => device.of('jarvis.live.work.finished').some(frame => frame.callId === 'call-5'), 'the second scroll call to finish');
+      expect(scrolling(w)).toBe(true);
+      const running = await ask(w, live, 8);
+      expect(running.request.text).toBe(lookup);
+      const ended = device.control('jarvis.live.share', { source: 'screen', state: 'stopped' });
+      await device.waitFor(() => device.results.has(ended), 'the share stop result');
+      expect(device.results.get(ended)!.result).toMatchObject({ status: 'applied' });
+
+      // A cue after the share ended finds nothing: no stop is sent and the scroll runs on. The tab's own grant is not what ended.
+      expect(JSON.parse(await cue(w, live, 6))).toMatchObject({ status: 'uncorrelated_turn' });
+      await quiet();
+      expect(stopFrames(w)).toHaveLength(1);
+      expect(scrolling(w)).toBe(true);
+      // Sharing again gives the cue none of the earlier requests back.
+      const resumed = device.control('jarvis.live.share', { source: 'screen', state: 'started' });
+      await device.waitFor(() => device.results.has(resumed), 'the share start result');
+      expect(device.results.get(resumed)!.result).toMatchObject({ status: 'applied' });
+      expect(JSON.parse(await cue(w, live, 7))).toMatchObject({ status: 'uncorrelated_turn' });
+      expect(stopFrames(w)).toHaveLength(1);
+
+      // The conversation is untouched: still live, and the lookup that was running finishes as an answer.
+      expect(device.state()).toBe('live');
+      expect(device.closedWith()).toBeUndefined();
+      expect(running.signal.aborted).toBe(false);
+      harness.held.get('call-8')!('Priya organised it.');
+      await device.waitFor(() => device.of('jarvis.live.work.finished').some(frame => frame.callId === 'call-8' && frame.outcome === 'answered'), 'the running lookup to finish');
+    });
+
+    it('gives a cue nothing to act on when the offer declared a screen but negotiated no video, or when Dan shares a camera', async () => {
+      const audio = await sharing();
+      const audioCall = await join(audio, ['audio', 'application'], 'screen');
+      await startScroll(audio, await ask(audio, audioCall, 1));
+      expect(JSON.parse(await cue(audio, audioCall, 3))).toMatchObject({ status: 'uncorrelated_turn' });
+      expect(stopFrames(audio)).toEqual([]);
+
+      // A camera is accepted on the phone, and has no stoppable motion on the backend: the same call stays as it was.
+      const silent = new Set<string>();
+      const phone = await startHarness({ unspoken: id => silent.has(id) });
+      const camera = phone.device();
+      await camera.waitFor(() => camera.state() === 'entry', 'the entry frame');
+      camera.offer(offerSdp(1, video), { share: 'camera' });
+      await camera.waitFor(() => camera.state() === 'live', 'jarvis.live.ready');
+      const sessionId = phone.sid();
+      await until(() => phone.service.attached(sessionId), 'the sideband');
+      expect(JSON.parse(await cue({ harness: phone, silent }, { sessionId }, 1))).toMatchObject({ status: 'uncorrelated_turn' });
+      expect(phone.started).toEqual([]);
+      expect(camera.closedWith()).toBeUndefined();
+      expect(camera.of('jarvis.live.refused')).toEqual([]);
+    });
+
+    it('stops nothing when Decision does not read Dan\'s words as a stop', async () => {
+      const w = await sharing({ 'call-1': lookup });
+      const live = await join(w, video, 'screen');
+      await startScroll(w, await ask(w, live, 1));
+      expect(JSON.parse(await cue(w, live, 3))).toMatchObject({ status: 'uncorrelated_turn' });
+      expect(w.asked).toEqual([lookup]);
+      expect(stopFrames(w)).toEqual([]);
+      expect(scrolling(w)).toBe(true);
+    });
   });
 });
 
