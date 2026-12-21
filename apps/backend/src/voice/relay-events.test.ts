@@ -17,6 +17,7 @@ import {
   type ReflexClassifier,
 } from '../core/reflex.js';
 import type { ToolCallStore } from '../core/tool-calls.js';
+import type { AppleMapsServer } from '../core/apple-maps-server.js';
 import { ToolFailure, type JarvisTool, type RegisteredTool } from '../core/tool-registry.js';
 import type { SettingsStore } from '../core/settings.js';
 import type { UsageStore } from '../core/usage.js';
@@ -116,6 +117,7 @@ async function startRelay(store: ConversationStore, piAgent: PiVoiceAgent, logs?
   usageStore?: UsageStore;
   modules?: BackendModule[];
   piAuth?: BuildAppOptions['piAuth'];
+  appleMapsServer?: BuildAppOptions['appleMapsServer'];
   proactiveConversationContext?: BuildAppOptions['proactiveConversationContext'];
   connectTranscription?: VoiceConnectionFactory;
   headers?: Record<string, string>;
@@ -217,6 +219,7 @@ async function startRelay(store: ConversationStore, piAgent: PiVoiceAgent, logs?
       ...(extra.toolCallStore ? { toolCallStore: extra.toolCallStore } : {}),
       ...(extra.usageStore ? { usageStore: extra.usageStore } : {}),
       ...(extra.piAuth ? { piAuth: extra.piAuth } : {}),
+      ...(extra.appleMapsServer ? { appleMapsServer: extra.appleMapsServer } : {}),
       ...(extra.proactiveConversationContext ? { proactiveConversationContext: extra.proactiveConversationContext } : {}),
       modules: [...(extra.modules ?? []), createVoiceRelayModule({
         getToken: async () => 'token',
@@ -5944,7 +5947,7 @@ describe('a verified read when the model wrote no final text', () => {
    */
   const gatewayThat = (
     recorded: (grant: PiTurnGrant, request: number) => void | Promise<void>,
-    options: { hang?: (request: number) => boolean; timeoutMs?: number; registry?: ReturnType<typeof createPiTurnRegistry> } = {},
+    options: { hang?: (request: number) => boolean; timeoutMs?: number; closing?: string; registry?: ReturnType<typeof createPiTurnRegistry> } = {},
   ): PiVoiceAgent => {
     const registry = options.registry ?? createPiTurnRegistry();
     const activations = {
@@ -5980,11 +5983,23 @@ describe('a verified read when the model wrote no final text', () => {
       await recorded(registry.resolve(/\[Turn (jt-[A-Za-z0-9_-]{22})/u.exec(body.input[0]!.content)![1]!)!, requests);
       if (options.hang?.(requests)) return new Response(new ReadableStream({ start() {} }), streamHeaders);
       const item = { type: 'mcp_call', id: 'mcp_1', name: 'call_tool', server_label: 'jarvis' };
+      // The model may write its reply only as a closed message item after the call, with nothing streamed as text.
+      const closing = options.closing === undefined ? [] : [
+        frame({ type: 'response.output_item.done', item: { ...item, status: 'completed' } }),
+        frame({
+          type: 'response.output_item.done', output_index: 2,
+          item: {
+            type: 'message', id: 'msg_2', role: 'assistant', status: 'completed', phase: 'final_answer',
+            content: [{ type: 'output_text', text: options.closing, annotations: [] }],
+          },
+        }),
+      ];
       return new Response(new ReadableStream({
         start(controller) {
           for (const text of [
-            frame({ type: 'response.output_text.delta', delta: 'Checking.' }),
+            frame({ type: 'response.output_text.delta', item_id: 'msg_1', output_index: 0, content_index: 0, delta: 'Checking.' }),
             frame({ type: 'response.output_item.added', item }),
+            ...closing,
             frame({ type: 'response.completed', response: { status: 'completed', usage: { input_tokens: 100, input_tokens_details: { cached_tokens: 0 }, output_tokens: 5 } } }),
           ]) controller.enqueue(new TextEncoder().encode(text));
           controller.close();
@@ -6023,7 +6038,7 @@ describe('a verified read when the model wrote no final text', () => {
     ['an empty day that could not be read in full', unreadable, /couldn't read all of your calendars, so I can't say whether/u],
     ['events from a partly read calendar', incomplete, /Design Review.*may be incomplete/u],
     ['an empty search', noMatch, /matches that search/u],
-  ])('hands %s to the Realtime model as a result, once, with no failure wrapper', async (_name, words, shape) => {
+  ])('hands %s to the Realtime model as an ordinary result, once, with nothing that names a recovery', async (_name, words, shape) => {
     const ran: ConversationAgentInput[] = [];
     const logs: string[] = [];
     const relay = await startRelay(storeFor('rd1'), piTurn(ran, { fail: readWithoutText(words) }), logs);
@@ -6033,6 +6048,7 @@ describe('a verified read when the model wrote no final text', () => {
     await settle(liveSockets);
 
     expect(words).toMatch(shape);
+    // Exactly a normal success: no status, no turnCompleted and no recovery name on what the model sees.
     expect(outputOf(relay, 'rd1')).toEqual({ ok: true, outcome: 'ok', answer: words });
     expect(functionOutputs(relay.upstreamEvents).filter(o => o.callId === 'call_rd1')).toHaveLength(1);
     expect(creates(relay)).toHaveLength(1);
@@ -6048,7 +6064,7 @@ describe('a verified read when the model wrote no final text', () => {
     ['a notes search', 'notes_search', 'What did I write about the budget?', 'You have 3 notes about the budget, the latest from Monday.'],
     ['a tool no code has ever seen', 'zz_unseen_tool_7', 'How is the thing doing?', 'The thing is at 42 percent and holding.'],
     ['a read asked and answered in Danish', 'notes_search', 'Hvad skrev jeg om budgettet?', 'Du har 3 noter om budgettet, den nyeste fra mandag.'],
-  ])('delivers %s as a result through the real gateway, with the tool\'s own words', async (_name, tool, text, words) => {
+  ])('delivers %s as an ordinary result through the real gateway, with the tool\'s own words', async (_name, tool, text, words) => {
     const logs: string[] = [];
     const relay = await startRelay(storeFor('rd5'), gatewayThat(readOf(tool, words)), logs);
     relay.browser.send(JSON.stringify({ type: 'jarvis.microphone.active' }));
@@ -6125,7 +6141,16 @@ describe('a verified read when the model wrote no final text', () => {
     expect(JSON.stringify(outputOf(relay, 'rd2'))).not.toMatch(/Design Review|nothing in your calendar/iu);
   });
 
-  it('says the verified words as a result when the turn timed out after the read, and still reports a timeout in its log', async () => {
+  it('keeps a read a failure when the words that would tell it are blank', async () => {
+    const relay = await startRelay(storeFor('rd2b'), piTurn([], { fail: readWithoutText('   ') }));
+    relay.browser.send(JSON.stringify({ type: 'jarvis.microphone.active' }));
+    await ask(relay, 'rd2b');
+    await until(() => outputOf(relay, 'rd2b') !== undefined, 'failure handed over');
+
+    expect(outputOf(relay, 'rd2b')).toMatchObject({ ok: false, outcome: 'failed' });
+  });
+
+  it('says the verified words as an ordinary result when the turn timed out after the read, and still reports a timeout in its log', async () => {
     const logs: string[] = [];
     const relay = await startRelay(storeFor('rd3'), gatewayThat(readOf('zz_unseen_tool_7', 'The thing is at 42 percent and holding.'), { hang: () => true, timeoutMs: 20 }), logs);
     relay.browser.send(JSON.stringify({ type: 'jarvis.microphone.active' }));
@@ -6148,6 +6173,162 @@ describe('a verified read when the model wrote no final text', () => {
     const recorded = evidence.mock.calls.filter(([id]) => id === 'foundry.voice').map(([, result]) => result);
     expect(recorded[0]).toMatchObject({ status: 'down', details: { evidence: 'pi-tool-turn', outcome: 'failed' } });
     expect(JSON.stringify(recorded)).not.toContain(words);
+  });
+
+  // Nothing is scripted but the model: PI's real tool door runs a real tool through the real dispatcher and records what the call can
+  // say, the real gateway builds the recovery from that record, and the relay hands Realtime what came out.
+  describe('through the real tool door', () => {
+    const gaugeTool = (name: string, execution: 'read' | 'action', execute: JarvisTool['execute'], readout?: JarvisTool['readout']): JarvisTool => ({
+      name, description: `Probe ${name}. Keyword: gauge.`, inputSchema: { type: 'object', additionalProperties: false, properties: {} },
+      execution: { defaultEffect: execution }, ...(readout ? { readout } : {}), execute,
+    });
+    const gauges = [
+      gaugeTool('zz_gauge_read', 'read', async () => ({ percent: 42 }), (result, _input, language) =>
+        `${language === 'da' ? 'Måleren står på' : 'The gauge is at'} ${(result as { percent: number }).percent} ${language === 'da' ? 'procent' : 'percent'}.`),
+      gaugeTool('zz_gauge_broken', 'read', async () => { throw new ToolFailure('The gauge did not answer.'); }),
+      gaugeTool('zz_gauge_set', 'action', async () => {
+        throw new ToolFailure('The gauge did not answer, so it may or may not have gone through.', { outcomeUnknown: true });
+      }),
+    ];
+    const english = 'How is the gauge doing?';
+    const danish = 'Hvordan går det med måleren?';
+
+    /**
+     * One voice turn whose model calls `calls` through the door and then ends without an answer, or with `closing` as the reply it
+     * wrote only as a closed message item. `maps` is the Apple Maps Server API the real `apple_maps` handler talks to.
+     */
+    const turnThatCalls = async (
+      calls: Array<string | { name: string; arguments: Record<string, unknown> }>,
+      text: string,
+      options: { closing?: string; maps?: AppleMapsServer } = {},
+    ) => {
+      const registry = createPiTurnRegistry();
+      const piAuth = createPiAuth(config.auth.tenantId, 'E'.repeat(43));
+      const logs: string[] = [];
+      const doorOutcomes: Array<[string, unknown]> = [];
+      const started: { app?: Awaited<ReturnType<typeof startRelay>>['app'] } = {};
+      let seq = 0;
+      const store = {
+        ...storeFor('rd11'),
+        addMessage: async (input: { sessionId: string; role: string; text: string; model: string | null }) => {
+          seq += 1;
+          return { id: String(7_830_000 + seq), sessionId: input.sessionId, role: input.role, text: input.text, model: input.model, at: new Date() } as ConversationMessage;
+        },
+      } as unknown as ConversationStore;
+      const relay = await startRelay(store, gatewayThat(async grant => {
+        for (const entry of calls) {
+          const { name, arguments: args } = typeof entry === 'string' ? { name: entry, arguments: {} } : entry;
+          grant.discovered.add(name);
+          const response = await started.app!.inject({
+            method: 'POST', url: '/pi/mcp', remoteAddress: '10.0.0.9',
+            headers: {
+              'content-type': 'application/json', accept: 'application/json, text/event-stream', 'mcp-protocol-version': '2025-06-18',
+              authorization: `Bearer jp.${'E'.repeat(43)}`,
+            },
+            payload: { jsonrpc: '2.0', id: doorOutcomes.length + 1, method: 'tools/call', params: { name: 'call_tool', arguments: { turn: grant.turn, name, arguments: args } } },
+          });
+          const body = response.body.includes('data:') ? response.body.split('\n').find(line => line.startsWith('data:'))!.slice(5) : response.body;
+          const reply = JSON.parse((JSON.parse(body) as { result: { content: Array<{ text: string }> } }).result.content[0]!.text) as { outcome: unknown };
+          doorOutcomes.push([name, reply.outcome]);
+        }
+      }, { registry, ...(options.closing === undefined ? {} : { closing: options.closing }) }), logs, {
+        piAuth,
+        ...(options.maps ? { appleMapsServer: options.maps } : {}),
+        modules: [
+          coreModule,
+          { id: 'gauge', tools: gauges, registerRoutes: async () => {} },
+          { id: 'pi', tools: [], registerRoutes: createPiRoutes({ gateway: { stream: async function* () {}, status: async () => ({ enabled: true }) } as never, registry, auth: piAuth, monthlyCapDkk: 250, bridges: [] }) },
+        ],
+        toolCallStore: { record: async () => undefined } as unknown as ToolCallStore,
+        reflexClassifier: { classify: async () => null },
+      });
+      started.app = relay.app;
+      relay.browser.send(JSON.stringify({ type: 'jarvis.microphone.active' }));
+      await ask(relay, 'rd11', text);
+      await until(() => outputOf(relay, 'rd11') !== undefined, 'turn handed over');
+      await settle(liveSockets);
+      return { relay, logs, doorOutcomes, output: outputOf(relay, 'rd11'), turnLog: piTurnLogs(logs) };
+    };
+
+    it.each([
+      ['English', english, 'The gauge is at 42 percent.'],
+      ['Danish', danish, 'Måleren står på 42 procent.'],
+    ])('tells a verified read of a tool no code has seen as an ordinary result, once, in the owner\'s words (%s)', async (_language, text, words) => {
+      const { relay, logs, doorOutcomes, output, turnLog } = await turnThatCalls(['zz_gauge_read'], text);
+
+      expect(doorOutcomes).toEqual([['zz_gauge_read', 'ok']]);
+      expect(output).toEqual({ ok: true, outcome: 'ok', answer: words });
+      expect(creates(relay)).toHaveLength(1);
+      expect(turnLog).toMatchObject([{ outcome: 'failed', answeredFromResult: true }]);
+      expect(logs.join('')).not.toContain(words);
+    });
+
+    // The registered `apple_maps` handler, not a probe: it runs through the same door against a stubbed Apple Maps Server API, so its
+    // own readout is what the owner hears, and nothing leaves the process.
+    describe('for the registered apple_maps tool', () => {
+      const lookup = { query: 'Central Station', origin: 'Home Street 1', mode: 'walking' };
+      const mapsUrl = 'https://maps.apple.com/?saddr=Home+Street+1&daddr=Central+Station&dirflg=w';
+      const readout = `Apple Maps found a route: 11 min on foot, 900 m. Open it in Apple Maps: ${mapsUrl}`;
+      const server = () => {
+        const route = vi.fn(async () => ({
+          mapsUrl,
+          route: {
+            from: { name: 'Home Street 1' }, to: { name: 'Central Station' }, mode: 'walking' as const,
+            distanceMeters: 900, durationSeconds: 660,
+          },
+        }));
+        const search = vi.fn(async () => []);
+        return { route, search, maps: { route, search } as AppleMapsServer };
+      };
+
+      it('tells the verified route as an ordinary result when the model wrote nothing, and runs the lookup once', async () => {
+        const { route, maps } = server();
+        const { relay, logs, doorOutcomes, output, turnLog } = await turnThatCalls([{ name: 'apple_maps', arguments: lookup }], 'How long to walk to Central Station?', { maps });
+
+        expect(doorOutcomes).toEqual([['apple_maps', 'ok']]);
+        expect(route).toHaveBeenCalledTimes(1);
+        expect(output).toEqual({ ok: true, outcome: 'ok', answer: readout });
+        expect(functionOutputs(relay.upstreamEvents).filter(o => o.callId === 'call_rd11')).toHaveLength(1);
+        expect(creates(relay)).toHaveLength(1);
+        expect(turnLog).toMatchObject([{ outcome: 'failed', answeredFromResult: true }]);
+        expect(logs.join('')).not.toMatch(/Central Station|maps\.apple\.com/u);
+      });
+
+      it('hands over the model\'s own reply, written only as a closed message item, and not the readout, with the lookup run once', async () => {
+        const { route, maps } = server();
+        const reply = 'It is an 11 minute walk, about 900 metres.';
+        const { relay, logs, doorOutcomes, output, turnLog } = await turnThatCalls(
+          [{ name: 'apple_maps', arguments: lookup }], 'How long to walk to Central Station?', { maps, closing: reply },
+        );
+
+        expect(doorOutcomes).toEqual([['apple_maps', 'ok']]);
+        expect(route).toHaveBeenCalledTimes(1);
+        expect(output).toEqual({ ok: true, outcome: 'ok', answer: reply });
+        expect(creates(relay)).toHaveLength(1);
+        expect(turnLog).toMatchObject([{ outcome: 'ok' }]);
+        expect(turnLog[0]).not.toHaveProperty('answeredFromResult');
+        expect(logs.join('')).not.toContain(reply);
+      });
+    });
+
+    // Every other ending is a failure with its own words: nothing here may be told as the answer to the read.
+    it.each<[string, string[], string, Record<string, unknown>]>([
+      ['a read that failed', ['zz_gauge_broken'], english, { ok: false, outcome: 'failed', answer: "That didn't work." }],
+      ['a read that failed, in Danish', ['zz_gauge_broken'], danish, { ok: false, outcome: 'failed', answer: 'Det virkede ikke.' }],
+      ['a write that may or may not have gone through', ['zz_gauge_set'], english,
+        { ok: false, outcome: 'failed', answer: "I couldn't confirm whether that went through." }],
+      ['a verified read beside a read that failed', ['zz_gauge_read', 'zz_gauge_broken'], english,
+        { ok: false, outcome: 'failed', answer: "The gauge is at 42 percent. That didn't work." }],
+      ['a verified read beside a write that may or may not have gone through', ['zz_gauge_read', 'zz_gauge_set'], english,
+        { ok: false, outcome: 'failed', answer: "The gauge is at 42 percent. I couldn't confirm whether that went through." }],
+    ])('hands %s over as a failure, never as an answered read', async (_name, calls, text, expected) => {
+      const { doorOutcomes, output, turnLog } = await turnThatCalls(calls, text);
+
+      expect(doorOutcomes.map(([tool]) => tool)).toEqual(calls);
+      expect(output).toEqual(expected);
+      expect(turnLog).toHaveLength(1);
+      expect(turnLog[0]!.answeredFromResult).not.toBe(true);
+    });
   });
 
   it('refuses a repeated call for a read already told from its result and never runs it or tells it twice', async () => {
