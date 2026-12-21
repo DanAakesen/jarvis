@@ -13,7 +13,8 @@ import { databaseReadRequest } from './wake-retry.js';
 type Submission = NonNullable<Parameters<ConversationStore['addMessage']>[0]['submission']>;
 
 const receiptColumns = `kind, payload_hash AS payloadHash, CONVERT(varchar(20), session_id) AS sessionId,
-  CONVERT(varchar(20), message_id) AS messageId, CONVERT(varchar(20), turn_message_id) AS turnId`;
+  CONVERT(varchar(20), message_id) AS messageId, CONVERT(varchar(20), turn_message_id) AS turnId,
+  CAST(CASE WHEN undispatched_at IS NULL THEN 0 ELSE 1 END AS bit) AS undispatched`;
 
 export async function readSubmission(pool: sql.ConnectionPool, owner: string, id: string): Promise<SubmissionReceipt | null> {
   const result = await databaseReadRequest(pool)

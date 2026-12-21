@@ -9,6 +9,7 @@ import {
 import {
   decideSubmission,
   decideTypedAnswer,
+  decideUndispatched,
   decideVoiceJoin,
   submissionKey,
   submissionPayloadHash,
@@ -16,7 +17,7 @@ import {
   type SubmissionReceipt,
 } from './conversation-submissions.js';
 import {
-  readVoicePress, saveTypedAnswer, saveVoicePress, voicePressContext, voicePressPayloadHash,
+  markVoicePressUndispatched, readVoicePress, saveTypedAnswer, saveVoicePress, voicePressContext, voicePressPayloadHash,
   type VoicePress, type VoicePressContextFields,
 } from './voice-press.js';
 import { WorkContext } from './work-context.js';
@@ -91,8 +92,17 @@ function memoryStore() {
       messages.push(row);
       return { status: 'stored', message: asMessage(row) } as const;
     },
+    markPressUndispatched: async (input: Parameters<NonNullable<ConversationStore['markPressUndispatched']>>[0]) => {
+      const key = [...receipts.entries()].find(([, item]) => item.owner === input.owner && item.messageId === input.requestMessageId)?.[0];
+      const receipt = key === undefined ? undefined : receipts.get(key);
+      const answered = receipt !== undefined && receipt.turnId === receipt.messageId && answerFor(input.sessionId, input.requestMessageId) !== undefined;
+      const decision = decideUndispatched(receipt, input.sessionId, answered);
+      if (decision === 'record') receipts.set(key!, { ...receipt!, undispatched: true });
+      return decision === 'record' ? { status: 'stored' } as const
+        : decision === 'already' ? { status: 'existing' } as const : { status: 'unavailable', reason: decision } as const;
+    },
   };
-  return { store, messages };
+  return { store, messages, receipts };
 }
 
 describe('typed Voice press persistence', () => {
@@ -197,6 +207,71 @@ describe('typed Voice press persistence', () => {
     for (const bad of [{ owner: 'not-a-uuid' }, { id: 'x' }, { sessionId: '0' }, { text: '  ' }, { joins: 'abc' }]) {
       await expect(saveVoicePress(store, press(bad))).rejects.toThrow('Invalid voice press');
     }
+  });
+
+  describe('the evidence that a stored press was never handed to the model', () => {
+    const mark = (store: Pick<ConversationStore, 'markPressUndispatched'>, overrides: { owner?: string; sessionId?: string; requestMessageId?: string } = {}) =>
+      markVoicePressUndispatched(store, { owner: OWNER, sessionId: '7', requestMessageId: '1', ...overrides });
+    const saved = { messageId: '1', sessionId: '7', turnId: '1' };
+
+    it('is written once by the first writer after a save that finished past the end of the call, and read back by a reconnect', async () => {
+      const { store, messages } = memoryStore();
+      expect(await saveVoicePress(store, press())).toMatchObject({ status: 'stored' });
+      // Before the first writer records anything, a reconnect sees a saved press and nothing more: unknown, not "sent" and not "never sent".
+      expect(await readVoicePress(store, press())).toEqual({ status: 'saved', saved });
+
+      expect(await mark(store)).toEqual({ status: 'stored' });
+      expect(await mark(store, { owner: OWNER.toUpperCase() })).toEqual({ status: 'existing' });
+      expect(await readVoicePress(store, press())).toEqual({ status: 'saved', saved: { ...saved, dispatch: 'undispatched' } });
+      expect(await saveVoicePress(store, press({ sourceItemId: 'input_b' }))).toEqual({ status: 'saved', saved: { ...saved, dispatch: 'undispatched' } });
+      // Evidence only: no message, answer or second press was stored, and nothing was dispatched or retried by recording it.
+      expect(messages).toHaveLength(1);
+    });
+
+    it('is never written for a press that already has its own answer, and leaves the answer and the press as they were', async () => {
+      const { store, messages, receipts } = memoryStore();
+      await saveVoicePress(store, press());
+      await saveTypedAnswer(store, { owner: OWNER, sessionId: '7', requestMessageId: '1', text: 'Added.', model: 'm' });
+
+      expect(await mark(store)).toEqual({ status: 'unavailable', reason: 'answered' });
+      expect([...receipts.values()].some(receipt => receipt.undispatched)).toBe(false);
+      expect(await readVoicePress(store, press())).toEqual({ status: 'saved', saved });
+      expect(messages.filter(item => item.role === 'jarvis')).toHaveLength(1);
+    });
+
+    it('marks a correction on its own receipt whether or not the press it joined was answered, and never marks that press', async () => {
+      const { store, receipts } = memoryStore();
+      await saveVoicePress(store, press());
+      const correction = press({ id: CORRECTION_ID, text: 'Actually soy milk', joins: '1' });
+      await saveVoicePress(store, correction);
+      await saveTypedAnswer(store, { owner: OWNER, sessionId: '7', requestMessageId: '1', text: 'Added.', model: 'm' });
+
+      expect(await mark(store, { requestMessageId: '2' })).toEqual({ status: 'stored' });
+      expect(await readVoicePress(store, correction)).toEqual({ status: 'saved', saved: { messageId: '2', sessionId: '7', turnId: '1', dispatch: 'undispatched' } });
+      expect(await readVoicePress(store, press())).toEqual({ status: 'saved', saved });
+      expect([...receipts.values()].filter(receipt => receipt.undispatched)).toHaveLength(1);
+    });
+
+    it('writes nothing for another owner, another conversation, a message that is not a press or a Chat message', async () => {
+      const { store, receipts } = memoryStore();
+      await saveVoicePress(store, press());
+      await store.addMessage({ sessionId: '7', role: 'dan', text: 'Add oat milk', model: null,
+        submission: { owner: OWNER, id: CORRECTION_ID, kind: 'turn', payloadHash: submissionPayloadHash('Add oat milk') } });
+
+      for (const foreign of [{ owner: OTHER_OWNER }, { sessionId: '8' }, { requestMessageId: '99' }, { requestMessageId: '2' }]) {
+        expect(await mark(store, foreign)).toEqual({ status: 'unavailable', reason: 'no_press' });
+      }
+      expect([...receipts.values()].some(receipt => receipt.undispatched)).toBe(false);
+      expect(await mark({})).toEqual({ status: 'unavailable', reason: 'no_store' });
+      expect(decideUndispatched(undefined, '7', false)).toBe('no_press');
+    });
+
+    it('is absent from a receipt an older server wrote, so a reconnect reads unknown', async () => {
+      const { store, receipts } = memoryStore();
+      await saveVoicePress(store, press());
+      for (const [key, receipt] of receipts) receipts.set(key, { ...receipt, undispatched: undefined } as typeof receipt);
+      expect(await readVoicePress(store, press())).toEqual({ status: 'saved', saved });
+    });
   });
 
   describe('the press a correction joined is part of its identity', () => {

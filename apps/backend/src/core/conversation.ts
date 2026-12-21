@@ -302,6 +302,7 @@ const historySchema = {
           pushDelivery: { type: 'string', enum: ['abandoned'] },
           submissionId: { type: 'string', format: 'uuid' },
           submissionKind: { type: 'string', enum: ['turn', 'steer', 'voice'] },
+          submissionDispatch: { type: 'string', enum: ['undispatched'] },
           sourceTurnId: idSchema,
           interrupted: { type: 'boolean' },
           voiceMinutes: { type: ['number', 'null'], minimum: 0 },

@@ -9,7 +9,7 @@ import { defaultProactiveSettings } from '../proactive/store.js';
 import { effectiveDailyOutreachLimit } from '../proactive/preferences.js';
 import { consumeDraft, readDraft, writeDraft } from './conversation-drafts.js';
 import { claimSubmission, lockMessageReceipt, lockTypedAnswer, readSubmission, recordSubmission } from './conversation-submissions.js';
-import { decideTypedAnswer, typedAnswerSourceItemId, type SubmissionKind } from '../core/conversation-submissions.js';
+import { decideTypedAnswer, decideUndispatched, typedAnswerSourceItemId, type SubmissionKind } from '../core/conversation-submissions.js';
 import type {
   ConversationChannel,
   ConversationHistoryMessage,
@@ -25,6 +25,7 @@ import type {
   ConversationAttachmentReference,
   AddProactiveMessageResult,
   TypedAnswerResult,
+  UndispatchedResult,
 } from '../core/conversation-store.js';
 import { InvalidConversationAttachmentsError } from '../core/conversation-store.js';
 import {
@@ -281,6 +282,44 @@ async function addTypedAnswer(
     return { status: savedId === undefined ? 'stored' : 'existing', message: messageFromRow(row) };
   } catch (error) {
     try { await transaction.rollback(); } catch { /* Preserve the original answer error. */ }
+    throw error;
+  }
+}
+
+/**
+ * Evidence that a freshly stored typed Voice press was never handed to the model, written only by its first writer. It takes the
+ * locks of `addTypedAnswer` in the same order (the owner's receipt for the press message, then the answer key), so it adds no cycle
+ * to the receipt writers, and runs no external work. The owner's receipt is the only authority for owner, conversation and kind. A
+ * press that already has its own stored answer was dispatched, so nothing is written and the contradiction stays visible. A correction
+ * has no answer of its own, so it is marked on its own receipt whatever happened to the press it joined. The column is set once.
+ */
+async function markPressUndispatched(
+  pool: sql.ConnectionPool,
+  input: Parameters<NonNullable<ConversationStore['markPressUndispatched']>>[0],
+): Promise<UndispatchedResult> {
+  if (!/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/iu.test(input.owner) || !validReplyToTurnId(input.requestMessageId) ||
+      !/^[1-9]\d{0,18}$/u.test(input.sessionId)) {
+    throw new TypeError('Invalid undispatched press');
+  }
+  const transaction = new sql.Transaction(pool);
+  await transaction.begin(sql.ISOLATION_LEVEL.SERIALIZABLE);
+  try {
+    const receipt = await lockMessageReceipt(transaction, input.owner, input.requestMessageId);
+    const answered = receipt !== undefined && receipt.turnId === receipt.messageId && receipt.sessionId === input.sessionId
+      ? await lockTypedAnswer(transaction, input.sessionId, input.requestMessageId) !== undefined
+      : false;
+    const decision = decideUndispatched(receipt, input.sessionId, answered);
+    if (decision === 'record') {
+      await transaction.request()
+        .input('owner', sql.UniqueIdentifier, input.owner).input('messageId', sql.BigInt, BigInt(input.requestMessageId))
+        .query(`UPDATE dbo.conversation_submissions SET undispatched_at = SYSUTCDATETIME()
+          WHERE owner_object_id = @owner AND message_id = @messageId AND kind = N'voice' AND undispatched_at IS NULL;`);
+    }
+    await transaction.commit();
+    return decision === 'record' ? { status: 'stored' }
+      : decision === 'already' ? { status: 'existing' } : { status: 'unavailable', reason: decision };
+  } catch (error) {
+    try { await transaction.rollback(); } catch { /* Preserve the original error. */ }
     throw error;
   }
 }
@@ -565,6 +604,7 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
     writeDraft: (owner, text, revision, options) => writeDraft(pool, owner, text, revision, options),
     readSubmission: (owner, id) => readSubmission(pool, owner, id),
     addTypedAnswer: input => addTypedAnswer(pool, input),
+    markPressUndispatched: input => markPressUndispatched(pool, input),
     async addMessage(input) {
       if (input.attachmentIds?.length || input.draft || input.submission) return addComposerMessage(pool, input);
       if (input.replyNotification) return addMessageWithReplyNotification(pool, input);
@@ -1103,7 +1143,8 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
             AND SUM(CASE WHEN d.state IN (N'failed', N'expired', N'invalid_token') THEN 0 ELSE 1 END) = 0;
 
           SELECT CONVERT(varchar(20), c.message_id) AS message_id, CONVERT(varchar(36), c.submission_id) AS submission_id,
-            c.kind, CONVERT(varchar(20), c.turn_message_id) AS turn_id
+            c.kind, CONVERT(varchar(20), c.turn_message_id) AS turn_id,
+            CAST(CASE WHEN c.undispatched_at IS NULL THEN 0 ELSE 1 END AS bit) AS undispatched
           FROM dbo.conversation_submissions AS c
           INNER JOIN @history AS h ON h.id = c.message_id AND h.role = N'dan'
           WHERE c.owner_object_id = @submissionOwner;`);
@@ -1111,7 +1152,9 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
       const toolCallRows = (result.recordsets[1] ?? []) as ToolCallRow[];
       const attachmentRows = (result.recordsets[2] ?? []) as HistoryAttachmentRow[];
       const abandonedPushIds = new Set(((result.recordsets[3] ?? []) as Array<{ message_id: string }>).map((row) => row.message_id));
-      const receiptRows = (result.recordsets[4] ?? []) as Array<{ message_id: string; submission_id: string; kind: SubmissionKind; turn_id: string }>;
+      const receiptRows = (result.recordsets[4] ?? []) as Array<{
+        message_id: string; submission_id: string; kind: SubmissionKind; turn_id: string; undispatched: boolean;
+      }>;
       const receiptsByMessage = new Map(receiptRows.map((receipt) => [receipt.message_id, receipt]));
       const hasMore = messageRows.length > limit;
       const pageRows = hasMore ? messageRows.slice(1) : messageRows;
@@ -1145,6 +1188,7 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
           ...(abandonedPushIds.has(row.id) ? { pushDelivery: 'abandoned' as const } : {}),
           // SQL Server prints a GUID in capitals; the contract is the lowercase form every other submission answer uses.
           ...(receipt ? { submissionId: receipt.submission_id.toLowerCase(), submissionKind: receipt.kind, sourceTurnId: receipt.turn_id } : {}),
+          ...(receipt?.kind === 'voice' && receipt.undispatched ? { submissionDispatch: 'undispatched' as const } : {}),
         };
       });
       return {
