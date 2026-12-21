@@ -38,7 +38,7 @@ struct JarvisSettingsInstructionsPage: View {
             JarvisSettingsGroupPanel(title: "Standing instruction", note: "Extra instructions Jarvis always follows.") {
                 fields.text("Instruction", path: "personality.modeInstructions.present", limit: 2000, multiline: true, divider: false)
             }
-            JarvisSettingsGroupPanel(title: "Daily brief", note: "The day summary. The Home briefing has its own instruction below.") {
+            JarvisSettingsGroupPanel(title: "Daily brief", note: "The day summary. The Home briefing has its own instruction.") {
                 fields.text("Instruction", path: "homeBrief.instruction", limit: 2000, multiline: true, divider: false)
                 fields.stepper("Visible lines", path: "homeBrief.maxVisibleLines", range: 1...6)
             }
