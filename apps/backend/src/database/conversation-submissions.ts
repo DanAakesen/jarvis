@@ -56,16 +56,18 @@ export async function lockTypedAnswer(
 /**
  * Runs first in the transaction that stores the message, under the key's range lock, so two requests with one ID, from either
  * route or device, cannot both pass. An ID that was already accepted stores nothing: `ConversationSubmissionReceivedError` for the
- * same payload, `ConversationSubmissionConflictError` for different words, attachments, Voice context, kind or conversation.
- * A typed Voice correction naming a running press is then checked against that press, so the receipt never claims a join that
- * the owner's own unanswered press in this conversation does not back.
+ * same payload, `ConversationSubmissionConflictError` for different words, attachments, Voice context, kind, conversation or, for
+ * a typed Voice press, a different press than the one it first joined. A typed Voice correction naming a running press is then
+ * checked against that press, so the receipt never claims a join that the owner's own unanswered press in this conversation
+ * does not back.
  */
 export async function claimSubmission(transaction: sql.Transaction, submission: Submission, sessionId: string): Promise<void> {
   const result = await transaction.request()
     .input('owner', sql.UniqueIdentifier, submission.owner).input('id', sql.UniqueIdentifier, submission.id)
     .query<SubmissionReceipt>(`SELECT ${receiptColumns} FROM dbo.conversation_submissions WITH (UPDLOCK, HOLDLOCK)
       WHERE owner_object_id = @owner AND submission_id = @id`);
-  const decision = decideSubmission(result.recordset[0], submission.payloadHash, submission.kind === 'voice' ? { sessionId } : undefined);
+  const decision = decideSubmission(result.recordset[0], submission.payloadHash, submission.kind === 'voice'
+    ? { sessionId, ...(submission.turnId === undefined ? {} : { joins: submission.turnId }) } : undefined);
   if ('replay' in decision) throw new ConversationSubmissionReceivedError(decision.replay);
   if ('conflict' in decision) throw new ConversationSubmissionConflictError(decision.reason);
   if (submission.kind !== 'voice' || submission.turnId === undefined) return;
