@@ -827,8 +827,8 @@ describe('Live entry: a valid entry and End, from an iPhone and from Windows', (
     const harness = await startHarness();
     const device = harness.device({ token, path: '/voice/live' });
     await device.waitFor(() => device.state() === 'entry', 'the entry frame');
-    // Only a Windows entry says it can verify an origin: the iPhone derives its own and its offer may name none. Both say an offer may declare what Dan shares and keep a video section reserved.
-    expect(device.frames).toEqual([{ type: 'jarvis.live.entry', experimental: true, scope, maxSdpChars: LIVE_ENTRY_MAX_SDP_CHARS, shares: ['camera', 'screen'], reserveVideo: true, ...(scope === 'windows' ? { windowsContext: true } : {}) }]);
+    // Only a Windows entry says it can verify an origin and end a shared tab: the iPhone derives its own and its offer may name none. Both say an offer may declare what Dan shares and keep a video section reserved.
+    expect(device.frames).toEqual([{ type: 'jarvis.live.entry', experimental: true, scope, maxSdpChars: LIVE_ENTRY_MAX_SDP_CHARS, shares: ['camera', 'screen'], reserveVideo: true, ...(scope === 'windows' ? { windowsContext: true, windowsUnshare: true } : {}) }]);
     await quiet();
     // Delivery of the entry frame minted nothing: no conversation, no grant, no paid session.
     expect(harness.store.created).toEqual([]);
@@ -4097,6 +4097,8 @@ describe('Live entry: the Windows origin an offer names is verified by the host,
   const named = (callId: string, grantId: string) => ({ liveGrantId: grantId, epoch: 1, callId });
   type Context = { windowsOrigin?: unknown; windowsTabGrant?: unknown };
   const refusedFor = (device: LiveDevice) => device.of('jarvis.live.refused').filter(frame => frame.reason === 'windows_context_unavailable');
+  const unshared = (device: LiveDevice) => device.of('jarvis.live.windows.unshared');
+  const unshare = (device: LiveDevice, extra: Record<string, unknown> = {}) => { device.sendRaw(JSON.stringify({ type: 'jarvis.live.windows.unshare', ...extra })); };
   const nothingMade = (harness: Harness) => [harness.store.created.length, harness.binds.length, harness.service.creates.length];
 
   /** Dan's Windows app as the broker holds it: connected under its own client id, with a snapshot that lists one open tab. */
@@ -4165,6 +4167,115 @@ describe('Live entry: the Windows origin an offer names is verified by the host,
 
     channel.revokeGrant(tabGrant);
     expect(await ask(harness, call, 2)).toEqual({ clientId: windowsClient, ownerId, surface: 'browser', tabId: tabOne, liveWork: named('call-2', call.grantId) });
+  });
+
+  it('an unshare in mid-call ends the shared tab at once and says so once: the next spoken ask, a reconnect and a typed turn carry no grant, and the call keeps its origin and its name', async () => {
+    const { harness, app, channel } = await world();
+    const device = harness.device(windowsPath);
+    const call = await enterWith(harness, device, shared(app.sessionId));
+    expect((await ask(harness, call, 1))?.grant).toBe(tabGrant);
+    harness.held.get('call-1')!('Done.');
+    await device.waitFor(() => device.of('jarvis.live.work.finished').length === 1, 'the first ask to finish');
+
+    unshare(device, { requestId: 'unshare-1' });
+    await device.waitFor(() => unshared(device).length === 1, 'the unshared word');
+    expect(unshared(device)[0]).toEqual({ type: 'jarvis.live.windows.unshared', requestId: 'unshare-1', status: 'ended' });
+    expect(channel.isRevoked(tabGrant)).toBe(true);
+    expect(await ask(harness, call, 2)).toEqual({ clientId: windowsClient, ownerId, surface: 'browser', tabId: tabOne, liveWork: named('call-2', call.grantId) });
+    harness.held.get('call-2')!('Done.');
+    await device.waitFor(() => device.of('jarvis.live.work.finished').length === 2, 'the second ask to finish');
+
+    // Nothing is left to end the second time, and the call goes on.
+    unshare(device);
+    await device.waitFor(() => unshared(device).length === 2, 'the second unshared word');
+    expect(unshared(device)[1]).toEqual({ type: 'jarvis.live.windows.unshared', status: 'none' });
+
+    // A reconnect that repeats the first offer's context does not bring the share back.
+    device.offer(offerSdp(2), shared(app.sessionId));
+    await device.waitFor(() => device.of('jarvis.live.ready').length === 2, 'the reconnect');
+    const again = await ask(harness, { sessionId: harness.sid() }, 3);
+    expect(again).toMatchObject({ surface: 'browser', tabId: tabOne });
+    expect(again).not.toHaveProperty('grant');
+    harness.held.get('call-3')!('Done.');
+    await device.waitFor(() => device.of('jarvis.live.work.finished').length === 3, 'the third ask to finish');
+
+    // A muted, typed turn never carries an origin, so it cannot carry the share either.
+    await device.waitFor(() => device.typed.view().ready, 'typed ready');
+    device.sendTyped('Read me the first paragraph.');
+    await until(() => harness.started.length === 4, 'the typed turn');
+    expect(harness.started[3]!.request).toMatchObject({ typed: true });
+    expect(harness.started[3]!.request.windowsOrigin).toBeUndefined();
+    expect(device.closedWith()).toBeUndefined();
+    expect(harness.logs.filter(line => line.includes('"msg":"voice.live_entry.windows_context"') && line.includes('"outcome":"unshared"'))).toHaveLength(2);
+    expect(harness.logs.join('\n')).not.toContain(tabGrant);
+  });
+
+  it.each([
+    ['no offer yet', async (w: Awaited<ReturnType<typeof world>>, device: LiveDevice) => {
+      await device.waitFor(() => device.state() === 'entry', 'the entry frame');
+      return w.app.sessionId;
+    }],
+    ['an origin that is not a shared tab', async (w: Awaited<ReturnType<typeof world>>, device: LiveDevice) => {
+      await enterWith(w.harness, device, desktop(w.app.sessionId));
+      return w.app.sessionId;
+    }],
+  ])('an unshare with %s answers none, revokes nothing and leaves the entry open', async (_name, prepare) => {
+    const w = await world();
+    const device = w.harness.device(windowsPath);
+    await prepare(w, device);
+    unshare(device, { requestId: 'unshare-2' });
+    await device.waitFor(() => unshared(device).length === 1, 'the unshared word');
+    expect(unshared(device)[0]).toEqual({ type: 'jarvis.live.windows.unshared', requestId: 'unshare-2', status: 'none' });
+    expect(w.channel.isRevoked(tabGrant)).toBe(false);
+    expect(device.closedWith()).toBeUndefined();
+  });
+
+  it('an unshare sent while the call is still opening ends the share the offer carried before the call is ready', async () => {
+    const { harness, app, channel } = await world();
+    const device = harness.device(windowsPath);
+    await device.waitFor(() => device.state() === 'entry', 'the entry frame');
+    device.offer(offerSdp(1), shared(app.sessionId));
+    unshare(device);
+    await device.waitFor(() => unshared(device).length === 1 && device.state() === 'live', 'the unshared word and ready');
+    expect(unshared(device)[0]).toEqual({ type: 'jarvis.live.windows.unshared', status: 'ended' });
+    expect(channel.isRevoked(tabGrant)).toBe(true);
+    expect(await ask(harness, { sessionId: harness.sid() }, 1)).not.toHaveProperty('grant');
+  });
+
+  it.each([
+    ['a key it does not take', { grantId: 'any', requestId: 'unshare-3' }],
+    ['a request id that is not one', { requestId: 'not a request id' }],
+    ['a request id that is not a string', { requestId: 7 }],
+  ])('an unshare with %s ends the entry as invalid and leaves the share to the end of the call', async (_name, extra) => {
+    const { harness, app } = await world();
+    const device = harness.device(windowsPath);
+    await enterWith(harness, device, shared(app.sessionId));
+    unshare(device, extra);
+    await closed(device);
+    expect(device.closedWith()).toEqual({ code: 1008, reason: 'Invalid live event' });
+    expect(unshared(device)).toEqual([]);
+  });
+
+  it('an unshare on an iPhone call ends the entry as invalid: the frame exists only on the Windows scope', async () => {
+    const harness = await startHarness();
+    const device = harness.device({ token: iphoneToken, path: '/voice/live' });
+    await device.waitFor(() => device.state() === 'entry', 'the entry frame');
+    unshare(device);
+    await closed(device);
+    expect(device.closedWith()).toEqual({ code: 1008, reason: 'Invalid live event' });
+  });
+
+  it('a port that does not confirm the revocation fails the call and never reports an unverified success', async () => {
+    const origin: WindowsTurnOrigin = { clientId: windowsClient, ownerId, surface: 'browser', tabId: tabOne, grant: tabGrant };
+    const port: LiveWindowsOriginPort = { resolve: () => origin, isRevoked: () => false, revoke: () => undefined };
+    const harness = await startHarness({ boundOrigin: true, windowsOrigin: port });
+    const device = harness.device(windowsPath);
+    await enterWith(harness, device, shared(bareClient));
+    unshare(device);
+    await closed(device);
+    expect(device.closedWith()).toEqual({ code: 1011, reason: 'Live failed' });
+    expect(unshared(device)).toEqual([]);
+    expect(harness.logs.filter(line => line.includes('"msg":"voice.live_entry.windows_context"') && line.includes('"outcome":"unconfirmed"'))).toHaveLength(1);
   });
 
   it('an offer that names no origin binds none: the words reach the executor as they are, as before', async () => {
