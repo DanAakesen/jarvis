@@ -97,7 +97,7 @@ The complete list of what Jarvis does or will do, for UI design and planning. Ea
 
 | Feature | What Dan can do | Surface | Where | Status | Verified live | Tasks |
 | --- | --- | --- | --- | --- | --- | --- |
-| Now panel | See running tasks, tasks needing attention, releases, deployments and credential warnings; dismiss items (`GET /now` keeps `awayMode: false` for installed clients) | Screen | Main page | Built |  | P1-13, P7-02, #2380 |
+| Now panel | See running tasks, tasks needing attention, releases, deployments and credential warnings; dismiss items; failed iOS TestFlight deployments are kept out of the list (`GET /now` keeps `awayMode: false` for installed clients) | Screen | Main page | Built |  | P1-13, P7-02, #2380 |
 | Sleep switch | Put the backend to sleep or wake it; refused while tasks are active | Screen | Main page | Built |  | P1-12 |
 | Database waking | Pages wait and show "waking" while the paused database resumes | Screen | All pages | Built, not verified live; `PLAN.md` P1-14 says production auto-resume remains unverified |  | P1-14 |
 
