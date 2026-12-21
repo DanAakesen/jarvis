@@ -93,6 +93,30 @@ final class ChatComposerDraftTests: XCTestCase {
         XCTAssertEqual(draft.text, "")
     }
 
+    func testPasteTakesAPictureOnlyWhereAScreenOptedInAndNeverInsteadOfText() {
+        var asked = 0
+        func route(
+            acceptsImages: Bool, isEditable: Bool = true, textCanPaste: Bool = false, holdsImages: Bool = true
+        ) -> ComposerPasteRoute {
+            ComposerPasteRoute.route(
+                acceptsImages: acceptsImages, isEditable: isEditable, textCanPaste: textCanPaste,
+                hasImages: { asked += 1; return holdsImages }()
+            )
+        }
+        XCTAssertEqual(route(acceptsImages: true), .image)
+        XCTAssertEqual(asked, 1)
+        // Words win over a picture on the same clipboard, and the clipboard is not asked about pictures at all.
+        XCTAssertEqual(route(acceptsImages: true, textCanPaste: true), .text)
+        XCTAssertEqual(asked, 1)
+        XCTAssertEqual(route(acceptsImages: true, holdsImages: false), .none)
+        asked = 0
+        // Home, Voice and Notes never opt in, and a disabled field takes nothing: nothing is asked either.
+        XCTAssertEqual(route(acceptsImages: false), .none)
+        XCTAssertEqual(route(acceptsImages: true, isEditable: false), .none)
+        XCTAssertEqual(route(acceptsImages: false, textCanPaste: true), .text)
+        XCTAssertEqual(asked, 0)
+    }
+
     func testFocusSyncPreservesTapFirstResponderDuringUnrelatedViewUpdates() {
         var sync = ComposerFocusSync(isFocused: false)
         // A tap makes the UITextView first responder before SwiftUI's binding reflects true.

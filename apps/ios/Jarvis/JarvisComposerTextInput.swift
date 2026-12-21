@@ -20,6 +20,10 @@ struct JarvisComposerTextInput: UIViewRepresentable {
     let isDisabled: Bool
     let isCompact: Bool
     let onSubmit: () -> Void
+    /// Set only by a screen that takes pictures in its message field (Chat). Paste then offers a picture the owner
+    /// copied, when the clipboard holds no text, and hands it over here after the owner's Paste; nil (Home, Voice) keeps
+    /// the editor text-only.
+    var onPasteImage: (([NSItemProvider]) -> Void)?
     /// The caret's horizontal place in window points, its line (counting wrapped lines) and whether a key just
     /// changed the text: the composer's lights follow it.
     var onCaret: ((CGFloat, Int, Bool) -> Void)?
@@ -33,6 +37,7 @@ struct JarvisComposerTextInput: UIViewRepresentable {
         view.onWindowReady = { [weak coordinator = context.coordinator] view in
             coordinator?.scheduleFocusUpdate(for: view)
         }
+        view.onPasteImage = onPasteImage
         return view
     }
 
@@ -43,6 +48,7 @@ struct JarvisComposerTextInput: UIViewRepresentable {
         coordinator.isUpdatingView = true
         defer { coordinator.isUpdatingView = false }
 
+        view.onPasteImage = onPasteImage
         let font = UIFont.preferredFont(forTextStyle: .body, compatibleWith: view.traitCollection)
         if view.font != font { view.font = font }
         view.tintColor = UIColor(JarvisPalette.shared.primaryColor)
@@ -66,6 +72,7 @@ struct JarvisComposerTextInput: UIViewRepresentable {
     static func dismantleUIView(_ view: JarvisComposerTextView, coordinator: Coordinator) {
         coordinator.isDetached = true
         view.onWindowReady = nil
+        view.onPasteImage = nil
         view.delegate = nil
         view.resignFirstResponder()
     }
@@ -241,6 +248,7 @@ struct JarvisComposerTextInput: UIViewRepresentable {
 final class JarvisComposerTextView: UITextView {
     let placeholderLabel = UILabel()
     var onWindowReady: ((JarvisComposerTextView) -> Void)?
+    var onPasteImage: (([NSItemProvider]) -> Void)?
     private(set) var isPasting = false
     private var isCompact = false
     private var measured: (width: CGFloat, font: UIFont?, height: CGFloat)?
@@ -283,11 +291,35 @@ final class JarvisComposerTextView: UITextView {
         setNeedsLayout()
     }
 
+    override func canPerformAction(_ action: Selector, withSender sender: Any?) -> Bool {
+        let canPerform = super.canPerformAction(action, withSender: sender)
+        guard action == #selector(UIResponderStandardEditActions.paste(_:)) else { return canPerform }
+        return pasteRoute(textCanPaste: canPerform) != .none
+    }
+
     override func paste(_ sender: Any?) {
+        // The owner's Paste is the only moment the clipboard's picture is read, and the words, the cursor and the
+        // selection are left exactly as they are.
+        if let onPasteImage,
+           pasteRoute(textCanPaste: super.canPerformAction(#selector(UIResponderStandardEditActions.paste(_:)), withSender: sender)) == .image {
+            onPasteImage(UIPasteboard.general.itemProviders)
+            return
+        }
         // A pasted newline is content, even when it is the entire pasteboard string.
         isPasting = true
         defer { isPasting = false }
         super.paste(sender)
+    }
+
+    /// The system decides whether text can be pasted. A picture is offered only where a screen opted in, and the
+    /// clipboard is asked only whether it holds one, never what is in it.
+    private func pasteRoute(textCanPaste: Bool) -> ComposerPasteRoute {
+        ComposerPasteRoute.route(
+            acceptsImages: onPasteImage != nil,
+            isEditable: isEditable,
+            textCanPaste: textCanPaste,
+            hasImages: UIPasteboard.general.hasImages
+        )
     }
 
     override func didMoveToWindow() {

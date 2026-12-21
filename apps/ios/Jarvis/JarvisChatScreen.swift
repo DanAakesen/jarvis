@@ -988,6 +988,7 @@ struct JarvisChatScreen: View {
                     announcesVoiceStatus: presentedSheet == nil && !navigation.isSidebarOpen,
                     onRestoreVoice: { onNavigate(.voice) },
                     sends: sendRevision,
+                    onPasteImage: pasteImageHandler,
                     onSubmit: sendMessage,
                     header: { composerAttachments },
                     leading: { plusMenu },
@@ -1405,8 +1406,7 @@ struct JarvisChatScreen: View {
         for item in selection {
             do {
                 guard let data = try await item.loadTransferable(type: Data.self),
-                      let image = UIImage(data: data),
-                      let jpeg = image.jpegData(compressionQuality: JarvisChatScreenMetrics.chatPhotoCompressionQuality) else {
+                      let jpeg = Self.chatPhotoJPEG(from: data) else {
                     model.actionError = "Jarvis could not read this photo."
                     return
                 }
@@ -1419,6 +1419,79 @@ struct JarvisChatScreen: View {
             } catch {
                 model.actionError = "Jarvis could not read this photo."
                 return
+            }
+        }
+    }
+
+    private static func chatPhotoJPEG(from data: Data) -> Data? {
+        UIImage(data: data)?.jpegData(compressionQuality: JarvisChatScreenMetrics.chatPhotoCompressionQuality)
+    }
+
+    /// Only a screen that takes pictures offers Paste for one: not in the fixture and not while a reply runs, when the
+    /// plus menu's Photos, Files and Camera are closed as well.
+    private var pasteImageHandler: (([NSItemProvider]) -> Void)? {
+        guard !model.fixtureMode, !isTurnBusy else { return nil }
+        return { pasteImages($0) }
+    }
+
+    /// A picture Dan pasted into the message field, after his own Paste. It becomes an unsent preview in the draft, like
+    /// a photo from the picker (same encoding, name, count and size rules, removable before Send), and the words and the
+    /// cursor stay as they are. A paste into the field is Dan's own edit, as the plus menu is, so it never waits on a
+    /// Home choice. The ticket is taken before the picture loads, like a picker's, so a slow one never joins another
+    /// conversation or account. Nothing is sent.
+    private func pasteImages(_ providers: [NSItemProvider]) {
+        model.endPlusChoice()
+        model.beginPick()
+        let ticket = model.pickedTicket
+        let pictures = providers.compactMap { provider in
+            Self.pastedImageType(of: provider).map { (provider: provider, type: $0) }
+        }
+        guard !pictures.isEmpty else {
+            model.actionError = "Jarvis could not read this photo."
+            return
+        }
+        guard pictures.count <= model.attachmentCapacity else {
+            model.actionError = "You can attach up to five files."
+            return
+        }
+        Task { await importPastedPictures(pictures, ticket: ticket) }
+    }
+
+    private func importPastedPictures(_ pictures: [(provider: NSItemProvider, type: String)], ticket: ChatPickTicket?) async {
+        for picture in pictures {
+            do {
+                let data = try await picture.provider.pastedData(ofType: picture.type)
+                guard let jpeg = Self.chatPhotoJPEG(from: data) else {
+                    model.actionError = "Jarvis could not read this photo."
+                    return
+                }
+                model.addAttachment(
+                    name: "Photo \(model.nextAttachmentNumber).jpg",
+                    contentType: "image/jpeg",
+                    data: jpeg,
+                    ticket: ticket
+                )
+            } catch {
+                model.actionError = "Jarvis could not read this photo."
+                return
+            }
+        }
+    }
+
+    private static func pastedImageType(of provider: NSItemProvider) -> String? {
+        provider.registeredTypeIdentifiers.first { UTType($0)?.conforms(to: .image) == true }
+    }
+}
+
+private extension NSItemProvider {
+    func pastedData(ofType type: String) async throws -> Data {
+        try await withCheckedThrowingContinuation { continuation in
+            _ = loadDataRepresentation(forTypeIdentifier: type) { data, error in
+                if let data {
+                    continuation.resume(returning: data)
+                } else {
+                    continuation.resume(throwing: error ?? CocoaError(.fileReadUnknown))
+                }
             }
         }
     }

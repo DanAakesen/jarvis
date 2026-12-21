@@ -75,6 +75,32 @@ public final class ChatComposerDraft {
     public init() {}
 }
 
+/// What Paste does in the message field. Text keeps the system's own path, newlines and cursor included. A picture is
+/// taken only in a field whose screen opted in, only while that field takes edits, and only when the clipboard holds
+/// nothing the field could paste as text, so a clipboard with words and a picture still pastes its words. Whether the
+/// clipboard holds a picture is asked last and only when it can change the answer: a field that never takes pictures
+/// (Home, Voice, Notes), a disabled one, or one that can paste text never asks. What the clipboard holds is never read
+/// here, and the picture itself is read only after the owner's Paste.
+public enum ComposerPasteRoute: Equatable, Sendable {
+    /// The system's text paste, as before.
+    case text
+    /// A picture goes to the screen's attachment path, and the text and the cursor stay as they are.
+    case image
+    /// Nothing to paste here.
+    case none
+
+    public static func route(
+        acceptsImages: Bool,
+        isEditable: Bool,
+        textCanPaste: Bool,
+        hasImages: @autoclosure () -> Bool
+    ) -> ComposerPasteRoute {
+        if textCanPaste { return .text }
+        guard acceptsImages, isEditable, hasImages() else { return .none }
+        return .image
+    }
+}
+
 /// Reconciles SwiftUI's focus binding with UIKit's first responder so an unrelated view update
 /// never resigns a native composer that just became first responder from a tap, while explicit
 /// SwiftUI focus/blur changes and disabled transitions still drive UIKit deterministically.

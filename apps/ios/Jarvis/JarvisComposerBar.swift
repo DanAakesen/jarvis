@@ -25,6 +25,8 @@ struct JarvisComposerBar<Header: View, Leading: View, Actions: View, CompactAcce
     let onRestoreVoice: () -> Void
     /// Counts the screen's real sends; only these give the lights and the ring their send moment.
     let sends: Int
+    /// Chat only: takes the picture Dan pastes into the field. Nil keeps the field text-only, as on Home and in a call.
+    let onPasteImage: (([NSItemProvider]) -> Void)?
     let onSubmit: () -> Void
     let header: Header
     let leading: Leading
@@ -50,6 +52,7 @@ struct JarvisComposerBar<Header: View, Leading: View, Actions: View, CompactAcce
         announcesVoiceStatus: Bool = false,
         onRestoreVoice: @escaping () -> Void = {},
         sends: Int = 0,
+        onPasteImage: (([NSItemProvider]) -> Void)? = nil,
         onSubmit: @escaping () -> Void,
         @ViewBuilder header: () -> Header,
         @ViewBuilder leading: () -> Leading,
@@ -71,6 +74,7 @@ struct JarvisComposerBar<Header: View, Leading: View, Actions: View, CompactAcce
         self.announcesVoiceStatus = announcesVoiceStatus
         self.onRestoreVoice = onRestoreVoice
         self.sends = sends
+        self.onPasteImage = onPasteImage
         self.onSubmit = onSubmit
         self.header = header()
         self.leading = leading()
@@ -137,6 +141,7 @@ struct JarvisComposerBar<Header: View, Leading: View, Actions: View, CompactAcce
                         isDisabled: isInputDisabled,
                         isCompact: compact,
                         onSubmit: onSubmit,
+                        onPasteImage: onPasteImage,
                         onCaret: { x, line, typed in
                             driver.caret(windowX: x, line: line, typed: typed, isFocused: focus.wrappedValue)
                         }
