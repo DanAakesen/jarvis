@@ -461,7 +461,8 @@ final class LivePeerSessionTests: XCTestCase {
 
     // MARK: Video state
 
-    /// Follows a rig the way the app model does: the session's events in order, then what the session is sending.
+    /// Follows a rig the way the app model does: the session's events in order, then what the session is sending, and, for
+    /// the camera, what its statistics said last.
     @MainActor
     private struct VideoView {
         var state = LiveVideoState()
@@ -471,7 +472,19 @@ final class LivePeerSessionTests: XCTestCase {
             rig.events.dropFirst(seen).forEach { state.apply($0) }
             seen = rig.events.count
             state.sending(rig.session.activeShare)
+            if rig.session.activeShare == .camera { state.flow(rig.session.cameraFlow) }
         }
+    }
+
+    private func sample(_ frames: Int, _ bytes: Int) -> LiveVideoFlowSample {
+        LiveVideoFlowSample(captured: frames, encoded: frames, sentBytes: bytes)
+    }
+
+    /// Two readings two seconds apart in which the camera's frames are captured, encoded and sent: the picture is leaving.
+    private func showPicture(_ rig: Rig, from start: ContinuousClock.Instant) async {
+        rig.media.flowSamples = [sample(10, 1_000), sample(40, 9_000)]
+        await rig.session.checkCameraFlow(now: start)
+        await rig.session.checkCameraFlow(now: start.advanced(by: .seconds(2)))
     }
 
     func testAShareIsOnOnlyWhenTheHostApprovedItAndEndedByTheHostWhenItIsWithdrawn() async {
@@ -488,12 +501,128 @@ final class LivePeerSessionTests: XCTestCase {
 
         rig.answerLastControl(#"{"status":"applied","stoppedCallIds":[]}"#)
         view.update(rig)
+        XCTAssertEqual(view.state.camera, .starting, "approved by the host is not yet a picture leaving the phone")
+
+        await showPicture(rig, from: .now)
+        view.update(rig)
         XCTAssertEqual(view.state.camera, .on)
 
         rig.receive("share.revoke", #""source":"camera","reason":"revoked""#)
         view.update(rig)
         XCTAssertEqual(view.state.camera, .problem(.endedByHost))
         XCTAssertNil(view.state.busySource)
+    }
+
+    func testTheCameraIsOnOnlyWhileItsPictureLeavesThePhoneAndAStoppedStageIsNamed() {
+        var state = LiveVideoState()
+        state.requested(.camera)
+        state.asked(.camera)
+        state.sending(.camera)
+        XCTAssertEqual(state.camera, .starting)
+        state.flow(.checking)
+        XCTAssertEqual(state.camera, .starting)
+        state.flow(.flowing)
+        XCTAssertEqual(state.camera, .on)
+
+        // The picture stops: the row says so, Dan can still stop the camera, and it is on again if the picture returns.
+        state.flow(.fault(.notSent))
+        XCTAssertEqual(state.camera, .noPicture(.notSent))
+        XCTAssertEqual(state.busySource, .camera)
+        state.flow(.checking)
+        XCTAssertEqual(state.camera, .noPicture(.notSent))
+        state.flow(.flowing)
+        XCTAssertEqual(state.camera, .on)
+
+        state.flow(.fault(.noCapture))
+        state.sending(nil)
+        XCTAssertEqual(state.camera, .problem(.endedByHost))
+
+        // A screen the host approved is on at once: a screen that is not changing legitimately sends nothing.
+        state.requested(.screen)
+        state.asked(.screen)
+        state.sending(.screen)
+        XCTAssertEqual(state.screen, .on)
+    }
+
+    func testTheCameraPictureIsReadFromTheStatisticsAndOnlyBlamesAStageThatHasStopped() {
+        // Audio and other streams never count, a stream the report lacks says nothing, and several video streams add up.
+        let records = [
+            LiveStatsRecord(type: "media-source", kind: "video", numbers: ["frames": 120]),
+            LiveStatsRecord(type: "media-source", kind: "audio", numbers: ["frames": 7]),
+            LiveStatsRecord(type: "outbound-rtp", kind: "video", numbers: ["framesEncoded": 100, "bytesSent": 4_000]),
+            LiveStatsRecord(type: "outbound-rtp", kind: "video", numbers: ["framesEncoded": 20, "bytesSent": 500]),
+            LiveStatsRecord(type: "outbound-rtp", kind: "audio", numbers: ["bytesSent": 99_999]),
+            LiveStatsRecord(type: "candidate-pair", numbers: ["bytesSent": 123_456]),
+        ]
+        XCTAssertEqual(LiveVideoFlowSample(records), LiveVideoFlowSample(captured: 120, encoded: 120, sentBytes: 4_500))
+        XCTAssertEqual(LiveVideoFlowSample([]), LiveVideoFlowSample())
+
+        let start = ContinuousClock.now
+        func at(_ seconds: Int) -> ContinuousClock.Instant { start.advanced(by: .seconds(seconds)) }
+
+        // Moving at every stage: the first reading is the baseline, the next one is the evidence.
+        var watch = LiveVideoFlowWatch(window: .seconds(6))
+        XCTAssertEqual(watch.observe(sample(0, 0), now: at(0)), .checking)
+        XCTAssertEqual(watch.observe(sample(30, 4_000), now: at(2)), .flowing)
+        XCTAssertEqual(watch.observe(sample(60, 8_000), now: at(4)), .flowing)
+
+        // It then stops at the camera: nothing says so before the window has passed, and the camera is named after.
+        XCTAssertEqual(watch.observe(sample(60, 8_000), now: at(8)), .flowing)
+        XCTAssertEqual(watch.observe(sample(60, 8_000), now: at(11)), .fault(.noCapture))
+        // A counter that starts over is not a picture.
+        XCTAssertEqual(watch.observe(sample(3, 100), now: at(13)), .fault(.noCapture))
+        XCTAssertEqual(watch.observe(sample(33, 4_100), now: at(15)), .flowing)
+
+        // The camera hands frames over and the encoder produces none: the video was never taken into the call.
+        var unencoded = LiveVideoFlowWatch(window: .seconds(6))
+        for second in stride(from: 0, through: 10, by: 2) {
+            let verdict = unencoded.observe(
+                LiveVideoFlowSample(captured: second * 15, encoded: 0, sentBytes: 0), now: at(second))
+            XCTAssertEqual(verdict, second > 6 ? .fault(.notEncoded) : .checking, "at \(second) s")
+        }
+
+        // Encoded and nothing leaves the phone.
+        var unsent = LiveVideoFlowWatch(window: .seconds(6))
+        for second in stride(from: 0, through: 10, by: 2) {
+            let verdict = unsent.observe(
+                LiveVideoFlowSample(captured: second * 15, encoded: second * 15, sentBytes: 0), now: at(second))
+            XCTAssertEqual(verdict, second > 6 ? .fault(.notSent) : .checking, "at \(second) s")
+        }
+
+        // A camera that gives no frames at all.
+        var dark = LiveVideoFlowWatch(window: .seconds(6))
+        _ = dark.observe(sample(0, 0), now: at(0))
+        XCTAssertEqual(dark.observe(sample(0, 0), now: at(7)), .fault(.noCapture))
+
+        // No reading is no evidence, however long: the clock starts with the first reading that can be taken.
+        var unreadable = LiveVideoFlowWatch(window: .seconds(6))
+        XCTAssertEqual(unreadable.observe(nil, now: at(0)), .checking)
+        XCTAssertEqual(unreadable.observe(nil, now: at(60)), .checking)
+        XCTAssertEqual(unreadable.observe(sample(0, 0), now: at(62)), .checking)
+    }
+
+    func testTheSessionReadsTheCameraOnceASecondOnlyWhileItIsSharedAndForgetsItWhenItStops() async {
+        let start = ContinuousClock.now
+        let rig = await Rig.live(video: true, offerVideo: true, declaring: .camera)
+        XCTAssertEqual(rig.session.activeShare, .camera)
+        XCTAssertEqual(rig.session.cameraFlow, .checking)
+
+        rig.media.flowSamples = [sample(10, 1_000), sample(40, 9_000)]
+        await rig.session.checkCameraFlow(now: start)
+        await rig.session.checkCameraFlow(now: start.advanced(by: .milliseconds(300)))
+        XCTAssertEqual(rig.media.flowReads, 1, "the screen refreshes every 300 ms, the library is asked once a second")
+        await rig.session.checkCameraFlow(now: start.advanced(by: .seconds(2)))
+        XCTAssertEqual(rig.session.cameraFlow, .flowing)
+
+        rig.session.stopShare(.camera)
+        XCTAssertEqual(rig.session.cameraFlow, .checking, "a reading of one share says nothing about the next")
+        await rig.session.checkCameraFlow(now: start.advanced(by: .seconds(9)))
+        XCTAssertEqual(rig.media.flowReads, 2, "nothing is read while the camera is not shared")
+
+        let screen = await Rig.live(video: true, offerVideo: true, declaring: .screen)
+        await screen.session.checkCameraFlow(now: start)
+        XCTAssertEqual(screen.media.flowReads, 0, "a still screen sends no frames and is never read as a fault")
+        XCTAssertEqual(screen.session.cameraFlow, .checking)
     }
 
     func testARefusedShareSaysWhyAndALateRefusalOfACancelledShareSaysNothing() async {
@@ -528,6 +657,9 @@ final class LivePeerSessionTests: XCTestCase {
         let rig = await Rig.live(video: true, offerVideo: true, declaring: .camera)
         var view = VideoView()
         view.state.requested(.camera)
+        view.update(rig)
+        XCTAssertEqual(view.state.camera, .starting)
+        await showPicture(rig, from: .now)
         view.update(rig)
         XCTAssertEqual(view.state.camera, .on)
 

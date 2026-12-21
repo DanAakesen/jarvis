@@ -552,7 +552,21 @@ final class LiveTrialModel {
                     if let call = self.call { self.hangUp(call) }
                 }
                 self.refresh()
+                self.checkCameraFlow(self.call?.session)
             }
+        }
+    }
+
+    /// Asks the session for a fresh reading of the camera's picture while the camera is shared. The session reads at most
+    /// once a second and never twice at once, so the poll can call this on every tick. The verdict reaches the page through
+    /// the next `refresh`, which this ends with.
+    private func checkCameraFlow(_ session: LivePeerSession?) {
+        guard let session, session.activeShare == .camera else { return }
+        let mine = serial
+        Task { [weak self] in
+            await session.checkCameraFlow()
+            guard let self, self.serial == mine else { return }
+            self.refresh()
         }
     }
 
@@ -587,6 +601,7 @@ final class LiveTrialModel {
             "\(session.withdrawnShares.contains(.camera))", "\(session.withdrawnShares.contains(.screen))",
         ].joined(separator: "|")
         changeVideo { $0.sending(session.activeShare) }
+        if session.activeShare == .camera { changeVideo { $0.flow(session.cameraFlow) } }
         if force || current != fingerprint {
             fingerprint = current
             revision += 1

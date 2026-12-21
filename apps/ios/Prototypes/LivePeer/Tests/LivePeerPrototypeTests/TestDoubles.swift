@@ -64,6 +64,13 @@ final class FakeMedia: LiveMedia {
         onAttach?(source)
     }
     func detachVideo() { attached = nil }
+    /// Answers `videoFlowSample()` one reading at a time; once they run out it says nothing, as a library that cannot read.
+    var flowSamples: [LiveVideoFlowSample?] = []
+    private(set) var flowReads = 0
+    func videoFlowSample() async -> LiveVideoFlowSample? {
+        flowReads += 1
+        return flowSamples.isEmpty ? nil : flowSamples.removeFirst()
+    }
     func releaseAudio() { isAudioReleased = true }
     func close() {
         isClosed = true

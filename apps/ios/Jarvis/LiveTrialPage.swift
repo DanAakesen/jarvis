@@ -28,6 +28,7 @@ private enum LiveTrialCopy {
     static let preparing = "Preparing"
     static let starting = "Starting"
     static let on = "On"
+    static let noPictureTitle = "No picture"
     static let notOn = "Not on"
     static let startShare = "Start"
     static let stopShare = "Stop"
@@ -42,6 +43,15 @@ private enum LiveTrialCopy {
 
     static func withdrawn(_ source: LiveShareSource) -> String {
         "The host withdrew the \(name(source).lowercased()). End the call and start again to share it."
+    }
+
+    // Only the camera is checked: a screen that is not changing sends no frames, and that is not a fault.
+    static func noPicture(_ fault: LiveVideoFault) -> String {
+        switch fault {
+        case .noCapture: "The camera is not giving a picture. Live cannot see anything."
+        case .notEncoded: "The picture is not being prepared to send. Live cannot see anything."
+        case .notSent: "The picture is not leaving this iPhone. Live cannot see anything."
+        }
     }
 
     static func problem(_ problem: LiveVideoProblem, _ source: LiveShareSource) -> String {
@@ -190,6 +200,7 @@ struct JarvisSettingsLiveTrialPage: View {
         case .off: .neutral
         case .preparing, .starting: .running
         case .on: .positive
+        case .noPicture: .caution
         case .problem: .critical
         }
     }
@@ -200,11 +211,13 @@ struct JarvisSettingsLiveTrialPage: View {
         case .preparing: LiveTrialCopy.preparing
         case .starting: LiveTrialCopy.starting
         case .on: LiveTrialCopy.on
+        case .noPicture: LiveTrialCopy.noPictureTitle
         case .problem: LiveTrialCopy.notOn
         }
     }
 
     private func shareProblem(_ status: LiveVideoState.Status, _ source: LiveShareSource) -> String? {
+        if case let .noPicture(fault) = status { return LiveTrialCopy.noPicture(fault) }
         guard case let .problem(problem) = status else { return nil }
         return problem == .endedByHost && model.shareWithdrawn
             ? LiveTrialCopy.withdrawn(source) : LiveTrialCopy.problem(problem, source)

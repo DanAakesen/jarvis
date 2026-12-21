@@ -31,15 +31,19 @@ public struct LiveVideoState: Equatable, Sendable {
         /// The phone is getting ready: asking for permission, or waiting for the system broadcast. Dan can cancel, and
         /// nothing here ends by itself.
         case preparing
-        /// The host was asked and has not answered.
+        /// The host was asked and has not answered. The camera stays here after the host approved it until video bytes are
+        /// seen leaving the phone, so it is never shown as on on the host's word alone.
         case starting
         case on
+        /// The camera was approved and has run for a while, and the picture is not leaving the phone. Capture is still
+        /// running, so Dan can stop it, and it is on again if the picture starts to flow.
+        case noPicture(LiveVideoFault)
         case problem(LiveVideoProblem)
 
         /// Capture is running or about to run, so Dan can stop it.
         public var isBusy: Bool {
             switch self {
-            case .preparing, .starting, .on: true
+            case .preparing, .starting, .on, .noPicture: true
             case .off, .problem: false
             }
         }
@@ -99,15 +103,28 @@ public struct LiveVideoState: Equatable, Sendable {
         blocked(source, .captureFailed)
     }
 
-    /// The source the session is sending now, read after its events. A share the host approved is on; one that was on
-    /// and is no longer sent without any event told here ended without a word, and is shown as ended by the host.
+    /// The source the session is sending now, read after its events. A screen the host approved is on. An approved camera is
+    /// on only when `flow(_:)` has seen its picture leave the phone. A share that was on and is no longer sent without any
+    /// event told here ended without a word, and is shown as ended by the host.
     public mutating func sending(_ active: LiveShareSource?) {
         for source in [LiveShareSource.camera, .screen] {
             switch (status(source), active == source) {
-            case (.starting, true), (.preparing, true): set(source, .on)
-            case (.on, false): set(source, .problem(.endedByHost))
+            case (.starting, true), (.preparing, true):
+                set(source, source == .screen ? .on : .starting)
+            case (.on, false), (.noPicture, false): set(source, .problem(.endedByHost))
             default: break
             }
+        }
+    }
+
+    /// What the camera's statistics say, read only while the session is sending the camera. `flowing` turns an approved
+    /// camera on; a fault shows the first stage that stopped, and a later `flowing` clears it.
+    public mutating func flow(_ verdict: LiveVideoFlow) {
+        switch (camera, verdict) {
+        case (.starting, .flowing), (.noPicture, .flowing): camera = .on
+        case let (.starting, .fault(fault)), let (.on, .fault(fault)), let (.noPicture, .fault(fault)):
+            camera = .noPicture(fault)
+        default: break
         }
     }
 
@@ -122,7 +139,10 @@ public struct LiveVideoState: Equatable, Sendable {
             }
         case let .releaseShare(source):
             // A release of a share that was running or asked for, with nothing from Dan, came from the host.
-            if status(source) == .on || status(source) == .starting { set(source, .problem(.endedByHost)) }
+            switch status(source) {
+            case .on, .starting, .noPicture: set(source, .problem(.endedByHost))
+            default: break
+            }
         case .fellBack, .ended:
             callEnded()
         default:

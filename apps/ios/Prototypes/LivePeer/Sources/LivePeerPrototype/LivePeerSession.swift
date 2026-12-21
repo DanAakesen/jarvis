@@ -83,6 +83,9 @@ public protocol LiveMedia: AnyObject {
     /// Routes captured frames of this source into the single video sender, replacing any other source.
     func attachVideo(_ source: LiveShareSource)
     func detachVideo()
+    /// A reading of how far the camera's picture has got, from the library's own statistics, or nil when it cannot say.
+    /// The default says nothing, which is how a media with no video of its own behaves.
+    func videoFlowSample() async -> LiveVideoFlowSample?
     /// Stops capture and playback and gives the audio session back, but leaves the peer connection up. Dan's hangup uses it
     /// while the host is still being told: the microphone never waits for the host. `close()` releases it too, so both are
     /// safe in either order. The default does nothing, which is how a media with no audio of its own behaves.
@@ -94,6 +97,8 @@ public protocol LiveMedia: AnyObject {
 
 extension LiveMedia {
     public func releaseAudio() {}
+
+    public func videoFlowSample() async -> LiveVideoFlowSample? { nil }
 }
 
 @MainActor
@@ -256,7 +261,19 @@ public final class LivePeerSession {
 
     public private(set) var phase: LivePhase = .idle
     public private(set) var videoNegotiated = false
-    public private(set) var activeShare: LiveShareSource?
+    public private(set) var activeShare: LiveShareSource? {
+        didSet {
+            guard activeShare != oldValue else { return }
+            // A new share (or none) starts its own reading: totals from the last one say nothing about it.
+            flowWatch = LiveVideoFlowWatch()
+            lastFlowRead = nil
+            cameraFlow = .checking
+            flowGeneration += 1
+        }
+    }
+    /// What the camera's picture is doing while the camera is the active share: `flowing` only once video bytes are seen
+    /// leaving the phone. The host's `video` flag and an approved share say only that the camera was accepted.
+    public private(set) var cameraFlow = LiveVideoFlow.checking
     /// The one source this call's offer declared, which is the only consent Dan gave for video on it. A call shares that
     /// source or none: a start for any other one is refused here and never sent. Nil for an audio-only call.
     public private(set) var declaredShare: LiveShareSource?
@@ -339,6 +356,13 @@ public final class LivePeerSession {
     // False from the moment a call was answered until an actual end was offered, so a resumable end can still be offered once.
     private var endOffered = true
     private var media: (any LiveMedia)?
+    // The camera's picture reading: the totals seen so far, a counter for reads that finished after the share changed, and
+    // the time of the last read so the 300 ms screen refresh does not ask the library for statistics every time.
+    private var flowWatch = LiveVideoFlowWatch()
+    private var flowGeneration = 0
+    private var isReadingFlow = false
+    private var lastFlowRead: ContinuousClock.Instant?
+    private static let flowReadInterval = Duration.seconds(1)
     private var identity: (sessionId: String, epoch: Int)?
     private var grant: String?
     private var awaitingGrant: [(requestId: String?, control: LiveControl)] = []
@@ -1061,6 +1085,21 @@ public final class LivePeerSession {
         }
         send(.share(source, started: false))
         onEvent(.releaseShare(source))
+    }
+
+    /// Reads the camera's statistics and updates `cameraFlow`. The screen calls it on every refresh while the camera is the
+    /// active share; it reads at most once a second, never twice at once, and drops a reading that finished after the share
+    /// changed. It does nothing for a screen share, which legitimately sends no frames while the screen is still.
+    public func checkCameraFlow(now: ContinuousClock.Instant = .now) async {
+        guard activeShare == .camera, !isReadingFlow, let media else { return }
+        if let last = lastFlowRead, now - last < Self.flowReadInterval { return }
+        lastFlowRead = now
+        isReadingFlow = true
+        let generation = flowGeneration
+        let sample = await media.videoFlowSample()
+        isReadingFlow = false
+        guard generation == flowGeneration, activeShare == .camera else { return }
+        cameraFlow = flowWatch.observe(sample, now: now)
     }
 
     // MARK: Broker frames
