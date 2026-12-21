@@ -78,6 +78,8 @@
 "chat.steerStoppingApart" = "Chat is still stopping the last reply, so your follow-up was not sent. It waits apart from your draft, which is unchanged.";
 "chat.sendSameWords" = "Chat already has a message with the same words. It may be yours or one from another device, so I can't tell whether yours arrived, and yours was not sent again. Your text is back in the box. Send it only if you mean to repeat it.";
 "chat.sendSameWordsApart" = "Chat already has a message with the same words. It may be yours or one from another device, so I can't tell whether yours arrived, and yours was not sent again. It waits apart from your draft, which is unchanged. Retry it only if you mean to repeat it.";
+"chat.sendActiveReply" = "A reply is running in this conversation. It may answer your message or one from another device, so I can't tell whether yours arrived, and yours was not sent again. Your text is back in the box. Send it only if you mean to repeat it.";
+"chat.sendActiveReplyApart" = "A reply is running in this conversation. It may answer your message or one from another device, so I can't tell whether yours arrived, and yours was not sent again. It waits apart from your draft, which is unchanged. Retry it only if you mean to repeat it.";
 "chat.foreignTurnRunning" = "Another device is answering. Your message is kept. Send it when the reply ends, or steer this reply.";
 "chat.sendHeldUntilReplyEnds" = "Jarvis is still answering. Your message is kept. Send it when the reply ends, or steer this reply.";
 "chat.steerNeedsOwnText" = "This is the message that was not sent. Edit it to steer this reply, or Retry when the reply ends.";

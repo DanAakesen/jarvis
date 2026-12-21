@@ -349,6 +349,7 @@ final class ChatDraftAlreadySentTests: XCTestCase {
             (.steerUnconfirmed, .backInComposer), (.steerUnconfirmedApart, .keptApart),
             (.steerStopping, .backInComposer), (.steerStoppingApart, .keptApart),
             (.sendSameWords, .backInComposer), (.sendSameWordsApart, .keptApart),
+            (.sendActiveReply, .backInComposer), (.sendActiveReplyApart, .keptApart),
         ]
         for (key, placement) in lostRequest {
             let text = JarvisChatLocalization.string(key, language: .en)
