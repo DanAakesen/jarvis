@@ -10,7 +10,7 @@ export interface ScrollStopTurn {
   readonly text: string;
   /** The Windows turn origin of the session: its owner, app, shared tab and share. */
   readonly origin: WindowsTurnOrigin;
-  /** The turn the words belong to. A repeat of the same turn never sends a second stop. */
+  /** The turn the words belong to, local to its Windows session. A repeat of the same turn from the same origin never sends a second stop. */
   readonly turnId: string;
   readonly signal: AbortSignal;
   /** The scroll Dan meant (`activeScrollMotion` when he began to speak). Left out, the scroll running when the stop is sent is stopped. */
@@ -44,7 +44,10 @@ export function stopSharedScrollForTurn(
   classifier: ReflexClassifier,
   turn: ScrollStopTurn,
 ): Promise<TurnScrollStopResult> {
-  const key = `${turn.origin.ownerId}\u0000${turn.turnId}`;
+  // A local turn id is only unique within one Windows session, so the key names the whole origin: another session, tab or share
+  // that reuses the same id gets its own stop and never another's confirmed one.
+  const { ownerId, clientId, surface, tabId, grant } = turn.origin;
+  const key = JSON.stringify([ownerId, clientId, surface, tabId ?? null, grant ?? null, turn.turnId]);
   const now = Date.now();
   const held = turns.get(key);
   if (held && now - held.at <= turnTtlMs) return held.result.then((result) => ({ ...result, replayed: true as const }));

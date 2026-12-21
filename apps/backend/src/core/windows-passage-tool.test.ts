@@ -7,6 +7,7 @@ import { createConversationModule } from './conversation.js';
 import type { ConversationMessage, ConversationStore } from './conversation-store.js';
 import { coreModule } from './index.js';
 import type { ToolCallRecord, ToolCallStore } from './tool-calls.js';
+import { bindWindowsTurn, releaseWindowsTurn } from './windows-origin.js';
 import type { WindowsBrowserFrame, WindowsBrowserRequest } from './windows-browser.js';
 
 const config = {
@@ -331,6 +332,73 @@ describe('add_windows_passage_to_draft through the tool route', () => {
       const answer = await h.call();
       expect(answer.body.result).toMatchObject({ delivered: false, stopMoved: true });
       nothingAsked(h, passageText);
+    });
+
+    describe('when another stop lands between the request and the tool call', () => {
+      /** Dan stopped on `h.stop` (M1) and asked; a second tab then stops on `second` (M2) before the tool runs. */
+      const askThenAnotherTabStops = async () => {
+        const h = await setup({ draft: { text: 'To: Anna\n\nSee you at 5, and', revision: 4 } });
+        h.app.workContext.noteRequest(owner, messageId);
+        const m2 = await h.stopOnPassage({ text: second, tab: h.shareTab() });
+        return { h, m2 };
+      };
+
+      it('still carries the passage that was in view when Dan asked, never the later stop, with his recipient and edits kept', async () => {
+        const { h, m2 } = await askThenAnotherTabStops();
+        const answer = await h.call();
+        expect(answer.body.result).toMatchObject({ delivered: true, added: true });
+        expect(h.draft).toEqual({ text: `To: Anna\n\nSee you at 5, and\n\n${passageText}`, revision: 5 });
+        expect(h.draft.text).not.toContain(second);
+        expect(h.passageFrames()).toHaveLength(1);
+        expect(h.passageFrames()[0]).toMatchObject({ tabId: h.tabId, reference: { stopId: h.stop.stopId } });
+        expect(h.passageFrames()[0]).not.toMatchObject({ reference: { stopId: m2.stopId } });
+        expect(h.sent).toEqual([]);
+      });
+
+      it('adds nothing when the turn may have made the later stop itself, because it cannot tell which one Dan means', async () => {
+        const { h, m2 } = await askThenAnotherTabStops();
+        bindWindowsTurn(messageId, { ownerId: owner, clientId: randomUUID(), surface: 'desktop' });
+        try {
+          const answer = await h.call();
+          expect(answer.body.result).toMatchObject({ delivered: false, stopMoved: true });
+          expect(h.draft).toEqual({ text: 'To: Anna\n\nSee you at 5, and', revision: 4 });
+          expect(h.passageFrames()).toEqual([]);
+          expect(h.sent).toEqual([]);
+          expect(m2.stopId).not.toBe(h.stop.stopId);
+        } finally {
+          releaseWindowsTurn(messageId);
+        }
+      });
+
+      it('takes the stop this very message made, even though a later stop from another tab landed after it', async () => {
+        const { h } = await askThenAnotherTabStops();
+        const ownTab = h.shareTab();
+        const own = await h.stopOnPassage({ text: 'Own: the stop this message made.', tab: ownTab });
+        h.app.workContext.recordScrollStop(owner, {
+          sessionId: '1', channel: 'chat', revision: messageId, chainId: messageId,
+          motion: { motionId: own.motionId, workspaceSessionId: h.workspaceSession, tabId: ownTab.tabId },
+          stopId: own.stopId,
+        });
+        await h.stopOnPassage({ text: second, tab: h.shareTab() });
+        bindWindowsTurn(messageId, { ownerId: owner, clientId: randomUUID(), surface: 'desktop' });
+        try {
+          const answer = await h.call();
+          expect(answer.body.result).toMatchObject({ delivered: true, added: true });
+          expect(h.draft.text).toContain('Own: the stop this message made.');
+          expect(h.passageFrames()[0]).toMatchObject({ reference: { stopId: own.stopId } });
+        } finally {
+          releaseWindowsTurn(messageId);
+        }
+      });
+
+      it('adds nothing when no stop was in view when Dan asked, and a stop that lands afterwards is not taken for it', async () => {
+        const h = await setup({ draft: { text: 'To: Anna', revision: 2 }, stopped: false });
+        h.app.workContext.noteRequest(owner, messageId);
+        await h.stopOnPassage({ text: second });
+        const answer = await h.call();
+        expect(answer.body.outcome).toBe('refused');
+        nothingAsked(h, second);
+      });
     });
   });
 

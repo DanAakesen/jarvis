@@ -184,7 +184,7 @@ Schemas above the ceiling, each with a ratchet (they may not grow):
 | `pi_note` | pi | background wake | action | ok | "Keep a private free-text working note (logical path under PI/Notes) f…" (derived, #2) | ok (3 calls) | 63 |  |
 | `pi_note_read` | pi | chat and voice | read | ok | "Read a page of one PI private working note, watch or decision log fro…" (derived, #1) | ok | 62 |  |
 | `pi_notes_list` | pi | chat and voice | read | ok | "List a page of PI private working notes, watches or decision logs fro…" (derived, #1) | ok | 70 |  |
-| `pin_restore` | workspace | chat and voice | unclassified | ok | "bring back my pinned spending window" (en, #3) | ok (2 calls) | 54 |  |
+| `pin_restore` | workspace | chat and voice | unclassified | ok | "bring back my pinned spending window" (en, #2) | ok (2 calls) | 54 |  |
 | `pins_list` | workspace | chat and voice | unclassified | ok | "what do I have pinned" (en, #2) | ok | 16 |  |
 | `pr_diff` | factory | chat and voice | unclassified | ok | "patches optionally build file review" (derived, #2) | ok (2 calls) | 103 |  |
 | `pr_get` | factory | chat and voice | unclassified | ok | "pull request summary and linked issues" (en, #2) | ok (2 calls) | 89 |  |

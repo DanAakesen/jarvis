@@ -75,6 +75,8 @@ interface EntryBase {
  */
 export interface ScrollStopEntry extends EntryBase, Partial<TurnAttribution> {
   readonly kind: 'scroll_stop';
+  /** Counts the stops in the order this server recorded them. It orders stops without a clock and is never shown or sent. */
+  readonly ordinal: number;
   /** Absent when the broker could not name the motion; such a stop cannot be recognised as a repeat. */
   readonly motion?: StopMotion;
   /** The stop command's operation id, named by the broker. Together with the motion it is how a passage reference is addressed. */
@@ -92,6 +94,16 @@ export interface ReplyEntry extends EntryBase, TurnAttribution {
 }
 
 export type WorkContextEntry = ScrollStopEntry | ReplyEntry;
+
+/** Which stop an owner message means: the one it made itself, else the one in view when it arrived, never a stop that landed after. */
+export type RequestedStop =
+  | { readonly kind: 'stop'; readonly entry: ScrollStopEntry }
+  /** No stop was in view when the message arrived, or the one that was has expired. */
+  | { readonly kind: 'none' }
+  /** A stop landed after the message arrived that the message did not make, and it might have: it is not clear which one is meant. */
+  | { readonly kind: 'moved' };
+
+const maxRequests = 256;
 
 function readPassage(anchor: unknown, digest: unknown): StoppedPassage | undefined {
   const anchorId = typeof anchor === 'object' && anchor !== null && !Array.isArray(anchor) ? (anchor as { id?: unknown }).id : undefined;
@@ -137,6 +149,9 @@ export function isNewerMessage(left: string | undefined, right: string | undefin
 
 export class WorkContext {
   private readonly owners = new Map<string, WorkContextEntry[]>();
+  /** The newest stop in view (its ordinal, 0 for none) when each owner message arrived, by owner and message id. */
+  private readonly requests = new Map<string, { readonly at: number; readonly inView: number }>();
+  private ordinal = 0;
   private readonly now: () => number;
   private readonly ttlMs: number;
   private readonly maxEntries: number;
@@ -167,7 +182,7 @@ export class WorkContext {
    * A stop is recorded once per motion: a replay of the same stop adds no second entry and returns `duplicate`. A stop that
    * arrives first without a turn (as the broker reports it) is attributed when the turn that asked for it records the same motion.
    */
-  recordScrollStop(owner: string, input: Omit<ScrollStopEntry, 'kind' | 'at' | 'heardBy'>): 'recorded' | 'duplicate' {
+  recordScrollStop(owner: string, input: Omit<ScrollStopEntry, 'kind' | 'ordinal' | 'at' | 'heardBy'>): 'recorded' | 'duplicate' {
     const { motion } = input;
     const existing = motion ? this.fresh(owner).find((entry): entry is ScrollStopEntry => entry.kind === 'scroll_stop' &&
       entry.motion?.motionId === motion.motionId && entry.motion.workspaceSessionId === motion.workspaceSessionId &&
@@ -181,8 +196,43 @@ export class WorkContext {
       }
       return 'duplicate';
     }
-    this.add(owner, { ...input, kind: 'scroll_stop', at: this.now(), heardBy: new Set() });
+    this.add(owner, { ...input, kind: 'scroll_stop', ordinal: this.ordinal += 1, at: this.now(), heardBy: new Set() });
     return 'recorded';
+  }
+
+  /**
+   * Pins the newest stop in view at the moment an owner message is stored, so the stop that message later means is the one Dan
+   * had in view when he asked, not whichever stop lands before a tool call runs. The first call for a message wins and a replay
+   * changes nothing. Only the server's own order of stops is used: never the text of the message and never a clock comparison.
+   */
+  noteRequest(owner: string, messageId: string): void {
+    const key = `${owner.toLowerCase()}\u0000${messageId}`;
+    if (this.requests.has(key)) return;
+    const at = this.now();
+    for (const [held, request] of this.requests) if (at - request.at > this.ttlMs) this.requests.delete(held);
+    this.requests.set(key, { at, inView: this.latestScrollStop(owner)?.ordinal ?? 0 });
+    while (this.requests.size > maxRequests) this.requests.delete(this.requests.keys().next().value!);
+  }
+
+  /**
+   * The stop an owner message means. A stop that very message made (a Chat steer claims its stop with its own message id) is
+   * the one. Otherwise it is the stop in view when the message arrived, and a stop that landed since is not taken in its place:
+   * when the message may itself have stopped something (a Windows turn, whose own stop the broker reports without a turn) it is
+   * `moved`, since the new stop may be its own or another tab's; for a message that cannot stop a scroll the earlier stop stays.
+   * A message no transport noted has no anchor, and the newest stop is returned as before.
+   */
+  stopForRequest(owner: string, messageId: string, options: { readonly mayStopItself: boolean }): RequestedStop {
+    const stops = this.fresh(owner).filter((entry): entry is ScrollStopEntry => entry.kind === 'scroll_stop');
+    const made = [...stops].reverse().find(entry => entry.revision === messageId);
+    if (made) return { kind: 'stop', entry: made };
+    const newest = stops.at(-1);
+    const request = this.requests.get(`${owner.toLowerCase()}\u0000${messageId}`);
+    if (!request) return newest ? { kind: 'stop', entry: newest } : { kind: 'none' };
+    if (request.inView === 0) return { kind: 'none' };
+    const inView = stops.find(entry => entry.ordinal === request.inView);
+    if (!inView) return { kind: 'none' };
+    if (newest?.ordinal === request.inView || !options.mayStopItself) return { kind: 'stop', entry: inView };
+    return { kind: 'moved' };
   }
 
   /**

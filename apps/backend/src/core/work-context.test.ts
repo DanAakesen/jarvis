@@ -102,6 +102,41 @@ describe('work context', () => {
     expect(context.latestScrollStop(owner)).toBeUndefined();
   });
 
+  describe('the stop a message means', () => {
+    const second = { ...motion, motionId: 'm2' };
+
+    it('is the stop in view when it arrived, never a later one, unless the message made that stop itself', () => {
+      const context = new WorkContext();
+      context.recordScrollStop(owner, { motion, stopId: 's1' });
+      context.noteRequest(owner, '20');
+      context.noteRequest(owner, '20');
+      context.recordScrollStop(owner, { motion: second, stopId: 's2' });
+      // A replayed capture changes nothing, and a later stop never stands in for the one in view.
+      expect(context.stopForRequest(owner, '20', { mayStopItself: false })).toMatchObject({ kind: 'stop', entry: { stopId: 's1' } });
+      // A message that may have made the later stop (a Windows turn) cannot tell which is meant.
+      expect(context.stopForRequest(owner, '20', { mayStopItself: true })).toEqual({ kind: 'moved' });
+      // The stop the message itself claims is its own, whichever is newer.
+      context.recordScrollStop(owner, { ...base, sessionId: 'a', revision: '20', motion });
+      expect(context.stopForRequest(owner, '20', { mayStopItself: true })).toMatchObject({ kind: 'stop', entry: { stopId: 's1' } });
+      // A message no transport noted has no anchor and keeps the newest stop.
+      expect(context.stopForRequest(owner, '21', { mayStopItself: true })).toMatchObject({ kind: 'stop', entry: { stopId: 's2' } });
+    });
+
+    it('finds nothing when no stop was in view, for another owner, or after the stop in view has expired', () => {
+      let now = 0;
+      const context = new WorkContext({ now: () => now, ttlMs: 1000 });
+      context.noteRequest(owner, '20');
+      context.recordScrollStop(owner, { motion, stopId: 's1' });
+      expect(context.stopForRequest(owner, '20', { mayStopItself: false })).toEqual({ kind: 'none' });
+
+      context.noteRequest(owner, '21');
+      expect(context.stopForRequest('00000000-0000-4000-8000-000000000002', '21', { mayStopItself: false })).toEqual({ kind: 'none' });
+      expect(context.stopForRequest(owner, '21', { mayStopItself: false })).toMatchObject({ kind: 'stop', entry: { stopId: 's1' } });
+      now = 1001;
+      expect(context.stopForRequest(owner, '21', { mayStopItself: false })).toEqual({ kind: 'none' });
+    });
+  });
+
   it('tells every session about a stop no turn claimed, then stops telling the session whose turn claims it, keeping what was already told', () => {
     const context = new WorkContext();
     const evidence = { tabId: 'web-1', load: '1', passage: { anchorId: 'p120', digest } };

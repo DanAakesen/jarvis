@@ -873,6 +873,7 @@ return {
         throw error;
       }
       activeTurn.rootMessageId = userMessage.id;
+      if (owner) app.workContext?.noteRequest(owner, userMessage.id);
       activeTurn.consumedThrough = userMessage.id;
       let agentVisualContext = visualContext;
       let visualResult: ConversationVisualResult | undefined;
@@ -1499,6 +1500,8 @@ return {
           ...submissionInput(steerSubmission, 'steer', text, [], activeTurn.rootMessageId),
         });
         if (!saved) return null;
+        // Pin the stop in view before this steer's own stop attempt, which records a newer one against saved.id.
+        if (owner) app.workContext?.noteRequest(owner, saved.id);
         const handled = await app.ownerInteractions?.resolveFoodEstimateReply?.(
           saved, approvalDeciderFor(request), AbortSignal.timeout(10_000),
         );

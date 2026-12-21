@@ -3420,6 +3420,27 @@ describe('the real Windows Chat turn for a web destination', () => {
       expect(chat.piInputs[1]?.fastPathNote).not.toContain('dr.dk');
     });
 
+    it('pins the stop in view when each Chat message is stored, so a later stop is not taken for the one Dan asked about', async () => {
+      const chat = await scrollingLookupChat({ passage });
+      const noted = vi.spyOn(chat.app.workContext, 'noteRequest');
+      const recorded = vi.spyOn(chat.app.workContext, 'recordScrollStop');
+      await stopWhileLookupRuns(chat);
+      const [root, steered] = chat.messages.filter(({ role }) => role === 'dan');
+      expect(noted.mock.calls).toEqual([[chat.owner, root!.id], [chat.owner, steered!.id]]);
+      // The steer is anchored before the stop its own message causes is recorded.
+      expect(noted.mock.invocationCallOrder[1]).toBeLessThan(recorded.mock.invocationCallOrder[0]!);
+      const earlier = chat.app.workContext.latestScrollStop(chat.owner)!;
+
+      await chat.turn('Take that passage into my draft');
+      const asked = chat.messages.filter(({ role }) => role === 'dan').at(-1)!;
+      chat.app.workContext.recordScrollStop(chat.owner, {
+        motion: { ...earlier.motion!, motionId: randomUUID(), tabId: 'web-another' }, stopId: randomUUID(),
+      });
+      expect(chat.app.workContext.stopForRequest(chat.owner, asked.id, { mayStopItself: false }))
+        .toMatchObject({ kind: 'stop', entry: { stopId: earlier.stopId } });
+      expect(chat.app.workContext.stopForRequest(chat.owner, asked.id, { mayStopItself: true })).toEqual({ kind: 'moved' });
+    });
+
     it('still stops, and claims no passage, when the app sent no passage, one about another tab, motion or stop, or no anchor', async () => {
       const unconfirmed = 'Fast path already stopped continuous scrolling on the shared internal browser tab (confirmed). Do not repeat browser_do to stop scrolling.';
       const cases: Array<[Record<string, unknown> | undefined, { evidence: boolean }]> = [
@@ -3707,6 +3728,30 @@ describe('the real Windows Chat turn for a web destination', () => {
         expect(activeScrollMotion(request, origin)?.motionId).not.toBe(named.motionId);
         expect(activeScrollMotion(request, origin)).toBeDefined();
         expect(chat.app.workContext.entries(chat.owner)).toEqual([]);
+      });
+
+      it('never answers another Windows session, tab or share that reuses a turn id with the first one\'s confirmed stop', async () => {
+        const chat = await scrollingLookupChat({ passage });
+        const { origin } = voiceTurn(chat);
+        const turnId = randomUUID();
+        const first = await liveStop(chat, { turnId });
+        expect(first).toMatchObject({ status: 'stopped', outcome: { stopId: stopFrames(chat)[0]!.id } });
+
+        // The turn id is local to a session: another session's origin is looked up on its own, and finds no such session here.
+        const others: WindowsTurnOrigin[] = [
+          { ...origin, clientId: randomUUID() },
+          { ...origin, tabId: `web-${randomUUID()}` },
+          { ...origin, grant: randomUUID() },
+        ];
+        for (const other of others) {
+          const answer = await liveStop(chat, { turnId, origin: other });
+          expect(answer).not.toHaveProperty('replayed');
+          expect(answer).not.toMatchObject({ status: 'stopped' });
+        }
+        expect(stopFrames(chat)).toHaveLength(1);
+        // Its own session repeating the turn still gets its own answer back, and sends nothing.
+        expect(await liveStop(chat, { turnId })).toMatchObject({ status: 'stopped', replayed: true, outcome: { stopId: stopFrames(chat)[0]!.id } });
+        expect(stopFrames(chat)).toHaveLength(1);
       });
 
       it('claims a stop only on the app\'s confirmed receipt, and does not let a repeat of the turn retry one that may have happened', async () => {

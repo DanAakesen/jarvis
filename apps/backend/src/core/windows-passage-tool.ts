@@ -2,19 +2,22 @@ import { appendToChatDraft } from './conversation-drafts.js';
 import { draftHandoffDigest } from './draft-handoff.js';
 import { readAttachedOwnerMessage } from './owner-message.js';
 import { ToolRefusal, type JarvisTool } from './tool-registry.js';
+import { windowsOriginForMessage } from './windows-origin.js';
 import { handOffStoppedWindowsPassage } from './windows-passage.js';
 
 const noStop = 'There is no recent Windows stop to continue from. Nothing changed.';
 const namedNoPassage = 'The Windows stop Dan means did not name a readable passage, so there is nothing to add, and no earlier stop stands in for it. Nothing changed. He can stop again where he wants to continue.';
-const stopMoved = 'Windows has a newer stop on that tab than the one this conversation recorded, so it is not clear which passage Dan means. Nothing changed. He can stop again where he wants to continue.';
+const stopMoved = 'Windows recorded a newer stop than the one in view when Dan asked, or a newer one on that tab than this conversation recorded, so it is not clear which passage Dan means. Nothing changed. He can stop again where he wants to continue.';
 
 /**
  * The one entry from Chat or Voice to the stopped-passage handoff. It runs only when Dan's own message in this turn asks to
  * continue from where he stopped on Windows, so a stop alone never moves anything, and it only adds the passage to the end of his
  * shared Chat draft: never sends it, and the recipient and edits already in the draft stay as they are.
  *
- * The stop is the one the broker confirmed last (recorded from its own receipt, never from the model or the client), named by its
- * stop id. A stop that named no passage is not replaced by an older or a concurrent one, and the broker's newest passage on that
+ * The stop is one the broker confirmed (recorded from its own receipt, never from the model or the client), named by its stop id,
+ * and it is the stop Dan's message means: the one that message made, else the one in view when the message arrived. A stop that
+ * landed later, on another tab or session, is not taken in its place, and when the message may have made it itself nothing is
+ * added. A stop that named no passage is not replaced by an older or a concurrent one, and the broker's newest passage on that
  * tab must be that same stop, so a stop the context missed cannot make an older passage stand in. The grant and the reference come
  * from that stop's own receipt. The draft's revision is read when the call starts and the text is accepted only into exactly that
  * version, so a draft edited or sent on either device in the meantime is left untouched and nothing lands in the empty draft that
@@ -23,10 +26,8 @@ const stopMoved = 'Windows has a newer stop on that tab than the one this conver
 export const addWindowsPassageToDraftTool: JarvisTool = {
   name: 'add_windows_passage_to_draft',
   description:
-    'Add the passage Dan stopped scrolling at on his Windows app to the end of his shared Chat draft (the unsent draft on his iPhone and Windows) so he can continue from it there. ' +
-    'Call only when Dan himself asks in this message to bring, continue from or take the passage he stopped at into his draft or iPhone; never because a scroll stopped or on a guess. ' +
-    'It never sends anything and keeps the recipient and edits already in the draft. If it says the passage is unavailable, tell Dan and offer to share the tab again; if it says Windows is busy, the share is still on, so do not offer a new one; if it says the stop named no passage or moved, or the draft changed, nothing was added and he can stop or ask again. ' +
-    'Never paste or quote the page text yourself. Tag passagen fra Windows over i mit udkast.',
+    'Add the passage Dan stopped scrolling at on his Windows app to the end of his shared Chat draft (the unsent draft on his iPhone and Windows). ' +
+    'It never sends anything and keeps the recipient and edits already in the draft.',
   inputSchema: { type: 'object', properties: {}, additionalProperties: false },
   execution: { defaultEffect: 'action' },
   sensitive: true,
@@ -43,10 +44,13 @@ export const addWindowsPassageToDraftTool: JarvisTool = {
     const store = server.conversationStore ?? undefined;
     if (!store?.readDraft || !store.writeDraft) throw new ToolRefusal('Chat draft storage is unavailable. Nothing changed.');
     const channel = server.workspaceCommands?.windowsBrowser;
-    const stop = server.workContext?.latestScrollStop(owner);
-    if (!channel || !stop) throw new ToolRefusal(noStop);
+    const requested = server.workContext?.stopForRequest(owner, message.id, {
+      mayStopItself: windowsOriginForMessage(owner, message.id) !== undefined,
+    });
+    if (!channel || !requested || requested.kind === 'none') throw new ToolRefusal(noStop);
+    if (requested.kind === 'moved') return { delivered: false, stopMoved: true, message: stopMoved };
 
-    const { stopId, motion } = stop;
+    const { stopId, motion } = requested.entry;
     const held = stopId ? channel.stoppedPassage(owner, stopId) : undefined;
     if (!stopId || !motion || !held) return { delivered: false, noPassage: true, message: namedNoPassage };
     if (channel.latestStoppedPassage(owner, motion.workspaceSessionId, motion.tabId, held.grant)?.stopId !== stopId) {
