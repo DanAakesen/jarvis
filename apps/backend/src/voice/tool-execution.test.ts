@@ -192,6 +192,29 @@ describe('Voice tool execution boundary', () => {
     expect(fx.events.filter((event) => event === 'dispatched')).toHaveLength(1);
   });
 
+  it.each([
+    { name: 'nothing scrolling', cue: { kind: 'none' } },
+    { name: 'a scroll that could not be told', cue: { kind: 'unknown' } },
+    { name: 'a named scroll', cue: { kind: 'motion', motion: { workspaceSessionId: 'ws-1', tabId: 'tab-1', motionId: 'm1' } } },
+  ] as const)('hands the Windows fast path the scroll state at the cue exactly as the adapter read it ($name), never a stand-in', async ({ cue }) => {
+    vi.mocked(startWindowsVoiceFastPath).mockResolvedValue({ terminalStatus: 'unverified' } as never);
+    const fx = fixture({ voiceScope: 'windows' });
+
+    await createVoiceToolExecutor(fx.host).execute(run(fx, request({ tool: VOICE_TOOL_CONTROL_WINDOWS, windowsOrigin, motionAtCue: cue })).run);
+
+    const options = vi.mocked(startWindowsVoiceFastPath).mock.calls[0]![6] as { expectedMotion?: unknown };
+    expect(options.expectedMotion).toEqual(cue);
+  });
+
+  it('adds no expected scroll of its own when the adapter read none', async () => {
+    vi.mocked(startWindowsVoiceFastPath).mockResolvedValue({ terminalStatus: 'unverified' } as never);
+    const fx = fixture({ voiceScope: 'windows' });
+
+    await createVoiceToolExecutor(fx.host).execute(run(fx, request({ tool: VOICE_TOOL_CONTROL_WINDOWS, windowsOrigin })).run);
+
+    expect(vi.mocked(startWindowsVoiceFastPath).mock.calls[0]![6]).not.toHaveProperty('expectedMotion');
+  });
+
   it('refuses a second tool on a turn another tool already owns', async () => {
     const fx = fixture({ voiceScope: 'windows' });
     const executor = createVoiceToolExecutor(fx.host);

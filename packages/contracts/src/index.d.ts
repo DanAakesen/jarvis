@@ -2173,6 +2173,36 @@ export interface VoiceReplyUnavailable {
   reason: VoiceReplyUnavailableReason;
 }
 export declare const voiceReplyUnavailableSchema: ZodType<VoiceReplyUnavailable>;
+export interface VoiceControlReady {
+  type: 'jarvis.voice.control.ready';
+  workStop: true;
+  joins?: true;
+}
+export declare const voiceControlReadySchema: ZodType<VoiceControlReady>;
+export declare function voiceInputTextSchemaFor(
+  control?: Pick<VoiceControlReady, 'joins'>,
+  options?: { iphone?: boolean },
+): ZodType<VoiceInputText & { joins?: string }>;
+export interface VoiceWorkActive {
+  type: 'jarvis.voice.work.active';
+  work: Array<{ callId: string; responseId: string }>;
+}
+export interface VoiceWorkStop {
+  type: 'jarvis.voice.work.stop';
+  callId: string;
+  responseId?: string;
+}
+export type VoiceWorkStopStatus = 'stopped' | 'not_running' | 'rejected';
+export type VoiceWorkStopRejectionReason = 'invalid' | 'not_ready';
+export declare const voiceWorkStopStatuses: readonly VoiceWorkStopStatus[];
+export declare const voiceWorkStopRejectionReasons: readonly VoiceWorkStopRejectionReason[];
+export type VoiceWorkStopResult =
+  | { type: 'jarvis.voice.work.stop.result'; status: 'stopped' | 'not_running'; callId: string; responseId?: string }
+  | { type: 'jarvis.voice.work.stop.result'; status: 'rejected'; reason: 'not_ready'; callId: string; responseId?: string }
+  | { type: 'jarvis.voice.work.stop.result'; status: 'rejected'; reason: 'invalid' };
+export declare const voiceWorkActiveSchema: ZodType<VoiceWorkActive>;
+export declare const voiceWorkStopSchema: ZodType<VoiceWorkStop>;
+export declare const voiceWorkStopResultSchema: ZodType<VoiceWorkStopResult>;
 
 /** Device receipt evidence for a Windows scroll motion. Field meanings are in `windows-device-receipt.js`. */
 export interface WindowsDocumentSource { documentId: string; revision: string }

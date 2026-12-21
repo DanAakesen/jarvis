@@ -161,7 +161,7 @@ const events = new Set([
   'voice.typed_input', 'voice.response_create_unanswered', 'voice.response_terminal_missing', 'voice.response_create_released', 'voice.response_ownership_ambiguous', 'voice.response_ownership_uncertain', 'voice.response_metadata_not_echoed',
   'windows.control_refused', 'voice.owner_input_waiting_on_announcement_binding', 'voice.owner_turn_answered_without_tool',
   'voice.activity_published', 'voice.playback_interrupted', 'voice.playback_receipt',
-  'voice.work_stopped', 'voice.resume_covered', 'voice.typed_press_unsaved',
+  'voice.work_stopped', 'voice.resume_covered', 'voice.typed_press_unsaved', 'voice.typed_press_undispatched',
   'voice.mai_transcription_failed', 'phone.mai_transcription_failed', 'voice.mai_credential_refresh_failed',
   'voice.mai_wait_outcome', 'voice.mai_session_summary',
   'credentials.codex_renewal', 'dispatcher.start_failed',
@@ -1481,6 +1481,13 @@ function safeFields(input: Record<string, unknown>, historical = false): Record<
     for (const key of ['stopped', 'covered']) {
       const value = input[key];
       if (typeof value === 'number' && Number.isSafeInteger(value) && value > 0 && value <= 1000) fields[key] = value;
+    }
+    if (input.language === 'da' || input.language === 'en') fields.language = input.language;
+  }
+  if (input.msg === 'voice.typed_press_undispatched') {
+    // What recording a never-dispatched press ended as, by kind only: never ids, words or causes.
+    if (['stored', 'existing', 'no_press', 'answered', 'no_store', 'unrecorded'].includes(String(input.outcome))) {
+      fields.outcome = input.outcome;
     }
     if (input.language === 'da' || input.language === 'en') fields.language = input.language;
   }

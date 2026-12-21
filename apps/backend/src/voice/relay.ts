@@ -20,7 +20,7 @@ import type { FastifyBaseLogger } from 'fastify';
 import WebSocket, { type RawData } from 'ws';
 import type { BackendModule } from '../modules.js';
 import type { ConversationMessage } from '../core/conversation-store.js';
-import { saveTypedAnswer, saveVoicePress, voicePressContext, type VoicePressSave } from '../core/voice-press.js';
+import { markVoicePressUndispatched, saveTypedAnswer, saveVoicePress, voicePressContext, type VoicePressSave } from '../core/voice-press.js';
 import type { VisionWatchService } from '../vision/watch.js';
 import { createVoiceDiagnostics, VOICE_STARTUP_CLOSE_CODE } from './diagnostics.js';
 import { createVoiceCredentialCache } from './credential-cache.js';
@@ -37,7 +37,8 @@ import {
 import { isVoiceSettingsScope, uiNavigationCancelReasons, type UiNavigationCancelReason } from '@jarvis/contracts';
 import { createPiVoiceTurns, type PiVoiceAgent } from './pi-voice.js';
 import type { OwnerGreetingContinuity, SpokenGreetingBrief } from '../pi/greeting-continuity.js';
-import { isVoiceServerToolName, refuseVoiceToolCall, voiceToolIdentity, voiceToolIdentityMatches } from './tool-contract.js';
+import { isVoiceServerToolName, refuseVoiceToolCall, voiceToolIdentity, voiceToolIdentityMatches, type MotionAtCue } from './tool-contract.js';
+import { captureMotionAtCue } from './motion-cue.js';
 import { createVoiceToolExecutor } from './tool-execution.js';
 import {
   buildRealtimeSessionMutableUpdate,
@@ -115,6 +116,8 @@ interface InputGroup {
   readonly mail?: MailSnapshot;
   /** The owner's work context as it stood when this spoken turn began, bound to its message at first persistence and never retaken. */
   readonly requestView?: RequestView;
+  /** The scroll on this turn's shared tab when its speech began, read once and never refreshed; see `MotionAtCue`. Set on every Windows turn. */
+  motionAtCue?: MotionAtCue;
   readonly briefing?: { ref: HomeBriefingRef; origin: unknown; bound: Promise<boolean> };
   text: string;
   lastDeltaAt: number;
@@ -1200,6 +1203,8 @@ function registerVoiceRoute(
 
     // Every output write in flight, so session end stores them before it closes the session.
     const pendingOutputWrites = new Set<Promise<void>>();
+    // Every typed press save in flight, with the never-dispatched record it may owe, so session end waits for both.
+    const pendingPressWrites = new Set<Promise<void>>();
 
     const persistOutput = (group: OutputGroup): Promise<void> => {
       if (!group.text.trim() || group.requestedText === group.text) return group.persisting ?? Promise.resolve();
@@ -1559,14 +1564,17 @@ function registerVoiceRoute(
         closeSession(1008, 'Too many voice turns');
       }
       // The view is taken here, where the spoken turn begins and before it awaits anything (transcription, the persistence queue,
-      // its own save), so a stop that lands while it is being saved is never taken for one it had in view.
+      // its own save), so a stop that lands while it is being saved is never taken for one it had in view. The scroll on the shared tab
+      // is read at the same moment and kept for this turn alone: a stop Dan asks for answers to that scroll, never to a newer one.
       const requestView = app.workContext?.acceptRequest(ownerObjectId);
+      const motionAtCue = captureMotionAtCue(request, windowsOrigin);
       const group: InputGroup = {
         carPlay,
         createdEpoch: bargeInEpoch,
         ...(windowsOrigin ? { windowsOrigin } : {}),
         ...(mail ? {mail} : {}),
         ...(requestView ? { requestView } : {}),
+        ...(motionAtCue ? { motionAtCue } : {}),
         ...(pendingBriefing ? { briefing: pendingBriefing } : {}),
         ...(providerItemId ? { providerItemId } : {}),
         id: `input_${randomUUID().replaceAll('-', '')}`,
@@ -2246,6 +2254,8 @@ function registerVoiceRoute(
       // cut, the persistence queue or anything else this press awaits, and kept for this request alone. It is bound to the stored
       // message only where this attempt stores it.
       const requestView = app.workContext?.acceptRequest(ownerObjectId);
+      // The scroll on the shared tab is read at this same moment, before anything this press awaits.
+      const motionAtAcceptance = captureMotionAtCue(request, windowsOrigin);
       // Whatever spoken turn is still queued here is one the gate released (nothing was heard, or the provider has gone
       // quiet): drop it so no later provider reply is taken for an answer to it. The cut follows with it: a new Send stops the
       // sound at once and never waits for storage, while a retry of an ID that earlier ended without a stored outcome only
@@ -2308,11 +2318,14 @@ function registerVoiceRoute(
       const dispatchStoredPress = (message: ConversationMessage): void => {
         unsettledPresses.delete(clientMessageId);
         if (reconciling) cutForPress();
+        // A retry after an earlier attempt of this ID ended without a stored outcome cannot say what scrolled at Dan's first press.
+        const motionAtCue: MotionAtCue | undefined = reconciling && originAtPress ? { kind: 'unknown' } : motionAtAcceptance;
         const group: InputGroup = {
           carPlay,
           createdEpoch: bargeInEpoch,
           ...(originAtPress ? { windowsOrigin: originAtPress } : {}),
           ...(mailAtPress ? { mail: mailAtPress } : {}),
+          ...(motionAtCue ? { motionAtCue } : {}),
           id: groupId,
           text,
           lastDeltaAt: clock.now(),
@@ -2371,13 +2384,27 @@ function registerVoiceRoute(
         group.receiptMessageId = message.id;
         flushReplyUnavailable(group);
       };
-      const settlePress = (saved: VoicePressSave): void => {
-        // Where the call ended while the press was being saved and the outcome is `stored` is the one place the relay knows a newly
-        // stored press was never handed to the model: `dispatchStoredPress` and `sendUpstream` were not attempted. Nothing is told to
-        // the device (the connection is gone) or written to the store here; durable evidence of that is for the store owner (see the
-        // Voice section of architecture.md). A `sendUpstream` that returned false, a socket that failed later or a reply that never
-        // came is not this case.
-        if (controller.signal.aborted || !termination.isActive) return;
+      /**
+       * The one case the relay can prove a newly stored press was never handed to the model: the call had ended when the save finished, so
+       * `dispatchStoredPress` and `sendUpstream` were not attempted. This attempt is the first writer, which is why it may record it. Nothing is
+       * told to the device (the connection is gone) and nothing is sent or retried. Every failure leaves the press unknown, which a
+       * replay and History report as no evidence; it never becomes a close, a retry or a claim that the press was or was not heard.
+       */
+      const recordNeverDispatched = (message: ConversationMessage): Promise<void> =>
+        serializePersistence(() => markVoicePressUndispatched(store, {
+          owner: ownerObjectId, sessionId: message.sessionId, requestMessageId: message.id,
+        })).then(
+          (result) => log.info({
+            outcome: result.status === 'unavailable' ? result.reason : result.status, language,
+          }, 'voice.typed_press_undispatched'),
+          () => log.warn({ outcome: 'unrecorded', language }, 'voice.typed_press_undispatched'),
+        );
+      const settlePress = (saved: VoicePressSave): Promise<void> | void => {
+        // A `sendUpstream` that returned false, a socket that failed later, a `saved` replay, a save that threw (the commit may have
+        // happened) and a reply that never came are none of this case: they are not marked.
+        if (controller.signal.aborted || !termination.isActive) {
+          return saved.status === 'stored' ? recordNeverDispatched(saved.message) : undefined;
+        }
         if (saved.status === 'stored') return dispatchStoredPress(saved.message);
         if (saved.status === 'saved') {
           // The press is already stored (a lost ack, or a retry on another connection of this conversation). Storage is the only
@@ -2398,11 +2425,12 @@ function registerVoiceRoute(
         pressFailed(saved.status === 'conflict' ? 'conflict' : 'unavailable');
       };
       typedPressSaving = true;
-      void (async () => {
+      const pressWrite = (async () => {
         try {
           // The press is committed before any model or tool effect, in order behind every earlier write of this conversation, and
-          // only its own `stored` outcome may dispatch. A call that ends first still finishes the save, which the end waits for.
-          settlePress(await serializePersistence(() => saveVoicePress(store, press)));
+          // only its own `stored` outcome may dispatch. A call that ends first still finishes the save, and a `stored` one is then
+          // recorded as never dispatched; the end waits for both.
+          await settlePress(await serializePersistence(() => saveVoicePress(store, press)));
         } catch (error) {
           if (controller.signal.aborted || !termination.isActive) return;
           pressFailed('unavailable', error);
@@ -2410,6 +2438,9 @@ function registerVoiceRoute(
           typedPressSaving = false;
         }
       })();
+      pendingPressWrites.add(pressWrite);
+      const settled = () => { pendingPressWrites.delete(pressWrite); };
+      void pressWrite.then(settled, settled);
     };
 
     const sendFunctionCallOutputOnce = (
@@ -2747,7 +2778,7 @@ function registerVoiceRoute(
             carPlay: ownerGroup.carPlay,
             typed: ownerGroup.typed === true,
             ...(ownerGroup.mail ? { mail: ownerGroup.mail } : {}),
-            ...(dispatchOrigin ? { windowsOrigin: dispatchOrigin } : {}),
+            ...(dispatchOrigin ? { windowsOrigin: dispatchOrigin, motionAtCue: ownerGroup.motionAtCue ?? { kind: 'unknown' as const } } : {}),
           },
           signal,
           isCurrent: () => toolBatchIsCurrent(batch, signal),
@@ -2968,6 +2999,7 @@ function registerVoiceRoute(
               acceptsMicrophoneSuspended: true,
             });
           }
+          if (workStopAllowed) sendClient({ type: 'jarvis.voice.control.ready', workStop: true });
           if (sessionId && statusAnnouncer) {
             unregisterVisionVoice = visionWatch?.registerVoice(
               sessionId,
@@ -3020,6 +3052,9 @@ function registerVoiceRoute(
             !currentInput.transcriptionFinalized && !currentInput.boundToResponse) {
           currentInput.createdEpoch = bargeInEpoch;
           currentInput.lastDeltaAt = clock.now();
+          // This unbound group is where Dan's speech now begins: the scroll he is looking at is the one running now.
+          const motionAtCue = captureMotionAtCue(request, currentInput.windowsOrigin);
+          if (motionAtCue) currentInput.motionAtCue = motionAtCue;
           if (itemId) bindProviderItemId(currentInput, itemId);
           currentInput.speechOpen = true;
         } else {
@@ -3443,6 +3478,7 @@ function registerVoiceRoute(
         }
         await sessionReady;
         await Promise.allSettled([...toolTasks, ...maiUsageTasks]);
+        await Promise.allSettled([...pendingPressWrites]);
         const open = currentInput;
         if (open && !open.committed && !open.transcriptionFailed &&
             open.text.trim() && !open.persisted && !open.persistence) {

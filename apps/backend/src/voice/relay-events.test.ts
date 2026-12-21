@@ -35,7 +35,11 @@ import { lookupSequentialWindowsAppDecisionOutcome } from '../core/windows-app-d
 import { windowsOriginForMessage, windowsOwnerRequestForMessage, windowsTurn, type WindowsOriginInput, type WindowsTurnOrigin } from '../core/windows-origin.js';
 import { workspaceCommandTool } from '../core/workspace-commands.js';
 import type { BackendModule } from '../modules.js';
-import { voiceReplyUnavailableSchema, type WorkspaceCommand, type WorkspaceSnapshot } from '@jarvis/contracts';
+import {
+  voiceControlReadySchema, voiceInputTextReadySchema, voiceInputTextReceiptSchema, voiceInputTextSchemaFor,
+  voiceReplyUnavailableSchema, voiceWorkActiveSchema, voiceWorkStopResultSchema, voiceWorkStopSchema,
+  type WorkspaceCommand, type WorkspaceSnapshot,
+} from '@jarvis/contracts';
 import { calendarReadout, type CalendarReadScope } from '../google/calendar-readout.js';
 import { PiGatewayError } from '../pi/errors.js';
 import type { PiActivationService } from '../pi/activation.js';
@@ -51,14 +55,14 @@ import {
   type ConversationStore,
 } from '../core/conversation-store.js';
 import {
-  decideSubmission, decideTypedAnswer, decideVoiceJoin, typedAnswerSourceItemId, type SubmissionReceipt,
+  decideSubmission, decideTypedAnswer, decideUndispatched, decideVoiceJoin, typedAnswerSourceItemId, type SubmissionReceipt,
 } from '../core/conversation-submissions.js';
 import { saveVoicePress, voicePressContext } from '../core/voice-press.js';
 import { createLogger } from '../logging.js';
 import type { PiVoiceAgent } from './pi-voice.js';
 import { createVoiceRelayModule, VOICE_SUBPROTOCOL, type VoiceWorkControl, type VoiceWorkControlHost } from './relay.js';
 import { VOICE_SETTINGS_STORAGE_KEY } from './settings.js';
-import type { VoiceToolIdentity, VoiceToolSettlement } from './tool-contract.js';
+import type { VoiceToolIdentity, VoiceToolRequest, VoiceToolSettlement } from './tool-contract.js';
 import {
   GPT_REALTIME_DEPLOYMENT,
   MAI_TRANSCRIBE_DEPLOYMENT,
@@ -76,6 +80,8 @@ let liveSockets: WebSocket[] = [];
 // Lets one test hand the relay a settlement carrying a different identity than the one it issued; unset, the real executor runs untouched.
 const executorHook = vi.hoisted(() => ({
   tamper: undefined as undefined | ((settlement: VoiceToolSettlement) => VoiceToolSettlement),
+  // Every request the relay handed the executor, as handed over.
+  seen: [] as VoiceToolRequest[],
 }));
 vi.mock('./tool-execution.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('./tool-execution.js')>();
@@ -85,6 +91,7 @@ vi.mock('./tool-execution.js', async (importOriginal) => {
       const executor = actual.createVoiceToolExecutor(host);
       return {
         execute: async (run: Parameters<typeof executor.execute>[0]) => {
+          executorHook.seen.push(run.request);
           const settlement = await executor.execute(run);
           return executorHook.tamper ? executorHook.tamper(settlement) : settlement;
         },
@@ -101,6 +108,7 @@ beforeEach(() => {
 afterEach(async () => {
   holdCreates = false;
   executorHook.tamper = undefined;
+  executorHook.seen.length = 0;
   await Promise.all(cleanups.splice(0).map(cleanup => cleanup()));
 });
 
@@ -167,7 +175,14 @@ type LedgerFault = 'throw' | 'lose_ack' | 'unavailable' | 'target';
 function pressLedger() {
   const receipts = new Map<string, SubmissionReceipt & { owner: string }>();
   const messages: Array<{ id: string; sessionId: string; role: string; text: string; sourceItemId?: string }> = [];
-  const state: { fault?: LedgerFault; gate?: Promise<void>; attempts: number; answers: number } = { attempts: 0, answers: 0 };
+  const state: {
+    fault?: LedgerFault; gate?: Promise<void>; attempts: number; answers: number;
+    /** Marks the store was asked for, and how many it recorded; `markFault: 'throw'` breaks the next one as a lock timeout would. */
+    marks: number; recorded: number; markFault?: 'throw';
+    markInputs: Array<{ owner: string; sessionId: string; requestMessageId: string }>;
+    /** Breaks the next typed answer save once, as a store lock timeout does. */
+    answerFault?: 'throw';
+  } = { attempts: 0, answers: 0, marks: 0, recorded: 0, markInputs: [] };
   const asMessage = (row: (typeof messages)[number]) => ({ ...row, model: null, at: new Date(0) }) as unknown as ConversationMessage;
   const push = (sessionId: string, role: string, text: string, sourceItemId?: string) => {
     const row = { id: String(messages.length + 1), sessionId, role, text, ...(sourceItemId === undefined ? {} : { sourceItemId }) };
@@ -207,15 +222,37 @@ function pressLedger() {
   };
   const addTypedAnswer = async (input: Parameters<NonNullable<ConversationStore['addTypedAnswer']>>[0]) => {
     state.answers += 1;
+    if (state.answerFault) {
+      delete state.answerFault;
+      throw new Error('Timeout waiting for the answer lock');
+    }
     const refusal = decideTypedAnswer(receiptOfMessage(input.owner, input.requestMessageId), input.sessionId);
     if (refusal) return { status: 'unavailable', reason: refusal } as const;
     const existing = answerFor(input.sessionId, input.requestMessageId);
     if (existing) return { status: 'existing', message: asMessage(existing) } as const;
     return { status: 'stored', message: asMessage(push(input.sessionId, 'jarvis', input.text, typedAnswerSourceItemId(input.requestMessageId))) } as const;
   };
+  // The store's own rule: the owner's receipt decides, and only the first mark is `stored`.
+  const markPressUndispatched = async (input: { owner: string; sessionId: string; requestMessageId: string }) => {
+    state.marks += 1;
+    state.markInputs.push(input);
+    if (state.markFault) {
+      delete state.markFault;
+      throw new Error('Timeout waiting for the receipt lock');
+    }
+    const receipt = receiptOfMessage(input.owner, input.requestMessageId);
+    const decision = decideUndispatched(receipt, input.sessionId, answerFor(input.sessionId, input.requestMessageId) !== undefined);
+    if (decision === 'no_press' || decision === 'answered') return { status: 'unavailable', reason: decision } as const;
+    if (decision === 'already') return { status: 'existing' } as const;
+    const entry = [...receipts.entries()].find(([, item]) => item === receipt)!;
+    receipts.set(entry[0], { ...receipt!, undispatched: true });
+    state.recorded += 1;
+    return { status: 'stored' } as const;
+  };
   return {
     state,
     messages,
+    receiptOf: (owner: string, messageId: string) => receiptOfMessage(owner, messageId),
     /** A different owner or conversation: nothing the earlier press stored is found any more. */
     forget: () => receipts.clear(),
     addTypedAnswer,
@@ -225,6 +262,7 @@ function pressLedger() {
       endSession: async () => true,
       addMessage,
       addTypedAnswer,
+      markPressUndispatched,
     }) as unknown as ConversationStore,
   };
 }
@@ -6631,13 +6669,12 @@ describe('Windows Voice typed input in the live Realtime conversation', () => {
     });
 
     describe('between the commit and the dispatch', () => {
-      it('commits a press whose call ends while it is being saved, sends and pins nothing, and answers a resend from storage alone', async () => {
-        const ledger = pressLedger();
-        const first = await connect(ledger, '9021');
+      const endMidSave = async (ledger: ReturnType<typeof pressLedger>, conversationId: string, id: string, fault?: LedgerFault) => {
+        const first = await connect(ledger, conversationId);
         const noteRequest = vi.spyOn(first.app.workContext, 'noteRequest');
         let release!: () => void;
         ledger.state.gate = new Promise<void>(resolve => { release = resolve; });
-        const id = inputTextId();
+        if (fault) ledger.state.fault = fault;
         sendTyped(first, id, 'Send the invoice');
         await until(() => ledger.state.attempts === 1, 'press save started');
         first.browser.close();
@@ -6645,13 +6682,23 @@ describe('Windows Voice typed input in the live Realtime conversation', () => {
         release();
         delete ledger.state.gate;
         await until(() => ledger.messages.length === 1, 'press committed');
+        return { first, noteRequest };
+      };
+
+      it('commits a press whose call ends while it is being saved, sends and pins nothing, records it as never dispatched and answers a resend from storage alone', async () => {
+        const ledger = pressLedger();
+        const id = inputTextId();
+        const { first, noteRequest } = await endMidSave(ledger, '9021', id);
+        await until(() => ledger.state.recorded === 1, 'never-dispatched record');
         await settle(liveSockets);
         expect(typedItems(first)).toHaveLength(0);
         expect(responseCreates(first)).toHaveLength(0);
         expect(noteRequest).not.toHaveBeenCalled();
         expect(receipts(first)).toEqual([]);
+        // The first writer records it once, from the stored message, as the owner and conversation it was authenticated with.
+        expect(ledger.state.markInputs).toEqual([{ owner: first.owner, sessionId: '9021', requestMessageId: '1' }]);
 
-        // What is known afterwards is that the press is stored; whether the model ever heard it is not recorded anywhere.
+        // A resend is still answered `saved`: storage is the receipt, the mark adds evidence for History and this replay only.
         const second = await connect(ledger, '9021');
         sendTyped(second, id, 'Send the invoice');
         await until(() => receipts(second).length === 1, 'saved receipt');
@@ -6660,8 +6707,105 @@ describe('Windows Voice typed input in the live Realtime conversation', () => {
         expect(typedItems(second)).toHaveLength(0);
         expect(responseCreates(second)).toHaveLength(0);
         expect(ledger.messages).toHaveLength(1);
-        // Stored is the only thing known, so no device is told a reply is unavailable: that needs evidence the store does not give yet.
+        expect(ledger.state.marks).toBe(1);
+        expect(await saveVoicePress(ledger.connect('9021'), { owner: first.owner, id, sessionId: '9021', text: 'Send the invoice' }))
+          .toEqual({ status: 'saved', saved: { messageId: '1', sessionId: '9021', turnId: '1', dispatch: 'undispatched' } });
+        // No new frame tells a device a reply is unavailable: the relay's reply.unavailable stays the live turn's own, never a replay.
         expect([...first.received, ...second.received].filter(e => e.type === 'jarvis.voice.reply.unavailable')).toEqual([]);
+      });
+
+      it('leaves the press unknown, with no retry and no failed close, when the record cannot be written', async () => {
+        const ledger = pressLedger();
+        const logs: string[] = [];
+        const id = inputTextId();
+        ledger.state.markFault = 'throw';
+        const first = await connect(ledger, '9027', logs);
+        let release!: () => void;
+        ledger.state.gate = new Promise<void>(resolve => { release = resolve; });
+        sendTyped(first, id, 'Send the invoice');
+        await until(() => ledger.state.attempts === 1, 'press save started');
+        first.browser.close();
+        await settle(liveSockets);
+        release();
+        delete ledger.state.gate;
+        await until(() => ledger.state.marks === 1, 'record attempted');
+        await settle(liveSockets);
+        expect(ledger.state.marks).toBe(1);
+        expect(ledger.state.recorded).toBe(0);
+        await until(() => logs.join('').includes('"outcome":"unrecorded"'), 'record failure logged');
+        expect(logs.join('')).not.toContain('Timeout waiting for the receipt lock');
+
+        const second = await connect(ledger, '9027');
+        sendTyped(second, id, 'Send the invoice');
+        await until(() => receipts(second).length === 1, 'saved receipt');
+        expect(receipts(second)[0]).toMatchObject({ status: 'accepted', messageId: '1' });
+        expect(await saveVoicePress(ledger.connect('9027'), { owner: first.owner, id, sessionId: '9027', text: 'Send the invoice' }))
+          .toEqual({ status: 'saved', saved: { messageId: '1', sessionId: '9027', turnId: '1' } });
+        expect(typedItems(second)).toHaveLength(0);
+        expect(ledger.state.marks).toBe(1);
+      });
+
+      it('never records a press whose save ended unknown, whose replay found it stored or that was handed to the model', async () => {
+        // A save that committed and then lost its answer after the call ended: it may have been the first writer, and it may not.
+        const lost = pressLedger();
+        const lostId = inputTextId();
+        const { first: lostFirst } = await endMidSave(lost, '9028', lostId, 'lose_ack');
+        await settle(liveSockets);
+        expect(lost.state.marks).toBe(0);
+        expect(typedItems(lostFirst)).toHaveLength(0);
+
+        // A press this call stored and dispatched, whose call then ends.
+        const sent = pressLedger();
+        const sentId = inputTextId();
+        const dispatched = await connect(sent, '9029');
+        sendTyped(dispatched, sentId, 'Send the invoice');
+        await until(() => receipts(dispatched).length === 1, 'accepted receipt');
+        expect(typedItems(dispatched)).toHaveLength(1);
+        dispatched.browser.close();
+        await settle(liveSockets);
+        expect(sent.state.marks).toBe(0);
+
+        // A replay of a stored press whose call ends before the replay is answered is `saved`: only the first writer may record.
+        const replayed = await connect(sent, '9029');
+        let release!: () => void;
+        sent.state.gate = new Promise<void>(resolve => { release = resolve; });
+        sendTyped(replayed, sentId, 'Send the invoice');
+        await until(() => sent.state.attempts === 2, 'replay started');
+        replayed.browser.close();
+        await settle(liveSockets);
+        release();
+        delete sent.state.gate;
+        await settle(liveSockets);
+        expect(sent.state.marks).toBe(0);
+        expect(sent.state.recorded).toBe(0);
+        expect(typedItems(replayed)).toHaveLength(0);
+      });
+
+      it('ends a call whose reply cannot be saved with a retryable close, records nothing, and never dispatches or repeats the press', async () => {
+        const ledger = pressLedger();
+        const id = inputTextId();
+        const first = await connect(ledger, '9030');
+        sendTyped(first, id, 'Read my notes');
+        await until(() => receipts(first).length === 1, 'accepted receipt');
+        expect(typedItems(first)).toHaveLength(1);
+        ledger.state.answerFault = 'throw';
+        const closed = new Promise<number>(resolve => first.browser.once('close', code => resolve(code)));
+        speakReply(first, 'resp_notes', 'Here are your notes.');
+        expect(await closed).toBe(1011);
+        await settle(liveSockets);
+        // The press went to the model, so it is not recorded as never dispatched, and nothing in the call is run a second time.
+        expect(ledger.state.marks).toBe(0);
+        expect(typedItems(first)).toHaveLength(1);
+        expect(first.received.filter(e => e.type === 'jarvis.voice.reply.unavailable')).toEqual([]);
+
+        const second = await connect(ledger, '9030');
+        sendTyped(second, id, 'Read my notes');
+        await until(() => receipts(second).length === 1, 'saved receipt');
+        expect(receipts(second)[0]).toMatchObject({ status: 'accepted', messageId: '1' });
+        await settle(liveSockets);
+        expect(typedItems(second)).toHaveLength(0);
+        expect(responseCreates(second)).toHaveLength(0);
+        expect(ledger.state.marks).toBe(0);
       });
     });
 
@@ -7893,6 +8037,106 @@ describe('work that keeps running when Dan interrupts the audio', () => {
       stop(shared, { callId: 'call_one' });
       expect(await closed).toBe(1008);
     });
+
+    // Every frame the relay sends is checked by the shared schemas a device is built against, and so is every one this test sends.
+    const onTheWire = (relay: Relay) => {
+      const check = (type: string, schema: { parse: (value: unknown) => unknown }) => sent(relay, type).forEach(frame => schema.parse(frame));
+      check('jarvis.voice.input_text.ready', voiceInputTextReadySchema);
+      check('jarvis.voice.control.ready', voiceControlReadySchema);
+      check('jarvis.voice.input_text.receipt', voiceInputTextReceiptSchema);
+      check('jarvis.voice.reply.unavailable', voiceReplyUnavailableSchema);
+      check('jarvis.voice.work.active', voiceWorkActiveSchema);
+      check('jarvis.voice.work.stop.result', voiceWorkStopResultSchema);
+    };
+
+    it.each(['windows', 'iphone'] as const)('keeps one contract with a %s device in both directions, during speech and after a lookup, and tells no joins it cannot honour', async (scope) => {
+      const pi = lookups({ 'Weather in Aarhus?': 'Sunny.' });
+      const relay = await startRelay(storeFor(`wk30-${scope}`), pi.agent, undefined, { headers: { 'x-jarvis-voice-scope': scope } });
+      const order = relay.received.map(event => event.type);
+      const control = sent(relay, 'jarvis.voice.control.ready');
+      // One capability frame follows the typed-input one. The relay has no steering consumer, so it never advertises joins.
+      expect(control).toEqual([{ type: 'jarvis.voice.control.ready', workStop: true }]);
+      expect(order.indexOf('jarvis.voice.control.ready')).toBe(order.indexOf('jarvis.voice.input_text.ready') + 1);
+      expect(sent(relay, 'jarvis.voice.input_text.ready')).toEqual([
+        { type: 'jarvis.voice.input_text.ready', maxChars: 4000, interruptResponse: true, acceptsMicrophoneSuspended: true },
+      ]);
+      const typedSchema = voiceInputTextSchemaFor(voiceControlReadySchema.parse(control[0]), { iphone: scope === 'iphone' });
+
+      micOn(relay);
+      await ask(relay, 'one', 'Weather in Aarhus?');
+      await until(() => pi.ran.length === 1 && running(relay).length === 1, 'lookup running and announced');
+      await speaks(relay, 'item_cut', 'Wait, one second');
+      relay.sendUpstream({ type: 'response.created', response: { id: 'resp_playing' } });
+      speakAudio(relay, 'resp_playing');
+      await until(() => relay.received.some(e => e.type === 'jarvis.voice.response.started'), 'reply playing');
+
+      // A typed Send over the playing reply is a frame the schema accepts; one naming an unadvertised join is neither valid nor honoured.
+      const typedFrame = { type: 'jarvis.voice.input_text', clientMessageId: crypto.randomUUID(), text: 'And in Oslo?', microphoneSuspended: true };
+      expect(typedSchema.safeParse(typedFrame).success).toBe(true);
+      relay.browser.send(JSON.stringify(typedFrame));
+      await until(() => sent(relay, 'jarvis.voice.input_text.receipt').length === 1, 'typed receipt');
+      expect(sent(relay, 'jarvis.voice.input_text.receipt')[0]).toMatchObject({ clientMessageId: typedFrame.clientMessageId, status: 'accepted' });
+      const joining = { ...typedFrame, clientMessageId: crypto.randomUUID(), joins: '1' };
+      expect(typedSchema.safeParse(joining).success).toBe(false);
+      relay.browser.send(JSON.stringify(joining));
+      await until(() => sent(relay, 'jarvis.voice.input_text.receipt').length === 2, 'join receipt');
+      expect(sent(relay, 'jarvis.voice.input_text.receipt')[1]).toEqual({
+        type: 'jarvis.voice.input_text.receipt', clientMessageId: joining.clientMessageId, status: 'rejected', reason: 'invalid',
+      });
+
+      // The work frames: what the schema accepts, the relay answers by the ids; what it refuses is answered invalid with no ids.
+      const stopFrame = { type: 'jarvis.voice.work.stop', ...named('one') };
+      expect(voiceWorkStopSchema.safeParse(stopFrame).success).toBe(true);
+      stop(relay, named('one'));
+      await until(() => results(relay).length === 1, 'stop answered');
+      expect(voiceWorkStopResultSchema.parse(results(relay)[0])).toEqual(result('stopped', named('one')));
+      for (const frame of [
+        { callId: 'call_one', responseId: 'resp_other' }, { callId: 'call_unknown' },
+        { callId: 'call_one', ownerId: 'someone' }, { responseId: 'resp_call_one' }, { callId: 'call one' },
+      ] as Array<Record<string, string>>) {
+        const before = results(relay).length;
+        const valid = voiceWorkStopSchema.safeParse({ type: 'jarvis.voice.work.stop', ...frame }).success;
+        stop(relay, frame);
+        await until(() => results(relay).length > before, 'stop answered');
+        const answer = voiceWorkStopResultSchema.parse(results(relay).at(-1));
+        expect(answer).toEqual(valid ? result('not_running', frame) : result('rejected', {}, 'invalid'));
+      }
+      expect(pi.aborted('Weather in Aarhus?')).toBe(true);
+      onTheWire(relay);
+    });
+
+    it('offers no typed or work control on a Home briefing call and keeps an ordinary call opened afterwards fully working', async () => {
+      const home = await startRelay(storeFor('wk31'), lookups({}).agent, undefined, {
+        headers: { ...windowsHeaders, 'x-jarvis-home-briefing': '1' },
+      });
+      for (const type of ['jarvis.voice.input_text.ready', 'jarvis.voice.control.ready', 'jarvis.voice.work.active']) {
+        expect(sent(home, type)).toEqual([]);
+      }
+      const typedFrame = { type: 'jarvis.voice.input_text', clientMessageId: crypto.randomUUID(), text: 'Hello' };
+      home.browser.send(JSON.stringify(typedFrame));
+      await until(() => sent(home, 'jarvis.voice.input_text.receipt').length === 1, 'briefing receipt');
+      expect(voiceInputTextReceiptSchema.parse(sent(home, 'jarvis.voice.input_text.receipt')[0])).toEqual({
+        type: 'jarvis.voice.input_text.receipt', clientMessageId: typedFrame.clientMessageId, status: 'rejected', reason: 'unavailable',
+      });
+      // The capability is the whole call's, not the briefing turn's: it does not return when the briefing has been spoken.
+      const closed = new Promise<number>(resolve => home.browser.once('close', code => resolve(code)));
+      stop(home, { callId: 'call_any' });
+      expect(await closed).toBe(1008);
+      expect(results(home)).toEqual([]);
+      onTheWire(home);
+
+      const pi = lookups({ 'Weather in Bergen?': 'Fog.' });
+      const later = await startRelay(storeFor('wk32'), pi.agent, undefined, { headers: windowsHeaders });
+      expect(sent(later, 'jarvis.voice.control.ready')).toEqual([{ type: 'jarvis.voice.control.ready', workStop: true }]);
+      micOn(later);
+      await ask(later, 'later', 'Weather in Bergen?');
+      await until(() => pi.ran.length === 1 && running(later).length === 1, 'later lookup running and announced');
+      pi.finish('Weather in Bergen?');
+      await until(() => outputOf(later, 'later') !== undefined, 'later lookup delivered');
+      expect(outputOf(later, 'later')).toEqual({ ok: true, outcome: 'ok', answer: 'Fog.' });
+      expect(await types(later, 'And in Oslo?')).toMatchObject({ status: 'accepted' });
+      onTheWire(later);
+    });
   });
 
   // Joined with the stop view each owner message pins (core/work-context) and the execution boundary's job validity.
@@ -8172,6 +8416,127 @@ describe('work that keeps running when Dan interrupts the audio', () => {
       expect(context.stopForRequest(owner, second, { mayStopItself: false })).toEqual({
         kind: 'stop', entry: expect.objectContaining({ stopId: 'stop-2' }),
       });
+    });
+  });
+
+  // The scroll Dan was looking at when he began to speak or his typed Send was accepted travels with that request, read once. The
+  // fast path can then refuse to stop a newer scroll for words said about an earlier one; this relay only captures and hands it on.
+  describe('the scroll in view when a request begins', () => {
+    /** A Windows call bound to a shared tab whose app confirms every scroll command, as the real client does. */
+    const sharedTab = async (relay: Relay) => {
+      const owner = relay.owner;
+      const lease = crypto.randomUUID();
+      const tabId = `web-${crypto.randomUUID()}`;
+      const grant = crypto.randomUUID();
+      const connection = relay.broker.connect(owner, () => true, false, lease);
+      relay.broker.updateSnapshot(owner, connection.sessionId, {
+        device: { kind: 'desktop' }, windows: [{ viewId: tabId, title: 'Forecast' }], contextPanelOpen: true,
+      } as WorkspaceSnapshot, lease);
+      const disconnect = relay.broker.windowsBrowser.connect(owner, connection.sessionId, (frame) => {
+        if (frame.kind === 'cancel') return true;
+        setImmediate(() => relay.broker.windowsBrowser.receipt(owner, connection.sessionId, frame.id, frame.tabId, true,
+          { acted: true, action: 'scroll', scrollState: frame.kind === 'act' && frame.input.mode === 'stop' ? 'stopped' : 'running' }));
+        return true;
+      });
+      const origin: WindowsTurnOrigin = { ownerId: owner, clientId: lease, surface: 'browser', tabId, grant };
+      micOn(relay);
+      relay.browser.send(JSON.stringify({
+        type: 'jarvis.voice.input_audio.append', audio: 'AAE=',
+        windowsOrigin: { sessionId: connection.sessionId, surface: 'browser', tabId }, windowsTabGrant: grant,
+      }));
+      await until(() => relay.upstreamEvents.some(e => e.type === 'input_audio_buffer.append'), 'call bound to the shared tab');
+      let pages = 0;
+      const act = async (mode: 'continuous' | 'stop') => {
+        const snapshotId = `snap-${pages += 1}`;
+        relay.broker.recordWindowsBrowserSnapshot(origin, tabId, { supportsContinuousScroll: true, snapshotId, url: 'https://www.dr.dk/' });
+        await relay.broker.requestWindowsBrowser(origin, {
+          kind: 'act', tabId,
+          input: { tabId, snapshotId, elementIndex: 0, action: 'scroll', ...(mode === 'continuous' ? { direction: 'down' as const } : {}), mode },
+        }, new AbortController().signal);
+      };
+      const running = () => relay.broker.windowsBrowserScrollState(origin, tabId);
+      return {
+        disconnect,
+        /** Reads the page, so the broker holds scroll state for the tab without anything scrolling. */
+        read: () => relay.broker.recordWindowsBrowserSnapshot(origin, tabId, { supportsContinuousScroll: true, snapshotId: `snap-${pages += 1}`, url: 'https://www.dr.dk/' }),
+        /** Starts a continuous scroll and returns the motion the broker names for it. */
+        start: async () => { await act('continuous'); return running()!.motion!; },
+        stop: async () => { await act('stop'); expect(running()!.continuousScrollActive).toBe(false); },
+      };
+    };
+    const cueOf = (callId: string) => executorHook.seen.find(request => request.callId === callId)?.motionAtCue;
+
+    it('names the scroll running when Dan began to speak, never one that started while his words were still being transcribed, and keeps running siblings', async () => {
+      const pi = lookups({ 'Who organized the meeting?': 'Anders Berg organized it.', 'Where is the budget?': 'In the shared folder.' });
+      const relay = await startRelay(storeFor('wk20'), pi.agent, undefined, { headers: windowsHeaders });
+      const tab = await sharedTab(relay);
+      const first = await tab.start();
+
+      relay.sendUpstream({ type: 'input_audio_buffer.speech_started', item_id: 'item_first' });
+      // The scroll Dan was watching ends and another begins before his words are final and the model calls its tool.
+      await tab.stop();
+      const second = await tab.start();
+      expect(second.motionId).not.toBe(first.motionId);
+      await relay.commitTurn('item_first');
+      relay.sendMai({ type: 'conversation.item.input_audio_transcription.completed', transcript: 'Who organized the meeting?' });
+      relay.sendUpstream(completedToolResponse('call_first', VOICE_TOOL_ASK_JARVIS, { request: 'Who organized the meeting?' }));
+      await until(() => pi.ran.length === 1, 'first lookup started');
+      expect(cueOf('call_first')).toEqual({ kind: 'motion', motion: first });
+
+      // The next request began while the newer scroll ran, so it names that one; the earlier lookup is untouched.
+      await ask(relay, 'second', 'Where is the budget?');
+      await until(() => pi.ran.length === 2, 'second lookup started');
+      expect(cueOf('call_second')).toEqual({ kind: 'motion', motion: second });
+      expect(pi.aborted('Who organized the meeting?')).toBe(false);
+      expect(pi.aborted('Where is the budget?')).toBe(false);
+    });
+
+    it('reads nothing scrolling as none, and a tab or connection it cannot read as unknown, never one for the other', async () => {
+      const pi = lookups({ 'First question': 'One.', 'Second question': 'Two.', 'Third question': 'Three.' });
+      const relay = await startRelay(storeFor('wk21'), pi.agent, undefined, { headers: windowsHeaders });
+      const tab = await sharedTab(relay);
+
+      // The broker holds no scroll record for the tab yet, so it cannot say nothing scrolls.
+      await ask(relay, 'unread', 'First question');
+      await until(() => pi.ran.length === 1, 'first lookup started');
+      expect(cueOf('call_unread')).toEqual({ kind: 'unknown' });
+
+      tab.read();
+      await ask(relay, 'idle', 'Second question');
+      await until(() => pi.ran.length === 2, 'second lookup started');
+      expect(cueOf('call_idle')).toEqual({ kind: 'none' });
+
+      tab.disconnect();
+      await ask(relay, 'cut', 'Third question');
+      await until(() => pi.ran.length === 3, 'third lookup started');
+      expect(cueOf('call_cut')).toEqual({ kind: 'unknown' });
+    });
+
+    it('captures a typed Send at acceptance, so a scroll that begins before its lookup runs is not the one it means', async () => {
+      const pi = lookups({ 'Check the forecast': 'Rain.' });
+      const relay = await startRelay(storeFor('wk22'), pi.agent, undefined, { headers: windowsHeaders });
+      const tab = await sharedTab(relay);
+      const earlier = await tab.start();
+
+      expect(await types(relay, 'Check the forecast')).toMatchObject({ status: 'accepted' });
+      await tab.stop();
+      const later = await tab.start();
+      expect(later.motionId).not.toBe(earlier.motionId);
+      created(relay, 0, 'resp_typed');
+      relay.sendUpstream(completedToolResponse('call_typed', VOICE_TOOL_ASK_JARVIS, { request: 'Check the forecast' }, 'resp_typed'));
+      await until(() => pi.ran.length === 1, 'typed lookup started');
+
+      expect(cueOf('call_typed')).toEqual({ kind: 'motion', motion: earlier });
+    });
+
+    it('hands an iPhone request no cue, since nothing there can scroll a shared tab', async () => {
+      const pi = lookups({ 'What is on my agenda today?': 'Nothing.' });
+      const relay = await startRelay(storeFor('wk23'), pi.agent, undefined, { headers: { 'x-jarvis-voice-scope': 'iphone' } });
+      micOn(relay);
+      await ask(relay, 'agenda');
+      await until(() => pi.ran.length === 1, 'lookup started');
+
+      expect(executorHook.seen.find(request => request.callId === 'call_agenda')).not.toHaveProperty('motionAtCue');
     });
   });
 });

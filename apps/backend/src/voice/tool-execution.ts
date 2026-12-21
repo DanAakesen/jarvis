@@ -2,7 +2,7 @@ import type { FastifyRequest } from 'fastify';
 import type { BackendModule } from '../modules.js';
 import type { BriefingTurn } from '../home/briefing.js';
 import type { VisualContext } from '../core/visual-context.js';
-import { rememberFastPathAnswer, startWindowsVoiceFastPath, takeFastPathAnswer } from '../core/reflex.js';
+import { rememberFastPathAnswer, startWindowsVoiceFastPath, takeFastPathAnswer, type WindowsVoiceFastPathOptions } from '../core/reflex.js';
 import { executeUiNavigationToolRequest } from '../ui-navigation/tool.js';
 import type { IphoneVoiceVision } from './iphone-vision.js';
 import type { PiVoiceTurns } from './pi-voice.js';
@@ -13,6 +13,7 @@ import {
   VOICE_TOOL_NAVIGATE_JARVIS_UI,
   refuseVoiceToolCall,
   voiceToolIdentity,
+  type MotionAtCue,
   type VoiceToolExecutor,
   type VoiceToolOutput,
   type VoiceToolOutputSettlement,
@@ -148,6 +149,15 @@ export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor 
     host.emitToolState('started', request.callId);
     run.dispatched();
     try {
+      // The cue travels as the caller captured it, never re-read here. `expectedMotion` is not an option of the core fast path yet, so
+      // it is ignored there until the Decision owner's option lands; typing it here keeps that join to this one object.
+      const options: WindowsVoiceFastPathOptions & { readonly expectedMotion?: MotionAtCue } = {
+        mode: 'final',
+        turnId: request.turnId,
+        turnLedger: app.windowsAppTurnLedger,
+        ...(timingAttempt ? { timingHooks: timingAttempt.hooks } : {}),
+        ...(request.motionAtCue ? { expectedMotion: request.motionAtCue } : {}),
+      };
       const fastPath = await startWindowsVoiceFastPath(
         ownerRequest,
         app.reflexClassifier,
@@ -155,12 +165,7 @@ export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor 
         request.messageId,
         request.windowsOrigin,
         signal,
-        {
-          mode: 'final',
-          turnId: request.turnId,
-          turnLedger: app.windowsAppTurnLedger,
-          ...(timingAttempt ? { timingHooks: timingAttempt.hooks } : {}),
-        },
+        options,
       );
       if (!run.isCurrent()) {
         timingAttempt?.finish({ kind: 'cancelled' }, { emitToClient: false });
