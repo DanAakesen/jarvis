@@ -221,6 +221,19 @@ struct JarvisChatScreen: View {
         )
     }
 
+    /// Stages who this Chat is for a call started from here, before Voice opens. Only a call that is about to start
+    /// takes it: opening a call that is already running (the mini-orb) carries nothing, and a refused navigation
+    /// clears it, so it never waits for a later, unrelated Voice open.
+    private func openVoice(camera: Bool = false) {
+        voiceModel?.stageLaunchOrigin(model.voiceLaunchOrigin())
+        if camera { voiceModel?.startsWithCamera = true }
+        onNavigate(.voice)
+        if navigation.currentDestination != .voice {
+            voiceModel?.clearLaunchOrigin()
+            if camera { voiceModel?.startsWithCamera = false }
+        }
+    }
+
     /// The conversation, the composer and the page chrome are separate types (#2454): one type for all of Chat came
     /// close to the size that overflowed the phone's main-thread stack on other pages.
     private var layout: some View {
@@ -890,6 +903,21 @@ struct JarvisChatScreen: View {
                             title: copy(.keptRequestAddToMessage),
                             accessibilityTitle: "Add the photo kept apart to a new message"
                         ) { model.addKeptRequestToMessage() }
+                    } else if model.keptVoicePressIsNext {
+                        if model.keptVoicePressNeedsCheck {
+                            JarvisLabelledButton(
+                                title: copy(.keptVoiceCheckAction),
+                                isDisabled: !model.canCheckKeptVoicePress,
+                                accessibilityTitle: "Check whether the message from your call is already in the conversation"
+                            ) { model.checkKeptVoicePress() }
+                        }
+                        JarvisLabelledButton(
+                            title: model.keptVoicePressSendAgainTitle,
+                            isDisabled: !model.canSendKeptVoicePressAsNew,
+                            accessibilityTitle: model.keptVoicePressTargetsEarlierChat
+                                ? "Send the message from your call again as a new message to the earlier Chat it was made from"
+                                : "Send the message from your call again as a new message here"
+                        ) { model.sendKeptVoicePressAsNew() }
                     } else if model.hasRetryCandidate {
                         JarvisLabelledButton(
                             title: model.retryWaitsForRunningTurn ? copy(.retryAfterReply) : "Retry",
@@ -926,7 +954,11 @@ struct JarvisChatScreen: View {
                         .foregroundStyle(design.palette.inkMuted)
                         .lineLimit(2)
                         .jarvisPadding(.horizontal, .large)
-                        .accessibilityLabel("Message Retry sends: \(preview)")
+                        .accessibilityLabel(
+                            model.keptVoicePressIsNext
+                                ? "Message from your call, not sent again: \(preview)"
+                                : "Message Retry sends: \(preview)"
+                        )
                 }
                 attachmentStrip(model.keptRequestAttachments, identifierPrefix: "chat.keptPhoto", removable: false)
             }
@@ -1077,7 +1109,7 @@ struct JarvisChatScreen: View {
                     dictation.finishAndSend()
                 } else {
                     dictation.stop()
-                    if model.canSend { sendMessage() } else { onNavigate(.voice) }
+                    if model.canSend { sendMessage() } else { openVoice() }
                 }
             }
         )
@@ -1160,10 +1192,7 @@ struct JarvisChatScreen: View {
         guard !model.fixtureMode else { return }
         if isScreenSharing { stopScreenSharing() }
         // Live video lives in Voice now; open it with the camera already on.
-        voiceModel?.startsWithCamera = true
-        onNavigate(.voice)
-        // Navigation can be refused; the flag must not wait for a later, unrelated Voice open.
-        if navigation.currentDestination != .voice { voiceModel?.startsWithCamera = false }
+        openVoice(camera: true)
     }
 
     private func completeCameraPhoto(_ data: Data) {

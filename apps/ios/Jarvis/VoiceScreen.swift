@@ -113,7 +113,10 @@ struct VoiceScreenView: View {
             model.acknowledgeStop()
             enter()
         }
-        .onDisappear { model.startsWithCamera = false }
+        .onDisappear {
+            model.startsWithCamera = false
+            model.clearLaunchOrigin()
+        }
         .task {
             if !fixtureMode, model.voiceState.canStartSession, !model.skipsAutomaticStart {
                 #if targetEnvironment(simulator)

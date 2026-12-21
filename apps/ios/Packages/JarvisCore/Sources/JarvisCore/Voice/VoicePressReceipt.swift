@@ -63,16 +63,42 @@ public struct VoiceHeldPress: Equatable, Sendable {
         }
     }
 
+    /// The Chat conversation the owner was in when they started the call, and the signed-in session that named it.
+    public struct LaunchOrigin: Equatable, Sendable {
+        public let epoch: Int
+        public let chatSessionID: String
+
+        /// Nil unless both are known and the conversation id is a real one.
+        public init?(epoch: Int?, chatSessionID: String?) {
+            guard let epoch, let chatSessionID, StoredMessageID.isValid(chatSessionID) else { return nil }
+            self.epoch = epoch
+            self.chatSessionID = chatSessionID
+        }
+    }
+
     public let clientMessageID: String
     public let scope: Scope?
     /// The root message id when the press knows it. A press only learns it from the server, so it is usually nil and
     /// any non-empty root then agrees.
     public let knownRoot: String?
+    /// The Chat the owner left to start the call this press was typed in, when Chat itself said so at that moment. It is
+    /// not the Voice conversation and not whatever Chat is open later: a call started from Home, CarPlay, the Watch or
+    /// an App Intent has none, and none is ever inferred.
+    public let launchOrigin: LaunchOrigin?
 
-    public init(clientMessageID: String, scope: Scope?, knownRoot: String? = nil) {
+    public init(
+        clientMessageID: String, scope: Scope?, knownRoot: String? = nil, launchOrigin: LaunchOrigin? = nil
+    ) {
         self.clientMessageID = clientMessageID
         self.scope = scope
         self.knownRoot = knownRoot
+        self.launchOrigin = launchOrigin
+    }
+
+    /// The Chat the press came from, only while the signed-in session is still the one that named it.
+    public func originChatSessionID(epoch: Int) -> String? {
+        guard let launchOrigin, launchOrigin.epoch == epoch else { return nil }
+        return launchOrigin.chatSessionID
     }
 
     /// The press's own message in the owner's History, read for `epoch`'s session. Nil for anything that does not prove

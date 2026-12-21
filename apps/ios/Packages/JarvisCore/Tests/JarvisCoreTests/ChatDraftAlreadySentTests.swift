@@ -1059,6 +1059,93 @@ final class ChatSubmissionPressTests: XCTestCase {
             )
         }
     }
+
+    // MARK: Exact lookup of one press
+
+    private func lookupResponse(_ status: Int, _ fields: [String: Any]? = nil) -> HTTPResponse {
+        let body = fields.flatMap { try? JSONSerialization.data(withJSONObject: $0) } ?? Data()
+        return HTTPResponse(statusCode: status, body: body)
+    }
+
+    private func voiceLookup(source: String? = nil) throws -> StoredSubmissionExpectation {
+        try XCTUnwrap(StoredSubmissionExpectation(
+            submissionID: id, channel: .voice, kind: .voice, sessionID: "12", sourceTurnID: source
+        ))
+    }
+
+    private func voiceBody(_ extra: [String: Any] = [:]) -> [String: Any] {
+        var fields: [String: Any] = [
+            "submissionId": id.rawValue.uppercased(), "kind": "voice", "channel": "voice", "sessionId": "12",
+            "messageId": "88", "sourceTurnId": "88",
+        ]
+        fields.merge(extra) { $1 }
+        return fields
+    }
+
+    func testTheLookupAsksReadOnlyForOnePressByItsOwnIDAndConversationAndSendsNoWords() async throws {
+        let transport = ScriptedTransport([.success(lookupResponse(200, voiceBody()))])
+        let client = try pressChat(transport)
+        let answer = try await client.submission(try voiceLookup(source: "88"))
+        guard case .stored(let found) = answer else { return XCTFail("\(answer)") }
+        XCTAssertEqual([found.sessionID, found.messageID, found.sourceTurnID], ["12", "88", "88"])
+
+        let sent = await transport.requests()
+        let request = try XCTUnwrap(sent.first)
+        XCTAssertEqual(request.method, .get)
+        XCTAssertNil(request.body, "The lookup carries no words")
+        XCTAssertEqual(request.headers["Cache-Control"], "no-store")
+        let url = try XCTUnwrap(URLComponents(url: request.url, resolvingAgainstBaseURL: false))
+        XCTAssertTrue(url.path.hasSuffix("/conversation/submissions/\(id.rawValue)"))
+        XCTAssertEqual(
+            url.queryItems?.map { "\($0.name)=\($0.value ?? "")" },
+            ["sessionId=12", "channel=voice", "kind=voice", "sourceTurnId=88"]
+        )
+    }
+
+    func testOnlyAValidatedStoredReplyIsEvidenceAndEveryOtherAnswerSaysNothingAboutTheWords() async throws {
+        let wrongPress = voiceBody(["submissionId": ChatSubmissionID.mint().rawValue])
+        let cases: [(Result<HTTPResponse, any Error>, StoredSubmissionLookup.Reason)] = [
+            (.success(lookupResponse(404, ["error": "No receipt."])), .notFound),
+            (.success(lookupResponse(409, ["error": "Another press."])), .conflict),
+            (.success(lookupResponse(503, ["error": "Unavailable."])), .unavailable),
+            (.success(lookupResponse(400, ["error": "Malformed."])), .refused),
+            (.success(lookupResponse(500)), .failed),
+            (.success(lookupResponse(200, ["messageId": "88"])), .unreadable),
+            (.success(lookupResponse(200, wrongPress)), .unreadable),
+            (.success(HTTPResponse(statusCode: 200, body: Data("not json".utf8))), .unreadable),
+            (.failure(JarvisClientError.networkFailure), .failed),
+        ]
+        for (result, reason) in cases {
+            let transport = ScriptedTransport([result])
+            let answer = try await pressChat(transport).submission(try voiceLookup())
+            XCTAssertEqual(answer, .unknown(reason), "\(reason)")
+            let sent = await transport.requests()
+            XCTAssertEqual(sent.count, 1, "A failed lookup is never retried into another request")
+        }
+    }
+
+    func testAStoredAnswerIsReadThroughTheCursorOneRowAndOnlyAnExactRowIsReturned() async throws {
+        func page(_ id: String) -> HTTPResponse { lookupResponse(200, ["messages": [storedRow(id, role: "jarvis")]]) }
+        let transport = ScriptedTransport([.success(page("89")), .success(page("90"))])
+        let client = try pressChat(transport)
+        let exact = try await client.storedMessage(id: "89", sessionId: "12")
+        XCTAssertEqual(exact?.id, "89")
+        let first = await transport.requests().first
+        let url = try XCTUnwrap(URLComponents(url: try XCTUnwrap(first).url, resolvingAgainstBaseURL: false))
+        XCTAssertEqual(
+            url.queryItems?.map { "\($0.name)=\($0.value ?? "")" }, ["limit=1", "before=90", "sessionId=12"],
+            "One row, ending at the answer, in the conversation the press was made in"
+        )
+        let other = try await client.storedMessage(id: "89", sessionId: "12")
+        XCTAssertNil(other, "A different row is not the answer")
+
+        // An id with no cursor in range makes no request at all.
+        let none = ScriptedTransport([])
+        let unreachable = try await pressChat(none).storedMessage(id: "9223372036854775807", sessionId: "12")
+        XCTAssertNil(unreachable)
+        let sent = await none.requests()
+        XCTAssertTrue(sent.isEmpty)
+    }
 }
 
 private func pressChat(_ transport: ScriptedTransport) throws -> JarvisChatClient {

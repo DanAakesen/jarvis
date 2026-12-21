@@ -138,6 +138,12 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
     private var typedHandoffInbox = VoiceTypedHandoffInbox()
     /// The epoch the running call belongs to. A call that outlives its session finds the inbox refusing it.
     private var sessionHandoffEpoch: Int?
+    /// The Chat a call was opened from, staged by that Chat just before Voice opens and taken once when the call
+    /// starts. Home, CarPlay, the Watch and Intents stage nothing, so such a call has no originating Chat and no Chat
+    /// is ever inferred for it later.
+    private var stagedLaunchOrigin: VoiceHeldPress.LaunchOrigin?
+    /// The originating Chat of the running call, copied onto every press made in it.
+    private var callLaunchOrigin: VoiceHeldPress.LaunchOrigin?
     var typedHandoffRevision: Int { typedHandoffInbox.revision }
     /// How long a sent message waits for the relay's receipt before the outcome is called unknown.
     private static let typedReceiptWait: Duration = .seconds(12)
@@ -415,6 +421,10 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
         guard !isStarting, !isEnding, !returnToChatRequested, sessionClient == nil else { return }
         startedFromCarPlay = fromCarPlay
         sessionHandoffEpoch = typedHandoffInbox.currentEpoch
+        // Only a Chat of this same signed-in session may have named the call's originating Chat.
+        callLaunchOrigin = fromCarPlay
+            ? nil : stagedLaunchOrigin.flatMap { $0.epoch == typedHandoffInbox.currentEpoch ? $0 : nil }
+        stagedLaunchOrigin = nil
         JarvisWatchBridge.shared.stopDictation()
         sessionGeneration += 1
         let generation = sessionGeneration
@@ -993,7 +1003,9 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
         // composer, including one edited away and back to the same words, is a new message under a new id.
         let origin = VoiceTypedInput.DraftOrigin(composer: typedDraft, claim: typedPressClaim)
         guard offersTyping, let client = sessionClient,
-              let submission = typedInput.submit(draft: typedDraft.text, scope: scope, origin: origin) else { return }
+              let submission = typedInput.submit(
+                  draft: typedDraft.text, scope: scope, launchOrigin: callLaunchOrigin, origin: origin
+              ) else { return }
         let generation = sessionGeneration
         let id = submission.clientMessageID
         typedPressClaim = VoicePressClaim(clientMessageID: id, composer: typedDraft)
@@ -1056,34 +1068,37 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
         typedInput.connectionLost()
     }
 
-    /// After a reconnect the relay has forgotten the dropped presses, so the owner's History answers instead: it names
-    /// a typed press by the id it was sent under (kind `voice`), in the conversation it was made in. This only reads.
-    /// Nothing is sent again; a press History does not hold, or a server that cannot say, stays unconfirmed with its
-    /// draft, and an account or call that changed meanwhile is ignored. Every conversation with an uncertain press is
-    /// read, a bounded number of pages deep through the server's cursor (`VoicePressHistorySearch`), so a press behind
-    /// the newest page is still found. A press the server marks as never handed to the model is not settled here: it
-    /// stays uncertain and goes to Chat with the call.
+    /// After a reconnect the relay has forgotten the dropped presses, so the server's own records answer instead. The
+    /// exact owner-scoped lookup (`GET /conversation/submissions/{id}`, for the Voice session the press was made in)
+    /// settles a press however far back it is; where it cannot answer, a bounded read of the owner's History still may.
+    /// This only reads. Nothing is sent again; a press the server does not confirm, or one it marks as never handed to
+    /// the model, stays unconfirmed with its draft and goes to Chat with the call. Reading nothing never means nothing was
+    /// stored. An account or call that changed meanwhile is ignored.
     private func confirmTypedPressesFromHistory() {
         guard let httpClient, let epoch = sessionHandoffEpoch, epoch == typedHandoffInbox.currentEpoch else { return }
-        let sessionIDs = typedInput.uncertainSessionIDs(epoch: epoch)
         let presses = typedInput.historyPresses(epoch: epoch)
-        guard !sessionIDs.isEmpty, !presses.isEmpty else { return }
+        guard !presses.isEmpty else { return }
         typedHistoryTask?.cancel()
         let generation = sessionGeneration
         typedHistoryTask = Task { [weak self] in
             let chat = JarvisChatClient(client: httpClient)
-            for sessionID in sessionIDs {
-                let group = presses.filter { $0.scope?.sessionID == sessionID }
-                let receipts = await VoicePressHistorySearch.receipts(for: group, epoch: epoch) { before in
+            let outcomes = await VoicePressCheck.outcomes(
+                for: presses,
+                epoch: epoch,
+                lookup: { try await chat.submission($0) },
+                readPage: { sessionID, before in
                     try? await chat.history(limit: VoicePressHistorySearch.pageSize, before: before, sessionId: sessionID)
+                },
+                readMessage: { sessionID, id in
+                    try? await chat.storedMessage(id: id, sessionId: sessionID)
                 }
-                guard !Task.isCancelled, let self, self.sessionGeneration == generation,
-                      self.sessionHandoffEpoch == epoch, epoch == self.typedHandoffInbox.currentEpoch else { return }
-                for press in group {
-                    guard let receipt = receipts[press.clientMessageID],
-                          let stored = self.typedInput.settle(receipt, epoch: epoch) else { continue }
-                    self.typedPressStored(stored)
-                }
+            )
+            guard !Task.isCancelled, let self, self.sessionGeneration == generation,
+                  self.sessionHandoffEpoch == epoch, epoch == self.typedHandoffInbox.currentEpoch else { return }
+            for press in presses {
+                guard case .stored(let receipt, _)? = outcomes[press.clientMessageID],
+                      let stored = self.typedInput.settle(receipt, epoch: epoch) else { continue }
+                self.typedPressStored(stored)
             }
         }
     }
@@ -1126,6 +1141,7 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
         typedInput.reset()
         typedDraft = ComposerDraft()
         typedOffered = false
+        callLaunchOrigin = nil
     }
 
     /// Chat adopts the handoff once. A Chat of another session epoch takes nothing.
@@ -1138,6 +1154,18 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
     func invalidateTypedHandoff() {
         typedHandoffInbox.invalidate()
         sessionHandoffEpoch = nil
+        stagedLaunchOrigin = nil
+        callLaunchOrigin = nil
+    }
+
+    /// Chat names itself as the originating Chat just before it opens Voice. Only a call that has not started takes it;
+    /// a call already running keeps the origin it began with, and an unusable origin stages nothing.
+    func stageLaunchOrigin(_ origin: VoiceHeldPress.LaunchOrigin?) {
+        stagedLaunchOrigin = (sessionClient == nil && !isStarting) ? origin : nil
+    }
+
+    func clearLaunchOrigin() {
+        stagedLaunchOrigin = nil
     }
 
     /// The shell moved to a new session epoch (sign-in or sign-out finished). Calls started earlier stay refused.

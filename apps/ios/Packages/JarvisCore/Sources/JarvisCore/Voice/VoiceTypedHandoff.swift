@@ -82,6 +82,32 @@ public struct VoiceTypedHandoff: Equatable, Sendable {
         return merged
     }
 
+    /// Where this handoff's words go once Chat has tried to keep each press apart. `keep` returns whether Chat kept
+    /// that press as a request of its own. A press with no identity that could not be kept falls back to ordinary text
+    /// (nothing can ever name it). A press that carries an identity is never folded into the text and never dropped:
+    /// its words may already be in the conversation, so it comes back in `unkept` for the owner to keep or recover.
+    public func placement(keeping keep: (Press) -> Bool) -> Placement {
+        var ordinary = text
+        var unkept: [Press] = []
+        for press in presses where !keep(press) {
+            if press.held == nil {
+                ordinary = Self.merge(press.text, into: ordinary)
+            } else {
+                unkept.append(press)
+            }
+        }
+        return Placement(ordinaryText: ordinary, unkept: unkept)
+    }
+
+    public struct Placement: Equatable, Sendable {
+        /// The words that belong in the draft: what the owner typed that no press owns, and any press with no identity
+        /// that could not be kept apart.
+        public let ordinaryText: String
+        /// Identified presses that could not be kept apart. Never draft text, and never dropped without a word: the
+        /// caller tells the owner.
+        public let unkept: [Press]
+    }
+
     /// Two calls that ended before Chat looked: both sets of words, in order, and the stronger warning.
     func followed(by later: VoiceTypedHandoff) -> VoiceTypedHandoff {
         let notice: VoiceTypedInput.Notice? = if self.notice == .mayBeSent || later.notice == .mayBeSent {

@@ -92,8 +92,15 @@
 "chat.keptRequestWaits" = "Another message waits apart from your draft. You can retry it when the reply ends.";
 "chat.keptRequestNeedsWords" = "A photo or file waits apart from your draft. Chat needs a message to send it. Add it to a new message once your draft is sent or cleared.";
 "chat.keptRequestAddToMessage" = "Add to message";
-"chat.keptVoiceNeverHandedOff" = "This message from your call is saved in the conversation, but Jarvis never received it, so it was not answered. Retry sends it again as a new message.";
+"chat.keptVoiceNeverHandedOff" = "This message from your call is saved in the conversation, but Jarvis never received it, so it was not answered. You can send it again as a new message.";
 "chat.keptVoiceAlreadyStored" = "This message from your call is already saved in the conversation, so nothing was sent again. Check the conversation for the reply.";
+"chat.keptVoiceStoredAnswered" = "This message from your call is saved in the conversation with a stored reply, so nothing was sent again. A stored reply does not show that the request was carried out.";
+"chat.keptVoiceCheck" = "This message from your call may already be in the conversation, so nothing was sent. Check what the conversation holds first. You decide whether to send it again, as a new message.";
+"chat.keptVoiceUnknown" = "The conversation could not say whether this message from your call arrived, so nothing was sent and it stays here. Check again, or send it again as a new message.";
+"chat.keptVoiceNotKept" = "A message from your call could not be kept in Chat, so nothing was sent and it was not added to your draft. Check the conversation before typing it again.";
+"chat.keptVoiceCheckAction" = "Check";
+"chat.keptVoiceSendNewHere" = "Send again here";
+"chat.keptVoiceSendNewEarlier" = "Send again to earlier Chat";
 "chat.keptBehindOne" = "One more kept message waits behind this one, in order. It comes up when this one is retried or dismissed.";
 "chat.keptBehindMany" = "%ld more kept messages wait behind this one, in order. Each comes up when the one before it is retried or dismissed.";
 "chat.handoffPlusApart" = "Your draft in Chat has its own text or files, so what you pick from Home waits apart from it. Your draft is unchanged and nothing was sent. Use + here to add to that draft instead.";

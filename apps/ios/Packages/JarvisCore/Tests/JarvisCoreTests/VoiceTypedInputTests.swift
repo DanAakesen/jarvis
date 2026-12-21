@@ -1629,6 +1629,318 @@ final class VoiceTypedInputTests: XCTestCase {
         )
         XCTAssertTrue(found.isEmpty)
     }
+
+    // MARK: Exact lookup of a typed press
+
+    private func voicePress(
+        _ id: String = ChatSubmissionID.mint().rawValue, session: String = "12", epoch: Int = 1,
+        root: String? = nil, chat: String? = "7"
+    ) -> VoiceHeldPress {
+        VoiceHeldPress(
+            clientMessageID: id, scope: scope(session, epoch: epoch), knownRoot: root,
+            launchOrigin: VoiceHeldPress.LaunchOrigin(epoch: epoch, chatSessionID: chat)
+        )
+    }
+
+    private func storedSubmission(
+        _ press: VoiceHeldPress, session: String = "12", message: String = "88", source: String = "88",
+        answer: String? = nil, dispatch: ChatStoredSubmissionDispatch? = nil
+    ) throws -> StoredSubmission {
+        StoredSubmission(
+            submissionID: try XCTUnwrap(ChatSubmissionID(press.clientMessageID)), kind: .voice, channel: .voice,
+            sessionID: session, messageID: message, sourceTurnID: source, answerMessageID: answer, dispatch: dispatch
+        )
+    }
+
+    private func lookupBody(
+        _ press: VoiceHeldPress, id: String? = nil, session: String = "12", kind: String = "voice",
+        channel: String = "voice", message: String = "88", source: String? = "88", extra: [String: Any] = [:]
+    ) throws -> Data {
+        var body: [String: Any] = [
+            "submissionId": id ?? press.clientMessageID, "kind": kind, "channel": channel,
+            "sessionId": session, "messageId": message,
+        ]
+        if let source { body["sourceTurnId"] = source }
+        body.merge(extra) { $1 }
+        return try JSONSerialization.data(withJSONObject: body)
+    }
+
+    private func check(
+        _ presses: [VoiceHeldPress], _ log: LookupLog, epoch: Int = 1,
+        lookup: @escaping @Sendable (StoredSubmissionExpectation) -> StoredSubmissionLookup,
+        pages: [String: ChatHistoryPage] = [:], messages: [String: ChatHistoryMessage] = [:]
+    ) async -> [String: VoicePressOutcome] {
+        await VoicePressCheck.outcomes(
+            for: presses, epoch: epoch,
+            lookup: { expectation in
+                await log.record(lookup: expectation)
+                return lookup(expectation)
+            },
+            readPage: { _, before in
+                await log.record(page: before)
+                return pages[before ?? ""]
+            },
+            readMessage: { _, id in
+                await log.record(message: id)
+                return messages[id]
+            }
+        )
+    }
+
+    func testALookupNamesTheOriginalVoiceConversationAndTheChatTheCallStartedFromIsKeptApart() throws {
+        let press = voicePress(chat: "7")
+        let expectation = try XCTUnwrap(StoredSubmissionExpectation(voice: press, epoch: 1))
+        XCTAssertEqual(expectation.sessionID, "12", "The Voice conversation, never the Chat the call began in")
+        XCTAssertEqual(expectation.channel, .voice)
+        XCTAssertEqual(expectation.kind, .voice)
+        XCTAssertNil(expectation.sourceTurnID)
+        XCTAssertEqual(
+            expectation.queryItems.map { "\($0.name)=\($0.value ?? "")" },
+            ["sessionId=12", "channel=voice", "kind=voice"]
+        )
+        let rooted = try XCTUnwrap(StoredSubmissionExpectation(voice: voicePress(root: "70"), epoch: 1))
+        XCTAssertEqual(rooted.queryItems.last.map { "\($0.name)=\($0.value ?? "")" }, "sourceTurnId=70")
+
+        // The Chat the call began in is kept for the owner, only under the sign-in that named it. Nothing is inferred.
+        XCTAssertEqual(press.originChatSessionID(epoch: 1), "7")
+        XCTAssertNil(press.originChatSessionID(epoch: 2), "Another sign-in names no Chat")
+        XCTAssertNil(voicePress(chat: nil).originChatSessionID(epoch: 1), "Home and Intents have no originating Chat")
+        XCTAssertNil(VoiceHeldPress.LaunchOrigin(epoch: 1, chatSessionID: "not-a-chat"))
+        XCTAssertNil(VoiceHeldPress.LaunchOrigin(epoch: nil, chatSessionID: "7"))
+
+        // Nothing is asked for a press made under another sign-in, with no conversation or with no usable id.
+        XCTAssertNil(StoredSubmissionExpectation(voice: press, epoch: 2))
+        XCTAssertNil(StoredSubmissionExpectation(voice: VoiceHeldPress(clientMessageID: press.clientMessageID, scope: nil), epoch: 1))
+        XCTAssertNil(StoredSubmissionExpectation(voice: VoiceHeldPress(clientMessageID: "88", scope: scope()), epoch: 1))
+    }
+
+    func testAPressCarriesTheChatItStartedFromAndARetryKeepsTheEarlierPressOrigin() throws {
+        var input = typing()
+        let composer = ComposerDraft(text: "Stop")
+        let first = VoiceHeldPress.LaunchOrigin(epoch: 1, chatSessionID: "7")
+        let a = try XCTUnwrap(input.submit(
+            draft: "Stop", scope: scope(), launchOrigin: first, origin: .init(composer: composer, claim: nil)
+        ))
+        XCTAssertEqual(a.heldPress.originChatSessionID(epoch: 1), "7")
+        input.outcomeUnknown(a.clientMessageID)
+
+        let claim = VoicePressClaim(clientMessageID: a.clientMessageID, composer: composer)
+        let retry = try XCTUnwrap(input.submit(
+            draft: "Stop", scope: scope(), launchOrigin: VoiceHeldPress.LaunchOrigin(epoch: 1, chatSessionID: "9"),
+            origin: .init(composer: composer, claim: claim)
+        ))
+        XCTAssertEqual(retry.clientMessageID, a.clientMessageID)
+        XCTAssertEqual(retry.heldPress.originChatSessionID(epoch: 1), "7", "A retry repeats the press, origin included")
+
+        // A call from Home names no Chat.
+        var home = typing()
+        let b = try XCTUnwrap(home.submit(draft: "Hello", scope: scope()))
+        XCTAssertNil(b.heldPress.originChatSessionID(epoch: 1))
+    }
+
+    func testALookupReplyIsReadOnlyWhenItNamesExactlyThisPressAndEveryContradictionSaysNothing() throws {
+        let press = voicePress()
+        let expectation = try XCTUnwrap(StoredSubmissionExpectation(voice: press, epoch: 1))
+        func read(_ data: Data, _ expecting: StoredSubmissionExpectation? = nil) -> StoredSubmission? {
+            StoredSubmissionLookup.parse(data, expecting: expecting ?? expectation)
+        }
+
+        // A root names itself and the id reads in any letter case. Stored with nothing more is an unknown outcome.
+        let alone = try XCTUnwrap(read(try lookupBody(press, id: press.clientMessageID.uppercased())))
+        XCTAssertEqual([alone.messageID, alone.sourceTurnID], ["88", "88"])
+        XCTAssertNil(alone.answerMessageID)
+        XCTAssertNil(alone.dispatch)
+        XCTAssertFalse(VoicePressOutcome.stored(alone.voiceReceipt, answerMessageID: nil).permitsSendingAgain)
+
+        // A correction joins another root and has no answer of its own.
+        XCTAssertEqual(try XCTUnwrap(read(try lookupBody(press, message: "91", source: "70"))).sourceTurnID, "70")
+        XCTAssertNil(read(try lookupBody(press, message: "91", source: "70", extra: ["answerMessageId": "92"])))
+
+        // An answer wins over a mark that cannot stand beside it; the mark alone is the only evidence of no dispatch.
+        let answered = try XCTUnwrap(read(try lookupBody(press, extra: ["answerMessageId": "89", "dispatch": "undispatched"])))
+        XCTAssertEqual(answered.answerMessageID, "89")
+        XCTAssertNil(answered.dispatch)
+        XCTAssertEqual(try XCTUnwrap(read(try lookupBody(press, extra: ["dispatch": "undispatched"]))).dispatch, .undispatched)
+        XCTAssertNil(try XCTUnwrap(read(try lookupBody(press, extra: ["dispatch": "later"]))).dispatch)
+        XCTAssertNil(try XCTUnwrap(read(try lookupBody(press, extra: ["answerMessageId": NSNull()]))).answerMessageID)
+
+        // Anything that is not exactly this press is nothing.
+        let contradictions: [Data] = [
+            try lookupBody(press, id: ChatSubmissionID.mint().rawValue),
+            try lookupBody(press, session: "13"),
+            try lookupBody(press, kind: "turn"),
+            try lookupBody(press, channel: "chat"),
+            try lookupBody(press, source: nil),
+            try lookupBody(press, message: "0"),
+            try lookupBody(press, message: "1.5"),
+            try lookupBody(press, source: "9223372036854775808"),
+            try lookupBody(press, extra: ["answerMessageId": 89]),
+            try lookupBody(press, extra: ["answerMessageId": "x"]),
+            Data("[]".utf8),
+            Data(),
+            Data(String(repeating: " ", count: 17 * 1024).utf8) + (try lookupBody(press)),
+        ]
+        for (index, data) in contradictions.enumerated() { XCTAssertNil(read(data), "reply \(index)") }
+        let rooted = try XCTUnwrap(StoredSubmissionExpectation(voice: voicePress(press.clientMessageID, root: "70"), epoch: 1))
+        XCTAssertNil(read(try lookupBody(press), rooted), "A root the press knows must agree")
+        XCTAssertNotNil(read(try lookupBody(press, message: "91", source: "70"), rooted))
+
+        // The message and conversation ids that move as integers never overflow or go through a float.
+        XCTAssertEqual(StoredMessageID.cursorIncluding("88"), "89")
+        XCTAssertEqual(StoredMessageID.cursorIncluding("9223372036854775806"), "9223372036854775807")
+        for bad in ["9223372036854775807", "9223372036854775808", "0", "-1", "08", "8.0", "", "1e3"] {
+            XCTAssertNil(StoredMessageID.cursorIncluding(bad), bad)
+        }
+    }
+
+    func testAnExactLookupFindsAPressHoweverFarBackWithoutReadingAnyHistory() async throws {
+        let press = voicePress(chat: "7")
+        let found = try storedSubmission(press)
+        let log = LookupLog()
+        let outcomes = await check([press], log, lookup: { _ in .stored(found) })
+        XCTAssertEqual(outcomes[press.clientMessageID], .stored(found.voiceReceipt, answerMessageID: nil))
+        let asked = await log.lookups
+        XCTAssertEqual(asked.map(\.sessionID), ["12"], "The Voice conversation, never the Chat the call began in or the one open now")
+        XCTAssertEqual(asked.map(\.channel), [.voice])
+        let reads = await log.pages
+        XCTAssertTrue(reads.isEmpty, "A press hundreds of rows back needs no History page")
+    }
+
+    func testWhenTheLookupCannotAnswerTheBoundedHistoryMayFindAPressAndNeverProvesItAbsent() async throws {
+        let press = voicePress()
+        let row = stored("88", voiceEcho(press.clientMessageID, source: "88"))
+        let found = ["": try history([stored("70", role: "jarvis")], next: "c1"),
+                     "c1": try history([stored("71", role: "jarvis")], next: "c2"), "c2": try history([row])]
+        var deep: [String: ChatHistoryPage] = ["": try history([stored("70", role: "jarvis")], next: "c1")]
+        for index in 1...6 { deep["c\(index)"] = try history([stored("7\(index)", role: "jarvis")], next: "c\(index + 1)") }
+
+        let unanswered: [StoredSubmissionLookup.Reason] = [.notFound, .unavailable, .refused, .unreadable, .failed]
+        for reason in unanswered {
+            let log = LookupLog()
+            let outcomes = await check([press], log, lookup: { _ in .unknown(reason) }, pages: found)
+            XCTAssertEqual(outcomes[press.clientMessageID]?.receipt?.messageID, "88", "\(reason)")
+            XCTAssertFalse(outcomes[press.clientMessageID]?.permitsSendingAgain ?? false)
+            let reads = await log.pages
+            XCTAssertEqual(reads, [nil, "c1", "c2"])
+
+            // Four pages of other rows is not an absence: the press has no outcome and stays whole with its owner.
+            let deepLog = LookupLog()
+            let none = await check([press], deepLog, lookup: { _ in .unknown(reason) }, pages: deep)
+            XCTAssertTrue(none.isEmpty, "\(reason)")
+            let deepReads = await deepLog.pages
+            XCTAssertEqual(deepReads.count, VoicePressHistorySearch.maxPages)
+        }
+
+        // A conflict is final: the server said the id is another press, and no scan may overrule it.
+        let log = LookupLog()
+        let conflict = await check([press], log, lookup: { _ in .unknown(.conflict) }, pages: found)
+        XCTAssertTrue(conflict.isEmpty)
+        let reads = await log.pages
+        XCTAssertTrue(reads.isEmpty)
+    }
+
+    func testALinkedAnswerIsOnlyLocatedByItsExactIDAndNeverProvesTheRequestWasCarriedOut() async throws {
+        let press = voicePress()
+        let found = try storedSubmission(press, answer: "89")
+        func row(_ id: String, session: String = "12", role: String = "jarvis") throws -> ChatHistoryMessage {
+            try history([stored(id, session: session, role: role, text: "Done")]).messages[0]
+        }
+
+        let log = LookupLog()
+        let located = await check([press], log, lookup: { _ in .stored(found) }, messages: ["89": try row("89")])
+        let outcome = try XCTUnwrap(located[press.clientMessageID])
+        XCTAssertEqual(outcome, .stored(found.voiceReceipt, answerMessageID: "89"))
+        XCTAssertFalse(outcome.permitsSendingAgain, "A stored answer says where it is, not that anything was done")
+        let asked = await log.messages
+        XCTAssertEqual(asked, ["89"])
+        let paged = await log.pages
+        XCTAssertTrue(paged.isEmpty, "The cursor reads the one message; no paging back")
+
+        // A row that is not exactly that Jarvis message in that conversation, or none, is storage only.
+        for other in [try row("90"), try row("89", role: "dan"), try row("89", session: "13")] {
+            let outcomes = await check([press], LookupLog(), lookup: { _ in .stored(found) }, messages: ["89": other])
+            XCTAssertEqual(outcomes[press.clientMessageID], .stored(found.voiceReceipt, answerMessageID: nil))
+        }
+        let missing = await check([press], LookupLog(), lookup: { _ in .stored(found) })
+        XCTAssertEqual(missing[press.clientMessageID], .stored(found.voiceReceipt, answerMessageID: nil))
+    }
+
+    func testOnlyTheServersOwnNeverHandedToTheModelRecordOpensSendingAgain() async throws {
+        let press = voicePress()
+        let marked = try storedSubmission(press, dispatch: .undispatched)
+        let plain = try storedSubmission(press)
+        let log = LookupLog()
+        let never = await check([press], log, lookup: { _ in .stored(marked) })
+        XCTAssertEqual(never[press.clientMessageID], .neverHandedToModel(marked.voiceReceipt))
+        XCTAssertEqual(never[press.clientMessageID]?.permitsSendingAgain, true)
+        let stored = await check([press], log, lookup: { _ in .stored(plain) })
+        XCTAssertEqual(stored[press.clientMessageID]?.permitsSendingAgain, false)
+
+        // The same record read from History is the same evidence; a saved row without it is not.
+        let markedPage = try history([self.stored("88", voiceEcho(press.clientMessageID, source: "88").merging(neverHandedOff) { $1 })])
+        let viaHistory = await check([press], LookupLog(), lookup: { _ in .unknown(.notFound) }, pages: ["": markedPage])
+        XCTAssertEqual(viaHistory[press.clientMessageID]?.permitsSendingAgain, true)
+        let unmarked = try history([self.stored("88", voiceEcho(press.clientMessageID, source: "88"))])
+        let plainHistory = await check([press], LookupLog(), lookup: { _ in .unknown(.notFound) }, pages: ["": unmarked])
+        XCTAssertEqual(plainHistory[press.clientMessageID]?.permitsSendingAgain, false)
+    }
+
+    func testALookupIsNeverMadeForAnotherSignInAndAReplyForAnotherPressIsNotApplied() async throws {
+        let press = voicePress()
+        let found = try storedSubmission(press)
+        let log = LookupLog()
+        let otherAccount = await check([press], log, epoch: 2, lookup: { _ in .stored(found) })
+        XCTAssertTrue(otherAccount.isEmpty)
+        let asked = await log.lookups
+        XCTAssertTrue(asked.isEmpty, "A press from another sign-in is never looked up")
+
+        // A stored reply for another conversation, or another id, is not this press's proof.
+        let elsewhere = try storedSubmission(press, session: "13")
+        let stranger = StoredSubmission(
+            submissionID: ChatSubmissionID.mint(), kind: .voice, channel: .voice, sessionID: "12", messageID: "88",
+            sourceTurnID: "88", answerMessageID: nil, dispatch: nil
+        )
+        for wrong in [elsewhere, stranger] {
+            let outcomes = await check([press], LookupLog(), lookup: { _ in .stored(wrong) })
+            XCTAssertTrue(outcomes.isEmpty)
+        }
+
+        // Two presses with the same words are two presses: each is settled by its own id and no other.
+        let a = voicePress()
+        let b = voicePress()
+        let storedA = try storedSubmission(a)
+        let both = await check([a, b], LookupLog(), lookup: { expectation in
+            expectation.submissionID.matches(a.clientMessageID) ? .stored(storedA) : .unknown(.notFound)
+        })
+        XCTAssertEqual(Array(both.keys), [a.clientMessageID])
+    }
+
+    func testAnIdentifiedPressTheChatCannotKeepIsNeverMergedIntoTheDraftOrDropped() throws {
+        let held = voicePress()
+        let handoff = try XCTUnwrap(VoiceTypedHandoff(
+            draft: "Later", presses: [.init(text: "Stop", held: held), .init(text: "Plain")], notice: .unconfirmed
+        ))
+        let none = handoff.placement(keeping: { _ in false })
+        XCTAssertEqual(none.ordinaryText, "Later\nPlain", "Only a press nothing can name falls back to text")
+        XCTAssertEqual(none.unkept, [.init(text: "Stop", held: held)])
+
+        let all = handoff.placement(keeping: { _ in true })
+        XCTAssertEqual(all.ordinaryText, "Later")
+        XCTAssertTrue(all.unkept.isEmpty)
+        let identified = handoff.placement(keeping: { $0.held != nil })
+        XCTAssertEqual(identified.ordinaryText, "Later\nPlain")
+        XCTAssertTrue(identified.unkept.isEmpty)
+    }
+}
+
+private actor LookupLog {
+    private(set) var lookups: [StoredSubmissionExpectation] = []
+    private(set) var pages: [String?] = []
+    private(set) var messages: [String] = []
+
+    func record(lookup: StoredSubmissionExpectation) { lookups.append(lookup) }
+    func record(page: String?) { pages.append(page) }
+    func record(message: String) { messages.append(message) }
 }
 
 private actor PageLog {

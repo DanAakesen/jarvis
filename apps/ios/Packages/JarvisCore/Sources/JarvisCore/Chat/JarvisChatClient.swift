@@ -278,6 +278,50 @@ public final class JarvisChatClient: Sendable {
         return page
     }
 
+    /// What the server holds for one press, read exactly and without sending anything (`GET
+    /// /conversation/submissions/{id}`, owner scoped, no words). It does not depend on any History page, so a press far
+    /// back is found. Only a validated 200 for exactly this press is `stored`; every other answer, a failed connection
+    /// and an unreadable body are `unknown`, and none of them says whether the words were sent. Only cancellation is
+    /// thrown.
+    public func submission(_ expectation: StoredSubmissionExpectation) async throws -> StoredSubmissionLookup {
+        let response: HTTPResponse
+        do {
+            response = try await client.performAuthenticatedRequest(
+                method: .get,
+                path: ["conversation", "submissions", expectation.submissionID.rawValue],
+                queryItems: expectation.queryItems,
+                headers: ["Cache-Control": "no-store"],
+                idempotent: true,
+                additionalSuccessStatuses: [400, 404, 409, 503]
+            )
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            return .unknown(.failed)
+        }
+        switch response.statusCode {
+        case 200:
+            guard let stored = StoredSubmissionLookup.parse(response.body, expecting: expectation) else {
+                return .unknown(.unreadable)
+            }
+            return .stored(stored)
+        case 404: return .unknown(.notFound)
+        case 409: return .unknown(.conflict)
+        case 503: return .unknown(.unavailable)
+        default: return .unknown(.refused)
+        }
+    }
+
+    /// The one stored message `id` of conversation `sessionId`, read through the History cursor with one row (the
+    /// cursor is one past the id, so the message is the newest row) instead of paging back. Nil unless that exact
+    /// message came back. A message found this way is only a stored message: it is never proof that a request was
+    /// carried out.
+    public func storedMessage(id: String, sessionId: String) async throws -> ChatHistoryMessage? {
+        guard let before = StoredMessageID.cursorIncluding(id), Self.validID(sessionId) else { return nil }
+        let page = try await history(limit: 1, before: before, sessionId: sessionId)
+        return page.messages.first { $0.id == id && $0.sessionId == sessionId }
+    }
+
     /// Resolve a fresh owner-authorized read URL. Never persist the short-lived capability.
     public func attachmentURL(id: String) async throws -> URL {
         guard Self.validUUID(id) else { throw JarvisChatClientError.invalidAttachmentIDs }
@@ -606,8 +650,7 @@ public final class JarvisChatClient: Sendable {
     }
 
     private static func validID(_ value: String) -> Bool {
-        value.range(of: #"^[1-9][0-9]{0,18}$"#, options: .regularExpression) != nil &&
-            Int64(value) != nil
+        StoredMessageID.isValid(value)
     }
 
     /// Reads a refusal body, at most 16 KiB. An unreadable or oversized body yields empty data, so the caller treats the

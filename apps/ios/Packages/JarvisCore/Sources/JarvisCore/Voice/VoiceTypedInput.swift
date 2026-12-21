@@ -12,8 +12,12 @@ public struct VoiceTypedInput: Equatable, Sendable {
         /// Where the press was made, for matching it against the owner's History later. Nil when no conversation
         /// was confirmed, and such a press can only stay with its owner.
         public let scope: VoiceHeldPress.Scope?
+        /// The Chat the owner started the call from, when Chat named it at launch. Nil from anywhere else.
+        public let launchOrigin: VoiceHeldPress.LaunchOrigin?
 
-        public var heldPress: VoiceHeldPress { VoiceHeldPress(clientMessageID: clientMessageID, scope: scope) }
+        public var heldPress: VoiceHeldPress {
+            VoiceHeldPress(clientMessageID: clientMessageID, scope: scope, launchOrigin: launchOrigin)
+        }
     }
 
     /// A press the owner's History holds. The words are stored; nothing says they were heard or answered.
@@ -149,11 +153,12 @@ public struct VoiceTypedInput: Equatable, Sendable {
     /// (`origin`); without it the same words are taken as the retry. After a drop the relay has no record: the first
     /// press of that text only warns, and the second press sends it under a new id; the first press stays uncertain,
     /// recoverable by its own id, until its own receipt. Any other text gets a new id. `scope` is where the press is
-    /// made (the signed-in session and the conversation the relay confirmed); a retry keeps the scope of the press it
-    /// repeats.
+    /// made (the signed-in session and the conversation the relay confirmed); a retry keeps the scope and launch origin
+    /// of the press it repeats.
     public mutating func submit(
         draft: String,
         scope: VoiceHeldPress.Scope? = nil,
+        launchOrigin: VoiceHeldPress.LaunchOrigin? = nil,
         origin: DraftOrigin = .unknown,
         makeID: () -> String = { UUID().uuidString.lowercased() }
     ) -> Submission? {
@@ -198,7 +203,10 @@ public struct VoiceTypedInput: Equatable, Sendable {
         let id = earlier?.submission.clientMessageID ?? makeID()
         unconfirmed.removeAll { $0.submission.clientMessageID == id }
         let submission = Submission(
-            clientMessageID: id, text: text, scope: earlier == nil ? scope : earlier?.submission.scope
+            clientMessageID: id,
+            text: text,
+            scope: earlier == nil ? scope : earlier?.submission.scope,
+            launchOrigin: earlier == nil ? launchOrigin : earlier?.submission.launchOrigin
         )
         pending = Sent(
             submission: submission,
