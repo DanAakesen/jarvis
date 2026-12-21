@@ -21,6 +21,9 @@ struct JarvisSettingsInstructionsPage: View {
 
     private enum HistoryState { case closed, loading, loaded, failed }
 
+    /// The shared camera and screen instruction in the ordinary settings tree, not the per-device voice settings.
+    private static let sharedViewPath = "voice.sharedViewInstruction"
+
     private var fields: JarvisSettingsFields { JarvisSettingsFields(model: model, language: language) }
 
     var body: some View {
@@ -38,6 +41,12 @@ struct JarvisSettingsInstructionsPage: View {
             JarvisSettingsGroupPanel(title: "Daily brief") {
                 fields.text("Instruction", path: "homeBrief.instruction", limit: 2000, multiline: true, divider: false)
                 fields.stepper("Visible lines", path: "homeBrief.maxVisibleLines", range: 1...6)
+            }
+            // Only the server's own reading shows the panel: an older server that does not return the text has no setting to edit.
+            if model.stored(Self.sharedViewPath)?.stringValue != nil {
+                JarvisSettingsGroupPanel(title: "Live camera and screen", note: "Applies from the next Live call. Leave it blank to remove it.") {
+                    fields.text("Instruction", path: Self.sharedViewPath, limit: 2000, multiline: true, divider: false)
+                }
             }
             historyPanel
         }

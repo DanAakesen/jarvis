@@ -130,7 +130,7 @@ enum JarvisFixtureScenario {
                 {"id": "sample-person", "handle": "fixture_lab", "interest": "Battery recall notices for home storage systems, including newly affected models and replacement instructions.\n\nAlso watch for firmware updates that resolve charging faults or change maintenance requirements.", "delivery": "push", "enabled": true},
                 {"id": "sample-topic", "handle": null, "interest": "Local rail service closures", "delivery": "inbox", "enabled": false}
               ]},
-              "voice": {"minimizeWindowsOnVoiceStart": false},
+              "voice": {"minimizeWindowsOnVoiceStart": false, "sharedViewInstruction": "Fixture instruction for what to notice while Dan shares his camera or screen."},
               "memory": {"automaticCapture": true, "captureHealthAndFinance": false, "searchTopK": 5, "similarityThreshold": 0.62, "graphTextSimilarityThreshold": 0.55},
               "research": {"depth": "standard", "maxSources": 5},
               "jarvis": {"model": "fixture-model", "reasoning": "medium"},

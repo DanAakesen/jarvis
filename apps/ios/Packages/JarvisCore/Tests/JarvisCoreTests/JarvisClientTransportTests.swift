@@ -424,6 +424,31 @@ final class JarvisClientTransportTests: XCTestCase {
         }
     }
 
+    func testSharedViewInstructionIsAnOrdinarySettingThatKeepsABlankAndNeverTouchesTheDeviceVoiceRoute() async throws {
+        func patch(_ text: String) -> JarvisSettingsPatch {
+            .init(areas: ["voice": ["sharedViewInstruction": .string(text)]])
+        }
+        XCTAssertEqual(JarvisSettingsSaveModel.patch("voice.sharedViewInstruction", .string("")), patch(""))
+        for accepted in ["", "Watch for errors.\nTell me.\t", String(repeating: "a", count: 2_000)] {
+            try JarvisSettingsLogic.validateSettingsPatch(patch(accepted))
+        }
+        for refused in [String(repeating: "a", count: 2_001), "bad\u{0007}bell"] {
+            XCTAssertThrowsError(try JarvisSettingsLogic.validateSettingsPatch(patch(refused)))
+        }
+        XCTAssertThrowsError(try JarvisSettingsLogic.validateSettingsPatch(.init(areas: ["voice": ["sharedViewInstruction": .null]])))
+
+        let kept = jsonResponse(status: 200, body: ["settings": ["voice": ["sharedViewInstruction": ""]], "options": [:], "credentials": []])
+        let transport = FakeHTTPTransport([.response(kept)])
+        let settings = JarvisSettingsClient(client: try makeClient(transport: transport, tokenStore: FakeTokenStore(token: "js.fixture")))
+        let saved = try await settings.saveSettings(patch(""))
+        XCTAssertEqual(saved.settings, .object(["voice": .object(["sharedViewInstruction": .string("")])]), "the server's blank stays blank")
+        let requests = await transport.recordedRequests()
+        let request = try XCTUnwrap(requests.first)
+        XCTAssertEqual(request.method, .patch)
+        XCTAssertEqual(request.url.path, "/api/settings")
+        XCTAssertEqual(try JSONDecoder().decode(JarvisSettingsPatch.self, from: XCTUnwrap(request.body)), patch(""))
+    }
+
     func testNowFeedDecodesWithAndWithoutTheRetiredAwayModeField() throws {
         let base = #""running":[],"items":[],"updatedAt":"2026-10-30T09:34:00Z","confirmations":[]"#
         for body in ["{\(base),\"awayMode\":false}", "{\(base)}"] {

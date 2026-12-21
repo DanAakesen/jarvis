@@ -1205,6 +1205,8 @@ public enum JarvisSettingsLogic {
                     valid = validSettingsFieldValue(value)
                 case ("voice", "minimizeWindowsOnVoiceStart"):
                     valid = validSettingsFieldValue(value)
+                case ("voice", "sharedViewInstruction"):
+                    valid = validSettingsFieldValue(value, maximumLength: 2_000)
                 case ("decisions", "provider"):
                     valid = validSettingsFieldValue(value, options: ["jev", "microsoft"])
                 case ("jarvis", "reasoning"):

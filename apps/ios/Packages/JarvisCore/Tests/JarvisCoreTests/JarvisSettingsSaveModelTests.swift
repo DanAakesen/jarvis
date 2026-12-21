@@ -172,6 +172,31 @@ final class JarvisSettingsSaveModelTests: XCTestCase {
         XCTAssertEqual(model.string("identity.description"), "")
     }
 
+    func testSharedViewInstructionIsAbsentOnAnOlderServerAndABlankOneIsSavedAsBlankWithoutAsking() async {
+        let server = FakeSettingsServer(.object(["voice": .object(["sharedViewInstruction": .string("Notice what matters.")])]))
+        let model = JarvisSettingsSaveModel(
+            save: { try await server.save($0) },
+            sleep: { duration in
+                if duration >= .seconds(1) { try await Task.sleep(for: .seconds(3_600)) }
+            }
+        )
+        model.receive(response())
+        XCTAssertNil(model.stored("voice.sharedViewInstruction"), "an older server that does not return the text has nothing to edit")
+
+        model.receive(JarvisSettingsResponse(
+            settings: .object(["voice": .object(["sharedViewInstruction": .string("Notice what matters.")])]),
+            options: .object([:]), credentials: []))
+        model.set("voice.sharedViewInstruction", .string(""), timing: .staged)
+        XCTAssertFalse(model.isAwaitingEmpty("voice.sharedViewInstruction"), "a blank is a valid choice here, not a slip")
+        model.commit("voice.sharedViewInstruction")
+        await model.settle()
+        let patches = await server.patches
+        XCTAssertEqual(patches.count, 1)
+        XCTAssertEqual(patches.first?.areas["voice"]?["sharedViewInstruction"], .string(""))
+        XCTAssertEqual(model.stored("voice.sharedViewInstruction"), .string(""))
+        XCTAssertNotNil(model.undoSteps, "Undo is the way back to the text")
+    }
+
     func testNumbersNeverGuess() {
         let accepted: [(String, Double)] = [("2,5", 2.5), ("2.5", 2.5), ("0,25", 0.25), ("-3", -3), (" 7 ", 7), ("10", 10), ("0.5", 0.5)]
         for (text, expected) in accepted {

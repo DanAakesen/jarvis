@@ -1252,6 +1252,42 @@ final class LivePeerSessionTests: XCTestCase {
         XCTAssertEqual(rig.events.count, count, "a finish for a lookup that is gone changes nothing")
     }
 
+    func testAWatchRegisteredByTheModelIsBriefWorkThatNeverEndsTheCallOrTouchesALookup() async {
+        let rig = await Rig.live()
+        rig.lookupStarted()
+        rig.workStarted("d9", callId: "c_ask")
+        let watch = LiveWork(delegationId: "d_watch", callId: "c_watch", tool: "watch_for_change", epoch: 1)
+        let sentBefore = rig.broker.sent.count
+        let eventsBefore = rig.events.count
+
+        rig.receive("work.started", #""delegationId":"d_watch","callId":"c_watch","tool":"watch_for_change""#)
+        XCTAssertTrue(rig.events.contains(.workStarted(watch)))
+        XCTAssertEqual(rig.session.phase, .live)
+        XCTAssertEqual(rig.session.hostLookups, [lookup], "the lookup is still running and still listed")
+        XCTAssertEqual(Set(rig.session.work.keys), ["d9", "d_watch"])
+
+        for outcome in ["answered", "share_ended", "stopped", "an_outcome_added_later"] {
+            rig.receive("work.finished", #""delegationId":"d_watch","callId":"c_watch","outcome":"\#(outcome)""#)
+            XCTAssertEqual(rig.session.phase, .live, outcome)
+            XCTAssertEqual(rig.session.hostLookups, [lookup], outcome)
+            XCTAssertEqual(Set(rig.session.work.keys), ["d9"], "only the watch left: \(outcome)")
+            rig.receive("work.started", #""delegationId":"d_watch","callId":"c_watch","tool":"watch_for_change""#)
+        }
+        rig.receive("work.finished", #""delegationId":"d_watch","callId":"c_watch","outcome":"answered""#)
+
+        XCTAssertEqual(rig.broker.sent.count, sentBefore, "a watch never asks the host to stop anything or sends anything of its own")
+        XCTAssertTrue(lookupFailures(rig).isEmpty)
+        XCTAssertTrue(effects(rig).isEmpty)
+        let newEvents = rig.events.dropFirst(eventsBefore)
+        XCTAssertFalse(newEvents.contains { if case .ended = $0 { true } else { false } })
+        XCTAssertFalse(newEvents.contains { if case .fellBack = $0 { true } else { false } })
+
+        rig.lookupFinished("answered")
+        XCTAssertTrue(rig.session.hostLookups.isEmpty, "the lookup's own finish still ends it")
+        XCTAssertEqual(Array(rig.session.work.keys), ["d9"])
+        XCTAssertEqual(rig.session.phase, .live)
+    }
+
     func testAFailedLookupIsToldOnceAndNotAgainWhenDanWasToldBySomethingElse() async {
         func typingRig() async -> Rig {
             let rig = await Rig.live()
