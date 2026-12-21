@@ -243,7 +243,36 @@ export interface PiToolActivity {
   readonly id: string;
 }
 
+/** A correction Dan made to a running turn. `id` is stable (the stored message id of the correction), `text` is what he said. */
+export interface PiContinuationItem {
+  readonly id: string;
+  readonly text: string;
+}
+
+/**
+ * What became of the follow-up request that carried corrections. `accepted`: the provider answered that request to the end, so the
+ * conversation holds the correction (not that the answer used it). `not_taken`: the request never reached the provider or was
+ * rejected, so the correction was not delivered and is offered again at the next follow-up. `unknown`: it was sent and the
+ * provider's answer is not confirmed (cut off, failed after sending, or the turn was cancelled meanwhile); it may be in the
+ * conversation, so it is never offered again.
+ */
+export type PiContinuationOutcome = 'accepted' | 'not_taken' | 'unknown';
+
+/**
+ * The one safe point a running turn has: the follow-up request after a response that ended with client-owned calls. Foundry runs
+ * its own tools inside a single response, so there is no earlier point, and a turn without such a round ends without ever asking.
+ * The gateway asks once per follow-up round, synchronously and just before the request is built, and reports the result of that
+ * request exactly once per item. It never replays a request, an approval or a tool because of a correction.
+ */
+export interface PiContinuation {
+  /** `round` is the follow-up round about to be sent (2 or more). It returns the corrections that request should carry, and must not wait. */
+  take(round: number): readonly PiContinuationItem[];
+  settle(items: readonly PiContinuationItem[], outcome: PiContinuationOutcome): void;
+}
+
 interface PiTurnInput extends ConversationAgentInput {
+  /** Corrections of the owner to this running turn, carried at its follow-up rounds (see `PiContinuation`). Voice only. */
+  readonly continuation?: PiContinuation;
   /** Deliver the timeout sentence at the deadline, before the stream finishes its cancellation. */
   readonly onTurnDeadline?: (spokenMessage: string) => void;
   /** Told when a tool call starts and ends; it must not throw or wait, and it never changes the turn. */
@@ -274,6 +303,8 @@ export interface BrainWakeInput {
 
 export interface PiGateway extends ConversationAgent {
   stream(input: PiTurnInput, authorization: string, signal: AbortSignal): AsyncIterable<ConversationAgentChunk>;
+  /** True when `stream` honours `input.continuation`; a caller that cannot rely on it must not promise a correction is carried. */
+  readonly takesCorrections?: true;
   /**
    * One brain wake in its own scratch conversation, never the owner's chat conversation. It opens like a new chat conversation
    * (the same trusted context and tool overview) and spends against the brain's budget, not the chat cap; the caller has already
@@ -610,6 +641,7 @@ interface StreamPhase {
 
 interface ResponseTurn {
   beforeSend?: (signal: AbortSignal) => Promise<void>;
+  continuation?: PiContinuation;
   readonly trace?: BrainTrace | undefined;
   readonly requestId?: string | undefined;
   readonly grant: PiTurnGrant;
@@ -623,6 +655,23 @@ type Language = NonNullable<PiTurnGrant['language']>;
 
 const responseTurn = (grant: PiTurnGrant, deadlineAt: number, requestId?: string, trace?: BrainTrace): ResponseTurn =>
   ({ grant, deadlineAt, requestId, trace, retriesLeft: maxResponseRetries, unverifiedWork: false });
+
+/** Asks the turn's continuation what the follow-up request should carry. Observing the turn never changes it, so a failure carries nothing. */
+function takeCorrections(turn: ResponseTurn | undefined, round: number): readonly PiContinuationItem[] {
+  if (!turn?.continuation) return [];
+  try { return turn.continuation.take(round); } catch { return []; }
+}
+
+/**
+ * Reports what the follow-up request did with the corrections it carried. Only a request answered to the end proves the provider
+ * took them; one that never left or was rejected proves it did not; anything between may have reached the conversation.
+ */
+function settleCorrections(turn: ResponseTurn | undefined, items: readonly PiContinuationItem[], answered: boolean): void {
+  if (!turn?.continuation || items.length === 0) return;
+  const { phase } = turn;
+  const outcome: PiContinuationOutcome = answered ? 'accepted' : !phase || !phase.requestSent || phase.rejected ? 'not_taken' : 'unknown';
+  try { turn.continuation.settle(items, outcome); } catch { /* Observing the turn never changes it. */ }
+}
 
 function actionUnverified(turn: ResponseTurn, closed = false): boolean {
   const { grant, phase } = turn;
@@ -1350,12 +1399,25 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
     let answered = 0;
     const resolved = new Set<string>();
     let total: PiUsage = { inputTokens: 0, cachedTokens: 0, outputTokens: 0 };
+    type RoundResult = ReturnType<typeof respondRound> extends AsyncGenerator<unknown, infer Result> ? Result : never;
     for (let round = 1; ; round += 1) {
       if (round > 1 && authorizeContinuation && !await authorizeContinuation({ ...total })) {
         throw new PiGatewayError('pi_budget_exhausted', 'allowance_used', { detail: 'background_budget_reservation' });
       }
+      // A correction rides in the follow-up request, under the turn's own reference, so it keeps the turn's grant and origin. It is
+      // taken right before the request so that nothing can stop the turn between taking it and sending it without it being reported.
+      const carried = round > 1 && turn ? takeCorrections(turn, round) : [];
+      if (turn && carried.length > 0) {
+        next = [...next, ...carried.map(item => ({
+          role: 'user',
+          content: formatTurn({ turn: turn.grant.turn, now: now(), timeZone: options.timeZone, notes: [chatSteeringNote], text: item.text }),
+        }))];
+      }
       // Delegation also closes the provider response if the consumer stops between chunks.
-      const { calls, overflow, usage, phase, attempt } = yield* respondRound(conversationId, next, signal, round, turn, sent);
+      let result: RoundResult | undefined;
+      try { result = yield* respondRound(conversationId, next, signal, round, turn, sent); }
+      finally { settleCorrections(turn, carried, result !== undefined); }
+      const { calls, overflow, usage, phase, attempt } = result;
       total = addResponseUsage(total, usage);
       const owned: HarnessCall[] = [];
       let native = 0;
@@ -1809,6 +1871,7 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
         };
       }
       turn = responseTurn(grant, deadlineAt, input.requestId);
+      if (input.continuation) turn.continuation = input.continuation;
       // A revision is immutable. Recheck it and the origin after token acquisition, including first-round retries.
       if (selection) turn.beforeSend = async signal => { await selection.resolve(signal); };
       const activationContext = [context, activation.context].filter(Boolean).join('\n\n').trim();
@@ -2226,7 +2289,7 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
   }
 
   return {
-    stream, warm, status, runBrain, rehearseBrain,
+    stream, warm, status, runBrain, rehearseBrain, takesCorrections: true,
     activeModel: () => activeSelection().model,
     activePricingModel: () => activeSelection().underlyingModel,
     setCapabilityNote(read) { capabilityNote = read; },
