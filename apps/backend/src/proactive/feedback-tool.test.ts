@@ -4,6 +4,7 @@ import { ToolRefusal } from '../core/tool-registry.js';
 import { registerPushRoutes } from '../push/routes.js';
 import { createProactiveConversationContext, type ConversationSelection, type ProactiveConversationContext } from './conversation-context.js';
 import { createItemFeedbackCapability } from './feedback-tool.js';
+import { createMemoryOutreachStore, type OutreachStore } from './events/outreach-store.js';
 import type { FeedbackAction, ProactiveStore } from './store.js';
 import type { Item } from './types.js';
 
@@ -46,7 +47,7 @@ interface HarnessOptions {
 function createHarness(
   initialItems: Item[] = [makeFinding(), makeFinding({ id: findingB, title: 'Flight check-in', dedupeKey: 'flight' })],
   proactiveConversationContext?: ProactiveConversationContext,
-  outreachOf?: (items: Map<string, Item>) => Parameters<typeof createItemFeedbackCapability>[2],
+  outreachOf?: (items: Map<string, Item>, findings: ProactiveStore['items']) => Parameters<typeof createItemFeedbackCapability>[2],
 ) {
   const items = new Map<string, Item>(initialItems.map((item) => [item.id, structuredClone(item)]));
   const messages = new Map<string, { id: string; sessionId: string; role: 'dan' | 'jarvis'; text: string; at: Date }>();
@@ -92,7 +93,7 @@ function createHarness(
     },
   } as unknown as ProactiveStore;
 
-  const capability = createItemFeedbackCapability(store, owner, outreachOf?.(items));
+  const capability = createItemFeedbackCapability(store, owner, outreachOf?.(items, store.items));
 
   function addTurn(text: string, opts: HarnessOptions = {}) {
     const id = String(nextId++);
@@ -252,26 +253,36 @@ describe('proactive_item_feedback interactive owner PI', () => {
       h.items.set(id, { ...found, feedback: rating === 'up' ? 'useful' : 'wrong' });
       return true;
     });
-    const getByItem = vi.fn(async (id: string) => (id === findingA ? {} as never : undefined));
-    const h = createHarness(undefined, undefined, () => () => ({ getByItem, rateByItem }));
+    const rateUnlinked = vi.fn(async (id: string, rating: 'up' | 'down') => {
+      const found = h.items.get(id)!;
+      h.items.set(id, { ...found, feedback: rating === 'up' ? 'useful' : 'wrong' });
+      return true;
+    });
+    const getByItem = vi.fn(async (id: string) => (id === findingA ? { rating: null, ratingNote: null } as never : undefined));
+    const h = createHarness(undefined, undefined, () => () => ({ getByItem, rateByItem, rateUnlinked }));
     const linked = h.addTurn(`Mark ${findingA} useful`, { jarvisPi: 'turn' });
     expect(await h.capability.tool.execute({ itemId: findingA, action: 'useful' }, linked.request, signal))
       .toMatchObject({ itemId: findingA, saved: true, feedback: 'useful' });
-    expect(rateByItem).toHaveBeenCalledWith(findingA, 'up');
+    // The write is conditional on the linked rating and note this request read; an unrated link is an expected "no vote".
+    expect(rateByItem).toHaveBeenCalledWith(findingA, 'up', { rating: null, note: null });
     expect(h.applyFeedback).not.toHaveBeenCalled();
-    // A finding without an outreach, and any other action, keep the direct finding write.
+    // A finding without an outreach is rated under the store's absence lock, guarded by the finding it read.
     const unlinked = h.addTurn(`Mark ${findingB} wrong`, { jarvisPi: 'turn' });
     await h.capability.tool.execute({ itemId: findingB, action: 'wrong' }, unlinked.request, signal);
+    expect(rateUnlinked).toHaveBeenCalledWith(findingB, 'down', expect.objectContaining({ state: 'new', feedback: null, title: 'Flight check-in' }));
+    // Any other action keeps the direct finding write.
     const dismiss = h.addTurn(`Dismiss ${findingA}`, { jarvisPi: 'turn' });
     await h.capability.tool.execute({ itemId: findingA, action: 'dismiss' }, dismiss.request, signal);
     expect(rateByItem).toHaveBeenCalledOnce();
-    expect(h.applyFeedback).toHaveBeenCalledTimes(2);
+    expect(rateUnlinked).toHaveBeenCalledOnce();
+    expect(h.applyFeedback).toHaveBeenCalledOnce();
   });
 
   it('does not report a saved outreach vote as unchanged when the finding became hidden meanwhile', async () => {
     const h = createHarness(undefined, undefined, () => () => ({
       getByItem: async () => ({} as never),
       rateByItem: async (id: string) => { h.items.delete(id); return true; },
+      rateUnlinked: async () => false,
     }));
     const turn = h.addTurn(`Mark ${findingA} wrong`, { jarvisPi: 'turn' });
     await expect(h.capability.tool.execute({ itemId: findingA, action: 'wrong' }, turn.request, signal))
@@ -282,11 +293,99 @@ describe('proactive_item_feedback interactive owner PI', () => {
     const h = createHarness(undefined, undefined, () => () => ({
       getByItem: async () => ({} as never),
       rateByItem: async () => { throw new Error('database unavailable'); },
+      rateUnlinked: async () => false,
     }));
     const turn = h.addTurn(`Mark ${findingA} wrong`, { jarvisPi: 'turn' });
     await expect(h.capability.tool.execute({ itemId: findingA, action: 'wrong' }, turn.request, signal))
       .rejects.toThrow(/could not be verified or saved/u);
     expect(h.items.get(findingA)?.feedback).toBeNull();
+  });
+
+  describe('against a newer vote from the other device while the request is in flight', () => {
+    const decision = { eventIds: ['e1'], tier: 'medium' as const, title: 'Renew passport', body: 'Soon.', why: 'deadline', category: 'status' as const };
+    const conflict = /changed while your request was in flight/u;
+
+    // A real memory outreach store. `beforeWrite` runs after the tool has read the link and the finding, just before it writes.
+    function linkedHarness() {
+      const hooks: { beforeWrite?: () => Promise<void> } = {};
+      let outreach!: OutreachStore;
+      const h = createHarness(undefined, undefined, (_items, findings) => {
+        outreach = createMemoryOutreachStore(() => new Date(), findings);
+        const run = async () => { const hook = hooks.beforeWrite; hooks.beforeWrite = undefined; await hook?.(); };
+        return () => ({
+          getByItem: (id) => outreach.getByItem(id),
+          rateByItem: async (...args) => { await run(); return outreach.rateByItem(...args); },
+          rateUnlinked: async (...args) => { await run(); return outreach.rateUnlinked(...args); },
+        });
+      });
+      const rate = (id: string, action: 'useful' | 'wrong') => {
+        const turn = h.addTurn(`Mark ${id} ${action}`, { jarvisPi: 'turn' });
+        return h.capability.tool.execute({ itemId: id, action }, turn.request, signal);
+      };
+      return { h, hooks, outreach: () => outreach, rate };
+    }
+
+    it('refuses an iPhone rating that a newer Windows vote beat, and keeps the Windows vote', async () => {
+      const { h, hooks, outreach, rate } = linkedHarness();
+      const row = await outreach().create({ decision, batchId: 'b', itemId: findingA }, new Date());
+      hooks.beforeWrite = async () => { await outreach().rate(row.id, 'up', 'Windows note'); };
+      await expect(rate(findingA, 'wrong')).rejects.toThrow(conflict);
+      expect(await outreach().getByItem(findingA)).toMatchObject({ rating: 'up', ratingNote: 'Windows note' });
+      expect(h.items.get(findingA)?.feedback).toBe('useful');
+      // Reading the new state and asking again is a new request, and it succeeds against what it read.
+      expect(await rate(findingA, 'wrong')).toMatchObject({ saved: true, feedback: 'wrong' });
+      expect(await outreach().getByItem(findingA)).toMatchObject({ rating: 'down', ratingNote: null });
+      expect(h.items.get(findingA)?.feedback).toBe('wrong');
+    });
+
+    it('refuses when only the note changed on the same rating, which the finding alone cannot show', async () => {
+      const { h, hooks, outreach, rate } = linkedHarness();
+      const row = await outreach().create({ decision, batchId: 'b', itemId: findingA }, new Date());
+      await outreach().rate(row.id, 'up', 'first note');
+      hooks.beforeWrite = async () => { await outreach().rate(row.id, 'up', 'edited on Windows'); };
+      await expect(rate(findingA, 'wrong')).rejects.toThrow(conflict);
+      expect(await outreach().getByItem(findingA)).toMatchObject({ rating: 'up', ratingNote: 'edited on Windows' });
+      expect(h.items.get(findingA)?.feedback).toBe('useful');
+    });
+
+    it('refuses when the link changed to a newer outreach row, and writes neither row', async () => {
+      const { h, hooks, outreach, rate } = linkedHarness();
+      const older = await outreach().create({ decision, batchId: 'b', itemId: findingA }, new Date(Date.now() - 60_000));
+      await outreach().rate(older.id, 'up', 'seen on the old row');
+      hooks.beforeWrite = async () => { await outreach().create({ decision, batchId: 'c', itemId: findingA }, new Date()); };
+      await expect(rate(findingA, 'wrong')).rejects.toThrow(conflict);
+      expect(await outreach().get(older.id)).toMatchObject({ rating: 'up', ratingNote: 'seen on the old row' });
+      expect((await outreach().getByItem(findingA))?.rating).toBeNull();
+      expect(h.items.get(findingA)?.feedback).toBe('useful');
+    });
+
+    it('refuses an unlinked finding that gained a link before the write, and writes nothing', async () => {
+      const { h, hooks, outreach, rate } = linkedHarness();
+      hooks.beforeWrite = async () => { await outreach().create({ decision, batchId: 'b', itemId: findingA }, new Date()); };
+      await expect(rate(findingA, 'wrong')).rejects.toThrow(conflict);
+      expect((await outreach().getByItem(findingA))?.rating).toBeNull();
+      expect(h.items.get(findingA)?.feedback).toBeNull();
+      expect(h.applyFeedback).not.toHaveBeenCalled();
+    });
+
+    it('refuses an unlinked finding that another device rated before the write, and keeps that rating', async () => {
+      const { h, hooks, outreach, rate } = linkedHarness();
+      hooks.beforeWrite = async () => { await outreach().rateUnlinked(findingA, 'up'); };
+      await expect(rate(findingA, 'wrong')).rejects.toThrow(/changed, is missing or is hidden/u);
+      expect(h.items.get(findingA)?.feedback).toBe('useful');
+    });
+
+    it('refuses when the link disappeared before the write, and never rates the finding alone', async () => {
+      const rateByItem = vi.fn(async () => false);
+      const h = createHarness(undefined, undefined, () => () => ({
+        getByItem: async () => ({ rating: 'up', ratingNote: null } as never), rateByItem, rateUnlinked: async () => true,
+      }));
+      const turn = h.addTurn(`Mark ${findingA} wrong`, { jarvisPi: 'turn' });
+      await expect(h.capability.tool.execute({ itemId: findingA, action: 'wrong' }, turn.request, signal)).rejects.toThrow(conflict);
+      expect(rateByItem).toHaveBeenCalledWith(findingA, 'down', { rating: 'up', note: null });
+      expect(h.applyFeedback).not.toHaveBeenCalled();
+      expect(h.items.get(findingA)?.feedback).toBeNull();
+    });
   });
 
   it('refuses when the finding mutates concurrently right before persistence', async () => {

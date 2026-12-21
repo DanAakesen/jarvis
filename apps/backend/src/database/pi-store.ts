@@ -4,7 +4,9 @@ import {
   type PiConversationRow, type PiProactiveMessageContext, type PiProactiveMessageFeedback, type PiStore, type PiStoredTurn, type PiTurnKind,
 } from '../pi/store.js';
 import { databaseReadRequest } from './wake-retry.js';
-import { messageVoteApplySql, writeMessageVoteSql } from './proactive-message-vote.js';
+import { messageVoteApplySql, writeFindingVoteSql, writeMessageVoteSql } from './proactive-message-vote.js';
+import { itemPolicySql } from './proactive-store.js';
+import type { ProactiveSettings } from '../proactive/types.js';
 
 async function query<T>(request: sql.Request, statement: string, signal: AbortSignal): Promise<sql.IResult<T>> {
   signal.throwIfAborted();
@@ -68,8 +70,11 @@ const toRow = (row: ConversationRecord): PiConversationRow => ({
 
 const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu;
 
-/** Azure SQL implementation of the PI conversation binding and turn ledger (migration 0086). */
-export function createPiStore(pool: sql.ConnectionPool): PiStore {
+/**
+ * Azure SQL implementation of the PI conversation binding and turn ledger (migration 0086). `readSettings` gates the linked
+ * finding a message vote mirrors onto; without it a vote never writes a finding.
+ */
+export function createPiStore(pool: sql.ConnectionPool, readSettings?: () => Promise<ProactiveSettings>): PiStore {
   return {
     async getConversation(owner, signal) {
       const result = await query<ConversationRecord>(
@@ -223,30 +228,51 @@ export function createPiStore(pool: sql.ConnectionPool): PiStore {
         );`, signal);
     },
     async recordProactiveMessageFeedback(owner, messageId, rating, at, signal) {
-      const result = await query<{ changed: number }>(pool.request()
+      const request = pool.request()
         .input('owner', sql.UniqueIdentifier, owner)
         .input('message', sql.BigInt, BigInt(messageId))
         .input('messageRating', sql.NVarChar(8), rating)
         .input('outreachRating', sql.NVarChar(8), rating === 'useful' ? 'up' : 'down')
-        .input('at', sql.DateTime2, at),
-      // One transaction, Outreach row first (the order `rate` uses), so a concurrent vote from either device waits and
-      // both stores end on the same vote. The same rating keeps the Outreach note and time; a changed one drops the note.
+        .input('at', sql.DateTime2, at);
+      // The linked finding is written under the owner's settings, as `rate` does. Without a settings reader the finding is
+      // left alone rather than written unchecked, so a hidden finding is never touched.
+      const settings = await readSettings?.();
+      const findingSql = settings
+        ? `IF @item IS NOT NULL AND EXISTS (SELECT 1 FROM @voted WHERE id = @latest) ${writeFindingVoteSql(itemPolicySql(request, settings))}`
+        : '';
+      const result = await query<{ changed: number }>(request,
+      // One transaction. The finding's newest linked Outreach row is locked first (the order `rate` and `rateByItem` use), so a
+      // concurrent vote from either device waits and the stores end on the same vote. The same rating keeps the Outreach note
+      // and time; a changed one drops the note. Only the newest linked row speaks for the finding, so a vote on a message whose
+      // row is older never replaces the current finding feedback. READ COMMITTED is set because a pooled connection keeps the
+      // SERIALIZABLE level of an earlier transaction, and the pre-read's shared locks would then deadlock with another vote.
       `SET XACT_ABORT ON;
+        SET TRANSACTION ISOLATION LEVEL READ COMMITTED;
         BEGIN TRANSACTION;
-        DECLARE @voteAt datetime2(7) = @at;
-        DECLARE @stamp TABLE (rated_at datetime2(7));
+        DECLARE @voteAt datetime2(7) = @at, @item uniqueidentifier, @latest uniqueidentifier;
+        DECLARE @voted TABLE (id uniqueidentifier, rated_at datetime2(7));
+        SELECT TOP (1) @item = outreach.item_id FROM dbo.proactive_outreach AS outreach
+          WHERE outreach.owner_object_id = @owner AND outreach.message_id = @message AND EXISTS (
+            SELECT 1 FROM dbo.messages AS message
+            INNER JOIN dbo.pi_message AS receipt ON receipt.message_id = message.id AND receipt.session_id = message.jarvis_session_id
+            WHERE message.id = @message AND receipt.owner_object_id = @owner AND receipt.message_text IS NOT NULL
+          ) ORDER BY outreach.created_at DESC;
+        IF @item IS NOT NULL
+          SELECT TOP (1) @latest = id FROM dbo.proactive_outreach WITH (UPDLOCK, HOLDLOCK)
+            WHERE owner_object_id = @owner AND item_id = @item ORDER BY created_at DESC;
         UPDATE outreach SET
           rated_at = CASE WHEN outreach.rating = @outreachRating THEN COALESCE(outreach.rated_at, @at) ELSE @at END,
           rating_note = CASE WHEN outreach.rating = @outreachRating THEN outreach.rating_note ELSE NULL END,
           rating = @outreachRating
-        OUTPUT inserted.rated_at INTO @stamp
+        OUTPUT inserted.id, inserted.rated_at INTO @voted
         FROM dbo.proactive_outreach AS outreach
         WHERE outreach.owner_object_id = @owner AND outreach.message_id = @message AND EXISTS (
           SELECT 1 FROM dbo.messages AS message
           INNER JOIN dbo.pi_message AS receipt ON receipt.message_id = message.id AND receipt.session_id = message.jarvis_session_id
           WHERE message.id = @message AND receipt.owner_object_id = @owner AND receipt.message_text IS NOT NULL
         );
-        SET @voteAt = COALESCE((SELECT MAX(rated_at) FROM @stamp), @at);
+        SET @voteAt = COALESCE((SELECT MAX(rated_at) FROM @voted), @at);
+        ${findingSql}
         ${writeMessageVoteSql}
         DECLARE @changed int = @@ROWCOUNT;
         COMMIT TRANSACTION;

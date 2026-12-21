@@ -701,13 +701,14 @@ try {
   // PI is the normal chat and voice engine once the Deploy workflow has provisioned it.
   const piAuth = createPiAuth(config.auth.tenantId, config.pi?.mcpSecret);
   const piRegistry = createPiTurnRegistry();
-  const piStore = database ? createPiStore(database.pool) : undefined;
   let announceSharedMessage: () => void = () => {};
   const proactiveStore = config.proactiveEnabled || config.pi
     ? database
       ? createProactiveStore(database.pool, config.auth.ownerObjectId, () => announceSharedMessage())
       : createMemoryProactiveStore(config.auth.ownerObjectId)
     : undefined;
+  // A vote on a proactive chat message also rates its linked finding, under the same settings the finding tools use.
+  const piStore = database ? createPiStore(database.pool, proactiveStore ? () => proactiveStore.settings.read() : undefined) : undefined;
   const activeXWatches = proactiveStore && readXWatchlist ? async () => {
     const settings = await proactiveStore.settings.read();
     if (settings.paused || !settings.sources.x || !piStore ||

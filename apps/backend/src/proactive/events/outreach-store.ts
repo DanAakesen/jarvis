@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import type { ProactiveItemsStore } from '../store.js';
+import type { FeedbackGuard, ProactiveItemsStore } from '../store.js';
 import type { ChannelOutcome, OutreachDecision, OutreachRating, OutreachRecord } from './types.js';
 
 /** The vote a client last saw. `rate` writes only while the stored rating and note still equal it. */
@@ -37,10 +37,11 @@ export interface OutreachStore {
    * Rates a finding the caller confirmed has no outreach, under the same lock that `rateByItem` takes on the newest linked
    * row (a range lock, so it also holds while nothing is linked). A link that exists, or that was created before the lock,
    * throws `OutreachRatingConflictError` and nothing is written; otherwise the finding's `feedback` is written in that
-   * transaction, so no outreach can appear between the check and the write. True when the finding is visible and now
-   * carries the vote, false when it is hidden or gone.
+   * transaction, so no outreach can appear between the check and the write. With `guard`, the finding is written only while
+   * it still equals what the caller read. True when the finding is visible, matches and now carries the vote, false when it
+   * is hidden, gone or changed.
    */
-  rateUnlinked(itemId: string, rating: OutreachRating): Promise<boolean>;
+  rateUnlinked(itemId: string, rating: OutreachRating, guard?: FeedbackGuard): Promise<boolean>;
   getByItem(itemId: string): Promise<OutreachRecord | undefined>;
   pushesSince(since: Date): Promise<number>;
 }
@@ -128,9 +129,9 @@ export function createMemoryOutreachStore(
       await writeBoth(linked, rating, undefined);
       return true;
     }),
-    rateUnlinked: (itemId, rating) => serialized(async () => {
+    rateUnlinked: (itemId, rating, guard) => serialized(async () => {
       if ([...rows.values()].some((candidate) => candidate.itemId === itemId)) throw new OutreachRatingConflictError();
-      return Boolean(await findings?.applyFeedback(itemId, rating === 'up' ? 'useful' : 'wrong'));
+      return Boolean(await findings?.applyFeedback(itemId, rating === 'up' ? 'useful' : 'wrong', undefined, guard));
     }),
     async getByItem(itemId) {
       const linked = [...rows.values()].filter((candidate) => candidate.itemId === itemId);
