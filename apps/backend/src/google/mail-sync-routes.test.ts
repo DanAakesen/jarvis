@@ -1,7 +1,10 @@
 import { randomUUID } from 'node:crypto';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import Fastify from 'fastify';
-import { mailSyncChangesQuerySchema, mailSyncChangesSchema, mailSyncDetailSchema, mailSyncPageSchema, mailSyncRefreshedSchema, mailSyncStateSchema } from '@jarvis/contracts';
+import { mailPageSchema, mailSyncChangesQuerySchema, mailSyncChangesSchema, mailSyncDetailSchema, mailSyncPageSchema, mailSyncRefreshedSchema, mailSyncStateSchema } from '@jarvis/contracts';
+import { loadConfig } from '../config.js';
+import { createMailModule } from './mail-routes.js';
+import { createGoogleModule } from './tools.js';
 import { createMailSyncModule, type MailSyncModuleOptions } from './mail-sync-routes.js';
 import { syncCursor } from './mail-sync-engine.js';
 import { createGoogleApiClient } from './api-client.js';
@@ -550,5 +553,53 @@ describe('Mail mirror routes', () => {
     });
     expect(gmail.count('history')).toBeGreaterThan(0);
     expect(gmail.count('threads')).toBe(1);
+  });
+});
+
+describe('Mail mirror deployment switch', () => {
+  it('is off unless JARVIS_MAIL_MIRROR_ENABLED is exactly "true", and refuses any other value', () => {
+    expect(loadConfig({}).mailMirrorEnabled).toBe(false);
+    expect(loadConfig({ JARVIS_MAIL_MIRROR_ENABLED: 'false' }).mailMirrorEnabled).toBe(false);
+    expect(loadConfig({ JARVIS_MAIL_MIRROR_ENABLED: 'true' }).mailMirrorEnabled).toBe(true);
+    expect(() => loadConfig({ JARVIS_MAIL_MIRROR_ENABLED: '1' })).toThrow('JARVIS_MAIL_MIRROR_ENABLED must be true or false');
+  });
+
+  it('mounted with default scheduling, one authenticated state read starts a Gmail import', async () => {
+    const { app, gmail } = await setup({ engine: {} });
+    gmail.fill(3);
+    expect((await app.inject({ url: '/mail/sync/state', headers })).statusCode).toBe(200);
+    await vi.waitFor(() => expect(gmail.count('threads')).toBeGreaterThan(0));
+  });
+
+  it('unmounted, leaves no mirror route or PI port and no Gmail call, while the ordinary Mail path and PI search keep reading Gmail', async () => {
+    const gmail = fakeGmail(email);
+    gmail.fill(3);
+    const app = Fastify();
+    apps.push(app);
+    app.decorate('ownerObjectId', owner);
+    app.addHook('onRequest', async req => { req.principal = { objectId: owner } as never; });
+    const mail = createMailModule(gmail.google, undefined, false, undefined, { readGapMs: 0 });
+    app.register(mail.registerRoutes);
+    await app.ready();
+
+    expect(app.mailSync).toBeUndefined();
+    for (const [method, url] of [['GET', '/mail/sync/state'], ['GET', '/mail/sync/threads?folder=inbox'], ['POST', '/mail/sync/refresh'], ['POST', '/mail/sync/notifications']] as const) {
+      expect((await app.inject({ method, url, headers, payload: {} })).statusCode, url).toBe(404);
+    }
+    expect(gmail.count('threads')).toBe(0);
+
+    const ordinary = await app.inject({ url: '/mail/threads', headers });
+    expect(ordinary.statusCode).toBe(200);
+    expect(mailPageSchema.parse(ordinary.json()).items).toHaveLength(3);
+
+    const requested: string[] = [];
+    const google = { request: vi.fn(async (_api: string, path: string) => {
+      requested.push(path);
+      return path.startsWith('/users/me/messages?') ? { messages: [] } : {};
+    }) };
+    const search = createGoogleModule(google as never, { timeZone: 'Europe/Copenhagen' }).tools.find(tool => tool.name === 'mail_search')!;
+    const result = await search.execute({ query: 'invoice' }, { server: app } as never, new AbortController().signal);
+    expect(requested).toEqual(['/users/me/messages?q=invoice&maxResults=5']);
+    expect(result).not.toHaveProperty('mirror');
   });
 });

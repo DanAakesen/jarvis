@@ -1692,7 +1692,8 @@ try {
   // One Gmail quota budget and one throttle for the live mail routes and the durable mirror.
   const mailQuota = createQuota();
   const mailCooldown = createCooldown(config.auth.ownerObjectId);
-  const mailSync = database && mailAccounts ? createMailSyncModule({
+  // Off by default (JARVIS_MAIL_MIRROR_ENABLED): without the module there is no `/mail/sync/*`, no PI port, no resume and no write hook.
+  const mailSync = config.mailMirrorEnabled && database && mailAccounts ? createMailSyncModule({
     google: rawGoogleApiClient, store: sqlMailSyncStore(database.pool), accounts: mailAccounts, quota: mailQuota, cooldown: mailCooldown,
   }) : undefined;
   modules.push(createMailModule(rawGoogleApiClient, mailAccounts, !!piGateway,
