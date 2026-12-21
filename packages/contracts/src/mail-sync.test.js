@@ -48,3 +48,20 @@ test('Mail mirror body states agree with a message content gap and never claim a
   assert.equal(lie('pending', { contentGap: gap('alternative') }), false);
   assert.equal(wire.mailSyncDetailSchema.safeParse(detail([message('a')], [['x', 'ready']])).success, false);
 });
+
+test('A message with no usable sender carries an explicit unknown sender, never an invented address', () => {
+  const at = '2026-01-01T12:00:00.000Z';
+  const message = (from, extra = {}) => ({ threadId: 't1', messageId: 'm1', revision: 'r1', subject: 'Plans', from, at, labelIds: ['INBOX'],
+    to: [], cc: [], replyTo: [], text: 'Hi', attachments: [], ...extra });
+  const ok = (from, extra) => wire.mailMessageSchema.safeParse(message(from, extra)).success;
+  assert.equal(ok({ unknown: true }), true);
+  assert.equal(ok({ unknown: true, name: 'Postmaster' }), true);
+  assert.equal(ok({ email: 'a@example.org', name: 'A' }), true);
+  assert.equal(ok({ unknown: true, email: 'root@localhost' }), false);
+  assert.equal(ok({ unknown: false }), false);
+  assert.equal(ok({}), false);
+  assert.equal(ok({ email: 'root@localhost' }), false);
+  assert.equal(ok({ unknown: true }, { contentGap: { status: 'unavailable', parts: [{ part: 'html', reason: 'missing' }] } }), true);
+  assert.equal(wire.mailSyncDetailSchema.safeParse({ thread, source: 'mirror', fetchedAt: at, messages: [message({ unknown: true })],
+    bodyStates: [{ messageId: 'm1', state: 'ready' }] }).success, true);
+});

@@ -2007,6 +2007,9 @@ export const uiNavigationFixtures: Readonly<{
 }>;
 
 export interface MailAddress { email: string; name?: string }
+/** A sender without a verified address. Never use it as a recipient; `name` is display text only. */
+export interface MailUnknownSender { unknown: true; name?: string }
+export type MailSender = MailAddress | MailUnknownSender;
 export interface MailSelection { accountId: string; threadId: string; messageId: string; revision: string }
 export interface MailStatus {
   accountId: string | null;
@@ -2020,7 +2023,7 @@ export interface MailLabel extends MailLabelInput { id: string; type: 'system' |
 export interface MailAttachment { id: string; name: string; mimeType: string; size: number }
 export interface MailUpload { name: string; mimeType: string; base64: string }
 interface MailEnvelope extends Omit<MailSelection, 'accountId'> {
-  subject: string; from: MailAddress; at: string; labelIds: string[];
+  subject: string; from: MailSender; at: string; labelIds: string[];
 }
 export interface MailThread extends MailEnvelope {
   snippet: string; unread: boolean; starred: boolean; important: boolean;
@@ -2029,7 +2032,7 @@ export interface MailThread extends MailEnvelope {
 /** Present only when part of a body could not be proven complete; absent means `text` is whole. */
 export interface MailContentGap {
   status: 'alternative' | 'partial' | 'unavailable';
-  parts: { part: 'text' | 'html'; reason: 'incomplete' | 'invalid' | 'unsupported_encoding' | 'too_large' }[];
+  parts: { part: 'text' | 'html'; reason: 'incomplete' | 'invalid' | 'unsupported_encoding' | 'too_large' | 'missing' }[];
 }
 export interface MailMessage extends MailEnvelope {
   to: MailAddress[]; cc: MailAddress[]; replyTo: MailAddress[]; text: string; html?: string; attachments: MailAttachment[];
@@ -2079,6 +2082,8 @@ export interface MailError {
 }
 export const mailIdSchema: ZodType<string>;
 export const mailAddressSchema: ZodType<MailAddress>;
+export const mailUnknownSenderSchema: ZodType<MailUnknownSender>;
+export const mailSenderSchema: ZodType<MailSender>;
 export const mailSelectionSchema: ZodType<MailSelection>;
 export const mailStatusSchema: ZodType<MailStatus>;
 export const mailLabelInputSchema: ZodType<MailLabelInput>;

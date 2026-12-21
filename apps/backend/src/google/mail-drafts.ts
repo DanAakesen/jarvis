@@ -34,8 +34,10 @@ async function replyRecipients(box: Mailbox, original: RawMessage, input: MailDr
     };
     const source = envelope(original,box);
     if (['reply-to','to','cc'].some(key => header(original.payload,key) && !addresses(header(original.payload,key)).length)) return review;
-    const sender = source.replyTo.length ? source.replyTo : [source.from];
-    const own = self.has(source.from.email.toLowerCase());
+    // Without a Reply-To or a verified From there is nobody to address; Dan chooses the recipient.
+    const sender = source.replyTo.length ? source.replyTo : 'email' in source.from ? [source.from] : [];
+    if (!sender.length) return review;
+    const own = 'email' in source.from && self.has(source.from.email.toLowerCase());
     const to = input.to ?? (own ? source.to : sender).filter(other);
     const cc = input.cc ?? (input.mode === 'reply_all' ? [...source.to,...source.cc].filter(other) : []);
     return { to, cc, bcc:explicit.bcc };
@@ -110,7 +112,7 @@ export async function saveDraft(box: Mailbox, store: MailStore, patch: MailDraft
       source = { mode, threadId:raw.threadId, messageId, refs:forward ? [] : references(raw,true),
         ...('recipientReviewRequired' in recipients ? {recipientReviewRequired:true} : {}) };
       base = { ...recipients, subject:(forward ? 'Fwd: ' : /^re:/iu.test(mail.subject) ? '' : 'Re: ') + mail.subject,
-        ...(forward ? { text:`\n\n---------- Forwarded message ----------\nFrom: ${mail.from.email}\nDate: ${mail.at}\nSubject: ${mail.subject}\n\n${mail.text}`,
+        ...(forward ? { text:`\n\n---------- Forwarded message ----------\nFrom: ${'email' in mail.from ? mail.from.email : 'Unknown sender'}\nDate: ${mail.at}\nSubject: ${mail.subject}\n\n${mail.text}`,
           attachments:mail.attachments.map(f => ({attachmentId:f.id})) } : {}) };
     }
   } else {
