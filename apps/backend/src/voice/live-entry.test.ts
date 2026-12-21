@@ -1311,6 +1311,32 @@ describe('Live entry: the broker\'s grant on every envelope and one closer per o
     expect(harness.closes(next.sessionId)).toBe(0);
   });
 
+  it('a retry that arrives while the old socket is still open, its sideband down and its close unconfirmed, replaces it at once and is answered without waiting for the closer', async () => {
+    const harness = await startHarness();
+    const old = harness.device();
+    const call = await enter(harness, old);
+    harness.service.dropSideband(call.sessionId);
+    await old.waitFor(() => old.of('jarvis.live.state').some(frame => frame.state === 'degraded'), 'the degraded state');
+    // A suspended app never closes its socket: the host still holds it as the live call when the next socket offers.
+    harness.service.failNextAttach(503);
+    const retry = harness.device();
+    const next = await enter(harness, retry, 2);
+
+    expect(next.sessionId).not.toBe(call.sessionId);
+    expect(old.of('jarvis.live.ended')).toEqual([{ type: 'jarvis.live.ended', reason: 'replaced', jarvisSessionId: call.jarvisSessionId, grantId: call.grantId }]);
+    expect(harness.service.creates).toHaveLength(2);
+    expect(harness.closes(next.sessionId)).toBe(0);
+    // The manual clock has not moved: the old session's closer is still on its first refused attempt and has no outcome.
+    await until(() => harness.logs.some(line => line.includes('"msg":"voice.live_entry.orphan_attempt"') && line.includes('"why":"attach_rejected"')), 'the closer\'s first refused attempt');
+    expect(outcomes(harness)).toBe(0);
+    await advanceUntil(harness, 250, () => harness.closes(call.sessionId) === 1, 'the closer\'s retry');
+    harness.service.closeSession(call.sessionId, 'close_requested', { seconds: 15 });
+    await until(() => harness.logged('voice.live_entry.orphan_closed') === 1, 'the close to be confirmed');
+    expect(harness.logged('voice.live_entry.orphan_unconfirmed')).toBe(0);
+    expect(harness.closes(next.sessionId)).toBe(0);
+    expect(retry.of('jarvis.live.ended')).toEqual([]);
+  });
+
   it('a device lost while the sideband is down still gets its Foundry session closed: one orphan, one confirmed closer, and the conversation kept for its return', async () => {
     const harness = await startHarness();
     const device = harness.device();
