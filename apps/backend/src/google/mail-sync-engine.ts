@@ -56,7 +56,7 @@ const changeKeep = 10_000;
 const attachmentBudget = 512 * 1024 * 1024;
 const historyTypes = ['messageAdded', 'messageDeleted', 'labelAdded', 'labelRemoved'];
 // Reasons readMessage and the thread reader use for mail that cannot be read, as opposed to a Gmail or network failure.
-const unreadable = new Set(['too_large', 'unsupported_encoding', 'incomplete_content', 'invalid_content', 'invalid_sender']);
+const unreadable = new Set(['too_large', 'unsupported_encoding', 'incomplete_content', 'invalid_content']);
 
 const stream = (): StreamProgress => ({ pageToken: null, done: false, count: 0 });
 export const freshState = (): SyncState => ({

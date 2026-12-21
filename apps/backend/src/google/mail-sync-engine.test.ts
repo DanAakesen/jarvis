@@ -195,15 +195,20 @@ describe('mail sync engine', () => {
     expect((await sync.describe(account)).phase).toBe('paused');
   });
 
-  it('skips a thread it cannot read, reports a code only and keeps syncing the rest', async () => {
+  it('mirrors a thread whose sender cannot be parsed as an unknown sender and keeps syncing the rest', async () => {
     const skipped: string[] = [];
-    const { gmail, sync, settle } = setup({ onSkip: (_a, id, code) => skipped.push(`${id}:${code}`) });
+    const { gmail, store, sync, settle } = setup({ onSkip: (_a, id, code) => skipped.push(`${id}:${code}`) });
     gmail.fill(4);
-    gmail.send('weird', { from: 'not an address at all' });
+    gmail.send('weird', { from: 'not an address at all', to: 'owner@example.org' });
     await sync.ensure(account);
     expect(await settle()).toBe('idle');
-    expect(skipped).toEqual(['weird:invalid_sender']);
-    expect((await sync.describe(account)).counts.threads).toBe(4);
+    expect(skipped).toEqual([]);
+    expect((await sync.describe(account)).counts.threads).toBe(5);
+    const opened = (await store.thread(account, 'weird'))!;
+    expect(opened.summary.from).toEqual({ unknown: true, name: 'not an address at all' });
+    expect(opened.messages[0]!.message.from).toEqual({ unknown: true, name: 'not an address at all' });
+    expect(opened.messages[0]!.message.text).toContain('Body of');
+    expect(opened.needsReply).toBe(false);
   });
 
   it('keeps accounts apart: a mirror for another mailbox is rejected and nothing is read for it', async () => {

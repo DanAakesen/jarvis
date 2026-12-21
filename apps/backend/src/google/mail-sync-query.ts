@@ -22,7 +22,8 @@ export function tokensFor(thread: MailThread, messages: readonly MailMessage[]):
       if (also && kind !== 'x' && sets.x.size < textTokens * 2) sets.x.add(v);
     }
   };
-  const address = (kind: 'f' | 't', a: { email: string; name?: string }) => {
+  const address = (kind: 'f' | 't', a: { email: string; name?: string } | { unknown: true; name?: string }) => {
+    if (!('email' in a)) return add(kind, words(a.name ?? '')); // an unknown sender has no address, only display text
     const email = a.email.toLowerCase();
     if (email.length <= 64) add(kind, [email]);
     add(kind, words(email + ' ' + (a.name ?? '')));
