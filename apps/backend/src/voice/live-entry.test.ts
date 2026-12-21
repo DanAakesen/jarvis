@@ -803,8 +803,8 @@ describe('Live entry: a valid entry and End, from an iPhone and from Windows', (
     const harness = await startHarness();
     const device = harness.device({ token, path: '/voice/live' });
     await device.waitFor(() => device.state() === 'entry', 'the entry frame');
-    // Only a Windows entry says it can verify an origin: the iPhone derives its own and its offer may name none. Both say an offer may declare what Dan shares.
-    expect(device.frames).toEqual([{ type: 'jarvis.live.entry', experimental: true, scope, maxSdpChars: LIVE_ENTRY_MAX_SDP_CHARS, shares: ['camera', 'screen'], ...(scope === 'windows' ? { windowsContext: true } : {}) }]);
+    // Only a Windows entry says it can verify an origin: the iPhone derives its own and its offer may name none. Both say an offer may declare what Dan shares and keep a video section reserved.
+    expect(device.frames).toEqual([{ type: 'jarvis.live.entry', experimental: true, scope, maxSdpChars: LIVE_ENTRY_MAX_SDP_CHARS, shares: ['camera', 'screen'], reserveVideo: true, ...(scope === 'windows' ? { windowsContext: true } : {}) }]);
     await quiet();
     // Delivery of the entry frame minted nothing: no conversation, no grant, no paid session.
     expect(harness.store.created).toEqual([]);
@@ -1433,6 +1433,40 @@ describe('Live entry: the broker\'s grant on every envelope and one closer per o
       expect(summarizeLiveUsage(harness.usageRows())).toMatchObject({ calls: 2, providerSeconds: 262, unconfirmedCalls: 0, mayStillBeCharging: false });
       expect(harness.usageRows().map(row => [row.providerSeconds, row.providerSecondsFinal]).sort()).toEqual([[216, true], [46, true]].sort());
       keepsProviderIdsInternal(harness, [a.device, b.device], sessionsOf(a.call, b.call));
+    });
+
+    // UNPROVEN on Foundry: whether an idle video section or a shared track bills. What the host does is fixed here: its row has no video field,
+    // so a call that reserved video and shared it is recorded as the provider reports it, exactly as an audio call is. SIMULATED: the figures.
+    it('records a call that reserved video and switched sources exactly as an audio call: the provider seconds and the closure, with no video line or estimate', async () => {
+      const harness = await startHarness({ usage: true });
+      const reservedDevice = harness.device();
+      await reservedDevice.waitFor(() => reservedDevice.state() === 'entry', 'the entry frame');
+      reservedDevice.offer(offerSdp(1, ['audio', 'video', 'application']), { reserveVideo: true });
+      await reservedDevice.waitFor(() => reservedDevice.state() === 'live', 'jarvis.live.ready');
+      const reserved = { ...reservedDevice.binding()!, sessionId: harness.sid() };
+      await until(() => harness.service.attached(reserved.sessionId), 'the sideband');
+      for (const [source, state] of [['camera', 'started'], ['screen', 'started'], ['screen', 'stopped']] as const) {
+        const id = reservedDevice.control('jarvis.live.share', { source, state });
+        await reservedDevice.waitFor(() => reservedDevice.results.has(id), `the ${source} ${state} result`);
+        expect(reservedDevice.results.get(id)!.result).toMatchObject({ status: 'applied' });
+      }
+      reservedDevice.end();
+      await closed(reservedDevice);
+      await until(() => harness.closes(reserved.sessionId) === 1, 'session.close at Foundry');
+      harness.service.closeSession(reserved.sessionId, 'close_requested', { seconds: 90 });
+
+      const audioDevice = harness.device();
+      const audio = await enter(harness, audioDevice);
+      audioDevice.end();
+      await closed(audioDevice);
+      await until(() => harness.closes(audio.sessionId) === 1, 'session.close at Foundry');
+      harness.service.closeSession(audio.sessionId, 'close_requested', { seconds: 90 });
+
+      await until(() => harness.usageRows().length === 2 && harness.usageRows().every(row => row.closure === 'confirmed'), 'both rows to confirm');
+      const [first, second] = harness.usageRows();
+      expect(Object.keys(first!).sort()).toEqual(Object.keys(second!).sort());
+      expect(harness.usageRows().map(row => [row.providerSeconds, row.providerSecondsFinal, row.closure])).toEqual([[90, true, 'confirmed'], [90, true, 'confirmed']]);
+      expect(summarizeLiveUsage(harness.usageRows())).toMatchObject({ calls: 2, providerSeconds: 180, unconfirmedCalls: 0, cost: { status: 'unverified', usd: null, dkk: null } });
     });
 
     it('records a duplicated close signal once and never reads an unknown duration as zero', async () => {
@@ -3503,10 +3537,10 @@ describe('Live entry: a device stop reaches Live through the app\'s own Windows 
     }
     type Sharing = Awaited<ReturnType<typeof sharing>>;
 
-    /** The offer Dan's Windows app sends: the shared tab, and `share` only when he is sharing it. */
-    async function join(w: Sharing, kinds: readonly string[], share?: 'screen') {
+    /** The offer Dan's Windows app sends: the shared tab, `share` only when he is sharing it, and `reserveVideo` when he keeps the video section for a later start. */
+    async function join(w: Sharing, kinds: readonly string[], share?: 'camera' | 'screen', reserveVideo = false) {
       w.device.offer(offerSdp(1, kinds), {
-        windowsOrigin: { sessionId: w.app.sessionId, surface: 'browser', tabId: sharedTab }, windowsTabGrant: tabGrant, ...(share ? { share } : {}),
+        windowsOrigin: { sessionId: w.app.sessionId, surface: 'browser', tabId: sharedTab }, windowsTabGrant: tabGrant, ...(share ? { share } : {}), ...(reserveVideo ? { reserveVideo: true } : {}),
       });
       await w.device.waitFor(() => w.device.state() === 'live', 'jarvis.live.ready');
       const sessionId = w.harness.sid();
@@ -3547,6 +3581,12 @@ describe('Live entry: a device stop reaches Live through the app\'s own Windows 
     };
     const stopFrames = (w: Sharing) => w.app.frames.filter(frame => frame.kind === 'act' && (frame.input as { mode?: string }).mode === 'stop');
     const scrolling = (w: Sharing) => w.channel.scrollState(ownerId, w.app.sessionId, sharedTab, tabGrant)?.continuousScrollActive;
+    /** What Dan's app tells the host: it starts or stops one source, and the host answers once. */
+    const shareControl = async (w: Sharing, source: 'camera' | 'screen', state: 'started' | 'stopped') => {
+      const id = w.device.control('jarvis.live.share', { source, state });
+      await w.device.waitFor(() => w.device.results.has(id), `the ${source} ${state} result`);
+      return w.device.results.get(id)!.result;
+    };
 
     // The sequence an independent review reproduced on the first version of this change, which kept Dan's earlier words and offered them
     // to Decision on any later silent call: a scroll, a spoken Stop that is confirmed, a new scroll, then an unrelated call.
@@ -3645,6 +3685,83 @@ describe('Live entry: a device stop reaches Live through the app\'s own Windows 
       expect(stopFrames(w)).toEqual([]);
       expect(w.asked).toEqual([]);
       expect(device.state()).toBe('live');
+    });
+
+    // Dan starts with audio and keeps the video section for later; the host learns of each start and stop from his app, and nothing here is a
+    // new call, a hidden restart or a new offer. SIMULATED: what the model sees, as above. Not shown: that Foundry accepts the unused video
+    // section or that the device's own capture starts and stops with these frames.
+    it('starts with audio and the video reserved, then camera, screen, camera and Stop sharing on one call while a scroll and a lookup run on, and End releases everything', async () => {
+      const w = await sharing();
+      const { harness, device } = w;
+      const live = await join(w, video, undefined, true);
+      expect(device.of('jarvis.live.ready')).toMatchObject([{ video: true }]);
+
+      const first = await ask(w, live, 1);
+      await startScroll(w, first);
+      harness.held.get('call-1')!('The page is scrolling.');
+      await device.waitFor(() => device.of('jarvis.live.work.finished').some(frame => frame.callId === 'call-1'), 'the scroll call to finish');
+      const other = await ask(w, live, 2);
+      expect(other.request.text).toBe(lookup);
+
+      // Nothing is shared until his app says so: camera, then the screen on the same sender, then the camera again, then Stop sharing.
+      for (const [source, state] of [['camera', 'started'], ['screen', 'started'], ['camera', 'started'], ['camera', 'stopped'], ['camera', 'stopped']] as const) {
+        expect(await shareControl(w, source, state), `${source} ${state}`).toMatchObject({ status: 'applied', stoppedCallIds: [] });
+        expect(device.state()).toBe('live');
+        expect(other.signal.aborted).toBe(false);
+        expect(scrolling(w)).toBe(true);
+        expect(stopFrames(w)).toEqual([]);
+      }
+      expect(device.of('jarvis.live.share.revoke')).toEqual([]);
+
+      // The audio and the lookup went on through all of it: a call with no new words is still "please repeat", and the lookup still answers.
+      expect(JSON.parse(await silentCall(w, live, 3))).toMatchObject({ status: 'uncorrelated_turn' });
+      harness.held.get('call-2')!('Priya organised it.');
+      await device.waitFor(() => device.of('jarvis.live.work.finished').some(frame => frame.callId === 'call-2' && frame.outcome === 'answered'), 'the lookup to finish');
+      expect(harness.service.creates).toHaveLength(1);
+      expect(harness.sid()).toBe(live.sessionId);
+      expect(w.channel.isRevoked(tabGrant)).toBe(false);
+      expect(w.asked).toEqual([]);
+
+      // End releases the call, its Foundry session and the shared tab, and sends nothing else.
+      device.end();
+      await closed(device);
+      await until(() => harness.closes(live.sessionId) === 1, 'session.close at Foundry');
+      await until(() => w.channel.isRevoked(tabGrant), 'the share to be revoked with the call');
+      expect(device.of('jarvis.live.ended')).toMatchObject([{ reason: 'end' }]);
+      expect(harness.service.creates).toHaveLength(1);
+    });
+
+    it('lets a share start with the other declared, never keeps a reservation across a new offer, and tells the device when the call has no video to share', async () => {
+      // Declared screen plus a reservation: the screen shares from ready and the camera may be switched to.
+      const both = await sharing();
+      await join(both, video, 'screen', true);
+      expect(await shareControl(both, 'camera', 'started')).toMatchObject({ status: 'applied' });
+      expect(await shareControl(both, 'screen', 'started')).toMatchObject({ status: 'applied' });
+
+      // A later offer on the same call states its own consent: without the reservation the camera has none.
+      both.device.offer(offerSdp(2, video), { share: 'screen' });
+      await both.device.waitFor(() => both.device.of('jarvis.live.ready').length === 2, 'the second ready');
+      expect(await shareControl(both, 'camera', 'started')).toEqual({ status: 'rejected', reason: 'video_not_permitted' });
+      expect(await shareControl(both, 'screen', 'started')).toMatchObject({ status: 'applied' });
+
+      // A reservation on an offer with no video section gains none: the start is refused, the device is told to drop it, the call goes on.
+      const audio = await sharing();
+      const call = await join(audio, ['audio', 'application'], undefined, true);
+      expect(audio.device.of('jarvis.live.ready')).toMatchObject([{ video: false }]);
+      expect(await shareControl(audio, 'camera', 'started')).toEqual({ status: 'rejected', reason: 'video_not_negotiated' });
+      expect(audio.device.of('jarvis.live.share.revoke')).toMatchObject([{ source: 'camera', reason: 'video_not_negotiated' }]);
+      expect(audio.device.state()).toBe('live');
+      expect(audio.harness.service.creates).toHaveLength(1);
+      expect(JSON.parse(await silentCall(audio, call, 3))).toMatchObject({ status: 'uncorrelated_turn' });
+    });
+
+    it('refuses a reservation that is not a plain boolean as an invalid offer', async () => {
+      const bad = await startHarness();
+      const badDevice = bad.device();
+      await badDevice.waitFor(() => badDevice.state() === 'entry', 'the entry frame');
+      badDevice.offer(offerSdp(1, video), { reserveVideo: 'yes' });
+      await closed(badDevice);
+      expect(bad.service.creates).toEqual([]);
     });
 
     it('refuses an unknown share source as an invalid offer, and an offer that names a share and no video shares nothing', async () => {

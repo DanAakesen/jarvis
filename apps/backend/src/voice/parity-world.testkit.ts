@@ -238,7 +238,26 @@ export async function closeParityWorlds(): Promise<void> {
   await Promise.all(cleanups.splice(0).map(cleanup => cleanup()));
 }
 
-export async function createParityWorld(options: WorldOptions = {}): Promise<ParityWorld> {
+/**
+ * One world starts at a time. A world is a full Fastify app plus three loopback servers, and avvio gives every plugin 10 s of wall time to start.
+ * Concurrent drives used to start up to nine worlds together on one event loop; on a CI worker with a few slow cores that stretched a single
+ * plugin past 10 s ("Plugin did not start in time") and the Live entry frame past its wait, with nothing wrong in the app. Starting in line costs
+ * no throughput, because the work is CPU-bound on that one loop either way, and each start is then timed against its own work only.
+ */
+const startInLine = (() => {
+  let tail: Promise<unknown> = Promise.resolve();
+  return <T>(start: () => Promise<T>): Promise<T> => {
+    const started = tail.then(start);
+    tail = started.catch(() => undefined);
+    return started;
+  };
+})();
+
+export function createParityWorld(options: WorldOptions = {}): Promise<ParityWorld> {
+  return startInLine(() => buildParityWorld(options));
+}
+
+async function buildParityWorld(options: WorldOptions): Promise<ParityWorld> {
   const store = createMemoryConversationStore();
   const piStore = createMemoryPiStore(() => fixedNow);
   if (options.spendUnreadable) piStore.spendSince = async () => { throw new Error('SQL unavailable'); };
@@ -728,9 +747,9 @@ export async function createParityWorld(options: WorldOptions = {}): Promise<Par
       newId: () => liveTypedId(++typedIds), owner: parityOwner,
     });
     cleanups.push(async () => { device.close(); });
-    await device.waitFor(() => device.state() === 'entry', 'the Live entry frame');
+    await until(() => device.state() === 'entry', 'the Live entry frame');
     device.offer(liveOffer);
-    await device.waitFor(() => device.state() === 'live', 'jarvis.live.ready');
+    await until(() => device.state() === 'live', 'jarvis.live.ready');
     const providerSession = liveService.sessionIds().at(-1)!;
     await until(() => liveService.attached(providerSession), 'the Live sideband');
     const delegationIds: string[] = [];
@@ -770,7 +789,7 @@ export async function createParityWorld(options: WorldOptions = {}): Promise<Par
       async end() {
         if (device.state() !== 'live') return;
         device.end();
-        await device.waitFor(() => device.state() === 'ended' || device.closedWith() !== undefined, 'the Live call to end');
+        await until(() => device.state() === 'ended' || device.closedWith() !== undefined, 'the Live call to end');
       },
     };
   }
