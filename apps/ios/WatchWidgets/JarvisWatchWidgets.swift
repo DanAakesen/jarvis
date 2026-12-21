@@ -120,6 +120,18 @@ struct JarvisWatchVoiceWidget: Widget {
         }.configurationDisplayName("Talk").description("Start or resume a spoken conversation.").supportedFamilies([.accessoryCircular])
     }
 }
+/// A dedicated orb: it returns to the glance at the top and starts no capture, so it is safe to brush. Talk, Dictate
+/// and the others keep their own complications; the orange Action Button belongs to Workout and is not touched.
+struct JarvisWatchOrbWidget: Widget {
+    var body: some WidgetConfiguration {
+        StaticConfiguration(kind: "jarvis.watch.orb", provider: WatchProvider()) { _ in
+            WatchOrbGlance()
+                .containerBackground(for: .widget) { AccessoryWidgetBackground() }
+                .widgetURL(WatchAppLink.dashboard.url)
+                .jarvisSharedThemeProfile()
+        }.configurationDisplayName("Jarvis").description("Opens your glance. It starts nothing.").supportedFamilies([.accessoryCircular])
+    }
+}
 
 struct JarvisWatchNutritionWidget: Widget {
     var body: some WidgetConfiguration {
@@ -209,6 +221,7 @@ struct JarvisWatchWidgetBundle: WidgetBundle {
         JarvisWatchActiveEnergyWidget()
         JarvisWatchDictateWidget()
         JarvisWatchVoiceWidget()
+        JarvisWatchOrbWidget()
         JarvisWatchNutritionWidget()
         JarvisWatchHomeWidget()
         JarvisWatchTaskListWidget()

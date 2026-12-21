@@ -221,6 +221,15 @@ final class WatchGlanceTests: XCTestCase {
                        .init(showsBriefing: false, showsCounts: true))
     }
 
+    func testOrbBreathesGentlyAndALowerMotionSettingAlwaysWins() {
+        XCTAssertEqual(WatchGlanceMotion.orbScale(profileScale: 1), WatchGlanceMotion.gentleScale)
+        XCTAssertEqual(WatchGlanceMotion.orbScale(profileScale: 2), WatchGlanceMotion.gentleScale)
+        XCTAssertEqual(WatchGlanceMotion.orbScale(profileScale: 0.25), 0.25)
+        XCTAssertEqual(WatchGlanceMotion.orbScale(profileScale: 0), 0)
+        XCTAssertEqual(WatchGlanceMotion.orbScale(profileScale: -1), 0)
+        XCTAssertEqual(WatchGlanceMotion.orbScale(profileScale: .nan), WatchGlanceMotion.gentleScale)
+    }
+
     // MARK: Navigation
 
     func testProposalOpensChatHealthTasksAndTheBriefAndAHostCanChangeEachPart() {

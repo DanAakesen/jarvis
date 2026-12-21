@@ -74,6 +74,9 @@ struct WatchComplicationPreviewView: View {
                             WatchActionGlance(icon: .dumbbell, label: "Log a lift").frame(width: 52, height: 52)
                         }
                     }
+                    if kind == nil || kind == "orb" {
+                        WatchOrbGlance().frame(width: 52, height: 52)
+                    }
                 }
             }
         }.navigationTitle("Fixture previews")

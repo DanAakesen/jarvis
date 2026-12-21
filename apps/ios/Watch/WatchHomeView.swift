@@ -8,8 +8,12 @@ import SwiftUI
 /// left out, never filled in.
 struct WatchHomeView: View {
     let voiceActive: Bool
+    /// Counts the returns to the glance (the Jarvis orb complication, the idle return); each one scrolls Home back to
+    /// its top. See `WatchRoot`.
+    var returnToGlance = 0
     @EnvironmentObject private var connection: WatchConnection
     @State private var loading = false
+    @State private var scrollsToGlance = false
     @State private var workoutRows: [[String: JSONValue]]?
     @State private var workoutFailed = false
 
@@ -37,6 +41,7 @@ struct WatchHomeView: View {
                     VStack(alignment: .leading, spacing: CGFloat(WatchDesignMetrics.gap)) {
                         WatchGlanceView(health: connection.snapshot, dashboard: displayedDashboard,
                                         isSignedOut: glanceSignedOut, voiceActive: voiceActive)
+                            .id("glance")
                         if let state = blockingState {
                             state
                         } else {
@@ -47,6 +52,16 @@ struct WatchHomeView: View {
                     .padding(.bottom, CGFloat(WatchDesignMetrics.pagePadding))
                 }
                 .task { await captureReady(proxy) }
+                .onChange(of: returnToGlance) { _, _ in
+                    // The page may be covered while it returns, so it scrolls now and again when it is shown.
+                    scrollsToGlance = true
+                    Task { await Task.yield(); proxy.scrollTo("glance", anchor: .top) }
+                }
+                .onAppear {
+                    guard scrollsToGlance else { return }
+                    scrollsToGlance = false
+                    proxy.scrollTo("glance", anchor: .top)
+                }
             }
         }
         .background(WatchColor.ground)

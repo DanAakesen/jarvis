@@ -29,9 +29,15 @@ struct WatchRoot: View {
     @EnvironmentObject private var model: WatchModel
     @EnvironmentObject private var connection: WatchConnection
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.isLuminanceReduced) private var isDimmed
     @State private var path: [WatchRoute] = []
     @State private var pendingDictation = false
     @State private var heldLink = JarvisHeldLink<WatchAppLink>()
+    // The idle return: see `WatchGlanceReturn`. The marker is the last chat message when the person looked away, so
+    // a reply that came in meanwhile is not hidden by the return.
+    @State private var glanceReturn = WatchGlanceReturn()
+    @State private var messageAtLeave: String?
+    @State private var glanceToTop = 0
     init() {
         #if DEBUG
         let arguments = ProcessInfo.processInfo.arguments
@@ -66,7 +72,7 @@ struct WatchRoot: View {
 
     var body: some View {
         NavigationStack(path: $path) {
-            WatchHomeView(voiceActive: model.voiceID != nil)
+            WatchHomeView(voiceActive: model.voiceID != nil, returnToGlance: glanceToTop)
             .navigationDestination(for: WatchRoute.self) { route in
                 switch route {
                 case .chat: WatchChatView(dictate: dictate, pendingDictation: $pendingDictation).watchCaptureReady("chat")
@@ -126,7 +132,10 @@ struct WatchRoot: View {
             #if DEBUG
             WatchPreview.openedURL(url)
             #endif
+            // A link that shows something chose the destination, so this wake does not also return to the glance,
+            // whichever of the two came first.
             guard WatchLinkGate.needsGate(link) else { open(link); return }
+            glanceReturn.receivedDestination()
             applyHeld(heldLink.receive(link, access: linkAccess, now: Date()))
             if heldLink.link != nil {
                 Task {
@@ -141,11 +150,16 @@ struct WatchRoot: View {
             applyHeld(heldLink.movedToBackground())
             connection.sessionNeedsRecheck()
         }
+        // Looking away is leaving the foreground or dimming; looking again is being active and lit.
+        .onChange(of: scenePhase == .active && !isDimmed) { _, attending in
+            attending ? attentionRegained() : attentionLost()
+        }
         .onAppear { openPendingReplyNotification() }
         .onChange(of: connection.signOutGeneration) { _, _ in
             path = []
             pendingDictation = false
             WatchLiftCaptureModel.shared.reset()
+            WatchActiveWork.shared.reset()
         }
         .onReceive(NotificationCenter.default.publisher(for: .jarvisWatchReplyNotificationOpened)) { _ in
             openPendingReplyNotification()
@@ -215,12 +229,33 @@ struct WatchRoot: View {
         case .notes: path = [.notes]
         case .home: path = [.home]
         case .nutrition: path = [.nutrition]
-        case .dashboard: path = []
+        // The Jarvis orb complication: the glance at its top. Nothing starts; Voice, if running, keeps running and
+        // the orb resumes it.
+        case .dashboard: path = []; glanceToTop += 1
         case .logLift: path = [.logLift]
         case .chat: path = [.chat]
         case .menu: path = [.menu]
         case .endVoice: Task { await model.endVoice() }
         }
+    }
+
+    private func attentionLost() {
+        if !glanceReturn.isAway { messageAtLeave = model.messages.last?.id }
+        glanceReturn.attentionLost(at: Date())
+    }
+
+    /// The person looks again. After a long enough pause the glance replaces whatever page was left open, unless
+    /// something is going on there that the return would cut off.
+    private func attentionRegained() {
+        let moved = path.last == .chat && model.messages.last?.id != messageAtLeave
+        let blockers = WatchGlanceReturn.Blockers(
+            voiceActive: model.voiceID != nil, startingVoice: model.startingVoice,
+            dictating: model.dictationState != .idle, replyInFlight: model.busy, conversationMoved: moved,
+            draft: model.draft, hasUnsentMessage: !model.unsentTurns.isEmpty,
+            isEditing: WatchActiveWork.shared.isEditing, isCapturing: WatchActiveWork.shared.isCapturing)
+        guard glanceReturn.attentionRegained(at: Date(), blockers: blockers) == .returnToGlance else { return }
+        path = []
+        glanceToTop += 1
     }
     private var audioRouteChanges: some Publisher<Notification, Never> {
         NotificationCenter.default.publisher(for: AVAudioSession.routeChangeNotification)
@@ -241,6 +276,7 @@ struct WatchRoot: View {
             ?? JarvisReplyNotificationTarget.active() else {
             return
         }
+        glanceReturn.receivedDestination()
         path = [.chat]
         Task { await model.openReplyTarget(target) }
     }

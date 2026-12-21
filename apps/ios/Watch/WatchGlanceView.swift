@@ -18,6 +18,7 @@ struct WatchGlanceView: View {
     @Environment(\.isLuminanceReduced) private var isDimmed
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.jarvisThemeProfile) private var themeProfile
     @StateObject private var battery = WatchBatteryMonitor()
     @State private var isShown = false
     @State private var isScrolledIn = true
@@ -109,7 +110,8 @@ struct WatchGlanceView: View {
             isLuminanceReduced: isDimmed, reduceMotion: reduceMotion, isLowPowerMode: battery.isLowPowerMode,
             battery: battery.status) == .live && !Self.isFixture
         return WatchFilamentOrb(activity: .idle, size: CGFloat(WatchDesignMetrics.glanceOrb),
-                                isPaused: scenePhase != .active, isStill: !moves)
+                                isPaused: scenePhase != .active, isStill: !moves,
+                                motionScale: WatchGlanceMotion.orbScale(profileScale: themeProfile.motionScale))
             .opacity(isDimmed ? WatchDesignMetrics.glanceOrbDimmedOpacity : WatchDesignMetrics.glanceOrbOpacity)
             .allowsHitTesting(false)
             .accessibilityHidden(true)

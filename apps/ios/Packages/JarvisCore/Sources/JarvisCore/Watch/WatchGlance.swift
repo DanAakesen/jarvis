@@ -230,6 +230,16 @@ public enum WatchGlanceMotion {
             && !(battery?.isLow ?? false)
         return moves ? .live : .still
     }
+
+    /// The fastest the orb may breathe at. `motionScale` multiplies the orb's ambient speed, so this is half the
+    /// iPhone's pace: the glance's orb is background to the time, not a thing to watch.
+    public static let gentleScale = 0.5
+
+    /// The orb's motion scale: the person's Appearance > Motion, held at `gentleScale`. A lower setting, and 0, win.
+    public static func orbScale(profileScale: Double) -> Double {
+        guard profileScale.isFinite else { return gentleScale }
+        return min(gentleScale, max(0, profileScale))
+    }
 }
 
 /// What the glance shows while the Watch is dimmed (Always On). Personal text is hidden; bare counts stay.
