@@ -57,6 +57,13 @@ import { MIXED_OR_MULTIPLE_TOOL_REFUSAL, planVoiceToolBatch, serializeAskJarvis,
  *     result owed, so a quick tool's answer sits behind a slow read unless `continuation` is 'delegation'. (d) `resolveOwnerWords`
  *     and the executor's own pre-dispatch captures (Windows screen, iPhone vision, briefing) are the host's and are abortable
  *     only if the host honours the signal.
+ *  G11 Side tools. The host may name a few Live-only function tools (`LiveDelegationAdapterOptions.sideTools`) that never reach
+ *     the executor: they are answered here, in the same call set, under the same call id and continuation. They are not Voice
+ *     tools (`VoiceServerToolName` is unchanged), a call set still refuses a mixed or multiple batch of Voice tools only, and a side
+ *     tool never starts work that outlives the session (`executing` stays false, so `detach` stops it). A side tool reads its own
+ *     arguments from the call (the one place a call carries data beyond `request`), and it takes Dan's words only from
+ *     `resolveOwnerWords`, and only when it says it needs them. It is told what the host saw the moment its call ARRIVED
+ *     (`arrive`), not when the set closed, so a report can be matched to the scene it was made in.
  */
 
 export type LiveFrame = Readonly<Record<string, unknown>>;
@@ -74,7 +81,13 @@ export type LiveIgnoredReason =
 
 export type LiveDelegationSignal =
   | { readonly kind: 'delegation'; readonly delegationId: string; readonly target: 'client' | 'responses'; readonly responseId?: string }
-  | { readonly kind: 'tool_call'; readonly delegationId: string; readonly call: CompletedResponseFunctionCallEntry }
+  | {
+    readonly kind: 'tool_call';
+    readonly delegationId: string;
+    readonly call: CompletedResponseFunctionCallEntry;
+    /** The call's own `arguments` string as the provider sent it, for a side tool whose arguments are not a `request` (G11). */
+    readonly argumentsText?: string;
+  }
   | { readonly kind: 'call_set_closed'; readonly delegationId: string }
   | { readonly kind: 'ended'; readonly delegationId: string; readonly reason: string }
   | { readonly kind: 'ignored'; readonly reason: LiveIgnoredReason };
@@ -104,7 +117,10 @@ export function readLiveDelegationEvent(event: Record<string, unknown>): LiveDel
   if (!delegationId || !nested || typeof nested.type !== 'string') return ignored('malformed');
   if (nested.type === 'response.output_item.done') {
     const call = completedFunctionCallEntry(nested.item);
-    if (call) return { kind: 'tool_call', delegationId, call };
+    if (call) {
+      const argumentsText = record(nested.item)?.arguments;
+      return { kind: 'tool_call', delegationId, call, ...(typeof argumentsText === 'string' ? { argumentsText } : {}) };
+    }
     return ignored(record(nested.item)?.type === 'function_call' ? 'unaddressable_call' : 'not_a_tool_call');
   }
   if (nested.type === 'response.completed') return { kind: 'call_set_closed', delegationId };
@@ -132,11 +148,41 @@ export interface LiveToolCall {
   readonly tool: string;
 }
 
+/** What a side tool is given when its call runs (G11). */
+export interface LiveSideToolRun {
+  readonly identity: VoiceToolIdentity & { readonly delegationId: string };
+  /** The call's own JSON arguments, an object. */
+  readonly arguments: Readonly<Record<string, unknown>>;
+  /** What `arrive` returned when the call arrived. */
+  readonly arrived: unknown;
+  /** Dan's verified words, only when the tool said it needs them. */
+  readonly owner?: LiveOwnerWords;
+  readonly signal: AbortSignal;
+  /** False once the call was answered, stopped or its session ended. */
+  readonly isCurrent: () => boolean;
+  /** Says the tool is about to act outside the adapter, so a stop after it is answered as an uncertain effect. */
+  readonly dispatched: () => void;
+}
+
+/**
+ * A Live-only function tool answered by the host and never by the Voice executor (G11). The adapter parses the arguments, takes
+ * Dan's words only when `needsOwnerWords` and never invents a request for a tool that has none.
+ */
+export interface LiveSideTool {
+  readonly name: string;
+  readonly needsOwnerWords: boolean;
+  /** Read synchronously when the call arrives, before the call set closes. A throw is treated as nothing seen. */
+  readonly arrive?: (identity: VoiceToolIdentity & { readonly delegationId: string }, args: Readonly<Record<string, unknown>>) => unknown;
+  readonly run: (input: LiveSideToolRun) => Promise<VoiceToolOutput> | VoiceToolOutput;
+}
+
 export interface LiveDelegationAdapterOptions {
   readonly executor: VoiceToolExecutor;
   readonly send: (frame: LiveFrame) => void;
   /** G1. Never given the model's paraphrase of the request. */
   readonly resolveOwnerWords: (call: LiveToolCall, signal: AbortSignal) => Promise<LiveOwnerWordsResult> | LiveOwnerWordsResult;
+  /** G11: Live-only tools the host answers itself. A name that is a Voice tool is refused at construction. */
+  readonly sideTools?: readonly LiveSideTool[];
   /** G2. */
   readonly continuation?: 'session' | 'delegation';
   /** G4: what follows a superseded call's cancelled output. 'withhold' (default) never continues that delegation. */
@@ -267,9 +313,25 @@ interface CallSlot {
   executing: boolean;
   /** Kept running past the session by `detach`. */
   detached: boolean;
+  /** Set for a call of a side tool (G11): its arguments and what the host saw when the call arrived. */
+  readonly side?: { readonly tool: LiveSideTool; readonly args: Readonly<Record<string, unknown>> | undefined; readonly arrived: unknown };
 }
 
+const parseObject = (text: string | undefined): Readonly<Record<string, unknown>> | undefined => {
+  if (text === undefined) return undefined;
+  try {
+    return record(JSON.parse(text));
+  } catch {
+    return undefined;
+  }
+};
+
 export function createLiveDelegationAdapter(options: LiveDelegationAdapterOptions): LiveDelegationAdapter {
+  const sideTools = new Map<string, LiveSideTool>();
+  for (const tool of options.sideTools ?? []) {
+    if (isVoiceServerToolName(tool.name) || sideTools.has(tool.name)) throw new Error('live_side_tool_name_invalid');
+    sideTools.set(tool.name, tool);
+  }
   const delegations = new Map<string, DelegationState>();
   const calls = new Map<string, CallSlot>();
   const inFlight = new Set<Promise<void>>();
@@ -328,7 +390,42 @@ export function createLiveDelegationAdapter(options: LiveDelegationAdapterOption
     if (slot.dispatched) options.stopRunningWork?.(slot.identity, slot.tool);
   };
 
+  /** A side tool call (G11): arguments parsed on arrival, Dan's words only when it needs them, answered in the same call set. */
+  const handleSide = async (slot: CallSlot, side: NonNullable<CallSlot['side']>) => {
+    try {
+      if (!side.args) return answer(slot, refuseVoiceToolCall({ ...slot.identity, name: slot.tool }, 'invalid_arguments').output);
+      let owner: LiveOwnerWords | undefined;
+      if (side.tool.needsOwnerWords) {
+        const resolved = await options.resolveOwnerWords({ identity: slot.identity, tool: slot.tool }, slot.controller.signal);
+        if (slot.settled) return;
+        if (resolved.kind === 'uncorrelated') return answer(slot, UNCORRELATED);
+        if (resolved.kind === 'unavailable') return answer(slot, unavailableWords(resolved.recognitionDown));
+        owner = resolved.words;
+      }
+      const output = await side.tool.run({
+        identity: slot.identity,
+        arguments: side.args,
+        arrived: side.arrived,
+        ...(owner ? { owner } : {}),
+        signal: slot.controller.signal,
+        isCurrent: () => !slot.settled && !slot.controller.signal.aborted,
+        dispatched: () => { slot.dispatched = true; },
+      });
+      if (slot.settled) return;
+      answer(slot, output);
+    } catch (error) {
+      options.onError?.(error, slot.identity);
+      answer(slot, {
+        ok: false,
+        status: 'failed',
+        ...(slot.dispatched ? { uncertainEffect: true, doNotRetry: true } : {}),
+        message: 'The action did not complete and nothing was confirmed. Do not say it was done.',
+      });
+    }
+  };
+
   const handle = async (slot: CallSlot, call: CompletedResponseFunctionCallEntry) => {
+    if (slot.side) return handleSide(slot, slot.side);
     try {
       if (!call.valid || !call.requestText) return answer(slot, refuseVoiceToolCall({ ...slot.identity, name: call.name }, 'invalid_arguments').output);
       if (!isVoiceServerToolName(call.name)) return answer(slot, refuseVoiceToolCall({ ...slot.identity, name: call.name }, 'unsupported_tool').output);
@@ -362,18 +459,30 @@ export function createLiveDelegationAdapter(options: LiveDelegationAdapterOption
     }
   };
 
-  const acceptCall = (delegationId: string, call: CompletedResponseFunctionCallEntry): LiveDelegationSignal | undefined => {
+  const acceptCall = (delegationId: string, call: CompletedResponseFunctionCallEntry, argumentsText?: string): LiveDelegationSignal | undefined => {
     const delegation = delegationFor(delegationId);
     if (delegation.target === 'client') return ignored('client_delegation_has_no_tool_calls');
     if (delegation.ended) return ignored('delegation_ended');
     if (calls.has(call.callId)) return ignored('duplicate_call');
     // The response id is the delegation's own (`session.delegation.created`); it is never invented for an unseen delegation (G6).
+    const identity = {
+      callId: call.callId,
+      ...(delegation.responseId ? { responseId: delegation.responseId } : {}),
+      delegationId,
+    };
+    const sideTool = sideTools.get(call.name);
+    let side: CallSlot['side'];
+    if (sideTool) {
+      const args = parseObject(argumentsText);
+      let arrived: unknown;
+      // What the host saw at this moment, read before the call set closes (G11).
+      if (args && sideTool.arrive) {
+        try { arrived = sideTool.arrive(identity, args); } catch (error) { options.onError?.(error, identity); }
+      }
+      side = { tool: sideTool, args, arrived };
+    }
     const slot: CallSlot = {
-      identity: {
-        callId: call.callId,
-        ...(delegation.responseId ? { responseId: delegation.responseId } : {}),
-        delegationId,
-      },
+      identity,
       tool: call.name,
       controller: new AbortController(),
       delegation,
@@ -381,6 +490,7 @@ export function createLiveDelegationAdapter(options: LiveDelegationAdapterOption
       settled: false,
       executing: false,
       detached: false,
+      ...(side ? { side } : {}),
     };
     calls.set(call.callId, slot);
     delegation.pending.add(call.callId);
@@ -445,7 +555,7 @@ export function createLiveDelegationAdapter(options: LiveDelegationAdapterOption
           return signal;
         }
         case 'tool_call':
-          return acceptCall(signal.delegationId, signal.call) ?? signal;
+          return acceptCall(signal.delegationId, signal.call, signal.argumentsText) ?? signal;
         case 'call_set_closed': {
           // UNVERIFIED(G3).
           const delegation = delegationFor(signal.delegationId);

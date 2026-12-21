@@ -7,6 +7,7 @@ import {
   type LiveDetachedCall,
   type LiveOwnerWords,
   type LiveOwnerWordsResult,
+  type LiveSideTool,
   type LiveToolCall,
 } from './live-delegation.js';
 import { VOICE_TOOL_ASK_JARVIS, type VoiceToolExecutor, type VoiceToolOutput, type VoiceToolRun, type VoiceToolSettlement } from './tool-contract.js';
@@ -68,7 +69,9 @@ import { serializeAskJarvis } from './tool-policy.js';
  *     host sets `shareContext`: one quiet `appendContext` record per applied change, written after both halves of a switch,
  *     `{"jarvis_live_share":{"sharing":"screen"|null,"ended":"camera"}}` (`ended` only when a source ended; `sharing` null when
  *     nothing is shared), and for a declared share at `ready` `{"jarvis_live_share":{"sharing":"camera"}}`. Best effort: a refusal
- *     is the `context` event and never ends the call. It is off by default, and no host turns it on until Dan approves that text.
+ *     is the `context` event and never ends the call. It is disabled: it has no proven production caller and no host handles a refused
+ *     write, so a refusal would be lost without a trace. It is turned on only with a caller and verified handling of a refusal, and
+ *     then only once Dan approves the text.
  *  W5 There is no way to cut model speech from the server. A spoken stop is the device silencing its own playback.
  *  W6 How fast `session.close` ends media and the provider session is unknown, so `revoke` is immediate on the server side and bounded
  *     only by what Foundry does after it.
@@ -554,17 +557,23 @@ export interface LiveTransportOptions extends Pick<LiveDelegationAdapterOptions,
   readonly sideband: LiveSidebandPort;
   readonly clock: LiveClock;
   readonly bounds: LiveBounds;
-  /** Authored by the server alone, per grant; nothing from the device reaches the session object. */
-  readonly sessionConfig: (grant: LiveCallGrant) => Readonly<Record<string, unknown>>;
+  /** Authored by the server alone, per grant; nothing from the device reaches the session object. It may read a saved setting first. */
+  readonly sessionConfig: (grant: LiveCallGrant) => Readonly<Record<string, unknown>> | Promise<Readonly<Record<string, unknown>>>;
   readonly client: (frame: LiveFrame) => void;
   readonly executor: VoiceToolExecutor;
+  /**
+   * The Live-only function tools of one session epoch (G11 of the delegation adapter), built when that epoch opens so each knows its
+   * own epoch number. They never reach `executor`.
+   */
+  readonly sideTools?: (epoch: number) => readonly LiveSideTool[];
   /** G1, with the grant and epoch added. Dan's own words and their source, never the model's paraphrase. */
   readonly resolveOwnerWords: (call: LiveGrantedToolCall, signal: AbortSignal) => Promise<LiveOwnerWordsResult> | LiveOwnerWordsResult;
   /** Delegations whose work depends on a shared source and ends with it. The host knows this; the transport does not guess. */
   readonly shareDependents?: (source: LiveShareSource) => readonly string[];
   /**
-   * Off unless the host turns it on (W4a): each change of what Dan's device sends is also written to the live model as one quiet,
-   * factual record (`appendContext`), so frames it already holds are not mistaken for the current source. It is no instruction.
+   * Disabled (W4a): no host sets it, because it has no proven production caller and nothing handles a refused write. When on, each
+   * change of what Dan's device sends is also written to the live model as one quiet, factual record (`appendContext`), so frames it
+   * already holds are not mistaken for the current source. It is no instruction.
    */
   readonly shareContext?: boolean;
   /** Default PROPOSED_RETAIN_ON. An empty set stops all work whenever a session ends. */
@@ -1208,6 +1217,7 @@ export function createLiveTransport(options: LiveTransportOptions): LiveTranspor
       ...(options.continuation ? { continuation: options.continuation } : {}),
       ...(options.afterSupersede ? { afterSupersede: options.afterSupersede } : {}),
       ...(options.stopRunningWork ? { stopRunningWork: options.stopRunningWork } : {}),
+      ...(options.sideTools ? { sideTools: options.sideTools(n) } : {}),
       onError: error => options.onError?.(error, 'tool'),
     });
     const epoch: Epoch = {
@@ -1424,7 +1434,12 @@ export function createLiveTransport(options: LiveTransportOptions): LiveTranspor
     const created = await bounded(
       clock,
       bounds.createMs,
-      signal => options.session.create({ session: options.sessionConfig(grant), sdpOffer: offer.sdp }, signal),
+      signal => {
+        // A saved setting may have to be read first; a plain config is used at once, as before.
+        const config = options.sessionConfig(grant);
+        const create = (session: Readonly<Record<string, unknown>>) => options.session.create({ session, sdpOffer: offer.sdp }, signal);
+        return config instanceof Promise ? config.then(create) : create(config);
+      },
       late => orphan(late.sessionId),
     );
     if (hasEnded(epoch)) {
