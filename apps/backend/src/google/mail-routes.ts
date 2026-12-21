@@ -127,7 +127,9 @@ async function mutate(box: Mailbox | undefined, account: string, path: string, r
 }
 
 export function createMailModule(google: GoogleApiClient | undefined, store: MailStore | undefined, assist: boolean,
-  suggestions?: ReplySuggestionPorts, tuning: { readonly readGapMs?: number; readonly quota?: Quota } = {}): BackendModule {
+  suggestions?: ReplySuggestionPorts, tuning: { readonly readGapMs?: number; readonly quota?: Quota; readonly cooldown?: ReturnType<typeof createCooldown>;
+    /** Called after every write, even a failed one, so the durable mirror can read what changed. Never awaited longer than the caller chooses. */
+    readonly afterWrite?: (account: string) => Promise<void> } = {}): BackendModule {
   const suggester = suggestions && createReplySuggester(suggestions);
   return {id:'mail', tools:[],
     registerServices:app => {
@@ -176,7 +178,7 @@ export function createMailModule(google: GoogleApiClient | undefined, store: Mai
       const {account,store:queue} = await localQueue(req,store);
       return mutate(undefined,account,'/sends/:id/cancel',req,queue);
     });
-    const cooldown = createCooldown(owner);
+    const cooldown = tuning.cooldown ?? createCooldown(owner);
     // One Gmail quota budget and one detail cache per registration, shared by every route below.
     const quota = tuning.quota ?? createQuota();
     const details = createDetailCache<unknown>();
@@ -293,7 +295,10 @@ export function createMailModule(google: GoogleApiClient | undefined, store: Mai
         else check(box.compose,403,'permission');
         // A write, even one that fails halfway, may have changed any open thread. Nothing cached before it is served after it.
         try { return await mutate(box,box.accountId,path,req,store); }
-        finally { details.clear(); }
+        finally {
+          details.clear();
+          await tuning.afterWrite?.(box.accountId).catch(() => undefined);
+        }
       }});
     }
     if (google && store) {

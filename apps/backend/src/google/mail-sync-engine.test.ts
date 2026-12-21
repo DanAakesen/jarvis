@@ -1,0 +1,217 @@
+import { describe, expect, it } from 'vitest';
+import { GoogleApiError } from './api-client.js';
+import { createMailSync, freshState, type MailSyncOptions } from './mail-sync-engine.js';
+import { memoryMailSyncStore } from './mail-sync-memory.js';
+import { fakeGmail } from './mail-sync-testkit.js';
+import { digest } from './mail-session.js';
+import { createCooldown, createQuota } from './mail-throttle.js';
+
+const owner = '11111111-1111-4111-8111-111111111111';
+const account = digest('mail', owner, 'owner@example.org');
+
+function setup(over: Partial<MailSyncOptions> = {}, gmail = fakeGmail()) {
+  const store = memoryMailSyncStore();
+  const clock = { now: 1_800_000_000_000 };
+  const build = (extra: Partial<MailSyncOptions> = {}) => createMailSync({ owner, google: gmail.google, store, quota: createQuota(1e9, 1e9, 1e9), cooldown: createCooldown(owner),
+    autoDrive: false, gapMs: 0, recent: 50, pageSize: 100, now: () => clock.now, random: () => 0.5, ...over, ...extra });
+  const sync = build();
+  /** Works until the engine has nothing left to do; a wait outcome stops the loop. */
+  async function settle(engine = sync, options: { force?: boolean } = {}) {
+    for (let i = 0; i < 400; i++) {
+      const outcome = await engine.run(account, { force: options.force ?? false });
+      if (outcome !== 'more') return outcome;
+    }
+    throw new Error('did not settle');
+  }
+  return { gmail, store, sync, build, clock, settle };
+}
+
+describe('mail sync engine', () => {
+  it('reads recent threads first, then the whole history, with full bodies, labels, drafts and sent', async () => {
+    const { gmail, store, sync, settle, clock } = setup();
+    gmail.fill(120);
+    gmail.send('sent1', { labels: ['SENT'], text: 'Outgoing words' });
+    gmail.send('spam1', { labels: ['SPAM'] });
+    gmail.send('trash1', { labels: ['TRASH'] });
+    await sync.ensure(account);
+    expect(await sync.run(account, { only: true })).toBe('more');
+    expect((await sync.describe(account)).phase).toBe('recent');
+    expect(await settle()).toBe('idle');
+    clock.now += 11_000;
+    const state = await sync.describe(account);
+    expect(state).toMatchObject({ phase: 'idle', recentReady: true, historyComplete: true, counts: { threads: 123, bodiesPending: 0, bodiesUnavailable: 0 }, error: null });
+    expect((await store.thread(account, 'sent1'))!.messages[0]!.message.text).toBe('Outgoing words');
+    expect((await store.labels(account)).map(l => l.id)).toContain('Label_1');
+    expect((await store.thread(account, 't0000'))!.messages[0]!.message.text).toContain('Hello number 0');
+  });
+
+  it('serves 1000 synchronized threads, 100 opens, a list and a search with zero Gmail calls', async () => {
+    const { gmail, store, sync, settle } = setup();
+    gmail.fill(1000);
+    await sync.ensure(account);
+    await settle();
+    expect((await sync.describe(account)).counts.threads).toBe(1000);
+    gmail.reset();
+    const opened = await Promise.all(Array.from({ length: 100 }, (_, i) => store.thread(account, `t${String(i * 10).padStart(4, '0')}`)));
+    expect(opened.every(t => t && t.messages[0]!.state === 'ready')).toBe(true);
+    const page = await store.threads(account, { labels: ['INBOX'], notLabels: ['SPAM', 'TRASH'], terms: [], limit: 50 });
+    expect(page.items).toHaveLength(50);
+    const hits = await store.threads(account, { labels: [], notLabels: [], limit: 50, terms: [{ kind: 'x', token: 'invoice3', exact: false, not: false }] });
+    expect(hits.items.length).toBeGreaterThan(0);
+    expect(await sync.describe(account)).toMatchObject({ phase: 'idle' });
+    expect(gmail.count()).toBe(0);
+  });
+
+  it('keeps the same revision Gmail-backed reads produce', async () => {
+    const { gmail, store, sync, settle } = setup();
+    gmail.send('t1', { text: 'Hello' });
+    gmail.send('t1', { text: 'Second', labels: ['INBOX'] });
+    await sync.ensure(account);
+    await settle();
+    const stored = (await store.thread(account, 't1'))!;
+    const expected = digest(account, 't1', gmail.threads.get('t1')!.map(m => [m.id, String(m.historyId), [...m.labels].sort()]));
+    expect(stored.summary.revision).toBe(expected);
+    expect(stored.summary.count).toBe(2);
+    gmail.relabel('t1', [], ['UNREAD']);
+    const before = stored.summary.revision;
+    await settle(sync, { force: true });
+    const after = (await store.thread(account, 't1'))!;
+    expect(after.summary.revision).not.toBe(before);
+    expect(after.summary.unread).toBe(false);
+  });
+
+  it('follows Gmail through history: label change, new mail, delete, and reports each once in the change feed', async () => {
+    const { gmail, store, sync, settle } = setup();
+    gmail.fill(5);
+    await sync.ensure(account);
+    await settle();
+    const start = await store.state(account);
+    gmail.relabel('t0001', ['STARRED'], []);
+    gmail.send('t0002', { text: 'A reply' });
+    gmail.send('brandnew', { subject: 'Hello new' });
+    gmail.drop('t0003');
+    expect(await settle(sync, { force: true })).toBe('idle');
+    expect((await store.thread(account, 't0001'))!.summary.labelIds).toContain('STARRED');
+    expect((await store.thread(account, 't0002'))!.summary.count).toBe(2);
+    expect(await store.thread(account, 'brandnew')).toBeDefined();
+    expect(await store.thread(account, 't0003')).toBeUndefined();
+    const feed = await store.changes(account, start!.generation, start!.seq, 100);
+    expect(feed.reset).toBe(false);
+    expect([...feed.changed].sort()).toEqual(['brandnew', 't0001', 't0002']);
+    expect(feed.removed).toEqual(['t0003']);
+  });
+
+  it('answers a read with one history call and no thread reads when nothing changed', async () => {
+    const { gmail, sync, settle } = setup();
+    gmail.fill(10);
+    await sync.ensure(account);
+    await settle();
+    gmail.reset();
+    await sync.run(account, { force: true, only: true });
+    expect(gmail.count('threads')).toBe(0);
+    expect(gmail.count('history')).toBe(1);
+  });
+
+  it('recovers from an expired history id by re-listing, and prunes what Gmail no longer has', async () => {
+    const { gmail, store, sync, settle } = setup();
+    gmail.fill(8);
+    await sync.ensure(account);
+    await settle();
+    const start = (await store.state(account))!;
+    gmail.drop('t0002');
+    gmail.send('after', { text: 'new while expired' });
+    gmail.skip(5);
+    gmail.expireHistory(true);
+    await sync.run(account, { force: true, only: true });
+    expect((await sync.describe(account)).phase).toBe('recovering');
+    gmail.expireHistory(false);
+    expect(await settle(sync, { force: true })).toBe('idle');
+    expect(await sync.describe(account)).toMatchObject({ phase: 'idle', historyComplete: true, counts: { threads: 8 } });
+    expect(await store.thread(account, 't0002')).toBeUndefined();
+    expect(await store.thread(account, 'after')).toBeDefined();
+    const feed = await store.changes(account, start.generation, start.seq, 100);
+    expect(feed.reset).toBe(false);
+    expect(feed.removed).toContain('t0002');
+  });
+
+  it('survives a restart and keeps serving the mirror while Gmail is unreachable', async () => {
+    const { gmail, store, build } = setup();
+    gmail.fill(30);
+    const first = build();
+    await first.ensure(account);
+    for (let i = 0; i < 50 && (await first.run(account)) === 'more'; i++);
+    first.stop();
+    gmail.fail(() => new GoogleApiError('uncertain'));
+    gmail.reset();
+    const second = build();
+    await second.resume();
+    expect(await second.describe(account)).toMatchObject({ phase: 'idle', counts: { threads: 30 }, historyComplete: true });
+    expect((await store.thread(account, 't0001'))!.messages[0]!.state).toBe('ready');
+    expect(await second.run(account, { force: true })).toBe('wait');
+    expect(await second.describe(account)).toMatchObject({ phase: 'error', error: 'unavailable', counts: { threads: 30 } });
+    expect(await store.threads(account, { labels: [], notLabels: [], terms: [], limit: 10 })).toMatchObject({ items: expect.any(Array) });
+  });
+
+  it('does not storm Gmail: failures back off, a refresh inside the wait costs nothing, and a 429 honours Retry-After', async () => {
+    const { gmail, store, sync, clock } = setup();
+    gmail.fill(5);
+    await sync.ensure(account);
+    gmail.fail(() => new GoogleApiError('uncertain'));
+    gmail.reset();
+    expect(await sync.run(account)).toBe('wait');
+    const firstCalls = gmail.count();
+    expect(firstCalls).toBeLessThanOrEqual(2);
+    for (let i = 0; i < 20; i++) expect(await sync.run(account, { force: true })).toBe('wait');
+    expect(gmail.count()).toBe(firstCalls);
+    const one = await store.state(account);
+    expect(one!.failures).toBe(1);
+    clock.now += 6000;
+    await sync.run(account);
+    expect((await store.state(account))!.failures).toBe(2);
+    const wait = Date.parse((await store.state(account))!.nextAttemptAt!) - clock.now;
+    expect(wait).toBeGreaterThanOrEqual(9000);
+    const error = new GoogleApiError('throttled');
+    Object.assign(error, { retryAfterSeconds: 120 });
+    gmail.fail(() => error);
+    clock.now += 60_000;
+    await sync.run(account);
+    expect(Date.parse((await store.state(account))!.nextAttemptAt!) - clock.now).toBeGreaterThanOrEqual(60_000);
+  });
+
+  it('runs one worker per account, even for concurrent triggers', async () => {
+    const { gmail, sync } = setup();
+    gmail.fill(20);
+    await sync.ensure(account);
+    await Promise.all(Array.from({ length: 10 }, () => sync.run(account, { only: true })));
+    expect(gmail.count('profile')).toBeLessThanOrEqual(2);
+  });
+
+  it('stays inside its own quota lane and reports a pause instead of calling Gmail past it', async () => {
+    const { gmail, sync } = setup({ quota: createQuota(100, 100, 100) });
+    gmail.fill(30);
+    await sync.ensure(account);
+    for (let i = 0; i < 20; i++) await sync.run(account, { force: true });
+    expect(gmail.count()).toBeLessThan(40);
+    expect((await sync.describe(account)).phase).toBe('paused');
+  });
+
+  it('skips a thread it cannot read, reports a code only and keeps syncing the rest', async () => {
+    const skipped: string[] = [];
+    const { gmail, sync, settle } = setup({ onSkip: (_a, id, code) => skipped.push(`${id}:${code}`) });
+    gmail.fill(4);
+    gmail.send('weird', { from: 'not an address at all' });
+    await sync.ensure(account);
+    expect(await settle()).toBe('idle');
+    expect(skipped).toEqual(['weird:invalid_sender']);
+    expect((await sync.describe(account)).counts.threads).toBe(4);
+  });
+
+  it('keeps accounts apart: a mirror for another mailbox is rejected and nothing is read for it', async () => {
+    const { gmail, store, sync } = setup();
+    const foreign = digest('mail', owner, 'someone-else@example.org');
+    gmail.fill(3);
+    await store.init(foreign, freshState());
+    expect(await sync.run(foreign)).toBe('wait');
+    expect(await sync.describe(foreign)).toMatchObject({ error: 'account_changed', counts: { threads: 0 } });
+  });
+});

@@ -1,0 +1,115 @@
+import { vi } from 'vitest';
+import { GoogleApiError, type GoogleApiClient } from './api-client.js';
+
+/** A small Gmail that keeps threads, labels and a history log, and counts every call, for the durable mirror's tests. */
+export interface FakeMessage {
+  id: string; threadId: string; labels: string[]; at: number; historyId: number;
+  from: string; to: string; subject: string; text: string; file?: { name: string; data: string };
+}
+const encoded = (data: string) => ({ data: Buffer.from(data).toString('base64url'), size: Buffer.byteLength(data) });
+
+export function fakeGmail(email = 'owner@example.org') {
+  const threads = new Map<string, FakeMessage[]>();
+  const log: { id: number; type: 'messagesAdded' | 'messagesDeleted' | 'labelsAdded' | 'labelsRemoved'; threadId: string }[] = [];
+  const calls: string[] = [];
+  let history = 100;
+  let counter = 0;
+  let clock = 1_700_000_000_000;
+  let expired = false;
+  let failure: (() => unknown) | undefined;
+  const labels = [{ id: 'INBOX', name: 'INBOX', type: 'system' }, { id: 'SENT', name: 'SENT', type: 'system' }, { id: 'Label_1', name: 'Receipts', type: 'user' }];
+
+  const bump = (type: typeof log[number]['type'], threadId: string) => { log.push({ id: ++history, type, threadId }); return history; };
+  const lastHistory = (messages: FakeMessage[]) => Math.max(...messages.map(m => m.historyId));
+  function render(m: FakeMessage, full: boolean) {
+    const headers = [{ name: 'From', value: m.from }, { name: 'To', value: m.to }, { name: 'Subject', value: m.subject }, { name: 'Message-Id', value: `<${m.id}@example.org>` }];
+    const base = { id: m.id, threadId: m.threadId, historyId: String(m.historyId), labelIds: [...m.labels], internalDate: String(m.at), snippet: m.text.slice(0, 80) };
+    const mimeType = m.file ? 'multipart/mixed' : 'multipart/alternative';
+    if (!full) return { ...base, payload: { mimeType, headers } };
+    const parts = [{ mimeType: 'text/plain', body: encoded(m.text) }, ...(m.file ? [{ filename: m.file.name, mimeType: 'application/pdf', body: encoded(m.file.data) }] : [])];
+    return { ...base, payload: { mimeType, headers, parts } };
+  }
+  const listed = (labelId: string | null) => [...threads.entries()]
+    .filter(([, messages]) => {
+      const all = new Set(messages.flatMap(m => m.labels));
+      return labelId ? all.has(labelId) : !all.has('TRASH') && !all.has('SPAM');
+    })
+    .sort((a, b) => Math.max(...b[1].map(m => m.at)) - Math.max(...a[1].map(m => m.at)) || (a[0] < b[0] ? 1 : -1));
+
+  const call = vi.fn(async (path: string, options?: { method?: string }): Promise<Record<string, unknown>> => {
+    const url = new URL('https://gmail.test' + path);
+    const [, route = '', id] = url.pathname.split('/');
+    calls.push(route + (id ? '/' + id : ''));
+    if (failure) throw failure();
+    if (options?.method && options.method !== 'GET') throw new GoogleApiError('rejected');
+    const full = (url.searchParams.get('format') ?? 'full') === 'full';
+    switch (route) {
+      case 'profile': return { emailAddress: email, historyId: String(history) };
+      case 'settings': return { sendAs: [{ sendAsEmail: email, isPrimary: true }] };
+      case 'labels': return { labels };
+      case 'threads': {
+        if (!id) {
+          const rows = listed(url.searchParams.get('labelIds'));
+          const start = Number(url.searchParams.get('pageToken') ?? 0);
+          const size = Number(url.searchParams.get('maxResults') ?? 100);
+          const page = rows.slice(start, start + size).map(([threadId, messages]) => ({ id: threadId, historyId: String(lastHistory(messages)) }));
+          return { threads: page, ...(start + size < rows.length ? { nextPageToken: String(start + size) } : {}) };
+        }
+        const messages = threads.get(id);
+        if (!messages) throw new GoogleApiError('not-found');
+        return { id, historyId: String(lastHistory(messages)), messages: messages.map(m => render(m, full)) };
+      }
+      case 'messages': {
+        const found = [...threads.values()].flat().find(m => m.id === id);
+        if (!found) throw new GoogleApiError('not-found');
+        return render(found, full);
+      }
+      case 'history': {
+        if (expired) throw new GoogleApiError('not-found');
+        const start = Number(url.searchParams.get('startHistoryId'));
+        const entries = log.filter(e => e.id > start);
+        const key = { messagesAdded: 'messagesAdded', messagesDeleted: 'messagesDeleted', labelsAdded: 'labelsAdded', labelsRemoved: 'labelsRemoved' } as const;
+        return { historyId: String(history), history: entries.map(e => ({ id: String(e.id), [key[e.type]]: [{ message: { threadId: e.threadId } }] })) };
+      }
+      case 'drafts': return { drafts: [] };
+      default: throw new GoogleApiError('not-found');
+    }
+  });
+
+  const session = { call, scopes: ['https://www.googleapis.com/auth/gmail.modify'] };
+  const google = { openGmailSession: async () => session } as unknown as GoogleApiClient;
+  return {
+    google, call, email, calls,
+    /** Calls to one Gmail route since the last `reset`. */
+    count: (route?: string) => route ? calls.filter(c => c === route || c.startsWith(route + '/')).length : calls.length,
+    reset: () => { calls.length = 0; call.mockClear(); },
+    threads,
+    send(threadId: string, patch: Partial<FakeMessage> = {}): FakeMessage {
+      const messages = threads.get(threadId) ?? [];
+      const id = patch.id ?? `m${++counter}`;
+      const message: FakeMessage = { id, threadId, labels: ['INBOX', 'UNREAD'], at: (clock += 60_000), historyId: 0,
+        from: 'Friend <friend@example.org>', to: email, subject: `Subject ${threadId}`, text: `Body of ${id}`, ...patch };
+      message.historyId = bump('messagesAdded', threadId);
+      messages.push(message);
+      threads.set(threadId, messages);
+      return message;
+    },
+    fill(count: number, prefix = 't') {
+      for (let i = 0; i < count; i++) this.send(`${prefix}${String(i).padStart(4, '0')}`, { subject: `Mail ${i}`, text: `Hello number ${i} about invoice${i % 10}` });
+    },
+    relabel(threadId: string, add: string[] = [], remove: string[] = []) {
+      const messages = threads.get(threadId)!;
+      for (const m of messages) {
+        m.labels = [...new Set([...m.labels.filter(l => !remove.includes(l)), ...add])];
+        m.historyId = bump(add.length ? 'labelsAdded' : 'labelsRemoved', threadId);
+      }
+    },
+    drop(threadId: string) { threads.delete(threadId); bump('messagesDeleted', threadId); },
+    /** The next history read fails the way Gmail answers an expired start id. */
+    expireHistory(on = true) { expired = on; },
+    fail(make: (() => unknown) | undefined) { failure = make; },
+    /** History moves without any change the engine could name, as when the log is simply long. */
+    skip(by = 1) { history += by; },
+  };
+}
+export type FakeGmail = ReturnType<typeof fakeGmail>;

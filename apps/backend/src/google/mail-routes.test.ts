@@ -127,7 +127,7 @@ function memory() {
 
 const apps: ReturnType<typeof Fastify>[] = [];
 afterEach(async () => { vi.useRealTimers(); await Promise.all(apps.splice(0).map(app => app.close())); });
-async function setup(suggestions?: ReplySuggestionPorts) {
+async function setup(suggestions?: ReplySuggestionPorts, tuning?: NonNullable<Parameters<typeof createMailModule>[4]>) {
   const service = fake();
   const store = memory();
   const app = Fastify();
@@ -136,7 +136,7 @@ async function setup(suggestions?: ReplySuggestionPorts) {
   const publish = vi.fn();
   app.decorate('nowEventHub',{publish} as never);
   app.addHook('onRequest',async req => { if (!req.headers.anonymous) req.principal = {objectId:req.headers.foreign ? randomUUID() : owner} as never; });
-  const module = createMailModule(service.google,store,true,suggestions);
+  const module = createMailModule(service.google,store,true,suggestions,tuning);
   module.registerServices!(app);
   app.register(module.registerRoutes);
   await app.ready();
@@ -383,6 +383,19 @@ describe('owner Mail', () => {
     expect(result.json().results).toMatchObject([{status:'applied'},{status:'conflict'}]);
     expect(call.mock.calls.filter(([p]) => p.endsWith('/trash'))).toHaveLength(1);
     expect(call.mock.calls.some(([,options])=>options?.method === 'DELETE')).toBe(false);
+  });
+
+  it('tells the Mail mirror once after each write and never lets its failure change the answer',async () => {
+    const afterWrite = vi.fn(async () => { throw new Error('mirror down'); });
+    const {app,box,call} = await setup(undefined,{afterWrite});
+    const original = call.getMockImplementation()!;
+    call.mockImplementation(async (path,options) => path === '/messages/m1/trash' ? {} : original(path,options));
+    const target = {threadId:'t1',messageId:'m1',expectedRevision:envelope(mail(),box).revision};
+    const result = await app.inject({method:'POST',url:'/mail/actions',headers:{...headers,'idempotency-key':randomUUID()},payload:{action:'trash',items:[target]}});
+    expect(result.statusCode).toBe(200);
+    expect(result.json().results).toMatchObject([{status:'applied'}]);
+    expect(afterWrite).toHaveBeenCalledTimes(1);
+    expect(afterWrite).toHaveBeenCalledWith(account);
   });
 
   it('never dispatches a queued draft changed at Gmail during Undo',async () => {
