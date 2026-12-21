@@ -54,6 +54,14 @@ ordinary revision keeps PI. The script fails when that configuration is
 incomplete or invalid, and the object is empty before the first backend app
 exists. It goes into a protected temporary parameters file; never put its values
 in the repository, in `main.parameters.json` or in logs.
+`liveTrialConfiguration` is an optional, non-secret object with the two
+deployment names of the experimental Live 1.2 trial.
+[`live_trial_configuration.py`](../.github/scripts/live_trial_configuration.py)
+reads `JARVIS_LIVE_TRIAL_DEPLOYMENT` and `JARVIS_LIVE_TRIAL_BACKEND_DEPLOYMENT`
+from the running backend app, and Bicep re-applies them only when both are set.
+An environment without the pair, or one where the owner removed it, stays off.
+A half-set, malformed or Realtime-named pair fails Deploy instead of being
+dropped. Bicep never creates the Live deployment.
 `backendImage` is optional: empty skips the backend app,
 which the Deploy workflow uses only before ACR holds the first backend image.
 The workflow takes the IDs from `bootstrap.output.json` and deploys as

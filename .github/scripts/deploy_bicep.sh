@@ -33,7 +33,7 @@ jq -n --argjson emails "$budget_emails" \
   '{parameters: {budgetContactEmails: {value: $emails}}}' >"$budget_parameters"
 
 backend_apps=$(az containerapp list --resource-group "$RESOURCE_GROUP" --subscription "$SUBSCRIPTION_ID" \
-  --query "[?starts_with(name, 'ca-jarvis-backend-')].{name:name,image:properties.template.containers[0].image,nativePush:properties.template.containers[0].env[?name=='JARVIS_APPROVAL_NOTIFICATIONS_ENABLED'],sandboxes:properties.template.containers[0].env[?starts_with(name, 'JARVIS_FACTORY_SANDBOX_')],copilot:properties.template.containers[0].env[?name=='FOUNDRY_COPILOT_AGENT_NAME' || name=='FOUNDRY_COPILOT_AGENT_VERSION' || name=='FOUNDRY_COPILOT_DEFINITION_SHA256' || name=='FOUNDRY_COPILOT_POLICY_COMPATIBILITY'],pi:properties.template.containers[0].env[?starts_with(name, 'JARVIS_PI_')],voice:properties.template.containers[0].env[?name=='JARVIS_VOICE_AGENT_NAME' || name=='JARVIS_VOICE_STARTUP_GREETING']}" \
+  --query "[?starts_with(name, 'ca-jarvis-backend-')].{name:name,image:properties.template.containers[0].image,nativePush:properties.template.containers[0].env[?name=='JARVIS_APPROVAL_NOTIFICATIONS_ENABLED'],sandboxes:properties.template.containers[0].env[?starts_with(name, 'JARVIS_FACTORY_SANDBOX_')],copilot:properties.template.containers[0].env[?name=='FOUNDRY_COPILOT_AGENT_NAME' || name=='FOUNDRY_COPILOT_AGENT_VERSION' || name=='FOUNDRY_COPILOT_DEFINITION_SHA256' || name=='FOUNDRY_COPILOT_POLICY_COMPATIBILITY'],pi:properties.template.containers[0].env[?starts_with(name, 'JARVIS_PI_')],voice:properties.template.containers[0].env[?name=='JARVIS_VOICE_AGENT_NAME' || name=='JARVIS_VOICE_STARTUP_GREETING'],live:properties.template.containers[0].env[?name=='JARVIS_LIVE_TRIAL_DEPLOYMENT' || name=='JARVIS_LIVE_TRIAL_BACKEND_DEPLOYMENT']}" \
   --output json --only-show-errors)
 if ! jq -e 'type == "array" and length <= 1 and all(.[]; type == "object")' <<<"$backend_apps" >/dev/null; then
   echo "::error::Unable to identify one existing backend configuration."
@@ -106,6 +106,9 @@ python .github/scripts/pi_backend_configuration.py \
   --agent-name "$(jq -er .agentName agents/pi/definition.json)" \
   --output "$pi_parameters"
 parameters+=("@$pi_parameters")
+# The opt-in GPT-Live trial pair is set by the owner on the running app, not by Bicep, so a template deploy must carry it forward or it is dropped.
+live_trial_configuration=$(python .github/scripts/live_trial_configuration.py --backends "$pi_backends")
+parameters+=(liveTrialConfiguration="$live_trial_configuration")
 if ! existing_azure_client=$(jq -r '.[0].pi // [] | map(select(.name == "JARVIS_PI_AZURE_MCP_CLIENT_ID")) | .[0].value // ""' <<<"$backend_apps"); then
   echo "::error::Existing PI Azure MCP configuration is invalid."
   exit 1

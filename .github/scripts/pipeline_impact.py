@@ -66,7 +66,8 @@ def deploy_parts(path: str) -> set[str]:
     if path.startswith("agents/pi/"):
         return set()
     if path in {".github/scripts/backend_log_preflight.py", ".github/scripts/backend_log_probe_parameters.py",
-                ".github/scripts/backend_log_sources.py", ".github/scripts/pi_backend_configuration.py"}:
+                ".github/scripts/backend_log_sources.py", ".github/scripts/pi_backend_configuration.py",
+                ".github/scripts/live_trial_configuration.py"}:
         return {"infra"}
     if path == ".github/scripts/deploy_bicep.sh":
         return {"infra", "backend"}
