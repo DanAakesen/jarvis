@@ -275,7 +275,9 @@ function run(options,scenario){
           case "notes":return {notes:[],hasMore:false};
           case "tasks":return {items:[]};
           case "calendar":return {events:[]};
-      case "folderOrder":return {orders:[]};
+          case "folderOrder":return {orders:[]};
+          // A server that has no Windows voice settings: ordinary Voice is Realtime and no Voice model choice exists.
+          case "voiceSettings":return {refused:{status:404}};
           default:return {};
         }
       },

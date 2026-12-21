@@ -25,8 +25,8 @@ function query(path, input, keys) {
   }
   return params.size ? path + "?" + params : path;
 }
-// Version 2 adds englishStyle to the same flat profile. Version 1 is the exact scope-only route.
-const voiceSettingsPath=version=>"/settings/voice?scope=windows"+(version===2?"&version=2":"");
+// Version 2 adds englishStyle to the same flat profile, version 3 adds the Voice model on top. Version 1 is the exact scope-only route.
+const voiceSettingsPath=version=>"/settings/voice?scope=windows"+(version===2||version===3?"&version="+version:"");
 // A thumb on a message and on its linked suggestion is one vote. An older server saves the message first and answers 503
 // linked_feedback_unavailable when only the mirror fails: the first write is kept, so the page treats it as a partial save that needs an
 // explicit retry. The current server writes both in one step: 503 feedback_write_unavailable means nothing was saved, and 409
@@ -70,7 +70,7 @@ export function workspaceRequest(operation, input={}) {
   if(operation==="voiceSettings"){
     const keys=Object.keys(input);
     if(keys.some(k=>k!=="fresh"&&k!=="version")||(Object.hasOwn(input,"fresh")&&typeof input.fresh!=="boolean")||
-      (Object.hasOwn(input,"version")&&input.version!==1&&input.version!==2)){
+      (Object.hasOwn(input,"version")&&input.version!==1&&input.version!==2&&input.version!==3)){
       throw new Error("Invalid voice settings request.");
     }
     const path=voiceSettingsPath(input.version);
@@ -337,9 +337,9 @@ export function workspaceRequest(operation, input={}) {
     case "saveVoiceSettings": {
       const keys = Object.keys(input);
       const { expectedRevision, version, ...changes } = input;
-      if (Object.hasOwn(input, "version") && version !== 1 && version !== 2) throw new Error("Invalid voice settings.");
+      if (Object.hasOwn(input, "version") && version !== 1 && version !== 2 && version !== 3) throw new Error("Invalid voice settings.");
       const changeKeys = Object.keys(changes);
-      const allowedKeys = ["voice", "turnDetectionEagerness", "startupGreetingEnabled", "noiseReduction", "interruptResponse", "speed", ...(version === 2 ? ["englishStyle"] : [])];
+      const allowedKeys = ["voice", "turnDetectionEagerness", "startupGreetingEnabled", "noiseReduction", "interruptResponse", "speed", ...(version === 2 || version === 3 ? ["englishStyle"] : []), ...(version === 3 ? ["voiceModel"] : [])];
       const validVoice = value => typeof value === "string" && value.length > 0 && value.length <= 128 && value.trim() === value && !/[\x00-\x1f]/.test(value);
       if (typeof expectedRevision !== "string" || !/^[a-f0-9]{64}$/.test(expectedRevision) ||
           !changeKeys.length || keys.some(k => k !== "expectedRevision" && k !== "version" && !allowedKeys.includes(k))) {
@@ -369,6 +369,9 @@ export function workspaceRequest(operation, input={}) {
         } else if (key === "englishStyle") {
           if (value !== null && !["natural", "british_masculine"].includes(value)) throw new Error("Invalid voice settings.");
           body.englishStyle = value;
+        } else if (key === "voiceModel") {
+          if (!["realtime", "live"].includes(value)) throw new Error("Invalid voice settings.");
+          body.voiceModel = value;
         }
       }
       return { method: "PATCH", path: voiceSettingsPath(version), body };

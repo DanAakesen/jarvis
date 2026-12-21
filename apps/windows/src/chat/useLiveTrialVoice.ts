@@ -1,7 +1,9 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { devicePreferences, subscribeDevicePreferences } from "../ui/device-preferences";
-import { createLivePeer, createLiveVoice } from "../../shared/live-voice.mjs";
+import { readVoiceProfile } from "../ui/voice-settings";
+import { createLivePeer, createLiveVoice, liveMessages } from "../../shared/live-voice.mjs";
 import { currentFeed, watchFeeds } from "./live-video";
+import { createVoicePress, voiceModelMessages, voiceModels } from "./voice-model";
 import type { useDesktopVoice } from "./useDesktopVoice";
 
 type Realtime=ReturnType<typeof useDesktopVoice>;
@@ -15,10 +17,12 @@ export type LiveControls={stopAll:()=>Promise<unknown>;stopOne:(key:string)=>Pro
 const after=(ms:number,run:()=>void)=>{const timer=window.setTimeout(run,ms);return ()=>window.clearTimeout(timer);};
 
 /**
- * The shared Voice controls with the optional Live trial beside Realtime. `window.jarvisLive` exists only in the private preview package (built with --live-preview) or an
- * unpackaged run that opts in (electron/live-trial-preload.cjs); without it this returns the Realtime controls unchanged and `liveEntry` is false. With it, ordinary Voice
- * (`start`) is always Realtime. A Live call starts only from the explicit `startLive`, once per press: an unavailable Live is reported and nothing else starts. A running
- * call is controlled by whichever path owns it. The grant, the epoch and the token never reach this page.
+ * The shared Voice controls, with Live 1.2 as the device's own choice beside Realtime 2.1. The usual Voice press (`start`, also the wake word) reads the Voice model this device chose
+ * in Settings → Voice (shipped as the server's per-device profile, `voice-model.ts`) and starts exactly that one: Realtime 2.1 by default and for a server that offers no choice, Live only
+ * when chosen, once. It never changes provider on its own: an unreadable choice, a build with no Live, a Live the server says is unavailable and a press that carries a briefing Live cannot
+ * take all stop with a plain message and start nothing. Changing the setting never starts or ends a call; it applies from the next press. `window.jarvisLive` exists only in the private
+ * preview package (built with --live-preview) or an unpackaged run that opts in (electron/live-trial-preload.cjs); without it the Realtime controls are unchanged. Where the server does not
+ * yet offer the choice, the explicit `startLive` entry stays (`liveEntry`) and is the only way to a Live call. A running call is controlled by whichever path owns it. The grant, the epoch and the token never reach this page.
  *
  * A tab Dan shared is shown as "Sharing" only while a Live call holds it (the host took it: shared/live-voice.mjs `shared`), through the same `sharedTab` and `stopSharing` the Realtime
  * controls use. "Stop sharing" ends the share in the browser panel at once (the panel then refuses the old grant), and the row clears when the panel says the share or the tab is gone.
@@ -28,6 +32,29 @@ export function useLiveTrialVoice(owner:string|null,callbacks:Callbacks,realtime
   const live=window.jarvisLive,api=window.jarvisWindow;
   const sink=useRef(callbacks);sink.current=callbacks;
   const shipped=useRef(realtime);shipped.current=realtime;
+  // `standard` marks a Live call begun by the usual Voice press so its unavailable notice points to Settings instead of to a Voice button that is already the one pressed.
+  const standard=useRef(false);
+  const controllerRef=useRef<{control:{active:()=>boolean;start:()=>Promise<unknown>}}|null>(null);
+  const press=useMemo(()=>createVoicePress({
+    choice:()=>voiceModels.resolve(),
+    liveHost:()=>!!controllerRef.current,
+    liveActive:()=>!!controllerRef.current?.control.active(),
+    realtime:briefing=>shipped.current.start(briefing),
+    live:async()=>{
+      const host=controllerRef.current;
+      if(!host)return;
+      standard.current=true;
+      try{await host.control.start();}finally{standard.current=false;}
+    },
+    refuse:message=>sink.current.error(message)
+  }),[]);
+  const offers=useSyncExternalStore(voiceModels.subscribe,voiceModels.offersChoice);
+  useEffect(()=>{
+    voiceModels.bind(owner,api&&owner?()=>readVoiceProfile(input=>api.workspace<unknown>("voiceSettings",input),true):null);
+    voiceModels.refresh();
+    press.cancel();
+    return ()=>voiceModels.bind(null,null);
+  },[owner,api,press]);
   const [sharedTab,setSharedTab]=useState<{id:string;title:string}|null>(null);
   // Tabs whose share ended since the press began, so a share that ended during the setup is never shown afterwards.
   const ended=useRef(new Set<string>());
@@ -68,7 +95,8 @@ export function useLiveTrialVoice(owner:string|null,callbacks:Callbacks,realtime
       video:{current:currentFeed},
       after,
       callbacks:{
-        patch:values=>sink.current.patch(values),status:text=>sink.current.status(text),error:text=>sink.current.error(text),ended:()=>sink.current.ended(),
+        patch:values=>sink.current.patch(values),status:text=>sink.current.status(text),
+        error:text=>sink.current.error(standard.current&&text===liveMessages.unavailable?voiceModelMessages.unavailable:text),ended:()=>sink.current.ended(),
         late:receipt=>sink.current.late?.(receipt),unavailable:notice=>sink.current.unavailable?.(notice),answered:found=>sink.current.answered?.(found),
         began:()=>{ended.current.clear();sink.current.began?.();},
         shared:tab=>setSharedTab(tab&&!ended.current.has(tab.id)?tab:null)
@@ -93,12 +121,27 @@ export function useLiveTrialVoice(owner:string|null,callbacks:Callbacks,realtime
   const controls=useMemo<LiveControls|null>(()=>controller?{
     stopAll:()=>controller.control.stopAll(),stopOne:key=>controller.control.stopOne(key),stopVideo:()=>controller.control.stopVideo()
   }:null,[controller]);
-  if(!controller)return {...realtime,controls:null,liveEntry:false,startLive:async()=>{}};
+  controllerRef.current=controller;
+  /** The usual Voice press: the device's chosen Voice model, started once (see the hook's comment). */
+  async function start(homeBriefingRef?:{id:string;revision:string}){
+    // Without the app bridge or an owner the shipped start does nothing; that stays exactly so.
+    if(!api||!owner)return shipped.current.start(homeBriefingRef);
+    return press.start(homeBriefingRef);
+  }
+  function stop(){
+    // End also ends a press that is still asking which model to use: it never starts afterwards.
+    press.cancel();
+    if(controller?.control.active())controller.control.stop();else shipped.current.stop();
+  }
+  if(!controller)return {...realtime,start,stop,controls:null,liveEntry:false,startLive:async()=>{}};
   const {control}=controller;
   return {
     ...realtime,
+    start,
+    stop,
     controls,
-    liveEntry:true,
+    // The explicit Live entry is only for a server that does not offer the Voice model choice yet.
+    liveEntry:!offers,
     // A Live call's tab is Live's; otherwise the Realtime hook's own.
     sharedTab:sharedTab??realtime.sharedTab,
     stopSharing:()=>{if(sharedTab)stopSharing();else shipped.current.stopSharing();},
@@ -106,7 +149,6 @@ export function useLiveTrialVoice(owner:string|null,callbacks:Callbacks,realtime
       if(control.active())return;
       await control.start();
     },
-    stop(){if(control.active())control.stop();else shipped.current.stop();},
     mute(value){if(control.active())control.mute(value);else shipped.current.mute(value);},
     sendText(id,text){return control.active()?control.sendText(id,text):shipped.current.sendText(id,text);}
   };

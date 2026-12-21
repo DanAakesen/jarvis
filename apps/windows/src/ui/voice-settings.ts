@@ -2,6 +2,14 @@ export type VoiceSettingsScope = "windows";
 export type VoiceTurnDetectionEagerness = "auto" | "low" | "medium" | "high";
 export type VoiceNoiseReduction = "near_field" | "far_field" | "off";
 export type VoiceEnglishStyle = "natural" | "british_masculine";
+/** The Voice model this device's calls use: Realtime 2.1 (the default) or Live 1.2. Chosen per device and applied from the next call. */
+export type VoiceModel = "realtime" | "live";
+
+export type VoiceModelOption = {
+  id: VoiceModel;
+  /** False while the server cannot offer that model right now; the choice is shown but cannot be selected. */
+  available: boolean;
+};
 
 export type VoiceSpeedOption = {
   min: number;
@@ -16,6 +24,8 @@ export type VoiceSettingsOptions = {
   speed: VoiceSpeedOption | null;
   interruptResponse: boolean;
   englishStyle?: VoiceEnglishStyle[];
+  /** Present only on a version 3 response, together with `voiceModel`. */
+  voiceModels?: VoiceModelOption[];
 };
 
 export type VoiceSettingsState = {
@@ -27,14 +37,17 @@ export type VoiceSettingsState = {
   noiseReduction: VoiceNoiseReduction;
   interruptResponse: boolean;
   speed: number;
-  /** Present only on a version 2 response. Absent means the server does not offer English delivery. */
+  /** Present only on a version 2 or 3 response. Absent means the server does not offer English delivery. */
   englishStyle?: VoiceEnglishStyle;
+  /** Present only on a version 3 response. Absent means the server does not offer a Voice model choice and every call uses Realtime. */
+  voiceModel?: VoiceModel;
   options: VoiceSettingsOptions;
   appliesTo: "next_session";
 };
 
 export type VoiceEditableField =
   | "voice"
+  | "voiceModel"
   | "englishStyle"
   | "turnDetectionEagerness"
   | "startupGreetingEnabled"
@@ -48,6 +61,7 @@ export const DEFAULT_ENGLISH_STYLE: VoiceEnglishStyle = "british_masculine";
 export type VoiceSettingsDraft = {
   baseRevision?: string;
   voice?: string;
+  voiceModel?: VoiceModel;
   /** `null` is a staged reset to the server default, sent as `englishStyle: null` only when saved. */
   englishStyle?: VoiceEnglishStyle | null;
   turnDetectionEagerness?: VoiceTurnDetectionEagerness;
@@ -59,9 +73,10 @@ export type VoiceSettingsDraft = {
 
 export type VoiceSavePayload = {
   expectedRevision: string;
-  /** The version the profile was read with. Version 2 is the only one that may carry englishStyle. */
-  version?: 2;
+  /** The version the profile was read with. Version 2 may carry englishStyle; version 3 may also carry voiceModel. */
+  version?: 2 | 3;
   voice?: string;
+  voiceModel?: VoiceModel;
   englishStyle?: VoiceEnglishStyle | null;
   turnDetectionEagerness?: VoiceTurnDetectionEagerness;
   startupGreetingEnabled?: boolean;
@@ -78,8 +93,10 @@ const REVISION_PATTERN = /^[a-f0-9]{64}$/;
 const EAGERNESS_VALUES: readonly VoiceTurnDetectionEagerness[] = ["auto", "low", "medium", "high"];
 const NOISE_VALUES: readonly VoiceNoiseReduction[] = ["near_field", "far_field", "off"];
 const ENGLISH_STYLES: readonly VoiceEnglishStyle[] = ["natural", "british_masculine"];
+const VOICE_MODELS: readonly VoiceModel[] = ["realtime", "live"];
 const EDITABLE_FIELDS: readonly VoiceEditableField[] = [
   "voice",
+  "voiceModel",
   "englishStyle",
   "speed",
   "turnDetectionEagerness",
@@ -90,6 +107,21 @@ const EDITABLE_FIELDS: readonly VoiceEditableField[] = [
 
 function isEnglishStyle(value: unknown): value is VoiceEnglishStyle {
   return typeof value === "string" && (ENGLISH_STYLES as readonly string[]).includes(value);
+}
+
+function isVoiceModel(value: unknown): value is VoiceModel {
+  return typeof value === "string" && (VOICE_MODELS as readonly string[]).includes(value);
+}
+
+/** A non-empty list of unique, known models that always includes Realtime, the default every device can fall back to. */
+function isVoiceModelList(value: unknown): value is VoiceModelOption[] {
+  if (!Array.isArray(value) || !value.length) return false;
+  const seen = new Set<string>();
+  for (const item of value) {
+    if (!isRecord(item) || !isVoiceModel(item.id) || typeof item.available !== "boolean" || seen.has(item.id)) return false;
+    seen.add(item.id);
+  }
+  return seen.has("realtime");
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -144,21 +176,27 @@ export function isVoiceSettings(value: unknown): value is VoiceSettingsState {
   if (value.appliesTo !== "next_session") return false;
   if (!isRecord(value.options)) return false;
 
-  const { voices, turnDetectionEagerness, noiseReduction, speed, interruptResponse, englishStyle: styles } = value.options;
+  const { voices, turnDetectionEagerness, noiseReduction, speed, interruptResponse, englishStyle: styles, voiceModels } = value.options;
   if (!Array.isArray(voices) || !voices.every(item => isVoiceToken(item))) return false;
   if (!Array.isArray(turnDetectionEagerness) || !turnDetectionEagerness.every(isEagerness)) return false;
   if (!Array.isArray(noiseReduction) || !noiseReduction.every(isNoiseReduction)) return false;
   if (speed !== null && !isSpeedOption(speed)) return false;
   if (typeof interruptResponse !== "boolean") return false;
-  // Version 2 fields are optional, but when they are present they must be exactly what the contract allows.
+  // Version 2 and 3 fields are optional, but when they are present they must be exactly what the contract allows.
   if (value.englishStyle !== undefined && !isEnglishStyle(value.englishStyle)) return false;
   if (styles !== undefined && (!Array.isArray(styles) || !styles.every(isEnglishStyle))) return false;
+  // The Voice model and its offered list come together or not at all, and the current model must be one of the listed ones.
+  if ((value.voiceModel === undefined) !== (voiceModels === undefined)) return false;
+  if (value.voiceModel !== undefined) {
+    if (!isVoiceModel(value.voiceModel) || !isVoiceModelList(voiceModels) || !voiceModels.some(option => option.id === value.voiceModel)) return false;
+  }
 
   return true;
 }
 
-/** The wire version that produced this profile. Only a response that carries englishStyle is version 2. */
-export function voiceWireVersion(state: VoiceSettingsState): 1 | 2 {
+/** The wire version that produced this profile: 3 carries the Voice model, 2 carries englishStyle, anything else is the exact version 1 route. */
+export function voiceWireVersion(state: VoiceSettingsState): 1 | 2 | 3 {
+  if (state.voiceModel !== undefined) return 3;
   return state.englishStyle !== undefined ? 2 : 1;
 }
 
@@ -175,20 +213,37 @@ export function formatEnglishStyle(value: VoiceEnglishStyle): string {
   return value === "british_masculine" ? "British male" : "Natural";
 }
 
-/** One read that tries version 2 and, only when the server refuses it, the exact version 1 route once. */
+/** The Voice models this server lists for the device, in its order. Empty when the server offers no choice. */
+export function advertisedVoiceModels(state: VoiceSettingsState): VoiceModelOption[] {
+  return state.voiceModel === undefined ? [] : [...(state.options.voiceModels ?? [])];
+}
+
+export function voiceModelAvailable(state: VoiceSettingsState, model: VoiceModel): boolean {
+  return advertisedVoiceModels(state).some(option => option.id === model && option.available);
+}
+
+/** A choice exists only when another model than the current one can be used right now. */
+export function canEditVoiceModel(state: VoiceSettingsState): boolean {
+  return advertisedVoiceModels(state).some(option => option.id !== state.voiceModel && option.available);
+}
+
+export function formatVoiceModel(value: VoiceModel): string {
+  return value === "live" ? "Live 1.2" : "Realtime 2.1";
+}
+
+/** One read that tries the newest wire version and steps down, one version at a time, only when the server refuses it. */
 export async function readVoiceProfile(
-  read: (input: { fresh?: boolean; version: 1 | 2 }) => Promise<unknown>,
+  read: (input: { fresh?: boolean; version: 1 | 2 | 3 }) => Promise<unknown>,
   fresh: boolean,
-  prefer: 1 | 2 = 2
+  prefer: 1 | 2 | 3 = 3
 ): Promise<unknown> {
-  const ask = (version: 1 | 2) => read(fresh ? { fresh: true, version } : { version });
+  const ask = (version: 1 | 2 | 3) => read(fresh ? { fresh: true, version } : { version });
   const refused = (value: unknown): value is { refused: { status: number } } => isRecord(value) && isRecord(value.refused);
-  const first = await ask(prefer);
-  if (!refused(first)) return first;
-  if (prefer === 1) throw new Error(`Jarvis returned HTTP ${first.refused.status}.`);
-  const second = await ask(1);
-  if (refused(second)) throw new Error(`Jarvis returned HTTP ${second.refused.status}.`);
-  return second;
+  for (let version = prefer; ; version--) {
+    const answer = await ask(version as 1 | 2 | 3);
+    if (!refused(answer)) return answer;
+    if (version === 1) throw new Error(`Jarvis returned HTTP ${answer.refused.status}.`);
+  }
 }
 
 export function hasVoiceScopeMismatch(value: unknown): boolean {
@@ -348,6 +403,7 @@ export function effectiveVoiceSelection(state: VoiceSettingsState, draft: VoiceS
   const changed = changedVoiceFields(state, draft);
   return {
     voice: draft.voice ?? state.voice,
+    voiceModel: draft.voiceModel ?? state.voiceModel,
     englishStyle: draft.englishStyle === null ? DEFAULT_ENGLISH_STYLE : draft.englishStyle ?? state.englishStyle,
     turnDetectionEagerness: draft.turnDetectionEagerness ?? state.turnDetectionEagerness,
     startupGreetingEnabled: draft.startupGreetingEnabled ?? state.startupGreetingEnabled,
@@ -369,10 +425,20 @@ export function buildVoiceSavePayload(
   const changed = changedVoiceFields(state, draft);
   if (!changed.length) return {};
 
-  const payload: VoiceSavePayload = { expectedRevision: state.revision, ...(voiceWireVersion(state) === 2 ? { version: 2 as const } : {}) };
+  const wire = voiceWireVersion(state);
+  const payload: VoiceSavePayload = { expectedRevision: state.revision, ...(wire > 1 ? { version: wire as 2 | 3 } : {}) };
 
   for (const field of changed) {
-    if (field === "englishStyle") {
+    if (field === "voiceModel") {
+      const value = draft.voiceModel;
+      if (!value || !advertisedVoiceModels(state).some(option => option.id === value)) {
+        return { reason: "That Voice model is not offered by this server." };
+      }
+      if (!voiceModelAvailable(state, value)) {
+        return { reason: `${formatVoiceModel(value)} is not available right now. Nothing was changed.` };
+      }
+      payload.voiceModel = value;
+    } else if (field === "englishStyle") {
       const value = draft.englishStyle === null ? DEFAULT_ENGLISH_STYLE : draft.englishStyle;
       if (!value || !advertisedEnglishStyles(state).includes(value)) {
         return { reason: "That English delivery is not offered by this server." };
@@ -434,6 +500,7 @@ export function buildVoiceSavePayload(
 
 export function payloadMatchesVoiceState(state: VoiceSettingsState, payload: VoiceSavePayload): boolean {
   if (payload.voice !== undefined && state.voice !== payload.voice) return false;
+  if (payload.voiceModel !== undefined && state.voiceModel !== payload.voiceModel) return false;
   if (payload.englishStyle !== undefined && state.englishStyle !== (payload.englishStyle ?? DEFAULT_ENGLISH_STYLE)) return false;
   if (payload.turnDetectionEagerness !== undefined && state.turnDetectionEagerness !== payload.turnDetectionEagerness) return false;
   if (payload.startupGreetingEnabled !== undefined && state.startupGreetingEnabled !== payload.startupGreetingEnabled) return false;
@@ -451,6 +518,9 @@ export function payloadToDraft(state: VoiceSettingsState, payload: VoiceSavePayl
   let draft: VoiceSettingsDraft = {};
   if (payload.voice !== undefined && advertisedVoices(state).includes(payload.voice)) {
     draft = stageVoiceField(state, draft, "voice", payload.voice);
+  }
+  if (payload.voiceModel !== undefined && voiceModelAvailable(state, payload.voiceModel)) {
+    draft = stageVoiceField(state, draft, "voiceModel", payload.voiceModel);
   }
   if (payload.englishStyle === null && advertisedEnglishStyles(state).includes(DEFAULT_ENGLISH_STYLE)) {
     draft = stageEnglishStyleReset(state, draft);
@@ -555,6 +625,7 @@ export function formatVoiceSpeed(value: number): string {
 export function describeVoiceProfile(state: VoiceSettingsState): string {
   return [
     formatVoiceName(state.voice),
+    ...(state.voiceModel ? [formatVoiceModel(state.voiceModel)] : []),
     ...(state.englishStyle ? [`${formatEnglishStyle(state.englishStyle)} English`] : []),
     `${formatVoiceSpeed(state.speed)} speed`,
     `${formatVoiceEagerness(state.turnDetectionEagerness)} pause`,
@@ -571,6 +642,8 @@ export function describeStagedVoiceChanges(state: VoiceSettingsState, draft: Voi
       switch (field) {
         case "voice":
           return `Voice → ${formatVoiceName(draft.voice ?? state.voice)}`;
+        case "voiceModel":
+          return `Voice model → ${formatVoiceModel(draft.voiceModel ?? state.voiceModel ?? "realtime")}`;
         case "englishStyle":
           return draft.englishStyle === null
             ? `English → Default (${formatEnglishStyle(DEFAULT_ENGLISH_STYLE)})`
@@ -598,6 +671,12 @@ export function isHttp404Error(error: unknown): boolean {
 export function isHttp409Error(error: unknown): boolean {
   const message = error instanceof Error ? error.message : String(error ?? "");
   return /\b409\b/.test(message);
+}
+
+/** The server refused a Voice model it cannot offer right now (voice_model_unavailable). Nothing was saved. */
+export function isHttp422Error(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error ?? "");
+  return /\b422\b/.test(message);
 }
 
 export function friendlyVoiceError(error: unknown, fallback: string): string {

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "
 import { ArrowClockwise, ArrowsClockwise, Check, Desktop, WarningCircle } from "@phosphor-icons/react";
 import { Loading } from "../design/Loading";
 import { Range, Row, Section, Toggle } from "../settings/parts";
+import { voiceModels } from "../chat/voice-model";
 import type { settingsDraft } from "./settingsDraft";
 import {
   setDevicePreferences,
@@ -13,6 +14,7 @@ import {
   advertisedEagerness,
   advertisedEnglishStyles,
   advertisedNoiseReduction,
+  advertisedVoiceModels,
   advertisedVoices,
   buildVoiceSavePayload,
   canEditEagerness,
@@ -21,12 +23,14 @@ import {
   canEditNoiseReduction,
   canEditSpeed,
   canEditVoiceChoice,
+  canEditVoiceModel,
   DEFAULT_ENGLISH_STYLE,
   describeStagedVoiceChanges,
   describeVoiceProfile,
   effectiveVoiceSelection,
   formatEnglishStyle,
   formatVoiceEagerness,
+  formatVoiceModel,
   formatVoiceName,
   formatVoiceNoiseReduction,
   formatVoiceSpeed,
@@ -34,6 +38,7 @@ import {
   hasVoiceScopeMismatch,
   isHttp404Error,
   isHttp409Error,
+  isHttp422Error,
   isVoiceConflict,
   isVoiceSettings,
   readVoiceProfile,
@@ -96,6 +101,11 @@ export function VoiceServerSettings({
   const hasStateRef = useRef(false);
   const busyRef = useRef(busy);
   busyRef.current = busy;
+
+  // Every profile the server confirmed here (a read, a refresh, a readback or a save receipt) is the Voice press's answer for the next call. Nothing is stored on this PC.
+  useEffect(() => {
+    if (state) voiceModels.publish(account, state);
+  }, [account, state]);
 
   const loadVoice = useCallback(
     async (fresh: boolean) => {
@@ -234,6 +244,14 @@ export function VoiceServerSettings({
   const eagernessChoices = advertisedEagerness(state);
   const noiseChoices = advertisedNoiseReduction(state);
   const voiceEditable = canEditVoiceChoice(state);
+  const modelChoices = advertisedVoiceModels(state);
+  const modelEditable = canEditVoiceModel(state);
+  const liveListed = modelChoices.find(option => option.id === "live");
+  // Live is selectable only where the server offers it now and this app can start it; the reason is always written out next to the choice.
+  const liveHost = !!window.jarvisLive;
+  const modelHelp = `Applies from your next call. Changing it never starts or ends a call.${
+    liveListed && !liveListed.available ? " Live 1.2 is not available right now." : liveListed && !liveHost ? " This Windows app cannot start Live 1.2 yet." : ""
+  }`;
   const englishChoices = advertisedEnglishStyles(state);
   const englishEditable = canEditEnglishStyle(state);
   const speedEditable = canEditSpeed(state);
@@ -391,7 +409,9 @@ export function VoiceServerSettings({
       if (isHttp409Error(err)) {
         await refreshAfterConflict(previous, submittedDraft);
       } else {
-        const message = friendlyVoiceError(err, "Could not confirm whether Windows voice settings were saved.");
+        const message = isHttp422Error(err) && payload.voiceModel
+          ? `${formatVoiceModel(payload.voiceModel)} is not available right now. Nothing was saved.`
+          : friendlyVoiceError(err, "Could not confirm whether Windows voice settings were saved.");
         await readbackAfterUncertain(previous, payload, err, message);
       }
     } finally {
@@ -426,6 +446,32 @@ export function VoiceServerSettings({
   return (
     <div className="jv-setsec" data-voice-settings="ready">
       <Section title={title} className="voice-settings">
+        {state.voiceModel === undefined ? (
+          <Row plain label="Voice model" help="This server does not offer a choice. Calls use Realtime 2.1.">
+            <span>{formatVoiceModel("realtime")}</span>
+          </Row>
+        ) : (
+          <Row plain label="Voice model" help={modelHelp} dirty={selection.changed.includes("voiceModel")}>
+            <div className="jv-seg" role="group" aria-label="Voice model">
+              {modelChoices.map(option => (
+                <button
+                  type="button"
+                  key={option.id}
+                  aria-pressed={selection.voiceModel === option.id}
+                  disabled={
+                    busy !== null ||
+                    !modelEditable ||
+                    (selection.voiceModel !== option.id && (!option.available || (option.id === "live" && !liveHost)))
+                  }
+                  onClick={() => stage("voiceModel", option.id)}
+                >
+                  {formatVoiceModel(option.id)}
+                </button>
+              ))}
+            </div>
+          </Row>
+        )}
+
         {voiceEditable ? (
           <Row
             label="Voice"

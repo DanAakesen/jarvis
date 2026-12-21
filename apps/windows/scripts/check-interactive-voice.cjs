@@ -104,6 +104,7 @@ app.whenReady().then(async()=>{
         case "notes":return {notes:[],hasMore:false};
         case "tasks":return {items:[]};
         case "calendar":return {events:[]};
+        case "voiceSettings":return {refused:{status:404}};
         default:return {};
       }
     },

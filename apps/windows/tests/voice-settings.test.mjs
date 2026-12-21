@@ -13,7 +13,12 @@ import {
   friendlyVoiceError,
   hasVoiceScopeMismatch,
   advertisedEnglishStyles,
+  advertisedVoiceModels,
   canEditEnglishStyle,
+  canEditVoiceModel,
+  formatVoiceModel,
+  isHttp422Error,
+  voiceModelAvailable,
   isVoiceConflict,
   isVoiceSettings,
   normalizeVoiceSpeed,
@@ -228,6 +233,12 @@ const v2State = {
   options: { ...fullState.options, englishStyle: ["natural", "british_masculine"] },
 };
 
+const v3State = {
+  ...v2State,
+  voiceModel: "realtime",
+  options: { ...v2State.options, voiceModels: [{ id: "realtime", available: true }, { id: "live", available: true }] },
+};
+
 test("English delivery exists only when the server reports it, and a save names the v2 wire", () => {
   assert.equal(voiceWireVersion(fullState), 1);
   assert.equal(canEditEnglishStyle(fullState), false);
@@ -262,22 +273,77 @@ test("English delivery resets to the default only through an explicit staged nul
   assert.equal(buildVoiceSavePayload(withoutDefault, { englishStyle: null }).payload, undefined);
 });
 
-test("readVoiceProfile asks v2 first and falls back to the exact v1 read once, only when v2 is refused", async () => {
+test("readVoiceProfile asks v3 first and steps down one version at a time, only when the newer one is refused", async () => {
   const calls = [];
   const reader = replies => async input => { calls.push(input); return replies.shift(); };
 
-  assert.equal(await readVoiceProfile(reader([v2State]), true), v2State);
-  assert.deepEqual(calls, [{ fresh: true, version: 2 }]);
+  assert.equal(await readVoiceProfile(reader([v3State]), true), v3State);
+  assert.deepEqual(calls, [{ fresh: true, version: 3 }]);
 
   calls.length = 0;
-  assert.equal(await readVoiceProfile(reader([{ refused: { status: 404 } }, fullState]), false), fullState);
+  assert.equal(await readVoiceProfile(reader([{ refused: { status: 400 } }, v2State]), false), v2State);
+  assert.deepEqual(calls, [{ version: 3 }, { version: 2 }]);
+
+  calls.length = 0;
+  assert.equal(await readVoiceProfile(reader([{ refused: { status: 404 } }, { refused: { status: 404 } }, fullState]), false), fullState);
+  assert.deepEqual(calls, [{ version: 3 }, { version: 2 }, { version: 1 }]);
+
+  calls.length = 0;
+  await assert.rejects(readVoiceProfile(reader([{ refused: { status: 404 } }, { refused: { status: 404 } }, { refused: { status: 404 } }]), false), /HTTP 404/);
+  assert.equal(calls.length, 3);
+
+  calls.length = 0;
+  assert.equal(await readVoiceProfile(reader([{ refused: { status: 404 } }, fullState]), false, 2), fullState);
   assert.deepEqual(calls, [{ version: 2 }, { version: 1 }]);
-
-  calls.length = 0;
-  await assert.rejects(readVoiceProfile(reader([{ refused: { status: 404 } }, { refused: { status: 404 } }]), false), /HTTP 404/);
-  assert.equal(calls.length, 2);
 
   calls.length = 0;
   await assert.rejects(readVoiceProfile(reader([{ refused: { status: 400 } }]), true, 1), /HTTP 400/);
   assert.deepEqual(calls, [{ fresh: true, version: 1 }]);
+});
+
+test("The Voice model exists only when the server offers it, is validated with its list and names the v3 wire", () => {
+  assert.equal(voiceWireVersion(v2State), 2);
+  assert.equal(voiceWireVersion(v3State), 3);
+  assert.equal(canEditVoiceModel(v2State), false);
+  assert.equal(canEditVoiceModel(v3State), true);
+  assert.deepEqual(advertisedVoiceModels(v3State).map(option => option.id), ["realtime", "live"]);
+  assert.equal(formatVoiceModel("realtime"), "Realtime 2.1");
+  assert.equal(formatVoiceModel("live"), "Live 1.2");
+  assert.equal(isVoiceSettings(v3State), true);
+  // Both-or-neither, current inside the list, Realtime always listed, no duplicates, no unknown id.
+  assert.equal(isVoiceSettings({ ...v3State, voiceModel: undefined }), false);
+  assert.equal(isVoiceSettings({ ...v3State, options: { ...v3State.options, voiceModels: undefined } }), false);
+  assert.equal(isVoiceSettings({ ...v3State, voiceModel: "gpt-live" }), false);
+  assert.equal(isVoiceSettings({ ...v3State, options: { ...v3State.options, voiceModels: [{ id: "live", available: true }] } }), false);
+  assert.equal(isVoiceSettings({ ...v3State, options: { ...v3State.options, voiceModels: [{ id: "realtime", available: true }, { id: "realtime", available: true }] } }), false);
+  assert.equal(isVoiceSettings({ ...v3State, options: { ...v3State.options, voiceModels: [{ id: "realtime", available: "yes" }] } }), false);
+  // Live reported unavailable is still a valid profile; the choice that is already saved stays readable.
+  const liveDown = { ...v3State, options: { ...v3State.options, voiceModels: [{ id: "realtime", available: true }, { id: "live", available: false }] } };
+  assert.equal(isVoiceSettings(liveDown), true);
+  assert.equal(canEditVoiceModel(liveDown), false);
+  assert.equal(voiceModelAvailable(liveDown, "live"), false);
+  assert.equal(canEditVoiceModel({ ...liveDown, voiceModel: "live" }), true);
+});
+
+test("Choosing a Voice model saves exactly it on the v3 wire, never an unavailable one, and the receipt must carry it", () => {
+  const draft = stageVoiceField(v3State, {}, "voiceModel", "live");
+  assert.equal(effectiveVoiceSelection(v3State, draft).voiceModel, "live");
+  assert.match(describeStagedVoiceChanges(v3State, draft), /Voice model → Live 1\.2/);
+  const built = buildVoiceSavePayload(v3State, draft);
+  assert.deepEqual(built.payload, { expectedRevision: REV_1, version: 3, voiceModel: "live" });
+  assert.equal(saveVoiceReceiptMatches({ ...v3State, voiceModel: "live", revision: REV_2 }, built.payload), true);
+  assert.equal(saveVoiceReceiptMatches({ ...v3State, revision: REV_2 }, built.payload), false);
+
+  // Back to Realtime 2.1 is an ordinary save of the default, not a reset to null.
+  const live = { ...v3State, voiceModel: "live" };
+  const back = buildVoiceSavePayload(live, stageVoiceField(live, {}, "voiceModel", "realtime"));
+  assert.deepEqual(back.payload, { expectedRevision: REV_1, version: 3, voiceModel: "realtime" });
+
+  const liveDown = { ...v3State, options: { ...v3State.options, voiceModels: [{ id: "realtime", available: true }, { id: "live", available: false }] } };
+  const refused = buildVoiceSavePayload(liveDown, stageVoiceField(liveDown, {}, "voiceModel", "live"));
+  assert.equal(refused.payload, undefined);
+  assert.match(refused.reason, /Live 1\.2 is not available right now\. Nothing was changed\./);
+  assert.equal(buildVoiceSavePayload(v2State, { voiceModel: "live" }).payload, undefined);
+  assert.equal(isHttp422Error(new Error("Jarvis returned HTTP 422.")), true);
+  assert.equal(isHttp422Error(new Error("Jarvis returned HTTP 409.")), false);
 });

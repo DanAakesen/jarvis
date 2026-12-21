@@ -287,7 +287,8 @@ test("Voice settings v2 adds the version query and englishStyle only for version
     method:"GET",path:"/settings/voice?scope=windows&version=2",headers:{"Cache-Control":"no-cache"},
   });
   assert.deepEqual(workspaceRequest("voiceSettings",{version:1}),{method:"GET",path:"/settings/voice?scope=windows"});
-  assert.throws(()=>workspaceRequest("voiceSettings",{version:3}),/Invalid voice settings request/);
+  assert.deepEqual(workspaceRequest("voiceSettings",{version:3}),{method:"GET",path:"/settings/voice?scope=windows&version=3"});
+  assert.throws(()=>workspaceRequest("voiceSettings",{version:4}),/Invalid voice settings request/);
   const body={expectedRevision:rev,voice:"cedar",englishStyle:"british_masculine"};
   assert.deepEqual(workspaceRequest("saveVoiceSettings",{...body,version:2}),{
     method:"PATCH",path:"/settings/voice?scope=windows&version=2",body,
@@ -303,6 +304,20 @@ test("Voice settings v2 adds the version query and englishStyle only for version
   assert.deepEqual(workspaceRequest("saveVoiceSettings",{expectedRevision:rev,voice:"cedar",version:1}),{
     method:"PATCH",path:"/settings/voice?scope=windows",body:{expectedRevision:rev,voice:"cedar"},
   });
+  assert.throws(()=>workspaceRequest("saveVoiceSettings",{expectedRevision:rev,voiceModel:"live",version:2}),/Invalid voice settings/);
+});
+
+test("Voice settings v3 adds the Voice model, 'realtime' or 'live' only, and never a null or a free string",()=>{
+  const rev="a".repeat(64);
+  for(const voiceModel of ["live","realtime"]){
+    assert.deepEqual(workspaceRequest("saveVoiceSettings",{expectedRevision:rev,voiceModel,englishStyle:"natural",version:3}),{
+      method:"PATCH",path:"/settings/voice?scope=windows&version=3",body:{expectedRevision:rev,voiceModel,englishStyle:"natural"},
+    });
+  }
+  for(const voiceModel of [null,"",undefined,"Live","gpt-live-1.2",1]){
+    assert.throws(()=>workspaceRequest("saveVoiceSettings",{expectedRevision:rev,voiceModel,version:3}),/Invalid voice settings/);
+  }
+  assert.throws(()=>workspaceRequest("saveVoiceSettings",{expectedRevision:rev,voiceModel:"live"}),/Invalid voice settings/);
 });
 
 test("Voice settings use dedicated /settings/voice?scope=windows GET and PATCH routes exclusively with 64-hex expectedRevision and partial fields",()=>{

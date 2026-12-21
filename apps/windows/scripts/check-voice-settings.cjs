@@ -41,7 +41,7 @@ void app.whenReady().then(async () => {
     /Invalid voice settings/
   );
 
-  await win.loadURL("http://127.0.0.1:5178/");
+  await win.loadURL("http://127.0.0.1:" + (process.env.JARVIS_PREVIEW_PORT || 5178) + "/");
   const recorded = await wc.executeJavaScript(`(async () => { try {
     const dep = name => performance.getEntriesByType("resource").find(r => r.name.includes("/deps/" + name + ".js"))?.name;
     const { default: React } = await import(dep("react"));
@@ -191,6 +191,9 @@ void app.whenReady().then(async () => {
           }
           if (voiceSaveMode === "500") {
             throw Error("Jarvis returned HTTP 500.");
+          }
+          if (voiceSaveMode === "422") {
+            throw Error("Jarvis returned HTTP 422.");
           }
           if (voiceSaveMode === "uncertain-applied") {
             const { expectedRevision: _ignored, ...changes } = input;
@@ -494,8 +497,8 @@ void app.whenReady().then(async () => {
     if (!/Retry/.test(find('[data-voice-settings="unavailable"]').textContent || "")) throw Error("Unavailable state has no Retry");
     if (/[/]settings[/]voice|scope=windows/.test(host.textContent || "")) throw Error("Unavailable state leaked a raw route");
     if (find('select[name="voice.voice"]')) throw Error("Windows voice picker rendered despite 404");
-    if (voiceReads.slice(readsBefore404).map(r => r.version).join() !== "2,1") {
-      throw Error("404 on v2 did not fall back to exactly one v1 read: " + JSON.stringify(voiceReads.slice(readsBefore404)));
+    if (voiceReads.slice(readsBefore404).map(r => r.version).join() !== "3,2,1") {
+      throw Error("404 on v3 did not step down through v2 to exactly one v1 read: " + JSON.stringify(voiceReads.slice(readsBefore404)));
     }
     const minimizeRow = [...host.querySelectorAll("label.jv-setrow")].find(l => l.textContent?.includes("Minimize windows when voice starts"));
     const minimizeToggle = minimizeRow?.querySelector('input[type="checkbox"]');
@@ -576,6 +579,79 @@ void app.whenReady().then(async () => {
     if (Object.keys(controller.drafts.voice.get()).length !== 0) throw Error("v2 409 kept the stale draft");
     voiceSaveMode = "ok";
 
+    // 9e. Version 3 server (#2634): Voice model is the first row, shows what the server says, keeps Live 1.2 off with a reason while this app cannot start it,
+    // stages a choice and writes it only through Save on the v3 wire, switches back the same way, and never starts a call from Settings.
+    const modelButtons = () => [...(find('[aria-label="Voice model"]')?.querySelectorAll("button") ?? [])];
+    const modelPressed = () => modelButtons().find(b => b.getAttribute("aria-pressed") === "true")?.textContent;
+    const modelButton = name => modelButtons().find(b => b.textContent === name);
+    const v3Options = live => ({
+      ...makeVoiceState().options,
+      englishStyle: ["natural", "british_masculine"],
+      voiceModels: [{ id: "realtime", available: true }, { id: "live", available: live }],
+    });
+    voiceReadMode = "ok";
+    voiceState = makeVoiceState({ revision: hexRev(400), englishStyle: "natural", voiceModel: "realtime", options: v3Options(true) });
+    controller.drafts.voice.set({});
+    const writesBeforeV3 = voiceWrites.length;
+    await remount(6);
+    await press("Voice");
+    await wait(() => find('[data-voice-settings="ready"]'));
+    if (modelButtons().map(b => b.textContent).join() !== "Realtime 2.1,Live 1.2") throw Error("Voice model choices missing: " + modelButtons().map(b => b.textContent).join());
+    if (find('[data-voice-settings="ready"] .jv-setrow')?.textContent.includes("Voice model") !== true) throw Error("Voice model is not the first Voice row");
+    if (modelPressed() !== "Realtime 2.1") throw Error("The server's Realtime 2.1 was not shown as active");
+    const withoutLiveHost = find('[aria-label="Voice model"]').closest(".jv-setrow");
+    if (!modelButton("Live 1.2").disabled || !/This Windows app cannot start Live 1\.2 yet/.test(withoutLiveHost.textContent) || !/next call/.test(withoutLiveHost.textContent)) {
+      throw Error("Live 1.2 must be off with its reason in a build that cannot start it: " + withoutLiveHost.textContent);
+    }
+    window.jarvisLive = {};
+    await remount(7);
+    await press("Voice");
+    await wait(() => find('[data-voice-settings="ready"]') && modelButton("Live 1.2"));
+    if (modelButton("Live 1.2").disabled) throw Error("Live 1.2 stayed off although the server offers it and this app can start it");
+    modelButton("Live 1.2").click();
+    await wait(() => modelPressed() === "Live 1.2");
+    if (voiceWrites.length !== writesBeforeV3) throw Error("Choosing Voice model saved automatically");
+    await press("Save voice settings");
+    await wait(() => voiceWrites.length === writesBeforeV3 + 1 && (find('[data-voice-settings="ready"]')?.textContent || "").includes("Saved"));
+    if (JSON.stringify(voiceWrites.at(-1)) !== JSON.stringify({ expectedRevision: hexRev(400), version: 3, voiceModel: "live" })) {
+      throw Error("Unexpected v3 PATCH payload: " + JSON.stringify(voiceWrites.at(-1)));
+    }
+    if (modelPressed() !== "Live 1.2") throw Error("Receipt did not keep Live 1.2");
+    const liveRevision = voiceState.revision;
+    modelButton("Realtime 2.1").click();
+    await wait(() => modelPressed() === "Realtime 2.1");
+    await press("Save voice settings");
+    await wait(() => voiceWrites.length === writesBeforeV3 + 2 && (find('[data-voice-settings="ready"]')?.textContent || "").includes("Saved"));
+    if (JSON.stringify(voiceWrites.at(-1)) !== JSON.stringify({ expectedRevision: liveRevision, version: 3, voiceModel: "realtime" })) {
+      throw Error("Unexpected switch-back payload: " + JSON.stringify(voiceWrites.at(-1)));
+    }
+    if (modelPressed() !== "Realtime 2.1") throw Error("Switching back did not show Realtime 2.1");
+
+    // The server says Live is unavailable: the choice is off with its reason and the saved model stays what the server says.
+    voiceState = makeVoiceState({ revision: hexRev(500), englishStyle: "natural", voiceModel: "realtime", options: v3Options(false) });
+    controller.drafts.voice.set({});
+    await remount(8);
+    await press("Voice");
+    await wait(() => find('[data-voice-settings="ready"]') && modelButton("Live 1.2"));
+    if (!modelButton("Live 1.2").disabled || !/Live 1\.2 is not available right now/.test(find('[aria-label="Voice model"]').closest(".jv-setrow").textContent) || modelPressed() !== "Realtime 2.1") {
+      throw Error("An unavailable Live 1.2 must be off with its reason");
+    }
+
+    // A server that refuses the choice at save time (HTTP 422) says nothing was saved and keeps showing what the server has.
+    voiceState = makeVoiceState({ revision: hexRev(600), englishStyle: "natural", voiceModel: "realtime", options: v3Options(true) });
+    controller.drafts.voice.set({});
+    voiceSaveMode = "422";
+    await remount(9);
+    await press("Voice");
+    await wait(() => find('[data-voice-settings="ready"]') && modelButton("Live 1.2") && !modelButton("Live 1.2").disabled);
+    modelButton("Live 1.2").click();
+    await wait(() => modelPressed() === "Live 1.2");
+    await press("Save voice settings");
+    await wait(() => (find('[data-voice-settings="ready"]')?.textContent || "").includes("Live 1.2 is not available right now. Nothing was saved."));
+    if (modelPressed() === undefined) throw Error("Voice model vanished after a refused save");
+    voiceSaveMode = "ok";
+    delete window.jarvisLive;
+
     // 10. Open Windows button switches category cleanly.
     await press("Open Windows");
     await wait(() => find('[data-settings-category="Windows"]'));
@@ -588,19 +664,20 @@ void app.whenReady().then(async () => {
 
   // Verify every single GET and PATCH executed by the UI maps strictly to ?scope=windows.
   assert.ok(recorded.voiceReads.length >= 10, "Expected recorded voice reads");
-  assert.equal(recorded.voiceWrites.length, 11, "Expected exact 11 voice writes across all scenarios");
+  assert.equal(recorded.voiceWrites.length, 14, "Expected exact 14 voice writes across all scenarios");
+  const wireSuffix = input => input.version === 2 || input.version === 3 ? "&version=" + input.version : "";
   for (const input of recorded.voiceReads) {
     const req = workspaceRequest("voiceSettings", input);
     assert.equal(req.method, "GET");
-    assert.equal(req.path, "/settings/voice?scope=windows" + (input.version === 2 ? "&version=2" : ""));
+    assert.equal(req.path, "/settings/voice?scope=windows" + wireSuffix(input));
     if (input.fresh === true) assert.deepEqual(req.headers, { "Cache-Control": "no-cache" });
   }
   for (const input of recorded.voiceWrites) {
     const req = workspaceRequest("saveVoiceSettings", input);
     assert.equal(req.method, "PATCH");
-    assert.equal(req.path, "/settings/voice?scope=windows" + (input.version === 2 ? "&version=2" : ""));
+    assert.equal(req.path, "/settings/voice?scope=windows" + wireSuffix(input));
   }
-  assert.ok(recorded.voiceReads.every(input => input.version === 1 || input.version === 2), "Every read names its wire version");
+  assert.ok(recorded.voiceReads.every(input => input.version === 1 || input.version === 2 || input.version === 3), "Every read names its wire version");
   console.log("Voice settings UI check passed (exact GET/PATCH /settings/voice?scope=windows, scope:'windows' echo on GET/receipt/readbacks, missing/wrong scope rejection, dark & light layout, advertised voices without implicit change, speed separate from pause, unsupported read-only gating, single partial PATCH, 409 refresh, 500/uncertain readback, PC controls, read-only runtime models, 404/malformed fallback).");
   clearTimeout(deadline);
   app.exit(0);
