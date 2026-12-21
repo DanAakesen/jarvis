@@ -3904,6 +3904,44 @@ describe('Live entry: a device stop reaches Live through the app\'s own Windows 
         expect(w.asked).toEqual([]);
         expect(device.state()).toBe('live');
       });
+
+      it('follows a switch between camera and screen: the old request ends, the running scroll goes on, and only a new request stops it, once', async () => {
+        const w = await sharing({ 'call-3': pricing, 'call-8': pricing }, { meets });
+        const { device } = w;
+        const live = await join(w, video, 'screen', true);
+        await startScroll(w, await ask(w, live, 1));
+        w.harness.held.get('call-1')!('The page is scrolling.');
+        const armed = await callTool(w, live, 3, LIVE_TOOL_WATCH_FOR_CHANGE, { source: 'screen', then: 'stop_scroll' });
+        expect(armed).toMatchObject({ status: 'armed' });
+
+        // The camera takes the sender: Dan's screen request ends, but a switch is not a stop, so the scroll it was about runs on.
+        expect(await shareControl(w, 'camera', 'started')).toMatchObject({ status: 'applied', stoppedCallIds: [] });
+        expect(await report(w, live, 4, atTop, armed.watch_id)).toMatchObject({ ok: false, status: 'not_recorded', reason: 'not_sharing' });
+        expect(await callTool(w, live, 5, LIVE_TOOL_WATCH_FOR_CHANGE, { source: 'screen', then: 'stop_scroll' })).toMatchObject({ ok: false, status: 'not_registered', reason: 'not_sharing' });
+        expect(scrolling(w)).toBe(true);
+        expect(stopFrames(w)).toEqual([]);
+
+        // Back on the screen the old request is not revived: its report is noted and never judged.
+        expect(await shareControl(w, 'screen', 'started')).toMatchObject({ status: 'applied', stoppedCallIds: [] });
+        expect(await report(w, live, 6, atTop, armed.watch_id)).toMatchObject({ ok: true, status: 'noted' });
+        await quiet();
+        expect(stopFrames(w)).toEqual([]);
+        expect(w.asked).toEqual([]);
+
+        // Dan asks again: that request stops the scroll once, and a repeat of the report sends nothing more.
+        const again = await callTool(w, live, 8, LIVE_TOOL_WATCH_FOR_CHANGE, { source: 'screen', then: 'stop_scroll' });
+        expect(again).toMatchObject({ ok: true, status: 'armed' });
+        expect(again.watch_id).not.toBe(armed.watch_id);
+        const met = report(w, live, 9, atTop, again.watch_id);
+        await until(() => stopFrames(w).length === 1, 'the one stop to reach the app');
+        expect(await post(w.harness, w.app, String(stopFrames(w)[0]!.id), sharedTab, true, stoppedReceipt)).toBe(204);
+        expect(await met).toMatchObject({ ok: true, status: 'condition_met', action: 'stop_scroll', stopped: true });
+        expect(await report(w, live, 10, atTop, again.watch_id)).toMatchObject({ ok: true, status: 'noted' });
+        await quiet();
+        expect(stopFrames(w)).toHaveLength(1);
+        expect(w.asked.map(text => text.startsWith('Dan\'s request:'))).toEqual([true]);
+        expect(device.state()).toBe('live');
+      });
     });
   });
 });
