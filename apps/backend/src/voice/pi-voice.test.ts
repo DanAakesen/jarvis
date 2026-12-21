@@ -519,4 +519,351 @@ describe('PI voice turns', () => {
     expect(warmed).toBe(1);
     expect(spoken).toEqual([]);
   });
+
+  describe('a correction to a running turn', () => {
+    // The simulated provider: a turn reaches its follow-up request by calling the hook the way the gateway does, take then settle.
+    const correctable = (stream: PiVoiceAgent['stream']): PiVoiceAgent => ({ stream, takesCorrections: true });
+    const gate = () => {
+      let open!: () => void;
+      const opened = new Promise<void>(resolve => { open = resolve; });
+      return { opened, open };
+    };
+    const untilStopped = (signal: AbortSignal) =>
+      new Promise<never>((_, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true }));
+    const phone = { ownerId: 'owner', ownerSessionId: 'phone-1' };
+    const ask = (rootMessageId: string, messageId: string, text = 'make it Tuesday') => ({ messageId, rootMessageId, sessionId: '7', text });
+    const tooLate = (reason: string, messageId = 'C', rootMessageId = 'A', text = 'make it Tuesday') =>
+      ({ status: 'too_late', reason, messageId, rootMessageId, text });
+    // Resolved only when `promise` has already settled, so a test can say an outcome is still open.
+    const pending = async (promise: Promise<unknown>) => await Promise.race([promise.then(() => false), Promise.resolve().then(() => true)]);
+
+    it('delivers a correction once to the turn it names at its next follow-up, while another turn waits, and keeps its origin', async () => {
+      const toolGate = gate();
+      const aStarted = gate();
+      const aDone = gate();
+      const streamed: string[] = [];
+      const toolRuns: string[] = [];
+      const carried: Record<string, string[]> = {};
+      let originAtFollowUp: unknown;
+      const { turns, spoken, busy } = setup(correctable(async function* (input) {
+        streamed.push(input.messageId);
+        const continuation = input.continuation!;
+        if (input.messageId === 'A') {
+          toolRuns.push('lookup');
+          aStarted.open();
+          await toolGate.opened;
+          const items = continuation.take(2);
+          carried.A = items.map(item => item.text);
+          originAtFollowUp = phoneOriginForMessage('owner', 'A');
+          continuation.settle(items, 'accepted');
+          aDone.open();
+          yield 'Tuesday works.';
+          return;
+        }
+        // The shared conversation runs the second request after the first has finished.
+        await aDone.opened;
+        carried.B = continuation.take(2).map(item => item.text);
+        yield 'B is ready.';
+      }));
+      const a = turns.run({ ...turn, messageId: 'A', delegationId: 'call-a', phoneOrigin: phone });
+      const b = turns.run({ ...turn, messageId: 'B', delegationId: 'call-b', phoneOrigin: phone, text: 'second' });
+      await aStarted.opened;
+
+      const ticket = turns.correct({ ...ask('A', 'C'), phoneOrigin: phone });
+      // Held is not delivered: nothing has been sent, and the call returned without waiting for anything.
+      expect(ticket.admission).toBe('admitted');
+      expect(ticket.state()).toBe('held');
+      expect(await pending(ticket.outcome)).toBe(true);
+      expect(phoneOriginForMessage('owner', 'C')).toBeUndefined();
+
+      toolGate.open();
+      expect(await ticket.outcome).toEqual({ status: 'delivered', round: 2, messageId: 'C', rootMessageId: 'A', text: 'make it Tuesday' });
+      expect(await a).toMatchObject({ outcome: 'ok', reply: 'Tuesday works.' });
+      expect(await b).toMatchObject({ outcome: 'ok', reply: 'B is ready.' });
+      expect(carried).toEqual({ A: ['make it Tuesday'], B: [] });
+      // No second request, no replayed tool, nothing said, and A kept the origin its own tools answer to.
+      expect(streamed).toEqual(['A', 'B']);
+      expect(toolRuns).toEqual(['lookup']);
+      expect(originAtFollowUp).toEqual(phone);
+      expect(spoken).toEqual([]);
+      expect(busy).toEqual([true, true, false]);
+      expect(ticket.state()).toBe('delivered');
+    });
+
+    it('answers a resend with the same outcome, and carries several corrections in order, each once', async () => {
+      const held = gate();
+      const carried: string[][] = [];
+      const { turns } = setup(correctable(async function* (input) {
+        await held.opened;
+        const items = input.continuation!.take(2);
+        carried.push(items.map(item => item.id));
+        input.continuation!.settle(items, 'accepted');
+        carried.push(input.continuation!.take(3).map(item => item.id));
+        yield 'Done.';
+      }));
+      const a = turns.run({ ...turn, messageId: 'A' });
+      const first = turns.correct(ask('A', 'C1', 'Tuesday'));
+      const second = turns.correct(ask('A', 'C2', 'not before ten'));
+      const resend = turns.correct(ask('A', 'C1', 'Tuesday'));
+      expect(resend).toMatchObject({ admission: 'duplicate', outcome: first.outcome });
+      // The same id with other words is a different message, never a quiet replacement of the held one.
+      expect(turns.correct(ask('A', 'C1', 'Wednesday'))).toMatchObject({ admission: 'refused' });
+      expect(await turns.correct(ask('A', 'C1', 'Wednesday')).outcome).toMatchObject({ status: 'refused', reason: 'conflict', text: 'Wednesday' });
+      held.open();
+      await a;
+      expect(carried).toEqual([['C1', 'C2'], []]);
+      expect((await first.outcome).status).toBe('delivered');
+      expect((await second.outcome).status).toBe('delivered');
+      // Once the turn is gone a resend still gets its settled answer and is not asked of anything again.
+      const late = turns.correct(ask('A', 'C1', 'Tuesday'));
+      expect(late.admission).toBe('duplicate');
+      expect(await late.outcome).toMatchObject({ status: 'delivered', round: 2 });
+    });
+
+    it('refuses what does not belong to a running turn of this connection, origin and session, and never reaches the turn', async () => {
+      const held = gate();
+      const offered: string[] = [];
+      const { turns } = setup(correctable(async function* (input) {
+        await held.opened;
+        offered.push(...input.continuation!.take(2).map(item => item.id));
+        yield 'ok';
+      }));
+      const a = turns.run({ ...turn, messageId: 'A', phoneOrigin: phone });
+      const twins = [turns.run({ ...turn, messageId: 'T' }), turns.run({ ...turn, messageId: 'T' })];
+      const refused = async (correction: Parameters<typeof turns.correct>[0], reason: string) => {
+        const ticket = turns.correct(correction);
+        expect(ticket.admission).toBe('refused');
+        expect(ticket.state()).toBe('refused');
+        expect(await ticket.outcome).toEqual({ status: 'refused', reason, messageId: correction.messageId, rootMessageId: correction.rootMessageId, text: correction.text });
+      };
+      await refused({ ...ask('gone', 'c1'), phoneOrigin: phone }, 'no_running_turn');
+      await refused({ ...ask('A', 'c2'), sessionId: '8', phoneOrigin: phone }, 'session_mismatch');
+      await refused({ ...ask('A', 'c3'), phoneOrigin: { ...phone, ownerId: 'other' } }, 'origin_mismatch');
+      await refused({ ...ask('A', 'c4'), phoneOrigin: { ...phone, ownerSessionId: 'phone-2' } }, 'origin_mismatch');
+      await refused(ask('A', 'c5'), 'origin_mismatch');
+      await refused({ ...ask('A', 'c6'), phoneOrigin: phone, voiceSurface: 'carplay' }, 'origin_mismatch');
+      await refused({ ...ask('A', 'c7', '  '), phoneOrigin: phone }, 'empty');
+      await refused({ ...ask('A', 'A'), phoneOrigin: phone }, 'conflict');
+      await refused(ask('T', 'c8'), 'ambiguous_root');
+      // A refusal is not recorded: the same message can still be admitted once it is addressed correctly.
+      const fixed = turns.correct({ ...ask('A', 'c2'), phoneOrigin: phone });
+      expect(fixed.admission).toBe('admitted');
+      held.open();
+      await Promise.all([a, ...twins]);
+      expect(offered).toEqual(['c2']);
+      // The turn is over: naming it now is refused too, not queued for the next turn.
+      await refused({ ...ask('A', 'c9'), phoneOrigin: phone }, 'no_running_turn');
+    });
+
+    it('matches a Windows origin by who and where it is, not by its grant', async () => {
+      const origin = { surface: 'browser' as const, tabId: 'web-' + randomUUID(), clientId: randomUUID(), ownerId: 'owner' };
+      const held = gate();
+      const { turns } = setup(correctable(async function* (input) {
+        await held.opened;
+        input.continuation!.settle(input.continuation!.take(2), 'accepted');
+        yield 'ok';
+      }));
+      const a = turns.run({ ...turn, messageId: 'A', windowsOrigin: { ...origin, grant: randomUUID() } });
+      const grantless = turns.correct({ ...ask('A', 'c1'), windowsOrigin: origin });
+      const otherTab = turns.correct({ ...ask('A', 'c2'), windowsOrigin: { ...origin, tabId: 'web-' + randomUUID() } });
+      const otherClient = turns.correct({ ...ask('A', 'c3'), windowsOrigin: { ...origin, clientId: randomUUID() } });
+      const unbound = turns.correct({ ...ask('A', 'c4'), windowsScopeUnbound: { ownerId: 'owner' } });
+      expect([grantless, otherTab, otherClient, unbound].map(ticket => ticket.admission)).toEqual(['admitted', 'refused', 'refused', 'refused']);
+      held.open();
+      await a;
+      expect((await grantless.outcome).status).toBe('delivered');
+      expect(await otherTab.outcome).toMatchObject({ status: 'refused', reason: 'origin_mismatch' });
+    });
+
+    it('refuses a correction when the agent cannot take one, and gives the turn no hook', async () => {
+      const inputs: Array<{ continuation?: unknown }> = [];
+      const hold = gate();
+      const { turns } = setup({ async *stream(input) { inputs.push(input); await hold.opened; yield 'ok'; } });
+      const a = turns.run({ ...turn, messageId: 'A' });
+      const ticket = turns.correct(ask('A', 'C'));
+      expect(await ticket.outcome).toMatchObject({ status: 'refused', reason: 'unsupported', text: 'make it Tuesday' });
+      hold.open();
+      await a;
+      expect(inputs).toHaveLength(1);
+      expect('continuation' in inputs[0]!).toBe(false);
+    });
+
+    it('reports it too late when the tool was already dispatched and the turn ends with no follow-up, and neither replays nor cancels', async () => {
+      const toolGate = gate();
+      const started = gate();
+      const runs: string[] = [];
+      const tools: PiVoiceToolActivity[] = [];
+      const { turns } = setup(correctable(async function* (input) {
+        input.onToolActivity?.({ state: 'started', id: 't1' });
+        runs.push('t1');
+        started.open();
+        await toolGate.opened;
+        input.onToolActivity?.({ state: 'finished', id: 't1' });
+        yield 'Found it.';
+      }), { tool: activity => tools.push(activity) });
+      const a = turns.run({ ...turn, messageId: 'A' });
+      await started.opened;
+      const ticket = turns.correct(ask('A', 'C'));
+      expect(ticket.state()).toBe('held');
+      toolGate.open();
+      expect(await a).toMatchObject({ outcome: 'ok', reply: 'Found it.' });
+      expect(await ticket.outcome).toEqual(tooLate('turn_ended'));
+      expect(runs).toEqual(['t1']);
+      expect(tools.map(activity => activity.state)).toEqual(['started', 'finished']);
+    });
+
+    it('says a failed turn was too late for it', async () => {
+      const { turns } = setup(correctable(async function* () { await Promise.resolve(); yield* []; throw new Error('boom'); }));
+      const a = turns.run({ ...turn, messageId: 'A' });
+      const ticket = turns.correct(ask('A', 'C'));
+      expect(await a).toMatchObject({ outcome: 'failed' });
+      expect(await ticket.outcome).toEqual(tooLate('failed'));
+    });
+
+    // What the other, independent turn does when this one is stopped: the session ending and the deadline reach every turn, nothing else does.
+    const stoppedBy = [
+      ['cancel', 'cancelled', 'running'], ['a newer spoken turn', 'replaced', 'running'],
+      ['the session ending', 'session_ended', 'cancelled'], ['the deadline', 'timeout', 'timeout'],
+    ] as const;
+    it.each(stoppedBy)('tells a held correction it was too late the moment %s stops its turn, and leaves the other turn running', async (how, reason, otherEnds) => {
+      const { turns, session } = setup(correctable(async function* (input, _authorization, signal) {
+        if (input.messageId === 'N') { yield 'newer'; return; }
+        await untilStopped(signal);
+        yield 'unreachable';
+      }), how === 'the deadline' ? { deadlineMs: 20 } : {});
+      turns.start({ ...turn, messageId: 'A', delegationId: 'call-a' });
+      let other = 'running';
+      void turns.run({ ...turn, messageId: 'B', delegationId: 'call-b' }).then(result => { other = result.outcome; });
+      const ticket = turns.correct(ask('A', 'C'));
+      expect(ticket.state()).toBe('held');
+      if (how === 'cancel') turns.cancel('call-a');
+      else if (how === 'a newer spoken turn') turns.start({ ...turn, messageId: 'N', text: 'newer' });
+      else if (how === 'the session ending') session.abort();
+      if (how !== 'the deadline') {
+        // Before the stream has unwound: nothing waits on the provider for a turn that is no longer wanted.
+        expect(ticket.state()).toBe('too_late');
+        const late = turns.correct(ask('A', 'C2'));
+        expect(late.state()).toBe('too_late');
+        expect(await late.outcome).toEqual(tooLate(reason, 'C2'));
+      }
+      expect(await ticket.outcome).toEqual(tooLate(reason));
+      await new Promise(resolve => setTimeout(resolve, 10));
+      expect(other).toBe(otherEnds);
+      turns.cancel();
+    });
+
+    it('keeps a correction that the provider never took and offers it again; one that may have been taken is not offered again', async () => {
+      const rounds: string[][] = [];
+      const answers = ['not_taken', 'accepted'] as const;
+      const said = gate();
+      const { turns } = setup(correctable(async function* (input) {
+        await said.opened;
+        for (const [index, answer] of answers.entries()) {
+          const items = input.continuation!.take(index + 2);
+          rounds.push(items.map(item => item.id));
+          input.continuation!.settle(items, answer);
+        }
+        yield 'Done.';
+      }));
+      const retried = turns.run({ ...turn, messageId: 'A' });
+      const ticket = turns.correct(ask('A', 'C'));
+      said.open();
+      await retried;
+      expect(rounds).toEqual([['C'], ['C']]);
+      expect(await ticket.outcome).toEqual({ status: 'delivered', round: 3, messageId: 'C', rootMessageId: 'A', text: 'make it Tuesday' });
+
+      const unconfirmed: string[][] = [];
+      const again = gate();
+      const second = setup(correctable(async function* (input) {
+        await again.opened;
+        const items = input.continuation!.take(2);
+        unconfirmed.push(items.map(item => item.id));
+        input.continuation!.settle(items, 'unknown');
+        unconfirmed.push(input.continuation!.take(3).map(item => item.id));
+        yield 'Done.';
+      }));
+      const ran = second.turns.run({ ...turn, messageId: 'A' });
+      const maybe = second.turns.correct(ask('A', 'C'));
+      again.open();
+      await ran;
+      expect(unconfirmed).toEqual([['C'], []]);
+      expect(await maybe.outcome).toEqual({ status: 'unknown', reason: 'unconfirmed', messageId: 'C', rootMessageId: 'A', text: 'make it Tuesday' });
+    });
+
+    it('does not call a correction delivered while its request is in flight, or when the turn ends before the answer is confirmed', async () => {
+      const sent = gate();
+      const answer = gate();
+      const said = gate();
+      const inFlight = setup(correctable(async function* (input) {
+        await said.opened;
+        const items = input.continuation!.take(2);
+        sent.open();
+        await answer.opened;
+        input.continuation!.settle(items, 'accepted');
+        yield 'Done.';
+      }));
+      const a = inFlight.turns.run({ ...turn, messageId: 'A' });
+      const ticket = inFlight.turns.correct(ask('A', 'C'));
+      said.open();
+      await sent.opened;
+      expect(ticket.state()).toBe('sent');
+      expect(await pending(ticket.outcome)).toBe(true);
+      answer.open();
+      await a;
+      expect(await ticket.outcome).toMatchObject({ status: 'delivered' });
+
+      const later = gate();
+      const never = setup(correctable(async function* (input) { await later.opened; input.continuation!.take(2); yield 'Done.'; }));
+      const b = never.turns.run({ ...turn, messageId: 'A' });
+      const unsettled = never.turns.correct(ask('A', 'C'));
+      later.open();
+      await b;
+      expect(await unsettled.outcome).toMatchObject({ status: 'unknown', reason: 'unconfirmed' });
+    });
+
+    it.each([['unknown', 'unknown'], ['not_taken', 'too_late']] as const)(
+      'when a cancel meets a sent correction and the provider reports %s, the outcome is %s and it is never delivered', async (report, status) => {
+        const sent = gate();
+        const said = gate();
+        const { turns } = setup(correctable(async function* (input, _authorization, signal) {
+          await said.opened;
+          const items = input.continuation!.take(2);
+          sent.open();
+          await untilStopped(signal).catch(() => undefined);
+          input.continuation!.settle(items, report);
+          signal.throwIfAborted();
+          yield 'unreachable';
+        }));
+        const a = turns.run({ ...turn, messageId: 'A', delegationId: 'call-a' });
+        const ticket = turns.correct(ask('A', 'C'));
+        said.open();
+        await sent.opened;
+        turns.cancel('call-a');
+        expect(await a).toMatchObject({ outcome: 'cancelled' });
+        expect(await ticket.outcome).toMatchObject({ status, text: 'make it Tuesday' });
+      });
+
+    it('keeps a reconnect from carrying a correction to another turn: the old turn ends it, the new connection refuses it', async () => {
+      const agent = (offered: string[]) => correctable(async function* (input, _authorization, signal) {
+        if (input.messageId === 'A') await untilStopped(signal);
+        offered.push(...input.continuation!.take(2).map(item => item.id));
+        yield 'ok';
+      });
+      const before: string[] = [];
+      const first = setup(agent(before));
+      void first.turns.run({ ...turn, messageId: 'A' }).catch(() => undefined);
+      const held = first.turns.correct(ask('A', 'C'));
+      first.session.abort();
+      expect(await held.outcome).toEqual(tooLate('session_ended'));
+
+      const after: string[] = [];
+      const second = setup(agent(after));
+      const next = second.turns.run({ ...turn, messageId: 'N' });
+      const replay = second.turns.correct(ask('A', 'C'));
+      expect(await replay.outcome).toMatchObject({ status: 'refused', reason: 'no_running_turn', text: 'make it Tuesday' });
+      expect(await next).toMatchObject({ outcome: 'ok' });
+      expect(after).toEqual([]);
+      expect(before).toEqual([]);
+    });
+  });
 });

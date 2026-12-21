@@ -7,7 +7,7 @@ import { failureCopy } from '@jarvis/contracts';
 import { PiGatewayError } from '../pi/errors.js';
 import { failureWords } from '../pi/tool-telling.js';
 import { detectLanguage } from '../proactive/language.js';
-import type { PiGateway, PiToolActivity } from '../pi/gateway.js';
+import type { PiContinuationItem, PiContinuationOutcome, PiGateway, PiToolActivity } from '../pi/gateway.js';
 import type { PiTurnWriteOutcome } from '../pi/turns.js';
 
 /** A voice turn that has run this long is stopped and said so; the gateway's own deadline is longer than anyone waits on a call. */
@@ -18,6 +18,8 @@ const superseded = new DOMException('Voice turn superseded', 'AbortError');
 export interface PiVoiceAgent {
   stream: PiGateway['stream'];
   warm?(signal: AbortSignal): Promise<unknown>;
+  /** Set only by an agent whose `stream` honours `PiTurnInput.continuation`. Without it no correction is ever held. */
+  readonly takesCorrections?: true;
 }
 
 export interface PiVoiceTurn {
@@ -126,6 +128,62 @@ export interface PiVoiceTurnResult {
   readonly writeReceipts?: readonly PiTurnWriteOutcome[];
 }
 
+/**
+ * Something Dan said or typed to correct a lookup that was still running, while the same connection may be running others.
+ * It is never a request: it starts no turn, opens no second conversation and is attributed to no new message of its own.
+ */
+export interface PiVoiceCorrection {
+  /** The stored owner message of the correction. It is the idempotency key, so a resend of the same message never counts twice. */
+  readonly messageId: string;
+  /** The `messageId` of the running turn it names. It must belong to a turn of this connection that is still running. */
+  readonly rootMessageId: string;
+  readonly sessionId: string;
+  readonly text: string;
+  /** The origin of the correction. It has to be the origin of the turn it names; an omitted origin never matches one that is set. */
+  readonly voiceSurface?: 'carplay';
+  readonly windowsOrigin?: WindowsTurnOrigin;
+  readonly phoneOrigin?: PhoneTurnOrigin;
+  readonly windowsScopeUnbound?: { readonly ownerId: string };
+}
+
+/** Why a correction was held but could not reach its turn: nothing was sent to the provider for it, so it was not delivered. */
+export type PiVoiceCorrectionTooLate = 'turn_ended' | 'cancelled' | 'replaced' | 'session_ended' | 'timeout' | 'failed';
+
+/** Why a correction was not even held. */
+export type PiVoiceCorrectionRefusal =
+  | 'empty' | 'no_running_turn' | 'ambiguous_root' | 'session_mismatch' | 'origin_mismatch' | 'unsupported' | 'conflict';
+
+type PiVoiceCorrectionResult =
+  /** The provider answered the follow-up request that carried it to the end, so the conversation holds it. It does not say the answer used it. */
+  | { readonly status: 'delivered'; readonly round: number }
+  | { readonly status: 'too_late'; readonly reason: PiVoiceCorrectionTooLate }
+  /** It was sent in a follow-up request and the provider's answer is unconfirmed, so it may or may not be in the conversation. It is not sent again. */
+  | { readonly status: 'unknown'; readonly reason: 'unconfirmed' }
+  | { readonly status: 'refused'; readonly reason: PiVoiceCorrectionRefusal };
+
+/**
+ * What became of a correction. Only `delivered` means the running turn took it. In every other status it was not delivered, and
+ * `text` is carried so Dan's words are kept for him rather than lost or replayed as a request.
+ */
+export type PiVoiceCorrectionOutcome = {
+  readonly messageId: string;
+  readonly rootMessageId: string;
+  readonly text: string;
+} & PiVoiceCorrectionResult;
+
+export type PiVoiceCorrectionState = 'held' | 'sent' | PiVoiceCorrectionOutcome['status'];
+
+export interface PiVoiceCorrectionTicket {
+  /**
+   * `admitted`: the connection holds it for the turn's next follow-up request, which is not delivery. `duplicate`: this message was
+   * admitted before and this is that same correction. `refused`: it was not held and `outcome` already says why.
+   */
+  readonly admission: 'admitted' | 'duplicate' | 'refused';
+  /** Settles once, when the correction is delivered or can no longer be, at the latest when the turn ends. It never rejects. */
+  readonly outcome: Promise<PiVoiceCorrectionOutcome>;
+  state(): PiVoiceCorrectionState;
+}
+
 export interface PiVoiceTurns {
   /** Starts a fire-and-forget turn that speaks via `options.speak`. Every turn still in flight is cancelled first. */
   start(turn: PiVoiceTurn): void;
@@ -137,9 +195,114 @@ export interface PiVoiceTurns {
   run(turn: PiVoiceTurn): Promise<PiVoiceTurnResult>;
   /** Stops the turn started for that delegation and says nothing more, or every turn in flight when none is named. */
   cancel(delegationId?: string): void;
+  /**
+   * Offers a correction to the running turn it names. It returns at once and never waits on storage, the provider or the turn: it
+   * starts no turn, cancels or replaces nothing (other turns of the connection are untouched) and speaks nothing, so Dan's first
+   * audio interruption is not held up by it. The turn takes it at its next follow-up request to the provider; a turn that has no
+   * such request, or that has already ended, never does. Only an `outcome` of `delivered` means the turn took it. Every other
+   * status leaves Dan's words with the caller, to keep for him; nothing is replayed. The outcomes live in this connection's memory:
+   * a caller that needs one after a reconnect stores it itself, and a reconnect never carries a correction to another turn.
+   */
+  correct(correction: PiVoiceCorrection): PiVoiceCorrectionTicket;
   /** Primes the shared conversation when the voice session opens, so the first turn does not pay the cold start alone. */
   warm(): void;
 }
+
+interface Correction {
+  readonly item: PiContinuationItem;
+  readonly rootMessageId: string;
+  readonly sessionId: string;
+  readonly outcome: Promise<PiVoiceCorrectionOutcome>;
+  state: PiVoiceCorrectionState;
+  /** The follow-up round that carried it, set when it was last offered. */
+  round: number;
+  /** Settles once; a correction that already has an outcome keeps it. */
+  settle(result: PiVoiceCorrectionResult): void;
+}
+
+function createCorrection(input: PiVoiceCorrection): Correction {
+  let resolve!: (outcome: PiVoiceCorrectionOutcome) => void;
+  const outcome = new Promise<PiVoiceCorrectionOutcome>(done => { resolve = done; });
+  const correction: Correction = {
+    item: { id: input.messageId, text: input.text },
+    rootMessageId: input.rootMessageId,
+    sessionId: input.sessionId,
+    outcome,
+    state: 'held',
+    round: 0,
+    settle(result) {
+      if (correction.state !== 'held' && correction.state !== 'sent') return;
+      correction.state = result.status;
+      resolve({ messageId: input.messageId, rootMessageId: input.rootMessageId, text: input.text, ...result });
+    },
+  };
+  return correction;
+}
+
+/** The origin a correction must share with the turn it names. Grants, live work and mail are the turn's own and are not compared. */
+function originKey(origin: Pick<PiVoiceTurn, 'voiceSurface' | 'windowsOrigin' | 'phoneOrigin' | 'windowsScopeUnbound'>): string {
+  const { windowsOrigin: windows, phoneOrigin: phone } = origin;
+  return JSON.stringify([
+    windows ? [windows.clientId, windows.ownerId, windows.surface, windows.tabId ?? null] : null,
+    phone ? [phone.ownerId, phone.ownerSessionId ?? null] : null,
+    origin.voiceSurface ?? null,
+    origin.windowsScopeUnbound?.ownerId ?? null,
+  ]);
+}
+
+/**
+ * The corrections held for one running turn. It alone decides what became of each: held until the turn takes it at a follow-up
+ * request, then delivered only when the provider answered that request, unknown when that is unconfirmed, and too late when the
+ * turn ends, is stopped or has no further request first. Nothing in it starts a turn or touches another turn.
+ */
+function createCorrectionLane(turn: PiVoiceTurn) {
+  const corrections: Correction[] = [];
+  let closed: PiVoiceCorrectionTooLate | undefined;
+  const lane = {
+    messageId: turn.messageId,
+    sessionId: turn.sessionId,
+    origin: originKey(turn),
+    add(correction: Correction) {
+      if (closed) correction.settle({ status: 'too_late', reason: closed });
+      else corrections.push(correction);
+    },
+    /** The turn's next follow-up request carries what is held; a closed lane offers nothing. */
+    take(round: number): readonly PiContinuationItem[] {
+      if (closed) return [];
+      const items: PiContinuationItem[] = [];
+      for (const correction of corrections) {
+        if (correction.state !== 'held') continue;
+        correction.state = 'sent';
+        correction.round = round;
+        items.push(correction.item);
+      }
+      return items;
+    },
+    settle(items: readonly PiContinuationItem[], result: PiContinuationOutcome) {
+      for (const item of items) {
+        const correction = corrections.find(candidate => candidate.item.id === item.id && candidate.state === 'sent');
+        if (!correction) continue;
+        if (result === 'accepted') correction.settle({ status: 'delivered', round: correction.round });
+        else if (result === 'unknown') correction.settle({ status: 'unknown', reason: 'unconfirmed' });
+        else if (closed) correction.settle({ status: 'too_late', reason: closed });
+        else correction.state = 'held';
+      }
+    },
+    /** No further request will be offered: whatever is still held is too late. One already sent waits for the provider's answer. */
+    close(reason: PiVoiceCorrectionTooLate) {
+      closed ??= reason;
+      for (const correction of corrections) if (correction.state === 'held') correction.settle({ status: 'too_late', reason: closed });
+    },
+    /** The turn is over. A correction still marked sent was never confirmed either way. */
+    end(reason: PiVoiceCorrectionTooLate) {
+      lane.close(reason);
+      for (const correction of corrections) if (correction.state === 'sent') correction.settle({ status: 'unknown', reason: 'unconfirmed' });
+    },
+  };
+  return lane;
+}
+
+type CorrectionLane = ReturnType<typeof createCorrectionLane>;
 
 /**
  * Runs Voice turns routed to the PI agent (via the Realtime `ask_jarvis` function) in its shared conversation.
@@ -149,13 +312,16 @@ export interface PiVoiceTurns {
 export function createPiVoiceTurns(options: PiVoiceTurnsOptions): PiVoiceTurns {
   const now = options.now ?? (() => performance.now());
   const deadlineMs = options.deadlineMs ?? PI_VOICE_TURN_DEADLINE_MS;
-  const inFlight = new Map<AbortController, { delegationId: string | undefined; speaks: boolean }>();
+  const inFlight = new Map<AbortController, { delegationId: string | undefined; speaks: boolean; lane: CorrectionLane }>();
+  // Every admitted correction of this connection by its message id, so a resend gets the same answer after its turn is gone.
+  const admitted = new Map<string, Correction>();
   let running = 0;
 
   async function execute(
     turn: PiVoiceTurn,
     controller: AbortController,
     speakResult: boolean,
+    lane: CorrectionLane,
   ): Promise<PiVoiceTurnResult> {
     const requestId = randomUUID();
     const deadlineAt = performance.now() + deadlineMs;
@@ -192,6 +358,14 @@ export function createPiVoiceTurns(options: PiVoiceTurnsOptions): PiVoiceTurns {
       (effectsPossible === undefined ? Boolean(options.tool || turn.uiNavigationContext) && !hadToolActivity : !effectsPossible);
     // An interruption, the deadline or the call ending stops the wait at once, not when the stream has unwound.
     signal.addEventListener('abort', finishTools, { once: true });
+    const abortReason = (): PiVoiceCorrectionTooLate =>
+      options.signal.aborted ? 'session_ended'
+        : controller.signal.aborted ? (controller.signal.reason === superseded ? 'replaced' : 'cancelled')
+          : 'timeout';
+    // A held correction is told it is too late the moment the turn is stopped, not when the stream has unwound.
+    const closeCorrections = () => lane.close(abortReason());
+    signal.addEventListener('abort', closeCorrections, { once: true });
+    let endReason: PiVoiceCorrectionTooLate = 'turn_ended';
     let outcome: PiVoiceTurnLog['outcome'];
     let firstTextMs: number | null = null;
     let acknowledged = false;
@@ -223,6 +397,7 @@ export function createPiVoiceTurns(options: PiVoiceTurnsOptions): PiVoiceTurns {
           ...(turn.proactiveContext ? { proactiveContext: turn.proactiveContext } : {}),
           ...(turn.voiceConversationContext ? { voiceConversationContext: turn.voiceConversationContext } : {}),
           ...(options.tool || turn.uiNavigationContext ? { onToolActivity } : {}),
+          ...(options.agent.takesCorrections === true ? { continuation: { take: lane.take, settle: lane.settle } } : {}),
           ...(turn.uiNavigationContext
             ? {
                 onWriteReceipts(receipts) {
@@ -264,6 +439,7 @@ export function createPiVoiceTurns(options: PiVoiceTurnsOptions): PiVoiceTurns {
       else {
         const gatewayFailure = error instanceof PiGatewayError ? error : undefined;
         outcome = deadline.aborted || gatewayFailure?.code === 'pi_timeout' ? 'timeout' : 'failed';
+        endReason = outcome === 'timeout' ? 'timeout' : 'failed';
         answeredFromResult = gatewayFailure?.answered === true;
         // An error nobody expected says nothing about what ran: the engine's own ledger decides whether to warn.
         reply = gatewayFailure?.spokenMessage ??
@@ -271,7 +447,9 @@ export function createPiVoiceTurns(options: PiVoiceTurnsOptions): PiVoiceTurns {
       }
     } finally {
       signal.removeEventListener('abort', finishTools);
+      signal.removeEventListener('abort', closeCorrections);
       finishTools();
+      lane.end(signal.aborted ? abortReason() : endReason);
     }
     // A visual on Dan's screen can be the whole answer; the gateway says so only when nothing else still needs words.
     const visualOnly = outcome === 'ok' && !reply && visualShown;
@@ -309,7 +487,8 @@ export function createPiVoiceTurns(options: PiVoiceTurnsOptions): PiVoiceTurns {
     // A spoken turn replaces the spoken turn before it; a Realtime tool turn is independent work that only an explicit stop ends.
     if (speakResult) for (const [other, entry] of inFlight) if (entry.speaks) other.abort(superseded);
     const controller = new AbortController();
-    inFlight.set(controller, { delegationId: turn.delegationId, speaks: speakResult });
+    const lane = createCorrectionLane(turn);
+    inFlight.set(controller, { delegationId: turn.delegationId, speaks: speakResult, lane });
     running += 1;
     options.busy(true);
     if (turn.windowsActionsBlocked) {
@@ -326,7 +505,7 @@ export function createPiVoiceTurns(options: PiVoiceTurnsOptions): PiVoiceTurns {
     } else if (turn.phoneOrigin) {
       bindPhoneTurn(turn.messageId, turn.phoneOrigin);
     }
-    return execute(turn, controller, speakResult).finally(() => {
+    return execute(turn, controller, speakResult, lane).finally(() => {
       if (turn.windowsActionsBlocked || turn.windowsOrigin || turn.windowsScopeUnbound) releaseWindowsTurn(turn.messageId);
       if (turn.phoneOrigin) releasePhoneTurn(turn.messageId);
       running -= 1;
@@ -346,6 +525,35 @@ export function createPiVoiceTurns(options: PiVoiceTurnsOptions): PiVoiceTurns {
       for (const [controller, entry] of [...inFlight]) {
         if (delegationId === undefined || entry.delegationId === delegationId) controller.abort();
       }
+    },
+    correct(input) {
+      const ticket = (correction: Correction, admission: PiVoiceCorrectionTicket['admission']): PiVoiceCorrectionTicket =>
+        ({ admission, outcome: correction.outcome, state: () => correction.state });
+      const refuse = (reason: PiVoiceCorrectionRefusal) => {
+        const refused = createCorrection(input);
+        refused.settle({ status: 'refused', reason });
+        return ticket(refused, 'refused');
+      };
+      if (!input.text.trim()) return refuse('empty');
+      // The utterance that started a turn is that turn's request; saying it again is a resend, not a correction of it.
+      if (input.messageId === input.rootMessageId) return refuse('conflict');
+      const earlier = admitted.get(input.messageId);
+      if (earlier) {
+        const same = earlier.rootMessageId === input.rootMessageId && earlier.sessionId === input.sessionId &&
+          earlier.item.text === input.text;
+        return same ? ticket(earlier, 'duplicate') : refuse('conflict');
+      }
+      const roots = [...inFlight.values()].filter(entry => entry.lane.messageId === input.rootMessageId);
+      const root = roots[0];
+      if (!root) return refuse('no_running_turn');
+      if (roots.length > 1) return refuse('ambiguous_root');
+      if (root.lane.sessionId !== input.sessionId) return refuse('session_mismatch');
+      if (root.lane.origin !== originKey(input)) return refuse('origin_mismatch');
+      if (options.agent.takesCorrections !== true) return refuse('unsupported');
+      const correction = createCorrection(input);
+      admitted.set(input.messageId, correction);
+      root.lane.add(correction);
+      return ticket(correction, 'admitted');
     },
     warm() {
       const warm = options.agent.warm;

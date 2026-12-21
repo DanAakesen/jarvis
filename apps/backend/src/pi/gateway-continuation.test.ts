@@ -1,4 +1,5 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+import { createPiVoiceTurns } from '../voice/pi-voice.js';
 import { createPiGateway, type PiContinuation, type PiContinuationItem, type PiContinuationOutcome } from './gateway.js';
 import { chatSteeringNote } from './prompt.js';
 import { createMemoryPiStore } from './store.js';
@@ -230,5 +231,70 @@ describe('corrections carried by a running Voice turn', () => {
     const hook: PiContinuation = { take() { throw new Error('broken'); }, settle() { throw new Error('broken'); } };
     expect(await turn(gateway, hook)).toContain('Done.');
     expect(responses()[1]!.body!.input).toEqual([{ type: 'function_call_output', call_id: 'call_1', output: unavailable('lookup') }]);
+  });
+});
+
+// The Voice consumer and the gateway together, with only the provider simulated: nothing here reaches Foundry or any other host.
+describe('a correction through the Voice consumer and the real gateway', () => {
+  const gate = () => {
+    let open!: () => void;
+    const opened = new Promise<void>(resolve => { open = resolve; });
+    return { opened, open };
+  };
+  const voice = (gateway: ReturnType<typeof setup>['gateway']) => createPiVoiceTurns({
+    agent: gateway, signal: new AbortController().signal, speak: () => undefined, busy: () => undefined, log: () => undefined,
+  });
+  const running = (messageId: string, delegationId: string, text: string) => ({ text, messageId, sessionId: '7', delegationId, startedAt: 0 });
+  const correct = { messageId: 'c1', rootMessageId: '42', sessionId: '7', text: 'Make it Tuesday' };
+  const outcomeOf = { messageId: 'c1', rootMessageId: '42', text: 'Make it Tuesday' };
+
+  it('is delivered once at the follow-up request of the turn it names, while the queued turn is untouched', async () => {
+    const delayed = gate();
+    const { gateway, responses } = setup([
+      async () => { await delayed.opened; return sse(created('resp_a1'), ...functionCall('lookup', 'call_1'), completed); },
+      () => sse(created('resp_a2'), ...message('Tuesday works.'), completed),
+      () => sse(created('resp_b1'), ...message('Nothing else.'), completed),
+    ]);
+    const turns = voice(gateway);
+    const a = turns.run(running('42', 'call-a', 'Find a slot'));
+    const b = turns.run(running('43', 'call-b', 'What else is on'));
+    await vi.waitFor(() => expect(responses()).toHaveLength(1));
+
+    const ticket = turns.correct(correct);
+    expect(ticket).toMatchObject({ admission: 'admitted' });
+    expect(ticket.state()).toBe('held');
+    // Held is not delivered, and the queued turn has not even been sent.
+    expect(responses()).toHaveLength(1);
+    delayed.open();
+
+    expect(await ticket.outcome).toEqual({ ...outcomeOf, status: 'delivered', round: 2 });
+    expect(await a).toMatchObject({ outcome: 'ok', reply: 'Tuesday works.' });
+    expect(await b).toMatchObject({ outcome: 'ok', reply: 'Nothing else.' });
+    const [first, followUp, queued] = responses();
+    expect(responses()).toHaveLength(3);
+    expect(followUp!.body!.input).toEqual([
+      { type: 'function_call_output', call_id: 'call_1', output: unavailable('lookup') },
+      { role: 'user', content: expect.stringContaining(`${chatSteeringNote}\n\n${correct.text}`) },
+    ]);
+    // Same turn reference as the first request: the correction opened no turn of its own and kept the turn's authority.
+    expect(reference((followUp!.body!.input[1] as { content: string }).content)).toBe(reference((first!.body!.input[0] as { content: string }).content));
+    expect(JSON.stringify(queued!.body)).not.toContain(correct.text);
+    expect(turns.correct(correct)).toMatchObject({ admission: 'duplicate' });
+  });
+
+  it('is too late when the running turn has no follow-up request, and nothing is sent for it', async () => {
+    const delayed = gate();
+    const { gateway, responses } = setup([
+      async () => { await delayed.opened; return sse(created('resp_1'), ...message('Done.'), completed); },
+    ]);
+    const turns = voice(gateway);
+    const a = turns.run(running('42', 'call-a', 'Find a slot'));
+    await vi.waitFor(() => expect(responses()).toHaveLength(1));
+    const ticket = turns.correct(correct);
+    delayed.open();
+    expect(await a).toMatchObject({ outcome: 'ok', reply: 'Done.' });
+    expect(await ticket.outcome).toEqual({ ...outcomeOf, status: 'too_late', reason: 'turn_ended' });
+    expect(responses()).toHaveLength(1);
+    expect(JSON.stringify(responses()[0]!.body)).not.toContain(correct.text);
   });
 });
