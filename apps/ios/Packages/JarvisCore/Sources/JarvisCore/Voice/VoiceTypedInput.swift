@@ -18,6 +18,7 @@ public struct VoiceTypedInput: Equatable, Sendable {
 
     /// A press the owner's History holds. The words are stored; nothing says they were heard or answered.
     public struct StoredPress: Equatable, Sendable {
+        public let clientMessageID: String
         public let text: String
         public let messageID: String
     }
@@ -253,29 +254,43 @@ public struct VoiceTypedInput: Equatable, Sendable {
     }
 
     /// Settles every uncertain press that `page` (the owner's History of one conversation, read for `epoch`'s session)
-    /// proves was stored, each exactly once. Storage is all this says: it never marks a message accepted, silences a
-    /// reply or promises an answer, never resends anything, and touches no other press or notice. A page that proves
-    /// nothing, such as another conversation, another account, an older server without ids or the same words from
-    /// another device, changes nothing, and the press stays with its owner.
+    /// proves was stored, each exactly once, through `settle(_:epoch:)`. A page that proves nothing, such as another
+    /// conversation, another account, an older server without ids or the same words from another device, changes
+    /// nothing, and the press stays with its owner.
     @discardableResult
     public mutating func settle(history page: ChatHistoryPage, epoch: Int) -> [StoredPress] {
         var stored: [StoredPress] = []
         for press in (droppedPresses + unconfirmed.map(\.submission)) {
-            guard let receipt = press.heldPress.receipt(in: page, epoch: epoch) else { continue }
-            droppedPresses.removeAll { $0.clientMessageID == press.clientMessageID }
-            unconfirmed.removeAll { $0.submission.clientMessageID == press.clientMessageID }
-            stored.append(StoredPress(text: press.text, messageID: receipt.messageID))
+            guard let receipt = press.heldPress.receipt(in: page, epoch: epoch),
+                  let settled = settle(receipt, epoch: epoch) else { continue }
+            stored.append(settled)
         }
-        guard !stored.isEmpty else { return [] }
-        if let warnedText, !droppedPresses.contains(where: { $0.text == warnedText }) { self.warnedText = nil }
+        return stored
+    }
+
+    /// Settles the one uncertain press `receipt` proves was stored, and the warning that press raised, for the
+    /// signed-in session `epoch`. `receipt` is the owner's own record (a History row, or the same facts from whoever owns
+    /// the stored messages); the match is `VoiceHeldPress.isProven(by:epoch:)` and never looks at words, so another
+    /// uncertain press with the same words, another conversation or another account is untouched and keeps its warning.
+    /// Storage is all this says: it never marks a message accepted, silences a reply, promises an answer, resends
+    /// anything or touches a draft (the caller clears it, only while it is still the press's own: `VoicePressClaim`).
+    /// A press still waiting for its own connection's receipt is left to that receipt. Nil when nothing was settled.
+    @discardableResult
+    public mutating func settle(_ receipt: VoicePressReceipt, epoch: Int) -> StoredPress? {
+        guard let press = (droppedPresses + unconfirmed.map(\.submission))
+            .first(where: { $0.heldPress.isProven(by: receipt, epoch: epoch) }) else { return nil }
+        droppedPresses.removeAll { $0.clientMessageID == press.clientMessageID }
+        unconfirmed.removeAll { $0.submission.clientMessageID == press.clientMessageID }
+        let stillUncertain = droppedPresses + unconfirmed.map(\.submission)
+        if let warnedText, !stillUncertain.contains(where: { $0.text == warnedText }) { self.warnedText = nil }
         if notice == .unconfirmed || notice == .mayBeSent {
-            if droppedPresses.isEmpty, unconfirmed.isEmpty {
+            if stillUncertain.isEmpty {
                 notice = nil
             } else if notice == .mayBeSent, warnedText == nil {
                 notice = .unconfirmed
             }
         }
-        return stored
+        return StoredPress(clientMessageID: press.clientMessageID, text: press.text, messageID: receipt.messageID)
     }
 
     public mutating func dismissNotice() {

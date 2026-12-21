@@ -999,7 +999,10 @@ final class VoiceTypedInputTests: XCTestCase {
         XCTAssertEqual(input.uncertainSessionIDs(epoch: 1), ["12"])
 
         let firstPage = try history([stored("88", voiceEcho(first.clientMessageID.uppercased(), source: "88"))])
-        XCTAssertEqual(input.settle(history: firstPage, epoch: 1), [.init(text: "Hello", messageID: "88")])
+        XCTAssertEqual(
+            input.settle(history: firstPage, epoch: 1),
+            [.init(clientMessageID: first.clientMessageID, text: "Hello", messageID: "88")]
+        )
         XCTAssertTrue(input.settle(history: firstPage, epoch: 1).isEmpty, "A press settles once")
         XCTAssertEqual(input.uncertaintyNotice, .unconfirmed, "The other press is still unknown")
         XCTAssertEqual(input.notice, .unconfirmed)
@@ -1060,6 +1063,114 @@ final class VoiceTypedInputTests: XCTestCase {
         XCTAssertTrue(input.settle(history: try history([own]), epoch: 2).isEmpty, "Another account")
         XCTAssertEqual(input.settle(history: try history([own]), epoch: 1).map(\.text), ["Hello"])
         XCTAssertEqual(input.uncertaintyNotice, .unconfirmed, "A press without a conversation stays with its owner")
+    }
+
+    // MARK: A receipt handed over by whoever owns the stored messages
+
+    private func receipt(
+        _ id: String, session: String = "12", message: String = "88", root: String = "88"
+    ) throws -> VoicePressReceipt {
+        VoicePressReceipt(
+            submissionID: try XCTUnwrap(ChatSubmissionID(id)), sessionID: session, messageID: message, sourceTurnID: root
+        )
+    }
+
+    func testAReceiptSettlesOnlyItsOwnPressAndItsWarningSoTheSameWordsCanBeSentDeliberately() throws {
+        var input = typing()
+        let lost = try XCTUnwrap(input.submit(draft: "Hello", scope: scope()))
+        input.outcomeUnknown(lost.clientMessageID)
+        let other = try XCTUnwrap(input.submit(draft: "Other", scope: scope()))
+        input.outcomeUnknown(other.clientMessageID)
+        input.connectionLost()
+        input.receive(ready)
+        XCTAssertNil(input.submit(draft: "Hello", scope: scope()))
+        XCTAssertEqual(input.notice, .mayBeSent)
+
+        XCTAssertEqual(
+            input.settle(try receipt(lost.clientMessageID.uppercased()), epoch: 1),
+            .init(clientMessageID: lost.clientMessageID, text: "Hello", messageID: "88")
+        )
+        XCTAssertEqual(input.notice, .unconfirmed, "The warning for those words is gone; the other press is still unknown")
+        XCTAssertEqual(input.uncertaintyNotice, .unconfirmed)
+        XCTAssertNil(input.settle(try receipt(lost.clientMessageID), epoch: 1), "A press settles once")
+
+        // Storage only: nothing is accepted, silenced or unanswered, and nothing was resent.
+        XCTAssertTrue(input.silencedResponses.isEmpty)
+        input.receive(.replyUnavailable(messageID: "88", reason: .timeout))
+        XCTAssertEqual(input.notice, .unconfirmed)
+        XCTAssertFalse(input.isSending)
+
+        let deliberate = try XCTUnwrap(input.submit(draft: "Hello", scope: scope()), "The same words go out at once")
+        XCTAssertNotEqual(deliberate.clientMessageID, lost.clientMessageID)
+        XCTAssertEqual(input.uncertainSessionIDs(epoch: 1), ["12"], "The other press still waits for its own proof")
+        XCTAssertEqual(input.settle(try receipt(other.clientMessageID, message: "89", root: "89"), epoch: 1)?.text, "Other")
+        XCTAssertEqual(input.uncertainSessionIDs(epoch: 1), [], "Only the press in flight is left, and it waits for its own receipt")
+    }
+
+    func testAReceiptThatIsNotTheirsSettlesNothingAndAnEarlierPressNeverSilencesALaterOneWithTheSameWords() throws {
+        var input = typing()
+        let first = try XCTUnwrap(input.submit(draft: "Hello", scope: scope()))
+        input.connectionLost()
+        input.receive(ready)
+        XCTAssertNil(input.submit(draft: "Hello", scope: scope()))
+        let second = try XCTUnwrap(input.submit(draft: "Hello", scope: scope()), "The deliberate repeat has its own id")
+        XCTAssertNotEqual(second.clientMessageID, first.clientMessageID)
+        input.outcomeUnknown(second.clientMessageID)
+        input.connectionLost()
+        input.receive(ready)
+        XCTAssertNil(input.submit(draft: "Hello", scope: scope()))
+        XCTAssertEqual(input.notice, .mayBeSent)
+
+        // The superseded press is not in the way of the later one, whatever the proof says about it.
+        let before = input
+        for wrong in [
+            try receipt(first.clientMessageID),
+            try receipt(UUID().uuidString),
+            try receipt(second.clientMessageID, session: "13"),
+            try receipt(second.clientMessageID, root: ""),
+        ] {
+            var probe = input
+            XCTAssertNil(probe.settle(wrong, epoch: 1), "\(wrong)")
+            XCTAssertEqual(probe, before, "\(wrong)")
+        }
+        var otherAccount = input
+        XCTAssertNil(otherAccount.settle(try receipt(second.clientMessageID), epoch: 2))
+        XCTAssertEqual(otherAccount, before)
+
+        XCTAssertEqual(input.settle(try receipt(second.clientMessageID), epoch: 1)?.text, "Hello")
+        XCTAssertNil(input.notice)
+        XCTAssertNil(input.uncertaintyNotice)
+    }
+
+    func testAPressAwaitingItsOwnReceiptAndOneWithoutAConversationAreLeftAlone() throws {
+        var input = typing()
+        let waiting = try XCTUnwrap(input.submit(draft: "Hello", scope: scope()))
+        let before = input
+        XCTAssertNil(input.settle(try receipt(waiting.clientMessageID), epoch: 1))
+        XCTAssertEqual(input, before)
+        input.outcomeUnknown(waiting.clientMessageID)
+        let nobody = try XCTUnwrap(input.submit(draft: "Nobody", scope: nil))
+        input.outcomeUnknown(nobody.clientMessageID)
+        XCTAssertNil(input.settle(try receipt(nobody.clientMessageID), epoch: 1))
+        XCTAssertEqual(input.settle(try receipt(waiting.clientMessageID), epoch: 1)?.text, "Hello")
+        XCTAssertEqual(input.uncertaintyNotice, .unconfirmed, "A press without a conversation stays with its owner")
+    }
+
+    func testAStoredPressClearsTheDraftOnlyWhileItIsExactlyAsThePressLeftIt() {
+        var draft = ComposerDraft(text: "Hello")
+        let claim = VoicePressClaim(clientMessageID: "a", composer: draft)
+        XCTAssertTrue(claim.holds(clientMessageID: "a", composer: draft))
+        XCTAssertFalse(claim.holds(clientMessageID: "b", composer: draft), "Another press never owns this draft")
+
+        draft.replace(with: "Hello!")
+        draft.replace(with: "Hello")
+        XCTAssertEqual(draft.text, "Hello")
+        XCTAssertFalse(claim.holds(clientMessageID: "a", composer: draft), "The same words typed again are a newer draft")
+
+        let sent = VoicePressClaim(clientMessageID: "a", composer: draft)
+        _ = draft.consume()
+        draft.replace(with: "Hello")
+        XCTAssertFalse(sent.holds(clientMessageID: "a", composer: draft), "A draft started after the press is not its own")
     }
 }
 

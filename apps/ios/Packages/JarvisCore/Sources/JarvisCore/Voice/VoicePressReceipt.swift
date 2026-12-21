@@ -61,18 +61,28 @@ public struct VoiceHeldPress: Equatable, Sendable {
     /// it: another account, another conversation, another id, a Chat press or a kind this build does not know, a
     /// missing id (an older server), or a root that disagrees.
     public func receipt(in message: ChatHistoryMessage, epoch: Int) -> VoicePressReceipt? {
-        guard let scope, scope.epoch == epoch,
-              let mine = ChatSubmissionID(clientMessageID),
-              message.role == .dan,
-              message.sessionId == scope.sessionID,
-              let echoed = message.submissionId, echoed == mine,
+        guard message.role == .dan,
+              let echoed = message.submissionId,
               message.submissionKind == .voice,
-              let root = message.sourceTurnId, !root.isEmpty,
-              knownRoot.map({ $0 == root }) ?? true
+              let root = message.sourceTurnId
         else { return nil }
-        return VoicePressReceipt(
-            submissionID: mine, sessionID: message.sessionId, messageID: message.id, sourceTurnID: root
+        let receipt = VoicePressReceipt(
+            submissionID: echoed, sessionID: message.sessionId, messageID: message.id, sourceTurnID: root
         )
+        return isProven(by: receipt, epoch: epoch) ? receipt : nil
+    }
+
+    /// The one rule that says a receipt is this press's own, whether it was read from History here or handed over by
+    /// whoever owns the stored messages: the signed-in session the press was made under, its id (any letter case), the
+    /// conversation it was made in and a non-empty root that agrees with the one the press knows.
+    public func isProven(by receipt: VoicePressReceipt, epoch: Int) -> Bool {
+        guard let scope, scope.epoch == epoch,
+              let mine = ChatSubmissionID(clientMessageID), receipt.submissionID == mine,
+              receipt.sessionID == scope.sessionID,
+              !receipt.sourceTurnID.isEmpty,
+              knownRoot.map({ $0 == receipt.sourceTurnID }) ?? true
+        else { return false }
+        return true
     }
 
     public func receipt(in page: ChatHistoryPage, epoch: Int) -> VoicePressReceipt? {
@@ -80,5 +90,24 @@ public struct VoiceHeldPress: Equatable, Sendable {
             if let receipt = receipt(in: message, epoch: epoch) { return receipt }
         }
         return nil
+    }
+}
+
+/// The composer a typed press was made from, known by its input session and how many edits that session had seen, and
+/// never by its words. A stored press clears the draft only while it is exactly as that press left it: an edit, or the
+/// same words typed again on purpose, is the owner's newer draft and stays. Chat's own presses use `ChatPressClaim`.
+public struct VoicePressClaim: Equatable, Sendable {
+    public let clientMessageID: String
+    private let revision: UUID
+    private let editCount: Int
+
+    public init(clientMessageID: String, composer: ComposerDraft) {
+        self.clientMessageID = clientMessageID
+        self.revision = composer.revision
+        self.editCount = composer.editCount
+    }
+
+    public func holds(clientMessageID: String, composer: ComposerDraft) -> Bool {
+        clientMessageID == self.clientMessageID && composer.revision == revision && composer.editCount == editCount
     }
 }

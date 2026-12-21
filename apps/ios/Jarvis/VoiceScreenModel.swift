@@ -129,6 +129,8 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
     private var typedReceiptTask: Task<Void, Never>?
     /// The read of the owner's History that settles a typed press a dropped connection left unknown.
     private var typedHistoryTask: Task<Void, Never>?
+    /// The draft as the latest Send left it. A stored press clears the draft only while this still holds.
+    private var typedPressClaim: VoicePressClaim?
     /// Names the latest Send, so a timer or a failure from an earlier one cannot cancel or settle a newer one.
     private var typedSendSerial = 0
     /// The words and the uncertainty a call that ended or failed leaves for Chat. Held in memory only, taken once by
@@ -994,6 +996,7 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
               let submission = typedInput.submit(draft: typedDraft.text, scope: scope) else { return }
         let generation = sessionGeneration
         let id = submission.clientMessageID
+        typedPressClaim = VoicePressClaim(clientMessageID: id, composer: typedDraft)
         typedSendSerial += 1
         let serial = typedSendSerial
         let captureSuspended = VoiceCaptureGate.isCaptureSuspended(
@@ -1064,18 +1067,20 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
                       self.sessionHandoffEpoch == epoch, epoch == self.typedHandoffInbox.currentEpoch else { return }
                 guard let page else { continue }
                 for stored in self.typedInput.settle(history: page, epoch: epoch) {
-                    self.typedPressStored(stored.text)
+                    self.typedPressStored(stored)
                 }
             }
         }
     }
 
-    /// The owner's History holds a press the call lost track of. The draft clears only while it is still exactly those
-    /// words, so a later edit stays. This proves storage only: no reply is silenced and no answer is implied.
-    private func typedPressStored(_ text: String) {
-        if typedDraft.text.trimmingCharacters(in: .whitespacesAndNewlines) == text {
-            _ = typedDraft.consume()
-        }
+    /// The owner's History holds a press the call lost track of. The draft clears only while it is still exactly as that
+    /// press left it (never by its words), so a later edit, or the same words typed again, stays. This proves storage
+    /// only: no reply is silenced and no answer is implied.
+    private func typedPressStored(_ stored: VoiceTypedInput.StoredPress) {
+        guard let claim = typedPressClaim,
+              claim.holds(clientMessageID: stored.clientMessageID, composer: typedDraft) else { return }
+        _ = typedDraft.consume()
+        typedPressClaim = nil
     }
 
     /// True while typing was offered on this call but the connection is gone, so Send is off and the screen says why.
@@ -1090,6 +1095,7 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
         typedReceiptTask = nil
         typedHistoryTask?.cancel()
         typedHistoryTask = nil
+        typedPressClaim = nil
         typedSendSerial += 1
         if let epoch = sessionHandoffEpoch,
            let handoff = VoiceTypedHandoff(draft: typedDraft.text, notice: typedInput.uncertaintyNotice) {
