@@ -4,11 +4,12 @@ import { createLiveEntryModule, LIVE_ENTRY_MODULE_ID, type LiveEntryBindContext,
 import { createLiveFoundryTrialPorts, type LiveFoundryTrialPorts } from './live-foundry-trial.js';
 import { createLiveSpokenWords } from './live-spoken-words.js';
 import { createLiveTrialSessionConfig, type LiveTrialFunctionTool } from './live-trial-config.js';
-import type { LiveBounds, LiveClock } from './live-webrtc.js';
+import { lookupEnd, type LiveBounds, type LiveClock } from './live-webrtc.js';
 import { createPiVoiceTurns, type PiVoiceAgent } from './pi-voice.js';
 import { buildRealtimeInstructions, buildRealtimeTools, foundryRealtimeEndpoint } from './realtime-protocol.js';
-import { VOICE_TOOL_ASK_JARVIS, type VoiceToolIdentity } from './tool-contract.js';
+import { VOICE_TOOL_ASK_JARVIS, type VoiceToolExecutor, type VoiceToolIdentity } from './tool-contract.js';
 import { createVoiceToolExecutor } from './tool-execution.js';
+import { createProactiveContextRead, createVoiceHistory } from './voice-context.js';
 import { createWindowsVoiceControlTiming } from './windows-control-timing.js';
 
 /*
@@ -24,12 +25,19 @@ import { createWindowsVoiceControlTiming } from './windows-control-timing.js';
  * exactly one PI turn, keyed `delegationId ?? callId` as the executor keys it, and never every turn (no global cancel).
  *
  * What is NOT here, and is therefore refused or absent rather than guessed:
- *  - A correction of a running Live lookup: the request carries no Live origin, so one is refused `origin_mismatch` and Dan's words
- *    are kept for him.
+ *  - A correction of a running Live lookup: Live joins are off, so none reaches `PiVoiceTurns.correct`, and the Live turn carries no
+ *    Live grant identity (`PiVoiceTurn.live`) either. A correction that is ever wired must compute its origin with the executor's own
+ *    `voiceTurnOrigin` plus that identity, never a second rule; until then Dan's words are kept for him.
  *  - `control_windows` and `navigate_jarvis_ui`: the session offers `ask_jarvis` only, as `buildRealtimeTools({})` does without its
- *    Windows and navigation flags. iPhone vision, the proactive context and the earlier-voice context are not wired (no-ops).
+ *    Windows and navigation flags. The Live wire has no frame that carries a verified Windows origin, a UI-navigation session, a
+ *    screen or iPhone vision to the backend (the camera and screen share is WebRTC video that goes to the model only), so those inputs
+ *    are no-ops here, and so is the Home briefing (it needs `homeBriefingRef` and an instruction change).
  *  - A Windows origin on a SPOKEN request. It gets none, so the executor marks it `windowsScopeUnbound` (the calendar and the rest of
  *    the ask answer as on any call; a request to act on a Windows tab or screen does not).
+ *
+ * What IS shared with the Realtime relay (`voice-context.ts`): the owner's proactive context (read per PI turn, bounded, and absent
+ * when unreadable) and the earlier-turn context (Dan's verified words and PI's own successful answers; never the model's speech,
+ * which Live cannot segment into turns). Both reach PI as notes and change no instruction or tool.
  *
  * A SPOKEN `ask_jarvis`. In Live the audio goes from the device straight to Foundry and the backend never hears it, so Dan's words are
  * the provider's own input transcript read from the call's sideband (`live-spoken-words.ts`, rule G1) and nothing else; the model's
@@ -101,7 +109,15 @@ function bindLiveWork(app: LiveTrialApp, context: LiveEntryBindContext): LiveEnt
     busy: () => undefined,
     log: turn => { app.log.info({ ...turn, channel: 'voice' }, 'voice.pi_turn'); },
   });
-  const executor = createVoiceToolExecutor({
+  // The same two notes the Realtime relay gives its PI turns, from the same owner (`voice-context.ts`). Only verified material goes in.
+  const history = createVoiceHistory();
+  const proactiveContext = createProactiveContextRead({
+    reader: () => app.proactiveConversationContext,
+    ownerId: context.ownerObjectId,
+    signal: context.signal,
+    unavailable: failure => { app.log.warn({ failure }, 'voice.live_entry.proactive_context_unavailable'); },
+  });
+  const askExecutor = createVoiceToolExecutor({
     app,
     request,
     log: app.log,
@@ -118,9 +134,24 @@ function bindLiveWork(app: LiveTrialApp, context: LiveEntryBindContext): LiveEnt
     captureWindowsScreen: () => undefined,
     getActiveUiNavSession: () => undefined,
     emitToolState: () => undefined,
-    refreshProactiveContext: () => Promise.resolve(undefined),
-    formatVoiceConversationContext: () => undefined,
+    refreshProactiveContext: proactiveContext,
+    formatVoiceConversationContext: history.format,
   });
+  // Dan's verified words (spoken or typed) enter the history as his turn starts, and PI's own successful answer as the reply to it.
+  // Whether the model then SPOKE that answer is not known on Live, so a Jarvis line is what Jarvis answered, never what was heard.
+  const executor: VoiceToolExecutor = {
+    execute: async run => {
+      const { request: asked } = run;
+      const isAsk = asked.tool === VOICE_TOOL_ASK_JARVIS;
+      if (isAsk) history.record('dan', asked.turnId, asked.text);
+      const settlement = await askExecutor.execute(run);
+      if (isAsk && settlement.kind === 'output' && !settlement.visualAnswer && lookupEnd(settlement) === 'answered') {
+        const { answer } = settlement.output;
+        if (typeof answer === 'string') history.record('jarvis', `jarvis:${asked.turnId}`, answer, asked.turnId);
+      }
+      return settlement;
+    },
+  };
   const transcript = createLiveSpokenWords();
   // One stored message per delegation: a second call of the same utterance, or a concurrent one, shares the first write.
   const spoken = new Map<string, Promise<SpokenRequest>>();

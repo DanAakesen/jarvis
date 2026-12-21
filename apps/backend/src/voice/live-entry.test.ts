@@ -434,6 +434,9 @@ function simulatedProvider() {
     readonly messageId: string;
     readonly sessionId: string;
     readonly text: string;
+    /** The two context notes PI was given for this turn, as Voice gives them. */
+    readonly proactiveContext: string | undefined;
+    readonly earlierTurns: string | undefined;
     readonly aborted: boolean;
     /** The words of every correction this turn's follow-up requests carried. */
     readonly carried: string[];
@@ -461,6 +464,8 @@ function simulatedProvider() {
         messageId: input.messageId ?? '',
         sessionId: input.sessionId,
         text: input.text,
+        proactiveContext: input.proactiveContext,
+        earlierTurns: input.voiceConversationContext,
         get aborted() { return signal.aborted; },
         carried: [],
         finish: text => finish(text),
@@ -3991,7 +3996,7 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
   });
 
   /** The app's own wiring for one authenticated iPhone call: the real executor over the real PI turns, a simulated provider and a fake Foundry. */
-  async function startTrialCall() {
+  async function startTrialCall(options: { readonly proactiveRead?: (owner: string) => Promise<string | undefined> } = {}) {
     const service = await startFakeFoundry();
     const store = createFakeStore();
     const provider = simulatedProvider();
@@ -4001,6 +4006,7 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
       ownerSessions,
       conversationStore: store.store,
       piAgent: provider.agent as never,
+      ...(options.proactiveRead ? { proactiveConversationContext: { read: options.proactiveRead } as never } : {}),
       modules: [createLiveTrialModule({
         trial: { deployment: 'gpt-live-1.2', backendDeployment: 'fake-backend-deployment' },
         ports: createLiveFoundryTrialPorts({ baseUrl: service.baseUrl, credential: () => ({ [FAKE_API_KEY_HEADER]: FAKE_API_KEY }) }),
@@ -4086,6 +4092,41 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
     expect(String((outputs()[0]!.item as { output: string }).output)).toContain('two meetings');
     expect(provider.runs).toHaveLength(1);
     expect(store.messages.filter(message => message.role === 'dan')).toHaveLength(1);
+    expect(device.closedWith()).toBeUndefined();
+  });
+
+  it('gives each PI turn the owner\'s proactive context and the verified earlier turns, never the model\'s speech or a turn that did not answer', async () => {
+    const proactiveRead = vi.fn(async (owner: string) => (owner === ownerId ? 'Jarvis told Dan: the ten o\'clock moved to eleven.' : undefined));
+    const { provider, device, commentary } = await startTrialCall({ proactiveRead });
+    await device.waitFor(() => device.typed.view().ready, 'typed ready');
+
+    // The first turn has the proactive note for this owner and nothing earlier.
+    device.sendTyped('What is next today?');
+    await until(() => provider.runs.length === 1, 'the first turn');
+    expect(provider.runs[0]).toMatchObject({ proactiveContext: 'Jarvis told Dan: the ten o\'clock moved to eleven.', earlierTurns: undefined });
+    expect(proactiveRead.mock.calls.every(([owner]) => owner === ownerId)).toBe(true);
+    provider.runs[0]!.finish('Your next meeting is at eleven.');
+    await until(() => commentary().length === 1, 'the first answer');
+
+    // The second turn sees Dan's words and PI's answer to the first, in order, and not its own words.
+    device.sendTyped('And after that?');
+    await until(() => provider.runs.length === 2, 'the second turn');
+    expect(provider.runs[1]!.earlierTurns).toBe('Dan: What is next today?\nJarvis: Your next meeting is at eleven.');
+    provider.runs[1]!.fail('provider unavailable');
+    await until(() => device.of('jarvis.live.work.finished').length === 2, 'the failed turn reported');
+
+    // A turn that did not answer leaves Dan's question, and no Jarvis line for it.
+    device.sendTyped('Anything else?');
+    await until(() => provider.runs.length === 3, 'the third turn');
+    expect(provider.runs[2]!.earlierTurns).toBe('Dan: What is next today?\nJarvis: Your next meeting is at eleven.\nDan: And after that?');
+  });
+
+  it('goes on without the proactive context when it cannot be read', async () => {
+    const { provider, device } = await startTrialCall({ proactiveRead: () => Promise.reject(new Error('private detail')) });
+    await device.waitFor(() => device.typed.view().ready, 'typed ready');
+    device.sendTyped('What is next today?');
+    await until(() => provider.runs.length === 1, 'the turn runs without it');
+    expect(provider.runs[0]!.proactiveContext).toBeUndefined();
     expect(device.closedWith()).toBeUndefined();
   });
 

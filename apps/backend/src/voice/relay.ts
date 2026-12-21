@@ -41,6 +41,7 @@ import { isVoiceServerToolName, refuseVoiceToolCall, voiceToolIdentity, voiceToo
 import { scrollMotionAtCue } from '../core/reflex.js';
 import { createVoiceCorrections } from './correction.js';
 import { createVoiceToolExecutor } from './tool-execution.js';
+import { createVoiceHistory, VOICE_PROACTIVE_CONTEXT_MS } from './voice-context.js';
 import {
   buildRealtimeSessionMutableUpdate,
   buildRealtimeSessionUpdate,
@@ -87,8 +88,6 @@ export const MAI_UNAVAILABLE_ANNOUNCEMENT =
   "Speech recognition isn't available right now, so I can't act on new voice requests. " +
   'Talegenkendelsen er ikke tilgængelig lige nu, så jeg kan ikke handle på nye stemmeanmodninger.';
 const OUTPUT_PERSIST_BOUND_MS = 3_000;
-const MAX_VOICE_HISTORY_ENTRIES = 8;
-const MAX_VOICE_HISTORY_CHARS = 2_000;
 const TOKEN_TIMEOUT_MS = 10_000;
 const VOICE_REPLY_WAIT_MS = 10_000;
 // A live microphone streams a frame every few hundred ms, silence included. A gap this long with the mic not muted means the
@@ -179,14 +178,6 @@ interface ActiveToolBatch {
   readonly slots: PendingToolCallSlot[];
   /** When its outputs were all in the conversation, on the clock of resume creates (see `resultClock`). */
   outputsAt?: number;
-}
-
-interface VoiceHistoryEntry {
-  readonly id: string;
-  readonly role: 'dan' | 'jarvis';
-  /** The owner utterance this reply answers, so a late owner transcript is ordered before it. */
-  readonly answersId?: string;
-  text: string;
 }
 
 interface OutputGroup {
@@ -619,7 +610,7 @@ function registerVoiceRoute(
       });
     };
     const completedOutputResponseIds = new Set<string>();
-    const voiceHistory: VoiceHistoryEntry[] = [];
+    const { record: recordVoiceHistory, format: formatVoiceConversationContext } = createVoiceHistory();
     let activeOutput: OutputGroup | undefined;
     const playbackSpans: PlaybackSpan[] = [];
     let activeResponseId: string | undefined;
@@ -672,37 +663,6 @@ function registerVoiceRoute(
     const termination = new VoiceTerminationStateMachine();
     let terminalTeardownStarted = false;
 
-    const recordVoiceHistory = (role: 'dan' | 'jarvis', id: string, text: string, answersId?: string) => {
-      const trimmed = text.trim();
-      if (!trimmed) return;
-      const existing = voiceHistory.find(entry => entry.id === id && entry.role === role);
-      if (existing) {
-        existing.text = trimmed;
-        return;
-      }
-      const entry: VoiceHistoryEntry = { id, role, text: trimmed, ...(answersId ? { answersId } : {}) };
-      const answeredAt = role === 'dan' ? voiceHistory.findIndex(other => other.answersId === id) : -1;
-      if (answeredAt >= 0) voiceHistory.splice(answeredAt, 0, entry);
-      else voiceHistory.push(entry);
-      while (voiceHistory.length > MAX_VOICE_HISTORY_ENTRIES) voiceHistory.shift();
-    };
-
-    const formatVoiceConversationContext = (excludeOwnerId?: string): string | undefined => {
-      const eligible = voiceHistory.filter(entry => entry.id !== excludeOwnerId);
-      if (eligible.length === 0) return undefined;
-      const lines: string[] = [];
-      let total = 0;
-      for (let index = eligible.length - 1; index >= 0; index -= 1) {
-        const entry = eligible[index]!;
-        const speaker = entry.role === 'dan' ? 'Dan' : 'Jarvis';
-        const line = `${speaker}: ${entry.text}`;
-        if (total + line.length + 1 > MAX_VOICE_HISTORY_CHARS && lines.length > 0) break;
-        lines.unshift(line.slice(0, MAX_VOICE_HISTORY_CHARS));
-        total += line.length + 1;
-      }
-      return lines.length > 0 ? lines.join('\n') : undefined;
-    };
-
     const refreshProactiveContext = async (): Promise<string | undefined> => {
       const reader = app.proactiveConversationContext;
       if (!reader) return undefined;
@@ -712,7 +672,7 @@ function registerVoiceRoute(
       }
       const runRead = (): Promise<string | undefined> => {
         proactiveRefreshRequested = false;
-        const pending = diagnostics.bound('proactive_context', 1_500, () => reader.read(request.principal!.objectId)).then(text => {
+        const pending = diagnostics.bound('proactive_context', VOICE_PROACTIVE_CONTEXT_MS, () => reader.read(request.principal!.objectId)).then(text => {
           diagnostics.stage('proactive_context_loaded');
           latestProactiveContext = text;
           if (sessionCreated && !controller.signal.aborted && termination.isActive) {
