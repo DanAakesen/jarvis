@@ -425,6 +425,40 @@ describe('reply suggestion', () => {
     for (const secret of ['Dinner','friend@example.org','Thanks, I will come back',body.expectedRevision]) expect(logged).not.toContain(secret);
   });
 
+  it('suggests from the readable text of a message with a damaged part and tells the model about the gap',async () => {
+    const {post,model,call} = await suggestion();
+    const original = call.getMockImplementation()!;
+    const partial = (parts: unknown[]) => call.mockImplementation(async (path,options) => {
+      if (String(path).split('?')[0] !== '/messages/m1') return original(path,options);
+      const message = mail();
+      return {...message,payload:{...message.payload,parts}};
+    });
+    partial([{mimeType:'text/plain',body:encoded('Can we have dinner on Friday?')},{mimeType:'text/html',body:{data:'***',size:3}}]);
+    const result = await post();
+    expect(result.statusCode).toBe(200);
+    const prompt = model.mock.calls[0]![0];
+    expect(prompt.user).toContain('Can we have dinner on Friday?');
+    expect(prompt.user).toContain('Part of the message text is damaged or incomplete.');
+    const damagedPlain = await suggestion();
+    const fallback = damagedPlain.call.getMockImplementation()!;
+    damagedPlain.call.mockImplementation(async (path,options) => String(path).split('?')[0] === '/messages/m1'
+      ? {...mail(),payload:{...mail().payload,parts:[{mimeType:'text/plain',body:{data:'***',size:3}}]}} : fallback(path,options));
+    expect((await damagedPlain.post()).statusCode).toBe(503);
+    expect(damagedPlain.model).not.toHaveBeenCalled();
+  });
+
+  it('fetches a body part once when the same message is suggested twice',async () => {
+    const {post,model,call} = await suggestion();
+    const original = call.getMockImplementation()!;
+    call.mockImplementation(async (path,options) => String(path).includes('/attachments/')
+      ? {data:Buffer.from('Dinner on Friday?').toString('base64url')} : String(path).split('?')[0] === '/messages/m1'
+        ? {...mail(),payload:{...mail().payload,parts:[{mimeType:'text/plain',body:{attachmentId:'big',size:17}}]}} : original(path,options));
+    expect((await post()).statusCode).toBe(200);
+    expect((await post(undefined,randomUUID())).statusCode).toBe(200);
+    expect(model).toHaveBeenCalledTimes(2);
+    expect(call.mock.calls.filter(([path]) => String(path).includes('/attachments/'))).toHaveLength(1);
+  });
+
   it('replays one key without another model turn and rejects a reused key for another request',async () => {
     const {post,model,body} = await suggestion();
     const key = randomUUID();

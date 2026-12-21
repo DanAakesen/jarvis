@@ -11,6 +11,7 @@ import { createMailList, type MailListMetrics } from './mail-list.js';
 import { createCooldown, createQuota, newTally, type Lane, type Quota, type Tally } from './mail-throttle.js';
 import { createDetailCache, type DetailSource } from './mail-detail.js';
 import { createReplySuggester, type ReplySuggestionPorts } from './mail-reply-suggestion.js';
+import { createMailReads } from './mail-readable.js';
 import { bytes, parts } from './mail-mime.js';
 import { canSend, dispatch, fileLimit, getDraft, saveDraft } from './mail-drafts.js';
 import { replay, type MailStore, type Operation } from './mail-store.js';
@@ -128,14 +129,15 @@ async function mutate(box: Mailbox | undefined, account: string, path: string, r
 
 export function createMailModule(google: GoogleApiClient | undefined, store: MailStore | undefined, assist: boolean,
   suggestions?: ReplySuggestionPorts, tuning: { readonly readGapMs?: number; readonly quota?: Quota } = {}): BackendModule {
-  const suggester = suggestions && createReplySuggester(suggestions);
+  const reads = createMailReads();
+  const suggester = suggestions && createReplySuggester(suggestions,Date.now,reads);
   return {id:'mail', tools:[],
     registerServices:app => {
       if (store) store.notify = (accountId,receipt) => {
         try { app.nowEventHub.publish({type:'mail_send_receipt',data:{accountId,receipt}}); }
         catch { app.log.warn('mail.receipt_event_unavailable'); }
       };
-      if (assist && google) app.decorate('mailService',{google,...(store ? {store} : {})});
+      if (assist && google) app.decorate('mailService',{google,reads,...(store ? {store} : {})});
     },
     registerRoutes:async app => {
     const owner = app.ownerObjectId;
@@ -189,7 +191,7 @@ export function createMailModule(google: GoogleApiClient | undefined, store: Mai
       cooldown.check(account);
       try { return await work(); } catch (error) { throw cooldown.trip(account,error); }
     };
-    const listThreads = createMailList(google,owner,cooldown,tuning.readGapMs,{quota,observe:(account,thread,history) => details.observe(account,thread,history)});
+    const listThreads = createMailList(google,owner,cooldown,tuning.readGapMs,{quota,reads,observe:(account,thread,history) => details.observe(account,thread,history)});
     for (const path of ['/threads','/home']) app.get('/mail' + path,async req => {
       const account = input(mailIdSchema,req.headers['x-jarvis-mail-account']);
       const signal = AbortSignal.any([req.signal,AbortSignal.timeout(90_000)]);

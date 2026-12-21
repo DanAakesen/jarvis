@@ -2,7 +2,8 @@ import { randomBytes } from 'node:crypto';
 import { z } from 'zod';
 import { mailReplySuggestionSchema, type MailReplySuggestion, type MailReplySuggestionRequest } from '@jarvis/contracts';
 import type { ApprovalModelPort } from '../core/approval-interpreter.js';
-import { readMessage, envelope } from './mail-mime.js';
+import { envelope } from './mail-mime.js';
+import { gapNotes, readableMessage, unreadable, type MailReads } from './mail-readable.js';
 import { message } from './mail-read.js';
 import { check, MailFault, ModelLimit, type Mailbox } from './mail-session.js';
 
@@ -26,7 +27,7 @@ const system = [
 const outputSchema = z.strictObject({ text: z.string() });
 
 /** Gives up to eight suggestions a minute so a stuck client cannot spend model budget in a loop. */
-export function createReplySuggester(ports: ReplySuggestionPorts, now: () => number = Date.now) {
+export function createReplySuggester(ports: ReplySuggestionPorts, now: () => number = Date.now, reads?: MailReads) {
   const starts: number[] = [];
   function full() {
     const at = now();
@@ -48,7 +49,11 @@ export function createReplySuggester(ports: ReplySuggestionPorts, now: () => num
       check(!raw.labelIds.includes('DRAFT'), 400, 'invalid_request');
       const mail = envelope(raw, box);
       check(mail.revision === request.expectedRevision, 409, 'stale_selection');
-      const content = await readMessage(box, raw);
+      const read = await (reads ? reads.read(box, raw) : readableMessage(box, raw));
+      // Nothing readable is left to answer, so refuse rather than reply to an empty email.
+      check(!unreadable(read), 503, 'unavailable');
+      const content = read.mail;
+      const contentWarnings = gapNotes(read.gaps);
       const nonce = randomBytes(8).toString('hex');
       const owner = await ports.ownerContext?.(signal).catch(() => '') ?? '';
       const prompt = {
@@ -56,6 +61,7 @@ export function createReplySuggester(ports: ReplySuggestionPorts, now: () => num
         user: `email_${nonce}: ${JSON.stringify({
           from: mail.from, to: mail.to, cc: mail.cc, date: mail.at, subject: mail.subject,
           body: content.text.replaceAll(nonce, '').slice(0, maxEmailChars),
+          ...(contentWarnings.length ? { contentWarnings } : {}),
         })}`,
       };
       // The check and the start are one synchronous step, so concurrent requests cannot all pass before any starts.

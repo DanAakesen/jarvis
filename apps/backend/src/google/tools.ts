@@ -2390,7 +2390,20 @@ export function createGoogleModule(
               'gmail',
               `/users/me/messages/${encodeURIComponent(message.id)}?format=full`,
               { signal },
-            );
+            ).catch((error: unknown) => {
+              // One message that can never be read must not hide the healthy messages beside it.
+              if (error instanceof GoogleApiError && (error.reason === 'too-large' || error.statusCode === 413 || error.kind === 'not-found')) return error;
+              throw error;
+            });
+            if (detail instanceof GoogleApiError) {
+              return {
+                id: message.id,
+                ...(thread ? { threadId: input?.threadId } : {}),
+                bodySource: 'unavailable', body: '', bodyTruncated: false,
+                contentWarnings: [detail.kind === 'not-found'
+                  ? 'This message is no longer available.' : 'This message is too large to read.'],
+              };
+            }
             const headers = gmailHeaders(detail);
             const from = headers.from ?? '';
             const match = /^(?:(.*?)\s*<)?([^<>\s]+@[^<>\s]+)>?$/u.exec(from);
