@@ -1,23 +1,78 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
-import type { ConversationDraft, ConversationStore } from './conversation-store.js';
+import type { ConversationDraft, ConversationStore, DraftRemainder } from './conversation-store.js';
 
 export const draftRevisionSchema = { type: 'integer', minimum: 0, maximum: 2_147_483_646 } as const;
 /** The longest draft a client can save again with `PUT /conversation/draft`. The store itself has no limit. */
 export const chatDraftTextLimit = 20_000;
 const draftAppendAttempts = 3;
+const blockSeparator = '\n\n';
+
+/**
+ * Whether the whole passage is a block of the draft: all of it, or between blank lines, at either end or in the middle. Words that
+ * only occur inside other words ("art" in "start") or inside a longer block are not the passage.
+ */
+export function holdsPassage(draftText: string, passage: string): boolean {
+  const block = passage.trim();
+  if (!block) return false;
+  const text = draftText.trim();
+  return text === block || text.startsWith(`${block}${blockSeparator}`) || text.endsWith(`${blockSeparator}${block}`)
+    || text.includes(`${blockSeparator}${block}${blockSeparator}`);
+}
+
+/**
+ * What an append did. `added` is only ever this call's own write of the next revision (`draft`), with the passage starting at
+ * `start` in its text, so it is the one outcome that may be claimed as made by the caller. `present` is a draft that already holds
+ * the whole passage (typed, pasted or added earlier, by anyone) at `draft`'s revision: nothing was written and nothing about who
+ * put it there is known. `refused` left the draft untouched.
+ */
+export type DraftAppend =
+  | { readonly outcome: 'added'; readonly draft: ConversationDraft; readonly start: number }
+  | { readonly outcome: 'present'; readonly draft: ConversationDraft }
+  | { readonly outcome: 'refused' };
 
 /**
  * Adds text to the end of the owner's one shared Chat draft (the same draft iPhone and Windows edit), under its revision
  * check, so a change typed on another device in the meantime is kept and never overwritten, and nothing is sent. The draft's
- * existing text (and so the recipient it names) stays as it was. Text already in the draft is not added twice. Returns whether
- * the text is now in the draft; the draft is untouched when it is not (no storage, a draft that would pass the limit that
- * clients can save, a revision that keeps moving, or `permitted()` turning false). `permitted` is checked as the last step
- * before the write is issued, so an authority that ends while the draft is being read is still honoured.
+ * existing text (and so the recipient it names) stays as it was. A passage already in the draft as a whole block is not added
+ * twice. The draft is untouched when the outcome is `refused` (no storage, a draft that would pass the limit that clients can
+ * save, a revision that keeps moving, or `permitted()` turning false). `permitted` is checked as the last step before the write is
+ * issued, so an authority that ends while the draft is being read is still honoured.
+ *
+ * The write is exact: it is `added` only when it really made the next revision, never when another device saved the same words
+ * first, so a caller can attach provenance to an `added` and to nothing else.
  *
  * With `expectedRevision` the text goes only into that exact version of the draft and a draft that moved on is never merged
- * into: a draft sent or edited since is left as it is and the text is not delivered, so nothing lands in the empty draft that
- * follows a send.
+ * into: a draft sent or edited since is left as it is and the text is not added, so nothing lands in the empty draft that
+ * follows a send. A moved draft that already holds the whole passage is reported as `present`, which claims nothing.
  */
+export async function appendPassageToChatDraft(
+  store: Pick<ConversationStore, 'readDraft' | 'writeDraft'> | undefined,
+  owner: string,
+  text: string,
+  permitted: () => boolean = () => true,
+  expectedRevision?: number,
+): Promise<DraftAppend> {
+  const refused: DraftAppend = { outcome: 'refused' };
+  if (!store?.readDraft || !store.writeDraft || !text) return refused;
+  let draft = await store.readDraft(owner);
+  const attempts = expectedRevision === undefined ? draftAppendAttempts : 1;
+  for (let attempt = 0; attempt < attempts; attempt += 1) {
+    if (holdsPassage(draft.text, text)) return { outcome: 'present', draft };
+    if (expectedRevision !== undefined && draft.revision !== expectedRevision) return refused;
+    const blank = !draft.text.trim();
+    const next = blank ? text : `${draft.text}${blockSeparator}${text}`;
+    if (next.length > chatDraftTextLimit || !permitted()) return refused;
+    const written = await store.writeDraft(owner, next, draft.revision, { exact: true });
+    if (written.applied) {
+      return { outcome: 'added', draft: written.draft, start: blank ? 0 : draft.text.length + blockSeparator.length };
+    }
+    draft = written.draft;
+  }
+  // A concurrent identical append that won the write already put the passage there.
+  return holdsPassage(draft.text, text) ? { outcome: 'present', draft } : refused;
+}
+
+/** Whether the text is now in the draft, however it got there. Callers that must know who put it there use `appendPassageToChatDraft`. */
 export async function appendToChatDraft(
   store: Pick<ConversationStore, 'readDraft' | 'writeDraft'> | undefined,
   owner: string,
@@ -25,20 +80,7 @@ export async function appendToChatDraft(
   permitted: () => boolean = () => true,
   expectedRevision?: number,
 ): Promise<boolean> {
-  if (!store?.readDraft || !store.writeDraft || !text) return false;
-  let draft = await store.readDraft(owner);
-  const attempts = expectedRevision === undefined ? draftAppendAttempts : 1;
-  for (let attempt = 0; attempt < attempts; attempt += 1) {
-    if (draft.text.includes(text)) return true;
-    if (expectedRevision !== undefined && draft.revision !== expectedRevision) return false;
-    const next = draft.text.trim() ? `${draft.text}\n\n${text}` : text;
-    if (next.length > chatDraftTextLimit || !permitted()) return false;
-    const written = await store.writeDraft(owner, next, draft.revision);
-    if (written.applied) return true;
-    draft = written.draft;
-  }
-  // A concurrent identical append that won the write already put the text there.
-  return draft.text.includes(text);
+  return (await appendPassageToChatDraft(store, owner, text, permitted, expectedRevision)).outcome !== 'refused';
 }
 
 /** One owner's shared Chat draft as stored. The sent pair names the newest revision a message was accepted for. */
@@ -63,8 +105,14 @@ export type DraftSend =
  * before the newest sent one is refused: the revision is older than something already accepted, and the newer draft is kept.
  * Revision 0 names no saved draft, so it is neither refused nor recorded, and a repeat with a new revision always passes.
  * The matching revision clears the draft with a new revision; an older one is recorded and leaves the newer edits alone.
+ *
+ * One older revision is not left alone: when the stored draft is exactly `revision + 1` and `remainder` proves it is the sent
+ * revision plus one passage the backend added, the sent part is gone from it. The passage alone is kept at `revision + 2` (a
+ * revision is never reused, so every client sees a newer draft than the one that held the sent text), with the sent revision
+ * recorded. `remainder` is a proof, not a search: it never looks for the sent words, and a draft it does not vouch for (edited,
+ * typed back to the same words, written by anything else, or unknown to this process) stays whole as the older rule leaves it.
  */
-export function sendDraft(current: StoredDraft, revision: number, messageId: string): DraftSend {
+export function sendDraft(current: StoredDraft, revision: number, messageId: string, remainder?: DraftRemainder): DraftSend {
   if (revision > 0 && current.sentRevision !== null && revision <= current.sentRevision) {
     return {
       refused: {
@@ -76,13 +124,22 @@ export function sendDraft(current: StoredDraft, revision: number, messageId: str
   const consumes = revision === current.revision;
   const records = revision > 0 && revision <= current.revision;
   if (!consumes && !records) return { next: null };
+  const kept = !consumes && revision + 1 === current.revision ? remainder?.(current, revision) : undefined;
   return {
     next: {
-      text: consumes ? '' : current.text,
-      revision: consumes ? current.revision + 1 : current.revision,
+      text: consumes ? '' : kept ?? current.text,
+      revision: consumes || kept !== undefined ? current.revision + 1 : current.revision,
       sentRevision: records ? revision : current.sentRevision,
       sentMessageId: records ? messageId : current.sentMessageId,
     },
+  };
+}
+
+/** The draft a Chat send names, with the proof (when this process holds one) that lets a send keep an added passage. */
+export function draftToSend(app: FastifyInstance, owner: string, revision: number) {
+  return {
+    owner, revision,
+    ...(app.draftHandoffs ? { remainder: ((draft, sent) => app.draftHandoffs.remainderAfterSend(owner, draft, sent)) as DraftRemainder } : {}),
   };
 }
 

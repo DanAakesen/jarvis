@@ -52,7 +52,7 @@ function setup(options: {
         const message = { id: String(messages.length + 1), sessionId, role, text, model, at: new Date(),
           ...(replyToTurnId === undefined ? {} : { replyToTurnId }) };
         if (options.drafts && input.draft) {
-          const decision = sendDraft(draft.current, input.draft.revision, message.id);
+          const decision = sendDraft(draft.current, input.draft.revision, message.id, input.draft.remainder);
           if ('refused' in decision) {
             const { sentRevision, messageId } = decision.refused;
             const sentSession = messages.find(saved => saved.id === messageId)?.sessionId;
@@ -277,7 +277,7 @@ describe('PI is the default engine on the chat turn', () => {
     });
     expect(activated).toEqual(['hi']);
     expect(messages.map(message => message.text)).toEqual(['hi', 'One more request']);
-    expect(saved.mock.calls.map(([input]) => input.draft)).toEqual([2, 5].map(revision => ({ owner: config.auth.ownerObjectId, revision })));
+    expect(saved.mock.calls.map(([input]) => input.draft)).toEqual([2, 5].map(revision => ({ owner: config.auth.ownerObjectId, revision, remainder: expect.any(Function) })));
   });
 
   it('does not report a service shutdown as a user stop', async () => {

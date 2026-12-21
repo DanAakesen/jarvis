@@ -120,6 +120,18 @@ export interface ConversationDraft {
   readonly revision: number;
 }
 
+/**
+ * `exact` makes `applied` mean that this very call wrote revision `expectedRevision + 1`. Without it a write of the words already
+ * stored is also reported applied (a retried PUT cannot tell its own write from another device's), which is right for a client
+ * saving its own draft and wrong for a caller that must know it made the revision, such as the stopped-passage handoff.
+ */
+export interface DraftWriteOptions {
+  readonly exact?: boolean;
+}
+
+/** What stays in the draft when a send of `sentRevision` commits after that revision was already added to; `undefined` cuts nothing. */
+export type DraftRemainder = (draft: ConversationDraft, sentRevision: number) => string | undefined;
+
 /** `unavailable` stores nothing: the owner has no saved press of this conversation to answer, or the press joined another turn. */
 export type TypedAnswerResult =
   | { readonly status: 'stored' | 'existing'; readonly message: ConversationMessage }
@@ -127,7 +139,7 @@ export type TypedAnswerResult =
 
 export interface ConversationStore {
   readDraft?(owner: string): Promise<ConversationDraft>;
-  writeDraft?(owner: string, text: string, expectedRevision: number): Promise<{ applied: boolean; draft: ConversationDraft }>;
+  writeDraft?(owner: string, text: string, expectedRevision: number, options?: DraftWriteOptions): Promise<{ applied: boolean; draft: ConversationDraft }>;
   /** What was accepted for a client submission ID, read without a lock; `addMessage` decides under the key's lock. */
   readSubmission?(owner: string, submissionId: string): Promise<SubmissionReceipt | null>;
   initialize?(): Promise<void>;
@@ -164,8 +176,11 @@ export interface ConversationStore {
     /**
      * Only an explicit send from the shared composer may consume its last observed revision. The same transaction records the
      * revision as sent, and refuses with `ConversationDraftAlreadySentError` when it, or a later one, already was.
+     * `remainder` is asked, under the row lock, only when the stored draft is exactly one revision past the sent one: it names what
+     * stays when that later revision is proven to be the sent one plus one added passage (then the passage alone is kept at the
+     * revision after it, and the sent revision is recorded). `undefined` keeps the stored draft whole.
      */
-    readonly draft?: { readonly owner: string; readonly revision: number };
+    readonly draft?: { readonly owner: string; readonly revision: number; readonly remainder?: DraftRemainder };
     /**
      * The client's ID for this one Send, Steer or typed Voice press. The same transaction that stores the message records the receipt,
      * so exactly one message exists for the ID. Checked before anything is stored: an ID already accepted with the same payload

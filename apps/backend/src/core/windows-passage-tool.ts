@@ -1,4 +1,4 @@
-import { appendToChatDraft } from './conversation-drafts.js';
+import { appendPassageToChatDraft, type DraftAppend } from './conversation-drafts.js';
 import { draftHandoffDigest } from './draft-handoff.js';
 import { readAttachedOwnerMessage } from './owner-message.js';
 import { ToolRefusal, type JarvisTool } from './tool-registry.js';
@@ -63,38 +63,42 @@ export const addWindowsPassageToDraftTool: JarvisTool = {
 
     const expectedRevision = (await store.readDraft(owner)).revision;
     signal.throwIfAborted();
-    let added = false;
+    let appended = { outcome: 'refused' } as DraftAppend;
+    let replayed = false;
     let characters = 0;
     const result = await handOffStoppedWindowsPassage({
       owner,
       stopId,
       signal,
       channel,
-      deliver: (text, permitted) => {
+      deliver: async (text, permitted) => {
         characters = text.length;
-        return appendToChatDraft({
-          readDraft: owner => store.readDraft!(owner),
-          writeDraft: async (...args) => {
-            const written = await store.writeDraft!(...args);
-            added ||= written.applied;
-            // Only this write, into the exact revision read at the start, is a verified passage; the marker rides on the revision it made.
-            if (written.applied && args[2] === expectedRevision && (args[1] === text || args[1].endsWith(`\n\n${text}`))) {
-              server.draftHandoffs?.record(owner, { id: stopId, baseRevision: expectedRevision, digest: draftHandoffDigest(text) }, written.draft.revision);
-            }
-            return written;
-          },
-        }, owner, text, permitted, expectedRevision);
+        appended = await appendPassageToChatDraft(store, owner, text, permitted, expectedRevision);
+        const digest = draftHandoffDigest(text);
+        if (appended.outcome === 'added') {
+          // Only this call's own exact write of the next revision is a verified passage; the marker rides on the revision it made.
+          server.draftHandoffs?.record(owner, { id: stopId, baseRevision: expectedRevision, digest }, appended.draft.revision, appended.start);
+        } else if (appended.outcome === 'present') {
+          // A replay is the same verified stop, still exactly the revision this process made it into. Words that are there for any other reason are only there.
+          const held = server.draftHandoffs?.passageOf(owner, appended.draft)?.handoff;
+          replayed = held?.id === stopId && held.digest === digest;
+        }
+        return appended.outcome !== 'refused';
       },
     });
     if (result.status === 'delivered') {
+      const added = appended.outcome === 'added';
       return {
         delivered: true,
         added,
+        replayed,
         from: result.from,
         characters,
         message: added
           ? 'Added the passage to the end of Dan’s draft. It was not sent.'
-          : 'The passage was already in Dan’s draft, so it was not added again. It was not sent.',
+          : replayed
+            ? 'The passage from this stop is still in Dan’s draft exactly as it was added, so it was not added again. It was not sent.'
+            : 'The passage was already in Dan’s draft, so it was not added again. It was not sent.',
       };
     }
     if (result.status === 'unavailable') {

@@ -1,6 +1,6 @@
 import sql from 'mssql';
 import { noStoredDraft, sendDraft } from '../core/conversation-drafts.js';
-import { ConversationDraftAlreadySentError, type ConversationDraft } from '../core/conversation-store.js';
+import { ConversationDraftAlreadySentError, type ConversationDraft, type DraftRemainder, type DraftWriteOptions } from '../core/conversation-store.js';
 import { databaseReadRequest } from './wake-retry.js';
 
 const emptyDraft: ConversationDraft = { text: '', revision: 0 };
@@ -12,16 +12,17 @@ export async function readDraft(pool: sql.ConnectionPool, owner: string): Promis
 }
 
 /** Serialize concurrent phone/web writes, including the first write when the owner has no row yet. */
-async function changeDraft(transaction: sql.Transaction, owner: string, text: string, expected: number) {
+async function changeDraft(transaction: sql.Transaction, owner: string, text: string, expected: number, options: DraftWriteOptions = {}) {
   const result = await transaction.request().input('owner', sql.UniqueIdentifier, owner)
     .query<ConversationDraft>(`SELECT draft_text AS text, revision FROM dbo.conversation_drafts WITH (UPDLOCK, HOLDLOCK)
       WHERE owner_object_id = @owner`);
   const previous = result.recordset[0] ?? emptyDraft;
   if (previous.revision !== expected) {
-    const alreadyApplied = expected < previous.revision && previous.text === text;
+    // An exact write never claims another writer's revision: the same words at a later revision are that writer's, not this call's.
+    const alreadyApplied = !options.exact && expected < previous.revision && previous.text === text;
     return { applied: alreadyApplied, draft: previous };
   }
-  if (text !== '' && previous.text === text) return { applied: true, draft: previous };
+  if (!options.exact && text !== '' && previous.text === text) return { applied: true, draft: previous };
   const draft = { text, revision: previous.revision + 1 };
   const write = transaction.request().input('owner', sql.UniqueIdentifier, owner)
     .input('text', sql.NVarChar(sql.MAX), text).input('revision', sql.Int, draft.revision);
@@ -33,11 +34,11 @@ async function changeDraft(transaction: sql.Transaction, owner: string, text: st
   return { applied: true, draft };
 }
 
-export async function writeDraft(pool: sql.ConnectionPool, owner: string, text: string, expected: number) {
+export async function writeDraft(pool: sql.ConnectionPool, owner: string, text: string, expected: number, options?: DraftWriteOptions) {
   const transaction = new sql.Transaction(pool);
   await transaction.begin();
   try {
-    const result = await changeDraft(transaction, owner, text, expected);
+    const result = await changeDraft(transaction, owner, text, expected, options);
     await transaction.commit();
     return result;
   } catch (error) {
@@ -52,7 +53,7 @@ export async function writeDraft(pool: sql.ConnectionPool, owner: string, text: 
  */
 export async function consumeDraft(
   transaction: sql.Transaction,
-  draft: { owner: string; revision: number },
+  draft: { owner: string; revision: number; remainder?: DraftRemainder },
   messageId: string,
 ) {
   const result = await transaction.request().input('owner', sql.UniqueIdentifier, draft.owner)
@@ -60,7 +61,7 @@ export async function consumeDraft(
       `SELECT draft_text AS text, revision, sent_revision AS sentRevision, CONVERT(varchar(20), sent_message_id) AS sentMessageId
       FROM dbo.conversation_drafts WITH (UPDLOCK, HOLDLOCK) WHERE owner_object_id = @owner`);
   const row = result.recordset[0];
-  const decision = sendDraft(row ?? noStoredDraft, draft.revision, messageId);
+  const decision = sendDraft(row ?? noStoredDraft, draft.revision, messageId, draft.remainder);
   if ('refused' in decision) {
     const { sentRevision, messageId: acceptedId } = decision.refused;
     const accepted = acceptedId === undefined ? undefined : await acceptedMessage(transaction, acceptedId);

@@ -2,7 +2,7 @@ import { chatAgentFailureReasons, chatAgentInvocationReasons } from '../system-s
 import { presentNutritionList } from './food-presentation.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { RecoverableChat } from './recoverable-chat.js';
-import { draftOwner, draftRevisionSchema, registerConversationDraftRoutes, rejectCoercedDraftRevision } from './conversation-drafts.js';
+import { draftOwner, draftRevisionSchema, draftToSend, registerConversationDraftRoutes, rejectCoercedDraftRevision } from './conversation-drafts.js';
 import { registerSseShutdown } from './sse.js';
 import { briefingTurn, BriefingTurnError, type BriefingTurn } from '../home/briefing.js';
 import { homeBriefingRefSchema, type HomeBriefingRef, mailSelectionSchema, type MailSelection } from '@jarvis/contracts';
@@ -850,7 +850,7 @@ return {
           text,
           model: null,
           ...(owner && request.body.draftRevision !== undefined && !session.runtimeTest
-            ? { draft: { owner, revision: request.body.draftRevision } } : {}),
+            ? { draft: draftToSend(app, owner, request.body.draftRevision) } : {}),
           ...submissionInput(turnSubmission, 'turn', text, attachmentIds),
           ...(sourceItemId === undefined ? {} : { sourceItemId }),
           ...(visualContext ? { visualContext: persistedVisualContext(visualContext) } : {}),
@@ -1502,7 +1502,7 @@ return {
       const write = activeTurn.steeringWrites.then(async () => {
         const saved = await store.addMessage({ sessionId, role: 'dan', text, model: null,
           ...(owner && request.body.draftRevision !== undefined && !activeTurn.runtimeTest
-            ? { draft: { owner, revision: request.body.draftRevision } } : {}),
+            ? { draft: draftToSend(app, owner, request.body.draftRevision) } : {}),
           ...submissionInput(steerSubmission, 'steer', text, [], activeTurn.rootMessageId),
         });
         if (!saved) return null;

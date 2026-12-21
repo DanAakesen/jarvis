@@ -562,7 +562,7 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
       saveWindow('chat', owner, turnId, sourceItemId, block, nativeResult),
 
     readDraft: owner => readDraft(pool, owner),
-    writeDraft: (owner, text, revision) => writeDraft(pool, owner, text, revision),
+    writeDraft: (owner, text, revision, options) => writeDraft(pool, owner, text, revision, options),
     readSubmission: (owner, id) => readSubmission(pool, owner, id),
     addTypedAnswer: input => addTypedAnswer(pool, input),
     async addMessage(input) {
