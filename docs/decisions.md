@@ -21,6 +21,18 @@ Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for 
 
 Add confirmed decisions here, newest first. When an entry is older than 14 days, keep a dated link to its text in Git history in the relevant [monthly index](#index-of-older-decisions). Preserve existing IDs and anchors; do not duplicate the text.
 
+### 2026-12-22 · Switch video during a Live call ([#2701](https://github.com/DanAakesen/jarvis/pull/2701))
+
+An advertised video reservation lets a compatible client add a camera or screen on the same connection. Capture still requires an explicit choice. A switch stops the old source before starting the new one and preserves unrelated work. The optional shareContext signal remains disabled. Offline checks covered switching during a lookup. Real provider negotiation, perception and billing remain unverified.
+
+### 2026-12-21 · Make Home briefing instructions editable ([#2702](https://github.com/DanAakesen/jarvis/pull/2702))
+
+Home can address Dan and ask questions. Its generator and PI review receive the editable instruction separately from evidence and keep their own existing format and privacy guidance. A deliberately blank instruction stays blank. The planned Settings integration exposes the guidance and explains when credential-like text is withheld without repeating it. The calendar Daily brief stays separate. Offline checks covered both paths. Actual generated messages and device delivery still need verification.
+
+### 2026-12-21 · Choose the Voice model per device ([#2699](https://github.com/DanAakesen/jarvis/pull/2699))
+
+Voice settings v3 stores the iPhone and Windows choices separately. Realtime is the default. Changing the choice leaves an active call alone. If Live becomes unavailable, preserve the saved choice and show its status without silently switching models. Older clients preserve the choice on the new backend. After a backend rollback, writing settings can lose it.
+
 ### 2026-12-21 · Consolidate Windows on main ([#2686](https://github.com/DanAakesen/jarvis/pull/2686))
 
 New Windows work starts on main so Chat, encrypted Mail, Usage and Live share one baseline. Older signed-in sessions use an in-memory identifier for local matching without changing server authentication. Camera and screen sharing grant no browser control. A tab grant requires both windowsContext and windowsUnshare. The reviewed merge tree matched the qualified head and the preview differed only in documentation.
