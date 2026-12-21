@@ -5,6 +5,7 @@ import type { RuntimeModelAssignments, SettingsStore } from './settings.js';
 import { isPiCall } from './pi-authority.js';
 import { readSettings } from './settings.js';
 import { ToolFailure, ToolRefusal, type JarvisTool } from './tool-registry.js';
+import { listReadout } from './list-readout.js';
 import {
   accountResourceIdPattern,
   armApiVersion,
@@ -2762,6 +2763,12 @@ function reportPendingOperation(
 export const manageModelDeploymentTool: JarvisTool = {
   name: 'manage_model_deployment',
   description: 'List live Foundry models and deployments, or create or delete a deployment when Dan requests it. After Azure accepts a change, list again to check it.',
+  // Only a list has a `deployments` key; a create or delete names its own result and is told by its receipt.
+  readout: listReadout({
+    items: 'deployments',
+    noun: { en: { one: 'Foundry deployment', many: 'Foundry deployments' }, da: { one: 'Foundry-udrulning', many: 'Foundry-udrulninger' } },
+    describe: item => [item.name, item.model === item.name ? undefined : item.model],
+  }),
   wakeRefusal: (input) => (input?.action === 'list' ? undefined : 'Model deployments can only be changed when Dan asks directly in Chat. Nothing was changed.'),
   // Tool-facing model APIs reject combinators on the root schema (L121); execute
   // enforces the per-action requirements instead.

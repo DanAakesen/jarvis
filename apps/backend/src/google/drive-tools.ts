@@ -3,6 +3,7 @@ import type { FastifyRequest } from 'fastify';
 import { extractAttachmentText } from '../core/attachment-extraction.js';
 import { extractPdfText } from '../core/attachment-files.js';
 import { isPiWake } from '../core/pi-authority.js';
+import { listReadout } from '../core/list-readout.js';
 import { about, receiptName } from '../core/tool-receipt.js';
 import { ToolFailure, ToolRefusal, type JarvisTool } from '../core/tool-registry.js';
 import type { BackendModule } from '../modules.js';
@@ -397,6 +398,14 @@ export function createGoogleDriveModule(google: GoogleApiClient, options: Google
         additionalProperties: false,
       },
       sensitive: true,
+      // Files are told by name only, never by content; a page with a next-page token is told as cut off.
+      readout: listReadout({
+        items: 'files',
+        noun: { en: { one: 'file in Drive', many: 'files in Drive' }, da: { one: 'fil i Drive', many: 'filer i Drive' } },
+        describe: item => [item.name],
+        more: ['nextPageToken'],
+      }),
+      searchEvidence: () => true,
       wakeRefusal: () => DRIVE_WAKE_REFUSAL,
       execute: async (raw, request, signal) => {
         refuseInWake(request);

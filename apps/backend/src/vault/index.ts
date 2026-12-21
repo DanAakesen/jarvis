@@ -75,6 +75,7 @@ import { createDictateCapture, dictateNoteMarkerPattern, DictateError, DictateOr
 import { FolderChangeError, isReservedFolderPath, planFolderDelete, planFolderRename, type FolderChangeResult, type FolderRules } from './folder-change.js';
 import { createTagIndex, hasTag, tagCounts } from './note-tags.js';
 import { vaultSearchIsEvidence, vaultSearchReadout } from './search-readout.js';
+import { vaultReadReadout } from './read-readout.js';
 import {
   AttachmentAlreadyStored, AttachmentError, attachmentFileName, attachmentTypeByName, folderAttachments, isAttachmentName,
   maxAttachmentReadBytes, maxAttachmentsPerFolder, maxAttachmentUploadBytes, planAttachmentUpload, resolveVaultLink,
@@ -2646,6 +2647,8 @@ export function createVaultModule(options: {
         additionalProperties: false,
       },
       sensitive: true,
+      readout: vaultReadReadout,
+      searchEvidence: () => true,
       execute: async (value: unknown, _request: FastifyRequest, signal: AbortSignal) => {
         if (!isRecord(value)) throw new ToolRefusal('The vault path is invalid.');
         const path = validatePath(value.path);

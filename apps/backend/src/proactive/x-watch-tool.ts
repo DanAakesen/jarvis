@@ -3,6 +3,7 @@ import { normalizeXWatches, type XWatch } from '@jarvis/contracts';
 import { isPiCall } from '../core/pi-authority.js';
 import { publishSettingsChanged, readSettings, XWatchlistConflict } from '../core/settings.js';
 import { ToolRefusal, type JarvisTool } from '../core/tool-registry.js';
+import { listReadout } from '../core/list-readout.js';
 import { prioritizedWatches } from './source-priority.js';
 import { canMatchXInterest } from './x-watch-interest.js';
 
@@ -15,6 +16,12 @@ export const proactiveXWatchTool: JarvisTool = {
   name: 'proactive_x_watch',
   description,
   sensitive: true,
+  // Only a list read has the `watches` key; an add result names one `watch`, so it is not told here. Each entry is named by its handle (or "topic") and the interest Dan gave.
+  readout: listReadout({
+    items: 'watches',
+    noun: { en: { one: 'person or topic on X', many: 'people and topics on X' }, da: { one: 'person eller emne på X', many: 'personer og emner på X' } },
+    describe: (item, language) => [typeof item.handle === 'string' && item.handle ? `@${item.handle}` : language === 'da' ? 'emne' : 'topic', item.interest],
+  }),
   wakeRefusal: (input) => (input?.operation === 'list' ? undefined : 'People and topics on X can only be added in a Chat or Voice turn. Nothing was changed.'),
   inputSchema: {
     type: 'object',

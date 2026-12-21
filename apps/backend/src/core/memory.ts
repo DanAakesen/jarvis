@@ -18,6 +18,7 @@ import {
 import type { UsageStore } from './usage.js';
 import { ToolRefusal } from './tool-registry.js';
 import { about, type ToolReceipt } from './tool-receipt.js';
+import { memoryHistoryReadout, memoryListReadout, memorySearchReadout } from './memory-readout.js';
 
 const MAX_MEMORY_RESULTS = 5;
 const MAX_LIST_RESULTS = 25;
@@ -425,6 +426,8 @@ export function createMemoryModule(options: MemoryModuleOptions): BackendModule 
       name: 'memory_search',
       description: 'Search only Personal Memory, separately from Vault Knowledge, when a reply may depend on a saved owner preference, past decision, project fact or unfinished task. Results are bounded and source-linked; do not use a memory without its source or treat absence as proof.',
       execution: { defaultEffect: 'read' },
+      readout: memorySearchReadout,
+      searchEvidence: () => true,
       inputSchema: {
         type: 'object',
         properties: { query: { type: 'string', minLength: 1, maxLength: 500 } },
@@ -458,6 +461,8 @@ export function createMemoryModule(options: MemoryModuleOptions): BackendModule 
       name: 'memory_list',
       description: 'List up to 25 current saved memories with their original source message. Use this to inspect memories; do not infer that omitted memories do not exist.',
       execution: { defaultEffect: 'read' },
+      readout: memoryListReadout,
+      searchEvidence: () => true,
       inputSchema: {
         type: 'object',
         properties: { limit: { type: 'integer', minimum: 1, maximum: MAX_LIST_RESULTS } },
@@ -490,6 +495,8 @@ export function createMemoryModule(options: MemoryModuleOptions): BackendModule 
       name: 'memory_history',
       description: 'Inspect the current and up to nine previous source-linked versions of one memory. Use when Dan asks how a saved memory changed or what it said before.',
       execution: { defaultEffect: 'read' },
+      readout: memoryHistoryReadout,
+      searchEvidence: () => true,
       inputSchema: {
         type: 'object',
         properties: { memoryId: { type: 'string', pattern: '^[1-9][0-9]{0,18}$' } },

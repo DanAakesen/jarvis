@@ -1,5 +1,6 @@
 import type { QueueServiceClient } from '@azure/storage-queue';
 import { ToolFailure, ToolRefusal, type JarvisTool } from '../core/tool-registry.js';
+import { listReadout } from '../core/list-readout.js';
 
 type StorageQueueService = Pick<QueueServiceClient, 'listQueues' | 'getQueueClient'>;
 
@@ -24,6 +25,11 @@ export function createStorageQueueTools(client: StorageQueueService): JarvisTool
     name: 'azure_storage_queue_names', sensitive: true,
     description: 'Use this when Dan asks for a bounded page of queue names in the existing Jarvis Storage account; continue with the returned token.',
     inputSchema: schema({ prefix: { type: 'string', maxLength: 63 }, continuationToken: { type: 'string', maxLength: 4096 } }, []),
+    readout: listReadout({
+      items: 'queues',
+      noun: { en: { one: 'storage queue', many: 'storage queues' }, da: { one: 'Storage-kø', many: 'Storage-køer' } },
+      more: ['continuationToken'],
+    }),
     execute: async (input, _request, signal) => {
       const args = input as { prefix?: string; continuationToken?: string };
       try {
@@ -75,6 +81,11 @@ export function createStorageQueueTools(client: StorageQueueService): JarvisTool
     name: 'azure_storage_queue_peek', sensitive: true,
     description: 'Use this when asked to peek at up to 10 messages without receiving, leasing, deleting, or changing visibility.',
     inputSchema: schema({ queue: queueArg, count: { type: 'integer', minimum: 1, maximum: 10 } }, ['queue']),
+    // A message's text is untrusted payload, so the messages are counted and never read out.
+    readout: listReadout({
+      items: 'messages',
+      noun: { en: { one: 'queue message at the front', many: 'queue messages at the front' }, da: { one: 'kømeddelelse forrest i køen', many: 'kømeddelelser forrest i køen' } },
+    }),
     execute: async (input, _request, signal) => {
       const args = input as { queue: string; count?: number };
       const name = asQueueName(args.queue);

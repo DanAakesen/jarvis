@@ -3,6 +3,7 @@ import type { FastifyRequest } from 'fastify';
 import type { JarvisTool } from '../core/tool-registry.js';
 import { ToolFailure, ToolRefusal } from '../core/tool-registry.js';
 import type { GitHubAppTokenIssuer } from '../github-app.js';
+import { repoIssuesReadout, repoListReadout, repoSearchReadout } from './factory-readouts.js';
 import { projectSelectorSchema, resolveRepository } from './project-context.js';
 
 const githubApi = 'https://api.github.com';
@@ -449,6 +450,7 @@ export const repositoryTools: readonly JarvisTool[] = [
     inputSchema: objectSchema({ path: { type: 'string', minLength: 1, maxLength: 1024 }, ...projectProperty }, ['path']),
     sensitive: true,
     reflexSafe: true,
+    readout: repoListReadout,
     execute: async (rawInput, request, signal) => {
       const input = rawInput as RepositoryToolInput & { path: string };
       const path = validateRepositoryPath(input.path, true);
@@ -551,6 +553,8 @@ export const repositoryTools: readonly JarvisTool[] = [
     }, ['query']),
     sensitive: true,
     reflexSafe: true,
+    readout: repoSearchReadout,
+    searchEvidence: () => true,
     execute: async (rawInput, request, signal) => {
       const input = rawInput as RepositoryToolInput & { query: string; path?: string; repository?: string; repo?: string };
       if (!input.query.trim() || Array.from(input.query).some((character) => {
@@ -617,6 +621,7 @@ export const repositoryTools: readonly JarvisTool[] = [
     }),
     sensitive: true,
     reflexSafe: true,
+    readout: repoIssuesReadout,
     execute: async (rawInput, request, signal) => {
       const input = rawInput as { state?: 'open' | 'closed' | 'all'; query?: string; kind?: 'issue' | 'pr' };
       if (input.query && (!input.query.trim() || Array.from(input.query).some((character) => {

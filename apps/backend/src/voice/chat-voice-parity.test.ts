@@ -194,7 +194,7 @@ describe.concurrent('Chat and Voice behave the same for the same owner request',
       const path = 'Personal/Bluebird plan.md';
       const details = 'Bring a thermos and meet at the north gate at nine.';
       const content = `# Bluebird plan\n\n${details}`;
-      const expected = lateRateLimit ? `I found 1 matching note. Bluebird plan. Read vault note: ${path}. ${failureCopy.reply_not_written.chat}` : details;
+      const expected = lateRateLimit ? `I found 1 matching note. Bluebird plan. I read the note Bluebird plan. ${failureCopy.reply_not_written.chat}` : details;
       const { rows, chat, voice, chatWorld, voiceWorld } = await runBoth({
         title: `S2a: find a note and read it${lateRateLimit ? ' before an upstream failure' : ''}`,
         ...sequence(['Find my Bluebird plan note and tell me what is inside.']),

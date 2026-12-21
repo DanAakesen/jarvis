@@ -1,6 +1,7 @@
 import type { BackendModule } from '../modules.js';
 import { shouldRedact } from '../vault/index.js';
 import { ToolRefusal } from './tool-registry.js';
+import { listReadout } from './list-readout.js';
 
 export const webSearchTimeoutMs = 8_000;
 /** Minimum remaining budget inside the 8 s limit to attempt one retry (production p50 is ~1.6 s, p95 ~3.6 s). */
@@ -215,6 +216,13 @@ export function createWebSearchModule(options: WebSearchModuleOptions): BackendM
       sensitive: true,
       publicAllowedOnPhone: true,
       execution: { defaultEffect: 'read' },
+      // The pages are told by title only. An unavailable search has no results list and is not an answer.
+      readout: listReadout({
+        items: 'results',
+        noun: { en: { one: 'web page', many: 'web pages' }, da: { one: 'webside', many: 'websider' } },
+        describe: item => [item.title],
+      }),
+      searchEvidence: () => true,
       async execute(input, request, signal): Promise<WebSearchToolResult> {
         const { query, news, recent, language } = input as {
           query: string; news?: boolean; recent?: WebSearchRecency; language?: string;

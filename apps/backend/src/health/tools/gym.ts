@@ -9,6 +9,7 @@ import { parseLiftCreate, parseLiftPatch } from '../lifts/lifts.js';
 import { gymImportKey } from '../gym/gym-import.js';
 import { parseWorkoutCreate, parseWorkoutPatch, workoutSessionTypes } from '../gym/workouts.js';
 import { currentHealthMessage } from './context.js';
+import { gymLiftsReadout, gymSessionsReadout } from './gym-readout.js';
 
 const uuid = /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/iu;
 const validationKey = '00000000-0000-4000-8000-000000000000';
@@ -170,6 +171,8 @@ function gymTool(kind: Kind, access: GymAccess): JarvisTool {
       ? undefined
       : `Background wakes can only read ${kind === 'lifts' ? 'max lifts' : 'workouts'} with operation "list"; creating, updating, or deleting requires an explicit owner chat or voice turn. Nothing was changed.`),
     sensitive: true, denyOnPhone: true,
+    // A list is told by name and size; a write names its saved entry and is told by its receipt.
+    readout: kind === 'lifts' ? gymLiftsReadout : gymSessionsReadout,
     validateInput: raw => { try { parse(raw, kind); return true; } catch { return false; } },
     // parse() refusals are static wording that names the invalid field; none echoes a supplied value.
     explainInvalidInput: raw => {

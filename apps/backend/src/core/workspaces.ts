@@ -24,6 +24,7 @@ import {
 } from '../database/workspace-html-artifact-store.js';
 import { generatedViewValidationOptions } from './generated-view-validation.js';
 import { ToolFailure, ToolRefusal, type JarvisTool } from './tool-registry.js';
+import { listReadout } from './list-readout.js';
 import { workspaceResultDelivery } from './jobs.js';
 
 const itemIdPattern = '^(?:research|html_app|image|knowledge_graph):[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$';
@@ -158,6 +159,14 @@ function workspaceItemTools(
       description: 'Search saved research reports, HTML apps, generated images, and knowledge graph views in Workspaces. Use when Dan asks to find or list something he saved earlier.',
       inputSchema: workspaceItemsSearchToolSchema,
       sensitive: true,
+      // The query returns at most 100 items without saying so; titles are Dan's own words and are cleaned before they are read out.
+      readout: listReadout({
+        items: 'items',
+        noun: { en: { one: 'saved item', many: 'saved items' }, da: { one: 'gemt element', many: 'gemte elementer' } },
+        describe: item => [item.title],
+        bound: 100,
+      }),
+      searchEvidence: () => true,
       async execute(input, request, signal) {
         authorizeTool(request);
         const filters = isObject(input) ? input as WorkspaceItemsSearch : {};
