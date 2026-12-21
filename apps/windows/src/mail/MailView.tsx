@@ -625,10 +625,10 @@ export function MailView({ account }: { account: string | null }) {
   }, [ready, runtime.hub.sends]);
 
   const slotFor = (threadId: string) => {
-    const reader = (detail: MailState["detail"], frozen: boolean) => <MailReader state={{ detail, detailState: frozen ? "idle" : state.detailState, detailError: state.detailError, detailRetryAt: frozen ? null : state.detailRetryAt, detailContent: !frozen && state.detailContent }}
+    const reader = (detail: MailState["detail"], frozen: boolean) => <MailReader state={{ detail, detailState: frozen ? "idle" : state.detailState, detailError: state.detailError, detailRetryAt: frozen ? null : state.detailRetryAt, detailContent: !frozen && state.detailContent, recovery: state.recovery, recoverAt: state.recoverAt }}
       place={state.place} status={state.status} active={active} setActive={setActive} aim={aim} height={height} frozen={frozen}
       act={a => void act(a, [threadId])} label={anchor => openLabelMenu(anchor, [threadId])}
-      reply={(mode, message) => void reply(mode, message)} suggest={message => void suggest(message)} ask={askChat} download={(m, f) => void download(m, f)} openLink={openLink} retry={() => void store.open(threadId, undefined, { retry: true })}
+      reply={(mode, message) => void reply(mode, message)} suggest={message => void suggest(message)} ask={askChat} download={(m, f) => void download(m, f)} openLink={openLink} retry={() => void store.open(threadId, undefined, { retry: true })} recover={() => void store.recover(threadId)}
       compose={!frozen && composer && writing.writing?.inline && writing.writing.threadId === threadId ? <MailCompose composer={composer} state={writing.state} page={false} touch={writing.touch} close={() => void closeReply()}
         sent={sentFrom} retry={() => { const w = writing.writing!, m = state.detail?.messages.find(x => x.messageId === w.messageId) ?? chosenMessage(state.detail, active); if (m) void reply(w.mode, m); }} assist={caps?.assist ? askChat : undefined}
         suggest={writing.writing.source ? () => void suggestAgain() : undefined} openLink={openLink} /> : undefined}

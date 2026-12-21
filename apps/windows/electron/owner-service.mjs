@@ -22,6 +22,7 @@ const clientId = "36dc1d0c-5c0d-43bc-825d-5a14a610a386";
 const scope = "api://9f751b64-ea0f-484f-bf09-f08276a69e2f/access_as_user";
 import {createHash} from "node:crypto";
 import {offlineStore,cachedReads} from "./offline-store.mjs";
+import {mailboxStore} from "./mailbox-blobs.mjs";
 import {readQueue} from "./read-queue.mjs";
 const origin = "https://ca-jarvis-backend-rmw7kae3bza6a.gentlewave-c06098a7.swedencentral.azurecontainerapps.io";
 
@@ -35,6 +36,7 @@ export function registerOwnerService({ owns, userData, send, artifacts, closeDoc
   // Six reads at a time: a page that asks for twenty at once is served in turn instead of timing out.
   const reads=readQueue({limit:6});
   const cache=offlineStore(userData,safeStorage,()=>session);
+  const mailbox=mailboxStore(userData,safeStorage,()=>session);
   let transition;
   let micUntil=0, cameraUntil=0;
   let voiceIntent;
@@ -338,7 +340,7 @@ export function registerOwnerService({ owns, userData, send, artifacts, closeDoc
     await ownerRequest("DELETE", all===true?"/auth/sessions":"/auth/session");
     clearDevices();
     session = null;
-    await Promise.all([rm(file,{force:true}),recovery.clear(),cache.clear()]);
+    await Promise.all([rm(file,{force:true}),recovery.clear(),cache.clear(),mailbox.clear()]);
   }));
   const queueFile=join(userData,"owner-note-preferences.dat");
   const preferences=preferenceOutbox({
@@ -374,6 +376,19 @@ export function registerOwnerService({ owns, userData, send, artifacts, closeDoc
     const after = Number(response.headers.get("retry-after"));
     if (response.status === 429 && Number.isInteger(after) && after > 0 && body?.retryAfterSeconds === undefined) return { status: 429, body: { ...(body && typeof body === "object" && !Array.isArray(body) ? body : {}), retryAfterSeconds: Math.min(after, 3600) } };
     return { status: response.status, body };
+  });
+  // The durable copy of the signed-in owner's Mail (see mailbox-blobs.mjs): the page works with a lease from `begin`, and a lease of an earlier sign-in is refused.
+  handle("mailbox", (operation, input) => {
+    const i = input ?? {};
+    switch (operation) {
+      case "begin": return current().then(() => mailbox.begin());
+      case "read": return mailbox.read(i.lease, i.account, i.name);
+      case "write": return mailbox.write(i.lease, i.account, i.name, i.data);
+      case "remove": return mailbox.remove(i.lease, i.account, i.name);
+      case "list": return mailbox.list(i.lease, i.account, i.prefix);
+      case "purge": return mailbox.purge(i.lease, i.account);
+      default: throw Error("Unknown Mail store request.");
+    }
   });
   handle("workspace", async (operation, input) => {
     if(operation==="preferenceOperations"){

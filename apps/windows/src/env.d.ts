@@ -82,6 +82,8 @@ interface Window {
     storeLibraryDrafts:(lease:string,data:import("./library/useRecovery").Drafts)=>Promise<void>;
     workspace: <T>(operation:string,input?:Record<string,unknown>)=>Promise<T>;
     mail?: (operation:string,input?:Record<string,unknown>)=>Promise<{status:number;body?:unknown;bytes?:Uint8Array;mimeType?:string}>;
+    /** The durable local copy of this owner's Mail (`electron/mailbox-blobs.mjs`); a lease from `begin` is needed for the rest. */
+    mailbox?: (operation:string,input?:Record<string,unknown>)=>Promise<unknown>;
     mailSave?: (name:string,bytes:Uint8Array)=>Promise<boolean>;
     mailSelect?: (value:{accountId:string;threadId:string;messageId:string;revision:string}|null)=>Promise<void>;
     uploadAttachment:(name:string,bytes:Uint8Array)=>Promise<{id:string;name:string;size:number}>;

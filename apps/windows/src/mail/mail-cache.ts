@@ -1,4 +1,4 @@
-import { MailError, type Detail, type Label, type Page, type Thread } from "./mail-types.ts";
+import { MailError, partial, type Detail, type Label, type Page, type Thread } from "./mail-types.ts";
 
 /**
  * What the Mail page may reuse instead of asking the service again, kept for the life of the app window and shared by every
@@ -8,7 +8,7 @@ import { MailError, type Detail, type Label, type Page, type Thread } from "./ma
  * Opened conversations are kept the same way, in memory only (never written to disk), a few at a time and only for seconds, and
  * only ever shown for the revision the list holds for that conversation.
  */
-export type Copy = { items: Thread[]; nextCursor: string | null; syncCursor: string | null; fetchedAt: string | null; at: number };
+export type Copy = { items: Thread[]; nextCursor: string | null; syncCursor: string | null; fetchedAt: string | null; partial: boolean; at: number };
 
 /** A copy this young is shown as it is, with no request. */
 export const FRESH_MS = 20_000;
@@ -148,7 +148,7 @@ export function createMailCache(now: () => number = Date.now) {
       const own = copies.get(account) ?? new Map<string, Copy>();
       copies.set(account, own);
       own.delete(key);
-      own.set(key, { items: page.items, nextCursor: page.nextCursor, syncCursor: page.syncCursor, fetchedAt: page.fetchedAt, at: now() });
+      own.set(key, { items: page.items, nextCursor: page.nextCursor, syncCursor: page.syncCursor, fetchedAt: page.fetchedAt, partial: partial(page), at: now() });
       while (own.size > COPIES) own.delete(own.keys().next().value!);
     },
     drop(account: string, key: string) { copies.get(account)?.delete(key); },

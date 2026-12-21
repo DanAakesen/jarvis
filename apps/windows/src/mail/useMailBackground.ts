@@ -47,19 +47,29 @@ export function useMailBackground(account: string | null) {
   useEffect(() => {
     const bridge = window.jarvisWindow;
     if (!bridge?.mail || !account) return;
-    const { hub } = mailRuntime();
+    const { hub, durable, sync } = mailRuntime();
     let running = false, again = false;
     const connect = async () => {
       if (running) { again = true; return; }
       running = true;
       try { do { again = false; await hub.connect().catch(() => {}); } while (again); } finally { running = false; }
     };
+    // The local mailbox follows the connected account: it fills in while one is ready and stops when it is gone.
+    let syncing: string | null = null;
+    const follow = () => {
+      if (!sync) return;
+      const id = hub.status?.state === "ready" ? hub.status.accountId : null;
+      if (id === syncing) return;
+      syncing = id;
+      if (id) void sync.start(id); else sync.stop();
+    };
+    const unsubscribe = hub.subscribe(follow);
     hub.setFeed(false);
     void connect();
     const stop = bridge.onWorkspaceEvent(event => mailWorkspaceEvent(hub, event, () => void connect()));
     // Whatever Voice is told about Mail is kept for the turn it may lead to.
     const stopContext = onMailContext(() => mailTurnSubmitted("voice"));
     // The Jarvis owner changed or signed out: this is when a tracked send is let go.
-    return () => { stop(); stopContext(); hub.setFeed(false); hub.reset(); mailRuntime().cache.clear(); };
+    return () => { stop(); stopContext(); unsubscribe(); sync?.stop(); hub.setFeed(false); hub.reset(); mailRuntime().cache.clear(); void durable?.release(); };
   }, [account]);
 }

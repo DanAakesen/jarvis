@@ -21,6 +21,17 @@ export const decodeEntities = (value: string) => value.replace(/&(?:#(\d{1,7})|#
   const code = dec ? Number(dec) : parseInt(hex!, 16);
   return drawable(code) ? (code === 0xa0 ? " " : String.fromCodePoint(code)) : whole;
 });
+/**
+ * What an empty list says. When the answer may be partial (the mirror is still syncing, a term was left out, or the list is a saved copy)
+ * it says nothing was found yet, never that nothing exists.
+ */
+export const emptyWords = (state: { query: string; unreadOnly: boolean; partial: boolean; stale: boolean }, name: string) =>
+  state.partial || state.stale ? "Nothing found yet. Mail is still syncing or this search is not exhaustive, so more results may exist."
+    : state.query ? "No conversation matches that search."
+    : state.unreadOnly ? "Nothing unread in " + name + "."
+    : name === "Needs reply" ? "Nothing looks like it needs a reply."
+    : name === "Waiting for others" ? "Nothing looks like it is waiting on someone."
+    : name + " is empty.";
 export const nameOf = (address: Address) => plain(address.name ?? "") || plain(address.email);
 export const initials = (address: Address) => {
   const words = nameOf(address).replace(/@.*/, "").split(/[\s._-]+/).filter(Boolean);

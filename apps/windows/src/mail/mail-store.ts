@@ -1,6 +1,7 @@
 import { createMailCache, detailKey, FRESH_MS, MANUAL_GAP_MS, type MailCache } from "./mail-cache.ts";
 import { createConfirmed, hasUnread, showing, withUnread } from "./mail-unread.ts";
-import { MailError, folderNames, isContentError, type ActionKind, type ActionResult, type Detail, type FolderId, type Label, type MailAdapter, type Page, type Place, type Status, type Thread } from "./mail-types.ts";
+import { needsRecovery, outcomeOf, RECOVER_COOLDOWN_MS, settleBodies, settleRecovery, type Recovery } from "./recover.ts";
+import { MailError, folderNames, isContentError, partial, type ActionKind, type ActionResult, type Detail, type FolderId, type Label, type MailAdapter, type Page, type Place, type Reread, type Status, type Thread } from "./mail-types.ts";
 
 /**
  * The Mail list, the open conversation and the actions on them. Folder membership always comes from the service; an action
@@ -27,6 +28,8 @@ export type MailState = {
   phase: Phase; error: string; status: Status | null; accountId: string | null; labels: Label[];
   place: Place; query: string; unreadOnly: boolean;
   items: Thread[]; nextCursor: string | null; syncCursor: string | null; stale: boolean; fetchedAt: string | null;
+  /** The list may be missing results (the mirror is still syncing, or a search term was left out), so an empty list must not say nothing exists. */
+  partial: boolean;
   list: "idle" | "loading" | "more" | "error"; listError: string;
   /** While Gmail asks for a pause: when Mail reads the list again by itself (the clock of the store). Null when nothing is scheduled. */
   retryAt: number | null;
@@ -35,6 +38,10 @@ export type MailState = {
   detailContent: boolean;
   /** While Gmail asks for a pause on the open conversation: when it is read again by itself. Null when nothing is scheduled. */
   detailRetryAt: number | null;
+  /** The last explicit "read this message again" for the open conversation, and where it stands. `failed` carries the reason in `error`; nothing here is ever retried by itself. */
+  recovery: Recovery | null;
+  /** When the service will read the open conversation's truncated messages again (one read a minute per conversation, or as long as it asked after a deferred read); until then asking changes nothing, so the control waits. Null when it may be asked. */
+  recoverAt: number | null;
   notice: { text: string; tone: "info" | "bad" } | null;
 };
 /** The rows the list shows: all of them, or in the Unread view the ones whose flag says unread. */
@@ -90,8 +97,8 @@ export function createMailStore(options: { adapterFor: (accountId: string | null
   const size = options.pageSize ?? 30;
   let state: MailState = {
     phase: "loading", error: "", status: null, accountId: null, labels: [], place: { kind: "folder", id: "inbox" }, query: "", unreadOnly: false,
-    items: [], nextCursor: null, syncCursor: null, stale: false, fetchedAt: null, list: "idle", listError: "", retryAt: null,
-    selected: [], openId: null, detail: null, detailState: "idle", detailError: "", detailContent: false, detailRetryAt: null, notice: null,
+    items: [], nextCursor: null, syncCursor: null, stale: false, fetchedAt: null, partial: false, list: "idle", listError: "", retryAt: null,
+    selected: [], openId: null, detail: null, detailState: "idle", detailError: "", detailContent: false, detailRetryAt: null, recovery: null, recoverAt: null, notice: null,
   };
   const listeners = new Set<() => void>();
   let view = 0, detailSeq = 0, adapter: MailAdapter = options.adapterFor(null);
@@ -102,6 +109,13 @@ export function createMailStore(options: { adapterFor: (accountId: string | null
   let cancelAuto: (() => void) | null = null, spent = false, gone = false;
   // The same for a conversation that could not be read: one automatic read per pause, only while that conversation is still the open one.
   let cancelDetailAuto: (() => void) | null = null, detailSpent = false, detailAsk: { threadId: string; messageId?: string } | null = null, lastDetailStart = 0;
+  // Dan's explicit "read this message again", kept per conversation: one request at a time for each, the wait the service keeps after it, and the last answer. The open conversation's own entry is what `state` shows.
+  const recovering = new Map<string, Promise<void>>(), recoveries = new Map<string, Recovery>(), pauses = new Map<string, { until: number; cancel: () => void }>();
+  // The one saved-copy read that follows a `deferred` answer, per conversation: it may be armed again only by that answer or by Dan opening the conversation again.
+  const lates = new Map<string, () => void>(), lateDone = new Set<string>();
+  const recoveryOf = (threadId: string | null) => ({ recovery: (threadId && recoveries.get(threadId)) || null, recoverAt: (threadId && pauses.get(threadId)?.until) || null });
+  const dropLates = (except?: string) => { for (const [id, cancel] of lates) if (id !== except) { cancel(); lates.delete(id); } };
+  const forgetRecoveries = () => { for (const p of pauses.values()) p.cancel(); pauses.clear(); recoveries.clear(); recovering.clear(); lateDone.clear(); dropLates(); };
   // Shared with every Mail page of this window when the app passes it; a store without one keeps its own.
   const cache = options.cache ?? createMailCache(clock);
   const settleMs = options.settleMs ?? SETTLE_MS;
@@ -164,11 +178,11 @@ export function createMailStore(options: { adapterFor: (accountId: string | null
     if (passing(error) || isContentError(error)) {
       const copy = account ? cache.copy(account, key) : null;
       if (state.items.length) set({ list: "error", listError, retryAt, stale: true });
-      else if (copy) set({ list: "error", listError, retryAt, items: copy.items, nextCursor: copy.nextCursor, syncCursor: copy.syncCursor ?? state.syncCursor, fetchedAt: copy.fetchedAt, stale: true });
-      else set({ list: "error", listError, retryAt, fetchedAt: null, stale: false });
+      else if (copy) set({ list: "error", listError, retryAt, items: copy.items, nextCursor: copy.nextCursor, syncCursor: copy.syncCursor ?? state.syncCursor, fetchedAt: copy.fetchedAt, partial: copy.partial, stale: true });
+      else set({ list: "error", listError, retryAt, fetchedAt: null, partial: false, stale: false });
     } else {
       if (account) cache.drop(account, key);
-      set({ list: "error", listError, retryAt: null, items: [], nextCursor: null, selected: [], fetchedAt: null, stale: false, ...(error instanceof MailError && error.code === "reconnect" ? { phase: "reconnect" as const } : {}) });
+      set({ list: "error", listError, retryAt: null, items: [], nextCursor: null, selected: [], fetchedAt: null, partial: false, stale: false, ...(error instanceof MailError && error.code === "reconnect" ? { phase: "reconnect" as const } : {}) });
     }
     armAuto();
   }
@@ -217,6 +231,50 @@ export function createMailStore(options: { adapterFor: (accountId: string | null
     }, Math.max(0, state.detailRetryAt - clock()) + AUTO_MARGIN_MS);
   }
 
+  /** What the conversation as the service holds it now does to the screen: the person's own unread changes made since the read began stay, and the row takes the newer revision. */
+  function landDetail(read: Detail, threadId: string, since: number) {
+    let detail = read;
+    const [kept] = confirmed.apply([detail.thread], since);
+    if (kept !== detail.thread) detail = withUnread(detail, kept!.unread);
+    // The conversation as the service holds it now is newer than the row it was opened from.
+    const fresh = detail.thread;
+    set({ detail, detailState: "idle", detailError: "", detailContent: false, detailRetryAt: null, items: state.items.map(t => t.threadId === threadId ? { ...t, revision: fresh.revision, unread: fresh.unread, labelIds: fresh.labelIds } : t) });
+    if (confirmed.settled(threadId, since)) outdated.delete(threadId);
+  }
+
+  const putRecovery = (threadId: string, recovery: Recovery) => { recoveries.set(threadId, recovery); if (state.openId === threadId) set({ recovery }); };
+  /**
+   * A `deferred` answer means the service may still be reading Gmail for that conversation. At the time it named, and only if the same account still has
+   * that conversation open, the saved copy is read once (a GET of the mirror: no POST, no Gmail, no direct read, nothing marked read) and a body that has
+   * been finished meanwhile appears although the revision did not move. It is never repeated: a copy that is still cut short keeps its readable text, the
+   * gap and Dan's own Read again. A reply to a conversation he has left is dropped, and so is one that is overtaken by his explicit Read again.
+   */
+  function armLate(threadId: string, ms: number) {
+    const account = state.accountId;
+    if (!account || gone || !adapter.settle) return;
+    lates.get(threadId)?.();
+    const cancel = schedule(() => {
+      lates.delete(threadId);
+      const shown = state.detail;
+      if (gone || account !== state.accountId || state.openId !== threadId || state.detailState !== "idle" || shown?.thread.threadId !== threadId || !needsRecovery(shown) || recovering.has(threadId)) return;
+      const since = confirmed.epoch;
+      lateDone.add(threadId);
+      const open = () => account === state.accountId && state.openId === threadId && state.detail?.thread.threadId === threadId;
+      void (async () => {
+        try {
+          const read = await cache.detail(account, threadId, undefined, async () => {
+            const d = await adapter.settle!(threadId);
+            return { ...d, messages: settleBodies((open() ? state.detail! : shown).messages, d.messages) };
+          }, true);
+          if (gone || !open() || recovering.has(threadId)) return;
+          const outcome = outcomeOf(state.detail!, read);
+          landDetail(read, threadId, since);
+          if (outcome !== "still") putRecovery(threadId, { threadId, phase: outcome, error: "" });
+        } catch { /* nothing changes and nothing is asked again; the gap and Read again stay */ }
+      })();
+    }, Math.max(0, ms));
+    lates.set(threadId, cancel);
+  }
   const api = {
     get state() { return state; },
     subscribe(listener: () => void) { listeners.add(listener); return () => { listeners.delete(listener); }; },
@@ -233,7 +291,8 @@ export function createMailStore(options: { adapterFor: (accountId: string | null
         if (changed) {
           detailSeq++; if (state.accountId) cache.forget(state.accountId);
           confirmed.clear(); outdated.clear();
-          set({ accountId: status.accountId, items: [], detail: null, openId: null, detailState: "idle", detailContent: false, detailRetryAt: null, selected: [], labels: [], nextCursor: null, syncCursor: null, query: "", unreadOnly: false, place: { kind: "folder", id: "inbox" }, notice: null, retryAt: null, listError: "" });
+          forgetRecoveries();
+          set({ accountId: status.accountId, items: [], detail: null, openId: null, detailState: "idle", detailContent: false, detailRetryAt: null, recovery: null, recoverAt: null, selected: [], labels: [], nextCursor: null, syncCursor: null, query: "", unreadOnly: false, place: { kind: "folder", id: "inbox" }, notice: null, retryAt: null, listError: "" });
           cancelAuto?.(); cancelAuto = null; cancelDetailAuto?.(); cancelDetailAuto = null;
           options.onAccountChange?.(status.accountId);
         }
@@ -270,7 +329,7 @@ export function createMailStore(options: { adapterFor: (accountId: string | null
       if (copy) {
         const age = clock() - copy.at;
         if (opts.reuse || age < MANUAL_GAP_MS) {
-          if (!state.items.length || opts.reuse) set({ items: copy.items, nextCursor: copy.nextCursor, syncCursor: state.syncCursor ?? copy.syncCursor, fetchedAt: copy.fetchedAt, stale: false, selected: [] });
+          if (!state.items.length || opts.reuse) set({ items: copy.items, nextCursor: copy.nextCursor, syncCursor: state.syncCursor ?? copy.syncCursor, fetchedAt: copy.fetchedAt, partial: copy.partial, stale: false, selected: [] });
           if (age < (opts.reuse ? FRESH_MS : MANUAL_GAP_MS)) { set({ list: "idle", listError: "", retryAt: null }); return Promise.resolve(); }
         }
       }
@@ -289,7 +348,7 @@ export function createMailStore(options: { adapterFor: (accountId: string | null
           const page = await cache.read(mine, key, () => fetchPage(), opts.fresh);
           if (run !== view || account !== state.accountId) return;
           const open = state.openId, rows = landed(page.items, since);
-          set({ items: rows, nextCursor: page.nextCursor, syncCursor: page.syncCursor, stale: page.stale, fetchedAt: page.fetchedAt, list: "idle", retryAt: null, selected: state.selected.filter(id => showing(rows, state.unreadOnly).some(t => t.threadId === id)), openId: open && page.items.some(t => t.threadId === open) ? open : state.detail ? open : null });
+          set({ items: rows, nextCursor: page.nextCursor, syncCursor: page.syncCursor, stale: page.stale, partial: partial(page), fetchedAt: page.fetchedAt, list: "idle", retryAt: null, selected: state.selected.filter(id => showing(rows, state.unreadOnly).some(t => t.threadId === id)), openId: open && page.items.some(t => t.threadId === open) ? open : state.detail ? open : null });
           void fill();
         } catch (error) {
           if (run !== view || account !== state.accountId) return;
@@ -319,11 +378,11 @@ export function createMailStore(options: { adapterFor: (accountId: string | null
     setPlace(place: Place) {
       if (state.place.kind === place.kind && state.place.id === place.id && !state.query && !state.unreadOnly && state.list !== "error") return;
       detailSeq++;
-      set({ place, query: "", unreadOnly: false, items: [], nextCursor: null, selected: [], openId: null, detail: null, detailState: "idle", detailContent: false, detailRetryAt: null, fetchedAt: null, stale: false });
+      set({ place, query: "", unreadOnly: false, items: [], nextCursor: null, selected: [], openId: null, detail: null, detailState: "idle", detailContent: false, detailRetryAt: null, fetchedAt: null, partial: false, stale: false });
       return api.load({ reuse: true });
     },
-    setQuery(query: string) { detailSeq++; set({ query, items: [], nextCursor: null, selected: [], openId: null, detail: null, detailState: "idle", detailContent: false, detailRetryAt: null, fetchedAt: null, stale: false }); return api.load({ reuse: true }); },
-    setUnreadOnly(unreadOnly: boolean) { set({ unreadOnly, items: [], nextCursor: null, selected: [], fetchedAt: null, stale: false }); return api.load({ reuse: true }); },
+    setQuery(query: string) { detailSeq++; set({ query, items: [], nextCursor: null, selected: [], openId: null, detail: null, detailState: "idle", detailContent: false, detailRetryAt: null, fetchedAt: null, partial: false, stale: false }); return api.load({ reuse: true }); },
+    setUnreadOnly(unreadOnly: boolean) { set({ unreadOnly, items: [], nextCursor: null, selected: [], fetchedAt: null, partial: false, stale: false }); return api.load({ reuse: true }); },
     dismiss() { set({ notice: null }); },
 
     select(ids: string[]) { const shown = shownIds(); set({ selected: ids.filter(id => shown.has(id)) }); },
@@ -343,16 +402,11 @@ export function createMailStore(options: { adapterFor: (accountId: string | null
       if (!opts.auto) detailSpent = false;
       cancelDetailAuto?.(); cancelDetailAuto = null;
       const row = state.items.find(t => t.threadId === threadId);
-      const land = (read: Detail) => {
-        let detail = read;
-        const [kept] = confirmed.apply([detail.thread], since);
-        if (kept !== detail.thread) detail = withUnread(detail, kept!.unread);
-        // The conversation as the service holds it now is newer than the row it was opened from.
-        const fresh = detail.thread;
-        set({ detail, detailState: "idle", detailError: "", detailContent: false, detailRetryAt: null, items: state.items.map(t => t.threadId === threadId ? { ...t, revision: fresh.revision, unread: fresh.unread, labelIds: fresh.labelIds } : t) });
-        if (confirmed.settled(threadId, since)) outdated.delete(threadId);
-      };
-      set({ openId: threadId, detailState: "loading", detailError: "", detailContent: false, detailRetryAt: null, detail: state.detail?.thread.threadId === threadId ? state.detail : null });
+      const land = (read: Detail) => landDetail(read, threadId, since);
+      set({ openId: threadId, detailState: "loading", detailError: "", detailContent: false, detailRetryAt: null, detail: state.detail?.thread.threadId === threadId ? state.detail : null, ...recoveryOf(threadId) });
+      // Leaving a conversation cancels its pending saved-copy read; coming back to one that was left deferred arms one again at what remains of its wait.
+      dropLates(threadId);
+      if (state.recovery?.phase === "deferred" && !recovering.has(threadId) && !lates.has(threadId) && !lateDone.has(threadId)) armLate(threadId, (pauses.get(threadId)?.until ?? clock()) - clock());
       const copy = account && !opts.fresh && !outdated.has(threadId) ? cache.detailCopy(account, threadId, messageId, row?.revision) : null;
       if (copy) { land(copy); return; }
       // A conversation already found damaged at this revision is not asked for again; only Retry (`retry`) does. `fresh` is for a change and does not lift it.
@@ -378,7 +432,77 @@ export function createMailStore(options: { adapterFor: (accountId: string | null
         detailFailed(error, threadId, messageId, account ? cache.hold(account, detailKey(threadId))?.ms ?? 0 : 0);
       }
     },
-    closeDetail() { detailSeq++; cancelDetailAuto?.(); cancelDetailAuto = null; set({ openId: null, detail: null, detailState: "idle", detailContent: false, detailRetryAt: null }); },
+    /**
+     * Dan's explicit "read this message again", the only thing that asks the service to re-read a truncated body. Opening, polling and
+     * Retry never do. It reads one conversation of any age and does nothing unless that conversation is the open one and has a body cut
+     * short. Each conversation has at most one request in flight and waits out its own wait (the service's minute, or as long as a deferred
+     * answer asked) before it may be asked again; a press on another conversation is its own request. Switching away while one is pending
+     * changes nothing: the answer is kept for that conversation and the reply draft, selection, account and unread state stay as they are.
+     * What the service says decides what is shown (`bodies.result`, never the status): the saved conversation is read back and never loses
+     * readable text; `refreshed`/`complete` mend, `still_incomplete` keeps the notice, `deferred` names the wait. A conversation the mirror did
+     * not hold is read once directly; one Gmail dropped leaves the list. Whatever the answer, nothing is repeated by itself.
+     */
+    recover(threadId: string): Promise<void> {
+      const account = state.accountId, shown = state.detail;
+      const running = recovering.get(threadId);
+      if (running) return running;
+      if (!account || !adapter.recover || gone || state.openId !== threadId || state.detailState !== "idle" || shown?.thread.threadId !== threadId || !needsRecovery(shown)) return Promise.resolve();
+      if (pauses.has(threadId)) return Promise.resolve();
+      const put = (recovery: Recovery) => putRecovery(threadId, recovery);
+      const held = cache.hold(account, detailKey(threadId));
+      if (held) { put({ threadId, phase: "failed", error: listWords(held.error, "Mail could not read this message again.") + " " + wait(held.ms) }); return Promise.resolve(); }
+      const since = confirmed.epoch;
+      const cool = (ms: number) => {
+        pauses.get(threadId)?.cancel();
+        const entry = { until: clock() + ms, cancel: () => {} };
+        entry.cancel = schedule(() => { if (pauses.get(threadId) !== entry) return; pauses.delete(threadId); if (state.openId === threadId) set({ recoverAt: null }); }, ms);
+        pauses.set(threadId, entry);
+        if (state.openId === threadId) set({ recoverAt: entry.until });
+      };
+      put({ threadId, phase: "running", error: "" });
+      lates.get(threadId)?.(); lates.delete(threadId);
+      const load = async () => {
+        const read = await adapter.recover!(threadId);
+        // What is on screen when the answer comes, not what was on screen when it was asked for.
+        const now = state.detail?.thread.threadId === threadId ? state.detail : shown;
+        return { ...read, detail: { ...read.detail, messages: settleBodies(now.messages, read.detail.messages) } };
+      };
+      let mine: Promise<void> | undefined;
+      mine = (async () => {
+        let pause: number | null = RECOVER_COOLDOWN_MS;
+        let answer: { result: Reread["result"]; retryAfterMs?: number } = { result: "direct" };
+        try {
+          const read = await cache.detail(account, threadId, undefined, async () => { const r = await load(); answer = r; return r.detail; }, true);
+          if (account !== state.accountId) return;
+          const current = state.openId === threadId && state.detail?.thread.threadId === threadId ? state.detail : null;
+          const settled = settleRecovery(answer.result, outcomeOf(current ?? shown, read), answer.retryAfterMs);
+          pause = settled.pause;
+          if (current) landDetail(read, threadId, since);
+          put({ threadId, phase: settled.phase, error: "", ...(settled.retryMs ? { retryMs: settled.retryMs } : {}) });
+          if (settled.phase === "deferred" && current) { lateDone.delete(threadId); armLate(threadId, settled.retryMs!); }
+        } catch (error) {
+          if (account !== state.accountId) return;
+          if (error instanceof MailError && error.code === "not-found") {
+            // Gmail no longer has it: the row and the open conversation go, as they do when the change feed says so. Nothing is asked again.
+            pause = null; recoveries.delete(threadId); cache.drop(account, detailKey(threadId));
+            const open = state.openId === threadId;
+            set({ items: state.items.filter(t => t.threadId !== threadId), selected: state.selected.filter(id => id !== threadId), ...(open ? { openId: null, detail: null, detailState: "idle" as const, detailRetryAt: null, ...recoveryOf(null) } : {}), notice: { tone: "info", text: "That conversation was moved or removed." } });
+            return;
+          }
+          // A call that never left this machine asked the service nothing, so it does not use up the minute.
+          if (error instanceof MailError && error.code === "network" && !error.outcomeUnknown) pause = null;
+          else if (error instanceof MailError && error.retryAfterMs) pause = Math.max(pause!, error.retryAfterMs);
+          const changed = error instanceof MailError && error.code === "conflict" && error.reason === "account_changed";
+          put({ threadId, phase: "failed", error: changed ? "The Mail account changed. Open Mail again to continue." : listWords(error, "Mail could not read this message again.") });
+        } finally {
+          if (recovering.get(threadId) === mine) recovering.delete(threadId);
+          if (!gone && pause !== null && account === state.accountId) cool(pause);
+        }
+      })();
+      recovering.set(threadId, mine);
+      return mine;
+    },
+    closeDetail() { detailSeq++; cancelDetailAuto?.(); cancelDetailAuto = null; dropLates(); set({ openId: null, detail: null, detailState: "idle", detailContent: false, detailRetryAt: null, ...recoveryOf(null) }); },
 
     /**
      * One action on one or more conversations. Each result is its own: applied and unchanged stay, a conflict is refreshed,
@@ -532,7 +656,7 @@ export function createMailStore(options: { adapterFor: (accountId: string | null
           const rows = landed(head.items, since);
           const rest = state.items.slice(head.items.length);
           const tail = rest.some(t => touched.has(t.threadId)) ? [] : rest.filter(t => !head.items.some(h => h.threadId === t.threadId));
-          set({ items: [...rows, ...tail], nextCursor: tail.length ? state.nextCursor : head.nextCursor, syncCursor: changes.syncCursor, stale: head.stale, fetchedAt: head.fetchedAt });
+          set({ items: [...rows, ...tail], nextCursor: tail.length ? state.nextCursor : head.nextCursor, syncCursor: changes.syncCursor, stale: head.stale, partial: partial(head), fetchedAt: head.fetchedAt });
           tidy();
           if (state.openId && changes.removedThreadIds.includes(state.openId)) set({ openId: null, detail: null, notice: { tone: "info", text: "That conversation was moved or removed." } });
           else if (state.openId && changes.changedThreadIds.includes(state.openId) && !cache.hold(account, detailKey(state.openId))) void api.open(state.openId, state.detail?.thread.messageId, { fresh: true, auto: true });
@@ -545,7 +669,7 @@ export function createMailStore(options: { adapterFor: (accountId: string | null
     placeName(): string { const p = state.place; return p.kind === "folder" ? folderNames[p.id as FolderId] : state.labels.find(l => l.id === p.id)?.name ?? "Label"; },
     /** The window came back or was shown again: a read that waited for it is scheduled now. */
     resume() { if (state.retryAt !== null) armAuto(); if (state.detailRetryAt !== null) armDetailAuto(); },
-    dispose() { gone = true; cancelAuto?.(); cancelAuto = null; cancelDetailAuto?.(); cancelDetailAuto = null; view++; detailSeq++; listeners.clear(); },
+    dispose() { gone = true; cancelAuto?.(); cancelAuto = null; cancelDetailAuto?.(); cancelDetailAuto = null; forgetRecoveries(); view++; detailSeq++; listeners.clear(); },
   };
   return api;
 }

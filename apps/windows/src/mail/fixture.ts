@@ -5,7 +5,7 @@
  */
 import { mailRoute } from "../../shared/mail-routes.mjs";
 import type { Reply, Transport } from "./adapter.ts";
-import type { SendEvent } from "./mail-types.ts";
+import type { ContentGap, SendEvent, SyncPhase } from "./mail-types.ts";
 import { htmlToText } from "./format.ts";
 
 export const OWNER = "owner@example.test";
@@ -13,11 +13,11 @@ const ALIASES = [OWNER, "alias@example.test"];
 const HOUR = 3_600_000;
 
 type Addr = { email: string; name?: string };
-type Sender = Addr | { email: ""; unknown: true; name?: string };
-/** Like the service: a sender is verified unless it says it is unknown. An unknown one carries `email: ""`, which is not an address. */
+type Sender = Addr | { email?: ""; unknown: true; name?: string };
+/** Like the service: a sender is verified unless it says it is unknown. An unknown one carries `email: ""` (or, as the mirror sends it, no address at all), which is not an address. */
 const verified = (from: Sender): from is Addr => !("unknown" in from);
 type Att = { id: string; name: string; mimeType: string; size: number };
-type Msg = { messageId: string; revision: string; from: Sender; to: Addr[]; cc: Addr[]; replyTo: Addr[]; at: string; subject: string; text: string; html?: string; attachments: Att[]; labelIds: string[] };
+type Msg = { messageId: string; revision: string; from: Sender; to: Addr[]; cc: Addr[]; replyTo: Addr[]; at: string; subject: string; text: string; html?: string; attachments: Att[]; labelIds: string[]; contentGap?: ContentGap };
 type Thr = { threadId: string; revision: number; labelIds: Set<string>; unread: boolean; starred: boolean; important: boolean; suggest?: "needs_reply" | "waiting"; messages: Msg[]; draftId?: string };
 type Dr = { draftId: string; revision: number; messageRev: number; gmailId: string; mode: string; threadId?: string; messageId?: string; to: Addr[]; cc: Addr[]; bcc: Addr[]; subject: string; text: string; html?: string; attachments: Att[]; review?: boolean; row?: string };
 type Send = { sendId: string; key: string; draftId: string; draftRevision: string; cancelUntil: number; cancelled: boolean; done?: "sent" | "failed" | "uncertain"; seen: string; messageId?: string };
@@ -42,6 +42,28 @@ export function createFixture(options: FixtureOptions = {}) {
     undoSeconds: options.undoSeconds ?? 10,
     state: "ready" as "ready" | "reconnect" | "unavailable" | "not_connected",
     assist: true,
+    /** Offers the Mail mirror (`/mail/sync/*`). Off answers those routes 404, as a backend that has not got them yet does. */
+    sync: false,
+    /** What the mirror says about itself: whether the whole history is mirrored (`complete` on every page and `historyComplete` in the state), and its phase. */
+    historyComplete: true,
+    phase: "idle" as SyncPhase,
+    /** Messages whose body the mirror has not read yet: the mirror detail answers them `pending` with no text, until the id leaves the set. */
+    pendingBodies: new Set<string>(),
+    /** Each `POST /mail/sync/refresh` the service received, and whether it read Gmail (a targeted `bodies` read runs at most once a minute per conversation, and answers 200 either way). */
+    refreshes: [] as { scope: string; threadId?: string; ran: boolean; result?: string }[],
+    revalidated: new Map<string, number>(),
+    /** Conversations whose next targeted refresh answers `deferred` (retryAfterSeconds 20) without reading Gmail, once. */
+    deferNext: new Set<string>(),
+    /** When (a time on the injected clock) the service finishes reading a conversation it had answered `deferred` for: the next mirror read of it at or after that time holds the whole body. */
+    finishAt: new Map<string, number>(),
+    /** Conversations the mirror does not hold: its detail and refresh answer 404 `not_synced`, as for an older thread it has not reached yet. */
+    unmirrored: new Set<string>(),
+    /** Truncated messages that the service's next re-read gets whole, with their whole text. A message not in here stays cut short however often it is asked. */
+    mends: new Map<string, string>(),
+    /** The search terms the mirror does not understand on a search page (`unsupported[]`). */
+    unsupported: [] as string[],
+    /** Operations (`mailSyncDetail`...) whose next mirror answer is malformed, to see that it is refused and never stored. */
+    malformed: new Set<string>(),
     offline: false,
     stale: false,
     /** The next call of an operation answers this status; with `once` it is used up. */
@@ -63,7 +85,7 @@ export function createFixture(options: FixtureOptions = {}) {
     /** Receipt events that never reach the app (a replica that missed them), and events delivered twice. */
     dropEvents: false,
     duplicateEvents: false,
-    calls: [] as { operation: string; account?: string }[],
+    calls: [] as { operation: string; account?: string; path?: string }[],
     /** Reply suggestions: false answers like a server that does not offer them; `text` is what comes back (default: made from the message); `asked` records each request. */
     suggestions: true,
     suggestText: null as string | null,
@@ -123,6 +145,12 @@ export function createFixture(options: FixtureOptions = {}) {
   const logNext = () => (state.log.length ? state.log[state.log.length - 1].n : 0) + 1;
   const bump = (t: Thr, gone = false) => { t.revision = ++counter; state.log.push({ n: logNext(), id: t.threadId, gone }); };
   const cursorNow = () => "s" + (state.log.length ? state.log[state.log.length - 1].n : 0);
+  // The mirror has cursors of its own (a generation and a position), so one is never mistaken for the direct feed's.
+  let generation = 1;
+  const mirrorCursor = () => "m" + generation + "x" + (state.log.length ? state.log[state.log.length - 1].n : 0);
+  const unknown = (m: Pick<Msg, "from">) => "unknown" in m.from;
+  const emailOf = (m: Pick<Msg, "from">) => "unknown" in m.from ? "" : m.from.email;
+  const fromText = (m: Pick<Msg, "from">) => (emailOf(m) + " " + (m.from.name ?? "")).trim();
   const has = (t: Thr, l: string) => t.labelIds.has(l);
   const newest = (t: Thr) => t.messages[t.messages.length - 1];
   const out = (t: Thr) => has(t, "TRASH") || has(t, "SPAM");
@@ -136,7 +164,7 @@ export function createFixture(options: FixtureOptions = {}) {
       case "spam": return has(t, "SPAM");
       case "trash": return has(t, "TRASH");
       case "label": return !!labelId && has(t, labelId) && !out(t);
-      case "needs_reply": return t.suggest === "needs_reply" && has(t, "INBOX") && !out(t);
+      case "needs_reply": return t.suggest === "needs_reply" && has(t, "INBOX") && !out(t) && !unknown(newest(t));
       case "waiting": return t.suggest === "waiting" && !out(t);
       default: return false;
     }
@@ -150,14 +178,14 @@ export function createFixture(options: FixtureOptions = {}) {
   // A small Gmail-style search: words, "quoted phrases", -negation, from:, to:, subject:, is:, has:attachment, label:, in:anywhere.
   const matches = (t: Thr, q: string) => {
     const terms = q.match(/-?(?:\w+:)?(?:"[^"]*"|\S+)/g) ?? [];
-    const hay = t.messages.map(m => [m.subject, m.text, verified(m.from) ? m.from.email : "", m.from.name ?? "", ...m.to.map(x => x.email)].join(" ")).join(" ").toLowerCase();
+    const hay = t.messages.map(m => [m.subject, m.text, fromText(m), ...m.to.map(x => x.email)].join(" ")).join(" ").toLowerCase();
     return terms.every(raw => {
       const neg = raw.startsWith("-");
       const [op, ...rest] = (neg ? raw.slice(1) : raw).split(":");
       const val = (rest.length ? rest.join(":") : op).replace(/^"|"$/g, "").toLowerCase();
       let hit: boolean;
       if (!rest.length) hit = hay.includes(val);
-      else if (op === "from") hit = t.messages.some(m => ((verified(m.from) ? m.from.email : "") + " " + (m.from.name ?? "")).toLowerCase().includes(val));
+      else if (op === "from") hit = t.messages.some(m => fromText(m).toLowerCase().includes(val));
       else if (op === "to") hit = t.messages.some(m => m.to.some(x => (x.email + (x.name ?? "")).toLowerCase().includes(val)));
       else if (op === "subject") hit = newest(t).subject.toLowerCase().includes(val);
       else if (op === "is") hit = val === "unread" ? t.unread : val === "starred" ? t.starred : val === "important" ? t.important : false;
@@ -175,6 +203,122 @@ export function createFixture(options: FixtureOptions = {}) {
   };
   const problem = (status: number, error: string, message: string, extra: Body = {}): Reply => ({ status, body: { error, message, ...extra } });
   const unreadIn = (labelId: string) => [...state.threads.values()].filter(t => t.unread && !out(t) && has(t, labelId)).length;
+
+  const attachmentOf = (messageId: string, attId: string) => [...state.threads.values()].flatMap(t => t.messages).find(m => m.messageId === messageId)?.attachments.find(x => x.id === attId);
+  const labelList = () => {
+    const system = [["INBOX", "Inbox"], ["SENT", "Sent"], ["DRAFT", "Drafts"], ["SPAM", "Spam"], ["TRASH", "Trash"]].map(([i, name]) => ({ id: i, name, type: "system", unread: i === "DRAFT" || i === "SENT" ? null : unreadIn(i), revision: "l0" }));
+    return [...system, ...[...state.labels.values()].map(l => ({ id: l.id, name: l.name, type: "user", unread: unreadIn(l.id), revision: "l" + l.revision }))];
+  };
+  const select = (q: Record<string, string>) => {
+    const anywhere = !!q.q && /\bin:anywhere\b/.test(q.q);
+    return [...state.threads.values()].filter(t => inFolder(t, q.folder ?? "inbox", q.labelId) && (!q.q || ((q.folder === "trash" || q.folder === "spam" || anywhere || !out(t)) && matches(t, q.q))));
+  };
+
+  // The Mail mirror (`/mail/sync/*`): the same mailbox read from the service's own copy, with its own cursors, completeness and body states.
+  const mirror = (method: string, pure: string, q: Record<string, string>, sent: Body = {}): Reply => {
+    const mend = (t: Thr) => {
+      for (const m of t.messages) {
+        const whole = controls.mends.get(m.messageId);
+        if (whole !== undefined && m.contentGap?.parts.some(p => p.reason === "incomplete")) { delete m.contentGap; m.text = whole; }
+      }
+    };
+    if (!controls.sync) return problem(404, "not_found", "Not found.");
+    const [, , what, tid, tail, attId] = pure.split("/").filter(Boolean);
+    if (what === "refresh" && !tid) {
+      if (method !== "POST") return problem(405, "method", "Not allowed.");
+      if (!["changes", "recent", "full", "bodies"].includes(sent.scope as string)) return problem(400, "scope", "Unknown scope.");
+      const threadId = typeof sent.threadId === "string" ? sent.threadId : undefined;
+      if (threadId && sent.scope !== "bodies") return problem(400, "scope", "A conversation needs the bodies scope.");
+      const asked: { scope: string; threadId?: string; ran: boolean; result?: string } = { scope: sent.scope as string, ...(threadId ? { threadId } : {}), ran: false };
+      controls.refreshes.push(asked);
+      const stateBody = () => mirror("GET", "/mail/sync/state", {}).body as Body;
+      if (!threadId) return { status: 200, body: { state: stateBody() } };
+      // Like the service: the answer is `bodies.result`. A conversation the mirror does not hold is not_synced, one Gmail dropped is missing, a read of Gmail runs at most once a minute per
+      // conversation (until then nothing is read: deferred), and the thread revision does not move when a body mends.
+      const t = state.threads.get(threadId);
+      if (!t) return problem(404, "missing", "That conversation is gone.");
+      if (controls.unmirrored.has(threadId)) return problem(404, "not_synced", "That conversation is not mirrored yet.");
+      const incomplete = () => t.messages.some(m => m.contentGap?.parts.some(p => p.reason === "incomplete"));
+      const answer = (result: string, extra: Body = {}): Reply => { asked.result = result; return { status: 200, body: { state: stateBody(), bodies: { threadId, result, ...extra } } }; };
+      if (!incomplete()) return answer("complete");
+      const last = controls.revalidated.get(threadId);
+      if (controls.deferNext.delete(threadId)) return answer("deferred", { retryAfterSeconds: 20 });
+      if (last !== undefined && now() - last < 60_000) return answer("deferred", { retryAfterSeconds: Math.ceil((60_000 - (now() - last)) / 1000) });
+      controls.revalidated.set(threadId, now());
+      asked.ran = true;
+      mend(t);
+      return answer(incomplete() ? "still_incomplete" : "refreshed");
+    }
+    if (method !== "GET") return problem(405, "method", "Not allowed.");
+    // Like the service: every page of one listing repeats the change position read before its first page (it rides in the page cursor), and `complete`
+    // is true only for a whole, current mirror and a query it can answer exhaustively (free text reads a bounded set of words, so it never is).
+    const page = (reply: Reply, searching: boolean, snapshot = mirrorCursor(), text = ""): Reply => {
+      const b = reply.body as Body;
+      const unsupported = searching ? controls.unsupported : [];
+      const behind = controls.stale || ["recovering", "error", "reconnect"].includes(controls.phase);
+      const free = text.split(/\s+/).some(w => w && !/^-?[a-z_]+:/i.test(w));
+      const next = typeof b.nextCursor === "string" ? b.nextCursor + "_" + snapshot : null;
+      return { status: reply.status, body: { ...b, nextCursor: next, syncCursor: snapshot, source: "mirror", complete: controls.historyComplete && !behind && !unsupported.length && !free, unsupported } };
+    };
+    const bad = (key: string) => controls.malformed.delete(key);
+    if (what === "state") {
+      const all = [...state.threads.values()].filter(t => !has(t, "DRAFT"));
+      const msgs = all.flatMap(t => t.messages);
+      return { status: 200, body: { accountId, phase: controls.phase, recentReady: true, historyComplete: controls.historyComplete, counts: { threads: all.length, messages: msgs.length, bodiesPending: msgs.filter(m => controls.pendingBodies.has(m.messageId)).length, bodiesUnavailable: msgs.filter(m => m.contentGap && m.contentGap.status !== "alternative").length, files: msgs.reduce((n, m) => n + m.attachments.length, 0) }, syncCursor: mirrorCursor(), lastSyncedAt: iso(now()), nextAttemptAt: null, notifications: { state: "watching", expiresAt: iso(now() + 24 * HOUR) }, error: null } };
+    }
+    if (what === "threads" && !tid) {
+      const at = q.cursor ? /^(c\d+)_(m(\d+)x\d+)$/.exec(q.cursor) : null;
+      if (q.cursor && (!at || Number(at[3]) !== generation)) return problem(409, "stale_cursor", "stale cursor");
+      const limit = q.limit ? Number(q.limit) : 30;
+      if (!(limit >= 1 && limit <= 100)) return problem(400, "limit", "Too many rows asked for.");
+      const out2 = page(paged(select(q), { cursor: at?.[1], limit }), !!q.q, at?.[2], (q.q ?? "").replace(/\bin:anywhere\b/g, ""));
+      if (bad("mailSyncThreads")) (out2.body as Body).extra = true;
+      return out2;
+    }
+    if (what === "home") {
+      const f = q.filter ?? q.folder ?? "needs_reply";
+      return page(paged([...state.threads.values()].filter(t => inFolder(t, f)), { limit: q.limit ? Number(q.limit) : 30 }), false);
+    }
+    if (what === "labels") return { status: 200, body: { labels: labelList(), fetchedAt: iso(now()) } };
+    if (what === "changes") {
+      const n = /^m(\d+)x(\d+)$/.exec(q.cursor ?? "");
+      const last = state.log.length ? state.log[state.log.length - 1].n : 0;
+      const limit = q.limit ? Number(q.limit) : 200;
+      if (!limit || limit < 1 || limit > 500) return problem(400, "limit", "Too many changes asked for.");
+      if (!n) return problem(409, "stale_cursor", "stale cursor");
+      if (Number(n[1]) !== generation || Number(n[2]) > last) return { status: 200, body: { changedThreadIds: [], removedThreadIds: [], syncCursor: mirrorCursor(), resetRequired: true, hasMore: false, phase: controls.phase } };
+      const since = state.log.filter(e => e.n > Number(n[2]));
+      const slice = since.slice(0, limit);
+      const removed = new Set(slice.filter(e => e.gone).map(e => e.id));
+      const changed = new Set(slice.filter(e => !e.gone && !removed.has(e.id)).map(e => e.id));
+      const upTo = slice.length ? slice[slice.length - 1].n : Number(n[2]);
+      return { status: 200, body: { changedThreadIds: [...changed], removedThreadIds: [...removed], syncCursor: "m" + generation + "x" + upTo, resetRequired: false, hasMore: since.length > slice.length, phase: controls.phase } };
+    }
+    if (what === "threads") {
+      const t = state.threads.get(tid);
+      if (!t) return problem(404, "missing", "That conversation is gone.");
+      if (controls.unmirrored.has(tid)) return problem(404, "not_synced", "That conversation is not mirrored yet.");
+      // Work the service carried on after a `deferred` answer finishes by itself: from then on the saved copy is whole, with the same revision.
+      const finishes = controls.finishAt.get(tid);
+      if (finishes !== undefined && now() >= finishes) { controls.finishAt.delete(tid); mend(t); }
+      const shown = (m: Msg) => {
+        const pending = controls.pendingBodies.has(m.messageId);
+        const { html, contentGap, ...rest } = m;
+        const gap = contentGap && !pending ? { contentGap } : {};
+        const body = pending ? { text: "" } : contentGap && contentGap.status === "unavailable" ? { text: "" } : { text: m.text, ...(html === undefined ? {} : { html }) };
+        return { threadId: t.threadId, ...rest, ...body, ...gap };
+      };
+      const stateOf = (m: Msg) => controls.pendingBodies.has(m.messageId) ? "pending" : m.contentGap && m.contentGap.status !== "alternative" ? "unavailable" : "ready";
+      const out2 = { status: 200, body: { thread: row(t), messages: t.messages.map(shown), source: "mirror", fetchedAt: iso(now()), bodyStates: t.messages.map(m => ({ messageId: m.messageId, state: stateOf(m) })) } } as Reply;
+      if (bad("mailSyncDetail")) (out2.body as Body).bodyStates = [{ messageId: "nobody", state: "ready" }];
+      return out2;
+    }
+    if (what === "messages" && attId !== undefined && tail === "attachments") {
+      const att = attachmentOf(tid, attId);
+      return att ? { status: 200, bytes: new TextEncoder().encode("synthetic attachment " + att.name).buffer as ArrayBuffer, mimeType: att.mimeType } : problem(404, "missing", "That attachment is gone.");
+    }
+    return problem(404, "not_found", "Not found.");
+  };
 
   const quoted = (m: Msg, kind: "reply" | "forward") => {
     const from = m.from;
@@ -325,6 +469,7 @@ export function createFixture(options: FixtureOptions = {}) {
         return { threadId: t.threadId, ...m, ...body, ...(gap ? { contentGap: gap } : {}) };
       }) } } : problem(404, "missing", "That conversation is gone.");
     }
+    if (res === "sync") return mirror(method, pure, q, body);
     if (res === "changes") {
       const n = /^s(\d+)$/.exec(q.cursor ?? "");
       const last = state.log.length ? state.log[state.log.length - 1].n : 0;
@@ -464,10 +609,12 @@ export function createFixture(options: FixtureOptions = {}) {
   };
 
   const transport: Transport = async (operation, input) => {
-    controls.calls.push({ operation, account: typeof input.account === "string" ? input.account : undefined });
+    const call: { operation: string; account?: string; path?: string } = { operation, account: typeof input.account === "string" ? input.account : undefined };
+    controls.calls.push(call);
     if (controls.latency) await new Promise(r => setTimeout(r, controls.latency));
     if (controls.offline) throw new Error("Jarvis could not reach the server.");
     const route = mailRoute(operation, input);
+    call.path = route.path;
     const bad = controls.fail.get(operation);
     if (bad) { if (bad.once) controls.fail.delete(operation); return { status: bad.status, body: bad.body ?? { error: "fault", message: "" } }; }
     const reply = handle(route);
@@ -500,6 +647,17 @@ export function createFixture(options: FixtureOptions = {}) {
       rowFor(d);
     },
     sends: () => [...state.sends.values()],
+    /** The mirror starts over (a rebuild): every cursor it gave before is refused with `resetRequired`. */
+    resetMirror() { generation++; },
+    /** A message in a thread loses part of its body, or has a sender nobody can verify, as a damaged mail does. */
+    damage(id: string, messageId: string, patch: { contentGap?: ContentGap; text?: string; html?: string; from?: Sender; replyTo?: Addr[] }) {
+      const t = state.threads.get(id);
+      const m = t?.messages.find(x => x.messageId === messageId);
+      if (!t || !m) throw new Error("no message");
+      Object.assign(m, patch);
+      m.revision = "r" + ++counter;
+      bump(t);
+    },
     thread: (id: string) => state.threads.get(id),
     /** What the service keeps while the window is closed: a test reloads the real page and hands this back to a new fixture. */
     snapshot: () => JSON.stringify({ counter, threads: [...state.threads.values()].map(t => ({ ...t, labelIds: [...t.labelIds] })), drafts: [...state.drafts.values()], uploads: [...state.uploads.values()], sends: [...state.sends.values()], idem: [...state.idem], log: state.log, labels: [...state.labels.values()] }),

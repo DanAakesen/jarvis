@@ -4,13 +4,10 @@ import { Button, IconButton } from "../design/Buttons";
 import { useReflow } from "../design/useReflow";
 import { Empty, Failed, Loading } from "../design/Widget";
 import { MailBusy } from "./MailBusy.tsx";
-import { isKnown, isUnknown, plain, senderName, shortDate } from "./format.ts";
+import { emptyWords, isKnown, isUnknown, plain, senderName, shortDate } from "./format.ts";
 import { dragType } from "./MailSidebar.tsx";
 import type { MailState } from "./mail-store.ts";
 import type { ActionKind, Thread } from "./mail-types.ts";
-
-const none = (state: MailState, name: string) =>
-  state.query ? "No conversation matches that search." : state.unreadOnly ? "Nothing unread in " + name + "." : name === "Needs reply" ? "Nothing looks like it needs a reply." : name === "Waiting for others" ? "Nothing looks like it is waiting on someone." : name + " is empty.";
 
 /**
  * The conversation list: dense rows with the sender, subject, a one-line preview and the time, a + that opens the message under its row,
@@ -63,7 +60,7 @@ export function MailList({ state, name, cursor, bulk, boxRef, slotFor, onOpen, o
       {loading && <Loading shape="rows" rows={6} bare />}
       {state.retryAt !== null && <MailBusy until={state.retryAt} what={state.items.length ? "this list" : "the list"} empty={!state.items.length} />}
       {state.list === "error" && !state.items.length && state.retryAt === null && <Failed what="conversations" error={state.listError} retry={onRetry} />}
-      {!loading && state.list !== "error" && !state.items.length && <Empty icon={<EnvelopeOpen size={24} aria-hidden="true" />} title={state.nextCursor ? "No unread conversation in what is loaded yet." : none(state, name)}
+      {!loading && state.list !== "error" && !state.items.length && <Empty icon={<EnvelopeOpen size={24} aria-hidden="true" />} title={state.nextCursor ? "No unread conversation in what is loaded yet." : emptyWords(state, name)}
         action={state.nextCursor ? <Button onClick={onMore} disabled={state.list !== "idle"}>Load more</Button> : undefined} />}
       {!!state.items.length && <div className="jv-mail-rows" data-mail-rows>
         {/* A list of disclosures, not a listbox: a row's reader and reply editor are real controls, so they cannot sit inside an option. One row at a time is a tab stop; j, k and the arrows move it. */}

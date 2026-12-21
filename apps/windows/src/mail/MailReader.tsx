@@ -13,6 +13,7 @@ import { MailBusy } from "./MailBusy.tsx";
 import { lowest, recallScroll, rememberScroll, type ReaderHeight } from "./readerHeight.ts";
 import type { ActionKind, Address, Attachment, DraftMode, Message, Place, Sender, Status } from "./mail-types.ts";
 import type { MailState } from "./mail-store.ts";
+import { recoverNote } from "./recover.ts";
 
 const parties = (message: Pick<Message, "from" | "to" | "cc">) => [
   "From " + senderFull(message.from), message.to.length ? "To " + fullAddresses(message.to) : "", message.cc.length ? "Cc " + fullAddresses(message.cc) : "",
@@ -125,13 +126,15 @@ function Grip({ height }: { height: ReaderHeight }) {
  * resizes it. A reply opens as a second column beside the letter (one Original/Reply switch when narrow).
  * `compose` is the reply's editor, passed in so the same one stays mounted while the column slides in and out.
  */
-export function MailReader({ state, place, status, active, setActive, aim, height, act, label, reply, suggest, ask, download, openLink, retry, compose, replyOpen, onReplyGone, resume, replyMode, replyOrigin, replyAsked, frozen }: {
-  state: Pick<MailState, "detail" | "detailState" | "detailError" | "detailRetryAt" | "detailContent">; place: Place; status: Status | null; active: string; setActive: (id: string) => void;
+export function MailReader({ state, place, status, active, setActive, aim, height, act, label, reply, suggest, ask, download, openLink, retry, recover, compose, replyOpen, onReplyGone, resume, replyMode, replyOrigin, replyAsked, frozen }: {
+  state: Pick<MailState, "detail" | "detailState" | "detailError" | "detailRetryAt" | "detailContent" | "recovery" | "recoverAt">; place: Place; status: Status | null; active: string; setActive: (id: string) => void;
   /** The message Home pointed at: opened and focused once when it arrives. */
   aim?: { id: string; n: number } | null;
   height: ReaderHeight; act: (action: ActionKind) => void; label: (anchor: HTMLElement) => void;
   reply: (mode: DraftMode, message: Message) => void; suggest: (message: Message) => void; ask: (text: string) => void;
   download: (message: Message, file: Attachment) => void; openLink: (url: string) => void; retry: () => void;
+  /** Dan's explicit request to read a truncated message again. Nothing else calls it. */
+  recover: () => void;
   compose?: ReactNode; replyOpen?: boolean; onReplyGone?: () => void;
   /** Saved replies of this conversation that are closed, each beside the message it answers. */
   resume?: { id: string; label: string; open: () => void }[];
@@ -158,6 +161,7 @@ export function MailReader({ state, place, status, active, setActive, aim, heigh
   const where = place.kind === "folder" ? place.id : "";
   const current = chosenMessage(detail, active) ?? undefined;
   const missing = !!detail && !!active && !current;
+  const note = detail && !frozen ? recoverNote(detail, state.recovery, state.recoverAt !== null) : null;
   const assist = !!status?.capabilities.assist;
   const canReply = !!status?.capabilities.drafts && !!status.capabilities.send && !!current;
   const mounted = !!compose;
@@ -325,6 +329,8 @@ export function MailReader({ state, place, status, active, setActive, aim, heigh
             onScroll={event => rememberScroll(thread.threadId, event.currentTarget.scrollTop)}>
             {missing && <p className="jv-mail-note" role="status" data-missing="">That message is no longer in this conversation, so nothing is selected for Jarvis or a reply.{" "}
               <button type="button" className="jv-link" onClick={() => setActive("")}>Use the latest message</button></p>}
+            {note && <p className="jv-mail-note" role="status" data-recover={note.phase}>{note.text}{note.ask && <>{" "}
+              <button type="button" className="jv-link" disabled={!note.enabled} onClick={recover}>Read again</button></>}</p>}
             {detail.messages.map((message, index) => {
               const last = index === detail.messages.length - 1;
               const expanded = collapsed[message.messageId] ?? (last || (index === 0 && detail.messages.length === 1));

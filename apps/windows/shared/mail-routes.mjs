@@ -66,6 +66,21 @@ export function mailRoute(operation, input = {}) {
     case "mailHome": return get(query("/mail/home", { filter: filters.has(input.filter) ? input.filter : bad("filter"), limit: limit(input.limit) }));
     case "mailDetail": return get(query("/mail/threads/" + need(input.threadId, "thread"), { messageId: maybe(input.messageId, "message") }));
     case "mailChanges": return get(query("/mail/changes", { cursor: need(input.cursor, "cursor") }));
+    // The shared Mail mirror (additive `/mail/sync/*` reads, same account header). Cursors are the mirror's own and opaque. Writes stay on `/mail/*`.
+    case "mailSyncState": return get("/mail/sync/state");
+    case "mailSyncThreads": {
+      const folder = folders.has(input.folder) ? input.folder : bad("folder");
+      const labelId = maybe(input.labelId, "label");
+      if ((folder === "label") !== !!labelId) bad("folder");
+      return get(query("/mail/sync/threads", { folder, labelId, q: input.q ? text(input.q, "search", 1024) : undefined, cursor: maybe(input.cursor, "cursor"), limit: limit(input.limit) }));
+    }
+    case "mailSyncHome": return get(query("/mail/sync/home", { filter: filters.has(input.filter) ? input.filter : bad("filter"), limit: limit(input.limit) }));
+    case "mailSyncDetail": return get("/mail/sync/threads/" + need(input.threadId, "thread"));
+    case "mailSyncChanges": return get(query("/mail/sync/changes", { cursor: need(input.cursor, "cursor"), limit: input.limit == null ? undefined : Number.isInteger(input.limit) && input.limit >= 1 && input.limit <= 500 ? input.limit : bad("limit") }));
+    case "mailSyncLabels": return get("/mail/sync/labels");
+    // The one write on the mirror's routes: Dan's explicit request to read truncated bodies again, for one conversation of any age when `threadId` is given. Only that scope is offered; the service bounds and rate-limits it.
+    case "mailSyncRefresh": return send("POST", "/mail/sync/refresh", { scope: input.scope === "bodies" ? "bodies" : bad("scope"), ...(input.threadId == null ? {} : { threadId: need(input.threadId, "thread") }) });
+    case "mailSyncAttachment": return get("/mail/sync/messages/" + need(input.messageId, "message") + "/attachments/" + need(input.attachmentId, "attachment"), true);
     case "mailActions": {
       const items = input.items;
       if (!Array.isArray(items) || !items.length || items.length > 100) bad("items");

@@ -9,7 +9,7 @@ import { createHub } from "../src/mail/hub.ts";
 import { createComposer, draftUnreadable } from "../src/mail/compose.ts";
 import { createMailStore, visibleItems } from "../src/mail/mail-store.ts";
 import { MailError } from "../src/mail/mail-types.ts";
-import { parseAddresses, isEmail, size, decodeEntities } from "../src/mail/format.ts";
+import { parseAddresses, isEmail, size, decodeEntities, emptyWords } from "../src/mail/format.ts";
 import { createMailCache } from "../src/mail/mail-cache.ts";
 import { deriveSelection } from "../src/mail/assist.ts";
 import { bodyOf, readsBody } from "../src/mail/body.ts";
@@ -105,6 +105,31 @@ test("store: only the newest view lands, and the account changing mid-request dr
   await pending;
   assert.equal(store.state.accountId, null);
   assert.equal(store.state.items.length, 0, "nothing from the old account stays on screen");
+});
+
+test("store: an empty search that may be partial says nothing was found yet, a complete one says no match", async () => {
+  const fx = createFixture();
+  const base = createAdapter(fx.transport, () => fx.accountId);
+  let claim = false;
+  const adapter = { ...base, threads: async query => ({ ...(await base.threads(query)), ...(claim === "none" ? {} : { complete: claim }) }) };
+  const store = createMailStore({ adapterFor: () => adapter, settleMs: 0 });
+  await store.init();
+  const words = () => emptyWords(store.state, "Inbox");
+  await store.setQuery("zzz-no-such-word");
+  assert.equal(store.state.items.length, 0);
+  assert.equal(store.state.partial, true);
+  assert.match(words(), /Nothing found yet.*more results may exist/);
+  assert.doesNotMatch(words(), /No conversation matches/);
+  claim = true;
+  await store.setQuery("zzz-no-such-word-2");
+  assert.equal(store.state.partial, false);
+  assert.equal(words(), "No conversation matches that search.");
+  claim = "none"; // the direct service makes no claim
+  await store.setQuery("zzz-no-such-word-3");
+  assert.equal(words(), "No conversation matches that search.");
+  claim = false;
+  await store.setQuery("");
+  assert.equal(store.state.partial, true, "the flag follows the page, never an older view");
 });
 
 test("actions: a mixed bulk result keeps what applied, restores what did not, and reloads", async () => {

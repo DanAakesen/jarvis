@@ -1,5 +1,6 @@
 import { mailReceipt } from "../../shared/mail-routes.mjs";
 import { decodeEntities } from "./format.ts";
+import { decodeBodies, decodeSyncChanges, decodeSyncDetail, decodeSyncLabels, decodeSyncPage, decodeSyncState } from "./sync-wire.ts";
 import { MailError, type ActionItem, type ActionKind, type ActionResult, type Changes, type Detail, type Draft, type DraftCreate, type DraftPatch, type HomeFilter, type Label, type MailAdapter, type Page, type Receipt, type Status, type ThreadsQuery, type Attachment } from "./mail-types.ts";
 
 export type Reply = { status: number; body?: unknown; bytes?: ArrayBuffer | Uint8Array; mimeType?: string };
@@ -15,8 +16,8 @@ function problem(reply: Reply): MailError {
   const body = reply.body && typeof reply.body === "object" ? reply.body as { error?: unknown; message?: unknown; retryAfterSeconds?: unknown; outcomeUnknown?: unknown; retryable?: unknown } : {};
   const message = typeof body.message === "string" && body.message.length < 300 ? body.message : "";
   const retryAfterMs = typeof body.retryAfterSeconds === "number" && body.retryAfterSeconds > 0 ? Math.min(3600, body.retryAfterSeconds) * 1000 : undefined;
-  const reason = typeof body.error === "string" && body.error.length < 60 ? body.error : undefined;
-  const opts = { retryAfterMs, outcomeUnknown: body.outcomeUnknown === true, status: reply.status, reason, ...(body.retryable === false ? { retryable: false as const } : {}) };
+  const reason = typeof body.error === "string" && /^[a-z_]{1,64}$/.test(body.error) ? body.error : undefined;
+  const opts = { retryAfterMs, outcomeUnknown: body.outcomeUnknown === true, status: reply.status, ...(reason ? { reason } : {}), ...(body.retryable === false ? { retryable: false as const } : {}) };
   switch (reply.status) {
     case 401: return new MailError("auth", message || "Sign in to Jarvis again.", opts);
     // Gmail access that has expired is a 403 `reconnect`; any other 403 is a permission Google or the service refused. Neither is a Jarvis sign-in problem.
@@ -74,6 +75,11 @@ export function createAdapter(transport: Transport, account: () => string | null
   };
   const json = async (operation: string, input?: Record<string, unknown>, expect?: number[]) => (await call(operation, input, expect)).body;
   const needAccount = () => { if (!account()) throw new MailError("unavailable", "Mail is not connected."); };
+  const refreshThread = async (threadId: string) => {
+    needAccount();
+    const body = object(await json("mailSyncRefresh", { scope: "bodies", threadId }));
+    return decodeBodies(body.bodies, threadId);
+  };
   const page = (value: unknown): Page => {
     const p = object(value);
     // Gmail escapes snippets as HTML; they are shown as plain text, so the entities are decoded once here, for every list and widget.
@@ -94,6 +100,12 @@ export function createAdapter(transport: Transport, account: () => string | null
     return o[key];
   };
   const label = (value: unknown): Label => { const l = object(value); str(l.id); str(l.name); return l as unknown as Label; };
+  const direct = async (threadId: string, messageId?: string) => {
+    needAccount();
+    const d = object(await json("mailDetail", { threadId, messageId }).catch(e => { throw readFailure(e); }));
+    object(d.thread); list(d.messages);
+    return d as unknown as Detail;
+  };
   return {
     async status() {
       const s = object(await json("mailStatus"));
@@ -112,16 +124,38 @@ export function createAdapter(transport: Transport, account: () => string | null
     async deleteLabel(id, revision) { needAccount(); await call("mailLabelDelete", { id, revision, key: crypto.randomUUID() }); },
     async threads(q: ThreadsQuery) { needAccount(); return page(await json("mailThreads", { ...q }).catch(e => { throw readFailure(e); })); },
     async home(filter: HomeFilter, limit: number) { needAccount(); return page(await json("mailHome", { filter, limit }).catch(e => { throw readFailure(e); })); },
-    async detail(threadId, messageId) {
-      needAccount();
-      const d = object(await json("mailDetail", { threadId, messageId }).catch(e => { throw readFailure(e); }));
-      object(d.thread); list(d.messages);
-      return d as unknown as Detail;
-    },
+    async detail(threadId, messageId) { return direct(threadId, messageId); },
     async changes(cursor) {
       needAccount();
       const c = object(await json("mailChanges", { cursor }));
       return { changedThreadIds: list(c.changedThreadIds) as string[], removedThreadIds: list(c.removedThreadIds) as string[], syncCursor: str(c.syncCursor), resetRequired: c.resetRequired === true } satisfies Changes;
+    },
+    async recover(threadId) {
+      let asked;
+      try { asked = await refreshThread(threadId); }
+      catch (error) {
+        // The mirror does not hold the conversation: one direct read, nothing was refreshed.
+        if (error instanceof MailError && error.code === "not-found" && error.reason === "not_synced") return { detail: await direct(threadId), result: "direct" };
+        throw error;
+      }
+      return { detail: decodeSyncDetail(await json("mailSyncDetail", { threadId })), ...asked };
+    },
+    async settle(threadId) { needAccount(); return decodeSyncDetail(await json("mailSyncDetail", { threadId })); },
+    mirror: {
+      async state() { needAccount(); return decodeSyncState(await json("mailSyncState")); },
+      async threads(q: ThreadsQuery) { needAccount(); return decodeSyncPage(await json("mailSyncThreads", { ...q })); },
+      async home(filter: HomeFilter, limit: number) { needAccount(); return decodeSyncPage(await json("mailSyncHome", { filter, limit })); },
+      async detail(threadId) { needAccount(); return decodeSyncDetail(await json("mailSyncDetail", { threadId })); },
+      async changes(cursor, limit) { needAccount(); return decodeSyncChanges(await json("mailSyncChanges", { cursor, limit })); },
+      async labels() { needAccount(); return decodeSyncLabels(await json("mailSyncLabels")); },
+      refreshThread,
+      async download(messageId, attachmentId) {
+        needAccount();
+        const reply = await call("mailSyncAttachment", { messageId, attachmentId });
+        if (!reply.bytes) throw fail();
+        const copy = new Uint8Array(reply.bytes).slice();
+        return { mimeType: reply.mimeType ?? "application/octet-stream", bytes: copy.buffer };
+      },
     },
     async act(items: ActionItem[], action: ActionKind, labelId?: string) {
       needAccount();

@@ -55,6 +55,7 @@ contextBridge.exposeInMainWorld("jarvisWindow", {
   // Electron wraps a failure in its own words; the page shows only what Jarvis said.
   workspace: (operation, input) => ipcRenderer.invoke("owner:workspace", operation, input).catch(error => { throw new Error(String(error?.message ?? error).replace(/^Error invoking remote method '[^']+': (?:Error: )?/, "")); }),
   mail: (operation, input) => ipcRenderer.invoke("owner:mail", operation, input).catch(error => { throw new Error(String(error?.message ?? error).replace(/^Error invoking remote method '[^']+': (?:Error: )?/, "")); }),
+  mailbox: (operation, input) => ipcRenderer.invoke("owner:mailbox", operation, input).catch(error => { throw new Error(String(error?.message ?? error).replace(/^Error invoking remote method '[^']+': (?:Error: )?/, "")); }),
   uploadAttachment: (name,bytes)=>ipcRenderer.invoke("owner:upload-attachment",name,bytes),
   mailSave: (name,bytes)=>ipcRenderer.invoke("owner:mail-save",name,bytes),
   mailSelect: value=>ipcRenderer.invoke("owner:mail-selection",value),

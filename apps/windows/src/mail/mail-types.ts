@@ -7,8 +7,8 @@
  */
 
 export type Address = { email: string; name?: string };
-/** A sender the service could not turn into a verified address. `name` is header text to show, never an address to write to. */
-export type UnknownSender = { email: ""; unknown: true; name?: string };
+/** A sender the service could not turn into a verified address. `name` is header text to show, never an address to write to. The service's word for it is `unknown: true`; the empty `email` keeps clients that read `.email` working, and a sender without `email` is treated the same. */
+export type UnknownSender = { email?: ""; unknown: true; name?: string };
 export type Sender = Address | UnknownSender;
 export type Attachment = { id: string; name: string; mimeType: string; size: number };
 
@@ -52,9 +52,50 @@ export type Status = {
 };
 export type Label = { id: string; name: string; type: "system" | "user"; unread: number | null; revision: string };
 
-export type Page = { items: Thread[]; nextCursor: string | null; syncCursor: string | null; stale: boolean; fetchedAt: string };
+export type Page = {
+  items: Thread[]; nextCursor: string | null; syncCursor: string | null; stale: boolean; fetchedAt: string;
+  /** The mirror (or the local copy) holds the whole history, so counts are exhaustive. Absent on the direct service. */
+  complete?: boolean;
+  /** Search terms outside the supported subset. They were not applied, so the result is not exhaustive for them. */
+  unsupported?: string[];
+};
+/** A search result may be called exhaustive only when nothing is stale, the history is whole and no term was left out. */
+export const exhaustive = (page: Page) => page.complete === true && !page.stale && (page.unsupported ?? []).length === 0;
+/** The page itself says more may exist. The direct service makes no claim, so it is not partial. */
+export const partial = (page: Page) => page.complete === false || (page.unsupported ?? []).length > 0;
 export type ThreadsQuery = { folder: FolderId | "label"; labelId?: string; q?: string; cursor?: string; limit?: number };
 export type Changes = { changedThreadIds: string[]; removedThreadIds: string[]; syncCursor: string; resetRequired: boolean };
+/**
+ * The additive mirror reads (`/mail/sync/*`): the shapes of the direct reads plus freshness. Its cursors are its own and opaque, never exchanged
+ * with the direct `changes` feed. Writes stay on `/mail/*` with the exact Gmail revision.
+ */
+export type SyncPhase = "idle" | "recent" | "history" | "recovering" | "paused" | "reconnect" | "error";
+export type SyncState = {
+  accountId: string; phase: SyncPhase; recentReady: boolean; historyComplete: boolean;
+  counts: { threads: number; messages: number; bodiesPending: number; bodiesUnavailable: number; files: number };
+  syncCursor: string | null; lastSyncedAt: string | null; nextAttemptAt: string | null;
+  notifications: { state: "off" | "watching" | "expired"; expiresAt: string | null }; error: string | null;
+};
+export type SyncChanges = Changes & { hasMore: boolean; phase: SyncPhase };
+export interface Mirror {
+  state(): Promise<SyncState>;
+  threads(query: ThreadsQuery): Promise<Page>;
+  home(filter: HomeFilter, limit: number): Promise<Page>;
+  /** Messages carry `bodyState` and `contentGap` exactly as the mirror stated them. */
+  detail(threadId: string): Promise<Detail>;
+  changes(cursor: string, limit?: number): Promise<SyncChanges>;
+  labels(): Promise<Label[]>;
+  download(messageId: string, attachmentId: string): Promise<{ mimeType: string; bytes: ArrayBuffer }>;
+  /**
+   * Asks the service to read the truncated bodies of one conversation of any age again (`POST /mail/sync/refresh`, scope `bodies` with `threadId`). Only Dan's explicit request calls it.
+   * The answer is `bodies.result` of the 200 body. A conversation the mirror does not hold is `not-found` with reason `not_synced`, one Gmail dropped is `not-found` with reason `missing`.
+   */
+  refreshThread(threadId: string): Promise<{ result: BodiesResult; retryAfterMs?: number }>;
+}
+/** `refreshed`: nothing is cut short any more. `still_incomplete`: Gmail was read and a body is still cut short. `deferred`: nothing was read now (the service is busy, paused or did not finish in time). `complete`: nothing was cut short and Gmail was not read. */
+export type BodiesResult = "refreshed" | "still_incomplete" | "deferred" | "complete";
+/** What a read-again gave back: the saved conversation and what the service said. `direct` is the one direct read made when the mirror did not hold the conversation. */
+export type Reread = { detail: Detail; result: BodiesResult | "direct"; retryAfterMs?: number };
 
 export type ActionKind = "read" | "unread" | "star" | "unstar" | "important" | "unimportant" | "archive" | "inbox" | "spam" | "unspam" | "trash" | "restore" | "add_label" | "remove_label";
 export type ActionItem = { threadId: string; messageId?: string; expectedRevision: string };
@@ -81,14 +122,14 @@ export type Receipt = { sendId: string; status: SendStatus; cancelUntil: string;
 /** `content`: the service read the conversation and found a message it cannot show whole. The same read gives the same answer, so it is never retried by itself. */
 export type ErrorCode = "auth" | "scope" | "reconnect" | "not-found" | "conflict" | "too-large" | "throttled" | "unavailable" | "invalid" | "network" | "server" | "content";
 export class MailError extends Error {
-  code: ErrorCode; retryAfterMs?: number; outcomeUnknown: boolean; status: number;
-  /** The service's own word for a `content` failure (for example `incomplete_content`). */
-  reason?: string;
+  /** The service's own short reason (`incomplete_content` for a `content` failure; `not_synced`, `missing`, `stale_cursor`... from the mirror), when it gave one. Never shown; only used to tell apart answers that share a status. */
+  code: ErrorCode; retryAfterMs?: number; outcomeUnknown: boolean; status: number; reason?: string;
   /** The service said the same request fails the same way (`retryable: false`). */
   retryable?: false;
   constructor(code: ErrorCode, message: string, opts: { retryAfterMs?: number; outcomeUnknown?: boolean; status?: number; reason?: string; retryable?: false } = {}) {
     super(message); this.name = "MailError"; this.code = code;
-    this.retryAfterMs = opts.retryAfterMs; this.outcomeUnknown = opts.outcomeUnknown ?? false; this.status = opts.status ?? 0; this.reason = opts.reason; this.retryable = opts.retryable;
+    this.retryAfterMs = opts.retryAfterMs; this.outcomeUnknown = opts.outcomeUnknown ?? false; this.status = opts.status ?? 0; this.retryable = opts.retryable;
+    if (opts.reason) this.reason = opts.reason;
   }
 }
 export const isContentError = (error: unknown): error is MailError => error instanceof MailError && error.code === "content";
@@ -104,6 +145,12 @@ export interface MailAdapter {
   home(filter: HomeFilter, limit: number): Promise<Page>;
   detail(threadId: string, messageId?: string): Promise<Detail>;
   changes(cursor: string): Promise<Changes>;
+  /** Dan's explicit request to read a truncated message again: the service re-reads Gmail once for that conversation (bounded, rate limited) and the saved result is read back. Absent when there is no mirror. */
+  recover?(threadId: string): Promise<Reread>;
+  /** The saved copy of one conversation and nothing else: `GET /mail/sync/threads/:id`, never a POST, never Gmail and never a direct read. It is how a body the service finished after a `deferred` answer arrives. Absent when there is no mirror. */
+  settle?(threadId: string): Promise<Detail>;
+  /** The shared Mail mirror. Absent on a transport that has none; a service without the routes answers `not-found` to `state()`. */
+  mirror?: Mirror;
   act(items: ActionItem[], action: ActionKind, labelId?: string): Promise<ActionResult[]>;
   createDraft(input: DraftCreate, key: string): Promise<Draft>;
   getDraft(id: string): Promise<Draft>;
