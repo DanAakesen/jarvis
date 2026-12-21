@@ -96,7 +96,9 @@ final class JarvisNavigationUITests: XCTestCase {
         let first = item.label
         let position = element("today.briefing.position")
         XCTAssertTrue(position.waitForExistence(timeout: 5), "More than one message shows its position")
-        XCTAssertLessThan(element("today.briefing.dismiss").frame.minY, item.frame.minY, "The answer buttons sit in the card header")
+        let dismiss = element("today.briefing.dismiss")
+        XCTAssertLessThan(dismiss.frame.minY, item.frame.minY, "The answer buttons lie over the card's top, above the message's first line")
+        XCTAssertGreaterThanOrEqual(dismiss.frame.maxX, item.frame.maxX, "The answer buttons sit at the card's top right")
         XCTAssertGreaterThan(position.frame.minY, item.frame.maxY - 1, "Paging sits under the message")
         element("today.briefing.next").tap()
         XCTAssertTrue(waitUntil(timeout: 5) { self.element("today.briefing.item").label != first }, "Next shows another message")
