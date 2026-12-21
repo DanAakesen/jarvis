@@ -9,7 +9,7 @@ const text=(path:string,label:string,limit:number,long=false):Field=>({path,labe
 export const groups:Record<string,Field[]>={
   Instructions:[
     text("identity.description","Jarvis Soul",3000,true),text("aboutMe.text","About me",3000,true),choice("personality.responseStyle","Response length","personalityResponseStyles"),
-    text("homeBrief.instruction","Daily brief instructions",2000,true),num("homeBrief.maxVisibleLines","Daily brief lines",1,6),toggle("presentation.showWork","Show work in Chat"),
+    text("homeBrief.instruction","Daily brief instructions",2000,true),num("homeBrief.maxVisibleLines","Daily brief lines",1,6),text("homeBriefing.instruction","Home briefing instruction",2000,true),toggle("presentation.showWork","Show work in Chat"),
     text("voice.sharedViewInstruction","Camera and screen instructions",2000,true)],
   Voice:[toggle("voice.minimizeWindowsOnVoiceStart","Minimize windows when voice starts")],
   Memory:[toggle("memory.automaticCapture","Capture memories automatically"),toggle("memory.captureHealthAndFinance","Capture health and finance"),num("memory.searchTopK","Search results"),num("memory.similarityThreshold","Similarity threshold",0,1,.01),num("memory.graphTextSimilarityThreshold","Graph similarity threshold",0,1,.01)],
@@ -66,6 +66,15 @@ export function fieldsFor(report:SettingsReport) {
 }
 function strings(value:unknown){
   return Array.isArray(value)?[...new Set(value.filter((x):x is string=>typeof x==="string"&&!!x.trim()))]:[];
+}
+
+/** The fixed Home instructions the server sends beside the owner's own. Shown read-only; every line is kept as sent. */
+export function homeRules(report:SettingsReport):{format:string[];privacy:string[]}|undefined{
+  const rules=getPath(report.options,"homeBriefingFixed");
+  if(!rules||typeof rules!=="object"||Array.isArray(rules))return;
+  const lines=(value:unknown)=>Array.isArray(value)?value.filter((x):x is string=>typeof x==="string"&&!!x.trim()):[];
+  const {format,privacy}=rules as ObjectTree;
+  return {format:lines(format),privacy:lines(privacy)};
 }
 
 export function roleModels(report:SettingsReport,role:string){

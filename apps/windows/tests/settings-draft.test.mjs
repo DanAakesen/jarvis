@@ -1,6 +1,6 @@
 import {test} from "node:test";
 import assert from "node:assert/strict";
-import {fieldsFor,getPath,settingsPatch} from "../src/ui/settings-fields.ts";
+import {fieldsFor,getPath,homeRules,settingsPatch} from "../src/ui/settings-fields.ts";
 import {workspaceRequest} from "../electron/workspace-request.mjs";
 
 test("the shared camera and screen instruction is an ordinary Instructions text on /settings, and a blank value is a real value that is shown and sent as blank",()=>{
@@ -18,10 +18,27 @@ test("legacy presence settings stay out of Instructions and unrelated edits",()=
   const personality={responseStyle:"concise",modeInstructions:{present:"legacy",away:"legacy",on_the_move:"legacy"}};
   const groups=fieldsFor({settings:{personality},options:{}});
   assert(!Object.values(groups).flat().some(f=>f.path.startsWith("personality.modeInstructions.")));
-  for(const path of ["identity.description","aboutMe.text","personality.responseStyle","presentation.showWork","homeBrief.instruction","homeBrief.maxVisibleLines"]){
+  for(const path of ["identity.description","aboutMe.text","personality.responseStyle","presentation.showWork","homeBrief.instruction","homeBrief.maxVisibleLines","homeBriefing.instruction"]){
     assert(groups.Instructions.some(f=>f.path===path),path);
   }
   assert.deepEqual(settingsPatch({"personality.responseStyle":"balanced"}),{personality:{responseStyle:"balanced"}});
+});
+
+test("the Home briefing instruction is its own long field, and clearing it saves an empty value",()=>{
+  const field=fieldsFor({settings:{},options:{}}).Instructions.find(f=>f.path==="homeBriefing.instruction");
+  assert.equal(field.kind,"long");
+  assert.equal(field.limit,2000);
+  assert.deepEqual(settingsPatch({"homeBriefing.instruction":""}),{homeBriefing:{instruction:""}});
+  assert.deepEqual(settingsPatch({"homeBrief.instruction":"x"}),{homeBrief:{instruction:"x"}});
+});
+
+test("the fixed Home rules are shown as sent and are absent when the server sends none",()=>{
+  const rules={format:["Return the briefing as JSON.","Return the briefing as JSON.","  "," ",7],privacy:["Never show a credential."]};
+  assert.deepEqual(homeRules({settings:{},options:{homeBriefingFixed:rules}}),{format:["Return the briefing as JSON.","Return the briefing as JSON."],privacy:["Never show a credential."]});
+  assert.deepEqual(homeRules({settings:{},options:{homeBriefingFixed:{}}}),{format:[],privacy:[]});
+  assert.equal(homeRules({settings:{},options:{}}),undefined);
+  assert.equal(homeRules({settings:{},options:{homeBriefingFixed:["x"]}}),undefined);
+  assert.equal(homeRules({settings:{},options:{homeBriefingFixed:"x"}}),undefined);
 });
 
 test("legacy Research settings and model stay hidden without hiding other roles",()=>{
