@@ -129,6 +129,19 @@ export interface DraftProvenance {
   readonly id: string;
   readonly digest: string;
   readonly start: number;
+  /** Set by the store only, from the locked row; a value a caller passes in is ignored. */
+  readonly run?: DraftRun;
+}
+
+/**
+ * The unbroken run of passages the backend added with consecutive exact writes, ending at the revision this provenance describes:
+ * `base` is the revision the first of them was added to, `start` is where it starts in the text, and `digest` is the SHA-256 (hex)
+ * of the text from `start` to the end. An ordinary edit ends the run, so the next passage begins a new one.
+ */
+export interface DraftRun {
+  readonly base: number;
+  readonly start: number;
+  readonly digest: string;
 }
 
 export interface ConversationDraft {

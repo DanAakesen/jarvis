@@ -22,6 +22,12 @@ import type { ConversationDraft } from './conversation-store.js';
  * sort out.
  *
  * Nothing here holds state: the class stays the `app.draftHandoffs` policy object the routes and the tool already use.
+ *
+ * Passages the backend adds one after another make a run. The same write also stores where the run began (the revision its first
+ * passage was added to, where it starts in the text and its digest), valid only for the revision it was written with and only while
+ * every passage of the run followed the previous text exactly. That is what lets a send of the revision before the run's first
+ * passage cut the whole run, and lets the composites in between be refused by revision alone. Nothing of the run rides on the
+ * draft responses: a client still reads only the latest marker.
  */
 declare module 'fastify' {
   interface FastifyInstance {
@@ -67,13 +73,37 @@ export class DraftHandoffs {
   }
 
   /**
-   * What stays in the draft when a Send of `sentRevision` commits after a passage was added to that revision: the passage alone,
-   * or `undefined` when the draft is not exactly that revision plus that passage (then nothing is cut). It runs inside the
-   * transaction that stores the message, on the row it just locked, so it reads and never changes anything.
+   * The unbroken run of passages that ends at this revision, when the store vouches for it: where it starts, and the revision its
+   * first passage was added to. The run the store recorded counts only when the text from its start is exactly the digested run, it
+   * starts at a block boundary and it does not begin after the latest passage; otherwise (and for a draft an older backend wrote,
+   * which recorded only the latest passage) the run is the latest passage alone, added to the revision before this one.
+   */
+  verifiedRun(draft: ConversationDraft): { readonly base: number; readonly start: number } | undefined {
+    const latest = this.passageOf(draft);
+    if (!latest) return undefined;
+    const run = draft.handoff?.run;
+    if (run && Number.isInteger(run.base) && run.base >= 0 && run.base < draft.revision && Number.isInteger(run.start)
+      && run.start >= 0 && run.start <= latest.start && (run.start === 0 || draft.text.slice(run.start - 2, run.start) === '\n\n')
+      && draftHandoffDigest(draft.text.slice(run.start)) === run.digest) {
+      return { base: run.base, start: run.start };
+    }
+    return { base: latest.handoff.baseRevision, start: latest.start };
+  }
+
+  /**
+   * What stays in the draft when a Send of `sentRevision` commits after passages were added to it: the passages that came after
+   * the sent words, or `undefined` when the draft is not exactly the run the store vouches for (then nothing is cut). A send of the
+   * revision the run's first passage was added to leaves the whole run; a send of the revision before the latest passage (a
+   * composite sent first) leaves the latest passage alone. A send between those two cannot be cut, because the row keeps only the
+   * two boundaries. It runs inside the transaction that stores the message, on the row it just locked, so it reads and never
+   * changes anything.
    */
   remainderAfterSend(draft: ConversationDraft, sentRevision: number): string | undefined {
-    const found = this.passageOf(draft);
-    return found && found.start > 0 && found.handoff.baseRevision === sentRevision ? found.passage : undefined;
+    const latest = this.passageOf(draft);
+    const run = this.verifiedRun(draft);
+    if (!latest || !run) return undefined;
+    if (sentRevision === latest.handoff.baseRevision) return latest.start > 0 ? latest.passage : undefined;
+    return sentRevision === run.base && run.start > 0 ? draft.text.slice(run.start) : undefined;
   }
 
   /** The draft as a client reads it: with the handoff that made exactly this revision, when the store vouches for one. */

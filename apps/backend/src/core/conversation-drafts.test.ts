@@ -145,9 +145,10 @@ it('keeps the passage alone when a send of the revision before it commits, only 
   // Without proof the draft stays whole, as for any older revision.
   expect(sendDraft(added, 1, '9')).toEqual({ next: { text: 'A\n\nP', revision: 2, sentRevision: 1, sentMessageId: '9' } });
   expect(sendDraft(added, 1, '9', () => undefined)).toEqual({ next: { text: 'A\n\nP', revision: 2, sentRevision: 1, sentMessageId: '9' } });
-  // Only the revision directly before is asked about; a send of the draft itself clears it as before; a repeat is refused.
+  // What the proof vouches for is the policy's decision: an older revision it does not vouch for stays whole, and a send of the draft
+  // itself clears it as before; a repeat is refused.
   const further = { ...added, revision: 3 };
-  expect(sendDraft(further, 1, '9', proof)).toEqual({ next: { text: 'A\n\nP', revision: 3, sentRevision: 1, sentMessageId: '9' } });
+  expect(sendDraft(further, 1, '9', () => undefined)).toEqual({ next: { text: 'A\n\nP', revision: 3, sentRevision: 1, sentMessageId: '9' } });
   expect(sendDraft(added, 2, '9', proof)).toEqual({ next: { text: '', revision: 3, sentRevision: 2, sentMessageId: '9' } });
   expect(sendDraft({ ...noStoredDraft, text: 'P', revision: 3, sentRevision: 1, sentMessageId: '9' }, 1, '10', proof)).toEqual({
     refused: { sentRevision: 1, messageId: '9' },
@@ -170,15 +171,16 @@ it('refuses the intermediate composite once the revision it was built from was s
   // The current draft, a new message and any other older revision are not held back, and no text is compared.
   expect(sendDraft(afterCut, 3, '10', proof)).toMatchObject({ next: { text: '', revision: 4, sentRevision: 3, sentMessageId: '10' } });
   expect(sendDraft(afterCut, 0, '10', proof)).toEqual({ next: null });
-  // Dan edited on top of the composite before A was sent: the composite is still superseded, and his edit is kept untouched.
+  // Dan edited on top of the composite before A was sent: the composite is still superseded, and his edit is kept untouched because the
+  // policy vouches for nothing once the provenance is no longer of the current revision.
   const edited = { ...composite, text: 'A\n\nP\n\nB', revision: 3 };
-  const kept = sendDraft(edited, 1, '9', proof);
+  const kept = sendDraft(edited, 1, '9', () => undefined);
   expect(kept).toEqual({ next: { text: 'A\n\nP\n\nB', revision: 3, sentRevision: 1, sentMessageId: '9', supersededRevision: 2 } });
   expect(sendDraft({ ...edited, sentRevision: 1, sentMessageId: '9', supersededRevision: 2 }, 2, '10', proof)).toEqual({
     refused: { sentRevision: 1, sentMessageId: '9', currentRevision: 3 },
   });
   // A passage that was not the revision after the sent one supersedes nothing, and an ordinary edit never does.
-  expect(sendDraft({ ...edited, handoffRevision: 5 }, 1, '9', proof)).toEqual({ next: { text: 'A\n\nP\n\nB', revision: 3, sentRevision: 1, sentMessageId: '9' } });
+  expect(sendDraft({ ...edited, handoffRevision: 5 }, 1, '9', () => undefined)).toEqual({ next: { text: 'A\n\nP\n\nB', revision: 3, sentRevision: 1, sentMessageId: '9' } });
   expect(sendDraft({ text: 'A\n\nP', revision: 2, sentRevision: null, sentMessageId: null }, 1, '9')).toEqual({
     next: { text: 'A\n\nP', revision: 2, sentRevision: 1, sentMessageId: '9' },
   });
@@ -186,6 +188,31 @@ it('refuses the intermediate composite once the revision it was built from was s
   const first = sendDraft(composite, 2, '9', proof) as { next: typeof composite };
   expect(first.next).toMatchObject({ text: '', revision: 3, sentRevision: 2 });
   expect(sendDraft({ ...first.next, handoffRevision: 2 }, 1, '10', proof)).toEqual({ refused: { sentRevision: 2, sentMessageId: '9' } });
+});
+
+it('refuses every intermediate composite of an unbroken run of passages once the revision before the first was sent', () => {
+  // A at 1, then P and Q added one after another: the row at revision 3 holds A, P and Q, and its run began after revision 1.
+  const run = { text: 'A\n\nP\n\nQ', revision: 3, sentRevision: null, sentMessageId: null, handoffRevision: 3, handoffBase: 1 };
+  const proof = (_draft: unknown, sent: number) => (sent === 1 ? 'P\n\nQ' : sent === 2 ? 'Q' : undefined);
+  const cut = sendDraft(run, 1, '9', proof) as { next: typeof run };
+  expect(cut.next).toEqual({ text: 'P\n\nQ', revision: 4, sentRevision: 1, sentMessageId: '9', supersededRevision: 3 });
+  const after = { ...cut.next, handoffRevision: 3, handoffBase: 1 };
+  // A with P (2) and A with P and Q (3) are both held back with the message that holds A; the current draft and a new message are not.
+  for (const stale of [2, 3]) {
+    expect(sendDraft(after, stale, '10', proof)).toEqual({ refused: { sentRevision: 1, sentMessageId: '9', currentRevision: 4 } });
+  }
+  expect(sendDraft(after, 4, '10', proof)).toMatchObject({ next: { text: '', revision: 5, sentRevision: 4, sentMessageId: '10' } });
+  expect(sendDraft(after, 0, '10', proof)).toEqual({ next: null });
+  // The opposite order: A with P goes first and leaves Q. A is then older than what was sent, and A with P and Q is still superseded.
+  const composite = sendDraft(run, 2, '9', proof) as { next: typeof run };
+  expect(composite.next).toEqual({ text: 'Q', revision: 4, sentRevision: 2, sentMessageId: '9', supersededRevision: 3 });
+  const rest = { ...composite.next, handoffRevision: 3, handoffBase: 1 };
+  expect(sendDraft(rest, 1, '10', proof)).toEqual({ refused: { sentRevision: 2, sentMessageId: '9' } });
+  expect(sendDraft(rest, 3, '10', proof)).toEqual({ refused: { sentRevision: 2, sentMessageId: '9', currentRevision: 4 } });
+  // A revision before the run, or after it, supersedes nothing.
+  expect(sendDraft({ ...run, handoffBase: 2 }, 1, '9', () => undefined)).toEqual({
+    next: { text: 'A\n\nP\n\nQ', revision: 3, sentRevision: 1, sentMessageId: '9' },
+  });
 });
 
 it('serves private draft text only to its owner and returns the winning revision on conflict', async () => {

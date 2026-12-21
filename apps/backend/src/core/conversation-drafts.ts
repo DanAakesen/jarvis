@@ -93,8 +93,9 @@ export async function appendToChatDraft(
 /**
  * One owner's shared Chat draft as stored. The sent pair names the newest revision a message was accepted for.
  * `handoffRevision` is the revision the stored provenance was written with, kept after that revision is gone, and `handoff` is the
- * provenance itself only while the draft is still that revision. `supersededRevision` is the one intermediate revision that was
- * the sent revision plus an added passage and is no longer sendable, because the sent revision's words were accepted without it.
+ * provenance itself only while the draft is still that revision. `handoffBase` is the revision the first passage of the run that
+ * ended at `handoffRevision` was added to. `supersededRevision` is the last revision of the composites (the sent revision plus the
+ * passages added to it) that are no longer sendable, because the sent revision's words were accepted without them.
  */
 export interface StoredDraft {
   readonly text: string;
@@ -103,6 +104,7 @@ export interface StoredDraft {
   readonly sentMessageId: string | null;
   readonly handoff?: DraftProvenance;
   readonly handoffRevision?: number;
+  readonly handoffBase?: number;
   readonly supersededRevision?: number;
 }
 
@@ -132,19 +134,20 @@ export type DraftSend =
  * Revision 0 names no saved draft, so it is neither refused nor recorded, and a repeat with a new revision always passes.
  * The matching revision clears the draft with a new revision; an older one is recorded and leaves the newer edits alone.
  *
- * One older revision is not left alone: when the stored draft is exactly `revision + 1` and `remainder` proves it is the sent
- * revision plus one passage the backend added, the sent part is gone from it. The passage alone is kept at `revision + 2` (a
- * revision is never reused, so every client sees a newer draft than the one that held the sent text), with the sent revision
- * recorded. `remainder` is a proof, not a search: it never looks for the sent words, and a draft it does not vouch for (edited,
- * typed back to the same words, written by anything else, or unknown to this process) stays whole as the older rule leaves it.
+ * An older revision is not left alone when `remainder` proves the stored draft is that revision plus passages the backend added
+ * (one or several, added one after another): the sent part is gone from it. What follows the sent words is kept at a new
+ * revision (a revision is never reused, so every client sees a newer draft than the one that held the sent text), with the sent
+ * revision recorded. `remainder` is a proof, not a search: it never looks for the sent words, and a draft it does not vouch for
+ * (edited, typed back to the same words, written by anything else, or unknown to this process) stays whole as the older rule
+ * leaves it.
  *
- * The composite that revision was added to is then superseded, however the draft went on: the row keeps the one revision whose
- * provenance proved it was the sent revision plus a passage (`handoffRevision === revision + 1`, whether the passage was cut or
- * Dan edited on top of it first), and a later send of exactly that intermediate revision is refused, with the revision and the
- * message that already hold its words, instead of sending them twice or recording the remaining passage as sent. It is refused
- * by identity alone: the current draft, a new message (revision 0) and any other revision are never held back, and no text is
- * compared. The opposite order needs no rule: a send of the composite first consumes the draft, and the older revision is then
- * at or before the sent one.
+ * The composites that revision was added to are then superseded, however the draft went on: the row keeps the run of revisions
+ * whose provenance proved each was the previous one plus a passage (`handoffBase` to `handoffRevision`, whether the passages
+ * were cut or Dan edited on top of them first). A later send of exactly one of those intermediate revisions, which is after the
+ * sent one and before the current draft, is refused with the revision and the message that already hold its words, instead of
+ * sending them twice or recording what remains as sent. It is refused by identity alone: the current draft, a new message
+ * (revision 0) and any revision outside that run are never held back, and no text is compared. The opposite order needs no rule:
+ * a send of a composite first leaves only what came after it, and the older revisions are then at or before the sent one.
  */
 export function sendDraft(current: StoredDraft, revision: number, messageId: string, remainder?: DraftRemainder): DraftSend {
   if (revision > 0 && current.sentRevision !== null && revision <= current.sentRevision) {
@@ -157,7 +160,8 @@ export function sendDraft(current: StoredDraft, revision: number, messageId: str
       },
     };
   }
-  if (revision > 0 && current.sentRevision !== null && revision === current.supersededRevision && revision < current.revision) {
+  if (revision > 0 && current.sentRevision !== null && current.supersededRevision !== undefined
+    && revision <= current.supersededRevision && revision < current.revision) {
     return {
       refused: {
         sentRevision: current.sentRevision,
@@ -169,9 +173,11 @@ export function sendDraft(current: StoredDraft, revision: number, messageId: str
   const consumes = revision === current.revision;
   const records = revision > 0 && revision <= current.revision;
   if (!consumes && !records) return { next: null };
-  const kept = !consumes && revision + 1 === current.revision ? remainder?.(current, revision) : undefined;
-  const supersedes = !consumes && current.handoffRevision === revision + 1;
-  const superseded = supersedes ? revision + 1 : current.supersededRevision;
+  const kept = consumes ? undefined : remainder?.(current, revision);
+  const handoffBase = current.handoffBase ?? (current.handoffRevision === undefined ? undefined : current.handoffRevision - 1);
+  const supersedes = !consumes && current.handoffRevision !== undefined && handoffBase !== undefined
+    && handoffBase <= revision && revision < current.handoffRevision;
+  const superseded = supersedes ? current.handoffRevision : current.supersededRevision;
   return {
     next: {
       text: consumes ? '' : kept ?? current.text,
