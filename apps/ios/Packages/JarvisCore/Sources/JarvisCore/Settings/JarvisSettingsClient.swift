@@ -1191,7 +1191,7 @@ public enum JarvisSettingsLogic {
                     } == true
                 case ("personality", "responseStyle"):
                     valid = validSettingsFieldValue(value, options: ["concise", "balanced", "detailed"])
-                case ("homeBrief", "instruction"):
+                case ("homeBrief", "instruction"), ("homeBriefing", "instruction"):
                     valid = validSettingsFieldValue(value, maximumLength: 2_000)
                 case ("identity", "description"), ("aboutMe", "text"):
                     valid = validSettingsFieldValue(value, maximumLength: 3_000)

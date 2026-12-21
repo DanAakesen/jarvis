@@ -316,6 +316,65 @@ final class JarvisSettingsSaveModelTests: XCTestCase {
         XCTAssertEqual(model.string("identity.description"), "abc")
     }
 
+    func testHomeBriefingInstructionIsEditedClearedAndReadBackAsSaved() async {
+        let saved = "Speak plainly. Say what is worth knowing today."
+        let initial = JarvisSettingsResponse(
+            settings: .object(["homeBriefing": .object(["instruction": .string(saved)])]),
+            options: .object(["homeBriefingFixed": .object([
+                "format": .array([.string("Format one"), .string("Format two")]),
+                "privacy": .array([.string("Privacy one")]),
+            ])]),
+            credentials: []
+        )
+        let server = FakeSettingsServer(initial.settings)
+        let model = make(server)
+        model.receive(initial)
+        XCTAssertEqual(model.string("homeBriefing.instruction"), saved)
+        XCTAssertEqual(model.options("homeBriefingFixed", group: "format"), ["Format one", "Format two"])
+        XCTAssertEqual(model.options("homeBriefingFixed", group: "privacy"), ["Privacy one"])
+        XCTAssertTrue(model.options("homeBriefingFixed", group: "missing").isEmpty)
+
+        // An edit waits for the field to be left, then replaces the saved wording.
+        model.set("homeBriefing.instruction", .string("Short and warm."), timing: .staged)
+        var count = await server.patches.count
+        XCTAssertEqual(count, 0)
+        model.commit("homeBriefing.instruction")
+        await model.settle()
+        XCTAssertEqual(model.string("homeBriefing.instruction"), "Short and warm.")
+
+        // Clearing is saved at once, with no confirmation, and reads back empty: nothing puts a default back.
+        model.set("homeBriefing.instruction", .string(""), timing: .staged)
+        XCTAssertFalse(model.isAwaitingEmpty("homeBriefing.instruction"))
+        model.flush()
+        await model.settle()
+        count = await server.patches.count
+        XCTAssertEqual(count, 2)
+        XCTAssertEqual(model.string("homeBriefing.instruction"), "")
+        XCTAssertTrue(model.keptText.isEmpty)
+
+        let reloaded = JarvisSettingsResponse(
+            settings: .object(["homeBriefing": .object(["instruction": .string("")])]),
+            options: initial.options, credentials: []
+        )
+        model.receive(reloaded)
+        XCTAssertEqual(model.string("homeBriefing.instruction"), "")
+    }
+
+    func testHomeBriefingInstructionLimitMatchesTheServer() {
+        func problem(_ text: String) -> JarvisSettingsInput.Problem? {
+            JarvisSettingsInput.problem(path: "homeBriefing.instruction", value: .string(text))
+        }
+        XCTAssertTrue(JarvisSettingsSaveModel.isValid("homeBriefing.instruction", .string(String(repeating: "a", count: 2_000))))
+        XCTAssertTrue(JarvisSettingsSaveModel.isValid("homeBriefing.instruction", .string("")))
+        XCTAssertFalse(JarvisSettingsSaveModel.isValid("homeBriefing.instruction", .string(String(repeating: "a", count: 2_001))))
+        XCTAssertFalse(JarvisSettingsSaveModel.isValid("homeBriefing.instruction", .string("bad\u{0007}")))
+        XCTAssertEqual(problem(String(repeating: "a", count: 2_001)), .tooLong(limit: 2_000))
+        XCTAssertEqual(problem("bad\u{0007}"), .controlCharacters)
+        XCTAssertNil(problem("Speak to Dan."))
+        // Only the instruction is a Home briefing setting.
+        XCTAssertFalse(JarvisSettingsSaveModel.isValid("homeBriefing.other", .string("x")))
+    }
+
     func testUndoWhileAnotherSaveIsInFlightShowsNoSecondUndo() async {
         let server = FakeSettingsServer(response().settings)
         let model = make(server)

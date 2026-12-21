@@ -123,6 +123,7 @@ enum JarvisFixtureScenario {
               "appearance": {"theme": "system"},
               "personality": {"responseStyle": "balanced", "modeInstructions": {"present": "Synthetic present instruction"}},
               "homeBrief": {"instruction": "Synthetic grounded Home brief instruction", "maxVisibleLines": 3},
+              "homeBriefing": {"instruction": "Synthetic Home briefing instruction"},
               "identity": {"description": "Synthetic assistant Soul"},
               "aboutMe": {"text": "Synthetic About me"},
               "presentation": {"showWork": true},
@@ -159,6 +160,10 @@ enum JarvisFixtureScenario {
             "options": {
               "themes": ["light", "dark", "system"],
               "personalityResponseStyles": ["concise", "balanced", "detailed"],
+              "homeBriefingFixed": {
+                "format": ["Synthetic format rule one.", "Synthetic format rule two."],
+                "privacy": ["Synthetic privacy rule one."]
+              },
               "researchDepths": ["quick", "standard", "deep"],
               "jarvisModels": ["fixture-model"],
               "reasoningEfforts": ["none", "low", "medium", "high"],

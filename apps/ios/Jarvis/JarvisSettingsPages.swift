@@ -38,10 +38,11 @@ struct JarvisSettingsInstructionsPage: View {
             JarvisSettingsGroupPanel(title: "Standing instruction", note: "Extra instructions Jarvis always follows.") {
                 fields.text("Instruction", path: "personality.modeInstructions.present", limit: 2000, multiline: true, divider: false)
             }
-            JarvisSettingsGroupPanel(title: "Daily brief") {
+            JarvisSettingsGroupPanel(title: "Daily brief", note: "The day summary. The Home briefing has its own instruction below.") {
                 fields.text("Instruction", path: "homeBrief.instruction", limit: 2000, multiline: true, divider: false)
                 fields.stepper("Visible lines", path: "homeBrief.maxVisibleLines", range: 1...6)
             }
+            homeBriefingPanels
             // Only the server's own reading shows the panel: an older server that does not return the text has no setting to edit.
             if model.stored(Self.sharedViewPath)?.stringValue != nil {
                 JarvisSettingsGroupPanel(title: "Live camera and screen", note: "Applies from the next Live call. Leave it blank to remove it.") {
@@ -49,6 +50,34 @@ struct JarvisSettingsInstructionsPage: View {
                 }
             }
             historyPanel
+        }
+    }
+
+    /// The Home briefing instruction, then the fixed rules that stay around it. Both lists come from the server, so
+    /// what is shown is what the briefing is given. The panels wait for the server's value: an empty field would read as cleared.
+    @ViewBuilder private var homeBriefingPanels: some View {
+        if model.stored("homeBriefing.instruction") != nil {
+            JarvisSettingsGroupPanel(
+                title: "Home briefing",
+                note: "How Home speaks to you. Jarvis follows it within the fixed rules below. Cleared, only those rules apply."
+            ) {
+                fields.text("Instruction", path: "homeBriefing.instruction", limit: 2000, multiline: true, divider: false)
+            }
+            fixedRules(title: "Home format rules", group: "format",
+                       note: "Fixed. The shape and size of a briefing. Your instruction cannot change them.")
+            fixedRules(title: "Home privacy rules", group: "privacy",
+                       note: "Fixed. What a briefing may and may not show. Your instruction cannot change them.")
+        }
+    }
+
+    @ViewBuilder private func fixedRules(title: String, group: String, note: String) -> some View {
+        let lines = model.options("homeBriefingFixed", group: group)
+        if !lines.isEmpty {
+            JarvisSettingsGroupPanel(title: title, note: note) {
+                ForEach(Array(lines.enumerated()), id: \.offset) { index, line in
+                    JarvisSettingsReadOnlyLine(text: line, showsDivider: index > 0)
+                }
+            }
         }
     }
 

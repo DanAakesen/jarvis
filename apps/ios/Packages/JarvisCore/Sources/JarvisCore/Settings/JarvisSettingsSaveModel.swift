@@ -120,6 +120,11 @@ public final class JarvisSettingsSaveModel {
 
     public func options(_ name: String) -> [String] { response?.options[name]?.arrayValues ?? [] }
 
+    /// A list inside an object option, such as the fixed Home rules (`homeBriefingFixed`, `format` or `privacy`).
+    public func options(_ name: String, group: String) -> [String] {
+        response?.options[name]?[group]?.arrayValues ?? []
+    }
+
     public func reasoningOptions(role: String, model: String) -> [String] {
         response?.options["roles"]?[role]?["reasoningEffortsByModel"]?[model]?.arrayValues ?? []
     }

@@ -104,7 +104,7 @@ enum JarvisSettingsCopy {
     static let groupPhoneNote = "Appearance, notifications, voice, Apple Health"
     static let groupAccount = "Account"
 
-    static let instructionsNote = "Soul, About me, standing instruction, daily brief"
+    static let instructionsNote = "Soul, About me, standing instruction, daily brief, Home briefing"
     static let minimiseWindows = "Minimise windows for voice"
     static let minimiseWindowsNote = "On the PC, when voice starts"
     static let memory = "Memory"
