@@ -11,9 +11,9 @@ import XCTest
 @MainActor
 final class LiveTypedTests: XCTestCase {
     private func typingRig(
-        maxChars: Int = 4_000, video: Bool = false, interrupt: Bool = true
+        maxChars: Int = 4_000, video: Bool = false, share: LiveShareSource? = nil, interrupt: Bool = true
     ) async -> Rig {
-        let rig = await Rig.live(video: video, offerVideo: video)
+        let rig = await Rig.live(video: video, offerVideo: video, declaring: share)
         rig.typedReady(maxChars: maxChars, interruptResponse: interrupt)
         return rig
     }
@@ -273,10 +273,8 @@ final class LiveTypedTests: XCTestCase {
     }
 
     func testLosingTheVoicePathLeavesTheCallWorkShareAndMuteAloneAndResendNeedsASecondPress() async throws {
-        let rig = await typingRig(video: true)
+        let rig = await typingRig(video: true, share: .camera)
         rig.workStarted()
-        rig.session.startShare(.camera)
-        rig.answerLastControl(#"{"status":"applied","stoppedCallIds":[]}"#)
         rig.session.setMuted(true)
         let brokerFrames = rig.broker.sent.count
         rig.session.setDraft("no flights before 9")
@@ -1039,10 +1037,8 @@ final class LiveTypedTests: XCTestCase {
     // MARK: Nothing on the Live side settles a typed message
 
     func testNothingOnTheLiveSideSettlesATypedMessage() async {
-        let rig = await typingRig(video: true)
+        let rig = await typingRig(video: true, share: .screen)
         rig.workStarted()
-        rig.session.startShare(.screen)
-        rig.answerLastControl(#"{"status":"applied","stoppedCallIds":[]}"#)
         rig.session.setDraft("no flights before 9")
         await rig.sendTyped()
 

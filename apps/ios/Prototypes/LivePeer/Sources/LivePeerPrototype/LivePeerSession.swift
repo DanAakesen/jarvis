@@ -257,6 +257,9 @@ public final class LivePeerSession {
     public private(set) var phase: LivePhase = .idle
     public private(set) var videoNegotiated = false
     public private(set) var activeShare: LiveShareSource?
+    /// The one source this call's offer declared, which is the only consent Dan gave for video on it. A call shares that
+    /// source or none: a start for any other one is refused here and never sent. Nil for an audio-only call.
+    public private(set) var declaredShare: LiveShareSource?
     /// Sources the host withdrew on this call. It declared nothing for them any more, so a `started` would be refused and
     /// would be answered by a second withdrawal: only a new call, whose offer declares the share again, can share it.
     public private(set) var withdrawnShares: Set<LiveShareSource> = []
@@ -437,6 +440,7 @@ public final class LivePeerSession {
         pending = [:]
         work = [:]
         activeShare = nil
+        declaredShare = nil
         withdrawnShares = []
         videoNegotiated = false
         isPlaybackCut = false
@@ -507,6 +511,7 @@ public final class LivePeerSession {
                 identity = (ready.jarvisSessionId, ready.epoch)
                 grant = ready.grantId
                 videoNegotiated = ready.video
+                declaredShare = withVideo ? declared : nil
                 // Declared and negotiated: the host starts this share at ready, so it is sending from the first frame and the
                 // phone sends no `started`. Set before the phase moves, so nothing reads a live call with the share missing.
                 let beginsShare = withVideo && ready.video ? declared : nil
@@ -1037,11 +1042,13 @@ public final class LivePeerSession {
 
     /// Asks the broker; the track is attached only when it answers `applied`. This is how Dan starts a share again in the
     /// same epoch after he stopped it. Video that was not negotiated at the offer is refused (`video_not_negotiated`) and
-    /// needs a new call, and so does one the host withdrew (nothing is sent for it).
+    /// needs a new call, and so does one the host withdrew or one the offer did not declare (nothing is sent for either).
     public func startShare(_ source: LiveShareSource) {
         guard acceptsAudio else { onEvent(.shareRefused(source, .notLive)); return }
-        guard !withdrawnShares.contains(source) else { onEvent(.shareRefused(source, .videoNotPermitted)); return }
-        if let active = activeShare, active != source { stopShare(active) }
+        guard declaredShare == source, !withdrawnShares.contains(source) else {
+            onEvent(.shareRefused(source, .videoNotPermitted))
+            return
+        }
         send(.share(source, started: true), pending: .share(source))
     }
 

@@ -252,6 +252,84 @@ final class LiveEntryTests: XCTestCase {
         XCTAssertTrue(older.events.contains(.shareRefused(.camera, .videoNotPermitted)))
     }
 
+    func testTheOfferNamesOnlyTheSourceDanChoseAndNothingWhenTheHostDidNotAdvertiseItOrHeChoseOff() async {
+        // Screen, advertised: the offer carries `share: "screen"` and capture starts at ready for that source only.
+        let screen = EntryRig()
+        screen.nextSockets = [{ FakeLiveSocket(greeting: HostFrames.entry(shares: ["camera", "screen"])) }]
+        let screenTask = screen.start(offerVideo: true, declaring: .screen)
+        let screenSocket = await screen.untilSocket()
+        await screen.untilSent(1, on: screenSocket)
+        XCTAssertEqual(screenSocket.sentObject(0)["share"] as? String, "screen")
+        XCTAssertTrue(screen.media.offers[0].contains("m=video"))
+        screenSocket.push(HostFrames.ready(video: true))
+        await screenTask.value
+        XCTAssertEqual(screen.media.attached, .screen)
+        XCTAssertEqual(screen.session.declaredShare, .screen)
+
+        // The host takes the camera only: the screen is not swapped for it. Nothing with a share is written, the offer that
+        // follows on the same socket is audio-only, and no capture of either kind starts.
+        let cameraOnly = EntryRig()
+        cameraOnly.nextSockets = [{ FakeLiveSocket(greeting: HostFrames.entry(shares: ["camera"])) }]
+        let cameraOnlyTask = cameraOnly.start(offerVideo: true, declaring: .screen)
+        let cameraOnlySocket = await cameraOnly.untilSocket()
+        await cameraOnly.untilSent(1, on: cameraOnlySocket)
+        XCTAssertNil(cameraOnlySocket.sentObject(0)["share"])
+        XCTAssertFalse(cameraOnly.media.offers[0].contains("m=video"))
+        cameraOnlySocket.push(HostFrames.ready())
+        await cameraOnlyTask.value
+        XCTAssertNil(cameraOnly.media.attached)
+        XCTAssertNil(cameraOnly.session.declaredShare)
+        XCTAssertTrue(cameraOnly.events.contains(.shareRefused(.screen, .videoNotPermitted)))
+        cameraOnly.session.startShare(.camera)
+        XCTAssertEqual(cameraOnlySocket.sentTypes, ["jarvis.live.offer"], "an audio-only call has no source to start")
+
+        // Off: no video in the offer and no `share` key, even on a host that advertises both.
+        let off = EntryRig()
+        off.nextSockets = [{ FakeLiveSocket(greeting: HostFrames.entry(shares: ["camera", "screen"])) }]
+        let offTask = off.start(offerVideo: false, declaring: .camera)
+        let offSocket = await off.untilSocket()
+        await off.untilSent(1, on: offSocket)
+        XCTAssertNil(offSocket.sentObject(0)["share"])
+        XCTAssertFalse(off.media.offers[0].contains("m=video"))
+        offSocket.push(HostFrames.ready())
+        await offTask.value
+        XCTAssertNil(off.media.attached)
+    }
+
+    func testStoppingTheChosenSourceWritesTheStoppedFrameForThatSourceAndOnlyThatSourceCanStartAgain() async throws {
+        let rig = EntryRig()
+        rig.nextSockets = [{ FakeLiveSocket(greeting: HostFrames.entry(shares: ["camera", "screen"])) }]
+        let task = rig.start(offerVideo: true, declaring: .screen)
+        let socket = await rig.untilSocket()
+        await rig.untilSent(1, on: socket)
+        socket.push(HostFrames.ready(session: "js-9", grant: "grant-9", epoch: 4, video: true))
+        await task.value
+        XCTAssertEqual(rig.media.attached, .screen)
+
+        rig.session.stopShare(.screen)
+        XCTAssertNil(rig.media.attached, "capture stops before the host is told")
+        await rig.untilSent(2, on: socket)
+        let stopped = socket.sentObject(1)
+        XCTAssertEqual(stopped["type"] as? String, "jarvis.live.share")
+        XCTAssertEqual(stopped["source"] as? String, "screen")
+        XCTAssertEqual(stopped["state"] as? String, "stopped")
+        XCTAssertEqual(stopped["jarvisSessionId"] as? String, "js-9")
+        XCTAssertEqual(stopped["grantId"] as? String, "grant-9")
+        XCTAssertEqual(stopped["epoch"] as? Int, 4)
+        XCTAssertEqual(rig.session.phase, .live, "ending a share leaves the call")
+
+        // The camera was never declared on this call: refused here, never written. The screen resumes in the same epoch.
+        rig.session.startShare(.camera)
+        XCTAssertEqual(rig.events.last, .shareRefused(.camera, .videoNotPermitted))
+        rig.session.startShare(.screen)
+        await rig.untilSent(3, on: socket)
+        XCTAssertEqual(socket.sentTypes, ["jarvis.live.offer", "jarvis.live.share", "jarvis.live.share"])
+        let resumed = socket.sentObject(2)
+        XCTAssertEqual(resumed["source"] as? String, "screen")
+        XCTAssertEqual(resumed["state"] as? String, "started")
+        XCTAssertEqual(resumed["epoch"] as? Int, 4)
+    }
+
     func testADeniedVideoOfferIsRetriedAudioOnlyOnTheSameSocketAndTheSameToken() async {
         let rig = EntryRig()
         let task = rig.start(offerVideo: true)
