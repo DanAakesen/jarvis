@@ -35,7 +35,7 @@ import { createLiveFoundryTrialPorts } from './live-foundry-trial.js';
 import { FAKE_API_KEY, FAKE_API_KEY_HEADER } from './live-foundry-fake.testkit.js';
 import {
   VOICE_SETTINGS_STORAGE_KEY,
-  WINDOWS_DEFAULT_VOICE,
+  DEFAULT_VOICE,
 } from './settings.js';
 import { createVirtualClock, settle } from './virtual-clock.testkit.js';
 
@@ -198,7 +198,7 @@ describe('GET and PATCH /settings/voice (and /api/settings/voice alias)', () => 
     }
   });
 
-  it('echoes scope, treats omitted scope as shared even for Windows/iPhone tokens, defaults unset Windows voice to cedar without auto-writing, and keeps iPhone default marin', async () => {
+  it('echoes scope, treats omitted scope as shared even for Windows/iPhone tokens, and gives every untouched scope the same default voice without auto-writing', async () => {
     const { auth, ownerSessions } = createAuthFixtures();
     const { store, map, writeSpy } = createMemorySettingsStore();
     const app = buildApp(config, createLogger(config, new Writable({ write(_c, _e, cb) { cb(); } })), {
@@ -232,7 +232,7 @@ describe('GET and PATCH /settings/voice (and /api/settings/voice alias)', () => 
     ]);
     expect(winBody).toMatchObject({
       scope: 'windows',
-      voice: WINDOWS_DEFAULT_VOICE,
+      voice: DEFAULT_VOICE,
       turnDetectionEagerness: 'auto',
       startupGreetingEnabled: false,
       noiseReduction: 'near_field',
@@ -307,24 +307,24 @@ describe('GET and PATCH /settings/voice (and /api/settings/voice alias)', () => 
       headers: { authorization: `Bearer ${windowsSessionToken}` },
     })).json();
     expect(initialWin.scope).toBe('windows');
-    expect(initialWin.voice).toBe('cedar');
+    expect(initialWin.voice).toBe(DEFAULT_VOICE);
 
-    // Explicit Windows choice of 'marin' is returned verbatim on GET (never hidden or assumed cedar)
-    const setMarinOnWin = await app.inject({
+    // An explicit Windows choice of 'cedar' is returned verbatim on GET, not replaced by the default
+    const setCedarOnWin = await app.inject({
       method: 'PATCH',
       url: '/settings/voice?scope=windows',
       headers: { authorization: `Bearer ${windowsSessionToken}` },
-      payload: { expectedRevision: initialWin.revision, voice: 'marin' },
+      payload: { expectedRevision: initialWin.revision, voice: 'cedar' },
     });
-    expect(setMarinOnWin.statusCode).toBe(200);
-    expect(setMarinOnWin.json()).toMatchObject({ scope: 'windows', voice: 'marin' });
+    expect(setCedarOnWin.statusCode).toBe(200);
+    expect(setCedarOnWin.json()).toMatchObject({ scope: 'windows', voice: 'cedar' });
 
-    const getMarinOnWin = (await app.inject({
+    const getCedarOnWin = (await app.inject({
       method: 'GET',
       url: '/settings/voice?scope=windows',
       headers: { authorization: `Bearer ${windowsSessionToken}` },
     })).json();
-    expect(getMarinOnWin).toMatchObject({ scope: 'windows', voice: 'marin' });
+    expect(getCedarOnWin).toMatchObject({ scope: 'windows', voice: 'cedar' });
 
     // Partial Windows edit via /api/settings/voice alias shares storage & revision cleanly
     const patchWin = await app.inject({
@@ -332,7 +332,7 @@ describe('GET and PATCH /settings/voice (and /api/settings/voice alias)', () => 
       url: '/api/settings/voice?scope=windows',
       headers: { authorization: `Bearer ${windowsSessionToken}` },
       payload: {
-        expectedRevision: getMarinOnWin.revision,
+        expectedRevision: getCedarOnWin.revision,
         voice: 'ash',
         speed: 1.15,
         noiseReduction: 'far_field',
@@ -342,7 +342,7 @@ describe('GET and PATCH /settings/voice (and /api/settings/voice alias)', () => 
     expect(patchWin.statusCode).toBe(200);
     const updatedWin = patchWin.json();
     expect(isVoiceSettingsResponse(updatedWin)).toBe(true);
-    expect(updatedWin.revision).not.toBe(getMarinOnWin.revision);
+    expect(updatedWin.revision).not.toBe(getCedarOnWin.revision);
     expect(updatedWin).toMatchObject({
       scope: 'windows',
       voice: 'ash',
@@ -418,7 +418,7 @@ describe('GET and PATCH /settings/voice (and /api/settings/voice alias)', () => 
       turnDetectionEagerness: 'low',
     });
 
-    // null removes the choice everywhere: Windows falls back to cedar while iPhone and shared return marin
+    // null removes the choice everywhere: every scope returns to the default
     const clearWinVoice = await app.inject({
       method: 'PATCH',
       url: '/settings/voice?scope=windows',
@@ -429,21 +429,21 @@ describe('GET and PATCH /settings/voice (and /api/settings/voice alias)', () => 
       },
     });
     expect(clearWinVoice.statusCode).toBe(200);
-    expect(clearWinVoice.json()).toMatchObject({ scope: 'windows', voice: 'cedar' });
+    expect(clearWinVoice.json()).toMatchObject({ scope: 'windows', voice: DEFAULT_VOICE });
 
     const winUnsetAgain = (await app.inject({
       method: 'GET',
       url: '/settings/voice?scope=windows',
       headers: { authorization: `Bearer ${windowsSessionToken}` },
     })).json();
-    expect(winUnsetAgain).toMatchObject({ scope: 'windows', voice: 'cedar' });
+    expect(winUnsetAgain).toMatchObject({ scope: 'windows', voice: DEFAULT_VOICE });
 
     const iosUnsetAgain = (await app.inject({
       method: 'GET',
       url: '/settings/voice?scope=iphone',
       headers: { authorization: `Bearer ${iphoneSessionToken}` },
     })).json();
-    expect(iosUnsetAgain).toMatchObject({ scope: 'iphone', voice: 'marin' });
+    expect(iosUnsetAgain).toMatchObject({ scope: 'iphone', voice: DEFAULT_VOICE });
 
     // Query/body scope mismatch and invalid payloads rejected with 400
     const mismatch = await app.inject({
@@ -525,7 +525,7 @@ describe('GET and PATCH /settings/voice (and /api/settings/voice alias)', () => 
       const v2 = (await app.inject({ method: 'GET', url: `${prefix}?scope=windows&version=2`, headers })).json();
       expect(isVoiceSettingsResponseV2(v2)).toBe(true);
       expect(v2).toMatchObject({
-        scope: 'windows', voice: 'cedar', englishStyle: 'british_masculine',
+        scope: 'windows', voice: DEFAULT_VOICE, englishStyle: 'british_masculine',
         options: { englishStyle: ['natural', 'british_masculine'] },
       });
       expect(v2.revision).toBe(v1.revision);
@@ -539,7 +539,7 @@ describe('GET and PATCH /settings/voice (and /api/settings/voice alias)', () => 
     });
     expect(saved.statusCode).toBe(200);
     expect(isVoiceSettingsResponseV2(saved.json())).toBe(true);
-    expect(saved.json()).toMatchObject({ englishStyle: 'natural', voice: 'cedar' });
+    expect(saved.json()).toMatchObject({ englishStyle: 'natural', voice: DEFAULT_VOICE });
     expect(saved.json().revision).not.toBe(start.revision);
 
     // A v1 edit with the v1 decoder preserves the stored style and answers in the strict v1 shape.
@@ -942,7 +942,7 @@ describe('One voice model choice for Windows and iPhone (settings v3 and v4)', (
 
     const refused = await patch(app, v3('windows'), { expectedRevision: windows0.revision, voice: 'ash', voiceModel: 'live' });
     expect(refused.statusCode).toBe(422);
-    expect(refused.json()).toMatchObject({ error: 'voice_model_unavailable', model: 'live', current: { voiceModel: 'realtime', voice: 'cedar' } });
+    expect(refused.json()).toMatchObject({ error: 'voice_model_unavailable', model: 'live', current: { voiceModel: 'realtime', voice: DEFAULT_VOICE } });
     expect(typeof refused.json().message).toBe('string');
     expect(isVoiceSettingsResponseV3(refused.json().current)).toBe(true);
     expect(writeSpy).not.toHaveBeenCalled();
@@ -1101,7 +1101,7 @@ describe('Voice relay startup settings and interruption enforcement', () => {
     };
   }
 
-  it('applies distinct Windows cedar default vs iPhone marin default on WS /voice and rejects unsupported query params', async () => {
+  it('gives untouched Windows and iPhone /voice sessions the same default voice and rejects unsupported query params', async () => {
     const win = await openVoiceHarness({ token: windowsSessionToken });
     await win.waitReady();
     const winUpdate = win.upstreamEvents.find((e) => e.type === 'session.update') as {
@@ -1109,7 +1109,7 @@ describe('Voice relay startup settings and interruption enforcement', () => {
     };
     expect(winUpdate.session.audio.output).toEqual({
       format: { type: 'audio/pcm', rate: VOICE_SAMPLE_RATE },
-      voice: 'cedar',
+      voice: DEFAULT_VOICE,
     });
     expect(winUpdate.session.audio.input).toEqual({
       format: { type: 'audio/pcm', rate: VOICE_SAMPLE_RATE },
@@ -1124,7 +1124,7 @@ describe('Voice relay startup settings and interruption enforcement', () => {
     expect(win.clientEvents.find((e) => e.type === 'jarvis.session.ready')).toMatchObject({
       voiceScope: 'windows',
       voiceSettings: {
-        voice: 'cedar',
+        voice: DEFAULT_VOICE,
         speed: 1,
         turnDetectionEagerness: 'auto',
         startupGreetingEnabled: false,
@@ -1138,7 +1138,7 @@ describe('Voice relay startup settings and interruption enforcement', () => {
     const iosUpdate = ios.upstreamEvents.find((e) => e.type === 'session.update') as {
       session: { audio: { output: { voice: string } } };
     };
-    expect(iosUpdate.session.audio.output.voice).toBe('marin');
+    expect(iosUpdate.session.audio.output.voice).toBe(DEFAULT_VOICE);
     expect(ios.clientEvents.find((e) => e.type === 'jarvis.session.ready')).toMatchObject({
       voiceScope: 'iphone',
     });
@@ -1503,7 +1503,7 @@ describe('installed Windows 810ebbac4 / 910118cc8 HTTP + bare /voice WS contract
       expectWindowsVoiceSettingsContract(res.json(), scope);
     }
 
-    // Default Windows GET returns cedar without auto-writing.
+    // Default Windows GET returns the shared default without auto-writing.
     const initialGet = await app.inject({
       method: 'GET',
       url: '/settings/voice?scope=windows',
@@ -1512,7 +1512,7 @@ describe('installed Windows 810ebbac4 / 910118cc8 HTTP + bare /voice WS contract
     expect(initialGet.statusCode).toBe(200);
     const initial = initialGet.json() as { revision: string; voice: string };
     expectWindowsVoiceSettingsContract(initial, 'windows');
-    expect(initial.voice).toBe(WINDOWS_DEFAULT_VOICE);
+    expect(initial.voice).toBe(DEFAULT_VOICE);
     expect(kv.size).toBe(0);
 
     const openBareVoiceSocket = (token: string, extraHeaders?: Record<string, string>) => new Promise<Record<string, unknown>>((resolve, reject) => {
@@ -1539,10 +1539,10 @@ describe('installed Windows 810ebbac4 / 910118cc8 HTTP + bare /voice WS contract
       });
     });
 
-    // Bare /voice with neutral UA and no query/custom headers resolves Windows default cedar via POST /auth/session deviceLabel.
+    // Bare /voice with neutral UA and no query/custom headers resolves the Windows scope via POST /auth/session deviceLabel.
     const readyDefault = await openBareVoiceSocket(winToken);
     expect(readyDefault.voiceScope).toBe('windows');
-    expect((readyDefault.voiceSettings as { voice: string }).voice).toBe('cedar');
+    expect((readyDefault.voiceSettings as { voice: string }).voice).toBe(DEFAULT_VOICE);
 
     // Query-only PATCH /settings/voice?scope=windows with NO body.scope.
     const patchBody = {

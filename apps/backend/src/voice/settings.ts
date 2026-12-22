@@ -50,7 +50,6 @@ import {
 } from './realtime-protocol.js';
 
 export const VOICE_SETTINGS_STORAGE_KEY = 'voice.settings.v1';
-export const WINDOWS_DEFAULT_VOICE: VoiceSupportedVoice = 'cedar';
 export const DEFAULT_VOICE: VoiceSupportedVoice = VOICE_OUTPUT_VOICE as VoiceSupportedVoice;
 export const DEFAULT_VOICE_SPEED = voiceDefaultSpeed;
 export const DEFAULT_VOICE_EAGERNESS: VoiceTurnDetectionEagerness = 'auto';
@@ -212,20 +211,11 @@ function resolveField<K extends keyof VoiceScopeOverrides, V>(
   stored: StoredVoiceSettings,
   key: K,
   defaultValue: V,
-  options?: { readonly inheritShared?: boolean; readonly scopeDefault?: V },
 ): V {
-  const inheritShared = options?.inheritShared ?? true;
-  if (scope === 'shared') {
-    const sharedValue = stored.shared[key];
-    return sharedValue !== undefined ? (sharedValue as V) : defaultValue;
-  }
-  const scopeValue = stored[scope][key];
+  const scopeValue = scope === 'shared' ? undefined : stored[scope][key];
   if (scopeValue !== undefined) return scopeValue as V;
-  if (inheritShared) {
-    const sharedValue = stored.shared[key];
-    if (sharedValue !== undefined) return sharedValue as V;
-  }
-  return options?.scopeDefault !== undefined ? options.scopeDefault : defaultValue;
+  const sharedValue = stored.shared[key];
+  return sharedValue !== undefined ? (sharedValue as V) : defaultValue;
 }
 
 export function liveOverridesFor(stored: StoredVoiceSettings, scope: VoiceSettingsScope): VoiceLiveOverrides {
@@ -237,15 +227,8 @@ export function resolveVoiceSettings(
   scope: VoiceSettingsScope,
   runtimeStartupGreetingDefault: boolean,
 ): ResolvedVoiceSettings {
-  // Windows inherits shared preferences unless overridden; explicit choices win, and an otherwise unset
-  // Windows voice defaults to verified masculine voice `cedar` without auto-writing on read.
-  // iPhone and shared keep `marin` as their default.
-  const voice = scope === 'windows'
-    ? resolveField(scope, stored, 'voice', DEFAULT_VOICE, {
-      inheritShared: true,
-      scopeDefault: WINDOWS_DEFAULT_VOICE,
-    })
-    : resolveField(scope, stored, 'voice', DEFAULT_VOICE);
+  // A device's own earlier choice wins over the shared one; unset devices share one default. Reads never write.
+  const voice = resolveField(scope, stored, 'voice', DEFAULT_VOICE);
   const speed = resolveField(scope, stored, 'speed', DEFAULT_VOICE_SPEED);
   const turnDetectionEagerness = resolveField(
     scope, stored, 'turnDetectionEagerness', DEFAULT_VOICE_EAGERNESS,
