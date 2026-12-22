@@ -597,6 +597,41 @@ test("A setting iPhone has shared since the screen was read keeps iPhone's choic
   assert.deepEqual(server.writes, [{ speed: 1.25 }]);
 });
 
+test("A pick queued behind a save that is refused and resent keeps what iPhone shared meanwhile, at the value shown here", async () => {
+  // `phone` is what iPhone saves before each write of this PC arrives.
+  for (const [initial, pick, phone, writes, notice] of [
+    [v4State, ["voice", "cedar"], [{ voice: "marin" }], [{ speed: 1.25 }], /Voice → Cedar/],
+    [v4State, ["voice", "cedar"], [{ turnDetectionEagerness: "high" }, { voice: "marin" }], [{ speed: 1.25 }], /Voice → Cedar/],
+    [{ ...v4State, voiceModelShared: false }, ["voiceModel", "live"], [{ voiceModel: "realtime" }], [{ speed: 1.25 }], /Live/],
+    // iPhone also moved the speed, so nothing of the first save is left to send.
+    [v4State, ["voice", "cedar"], [{ voice: "marin", speed: 0.8 }], [], /Voice → Cedar/],
+    // Only something else changed: the queued pick is still sent.
+    [v4State, ["voice", "cedar"], [{ turnDetectionEagerness: "high" }], [{ speed: 1.25, voice: "cedar" }], /^$/],
+  ]) {
+    const saves = [...phone];
+    let queued = false;
+    const { server, draft, saver } = autoSave(initial, {
+      iphone: ["voice"],
+      request: async (held, operation, input) => {
+        if (operation === "saveVoiceSettings") {
+          if (!queued) {
+            queued = true;
+            saver.edit(...pick);
+          }
+          const change = saves.shift();
+          if (change) held.elsewhere(change);
+        }
+        return held.request(operation, input);
+      },
+    });
+    saver.edit("speed", 1.25);
+    await saver.settled();
+    assert.deepEqual([server.writes, draft.get(), saver.get().error], [writes, {}, ""]);
+    assert.deepEqual([server.get().voice, server.get().voiceModel], [writes[0]?.voice ?? "marin", "realtime"]);
+    assert.match(saver.get().replaced, notice);
+  }
+});
+
 test("A failed save of a setting iPhone still reads differently is not reported saved after an unrelated change", async () => {
   // The revision moves either way, and the value this PC shows already matches what was sent.
   for (const unrelated of [{ turnDetectionEagerness: "high" }, null]) {
