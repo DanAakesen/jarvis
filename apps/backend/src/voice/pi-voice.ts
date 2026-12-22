@@ -29,6 +29,8 @@ export interface PiVoiceTurn {
   readonly sessionId: string;
   /** Realtime function call identifier correlated with this voice turn. */
   readonly delegationId?: string;
+  /** Told PI's note before its first tool while the turn still runs, also for `run()`. The reply never contains it. */
+  readonly onAcknowledgment?: (note: string) => void;
   readonly proactiveContext?: string | undefined;
   /** Bounded preceding Voice conversation turns (Dan's actual speech and Jarvis's completed replies) for follow-up continuity. */
   readonly voiceConversationContext?: string | undefined;
@@ -469,6 +471,7 @@ export function createPiVoiceTurns(options: PiVoiceTurnsOptions): PiVoiceTurns {
           if (at >= 0) partial = partial.slice(0, at) + partial.slice(at + note.length);
           if (chunk.type === 'acknowledgment' && !acknowledged && chunk.text.trim() && at >= 0) {
             acknowledged = true;
+            turn.onAcknowledgment?.(chunk.text.trim());
             if (speakResult) options.speak(chunk.text.trim(), turn.delegationId);
           }
         }

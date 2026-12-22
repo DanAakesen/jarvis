@@ -51,7 +51,8 @@ export function isVoiceServerToolName(name: string): name is VoiceServerToolName
  *   `session.delegation.created` names none, so it has no `callId` to take from the delegation id: it is never a request, never
  *   dispatched and never answered with a `function_call_output`. Its commentary and thinking go straight from the adapter to
  *   `session.commentary.append` and `session.thinking.append` under its own `delegation_id`, and never through the executor.
- * A function result is addressed by `callId` and commentary by the outer delegation id; neither stands in for the other.
+ * A function result is addressed by `callId`. A running lookup's progress note (`VoiceToolRun.progress`) is session-level commentary
+ * (`delegation_id` null), because only a client delegation may be named there.
  * `PiVoiceTurn.delegationId` is `delegationId ?? callId`: the `callId` fallback is Realtime's own call correlation (it has no outer
  * delegation, and its PI commentary is never spoken), so a Live adapter must always supply `delegationId` for a call inside one.
  */
@@ -108,6 +109,8 @@ export interface VoiceToolRun {
   isCurrent(): boolean;
   /** Called exactly where an effect may first exist, so an interruption after it is reported as uncertain, never as "not started". */
   dispatched(): void;
+  /** PI's words before its first tool, for a host that can say them while the work runs. Never part of the answer. */
+  progress?(note: string): void;
   /**
    * The adapter session's Home briefing step, run at the point of the PI turn where it has always run.
    * Resolves the turn's briefing, or 'abandon' when the adapter has ended the turn itself.
