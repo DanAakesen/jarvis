@@ -31,6 +31,63 @@ public enum VoiceStartRouting {
     }
 }
 
+/// What coming back to the app does about a Voice screen that is showing a failure. A call that never opened because the
+/// microphone was off is a new call once the microphone is on, so the server's setting decides it again and Dan gets
+/// the model he chose, Live included. Only a Realtime call that is being brought back is the same call, and it starts
+/// without a read. Nothing starts behind a start that is still being read, after End, or for a failure that is not
+/// about the microphone and is Live's (a paid call is only ever started by Dan's own Start voice again).
+public enum VoiceRecovery: Equatable, Sendable {
+    case none
+    /// The microphone came on: read the setting and route the call, as Start voice does.
+    case startSavedModel
+    /// The same Realtime call (CarPlay's, or a failed Realtime start) is started again; no read, never Live.
+    case restartRealtime
+
+    public struct Situation: Equatable, Sendable {
+        /// The Voice screen is showing a failure. An ended or idle screen has nothing to recover.
+        public var showsFailure: Bool
+        public var microphoneDenied: Bool
+        public var callIsLive: Bool
+        /// The failure is a start that was refused after the setting was read: it says why and waits for Dan.
+        public var startRefused: Bool
+        /// The connection was lost: Retry now brings the same call back, not a start.
+        public var connectionLost: Bool
+        public var startedFromCarPlay: Bool
+        /// Dan ended the call, or the start, after the failure. Only a start of his own begins a call from then on.
+        public var wasEnded: Bool
+        /// The setting is being read for a start that has not begun yet.
+        public var isResolving: Bool
+        /// A call is starting, ending, or waiting for Chat to take over.
+        public var isBusy: Bool
+
+        public init(
+            showsFailure: Bool, microphoneDenied: Bool = false, callIsLive: Bool = false, startRefused: Bool = false,
+            connectionLost: Bool = false, startedFromCarPlay: Bool = false, wasEnded: Bool = false,
+            isResolving: Bool = false, isBusy: Bool = false
+        ) {
+            self.showsFailure = showsFailure
+            self.microphoneDenied = microphoneDenied
+            self.callIsLive = callIsLive
+            self.startRefused = startRefused
+            self.connectionLost = connectionLost
+            self.startedFromCarPlay = startedFromCarPlay
+            self.wasEnded = wasEnded
+            self.isResolving = isResolving
+            self.isBusy = isBusy
+        }
+    }
+
+    public static func decide(_ situation: Situation) -> VoiceRecovery {
+        guard situation.showsFailure, !situation.wasEnded, !situation.connectionLost, !situation.isResolving,
+              !situation.isBusy else { return .none }
+        if situation.microphoneDenied {
+            // CarPlay has no Live call: its start is always Realtime, with no read.
+            return situation.startedFromCarPlay ? .restartRealtime : .startSavedModel
+        }
+        return situation.callIsLive || situation.startRefused ? .none : .restartRealtime
+    }
+}
+
 /// One Voice start at a time. The tap claims the gate, the server's setting is read while it is held, and the answer
 /// only counts if it is still the one Dan is waiting for: a second tap, or an answer that arrives after End, starts
 /// nothing, so a tap opens the microphone and the call once.

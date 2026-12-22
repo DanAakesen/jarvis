@@ -48,6 +48,82 @@ final class VoiceModelChoiceTests: XCTestCase {
     }
 
     @MainActor
+    func testTheMicrophoneComingOnStartsTheSavedModelAndOnlyARealtimeCallComesBackAsRealtime() async throws {
+        let resolver = VoiceStartResolver()
+        var held = try settings(model: "live")
+        var reads = 0
+        func come(back situation: VoiceRecovery.Situation) async -> VoiceStartRoute? {
+            switch VoiceRecovery.decide(situation) {
+            case .none: return nil
+            case .restartRealtime: return .realtime
+            case .startSavedModel: return await resolver.resolve(read: { reads += 1; return held })
+            }
+        }
+        let liveNeedsMicrophone = VoiceRecovery.Situation(showsFailure: true, microphoneDenied: true, callIsLive: true)
+        let live = await come(back: liveNeedsMicrophone)
+        XCTAssertEqual(live, .live, "the microphone came on: the saved Live model starts, never a Realtime call")
+        held = try settings(model: "realtime")
+        let changed = await come(back: liveNeedsMicrophone)
+        XCTAssertEqual(changed, .realtime, "a model changed while Settings was open applies to this new call")
+        XCTAssertEqual(reads, 2, "each recovery reads the setting")
+
+        held = try settings(model: "live", liveAvailable: false)
+        let unavailable = await come(back: liveNeedsMicrophone)
+        XCTAssertEqual(unavailable, .refused(.liveUnavailable), "Live that cannot start says so, with no Realtime in its place")
+
+        XCTAssertEqual(
+            VoiceRecovery.decide(.init(showsFailure: true, microphoneDenied: true)), .startSavedModel,
+            "a Realtime start that needed the microphone is a new call too")
+        XCTAssertEqual(
+            VoiceRecovery.decide(.init(showsFailure: true, microphoneDenied: true, startedFromCarPlay: true)), .restartRealtime,
+            "CarPlay has no Live call: it starts Realtime without a read")
+        XCTAssertEqual(
+            VoiceRecovery.decide(.init(showsFailure: true)), .restartRealtime,
+            "a failed Realtime start is brought back as the same Realtime call, with no read")
+        XCTAssertEqual(
+            VoiceRecovery.decide(.init(showsFailure: true, callIsLive: true)), .none,
+            "a Live call that failed for any other reason is only ever started again by Dan")
+        XCTAssertEqual(VoiceRecovery.decide(.init(showsFailure: true, startRefused: true)), .none)
+        XCTAssertEqual(
+            VoiceRecovery.decide(.init(showsFailure: true, microphoneDenied: true, connectionLost: true)), .none,
+            "a lost connection is brought back by Retry now, not by a start")
+        XCTAssertEqual(reads, 3)
+    }
+
+    @MainActor
+    func testComingBackAfterEndOrWhileTheSettingIsReadStartsNothing() async throws {
+        let live = try settings(model: "live")
+        let micOn = VoiceRecovery.Situation(showsFailure: true, microphoneDenied: true, callIsLive: true)
+        var ended = micOn
+        ended.wasEnded = true
+        XCTAssertEqual(VoiceRecovery.decide(ended), .none, "Dan's End beats a return to the app")
+        XCTAssertEqual(VoiceRecovery.decide(.init(showsFailure: false, microphoneDenied: true)), .none, "an ended or idle screen has nothing to recover")
+
+        let resolver = VoiceStartResolver()
+        let gate = ReadGate()
+        XCTAssertEqual(VoiceRecovery.decide(micOn), .startSavedModel)
+        let recovery = Task { @MainActor in await resolver.resolve(read: { try await gate.read() }) }
+        while gate.reads == 0 { await Task.yield() }
+        XCTAssertTrue(resolver.isResolving)
+        var whileReading = micOn
+        whileReading.isResolving = resolver.isResolving
+        XCTAssertEqual(VoiceRecovery.decide(whileReading), .none, "a second activation while the setting is read starts nothing")
+        let second = await resolver.resolve(read: { try await gate.read() })
+        XCTAssertNil(second, "even if it got through, the resolver opens one start")
+        XCTAssertEqual(gate.reads, 1)
+
+        XCTAssertTrue(resolver.cancel(), "End while the setting is read cancels the recovery")
+        gate.answer(live)
+        let dropped = await recovery.value
+        XCTAssertNil(dropped, "its answer, when it comes, starts no call")
+        XCTAssertFalse(resolver.isResolving)
+
+        var busy = micOn
+        busy.isBusy = true
+        XCTAssertEqual(VoiceRecovery.decide(busy), .none, "a call that is starting, ending or handing over to Chat is not started again")
+    }
+
+    @MainActor
     func testOneTapStartsOneCallAndALateOrCancelledAnswerStartsNone() async throws {
         let live = try settings(model: "live")
         let resolver = VoiceStartResolver()
