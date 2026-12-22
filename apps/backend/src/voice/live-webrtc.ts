@@ -47,9 +47,11 @@ import { serializeAskJarvis } from './tool-policy.js';
  *     reserves the video section with nothing shared: each source then starts only when Dan's device sends
  *     `jarvis.live.share {state:'started'}` for it. A video section with neither, on a grant that allows no source, is denied
  *     `video_not_permitted`; a declaration or reservation with no video section shares nothing (`started` is then
- *     `video_not_negotiated`, and `ready.video` said so). They belong to the epoch, so a reconnect that omits them carries no share
- *     and no reservation, and a connect still in flight never changes the epoch it replaces. One sender carries one source: a start
- *     of the other source is a switch, which records the first as stopped and the second as started (never two at once). Sharing
+ *     `video_not_negotiated`, and `ready.video` said so). The same holds when the answer does not receive video: its section is
+ *     refused (port 0) or its effective direction is `sendonly` or `inactive`. The declaration and reservation belong to the epoch,
+ *     so a reconnect that omits them carries no share and no reservation, and a connect still in flight never changes the epoch it
+ *     replaces. One sender carries one source: a start of the other source is a switch, which records the first as stopped and the
+ *     second as started (never two at once). Sharing
  *     ends with `jarvis.live.share {state:'stopped'}` (the same epoch may start it again), with `revokeShare` (the consent for that
  *     source is withdrawn: only a new offer that gives it again can share it) or with the epoch, and is told to the host as the
  *     `share` lifecycle event and in `snapshot().sharing`, the one record of what is being shared. Ending it here is the host's
@@ -322,6 +324,8 @@ export const PROPOSED_RETAIN_ON: ReadonlySet<LiveEndReason> = new Set<LiveEndRea
   'share_not_released',
 ]);
 
+export type LiveAnswerVideoDirection = 'recvonly' | 'sendrecv' | 'sendonly' | 'inactive' | 'rejected' | 'missing';
+
 export type LiveConnectResult =
   /**
    * The three identifiers every later control must carry, given at the moment the connection opens (connect and every resume, which is
@@ -335,6 +339,8 @@ export type LiveConnectResult =
     readonly epoch: number;
     readonly sdpAnswer: string;
     readonly video: boolean;
+    /** For the host's log when the offer had video; never sent to the device. */
+    readonly videoDirection?: LiveAnswerVideoDirection;
   }
   | { readonly status: 'denied'; readonly reason: LiveDeniedReason }
   /** Nothing of Live exists for the device: the host answers with the existing Realtime path. */
@@ -693,6 +699,16 @@ const hasEnded = (epoch: { readonly phase: string }): boolean => epoch.phase ===
 
 const sections = (sdp: string): readonly { readonly kind: string; readonly active: boolean }[] =>
   [...sdp.matchAll(/^m=([a-z]+) (\d+) /gmu)].map(match => ({ kind: match[1] ?? '', active: match[2] !== '0' }));
+
+/** What the provider's answer does with video: the media section's direction, else the session's, else sendrecv (RFC 8866). */
+function answerVideoDirection(sdp: string): LiveAnswerVideoDirection {
+  const parts = sdp.split(/^(?=m=)/mu);
+  const video = parts.find(part => part.startsWith('m=video '));
+  if (!video) return 'missing';
+  if (video.startsWith('m=video 0 ')) return 'rejected';
+  const direction = (part = '') => /^a=(sendrecv|sendonly|recvonly|inactive)\r?$/mu.exec(part)?.[1] as LiveAnswerVideoDirection | undefined;
+  return direction(video) ?? direction(parts.find(part => !part.startsWith('m='))) ?? 'sendrecv';
+}
 
 /** Only what a call needs: one audio section, at most one video and one data channel, nothing else, bounded in size. */
 function inspectOffer(sdp: unknown): { readonly ok: true; readonly video: boolean } | { readonly ok: false } {
@@ -1516,7 +1532,9 @@ export function createLiveTransport(options: LiveTransportOptions): LiveTranspor
     }
     const sessionId = created.value.sessionId;
     epoch.sessionId = sessionId;
-    epoch.video = inspected.video && sections(created.value.sdpAnswer).some(section => section.kind === 'video' && section.active);
+    const videoDirection = inspected.video ? answerVideoDirection(created.value.sdpAnswer) : undefined;
+    // Only a section the provider receives on carries Dan's video: a nonzero port can still be sendonly or inactive.
+    epoch.video = videoDirection === 'recvonly' || videoDirection === 'sendrecv';
     mark('session.created', epoch);
 
     // W1: the sideband is attached before the device is given the answer, so no event or tool call can precede it.
@@ -1573,6 +1591,7 @@ export function createLiveTransport(options: LiveTransportOptions): LiveTranspor
       epoch: epoch.n,
       sdpAnswer: created.value.sdpAnswer,
       video: epoch.video,
+      ...(videoDirection ? { videoDirection } : {}),
     };
   };
 

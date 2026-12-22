@@ -996,7 +996,7 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
       if (seq !== connectSeq) return;
       inFlightSdp = undefined;
       if (result.status === 'ready') {
-        log.info({ outcome: 'ready', epoch: result.epoch, video: result.video }, 'voice.live_entry.offer');
+        log.info({ outcome: 'ready', epoch: result.epoch, video: result.video, videoDirection: result.videoDirection }, 'voice.live_entry.offer');
         readySent = true;
         // The session, the grant and the epoch are the broker's own, on a first connect and on every resume.
         send({

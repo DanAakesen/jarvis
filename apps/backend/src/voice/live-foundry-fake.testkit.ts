@@ -215,7 +215,9 @@ export async function startFakeFoundry(options: FakeFoundryOptions = {}): Promis
         attaches.set(sessionId, 0);
       }
       creates.push({ session: body.session as Record<string, unknown>, sdp: body.transport.sdp });
-      const sdp = body.transport.sdp.replace(/^m=video \d+/mu, options.answerVideo === false ? 'm=video 0' : 'm=video 9');
+      // Like a real answerer, a send-only offer is answered receive-only.
+      const sdp = body.transport.sdp.replace(/^m=video \d+/mu, options.answerVideo === false ? 'm=video 0' : 'm=video 9')
+        .replace(/^a=sendonly(?=\r?$)/gmu, 'a=recvonly');
       reply(200, JSON.stringify({ session: { id: sessionId }, ...(fault === 'no_sdp' ? {} : { transport: { sdp } }) }));
     })();
   });
