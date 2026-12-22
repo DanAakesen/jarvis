@@ -5,7 +5,8 @@ const {join}=require('node:path');
 app.setPath('userData',mkdtempSync(join(tmpdir(),'jarvis-stage-check-')));
 app.disableHardwareAcceleration();
 app.commandLine.appendSwitch('autoplay-policy','no-user-gesture-required');
-const deadline=setTimeout(()=>{console.error('Desktop check timed out');app.exit(1)},45000);
+const deadline=setTimeout(()=>{console.error('Desktop check timed out');app.exit(1)},60000);
+// Needs the vite dev server on 127.0.0.1:5178. Every source is a drawn canvas: nothing on this PC is captured.
 void app.whenReady().then(async()=>{
  const win=new BrowserWindow({width:1280,height:840,useContentSize:true,show:false,webPreferences:{offscreen:true,backgroundThrottling:false,sandbox:true,contextIsolation:true}});
  const wc=win.webContents;
@@ -17,30 +18,42 @@ void app.whenReady().then(async()=>{
    const {default:React}=await import(dep('react'));
    const {default:dom}=await import(dep('react-dom_client'));
    const {CameraCapture}=await import('/src/chat/CameraCapture.tsx');
-   const {useVisualFeed}=await import('/src/chat/useVisualFeed.tsx');
+   const {VisualShareProvider,useVisualFeed,ShareStatus}=await import('/src/chat/useVisualFeed.tsx');
    const wait=async predicate=>{
      for(let i=0;i<150;i++){if(predicate())return;await new Promise(r=>setTimeout(r,30));}
      throw Error("Timeout: "+predicate);
    };
    const check=(ok,message)=>{if(!ok)throw Error(message)};
+   document.getElementById('root').style.display='none';
    const host=document.createElement('div');document.body.append(host);
    const root=dom.createRoot(host);
    const canvas=document.createElement("canvas");
    canvas.width=640;canvas.height=360;
    const ctx=canvas.getContext("2d");
    ctx.fillStyle="orange";
-   const timer=setInterval(()=>ctx.fillRect(0,0,640,360),50);
-   let track,photo,feed,selected,stopMedia;
+   setInterval(()=>ctx.fillRect(0,0,640,360),50);
+   let track,photo,feed,selected,handedBack,refusal;
    function stream(options){
      check(options.audio===false,"audio requested");
      const stream=canvas.captureStream(10);
      track=stream.getVideoTracks()[0];
      return stream;
    }
+   const jarvis={kind:"jarvis",id:"window:77:0",name:"Jarvis window"};
+   const main={kind:"screen",id:"screen:1:0",name:"Screen 1 · 1920×1080 · main"};
+   const second={kind:"screen",id:"screen:2:0",name:"Screen 2 · 2560×1440"};
+   let choices=[jarvis,main,second];
+   const stops=new Set();
+   const stopMedia=()=>stops.forEach(fn=>fn());
    navigator.mediaDevices.getUserMedia=async o=>stream(o);
-   navigator.mediaDevices.getDisplayMedia=async o=>{check(selected==="sample","missing choice");return stream(o)};
-   window.jarvisWindow={prepareCamera:async()=>{},onMediaStop:fn=>{stopMedia=fn;return ()=>{}},
-     listDisplays:async()=>[{id:"sample",name:"Sample window"}],chooseDisplay:async id=>{selected=id}};
+   navigator.mediaDevices.getDisplayMedia=async o=>{
+     check(selected,"captured without a choice");
+     const result=stream(o),id=handedBack||selected;
+     track.getSettings=()=>({displaySurface:id.startsWith("screen:")?"monitor":"window",deviceId:id});
+     return result;
+   };
+   window.jarvisWindow={prepareCamera:async()=>{},onMediaStop:fn=>{stops.add(fn);return ()=>stops.delete(fn)},
+     listDisplays:async()=>choices,chooseDisplay:async id=>{if(refusal)throw Error(refusal);selected=id}};
    root.render(React.createElement(CameraCapture,{onPhoto:f=>photo=f,onClose:()=>root.render(null)}));
    const button=title=>[...host.querySelectorAll('button')].find(b=>b.innerText===title||b.ariaLabel===title);
    await wait(()=>button("Take photo")&&!button("Take photo").disabled);
@@ -49,51 +62,126 @@ void app.whenReady().then(async()=>{
    const image=await createImageBitmap(photo);
    check(photo.type==="image/jpeg"&&image.width===640&&image.height===360,"invalid capture");
    image.close();
-   function Test(){feed=useVisualFeed();return feed.controls;}
-   root.render(React.createElement(Test));await wait(()=>feed);
-   for(const source of ["screen","camera"]){
-     if(source==="screen"){
-       await feed.actions[0].run();await wait(()=>host.querySelector("select"));
-       const select=host.querySelector("select");
-       select.value="sample";select.dispatchEvent(new Event("change",{bubbles:true}));
-       await wait(()=>!button("Preview").disabled);button("Preview").click();
-     }else await feed.actions[1].run();
-     await wait(()=>host.querySelector("video")?.readyState>=2);
-     const frame=feed.sample();
-     check(frame.source===source&&frame.frame.startsWith("/9j/"),"wrong frame");
-     if(source==="screen")button("Stop sharing").click();else stopMedia();
-     await wait(()=>track.readyState==="ended"&&!host.querySelector("video"));
-     check(!feed.sample(),"stale frame");
-   }
+
+   function Probe(){feed=useVisualFeed();return null;}
+   root.render(React.createElement(VisualShareProvider,null,React.createElement(Probe),React.createElement(ShareStatus)));
+   await wait(()=>feed&&feed.actions.length===3);
+   const preview=()=>host.querySelector(".share-preview");
+   const playing=()=>host.querySelector(".share-preview video")?.readyState>=2;
+   const gone=async what=>{await wait(()=>!preview()&&track.readyState==="ended");check(!feed.sample(),what+": stale frame");};
+   const jarvisAction=()=>feed.actions[0].run("composer"),screenAction=()=>feed.actions[1].run("composer"),cameraAction=()=>feed.actions[2].run("composer");
+
+   // The Jarvis window is taken by its own identity, never picked from a list; hiding keeps the frames and Stop.
+   jarvisAction();await wait(playing);
+   check(selected===jarvis.id&&!feed.picking&&feed.feed.label==="Jarvis window","Jarvis was not captured by identity");
+   check(feed.sample().source==="screen"&&feed.sample().frame.startsWith("/9j/"),"wrong frame");
+   check(host.querySelector(".visual-feed").innerText.includes("One frame with each sent message"),"preview not told apart from sent");
+   check(host.querySelectorAll("video").length===1,"duplicate preview");
+   button("Hide preview").click();await wait(()=>preview().classList.contains("is-hidden"));
+   check(!!feed.sample()&&!!host.querySelector(".share-preview__stop"),"hiding lost the frames or Stop");
+   window.dispatchEvent(new Event("blur"));window.dispatchEvent(new Event("focus"));
+   check(track.readyState==="live"&&!!feed.sample(),"a focus change stopped the feed");
+   host.querySelector(".share-preview__stop").click();await gone("preview Stop");
+
+   // Two monitors: the one that asked chooses, and only that display is captured.
+   selected=null;screenAction();await wait(()=>feed.picking);
+   check(feed.picking.owner==="composer"&&feed.picking.monitors.map(m=>m.id).join()===main.id+","+second.id,"wrong monitor list");
+   check(!selected&&!preview(),"captured before a monitor was chosen");
+   feed.chooseMonitor(second);await wait(playing);
+   check(selected===second.id&&feed.feed.label===second.name,"the other monitor was captured");
+   screenAction();await wait(()=>feed.picking);
+   feed.cancelPick("someone else");await new Promise(r=>setTimeout(r,60));
+   check(!!feed.picking,"another composer cancelled the choice");
+   feed.cancelPick("composer");await wait(()=>!feed.picking);
+   check(track.readyState==="live"&&feed.feed.label===second.name,"cancelling the choice stopped the share");
+   button("Stop sharing").click();await gone("composer Stop");
+   choices=[jarvis,main];
+   screenAction();await wait(playing);
+   check(selected===main.id&&!feed.picking,"one monitor still asked");
+   // Windows ending the source (a screen unplugged, "Stop sharing" in the system bar) is said out loud.
+   track.dispatchEvent(new Event("mute"));await wait(()=>preview().innerText.includes("Paused"));
+   track.dispatchEvent(new Event("unmute"));await wait(()=>!preview().innerText.includes("Paused"));
+   track.dispatchEvent(new Event("ended"));await gone("external end");
+   check(feed.error.includes("no longer available"),"external end was silent");
+
+   // Nothing stands in for the chosen source: another source, a refusal and an empty list all share nothing.
+   handedBack=jarvis.id;screenAction();await wait(()=>feed.error.includes("different source"));
+   await gone("wrong source");handedBack=null;
+   refusal="That screen is no longer connected. Choose again.";
+   const before=track;screenAction();await wait(()=>feed.error===refusal);
+   check(!preview()&&track===before,"a refused choice still captured");refusal=null;
+   choices=[jarvis];selected=null;screenAction();await wait(()=>feed.error.includes("no screen to share"));
+   check(!selected&&!preview(),"the app stood in for a screen");
+   choices=[main];jarvisAction();await wait(()=>feed.error.includes("Jarvis window cannot be shared"));
+   check(!selected&&!preview(),"a screen stood in for the app");
+   choices=[jarvis,main,second];
+
+   cameraAction();await wait(playing);
+   check(!!feed.sample()&&host.querySelector("video").classList.contains("is-mirrored"),"camera preview");
+   button("Mirror preview").click();await wait(()=>!host.querySelector("video").classList.contains("is-mirrored"));
+   stopMedia();await gone("media stop");
+
    let grant;
-   navigator.mediaDevices.getUserMedia=o=>new Promise(resolve=>grant=()=>resolve(stream(o)));
-   const pending=feed.actions[1].run();await wait(()=>grant);
-   feed.stop();grant();await pending;
-   check(track.readyState==="ended"&&!feed.sample(),"late permission leaked");
+   const delayed=()=>{grant=null;navigator.mediaDevices.getUserMedia=o=>new Promise(resolve=>grant=()=>resolve(stream(o)));};
+   const late=async end=>{
+     delayed();cameraAction();await wait(()=>grant);
+     const old=track;end();grant();
+     await wait(()=>track!==old&&track.readyState==="ended"&&!preview()&&!host.querySelector("[role=status]"));
+     check(!feed.sample(),"late permission leaked");
+   };
+   await late(()=>feed.stop());
    // A choice made during a Live call ends with it, so a permission that arrives after End never leaves the camera on; a feed chosen before the call is left alone.
    const call=await import('/src/chat/live-video.ts');
    call.callBegan();
-   navigator.mediaDevices.getUserMedia=o=>new Promise(resolve=>grant=()=>resolve(stream(o)));
-   grant=null;
-   const during=feed.actions[1].run();await wait(()=>grant);
-   call.callOver();grant();await during;
-   await wait(()=>!host.querySelector("video")&&!host.querySelector("[role=status]"));
-   check(track.readyState==="ended"&&!feed.sample(),"a camera chosen for a call outlived it");
-   call.callBegan();
-   await feed.actions[0].run();await wait(()=>host.querySelector("select"));
-   call.callOver();
-   await wait(()=>!host.querySelector("select"));
+   await late(()=>call.callOver());
+   call.callBegan();screenAction();await wait(()=>feed.picking);
+   call.callOver();await wait(()=>!feed.picking);
    navigator.mediaDevices.getUserMedia=async o=>stream(o);
-   await feed.actions[1].run();await wait(()=>host.querySelector("video")?.readyState>=2);
+   cameraAction();await wait(playing);
    call.callBegan();call.callOver();
    check(track.readyState==="live"&&!!feed.sample(),"a feed chosen before the call was stopped by the call ending");
-   call.callBegan();
-   await feed.actions[1].run();await wait(()=>host.querySelector("video")?.readyState>=2);
-   call.callOver();
-   await wait(()=>track.readyState==="ended"&&!host.querySelector("video"));
-   check(!feed.sample(),"a camera started for a call kept running after it");
-   clearInterval(timer);root.unmount();
+   call.callBegan();cameraAction();await wait(playing);
+   call.callOver();await gone("camera started for a call");
+
+   screenAction();await wait(()=>feed.picking);feed.chooseMonitor(main);await wait(playing);
+   window.__check={wait,preview,playing,stop:()=>feed.stop()};
  })()`);
- console.log("Photo, camera and display frames, source selection, stop, late grant and a choice outliving a Live call passed.");
+
+ // Real input, as a mouse would send it: the preview moves and never leaves the window.
+ const box=()=>wc.executeJavaScript(`(()=>{const r=document.querySelector(".share-preview").getBoundingClientRect();
+   const g=document.querySelector(".share-preview__grip").getBoundingClientRect();
+   return {left:r.left,top:r.top,right:r.right,bottom:r.bottom,width:r.width,gx:Math.round(g.left+20),gy:Math.round(g.top+g.height/2),w:innerWidth,h:innerHeight}})()`);
+ // Longer than the width transition, so the settled place is what is measured.
+ const settle=()=>new Promise(r=>setTimeout(r,500));
+ const drag=async(x,y)=>{
+   const from=await box();
+   wc.sendInputEvent({type:'mouseMove',x:from.gx,y:from.gy});
+   wc.sendInputEvent({type:'mouseDown',x:from.gx,y:from.gy,button:'left',clickCount:1});
+   wc.sendInputEvent({type:'mouseMove',x,y,button:'left',modifiers:['leftbuttondown']});
+   wc.sendInputEvent({type:'mouseUp',x,y,button:'left',clickCount:1});
+   await settle();
+   return box();
+ };
+ const inside=(b,what)=>{if(b.left<7||b.top<7||b.right>b.w-7||b.bottom>b.h-7)throw Error(what+" left the window: "+JSON.stringify(b));};
+ wc.focus();
+ const start=await box();inside(start,"new preview");
+ const topLeft=await drag(1,1);inside(topLeft,"drag to the top left");
+ if(topLeft.left>9||topLeft.top>9)throw Error("drag did not move the preview: "+JSON.stringify(topLeft));
+ const bottomRight=await drag(1279,839);inside(bottomRight,"drag to the bottom right");
+ if(bottomRight.right<bottomRight.w-9)throw Error("drag did not reach the far edge: "+JSON.stringify(bottomRight));
+ await wc.executeJavaScript(`document.querySelector(".share-preview__grip").dispatchEvent(new KeyboardEvent("keydown",{key:"ArrowLeft",bubbles:true}))`);
+ await settle();
+ const nudged=await box();
+ if(Math.abs(bottomRight.left-nudged.left-16)>1)throw Error("arrow key did not move the preview");
+ await wc.executeJavaScript(`document.querySelector('[aria-label="Enlarge preview"]').click()`);
+ await settle();
+ const wide=await box();inside(wide,"enlarged preview");
+ if(wide.width<=start.width)throw Error("enlarge did not grow the preview");
+ win.setContentSize(760,560);await settle();await settle();
+ inside(await box(),"preview after the window shrank");
+ const held=await wc.executeJavaScript(`document.documentElement.hasAttribute("data-interactive")`);
+ if(held)throw Error("drag left the window click-blocking");
+ await wc.executeJavaScript(`window.__check.stop();window.__check.wait(()=>!window.__check.preview())`);
+ console.log("Photo, Jarvis and monitor identity, wrong source, external end, preview move and clamp, stop, late grant and a choice outliving a Live call passed.");
  clearTimeout(deadline);app.exit(0);
 }).catch(e=>{console.error(e);app.exit(1)});

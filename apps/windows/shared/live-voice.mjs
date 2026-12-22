@@ -763,8 +763,6 @@ export function createLiveVoice({ live, prepareMicrophone, openMicrophone, creat
   return {
     start, stop, mute, sendText, receive, stopAll, stopOne, stopVideo, videoEnded, startVideo,
     active: () => run !== null,
-    /** Whether the call still needs this feed's capture when the view that selected it goes away: it is being sent, is being offered to the host, or the call is still connecting. */
-    holds: feed => !!run && (!run.live || run.starting?.feed === feed || (run.share?.state === "running" && run.feed === feed)),
     /** The page is going away: the device and the stream stop, and no callback runs. */
     dispose() {
       const mine = run;

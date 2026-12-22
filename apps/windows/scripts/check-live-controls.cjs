@@ -17,7 +17,7 @@
 // is drawn for each shared fixture case (tests/fixtures/live-usage.fixtures.json, served unchanged at its own period; only the page's first, unasserted read at its default period has the period set), and a call with no end seen shows an unknown provider duration and an unknown charge, never 0.
 // Last, two more Live calls are ended from the call bar with Usage open: Jarvis estimates read again after End and show the provider's later answer, a read still in flight at End never replaces it and the report read before End is not shown on opening again; and with a stale Azure bill (one 429) there is exactly one refresh warning, with Refresh, that End neither repeats nor answers again and that is not told a second time on returning to Azure.
 // A call whose Live start result names reserved video (the host's `reserveVideo`, negotiated) shows one "Video · Not shared · Choose camera or screen" row and nothing is captured; a call that reserved nothing shows no video row.
-// On that same reserved call "+" offers camera and screen from the start (and only there, and only while nothing is shared), exactly as the Voice stage's buttons do, and a choice made there goes through the one Live path: the host is told
+// On that same reserved call "+" offers the Jarvis window, the entire screen and the camera from the start (and only there, and only while nothing is shared), and a choice made there goes through the one Live path: the host is told
 // `started` first, the capture (a synthetic canvas stream, never a device) is attached to the offer's video section only after it applied, a refusal releases it with nothing attached, Stop and End release it, and a call that reserved
 // nothing offers no camera or screen in "+". Last, a Realtime 2.1 call ended from the call bar with Usage open reads the report again once, as a Live call does.
 // Not covered: a real peer, host or device, audible audio, real Live usage from a host, production ids and the light theme. Build first (vite build) and run with Electron: npx electron scripts/check-live-controls.cjs
@@ -231,7 +231,8 @@ function videoStubs(){
   const asked=[],tracks=[];
   const capture=what=>{asked.push(what);const stream=canvas.captureStream(5);tracks.push(stream.getVideoTracks()[0]);return stream;};
   devices.getUserMedia=async constraints=>constraints?.video?capture("camera"):original.getUserMedia.call(devices,constraints);
-  devices.getDisplayMedia=async()=>capture("screen");
+  // The page takes a screen only when the track says it is that screen.
+  devices.getDisplayMedia=async()=>{const stream=capture("screen");stream.getVideoTracks()[0].getSettings=()=>({displaySurface:"monitor",deviceId:"screen:1:0"});return stream;};
   window.__video={
     asked:()=>[...asked],
     tracks:()=>tracks.map(t=>t.readyState),
@@ -264,8 +265,8 @@ run({name:"live-controls",native:true,live:true,timeout:600000,workspace:(op,inp
   "owner:live-settle":()=>{live.settles++;return {verdicts:[],answers:live.staged.map(a=>({...a}))};},
   "owner:live-text":(id,text)=>{live.texts.push({id,text});return {...live.textResult};},
   "owner:live-forget":()=>({}),
-  // The camera and screen choices of the page's own picker: one display to list, and a choice or a camera permission that is always granted.
-  "owner:display-list":()=>[{id:"screen:1",name:"Sample display"}],
+  // The camera and screen choices of the composer: one display to list, and a choice or a camera permission that is always granted.
+  "owner:display-list":()=>[{kind:"screen",id:"screen:1:0",name:"Sample display"}],
   "owner:display-select":()=>({}),
   "owner:prepare-camera":()=>({}),
 })},async h=>{
@@ -648,7 +649,7 @@ run({name:"live-controls",native:true,live:true,timeout:600000,workspace:(op,inp
     await expect("the ordinary call ends",async()=>live.running,s=>s===false);
   });
 
-  await step("a reserved Live call: + offers camera and screen from the start, a choice there is the same Live share the stage uses, and End lets go of it",async()=>{
+  await step("a reserved Live call: + offers camera and screen from the start, a choice there is one Live share with one preview, and End lets go of it",async()=>{
     const menu=()=>wc.executeJavaScript("[...document.querySelectorAll('.jv-dock__menu [role=menuitem]')].map(b=>b.textContent.trim())");
     const plus=()=>wc.executeJavaScript("document.querySelector('.jv-dock__plus').click()");
     // The menu is read and closed again: opening "+" shares nothing.
@@ -663,7 +664,8 @@ run({name:"live-controls",native:true,live:true,timeout:600000,workspace:(op,inp
     const shares=()=>live.controls.filter(c=>c.kind==="share").map(c=>c.source+" "+c.state);
     const videoRow=()=>wc.executeJavaScript("[...document.querySelectorAll('[aria-label=\"Live video\"] .jv-livework__row')].map(r=>r.innerText.replace(/\\s+/g,' ').trim())");
     const caption=()=>wc.executeJavaScript("[...document.querySelectorAll('.visual-feed small')].map(e=>e.textContent.trim())");
-    const plain=["Photos","Camera","Files"],both=[...plain,"Share window or screen","Live camera"];
+    const plain=["Photos","Camera","Files"],both=[...plain,"Share Jarvis window","Share entire screen","Live camera"];
+    const previews=()=>wc.executeJavaScript("({shown:document.querySelectorAll('.share-preview').length,videos:document.querySelectorAll('.share-preview video').length,stops:document.querySelectorAll('.share-preview__stop').length})");
     const stopVideo=async()=>{live.next.push({status:"applied"});await press("Stop video",'[aria-label="Live video"]');};
     const none=a=>a.length===1&&a[0]===null;
     live.reserved=true;
@@ -680,14 +682,10 @@ run({name:"live-controls",native:true,live:true,timeout:600000,workspace:(op,inp
         async()=>({list:await items(),shares:shares().length,asked:(await capture("asked")).length}),s=>s.list.join("|")===both.join("|")&&s.shares===0&&s.asked===0);
       // A display chosen from "+": the host is asked first, and only its answer lets the capture leave this PC.
       live.next.push({status:"applied"});
-      await pick("Share window or screen");
-      await until(()=>wc.executeJavaScript("!!document.querySelector('.visual-feed select')"),"the display picker");
-      await wc.executeJavaScript("(()=>{const s=document.querySelector('.visual-feed select');s.value='screen:1';s.dispatchEvent(new Event('change',{bubbles:true}));})()");
-      await until(()=>wc.executeJavaScript("[...document.querySelectorAll('.visual-feed button')].some(b=>b.textContent.trim()==='Preview'&&!b.disabled)"),"Preview");
-      await wc.executeJavaScript("[...document.querySelectorAll('.visual-feed button')].find(b=>b.textContent.trim()==='Preview').click()");
-      await expect("a display chosen in + is announced to the host once, then shared on the call's video section: the row says Sharing screen and the preview says it is shared live",
-        async()=>({shares:shares(),row:await videoRow(),video:await media("video"),caption:await caption()}),
-        s=>s.shares.join()==="screen started"&&s.row.length===1&&/Sample display/.test(s.row[0])&&/Sharing screen/.test(s.row[0])&&s.video.join()==="live"&&s.caption.join()==="Shared live with Jarvis");
+      await pick("Share entire screen");
+      await expect("a display chosen in + is announced to the host once, then shared on the call's video section: the row says Sharing screen, the composer says it is shared live and one floating preview has Stop",
+        async()=>({shares:shares(),row:await videoRow(),video:await media("video"),caption:await caption(),previews:await previews()}),
+        s=>s.shares.join()==="screen started"&&s.row.length===1&&/Sample display/.test(s.row[0])&&/Sharing screen/.test(s.row[0])&&s.video.join()==="live"&&s.caption.join()==="Shared live with Jarvis"&&s.previews.shown===1&&s.previews.videos===1&&s.previews.stops===1);
       await expect("while the screen is shared + offers neither camera nor screen",async()=>({list:await items()}),s=>s.list.join("|")===plain.join("|"));
       await stopVideo();
       await expect("Stop ends the capture here and tells the host once, the call goes on, and + offers camera and screen again",
@@ -714,7 +712,7 @@ run({name:"live-controls",native:true,live:true,timeout:600000,workspace:(op,inp
       const stops=live.stops;
       await press("End voice and return to typing",dockControls);
       await expect("End while sharing ends the call once and releases the camera: no row, no preview, no call controls, and + is the ordinary list again",
-        async()=>({stops:live.stops-stops,tracks:await capture("tracks"),row:await videoRow(),preview:await wc.executeJavaScript("document.querySelectorAll('.visual-feed').length"),
+        async()=>({stops:live.stops-stops,tracks:await capture("tracks"),row:await videoRow(),preview:await wc.executeJavaScript("document.querySelectorAll('.visual-feed,.share-preview').length"),
           left:await wc.executeJavaScript("document.querySelectorAll('.jv-livework,.jv-ic-voice-controls,.jv-vbar').length"),list:await items()}),
         s=>s.stops===1&&s.tracks.at(-1)==="ended"&&s.row.length===0&&s.preview===0&&s.left===0&&s.list.join("|")===both.join("|"));
       // A call whose host reserved nothing offers no camera or screen in + and shares nothing.

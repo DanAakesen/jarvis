@@ -2,7 +2,6 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { devicePreferences, subscribeDevicePreferences } from "../ui/device-preferences";
 import { createLivePeer, createLiveVoice, liveMessages } from "../../shared/live-voice.mjs";
 import { callBegan, callOver, currentFeed, watchFeeds } from "./live-video";
-import { keepFor, sweepCaptures } from "./kept-capture";
 import { notify } from "../design/Feedback";
 import { createVoicePress, voiceModelMessages, voiceModels } from "./voice-model";
 import type { useDesktopVoice } from "./useDesktopVoice";
@@ -95,8 +94,7 @@ export function useLiveTrialVoice(owner:string|null,callbacks:Callbacks,realtime
       video:{current:currentFeed,began:callBegan,over:callOver},
       after,
       callbacks:{
-        // After a change of the call, a kept capture it no longer needs ends (queued: the same step may still be deciding on it).
-        patch:values=>{sink.current.patch(values);queueMicrotask(sweepCaptures);},status:text=>sink.current.status(text),
+        patch:values=>sink.current.patch(values),status:text=>sink.current.status(text),
         error:text=>sink.current.error(standard.current&&text===liveMessages.unavailable?voiceModelMessages.unavailable:text),ended:()=>sink.current.ended(),
         // Another device took the one Live call this account may hold: said once as a plain notice, not as an error.
         replaced:text=>notify(text),
@@ -115,11 +113,9 @@ export function useLiveTrialVoice(owner:string|null,callbacks:Callbacks,realtime
       if(event.type==="gone")controller.control.videoEnded(event.feed);
       else void controller.control.startVideo(event.feed);
     });
-    // The call, not the page it was started from, decides how long a capture lives.
-    const unkeep=keepFor(feed=>controller.control.holds(feed));
     return ()=>{
       off();offMedia?.();offFeeds();controller.unwatch();
-      controller.control.dispose();unkeep();
+      controller.control.dispose();
       controller.speaker.pause();controller.speaker.srcObject=null;
     };
   },[controller]);

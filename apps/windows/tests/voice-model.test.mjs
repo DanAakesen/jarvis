@@ -261,46 +261,6 @@ test("A Live start that fails is never retried on Realtime, and the next press s
   assert.deepEqual(seen, ["live", "live"]);
 });
 
-test("A call asks to keep only a capture it is sending or still deciding on, and none once it ends (#2634)", async () => {
-  const { createLiveVoice } = await import("../shared/live-voice.mjs");
-  const feed = source => ({ source, label: source, stream: {}, stop() {} });
-  const camera = feed("camera"), screen = feed("screen");
-  let started, applied;
-  const control = createLiveVoice({
-    live: {
-      providePeer() {},
-      start: () => new Promise(resolve => { started = resolve; }),
-      share: (source, state) => state === "started" ? new Promise(resolve => { applied = resolve; }) : Promise.resolve({ status: "applied" }),
-      state: async () => ({ mode: "live" }),
-      stop: async () => {},
-      settleFromHistory: async () => ({ verdicts: [], answers: [] }),
-    },
-    prepareMicrophone: async () => null,
-    openMicrophone: async () => ({ getTracks: () => [] }),
-    createPeer: () => ({ close() {}, offeredVideo: () => true, stopVideo() {}, attachVideo: async () => {} }),
-    video: { current: () => camera },
-    callbacks: { patch() {}, status() {}, error() {}, ended() {} },
-  });
-  const tick = () => new Promise(resolve => setTimeout(resolve, 0));
-  const kept = () => [camera, screen].map(value => control.holds(value));
-  assert.deepEqual(kept(), [false, false]);
-  const call = control.start();
-  await tick();
-  assert.deepEqual(kept(), [true, true]);
-  started({ status: "started", mode: "live", video: true, share: "camera", reserved: ["camera", "screen"] });
-  await call;
-  assert.deepEqual(kept(), [true, false]);
-  await control.stopVideo();
-  assert.deepEqual(kept(), [false, false]);
-  const choosing = control.startVideo(screen);
-  assert.deepEqual(kept(), [false, true]);
-  applied({ status: "applied" });
-  await choosing;
-  assert.deepEqual(kept(), [false, true]);
-  control.stop();
-  assert.deepEqual(kept(), [false, false]);
-});
-
 // The Live controller with the host faked: an end the server calls `replaced` (another device took the account's one Live call) is a plain notice, any other unexpected end stays an error.
 async function liveCallThatEnds(reason, { withNotice = true } = {}) {
   const { createLiveVoice } = await import("../shared/live-voice.mjs");
