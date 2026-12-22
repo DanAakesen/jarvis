@@ -6,13 +6,17 @@ import SwiftUI
 /// measured (for comparison, never added), the cost (no amount unless the server sends one for a verified or
 /// estimated rate; the Azure tab holds the only evidence of an actual charge) and whether the provider confirmed each
 /// call closed. A missing figure reads "No figure", never zero, and a missing closure receipt reads as a possibility
-/// ("may still be charging"), never as a charge or as stopped. What to say is decided in `JarvisLiveUsageModel`. When
+/// ("may still be charging"), never as a charge or as stopped. A total that is not final, or that leaves calls out,
+/// says so; that is about the duration and not about closure. What to say is decided in `JarvisLiveUsageModel`. When
 /// the server could not query Live usage the panel says it is unavailable, never "no calls" or zero. A report with no
 /// Live section still draws the panel and says none was reported. Two notes keep an end on this iPhone apart from the
 /// provider's confirmation and say that Azure posts charges after a call and never ties one to a single Live call.
 struct JarvisLiveUsagePanel: View {
     let section: JarvisLiveUsageSection
     let format: JarvisProviderUsageFormat
+    let period: JarvisUsagePeriod
+    /// What this surface's period control calls the period with no start date.
+    let allPeriodTitle: String
     @Environment(\.jarvisDesign) private var design
 
     var body: some View {
@@ -39,7 +43,7 @@ struct JarvisLiveUsagePanel: View {
             JarvisPanel(title: JarvisLiveUsageModel.title) {
                 JarvisEmptyState(
                     title: JarvisLiveUsageModel.notReportedTitle,
-                    message: JarvisLiveUsageModel.notReportedNote
+                    message: JarvisLiveUsageModel.notReportedMessage(period: period, allPeriodTitle: allPeriodTitle)
                 )
             }
             .accessibilityIdentifier("usage.live.notReported")
@@ -104,14 +108,15 @@ struct JarvisLiveUsagePanel: View {
                 showsTopDivider: true
             )
             .accessibilityIdentifier("usage.live.duration")
-            if let note = model.durationNote {
-                noteText(note)
-            }
+            noteText(model.durationNote)
             JarvisKeyValueRow(
                 label: JarvisLiveUsageModel.elapsedLabel, value: model.elapsedValue, isMono: true,
                 showsTopDivider: true
             )
             .accessibilityIdentifier("usage.live.elapsed")
+            if let note = model.elapsedCompletenessNote {
+                noteText(note)
+            }
             if model.elapsedSeconds != nil {
                 noteText(JarvisLiveUsageModel.elapsedNote)
             }

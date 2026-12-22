@@ -95,10 +95,17 @@ final class JarvisLiveUsageTests: XCTestCase {
             return XCTFail("reported not read")
         }
         XCTAssertEqual(used.calls, 2)
-        XCTAssertEqual(
-            JarvisLiveUsageModel.notReportedNote,
-            "The server reported no Live calls for this period. Actual usage is unknown."
-        )
+
+        // Undated calls are outside every dated period, so only those periods point to the one that holds them.
+        let missing = "The server reported no Live calls for this period. Actual usage is unknown."
+        for period in JarvisUsagePeriod.allCases {
+            let hint = period == .all ? "" : " Earlier calls whose date was not recorded may appear only under “All”."
+            XCTAssertEqual(
+                JarvisLiveUsageModel.notReportedMessage(period: period, allPeriodTitle: "All"),
+                missing + hint,
+                period.rawValue
+            )
+        }
     }
 
     func testA1970StartHasNoRecordedDateAndKeepsItsDurationsAndCost() throws {
@@ -116,9 +123,12 @@ final class JarvisLiveUsageTests: XCTestCase {
 
     func testEndedCallsAreProviderSecondsWithAWarningUntilTheProviderConfirmsAndNeverAnAmount() throws {
         let ended = try model(endedUnconfirmed)
-        XCTAssertEqual(ended.duration, .complete(seconds: 262))
-        XCTAssertEqual(ended.durationValue, "4 min 22 s")
+        // Every call has a figure, but they are mid-call readings, so the total is not final either.
+        XCTAssertEqual(ended.duration, .notFinal(seconds: 262, notFinalCalls: 2))
+        XCTAssertEqual(ended.durationValue, "4 min 22 s so far")
+        XCTAssertEqual(ended.durationNote, "2 of 2 calls have no final provider figure, so the actual duration may be longer.")
         XCTAssertEqual(ended.elapsedValue, "4 min 51 s")
+        XCTAssertNil(ended.elapsedCompletenessNote)
         XCTAssertEqual(ended.cost, .unverified)
         XCTAssertTrue(ended.mayStillBeCharging)
         XCTAssertEqual(ended.closureValue, "2 of 2 not confirmed")
@@ -130,6 +140,9 @@ final class JarvisLiveUsageTests: XCTestCase {
         XCTAssertEqual(confirmed.closureValue, "Confirmed for every call")
         XCTAssertEqual(confirmed.rows.map(\.state), [.closed, .closed])
         XCTAssertEqual(confirmed.rows.map(\.figure), ["46 s · final", "3 min 36 s · final"])
+        XCTAssertEqual(confirmed.duration, .complete(seconds: 262))
+        XCTAssertEqual(confirmed.durationValue, "4 min 22 s")
+        XCTAssertEqual(confirmed.durationNote, "Final for every call.")
         // The provider's seconds are called reported, never billed, and the cost stays unverified either way.
         XCTAssertEqual(confirmed.cost, .unverified)
         for words in [JarvisLiveUsageModel.durationLabel, JarvisLiveUsageModel.unverifiedCostNote] {
@@ -155,9 +168,49 @@ final class JarvisLiveUsageTests: XCTestCase {
         let zero = try model(
             neverReported
                 .replacingOccurrences(of: #""providerSeconds":null,"unreportedCalls":1"#, with: #""providerSeconds":0,"unreportedCalls":0"#)
+                .replacingOccurrences(of: #""providerSeconds":null,"providerSecondsFinal":false"#, with: #""providerSeconds":0,"providerSecondsFinal":true"#)
         )
         XCTAssertEqual(zero.duration, .complete(seconds: 0))
         XCTAssertEqual(zero.durationValue, "0 s")
+    }
+
+    func testAClosedCallWithAMidCallReadingAndAnUntimedCallLeaveBothTotalsMarked() throws {
+        // Closure is confirmed for every call, which says nothing about whether the figures are final.
+        let live = providerConfirmed
+            .replacingOccurrences(of: #""providerSeconds":46,"providerSecondsFinal":true"#, with: #""providerSeconds":46,"providerSecondsFinal":false"#)
+            .replacingOccurrences(of: #""elapsedSeconds":61,"#, with: #""elapsedSeconds":null,"#)
+            .replacingOccurrences(of: #""elapsedSeconds":291.4"#, with: #""elapsedSeconds":230.4"#)
+        let model = try model(live)
+
+        XCTAssertEqual(model.closureValue, "Confirmed for every call")
+        XCTAssertEqual(model.durationValue, "4 min 22 s so far")
+        XCTAssertEqual(model.durationNote, "1 of 2 calls has no final provider figure, so the actual duration may be longer.")
+        XCTAssertEqual(model.elapsedValue, "At least 3 min 50 s")
+        XCTAssertEqual(model.elapsedCompletenessNote, "1 of 2 calls has no Jarvis time, so the total is incomplete.")
+    }
+
+    func testAListThatLeavesCallsOutNeverClaimsATotalIsFinalOrComplete() throws {
+        func longer(_ live: String) -> String {
+            live.replacingOccurrences(of: #""calls":2,"#, with: #""calls":31,"#)
+        }
+
+        let allListedFinal = try model(longer(providerConfirmed))
+        XCTAssertEqual(allListedFinal.durationValue, "4 min 22 s")
+        XCTAssertEqual(
+            allListedFinal.durationNote,
+            "Only the newest 2 of 31 calls are listed, so it is not known whether every figure is final."
+        )
+        XCTAssertEqual(
+            allListedFinal.elapsedCompletenessNote,
+            "Only the newest 2 of 31 calls are listed, so it is not known whether this total covers every call."
+        )
+
+        let someNotFinal = try model(longer(endedUnconfirmed))
+        XCTAssertEqual(someNotFinal.durationValue, "4 min 22 s so far")
+        XCTAssertEqual(
+            someNotFinal.durationNote,
+            "At least 2 of 31 calls have no final provider figure, so the actual duration may be longer."
+        )
     }
 
     func testAnOrphanHasNoEpochAndStillMayBeCharging() throws {

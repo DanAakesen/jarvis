@@ -174,8 +174,12 @@ public struct JarvisLiveUsageModel: Equatable, Sendable {
     public enum ProviderFigure: Equatable, Sendable {
         /// No call reported a figure: unknown, not zero.
         case noFigure
-        /// Every call reported one.
+        /// Every call reported a final one.
         case complete(seconds: Double)
+        /// Every call reported one, but some listed calls only have a mid-call reading.
+        case notFinal(seconds: Double, notFinalCalls: Int)
+        /// Every listed figure is final, but the list leaves calls out.
+        case finalityUnknown(seconds: Double)
         /// Some calls reported none, so the total is at least this much.
         case atLeast(seconds: Double, reportedCalls: Int, calls: Int)
     }
@@ -242,6 +246,7 @@ public struct JarvisLiveUsageModel: Equatable, Sendable {
     public static let durationLabel = "Provider-reported duration"
     public static let elapsedLabel = "Measured by Jarvis"
     public static let elapsedNote = "For comparison only. Never added to the provider's figure."
+    public static let allFinalNote = "Final for every call."
     public static let costLabel = "Cost"
     public static let unverifiedCost = "Unverified"
     public static let unverifiedCostNote = "Seconds are not a charge, so no amount is shown. The Azure bill is the only evidence of an actual charge: see the Azure tab."
@@ -263,6 +268,12 @@ public struct JarvisLiveUsageModel: Equatable, Sendable {
     public static let notReportedNote = "The server reported no Live calls for this period. Actual usage is unknown."
     public static let unavailableTitle = "Live usage is unavailable right now"
     public static let unavailableNote = "The server could not read it for this request. No Live figure is assumed, not even zero, and the rest of Usage is unaffected. Refresh to try again. See the Azure tab for actual charges."
+    /// Calls saved before their date was recorded are dated 1970, so only the period with no start date holds them.
+    public static func notReportedMessage(period: JarvisUsagePeriod, allPeriodTitle: String) -> String {
+        guard period != .all else { return notReportedNote }
+        return "\(notReportedNote) Earlier calls whose date was not recorded may appear only under “\(allPeriodTitle)”."
+    }
+
     static let closedWords = "Closed by the provider"
     static let endedNotConfirmedWords = "Ended in Jarvis, provider has not confirmed"
     static let noEndSeenWords = "No end seen: open or lost"
@@ -281,19 +292,7 @@ public struct JarvisLiveUsageModel: Equatable, Sendable {
     public init(_ live: JarvisLiveUsage) {
         model = live.model
         calls = live.calls
-        if let seconds = live.providerSeconds {
-            duration = live.unreportedCalls > 0
-                ? .atLeast(seconds: seconds, reportedCalls: live.calls - live.unreportedCalls, calls: live.calls)
-                : .complete(seconds: seconds)
-        } else {
-            duration = .noFigure
-        }
-        elapsedSeconds = live.elapsedSeconds
-        cost = Self.makeCost(live.cost)
-        unconfirmedCalls = live.unconfirmedCalls
-        // Either word keeps the warning: a missing receipt is never read as stopped.
-        mayStillBeCharging = live.mayStillBeCharging || live.unconfirmedCalls > 0
-        rows = live.recent.enumerated().map { index, call in
+        let listed = live.recent.enumerated().map { index, call in
             Row(
                 id: index,
                 state: Self.callState(call),
@@ -303,6 +302,26 @@ public struct JarvisLiveUsageModel: Equatable, Sendable {
                 elapsedSeconds: call.elapsedSeconds
             )
         }
+        rows = listed
+        if let seconds = live.providerSeconds {
+            let notFinalCalls = listed.filter { !$0.providerSecondsFinal }.count
+            if live.unreportedCalls > 0 {
+                duration = .atLeast(seconds: seconds, reportedCalls: live.calls - live.unreportedCalls, calls: live.calls)
+            } else if notFinalCalls > 0 {
+                duration = .notFinal(seconds: seconds, notFinalCalls: notFinalCalls)
+            } else if listed.count < live.calls {
+                duration = .finalityUnknown(seconds: seconds)
+            } else {
+                duration = .complete(seconds: seconds)
+            }
+        } else {
+            duration = .noFigure
+        }
+        elapsedSeconds = live.elapsedSeconds
+        cost = Self.makeCost(live.cost)
+        unconfirmedCalls = live.unconfirmedCalls
+        // Either word keeps the warning: a missing receipt is never read as stopped.
+        mayStillBeCharging = live.mayStillBeCharging || live.unconfirmedCalls > 0
     }
 
     /// Calls the totals count that the list does not show.
@@ -313,7 +332,30 @@ public struct JarvisLiveUsageModel: Equatable, Sendable {
         hiddenCalls > 0 ? "newest \(rows.count) of \(calls)" : nil
     }
 
-    public var elapsedValue: String { elapsedSeconds.map(Self.format) ?? Self.noFigure }
+    /// Listed calls Jarvis has no time for. The server's elapsed total adds only the calls that have one.
+    private var unmeasuredCalls: Int { rows.filter { $0.elapsedSeconds == nil }.count }
+
+    public var elapsedValue: String {
+        guard let elapsedSeconds else { return Self.noFigure }
+        let seconds = Self.format(elapsedSeconds)
+        return unmeasuredCalls > 0 ? "At least \(seconds)" : seconds
+    }
+
+    /// Why the elapsed total is, or may be, short of every call; nil when it covers them all or there is none.
+    public var elapsedCompletenessNote: String? {
+        guard elapsedSeconds != nil else { return nil }
+        if unmeasuredCalls > 0 {
+            return "\(callsHave(unmeasuredCalls)) no Jarvis time, so the total is incomplete."
+        }
+        guard hiddenCalls > 0 else { return nil }
+        return "Only the newest \(rows.count) of \(calls) calls are listed, so it is not known whether this total covers every call."
+    }
+
+    /// "1 of 2 calls has", with "At least" when the list leaves calls out and more could be in the same state.
+    private func callsHave(_ count: Int) -> String {
+        let words = "\(count) of \(calls) \(calls == 1 ? "call" : "calls") \(count == 1 ? "has" : "have")"
+        return hiddenCalls > 0 ? "At least \(words)" : words
+    }
 
     private static func callState(_ call: JarvisLiveUsage.Call) -> CallState {
         if call.closure == .confirmed { return .closed }
@@ -339,15 +381,20 @@ public struct JarvisLiveUsageModel: Equatable, Sendable {
     public var durationValue: String {
         switch duration {
         case .noFigure: Self.noFigure
-        case .complete(let seconds): Self.format(seconds)
+        case .complete(let seconds), .finalityUnknown(let seconds): Self.format(seconds)
+        case .notFinal(let seconds, _): "\(Self.format(seconds)) so far"
         case .atLeast(let seconds, _, _): "At least \(Self.format(seconds))"
         }
     }
 
-    public var durationNote: String? {
+    public var durationNote: String {
         switch duration {
         case .noFigure: Self.noFigureNote
-        case .complete: nil
+        case .complete: Self.allFinalNote
+        case .notFinal(_, let count):
+            "\(callsHave(count)) no final provider figure, so the actual duration may be longer."
+        case .finalityUnknown:
+            "Only the newest \(rows.count) of \(calls) calls are listed, so it is not known whether every figure is final."
         case .atLeast(_, let reported, let calls):
             "\(reported) of \(calls) calls reported a figure. The rest are unknown, not zero."
         }

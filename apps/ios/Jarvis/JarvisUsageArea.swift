@@ -371,9 +371,14 @@ struct JarvisUsageArea: View {
                         .fixedSize(horizontal: false, vertical: true)
                         .accessibilityIdentifier("usage.tasks.estimate")
                 }
-                JarvisLiveUsagePanel(section: summary.liveUsage, format: providerFormat)
-                    .jarvisStale(isStale)
-                    .jarvisTypeBoundary()
+                JarvisLiveUsagePanel(
+                    section: summary.liveUsage,
+                    format: providerFormat,
+                    period: summary.period,
+                    allPeriodTitle: periodFullLabel(.all)
+                )
+                .jarvisStale(isStale)
+                .jarvisTypeBoundary()
                 partialTotalsBanner(summary)
                 if !(summary.isEmpty && summary.hasLiveCalls) {
                     overviewBody(summary).jarvisTypeBoundary()

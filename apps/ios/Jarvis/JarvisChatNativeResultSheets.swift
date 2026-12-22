@@ -1144,7 +1144,9 @@ struct JarvisChatCostResultSheet: View {
                 costsWithheldBanner(summary)
                 JarvisLiveUsagePanel(
                     section: summary.liveUsage,
-                    format: JarvisProviderUsageFormat(language: language, now: Date())
+                    format: JarvisProviderUsageFormat(language: language, now: Date()),
+                    period: summary.period,
+                    allPeriodTitle: periodTitle(.all)
                 )
                 .jarvisTypeBoundary()
                 if let note = summary.partialTotalsNote(language: language) {
