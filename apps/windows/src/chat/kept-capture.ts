@@ -3,27 +3,29 @@
  * still published and still sending, until another view takes it back or the call lets it go. It never starts anything, and Dan's stop, the window's media stop, a hidden window and the
  * end of the track end it wherever it is.
  */
-import { publishFeed, type SharedFeed } from "./live-video";
+import { publishFeed, watchCallEnd, type SharedFeed } from "./live-video";
 
 export type Capture=SharedFeed&{done:boolean;ended?:()=>void};
 
 const kept=new Set<Capture>();
 let holds:(capture:Capture)=>boolean=()=>false;
 
-/** The capture is the published feed itself, so the call's own `stop` ends it wherever it is. Check `done`: the call may refuse it at once. */
-export function startCapture(source:Capture["source"],stream:MediaStream,label:string):Capture{
+/** The capture is the published feed itself, so the call's own `stop` ends it wherever it is. `forCall`: it was chosen during a Live call, and ends with that call. Check `done`: the call may refuse it at once. */
+export function startCapture(source:Capture["source"],stream:MediaStream,label:string,forCall=false):Capture{
   const hide=()=>{if(document.hidden)capture.stop();};
   const capture:Capture={source,stream,label,done:false,stop(){
     if(capture.done)return;
     capture.done=true;
     kept.delete(capture);
     off?.();
+    over?.();
     document.removeEventListener("visibilitychange",hide);
     for(const track of stream.getTracks())track.stop();
     publishFeed(capture,null);
     capture.ended?.();
   }};
   const off=window.jarvisWindow?.onMediaStop(capture.stop);
+  const over=forCall?watchCallEnd(()=>capture.stop()):undefined;
   document.addEventListener("visibilitychange",hide);
   stream.getVideoTracks()[0].onended=()=>capture.stop();
   publishFeed(capture,capture);

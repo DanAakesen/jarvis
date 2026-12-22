@@ -28,3 +28,20 @@ export function watchFeeds(listener:Listener){
   listeners.add(listener);
   return ()=>{listeners.delete(listener);};
 }
+
+/**
+ * Whether a Live call is on, from its press until the host let go of everything it took. The host says so (shared/live-voice.mjs `video.began` and `video.over`), however the call ends,
+ * so a choice Dan was still making for the call (the picker, the permission, the start) ends with it and never leaves a capture running; a feed he chose before the call is left alone.
+ */
+let calling=false;
+const callEnds=new Set<()=>void>();
+export const callBegan=()=>{calling=true;};
+export const inCall=()=>calling;
+export function callOver(){
+  calling=false;
+  for(const end of [...callEnds])end();
+}
+export function watchCallEnd(end:()=>void){
+  callEnds.add(end);
+  return ()=>{callEnds.delete(end);};
+}

@@ -33,9 +33,14 @@
 // (`jarvis.live.share`), may resume it in the same epoch, and after the host withdrew consent needs a new call, because this client has no reconnect and a fresh offer is a new Live start. Taking the tab back does not end the video and ending the
 // video does not take the tab back: the host does neither for the other (it stops no work either), so each is stopped by its own control. A host that advertised `reserveVideo` (backend `0bd7fdf63`, main `515948461`) is offered a video section with nothing captured, and
 // the started result names the sources Dan may then choose mid-call (`reserved`) only when the host negotiated the video; a call that reserved nothing, or whose answer took no video, is the ordinary audio call and offers no video control.
+//
+// A call about a Home message (backend `a3931ce29`, main `87c538ea4`): `start(briefing)` takes the `{id, revision}` Dan opened it from, and only a Live start uses it. It goes with the FIRST offer and only when this call's entry advertised `homeBriefingVersion: 1`; a host that did not
+// is refused here (`briefing_capability`) before any offer is made. A card that is gone or replaced (`denied` `stale_briefing`) or that Home cannot check (`denied` `briefing_unavailable`) refuses the call with nothing started: it is never offered again without the message, never
+// replaced by a plain Live call and never by Realtime, so what Dan hears is exactly what he is told. A call with no briefing is the call it always was.
 import { lateReceiptType, refusals } from "../shared/voice-text-wire.mjs";
 
 const windowsContextRefusal = "windows_context_unavailable";
+const briefingCapabilityRefusal = "briefing_capability";
 
 /** The peer's offer: the SDP string a peer without video returns, or `{sdp, share?, reserveVideo?}` from one that holds Dan's explicit camera or screen, or keeps a video section for his later choice. Anything else is no offer. */
 const offerOf = made => {
@@ -99,7 +104,7 @@ export function createLiveTrial({ transport, peer, realtime, windows, onEnded = 
     return result;
   }
 
-  async function begin() {
+  async function begin(briefing) {
     unshared = false;
     // The tab this press shared, read before any await: the one share this call may name, never the current focus.
     const shared = windows?.shared?.();
@@ -107,6 +112,8 @@ export function createLiveTrial({ transport, peer, realtime, windows, onEnded = 
     try { entry = await transport.start(); } catch (error) { mode = "idle"; return { status: "refused", reason: "entry_failed", message: error?.message }; }
     if (entry.status !== "entry") { mode = "idle"; return { status: "refused", reason: entry.reason }; }
     if (ending) return leave({ status: "ended", mode: "starting" });
+    // A call about a Home message needs a host that says it can read Home. One that does not is an honest refusal before any offer: the ref is never sent to a host that did not advertise it, and nothing starts in its place.
+    if (briefing && entry.homeBriefingVersion !== 1) return leave({ status: "refused", reason: briefingCapabilityRefusal });
 
     let offered;
     try { peerOpen = true; offered = offerOf(await peer.createOffer({ shares: entry.shares ?? [], ...(entry.reserveVideo === true ? { reserveVideo: true } : {}) })); } catch { return leave({ status: "refused", reason: "offer_failed" }); }
@@ -131,7 +138,7 @@ export function createLiveTrial({ transport, peer, realtime, windows, onEnded = 
     }
 
     let answer;
-    try { answer = await transport.offer(sdp, context, share, reserveVideo); } catch { return leave({ status: "refused", reason: "offer_refused" }); }
+    try { answer = await transport.offer(sdp, context, share, reserveVideo, briefing); } catch { return leave({ status: "refused", reason: "offer_refused" }); }
     if (answer.status === "ready") {
       if (ending) return leave({ status: "ended", mode: "starting" });
       // A host that did not negotiate the video gets none: the peer drops it before the answer is applied, so no track is left sending to a call that does not take it.
@@ -193,14 +200,14 @@ export function createLiveTrial({ transport, peer, realtime, windows, onEnded = 
     disarm: () => { armed = false; },
     armed: () => armed,
     mode: () => mode,
-    async start() {
+    async start(briefing) {
       if (mode !== "idle") return { status: "busy", mode };
       const wantLive = armed;
       armed = false;
       if (!wantLive) { mode = "realtime"; await realtime.start(); return { status: "started", mode: "realtime" }; }
       mode = "starting";
       ending = false;
-      starting = begin().finally(() => { if (mode === "starting") mode = "idle"; });
+      starting = begin(briefing).finally(() => { if (mode === "starting") mode = "idle"; });
       return starting;
     },
     stop,

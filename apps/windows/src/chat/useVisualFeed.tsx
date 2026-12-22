@@ -4,15 +4,18 @@ import { Camera, Monitor, X } from "@phosphor-icons/react";
 import { Button, IconButton, SelectField } from "../design/Buttons";
 import { devicePreferences } from "../ui/device-preferences";
 import { leaveCapture, startCapture, takeCapture, type Capture } from "./kept-capture";
+import { inCall, watchCallEnd } from "./live-video";
 
 type Choice = {id:string;name:string};
 const release=(stream?:MediaStream)=>stream?.getTracks().forEach(t=>t.stop());
 
-export function useVisualFeed(voice=false,shared:"running"|"stopped"|"revoked"|"off"|null=null) {
+export function useVisualFeed(voice=false,shared:LiveShare=null) {
   const api=window.jarvisWindow;
   const video=useRef<HTMLVideoElement|null>(null);
   const live=useRef<Capture|null>(null);
   const epoch=useRef(0);
+  // True while the choice or capture in hand was made during a Live call: it ends with that call (`watchCallEnd` below).
+  const forCall=useRef(false);
   const [feed,setFeed]=useState<Capture|null>(null);
   const [choices,setChoices]=useState<Choice[]>();
   const [selection,setSelection]=useState("");
@@ -22,21 +25,26 @@ export function useVisualFeed(voice=false,shared:"running"|"stopped"|"revoked"|"
   const dropped=()=>{live.current=null;setFeed(null);};
   function stop() {
     epoch.current++;
+    forCall.current=false;
     live.current?.stop();
     live.current=null;
     setFeed(null);setChoices(undefined);setSelection("");setStarting(false);setError("");
   }
   useEffect(()=>{
     const off=api?.onMediaStop(stop);
+    // A pick still open, asking for permission or starting when the Live call ends stops with it, so a late grant never leaves the camera or screen running.
+    const over=watchCallEnd(()=>{if(forCall.current)stop();});
     const hide=()=>{if(document.hidden)stop();};
     document.addEventListener("visibilitychange",hide);
-    // A view that comes back (another page, the widget unfolding) shows the capture the running call kept.
+    // A view that comes back (another page, the widget unfolding) shows the capture the running call kept. That capture carries its own end-with-the-call rule, so the view's is dropped.
+    forCall.current=false;
     const own=live.current,capture=takeCapture(own,voice);
     live.current=capture;
     if(capture){capture.ended=dropped;setFeed(capture);}else if(own)setFeed(null);
     setStarting(false);
     return ()=>{
       off?.();
+      over();
       document.removeEventListener("visibilitychange",hide);
       epoch.current++;
       if(live.current)leaveCapture(live.current);
@@ -51,6 +59,7 @@ export function useVisualFeed(voice=false,shared:"running"|"stopped"|"revoked"|"
   async function list(){
     if(!api)return;
     stop();
+    forCall.current=inCall();
     const request=epoch.current;
     setStarting(true);
     try{
@@ -63,6 +72,7 @@ export function useVisualFeed(voice=false,shared:"running"|"stopped"|"revoked"|"
   async function start(source:"camera"|"screen",choice?:Choice){
     if(!api||source==="screen"&&!choice)return;
     stop();
+    forCall.current=inCall();
     setStarting(true);
     const request=epoch.current;
     try{
@@ -75,7 +85,7 @@ export function useVisualFeed(voice=false,shared:"running"|"stopped"|"revoked"|"
         :await navigator.mediaDevices.getUserMedia({video:{...(camera?{deviceId:{exact:camera}}:{}),width:{ideal:1280}},audio:false});
       if(epoch.current!==request){release(stream);return;}
       // The optional Live call reads this feed only through the registry, and ends the capture only through `stop` (a stale call never stops a newer feed).
-      const picked=startCapture(source,stream,choice?.name??"Camera");
+      const picked=startCapture(source,stream,choice?.name??"Camera",forCall.current);
       if(picked.done)return;
       picked.ended=dropped;
       live.current=picked;
@@ -123,13 +133,24 @@ export function useVisualFeed(voice=false,shared:"running"|"stopped"|"revoked"|"
   return {actions,controls,stop,sample,setError,starting,source:feed?.source};
 }
 
+type LiveShare="running"|"stopped"|"revoked"|"off"|null;
+
 /**
- * The share buttons and the preview of a voice call. On a Live call (`live` is the continuous video's state, or "off" when nothing is shared) the per-request frames of the Realtime call do not
- * exist, so that bridge stays off. The buttons show only after Dan stopped the video: choosing the same source again resumes it. A call that declared no video, or whose video Jarvis ended, takes
- * none until a new Live call, so there is nothing to press (shared/live-voice.mjs). A call whose host reserved video (`choices`: the sources Dan may still choose) shows the buttons for those sources
- * from the start and after a Stop: a choice is announced to Jarvis first and captured only when it accepts, and switching source is a Stop and a new choice.
+ * The camera and screen actions a call offers: the Voice stage's buttons (VoiceSharing) and the composer's "+" (ChatComposer) both read it, so there is one rule. Without a Live call (`live` null) every action is offered.
+ * On a Live call (`live` is the continuous video's state, or "off" when nothing is shared) they are offered only where the call takes video (shared/live-voice.mjs): after Dan stopped the video (choosing the same source
+ * again resumes it), and, on a call whose host reserved video (`choices`: the sources Dan may still choose), from the start for those sources only. Never while a video is sharing, and never on a call that declared
+ * no video or whose video Jarvis ended.
  */
-export function VoiceSharing({slot,preview,live=null,choices=null}:{slot:HTMLElement|null;preview?:HTMLElement|null;live?:"running"|"stopped"|"revoked"|"off"|null;choices?:("camera"|"screen")[]|null}) {
+export function offeredSources<T extends {source:"camera"|"screen"}>(actions:T[],live:LiveShare,choices:("camera"|"screen")[]|null=null):T[] {
+  const open=live===null||live==="stopped"||(live==="off"&&!!choices?.length);
+  return open?actions.filter(({source})=>!choices||choices.includes(source)):[];
+}
+
+/**
+ * The share buttons and the preview of a voice call. On a Live call the per-request frames of the Realtime call do not exist, so that bridge stays off; the buttons follow `offeredSources`.
+ * A choice is announced to Jarvis first and captured only when it accepts, and switching source is a Stop and a new choice.
+ */
+export function VoiceSharing({slot,preview,live=null,choices=null}:{slot:HTMLElement|null;preview?:HTMLElement|null;live?:LiveShare;choices?:("camera"|"screen")[]|null}) {
   const feed=useVisualFeed(true,live);
   const api=window.jarvisWindow;
   const ref=useRef(feed);ref.current=feed;
@@ -146,10 +167,9 @@ export function VoiceSharing({slot,preview,live=null,choices=null}:{slot:HTMLEle
     api.voiceFrame({type:"jarvis.voice.visual.source",source:feed.source});
     return ()=>{off();api.voiceFrame({type:"jarvis.voice.visual.source",source:null});};
   },[feed.source,api,live]);
-  const buttons=live===null||live==="stopped"||(live==="off"&&!!choices?.length);
-  const offered=feed.actions.filter(({source})=>!choices||choices.includes(source));
+  const offered=offeredSources(feed.actions,live,choices);
   // The two share buttons sit with the other voice controls; the picker and the preview stay at the top of the stage.
-  return <>{slot&&buttons&&createPortal(offered.map(({Icon,label,run})=>
+  return <>{slot&&offered.length>0&&createPortal(offered.map(({Icon,label,run})=>
     <IconButton key={label} label={label} aria-pressed={feed.source===(label==="Live camera"?"camera":"screen")} disabled={feed.starting||!!feed.source} onClick={()=>void run()}><Icon size={19}/></IconButton>),slot)}
     {preview?createPortal(feed.controls,preview):<div className="voice-visual">{feed.controls}</div>}</>;
 }
