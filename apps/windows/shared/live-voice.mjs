@@ -16,6 +16,7 @@
 // (all work, one uniquely named item) go through the page's `jarvisLive` controls, and a line whose name is shared offers no single stop: only Stop all names it. The microphone is
 // the only mute (`mute`): it disables the outgoing track on this device and nothing else, so Jarvis's voice keeps playing, typing keeps reaching the call and no work is touched.
 import { deviceEffects, executorOf } from "./live-wire.mjs";
+import { briefingCallRefusals } from "./home-briefing-wire.mjs";
 import { lateReceiptType, refusals, validReady, validReplyUnavailable } from "./voice-text-wire.mjs";
 
 export const liveMessages = Object.freeze({
@@ -24,6 +25,9 @@ export const liveMessages = Object.freeze({
   unavailable: "Live is not available right now. You can use Voice instead.",
   ending: "Live is still ending the last call. Try again in a moment.",
   ended: "The Live call ended unexpectedly.",
+  // The call about a Home message is open and the host withheld the FIRST question it met, before Jarvis answered: the call stays up, and the next question is asked without the message.
+  briefingStale: "That Home message has changed, so Jarvis did not answer. Ask again to go on without it, or start a call from Home.",
+  briefingUnavailable: "Jarvis cannot use that Home message right now, so it did not answer. Ask again to go on without it, or start a call from Home.",
   // Another device started its own Live call, which the server allows once per person. A calm notice, never an error.
   replaced: "Live moved to your other device, so this call ended here.",
   confirm: "Could not confirm the end of voice.",
@@ -83,6 +87,8 @@ const deliberateEnd = new Set(["end", "hangup", "reset", "signed_out"]);
 const WORK_LIMIT = 128;
 const NOTE_MS = 10_000;
 const windowsContextReason = "windows_context_unavailable";
+// The refusals of a call about a Home message, as the trial reports them (electron/live-trial.mjs `briefing_capability`, the host's own `stale_briefing` and `briefing_unavailable`). Each ends the press with nothing started, in the words Realtime uses for the same cause.
+const briefingRefusals = Object.freeze({ briefing_capability: briefingCallRefusals.capability, stale_briefing: briefingCallRefusals.stale, briefing_unavailable: briefingCallRefusals.unavailable });
 const idle = Object.freeze({ voice: false, input: "typing", muted: false, voicePhase: "idle", voiceWork: null, voiceText: null, voiceNote: null, voiceSend: null, micWait: false, transcript: "", liveCall: false, liveWork: Object.freeze([]), liveNote: null, liveShare: null, liveVideo: null });
 
 const plural = (count, word) => `${count} ${word}${count === 1 ? "" : "s"}`;
@@ -322,7 +328,8 @@ export function createLiveVoice({ live, prepareMicrophone, openMicrophone, creat
     void settle();
   }
 
-  async function start() {
+  /** `briefing` is the Home message `{id, revision}` Dan opened the call from, handed to main untouched: main checks it, and the host decides whether it is still the card. */
+  async function start(briefing) {
     if (run) return "busy";
     const mine = run = { stream: null, peer: null, live: false, ready: false, between: false, endedEarly: undefined, work: new Map(), feed: null, share: null, revoked: new Set(), reserved: new Set(), starting: null };
     video?.began?.();
@@ -345,7 +352,7 @@ export function createLiveVoice({ live, prepareMicrophone, openMicrophone, creat
       mine.peer = createPeer(stream, picture ? { source: picture.source, stream: picture.stream } : undefined);
       mine.feed = picture;
       live.providePeer(mine.peer);
-      const result = await live.start();
+      const result = await live.start(briefing);
       if (run !== mine) return "stopped";
       if (result?.status === "started" && result.mode === "live") {
         mine.live = true;
@@ -373,8 +380,9 @@ export function createLiveVoice({ live, prepareMicrophone, openMicrophone, creat
         return fail(mine, liveMessages.start);
       }
       if (result?.status === "busy") return fail(mine, liveMessages.ending);
-      // The host has no Live for this call: nothing else starts and Dan chooses Voice himself. A shared page the host would not take is its own refusal, never retried without the page.
-      if (result?.status === "refused") return fail(mine, result.unavailable === true ? liveMessages.unavailable : result.reason === windowsContextReason ? liveMessages.context : liveMessages.start);
+      // The host has no Live for this call: nothing else starts and Dan chooses Voice himself. A shared page the host would not take is its own refusal, never retried without the page, and a Home message the host cannot use is its own refusal too:
+      // never retried without the message, never replaced by a plain call.
+      if (result?.status === "refused") return fail(mine, result.unavailable === true ? liveMessages.unavailable : result.reason === windowsContextReason ? liveMessages.context : briefingRefusals[result.reason] ?? liveMessages.start);
       teardown(mine);
       return "stopped";
     } catch (error) {
@@ -678,6 +686,11 @@ export function createLiveVoice({ live, prepareMicrophone, openMicrophone, creat
       // The lookup failed: one brief notice. Main already folds a timeout's two frames into one; this says nothing about an effect and never asks Dan to try again.
       case "live.notice":
         if (event.kind === "failed" && mine.live) callbacks.error(liveMessages.failed);
+        return;
+      // The first question of a call about a Home message met a card that changed or that Home could not answer for: the host withheld it before Jarvis answered and the call stays open. Told once per cause and never retried here.
+      case "live.briefing":
+        if (mine.live && event.status === "stale") callbacks.error(liveMessages.briefingStale);
+        else if (mine.live && event.status === "unavailable") callbacks.error(liveMessages.briefingUnavailable);
         return;
       // Work events are kept from the moment the call exists: main can forward a resume list while the start still waits for its answer.
       case "live.work":

@@ -2,8 +2,10 @@
 // scope header and typed-text rules it reuses): the owner session token, the call's grant and its epoch never reach the renderer. The renderer is handed
 // events without a grant or an epoch (`publicEvent` in shared/live-wire.mjs) and the answer SDP only as the result of `offer()`.
 //
-// One call per socket. `start()` opens the entry (nothing is minted, nothing is paid), `offer(sdp, context?)` mints the grant and returns the host's answer (the optional context is the
-// Windows origin of the first offer, and the tab Dan shared only when the entry frame advertised `windowsContext: true` AND `windowsUnshare: true`: shared/live-wire.mjs `offerContext`), `unshare()`
+// One call per socket. `start()` opens the entry (nothing is minted, nothing is paid), `offer(sdp, context?, share?, reserve?, briefing?)` mints the grant and returns the host's answer (the optional context is the
+// Windows origin of the first offer, and the tab Dan shared only when the entry frame advertised `windowsContext: true` AND `windowsUnshare: true`: shared/live-wire.mjs `offerContext`; the optional `briefing` is the Home card
+// `{id, revision}` Dan opened the call from, on the first offer only and only when the entry frame advertised `homeBriefingVersion: 1`: `homeBriefingRef`, which the host resolves before anything is created and which this client never repeats
+// or changes on a bound call; the host's `jarvis.voice.home_briefing` `stale` or `unavailable` for the first ask reaches the renderer once each as `live.briefing`, and `bound` never does), `unshare()`
 // takes that tab back while the call goes on (`jarvis.live.windows.unshare`, answered by `jarvis.live.windows.unshared` only after the host confirmed the grants revoked), and the latest
 // `jarvis.live.ready` is the binding every stamped control is built from. There is no reconnect: a lost socket ends the call, and the next `start()` is a new
 // entry with a new grant. Everything is checked against the reference client rules of c74e7717c `live-entry-client.testkit.ts` and a04ce632a
@@ -63,7 +65,7 @@
 // Nothing here is a provider command, and nothing says the call was heard: no playback or speech frame exists on this wire.
 import { WINDOWS_VOICE_SCOPE_HEADER, connectVoiceWebSocket } from "./voice-transport.mjs";
 import { inputTextFrame, inputTextReadyType, interruptsResponse, lateReceiptType, receiptType, receiptWaitMs, refusals, replyUnavailableType, validReady as validTypedReady, validReceipt, validReplyUnavailable } from "../shared/voice-text-wire.mjs";
-import { contextKey, controlFrame, createMotionLedger, endFrame, executorOf, historyVerdict, liveRoute, liveTypes, lookupEnded, lookupFailed, lookupMessageId, offerFrame, publicEvent, publicResult, stopTargets, unshareFrame, validBroker, validControlResult, validEnded, validEntry, validLiveReady, validRefused, validRequestId, validUnshared, workKey } from "../shared/live-wire.mjs";
+import { briefingNoticeType, contextKey, controlFrame, createMotionLedger, endFrame, executorOf, historyVerdict, liveRoute, liveTypes, lookupEnded, lookupFailed, lookupMessageId, offerFrame, publicEvent, publicResult, stopTargets, unshareFrame, validBriefingNotice, validBroker, validControlResult, validEnded, validEntry, validLiveReady, validRefused, validRequestId, validUnshared, workKey } from "../shared/live-wire.mjs";
 
 export const liveRefusals = Object.freeze({
   signedOut: "Sign in to start Live.",
@@ -74,6 +76,7 @@ export const liveRefusals = Object.freeze({
   noContext: "This Jarvis host does not take the shared page.",
   noShare: "This Jarvis host cannot take the shared page back.",
   noVideo: "This Jarvis host does not take that video.",
+  noBriefing: "This Jarvis host cannot talk about a Home message.",
   shareEnded: "The shared page was stopped for this call.",
 });
 
@@ -294,6 +297,7 @@ export function createLiveTransport({ origin, owner, emit = () => {}, connect = 
       case inputTextReadyType: return onTypedReady(current, frame);
       case receiptType: return textReceipt(frame, ws);
       case replyUnavailableType: return replyUnavailable(frame, ws);
+      case briefingNoticeType: return onBriefing(current, frame);
       default: return onBroker(current, frame);
     }
   }
@@ -307,10 +311,24 @@ export function createLiveTransport({ origin, owner, emit = () => {}, connect = 
     current.windowsUnshare = entry.windowsUnshare;
     current.shares = entry.shares;
     current.reserveVideo = entry.reserveVideo === true;
+    current.homeBriefingVersion = entry.homeBriefingVersion;
     phase(current, "entry");
     const resolve = current.starting;
     current.starting = undefined;
-    resolve?.({ status: "entry", windowsContext: entry.windowsContext, windowsUnshare: entry.windowsUnshare, ...(entry.shares ? { shares: entry.shares } : {}), ...(entry.reserveVideo ? { reserveVideo: true } : {}) });
+    resolve?.({ status: "entry", windowsContext: entry.windowsContext, windowsUnshare: entry.windowsUnshare, ...(entry.shares ? { shares: entry.shares } : {}), ...(entry.reserveVideo ? { reserveVideo: true } : {}), ...(entry.homeBriefingVersion === 1 ? { homeBriefingVersion: 1 } : {}) });
+  }
+
+  /**
+   * The host's word on the first ask of a call that named a Home message (`jarvis.voice.home_briefing`). Only a call whose first offer carried the ref, and only once it is bound, hears it: anywhere else the frame is not about this call and is dropped. `bound` says the ask
+   * carried the card and shows Dan nothing; `stale` and `unavailable` mean the host withheld that ask before PI and the call stays open, so each is told ONCE (`live.briefing`) and nothing is asked again or sent in its place. The card's text never reaches this client.
+   */
+  function onBriefing(current, frame) {
+    const notice = validBriefingNotice(frame);
+    if (!notice || !current.briefed || !current.binding || current.ending || notice.status === "bound") return;
+    current.briefingTold ??= new Set();
+    if (current.briefingTold.has(notice.status)) return;
+    current.briefingTold.add(notice.status);
+    notify({ type: "live.briefing", status: notice.status });
   }
 
   /** The host's word that Dan's share is ended, after the app confirmed it. Only the answer to the pending request counts; anything else is not about this unshare and is dropped. */
@@ -346,7 +364,7 @@ export function createLiveTransport({ origin, owner, emit = () => {}, connect = 
     if (before && (before.jarvisSessionId !== ready.binding.jarvisSessionId || before.grantId !== ready.binding.grantId || ready.binding.epoch <= before.epoch)) { fail(current, "failed"); return; }
     current.offerTimer?.();
     current.binding = ready.binding;
-    if (!before) current.contextKey = current.offering.key;
+    if (!before) { current.contextKey = current.offering.key; current.briefed = current.offering.briefed; }
     // The declaration belongs to the epoch this answer opens, and so does a withdrawal of it: a new epoch starts with none withdrawn.
     current.revoked = new Set();
     const { resolve, share, reserve } = current.offering;
@@ -512,16 +530,22 @@ export function createLiveTransport({ origin, owner, emit = () => {}, connect = 
    * `reserve` (backend `0bd7fdf63`, main `515948461`) is `true` when the offer keeps a video section with nothing shared, so Dan can choose camera or screen mid-call: the device then announces `share(source, "started")` itself. It is sent only to a host whose
    * entry advertised `reserveVideo: true` and only with an active video section; any other offer that asks for it is refused HERE (`noVideo`) and never sent, so a host that does not read the key never sees it. The answer repeats it (`reserveVideo`), and
    * it is the answer's `video` that says whether the reservation is usable: a reservation with `video: false` shares nothing.
+   *
+   * `briefing` (backend `a3931ce29`, main `87c538ea4`) is the Home message Dan opened the call from, `{id, revision}`. It is the first offer's alone and is sent only to a host whose entry advertised `homeBriefingVersion: 1`: for any other host it is refused HERE (`noBriefing`)
+   * and never sent, so an older host never sees the key, and a call that is already bound never adds one (`invalidOffer`: the host would end it). The host checks the exact card before it creates anything and may answer `denied` `stale_briefing` or `briefing_unavailable`: that is the answer
+   * of this offer, the entry stays open, and nothing here offers again without the message or in any other way (the caller decides, and Dan is told). Once the call is bound the host's `jarvis.voice.home_briefing` frames are `live.briefing` events (`onBriefing`).
    */
-  async function offer(sdp, context, share, reserve) {
+  async function offer(sdp, context, share, reserve, briefing) {
     const current = live();
     if (!current) return { status: "closed", reason: "idle" };
     if (current.ending) return { status: "ended", reason: "end" };
     if (current.offering || !["entry", "live", "between"].includes(current.phase)) throw new Error(liveRefusals.notReady);
-    const frame = offerFrame(sdp, context, share, reserve);
+    const frame = offerFrame(sdp, context, share, reserve, briefing);
     if (!frame) throw new Error(liveRefusals.invalidOffer);
     if (frame.share !== undefined && !current.shares?.includes(frame.share)) throw new Error(liveRefusals.noVideo);
     if (frame.reserveVideo === true && current.reserveVideo !== true) throw new Error(liveRefusals.noVideo);
+    if (frame.homeBriefingRef !== undefined && current.homeBriefingVersion !== 1) throw new Error(liveRefusals.noBriefing);
+    if (frame.homeBriefingRef !== undefined && current.binding) throw new Error(liveRefusals.invalidOffer);
     const key = contextKey(frame);
     if (key !== undefined && current.windowsContext !== true) throw new Error(liveRefusals.noContext);
     if (frame.windowsTabGrant !== undefined && current.windowsUnshare !== true) throw new Error(liveRefusals.noShare);
@@ -530,7 +554,7 @@ export function createLiveTransport({ origin, owner, emit = () => {}, connect = 
     const from = current.phase;
     try { current.ws.send(JSON.stringify(frame)); } catch { fail(current, "disconnected"); return { status: "ended", reason: "disconnected" }; }
     return new Promise(resolve => {
-      current.offering = { resolve, from, key, share: frame.share, reserve: frame.reserveVideo === true };
+      current.offering = { resolve, from, key, share: frame.share, reserve: frame.reserveVideo === true, briefed: frame.homeBriefingRef !== undefined };
       current.offerTimer = after(offerWait, () => fail(current, "timeout"));
       phase(current, "offering");
     });

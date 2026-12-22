@@ -19,8 +19,9 @@ const after=(ms:number,run:()=>void)=>{const timer=window.setTimeout(run,ms);ret
 /**
  * The shared Voice controls, with Live 1.2 as the device's own choice beside Realtime 2.1. The one Voice button (`start`, also the wake word) reads the Voice model this device chose
  * in Settings → Voice (the server's per-device profile, read fresh on every press, `voice-model.ts`) and starts exactly that one: Realtime 2.1 by default, and for an older server (or one rolled
- * back) that answers the read with the legacy unsupported-version refusal, where the call is labelled "Realtime 2.1 (available choice)" and the saved choice is left alone; Live only when chosen, once. It never changes provider on its own: a choice that cannot be read, a build with no Live, a Live
- * the server says is unavailable and a press that carries a Home message Live cannot take all stop with a plain message and start nothing. Changing the setting never starts or ends a call;
+ * back) that answers the read with the legacy unsupported-version refusal, where the call is labelled "Realtime 2.1 (available choice)" and the saved choice is left alone; Live only when chosen, once. It never changes provider on its own: a choice that cannot be read, a build with no Live and a Live
+ * the server says is unavailable all stop with a plain message and start nothing. A press from Home's "Talk about this" carries that Home message to whichever model starts: Realtime 2.1 sends it with its first audio, and Live 1.2 sends its id and revision with its one offer, and the Live host
+ * says in words when the message has changed or cannot be read (shared/live-voice.mjs), never replacing the call with another. Changing the setting never starts or ends a call;
  * it applies from the next press. `window.jarvisLive` is the Live host that every package ships (electron/live-trial-preload.cjs); without it (a plain page) the Realtime controls are unchanged
  * and a device that chose Live refuses the press. A running call is controlled by whichever path owns it. The grant, the epoch and the token never reach this page.
  *
@@ -34,23 +35,22 @@ export function useLiveTrialVoice(owner:string|null,callbacks:Callbacks,realtime
   const shipped=useRef(realtime);shipped.current=realtime;
   // `standard` marks a Live call begun by the usual Voice press so its unavailable notice points to Settings instead of to a Voice button that is already the one pressed.
   const standard=useRef(false);
-  const controllerRef=useRef<{control:{active:()=>boolean;start:()=>Promise<unknown>}}|null>(null);
+  const controllerRef=useRef<{control:{active:()=>boolean;start:(briefing?:{id:string;revision:string})=>Promise<unknown>}}|null>(null);
   const press=useMemo(()=>createVoicePress({
     choice:()=>voiceModels.resolve(),
     liveHost:()=>!!controllerRef.current,
     liveActive:()=>!!controllerRef.current?.control.active(),
     realtime:(briefing,note)=>shipped.current.start(briefing,note),
-    live:async()=>{
+    live:async briefing=>{
       const host=controllerRef.current;
       if(!host)return;
       standard.current=true;
-      try{await host.control.start();}finally{standard.current=false;}
+      try{await host.control.start(briefing);}finally{standard.current=false;}
     },
     refuse:message=>sink.current.error(message)
   }),[]);
   useEffect(()=>{
     voiceModels.bind(owner,api&&owner?()=>api.workspace<unknown>("voiceSettings",{fresh:true,version:3}):null);
-    voiceModels.refresh();
     press.cancel();
     return ()=>voiceModels.bind(null,null);
   },[owner,api,press]);

@@ -23,6 +23,7 @@
 import { createLiveTransport } from "./live-transport.mjs";
 import { createLiveTrial } from "./live-trial.mjs";
 import { stopTargets, historyMessages } from "../shared/live-wire.mjs";
+import { validRef } from "../shared/home-briefing-wire.mjs";
 import { validClientMessageId } from "../shared/voice-text-wire.mjs";
 import { voiceExpectation, lookupSubmission } from "../shared/submission-lookup.mjs";
 
@@ -111,7 +112,9 @@ export function registerLiveTrial({ ipcMain, owns, send, origin, owner, takeMedi
     else held.resolve(held.op === "offer" ? { sdp: result.sdp, ...(result.share === undefined ? {} : { share: result.share }), ...(result.reserveVideo === true ? { reserveVideo: true } : {}) } : undefined);
   });
 
-  handle("start", async () => {
+  // The Home message Dan opened the call from, if any: only a plain `{id, revision}` of the exact bounded tokens (`validRef`) is taken from the page, and anything else is refused here, before an account, a microphone grant or a call is touched.
+  handle("start", async briefing => {
+    if (briefing !== undefined && !validRef(briefing)) throw new Error(trialRefusals.control);
     if (entering || ["starting", "live"].includes(trial.mode())) return { status: "busy", mode: trial.mode() === "idle" ? "starting" : trial.mode() };
     entering = true;
     stopRequested = false;
@@ -126,7 +129,7 @@ export function registerLiveTrial({ ipcMain, owns, send, origin, owner, takeMedi
       media = granted;
       pinned = who;
       trial.arm();
-      return await trial.start();
+      return await trial.start(briefing === undefined ? undefined : { id: briefing.id, revision: briefing.revision });
     } finally {
       entering = false;
       media = pinned = undefined;

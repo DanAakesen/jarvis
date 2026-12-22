@@ -91,6 +91,13 @@ export function pathId(id) {
   return encodeURIComponent(id);
 }
 
+/** What a Voice call (Realtime 2.1 or Live 1.2) says when it cannot be about the Home message Dan chose: the server lacks the capability, the message changed, or Home cannot answer. The sentence is ours, never the server's. */
+export const briefingCallRefusals = Object.freeze({
+  capability: "This Jarvis server cannot talk about a Home message yet. Nothing was sent.",
+  stale: "That Home message has changed. Start the call again from Home.",
+  unavailable: "Jarvis cannot use that Home message right now. Start the call again from Home.",
+});
+
 // A Chat turn that carries a Home message can be refused before the turn starts. These are the two sentences, so the page can tell
 // them from any other failure: the draft is kept and the reference is dropped.
 export const briefingChatRefusals = Object.freeze({

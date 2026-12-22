@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "
 import { ArrowClockwise, ArrowsClockwise, Check, Desktop, WarningCircle } from "@phosphor-icons/react";
 import { Loading } from "../design/Loading";
 import { Range, Row, Section, Toggle } from "../settings/parts";
-import { voiceModelMessages, voiceModels } from "../chat/voice-model";
+import { voiceModelMessages } from "../chat/voice-model";
 import type { settingsDraft } from "./settingsDraft";
 import {
   setDevicePreferences,
@@ -117,11 +117,6 @@ export function VoiceServerSettings({
   const hasStateRef = useRef(false);
   const busyRef = useRef(busy);
   busyRef.current = busy;
-
-  // Every profile the server confirmed here (a read, a refresh, a readback or a save receipt) is the Voice press's answer for the next call. Nothing is stored on this PC.
-  useEffect(() => {
-    if (state) voiceModels.publish(account, state);
-  }, [account, state]);
 
   const loadVoice = useCallback(
     async (fresh: boolean) => {

@@ -7,7 +7,6 @@ import type { WidgetControls } from "../design/Widget";
 import { accents, dwellMs, reselect, stepIndex } from "./home-briefing.mjs";
 import { briefingFor, currentFollowUp, followUpReady, quietWords, subscribeFollowUp, viewOf } from "./briefing-store.mjs";
 import { briefingCall, useAwake } from "./BriefingPresence";
-import { voiceModelMessages, voiceModels } from "../chat/voice-model";
 
 type Item = { id: string; revision: string; headline: string; body: string; highlights: string[]; expiresAt: string; feedback: "up" | "down" | null };
 type Run = { text: string; accent: boolean };
@@ -46,8 +45,6 @@ function BriefingBody({ account, controls, reduced, voice, onChat, onVoice }: Pr
   const store = owned?.store;
   const state = useSyncExternalStore<State>(store?.subscribe ?? nothing, store?.getState ?? (() => idle));
   const frozen = useSyncExternalStore(subscribeFollowUp, currentFollowUp);
-  // The Live host takes no Home message yet, so on a device that uses Live 1.2 Talk about this says so and starts nothing; Chat still continues the message.
-  const liveVoice = useSyncExternalStore(voiceModels.subscribe, voiceModels.liveChosen);
   const { items } = state;
   const view = account ? viewOf(state) : "signin";
   const [selected, setSelected] = useState<string | null>(null), [bump, setBump] = useState(0);
@@ -61,8 +58,8 @@ function BriefingBody({ account, controls, reduced, voice, onChat, onVoice }: Pr
   useEffect(() => { last.current = index; }, [index]);
   const count = items.length, editing = controls.editing;
 
-  // One read when the widget is shown or the window comes back; the store decides whether its copy is still good. The Voice model is read again too, so the state of Talk about this follows the device's choice.
-  useEffect(() => { if (store && awake) { void store.ensure(); voiceModels.refresh(); } }, [store, awake]);
+  // One read when the widget is shown or the window comes back; the store decides whether its copy is still good.
+  useEffect(() => { if (store && awake) void store.ensure(); }, [store, awake]);
 
   const go = useCallback((direction: number) => {
     if (!count) return;
@@ -110,8 +107,6 @@ function BriefingBody({ account, controls, reduced, voice, onChat, onVoice }: Pr
   // A follow-up needs a live feed and a message that is still current: confirm reads it again, so a stale or cached message is never sent on.
   const follow = async (kind: "chat" | "voice") => {
     if (!owned || !item || following.current) return;
-    // A device that uses Live 1.2 cannot take a Home message: say so, read nothing and start nothing (never another call).
-    if (kind === "voice" && liveVoice) { owned.store.notify(voiceModelMessages.briefing); return; }
     following.current = true;
     try {
       const confirmed = await owned.store.confirm(item.id) as Item | null;
@@ -156,8 +151,8 @@ function BriefingBody({ account, controls, reduced, voice, onChat, onVoice }: Pr
             <button type="button" className="jv-icon-btn jv-icon-btn--sm" aria-label="Dismiss this message" data-tip="Dismiss" disabled={pending} onClick={() => act("dismiss")}><X size={14} aria-hidden="true" /></button>
             {ready && <span className="jv-briefing__split" aria-hidden="true" />}
             {ready && <button type="button" className="jv-icon-btn jv-icon-btn--sm jv-briefing__chat" aria-label="Continue in Chat" data-tip="Continue in Chat" onClick={() => void follow("chat")}><ChatCircle size={16} aria-hidden="true" /></button>}
-            {ready && <button type="button" className="jv-icon-btn jv-icon-btn--sm jv-briefing__talk" aria-label={liveVoice && !voice ? "Talk about this, not available with Live 1.2" : "Talk about this"} aria-disabled={liveVoice || undefined}
-              data-tip={voice ? "Voice is already open" : liveVoice ? voiceModelMessages.briefingTip : "Talk about this"} disabled={voice} onClick={() => void follow("voice")}><Microphone size={16} aria-hidden="true" /></button>}
+            {ready && <button type="button" className="jv-icon-btn jv-icon-btn--sm jv-briefing__talk" aria-label="Talk about this"
+              data-tip={voice ? "Voice is already open" : "Talk about this"} disabled={voice} onClick={() => void follow("voice")}><Microphone size={16} aria-hidden="true" /></button>}
           </>}
           {account && <button type="button" className="jv-icon-btn jv-icon-btn--sm" aria-label="Look again" data-tip="Look again" aria-busy={state.refreshing || undefined} disabled={state.refreshing || cooling || !store}
             onClick={refresh}><ArrowClockwise size={14} className={state.refreshing ? "is-spinning" : undefined} aria-hidden="true" /></button>}
