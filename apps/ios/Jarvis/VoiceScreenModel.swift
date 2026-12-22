@@ -113,6 +113,8 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
     private var screenShareMonitorTask: Task<Void, Never>?
     var carPlayConnected = false
     private var startedFromCarPlay = false
+    /// The Realtime call's settings from its `ready`, so a Retry that opens a new client stays on them.
+    private var callSettings: VoiceCallSettings?
     private var sessionClient: VoiceSessionClient?
     private var httpClient: JarvisClient?
     private var voiceSessionID: String?
@@ -513,6 +515,8 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
         } else {
             endedByDan = false
         }
+        // A new call reads the saved settings; only a same-call retry carries the earlier ones.
+        if resolvingModel { callSettings = nil }
         ownerActions += 1
         closeUnconfirmed = false
         // A Voice start reads the voice model from the server once, here, at the moment of the call: Realtime 2.1
@@ -599,6 +603,7 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
             let client = VoiceSessionClient(
                 baseURL: baseURL,
                 transport: URLSessionWebSocketTransport(),
+                callSettings: callSettings,
                 onMessage: { [weak self] message in
                     // Deliver buffers and their completion to the player in socket order.
                     DispatchQueue.main.async { [weak self] in
@@ -1114,6 +1119,7 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
         startResolver.cancel()
         // Dan's End (or cancel) leaves with nothing staged: a start that was waiting takes no Home message.
         stagedHomeBriefing = nil
+        callSettings = nil
         if callModel == .live {
             await endLive(returnToChat: returnToChat)
             return
@@ -1204,6 +1210,7 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
         if retryStartsWithoutHomeMessage { refusedStartDroppedHomeMessage = true }
         // A dropped start takes its Home message with it.
         stagedHomeBriefing = nil
+        callSettings = nil
         live.leave()
         guard startPending || endingClient != nil || liveOpened || isSessionActive || isMinimized else { return }
         sessionGeneration += 1
@@ -1856,9 +1863,10 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
         case .toolFinished(let id, let running):
             toolActivity.finished(id, running: running, at: Date())
             refreshToolActivity()
-        case .sessionReady(let sessionID):
+        case .sessionReady(let sessionID, let ready):
             clearToolActivity()
             voiceSessionID = String(sessionID)
+            callSettings = ready
             updateLiveStream()
             beginAudioIfNeeded()
         case .sessionEnded:

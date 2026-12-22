@@ -248,6 +248,7 @@ public protocol WebSocketTransport: Sendable {
 public actor VoiceSessionClient {
     private let baseURL: URL
     private let transport: any WebSocketTransport
+    private let callSettings: VoiceCallSettings?
     private let clock: any ChatClock
     private let reconnectPolicy: VoiceReconnectPolicy
     private let onMessage: @Sendable (VoiceServerMessage) -> Void
@@ -292,6 +293,7 @@ public actor VoiceSessionClient {
     public init(
         baseURL: URL,
         transport: any WebSocketTransport,
+        callSettings: VoiceCallSettings? = nil,
         clock: any ChatClock = ContinuousChatClock(),
         reconnectPolicy: VoiceReconnectPolicy = VoiceReconnectPolicy(),
         endAcknowledgementTimeout: Duration = .seconds(6),
@@ -302,6 +304,7 @@ public actor VoiceSessionClient {
     ) {
         self.baseURL = baseURL
         self.transport = transport
+        self.callSettings = callSettings
         self.clock = clock
         self.reconnectPolicy = reconnectPolicy
         self.endAcknowledgementTimeout = endAcknowledgementTimeout
@@ -318,7 +321,7 @@ public actor VoiceSessionClient {
     public func start(accessToken: String) async throws {
         guard machine.state == .idle else { throw VoiceProtocolError.invalidState }
         guard Self.isValidSubprotocolToken(accessToken) else { throw VoiceProtocolError.invalidToken }
-        let target = try VoiceEndpoint.url(baseURL: baseURL)
+        let target = try VoiceEndpoint.url(baseURL: baseURL, callSettings: callSettings)
         endpoint = target
         subprotocols = [VoiceEndpoint.subprotocol, "jarvis.auth.\(accessToken)"]
         apply(.start)
@@ -560,7 +563,9 @@ public actor VoiceSessionClient {
         }
         onMessage(message)
         switch message {
-        case .sessionReady:
+        case .sessionReady(_, let ready):
+            // A reconnect of this call keeps what this `ready` started with.
+            endpoint = try VoiceEndpoint.url(baseURL: baseURL, callSettings: ready)
             reconnectAttempts = 0
             try await send(isMuted ? .microphoneMuted : .microphoneActive)
             microphoneReady = true
