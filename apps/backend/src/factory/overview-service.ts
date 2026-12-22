@@ -6,6 +6,7 @@ import type { GitHubAppTokenIssuer } from '../github-app.js';
 import type { GitHubActionsDeploymentRun } from '../github/actions-runs.js';
 import { createGitHubActionsRunClient } from '../github/actions-runs.js';
 import { createFactoryBoard, type FactoryBoardReader, type WorkPullRequest } from './board.js';
+import { DeliveryEvidence, settledActionsTtlMs } from './delivery-evidence.js';
 import type { DeployNeed } from './deploy-need.js';
 import {
   buildFactoryOverview, issuesNeedingEvidence, overviewDoneWindowMs, withoutTestMarkers, type DeployNeedLookup, type IssueEvidence,
@@ -21,8 +22,6 @@ const incompleteTtlMs = 10_000;
 export const overviewReconcileMs = 15 * 60_000;
 const noPullRequestTtlMs = 15 * 60_000;
 const failedReadTtlMs = 60_000;
-const settledActionsTtlMs = 10 * 60_000;
-const runningActionsTtlMs = 60_000;
 const maxEvidenceReads = 40;
 const maxActionsLookups = 5;
 const maxDeployNeedReads = 5;
@@ -44,6 +43,8 @@ export interface FactoryOverviewDeps {
   };
   /** Tells clients that this project's overview changed; the service never reacts to its own announcement. */
   readonly announce: (projectId: string) => void;
+  /** Shared with Chat/Voice work status; a private one when omitted. */
+  readonly confirmed?: DeliveryEvidence | undefined;
   readonly log?: {
     info(fields: Record<string, unknown>, message: string): void;
     warn(fields: Record<string, unknown>, message: string): void;
@@ -72,9 +73,6 @@ interface ProjectState {
   snapshot: Snapshot | null;
   pending: Pending | null;
   evidence: Map<string, { readonly entry: IssueEvidence; readonly expiresAt: number | null; readonly marker: string }>;
-  /** Merged pull requests already read; what one delivered never changes. */
-  mergedPulls: Map<number, WorkPullRequest>;
-  actions: Map<string, { readonly run: GitHubActionsDeploymentRun | null; readonly expiresAt: number }>;
   /** A positive answer about a commit never changes; "unknown" ages out and is read again. */
   deployNeeds: Map<string, { readonly need: DeployNeed; readonly expiresAt: number | null }>;
   missed: { readonly drift: FactoryOverviewDrift; readonly until: number }[];
@@ -119,13 +117,14 @@ async function mapLimited<T, R>(items: readonly T[], limit: number, run: (item: 
 }
 
 export function createFactoryOverviewService(deps: FactoryOverviewDeps): FactoryOverviewService {
+  const confirmed = deps.confirmed ?? new DeliveryEvidence();
   const states = new Map<string, ProjectState>();
   const stateOf = (projectId: string): ProjectState => {
     let state = states.get(projectId);
     if (!state) {
       state = {
         generation: 0, events: 0, snapshot: null, pending: null,
-        evidence: new Map(), mergedPulls: new Map(), actions: new Map(), deployNeeds: new Map(), missed: [], reconciledAt: null,
+        evidence: new Map(), deployNeeds: new Map(), missed: [], reconciledAt: null,
       };
       states.set(projectId, state);
     }
@@ -133,7 +132,7 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
   };
 
   async function readEvidence(
-    state: ProjectState, project: Project, token: string, card: BoardCard, task: TaskRecord | undefined, now: number,
+    project: Project, token: string, card: BoardCard, task: TaskRecord | undefined, now: number,
   ): Promise<IssueEvidence> {
     const issue = card.issue.number;
     const { reader } = deps;
@@ -146,10 +145,10 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
       return null;
     });
     const readPull = async (number: number): Promise<Pull> => {
-      const known = state.mergedPulls.get(number);
+      const known = confirmed.mergedPull(project.repo, number);
       if (known?.linkedIssues.includes(issue)) return known;
       const pull = await reader.readPullRequest!(project.repo, token, number);
-      if (pull.state === 'merged') state.mergedPulls.set(number, pull);
+      confirmed.recordPull(project.repo, pull);
       return pull;
     };
     const delivered = (pull: Pull): IssueEvidence => ({
@@ -191,7 +190,7 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
     }
     // Merged pull requests never change, so one confirmed by an earlier read still counts when this read is partial.
     if (failed) {
-      for (const pull of state.mergedPulls.values()) {
+      for (const pull of confirmed.mergedPulls(project.repo)) {
         if (pull.number === hint || pull.linkedIssues.includes(issue)) consider(pull);
       }
     }
@@ -222,7 +221,7 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
     const batch = missing.slice(0, maxEvidenceReads);
     await mapLimited(batch, evidenceConcurrency, async (card) => {
       const task = card.task ? tasks.get(card.task.id) : undefined;
-      const entry = await readEvidence(state, project, token, card, task, deps.now());
+      const entry = await readEvidence(project, token, card, task, deps.now());
       // Only a closed issue's default-branch merge is final; everything else can still change.
       const expiresAt = entry.failed ? now + failedReadTtlMs
         : card.issue.state === 'closed' && entry.pull?.baseBranch === project.default_branch ? null : now + noPullRequestTtlMs;
@@ -239,34 +238,18 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
     return { evidence, incomplete };
   }
 
-  /** A running or failed run is kept past its age until GitHub answers again; `lastKnown` includes those. */
-  function currentActions(
-    state: ProjectState, now: number, lastKnown = false,
-  ): Map<string, GitHubActionsDeploymentRun | null> {
-    const actions = new Map<string, GitHubActionsDeploymentRun | null>();
-    for (const [sha, cached] of state.actions) {
-      const undelivered = cached.run !== null && (cached.run.status !== 'completed' || cached.run.conclusion === 'failure');
-      if (cached.expiresAt > now || (lastKnown && undelivered)) actions.set(sha, cached.run);
-      else if (!undelivered) state.actions.delete(sha);
-    }
-    return actions;
-  }
-
-  async function lookUpDeployments(state: ProjectState, project: Project, shas: readonly string[]): Promise<boolean> {
-    let unresolved = shas.length > maxActionsLookups;
+  /** Returns the commits GitHub did not answer for. */
+  async function lookUpDeployments(project: Project, shas: readonly string[]): Promise<Set<string>> {
+    const failed = new Set<string>();
     await mapLimited(shas.slice(0, maxActionsLookups), evidenceConcurrency, async (sha) => {
       try {
         const run = await deps.deployments.latestDeployment(project.repo, project.default_branch, undefined, sha);
-        const now = deps.now();
-        state.actions.set(sha, {
-          run,
-          expiresAt: now + (run && run.status !== 'completed' ? runningActionsTtlMs : settledActionsTtlMs),
-        });
+        confirmed.recordRun(project.repo, sha, run, deps.now());
       } catch {
-        unresolved = true;
+        failed.add(sha);
       }
     });
-    return unresolved;
+    return failed;
   }
 
   function currentDeployNeeds(state: ProjectState, now: number): Map<string, DeployNeed> {
@@ -346,16 +329,21 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
       state.missed = state.missed.filter((entry) => entry.until > now);
       const reconciledAt = reason === 'reconcile' ? now : state.reconciledAt;
       let lastKnownRuns = false;
+      let unrefreshed: ReadonlySet<string> = new Set();
       const assemble = () => buildFactoryOverview({
-        board, milestones, tasks: taskMap, evidence, actions: currentActions(state, now, lastKnownRuns),
+        board, milestones, tasks: taskMap, evidence, actions: confirmed.actions(project.repo, now, lastKnownRuns), unrefreshed,
         deployNeeds: currentDeployNeeds(state, now), defaultBranch: project.default_branch, records, now,
         reason, reconciledAt, extraDrift: state.missed.map((entry) => entry.drift),
       });
       let built = assemble();
       let lookupsIncomplete = false;
-      const wanted = built.actionsLookups.filter((sha) => !currentActions(state, now).has(sha));
+      const wanted = built.actionsLookups.filter((sha) => !confirmed.actions(project.repo, now).has(sha));
       if (wanted.length > 0) {
-        lookupsIncomplete = await lookUpDeployments(state, project, wanted);
+        const failed = await lookUpDeployments(project, wanted);
+        lookupsIncomplete = failed.size > 0 || wanted.length > maxActionsLookups;
+        const fresh = confirmed.actions(project.repo, now);
+        const known = confirmed.actions(project.repo, now, true);
+        unrefreshed = new Set(wanted.filter((sha) => failed.has(sha) || (!fresh.has(sha) && known.has(sha))));
         lastKnownRuns = true;
         built = assemble();
       }
@@ -471,6 +459,7 @@ export function registerFactoryOverview(app: FastifyInstance, reconcileMs = over
       reader: app.factoryBoardReader,
       tokens: githubAppTokenIssuer,
       deployments: createGitHubActionsRunClient(githubAppTokenIssuer),
+      confirmed: app.factoryDeliveryEvidence,
       announce: (projectId) => {
         announcing = true;
         try {

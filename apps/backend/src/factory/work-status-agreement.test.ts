@@ -4,8 +4,11 @@ import type { FactoryOverview, FactoryOverviewItem } from '@jarvis/contracts';
 import { SystemHealthDiagnostics } from '../core/system-health.js';
 import { createGitHubActionsRunClient, type GitHubActionsDeploymentRun } from '../github/actions-runs.js';
 import { createFactoryBoard, type FactoryBoardIssue, type FactoryBoardPullRequestSource, type WorkPullRequest } from './board.js';
+import { DeliveryEvidence } from './delivery-evidence.js';
 import type { DeployNeed } from './deploy-need.js';
+import { createFactoryOverviewService } from './overview-service.js';
 import { buildFactoryOverview, type IssueEvidence } from './overview.js';
+import type { Project } from './projects.js';
 import type { ReleaseViewRecords } from './release-view.js';
 import { rolloutStuckMs } from './rollout.js';
 import type { TaskRecord } from './task-store.js';
@@ -601,5 +604,88 @@ describe('Chat, Voice and the Factory overview read the same delivery evidence',
       }
       if (story.name.startsWith('a verified merge')) expect(overview.drift).toHaveLength(1);
     });
+  });
+});
+
+describe('Chat, Voice and the Factory overview agree on a test through a GitHub outage', () => {
+  let clock = now;
+  beforeEach(() => { clock = now; vi.spyOn(Date, 'now').mockImplementation(() => clock); });
+  afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); });
+
+  /** One GitHub and one app, read by both the real Factory service and the real get_work_status. */
+  function sharedWorld(status: 'in_progress' | 'completed', conclusion: string | null) {
+    const mergedAt = now - minutes(40);
+    const github = { actions: { status, conclusion } as { status: string; conclusion: string | null }, down: false };
+    vi.stubGlobal('fetch', vi.fn(async () => github.down ? new Response('unavailable', { status: 503 })
+      : new Response(JSON.stringify({ total_count: 1, workflow_runs: [{ ...actionsRun('success'), ...github.actions }] }),
+        { status: 200, headers: { 'content-type': 'application/json' } })));
+    const world: World = { issue: { state: 'open', labels: ['awaiting-test'] } };
+    const app = statusApp(empty, mergedAt, undefined, world);
+    Object.assign(app, { factoryDeliveryEvidence: new DeliveryEvidence() });
+    const reader = app.factoryBoardReader;
+    const whileUp = <A extends unknown[], R>(read: (...args: A) => Promise<R>) => async (...args: A): Promise<R> => {
+      if (github.down) throw new Error('GitHub cannot be reached');
+      return read(...args);
+    };
+    reader.issuePullRequests = whileUp(reader.issuePullRequests!);
+    reader.readPullRequest = whileUp(reader.readPullRequest!);
+    reader.read = async () => ({
+      issues: [{
+        number: 20, url: 'https://github.com/acme/app/issues/20', title: 'Delivered work', taskCode: null, labels: ['awaiting-test'],
+        worker: null, state: 'open', updatedAt: at(-minutes(30)), closedAt: null, blockedBy: [], blockedByCount: 0, body: null,
+      }],
+      pullRequests: [],
+    });
+    const service = createFactoryOverviewService({
+      now: () => clock, projects: app.projectStore!, tasks: app.taskStore!, releases: app.releaseViewStore!, reader,
+      tokens: app.githubAppTokenIssuer!, deployments: createGitHubActionsRunClient(app.githubAppTokenIssuer!),
+      announce: () => undefined, confirmed: app.factoryDeliveryEvidence,
+    });
+    const project = { id: '1', name: 'Jarvis', repo: 'acme/app', active: true, default_branch: 'main' } as Project;
+    return {
+      github,
+      chat: () => getWorkStatus(app, { issueNumber: 20 }),
+      factory: async () => (await service.get(project)).items[0]!,
+    };
+  }
+
+  it.each([
+    ['failed', 'completed', 'failure', 'Factory'],
+    ['failed', 'completed', 'failure', 'Chat'],
+    ['pending', 'in_progress', null, 'Factory'],
+    ['pending', 'in_progress', null, 'Chat'],
+  ] as const)('keeps a %s deployment (%s/%s) after its cache expires, first read by %s', async (rollout, status, conclusion, first) => {
+    const { github, chat, factory } = sharedWorld(status, conclusion);
+    if (first === 'Factory') expect(await factory()).not.toHaveProperty('awaitingTest');
+    else expect((await chat()).verdict).not.toBe('ready_for_test');
+
+    clock += minutes(11);
+    github.down = true;
+    // The reader that never saw GitHub answer goes first.
+    const readers = first === 'Factory' ? ['Chat', 'Factory'] : ['Factory', 'Chat'];
+    for (const reader of readers) {
+      if (reader === 'Chat') {
+        const answer = await chat();
+        expect(answer).toMatchObject({ partial: true, deployments: [{ status: rollout }] });
+        expect(answer.verdict).not.toBe('ready_for_test');
+      } else {
+        const item = await factory();
+        expect(item).toMatchObject({ rollout: { status: rollout }, stale: true });
+        expect(item).not.toHaveProperty('awaitingTest');
+      }
+    }
+
+    github.down = false;
+    github.actions = { status: 'completed', conclusion: 'success' };
+    clock += minutes(2);
+    expect(await chat()).toMatchObject({ verdict: 'ready_for_test', partial: false, deployments: [{ status: 'verified' }] });
+    expect(await factory()).toMatchObject({ awaitingTest: true, rollout: { status: 'verified' }, stale: false });
+  });
+
+  it('still offers the test while neither reader has ever seen a merge', async () => {
+    const { github, chat, factory } = sharedWorld('completed', 'failure');
+    github.down = true;
+    expect((await chat()).verdict).toBe('ready_for_test');
+    expect(await factory()).toMatchObject({ awaitingTest: true });
   });
 });

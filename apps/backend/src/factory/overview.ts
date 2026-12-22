@@ -47,6 +47,8 @@ export interface OverviewInput {
   readonly tasks: ReadonlyMap<string, TaskRecord>;
   readonly evidence: ReadonlyMap<number, IssueEvidence>;
   readonly actions: ReadonlyMap<string, GitHubActionsDeploymentRun | null>;
+  /** Commits whose Deploy run could not be read again: what their items show is not current. */
+  readonly unrefreshed?: ReadonlySet<string>;
   /** Commit → whether its changed files needed a deployment; a commit that is missing has not been read. */
   readonly deployNeeds: ReadonlyMap<string, DeployNeed>;
   readonly defaultBranch: string;
@@ -405,7 +407,9 @@ export function buildFactoryOverview(input: OverviewInput): OverviewBuild {
       // A merged pull request never changes, so its cached read stays valid; only a "no pull request" answer ages.
       const evidenceAt = closed && evidence && (evidence.failed || !evidence.pull) ? evidence.readAt : boardFetchedAt;
       const partial = closed ? !evidence || evidence.failed : Boolean(evidence?.failed && evidence.pull);
-      const stale = board.stale || now - evidenceAt > overviewStaleAfterMs || partial;
+      const commit = evidence?.pull?.mergeSha?.toLowerCase();
+      const unrefreshed = commit !== undefined && input.unrefreshed?.has(commit) === true;
+      const stale = board.stale || now - evidenceAt > overviewStaleAfterMs || partial || unrefreshed;
       anyStale ||= stale;
       const phase = labelValue(card.issue.labels, /^(P\d{1,2})$/u) ?? null;
       items.push({

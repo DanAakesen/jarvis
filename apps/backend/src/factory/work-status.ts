@@ -194,16 +194,20 @@ async function readWorkStatus(app: FastifyInstance, input: WorkStatusInput,
       }
     }
   }
+  // Shared with the Factory overview: what GitHub already confirmed stands when it cannot be read now.
+  const confirmed = app.factoryDeliveryEvidence;
   if (issue) {
     const linked = await read(async () => app.factoryBoardReader.issuePullRequests!(project.repo,
       await repositoryToken(), issueNumber!), 'Historical pull request links unavailable.');
-    for (const number of linked ?? []) prNumbers.add(number);
+    for (const number of linked ?? confirmed?.mergedPulls(project.repo)
+      .filter((pull) => pull.linkedIssues.includes(issueNumber!)).map((pull) => pull.number) ?? []) prNumbers.add(number);
   }
   const pulls: WorkPullRequest[] = [];
   if (prNumbers.size > 20) warn('Pull request result limit reached.');
   for (const number of [...prNumbers].slice(0, 20)) {
     const pull = await read(async () => app.factoryBoardReader.readPullRequest!(project.repo,
-      await repositoryToken(), number), 'Pull request or checks unavailable.');
+      await repositoryToken(), number), 'Pull request or checks unavailable.') ?? confirmed?.mergedPull(project.repo, number);
+    if (pull) confirmed?.recordPull(project.repo, pull);
     if (pull?.checksIncomplete) warn('Pull request checks unavailable or incomplete.');
     if (pull && (matched.some((task) => task.pullRequest?.number === number) ||
       records?.pullRequests.some((record) => record.number === number &&
@@ -249,7 +253,9 @@ async function readWorkStatus(app: FastifyInstance, input: WorkStatusInput,
     if (rollout?.needsActionsLookup) {
       const lookup = await read(async () => ({ run: await createGitHubActionsRunClient(app.githubAppTokenIssuer!)
         .latestDeployment(project.repo, project.default_branch, signal, sha) }), 'Exact-commit deployment lookup unavailable.');
-      if (lookup) { run = lookup.run; rollout = resolve(run); }
+      if (lookup) confirmed?.recordRun(project.repo, sha, lookup.run, Date.now());
+      const known = lookup ? lookup.run : confirmed?.unfinishedRun(project.repo, sha);
+      if (known !== undefined) { run = known; rollout = resolve(run); }
     }
     if (rollout?.needsDeployNeed && app.factoryBoardReader.readDeployNeed) {
       const need = await read(async () => app.factoryBoardReader.readDeployNeed!(project.repo, await repositoryToken(),

@@ -32,6 +32,7 @@ import type { BrowserAgent } from './core/browser-agent.js';
 import { factoryModule } from './factory/index.js';
 import type { TaskController, TaskEventHub, TaskEventMessage, TaskStore } from './factory/task-store.js';
 import { createGitHubFactoryBoardReader, FactoryBoardCache, type FactoryBoardReader } from './factory/board.js';
+import { DeliveryEvidence } from './factory/delivery-evidence.js';
 import type { GitHubAppTokenIssuer, GitHubRepositoryCatalog } from './github-app.js';
 import type { ProjectStore } from './factory/projects.js';
 import type { ReleaseGraphReader, ReleaseViewStore } from './factory/release-view.js';
@@ -231,6 +232,7 @@ declare module 'fastify' {
     githubIssueClient: GitHubIssueClient | null;
     factoryBoardReader: FactoryBoardReader;
     factoryBoardCache: FactoryBoardCache;
+    factoryDeliveryEvidence: DeliveryEvidence;
     publishFactoryBoardChange(projectId: string, origin: 'task_event' | 'github_webhook' | 'factory_action' | 'reconcile', reqId?: string): void;
     githubRepositoryCatalog: GitHubRepositoryCatalog | null;
     taskController: TaskController | null;
@@ -419,6 +421,7 @@ export function buildApp(config: BackendConfig, logger: Logger = createLogger(co
   app.decorate('eventHub', options.eventHub ?? createEventHub<TaskEventMessage>());
   app.decorate('factoryBoardReader', options.factoryBoardReader ?? createGitHubFactoryBoardReader());
   app.decorate('factoryBoardCache', new FactoryBoardCache());
+  app.decorate('factoryDeliveryEvidence', new DeliveryEvidence());
   app.decorate('nowFeedStore', options.nowFeedStore ?? null);
   app.decorate('nowEventHub', options.nowEventHub ?? createEventHub<NowFeedUpdate>());
   const factoryBoardVersions = new Map<string, number>();

@@ -424,7 +424,7 @@ describe('Factory overview service', () => {
     h.advance(minutes(11));
     const item = h.item(await h.service.get(project), 30);
     expect(h.latestDeployment).toHaveBeenCalledTimes(2);
-    expect(item).toMatchObject({ rollout: { status: rollout } });
+    expect(item).toMatchObject({ rollout: { status: rollout }, stale: true });
     expect(item).not.toHaveProperty('awaitingTest');
   });
 
