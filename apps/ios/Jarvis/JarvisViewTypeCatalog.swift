@@ -294,6 +294,7 @@ enum JarvisViewTypeCatalog {
         ("JarvisSettingsPiPanel", { JarvisSettingsPiPanel.Body.self }),
         ("JarvisSettingsReadOnlyLine", { JarvisSettingsReadOnlyLine.Body.self }),
         ("JarvisSettingsRoleModelsPage", { JarvisSettingsRoleModelsPage.Body.self }),
+        ("JarvisSettingsSharedViewPanel", { JarvisSettingsSharedViewPanel.Body.self }),
         ("JarvisSettingsSliderRow", { JarvisSettingsSliderRow.Body.self }),
         ("JarvisSettingsStatusLine", { JarvisSettingsStatusLine.Body.self }),
         ("JarvisSettingsStepperRow", { JarvisSettingsStepperRow.Body.self }),
