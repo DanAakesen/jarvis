@@ -892,6 +892,109 @@ final class JarvisOwnerControlsTests: XCTestCase {
         XCTAssertEqual(exchange.windows["speed"] as? Double, 1.2)
     }
 
+    // MARK: A choice Windows newly shares at the value this iPhone already reads
+
+    /// `apart` is the answer's `unsharedSettings`: what iPhone and Windows still read differently.
+    private func voiceAnswer(
+        _ revision: String, voice: String = "marin", speed: Double = 1.0, apart: [String] = [], modelShared: Bool = true
+    ) throws -> Data {
+        let plain = VoiceSettingsWire.settings(revision: revision, voice: voice, speed: speed, shared: modelShared)
+        var body = try XCTUnwrap(JSONSerialization.jsonObject(with: plain) as? [String: Any])
+        if !apart.isEmpty { body["unsharedSettings"] = apart }
+        return try JSONSerialization.data(withJSONObject: body)
+    }
+
+    @MainActor
+    func testAStaleSaveNeverReplacesAChoiceWindowsNewlySharedAtTheValueThisIphoneReads() async throws {
+        // The value this phone reads does not move, so only the server's "read differently" marks show Windows chose.
+        let scenarios: [(before: Data, after: Data, field: JarvisVoiceField, pick: (inout JarvisVoiceValues) -> Void)] = [
+            (try voiceAnswer(VoiceSettingsWire.r1, apart: ["voice"]), try voiceAnswer(VoiceSettingsWire.r2),
+             .voice, { $0.voice = "cedar" }),
+            (try voiceAnswer(VoiceSettingsWire.r1, modelShared: false), try voiceAnswer(VoiceSettingsWire.r2),
+             .voiceModel, { $0.voiceModel = .live }),
+        ]
+        for scenario in scenarios {
+            let transport = OwnerFakeTransport([
+                ("GET", "/api/settings/voice", 200, scenario.before),
+                ("PATCH", "/api/settings/voice", 409, VoiceSettingsWire.conflict(current: scenario.after)),
+                ("PATCH", "/api/settings/voice", 200, scenario.after),
+            ])
+            let model = JarvisOwnerControlsModel(client: JarvisOwnerControlsClient(client: try makeClient(transport)))
+            await model.loadVoice()
+            model.editVoice(choosing: scenario.field, scenario.pick)
+            await model.voiceField.settle()
+            let requests = await transport.requests
+            XCTAssertEqual(requests.count, 2, "\(scenario.field): the newly shared choice is not written over")
+            XCTAssertNil(model.voiceField.draft, "\(scenario.field)")
+            XCTAssertEqual(model.voiceField.status, .idle, "\(scenario.field)")
+            XCTAssertEqual(model.voiceNotice, VoiceModelCopy.changedElsewhere, "\(scenario.field)")
+        }
+    }
+
+    @MainActor
+    func testAFailedPickStaysUnsavedAfterAnUnrelatedSaveAndYieldsWhenWindowsSharesThatSetting() async throws {
+        let transport = OwnerFakeTransport([
+            ("GET", "/api/settings/voice", 200, try voiceAnswer(VoiceSettingsWire.r1, apart: ["voice"])),
+            ("PATCH", "/api/settings/voice", 500, Data()),
+            ("GET", "/api/settings/voice", 200, try voiceAnswer(VoiceSettingsWire.r2, speed: 0.8, apart: ["voice"])),
+            ("PATCH", "/api/settings/voice", 500, Data()),
+            ("GET", "/api/settings/voice", 200, try voiceAnswer(VoiceSettingsWire.r3, speed: 0.8)),
+        ])
+        let model = JarvisOwnerControlsModel(client: JarvisOwnerControlsClient(client: try makeClient(transport)))
+        await model.loadVoice()
+        model.editVoice(choosing: .voice) { $0.voice = "marin" }  // The shown voice, to share it.
+        await model.voiceField.settle()
+        await model.loadVoice()  // Only Windows' speed moved: the values match, but nothing was shared.
+        guard case .notSaved = model.voiceField.status else { return XCTFail("a failed pick is never shown as saved") }
+        XCTAssertEqual(model.voiceField.draft?.chosen, [.voice])
+
+        model.editVoice(choosing: .voice) { $0.voice = "cedar" }
+        await model.voiceField.settle()
+        await model.loadVoice()  // Windows has since picked marin, which this phone already read.
+        XCTAssertNil(model.voiceField.draft, "Retry is not left holding a voice that would replace it")
+        XCTAssertEqual(model.voiceField.status, .idle)
+        XCTAssertEqual(model.voiceNotice, VoiceModelCopy.changedElsewhere)
+        let requests = await transport.requests
+        XCTAssertEqual(requests.count, 5)
+        XCTAssertEqual(try sentBody(requests[3])["voice"] as? String, "cedar")
+        XCTAssertEqual(try sentBody(requests[3])["expectedRevision"] as? String, VoiceSettingsWire.r2)
+    }
+
+    @MainActor
+    func testThisIphonesOwnSharingSaveNeverDropsAPickMadeWhileItWasInFlight() async throws {
+        for readBeforeSending in [false, true] {
+            let before = try voiceAnswer(VoiceSettingsWire.r1, apart: ["voice"])
+            var routes = [("GET", "/api/settings/voice", 200, before)]
+            if readBeforeSending {
+                routes.append(("PATCH", "/api/settings/voice", 500, Data()))
+                routes.append(("GET", "/api/settings/voice", 200, try voiceAnswer(VoiceSettingsWire.r2, apart: ["voice"])))
+            }
+            routes.append(("PATCH", "/api/settings/voice", 200, try voiceAnswer(VoiceSettingsWire.r3, voice: "cedar")))
+            routes.append(("PATCH", "/api/settings/voice", 200, try voiceAnswer(VoiceSettingsWire.r4, voice: "coral")))
+            let transport = OwnerFakeTransport(routes)
+            let model = JarvisOwnerControlsModel(client: JarvisOwnerControlsClient(client: try makeClient(transport)))
+            await model.loadVoice()
+            if readBeforeSending {
+                model.editVoice(choosing: .voice) { $0.voice = "cedar" }
+                await model.voiceField.settle()
+                await model.loadVoice()
+                await transport.holdNextPatch()
+                model.voiceField.retry()
+            } else {
+                await transport.holdNextPatch()
+                model.editVoice(choosing: .voice) { $0.voice = "cedar" }
+            }
+            await waitUntil { await transport.isHolding }
+            model.editVoice(choosing: .voice) { $0.voice = "coral" }
+            await transport.release()
+            await model.voiceField.settle()
+            let requests = await transport.requests
+            XCTAssertEqual(try sentBody(try XCTUnwrap(requests.last))["voice"] as? String, "coral", "\(readBeforeSending)")
+            XCTAssertEqual(model.voiceField.displayed?.voice, "coral", "\(readBeforeSending)")
+            XCTAssertNil(model.voiceNotice, "\(readBeforeSending)")
+        }
+    }
+
     // MARK: Live 1.2 settings (contract v4)
 
     private func sentBody(_ request: HTTPRequest) throws -> [String: Any] {
@@ -3746,6 +3849,18 @@ private actor OwnerFakeTransport: HTTPTransport {
         self.headers = headers
     }
 
+    private var holdsPatch = false
+    private var held: CheckedContinuation<Void, Never>?
+    var isHolding: Bool { held != nil }
+
+    /// The next PATCH is recorded but not answered until `release()`.
+    func holdNextPatch() { holdsPatch = true }
+
+    func release() {
+        held?.resume()
+        held = nil
+    }
+
     func send(_ request: HTTPRequest) async throws -> HTTPResponse {
         requests.append(request)
         let method = request.method.rawValue.uppercased()
@@ -3753,6 +3868,10 @@ private actor OwnerFakeTransport: HTTPTransport {
             return HTTPResponse(statusCode: 404, body: Data())
         }
         let route = routes.remove(at: index)
+        if holdsPatch, method == "PATCH" {
+            holdsPatch = false
+            await withCheckedContinuation { held = $0 }
+        }
         return HTTPResponse(statusCode: route.status, headers: headers["\(method) \(request.url.path)"] ?? [:], body: route.body)
     }
 }

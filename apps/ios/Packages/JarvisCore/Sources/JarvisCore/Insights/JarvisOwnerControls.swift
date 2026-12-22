@@ -835,10 +835,12 @@ public struct JarvisVoiceSettings: Decodable, Equatable, Sendable {
     public let speedStep: Double
     /// The Live 1.2 choices this iPhone's calls use. Nil on a server without contract v4.
     public let live: JarvisLiveVoiceSettings?
+    /// What iPhone and Windows still read differently (`unsharedSettings`, and `voiceModelShared` for the model).
+    public let unshared: Set<JarvisVoiceField>
 
     private enum CodingKeys: String, CodingKey {
         case revision, scope, voice, turnDetectionEagerness, startupGreetingEnabled, noiseReduction, interruptResponse
-        case speed, voiceModel, voiceModelShared, options, live
+        case speed, voiceModel, voiceModelShared, unsharedSettings, options, live
     }
 
     private enum OptionKeys: String, CodingKey { case voices, turnDetectionEagerness, noiseReduction, speed, voiceModels, live }
@@ -878,6 +880,8 @@ public struct JarvisVoiceSettings: Decodable, Equatable, Sendable {
         speed = try c.decode(Double.self, forKey: .speed)
         voiceModel = ((try? c.decodeIfPresent(String.self, forKey: .voiceModel)) ?? nil).flatMap(VoiceModelChoice.init(rawValue:))
         voiceModelShared = (try? c.decodeIfPresent(Bool.self, forKey: .voiceModelShared)) ?? nil
+        let names = ((try? c.decodeIfPresent([String].self, forKey: .unsharedSettings)) ?? nil) ?? []
+        unshared = Set(names.compactMap(JarvisVoiceField.init(rawValue:)) + (voiceModelShared == false ? [.voiceModel] : []))
         let o = try? c.nestedContainer(keyedBy: OptionKeys.self, forKey: .options)
         voiceModels = ((try? o?.decodeIfPresent([RawOffer].self, forKey: .voiceModels)) ?? nil).map { offers in
             offers.compactMap { offer in
@@ -982,8 +986,8 @@ extension JarvisPiBudget {
     public var capValue: JarvisBudgetCap { overridden ? .custom(effectiveCapDkk) : .standard }
 }
 
-/// One setting of the voice form.
-public enum JarvisVoiceField: CaseIterable, Sendable {
+/// One setting of the voice form. The names are the server's, as `unsharedSettings` lists them.
+public enum JarvisVoiceField: String, CaseIterable, Sendable {
     case voice, turnDetectionEagerness, startupGreetingEnabled, noiseReduction, interruptResponse, speed, voiceModel
     case liveVoice, liveStartupGreeting, liveReasoningEffort, liveVerbosity
 }
@@ -1004,6 +1008,13 @@ public struct JarvisVoiceValues: Equatable, Sendable {
     public var live: JarvisLiveVoiceValues?
     /// Fields picked here and not yet saved. Empty in anything read from the server.
     public var chosen: Set<JarvisVoiceField> = []
+    /// What the two devices still read differently. Only in a value read from the server: it is not part of the form,
+    /// so `==` leaves it out.
+    var unshared: Set<JarvisVoiceField> = []
+
+    public static func == (lhs: JarvisVoiceValues, rhs: JarvisVoiceValues) -> Bool {
+        lhs.chosen == rhs.chosen && !JarvisVoiceField.allCases.contains { lhs.differs($0, from: rhs) }
+    }
 
     public init(
         voice: String, turnDetectionEagerness: String, startupGreetingEnabled: Bool,
@@ -1028,6 +1039,7 @@ public struct JarvisVoiceValues: Equatable, Sendable {
             voiceModel: settings.choosesVoiceModel ? settings.voiceModel : nil,
             live: settings.live?.values
         )
+        unshared = settings.unshared
     }
 
     /// Speed compares to four places, so a slider value and the saved value are equal when they should be.
@@ -1088,12 +1100,18 @@ public struct JarvisVoiceValues: Equatable, Sendable {
         }
     }
 
+    /// Set elsewhere after `base` was read: the value moved, or one the two devices read differently is now shared.
+    /// The latter is a new choice even when this iPhone reads the same value as before.
+    private func wasSet(_ field: JarvisVoiceField, since base: JarvisVoiceValues) -> Bool {
+        differs(field, from: base) || (base.unshared.contains(field) && !unshared.contains(field))
+    }
+
     /// The fields picked or edited here since `base` that another device has set to something else in `latest`. The
     /// newer value stays: they are not written over it.
     func superseded(by latest: JarvisVoiceValues, since base: JarvisVoiceValues) -> [JarvisVoiceField] {
         JarvisVoiceField.allCases.filter {
             (chosen.contains($0) || differs($0, from: base))
-                && latest.differs($0, from: base) && latest.differs($0, from: self)
+                && latest.wasSet($0, since: base) && latest.differs($0, from: self)
         }
     }
 
@@ -1101,7 +1119,8 @@ public struct JarvisVoiceValues: Equatable, Sendable {
     /// sent; every other field keeps what the owner did here.
     public static func merged(draft: JarvisVoiceValues, from: JarvisVoiceValues, onto next: JarvisVoiceValues) -> JarvisVoiceValues {
         var result = next
-        for field in JarvisVoiceField.allCases where !next.differs(field, from: from) {
+        result.unshared = []
+        for field in JarvisVoiceField.allCases where !next.wasSet(field, since: from) {
             if draft.differs(field, from: from) { result.take(field, from: draft) }
             if draft.chosen.contains(field), !from.chosen.contains(field) { result.chosen.insert(field) }
         }

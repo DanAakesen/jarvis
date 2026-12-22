@@ -393,6 +393,8 @@ public final class JarvisOwnerControlsModel {
         guard var values = voiceField.displayed else { return }
         voiceNotice = nil
         mutation(&values)
+        // A form being edited is not a server read: its own save sharing a value is not another device's choice.
+        values.unshared = []
         values.speed = JarvisVoiceValues.quantized(values.speed)
         if let field { values.chosen.insert(field) }
         voiceField.edit(values, timing: timing)
