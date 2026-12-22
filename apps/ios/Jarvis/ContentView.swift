@@ -1053,12 +1053,10 @@ struct ContentView: View {
             dependencies.steps = JarvisHealthKitStepsSource(calendar: JarvisHealthSyncWindow.calendar)
             dependencies.dailyActivity = JarvisHealthKitActivitySource()
             if let health {
-                let local = JarvisCombinedGymLogStore(
-                    primary: JarvisManualWorkoutSource(client: health),
-                    others: [JarvisHealthKitWorkoutSource()]
-                )
-                dependencies.gym = JarvisCombinedGymLogStore(
-                    primary: local, others: [JarvisSyncedWorkoutSource(client: health)]
+                dependencies.gym = JarvisCombinedGymLogStore.training(
+                    saved: JarvisManualWorkoutSource(client: health),
+                    device: JarvisHealthKitWorkoutSource(),
+                    synced: JarvisSyncedWorkoutSource(client: health)
                 )
             }
             if let notes { dependencies.calendar = notes.calendarSource }

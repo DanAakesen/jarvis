@@ -77,6 +77,9 @@ public struct JarvisGymLogEntry: Equatable, Sendable {
     public let healthActivity: String?
     public let healthActivityIdentifier: String?
     public let title: String?
+    /// The distance Apple Health recorded; nil when unknown.
+    public let distance: Double?
+    public let distanceUnit: String?
 
     public var workoutType: String {
         if let healthActivity { return healthActivity }
@@ -112,8 +115,12 @@ public struct JarvisGymLogEntry: Equatable, Sendable {
         healthKitID: String? = nil,
         healthActivity: String? = nil,
         healthActivityIdentifier: String? = nil,
-        title: String? = nil
+        title: String? = nil,
+        distance: Double? = nil,
+        distanceUnit: String? = nil
     ) {
+        self.distance = distance
+        self.distanceUnit = distanceUnit
         self.performedAt = performedAt
         self.session = session
         self.muscleGroups = muscleGroups
@@ -155,6 +162,14 @@ public struct JarvisCombinedGymLogStore: JarvisGymLogStore {
     public init(primary: any JarvisGymLogStore, others: [any JarvisGymLogStore]) {
         self.primary = primary
         self.others = others
+    }
+
+    /// How the iPhone and the Watch read training, so one session counts once on both: the Jarvis logs, then this
+    /// device's Apple Health, then the uploaded Apple Health rows.
+    public static func training(
+        saved: any JarvisGymLogStore, device: any JarvisGymLogStore, synced: any JarvisGymLogStore
+    ) -> Self {
+        Self(primary: Self(primary: saved, others: [device]), others: [synced])
     }
 
     /// Time-based merging requires both entries to belong to the same counted category (`.gym` or `.run`), so generic
@@ -222,7 +237,9 @@ public struct JarvisCombinedGymLogStore: JarvisGymLogStore {
                         healthKitID: existing.healthKitID ?? candidate.healthKitID,
                         healthActivity: existing.healthActivity ?? candidate.healthActivity,
                         healthActivityIdentifier: existing.healthActivityIdentifier ?? candidate.healthActivityIdentifier,
-                        title: existing.title ?? candidate.title
+                        title: existing.title ?? candidate.title,
+                        distance: existing.distance ?? candidate.distance,
+                        distanceUnit: existing.distance != nil ? existing.distanceUnit : candidate.distanceUnit
                     )
                 }
             } catch {

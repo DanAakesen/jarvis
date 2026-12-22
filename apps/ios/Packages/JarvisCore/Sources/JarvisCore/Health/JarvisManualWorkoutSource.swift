@@ -115,7 +115,8 @@ public struct JarvisSyncedWorkoutSource: JarvisGymLogStore {
                 durationMinutes: (number(row["duration_seconds"]) ?? 0) / 60,
                 activeKilocalories: number(row["active_energy_value"]) ?? 0,
                 healthKitID: text(row["id"]), healthActivity: raw,
-                healthActivityIdentifier: activityIdentifier)
+                healthActivityIdentifier: activityIdentifier,
+                distance: number(row["distance_value"]), distanceUnit: text(row["distance_unit"]))
         }
     }
 }

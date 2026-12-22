@@ -68,7 +68,7 @@ struct WatchHealthList: View {
         WatchRow {
             HStack(spacing: WatchDesignMetrics.gap) {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(workoutName(row)).watchType(.rowTitle).foregroundStyle(WatchColor.ink).lineLimit(2)
+                    Text(WatchTraining.name(row)).watchType(.rowTitle).foregroundStyle(WatchColor.ink).lineLimit(2)
                     if let seconds = row["duration_seconds"]?.numberValue {
                         Text("\(Int(seconds / 60)) min").watchType(.small).foregroundStyle(WatchColor.inkMuted)
                     }
@@ -106,10 +106,6 @@ struct WatchHealthList: View {
         return "\(weight) kg · \(reps) × \(sets)"
     }
 
-    private func workoutName(_ row: [String: JSONValue]) -> String {
-        JarvisHealthLocalization.workoutName(row["workout_type"]?.stringValue, language: .en)
-    }
-
     private func load() async {
         await loader.load {
             let result: [[String: JSONValue]] = try await connection.load(lifts ? .lifts : .workouts)
@@ -127,7 +123,7 @@ struct WatchWorkoutDetail: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: WatchDesignMetrics.gap) {
-                Text(JarvisHealthLocalization.workoutName(row["workout_type"]?.stringValue, language: .en))
+                Text(WatchTraining.name(row))
                     .watchType(.headline).foregroundStyle(WatchColor.ink)
                 if let start = row["start_at"]?.stringValue ?? row["workout_date"]?.stringValue {
                     WatchFactRow(label: "Started", value: JarvisHealthLocalization.formattedDateTime(start, language: .en))

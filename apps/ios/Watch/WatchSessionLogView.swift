@@ -38,6 +38,8 @@ final class WatchSessionLogModel: ObservableObject {
         do {
             _ = try await connection.request(.init(action: .logWorkout, data: WatchCodec.encode(input)))
             finish { $0.receiveSaved() }
+            // The week's counts and complications include the session without waiting for the next refresh.
+            Task { await connection.refreshHealth() }
         } catch {
             let failure = error as? WatchFailure
             if signedOut || failure == .signInRequired { return }
@@ -133,6 +135,9 @@ struct WatchSessionLogView: View {
         WatchStateView(icon: .checkmarkCircleFill, title: "Saved", message: nil)
         WatchFactRow(label: draft.startedAt?.formatted(date: .abbreviated, time: .shortened) ?? "Session",
                      value: summary)
+        if draft.isCardioOnly {
+            WatchNote(text: "Cardio alone is not counted as gym or run. On iPhone it is under \(draft.iPhonePlace).")
+        }
         WatchPill(title: "Done", kind: .go, action: { dismiss() })
         WatchPill(title: "Log another", isEnabled: session.storageAvailable, action: session.startAnother)
     }
@@ -153,9 +158,12 @@ struct WatchSessionLogView: View {
             decrease: { session.stepMinutes(up: false) }, increase: { session.stepMinutes(up: true) }
         )
         if draft.muscleGroups.isEmpty { WatchNote(text: "Pick at least one muscle group.") }
+        if draft.phase != .editing, let started = draft.startedAt {
+            WatchFactRow(label: "Session time", value: started.formatted(date: .abbreviated, time: .shortened))
+        }
         if draft.phase == .uncertain {
-            WatchNote(text: "Save not confirmed. Retry saves it once. Check Health > Training on your iPhone before "
-                        + "discarding.", kind: .caution)
+            WatchNote(text: "Save not confirmed. Retry saves it once, at this time. Check \(draft.iPhonePlace) on "
+                        + "your iPhone before discarding.", kind: .caution)
         }
         if let error = session.error { WatchNote(text: error, kind: .critical) }
         if !connection.reachable {

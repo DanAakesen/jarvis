@@ -48,6 +48,9 @@ public struct WatchSessionLogDraft: Codable, Equatable, Sendable {
     }
 
     public var canEdit: Bool { phase == .editing }
+    /// The Watch sends no title, so cardio alone is not a gym or run session and the iPhone lists it under Activities.
+    public var isCardioOnly: Bool { muscleGroups == [.cardio] }
+    public var iPhonePlace: String { "Health > Training" + (isCardioOnly ? " > Activities" : "") }
     public var canSubmit: Bool {
         (phase == .editing || phase == .uncertain) && input(startedAt: startedAt ?? .distantPast).isValid
     }

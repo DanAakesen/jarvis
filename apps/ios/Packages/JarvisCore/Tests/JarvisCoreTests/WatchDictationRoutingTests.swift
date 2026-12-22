@@ -84,7 +84,7 @@ final class WatchDictationRoutingTests: XCTestCase {
             } catch {
                 XCTAssertEqual(error as? WatchDictationError, .timedOut)
                 XCTAssertEqual((error as? WatchDictationError)?.message,
-                               "Transcription timed out. Try again, or tap Message to type.")
+                               "Transcription timed out. Try again, or tap Write to type.")
             }
         }
     }

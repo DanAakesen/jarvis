@@ -211,7 +211,7 @@ final class WatchConnection: NSObject, ObservableObject, WCSessionDelegate {
             connecting = false
         }
     }
-    private func refreshHealth() async {
+    func refreshHealth() async {
         let epoch = cacheGeneration
         do {
             let value: WatchHealthSnapshot = try await load(.snapshot)
