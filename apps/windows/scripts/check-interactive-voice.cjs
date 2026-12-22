@@ -194,6 +194,14 @@ async function scenario(h){
   await expect("Voice thinking shows the caption once and no Chat-only Steer or Stop",async()=>({cap:await p("caption"),n:await p("text","Your Friday is open."),
     steer:await p("has","Steer this reply"),stop:await p("has","Stop reply")}),s=>s.cap==="Your Friday is open."&&s.n===1&&!s.steer&&!s.stop);
 
+  // A Realtime call takes nothing from "+": a typed message carries no picture and only the stage's own share answers a frame request.
+  const plusItems=()=>h.wc.executeJavaScript("[...document.querySelectorAll('.jv-dock__menu [role=menuitem]')].map(b=>b.textContent.trim())");
+  const plusClick=()=>h.wc.executeJavaScript("document.querySelector('.jv-dock__plus').click()");
+  await plusClick();
+  await expect("during a Realtime call + lists Photos, Camera and Files, never a camera or screen choice the call cannot send",plusItems,i=>i.join("|")==="Photos|Camera|Files");
+  await plusClick();
+  await expect("the + menu closes again",plusItems,i=>i.length===0);
+
   // Real relay progress: only toolCallId and running. One aggregate row, no ids, no invented names or success.
   started(secret1,1);
   await expect("tool.started shows one honest running row without ids or names",()=>work(),oneRow("1 step running of 1 started","running"));
@@ -267,9 +275,12 @@ async function scenario(h){
   voiceEvent("jarvis.session.ready");
   started("call_SECRET_THETA",1);
   await expect("a new row appears after reconnect",()=>work(),oneRow("1 step running of 1 started","running"));
+  await plusClick();
+  await expect("the + menu is open when Voice ends",plusItems,i=>i.length>0);
   await press("End voice and return to typing");
   await expect("ending Voice removes the band and the row and stops the session once",async()=>({voice:await p("voice"),work:(await work()).length,stop:calls.stop}),
     s=>!s.voice&&s.work===0&&s.stop===1);
+  await expect("ending Voice also closes the + menu that was left open",plusItems,i=>i.length===0);
   started("call_SECRET_LATE",1);await sleep(300);
   await expect("a late tool event after the end shows nothing",async()=>(await work()).length,n=>n===0,500);
   await expect("after Voice the composer returns to a plain send",async()=>({send:await p("has","Send message"),steer:await p("has","Steer this reply")}),s=>s.send&&!s.steer);

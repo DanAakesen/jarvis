@@ -44,6 +44,11 @@ export function Row({ label, help, dirty, stack, count, plain, className: extra 
   return plain ? <div className={className}>{content}</div> : <label className={className}>{content}</label>;
 }
 
+/** Fixed text the owner reads but cannot edit, one rule to a row. */
+export function Rules({ title, note, lines }: { title: ReactNode; note: ReactNode; lines: string[] }) {
+  return <Section title={title} note={note}>{lines.map((line, i) => <p key={i} className="jv-setrule">{line}</p>)}</Section>;
+}
+
 export function Toggle(props: InputHTMLAttributes<HTMLInputElement>) {
   return <input type="checkbox" role="switch" className="jv-toggle" {...props} />;
 }

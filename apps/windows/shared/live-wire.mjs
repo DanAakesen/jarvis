@@ -19,6 +19,12 @@
 // `jarvis.live.end`, a stamped control
 // (`stop`, `share`, `hangup`: the grant, session and epoch of the latest `ready`) or a typed frame. Every decoder returns a fresh object holding only
 // the fields it knows, or null; nothing is repaired. The renderer never sees a grant or an epoch: `publicEvent` is the one way a frame leaves main.
+//
+// The Home message Dan opened a call from (backend `a3931ce29`, merged as `87c538ea4`): `jarvis.live.entry` carries `homeBriefingVersion: 1` only when the host can read Home, and only then may the FIRST offer of a call carry
+// `homeBriefingRef {id, revision}` (`offerFrame`). The host answers an offer naming a card that is gone or replaced `denied` `stale_briefing`, and one it cannot check `denied` `briefing_unavailable`, before anything is
+// created; the entry stays open and nothing starts by itself. After `ready` the host tells the device once per outcome, in `jarvis.voice.home_briefing {status}` (`validBriefingNotice`), whether the first ask met the card (`bound`), a card that
+// changed (`stale`) or one Home could not answer for (`unavailable`): the ask is then withheld and the call stays open. The card's text never travels to this client.
+import { validRef, validVoiceStatus } from "./home-briefing-wire.mjs";
 
 export const liveRoute = "/voice/live";
 export const liveMaxSdpChars = 65536;
@@ -80,6 +86,7 @@ export const lookupEnded = callId => ({ type: "live.work", phase: "ended", callI
  * an offer may declare. `reserveVideo: true` (backend `0bd7fdf63`, main `515948461`) is the host's only signal that the offer may keep a video section with nothing shared and the device may then start either source mid-call. A host without a flag sends no key (or `false`),
  * so a missing key is "not advertised" and never a guess (a host with no `shares` takes no video at all), and a key of any other kind is a malformed entry. Extra keys are ignored. A reservation is
  * meaningful only beside `shares`, so it is reported only then. A tab Dan shared may be named only by a host that advertised both `windowsContext` and `windowsUnshare`; neither `shares` nor `reserveVideo` grants a tab.
+ * `homeBriefingVersion: 1` (backend `a3931ce29`, main `87c538ea4`) is the host's only signal that the first offer may name a Home message (`homeBriefingRef`); it is reported only for the number 1, and any other value (a version this client does not speak) is "not advertised", never a guess.
  */
 export function validEntry(frame) {
   if (frame?.type !== liveTypes.entry || frame.experimental !== true || frame.scope !== liveScope) return null;
@@ -87,7 +94,7 @@ export function validEntry(frame) {
   const shares = sharesOf(frame.shares);
   if (shares === null) return null;
   return Number.isInteger(frame.maxSdpChars) && frame.maxSdpChars > 0
-    ? { maxSdpChars: frame.maxSdpChars, windowsContext: frame.windowsContext === true, windowsUnshare: frame.windowsUnshare === true, ...(shares ? { shares } : {}), ...(frame.reserveVideo === true && shares?.length ? { reserveVideo: true } : {}) }
+    ? { maxSdpChars: frame.maxSdpChars, windowsContext: frame.windowsContext === true, windowsUnshare: frame.windowsUnshare === true, ...(shares ? { shares } : {}), ...(frame.reserveVideo === true && shares?.length ? { reserveVideo: true } : {}), ...(frame.homeBriefingVersion === 1 ? { homeBriefingVersion: 1 } : {}) }
     : null;
 }
 
@@ -254,16 +261,26 @@ export const hasActiveVideo = sdp => typeof sdp === "string" && [...sdp.matchAll
  * `reserve` (`reserveVideo: true`, backend `0bd7fdf63`, main `515948461`) keeps the video section with nothing shared: Dan's consent is given later, per source, by the device's own `jarvis.live.share started`. It needs an active video section
  * (the host reads a reservation without one as no video), the transport sends it only to a host whose entry advertised it, and the key is absent otherwise so a host that does not read it never sees it. A video section is then
  * either declared (`share`), reserved, or both; with neither it is `video_not_permitted` on the host.
+ *
+ * `briefing` (backend `a3931ce29`, main `87c538ea4`) is the Home message Dan opened the call from, `{id, revision}` exactly as `validRef` reads it (a ref the host would end the entry for is refused here and never sent). It belongs to the FIRST offer of a call only and is
+ * sent only to a host whose entry advertised `homeBriefingVersion: 1` (the transport checks; this frame never invents it), so a call with no briefing is exactly the frame it was before and an older host never sees the key.
  */
-export function offerFrame(sdp, context, share, reserve) {
+export function offerFrame(sdp, context, share, reserve, briefing) {
   if (typeof sdp !== "string" || !sdp.startsWith("v=0") || sdp.length > liveMaxSdpChars) return null;
   const named = offerContext(context);
   if (named === null) return null;
   if (share !== undefined && !shareSources.includes(share)) return null;
   if (reserve !== undefined && reserve !== true) return null;
+  if (briefing !== undefined && !validRef(briefing)) return null;
   const video = hasActiveVideo(sdp);
   if (reserve === true ? !video : (share !== undefined) !== video) return null;
-  return { type: liveTypes.offer, sdp, ...(named ?? {}), ...(share === undefined ? {} : { share }), ...(reserve === true ? { reserveVideo: true } : {}) };
+  return { type: liveTypes.offer, sdp, ...(named ?? {}), ...(share === undefined ? {} : { share }), ...(reserve === true ? { reserveVideo: true } : {}), ...(briefing === undefined ? {} : { homeBriefingRef: { id: briefing.id, revision: briefing.revision } }) };
+}
+
+export const briefingNoticeType = "jarvis.voice.home_briefing";
+/** The host's word on whether the first ask met the card Dan opened the call from: `bound` (it did), `stale` (the card changed), `unavailable` (Home could not answer). Exactly `type` and `status`; anything else is malformed and is never repaired. */
+export function validBriefingNotice(frame) {
+  return frame?.type === briefingNoticeType && validVoiceStatus(frame) ? { status: frame.status } : null;
 }
 
 export const endFrame = () => ({ type: liveTypes.end });
