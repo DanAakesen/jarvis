@@ -7,12 +7,12 @@ import { actionName, controls, FactoryDetail, stateName } from "../chat/FactoryT
 import { Menu, MenuRow } from "../design/Menu";
 import { isMenuKey, menuPoint } from "../library/note-menu.mjs";
 import { FactoryState, useFactoryRefresh, useLastAvailable } from "../chat/FactoryReadStatus";
-import { freshLabel, freshness } from "./overview";
+import { forDan, freshLabel, freshness, waitingCount, waitingFor } from "./overview";
 import { refreshDim, refreshLine } from "../design/Loading";
 import { tone } from "../chat/FactoryDelivery";
 import { sampleJobs, sampleReleases, titleCase, validReleases, type Job, type Project } from "../chat/factory-data";
 import { useWorkspaceRead } from "../ui/useWorkspaceRead";
-import { advice, calm, fallbackStages, floorRows, onTheLine, previewDelivery, stageIds, stageNames, validStatus, type Delivery, type FloorRow } from "./delivery";
+import { advice, agentRunning, calm, fallbackStages, floorRows, onTheLine, previewDelivery, stageIds, stageNames, validStatus, type Delivery, type FloorRow } from "./delivery";
 import { DeliveryPanel, useFactoryOverview } from "./DeliveryOverview";
 
 // Every state a task on the line can be in. A finished worker stays on the line until its pull request is merged or closed.
@@ -65,8 +65,8 @@ function useFloor(account: string | null, projectId: string) {
 }
 
 const clock = (at: number) => new Date(at).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" });
-// Only an issue with a decision open is Dan's, and only the overview knows that: a stopped or paused task is not.
-const ballNames = { run: "Agent working", wait: "Waiting", you: "Ready or paused", bad: "Stopped", ok: "Merged" };
+// Only an issue with a decision or a test open is Dan's, and only the overview knows that: a stopped or paused task is not.
+const ballNames = { run: "Agent working", wait: "Waiting", you: "Ready or paused", test: "Awaiting test", bad: "Stopped", ok: "Merged" };
 
 function Track({ row, index }: { row: FloorRow; index: number }) {
   const stages = row.status?.flowStages?.length ? row.status.flowStages : fallbackStages(row.step);
@@ -93,7 +93,7 @@ export function FloorView({ describe, layout, account, project, query, tick, onO
     window.addEventListener("jarvis-factory-changed", changed);
     return () => window.removeEventListener("jarvis-factory-changed", changed);
   }, []);
-  const rows = useMemo(() => floorRows(floor.tasks ?? [], floor.statuses), [floor.tasks, floor.statuses]);
+  const rows = useMemo(() => floorRows(floor.tasks ?? [], floor.statuses, task => waitingFor(overview.data, task)?.tone === "test"), [floor.tasks, floor.statuses, overview.data]);
   const search = query.trim().toLowerCase();
   const shown = rows.filter(({ task }) => !search || task.title.toLowerCase().includes(search) || String(task.issueNumber ?? "") === search.replace(/^#/, ""));
   const [chosen, setChosen] = usePageState("floor." + project.id, "");
@@ -113,8 +113,11 @@ export function FloorView({ describe, layout, account, project, query, tick, onO
   const working = rows.filter(row => row.ball === "run");
   const agents = [...new Set(working.map(row => row.task.agent))].map(agent => working.filter(row => row.task.agent === agent).length + " " + agent).join(" · ");
   const lastLine = floor.error && floor.at ? "Last available · " + clock(floor.at) : undefined;
-  const decisions = overview.data?.counts.needsDan;
-  const asks = overview.data?.items.filter(item => item.tone === "needs_dan").map(item => "#" + item.issue.number).join(" · ");
+  const counts = overview.data?.counts;
+  const waiting = counts && waitingCount(counts);
+  const asks = overview.data?.items.filter(item => forDan(item.tone)).map(item => "#" + item.issue.number).join(" · ");
+  const coding = (row: FloorRow) => row.step === "working" && row.ball !== "test" && (row.task.state !== "Running" || agentRunning(row.task));
+  const tests = count(row => row.ball === "test");
   const costs = rows.map(row => row.task.usageSummary?.costDkk).filter((cost): cost is number => typeof cost === "number");
   const more = floor.capped ? "+" : "";
   const merged = shipped.data?.pullRequests.filter(pull => pull.state === "merged").slice(0, 30) ?? [];
@@ -122,14 +125,20 @@ export function FloorView({ describe, layout, account, project, query, tick, onO
   return <PanelGrid layout={layout} className="jv-floorview">
     <PanelSlot title="The line now" w={12}><section className="jv-panel" aria-label="The line now"><div className="jv-kpis">
       <div className="jv-kpi"><div className="jv-kpi__label"><Stack aria-hidden="true" />On the line<span className="jv-grow" />{floor.at && <span className={"jv-fresh" + (floor.error ? " is-stale" : "")} title={floor.error}>{lastLine ?? (window.jarvisWindow ? "GitHub " + clock(floor.at) : "Sample data")}</span>}</div>
-        <div className="jv-kpi__value"><span className="num-lg">{floor.tasks ? <Roll>{rows.length + more}</Roll> : "–"}</span><span className="jv-unit">tasks</span></div>
-        <div className="jv-kpi__foot"><span>{count(row => row.step === "working")} coding · {count(row => row.step === "queued")} queued</span></div></div>
+        <div className="jv-kpi__value"><span className="num-lg">{floor.tasks ? <Roll>{rows.length - tests + more}</Roll> : "–"}</span><span className="jv-unit">tasks</span></div>
+        <div className="jv-kpi__foot"><span>{count(coding)} coding · {count(row => row.step === "queued" && row.ball !== "test")} queued</span></div></div>
       <div className="jv-kpi"><div className="jv-kpi__label"><Robot aria-hidden="true" />Agents working</div>
         <div className="jv-kpi__value"><span className="num-lg">{floor.tasks ? <Roll>{working.length}</Roll> : "–"}</span><span className="jv-unit">running</span></div>
         <div className="jv-kpi__foot"><span>{agents || "No agent is running"}</span></div></div>
       <div className="jv-kpi"><div className="jv-kpi__label"><Warning aria-hidden="true" />Needs you<span className="jv-grow" />{overview.data && freshness(overview.data, !!overview.error) && <span className="jv-fresh is-stale" title={overview.error}>{freshLabel(overview.data, !!overview.error, !window.jarvisWindow)}</span>}</div>
-        <div className="jv-kpi__value"><span className="num-lg">{decisions === undefined ? "–" : <Roll>{decisions}</Roll>}</span><span className="jv-unit">{decisions === 1 ? "issue" : "issues"}</span></div>
-        <div className="jv-kpi__foot"><span className="jv-trunc">{asks === undefined ? "–" : asks || "No decision open"}</span></div></div>
+        <div className="jv-kpi__value"><span className="num-lg">{waiting === undefined ? "–" : <Roll>{waiting}</Roll>}</span><span className="jv-unit">{waiting === 1 ? "issue" : "issues"}</span></div>
+        <div className="jv-kpi__foot jv-wrap">{!counts || !waiting ? <span>{counts ? "Nothing needs you" : "–"}</span> : <>
+          <span className="jv-row jv-wrap">
+            {counts.needsDan > 0 && <span className="jv-status jv-status--decision"><i className="jv-led" />{counts.needsDan} to decide</span>}
+            {!!counts.tests && <span className="jv-status jv-status--test"><i className="jv-led" />{counts.tests} awaiting test</span>}
+            {!!counts.unverified && <span className="jv-status jv-status--idle"><i className="jv-led" />{counts.unverified} not sorted</span>}
+          </span>
+          <span className="jv-trunc" title={asks}>{asks}</span></>}</div></div>
       <div className="jv-kpi"><div className="jv-kpi__label"><Timer aria-hidden="true" />Waiting on GitHub</div>
         <div className="jv-kpi__value"><span className="num-lg">{floor.tasks ? <Roll>{count(row => row.ball === "wait" && row.step !== "queued")}</Roll> : "–"}</span><span className="jv-unit">tasks</span></div>
         <div className="jv-kpi__foot"><span>Checks, review or merge queue</span></div></div>
@@ -143,17 +152,19 @@ export function FloorView({ describe, layout, account, project, query, tick, onO
     <PanelSlot title="Active tasks" w={12}><section className="jv-panel jv-floorpanel" aria-label="Active tasks">
       <header className={"jv-panel__head" + (floor.loading && floor.tasks ? refreshLine : "")}><h3>Active tasks</h3><span className="jv-sub">from start to merged · furthest along first</span><span className="jv-grow" />
         {lastLine && <span className="jv-fresh is-stale">{lastLine}</span>}
-        <span className="jv-legend">{(["run", "wait", "you", "bad"] as const).map(ball => <span key={ball}><i className={"jv-key is-" + ball} />{ball === "wait" ? "Waiting on GitHub" : ballNames[ball]}</span>)}</span></header>
+        <span className="jv-legend">{(["run", "wait", "you", "test", "bad"] as const).map(ball => <span key={ball}><i className={"jv-key is-" + ball} />{ball === "wait" ? "Waiting on GitHub" : ballNames[ball]}</span>)}</span></header>
       {!floor.tasks ? <FactoryState read={floor} what="the tasks on the line" /> : <div className="jv-floor">
         {floor.error && <FactoryState read={floor} what="the tasks on the line" />}
         <div className="jv-floor__head"><span className="jv-sub">Task</span>
-          <div className="jv-floor__st">{stageIds.map(id => { const n = count(row => row.step === id); return <span key={id}>{stageNames[id]}<em className={n ? undefined : "is-zero"}>{n}</em></span>; })}</div>
+          <div className="jv-floor__st">{stageIds.map(id => { const n = count(row => row.step === id && (id === "merged" || row.ball !== "test")); return <span key={id}>{stageNames[id]}<em className={n ? undefined : "is-zero"}>{n}</em></span>; })}</div>
           <span className="jv-sub">Now</span></div>
         <div className="jv-floor__rows jv-scroll">
           {shown.map((row, index) => {
             const { task, status } = row;
-            const stuck = advice(task, status);
-            const headline = stuck?.headline ?? status?.headline ?? stateName(task.state), detail = stuck?.text ?? (status ? status.explanation ?? task.activity : task.activity ?? "Delivery status unavailable");
+            const test = row.ball === "test";
+            const stuck = test ? null : advice(task, status);
+            const headline = test ? "Ready for your test" : stuck?.headline ?? status?.headline ?? (task.state === "Running" && !agentRunning(task) ? "Session ended" : stateName(task.state));
+            const detail = test ? "Try it and say how it went" : stuck?.text ?? (status ? status.explanation ?? task.activity : task.activity ?? "Delivery status unavailable");
             return <button type="button" key={task.id} className={"jv-floor__row is-" + row.ball + (selected?.task.id === task.id ? " is-selected" : "")} aria-pressed={selected?.task.id === task.id}
               aria-label={(task.issueNumber ? "#" + task.issueNumber + " " : "") + task.title + ", " + stageNames[row.step] + ", " + ballNames[row.ball]} onClick={() => setChosen(task.id)} onDoubleClick={() => onOpen(task.id)}
               onContextMenu={event => { event.preventDefault(); setChosen(task.id); setMenu({ row, anchor: event.currentTarget, point: menuPoint(event.nativeEvent, event.currentTarget.getBoundingClientRect()) }); }}

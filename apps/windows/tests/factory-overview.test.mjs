@@ -1,15 +1,18 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { activeStep, ago, decisionFor, doneWindow, evidenceAge, facts, freshLabel, keepFailure, nowLine, openItems, openSummary, openTarget, progress, sampleOverview, stepName, stepStateName, toneCounts, validOverview } from "../src/factory/overview.ts";
+import { activeStep, ago, classifyOverview, doneWindow, evidenceAge, facts, forDan, freshLabel, keepFailure, nowLine, openItems, openSummary, openTarget, progress, sampleOverview, stepName, stepStateName, toneCounts, validOverview, waitingFor } from "../src/factory/overview.ts";
 import { calm } from "../src/factory/delivery.ts";
 
 const item = (overview, number) => overview.items.find(entry => entry.issue.number === number);
 const accepts = (change, project) => { const overview = sampleOverview(); change(overview); return validOverview(overview, project); };
+const board = (...cards) => ({ project: { id: "1", repo: "example/jarvis" }, fetchedAt: "2026-01-01T10:00:00Z", stale: false, columns: [{ id: "needs_dan", cards }] });
+const card = (number, labels = [], rest = {}) => ({ issue: { number, title: "Issue " + number, labels, state: "open", updatedAt: "2026-01-01T10:00:00Z", blockedBy: [] }, ...rest });
+const counted = overview => Object.fromEntries(toneCounts(overview).map(entry => [entry.tone, entry.count]));
 
 test("The sample overview is a report the app accepts, with every tone and an action only where Dan has to act", () => {
   const overview = sampleOverview();
   assert.equal(validOverview(overview, "1"), true);
-  assert.deepEqual(toneCounts(overview).map(entry => [entry.tone, entry.count]), [["needs_dan", 1], ["working", 2], ["queued", 2], ["done", 1]]);
+  assert.deepEqual(toneCounts(overview).map(entry => [entry.tone, entry.count]), [["needs_dan", 1], ["test", 0], ["working", 2], ["queued", 2], ["done", 1]]);
   assert.deepEqual(overview.items.filter(entry => entry.action !== null).map(entry => entry.tone), ["needs_dan"]);
 });
 
@@ -62,11 +65,47 @@ test("One decision and one technical failure give one thing that needs Dan, and 
   item(overview, 37).pr.checks = "failing";
   assert.equal(validOverview(overview, "1"), true);
   assert.equal(overview.counts.needsDan, 1);
-  assert.equal(decisionFor(overview, { id: "32", issueNumber: 42 }).action, "Answer the open question in the issue");
-  assert.equal(decisionFor(overview, { id: "99", issueNumber: 42 }).issue.number, 42, "the same issue under another task");
-  assert.equal(decisionFor(overview, { id: "31", issueNumber: 37 }), undefined);
-  assert.equal(decisionFor(undefined, { id: "32" }), undefined);
-  assert.deepEqual([calm("critical", true), calm("critical"), calm("success")], ["critical", "idle", "success"]);
+  assert.equal(waitingFor(overview, { id: "32", issueNumber: 42 }).action, "Answer the open question in the issue");
+  assert.equal(waitingFor(overview, { id: "99", issueNumber: 42 }).issue.number, 42, "the same issue under another task");
+  assert.equal(waitingFor(overview, { id: "31", issueNumber: 37 }), undefined);
+  assert.equal(waitingFor(undefined, { id: "32" }), undefined);
+  assert.deepEqual([calm("critical", true), calm("critical"), calm("success")], ["decision", "idle", "success"]);
+});
+
+test("Three issues labelled awaiting-test are three tests, not decisions, failures or work, despite needs-decision", () => {
+  const overview = sampleOverview();
+  const tests = [2716, 2729, 2730];
+  overview.items = tests.map(number => ({ ...item(sampleOverview(), 42), taskId: String(number), issue: { number, url: "https://github.com/example/jarvis/issues/" + number, title: "Issue " + number } }));
+  overview.counts = { needsDan: 3, working: 0, queued: 0, done: 0, total: 3 };
+  const report = classifyOverview(overview, board(...tests.map(number => card(number, ["needs-decision", "Awaiting-Test"]))));
+  assert.deepEqual(counted(report), { needs_dan: 0, test: 3, working: 0, queued: 0, done: 0 });
+  assert.equal(report.items.filter(entry => forDan(entry.tone)).length, 3);
+  assert.deepEqual(report.items.map(entry => [entry.tone, entry.headline, entry.action, entry.running]), tests.map(() => ["test", "Ready for your test", "Try it and say how it went", false]));
+  assert.equal(report.items.some(entry => entry.steps.some(step => step.state === "needs_dan")), false, "no red mark inside a test");
+  assert.deepEqual(openTarget(waitingFor(report, { id: "2729", issueNumber: 2729 })), { taskId: "2729" });
+  const tried = classifyOverview(overview, board(...tests.map(number => { const entry = card(number); entry.issue.state = "closed"; return entry; })));
+  assert.deepEqual([openItems(tried).length, tried.counts.needsDan], [0, 0], "an older report never turns a tried, closed test red");
+});
+
+test("A mixed report keeps decisions red and first, and unread labels are never called a decision", () => {
+  const cards = [card(42, ["needs-decision"]), card(37, ["awaiting-test"], { task: { id: "31", agent: "codex", state: "Running" } }), card(53, ["needs-decision", "awaiting-test"])];
+  const report = classifyOverview(sampleOverview(), board(...cards));
+  assert.deepEqual(openItems(report).map(entry => [entry.issue.number, entry.tone]), [[42, "needs_dan"], [37, "test"], [53, "test"], [51, "working"], [55, "queued"]]);
+  assert.deepEqual(counted(report), { needs_dan: 1, test: 2, working: 1, queued: 1, done: 1 });
+  assert.equal(item(report, 37).running, false, "a test is never shown as a running agent");
+  const unread = classifyOverview(sampleOverview());
+  assert.deepEqual(counted(unread), { needs_dan: 0, test: 0, needs_you: 1, working: 2, queued: 2, done: 1 });
+  assert.equal(item(unread, 42).headline, "Waiting for you");
+});
+
+test("A claim whose agent session has ended is only claimed", () => {
+  const overview = sampleOverview();
+  item(overview, 37).headline = "Working on it";
+  const headline = task => item(classifyOverview(overview, board(card(37, [], { task }))), 37).headline;
+  const running = { id: "31", agent: "codex", state: "Running" };
+  assert.equal(headline(running), "Working on it");
+  assert.equal(headline({ ...running, latestSessionEndReason: "idle_expired" }), "Claimed by CopilotLocal");
+  assert.equal(headline(null), "Claimed by CopilotLocal");
 });
 
 test("A lost report stays last available through a retry, until a new one lands", () => {

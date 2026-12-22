@@ -5,6 +5,7 @@ import { cleanThemes, lookKeys, lookOf, sameLook, themeChange, themeId, themeInU
 import { Check, ArrowCounterClockwise, ArrowsClockwise, Plus, WarningCircle } from "@phosphor-icons/react";
 import type { AppearanceController } from "./useAppearance";
 import { Range, Row, Section, Toggle } from "../settings/parts";
+import { FactoryColours } from "./FactoryColours";
 import { JarvisOrb } from "../orb/JarvisOrb";
 import "../design/settings.css";
 
@@ -209,6 +210,7 @@ export function AppearanceView({controller:c,embedded=false}:{controller:Appeara
               {["card-glow","card-glow-color","gradient","frost","glass","glow","radius"].filter(k=>k!=="card-glow-color"||values["card-glow"]==="custom").map(field)}
               <Row plain label="Default finish" help="Gradient 85%, frost 60%, glass 48%, glow 100%, corners 24."><button type="button" className="jv-btn jv-btn--sm" onClick={()=>edit(themeChange({gradient:85,frost:60,glass:48,glow:1,radius:24},Object.fromEntries(["gradient","frost","glass","glow","radius"].filter(key=>fields[key]).map(key=>[key,fields[key]!]))))}>Restore default finish</button></Row>
             </Section>
+            <FactoryColours controller={c}/>
           </div>
         </fieldset>}
       </div>

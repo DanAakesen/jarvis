@@ -113,7 +113,10 @@ html[data-motion=reduced] .jv-panel { transition: none; }
 .jv-chip[aria-pressed="true"] { background: var(--accent-soft); border-color: transparent; color: var(--ink); }
 .jv-status { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; font-weight: 500; color: var(--ink); white-space: nowrap; }
 .jv-status svg { width: 14px; height: 14px; color: var(--c, var(--ink-faint)); }
-.jv-status--positive { --c: var(--positive); } .jv-status--caution { --c: var(--caution); } .jv-status--critical { --c: var(--critical); } .jv-status--accent { --c: var(--accent-ink); } .jv-status--idle { color: var(--ink-muted); }
+.jv-status--positive { --c: var(--positive); } .jv-status--caution { --c: var(--caution); } .jv-status--critical { --c: var(--critical); } .jv-status--accent { --c: var(--accent-ink); } .jv-status--info { --c: var(--info); } .jv-status--idle { color: var(--ink-muted); }
+/* Factory statuses take the owner's own colours (design/factory-colours.mjs), apart from the theme's. These are the defaults before the account is read. */
+:root { --factory-decision: #ef5356; --factory-decision-ink: #ef5356; --factory-test: #59a6f8; --factory-test-ink: #59a6f8; --factory-working: #e4b21a; --factory-working-ink: #e4b21a; --factory-queued: #9099a6; --factory-queued-ink: #9099a6; --factory-done: #21ad73; --factory-done-ink: #21ad73; }
+.jv-status--decision { --c: var(--factory-decision); } .jv-status--test { --c: var(--factory-test); } .jv-status--working { --c: var(--factory-working); } .jv-status--queued { --c: var(--factory-queued); color: var(--ink-muted); } .jv-status--done { --c: var(--factory-done); }
 .jv-status--live svg:not(.jv-live) { animation: jv-pulse calc(1.4s / max(var(--jv-motion), .01)) ease-in-out infinite; }
 /* Icons of something in progress (src/design/LiveIcon.tsx): each changes in a loop of its own. */
 .jv-live { flex: none; color: var(--accent); overflow: visible; --lt: calc(1 / max(var(--jv-motion, 1), .01)); }

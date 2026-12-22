@@ -6,10 +6,10 @@ import { useWorkspaceRead } from "../ui/useWorkspaceRead";
 import { FactoryDelivery } from "./FactoryDelivery";
 import { FactoryState, useFactoryRefresh, useLastAvailable } from "./FactoryReadStatus";
 import { useFactoryOverview } from "../factory/DeliveryOverview";
-import { decisionFor, freshLabel, freshness, keepFailure, type Failure } from "../factory/overview";
+import { freshLabel, freshness, keepFailure, toneNames, waitingFor, type Failure } from "../factory/overview";
 import { sampleControl, sampleCreate, sampleDetail, samplePolicy, titleCase } from "./factory-data";
 import type { Job, JobDetail, Project } from "./factory-data";
-import { advice, type Delivery } from "../factory/delivery";
+import { advice, agentRunning, type Delivery } from "../factory/delivery";
 
 import {taskChoices,taskOverrides,type SettingsReport} from "../ui/settings-fields";
 const sampleModels = (): SettingsReport => ({settings:{},options:{roles:{}},credentials:[]});
@@ -97,7 +97,7 @@ export const cancelAsk = "Cancel this task? This stops the agent only. It never 
 function timing(task: Job): [string, string] {
   const from = task.startedAt ? Date.parse(task.startedAt) : NaN, to = task.finishedAt ? Date.parse(task.finishedAt) : NaN;
   if (Number.isNaN(from)) return ["Running", ""];
-  if (Number.isNaN(to) && task.state !== "Running" && task.state !== "PauseRequested") return ["Started", stamp(task.startedAt!)];
+  if (Number.isNaN(to) && !agentRunning(task) && task.state !== "PauseRequested") return ["Started", stamp(task.startedAt!)];
   const minutes = Math.max(0, Math.round(((Number.isNaN(to) ? Date.now() : to) - from) / 60000));
   return [Number.isNaN(to) ? "Running" : "Ran", minutes < 60 ? minutes + " min" : Math.floor(minutes / 60) + " h " + minutes % 60 + " min"];
 }
@@ -105,7 +105,7 @@ function timing(task: Job): [string, string] {
 export const stateName = (state: string) => titleCase(state).replace(/ [A-Z]/g, letter => letter.toLowerCase());
 const compact = (n: number) => n >= 1000 ? Math.round(n / 1000).toLocaleString() + "k" : String(n);
 const stamp = (iso: string) => new Date(iso).toLocaleString(undefined, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
-export const stateTone = (state: string) => state === "Running" ? "accent" : state === "Done" ? "positive" : state === "Paused" || state === "PauseRequested" ? "caution" : "idle";
+export const stateTone = (state: string) => state === "Running" || state === "PauseRequested" ? "working" : state === "Done" ? "done" : state === "Queued" ? "queued" : "idle";
 
 /** One task: its facts, the delivery rail, the request, the event stream and every control the task's state allows.
  *  With onOpen it is the Floor's side panel and offers to open the task in full. */
@@ -142,8 +142,9 @@ export function FactoryDetail({ account, id, onOpen, ask, shared }: { account: s
   // An action chosen from a row's menu on the Floor.
   useEffect(() => { if (ask) begin(ask.action); }, [ask?.n]);
   const task = read.data, actions = task ? controls(task, status) : [];
+  const waiting = task && waitingFor(overview.data, task);
   // The client's own words are used only when the delivery report could not be read.
-  const stuck = task && status === null ? advice(task, null) : null;
+  const stuck = task && status === null && waiting?.tone !== "test" ? advice(task, null) : null;
   useEffect(() => { window.dispatchEvent(new Event("jarvis-factory-visible")); }, [task?.id, task?.issueNumber]);
   const { labels, loading } = useTaskLabels(account, task?.projectId ?? "", task ? [task] : undefined);
   if (!task) return <section className="jv-panel jv-ftask" aria-label="Task"><FactoryState read={read} what="the task" /></section>;
@@ -151,28 +152,30 @@ export function FactoryDetail({ account, id, onOpen, ask, shared }: { account: s
   const facts = [["Agent", titleCase(task.agent)], timing(task), ["Branch", task.branch], ["Pull request", task.pullRequest ? "#" + task.pullRequest.number : ""], ["Attempts", String(task.attemptCount)],
     ["Tokens", tokens ? compact(tokens) : ""], ["Cost", usage?.costDkk != null ? usage.costDkk.toLocaleString(undefined, { style: "currency", currency: "DKK" }) : ""]].filter(([, value]) => value);
   const steer = actions.includes("steer");
-  const decision = decisionFor(overview.data, task);
+  const decision = waiting?.tone === "needs_dan";
   const unavailable = !overview.data && !!failure.current;
   const lastRead = overview.data && freshness(overview.data, !!overview.error) ? freshLabel(overview.data, !!overview.error, !window.jarvisWindow) : "";
+  // A Running task whose agent session has ended is not shown as running, and a task waiting for a test is not shown as worked on.
+  const ended = task.state === "Running" && !agentRunning(task), live = agentRunning(task) && waiting?.tone !== "test";
   return <article className="jv-panel jv-ftask" aria-label={"Task " + task.title} data-factory-task={task.id} data-focused-issue={task.issueNumber}>
     <header className="jv-panel__head">{task.issueNumber ? <span className="jv-sub jv-num">#{task.issueNumber}</span> : null}<h2 className="jv-trunc" title={task.title}>{task.title}</h2><span className="jv-grow" />
-      <span className={"jv-status jv-status--" + stateTone(task.state) + (task.state === "Running" ? " jv-status--live" : "")}><i className="jv-led" />{stateName(task.state)}</span>
+      <span className={"jv-status jv-status--" + (ended ? "idle" : stateTone(task.state)) + (live ? " jv-status--live" : "")}><i className="jv-led" />{ended ? "Session ended" : stateName(task.state)}</span>
       <CopyAction label="Factory task" disabled={loading} value={() => copyTasks([task], labels)} />
       {onOpen && <button type="button" className="jv-btn jv-btn--sm" aria-label="Open the task in full" onClick={onOpen}>Open</button>}</header>
     <div className="jv-fac-facts">{facts.map(([name, value]) => <div key={name}><span>{name}</span><b className={name === "Branch" ? "jv-mono" : undefined}>{value}</b></div>)}
       {task.issueNumber && <div><span>Labels</span>{loading ? "…" : <IssueLabels labels={labels(task)} />}</div>}</div>
     <div className="jv-ftask__body jv-scroll">
       {read.error && <FactoryState read={read} what="the task" />}
-      {(decision || unavailable || lastRead) && <section className="jv-ftask__part" aria-label={decision ? "Needs you" : "Decision status"}>
-        <div className="jv-row jv-wrap"><span className={"jv-status jv-status--" + (decision ? "critical" : "idle")} title={failure.current?.error}><i className="jv-led" />{decision ? "Needs you" : unavailable ? "Decision status unavailable" : "No decision open"}</span>
+      {(waiting || unavailable || lastRead || overview.labelsError) && <section className="jv-ftask__part" aria-label={waiting ? "Needs you" : "Decision status"}>
+        <div className="jv-row jv-wrap"><span className={"jv-status jv-status--" + (decision ? "decision" : waiting?.tone === "test" ? "test" : "idle")} title={failure.current?.error ?? overview.labelsError}><i className="jv-led" />{waiting ? toneNames[waiting.tone] : unavailable ? "Decision status unavailable" : overview.labelsError ? "Test status unavailable" : "No decision open"}</span>
           {lastRead && <span className="jv-fresh is-stale">{lastRead}</span>}
-          {(unavailable || lastRead) && <button type="button" className="jv-btn jv-btn--sm jv-btn--ghost" aria-label="Retry decision status" disabled={overview.loading} onClick={overview.refresh}>Retry</button>}</div>
-        {decision && <p>{decision.action}</p>}</section>}
+          {(unavailable || lastRead || overview.labelsError) && <button type="button" className="jv-btn jv-btn--sm jv-btn--ghost" aria-label="Retry decision status" disabled={overview.loading} onClick={overview.refresh}>Retry</button>}</div>
+        {waiting && <p>{waiting.action}</p>}</section>}
       {stuck && <section className="jv-ftask__part jv-ftask__stuck" aria-label="What happened"><h3>{stuck.headline}</h3><p className="jv-muted">{stuck.text}</p>
         <div className="jv-row">{actions.filter(action => action !== "steer").map(action => <button type="button" key={action} className={"jv-btn jv-btn--sm" + (action === "cancel" ? " jv-btn--danger" : " jv-btn--primary")} disabled={busy || !!choice}
           onClick={() => begin(action)}>{actionName(action)}</button>)}</div></section>}
-      <FactoryDelivery key={task.id} account={account} id={task.id} decision={!!decision} onStatus={setStatus} />
-      <section className="jv-ftask__part"><h3>Request</h3><p className="jv-request">{task.request}</p>{task.activity && <p className={task.state === "Running" ? "jv-wait" : "jv-muted"}>{task.activity}</p>}</section>
+      <FactoryDelivery key={task.id} account={account} id={task.id} decision={decision} onStatus={setStatus} />
+      <section className="jv-ftask__part"><h3>Request</h3><p className="jv-request">{task.request}</p>{task.activity && <p className={live ? "jv-wait" : "jv-muted"}>{task.activity}</p>}</section>
       <section className="jv-ftask__part"><h3>Activity</h3>
         {task.events.length ? <div className="jv-log">{task.events.map(e => [<time key={e.id + "t"} dateTime={e.at} title={new Date(e.at).toLocaleString()}>{stamp(e.at)}</time>, <em key={e.id + "s"}>{titleCase(e.source).toLowerCase()}</em>, <span key={e.id} title={e.summary || titleCase(e.type)}>{e.summary || titleCase(e.type)}</span>])}</div> : <p className="jv-faint">No events in this page.</p>}
         {(offset > 0 || task.events.length === 100) && <div className="jv-row"><button type="button" className="jv-btn jv-btn--sm" disabled={!offset} onClick={() => setOffset(offset - 100)}>Previous events</button><button type="button" className="jv-btn jv-btn--sm" disabled={task.events.length !== 100 || offset >= 10000} onClick={() => setOffset(offset + 100)}>Next events</button></div>}
