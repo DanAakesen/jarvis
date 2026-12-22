@@ -30,6 +30,8 @@ export interface LiveSpokenWords {
   /** Every sideband event of the grant's session, in delivery order. Never throws on an event it does not understand. */
   observe(event: Readonly<Record<string, unknown>>): void;
   read(delegationId: string): LiveSpokenWordsRead;
+  /** The span of the timeline `read` takes a delegation's words from, when its `offset_ms` is known. */
+  window(delegationId: string): { readonly from: number; readonly at: number } | undefined;
 }
 
 export interface LiveFragment {
@@ -53,13 +55,26 @@ export function readLiveFragment(event: Readonly<Record<string, unknown>>): Live
 export function createLiveSpokenWords(): LiveSpokenWords {
   const input: LiveFragment[] = [];
   const output: LiveFragment[] = [];
+  // A redelivered input fragment (same words at the same place) is not said twice.
+  const taken = new Set<string>();
   // The first `offset_ms` seen for a delegation stays its offset.
   const offsets = new Map<string, number>();
+  const window = (delegationId: string) => {
+    const at = offsets.get(delegationId);
+    if (at === undefined) return undefined;
+    let from = 0;
+    for (const speech of output) if (speech.end <= at) from = Math.max(from, speech.end);
+    for (const [id, offset] of offsets) if (id !== delegationId && offset < at) from = Math.max(from, offset);
+    return { from, at };
+  };
   return {
     observe: event => {
       if (event.type === 'session.input_transcript.delta') {
         const fragment = readLiveFragment(event);
-        if (fragment) input.push(fragment);
+        const key = fragment && `${fragment.start}:${fragment.end}:${fragment.text}`;
+        if (!fragment || !key || taken.has(key)) return;
+        taken.add(key);
+        input.push(fragment);
       } else if (event.type === 'session.output_transcript.delta') {
         const fragment = readLiveFragment(event);
         if (fragment) output.push(fragment);
@@ -69,14 +84,12 @@ export function createLiveSpokenWords(): LiveSpokenWords {
         if (typeof id === 'string' && offset !== undefined && !offsets.has(id)) offsets.set(id, offset);
       }
     },
+    window,
     read: delegationId => {
       if (input.length === 0) return { status: 'no_transcript' };
-      const at = offsets.get(delegationId);
-      if (at === undefined) return { status: 'uncorrelated' };
-      let from = 0;
-      for (const speech of output) if (speech.end <= at) from = Math.max(from, speech.end);
-      for (const [id, offset] of offsets) if (id !== delegationId && offset < at) from = Math.max(from, offset);
-      const text = input.filter(fragment => fragment.start >= from && fragment.start < at).map(fragment => fragment.text).join('').trim();
+      const span = window(delegationId);
+      if (!span) return { status: 'uncorrelated' };
+      const text = input.filter(fragment => fragment.start >= span.from && fragment.start < span.at).map(fragment => fragment.text).join('').trim();
       return text.length > 0 ? { status: 'words', text } : { status: 'uncorrelated' };
     },
   };

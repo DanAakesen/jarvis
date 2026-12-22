@@ -1560,6 +1560,37 @@ describe('Foundry Live orphan cleanup in the broker lifetime (offline)', () => {
     expect(asked).toEqual(['fs-2']);
   });
 
+  it('reports a sent close that is not confirmed, and starts the host close at once when the link is lost first', async () => {
+    const asked: string[] = [];
+    const r = rig({ closeOrphan: id => { asked.push(id); return Promise.resolve({ status: 'unconfirmed', why: 'attach_timeout' }); } });
+    const hangUp = async () => {
+      await r.ready();
+      r.control({ type: 'jarvis.live.hangup' });
+    };
+    const missed = () => r.lifecycle.filter(event => event.kind === 'close_unconfirmed');
+
+    await hangUp();
+    r.foundry.links[0]!.emit({ type: 'session.closed', reason: 'close_requested', usage: {} });
+    r.clock.advance(PROPOSED_LIVE_BOUNDS.closeMs);
+    expect(missed()).toEqual([]);
+
+    await hangUp();
+    r.clock.advance(PROPOSED_LIVE_BOUNDS.closeMs - 1);
+    expect(missed()).toEqual([]);
+    r.clock.advance(1);
+    expect(missed()).toEqual([{ kind: 'close_unconfirmed', epoch: 2, why: 'no_confirmation' }]);
+
+    await hangUp();
+    r.foundry.links[2]!.handlers.dropped('socket closed', 1006);
+    expect(missed()[1]).toEqual({ kind: 'close_unconfirmed', epoch: 3, why: 'link_lost', closeCode: 1006 });
+    expect(asked).toEqual(['fs-2', 'fs-3']);
+    await settle();
+    expect(r.transport.snapshot().orphanCloses.map(close => close.status)).toEqual(['unconfirmed', 'unconfirmed']);
+    // An ended call is never re-attached.
+    expect(r.lifecycle.some(event => event.kind === 'degraded')).toBe(false);
+    expect(r.clock.pending()).toBe(0);
+  });
+
   it('keeps a silent close unconfirmed and closes that session once, however many later paths touch it, even a late session.closed', async () => {
     const asked: string[] = [];
     const r = rig({ closeOrphan: id => { asked.push(id); return Promise.resolve({ status: 'unconfirmed', why: 'attach_timeout' }); } });

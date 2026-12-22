@@ -6,6 +6,7 @@ import {
   isVoiceSettingsResponse,
   isVoiceSettingsResponseV2,
   isVoiceSettingsResponseV3,
+  isVoiceSettingsResponseV4,
   voiceNoiseReductionOptions,
   voiceSpeedOptions,
   voiceSupportedVoices,
@@ -34,6 +35,7 @@ import { createLiveFoundryTrialPorts } from './live-foundry-trial.js';
 import { FAKE_API_KEY, FAKE_API_KEY_HEADER } from './live-foundry-fake.testkit.js';
 import {
   VOICE_SETTINGS_STORAGE_KEY,
+  DEFAULT_VOICE,
   WINDOWS_DEFAULT_VOICE,
 } from './settings.js';
 import { createVirtualClock, settle } from './virtual-clock.testkit.js';
@@ -289,7 +291,7 @@ describe('GET and PATCH /settings/voice (and /api/settings/voice alias)', () => 
     expect(badScope.statusCode).toBe(400);
   });
 
-  it('persists Windows-scoped overrides without touching iPhone, inherits shared preferences unless overridden, never hides active marin, and enforces 409/400', async () => {
+  it('shares Windows preferences with iPhone, keeps noise reduction per device, never hides active marin, and enforces 409/400', async () => {
     const { auth, ownerSessions } = createAuthFixtures();
     const { store, map } = createMemorySettingsStore();
     const app = buildApp(config, createLogger(config, new Writable({ write(_c, _e, cb) { cb(); } })), {
@@ -354,7 +356,7 @@ describe('GET and PATCH /settings/voice (and /api/settings/voice alias)', () => 
     });
     expect(map.has(VOICE_SETTINGS_STORAGE_KEY)).toBe(true);
 
-    // iPhone and shared stay completely unaffected by Windows overrides
+    // iPhone reads the same preferences; the microphone's noise reduction stays on Windows
     const iosAfterWin = (await app.inject({
       method: 'GET',
       url: '/settings/voice?scope=iphone',
@@ -362,10 +364,10 @@ describe('GET and PATCH /settings/voice (and /api/settings/voice alias)', () => 
     })).json();
     expect(iosAfterWin).toMatchObject({
       scope: 'iphone',
-      voice: 'marin',
-      speed: 1,
+      voice: 'ash',
+      speed: 1.15,
       noiseReduction: 'near_field',
-      interruptResponse: true,
+      interruptResponse: false,
     });
 
     // Stale expectedRevision returns 409 with current settings echoing scope: 'windows'
@@ -405,7 +407,7 @@ describe('GET and PATCH /settings/voice (and /api/settings/voice alias)', () => 
       turnDetectionEagerness: 'low',
     });
 
-    // Windows keeps its explicit voice ('ash') while inheriting unoverridden shared turnDetectionEagerness ('low')
+    // The Windows choice is shared, so a later shared edit reaches Windows as well
     const winAfterShared = (await app.inject({
       method: 'GET',
       url: '/settings/voice?scope=windows',
@@ -413,11 +415,11 @@ describe('GET and PATCH /settings/voice (and /api/settings/voice alias)', () => 
     })).json();
     expect(winAfterShared).toMatchObject({
       scope: 'windows',
-      voice: 'ash',
+      voice: 'verse',
       turnDetectionEagerness: 'low',
     });
 
-    // Clearing Windows voice override with null inherits explicit shared voice ('verse')
+    // null from Windows stores its built-in voice as the one shared choice
     const clearWinVoice = await app.inject({
       method: 'PATCH',
       url: '/settings/voice?scope=windows',
@@ -428,20 +430,7 @@ describe('GET and PATCH /settings/voice (and /api/settings/voice alias)', () => 
       },
     });
     expect(clearWinVoice.statusCode).toBe(200);
-    expect(clearWinVoice.json()).toMatchObject({ scope: 'windows', voice: 'verse' });
-
-    // Once shared voice is also cleared, Windows falls back to cedar while iPhone/shared return marin
-    const clearSharedVoice = await app.inject({
-      method: 'PATCH',
-      url: '/settings/voice',
-      headers: { authorization: 'Bearer owner.entra.token' },
-      payload: {
-        expectedRevision: clearWinVoice.json().revision,
-        voice: null,
-      },
-    });
-    expect(clearSharedVoice.statusCode).toBe(200);
-    expect(clearSharedVoice.json()).toMatchObject({ scope: 'shared', voice: 'marin' });
+    expect(clearWinVoice.json()).toMatchObject({ scope: 'windows', voice: 'cedar' });
 
     const winUnsetAgain = (await app.inject({
       method: 'GET',
@@ -455,7 +444,7 @@ describe('GET and PATCH /settings/voice (and /api/settings/voice alias)', () => 
       url: '/settings/voice?scope=iphone',
       headers: { authorization: `Bearer ${iphoneSessionToken}` },
     })).json();
-    expect(iosUnsetAgain).toMatchObject({ scope: 'iphone', voice: 'marin' });
+    expect(iosUnsetAgain).toMatchObject({ scope: 'iphone', voice: 'cedar' });
 
     // Query/body scope mismatch and invalid payloads rejected with 400
     const mismatch = await app.inject({
@@ -598,7 +587,7 @@ describe('GET and PATCH /settings/voice (and /api/settings/voice alias)', () => 
       '/settings/voice?version=2',
       '/settings/voice?scope=shared&version=2',
       '/settings/voice?scope=iphone&version=2',
-      '/settings/voice?scope=windows&version=4',
+      '/settings/voice?scope=windows&version=5',
     ]) {
       expect((await app.inject({ method: 'GET', url, headers })).statusCode).toBe(400);
     }
@@ -612,15 +601,16 @@ describe('GET and PATCH /settings/voice (and /api/settings/voice alias)', () => 
   });
 });
 
-describe('Per-device voice model choice (settings v3)', () => {
+describe('One voice model choice for Windows and iPhone (settings v3 and v4)', () => {
   const ownerHeaders = { authorization: `Bearer ${windowsSessionToken}` };
   const v3 = (scope: string, prefix = '/settings/voice') => `${prefix}?scope=${scope}&version=3`;
 
   // `live: true` mounts the real Live trial entry (no call is made at registration), the only thing that reports Live available.
-  function buildSettingsApp(store: SettingsStore, live: boolean) {
+  function buildSettingsApp(store: SettingsStore, live: boolean, modelCatalogue?: NonNullable<Parameters<typeof buildApp>[2]>['modelCatalogue']) {
     const { auth, ownerSessions } = createAuthFixtures();
     const app = buildApp(config, createLogger(config, new Writable({ write(_c, _e, cb) { cb(); } })), {
       auth, ownerSessions, settingsStore: store,
+      ...(modelCatalogue ? { modelCatalogue } : {}),
       ...(live ? { piAgent: { warm: async () => undefined, async *stream() { yield 'unused'; } } as never } : {}),
       modules: [
         coreModule,
@@ -639,7 +629,7 @@ describe('Per-device voice model choice (settings v3)', () => {
   const patch = (app: SettingsApp, url: string, payload: Record<string, unknown>) =>
     app.inject({ method: 'PATCH', url, headers: ownerHeaders, payload });
 
-  it('defaults to realtime and keeps an independent iPhone and Windows choice across a restart without touching shared or legacy reads', async () => {
+  it('defaults to realtime, and a choice on either device selects the model on both across a restart', async () => {
     const { store, map } = createMemorySettingsStore();
     const first = buildSettingsApp(store, true);
 
@@ -649,10 +639,10 @@ describe('Per-device voice model choice (settings v3)', () => {
     expect(isVoiceSettingsResponseV3(windows0)).toBe(true);
     expect(isVoiceSettingsResponseV3(iphone0)).toBe(true);
     expect(windows0).toMatchObject({
-      scope: 'windows', voiceModel: 'realtime', englishStyle: 'british_masculine',
+      scope: 'windows', voiceModel: 'realtime', voiceModelShared: true, englishStyle: 'british_masculine',
       options: { voiceModels: [{ id: 'realtime', available: true }, { id: 'live', available: true }], englishStyle: ['natural', 'british_masculine'] },
     });
-    expect(iphone0).toMatchObject({ scope: 'iphone', voiceModel: 'realtime' });
+    expect(iphone0).toMatchObject({ scope: 'iphone', voiceModel: 'realtime', voiceModelShared: true });
     expect(iphone0).not.toHaveProperty('englishStyle');
     expect(iphone0.options).not.toHaveProperty('englishStyle');
     // A client that never asks for v3 sees the same revision as before this field existed.
@@ -662,18 +652,25 @@ describe('Per-device voice model choice (settings v3)', () => {
     const winLive = await patch(first, v3('windows'), { expectedRevision: windows0.revision, voiceModel: 'live' });
     expect(winLive.statusCode).toBe(200);
     expect(isVoiceSettingsResponseV3(winLive.json())).toBe(true);
-    expect(winLive.json()).toMatchObject({ scope: 'windows', voiceModel: 'live' });
-    expect((await read(first, v3('iphone'))).voiceModel).toBe('realtime');
+    expect(winLive.json()).toMatchObject({ scope: 'windows', voiceModel: 'live', voiceModelShared: true });
+    expect(await read(first, v3('iphone'))).toMatchObject({ voiceModel: 'live', voiceModelShared: true });
+    expect(await read(first, v4('iphone'))).toMatchObject({ voiceModel: 'live', voiceModelShared: true });
 
-    // The revision spans all scopes, so the iPhone's earlier revision is stale and the 409 carries the v3 state to retry from.
-    const stale = await patch(first, v3('iphone'), { expectedRevision: iphone0.revision, voiceModel: 'live' });
+    // The iPhone's earlier revision is stale after the Windows save, so it cannot undo the choice without seeing it.
+    const stale = await patch(first, v3('iphone'), { expectedRevision: iphone0.revision, voiceModel: 'realtime' });
     expect(stale.statusCode).toBe(409);
     expect(isVoiceSettingsResponseV3(stale.json().current)).toBe(true);
-    expect(stale.json().current).toMatchObject({ scope: 'iphone', voiceModel: 'realtime' });
-    const iphoneLive = await patch(first, v3('iphone', '/api/settings/voice'), { expectedRevision: stale.json().current.revision, voiceModel: 'live' });
+    expect(stale.json().current).toMatchObject({ scope: 'iphone', voiceModel: 'live' });
+
+    const iphoneBack = await patch(first, v4('iphone'), { expectedRevision: stale.json().current.revision, voiceModel: 'realtime' });
+    expect(iphoneBack.statusCode).toBe(200);
+    expect(await read(first, v3('windows'))).toMatchObject({ voiceModel: 'realtime' });
+    expect(await read(first, v4('windows'))).toMatchObject({ voiceModel: 'realtime' });
+
+    const iphoneLive = await patch(first, v3('iphone', '/api/settings/voice'), { expectedRevision: iphoneBack.json().revision, voiceModel: 'live' });
     expect(iphoneLive.statusCode).toBe(200);
 
-    // A restarted backend over the same store still answers each device with its own choice; shared never carries it.
+    // A restarted backend over the same store answers both devices with the one choice; shared never carries it.
     const second = buildSettingsApp(store, true);
     expect(await read(second, v3('windows'))).toMatchObject({ voiceModel: 'live' });
     expect(await read(second, v3('iphone'))).toMatchObject({ voiceModel: 'live' });
@@ -681,16 +678,10 @@ describe('Per-device voice model choice (settings v3)', () => {
     expect(isVoiceSettingsResponse(sharedV1)).toBe(true);
     expect(sharedV1).not.toHaveProperty('voiceModel');
     const stored = JSON.parse(map.get(VOICE_SETTINGS_STORAGE_KEY)!) as Record<string, Record<string, unknown>>;
-    expect(stored.windows).toMatchObject({ voiceModel: 'live' });
-    expect(stored.iphone).toMatchObject({ voiceModel: 'live' });
-    expect(stored.shared).not.toHaveProperty('voiceModel');
+    expect(stored).toMatchObject({ voiceModel: 'live' });
+    for (const scope of ['shared', 'windows', 'iphone']) expect(stored[scope]).not.toHaveProperty('voiceModel');
 
-    // Switching one device back leaves the other alone, and null resets to the realtime default.
-    const winReset = await patch(second, v3('windows'), { expectedRevision: (await read(second, v3('windows'))).revision, voiceModel: null });
-    expect(winReset.json()).toMatchObject({ voiceModel: 'realtime' });
-    expect(await read(second, v3('iphone'))).toMatchObject({ voiceModel: 'live' });
-
-    // Legacy edits keep the stored choice: v1 for iPhone, v2 for Windows, and a shared v1 edit.
+    // Unrelated edits keep the choice: v1 for iPhone, v2 for Windows, a shared v1 edit and a v3 field edit.
     const iphoneV1 = await patch(second, '/settings/voice?scope=iphone', { expectedRevision: (await read(second, '/settings/voice?scope=iphone')).revision, speed: 1.1 });
     expect(iphoneV1.statusCode).toBe(200);
     expect(isVoiceSettingsResponse(iphoneV1.json())).toBe(true);
@@ -700,8 +691,326 @@ describe('Per-device voice model choice (settings v3)', () => {
     expect(winV2.json()).not.toHaveProperty('voiceModel');
     const sharedEdit = await patch(second, '/settings/voice', { expectedRevision: (await read(second, '/settings/voice')).revision, voice: 'ash' });
     expect(sharedEdit.statusCode).toBe(200);
-    expect(await read(second, v3('iphone'))).toMatchObject({ voiceModel: 'live', speed: 1.1, voice: 'ash' });
-    expect(await read(second, v3('windows'))).toMatchObject({ voiceModel: 'realtime', englishStyle: 'natural' });
+    const fieldEdit = await patch(second, v3('windows'), { expectedRevision: (await read(second, v3('windows'))).revision, speed: 0.9 });
+    expect(fieldEdit.statusCode).toBe(200);
+    expect(await read(second, v3('iphone'))).toMatchObject({ voiceModel: 'live', speed: 0.9, voice: 'ash' });
+    expect(await read(second, v3('windows'))).toMatchObject({ voiceModel: 'live', speed: 0.9, voice: 'ash', englishStyle: 'natural' });
+
+    // null returns both devices to the default.
+    const reset = await patch(second, v3('windows'), { expectedRevision: (await read(second, v3('windows'))).revision, voiceModel: null });
+    expect(reset.json()).toMatchObject({ voiceModel: 'realtime', voiceModelShared: true });
+    expect(await read(second, v3('iphone'))).toMatchObject({ voiceModel: 'realtime', speed: 0.9 });
+  });
+
+  it.each([['windows', 'iphone'], ['iphone', 'windows']] as const)(
+    'shares every conversation preference saved on %s with %s, keeping Realtime and Live apart',
+    async (from, to) => {
+      const { store } = createMemorySettingsStore();
+      const first = buildSettingsApp(store, true, backendCatalogue);
+      const staleRevision = (await read(first, v4(to))).revision;
+      const realtime = {
+        voice: 'ash', speed: 1.2, turnDetectionEagerness: 'low', startupGreetingEnabled: true, interruptResponse: false,
+      };
+      const saved = await patch(first, v4(from), {
+        expectedRevision: (await read(first, v4(from))).revision,
+        ...realtime, noiseReduction: 'far_field', live: { voice: 'marin', reasoningEffort: 'high', verbosity: 'low' },
+      });
+      expect(saved.statusCode).toBe(200);
+
+      // The other device still holds the revision from before that save, so it cannot overwrite it unseen.
+      const stale = await patch(first, v4(to), { expectedRevision: staleRevision, voice: 'echo', live: { verbosity: 'high' } });
+      expect(stale.statusCode).toBe(409);
+
+      const reopened = buildSettingsApp(store, true, backendCatalogue);
+      const other = await read(reopened, v4(to));
+      expect(isVoiceSettingsResponseV4(other)).toBe(true);
+      expect(other).toMatchObject({ ...realtime, noiseReduction: 'near_field' });
+      expect(other.live).toEqual({ ...liveDefaults, reasoningEffort: 'high', verbosity: 'low' });
+      expect((await read(reopened, v4(from))).noiseReduction).toBe('far_field');
+
+      // Back the other way, one Live setting at a time: the rest of both profiles is untouched.
+      const back = await patch(reopened, v4(to), { expectedRevision: other.revision, live: { verbosity: 'high' } });
+      expect(back.statusCode).toBe(200);
+      const again = await read(reopened, v4(from));
+      expect(again).toMatchObject({ ...realtime, noiseReduction: 'far_field' });
+      expect(again.live).toEqual({ ...liveDefaults, reasoningEffort: 'high', verbosity: 'high' });
+    });
+
+  it.each([
+    ['v1', 'iphone', 'windows', '/settings/voice?scope=iphone', {}],
+    ['v1', 'windows', 'iphone', '/settings/voice?scope=windows', {}],
+    ['v2', 'windows', 'iphone', '/settings/voice?scope=windows&version=2', {}],
+    // The released iPhone request shape names its scope in the body as well as the query.
+    ['v3', 'iphone', 'windows', '/api/settings/voice?scope=iphone&version=3', { scope: 'iphone' }],
+    ['v3', 'windows', 'iphone', '/settings/voice?scope=windows&version=3', {}],
+  ] as const)(
+    'refuses a stale %s save from %s after %s changed shared preferences, then keeps them',
+    async (_version, from, other, url, extra) => {
+      const { store } = createMemorySettingsStore();
+      const app = buildSettingsApp(store, true, backendCatalogue);
+      const heldRevision = (await read(app, url)).revision;
+      const saved = await patch(app, v4(other), {
+        expectedRevision: (await read(app, v4(other))).revision, voice: 'ash', live: { verbosity: 'high' },
+      });
+      expect(saved.statusCode).toBe(200);
+
+      const stale = await patch(app, url, { ...extra, expectedRevision: heldRevision, speed: 1.3 });
+      expect(stale.statusCode).toBe(409);
+      expect(stale.json().current).toMatchObject({ voice: 'ash', speed: 1 });
+
+      const retried = await patch(app, url, { ...extra, expectedRevision: stale.json().current.revision, speed: 1.3 });
+      expect(retried.statusCode).toBe(200);
+      for (const device of [from, other]) {
+        expect(await read(app, v4(device))).toMatchObject({ voice: 'ash', speed: 1.3, live: { verbosity: 'high' } });
+      }
+    });
+
+  it('keeps differing earlier preferences until that one setting is changed, and leaves the rest alone', async () => {
+    const earlier = {
+      shared: { speed: 1.1 },
+      windows: { voice: 'echo', noiseReduction: 'far_field', englishStyle: 'natural' },
+      iphone: { voice: 'ash', interruptResponse: false },
+      updatedAt: '2026-01-01T00:00:00.000Z',
+    };
+    const { store, writeSpy } = createMemorySettingsStore({ [VOICE_SETTINGS_STORAGE_KEY]: JSON.stringify(earlier) });
+    const app = buildSettingsApp(store, true, backendCatalogue);
+    const windows = () => read(app, v4('windows'));
+    const iphone = () => read(app, v4('iphone'));
+
+    expect(await windows()).toMatchObject({
+      voice: 'echo', speed: 1.1, interruptResponse: true, noiseReduction: 'far_field', englishStyle: 'natural',
+    });
+    expect(await iphone()).toMatchObject({ voice: 'ash', speed: 1.1, interruptResponse: false, noiseReduction: 'near_field' });
+    expect(writeSpy).not.toHaveBeenCalled();
+
+    // An unrelated save shares only what it names.
+    await patch(app, v4('windows'), { expectedRevision: (await windows()).revision, turnDetectionEagerness: 'high' });
+    expect(await windows()).toMatchObject({ voice: 'echo', turnDetectionEagerness: 'high', interruptResponse: true });
+    expect(await iphone()).toMatchObject({ voice: 'ash', turnDetectionEagerness: 'high', interruptResponse: false });
+
+    await patch(app, v4('iphone'), { expectedRevision: (await iphone()).revision, voice: 'ash', live: { verbosity: 'medium' } });
+    const live = { ...liveDefaults, verbosity: 'medium' };
+    expect(await windows()).toMatchObject({ voice: 'ash', interruptResponse: true, noiseReduction: 'far_field', live });
+    expect(await iphone()).toMatchObject({ voice: 'ash', interruptResponse: false, noiseReduction: 'near_field', live });
+
+    // A shared-scope save is a choice too, so it reaches both devices.
+    await patch(app, '/settings/voice', { expectedRevision: (await read(app, '/settings/voice')).revision, interruptResponse: true });
+    expect(await iphone()).toMatchObject({ interruptResponse: true });
+
+    // "Use default" stores one value for both devices, because their built-in voices differ.
+    await patch(app, v4('windows'), { expectedRevision: (await windows()).revision, voice: null });
+    expect(await windows()).toMatchObject({ voice: WINDOWS_DEFAULT_VOICE });
+    expect(await iphone()).toMatchObject({ voice: WINDOWS_DEFAULT_VOICE });
+  });
+
+  it('keeps differing earlier per-device choices until one device chooses, even when it re-selects what it has', async () => {
+    const earlier = {
+      shared: {}, windows: { voiceModel: 'live', speed: 1.2 }, iphone: { speed: 0.8 }, updatedAt: '2026-01-01T00:00:00.000Z',
+    };
+    for (const [device, choice] of [['windows', 'live'], ['iphone', 'realtime']] as const) {
+      const { store, map } = createMemorySettingsStore({ [VOICE_SETTINGS_STORAGE_KEY]: JSON.stringify(earlier) });
+      const app = buildSettingsApp(store, true);
+      const before = await read(app, v3(device));
+      expect(before).toMatchObject({ voiceModel: choice, voiceModelShared: false });
+
+      const unrelated = await patch(app, v3(device), { expectedRevision: before.revision, voice: 'ash' });
+      expect(unrelated.json()).toMatchObject({ voiceModel: choice, voiceModelShared: false });
+      expect(await read(app, v3('windows'))).toMatchObject({ voiceModel: 'live', speed: 1.2 });
+      expect(await read(app, v3('iphone'))).toMatchObject({ voiceModel: 'realtime', speed: 0.8 });
+      expect(JSON.parse(map.get(VOICE_SETTINGS_STORAGE_KEY)!)).toMatchObject({ windows: { voiceModel: 'live' } });
+
+      const chosen = await patch(app, v3(device), { expectedRevision: unrelated.json().revision, voiceModel: choice });
+      expect(chosen.json()).toMatchObject({ voiceModel: choice, voiceModelShared: true });
+      expect(await read(app, v3('windows'))).toMatchObject({ voiceModel: choice, speed: 1.2 });
+      expect(await read(app, v3('iphone'))).toMatchObject({ voiceModel: choice, speed: 0.8 });
+      const stored = JSON.parse(map.get(VOICE_SETTINGS_STORAGE_KEY)!) as Record<string, Record<string, unknown>>;
+      expect(stored.windows).not.toHaveProperty('voiceModel');
+      expect(stored.iphone).not.toHaveProperty('voiceModel');
+    }
+  });
+
+  it.each([['windows', 'iphone'], ['iphone', 'windows']] as const)(
+    'shares what %s re-picks unchanged with %s, one field at a time, and refuses a concurrent re-pick',
+    async (from, to) => {
+      const earlier = {
+        windows: { voiceModel: 'live', voice: 'echo', speed: 1.2, turnDetectionEagerness: 'low', startupGreetingEnabled: false, interruptResponse: false },
+        iphone: { voiceModel: 'realtime', voice: 'ash', speed: 0.8, turnDetectionEagerness: 'high', startupGreetingEnabled: true, interruptResponse: true },
+      };
+      const { store, writeSpy } = createMemorySettingsStore({
+        [VOICE_SETTINGS_STORAGE_KEY]: JSON.stringify({ shared: {}, ...earlier, updatedAt: '2026-01-01T00:00:00.000Z' }),
+      });
+      const app = buildSettingsApp(store, true);
+      const pick = async (device: typeof from, field: keyof typeof earlier.windows, expectedRevision?: string) => {
+        const shown = await read(app, v4(device));
+        return patch(app, v4(device), { expectedRevision: expectedRevision ?? shown.revision, [field]: shown[field] });
+      };
+      const expected = { windows: { ...earlier.windows }, iphone: { ...earlier.iphone } };
+      const heldRevision = (await read(app, v4(to))).revision;
+      // Both clients learn which settings a re-pick would still share; a switch cannot otherwise offer one.
+      let unshared = ['voice', 'speed', 'turnDetectionEagerness', 'startupGreetingEnabled', 'interruptResponse'];
+      expect((await read(app, v4(to))).unsharedSettings).toEqual(unshared);
+      expect(writeSpy).not.toHaveBeenCalled();
+
+      for (const field of Object.keys(earlier[from]) as (keyof typeof earlier.windows)[]) {
+        expect((await pick(from, field)).statusCode).toBe(200);
+        Object.assign(expected[to], { [field]: earlier[from][field] });
+        unshared = unshared.filter(name => name !== field);
+        expect(await read(app, v4('windows'))).toMatchObject(expected.windows);
+        expect(await read(app, v4('iphone'))).toMatchObject(expected.iphone);
+        expect((await read(app, v4(to))).unsharedSettings ?? []).toEqual(unshared);
+      }
+
+      // The other device picked from the screen it loaded before those saves.
+      const stale = await patch(app, v4(to), { expectedRevision: heldRevision, voice: earlier[to].voice });
+      expect(stale.statusCode).toBe(409);
+      expect(stale.json().current).toMatchObject({ voice: earlier[from].voice });
+
+      // Picking an already shared value again moves no revision, so it cannot make the other device stale.
+      const shared = (await read(app, v4(to))).revision;
+      expect((await pick(from, 'voice')).json().revision).toBe(shared);
+    });
+
+  it('refuses to read or overwrite saved settings it cannot parse', async () => {
+    const { store, map, writeSpy } = createMemorySettingsStore({ [VOICE_SETTINGS_STORAGE_KEY]: '{"shared":' });
+    const app = buildSettingsApp(store, true);
+    const got = await app.inject({ method: 'GET', url: v3('windows'), headers: ownerHeaders });
+    expect(got.statusCode).toBe(503);
+    const saved = await patch(app, v3('windows'), { expectedRevision: 'a'.repeat(64), voice: 'ash' });
+    expect(saved.statusCode).toBe(503);
+    expect(writeSpy).not.toHaveBeenCalled();
+    expect(map.get(VOICE_SETTINGS_STORAGE_KEY)).toBe('{"shared":');
+  });
+
+  it('lets one of two concurrent saves win and gives the other the current profile', async () => {
+    const { store } = createMemorySettingsStore();
+    const app = buildSettingsApp(store, true);
+    const { revision } = await read(app, v3('windows'));
+    const [windows, iphone] = await Promise.all([
+      patch(app, v3('windows'), { expectedRevision: revision, voice: 'ash' }),
+      patch(app, v3('iphone'), { expectedRevision: revision, speed: 1.2 }),
+    ]);
+    expect([windows.statusCode, iphone.statusCode].sort()).toEqual([200, 409]);
+    const saved = windows.statusCode === 200 ? { voice: 'ash', speed: 1 } : { speed: 1.2 };
+    const refused = windows.statusCode === 200 ? iphone : windows;
+    expect(refused.json().current).toMatchObject(saved);
+    expect(await read(app, v3('windows'))).toMatchObject({ voice: WINDOWS_DEFAULT_VOICE, ...saved });
+    expect(await read(app, v3('iphone'))).toMatchObject({ voice: DEFAULT_VOICE, ...saved });
+  });
+
+  const v4 = (scope: string) => `/settings/voice?scope=${scope}&version=4`;
+  const backendCatalogue = { read: async () => ({ source: 'arm' as const, deployments: [{
+    name: 'fake-backend-deployment', model: 'gpt-6-sol', version: '1', sku: 'GlobalStandard', capacity: 1,
+    capabilities: ['chat' as const], reasoningEfforts: ['low' as const, 'medium' as const, 'high' as const],
+  }] }) };
+  const liveDefaults = { voice: 'marin', startupGreetingEnabled: false, reasoningEffort: null, verbosity: null };
+  const backendModel = (model: () => string, reasoningEfforts: ('none' | 'minimal' | 'low' | 'high')[]) => ({ read: async () => ({
+    source: 'arm' as const,
+    deployments: [{ ...(await backendCatalogue.read()).deployments[0]!, model: model(), reasoningEfforts }],
+  }) });
+
+  it('shares one v4 Live profile across devices and restarts, apart from Realtime and unseen by older versions', async () => {
+    const { store } = createMemorySettingsStore();
+    const first = buildSettingsApp(store, true, backendCatalogue);
+    const windows0 = await read(first, v4('windows'));
+    expect(isVoiceSettingsResponseV4(windows0)).toBe(true);
+    expect(windows0.live).toEqual(liveDefaults);
+    expect(windows0.options.live).toMatchObject({
+      reasoningEfforts: ['low', 'medium', 'high'], verbosities: ['low', 'medium', 'high'], startupGreeting: false,
+    });
+    expect(windows0.options.live.voices.map((voice: { id: string }) => voice.id)).toEqual(['marin']);
+    expect((await read(first, v4('iphone'))).live).toEqual(liveDefaults);
+
+    const saved = await patch(first, v4('windows'), {
+      expectedRevision: windows0.revision, voiceModel: 'live', live: { voice: 'marin', reasoningEffort: 'high', verbosity: 'low' },
+    });
+    expect(saved.statusCode).toBe(200);
+    expect(isVoiceSettingsResponseV4(saved.json())).toBe(true);
+    const chosen = { ...liveDefaults, reasoningEffort: 'high', verbosity: 'low' };
+    expect(saved.json()).toMatchObject({ live: chosen, voice: windows0.voice, speed: windows0.speed, voiceModel: 'live' });
+    const iphone = await patch(first, v4('iphone'), {
+      expectedRevision: (await read(first, v4('iphone'))).revision, live: { verbosity: 'high' },
+    });
+    const changed = { ...chosen, verbosity: 'high' };
+    expect(iphone.json().live).toEqual(changed);
+
+    const second = buildSettingsApp(store, true, backendCatalogue);
+    expect((await read(second, v4('windows'))).live).toEqual(changed);
+    expect((await read(second, v4('iphone'))).live).toEqual(changed);
+
+    // A v3 client sees no Live fields and its edits keep them, even while it switches back to Realtime.
+    const older = await patch(second, v3('windows'), {
+      expectedRevision: (await read(second, v3('windows'))).revision, voiceModel: 'realtime', voice: 'ash',
+    });
+    expect(older.statusCode).toBe(200);
+    expect(older.json()).not.toHaveProperty('live');
+    expect(older.json().options).not.toHaveProperty('live');
+    expect(await read(second, v4('windows'))).toMatchObject({ voice: 'ash', voiceModel: 'realtime', live: changed });
+    expect(await read(second, v4('iphone'))).toMatchObject({ voice: 'ash', voiceModel: 'realtime', live: changed });
+
+    const partial = await patch(second, v4('windows'), { expectedRevision: (await read(second, v4('windows'))).revision, live: { verbosity: null } });
+    expect(partial.json().live).toEqual({ ...chosen, verbosity: null });
+    expect((await read(second, v4('iphone'))).live).toEqual({ ...chosen, verbosity: null });
+  });
+
+  it('saves nothing when a v4 Live setting cannot be applied, is unknown or is stale', async () => {
+    const { store, writeSpy } = createMemorySettingsStore();
+    const app = buildSettingsApp(store, true, backendCatalogue);
+    const start = await read(app, v4('iphone'));
+
+    for (const [live, setting] of [
+      [{ startupGreetingEnabled: true }, 'live.startupGreetingEnabled'],
+      [{ reasoningEffort: 'xhigh' }, 'live.reasoningEffort'],
+    ] as const) {
+      const refused = await patch(app, v4('iphone'), { expectedRevision: start.revision, live: { ...live, voice: 'marin' } });
+      expect(refused.statusCode).toBe(422);
+      expect(refused.json()).toMatchObject({ error: 'voice_setting_unavailable', setting, current: { live: liveDefaults } });
+    }
+    // `cedar` is a Realtime voice and `minimal` a GPT-5 effort: neither is verified for Live.
+    for (const live of [{ speed: 1.1 }, { voice: 'cedar' }, { reasoningEffort: 'minimal' }, {}]) {
+      expect((await patch(app, v4('iphone'), { expectedRevision: start.revision, live })).statusCode).toBe(400);
+    }
+    expect((await patch(app, v3('iphone'), { expectedRevision: start.revision, live: { voice: 'marin' } })).statusCode).toBe(400);
+    const stale = await patch(app, v4('iphone'), { expectedRevision: 'f'.repeat(64), live: { voice: 'marin' } });
+    expect(stale.statusCode).toBe(409);
+    expect(isVoiceSettingsResponseV4(stale.json().current)).toBe(true);
+    expect(writeSpy).not.toHaveBeenCalled();
+
+    // Without the Live route nothing is on offer, so nothing can be saved.
+    const without = buildSettingsApp(createMemorySettingsStore().store, false, backendCatalogue);
+    const unavailable = await read(without, v4('iphone'));
+    expect(unavailable.options.live).toMatchObject({ reasoningEfforts: [], verbosities: [] });
+    for (const [live, setting] of [[{ reasoningEffort: 'low' }, 'live.reasoningEffort'], [{ verbosity: 'low' }, 'live.verbosity']] as const) {
+      const refused = await patch(without, v4('iphone'), { expectedRevision: unavailable.revision, live });
+      expect(refused.statusCode).toBe(422);
+      expect(refused.json()).toMatchObject({ setting });
+    }
+  });
+
+  it('offers a backend option only while the model behind the deployment documents it, and keeps reporting the saved value', async () => {
+    let model = 'gpt-6-sol';
+    const app = buildSettingsApp(createMemorySettingsStore().store, true, backendModel(() => model, ['none', 'minimal', 'low', 'high']));
+    const start = await read(app, v4('windows'));
+    expect(start.options.live.reasoningEfforts).toEqual(['none', 'low', 'high']);
+    expect((await patch(app, v4('windows'), { expectedRevision: start.revision, live: { reasoningEffort: 'none', verbosity: 'low' } })).statusCode).toBe(200);
+    const chosen = { ...liveDefaults, reasoningEffort: 'none', verbosity: 'low' };
+
+    model = 'gpt-6.1-sol';
+    const newer = await read(app, v4('windows'));
+    expect(newer.live).toEqual(chosen);
+    // The saved effort stays listed so it can be seen and changed, but it cannot be chosen anew.
+    expect(newer.options.live.reasoningEfforts).toEqual(['low', 'high', 'none']);
+    const refused = await patch(app, v4('windows'), { expectedRevision: newer.revision, live: { reasoningEffort: 'none' } });
+    expect(refused.statusCode).toBe(422);
+
+    model = 'undocumented-model';
+    const other = await read(app, v4('windows'));
+    expect(other.options.live).toMatchObject({ reasoningEfforts: ['none'], verbosities: ['low'] });
+    expect(other.live).toEqual(chosen);
+
+    const reset = await patch(app, v4('windows'), { expectedRevision: other.revision, live: { reasoningEffort: null } });
+    expect(reset.statusCode).toBe(200);
+    expect(reset.json().live).toEqual({ ...chosen, reasoningEffort: null });
+    expect(reset.json().options.live.reasoningEfforts).toEqual([]);
   });
 
   it('refuses Live while it is unavailable, saves nothing, and never reports a stored Live choice as Realtime', async () => {
@@ -735,8 +1044,9 @@ describe('Per-device voice model choice (settings v3)', () => {
     const later = buildSettingsApp(liveStore, false);
     const iphone = await read(later, v3('iphone'));
     expect(iphone).toMatchObject({ voiceModel: 'live', options: { voiceModels: [{ id: 'realtime', available: true }, { id: 'live', available: false }] } });
+    expect(await read(later, v3('windows'))).toMatchObject({ voiceModel: 'realtime', voiceModelShared: false });
     const back = await patch(later, v3('iphone'), { expectedRevision: iphone.revision, voiceModel: 'realtime' });
-    expect(back.json()).toMatchObject({ voiceModel: 'realtime' });
+    expect(back.json()).toMatchObject({ voiceModel: 'realtime', voiceModelShared: true });
   });
 
   it('keeps v1 and v2 byte-compatible, rejects v3 outside the device scopes, and ignores a stray stored model in shared', async () => {
@@ -761,7 +1071,7 @@ describe('Per-device voice model choice (settings v3)', () => {
     expect(v2).not.toHaveProperty('voiceModel');
     expect(v1.options).not.toHaveProperty('voiceModels');
 
-    for (const url of ['/settings/voice?version=3', '/settings/voice?scope=shared&version=3', '/settings/voice?scope=windows&version=4']) {
+    for (const url of ['/settings/voice?version=3', '/settings/voice?scope=shared&version=3', '/settings/voice?scope=windows&version=5', '/settings/voice?version=4', '/settings/voice?scope=shared&version=4']) {
       expect((await plainApp.inject({ method: 'GET', url, headers: ownerHeaders })).statusCode).toBe(400);
     }
     expect((await patch(plainApp, '/settings/voice?scope=shared&version=3', { expectedRevision: v1.revision, voiceModel: 'live' })).statusCode).toBe(400);
@@ -779,6 +1089,7 @@ describe('Voice relay startup settings and interruption enforcement', () => {
     readonly token: string;
     readonly path?: string;
     readonly initialSettings?: Record<string, string>;
+    readonly store?: SettingsStore;
     readonly runtimeStartupGreetingDefault?: boolean;
     readonly continuity?: Pick<OwnerGreetingContinuity, 'prepareVoiceStartupGreeting'>;
     readonly piReply?: () => Promise<{ text: string }>;
@@ -815,7 +1126,7 @@ describe('Voice relay startup settings and interruption enforcement', () => {
 
     const connect: VoiceConnectionFactory = () => new WebSocket(`ws://127.0.0.1:${upstreamPort}`);
     const { auth, ownerSessions } = createAuthFixtures();
-    const { store } = createMemorySettingsStore(options.initialSettings);
+    const store = options.store ?? createMemorySettingsStore(options.initialSettings).store;
     const piAgent = {
       sendTurn: vi.fn(async () => (options.piReply ? await options.piReply() : { text: 'Checked.' })),
     } as unknown as PiVoiceAgent;
@@ -922,6 +1233,154 @@ describe('Voice relay startup settings and interruption enforcement', () => {
     const badScope = await openVoiceHarness({ token: windowsSessionToken, path: '/voice?scope=unknown' });
     await until(() => badScope.getCloseCode() !== undefined, 'bad scope close');
     expect(badScope.getCloseCode()).toBe(1008);
+  });
+
+  it('ends a /voice call when saved settings cannot be read, instead of starting with defaults', async () => {
+    const { store } = createMemorySettingsStore({}, { read: true });
+    const call = await openVoiceHarness({ token: windowsSessionToken, store });
+    await until(() => call.getCloseCode() !== undefined, 'settings failure close');
+    expect(call.getCloseCode()).toBe(1011);
+    expect(call.upstreamEvents).toEqual([]);
+    expect(call.clientEvents.some((e) => e.type === 'jarvis.session.ready')).toBe(false);
+  });
+
+  it.each([['windows', 'iphone'], ['iphone', 'windows']] as const)(
+    'starts the next /voice call with Realtime preferences saved on %s, also on %s, and leaves the running call alone',
+    async (from, to) => {
+      const token = (scope: string) => (scope === 'windows' ? windowsSessionToken : iphoneSessionToken);
+      const { store } = createMemorySettingsStore();
+      const running = await openVoiceHarness({ token: token(from), store });
+      await running.waitReady();
+      const url = `/settings/voice?scope=${from}&version=3`;
+      const headers = { authorization: `Bearer ${token(from)}` };
+      const { revision } = (await running.app.inject({ method: 'GET', url, headers })).json();
+      const preferences = {
+        voice: 'ash', speed: 1.2, turnDetectionEagerness: 'low', startupGreetingEnabled: true, interruptResponse: false,
+      };
+      const saved = await running.app.inject({
+        method: 'PATCH', url, headers, payload: { expectedRevision: revision, ...preferences, noiseReduction: 'off' },
+      });
+      expect(saved.statusCode).toBe(200);
+      await settle(liveSockets);
+      expect(running.upstreamEvents.filter((e) => e.type === 'session.update')).toHaveLength(1);
+
+      for (const [scope, noiseReduction] of [[to, 'near_field'], [from, 'off']] as const) {
+        const next = await openVoiceHarness({ token: token(scope), store });
+        await next.waitReady();
+        expect(next.clientEvents.find((e) => e.type === 'jarvis.session.ready')).toMatchObject({
+          voiceScope: scope, voiceSettings: { ...preferences, noiseReduction },
+        });
+        expect((next.upstreamEvents.find((e) => e.type === 'session.update') as { session: object }).session).toMatchObject({
+          audio: {
+            output: { voice: 'ash', speed: 1.2 },
+            input: { turn_detection: { eagerness: 'low', interrupt_response: false } },
+          },
+        });
+      }
+    });
+
+  it.each([['windows', '/voice?'], ['iphone', '/voice?scope=iphone&']] as const)(
+    'keeps a reconnecting %s call on the settings it started with, while a new call reads the saved edit',
+    async (scope, path) => {
+      const token = scope === 'windows' ? windowsSessionToken : iphoneSessionToken;
+      const { store } = createMemorySettingsStore();
+      const running = await openVoiceHarness({ token, store });
+      await running.waitReady();
+      const ready = running.clientEvents.find((e) => e.type === 'jarvis.session.ready')!;
+      expect(ready.callSettingsReconnect).toBe(true);
+      const started = ready.voiceSettings as { voice: string };
+
+      const url = `/settings/voice?scope=${scope}&version=3`;
+      const headers = { authorization: `Bearer ${token}` };
+      const { revision } = (await running.app.inject({ method: 'GET', url, headers })).json();
+      const saved = await running.app.inject({
+        method: 'PATCH', url, headers, payload: { expectedRevision: revision, voice: 'ash', speed: 1.2 },
+      });
+      expect(saved.statusCode).toBe(200);
+
+      const echoed = `${path}callSettings=${encodeURIComponent(JSON.stringify(started))}`;
+      for (const [address, expected] of [
+        [echoed, started],
+        [path.slice(0, -1), { ...started, voice: 'ash', speed: 1.2 }],
+      ] as const) {
+        const call = await openVoiceHarness({ token, store, path: address });
+        await call.waitReady();
+        expect(call.clientEvents.find((e) => e.type === 'jarvis.session.ready')).toMatchObject({
+          voiceScope: scope, voiceSettings: expected,
+        });
+        expect((call.upstreamEvents.find((e) => e.type === 'session.update') as { session: object }).session).toMatchObject({
+          audio: { output: { voice: expected.voice } },
+        });
+      }
+    });
+
+  const completeCallSettings = {
+    voice: 'ash', speed: 1, turnDetectionEagerness: 'auto', startupGreetingEnabled: false,
+    noiseReduction: 'near_field', interruptResponse: true, englishStyle: 'natural',
+  };
+
+  it('reconnects a call on its own settings while the saved ones cannot be read', async () => {
+    const { store } = createMemorySettingsStore({}, { read: true });
+    const call = await openVoiceHarness({
+      token: windowsSessionToken, store,
+      path: `/voice?callSettings=${encodeURIComponent(JSON.stringify(completeCallSettings))}`,
+    });
+    await call.waitReady();
+    expect(call.clientEvents.find((e) => e.type === 'jarvis.session.ready')).toMatchObject({
+      voiceSettings: completeCallSettings,
+    });
+  });
+
+  it('refuses a reconnect whose call settings are incomplete or unknown instead of using the saved ones', async () => {
+    for (const value of [
+      '', '{', 'null',
+      JSON.stringify({ ...completeCallSettings, voice: undefined }),
+      JSON.stringify({ ...completeCallSettings, voice: 'nobody' }),
+    ]) {
+      const call = await openVoiceHarness({
+        token: windowsSessionToken, path: `/voice?callSettings=${encodeURIComponent(value)}`,
+      });
+      await until(() => call.getCloseCode() !== undefined, 'bad call settings close');
+      expect(call.getCloseCode()).toBe(1008);
+      expect(call.upstreamEvents).toEqual([]);
+    }
+  });
+
+  it('never imports the other device\'s earlier values through reads or call starts, and shares each field only once it is changed', async () => {
+    const earlier = {
+      windows: { voice: 'echo', speed: 1.2, turnDetectionEagerness: 'low', startupGreetingEnabled: false, interruptResponse: false },
+      iphone: { voice: 'ash', speed: 0.8, turnDetectionEagerness: 'high', startupGreetingEnabled: true, interruptResponse: true },
+    };
+    const { store, writeSpy } = createMemorySettingsStore({
+      [VOICE_SETTINGS_STORAGE_KEY]: JSON.stringify({ shared: {}, ...earlier, updatedAt: '2026-01-01T00:00:00.000Z' }),
+    });
+    const devices = { windows: windowsSessionToken, iphone: iphoneSessionToken } as const;
+    let app: Awaited<ReturnType<typeof openVoiceHarness>>['app'] | undefined;
+    for (const scope of ['windows', 'iphone'] as const) {
+      const call = await openVoiceHarness({ token: devices[scope], store });
+      await call.waitReady();
+      expect(call.clientEvents.find((e) => e.type === 'jarvis.session.ready')).toMatchObject({ voiceScope: scope, voiceSettings: earlier[scope] });
+      app = call.app;
+    }
+    expect(writeSpy).not.toHaveBeenCalled();
+
+    const expected: Record<keyof typeof devices, Record<string, unknown>> = { windows: { ...earlier.windows }, iphone: { ...earlier.iphone } };
+    const request = (scope: keyof typeof devices, payload?: Record<string, unknown>) => app!.inject({
+      method: payload ? 'PATCH' : 'GET', url: `/settings/voice?scope=${scope}&version=3`,
+      headers: { authorization: `Bearer ${devices[scope]}` }, ...(payload ? { payload } : {}),
+    });
+    for (const [from, field, value] of [
+      ['windows', 'voice', 'sage'], ['iphone', 'speed', 1.4], ['windows', 'turnDetectionEagerness', 'medium'],
+      ['iphone', 'startupGreetingEnabled', false], ['windows', 'interruptResponse', true],
+    ] as const) {
+      const saved = await request(from, { expectedRevision: (await request(from)).json().revision, [field]: value });
+      expect(saved.statusCode).toBe(200);
+      expected.windows[field] = value;
+      expected.iphone[field] = value;
+      // Every field not yet changed still differs, so nothing else moved with this one.
+      expect((await request('windows')).json()).toMatchObject(expected.windows);
+      expect((await request('iphone')).json()).toMatchObject(expected.iphone);
+    }
   });
 
   it('applies persisted overrides on next session, honors startupGreetingEnabled override, and prevents barge-in cancellation when interruptResponse is false', async () => {
@@ -1335,7 +1794,7 @@ describe('installed Windows 810ebbac4 / 910118cc8 HTTP + bare /voice WS contract
     expectWindowsVoiceSettingsContract(freshGet.json(), 'windows');
     expect(freshGet.json()).toEqual(receipt);
 
-    // Next bare /voice session receives the saved Windows overrides while iPhone stays isolated on marin.
+    // The next bare /voice session on either device receives the saved preferences; noise reduction stays on Windows.
     const readyUpdatedWin = await openBareVoiceSocket(winToken);
     expect(readyUpdatedWin.voiceScope).toBe('windows');
     expect(readyUpdatedWin.voiceSettings).toMatchObject({
@@ -1363,7 +1822,9 @@ describe('installed Windows 810ebbac4 / 910118cc8 HTTP + bare /voice WS contract
 
     const readyIos = await openBareVoiceSocket(iosToken);
     expect(readyIos.voiceScope).toBe('iphone');
-    expect((readyIos.voiceSettings as { voice: string }).voice).toBe('marin');
+    expect(readyIos.voiceSettings).toMatchObject({
+      voice: 'echo', speed: 1.15, turnDetectionEagerness: 'low', interruptResponse: false, noiseReduction: 'near_field',
+    });
 
     // Installed Windows 910118cc8 sends x-jarvis-voice-scope: windows with User-Agent: node on bare /voice connect AND reconnect,
     // even when the owner session has a neutral deviceLabel with no Windows hint.
