@@ -3,7 +3,7 @@ import type { FastifyRequest } from 'fastify';
 import { setTimeout as delay } from 'node:timers/promises';
 import { resolveHealthOwner } from '../owner.js';
 import { ToolFailure, ToolRefusal } from '../../core/tool-registry.js';
-import { authorizeIntake, canonicalJson, date, favoriteSearchKey, instant, normalizeSearchText, preparePlan, suggest, text, writeDefinition, writeMeal, type BudgetContext, type FavoriteAuthority, type FavoriteInput, type IntakeAuthority, type MealInput, type PlanRequest, type Suggestion } from './model.js';
+import { authorizeIntake, canonicalJson, date, favoriteSearchKey, instant, mealCopy, normalizeSearchText, preparePlan, suggest, text, writeDefinition, writeMeal, type BudgetContext, type FavoriteAuthority, type FavoriteInput, type IntakeAuthority, type MealInput, type PlanRequest, type Suggestion } from './model.js';
 import { healthQuerySources, type HealthSourceId } from '@jarvis/contracts';
 import { createHealthChanges, type HealthChangeSink } from '../revisions.js';
 import { favoriteFingerprint } from '../records.js';
@@ -140,8 +140,9 @@ export class NutritionStore {
       decision: row.decision as 'approve' | 'decline' | null, meal: JSON.parse(String(row.meal_json)) as MealInput } : null;
   }
 
+  /** `otherDates` also logs the approved meal on those days, in the same transaction as the estimate itself. */
   async resolveEstimate(sessionId: string, messageId: string, replyId: string, decision: 'approve' | 'decline', signal: AbortSignal,
-    evidence?: EstimateResolutionEvidence) {
+    evidence?: EstimateResolutionEvidence, otherDates: readonly string[] = []) {
     const updated = evidence ? { ...evidence.expectedMeal, mealType: evidence.scheduledMeal.mealType,
       mealDate: evidence.scheduledMeal.mealDate, occurredAt: evidence.scheduledMeal.occurredAt } : null;
     if (updated) writeMeal(updated, this.now());
@@ -192,7 +193,13 @@ export class NutritionStore {
       if (decision === 'decline') return null;
       const meal = JSON.parse(saved) as MealInput;
       writeMeal(meal, this.now());
-      return this.logMeal(transaction, changed, meal, undefined, signal);
+      const row = await this.logMeal(transaction, changed, meal, undefined, signal);
+      for (const day of otherDates.filter(day => day !== meal.mealDate)) {
+        const copy = mealCopy(meal, day);
+        writeMeal(copy, this.now());
+        await this.logMeal(transaction, changed, copy, undefined, signal);
+      }
+      return row;
     });
   }
 

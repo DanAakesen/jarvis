@@ -49,7 +49,7 @@ function withStoredMessageTimes(module: BackendModule): BackendModule {
 }
 
 /** Health as production composes it (`composeHealth`), over in-memory stores and a stubbed Frida service. */
-function composeHealthModule(context: Parameters<GroupFactory>[0]) {
+function composeHealthModule(context: Parameters<GroupFactory>[0], healthTextModel?: HealthData['healthTextModel']) {
   const owner = context.owner;
   const changes = createHealthChanges();
   const owned = (request: FastifyRequest) => {
@@ -117,6 +117,7 @@ function composeHealthModule(context: Parameters<GroupFactory>[0]) {
     },
     health: health as never, nutrition: nutrition as never, coach: ((request: FastifyRequest) => { owned(request); return coachStore; }) as never,
     foodLookup,
+    ...(healthTextModel ? { healthTextModel } : {}),
   };
   const module = createHealthModules(true, data, undefined, nutrition as never, nutrition as never, targets, suggestions, trainingTargets)[0]!;
   return { module: withStoredMessageTimes(module), day };
@@ -128,8 +129,8 @@ const record = (value: unknown) => value as Record<string, any>; // eslint-disab
  * Health query and show, workouts (lifts and sessions), nutrition (food, saved food, targets, suggestions) and the Health summaries:
  * golden scenarios 'workouts' and 'nutrition'. Needs the core group's `ownerInteractions` and `workspaceCommands` (a connected tab).
  */
-export const healthGroup: GroupFactory = (context): ConformanceGroup => {
-  const { module, day } = composeHealthModule(context);
+export const healthGroupWith = (healthTextModel?: HealthData['healthTextModel']): GroupFactory => (context): ConformanceGroup => {
+  const { module, day } = composeHealthModule(context, healthTextModel);
   const weekAgo = shiftDay(day, -6);
   const fortnightAgo = shiftDay(day, -13);
 
@@ -357,3 +358,5 @@ export const healthGroup: GroupFactory = (context): ConformanceGroup => {
 
   return { id: 'health', covers: ['health'], modules: [module], cases, scenarios };
 };
+
+export const healthGroup: GroupFactory = healthGroupWith();
