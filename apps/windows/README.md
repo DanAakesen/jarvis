@@ -288,10 +288,12 @@ No other window is listed and nothing stands in for the chosen source. The rende
 publishes the capture only when the track's own settings name that source.
 One owner (`VisualShareProvider` in `src/chat/useVisualFeed.tsx`) captures, previews
 and stops, so the share survives page and Chat mode changes. It shows one floating,
-draggable preview; **Stop sharing** is on it and above the composer. A Realtime call
+draggable preview; **Stop sharing** is on it and above the composer. In the widget the
+preview keeps clear of the mark and bar. A Realtime call
 takes one frame per spoken request, a sent message takes one frame, and a Live call
 takes the track itself. Windows can show its capture indicator while sharing.
-Offline checks use simulated devices: `scripts/check-visual-input.cjs`.
+The widget's call view has no composer: share before the call, or expand to the full
+window. Offline checks use simulated devices: `scripts/check-visual-input.cjs`.
 
 The attachment retracts once the row expands, leaving a closed floating frame. Thin orange border fronts travel from both sides of the orb and meet opposite the header (at the top for bottom docking), then fade completely. Opening or changing views replays this finite cue; reduced motion draws the fronts at once instead of travelling. The selected option uses label weight without a filled tile. Collapsing in Orb only mode restores the resting attachment; Mini bar retains its floating header at the dock.
 

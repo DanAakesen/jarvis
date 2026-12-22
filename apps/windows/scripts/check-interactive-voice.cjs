@@ -198,6 +198,13 @@ async function scenario(h){
   voiceEvent("jarvis.voice.visual.request",{id:"v1",source:"screen"});
   await expect("a frame request is answered once with a frame of the share",async()=>h.frames.filter(f=>f.type==="jarvis.voice.visual.result"),
     r=>r.length===1&&r[0].id==="v1"&&!!r[0].frame?.startsWith("/9j/"));
+  // The widget has little room: the preview must not rest on the mark or the bar, where Expand and Close live.
+  const window_=BrowserWindow.fromWebContents(h.wc),size=window_.getContentSize();
+  h.wc.send("app:return-to-widget");window_.setContentSize(580,574);
+  await expect("in the widget the preview stays clear of the widget's mark and bar",
+    ()=>h.wc.executeJavaScript("(()=>{const box=document.querySelector('.share-preview')?.getBoundingClientRect();if(!box||!document.querySelector('.jv-wg__head'))return 'not in the widget';return [...document.querySelectorAll('.jv-wg .orb-button, .jv-wg__head')].filter(e=>{const r=e.getBoundingClientRect();return !(r.right<=box.left||r.left>=box.right||r.bottom<=box.top||r.top>=box.bottom)}).map(e=>e.className)})()"),
+    covered=>Array.isArray(covered)&&covered.length===0);
+  window_.setContentSize(...size);await press("Expand to full app");
   await press("Stop sharing");
   await expect("Stop ends the capture, removes the preview and withdraws the source",async()=>({...await share(),last:sources().at(-1)}),s=>s.track==="ended"&&!s.line&&!s.playing&&s.last===null);
   voiceEvent("jarvis.voice.input_text.ready",{maxChars:4000});
