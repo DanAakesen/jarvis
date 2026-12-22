@@ -488,7 +488,7 @@ function safeFields(input: Record<string, unknown>, historical = false): Record<
   if (typeof input.msg === 'string' && liveEntryEvents.has(input.msg)) {
     const fields: Record<string, unknown> = {};
     if (input.scope === 'iphone' || input.scope === 'windows') fields.scope = input.scope;
-    for (const key of ['reason', 'outcome', 'why', 'where', 'dispatch', 'stage'] as const) {
+    for (const key of ['reason', 'outcome', 'why', 'where', 'dispatch', 'stage', 'videoDirection'] as const) {
       const value = input[key];
       if (typeof value === 'string' && /^[a-z_]{1,40}$/u.test(value)) fields[key] = value;
     }
