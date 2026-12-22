@@ -54,6 +54,8 @@ export interface OverviewInput {
   readonly defaultBranch: string;
   readonly records: ReleaseViewRecords;
   readonly now: number;
+  /** Set when a stored input is told again: rollout age is measured from here, while `now` stays the time its sources were read. */
+  readonly evaluatedAt?: number;
   readonly reason: FactoryOverview['reason'];
   readonly reconciledAt: number | null;
   readonly extraDrift?: readonly FactoryOverviewDrift[];
@@ -229,7 +231,7 @@ function deriveClosed(
   }
   const commit = mergeSha.toLowerCase();
   const resolution = resolveRollout({
-    mergeSha, mergedAt, now: input.now, records: input.records, baseBranch, defaultBranch: input.defaultBranch,
+    mergeSha, mergedAt, now: input.evaluatedAt ?? input.now, records: input.records, baseBranch, defaultBranch: input.defaultBranch,
     ...(input.actions.has(commit) ? { actionsRun: input.actions.get(commit)! } : {}),
     ...(input.deployNeeds.has(commit) ? { deployNeed: input.deployNeeds.get(commit)! } : {}),
   });

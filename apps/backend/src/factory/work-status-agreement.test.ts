@@ -613,8 +613,7 @@ describe('Chat, Voice and the Factory overview agree on a test through a GitHub 
   afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 
   /** One GitHub and one app, read by both the real Factory service and the real get_work_status. */
-  function sharedWorld(status: 'in_progress' | 'completed', conclusion: string | null) {
-    const mergedAt = now - minutes(40);
+  function sharedWorld(status: 'in_progress' | 'completed', conclusion: string | null, mergedAt = now - minutes(40)) {
     const github = { actions: { status, conclusion } as { status: string; conclusion: string | null }, down: false, boardDown: false };
     vi.stubGlobal('fetch', vi.fn(async () => github.down ? new Response('unavailable', { status: 503 })
       : new Response(JSON.stringify({ total_count: 1, workflow_runs: [{ ...actionsRun('success'), ...github.actions }] }),
@@ -724,6 +723,39 @@ describe('Chat, Voice and the Factory overview agree on a test through a GitHub 
     clock += minutes(2);
     expect(await factory()).toMatchObject({ awaitingTest: true, rollout: { status: 'verified' }, stale: false });
     expect(await chat()).toMatchObject({ verdict: 'ready_for_test', partial: false });
+  });
+
+  it('judges a merge made after the stored snapshot by the current time', async () => {
+    const { github, world, chat, overview, factory } = sharedWorld('completed', 'failure', now + minutes(1));
+    world.pull = null;
+    expect(await factory()).toMatchObject({ awaitingTest: true });
+
+    clock += minutes(41);
+    delete world.pull;
+    github.boardDown = true;
+    expect((await chat()).verdict).not.toBe('ready_for_test');
+    const failed = await factory();
+    expect(failed).toMatchObject({ rollout: { status: 'failed' }, stale: true });
+    expect(failed).not.toHaveProperty('awaitingTest');
+
+    github.actions = { status: 'completed', conclusion: 'success' };
+    expect((await chat()).verdict).toBe('ready_for_test');
+    expect(await overview()).toMatchObject({
+      generatedAt: at(0), stale: true, items: [{ awaitingTest: true, rollout: { status: 'verified' }, stale: true }],
+    });
+  });
+
+  it('keeps a success confirmed after the stored snapshot once it has expired', async () => {
+    const { github, chat, factory } = sharedWorld('completed', 'failure');
+    expect(await factory()).toMatchObject({ rollout: { status: 'failed' } });
+
+    github.actions = { status: 'completed', conclusion: 'success' };
+    clock += minutes(2);
+    expect((await chat()).verdict).toBe('ready_for_test');
+
+    clock += minutes(11);
+    github.boardDown = true;
+    expect(await factory()).toMatchObject({ awaitingTest: true, rollout: { status: 'verified' }, stale: true });
   });
 
   it('still offers the test while neither reader has ever seen a merge', async () => {

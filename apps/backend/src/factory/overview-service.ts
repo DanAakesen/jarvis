@@ -279,10 +279,13 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
     for (const card of issuesNeedingEvidence(board, input.tasks, input.now)) {
       const task = card.task ? input.tasks.get(card.task.id) : undefined;
       if (!unweighed(project, card.issue.number, task, weighed.get(card.issue.number))) continue;
-      evidence.set(card.issue.number, await readEvidence(project, null, card, task, input.now, new Set()));
+      const recalled = await readEvidence(project, null, card, task, input.now, new Set());
+      // Recalling a confirmed merge reads nothing, so it is partial only where the snapshot's own read of the issue was.
+      evidence.set(card.issue.number, { ...recalled, failed: input.evidence.get(card.issue.number)?.failed === true });
     }
-    const actions = new Map([...input.actions, ...confirmed.actions(project.repo, deps.now(), true)]);
-    const again = buildFactoryOverview({ ...input, board, evidence, actions }).overview;
+    const evaluatedAt = deps.now();
+    const actions = new Map([...input.actions, ...confirmed.actions(project.repo, evaluatedAt, true, input.now)]);
+    const again = buildFactoryOverview({ ...input, board, evidence, actions, evaluatedAt }).overview;
     return JSON.stringify(again) === JSON.stringify(overview) ? overview : again;
   }
 

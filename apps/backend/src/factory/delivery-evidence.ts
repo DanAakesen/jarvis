@@ -5,6 +5,7 @@ export const settledActionsTtlMs = 10 * 60_000;
 const runningActionsTtlMs = 60_000;
 
 type Run = GitHubActionsDeploymentRun | null;
+type RecordedRun = { readonly run: Run; readonly recordedAt: number; readonly expiresAt: number };
 
 const undelivered = (run: Run): run is GitHubActionsDeploymentRun =>
   run !== null && (run.status !== 'completed' || run.conclusion === 'failure');
@@ -16,7 +17,7 @@ const undelivered = (run: Run): run is GitHubActionsDeploymentRun =>
  */
 export class DeliveryEvidence {
   private readonly pulls = new Map<string, Map<number, WorkPullRequest>>();
-  private readonly runs = new Map<string, Map<string, { readonly run: Run; readonly expiresAt: number }>>();
+  private readonly runs = new Map<string, Map<string, RecordedRun>>();
 
   recordPull(repository: string, pull: WorkPullRequest): void {
     if (pull.state !== 'merged') return;
@@ -33,9 +34,9 @@ export class DeliveryEvidence {
   }
 
   recordRun(repository: string, sha: string, run: Run, now: number): void {
-    const known = this.runs.get(repository) ?? new Map<string, { readonly run: Run; readonly expiresAt: number }>();
+    const known = this.runs.get(repository) ?? new Map<string, RecordedRun>();
     const ttl = run && run.status !== 'completed' ? runningActionsTtlMs : settledActionsTtlMs;
-    this.runs.set(repository, known.set(sha.toLowerCase(), { run, expiresAt: now + ttl }));
+    this.runs.set(repository, known.set(sha.toLowerCase(), { run, recordedAt: now, expiresAt: now + ttl }));
   }
 
   /** The running or failed run last seen for a commit, however old. */
@@ -44,13 +45,12 @@ export class DeliveryEvidence {
     return undelivered(run) ? run : undefined;
   }
 
-  /** Answers still fresh at `now`; `lastKnown` adds running and failed runs that are older. */
-  actions(repository: string, now: number, lastKnown = false): Map<string, Run> {
+  /** Answers still fresh at `now`; `lastKnown` adds older running and failed runs, `since` adds every answer recorded from then on. */
+  actions(repository: string, now: number, lastKnown = false, since = Infinity): Map<string, Run> {
     const actions = new Map<string, Run>();
-    const known = this.runs.get(repository);
-    for (const [sha, cached] of known ?? []) {
-      if (cached.expiresAt > now || (lastKnown && undelivered(cached.run))) actions.set(sha, cached.run);
-      else if (!undelivered(cached.run)) known!.delete(sha);
+    // Expired answers are kept: a newer one must still replace what an older snapshot holds.
+    for (const [sha, cached] of this.runs.get(repository) ?? []) {
+      if (cached.expiresAt > now || cached.recordedAt >= since || (lastKnown && undelivered(cached.run))) actions.set(sha, cached.run);
     }
     return actions;
   }
