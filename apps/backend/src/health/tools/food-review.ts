@@ -11,7 +11,7 @@ import type { FridaLookup } from '../nutrition/frida.js';
 import { healthResultByteLimit, type HealthFoodLookup } from '../query.js';
 import { resolveHealthOwner } from '../owner.js';
 import { projectNutritionRecord } from '../records.js';
-import { activeFoodSession, foodRequestRefusal, isInteractivePiTurn, ownerRequestedFood, foodMessageIdentity, foodReceipt, foodSourceMessage, logOrProposeEstimate, type InternalNutrition } from './food.js';
+import { activeFoodSession, foodRequestRefusal, isInteractivePiTurn, ownerRequestedFood, foodMessageIdentity, foodReceipt, foodSourceMessage, proposeFoodEstimate, type InternalNutrition } from './food.js';
 
 function lookupReply(result: FridaLookup, status?: 'needs_details') {
   const presentation = `Estimated nutrition (Frida; not measured):\n${nutritionSummary(result.totals)}`;
@@ -126,7 +126,7 @@ export function healthFoodReviewTool(nutrition: InternalNutrition, now: () => nu
         return approvedReceipt(store, evidence.expectedMeal, row);
       };
       // Dan already saw this estimate and is asking to log it, so save it instead of asking him to approve it again.
-      // 'propose' means the reply reading found no agreement here; null leaves that to the save check.
+      // Null means there is nothing shown and approved to save, so PI's estimate is only proposed.
       const saveShownEstimate = async (store: ReturnType<InternalNutrition>, channel: string, meal: MealInput,
         piDays: readonly string[] | undefined) => {
         const draft = await store.pendingEstimate(source.sessionId, source.id, signal);
@@ -137,11 +137,10 @@ export function healthFoodReviewTool(nutrition: InternalNutrition, now: () => nu
         }
         if (draft?.decision || draft?.messageId === source.id) return null;
         try {
-          // With an estimate pending, read the reply even for new numbers, so a correction is not saved unseen.
-          const reading = await readReply(draft, draft ? undefined : meal.energyKcal);
+          // The reply is read only when PI restates numbers Jarvis showed, so a new estimate costs no model call.
+          const reading = await readReply(draft, meal.energyKcal);
           if (!reading) return null;
           const { history, answer } = reading;
-          if (answer.status === 'declined' || answer.status === 'unanswered' || answer.status === 'revised') return 'propose';
           if (answer.status !== 'approved' || !sameEstimate(meal, answer.food)) return null;
           const estimateDay = dayKey(new Date(answer.food.occurredAt));
           const requested = answer.requestedDates.length ? answer.requestedDates : [estimateDay];
@@ -175,12 +174,6 @@ export function healthFoodReviewTool(nutrition: InternalNutrition, now: () => nu
         }
         if (draft?.messageId !== source.id) {
           const { history, answer } = (await readReply(draft))!;
-          // A draft saved on Dan's instruction stays unresolved, so report the saved meal instead of "not logged".
-          if (change.operation === 'confirm_estimate' && draft &&
-              (answer.status === 'declined' || answer.status === 'unanswered' || answer.status === 'revised')) {
-            const saved = await store.intake(draft.meal.idempotencyKey, signal);
-            if (saved) return approvedReceipt(store, draft.meal, saved);
-          }
           if (answer.status === 'unavailable') throw new ToolFailure('Food estimate interpretation is temporarily unavailable. Retry with this same owner reply.');
           if (answer.status === 'revised' || answer.status === 'new') foodRequest = answer.status;
           if (answer.status === 'declined') {
@@ -217,18 +210,12 @@ export function healthFoodReviewTool(nutrition: InternalNutrition, now: () => nu
             next: 'Use log_estimate for a new food estimate and show the quantities.',
           };
         } else if (change.operation === 'confirm_estimate') {
-          const saved = await store.intake(draft.meal.idempotencyKey, signal);
-          if (saved) return approvedReceipt(store, draft.meal, saved);
           return { status: 'awaiting_confirmation', intakeLogged: false, presentation: `Estimated ${draft.meal.mealName}\n${nutritionSummary(draft.meal)}\nSave this estimate?` };
         }
       } else if (change.operation === 'confirm_estimate') {
         await activeFoodSession(request, source, signal, now());
         const store = nutrition(request);
         const draft = await store.pendingEstimate(source.sessionId, source.id, signal);
-        if (draft && !draft.decision) {
-          const saved = await store.intake(draft.meal.idempotencyKey, signal);
-          if (saved) return approvedReceipt(store, draft.meal, saved);
-        }
         if (!draft || BigInt(source.id) <= BigInt(draft.messageId) || source.at < draft.proposedAt) {
           throw new ToolRefusal('No food estimate was pending when this reply was sent.');
         }
@@ -383,15 +370,12 @@ export function healthFoodReviewTool(nutrition: InternalNutrition, now: () => nu
         }
 
         after = onRequestedDay(after);
-        // The save check covers one day, and a revision is only ever a new proposal.
-        let mayCheck = (mealDates?.length ?? 1) === 1 && foodRequest !== 'revised' && !previousOccurrence;
         if (interactivePi && offerModel) {
           const saved = await saveShownEstimate(store, session.channel, after,
             mealDates ?? (mealDate ?? food.occurredAt ? [after.mealDate] : undefined));
-          if (saved === 'propose') mayCheck = false;
-          else if (saved) return saved;
+          if (saved) return saved;
         }
-        return logOrProposeEstimate(store, request, source, after, signal, undefined, mayCheck);
+        return proposeFoodEstimate(store, source, after, signal);
       }
       after = change.operation === 'correct' ? reviewedCorrection(before!, change.changes, origin, requestTime) : null;
       const service = request.server.ownerInteractions;

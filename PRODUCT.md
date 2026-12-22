@@ -86,7 +86,7 @@ Show workouts and lifts without double-counting or treating missing values as ze
 
 ### Nutrition
 
-Chat and Voice save a clear food label and consumed portion directly on the Copenhagen date Dan requests. An explicit instruction to log food is the authorization, also when the portion or nutrients are estimated: save it once and show the assumption and nutrients in the receipt, without asking again. When Dan only asks for an estimate, show it and save only when he agrees in his own words. Preserve the requested meal date when he confirms later.
+Chat and Voice save a clear food label and consumed portion directly on the Copenhagen date Dan requests. If the food or portion needs an estimate, show the assumption and nutrients, then save only when Dan agrees in his own words. When an estimate is already shown and Dan asks to log it, that is his agreement: save it once, on every day he names, without asking again. Preserve the requested meal date when he confirms later.
 
 Answer for the current Copenhagen day: kcal logged, kcal left and protein still needed. Show missing targets or incomplete data. Chat and Voice can log or correct food; kcal and optional protein grams add one meal on iPhone. In all three, remaining kcal = resting target + total daily active energy − deficit − logged intake. With unknown meal protein, protein still needed is an upper bound.
 
@@ -148,7 +148,7 @@ Home opens on a glance of the day: the time, the date, the Watch's own battery, 
 
 ## Standing rules
 
-- **Model first.** Leave choices to PI unless an exact result is needed. Do not add PI approvals, confirmations or guardrails except for DELETE actions and the approvals Dan keeps: calendar changes, controlling the Windows PC, changing a Foundry model deployment and saving a nutrition estimate Dan has not asked to log.
+- **Model first.** Leave choices to PI unless an exact result is needed. Do not add PI approvals, confirmations or guardrails except for DELETE actions and the approvals Dan keeps: calendar changes, controlling the Windows PC, changing a Foundry model deployment and saving a nutrition estimate.
 - **One path.** Build the new path, test it, then delete the old path as an explicit last phase. No fallback, parallel compatibility path or shim. A short deliberate break during cutover is acceptable only when called out.
 - **No unapproved cost.** Work locally. Dan must approve new costs and the exact command for live or paid tests, except the Orchestrator's standing permissions in [Orchestration requirement 12](.github/copilot-instructions.md#orchestration-requirements). Which model each Developer uses is set in [Orchestration requirement 8](.github/copilot-instructions.md#orchestration-requirements).
 - **Few, substantial issues and PRs.** Open a PR only when ready for review. Green exact-head CI is required, and an independent exact-head review where [Orchestration requirement 6](.github/copilot-instructions.md#orchestration-requirements) asks for one; High findings block, Mediums become fixes or follow-ups.

@@ -17,7 +17,7 @@ import { createConversationStore } from './conversation-store.js';
 import { createApprovalNotificationStore } from './approval-notification-store.js';
 import { createReplyNotificationStore } from './reply-notification-store.js';
 import { NutritionStore } from '../health/nutrition/store.js';
-import { prepareMeal } from '../health/nutrition/model.js';
+import { mealCopy, prepareMeal } from '../health/nutrition/model.js';
 import { createStatusEvidenceStore } from './status-evidence-store.js';
 import { createPiStore } from './pi-store.js';
 import { createPiSituationStore } from './pi-situation-store.js';
@@ -194,8 +194,12 @@ it('recovers a displayed food offer at its original SQL timestamp and persists t
   await expect(store.resolveEstimate(session.id, offer.id, reply.id, 'approve', signal,
     { ...evidence, conversationOffer: { ...offer, text: 'Different, never shown food.' } })).rejects.toThrow();
   expect(await store.intake(original.idempotencyKey, signal)).toBeNull();
-  const rows = await Promise.all([store, replica].map(instance => instance.resolveEstimate(session.id, offer.id, reply.id, 'approve', signal, evidence)));
+  const rows = await Promise.all([store, replica].map(instance =>
+    instance.resolveEstimate(session.id, offer.id, reply.id, 'approve', signal, evidence, ['2026-11-28'])));
   expect(rows.map(row => row?.id)).toEqual([original.id, original.id]);
+  expect(await store.intake(mealCopy(scheduled, '2026-11-28').idempotencyKey, signal))
+    .toMatchObject({ meal_date: new Date('2026-11-28T00:00:00Z'), meal_type: 'lunch', energy_kcal: 850, revision: '1' });
+  expect((await store.history({ limit: 10 }, signal)).rows).toHaveLength(2);
   expect(await store.intake(salad.idempotencyKey, signal)).toBeNull();
   expect(await store.pendingEstimate(session.id, reply.id, signal)).toMatchObject({
     messageId: offer.id, proposedAt: expect.any(Date), decision: 'approve', meal: scheduled });

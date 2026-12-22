@@ -43,14 +43,10 @@ function setup(channel: 'chat' | 'voice' = 'chat', model?: ApprovalModelPort) {
   return { turn, assistant, exact, estimate, confirm, changes, nutrition, advance: (ms: number) => { clock += ms; } };
 }
 
-// Approves later replies but not the estimate request itself, so the estimate stays proposed.
-const approveLaterReply = () => vi.fn<ApprovalModelPort>(async prompt => JSON.stringify({
-  verdict: prompt.user.includes('"operation":"save_estimate"') ? 'neither' : 'approve', confidence: 0.99 }));
-
 describe('owner food logging', () => {
   it.each(['chat', 'voice'] as const)('uses the meaning of a free-form later approval in %s, including after a clarification', async channel => {
     const reply = 'That portion and the numbers we discussed match what I ate. '.repeat(5) + 'Put that in my diary 👍';
-    const model = approveLaterReply();
+    const model = vi.fn<ApprovalModelPort>().mockResolvedValue('{"verdict":"approve","confidence":0.99}');
     const { turn, assistant, estimate, confirm, changes } = setup(channel, model);
     await estimate(turn('Log my pasta yesterday'));
     turn('Was that for one bowl?');
@@ -79,7 +75,6 @@ describe('owner food logging', () => {
 
   it('can retry a natural reply after the interpreter was unavailable without saving during the outage', async () => {
     const model = vi.fn<ApprovalModelPort>()
-      .mockResolvedValueOnce('{"verdict":"neither","confidence":0.99}')
       .mockRejectedValueOnce(new Error('interpreter unavailable'))
       .mockResolvedValue('{"verdict":"approve","confidence":0.99}');
     const { turn, estimate, confirm, changes } = setup('voice', model);
@@ -136,22 +131,6 @@ describe('owner food logging', () => {
     expect(changes.publish).toHaveBeenCalledTimes(1);
   });
 
-  it.each(['chat', 'voice'] as const)('saves an estimate on the first instruction in %s and never adds a second entry', async channel => {
-    const model = vi.fn<ApprovalModelPort>().mockResolvedValue('{"verdict":"approve","confidence":0.99}');
-    const { turn, estimate, confirm, changes } = setup(channel, model);
-    const instruction = turn('Log den til frokost i dag');
-    for (let retry = 0; retry < 2; retry++) {
-      expect(await estimate(instruction)).toMatchObject({ status: 'committed',
-        record: { meal_date: '2026-11-30', energy_kcal: 330, confidence: 'estimate' } });
-    }
-    expect(await confirm(instruction)).toMatchObject({ status: 'committed' });
-    for (const reply of ['Ja', 'Nej']) {
-      expect(await confirm(turn(reply))).toMatchObject({ status: 'committed', record: { energy_kcal: 330 } });
-    }
-    expect(model).toHaveBeenCalledOnce();
-    expect(changes.publish).toHaveBeenCalledTimes(1);
-  });
-
   it('asks before saving a guessed serving even with a clear label', async () => {
     const { turn, exact, estimate, changes } = setup();
     const req = turn('Log roughly half this bottle', [photo]);
@@ -193,7 +172,7 @@ describe('owner food logging', () => {
   });
 
   it('saves only the revised portion after approval and leaves a declined one unlogged', async () => {
-    const model = approveLaterReply();
+    const model = vi.fn<ApprovalModelPort>().mockResolvedValue('{"verdict":"approve","confidence":0.99}');
     const { turn, estimate, confirm, changes } = setup('chat', model);
     await estimate(turn('Log my pasta'), 600);
     const correction = turn('No');
@@ -210,7 +189,7 @@ describe('owner food logging', () => {
   });
 
   it('reports stale instead of declined when an approved estimate is no longer pending', async () => {
-    const model = approveLaterReply();
+    const model = vi.fn<ApprovalModelPort>().mockResolvedValue('{"verdict":"approve","confidence":0.99}');
     const { turn, estimate, confirm, nutrition } = setup('chat', model);
     await estimate(turn('Log my pasta'), 600);
     const originalResolve = nutrition.resolveEstimate.bind(nutrition);
