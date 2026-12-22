@@ -177,6 +177,7 @@ enum JarvisSettingsCopy {
     static let openingScreenNote = "Shown when the app starts"
     static let backdrop = "Backdrop"
     static let backdropNote = "The page behind every screen, the same on iPhone and Windows. Text stays readable."
+    static let backdropServerLacks = "This Jarvis server does not offer a backdrop yet. The dotted page stays."
     static let backdropDots = "Dots"
     static let backdropColourChoice = "Colour"
     static let backdropPicture = "Picture"

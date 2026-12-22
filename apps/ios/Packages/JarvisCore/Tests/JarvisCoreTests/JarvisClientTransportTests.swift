@@ -424,7 +424,8 @@ final class JarvisClientTransportTests: XCTestCase {
         let upload = try await settings.uploadBackdropPicture(png)
 
         XCTAssertEqual(upload, JarvisBackdropUpload(revision: revision, width: 1200, height: 800, size: 90_000))
-        let request = try XCTUnwrap(await transport.recordedRequests().first)
+        let requests = await transport.recordedRequests()
+        let request = try XCTUnwrap(requests.first)
         XCTAssertEqual(request.method, .post)
         XCTAssertEqual(request.url.path, "/api/settings/appearance/backdrop")
         XCTAssertEqual(request.headers["Authorization"], authorization("js.fixture"))

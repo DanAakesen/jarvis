@@ -391,6 +391,9 @@ struct JarvisSettingsAppearancePage: View {
 
     /// Older servers do not know the backdrop: the controls stay off until the registry lists it.
     private var canEditBackdrop: Bool { canEdit && registry?["backdrop"] != nil }
+    /// Only a registry that has been read and does not list the backdrop is an older server; before that the controls
+    /// are off without a reason, as every other control is.
+    private var serverLacksBackdrop: Bool { registry != nil && registry?["backdrop"] == nil }
 
     private var backdropColour: String {
         if let hex = value("backdrop-color")?.stringValue, JarvisBackdropRules.isColor(hex) { return hex.uppercased() }
@@ -414,7 +417,8 @@ struct JarvisSettingsAppearancePage: View {
         let isLost = savedBackdropPicture.map { JarvisBackdropPictures.shared.unavailable == $0 } ?? false
         return JarvisSettingsGroupPanel(title: "") {
             JarvisSettingsChoiceRow(
-                title: JarvisSettingsCopy.backdrop, note: JarvisSettingsCopy.backdropNote,
+                title: JarvisSettingsCopy.backdrop,
+                note: serverLacksBackdrop ? JarvisSettingsCopy.backdropServerLacks : JarvisSettingsCopy.backdropNote,
                 options: [(value: "dots", title: JarvisSettingsCopy.backdropDots),
                           (value: "color", title: JarvisSettingsCopy.backdropColourChoice),
                           (value: "image", title: JarvisSettingsCopy.backdropPicture)],
@@ -617,7 +621,7 @@ struct JarvisSettingsAppearancePage: View {
         fields["motion"] = .string(Default.motion)
         fields["background"] = .string(Default.background)
         fields["theme-id"] = .null
-        // Back to the dotted page; a stored colour and picture stay, so choosing them again needs no new upload.
+        // Back to the dotted page; the stored picture stays, so choosing it again needs no new upload.
         if registry?["backdrop"] != nil {
             fields["backdrop"] = .string("dots")
             fields["backdrop-color"] = .null
