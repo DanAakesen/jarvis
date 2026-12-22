@@ -72,7 +72,10 @@ interface ProjectState {
   events: number;
   snapshot: Snapshot | null;
   pending: Pending | null;
-  evidence: Map<string, { readonly entry: IssueEvidence; readonly expiresAt: number | null; readonly marker: string }>;
+  /** `weighed` are the merged pull requests the answer has taken into account. */
+  evidence: Map<string, {
+    readonly entry: IssueEvidence; readonly expiresAt: number | null; readonly marker: string; readonly weighed: ReadonlySet<number>;
+  }>;
   /** A positive answer about a commit never changes; "unknown" ages out and is read again. */
   deployNeeds: Map<string, { readonly need: DeployNeed; readonly expiresAt: number | null }>;
   missed: { readonly drift: FactoryOverviewDrift; readonly until: number }[];
@@ -131,8 +134,13 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
     return state;
   };
 
+  /** Merged pull requests of this issue that GitHub has confirmed, to this service or to Chat/Voice. */
+  const confirmedMerges = (project: Project, issue: number, task: TaskRecord | undefined): WorkPullRequest[] =>
+    confirmed.mergedPulls(project.repo)
+      .filter((pull) => pull.number === task?.pullRequest?.number || pull.linkedIssues.includes(issue));
+
   async function readEvidence(
-    project: Project, token: string, card: BoardCard, task: TaskRecord | undefined, now: number,
+    project: Project, token: string, card: BoardCard, task: TaskRecord | undefined, now: number, weighed: Set<number>,
   ): Promise<IssueEvidence> {
     const issue = card.issue.number;
     const { reader } = deps;
@@ -167,6 +175,7 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
     // A closed issue stops at its first delivery; an open one can be delivered again, so its newest merge wins.
     const consider = (pull: Pull): IssueEvidence | null => {
       if (pull.state !== 'merged') return null;
+      weighed.add(pull.number);
       if (pull.baseBranch !== project.default_branch) {
         if (!elsewhere || notBefore(pull, elsewhere)) elsewhere = pull;
         return null;
@@ -190,9 +199,7 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
     }
     // Merged pull requests never change, so one confirmed by an earlier read still counts when this read is partial.
     if (failed) {
-      for (const pull of confirmed.mergedPulls(project.repo)) {
-        if (pull.number === hint || pull.linkedIssues.includes(issue)) consider(pull);
-      }
+      for (const pull of confirmedMerges(project, issue, task)) consider(pull);
     }
     const best = delivery() ?? (elsewhere ? delivered(elsewhere) : { pull: null, readAt: now, failed: false });
     return { ...best, failed };
@@ -213,19 +220,23 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
     ].join();
     const markerOf = (card: BoardCard) => card.issue.state === 'open' ? `${card.issue.updatedAt}|${merges}` : '';
     const readAt = (card: BoardCard) => state.evidence.get(keyOf(card))?.entry.readAt ?? 0;
+    const taskOf = (card: BoardCard) => card.task ? tasks.get(card.task.id) : undefined;
     const missing = cards.filter((card) => {
       const cached = state.evidence.get(keyOf(card));
       return !cached || cached.marker !== markerOf(card) || (reconciling && card.issue.state === 'open') ||
-        (cached.expiresAt !== null && cached.expiresAt <= now);
+        (cached.expiresAt !== null && cached.expiresAt <= now) ||
+        // Chat/Voice may have confirmed a merge since: an answer that never weighed it is out of date.
+        confirmedMerges(project, card.issue.number, taskOf(card)).some((pull) => !cached.weighed.has(pull.number));
     }).sort((left, right) => readAt(left) - readAt(right));
     const batch = missing.slice(0, maxEvidenceReads);
     await mapLimited(batch, evidenceConcurrency, async (card) => {
-      const task = card.task ? tasks.get(card.task.id) : undefined;
-      const entry = await readEvidence(project, token, card, task, deps.now());
+      const task = taskOf(card);
+      const weighed = new Set(confirmedMerges(project, card.issue.number, task).map((pull) => pull.number));
+      const entry = await readEvidence(project, token, card, task, deps.now(), weighed);
       // Only a closed issue's default-branch merge is final; everything else can still change.
       const expiresAt = entry.failed ? now + failedReadTtlMs
         : card.issue.state === 'closed' && entry.pull?.baseBranch === project.default_branch ? null : now + noPullRequestTtlMs;
-      state.evidence.set(keyOf(card), { entry, expiresAt, marker: markerOf(card) });
+      state.evidence.set(keyOf(card), { entry, expiresAt, marker: markerOf(card), weighed });
     });
     const evidence = new Map<number, IssueEvidence>();
     let incomplete = missing.length > batch.length;

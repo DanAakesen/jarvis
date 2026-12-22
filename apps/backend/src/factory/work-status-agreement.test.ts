@@ -644,6 +644,7 @@ describe('Chat, Voice and the Factory overview agree on a test through a GitHub 
     const project = { id: '1', name: 'Jarvis', repo: 'acme/app', active: true, default_branch: 'main' } as Project;
     return {
       github,
+      world,
       chat: () => getWorkStatus(app, { issueNumber: 20 }),
       factory: async () => (await service.get(project)).items[0]!,
     };
@@ -680,6 +681,28 @@ describe('Chat, Voice and the Factory overview agree on a test through a GitHub 
     clock += minutes(2);
     expect(await chat()).toMatchObject({ verdict: 'ready_for_test', partial: false, deployments: [{ status: 'verified' }] });
     expect(await factory()).toMatchObject({ awaitingTest: true, rollout: { status: 'verified' }, stale: false });
+  });
+
+  it('drops a cached "no merge" answer once Chat has confirmed a merge whose deployment failed', async () => {
+    const { github, world, chat, factory } = sharedWorld('completed', 'failure');
+    world.pull = null;
+    expect(await factory()).toMatchObject({ awaitingTest: true });
+
+    delete world.pull;
+    expect((await chat()).verdict).not.toBe('ready_for_test');
+
+    // Still within the 15 minutes a "no merge" answer is otherwise kept.
+    clock += minutes(11);
+    github.down = true;
+    const item = await factory();
+    expect(item).toMatchObject({ rollout: { status: 'failed' }, stale: true });
+    expect(item).not.toHaveProperty('awaitingTest');
+
+    github.down = false;
+    github.actions = { status: 'completed', conclusion: 'success' };
+    clock += minutes(2);
+    expect(await factory()).toMatchObject({ awaitingTest: true, rollout: { status: 'verified' }, stale: false });
+    expect(await chat()).toMatchObject({ verdict: 'ready_for_test', partial: false });
   });
 
   it('still offers the test while neither reader has ever seen a merge', async () => {
