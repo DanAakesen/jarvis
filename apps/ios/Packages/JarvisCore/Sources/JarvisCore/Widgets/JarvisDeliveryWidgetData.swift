@@ -53,12 +53,14 @@ public struct JarvisDeliveryWidgetData: Codable, Equatable, Sendable {
     public var tests: Int?
     /// "projectId#number" of every item waiting for a test, also beyond `items`, so its task is not drawn as work.
     public var testIssues: [String]?
+    /// The `testIssues` with failed checks, so one built without a Factory task still counts as failed.
+    public var failingTests: [String]?
     /// Items that are not done, in the backend's order: what needs Dan first.
     public var items: [Item]
 
     public init(
         generatedAt: Date, isStale: Bool = false, needsDan: Int, working: Int, queued: Int, done: Int, items: [Item],
-        tests: Int = 0, testIssues: [String]? = nil
+        tests: Int = 0, testIssues: [String]? = nil, failingTests: [String]? = nil
     ) {
         self.generatedAt = generatedAt
         self.isStale = isStale
@@ -68,6 +70,7 @@ public struct JarvisDeliveryWidgetData: Codable, Equatable, Sendable {
         self.done = max(done, 0)
         self.tests = max(tests, 0)
         self.testIssues = testIssues
+        self.failingTests = failingTests
         self.items = Array(items.prefix(Self.maxItems))
     }
 
@@ -107,13 +110,15 @@ public extension JarvisWidgetBuilder {
         }
         let open = ranked.map(\.element).filter { $0.tone != .done }
         let items = open.prefix(JarvisDeliveryWidgetData.maxItems).map { item in
-            // A test is not at a step Dan has to read past, so it carries none.
+            // A test is not at a step Dan has to read past, so it carries none. Failed checks lead its line, so
+            // truncation cannot hide them.
             let isTest = item.tone == .test
+            let line = item.action ?? item.headline
             return JarvisDeliveryWidgetData.Item(
                 id: item.issue.number,
                 title: item.issue.title,
                 tone: item.tone,
-                line: item.action ?? item.headline,
+                line: isTest && item.hasFailedChecks ? "\(FactoryAwaitingTest.failedChecks) \u{00b7} \(line)" : line,
                 area: item.area?.name,
                 priority: item.priority,
                 stepsDone: isTest ? 0 : item.completedSteps,
@@ -122,6 +127,11 @@ public extension JarvisWidgetBuilder {
             )
         }
         let generated = overviews.compactMap { FactoryOverviewTime.date($0.generatedAt) }.min() ?? now
+        func testKeys(where include: (FactoryOverviewItem) -> Bool) -> [String] {
+            overviews.flatMap { overview in
+                overview.items(in: .test).filter(include).map { "\(overview.project.id)#\($0.issue.number)" }
+            }
+        }
         return JarvisDeliveryWidgetData(
             generatedAt: min(generated, now),
             isStale: overviews.contains { $0.stale },
@@ -131,9 +141,8 @@ public extension JarvisWidgetBuilder {
             done: overviews.reduce(0) { $0 + $1.counts.done },
             items: Array(items),
             tests: overviews.reduce(0) { $0 + ($1.counts.tests ?? 0) },
-            testIssues: overviews.flatMap { overview in
-                overview.items(in: .test).map { "\(overview.project.id)#\($0.issue.number)" }
-            }
+            testIssues: testKeys { _ in true },
+            failingTests: testKeys(where: \.hasFailedChecks)
         )
     }
 }

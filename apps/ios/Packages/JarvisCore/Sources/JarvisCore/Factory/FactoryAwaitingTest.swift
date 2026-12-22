@@ -4,7 +4,8 @@ import Foundation
 /// in Needs Dan, but it is a blue test, never a red decision, running work or a failure.
 public enum FactoryAwaitingTest {
     public static let label = "awaiting-test"
-    public static let note = "Ready for you to test"
+    public static let note = "Ready for your test"
+    public static let failedChecks = "Checks failed"
 
     /// The label is authoritative, even when an older issue still carries `needs-decision` beside it.
     public static func marks(_ issue: FactoryBoardIssue) -> Bool {
@@ -40,30 +41,43 @@ public enum JarvisNeedsYouTone: Equatable, Sendable {
 }
 
 public extension FactoryOverview {
-    /// The overview carries no labels, so the board says which open issues wait for a test (#2688). Those leave
-    /// their bucket for `tests`: no action, no red step and nothing shown as being worked on.
-    func markingAwaitingTests(_ board: FactoryBoard) -> FactoryOverview {
-        let marked = Set(board.columns.flatMap(\.cards).map(\.issue).filter(FactoryAwaitingTest.marks).map(\.number))
+    /// A current server says itself which of Needs Dan waits for a test; an older one, and an older copy, does not.
+    var namesTests: Bool { counts.awaitingTest != nil }
+
+    /// What waits for a test leaves its bucket for `tests`: no action, no red step and nothing shown as being worked
+    /// on (#2688). Without the server's own flags the board says which open issues carry the label.
+    func separatingTests(_ board: FactoryBoard? = nil) -> FactoryOverview {
+        guard counts.tests == nil else { return self }
+        let named = namesTests
+        let marked = named
+            ? Set(items.filter { $0.awaitingTest == true }.map(\.issue.number))
+            : Set(board?.columns.flatMap(\.cards).map(\.issue).filter(FactoryAwaitingTest.marks).map(\.number) ?? [])
         var result = self
-        result.stale = stale || board.stale
-        var tests = counts.tests ?? 0
-        for index in result.items.indices where marked.contains(result.items[index].issue.number) {
+        if !named { result.stale = stale || board?.stale == true }
+        // The server's figure also covers items left out of a truncated list.
+        var tests = counts.awaitingTest ?? 0
+        result.counts.needsDan = max(counts.needsDan - tests, 0)
+        result.counts.awaitingTest = nil
+        for index in result.items.indices {
             var item = result.items[index]
-            switch item.tone {
-            case .needsDan: result.counts.needsDan = max(result.counts.needsDan - 1, 0)
-            case .working: result.counts.working = max(result.counts.working - 1, 0)
-            case .queued: result.counts.queued = max(result.counts.queued - 1, 0)
-            case .done: result.counts.done = max(result.counts.done - 1, 0)
-            case .test: continue
-            }
-            tests += 1
-            item.tone = .test
-            item.headline = FactoryAwaitingTest.note
-            item.action = nil
-            item.steps = item.steps.map { step in
-                step.state == .needsDan || step.state == .current
-                    ? FactoryOverviewStep(id: step.id, state: .test, detail: FactoryAwaitingTest.note)
-                    : step
+            item.awaitingTest = nil
+            if marked.contains(item.issue.number), item.tone != .test {
+                if !named {
+                    switch item.tone {
+                    case .needsDan: result.counts.needsDan = max(result.counts.needsDan - 1, 0)
+                    case .working: result.counts.working = max(result.counts.working - 1, 0)
+                    case .queued: result.counts.queued = max(result.counts.queued - 1, 0)
+                    case .done: result.counts.done = max(result.counts.done - 1, 0)
+                    case .test: break
+                    }
+                    tests += 1
+                    item.headline = item.rollout?.status == .failed
+                        ? "\(FactoryAwaitingTest.note) \u{2014} the deployment failed" : FactoryAwaitingTest.note
+                }
+                item.tone = .test
+                item.action = nil
+                let tested = item
+                item.steps = tested.steps.map { Self.testStep($0, of: tested, named: named) }
             }
             result.items[index] = item
         }
@@ -71,5 +85,23 @@ public extension FactoryOverview {
         let marking = result.items
         result.items = FactoryOverviewTone.allCases.flatMap { tone in marking.filter { $0.tone == tone } }
         return result
+    }
+
+    /// The step a test is at turns blue, unless the checks or the release still have something else to say.
+    private static func testStep(
+        _ step: FactoryOverviewStep, of item: FactoryOverviewItem, named: Bool
+    ) -> FactoryOverviewStep {
+        guard step.state == .needsDan || step.state == .current else { return step }
+        if step.id == .checks, item.hasFailedChecks {
+            return FactoryOverviewStep(id: step.id, state: .current, detail: "Failing")
+        }
+        if step.id == .checks, item.pr?.checks == .pending {
+            return FactoryOverviewStep(id: step.id, state: .current, detail: "Running")
+        }
+        if step.id == .released, item.rollout?.status == .failed || item.rollout?.status == .pending {
+            return FactoryOverviewStep(id: step.id, state: .current, detail: step.detail)
+        }
+        let note = FactoryAwaitingTest.note
+        return FactoryOverviewStep(id: step.id, state: .test, detail: named ? step.detail ?? note : note)
     }
 }

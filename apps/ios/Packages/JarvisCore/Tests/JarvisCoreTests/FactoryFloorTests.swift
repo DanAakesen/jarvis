@@ -86,20 +86,22 @@ final class FactoryFloorTests: XCTestCase {
             needs: [card(5, task: "50", state: "NeedsAttention", labels: ["needs-decision"])],
             progress: [
                 card(1, task: "10", ended: "crashed", pr: "failure", labels: ["needs-decision", "awaiting-test"]),
+                card(2, task: "20", state: "NeedsAttention", ended: "crashed", labels: ["awaiting-test"]),
             ]
         )
         let rows = FactoryFloor.floorRows(from: value)
-        XCTAssertEqual(rows.needsYou.map(\.id), [5, 1])
-        XCTAssertEqual(rows.needsYou.map(\.needsDecision), [true, false])
-        XCTAssertEqual(rows.needsYou[1].note, .awaitingTest)
+        XCTAssertEqual(rows.needsYou.map(\.id), [5, 1, 2])
+        XCTAssertEqual(rows.needsYou.map(\.needsDecision), [true, false, false])
+        // Failed checks stay visible on a test; an earlier crash is history.
+        XCTAssertEqual(rows.needsYou.map(\.note).suffix(2), [.checksFailed, .awaitingTest])
         XCTAssertTrue(rows.running.isEmpty)
         XCTAssertTrue(FactoryFloor.taskRows(from: value, state: .running).isEmpty, "A stale claim is not running")
         let summary = FactoryFloor.summary(from: value, now: Date(), calendar: Calendar(identifier: .gregorian))
         XCTAssertEqual(
-            [summary.needsYou, summary.decisions, summary.tests, summary.running, summary.failing], [2, 1, 1, 0, 0]
+            [summary.needsYou, summary.decisions, summary.tests, summary.running, summary.failing], [3, 1, 2, 0, 1]
         )
         let counts = FactoryFloor.columnCounts(value)
-        XCTAssertEqual(counts.first { $0.column == .needsDan }?.count, 2)
+        XCTAssertEqual(counts.first { $0.column == .needsDan }?.count, 3)
         XCTAssertEqual(counts.first { $0.column == .inProgress }?.count, 0)
     }
 

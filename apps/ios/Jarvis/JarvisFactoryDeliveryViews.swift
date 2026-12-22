@@ -3,8 +3,9 @@ import SwiftUI
 
 /// The delivery overview on the Floor (#2688): every piece of work GitHub knows about, with its priority, area and
 /// the seven steps from queued to released. The backend reconciles the Factory board, the task records, checks and
-/// the release record. Only the test labels are read on the phone. Green is done, yellow is working, grey is queued,
-/// red appears only when Dan has a decision and blue marks work waiting for his test.
+/// the release record, and says what waits for Dan's test; an older server does not, so the phone then reads the
+/// labels on the board. Green is done, yellow is working, grey is queued, red appears only when Dan has a decision or
+/// a check failed and blue marks work waiting for his test.
 struct FactoryDeliveryView: View {
     let overview: FactoryOverview
     /// The last read failed, so `overview` is an older copy.
@@ -230,6 +231,11 @@ private struct FactoryDeliveryRow: View {
                 .foregroundStyle(palette.inkMuted)
                 .multilineTextAlignment(.leading)
                 .lineLimit(2)
+            if item.tone == .test, item.hasFailedChecks {
+                Text(FactoryAwaitingTest.failedChecks)
+                    .font(JarvisFont.font(size: 12.5, weight: .medium))
+                    .foregroundStyle(palette.critical)
+            }
             if let action = item.action {
                 Text(action)
                     .font(JarvisFont.font(size: 12.5, weight: .medium))

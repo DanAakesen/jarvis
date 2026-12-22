@@ -62,7 +62,7 @@ public struct FactoryFloorRow: Identifiable, Equatable, Sendable {
     }
 
     public var note: FactoryRowNote {
-        if isAwaitingTest { return .awaitingTest }
+        if isAwaitingTest { return checks == .failed ? .checksFailed : .awaitingTest }
         let activity = card.task?.activity?.trimmingCharacters(in: .whitespacesAndNewlines)
         if needsYou {
             if checks == .failed { return .checksFailed }
@@ -168,11 +168,12 @@ public enum FactoryFloor {
         let rows = board.columns.flatMap { column in column.cards.map { FactoryFloorRow(column: column.id, card: $0) } }
         let running = rows.filter(\.isOnTheLine)
         let needs = rows.filter(\.needsYou)
-        // Counted over every open card: a technical failure that needs no decision is still failing. A crash counts
-        // only while the task is stopped on it, so a restarted task does not.
+        // Counted over every open card: a technical failure that needs no decision is still failing, also on a card
+        // waiting for a test. A crash counts only while the task is stopped on it, so a restarted task does not, and
+        // is history once the card waits for a test.
         let failing = rows.filter {
-            guard $0.column != .done, $0.card.task?.state != .cancelled, !$0.isAwaitingTest else { return false }
-            return $0.checks == .failed || ($0.card.task?.state == .needsAttention
+            guard $0.column != .done, $0.card.task?.state != .cancelled else { return false }
+            return $0.checks == .failed || (!$0.isAwaitingTest && $0.card.task?.state == .needsAttention
                 && $0.card.task?.latestSessionEndReason == FactorySessionEndReason.crashed.rawValue)
         }
         // The board carries no merged flag, so a done card counts only when a pull request is linked to it and

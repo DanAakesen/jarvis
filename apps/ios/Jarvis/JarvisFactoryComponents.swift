@@ -149,7 +149,8 @@ struct FactoryRowLabel: View {
                 tagLine
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            if showsNote {
+            // On a card awaiting a test the blue tag says so; the note is left for what is new, such as failed checks.
+            if showsNote, row.note != .awaitingTest {
                 Text(copy.note(row.note))
                     .font(JarvisFont.font(size: 12, weight: .medium))
                     .foregroundStyle(noteColor)
@@ -164,6 +165,9 @@ struct FactoryRowLabel: View {
     private var tagLine: some View {
         let palette = design.palette
         return HStack(spacing: theme.spacing.compact) {
+            if row.isAwaitingTest {
+                JarvisStatusTag(tone: .factory(.test), title: FactoryOverviewCopy.tone(.test))
+            }
             if let agent = FactoryFloor.agentOf(card) { FactoryTag(text: copy.agent(agent)) }
             if let pr = card.pr {
                 Text("PR #\(pr.number)")
@@ -176,9 +180,9 @@ struct FactoryRowLabel: View {
                     .foregroundStyle(palette.caution)
             }
             if showsLabels {
-                // The legacy decision label on a test would read as a decision, so it is left out.
+                // The tag above replaces the test label, and the legacy decision label would read as a decision.
                 let labels = row.isAwaitingTest
-                    ? card.issue.labels.filter { $0.lowercased() != "needs-decision" }
+                    ? card.issue.labels.filter { !["needs-decision", FactoryAwaitingTest.label].contains($0.lowercased()) }
                     : card.issue.labels
                 ForEach(labels.prefix(3), id: \.self) { label in FactoryTag(text: label) }
             }

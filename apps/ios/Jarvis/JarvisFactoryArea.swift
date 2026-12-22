@@ -374,7 +374,7 @@ struct JarvisFactoryArea: View {
                 expandedTaskID: $expandedTaskID,
                 onNewTask: openNewTask,
                 onClearFilters: clearFilters,
-                delivery: overviews[selectedProjectID]?.markingAwaitingTests(board),
+                delivery: overviews[selectedProjectID]?.separatingTests(board),
                 deliveryIsLastAvailable: lastAvailableOverviews.contains(selectedProjectID),
                 deliveryUnavailable: overviews[selectedProjectID] == nil
                     && lastAvailableOverviews.contains(selectedProjectID),

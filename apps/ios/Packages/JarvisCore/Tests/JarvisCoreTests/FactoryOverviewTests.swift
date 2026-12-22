@@ -9,25 +9,30 @@ final class FactoryOverviewTests: XCTestCase {
 
     private func item(
         _ number: Int, tone: String, action: String? = nil, priority: String = "null", steps stepList: String? = nil,
-        rollout: String = "null", area: String = "null"
+        rollout: String = "null", area: String = "null", pr: String = "null", awaitingTest: Bool = false
     ) -> String {
         let actionJSON = action.map { "\"\($0)\"" } ?? "null"
         let stepJSON = stepList ?? steps(Array(repeating: "pending", count: 7))
+        let flag = awaitingTest ? ",\"awaitingTest\":true" : ""
         return """
         {"issue":{"number":\(number),"url":"https://github.com/example/example/issues/\(number)","title":"Issue \(number)"},\
         "taskId":null,"worker":"CopilotLocal","priority":\(priority),"area":\(area),"milestone":null,"phase":null,\
-        "tone":"\(tone)","headline":"Headline \(number)","action":\(actionJSON),"steps":\(stepJSON),"pr":null,\
-        "rollout":\(rollout),"updatedAt":"2026-03-10T12:00:00Z","evidenceAt":"2026-03-10T12:00:00Z","stale":false}
+        "tone":"\(tone)","headline":"Headline \(number)","action":\(actionJSON),"steps":\(stepJSON),"pr":\(pr),\
+        "rollout":\(rollout),"updatedAt":"2026-03-10T12:00:00Z","evidenceAt":"2026-03-10T12:00:00Z","stale":false\(flag)}
         """
     }
 
-    private func overview(items: [String], counts: (Int, Int, Int, Int), total declaredTotal: Int? = nil) -> Data {
+    private func overview(
+        items: [String], counts: (Int, Int, Int, Int), total declaredTotal: Int? = nil, awaitingTest: Int? = nil,
+        truncated: Bool = false
+    ) -> Data {
         let total = declaredTotal ?? counts.0 + counts.1 + counts.2 + counts.3
+        let tests = awaitingTest.map { ",\"awaitingTest\":\($0)" } ?? ""
         return Data("""
         {"project":{"id":"1","repo":"example/example"},"generatedAt":"2026-03-10T12:00:00Z","reconciledAt":null,\
         "reason":"request","stale":false,"doneWindowHours":72,\
-        "counts":{"needsDan":\(counts.0),"working":\(counts.1),"queued":\(counts.2),"done":\(counts.3),"total":\(total)},\
-        "items":[\(items.joined(separator: ","))],"truncated":false,"drift":[]}
+        "counts":{"needsDan":\(counts.0),"working":\(counts.1),"queued":\(counts.2),"done":\(counts.3),\
+        "total":\(total)\(tests)},"items":[\(items.joined(separator: ","))],"truncated":\(truncated),"drift":[]}
         """.utf8)
     }
 
@@ -90,6 +95,13 @@ final class FactoryOverviewTests: XCTestCase {
         XCTAssertThrowsError(try parse(overview(items: [item(1, tone: "queued"), item(1, tone: "queued")], counts: (0, 0, 2, 0))))
         XCTAssertThrowsError(try parse(overview(items: [item(1, tone: "queued"), item(2, tone: "queued")], counts: (0, 0, 1, 0))))
         XCTAssertThrowsError(try parse(overview(items: [item(1, tone: "queued")], counts: (0, 0, 2, 0))))
+        // More tests than Needs Dan, a flag on work that does not need Dan and flags that do not match the figure.
+        let test = item(1, tone: "needs_dan", action: "Try it", awaitingTest: true)
+        XCTAssertThrowsError(try parse(overview(items: [test], counts: (1, 0, 0, 0), awaitingTest: 2)))
+        XCTAssertThrowsError(try parse(overview(
+            items: [item(1, tone: "queued", awaitingTest: true)], counts: (0, 0, 1, 0), awaitingTest: 1
+        )))
+        XCTAssertThrowsError(try parse(overview(items: [test], counts: (1, 0, 0, 0), awaitingTest: 0)))
         let body = String(decoding: overview(items: [], counts: (0, 0, 0, 0)), as: UTF8.self)
         XCTAssertThrowsError(try parse(Data(body.replacingOccurrences(of: ":72,", with: ":400,").utf8)))
     }
@@ -309,6 +321,62 @@ final class FactoryOverviewTests: XCTestCase {
         XCTAssertEqual(
             JarvisWidgetPhrase.now(try XCTUnwrap(snapshot.home.value), language: .default), "3 need you"
         )
+    }
+
+    func testThreeTestsNamedByTheServerAreNoDecisionsAndFailedChecksStayVisible() async throws {
+        let failing = #"{"number":57,"url":"https://github.com/example/example/pull/57","draft":false,"checks":"failing"}"#
+        let blocked = steps(["complete", "complete", "complete", "needs_dan", "pending", "pending", "pending"])
+        let value = try parse(overview(
+            items: [
+                item(2716, tone: "needs_dan", action: "Try it", steps: blocked, pr: failing, awaitingTest: true),
+                item(2729, tone: "needs_dan", action: "Try it", awaitingTest: true),
+                item(2730, tone: "needs_dan", action: "Try it", awaitingTest: true),
+            ],
+            counts: (3, 0, 0, 0), awaitingTest: 3
+        ))
+        let data = try await readDelivery(value).data
+        XCTAssertEqual([data.needsDan, data.count(.test), data.working, data.needsYouTotal], [0, 3, 0, 3])
+        XCTAssertEqual(data.items.map(\.tone), [.test, .test, .test])
+        XCTAssertEqual(data.items.first?.line, "Checks failed \u{00b7} Headline 2716")
+        let checks = value.separatingTests().items.first?.steps.first { $0.id == .checks }
+        XCTAssertEqual(checks?.state, .current)
+        XCTAssertEqual(checks?.detail, "Failing")
+
+        // Failed checks on a test stay failed, once: the listed one in its test line, the other in its own row.
+        var snapshot = JarvisWidgetSnapshot(delivery: .init(status: .ok, value: data))
+        snapshot.updateFactory(
+            now: checkedAt.addingTimeInterval(60), calendar: .current, language: .default,
+            tasks: [
+                try task("listed", state: "Running", issue: 2716, checks: "failure"),
+                try task("unlisted", state: "Running", issue: 2800, checks: "failure", labels: #"["awaiting-test"]"#),
+            ],
+            confirmations: []
+        )
+        let factory = try XCTUnwrap(snapshot.factory.value)
+        XCTAssertEqual(
+            [factory.awaiting, factory.count(.test), factory.running, factory.failed, factory.needsYouTotal],
+            [0, 3, 0, 2, 3]
+        )
+        XCTAssertEqual(factory.tasks.filter { $0.status == .failed }.map(\.id), ["unlisted"])
+        // A test built without a Factory task still counts as failed.
+        snapshot.updateFactory(
+            now: checkedAt.addingTimeInterval(60), calendar: .current, language: .default, tasks: [], confirmations: []
+        )
+        XCTAssertEqual(snapshot.factory.value?.failed, 1)
+
+        // The server's flags win over a stale label on the board.
+        let decision = try parse(overview(
+            items: [item(3, tone: "needs_dan", action: "Decide")], counts: (1, 0, 0, 0), awaitingTest: 0
+        ))
+        let kept = try await readDelivery(decision, labels: [3: ["awaiting-test"]]).data
+        XCTAssertEqual([kept.needsDan, kept.count(.test)], [1, 0])
+
+        // The server's figure also covers tests left out of a truncated list.
+        let truncated = try parse(overview(
+            items: [item(2729, tone: "needs_dan", action: "Try it", awaitingTest: true)],
+            counts: (4, 0, 0, 0), awaitingTest: 3, truncated: true
+        )).separatingTests()
+        XCTAssertEqual([truncated.counts.needsDan, truncated.counts.tests ?? 0], [1, 3])
     }
 
     func testWrongStatusOrProjectIsAnInvalidResponse() {

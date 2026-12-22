@@ -14,7 +14,9 @@ public struct FactoryOverview: Codable, Equatable, Sendable {
         public internal(set) var queued: Int
         public internal(set) var done: Int
         public let total: Int
-        /// Not sent by the backend; `markingAwaitingTests` moves them out of the other buckets.
+        /// The part of `needsDan` that only waits for a test. Sent with `include=tests`, absent on older servers.
+        public internal(set) var awaitingTest: Int?
+        /// Not sent by the backend; `separatingTests` moves them out of the other buckets.
         public internal(set) var tests: Int?
     }
 
@@ -49,8 +51,12 @@ public struct FactoryOverview: Codable, Equatable, Sendable {
     /// The same checks `isFactoryOverview` runs in the contracts package, so a half-understood payload is an error
     /// and never a wrong figure.
     public var isConsistent: Bool {
-        [counts.needsDan, counts.working, counts.queued, counts.done].allSatisfy { (0...10_000).contains($0) }
+        let awaiting = counts.awaitingTest ?? 0
+        let flagged = items.filter { $0.awaitingTest == true }.count
+        return [counts.needsDan, counts.working, counts.queued, counts.done].allSatisfy { (0...10_000).contains($0) }
             && counts.needsDan + counts.working + counts.queued + counts.done + (counts.tests ?? 0) == counts.total
+            && awaiting >= 0 && awaiting <= counts.needsDan
+            && flagged <= awaiting && (truncated || flagged == awaiting)
             && (1...336).contains(doneWindowHours)
             && items.count <= Self.maximumItems
             && items.count <= counts.total
@@ -165,13 +171,21 @@ public struct FactoryOverviewItem: Codable, Equatable, Identifiable, Sendable {
     public let updatedAt: String
     public let evidenceAt: String
     public let stale: Bool
+    /// Sent with `include=tests`: this Needs Dan item only waits for a test.
+    public internal(set) var awaitingTest: Bool?
 
     public var id: Int { issue.number }
 
     /// Red is for what Dan must do or decide, so `action` exists exactly when the tone is `needsDan`.
     public var isConsistent: Bool {
         (tone == .needsDan) == (action != nil)
+            && (awaitingTest == nil || awaitingTest == true && tone == .needsDan)
             && (steps.isEmpty || steps.map(\.id) == FactoryOverviewStepID.allCases)
+    }
+
+    /// Failed checks on a pull request that has not merged. They stay visible whatever else the item waits for.
+    public var hasFailedChecks: Bool {
+        pr?.checks == .failing && !steps.contains { $0.id == .merged && $0.state == .complete }
     }
 
     /// The step the work is at: the one that needs Dan, else the current one, else the last complete one.
@@ -213,7 +227,7 @@ public enum FactoryOverviewCopy {
     public static func tone(_ tone: FactoryOverviewTone) -> String {
         switch tone {
         case .needsDan: "Needs you"
-        case .test: "To test"
+        case .test: "Awaiting test"
         case .working: "Working"
         case .queued: "Queued"
         case .done: "Done"

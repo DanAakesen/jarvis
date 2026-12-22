@@ -132,29 +132,52 @@ public enum JarvisWidgetBuilder {
             rows.append(.init(id: "decision-\(offset)", title: "#\(item.id) \(item.title)", detail: item.line, status: .awaiting))
         }
         for (offset, item) in decisions.items.filter({ $0.tone == .test }).enumerated() {
-            rows.append(.init(
-                id: "test-\(offset)", title: "#\(item.id) \(item.title)", detail: FactoryAwaitingTest.note, status: .test
-            ))
+            rows.append(.init(id: "test-\(offset)", title: "#\(item.id) \(item.title)", detail: item.line, status: .test))
         }
         let decisionIssues = Set(decisions.items.filter { $0.tone == .needsDan }.map(\.id))
         let testIssues = Set(decisions.testIssues ?? [])
+        var failingTests = Set(decisions.failingTests ?? [])
         func pullRequestLine(_ number: Int, _ checks: JarvisWidgetCopy?) -> String {
             let name = JarvisWidgetCopy.pullRequest.formatted(String(number), language: language)
             return checks.map { "\(name) · \(text($0))" } ?? name
         }
+        /// A pull request that is still open and has failed checks; closed, merged or finished work no longer counts.
+        func failingPullRequest(_ task: FactoryTaskRecord) -> FactoryTaskPullRequest? {
+            guard task.checkConclusion == "failure", let pullRequest = task.pullRequest,
+                  task.state != .done, task.state != .cancelled,
+                  pullRequest.state != "closed", pullRequest.state != "merged" else { return nil }
+            return pullRequest
+        }
         for task in tasks {
-            // Work waiting for a test is drawn from the delivery copy; a task still claimed for it is not running,
-            // stuck or failed. The task's own labels cover an issue the copy left out.
-            if FactoryAwaitingTest.marks(labels: task.issueLabels) { continue }
-            if let number = task.issueNumber, testIssues.contains("\(task.projectId)#\(number)") { continue }
+            // Work waiting for a test is drawn from the delivery copy; a task still claimed for it is not running or
+            // stuck, but failed checks stay a failure. The task's own labels cover an issue the copy left out.
+            let isListedTest = task.issueNumber.map { testIssues.contains("\(task.projectId)#\($0)") } ?? false
+            if isListedTest || FactoryAwaitingTest.marks(labels: task.issueLabels) {
+                // The task speaks for its issue here; a cancelled one is not failing, as on the Floor.
+                if let number = task.issueNumber, task.state == .cancelled || failingPullRequest(task) != nil {
+                    failingTests.remove("\(task.projectId)#\(number)")
+                }
+                if let pullRequest = failingPullRequest(task) {
+                    failed += 1
+                    let shown = decisions.items.contains {
+                        $0.tone == .test && $0.id == task.issueNumber
+                            && $0.line.hasPrefix(FactoryAwaitingTest.failedChecks)
+                    }
+                    if !shown {
+                        rows.append(.init(
+                            id: task.id, title: task.title, detail: pullRequestLine(pullRequest.number, .checksFailed),
+                            status: .failed
+                        ))
+                    }
+                }
+                continue
+            }
             let listedAsDecision = task.issueNumber.map(decisionIssues.contains) ?? false
             let stopped = task.state == .paused || task.state == .needsAttention
             let crashed = task.state == .needsAttention && task.latestSessionEndReason == .crashed
             // As on the Floor, failed checks on a pull request that is still open make the task failed, whether it
             // runs or is stopped. A crashed task is already counted below.
-            if task.checkConclusion == "failure", let pullRequest = task.pullRequest, !crashed,
-               task.state != .done, task.state != .cancelled,
-               pullRequest.state != "closed", pullRequest.state != "merged" {
+            if let pullRequest = failingPullRequest(task), !crashed {
                 failed += 1
                 if !(stopped && listedAsDecision) {
                     rows.append(.init(
@@ -206,6 +229,7 @@ public enum JarvisWidgetBuilder {
                 break
             }
         }
+        failed += failingTests.count
 
         let today = calendar.startOfDay(for: now)
         let days = (0..<JarvisWidgetSnapshot.days).reversed().compactMap { calendar.date(byAdding: .day, value: -$0, to: today) }
