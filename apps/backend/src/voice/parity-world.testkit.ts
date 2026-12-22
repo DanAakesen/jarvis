@@ -21,6 +21,7 @@ import { createLogger } from '../logging.js';
 import type { PiActivationService } from '../pi/activation.js';
 import { buildPiContext, buildPiEnvironment } from '../pi/context.js';
 import { createPiGateway, type PiGateway } from '../pi/gateway.js';
+import { createOwnerGreetingContinuity } from '../pi/greeting-continuity.js';
 import { createProactiveConversationContext } from '../proactive/conversation-context.js';
 import { dayKey } from '../proactive/time.js';
 import { createPiRoutes } from '../pi/routes.js';
@@ -73,6 +74,8 @@ export interface WorldOptions {
    * speak to it. Provider and Foundry are loopback fakes; nothing is paid or reached on a network.
    */
   readonly live?: boolean;
+  /** Wire the Chat/Voice continuity owner into the gateway and the relay, as `index.ts` does. */
+  readonly continuity?: boolean;
 }
 
 export interface ChatTurn {
@@ -87,7 +90,9 @@ export interface VoiceCall {
   /** What the relay returned to GPT-Realtime 2.1 for each completed `ask_jarvis` tool call. */
   commentary(): Array<{ delegationId: unknown; content: string }>;
   /** Dan speaks: transcription deltas, completion, and (by default) an `ask_jarvis` tool call. */
-  say(text: string, options?: { readonly id?: string; readonly delegate?: boolean }): { readonly replay: () => void };
+  say(text: string, options?: { readonly id?: string; readonly delegate?: boolean; readonly preamble?: string }): { readonly replay: () => void };
+  /** Dan types into an iPhone- or Windows-scoped call and GPT-Realtime 2.1 answers with an `ask_jarvis` tool call. */
+  type(text: string): void;
   /** The tool call ids of the utterances Dan has spoken, in order. */
   delegations(): string[];
   /** When GPT-Realtime 2.1 last received tool output (epoch ms). */
@@ -170,7 +175,7 @@ export interface ParityWorld {
     steer(sessionId: string, text: string): Promise<number>;
     reattach(sessionId: string, messageId: string): Promise<ChatTurn>;
   };
-  openVoice(): Promise<VoiceCall>;
+  openVoice(options?: { readonly scope: 'iphone' | 'windows' }): Promise<VoiceCall>;
   /** Needs `live: true`. */
   openLive(): Promise<LiveCall>;
   grantFacts(): GrantFacts[];
@@ -320,6 +325,9 @@ async function buildParityWorld(options: WorldOptions): Promise<ParityWorld> {
   };
 
   const persona = buildPiContext(defaultSettings, buildPiEnvironment({}));
+  const greetingContinuity = options.continuity
+    ? createOwnerGreetingContinuity({ conversationStore: store, now: () => fixedNow })
+    : undefined;
   const foundry = createScriptedFoundry<ParityWorld>({ world: () => world, callMcp: (tool, args) => world.mcp(tool, args) });
   const gateway = createPiGateway({
     projectEndpoint: 'https://foundry.example/api/projects/jarvis', agentName: 'jarvis-pi', owner: parityOwner,
@@ -327,6 +335,7 @@ async function buildParityWorld(options: WorldOptions): Promise<ParityWorld> {
     getToken: async () => 'token', context: async () => persona, fetcher: foundry.fetcher, now: () => fixedNow, streamRetryDelayMs: 0,
     recordUsage: async (record) => { usage.push(record); },
     log: (event, fields) => logger.info({ msg: event, ...fields }, event),
+    ...(greetingContinuity ? { greetingContinuity } : {}),
   });
 
   const tapped: PiVoiceAgent = {
@@ -358,11 +367,13 @@ async function buildParityWorld(options: WorldOptions): Promise<ParityWorld> {
   // Delegation ids are unique across a world's voice sessions, so what each utterance got can be told apart after a reconnect.
   let utterances = 0;
   let settles = 0;
+  const typedCalls = new Map<string, string>();
   const eventsBySocket = new WeakMap<WebSocket, Record<string, unknown>[]>();
   upstream.on('connection', (socket) => {
     upstreamSockets.push(socket);
     eventsBySocket.set(socket, []);
     let pendingToolOutput: { readonly callId: string; readonly content: string } | undefined;
+    let pendingTyped: string | undefined;
     const queuedSpeech: Array<{ readonly at: number; readonly frames: string[] }> = [];
     let speechTimer: NodeJS.Timeout | undefined;
     const speakQueued = () => {
@@ -396,6 +407,8 @@ async function buildParityWorld(options: WorldOptions): Promise<ParityWorld> {
         }));
       } else if (event.type === 'conversation.item.create') {
         const item = event.item as Record<string, unknown> | undefined;
+        const typed = item?.type === 'message' ? (item.content as Array<{ text?: string }> | undefined)?.[0]?.text : undefined;
+        if (typed !== undefined && typedCalls.has(typed)) pendingTyped = typed;
         if (item?.type === 'function_call_output' && typeof item.call_id === 'string' && typeof item.output === 'string') {
           const parsed = JSON.parse(item.output) as { answer?: unknown; message?: unknown };
           const content = typeof parsed.answer === 'string'
@@ -426,6 +439,20 @@ async function buildParityWorld(options: WorldOptions): Promise<ParityWorld> {
           queuedSpeech.push({ at: Math.max(Date.now() + lag, queuedSpeech.at(-1)?.at ?? 0), frames });
           if (!speechTimer) speakQueued();
         }
+      } else if (event.type === 'response.create' && pendingTyped !== undefined) {
+        const id = typedCalls.get(pendingTyped)!;
+        const request = pendingTyped;
+        pendingTyped = undefined;
+        socket.send(JSON.stringify({ type: 'response.created', event_id: `${id}-created`, response: { id: `${id}-resp` } }));
+        socket.send(JSON.stringify({
+          type: 'response.done',
+          event_id: `${id}-call`,
+          response: {
+            id: `${id}-resp`,
+            status: 'completed',
+            output: [{ type: 'function_call', call_id: `${id}-d`, name: 'ask_jarvis', arguments: JSON.stringify({ request }) }],
+          },
+        }));
       }
     });
     socket.send(JSON.stringify({
@@ -539,6 +566,7 @@ async function buildParityWorld(options: WorldOptions): Promise<ParityWorld> {
         getToken: async () => 'token',
         connect: () => new WebSocket(upstreamUrl),
         connectTranscription: () => new WebSocket(maiUpstreamUrl),
+        ...(greetingContinuity ? { greetingContinuity } : {}),
       }),
       { id: 'parity', tools: fixtureTools(), registerRoutes: async () => {} },
       ...daily.modules,
@@ -598,10 +626,11 @@ async function buildParityWorld(options: WorldOptions): Promise<ParityWorld> {
     },
   };
 
-  async function openVoice(): Promise<VoiceCall> {
+  async function openVoice(voiceOptions?: { readonly scope: 'iphone' | 'windows' }): Promise<VoiceCall> {
     const before = upstreamSockets.length;
     const beforeMai = maiSockets.length;
-    const browser = new WebSocket(`ws://127.0.0.1:${port}/voice`, [VOICE_SUBPROTOCOL, 'jarvis.auth.aaa.bbb.ccc']);
+    const query = voiceOptions ? `?scope=${voiceOptions.scope}` : '';
+    const browser = new WebSocket(`ws://127.0.0.1:${port}/voice${query}`, [VOICE_SUBPROTOCOL, 'jarvis.auth.aaa.bbb.ccc']);
     const received: Array<Record<string, unknown>> = [];
     browser.on('message', (data) => { received.push(JSON.parse(data.toString()) as Record<string, unknown>); });
     cleanups.push(async () => { browser.terminate(); });
@@ -697,6 +726,9 @@ async function buildParityWorld(options: WorldOptions): Promise<ParityWorld> {
           ? () => {
               if (socket.readyState !== WebSocket.OPEN) return;
               socket.send(JSON.stringify({ type: 'response.created', event_id: `${id}-created`, response: { id: `${id}-resp` } }));
+              if (sayOptions.preamble) {
+                socket.send(JSON.stringify({ type: 'response.output_audio_transcript.done', event_id: `${id}-pre`, response_id: `${id}-resp`, transcript: sayOptions.preamble }));
+              }
               socket.send(JSON.stringify(toolCallEvent));
             }
           : undefined;
@@ -722,6 +754,14 @@ async function buildParityWorld(options: WorldOptions): Promise<ParityWorld> {
             sendMai();
           },
         };
+      },
+      type(text) {
+        utterances += 1;
+        const id = `u${utterances}`;
+        delegationIds.push(`${id}-d`);
+        typedCalls.set(text, id);
+        const clientMessageId = `5b0e7a11-3c2d-4f10-9a01-${String(utterances).padStart(12, '0')}`;
+        browser.send(JSON.stringify({ type: 'jarvis.voice.input_text', clientMessageId, text }));
       },
       delegations: () => [...delegationIds],
       lastCommentaryAt: () => commentaryAt,

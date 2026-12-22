@@ -628,7 +628,12 @@ function registerVoiceRoute(
       });
     };
     const completedOutputResponseIds = new Set<string>();
-    const { record: recordVoiceHistory, format: formatVoiceConversationContext } = createVoiceHistory();
+    const {
+      record: recordVoiceHistory,
+      stored: recordStoredVoiceTurn,
+      format: formatVoiceConversationContext,
+      quotedMessageIds: quotedVoiceMessageIds,
+    } = createVoiceHistory();
     let activeOutput: OutputGroup | undefined;
     const playbackSpans: PlaybackSpan[] = [];
     let activeResponseId: string | undefined;
@@ -1174,6 +1179,8 @@ function registerVoiceRoute(
       if (terminal === 'completed' && group.answers) group.answers.answered = true;
       if (terminal === 'completed' && group.text.trim()) {
         recordVoiceHistory('jarvis', group.id, group.text, group.answers?.id);
+        // A long reply is stored while it still streams; otherwise the write below ties it.
+        if (group.messageId) recordStoredVoiceTurn('jarvis', group.id, group.messageId);
       }
       refreshActivity('response_completed');
       if (termination.isActive && !controller.signal.aborted) {
@@ -1266,7 +1273,9 @@ function registerVoiceRoute(
           }
           group.storedText = text;
           app.nowEventHub.publish({ type: 'refresh' });
-        })).catch((error: unknown) => {
+        })).then(() => {
+          if (group.messageId) recordStoredVoiceTurn('jarvis', group.id, group.messageId);
+        }).catch((error: unknown) => {
           persistenceFailed = true;
           log.warn({ failure: safeFailure(error), language }, 'voice.transcript_persistence_failed');
           if (termination.isActive && !controller.signal.aborted) closeSession(1011, 'Voice transcript could not be saved');
@@ -1645,6 +1654,7 @@ function registerVoiceRoute(
         // no view stays unknown.
         if (group.requestView) app.workContext?.noteRequest(ownerObjectId, message.id, group.requestView);
         group.persisted = message;
+        recordStoredVoiceTurn('dan', group.id, message.id);
         app.nowEventHub.publish({ type: 'refresh' });
         return message;
       })();
@@ -2365,6 +2375,7 @@ function registerVoiceRoute(
         latestInput = group;
         enqueueUnansweredInput(group);
         recordVoiceHistory('dan', group.id, text);
+        recordStoredVoiceTurn('dan', group.id, message.id);
         limits.touch();
         const [itemCreate, responseCreate] = buildTypedOwnerTextEvents(text);
         // The item joins the conversation now so a later spoken turn is aware of it even if the reply is superseded;
@@ -2738,6 +2749,13 @@ function registerVoiceRoute(
     const toolBatchIsCurrent = (batch: ActiveToolBatch, signal: AbortSignal): boolean =>
       !signal.aborted && !batch.controller.signal.aborted && !controller.signal.aborted && termination.isActive;
 
+    // A quoted reply can still be saving when PI is asked, so it is named only after the saves already under way.
+    const voiceConversationMessageIds = async (turnId: string): Promise<readonly string[]> => {
+      const saved = quotedVoiceMessageIds(turnId);
+      await Promise.allSettled([...pendingOutputWrites, persistenceQueue]);
+      return saved();
+    };
+
     const toolExecutor = createVoiceToolExecutor({
       app,
       request,
@@ -2757,6 +2775,7 @@ function registerVoiceRoute(
       emitToolState,
       refreshProactiveContext,
       formatVoiceConversationContext,
+      voiceConversationMessageIds,
     });
 
     const runCompletedToolBatch = async (

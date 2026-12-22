@@ -32,6 +32,8 @@ export interface PiVoiceTurn {
   readonly proactiveContext?: string | undefined;
   /** Bounded preceding Voice conversation turns (Dan's actual speech and Jarvis's completed replies) for follow-up continuity. */
   readonly voiceConversationContext?: string | undefined;
+  /** The History messages `voiceConversationContext` quotes. */
+  readonly voiceConversationMessageIds?: readonly string[];
   readonly voiceSurface?: 'carplay';
   readonly windowsOrigin?: WindowsTurnOrigin;
   /**
@@ -436,6 +438,7 @@ export function createPiVoiceTurns(options: PiVoiceTurnsOptions): PiVoiceTurns {
           ...(turn.homeBriefing ? { homeBriefing: turn.homeBriefing } : {}),
           ...(turn.proactiveContext ? { proactiveContext: turn.proactiveContext } : {}),
           ...(turn.voiceConversationContext ? { voiceConversationContext: turn.voiceConversationContext } : {}),
+          ...(turn.voiceConversationMessageIds ? { voiceConversationMessageIds: turn.voiceConversationMessageIds } : {}),
           ...(options.tool || turn.uiNavigationContext ? { onToolActivity } : {}),
           ...(options.agent.takesCorrections === true ? { continuation: { take: lane.take, settle: lane.settle } } : {}),
           ...(turn.uiNavigationContext
