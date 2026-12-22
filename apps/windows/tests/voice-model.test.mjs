@@ -170,6 +170,36 @@ test("One Voice press starts one call: a second press or a wake word while choos
   assert.deepEqual(calls, [["live"]]);
 });
 
+test("A press says it is starting only while it asks which model to use, so a failure or a connecting call never keeps saying it", async () => {
+  const seen = [];
+  const choosing = active => seen.push(active);
+  const down = pressWith(null, { choosing, refuse: () => seen.push("refuse") });
+  const refused = down.press.start();
+  assert.deepEqual(seen, [true]);
+  down.release();
+  await refused;
+  assert.deepEqual(seen, [true, false, "refuse"]);
+
+  seen.length = 0;
+  let connected;
+  const live = pressWith(voiceModelChoice(profile("live")), { choosing, live: () => { seen.push("live"); return new Promise(resolve => { connected = resolve; }); } });
+  const call = live.press.start();
+  live.release();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(seen, [true, "live", false]);
+  connected();
+  await call;
+
+  seen.length = 0;
+  const ended = pressWith(voiceModelChoice(profile("live")), { choosing });
+  const pending = ended.press.start();
+  ended.press.cancel();
+  assert.deepEqual(seen, [true, false]);
+  ended.release();
+  await pending;
+  assert.deepEqual(seen, [true, false]);
+});
+
 test("The standard press starts Realtime or Live from the choice and carries the Home message to whichever it starts", async () => {
   const realtime = pressWith(voiceModelChoice(profile("realtime")));
   realtime.release();

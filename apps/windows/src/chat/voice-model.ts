@@ -61,26 +61,45 @@ export function createVoicePress(run: {
   realtime: (briefing?: HomeBriefingRef, note?: string) => Promise<void>;
   live: (briefing?: HomeBriefingRef) => Promise<void>;
   refuse: (message: string) => void;
+  /** True while a press is still asking which model to use, so the page can say Voice is starting. */
+  choosing?: (active: boolean) => void;
 }) {
   let epoch = 0;
   let starting = false;
+  let choosing = false;
+  const choose = (active: boolean) => {
+    if (choosing === active) return;
+    choosing = active;
+    run.choosing?.(active);
+  };
   async function start(briefing?: HomeBriefingRef): Promise<void> {
     if (starting || run.liveActive()) return;
     starting = true;
     const mine = ++epoch;
     try {
+      choose(true);
       const plan = planVoiceStart(await run.choice(), { liveHost: run.liveHost() });
       if (mine !== epoch) return;
-      if (plan.route === "refuse") run.refuse(plan.message);
-      else if (plan.route === "live") await run.live(briefing);
-      else await run.realtime(briefing, plan.note);
+      if (plan.route === "refuse") {
+        choose(false);
+        run.refuse(plan.message);
+        return;
+      }
+      // The call shows its own progress from the moment it starts.
+      const call = plan.route === "live" ? run.live(briefing) : run.realtime(briefing, plan.note);
+      choose(false);
+      await call;
     } finally {
-      if (mine === epoch) starting = false;
+      if (mine === epoch) {
+        starting = false;
+        choose(false);
+      }
     }
   }
   function cancel() {
     epoch++;
     starting = false;
+    choose(false);
   }
   return { start, cancel };
 }

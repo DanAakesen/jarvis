@@ -28,7 +28,7 @@ const after=(ms:number,run:()=>void)=>{const timer=window.setTimeout(run,ms);ret
  * A tab Dan shared is shown as "Sharing" only while a Live call holds it (the host took it: shared/live-voice.mjs `shared`), through the same `sharedTab` and `stopSharing` the Realtime
  * controls use. "Stop sharing" ends the share in the browser panel at once (the panel then refuses the old grant), and the row clears when the panel says the share or the tab is gone.
  */
-export type LiveTrial=Realtime&{controls:LiveControls|null};
+export type LiveTrial=Realtime&{controls:LiveControls|null;starting:boolean};
 export function useLiveTrialVoice(owner:string|null,callbacks:Callbacks,realtime:Realtime):LiveTrial{
   const live=window.jarvisLive,api=window.jarvisWindow;
   const sink=useRef(callbacks);sink.current=callbacks;
@@ -36,7 +36,10 @@ export function useLiveTrialVoice(owner:string|null,callbacks:Callbacks,realtime
   // `standard` marks a Live call begun by the usual Voice press so its unavailable notice points to Settings instead of to a Voice button that is already the one pressed.
   const standard=useRef(false);
   const controllerRef=useRef<{control:{active:()=>boolean;start:(briefing?:{id:string;revision:string})=>Promise<unknown>}}|null>(null);
+  const [starting,setStarting]=useState(false);
   const press=useMemo(()=>createVoicePress({
+    // An earlier failure's message would read as this press's answer, so a new press clears it at once.
+    choosing:active=>{setStarting(active);if(active)sink.current.error("");},
     choice:()=>voiceModels.resolve(),
     liveHost:()=>!!controllerRef.current,
     liveActive:()=>!!controllerRef.current?.control.active(),
@@ -134,13 +137,14 @@ export function useLiveTrialVoice(owner:string|null,callbacks:Callbacks,realtime
     press.cancel();
     if(controller?.control.active())controller.control.stop();else shipped.current.stop();
   }
-  if(!controller)return {...realtime,start,stop,controls:null};
+  if(!controller)return {...realtime,start,stop,controls:null,starting};
   const {control}=controller;
   return {
     ...realtime,
     start,
     stop,
     controls,
+    starting,
     // A Live call's tab is Live's; otherwise the Realtime hook's own.
     sharedTab:sharedTab??realtime.sharedTab,
     stopSharing:()=>{if(sharedTab)stopSharing();else shipped.current.stopSharing();},

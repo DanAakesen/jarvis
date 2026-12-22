@@ -61,7 +61,7 @@ export function ChatComposer({
   const busy = chat.turnBusy;
   // In a live call, Send and Enter are a message to that call: its own session, never a Chat turn, whatever the microphone does.
   const inVoice = chat.live && state.voice;
-  const voiceHint = !inVoice ? "" : state.voiceSend === "sending" ? "Sending to Jarvis…" : state.voiceText === "connecting" ? "Voice is connecting. Typing opens when it is ready."
+  const voiceHint = chat.voiceStarting ? "Starting Voice…" : !inVoice ? "" : state.voiceSend === "sending" ? "Sending to Jarvis…" : state.voiceText === "connecting" ? "Voice is connecting. Typing opens when it is ready."
     : state.voiceText === "reconnecting" ? "Voice is reconnecting. Your draft stays here." : state.voiceText === "waiting" ? refusals.waiting : state.voiceText === "briefing" ? refusals.briefing : state.micWait ? gateNotice : "";
   const voiceBlocked = inVoice && (state.voiceText !== "ready" || state.voiceSend === "sending");
   const [more, setMore] = useState(false);

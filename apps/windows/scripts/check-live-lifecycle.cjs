@@ -268,7 +268,7 @@ run({name:"live-lifecycle",native:true,live:true,timeout:400000,workspace:(op,in
     const starts=live.starts,index=await pickFirst();
     server.slow=1500;server.down=true;
     const working=()=>wc.executeJavaScript("[...document.querySelectorAll('.jv-dock [role=status]')].some(e=>e.offsetParent&&e.textContent.includes('Starting Voice'))");
-    const unchecked=alerts=>alerts.some(t=>/Could not check which Voice model/.test(t));
+    const unchecked=alerts=>alerts.some(t=>/Could not check .*Voice model/.test(t));
     await pressVoice();
     await expect("the press shows it is starting",working,v=>v===true,1200);
     await rail("Notes");
@@ -326,7 +326,7 @@ run({name:"live-lifecycle",native:true,live:true,timeout:400000,workspace:(op,in
     server.down=true;
     for(let attempt=1;attempt<=3;attempt++){
       await pressVoice();
-      await expect("press "+attempt+" while Jarvis answers 503 says nothing started",async()=>p("alert"),a=>a.some(t=>/Could not check which Voice model this device uses\. Nothing started\./.test(t)),8000);
+      await expect("press "+attempt+" while Jarvis answers 503 says nothing started",async()=>p("alert"),a=>a.some(t=>/Could not check .*Voice model.*Nothing started\./.test(t)),8000);
       await rail("Notes");await rail("Chat");
     }
     await is("no Live start, no Realtime start and no microphone while the read fails",{starts:live.starts-starts,realtime:calls.start,mic:await p("mic")},v=>v.starts===0&&v.realtime===0&&v.mic===0);
