@@ -482,10 +482,9 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
             endedByDan = false
         }
         // A Voice start reads this device's setting from the server once, here, at the moment of the call: Realtime 2.1
-        // by default, Live 1.2 only when it is chosen and available. A server that lists no models leaves the choice to
-        // this device's own (`VoiceStartRouting`). The Watch and CarPlay have no Live path, so they always start
-        // Realtime. A call that is running is never moved by a change to the setting, and a refusal or a failed read
-        // starts no call at all: nothing falls back to the other voice.
+        // by default, Live 1.2 only when it is chosen and available. The Watch and CarPlay have no Live path, so they
+        // always start Realtime. A call that is running is never moved by a change to the setting, and a refusal or a
+        // failed read starts no call at all: nothing falls back to the other voice.
         startRefused = false
         if !fromCarPlay && resolvingModel {
             let route = await startResolver.resolve(read: { try await Self.readVoiceSettings() })
@@ -630,8 +629,7 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
     }
 
     /// This device's voice setting, read fresh from the server for the call that is about to start. A read that does not
-    /// answer is a refusal to start, never a guess; the server decides whenever it lists its models (see
-    /// `VoiceStartResolver`).
+    /// answer is a refusal to start, never a guess; the server is the only authority (see `VoiceStartResolver`).
     private static func readVoiceSettings() async throws -> JarvisVoiceSettings {
         let http = try JarvisComposition.makeClient(accessTokenProvider: MissingVoiceAccessTokenProvider())
         return try await JarvisOwnerControlsClient(client: http).voiceSettings(fresh: true)

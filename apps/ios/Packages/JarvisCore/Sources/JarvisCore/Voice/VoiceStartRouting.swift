@@ -18,16 +18,13 @@ public enum VoiceStartRefusal: Equatable, Sendable {
 }
 
 public enum VoiceStartRouting {
-    /// The route for a settings answer. A server that lists the per-device model is the only authority and nothing on
-    /// this device overrides it. A server that does not (a legacy read, so there is no model list to refuse a choice
-    /// against) leaves the choice to this device's own, which is tried as chosen: a Live choice is never turned into
-    /// Realtime and never refused up front, and the read never writes the choice.
-    public static func route(
-        for settings: JarvisVoiceSettings, legacyChoice: () -> VoiceModelChoice
-    ) -> VoiceStartRoute {
-        guard settings.choosesVoiceModel, let model = settings.voiceModel else {
-            return legacyChoice() == .live ? .live : .realtime
-        }
+    /// The route for a settings answer. The server is the only authority: a server that knows the per-device model
+    /// decides, and a server that does not (a legacy read) has only Realtime 2.1 to start. Nothing stored on this
+    /// device chooses or overrides it, and a Live press never becomes Realtime by itself, because Live is only ever
+    /// started when the server's own answer says Live. An answer that claims to be version 3 but lacks or garbles the
+    /// model never gets here: the read refuses it (`JarvisOwnerControlsClient.voiceSettings`), so it starts nothing.
+    public static func route(for settings: JarvisVoiceSettings) -> VoiceStartRoute {
+        guard settings.choosesVoiceModel, let model = settings.voiceModel else { return .realtime }
         switch model {
         case .realtime: return .realtime
         case .live: return settings.liveIsAvailable ? .live : .refused(.liveUnavailable)
@@ -38,10 +35,10 @@ public enum VoiceStartRouting {
 /// What a retry that Dan asked for does about a Voice failure. Coming back to the app (from Settings, an unlock, Control
 /// Center or another app) is never such a request: it only refreshes what is shown, so a paid call starts only from
 /// Dan's own tap. A call that never opened because the microphone was off is a new call once the microphone is on, so
-/// the Voice setting decides it again (the server's, or this device's own choice on a server that lists no models) and
-/// Dan gets the model he chose, Live included. Only a Realtime call that is being brought back is the same call, and it
-/// starts without a read. Nothing starts behind a start that is still being read, after End, or for a failure that is
-/// not about the microphone and is Live's (a paid call is only ever started by Dan's own Start voice again).
+/// the server's setting decides it again and Dan gets the model he chose, Live included. Only a Realtime call that is
+/// being brought back is the same call, and it starts without a read. Nothing starts behind a start that is still
+/// being read, after End, or for a failure that is not about the microphone and is Live's (a paid call is only ever
+/// started by Dan's own Start voice again).
 public enum VoiceRecovery: Equatable, Sendable {
     case none
     /// Retry after a start that needed the microphone: read the setting and route the call, as Start voice does.
@@ -142,19 +139,15 @@ public final class VoiceStartResolver {
     public init() {}
 
     /// The route for this tap, or nil when there is nothing to start: another tap is already resolving, the start was
-    /// cancelled, or the answer came too late. `read` is the fresh read of this device's voice settings and
-    /// `legacyChoice` this device's own choice, asked only when the read lists no models.
-    public func resolve(
-        read: () async throws -> JarvisVoiceSettings,
-        legacyChoice: () -> VoiceModelChoice = { VoiceModelPreference.load() }
-    ) async -> VoiceStartRoute? {
+    /// cancelled, or the answer came too late. `read` is the fresh read of this device's voice settings.
+    public func resolve(read: () async throws -> JarvisVoiceSettings) async -> VoiceStartRoute? {
         guard !isResolving else { return nil }
         isResolving = true
         ticket += 1
         let mine = ticket
         let route: VoiceStartRoute
         do {
-            route = VoiceStartRouting.route(for: try await read(), legacyChoice: legacyChoice)
+            route = VoiceStartRouting.route(for: try await read())
         } catch is CancellationError {
             release(mine)
             return nil

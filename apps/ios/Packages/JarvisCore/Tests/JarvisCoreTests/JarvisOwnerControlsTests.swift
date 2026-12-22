@@ -190,11 +190,25 @@ final class JarvisOwnerControlsTests: XCTestCase {
             let sent = await transport.requests
             XCTAssertEqual(sent.count, 1, "no v1 read follows a failure that is not the legacy refusal")
         }
-        let silent = OwnerFakeTransport([("GET", "/api/settings/voice", 200, voiceJSON(revision: VoiceSettingsWire.r1, greeting: true, model: nil))])
-        do {
-            _ = try await JarvisOwnerControlsClient(client: try makeClient(silent)).voiceSettings(fresh: true)
-            XCTFail("a version 3 answer without the model is not a version 3 answer")
-        } catch {}
+        let valid = voiceJSON(revision: VoiceSettingsWire.r1, greeting: true, model: "realtime")
+        let validText = String(decoding: valid, as: UTF8.self)
+        let malformed: [(String, Data)] = [
+            ("no model and no list", voiceJSON(revision: VoiceSettingsWire.r1, greeting: true, model: nil)),
+            ("an unknown model", Data(validText.replacingOccurrences(of: #""voiceModel":"realtime""#, with: #""voiceModel":"live-2""#).utf8)),
+            ("a model without the list", Data(validText.replacingOccurrences(
+                of: #","voiceModels":[{"id":"realtime","available":true},{"id":"live","available":true}]"#, with: "").utf8)),
+            ("a list without the model", Data(validText.replacingOccurrences(of: #","voiceModel":"realtime""#, with: "").utf8)),
+        ]
+        XCTAssertEqual(malformed.filter { $0.1 == valid }.count, 0, "every malformed answer really differs from a valid one")
+        for (name, body) in malformed {
+            let silent = OwnerFakeTransport([("GET", "/api/settings/voice", 200, body)])
+            do {
+                _ = try await JarvisOwnerControlsClient(client: try makeClient(silent)).voiceSettings(fresh: true)
+                XCTFail("a version 3 answer with \(name) is not a version 3 answer, so Voice must refuse, not start Realtime")
+            } catch {}
+            let sent = await silent.requests
+            XCTAssertEqual(sent.count, 1, "\(name): no v1 read turns a malformed v3 answer into an old server")
+        }
     }
 
     func testPiBudgetResetSendsExplicitNullAndNeverRetries() async throws {
