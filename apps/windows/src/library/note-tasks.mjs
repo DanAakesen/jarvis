@@ -9,6 +9,14 @@ const marker = "\u0000";
 /** The repeat mark counts, but not inside the hidden task metadata, as in the vault. */
 export const isRepeating = line => line.replace(/<!-- jarvis-task:[A-Za-z0-9_-]{1,16000} -->/gu, "").includes("🔁");
 
+/**
+ * Whether the vault reads tasks from this note: notes under Personal and Work (not in a hidden or archive folder) and a root
+ * task.md or tasks.md. It only chooses the words for a task the vault does not list, as the backend's `inScope` in
+ * `todo-discovery.ts` decides what is listed; it never decides whether a tick is allowed.
+ */
+export const inTaskFolder = path => !path.split("/").some(part => part.startsWith(".") || part.toLowerCase() === "archive")
+  && (/^(?:Personal|Work)\//u.test(path) || /^tasks?\.md$/iu.test(path));
+
 /** How many lines of the file come before the body, which turns a body line into the line number the vault uses. */
 export function fileLineOffset(parts, title) {
   const text = editedMarkdown(parts, title, marker);

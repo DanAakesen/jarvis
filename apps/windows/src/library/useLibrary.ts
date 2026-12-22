@@ -7,7 +7,7 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { collectNotes } from "./useNoteSearch";
 import { movedPath } from "./note-menu.mjs";
 import { openMarkdown, editedMarkdown, createNotePath } from "../../shared/vault-note.mjs";
-import { fileLineOf, isRepeating, planTick, rebaseTick, sameTaskLine } from "./note-tasks.mjs";
+import { fileLineOf, inTaskFolder, isRepeating, planTick, rebaseTick, sameTaskLine } from "./note-tasks.mjs";
 import { recordEdit, renameEdit } from "../control/workspace-control.mjs";
 
 type NotePosition = { scroll: number; start: number; end: number; focused: boolean };
@@ -779,7 +779,10 @@ export function useLibrary(account: string | null) {
     const task=fileLine>0?tasks.items.find(t=>t.noteId===path&&t.line===fileLine):undefined;
     if(!task||!online()||entry?.conflict||entry?.queued){
       if(!isRepeating(tick.text))return false;
-      setError("Save the note first, then tick the repeating task, so its next date is kept.");
+      // Saving never makes the vault list a task in a note outside its task folders, so "save first" would send the owner in a circle.
+      setError(!task&&!inTaskFolder(path)
+        ?"Jarvis tracks tasks only in Personal and Work notes, so this repeating task can't be ticked here with its next date kept. Move the note there to tick it."
+        :"Save the note first, then tick the repeating task, so its next date is kept.");
       return true;
     }
     if(task.done===tick.done){setError("The task list is out of date. It is refreshing; try again.");refresh();return true;}

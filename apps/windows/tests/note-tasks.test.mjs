@@ -9,7 +9,7 @@ import { parseNote, serializeNote, schema } from "../src/library/note-doc/index.
 import * as edit from "../src/library/note-doc/commands.mjs";
 import { edgeParagraphs, withEdges } from "../src/library/note-doc/plugins.mjs";
 import { syncTransaction } from "../src/library/note-doc/sync.mjs";
-import { fileLineOf, fileLineOffset, isRepeating, lineMap, lineVersion, planTick, rebaseTick, sameTaskLine } from "../src/library/note-tasks.mjs";
+import { fileLineOf, fileLineOffset, inTaskFolder, isRepeating, lineMap, lineVersion, planTick, rebaseTick, sameTaskLine } from "../src/library/note-tasks.mjs";
 import { openMarkdown, editedMarkdown } from "../shared/vault-note.mjs";
 
 const rent = "- [ ] Pay rent 🔁 every month 📅 2026-03-01";
@@ -200,6 +200,11 @@ test("a repeat mark inside the hidden task data does not make a line repeating",
   assert.ok(isRepeating(rent));
   assert.ok(isRepeating("- [ ] x <!-- jarvis-task:abc_- --> 🔁 every day"));
   assert.ok(!isRepeating("- [ ] x 📅 2026-01-01 <!-- jarvis-task:abc_- -->"));
+});
+
+test("only notes the vault lists tasks from are task notes, as the backend reads them", () => {
+  for (const path of ["Personal/Home.md", "Work/Plans/Q3.md", "Personal/Personal tasks.md", "tasks.md", "Task.md"]) assert.ok(inTaskFolder(path), path);
+  for (const path of ["Trips/Japan.md", "Projects/Garden.md", "personal/Home.md", "Personal/Archive/Old.md", "Work/archive/Old.md", "Personal/.trash/x.md", "Notes/tasks.md", "Journal.md"]) assert.ok(!inTaskFolder(path), path);
 });
 
 test("the line of a tick is read from the text for plain, nested, starred, numbered and Windows-ending tasks", () => {
