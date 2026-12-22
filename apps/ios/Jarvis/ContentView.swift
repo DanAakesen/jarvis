@@ -219,6 +219,9 @@ struct ContentView: View {
             }
         }
         .task { await JarvisAppCache.bindIfNeeded() }
+        .task {
+            voiceModel.beforeVoiceRead = { [weak controls = ownerControls] in try await controls?.finishVoiceSave() }
+        }
         .task(id: scenePhase == .active) {
             guard scenePhase == .active, let notesClient else { return }
             if fixtureMode {

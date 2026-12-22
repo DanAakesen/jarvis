@@ -16,6 +16,8 @@ final class FakeMedia: LiveMedia {
     private(set) var microphoneCalls: [Bool] = []
     private(set) var isPlaybackEnabled = true
     private(set) var attached: LiveShareSource?
+    /// Every `attachVideo` this peer was given, in order; detaching never removes one.
+    private(set) var attaches: [LiveShareSource] = []
     /// Runs inside `attachVideo`, where the native adapter reports a capture that cannot start.
     var onAttach: ((LiveShareSource) -> Void)?
     private(set) var isClosed = false
@@ -61,6 +63,7 @@ final class FakeMedia: LiveMedia {
     func setRemotePlaybackEnabled(_ enabled: Bool) { isPlaybackEnabled = enabled }
     func attachVideo(_ source: LiveShareSource) {
         attached = source
+        attaches.append(source)
         onAttach?(source)
     }
     func detachVideo() { attached = nil }
@@ -260,6 +263,8 @@ final class Rig {
     let typedPath = SimulatedVoicePath()
     private(set) var medias: [FakeMedia] = []
     var events: [LivePeerEvent] = []
+    /// Runs inside the session's event callback, where the app may act on the session before the callback returns.
+    var react: ((LivePeerEvent) -> Void)?
     /// Every media made from now on holds its offer until `releaseOffer()`.
     var holdsOffers = false
     private(set) var session: LivePeerSession!
@@ -287,7 +292,10 @@ final class Rig {
             },
             typedOwner: typedOwner,
             typedOwnerEpoch: typedOwnerEpoch,
-            onEvent: { [unowned self] in events.append($0) })
+            onEvent: { [unowned self] in
+                events.append($0)
+                react?($0)
+            })
     }
 
     /// The answer carries a video section when `video` is true, the way the host's does, unless a test passes its own.
