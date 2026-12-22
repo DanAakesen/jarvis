@@ -71,7 +71,9 @@ public struct JarvisDeliveryWidgetData: Codable, Equatable, Sendable {
         self.items = Array(items.prefix(Self.maxItems))
     }
 
-    public var isEmpty: Bool { needsDan + working + queued + done + count(.test) == 0 }
+    public var isEmpty: Bool { needsYouTotal + working + queued + done == 0 }
+    /// Decisions and tests together.
+    public var needsYouTotal: Int { needsDan + count(.test) }
 
     public func count(_ tone: FactoryOverviewTone) -> Int {
         switch tone {
@@ -148,13 +150,6 @@ public enum FactoryOverviewTime {
 }
 
 public extension JarvisWidgetPhrase {
-    /// "1 needs you" / "2 need you" in the Delivery header, with tests named apart; nil when nothing needs Dan.
-    static func deliveryNeedsYou(_ data: JarvisDeliveryWidgetData, language: JarvisAppLanguage) -> String? {
-        data.needsDan + data.count(.test) > 0
-            ? needsYou(data.needsDan, tests: data.count(.test), language: language)
-            : nil
-    }
-
     /// "As of 14:05" once figures are not current, with the date instead of the time when they are from an earlier
     /// day. Nil while they are current.
     static func asOf(
@@ -183,19 +178,11 @@ public extension JarvisWidgetPhrase {
         return parts.joined(separator: " \u{00b7} ")
     }
 
-    /// Beside a test row the "Needs you" row is named "Decisions", so the two do not read as the same thing.
-    static func label(
-        _ tone: FactoryOverviewTone, in data: JarvisDeliveryWidgetData, language: JarvisAppLanguage
-    ) -> String {
-        tone == .needsDan && data.count(.test) > 0
-            ? JarvisWidgetCopy.decisionsTitle.text(language: language)
-            : label(tone, language: language)
-    }
-
+    /// The backend's needs-Dan bucket reads as decisions, because "Needs you" is the total that includes tests.
     static func label(_ tone: FactoryOverviewTone, language: JarvisAppLanguage) -> String {
         let copy: JarvisWidgetCopy = switch tone {
-        case .needsDan: .awaiting
-        case .test: .toTest
+        case .needsDan: .decisionsTitle
+        case .test: .awaitingTest
         case .working: .working
         case .queued: .queued
         case .done: .doneTitle

@@ -2,14 +2,8 @@ import JarvisCore
 import SwiftUI
 import WidgetKit
 
-private let toneOrder: [FactoryOverviewTone] = [.needsDan, .test, .working, .queued, .done]
-
-/// The test row exists only while something waits for a test, so the cards keep their four rows otherwise.
-private func tones(_ data: JarvisDeliveryWidgetData) -> [FactoryOverviewTone] {
-    data.count(.test) > 0 ? toneOrder : toneOrder.filter { $0 != .test }
-}
-
-/// Green is done, yellow is working, grey is queued and blue is a test. Red appears only while a decision waits.
+/// Green is done, yellow is working, grey is queued and blue is awaiting test. Red appears only while a decision
+/// waits.
 private func dotColour(_ tone: FactoryOverviewTone) -> Color {
     switch tone {
     case .needsDan: JarvisWidgetTone.critical
@@ -24,40 +18,35 @@ private func countColour(_ tone: FactoryOverviewTone, _ count: Int) -> Color {
     count > 0 && (tone == .needsDan || tone == .test) ? dotColour(tone) : JarvisWidgetTone.ink
 }
 
-/// Small: the counts of the delivery overview, one row each.
+private func needsYouColour(_ data: JarvisDeliveryWidgetData) -> Color {
+    JarvisWidgetNeedsYou.colour(decisions: data.needsDan, tests: data.count(.test))
+}
+
+/// Small: the total that needs Dan, its two parts and the other counts, one row each.
 struct JarvisDeliverySmallWidgetView: View {
     let entry: JarvisWidgetEntry
 
     var body: some View {
         let language = entry.language
         JarvisWidgetStateView(state: entry.delivery, language: language, emptyCopy: .emptyDelivery) { data, stale in
-            // The header counts everything that waits on Dan; the rows below separate decisions from tests.
-            let waiting = data.count(.needsDan) + data.count(.test)
-            VStack(alignment: .leading, spacing: data.count(.test) > 0 ? 3 : 6) {
+            VStack(alignment: .leading, spacing: 0) {
                 JarvisWidgetHeader(
                     title: JarvisWidgetCopy.delivery.text(language: language),
                     trailing: JarvisWidgetPhrase.deliveryAsOf(data, isStale: stale, now: entry.date, language: language)
-                        ?? (waiting > 0 ? JarvisWidgetPhrase.needsYou(waiting, language: language) : nil),
-                    trailingIsAccent: false
                 )
-                ForEach(tones(data), id: \.self) { tone in
+                row(
+                    JarvisWidgetCopy.needsYou.text(language: language), count: data.needsYouTotal,
+                    dot: data.needsYouTotal > 0 ? needsYouColour(data) : JarvisWidgetTone.inkFaint,
+                    number: needsYouColour(data), weight: .semibold
+                )
+                .accessibilityIdentifier("widget.delivery.count.needsYou")
+                ForEach([FactoryOverviewTone.test, .needsDan, .working, .queued, .done], id: \.self) { tone in
                     let count = data.count(tone)
-                    HStack(spacing: 8) {
-                        Circle().fill(count == 0 && tone == .needsDan ? JarvisWidgetTone.inkFaint : dotColour(tone))
-                            .frame(width: 7, height: 7)
-                            .accessibilityHidden(true)
-                        Text(JarvisWidgetPhrase.label(tone, in: data, language: language))
-                            .font(JarvisWidgetType.text(12))
-                            .foregroundStyle(JarvisWidgetTone.ink)
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.8)
-                        Spacer(minLength: 2)
-                        Text("\(count)")
-                            .font(JarvisWidgetType.text(14, .semibold))
-                            .foregroundStyle(countColour(tone, count))
-                    }
-                    .frame(maxHeight: .infinity)
-                    .accessibilityElement(children: .combine)
+                    row(
+                        JarvisWidgetPhrase.label(tone, language: language), count: count,
+                        dot: count == 0 && tone == .needsDan ? JarvisWidgetTone.inkFaint : dotColour(tone),
+                        number: countColour(tone, count)
+                    )
                     .accessibilityIdentifier("widget.delivery.count.\(tone.rawValue)")
                 }
             }
@@ -65,6 +54,28 @@ struct JarvisDeliverySmallWidgetView: View {
             .jarvisWidgetStaleAppearance(stale)
         }
         .jarvisWidgetSurface()
+    }
+
+    private func row(
+        _ label: String, count: Int, dot: Color, number: Color, weight: JarvisWidgetType.Weight = .regular
+    ) -> some View {
+        HStack(spacing: 8) {
+            Circle().fill(dot).frame(width: 7, height: 7)
+                .accessibilityHidden(true)
+            Text(label)
+                .font(JarvisWidgetType.text(11.5, weight))
+                .foregroundStyle(JarvisWidgetTone.ink)
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+            Spacer(minLength: 2)
+            Text("\(count)")
+                .font(JarvisWidgetType.text(13, .semibold))
+                .foregroundStyle(number)
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+        }
+        .frame(maxHeight: .infinity)
+        .accessibilityElement(children: .combine)
     }
 }
 
@@ -76,16 +87,12 @@ struct JarvisDeliveryMediumWidgetView: View {
         let language = entry.language
         JarvisWidgetStateView(state: entry.delivery, language: language, emptyCopy: .emptyDelivery) { data, stale in
             VStack(alignment: .leading, spacing: 6) {
-                JarvisWidgetHeader(
-                    title: JarvisWidgetCopy.delivery.text(language: language),
-                    trailing: JarvisWidgetPhrase.deliveryAsOf(data, isStale: stale, now: entry.date, language: language)
-                        ?? JarvisWidgetPhrase.deliveryNeedsYou(data, language: language)
-                )
-                // With a test count the line can outgrow a narrow phone, so finished and then queued give way.
+                header(data, stale: stale, language: language)
+                // The line can outgrow a narrow phone, so finished and then queued give way.
                 ViewThatFits(in: .horizontal) {
-                    countsLine(data, tones(data))
-                    countsLine(data, tones(data).filter { $0 != .done })
-                    countsLine(data, tones(data).filter { $0 != .done && $0 != .queued })
+                    countsLine(data, [.working, .queued, .done])
+                    countsLine(data, [.working, .queued])
+                    countsLine(data, [.working])
                 }
                 if data.items.isEmpty {
                     Text(JarvisWidgetCopy.deliveryNothingOpen.text(language: language))
@@ -106,21 +113,32 @@ struct JarvisDeliveryMediumWidgetView: View {
         .jarvisWidgetSurface()
     }
 
+    /// While something needs Dan the header also says what the total is made of.
+    private func header(
+        _ data: JarvisDeliveryWidgetData, stale: Bool, language: JarvisAppLanguage
+    ) -> JarvisWidgetHeader {
+        let name = JarvisWidgetCopy.delivery.text(language: language)
+        let age = JarvisWidgetPhrase.deliveryAsOf(data, isStale: stale, now: entry.date, language: language)
+        guard data.needsYouTotal > 0 else { return JarvisWidgetHeader(title: name, trailing: age) }
+        return JarvisWidgetHeader(
+            title: age.map { "\(name) \u{00b7} \($0)" } ?? name,
+            trailingText: JarvisWidgetNeedsYou.breakdown(decisions: data.needsDan, tests: data.count(.test))
+        )
+    }
+
     private func countsLine(_ data: JarvisDeliveryWidgetData, _ tones: [FactoryOverviewTone]) -> some View {
-        HStack(spacing: 12) {
+        HStack(spacing: 10) {
+            JarvisWidgetNeedsYou.count(
+                data.needsYouTotal, JarvisWidgetCopy.needsYou.text(language: entry.language),
+                dot: data.needsYouTotal > 0 ? needsYouColour(data) : JarvisWidgetTone.inkFaint,
+                number: needsYouColour(data)
+            )
+            .accessibilityIdentifier("widget.delivery.count.needsYou")
             ForEach(tones, id: \.self) { tone in
-                HStack(spacing: 4) {
-                    Circle().fill(dotColour(tone)).frame(width: 7, height: 7)
-                        .accessibilityHidden(true)
-                    Text("\(data.count(tone))")
-                        .font(JarvisWidgetType.text(13, .semibold))
-                        .foregroundStyle(countColour(tone, data.count(tone)))
-                    Text(JarvisWidgetPhrase.label(tone, in: data, language: entry.language))
-                        .font(JarvisWidgetType.text(11))
-                        .foregroundStyle(JarvisWidgetTone.ink)
-                        .lineLimit(1)
-                }
-                .accessibilityElement(children: .combine)
+                JarvisWidgetNeedsYou.count(
+                    data.count(tone), JarvisWidgetPhrase.label(tone, language: entry.language),
+                    dot: dotColour(tone), number: countColour(tone, data.count(tone))
+                )
                 .accessibilityIdentifier("widget.delivery.count.\(tone.rawValue)")
             }
             Spacer(minLength: 0)

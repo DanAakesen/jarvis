@@ -297,8 +297,10 @@ public struct JarvisFactoryWidgetData: Codable, Equatable, Sendable {
     }
 
     public var doneTotal: Int { doneLast7Days.reduce(0, +) }
+    /// Decisions and tests together.
+    public var needsYouTotal: Int { awaiting + count(.test) }
     public var isEmpty: Bool {
-        running + awaiting + review + failed + count(.test) == 0 && doneTotal == 0 && tasks.isEmpty
+        running + review + failed + needsYouTotal == 0 && doneTotal == 0 && tasks.isEmpty
     }
 
     public func count(_ status: Status) -> Int {
@@ -396,6 +398,9 @@ public struct JarvisHomeWidgetData: Codable, Equatable, Sendable {
         self.running = max(running, 0)
         self.tests = tests.map { max($0, 0) }
     }
+
+    /// Decisions and tests together.
+    public var needsYouTotal: Int { approvals + (tests ?? 0) }
 }
 
 /// What the Up next and Today widgets show: the calendar entries of today and tomorrow, as display text and times only.

@@ -19,7 +19,7 @@ public enum JarvisWidgetCopy: String, CaseIterable, Sendable {
     case minutesShort, hoursShort, hoursMinutesShort, factoryCounts, tasksCaption, late, needsYouCount, then, healthPeriod, healthAt
     case displayNameHomeBriefing, noBriefing
     case delivery, working, queued, doneTitle, emptyDelivery, deliveryNeedsYou, deliveryAsOf, deliveryNothingOpen
-    case toTest, testNeedsYou, testsNeedYou, toTestCount, decisionsTitle
+    case awaitingTest, decisionsTitle
     public func text(language: JarvisAppLanguage) -> String {
         Self.table[self] ?? ""
     }
@@ -122,10 +122,7 @@ public enum JarvisWidgetCopy: String, CaseIterable, Sendable {
         .deliveryNeedsYou: "%@ need you",
         .deliveryAsOf: "As of %@",
         .deliveryNothingOpen: "Nothing open",
-        .toTest: "To test",
-        .testNeedsYou: "%@ test needs you",
-        .testsNeedYou: "%@ tests need you",
-        .toTestCount: "%@ to test",
+        .awaitingTest: "Awaiting test",
         .decisionsTitle: "Decisions",
     ]
 
@@ -199,56 +196,56 @@ public enum JarvisWidgetPhrase {
         "\(JarvisWidgetCopy.noTasksTodayAccent.text(language: language)) \(JarvisWidgetCopy.noTasksTodayRest.text(language: language))"
     }
 
-    /// "1 needs you" / "2 need you", the one wording every widget uses for what waits on Dan.
+    /// "1 needs you" / "2 need you", the one total every surface uses for what waits on Dan, tests included.
     public static func needsYou(_ count: Int, language: JarvisAppLanguage) -> String {
         (count == 1 ? JarvisWidgetCopy.needsYouCount : .deliveryNeedsYou).formatted(String(count), language: language)
     }
 
-    /// What waits on Dan, with tests named apart from decisions so they never read as red decisions: "2 need you",
-    /// "3 tests need you" or "1 decision · 3 tests".
-    public static func needsYou(_ decisions: Int, tests: Int, language: JarvisAppLanguage) -> String {
-        guard tests > 0 else { return needsYou(decisions, language: language) }
-        guard decisions > 0 else {
-            return (tests == 1 ? JarvisWidgetCopy.testNeedsYou : .testsNeedYou).formatted(String(tests), language: language)
-        }
-        return "\(FactoryAwaitingTest.decisions(decisions)) \u{00b7} \(FactoryAwaitingTest.tests(tests))"
+    /// What the total is made of, both parts named even at zero: "3 awaiting test · 0 decisions".
+    public static func needsBreakdown(decisions: Int, tests: Int) -> String {
+        "\(FactoryAwaitingTest.tests(tests)) \u{00b7} \(FactoryAwaitingTest.decisions(decisions))"
     }
 
-    /// The decision and test counts as a line of their own. Zero is left unsaid only while the count is current; with
-    /// an `asOf` it shows, so an old "nothing" never reads as quiet.
+    /// The total as a line of its own. Zero is left unsaid only while the count is current; with an `asOf` it shows,
+    /// so an old "nothing" never reads as quiet.
     public static func decisionLine(
-        _ count: Int, tests: Int = 0, asOf: String?, language: JarvisAppLanguage
+        _ decisions: Int, tests: Int = 0, asOf: String?, language: JarvisAppLanguage
     ) -> String? {
-        guard let asOf else { return count + tests > 0 ? needsYou(count, tests: tests, language: language) : nil }
-        return "\(needsYou(count, tests: tests, language: language)) \u{00b7} \(asOf)"
+        let total = decisions + tests
+        guard let asOf else { return total > 0 ? needsYou(total, language: language) : nil }
+        return "\(needsYou(total, language: language)) \u{00b7} \(asOf)"
     }
 
-    /// The Factory's one line on the Lock Screen: decisions first, else failed tasks, else paused or stuck ones, else
-    /// tests. Nil only while the figures are current and there is none of these.
+    /// The Factory's line on the Lock Screen: what needs Dan with failed tasks beside it, else paused or stuck ones.
+    /// Nil only while the figures are current and there is none of these.
     public static func factoryAttention(
         _ data: JarvisFactoryWidgetData, asOf: String?, language: JarvisAppLanguage
     ) -> String? {
-        let decisions = data.count(.awaiting), failed = data.count(.failed), waiting = data.count(.waiting)
-        guard decisions == 0, failed + waiting > 0 else {
-            return decisionLine(decisions, tests: data.count(.test), asOf: asOf, language: language)
+        let total = data.needsYouTotal, failed = data.count(.failed), waiting = data.count(.waiting)
+        var parts = total > 0 ? [needsYou(total, language: language)] : []
+        if failed > 0 {
+            parts.append("\(failed) \(JarvisWidgetCopy.failed.text(language: language).lowercased())")
+        } else if total == 0, waiting > 0 {
+            parts.append("\(waiting) \(JarvisWidgetCopy.waiting.text(language: language).lowercased())")
         }
-        let name: JarvisWidgetCopy = failed > 0 ? .failed : .waiting
-        let line = "\(failed > 0 ? failed : waiting) \(name.text(language: language).lowercased())"
-        return asOf.map { "\(line) \u{00b7} \($0)" } ?? line
+        guard !parts.isEmpty else { return decisionLine(0, asOf: asOf, language: language) }
+        if let asOf { parts.append(asOf) }
+        return parts.joined(separator: " \u{00b7} ")
     }
 
-    /// The pull request the Lock Screen names: one with failed checks or one in review, the failed one first unless a
-    /// decision is the line above it. A failed row with Retry is a crashed session, not a pull request.
-    public static func factoryPullRequest(_ data: JarvisFactoryWidgetData) -> String? {
+    /// The last line on the Lock Screen: the breakdown while something needs Dan, else the pull request with failed
+    /// checks or in review. A failed row with Retry is a crashed session, not a pull request.
+    public static func factoryLockDetail(_ data: JarvisFactoryWidgetData) -> String? {
+        guard data.needsYouTotal == 0 else {
+            return needsBreakdown(decisions: data.count(.awaiting), tests: data.count(.test))
+        }
         let failed = data.tasks.first { $0.status == .failed && $0.action != .retry }
-        let review = data.tasks.first { $0.status == .review }
-        return (data.count(.awaiting) == 0 ? failed ?? review : review ?? failed)?.detail
+        return (failed ?? data.tasks.first { $0.status == .review })?.detail
     }
 
     /// The Home "Now" phrase: what needs you first, then runs in progress, otherwise "All quiet".
     public static func now(_ data: JarvisHomeWidgetData, language: JarvisAppLanguage) -> String {
-        let tests = data.tests ?? 0
-        if data.approvals + tests > 0 { return needsYou(data.approvals, tests: tests, language: language) }
+        if data.needsYouTotal > 0 { return needsYou(data.needsYouTotal, language: language) }
         if data.running > 0 {
             return "\(data.running) \(label(data.running, one: .runOne, many: .runMany, language: language))"
         }
@@ -294,21 +291,12 @@ public enum JarvisWidgetPhrase {
             : JarvisWidgetCopy.hoursMinutesShort.formatted(String(minutes / 60), String(rest), language: language)
     }
 
-    /// The test count where only one short phrase fits.
-    public static func toTest(_ count: Int, language: JarvisAppLanguage) -> String {
-        JarvisWidgetCopy.toTestCount.formatted(String(count), language: language)
-    }
-
-    /// "2 running · 1 review · 0 failed". Tests are named first and the zeros then give way, so the line still fits.
+    /// "2 running · 1 review · 0 failed"
     public static func factoryCounts(_ data: JarvisFactoryWidgetData, language: JarvisAppLanguage) -> String {
-        let counts = String(
+        String(
             format: JarvisWidgetCopy.factoryCounts.text(language: language),
             data.count(.running), data.count(.review), data.count(.failed)
         )
-        let tests = data.count(.test)
-        guard tests > 0 else { return counts }
-        let busy = counts.components(separatedBy: " \u{00b7} ").filter { !$0.hasPrefix("0 ") }
-        return ([toTest(tests, language: language)] + busy).joined(separator: " \u{00b7} ")
     }
 
     /// A task's time of day, or its date when it has none.

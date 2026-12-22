@@ -16,7 +16,7 @@ public enum FactoryAwaitingTest {
     }
 
     public static func decisions(_ count: Int) -> String { count == 1 ? "1 decision" : "\(count) decisions" }
-    public static func tests(_ count: Int) -> String { count == 1 ? "1 test" : "\(count) tests" }
+    public static func tests(_ count: Int) -> String { "\(count) awaiting test" }
 
     /// The line for items hidden by a filter, naming decisions and tests apart.
     public static func hiddenLine(decisions: Int, tests: Int) -> String {
@@ -27,6 +27,15 @@ public enum FactoryAwaitingTest {
         }
         let kinds = decisions == 0 ? self.tests(tests) : "\(self.decisions(decisions)) and \(self.tests(tests))"
         return "\(kinds) hidden by filter. Show all."
+    }
+}
+
+/// The colour of the one "need you" total: red only while a real decision waits, blue for tests alone.
+public enum JarvisNeedsYouTone: Equatable, Sendable {
+    case quiet, test, decision
+
+    public init(decisions: Int, tests: Int) {
+        self = decisions > 0 ? .decision : tests > 0 ? .test : .quiet
     }
 }
 

@@ -8,28 +8,33 @@ struct JarvisHomeSmallWidgetView: View {
 
     var body: some View {
         let language = entry.language
+        let age = JarvisWidgetAgenda.decisionsAsOf(entry)
         VStack(spacing: 0) {
             JarvisWidgetHeader(
                 title: "Jarvis",
-                trailing: JarvisWidgetAgenda.shortNeedsYou(entry),
-                trailingIsAccent: true,
+                trailing: JarvisWidgetAgenda.needsYou(entry),
                 trailingColour: JarvisWidgetAgenda.needsYouColour(entry)
             )
             Spacer(minLength: 0)
-            JarvisWidgetMark(size: 44)
-            if let tests = JarvisWidgetAgenda.testsBesideDecisions(entry) {
-                Text(tests)
-                    .font(JarvisWidgetType.text(11.5))
-                    .foregroundStyle(JarvisWidgetTone.info)
-                    .lineLimit(1)
-                    .padding(.top, 4)
+            // The mark gives up height to the two parts of the total, and more to their age.
+            JarvisWidgetMark(size: waiting == nil ? 44 : (age == nil ? 34 : 24))
+            if let waiting {
+                VStack(spacing: 1) {
+                    Text(verbatim: FactoryAwaitingTest.tests(waiting.tests))
+                        .foregroundStyle(waiting.tests > 0 ? JarvisWidgetTone.info : JarvisWidgetTone.ink)
+                    Text(verbatim: FactoryAwaitingTest.decisions(waiting.decisions))
+                        .foregroundStyle(waiting.decisions > 0 ? JarvisWidgetTone.critical : JarvisWidgetTone.ink)
+                }
+                .font(JarvisWidgetType.text(11.5))
+                .lineLimit(1)
+                .padding(.top, 3)
             }
-            if let age = JarvisWidgetAgenda.decisionsAsOf(entry) {
+            if let age {
                 Text(age)
                     .font(JarvisWidgetType.text(11.5))
                     .foregroundStyle(JarvisWidgetTone.ink)
                     .lineLimit(1)
-                    .padding(.top, 4)
+                    .padding(.top, 2)
             }
             Spacer(minLength: 0)
             HStack(spacing: 6) {
@@ -45,6 +50,11 @@ struct JarvisHomeSmallWidgetView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .jarvisWidgetSurface()
+    }
+
+    private var waiting: (decisions: Int, tests: Int)? {
+        guard case .content(let data, _) = entry.home, data.needsYouTotal > 0 else { return nil }
+        return (data.approvals, data.tests ?? 0)
     }
 }
 
@@ -121,8 +131,12 @@ struct JarvisHomeMediumWidgetView: View {
                     .privacySensitive()
             }
             .frame(maxHeight: .infinity, alignment: .top)
-            if let line = JarvisWidgetAgenda.decisionLine(entry) {
-                JarvisWidgetFooter(text: line, colour: JarvisWidgetAgenda.needsYouColour(entry))
+            if let line = JarvisWidgetAgenda.needsLine(entry) {
+                line
+                    .font(JarvisWidgetType.text(11.5))
+                    .foregroundStyle(JarvisWidgetTone.ink)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.75)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
@@ -195,9 +209,15 @@ struct JarvisHomeLargeWidgetView: View {
                     ? JarvisWidgetAgenda.longDay(entry.date, language: language)
                     : JarvisWidgetAgenda.shortDay(entry.date, language: language),
                 trailing: JarvisWidgetAgenda.decisionLine(entry),
-                trailingIsAccent: true,
                 trailingColour: JarvisWidgetAgenda.needsYouColour(entry)
             )
+            if case .content(let data, _) = entry.home, data.needsYouTotal > 0 {
+                JarvisWidgetNeedsYou.breakdown(decisions: data.approvals, tests: data.tests ?? 0)
+                    .font(JarvisWidgetType.text(11.5))
+                    .foregroundStyle(JarvisWidgetTone.ink)
+                    .lineLimit(1)
+                    .frame(maxWidth: .infinity, alignment: .trailing)
+            }
             JarvisWidgetDivider()
             JarvisAgendaSection(state: entry.agenda, language: language) { data in
                 events(data, language: language)

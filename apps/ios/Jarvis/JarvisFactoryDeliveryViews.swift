@@ -88,8 +88,8 @@ struct FactoryDeliveryView: View {
     }
 }
 
-/// The counts as passive tags: the dot and the words say the state, so colour never carries it alone. Red only
-/// shows while Dan has a decision; work waiting for his test is blue and counted apart.
+/// The counts as passive tags: the dot and the words say the state, so colour never carries it alone. One total
+/// needs Dan, red only while he has a decision; its parts, awaiting test (blue) and decisions, are named beside it.
 struct FactoryDeliveryCounts: View {
     let needsDan: Int
     let tests: Int
@@ -120,19 +120,24 @@ struct FactoryDeliveryCounts: View {
         if wraps {
             ViewThatFits(in: .horizontal) {
                 HStack(spacing: theme.spacing.compact) {
-                    active
-                    settled
+                    needs
+                    flow
                 }
                 VStack(alignment: .leading, spacing: theme.spacing.xSmall) {
-                    HStack(spacing: theme.spacing.compact) { active }
-                    HStack(spacing: theme.spacing.compact) { settled }
+                    HStack(spacing: theme.spacing.compact) { needs }
+                    HStack(spacing: theme.spacing.compact) { flow }
+                }
+                VStack(alignment: .leading, spacing: theme.spacing.xSmall) {
+                    total
+                    HStack(spacing: theme.spacing.compact) { parts }
+                    HStack(spacing: theme.spacing.compact) { flow }
                 }
             }
         } else {
             ScrollView(.horizontal) {
                 HStack(spacing: theme.spacing.compact) {
-                    active
-                    settled
+                    needs
+                    flow
                 }
             }
             .scrollIndicators(.hidden)
@@ -141,17 +146,28 @@ struct FactoryDeliveryCounts: View {
         }
     }
 
-    @ViewBuilder private var active: some View {
-        if tests > 0 {
-            JarvisStatusTag(tone: needsDan > 0 ? .bad : .off, title: FactoryAwaitingTest.decisions(needsDan))
-            JarvisStatusTag(tone: .info, title: FactoryAwaitingTest.tests(tests))
-        } else {
-            JarvisStatusTag(tone: needsDan > 0 ? .bad : .off, title: "\(needsDan) need you")
-        }
-        JarvisStatusTag(tone: .warn, title: "\(working) working")
+    @ViewBuilder private var needs: some View {
+        total
+        parts
     }
 
-    @ViewBuilder private var settled: some View {
+    @ViewBuilder private var total: some View {
+        let tone = JarvisNeedsYouTone(decisions: needsDan, tests: tests)
+        JarvisStatusTag(
+            tone: tone == .decision ? .bad : tone == .test ? .info : .off,
+            title: JarvisWidgetPhrase.needsYou(needsDan + tests, language: .default)
+        )
+    }
+
+    @ViewBuilder private var parts: some View {
+        if needsDan + tests > 0 {
+            JarvisStatusTag(tone: tests > 0 ? .info : .off, title: FactoryAwaitingTest.tests(tests))
+            JarvisStatusTag(tone: needsDan > 0 ? .bad : .off, title: FactoryAwaitingTest.decisions(needsDan))
+        }
+    }
+
+    @ViewBuilder private var flow: some View {
+        JarvisStatusTag(tone: .warn, title: "\(working) working")
         JarvisStatusTag(tone: .neutral, title: "\(queued) queued")
         JarvisStatusTag(tone: .ok, title: "\(done) done")
     }

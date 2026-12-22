@@ -250,7 +250,8 @@ final class FactoryOverviewTests: XCTestCase {
         XCTAssertEqual(data.items.map(\.tone), [.test, .test, .test])
         XCTAssertEqual(data.items.map(\.line), Array(repeating: FactoryAwaitingTest.note, count: 3))
         XCTAssertEqual(data.items.map(\.stepCount), [0, 0, 0])
-        XCTAssertEqual(JarvisWidgetPhrase.deliveryNeedsYou(data, language: .default), "3 tests need you")
+        XCTAssertEqual(data.needsYouTotal, 3)
+        XCTAssertEqual(JarvisNeedsYouTone(decisions: data.needsDan, tests: data.count(.test)), .test)
 
         // A task still claimed for, or crashed on, a test issue is neither running nor failed.
         var snapshot = JarvisWidgetSnapshot(delivery: .init(status: .ok, value: data))
@@ -271,13 +272,13 @@ final class FactoryOverviewTests: XCTestCase {
         )
         XCTAssertEqual(factory.tasks.map(\.status), [.test, .test, .test])
         XCTAssertEqual(factory.tasks.map(\.action), [nil, nil, nil])
-        XCTAssertEqual(JarvisWidgetPhrase.factoryCounts(factory, language: .default), "3 to test")
         XCTAssertEqual(
-            JarvisWidgetPhrase.factoryAttention(factory, asOf: nil, language: .default), "3 tests need you"
+            JarvisWidgetPhrase.factoryAttention(factory, asOf: nil, language: .default), "3 need you"
         )
+        XCTAssertEqual(JarvisWidgetPhrase.factoryLockDetail(factory), "3 awaiting test \u{00b7} 0 decisions")
         let home = try XCTUnwrap(snapshot.home.value)
         XCTAssertEqual([home.approvals, home.tests ?? 0, home.running], [0, 3, 0])
-        XCTAssertEqual(JarvisWidgetPhrase.now(home, language: .default), "3 tests need you")
+        XCTAssertEqual(JarvisWidgetPhrase.now(home, language: .default), "3 need you")
     }
 
     func testADecisionBesideATestIsCountedAndNamedApart() async throws {
@@ -286,17 +287,28 @@ final class FactoryOverviewTests: XCTestCase {
                 item(3, tone: "needs_dan", action: "Decide the label names"),
                 item(4, tone: "needs_dan", action: "Decide"),
                 item(5, tone: "working"),
+                item(6, tone: "needs_dan", action: "Decide"),
             ],
-            counts: (2, 1, 0, 0)
+            counts: (3, 1, 0, 0)
         ))
-        let data = try await readDelivery(value, labels: [3: ["needs-decision"], 4: ["awaiting-test"]]).data
-        XCTAssertEqual([data.needsDan, data.count(.test), data.working], [1, 1, 1])
-        XCTAssertEqual(data.items.map(\.id), [3, 4, 5])
+        let data = try await readDelivery(
+            value, labels: [3: ["needs-decision"], 4: ["awaiting-test"], 6: ["awaiting-test"]]
+        ).data
+        XCTAssertEqual([data.needsDan, data.count(.test), data.working, data.needsYouTotal], [1, 2, 1, 3])
+        XCTAssertEqual(data.items.map(\.id), [3, 4, 6])
         XCTAssertEqual(data.items.first?.line, "Decide the label names")
-        XCTAssertEqual(
-            JarvisWidgetPhrase.deliveryNeedsYou(data, language: .default), "1 decision \u{00b7} 1 test"
+        XCTAssertEqual(JarvisNeedsYouTone(decisions: data.needsDan, tests: data.count(.test)), .decision)
+
+        var snapshot = JarvisWidgetSnapshot(delivery: .init(status: .ok, value: data))
+        snapshot.updateFactory(
+            now: checkedAt.addingTimeInterval(60), calendar: .current, language: .default, tasks: [], confirmations: []
         )
-        XCTAssertEqual(JarvisWidgetPhrase.label(.needsDan, in: data, language: .default), "Decisions")
+        let factory = try XCTUnwrap(snapshot.factory.value)
+        XCTAssertEqual([factory.awaiting, factory.count(.test), factory.needsYouTotal], [1, 2, 3])
+        XCTAssertEqual(JarvisWidgetPhrase.factoryLockDetail(factory), "2 awaiting test \u{00b7} 1 decision")
+        XCTAssertEqual(
+            JarvisWidgetPhrase.now(try XCTUnwrap(snapshot.home.value), language: .default), "3 need you"
+        )
     }
 
     func testWrongStatusOrProjectIsAnInvalidResponse() {
@@ -320,9 +332,11 @@ final class FactoryOverviewTests: XCTestCase {
         XCTAssertEqual([data.needsDan, data.working, data.queued, data.done], [1, 2, 2, 1])
         XCTAssertEqual(data.items.first?.line, "Decide the label names")
         XCTAssertEqual(JarvisWidgetPhrase.deliveryDetail(data.items[0]), "PR open 2/7 \u{00b7} High \u{00b7} daily")
-        XCTAssertEqual(JarvisWidgetPhrase.deliveryNeedsYou(data, language: .default), "1 needs you")
+        XCTAssertEqual(JarvisWidgetPhrase.needsYou(data.needsYouTotal, language: .default), "1 needs you")
         XCTAssertEqual(JarvisWidgetKind.deliveryMedium.topic, .delivery)
-        XCTAssertEqual(JarvisWidgetLink.destination(for: JarvisWidgetLink.url(for: .delivery)), .softwareFactory)
+        for topic in [JarvisWidgetKind.deliveryMedium.topic, JarvisWidgetKind.lockFactory.topic] {
+            XCTAssertEqual(JarvisWidgetLink.destination(for: JarvisWidgetLink.url(for: topic)), .softwareFactory)
+        }
     }
 
     func testDeliveryWidgetTurnsStaleWhenTheBackendStopsRecheckingAndKeepsTheNumbers() throws {
@@ -471,7 +485,10 @@ final class FactoryOverviewTests: XCTestCase {
             let age = JarvisWidgetPhrase.asOf(
                 home.generatedAt, isStale: stale, now: date, language: .default, calendar: utc
             )
-            XCTAssertEqual(JarvisWidgetPhrase.decisionLine(home.approvals, asOf: age, language: .default), line)
+            XCTAssertEqual(
+                JarvisWidgetPhrase.decisionLine(home.approvals, tests: home.tests ?? 0, asOf: age, language: .default),
+                line
+            )
 
             // A current "nothing" is the empty state; an old one keeps its figures, marked old.
             switch entry(.factory).factory {
@@ -486,6 +503,20 @@ final class FactoryOverviewTests: XCTestCase {
         try check(current, status: .offline, line: old)
         try check(partial, line: old)
         try check(current, after: 31 * 60, line: old)
+
+        // Tests seen before a disconnect stay counted, marked old; a fresh read that finds none clears them.
+        var testing = current
+        testing.tests = 3
+        try check(testing, status: .offline, line: "3 need you \u{00b7} As of 12:00")
+        try check(testing, after: 31 * 60, line: "3 need you \u{00b7} As of 12:00")
+        var snapshot = JarvisWidgetSnapshot(delivery: .init(status: .offline, value: testing))
+        snapshot.updateFactory(now: written, calendar: utc, language: .default, tasks: [], confirmations: [])
+        XCTAssertEqual(snapshot.factory.value?.needsYouTotal, 3)
+        snapshot.delivery = .init(status: .ok, value: current)
+        snapshot.updateFactory(now: written, calendar: utc, language: .default, tasks: [], confirmations: [])
+        XCTAssertEqual(snapshot.factory.status, .ok)
+        XCTAssertEqual(snapshot.factory.value?.needsYouTotal, 0)
+        XCTAssertEqual(snapshot.home.value?.needsYouTotal, 0)
     }
 
     func testFailedAndPausedTasksNeverReadAsQuietAndAreCountedBeyondTheFiveRows() throws {
@@ -512,8 +543,11 @@ final class FactoryOverviewTests: XCTestCase {
         XCTAssertEqual(line(data), "1 failed")
         XCTAssertEqual(line(data, asOf: "As of 12:00"), "1 failed \u{00b7} As of 12:00")
         data.awaiting = 2
-        XCTAssertEqual(line(data), "2 need you")
-        XCTAssertNil(line(factory([])))
+        XCTAssertEqual(line(data), "2 need you \u{00b7} 1 failed")
+        let quiet = factory([])
+        XCTAssertNil(line(quiet))
+        XCTAssertNil(JarvisWidgetPhrase.factoryLockDetail(quiet))
+        XCTAssertEqual(JarvisNeedsYouTone(decisions: quiet.awaiting, tests: quiet.count(.test)), .quiet)
 
         // A snapshot stored before the total existed still decodes and counts its rows.
         var object = try XCTUnwrap(
@@ -550,13 +584,13 @@ final class FactoryOverviewTests: XCTestCase {
         XCTAssertEqual(failed.tasks.map(\.status), [.failed])
         XCTAssertEqual(failed.tasks.map(\.action), [nil])
         XCTAssertEqual(attention(failed), "1 failed")
-        XCTAssertEqual(JarvisWidgetPhrase.factoryPullRequest(failed), "PR 57 \u{00b7} checks failed")
+        XCTAssertEqual(JarvisWidgetPhrase.factoryLockDetail(failed), "PR 57 \u{00b7} checks failed")
         XCTAssertEqual(counts(try factory("Paused", checks: "failure")), [0, 1, 0, 0])
 
         let passed = try factory("Ready", checks: "success")
         XCTAssertEqual(counts(passed), [0, 0, 0, 1])
         XCTAssertNil(attention(passed))
-        XCTAssertEqual(JarvisWidgetPhrase.factoryPullRequest(passed), "PR 57 \u{00b7} checks passed")
+        XCTAssertEqual(JarvisWidgetPhrase.factoryLockDetail(passed), "PR 57 \u{00b7} checks passed")
     }
 
     func testASnapshotWrittenBeforeTheDeliverySectionStillDecodes() throws {

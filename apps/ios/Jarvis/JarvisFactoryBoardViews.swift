@@ -49,8 +49,8 @@ struct FactoryBoardView: View {
             HStack(spacing: 0) {
                 ForEach(FactoryFloor.columnCounts(board), id: \.column) { item in
                     let isNeeds = item.column == .needsDan && item.count > 0
-                    let split = item.column == .needsDan && tests > 0
-                        ? "\(FactoryAwaitingTest.decisions(decisions)), \(FactoryAwaitingTest.tests(tests))"
+                    let split = isNeeds
+                        ? "\(FactoryAwaitingTest.tests(tests)), \(FactoryAwaitingTest.decisions(decisions))"
                         : nil
                     Button { onJump(item.column) } label: {
                         VStack(spacing: theme.spacing.xxSmall) {
@@ -62,10 +62,15 @@ struct FactoryBoardView: View {
                                 .foregroundStyle(palette.inkMuted)
                                 .lineLimit(1)
                                 .minimumScaleFactor(0.7)
-                            if split != nil {
+                            if isNeeds {
                                 Text(FactoryAwaitingTest.tests(tests))
                                     .jarvisType(.micro)
-                                    .foregroundStyle(palette.info)
+                                    .foregroundStyle(tests > 0 ? palette.info : palette.inkMuted)
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.7)
+                                Text(FactoryAwaitingTest.decisions(decisions))
+                                    .jarvisType(.micro)
+                                    .foregroundStyle(decisions > 0 ? palette.critical : palette.inkMuted)
                                     .lineLimit(1)
                                     .minimumScaleFactor(0.7)
                             }

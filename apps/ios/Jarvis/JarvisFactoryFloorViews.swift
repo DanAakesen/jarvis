@@ -300,10 +300,10 @@ struct FactoryFloorView: View {
     }
 
     private func needsLines(_ summary: FactoryFloorSummary) -> [FactoryKpiCell.Line] {
-        guard summary.tests > 0 else { return [.init("\(summary.failing) failing")] }
+        guard summary.needsYou > 0 else { return [.init("\(summary.failing) failing")] }
         var lines: [FactoryKpiCell.Line] = [
+            .init(FactoryAwaitingTest.tests(summary.tests), tone: summary.tests > 0 ? .test : .quiet),
             .init(FactoryAwaitingTest.decisions(summary.decisions), tone: summary.decisions > 0 ? .alert : .quiet),
-            .init(FactoryAwaitingTest.tests(summary.tests), tone: .test),
         ]
         if summary.failing > 0 { lines.append(.init("\(summary.failing) failing")) }
         return lines

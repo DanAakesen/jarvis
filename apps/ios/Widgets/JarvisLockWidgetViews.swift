@@ -99,7 +99,8 @@ struct JarvisLockTasksWidgetView: View {
     }
 }
 
-/// The Factory: how many run, what needs attention, and the pull request that failed or is in review.
+/// The Factory: how many run, what needs attention, and either how that splits or the pull request that failed or
+/// is in review. The Lock Screen is drawn in one colour, so the words carry the difference.
 struct JarvisLockFactoryWidgetView: View {
     let entry: JarvisWidgetEntry
 
@@ -115,11 +116,13 @@ struct JarvisLockFactoryWidgetView: View {
                         .font(JarvisWidgetType.text(12))
                         .lineLimit(1)
                         .minimumScaleFactor(0.8)
-                    if let third = JarvisWidgetPhrase.factoryPullRequest(data) {
+                    if let third = JarvisWidgetPhrase.factoryLockDetail(data) {
+                        // The split of what needs Dan is counts only; a pull request line is redacted when locked.
                         Text(third)
                             .font(JarvisWidgetType.text(12))
                             .lineLimit(1)
-                            .privacySensitive()
+                            .minimumScaleFactor(0.8)
+                            .privacySensitive(data.needsYouTotal == 0)
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)

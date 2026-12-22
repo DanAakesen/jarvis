@@ -144,7 +144,7 @@ struct FactoryDeliveryHomeCard: View {
         )
         if let item = data.items.first {
             attention(item)
-        } else if !isStale && data.needsDan == 0 && (data.tests ?? 0) == 0 {
+        } else if !isStale && data.needsYouTotal == 0 {
             quiet("Nothing needs you.")
         }
         if isStale { freshness(data) }
