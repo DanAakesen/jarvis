@@ -1691,7 +1691,7 @@ export function createFactoryBoard(
     };
     // An agent that stopped on work awaiting his test is history: the card must not read as crashed, expired or failing.
     if (testing && card.task) {
-      card.task.activity = awaitingTestActivity;
+      card.task.activity = card.pr?.checks === 'failing' ? 'Not ready for your test — checks are failing' : awaitingTestActivity;
       card.task.latestSessionEndReason = null;
     }
     columns.find(({ id }) => id === status)!.cards.push(card);

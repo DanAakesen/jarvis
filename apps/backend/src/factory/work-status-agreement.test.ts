@@ -204,6 +204,8 @@ async function readOverview(records: ReleaseViewRecords, mergedAt: number, answe
         pull: { number: 77, url: pullUrl, mergeSha: sha, mergedAt: new Date(mergedAt).toISOString(), baseBranch: world.base ?? 'main' },
         readAt: now, failed: false,
       });
+  } else if (world.pull?.state === 'closed') {
+    evidence.set(20, { pull: null, readAt: now, failed: false });
   }
   const openPull: FactoryBoardPullRequestSource[] = world.pull?.state === 'open'
     ? [{ number: 77, body: 'Closes #20', url: pullUrl, draft: world.pull.draft ?? false }] : [];

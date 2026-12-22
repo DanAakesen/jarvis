@@ -69,13 +69,18 @@ export interface DeployNeedLookup {
 }
 
 /**
- * The issues whose delivery evidence is read: closed ones still inside the done window, and open ones whose task already merged its pull
- * request (the change is delivered even though the issue cleanup has not happened).
+ * The issues whose delivery evidence is read: closed ones still inside the done window, open ones whose task already merged its pull
+ * request (the change is delivered even though the issue cleanup has not happened), and open ones that ask for Dan's test and have no open
+ * pull request (he is only invited to try what has shipped, also when no Factory task did the work).
  */
 export function issuesNeedingEvidence(board: FactoryBoard, tasks: ReadonlyMap<string, TaskRecord>, now: number): BoardCard[] {
   return board.columns.flatMap((column) => column.cards).filter((card) => card.issue.state === 'closed'
     ? isRecentlyClosed(card, now)
-    : mergedTaskOf(card, tasks) !== undefined);
+    : readsOpenEvidence(card, tasks));
+}
+
+function readsOpenEvidence(card: BoardCard, tasks: ReadonlyMap<string, TaskRecord>): boolean {
+  return mergedTaskOf(card, tasks) !== undefined || (awaitsDanTest(card.issue) && !card.pr);
 }
 
 function mergedTaskOf(card: BoardCard, tasks: ReadonlyMap<string, TaskRecord>): TaskRecord | undefined {
@@ -174,13 +179,31 @@ interface Derived {
   readonly awaitingTest?: true;
 }
 
-/** Dan's test is all that is left: it counts with what needs him, but is never a decision, running work or a failure. What shipped stays. */
-function asTest(derived: Derived): Derived {
+/** What stops Dan from trying the work, as far as it was read; null when nothing read says so. */
+function testBlocker(card: BoardCard, merged: boolean, evidence: IssueEvidence | undefined, shipped: Derived | null): string | null {
+  if (shipped) {
+    switch (shipped.rollout?.status) {
+      case 'verified':
+      case 'not_required': return null;
+      case 'failed': return 'the deployment failed';
+      case 'pending': return 'still deploying';
+      default: return 'deployment not confirmed';
+    }
+  }
+  if (!merged && card.pr) return card.pr.checks === 'failing' ? 'checks are failing' : null;
+  return merged || evidence?.failed !== false ? 'deployment not confirmed' : null;
+}
+
+/**
+ * Dan's test is all that is left: it counts with what needs him, but is never a decision, running work or a failure. What shipped stays.
+ * He is only asked to try it when nothing stops him; the action is never empty, because clients require one on `needs_dan`.
+ */
+function asTest(derived: Derived, blocker: string | null): Derived {
   return {
     ...derived,
     tone: 'needs_dan',
-    headline: derived.rollout?.status === 'failed' ? `${awaitingTestActivity} — the deployment failed` : awaitingTestActivity,
-    action: 'Try it and say whether it works',
+    headline: blocker ? 'Not ready for your test' : awaitingTestActivity,
+    action: blocker ? `Nothing to try yet — ${blocker}` : 'Try it and say whether it works',
     awaitingTest: true,
   };
 }
@@ -318,20 +341,19 @@ function deriveOpen(card: BoardCard, column: string, task: TaskRecord | undefine
 }
 
 /**
- * An open issue whose task merged its pull request is told by the delivery evidence, the same reading as a closed issue: delivered stays
- * delivered while the issue cleanup is pending, and a rollout that is running, failed or unconfirmed is told as it is. Only an explicit
- * decision label outranks it, because the issue is then waiting for Dan whatever shipped. A test label keeps the shipped evidence but says the
- * test is what is left.
+ * An open issue with delivery evidence (`readsOpenEvidence`) is told by it, the same reading as a closed issue: delivered stays delivered
+ * while the issue cleanup is pending, and a rollout that is running, failed or unconfirmed is told as it is. Only an explicit decision label
+ * outranks it, because the issue is then waiting for Dan whatever shipped. A test label keeps the shipped evidence but says the test is what
+ * is left.
  */
 function deriveOpenWithEvidence(
   card: BoardCard, column: string, task: TaskRecord | undefined, evidence: IssueEvidence | undefined, input: OverviewInput,
 ): Derived {
-  const shipped = task?.pullRequest?.state === 'merged' && evidence?.pull && !decisionOf(card)
-    ? deriveClosed(card, evidence, input) : null;
+  const shipped = evidence?.pull && !decisionOf(card) ? deriveClosed(card, evidence, input) : null;
   if (awaitsDanTest(card.issue)) {
     return asTest(shipped ?? {
       tone: 'needs_dan', headline: awaitingTestActivity, action: null, steps: testSteps(card.pr), rollout: null, lookup: null, needOf: null,
-    });
+    }, testBlocker(card, task?.pullRequest?.state === 'merged', evidence, shipped));
   }
   return shipped ?? deriveOpen(card, column, task);
 }
@@ -384,7 +406,7 @@ export function buildFactoryOverview(input: OverviewInput): OverviewBuild {
       const closed = card.issue.state === 'closed';
       if (closed && !isRecentlyClosed(card, now)) continue;
       const task = card.task ? input.tasks.get(card.task.id) : undefined;
-      const evidence = closed || mergedTaskOf(card, input.tasks) ? input.evidence.get(card.issue.number) : undefined;
+      const evidence = closed || readsOpenEvidence(card, input.tasks) ? input.evidence.get(card.issue.number) : undefined;
       const derived = closed ? deriveClosed(card, evidence, input) : deriveOpenWithEvidence(card, column.id, task, evidence, input);
       if (derived.lookup) lookups.add(derived.lookup);
       if (derived.needOf) needs.set(derived.needOf.sha, derived.needOf);
