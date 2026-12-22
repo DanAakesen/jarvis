@@ -99,8 +99,9 @@ export function voiceCaption(state) {
   if (line) return { text: line, speaker: state.transcript ? state.speaker : "assistant" };
   return { text: state.muted ? "Microphone muted" : "Speak when you’re ready.", speaker: null };
 }
-/** Whether the desktop window shows the bar of a running call under the page. Everywhere except where the call already
- *  has its voice screen: on Chat, and on a page with Chat beside it. One bar for the window; Home's composer steps aside. */
+/** Whether a running call takes the slot under the page: Chat's composer in the desktop window, the call bar in the
+ *  widget. Everywhere except where the call already has its voice screen: on Chat, and on a page with Chat beside it.
+ *  One slot for the window; Home's own composer steps aside. */
 export function desktopCallBar({ voice, page, beside }) {
   return !!voice && page !== "chat" && !beside;
 }

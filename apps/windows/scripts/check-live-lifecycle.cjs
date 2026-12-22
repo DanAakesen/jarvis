@@ -67,8 +67,8 @@ function mediaStubs(){
         return box.width>0&&box.left>=0&&box.top>=0&&box.right<=innerWidth&&box.bottom<=innerHeight&&e.contains(hit);
       });
       return {captures:captures.map(c=>c.kind+(c.track.readyState==="live"?":live":":ended")),sending:sender?.track?captures.findIndex(c=>c.track===sender.track):null,
-        preview:shown?captures.findIndex(c=>c.track===shown):null,stop:reach(".share-preview__stop"),bar:!!document.querySelector(".jv-vbar"),
-        // End is the call bar's, the voice view's or the composer's own where the composer carries the call.
+        preview:shown?captures.findIndex(c=>c.track===shown):null,stop:reach(".share-preview__stop"),bar:!!document.querySelector(".desktop-call"),
+        // `bar` is the call shown outside Chat: Chat's composer in the full app, the call bar in the widget. End is that one's, the voice view's or Chat's composer's.
         end:reach('button[aria-label^="End voice"]')};
     },
     // The capture ends on its own: the window closed, the camera was unplugged, the system's own Stop.
@@ -142,7 +142,7 @@ run({name:"live-lifecycle",native:true,live:true,timeout:400000,workspace:(op,in
       v=>v.s.sending===index&&v.s.captures.length===index+1&&v.s.captures[index].endsWith(":live")&&v.shares===sent&&v.stops===stops);
     return s;
   };
-  const endFromBar=async()=>{await press("End voice",".jv-vbar");await sleep(500);};
+  const endAway=async()=>{await press("End voice and return to typing",".desktop-call .jv-ic-voice-controls");await sleep(500);};
   // The widget at the size and placement main gives its window on a 1920×1040 work area, docked right.
   const frame=require("electron").BrowserWindow.fromWebContents(wc);
   const widgetWindow=async()=>{
@@ -207,7 +207,7 @@ run({name:"live-lifecycle",native:true,live:true,timeout:400000,workspace:(op,in
       await is(kind+": nothing is captured again on its own",await cap(),v=>v.captures.length===index+1&&v.preview===null);
       await share();
       await rail("Notes");
-      await endFromBar();
+      await endAway();
       await is(kind+": End from another page ends the capture chosen during the call, and the call once",{s:await cap(),stops:live.stops},v=>v.s.captures.every(c=>c.endsWith(":ended"))&&v.s.preview===null&&v.stops===stops+1&&!v.s.bar);
       await rail("Chat");
       await is(kind+": after End nothing is shared or captured again",await cap(),v=>v.preview===null&&v.captures.length===index+2);
@@ -258,7 +258,7 @@ run({name:"live-lifecycle",native:true,live:true,timeout:400000,workspace:(op,in
       await expect("from "+from+": the call takes the picked camera",async()=>cap(),v=>v.sending===index&&v.captures.length===index+1&&v.captures[index].endsWith(":live"),4000);
       await is("from "+from+": no End was sent",{stops:live.stops},v=>v.stops===stops);
       await rail("Notes");
-      await endsPick("from "+from+", ended on another page",endFromBar);
+      await endsPick("from "+from+", ended on another page",endAway);
       await rail("Chat");
     });
   }
@@ -338,7 +338,7 @@ run({name:"live-lifecycle",native:true,live:true,timeout:400000,workspace:(op,in
     await rail("Notes");await rail("Home");
     await is("a 503 while a call runs does not end the call or its share",await cap(),v=>v.bar&&v.captures.at(-1).endsWith(":live")&&v.sending===v.captures.length-1);
     server.down=false;
-    await endFromBar();
+    await endAway();
     await rail("Chat");
   });
 

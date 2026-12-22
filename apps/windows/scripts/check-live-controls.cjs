@@ -1,5 +1,5 @@
 // Offline, rendered: the Live call's controls as Dan sees and uses them. The real Electron window (hidden from creation, never shown or focused),
-// the real Windows page (src/chat: Interactive thread, compact browser summary, Manual voice screen and the call bar on another page), the real Live host preload
+// the real Windows page (src/chat: Interactive thread, compact browser summary, Manual voice screen and Chat's composer on another page), the real Live host preload
 // (window.jarvisLive) and the real Live controller (shared/live-voice.mjs) around a SYNTHETIC main process: the owner:live-* channels answer what this script says,
 // no host, no relay, no account, no network and no device. Until the mic-only step there is no RTCPeerConnection (the peer's offer is never asked for). The microphone is an oscillator stream that is
 // never played. Keyboard presses go through Chromium's in-process input pipeline of the hidden page with renderer focus emulation (the debugger protocol), never the
@@ -8,19 +8,19 @@
 // row), the exact stop each button sends and the one note it leaves (and the device's own report as its own word); the stops disabled and explained while reconnecting;
 // the uncertainty notice (an ambiguous reply stays until the verified answer's row of the SAME conversation is in History; another conversation's row and a timeout never
 // clear it); keyboard use (Tab order, Enter and Space, focus kept, a visible focus ring, disabled stops skipped, Mute by key); the fixed Voice band and the composer
-// holding every control, with nothing clipped, covered or off screen, in the Interactive thread, the compact browser summary, Manual and the call bar, at two window
+// holding every control, with nothing clipped, covered or off screen, in the Interactive thread, the compact browser summary, Manual and another page, at two window
 // sizes; text contrast of the state words; and that the conversation and an unrelated draft are still there after End; that, with the device's Voice model set to Live, the one Voice button is an explicit press that starts
 // nothing by itself and can start another call after End (there is no standalone Live button), and that the same button is the Realtime path once the device is set back to Realtime 2.1.
 // Its last two steps run on one more Live call and then on Usage. The call gets a SYNTHETIC peer connection (an offer with a documentation-range candidate, no network) and a synthetic remote track
 // that a recorded speaker element "plays" (play and pause are recorded, never run: no audio device is opened and nothing is audible). On that call Mute microphone is the only mute, the muted
 // microphone stays disabled, one typed message goes to the same call, and the synthetic playback is neither paused, detached nor restarted. Then the Usage page: Jarvis estimates → the Live voice panel
 // is drawn for each shared fixture case (tests/fixtures/live-usage.fixtures.json, served unchanged at its own period; only the page's first, unasserted read at its default period has the period set), and a call with no end seen shows an unknown provider duration and an unknown charge, never 0.
-// Last, two more Live calls are ended from the call bar with Usage open: Jarvis estimates read again after End and show the provider's later answer, a read still in flight at End never replaces it and the report read before End is not shown on opening again; and with a stale Azure bill (one 429) there is exactly one refresh warning, with Refresh, that End neither repeats nor answers again and that is not told a second time on returning to Azure.
+// Last, two more Live calls are ended from the composer with Usage open: Jarvis estimates read again after End and show the provider's later answer, a read still in flight at End never replaces it and the report read before End is not shown on opening again; and with a stale Azure bill (one 429) there is exactly one refresh warning, with Refresh, that End neither repeats nor answers again and that is not told a second time on returning to Azure.
 // A call whose Live start result names reserved video (the host's `reserveVideo`, negotiated) shows one "Video · Not shared · Choose camera or screen" row and nothing is captured; a call that reserved nothing shows no video row.
 // On that same reserved call "+" offers the Jarvis window, the entire screen and the camera from the start (and only there, and only while nothing is shared), and a choice made there goes through the one Live path: the host is told
 // `started` first, the capture (a synthetic canvas stream, never a device) is attached to the offer's video section only after it applied, a refusal releases it with nothing attached, Stop and End release it, a lookup keeps running
 // through a share and its Stop with no stop sent for it, End with the monitor choice still open closes it with nothing captured, and a call that reserved nothing offers no camera or screen in "+". Last, a Realtime 2.1 call ended
-// from the call bar with Usage open reads the report again once, as a Live call does.
+// from the composer with Usage open reads the report again once, as a Live call does.
 // Not covered: a real peer, host or device, audible audio, real Live usage from a host, production ids and the light theme. Build first (vite build) and run with Electron: npx electron scripts/check-live-controls.cjs
 const {run}=require("./chat-harness.cjs");
 const fixtureCases=require("../tests/fixtures/live-usage.fixtures.json").cases;
@@ -71,7 +71,7 @@ function pageProbe(){
         stop:stop?{label:stop.getAttribute("aria-label"),disabled:stop.disabled}:null};
     }),
     words:()=>({note:one(".jv-livework__note")?.textContent??"",caption:one(".jv-ic-voice__caption")?.textContent??"",state:one(".jv-ic-voice__state")?.textContent??"",
-      barState:one(".jv-vbar__text")?.textContent??"",barSmall:one(".jv-vbar small")?.textContent??"",barStatus:one(".jv-vbar .jv-sr[role=status]")?.textContent??""}),
+      awayState:one(".desktop-call .jv-ic-voice__state")?.textContent??"",awayCaption:one(".desktop-call .jv-ic-voice__caption")?.textContent??""}),
     notices:()=>all(".jv-unanswered").map(e=>({id:e.dataset.unanswered,owner:e.closest("[data-message]")?.dataset.message??(e.closest(".jv-ic-compact")?"compact":null),text:e.textContent.trim(),
       role:e.getAttribute("role"),hidden:!!e.closest("[aria-hidden=true]")||getComputedStyle(e).display==="none"||e.getClientRects().length===0})),
     active:()=>{
@@ -307,11 +307,11 @@ run({name:"live-controls",native:true,live:true,timeout:600000,workspace:(op,inp
   });
 
   await step("before the call",async()=>{
-    const before=await wc.executeJavaScript(`({live:typeof window.jarvisLive,win:typeof window.jarvisWindow,extra:document.querySelectorAll('.jv-livework,.jv-ic-voice-controls,.jv-ic-voice,.jv-vbar').length,
+    const before=await wc.executeJavaScript(`({live:typeof window.jarvisLive,win:typeof window.jarvisWindow,extra:document.querySelectorAll('.jv-livework,.jv-ic-voice-controls,.jv-ic-voice,.desktop-call').length,
       voice:!!document.querySelector('.jv-dock [data-slot=voice]'),entry:[...document.querySelectorAll('.jv-dock button')].filter(b=>b.getAttribute('aria-label')==='Start a Live call').map(b=>b.textContent.trim()),
       textarea:Math.round(document.querySelector('.jv-dock textarea').getBoundingClientRect().width),preview:document.body.innerText.includes('Preview')})`);
     measured.before=before;
-    await is("the Live host is present and, before a call, the composer offers Voice only (no standalone Live button) and no Live control, work line or call bar is drawn",before,
+    await is("the Live host is present and, before a call, the composer offers Voice only (no standalone Live button) and no Live control, work line or voice band is drawn",before,
       s=>s.live==="object"&&s.win==="object"&&s.extra===0&&s.voice&&s.entry.length===0);
     await is("nothing started by itself: no Live start, no Realtime start and no microphone before a press",{live:live.starts,realtime:calls.start,mic:await p("mic")},s=>s.live===0&&s.realtime===0&&!s.mic);
     await is("the page reads as connected (no Preview label) and has a conversation",{preview:before.preview,turns:(await p("turns")).length},s=>!s.preview&&s.turns>=2);
@@ -484,16 +484,16 @@ run({name:"live-controls",native:true,live:true,timeout:600000,workspace:(op,inp
     await is(tag+": the Manual voice screen shows the work list and the stops",{rows:m.words.length,hits:m.hits.length},s=>s.rows===5&&s.hits>=5);
     await is(tag+": the controls and work are inside the screen, uncovered and at least 24 by 24",{seen:m.seen.filter(x=>!x.in),bad:m.hits.filter(x=>!x.ok),min:[m.sizes.minW,m.sizes.minH]},s=>s.seen.length===0&&s.bad.length===0&&s.min[0]>=24&&s.min[1]>=24);
   };
-  const bar=async tag=>{
+  const away=async tag=>{
     await renewNote();
-    const m={vp:await lv("viewport"),fit:await lv("fit",".jv-vbar"),box:await lv("box",".jv-vbar"),hits:await lv("hit",".jv-vbar button:not(:disabled)"),sizes:await lv("sizes",".jv-vbar button"),words:await wordsOf(),
-      small:await lv("trunc",".jv-vbar small"),buttons:await lv("buttons",".jv-vbar")};
+    const m={vp:await lv("viewport"),fit:await lv("fit",".desktop-call"),box:await lv("box",".desktop-call .jv-dock"),hits:await lv("hit",".desktop-call button:not(:disabled)"),
+      sizes:await lv("sizes",".desktop-call .jv-ic-voice-controls button"),words:await wordsOf(),buttons:await lv("buttons",".desktop-call .jv-ic-voice-controls")};
     measured[tag]=m;
-    await is(tag+": the call bar is inside the window with every control and no clipped content",{l:m.box?.l,r:m.box?.r,vw:m.vp.w,n:m.fit?.n,out:m.fit?.outside},s=>s.l>=0&&s.r<=s.vw&&s.n===0);
-    await is(tag+": the bar has Mute, Stop all work and End and no speaker control, each uncovered and at least 24 by 24",{names:names(m.buttons),bad:m.hits.filter(x=>!x.ok),min:[m.sizes.minW,m.sizes.minH]},
+    await is(tag+": the composer is inside the window with every control and no clipped content",{l:m.box?.l,r:m.box?.r,b:m.box?.b,vw:m.vp.w,vh:m.vp.h,n:m.fit?.n,out:m.fit?.outside},s=>s.l>=0&&s.r<=s.vw&&s.b<=s.vh&&s.n===0);
+    await is(tag+": the composer has Mute, Stop all work and End and no speaker control, each uncovered and at least 24 by 24",{names:names(m.buttons),bad:m.hits.filter(x=>!x.ok),min:[m.sizes.minW,m.sizes.minH]},
       s=>["Mute microphone","Stop all work","End voice"].every(l=>s.names.some(n=>n.startsWith(l)))&&!s.names.some(n=>/speaker|Hear Jarvis/i.test(n))&&s.bad.length===0&&s.min[0]>=24&&s.min[1]>=24);
-    await is(tag+": the bar says how many run and carries the note, with the whole note for a screen reader",{state:m.words.barState,small:m.words.barSmall,status:m.words.barStatus},
-      s=>/4 running/.test(s.state)&&s.small.length>0&&/^Device reports it did not stop: /.test(s.status)&&s.status.includes(longName));
+    await is(tag+": the voice band says how many run and carries the whole note",{state:m.words.awayState,caption:m.words.awayCaption},
+      s=>/4 running/.test(s.state)&&/^Device reports it did not stop: /.test(s.caption)&&s.caption.includes(longName));
   };
 
   await step("Interactive thread at the full size",async()=>{await h.resize(1360,940);await thread("thread-1360");});
@@ -506,18 +506,18 @@ run({name:"live-controls",native:true,live:true,timeout:600000,workspace:(op,inp
     await until(()=>wc.executeJavaScript("!!document.querySelector('.jv-chatscroll')"),"the thread is back");
   });
   await step("Manual voice screen at the full size",async()=>{await press("Manual",".jv-mode-switch");await until(()=>wc.executeJavaScript("!!document.querySelector('.voice-view')"),"Manual voice view");await sleep(300);await manual("manual-1360");});
-  await step("call bar on another page at the full size",async()=>{
+  await step("composer on another page at the full size",async()=>{
     await press("Notes",".jv-rail");
-    await until(()=>wc.executeJavaScript("!!document.querySelector('.jv-vbar')"),"call bar");
+    await until(()=>wc.executeJavaScript("!!document.querySelector('.desktop-call .jv-dock')"),"the composer on Notes");
     await sleep(300);
-    await bar("bar-1360");
+    await away("away-1360");
     const active=()=>lv("active");
-    await lv("focus",'.jv-vbar [aria-label="Mute microphone"]');
+    await lv("focus",'.desktop-call [aria-label="Mute microphone"]');
     await tab();
-    await is("in the call bar, Tab goes Mute to Stop all work to End",await (async()=>{const out=[(await active())?.label];await tab();out.push((await active())?.label);return out;})(),
-      o=>/^Stop all work/.test(o[0]??"")&&o[1]==="End voice");
+    await is("in the composer on another page, Tab goes Mute to Stop all work to End",await (async()=>{const out=[(await active())?.label];await tab();out.push((await active())?.label);return out;})(),
+      o=>/^Stop all work/.test(o[0]??"")&&o[1]==="End voice and return to typing");
   });
-  await step("call bar at the narrow size",async()=>{await h.resize(760,680);await bar("bar-760");});
+  await step("composer on another page at the narrow size",async()=>{await h.resize(760,680);await away("away-760");});
   await step("Manual voice screen at the narrow size",async()=>{
     await press("Chat",".jv-rail");
     await until(()=>wc.executeJavaScript("!!document.querySelector('.voice-view')"),"Manual voice view");
@@ -542,7 +542,7 @@ run({name:"live-controls",native:true,live:true,timeout:600000,workspace:(op,inp
   await step("End",async()=>{
     await h.resize(1360,940);
     await press("End voice and return to typing",dockControls);
-    await expect("End ends the call once, and the controls, work list and band are gone",async()=>({stops:live.stops,left:await wc.executeJavaScript("document.querySelectorAll('.jv-livework,.jv-ic-voice,.jv-ic-voice-controls,.jv-vbar').length"),
+    await expect("End ends the call once, and the controls, work list and band are gone",async()=>({stops:live.stops,left:await wc.executeJavaScript("document.querySelectorAll('.jv-livework,.jv-ic-voice,.jv-ic-voice-controls,.desktop-call').length"),
       buttons:names(await lv("buttons",".jv-dock")).filter(n=>/^(Stop|Mute speaker|Hear Jarvis again)/.test(n))}),s=>s.stops===1&&s.left===0&&s.buttons.length===0);
     await expect("the conversation, the answer located for the verified press and Dan's unrelated draft are all still there",async()=>({turns:(await p("turns")).map(t=>t.text),field:(await p("field"))?.value}),
       s=>s.turns.some(t=>t.includes("What is on my calendar tomorrow?"))&&s.turns.some(t=>t.includes("The 7:12 train is booked."))&&s.turns.some(t=>t.includes("Cancel my 3 pm"))&&s.field==="Remember to call the dentist");
@@ -557,7 +557,7 @@ run({name:"live-controls",native:true,live:true,timeout:600000,workspace:(op,inp
     await until(async()=>live.starts===2&&await wc.executeJavaScript("!!document.querySelector('.jv-ic-voice-controls')"),"the second live call");
     await is("a second press starts a second Live call once and never opens Realtime",{before,starts:live.starts,realtime:calls.start,stops:live.stops},s=>s.before.live===1&&s.starts===2&&s.realtime===0&&s.stops===1);
     await press("End voice and return to typing",dockControls);
-    await expect("the second End ends only that call and the controls are gone",async()=>({stops:live.stops,left:await wc.executeJavaScript("document.querySelectorAll('.jv-livework,.jv-ic-voice,.jv-ic-voice-controls,.jv-vbar').length")}),s=>s.stops===2&&s.left===0);
+    await expect("the second End ends only that call and the controls are gone",async()=>({stops:live.stops,left:await wc.executeJavaScript("document.querySelectorAll('.jv-livework,.jv-ic-voice,.jv-ic-voice-controls,.desktop-call').length")}),s=>s.stops===2&&s.left===0);
     // With the device set back to Realtime 2.1 the same press is the Realtime path: one owner:voice-start, no Live start.
     voiceModel.value="realtime";
     await p("type","");
@@ -620,7 +620,7 @@ run({name:"live-controls",native:true,live:true,timeout:600000,workspace:(op,inp
         async()=>({field:(await p("field"))?.value,alert:await p("alert"),notices:(await lv("notices")).map(n=>n.id+"|"+n.text).sort().join()}),
         s=>s.field===""&&s.alert.length===0&&s.notices===noticesBefore);
       await press("End voice and return to typing",dockControls);
-      await expect("End ends this one call once and its controls are gone",async()=>({stops:live.stops-base.stops,left:await wc.executeJavaScript("document.querySelectorAll('.jv-livework,.jv-ic-voice,.jv-ic-voice-controls,.jv-vbar').length")}),s=>s.stops===1&&s.left===0);
+      await expect("End ends this one call once and its controls are gone",async()=>({stops:live.stops-base.stops,left:await wc.executeJavaScript("document.querySelectorAll('.jv-livework,.jv-ic-voice,.jv-ic-voice-controls,.desktop-call').length")}),s=>s.stops===1&&s.left===0);
     }finally{
       live.textResult={status:"unconfirmed"};
       if(live.running)await p("click","End voice and return to typing",dockControls).catch(()=>false);
@@ -722,7 +722,7 @@ run({name:"live-controls",native:true,live:true,timeout:600000,workspace:(op,inp
       await press("End voice and return to typing",dockControls);
       await expect("End while sharing ends the call once and releases the camera: no row, no preview, no call controls, and + is the ordinary list again",
         async()=>({stops:live.stops-stops,tracks:await capture("tracks"),row:await videoRow(),preview:await wc.executeJavaScript("document.querySelectorAll('.visual-feed,.share-preview').length"),
-          left:await wc.executeJavaScript("document.querySelectorAll('.jv-livework,.jv-ic-voice-controls,.jv-vbar').length"),list:await items()}),
+          left:await wc.executeJavaScript("document.querySelectorAll('.jv-livework,.jv-ic-voice-controls,.desktop-call').length"),list:await items()}),
         s=>s.stops===1&&s.tracks.at(-1)==="ended"&&s.row.length===0&&s.preview===0&&s.left===0&&s.list.join("|")===both.join("|"));
       // A monitor choice still open when the call ends is closed with it, and nothing is captured for it.
       live.secondDisplay=true;
@@ -834,7 +834,7 @@ run({name:"live-controls",native:true,live:true,timeout:600000,workspace:(op,inp
       [...new Set(readsAt().map(r=>r.name))],names=>names.length===cases.length&&cases.every((c,i)=>names[i]===c.name));
   });
 
-  // A Live call books its usage when it ends, so what Usage shows after End must be read after it. Both steps end a real Live call from the call bar with Usage open.
+  // A Live call books its usage when it ends, so what Usage shows after End must be read after it. Both steps end a real Live call from the composer with Usage open.
   const pending=v=>!!v&&/Not final, may still grow/.test(v.kpis[0]?.foot??"");
   const confirmed=v=>!!v&&/Provider confirmed every call/.test(v.kpis[2]?.foot??"")&&v.rows.length===2&&v.rows.every(r=>/Closed/.test(r[2]));
   const readsAt30=()=>usageState.reads.filter(r=>r.period==="30d");
@@ -847,10 +847,10 @@ run({name:"live-controls",native:true,live:true,timeout:600000,workspace:(op,inp
     await pressVoice();
     await until(async()=>live.starts===starts+1&&await wc.executeJavaScript("!!document.querySelector('.jv-ic-voice-controls')"),"the Live call");
   };
-  const endFromBar=async()=>{
+  const endAway=async()=>{
     const stops=live.stops;
-    await press("End voice",".jv-vbar");
-    await until(async()=>live.stops===stops+1&&await wc.executeJavaScript("document.querySelectorAll('.jv-vbar').length===0"),"the call to end");
+    await press("End voice and return to typing",".desktop-call .jv-ic-voice-controls");
+    await until(async()=>live.stops===stops+1&&await wc.executeJavaScript("document.querySelectorAll('.desktop-call').length===0"),"the call to end");
   };
   const openEstimates=async()=>{
     await until(()=>wc.executeJavaScript("!!document.querySelector('"+usageViews+"')"),"the Usage page");
@@ -872,7 +872,7 @@ run({name:"live-controls",native:true,live:true,timeout:600000,workspace:(op,inp
     await press("Refresh usage",".jv-pagehead");
     await until(()=>readsAt30().length===before+1,"a read that stays unanswered");
     usageState.name="providerConfirmed";
-    await endFromBar();
+    await endAway();
     await expect("End asked for the report again and Usage shows the fresh one, with the provider's confirmation",async()=>{await lv("reveal",'section[aria-label="Live voice"].is-live');return lv("live");},confirmed,12000);
     release();
     await sleep(800);
@@ -894,7 +894,7 @@ run({name:"live-controls",native:true,live:true,timeout:600000,workspace:(op,inp
       s=>s.toasts.length===1&&s.toasts[0].text==="The bill could not refresh just now. Showing the last successful read."&&s.toasts[0].actions.join()==="Refresh"&&/^Azure · stale · read /.test(s.chip??""));
     const azure=azureState.reads.length;
     usageState.name="providerConfirmed";
-    await endFromBar();
+    await endAway();
     await sleep(700);
     await is("End left the very same warning in place: still one, not announced again, and the bill was not read again",
       {toasts:await lv("toasts"),azure:azureState.reads.length-azure,usage:readsAt30().length-before},s=>s.toasts.length===1&&s.toasts[0].kept&&s.azure===0&&s.usage===0);
@@ -930,7 +930,7 @@ run({name:"live-controls",native:true,live:true,timeout:600000,workspace:(op,inp
       await openEstimates();
       await sleep(600);
       const before=readsAt30().length,azureBefore=azureState.reads.length;
-      await press("End voice",".jv-vbar");
+      await press("End voice and return to typing",".desktop-call .jv-ic-voice-controls");
       await until(()=>calls.stop===base.stops+1,"the Realtime call to end");
       await sleep(800);
       await is("End of the Realtime call ended it through the Realtime stop and asked for the report once, never for the Azure bill, and Live was not started or stopped",

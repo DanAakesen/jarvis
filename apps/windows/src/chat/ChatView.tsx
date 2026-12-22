@@ -20,10 +20,11 @@ import {
 } from "@phosphor-icons/react";
 import { ChatOrbStage } from "../orb/ChatOrbStage";
 import { JarvisOrb } from "../orb/JarvisOrb";
-import { callClock, replyNotice } from "../../shared/chat.mjs";
+import { replyNotice } from "../../shared/chat.mjs";
 import type { PreviewChat } from "./usePreviewChat";
 import { ChatComposer } from "./ChatComposer";
-import { LiveStopButtons, LiveWork, liveBarWords } from "./LiveControls";
+import { CallBand, CallControls } from "./CallComposer";
+import { LiveStopButtons, LiveWork } from "./LiveControls";
 import { Button, IconButton } from "../design/Buttons";
 import { ChatSearch } from "./ChatSearch";
 import { HorizonField } from "./HorizonField";
@@ -74,16 +75,6 @@ function VoiceLookups({chat}:{chat:PreviewChat}){
       {(row.state==="running"||row.state==="stopping")&&<Button variant="quiet" disabled={row.state==="stopping"} aria-label={`Stop ${name}`} onClick={()=>void chat.stopLookup(row.callId,row.responseId)}>Stop</Button>}
     </div>;
   })}</>;
-}
-
-function VoiceElapsed({since}:{since:number|null}){
-  const [now,tick]=useState(Date.now);
-  useEffect(()=>{
-    if(since===null)return;
-    const id=window.setInterval(()=>tick(Date.now()),1000);
-    return ()=>window.clearInterval(id);
-  },[since]);
-  return since===null?null:<time className="jv-ic-voice__time">{callClock(Math.max(0,now-since))}</time>;
 }
 
 export function Activity({ chat }: { chat: PreviewChat }) {
@@ -469,20 +460,6 @@ export function ChatView({
     if(interactiveBrowserOpen)workspace?.setPanel(false);
     jump(id);
   };
-  const inlineVoiceCaption =
-    state.input === "voice"
-      ? state.transcript || (state.muted ? "Microphone muted" : "Speak when you’re ready.")
-      : state.transcript || (state.muted ? "Microphone muted" : "");
-  const liveWords = liveBarWords(chat);
-  const inlineVoiceControls = voiceInline ? <>
-    <IconButton className="jv-ic-voice__btn" label={captions?"Hide captions":"Show captions"} aria-pressed={captions} onClick={toggleCaptions}><ClosedCaptioning size={18} /></IconButton>
-    <IconButton className="jv-ic-voice__btn" label={state.muted?(state.micWait?"Microphone waiting for Jarvis to take your message":"Unmute microphone"):"Mute microphone"} disabled={state.micWait&&state.muted} aria-pressed={state.muted} onClick={()=>dispatch({type:"mute"})}>
-      {state.muted?<MicrophoneSlash size={18}/>:<Microphone size={18}/>}
-    </IconButton>
-    <LiveStopButtons chat={chat} className="jv-ic-voice__btn" size={18}/>
-    {!chat.live&&!busy&&<IconButton className="jv-ic-voice__btn" disabled={state.muted||state.input==="voice"} label={state.input==="voice"?"Listening…":"Play a sample voice turn"} onClick={()=>dispatch({type:"capture",input:"voice"})}><Waveform size={18}/></IconButton>}
-    <IconButton className="jv-ic-voice__end" label="End voice and return to typing" onClick={()=>dispatch({type:"voice",active:false})}><PhoneDisconnect size={18}/></IconButton>
-  </> : undefined;
   const exchangeLabel=(group:{question?:Row;replies:Row[]})=>(group.question?.text??group.replies[0]?.text??"").replace(/\s+/g," ").trim().slice(0,90)||"Message";
   const goTo=(index:number)=>{
     setHistoryOpen(false);
@@ -672,19 +649,9 @@ export function ChatView({
       onClick={()=>quoteInComposer(quoteSelection.text)}
     ><Quotes size={13} aria-hidden="true"/>Quote in reply</button>}
     {!follow&&<button type="button" className="jv-icon-btn jv-chat__jump" aria-label="Jump to latest message" title="Jump to latest message" onClick={()=>latest()}><ArrowDown size={16} aria-hidden="true"/></button>}
-    {(!state.voice||full)&&<ChatComposer typeDuringCall={full} onSend={()=>latest(!interactive)} chat={chat} reduced={reduced} full={full} composer={composer} onVoice={startVoice} inlineVoice={inlineVoiceControls} voiceBand={voiceInline?<div className={"jv-ic-voice"+(interactiveBrowserOpen?" is-browser":"")} data-muted={state.muted} role="region" aria-label="Voice">
-      <div className="jv-ic-voice__orb"><JarvisOrb reduced={reduced||!backgroundMotion} activity={chat.orbState} levels={chat.levels}/></div>
-      <div className="jv-ic-voice__words">
-        <div className="jv-ic-voice__state">
-          <i className={"jv-ic-voice__dot"+(state.muted?" is-muted":"")} aria-hidden="true"/>
-          <span>{state.muted?"Muted":chat.status}</span>
-          {liveWords.running&&<span>{liveWords.running}</span>}
-          <VoiceElapsed since={chat.voiceSince}/>
-          {!chat.live&&<span className="jv-ic-voice__preview">Preview</span>}
-        </div>
-        <p className="jv-ic-voice__caption" aria-live="polite">{liveWords.note??(captions?inlineVoiceCaption:"")}</p>
-      </div>
-    </div>:undefined}/>}
+    {(!state.voice||full)&&<ChatComposer typeDuringCall={full} onSend={()=>latest(!interactive)} chat={chat} reduced={reduced} full={full} composer={composer} onVoice={startVoice}
+      inlineVoice={voiceInline?<CallControls chat={chat}/>:undefined}
+      voiceBand={voiceInline?<CallBand chat={chat} still={reduced||!backgroundMotion} browser={interactiveBrowserOpen}/>:undefined}/>}
   </div>;
   return (
     <div

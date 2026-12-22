@@ -62,7 +62,7 @@ const probe=`window.__p={
   mic:()=>window.__mic,
   turns:()=>[...document.querySelectorAll(".jv-turn[data-message]")].map(e=>({id:e.dataset.message,user:e.classList.contains("is-user"),text:e.textContent.trim()})),
   page:()=>document.querySelector(".desktop-page-content")?.getAttribute("data-destination")??null,
-  callBar:()=>[...document.querySelectorAll(".jv-vbar")].filter(b=>!b.closest("[inert],[aria-hidden=true]")&&b.getClientRects().length).length,
+  callBar:()=>[...document.querySelectorAll(".desktop-call .jv-dock")].filter(b=>!b.closest("[inert],[aria-hidden=true]")&&b.getClientRects().length).length,
   text:needle=>document.body.innerText.split(needle).length-1,
   html:needle=>document.body.innerHTML.includes(needle),
 };true`;
@@ -384,7 +384,7 @@ async function voiceHistoryAndNavigation(h){
   await expect("navigating to Settings shows the Settings page",()=>p("page"),page=>page==="settings",10000);
   await expect("the command is acknowledged as applied once",async()=>receipts.filter(r=>r.id===command.commandId),r=>r.length===1&&r[0].applied===true&&!r[0].reason,8000);
   await expect("the next snapshot reports Settings",async()=>snapshots.at(-1)?.view?.page,page=>page==="settings",8000);
-  await expect("Voice stays active with the call bar while Settings is open",async()=>({bar:await p("callBar"),stop:calls.stop-stopBefore,mic:await p("mic")}),s=>s.bar===1&&s.stop===0&&s.mic===3);
+  await expect("Voice stays active with the composer while Settings is open",async()=>({bar:await p("callBar"),stop:calls.stop-stopBefore,mic:await p("mic")}),s=>s.bar===1&&s.stop===0&&s.mic===3);
   workspace({type:"command",command:{...command,commandId:"nav-settings-2"},expiresAt:Date.now()+15000});
   await expect("a repeated Settings command is acknowledged once and changes nothing else",async()=>({page:await p("page"),receipts:receipts.filter(r=>r.id==="nav-settings-2")}),
     s=>s.page==="settings"&&s.receipts.length===1&&s.receipts[0].applied===true,8000);

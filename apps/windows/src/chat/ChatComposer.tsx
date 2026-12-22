@@ -36,6 +36,7 @@ export function ChatComposer({
   inlineVoice,
   voiceBand,
   typeDuringCall,
+  yieldFocus,
 }: {
   chat: PreviewChat;
   reduced: boolean;
@@ -53,8 +54,10 @@ export function ChatComposer({
   inlineVoice?: ReactNode;
   /** Interactive Voice status band at the top of the composer, so the floating field never covers it. */
   voiceBand?: ReactNode;
-  /** The full Chat window keeps its composer during a call: Send and Enter then message the call itself, never a Chat turn. */
+  /** The full window keeps its composer during a call: Send and Enter then message the call itself, never a Chat turn. */
   typeDuringCall?: boolean;
+  /** Takes the keyboard on appearing only when nothing else holds it, so a page Dan moved to keeps his place. */
+  yieldFocus?: boolean;
 }) {
   const { state, dispatch } = chat;
   // Steer and Stop belong to a typed Chat turn. A Voice call that is speaking or thinking is not one.
@@ -123,9 +126,9 @@ export function ChatComposer({
   const focusComposer = useCallback(
     (element: HTMLTextAreaElement | null) => {
       composer.current = element;
-      element?.focus({ preventScroll: true });
+      if (!yieldFocus || !document.activeElement || document.activeElement === document.body) element?.focus({ preventScroll: true });
     },
-    [composer],
+    [composer, yieldFocus],
   );
   useEffect(() => {
     if (!open) return;
@@ -212,7 +215,7 @@ export function ChatComposer({
         {chat.retrySync&&<Button type="button" variant="quiet" onClick={chat.retrySync}>Reconnect</Button>}
       </div>}
   </>;
-  // A call away from its voice screen takes the composer's place until it ends: no typing during a call (#2335).
+  // In the widget, a call away from its voice screen takes the composer's place until it ends (#2335).
   // Ending it from the bar gives the keyboard back to the composer that returns.
   const ended=useRef(false);
   useEffect(()=>{

@@ -370,7 +370,13 @@ test("Interactive Chat wiring enforces Voice safety, zero duplicate hosts/insigh
   assert.match(chatView, /\{!interactive&&<VoiceDock\b/);
   assert.match(chatView, /\{voiceDocked&&dock\.mode!=="expanded"&&captions&&state\.transcript&&<div className="voice-live-caption">/);
   assert.doesNotMatch(chatView, /VoiceSharing|shareSlot|previewSlot|useVisualFeed/);
-  assert.match(chatView, /className=\{"jv-ic-voice"\+\(interactiveBrowserOpen\?" is-browser":""\)\}/);
+  assert.match(chatView, /<CallBand chat=\{chat\} still=\{[^}]*\} browser=\{interactiveBrowserOpen\}\/>/);
+  const callComposer = readFileSync(new URL("../src/chat/CallComposer.tsx", import.meta.url), "utf8");
+  assert.match(callComposer, /className=\{"jv-ic-voice" \+ \(browser \? " is-browser" : ""\)\}/);
+  assert.doesNotMatch(callComposer, /VoiceSharing|shareSlot|previewSlot|useVisualFeed/);
+  // Every other page draws that same composer, never a second reduced copy of it.
+  assert.match(fullApp, /\{call&&<CallComposer\b/);
+  assert.match(callComposer, /<ChatComposer\b/);
   assert.match(css, /\.jv \.jv-dock > \.jv-ic-voice\.is-browser\s*\{[^}]*height:\s*58px;/);
   // 3) Real filament orb mark beside Jarvis headings and active live commentary beat.
   const replyContent = readFileSync(new URL("../src/chat/ReplyContent.tsx", import.meta.url), "utf8");
