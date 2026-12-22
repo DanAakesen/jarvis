@@ -6562,6 +6562,8 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
       speakAsk(service, sessionId, 1, 'What does that say?', 100);
       await until(() => provider.runs.length === 1, 'the first spoken turn');
       expect(await provider.runs[0]!.homeBriefing!.resolve(signal())).toEqual({ headline: 'Dentist', body: 'The dentist moved to ten.' });
+      // The notice is sent before PI's turn starts, but the client reads it from the socket later.
+      await device.waitFor(() => notices(device).length === 1, 'the notice');
       expect(notices(device)).toEqual([{ type: 'jarvis.voice.home_briefing', status: 'bound' }]);
       // Home was only ever asked about the one ref, and the card's text is in no frame, no stored line and no log: only PI's turn holds it.
       expect(home.reads.every(named)).toBe(true);
@@ -6628,6 +6630,7 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
       device.sendTyped('What does that say?');
       await until(() => provider.runs.length === 1, 'the typed turn');
       expect(await provider.runs[0]!.homeBriefing!.resolve(signal())).toMatchObject({ headline: 'Dentist' });
+      await device.waitFor(() => notices(device).length === 1, 'the notice');
       expect(notices(device)).toEqual([{ type: 'jarvis.voice.home_briefing', status: 'bound' }]);
     });
 
