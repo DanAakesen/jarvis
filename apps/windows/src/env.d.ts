@@ -131,10 +131,10 @@ interface Window {
     onNotificationOpen:(cb:(event:{kind:"reply"|"approval"|"activity"|"reminder";id:string;decision?:"approve"|"reject";summary?:string})=>void)=>()=>void;
     onReveal: (callback: () => void) => () => void;
   };
-  /** The optional Live trial's controls (electron/live-trial-preload.cjs): present only in the unpackaged run that opts in, absent everywhere else. */
+  /** The Live call's controls (electron/live-trial-preload.cjs): present in the app, absent in a plain page (a browser, a check page without the preload). */
   jarvisLive?: {
-    providePeer:(peer:{createOffer:(options?:{shares:("camera"|"screen")[]})=>Promise<string|{sdp:string;share?:"camera"|"screen"}>;applyAnswer:(sdp:string,options?:{video:boolean})=>Promise<void>;close:()=>void})=>void;
-    start:()=>Promise<{status:"started";mode:"live";video:boolean;share?:"camera"|"screen";sharing?:"taken"|"unavailable"}|{status:"started";mode:"realtime";fallback?:string}|{status:"refused";reason?:string;message?:string}|{status:"busy";mode?:string}|{status:"ended";mode?:string;reason?:string}>;
+    providePeer:(peer:{createOffer:(options?:{shares:("camera"|"screen")[];reserveVideo?:true})=>Promise<string|{sdp:string;share?:"camera"|"screen";reserveVideo?:true}>;applyAnswer:(sdp:string,options?:{video:boolean})=>Promise<void>;close:()=>void})=>void;
+    start:()=>Promise<{status:"started";mode:"live";video:boolean;share?:"camera"|"screen";reserved?:("camera"|"screen")[];sharing?:"taken"|"unavailable"}|{status:"started";mode:"realtime";fallback?:string}|{status:"refused";reason?:string;message?:string}|{status:"busy";mode?:string}|{status:"ended";mode?:string;reason?:string}>;
     stop:()=>Promise<{status:string;mode?:string}>;
     sendText:(clientMessageId:string,text:string)=>Promise<{status:"accepted";messageId:string}|{status:"rejected";reason:"invalid"|"not_ready"|"busy"|"unavailable"|"conflict"}|{status:"unconfirmed"}>;
     stopSpeech:()=>Promise<unknown>;

@@ -39,14 +39,14 @@ export function useDesktopVoice(owner:string|null,callbacks:Callbacks) {
     const run=active.current;
     if(!run)return;
     release(run);
-    sink.current.patch({voice:false,input:"typing",muted:false,voicePhase:"idle",voiceWork:null,voiceText:null,voiceSend:null,micWait:false,transcript:""});
+    sink.current.patch({voice:false,input:"typing",muted:false,voicePhase:"idle",voiceWork:null,voiceText:null,voiceNote:null,voiceSend:null,micWait:false,transcript:""});
     sink.current.status("");
     if(run.opened)void api?.stopVoice().catch(()=>sink.current.error("Could not confirm the end of voice."));
     sink.current.ended();
   }
   useEffect(()=>()=>{const run=active.current;if(run){release(run);if(run.opened)void api?.stopVoice().catch(()=>{});}},[owner,api]);
   useEffect(()=>api?.onMediaStop(stop),[api]);
-  async function start(homeBriefingRef?:{id:string;revision:string}){
+  async function start(homeBriefingRef?:{id:string;revision:string},voiceNote?:string){
     if(!api||!owner||active.current)return;
     const run:Run={audio:browserAudio(),off:()=>{},muted:false,ready:false,session:undefined,id:"",response:"",captions:inputCaptions(),finished:false,played:false,own:false,acked:false,opened:false,tools:new Set(),started:0,briefing:!!homeBriefingRef,text:false,workStop:false,gate:false,reconnected:false,interrupt:false,micSent:false,phase:"idle",stale:new Map(),pending:new Map(),unconfirmed:null,retire:()=>{}};
     active.current=run;
@@ -115,7 +115,7 @@ export function useDesktopVoice(owner:string|null,callbacks:Callbacks) {
       if(e.running===0)run.tools.clear();
       work();
     }
-    sink.current.error("");sink.current.began?.();patch({voice:true,input:"voice",voicePhase:"idle",voiceWork:null,voiceText:run.briefing?"briefing":"connecting",muted:false,transcript:"",speaker:"user"});status("Opening microphone…");
+    sink.current.error("");sink.current.began?.();patch({voice:true,input:"voice",voicePhase:"idle",voiceWork:null,voiceText:run.briefing?"briefing":"connecting",voiceNote:voiceNote??null,muted:false,transcript:"",speaker:"user"});status("Opening microphone…");
     run.audio.setPlaybackStartedHandler(()=>{run.played=true;phase("speaking");status("Speaking");});
     run.audio.setPlaybackEndedHandler(playbackDone);
     run.audio.setReplyEndedHandler(pendingDone);

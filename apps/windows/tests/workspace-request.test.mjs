@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import {workspaceRequest} from "../electron/workspace-request.mjs";
+import {voiceSettingsRefusal,workspaceRequest} from "../electron/workspace-request.mjs";
 import {decodeHtmlArtifact,prepareHtmlArtifact} from "../electron/html-artifact.mjs";
 
 const artifactId="11111111-1111-4111-8111-111111111111";
@@ -287,7 +287,8 @@ test("Voice settings v2 adds the version query and englishStyle only for version
     method:"GET",path:"/settings/voice?scope=windows&version=2",headers:{"Cache-Control":"no-cache"},
   });
   assert.deepEqual(workspaceRequest("voiceSettings",{version:1}),{method:"GET",path:"/settings/voice?scope=windows"});
-  assert.throws(()=>workspaceRequest("voiceSettings",{version:3}),/Invalid voice settings request/);
+  assert.deepEqual(workspaceRequest("voiceSettings",{version:3}),{method:"GET",path:"/settings/voice?scope=windows&version=3"});
+  assert.throws(()=>workspaceRequest("voiceSettings",{version:4}),/Invalid voice settings request/);
   const body={expectedRevision:rev,voice:"cedar",englishStyle:"british_masculine"};
   assert.deepEqual(workspaceRequest("saveVoiceSettings",{...body,version:2}),{
     method:"PATCH",path:"/settings/voice?scope=windows&version=2",body,
@@ -303,6 +304,42 @@ test("Voice settings v2 adds the version query and englishStyle only for version
   assert.deepEqual(workspaceRequest("saveVoiceSettings",{expectedRevision:rev,voice:"cedar",version:1}),{
     method:"PATCH",path:"/settings/voice?scope=windows",body:{expectedRevision:rev,voice:"cedar"},
   });
+  assert.throws(()=>workspaceRequest("saveVoiceSettings",{expectedRevision:rev,voiceModel:"live",version:2}),/Invalid voice settings/);
+});
+
+test("Voice settings v3 adds the Voice model, 'realtime' or 'live' (null resets it), and never a free string",()=>{
+  const rev="a".repeat(64);
+  for(const voiceModel of ["live","realtime",null]){
+    assert.deepEqual(workspaceRequest("saveVoiceSettings",{expectedRevision:rev,voiceModel,englishStyle:"natural",version:3}),{
+      method:"PATCH",path:"/settings/voice?scope=windows&version=3",body:{expectedRevision:rev,voiceModel,englishStyle:"natural"},
+    });
+  }
+  for(const voiceModel of ["",undefined,"Live","gpt-live-1.2",1]){
+    assert.throws(()=>workspaceRequest("saveVoiceSettings",{expectedRevision:rev,voiceModel,version:3}),/Invalid voice settings/);
+  }
+  assert.throws(()=>workspaceRequest("saveVoiceSettings",{expectedRevision:rev,voiceModel:"live"}),/Invalid voice settings/);
+  assert.throws(()=>workspaceRequest("saveVoiceSettings",{expectedRevision:rev,voiceModel:null,version:2}),/Invalid voice settings/);
+  // Version 3 reads are scoped to Windows and asked fresh on every Voice press.
+  assert.deepEqual(workspaceRequest("voiceSettings",{version:3,fresh:true}),{
+    method:"GET",path:"/settings/voice?scope=windows&version=3",headers:{"Cache-Control":"no-cache"},
+  });
+});
+
+test("Only a voice_model_unavailable 422 from a Voice save is a refusal the page can act on, and it carries the profile the server holds",()=>{
+  const current={scope:"windows",revision:"b".repeat(64),voiceModel:"live"};
+  assert.deepEqual(voiceSettingsRefusal("saveVoiceSettings",422,{error:"voice_model_unavailable",model:"live",message:"Live is down",current}),{
+    refused:{status:422,message:"voice_model_unavailable",model:"live",current},
+  });
+  assert.deepEqual(voiceSettingsRefusal("saveVoiceSettings",422,{error:"voice_model_unavailable",model:"other",current:[1]}),{
+    refused:{status:422,message:"voice_model_unavailable"},
+  });
+  for(const [operation,status,said] of [
+    ["saveVoiceSettings",422,{error:"invalid_request"}],
+    ["saveVoiceSettings",422,undefined],
+    ["saveVoiceSettings",409,{error:"voice_model_unavailable"}],
+    ["voiceSettings",422,{error:"voice_model_unavailable"}],
+    ["saveSettings",422,{error:"voice_model_unavailable"}],
+  ])assert.equal(voiceSettingsRefusal(operation,status,said),null);
 });
 
 test("Voice settings use dedicated /settings/voice?scope=windows GET and PATCH routes exclusively with 64-hex expectedRevision and partial fields",()=>{

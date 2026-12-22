@@ -28,7 +28,6 @@ export function ChatComposer({
   full,
   composer,
   onVoice,
-  onLive,
   onSend,
   onOpenVoice,
   bar,
@@ -42,8 +41,6 @@ export function ChatComposer({
   full: boolean;
   composer: RefObject<HTMLTextAreaElement | null>;
   onVoice: () => void;
-  /** Starts the explicit Live call where Live exists (the private preview). Without it the press sends the Live start itself. */
-  onLive?: () => void;
   onSend?: () => void;
   /** Shows the voice screen of the running call. Without it the bar of a minimised call cannot open voice. */
   onOpenVoice?: () => void;
@@ -212,7 +209,6 @@ export function ChatComposer({
   return <ComposerDock id={full?"home-message":"widget-message"} field={composer} bind={focusComposer} text={text} busy={busy} live={chat.live} dictating={dictating} dictationSend={dictationSend} slot={slot} sendLabel={sendLabel}
     more={more} setMore={setMore} plus={plus} menu={menu} menuItems={menuItems} choose={choose} menuDisabled={chat.attachments.items.length>=5||chat.attachments.uploading}
     send={send} stop={()=>dispatch({type:"stop"})} voice={onVoice} toggleDictation={toggleDictation} cancelDictation={()=>dispatch({type:"cancel-capture"})}
-    liveStart={chat.liveEntry?(onLive??(()=>dispatch({type:"live",active:true}))):undefined}
     draft={value=>{onActivity?.();dispatch({type:"draft",text:value});}} paste={files=>chat.attachments.add(files)} reduced={reduced}
     inlineVoice={inlineVoice} voiceActive={state.voice} voiceBand={voiceBand} sendBlocked={voiceBlocked?(voiceHint||"Jarvis is confirming your last message."):undefined} placeholder={inlineVoice||state.voice?"Message Jarvis in Voice":undefined}>{visual.controls}{picked}{notices}</ComposerDock>;
 }

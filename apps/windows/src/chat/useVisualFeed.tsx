@@ -9,7 +9,7 @@ type Choice = {id:string;name:string};
 type Feed = {source:"screen"|"camera";stream:MediaStream;label:string};
 const release=(stream?:MediaStream)=>stream?.getTracks().forEach(t=>t.stop());
 
-export function useVisualFeed(voice=false,shared:"running"|"stopped"|"revoked"|null=null) {
+export function useVisualFeed(voice=false,shared:"running"|"stopped"|"revoked"|"off"|null=null) {
   const api=window.jarvisWindow;
   const video=useRef<HTMLVideoElement>(null);
   const live=useRef<Feed|null>(null);
@@ -108,25 +108,26 @@ export function useVisualFeed(voice=false,shared:"running"|"stopped"|"revoked"|n
     </div>}
     {feed&&<div className="visual-feed">
       <video ref={video} autoPlay muted playsInline aria-label="Sharing preview"/>
-      <div><strong>{feed.label}</strong><small>{shared==="running"?"Shared live with Jarvis":voice?"One frame per spoken request":"One frame with each sent message"}</small></div>
+      <div><strong>{feed.label}</strong><small>{shared==="running"?"Shared live with Jarvis":shared!==null?"Not shared with Jarvis yet":voice?"One frame per spoken request":"One frame with each sent message"}</small></div>
       {close}
     </div>}
     {error&&<div className="visual-feed" role="alert">{error}<IconButton label="Dismiss" onClick={()=>setError("")}><X/></IconButton></div>}
   </>;
   const actions=api?[
-    {label:"Share window or screen",Icon:Monitor,run:list},
-    {label:"Live camera",Icon:Camera,run:()=>start("camera")},
+    {label:"Share window or screen",Icon:Monitor,run:list,source:"screen" as const},
+    {label:"Live camera",Icon:Camera,run:()=>start("camera"),source:"camera" as const},
   ]:[];
   return {actions,controls,stop,sample,setError,starting,source:feed?.source};
 }
 
 /**
- * The share buttons and the preview of a voice call. On a Live call (`live` is the continuous video's state, or "off" when the call declared none) the per-request frames of the Realtime call do not
- * exist, so that bridge stays off, and the buttons show only after Dan stopped the video: choosing the same source again resumes it. A call that declared no video, or whose video Jarvis ended, takes
- * none until a new Live call, so there is nothing to press (shared/live-voice.mjs).
+ * The share buttons and the preview of a voice call. On a Live call (`live` is the continuous video's state, or "off" when nothing is shared) the per-request frames of the Realtime call do not
+ * exist, so that bridge stays off. The buttons show only after Dan stopped the video: choosing the same source again resumes it. A call that declared no video, or whose video Jarvis ended, takes
+ * none until a new Live call, so there is nothing to press (shared/live-voice.mjs). A call whose host reserved video (`choices`: the sources Dan may still choose) shows the buttons for those sources
+ * from the start and after a Stop: a choice is announced to Jarvis first and captured only when it accepts, and switching source is a Stop and a new choice.
  */
-export function VoiceSharing({slot,preview,live=null}:{slot:HTMLElement|null;preview?:HTMLElement|null;live?:"running"|"stopped"|"revoked"|"off"|null}) {
-  const feed=useVisualFeed(true,live==="off"?null:live);
+export function VoiceSharing({slot,preview,live=null,choices=null}:{slot:HTMLElement|null;preview?:HTMLElement|null;live?:"running"|"stopped"|"revoked"|"off"|null;choices?:("camera"|"screen")[]|null}) {
+  const feed=useVisualFeed(true,live);
   const api=window.jarvisWindow;
   const ref=useRef(feed);ref.current=feed;
   useEffect(()=>{
@@ -142,9 +143,10 @@ export function VoiceSharing({slot,preview,live=null}:{slot:HTMLElement|null;pre
     api.voiceFrame({type:"jarvis.voice.visual.source",source:feed.source});
     return ()=>{off();api.voiceFrame({type:"jarvis.voice.visual.source",source:null});};
   },[feed.source,api,live]);
-  const buttons=live===null||live==="stopped";
+  const buttons=live===null||live==="stopped"||(live==="off"&&!!choices?.length);
+  const offered=feed.actions.filter(({source})=>!choices||choices.includes(source));
   // The two share buttons sit with the other voice controls; the picker and the preview stay at the top of the stage.
-  return <>{slot&&buttons&&createPortal(feed.actions.map(({Icon,label,run})=>
+  return <>{slot&&buttons&&createPortal(offered.map(({Icon,label,run})=>
     <IconButton key={label} label={label} aria-pressed={feed.source===(label==="Live camera"?"camera":"screen")} disabled={feed.starting||!!feed.source} onClick={()=>void run()}><Icon size={19}/></IconButton>),slot)}
     {preview?createPortal(feed.controls,preview):<div className="voice-visual">{feed.controls}</div>}</>;
 }

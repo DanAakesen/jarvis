@@ -9,7 +9,8 @@ const text=(path:string,label:string,limit:number,long=false):Field=>({path,labe
 export const groups:Record<string,Field[]>={
   Instructions:[
     text("identity.description","Jarvis Soul",3000,true),text("aboutMe.text","About me",3000,true),choice("personality.responseStyle","Response length","personalityResponseStyles"),
-    text("homeBrief.instruction","Daily brief instructions",2000,true),num("homeBrief.maxVisibleLines","Daily brief lines",1,6),toggle("presentation.showWork","Show work in Chat")],
+    text("homeBrief.instruction","Daily brief instructions",2000,true),num("homeBrief.maxVisibleLines","Daily brief lines",1,6),toggle("presentation.showWork","Show work in Chat"),
+    text("voice.sharedViewInstruction","Camera and screen instructions",2000,true)],
   Voice:[toggle("voice.minimizeWindowsOnVoiceStart","Minimize windows when voice starts")],
   Memory:[toggle("memory.automaticCapture","Capture memories automatically"),toggle("memory.captureHealthAndFinance","Capture health and finance"),num("memory.searchTopK","Search results"),num("memory.similarityThreshold","Similarity threshold",0,1,.01),num("memory.graphTextSimilarityThreshold","Graph similarity threshold",0,1,.01)],
   Models:[choice("jarvis.model","Legacy Chat model","jarvisModels"),choice("jarvis.reasoning","Legacy Chat reasoning effort","reasoningEfforts"),choice("decisions.provider","Decision provider","decisionProviders"),

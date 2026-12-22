@@ -54,11 +54,12 @@
 //     revoked share back). It resolves only with the host's `jarvis.live.windows.unshared` for that request id (`ended` or `none`), which the host sends only after the app confirmed the revocation; an answer for
 //     another id is dropped. No answer within `controlWait`, a send that throws, or a close while it waits (the host's 1011 for a revocation it could not confirm) ENDS the call as `unshare_failed`: the frame is
 //     never sent twice and nothing is retried, so a share that may still be live is never left running behind a call that looks ordinary. A second unshare while one waits is the first one's answer.
-//   - VIDEO (merged host `2b0cd93e3`): an entry that lists `shares` takes Dan's explicit camera or screen on the offer. `offer(sdp, context, share)` sends `share` only for a listed source and only with an active video section (and the section
-//     only with the `share`), so a host that listed none never sees either. A video share is no grant of the browser: the tab's grant travels only with `windowsUnshare` (above), whatever `share` says. `ready` says whether the host negotiated
+//   - VIDEO (merged host `2b0cd93e3`, reservation: backend `0bd7fdf63`, main `515948461`): an entry that lists `shares` takes Dan's explicit camera or screen on the offer. `offer(sdp, context, share, reserve)` sends `share` only for a listed source and only with an active video section (and the section
+//     only with the `share` or the reservation), so a host that listed none never sees either. An entry that also says `reserveVideo: true` takes `reserveVideo: true` on the offer: the video section is kept with nothing shared and Dan chooses camera or
+//     screen mid-call, the device announcing each `started` itself (a host that did not advertise it never sees the key). A video share is no grant of the browser: the tab's grant travels only with `windowsUnshare` (above), whatever `share` or `reserve` says. `ready` says whether the host negotiated
 //     the video. `share(source, "stopped")` only tells the host the device stopped its capture (the host stops no work and does not cut the provider's view of the track, which only the device's own stop does) and `started` in the same epoch
-//     resumes it. `jarvis.live.share.revoke` withdraws the consent for that epoch: `share(source, "started")` is then refused
-//     HERE (`revoked`) and only a new offer that declares the source can share again. The backend never sees a frame, so nothing here says the model perceived it.
+//     resumes it, or on a reservation starts the other source (a switch the host records as one `stopped` then one `started`). `jarvis.live.share.revoke` withdraws the consent for that source in that epoch: `share(source, "started")` is then refused
+//     HERE (`revoked`) and only a new offer that declares or reserves the source can share again. The backend never sees a frame, so nothing here says the model perceived it.
 // Nothing here is a provider command, and nothing says the call was heard: no playback or speech frame exists on this wire.
 import { WINDOWS_VOICE_SCOPE_HEADER, connectVoiceWebSocket } from "./voice-transport.mjs";
 import { inputTextFrame, inputTextReadyType, interruptsResponse, lateReceiptType, receiptType, receiptWaitMs, refusals, replyUnavailableType, validReady as validTypedReady, validReceipt, validReplyUnavailable } from "../shared/voice-text-wire.mjs";
@@ -305,10 +306,11 @@ export function createLiveTransport({ origin, owner, emit = () => {}, connect = 
     current.windowsContext = entry.windowsContext;
     current.windowsUnshare = entry.windowsUnshare;
     current.shares = entry.shares;
+    current.reserveVideo = entry.reserveVideo === true;
     phase(current, "entry");
     const resolve = current.starting;
     current.starting = undefined;
-    resolve?.({ status: "entry", windowsContext: entry.windowsContext, windowsUnshare: entry.windowsUnshare, ...(entry.shares ? { shares: entry.shares } : {}) });
+    resolve?.({ status: "entry", windowsContext: entry.windowsContext, windowsUnshare: entry.windowsUnshare, ...(entry.shares ? { shares: entry.shares } : {}), ...(entry.reserveVideo ? { reserveVideo: true } : {}) });
   }
 
   /** The host's word that Dan's share is ended, after the app confirmed it. Only the answer to the pending request counts; anything else is not about this unshare and is dropped. */
@@ -347,11 +349,11 @@ export function createLiveTransport({ origin, owner, emit = () => {}, connect = 
     if (!before) current.contextKey = current.offering.key;
     // The declaration belongs to the epoch this answer opens, and so does a withdrawal of it: a new epoch starts with none withdrawn.
     current.revoked = new Set();
-    const { resolve, share } = current.offering;
+    const { resolve, share, reserve } = current.offering;
     current.offering = undefined;
     phase(current, "live");
     notify({ type: "live.ready", video: ready.video });
-    resolve({ status: "ready", sdpAnswer: ready.sdpAnswer, video: ready.video, ...(share ? { share } : {}) });
+    resolve({ status: "ready", sdpAnswer: ready.sdpAnswer, video: ready.video, ...(share ? { share } : {}), ...(reserve ? { reserveVideo: true } : {}) });
   }
 
   function onEnded(current, frame) {
@@ -506,15 +508,20 @@ export function createLiveTransport({ origin, owner, emit = () => {}, connect = 
    * `share` (merged host `2b0cd93e3`) is `camera` or `screen`, the one source Dan explicitly shares on THIS offer. It is sent only to a host whose entry listed that source in `shares` and only with an active video section in the SDP
    * (`offerFrame`); a host that listed none (an older one) gets no `share` and no video, and an offer that would send either is refused HERE (`noVideo`), never sent. The declaration belongs to the epoch: a new offer says it again,
    * and the answer repeats it (`share`) so the caller can tell a share that was declared from one that was never offered. Whether the host negotiated the video is the answer's `video`.
+   *
+   * `reserve` (backend `0bd7fdf63`, main `515948461`) is `true` when the offer keeps a video section with nothing shared, so Dan can choose camera or screen mid-call: the device then announces `share(source, "started")` itself. It is sent only to a host whose
+   * entry advertised `reserveVideo: true` and only with an active video section; any other offer that asks for it is refused HERE (`noVideo`) and never sent, so a host that does not read the key never sees it. The answer repeats it (`reserveVideo`), and
+   * it is the answer's `video` that says whether the reservation is usable: a reservation with `video: false` shares nothing.
    */
-  async function offer(sdp, context, share) {
+  async function offer(sdp, context, share, reserve) {
     const current = live();
     if (!current) return { status: "closed", reason: "idle" };
     if (current.ending) return { status: "ended", reason: "end" };
     if (current.offering || !["entry", "live", "between"].includes(current.phase)) throw new Error(liveRefusals.notReady);
-    const frame = offerFrame(sdp, context, share);
+    const frame = offerFrame(sdp, context, share, reserve);
     if (!frame) throw new Error(liveRefusals.invalidOffer);
     if (frame.share !== undefined && !current.shares?.includes(frame.share)) throw new Error(liveRefusals.noVideo);
+    if (frame.reserveVideo === true && current.reserveVideo !== true) throw new Error(liveRefusals.noVideo);
     const key = contextKey(frame);
     if (key !== undefined && current.windowsContext !== true) throw new Error(liveRefusals.noContext);
     if (frame.windowsTabGrant !== undefined && current.windowsUnshare !== true) throw new Error(liveRefusals.noShare);
@@ -523,7 +530,7 @@ export function createLiveTransport({ origin, owner, emit = () => {}, connect = 
     const from = current.phase;
     try { current.ws.send(JSON.stringify(frame)); } catch { fail(current, "disconnected"); return { status: "ended", reason: "disconnected" }; }
     return new Promise(resolve => {
-      current.offering = { resolve, from, key, share: frame.share };
+      current.offering = { resolve, from, key, share: frame.share, reserve: frame.reserveVideo === true };
       current.offerTimer = after(offerWait, () => fail(current, "timeout"));
       phase(current, "offering");
     });

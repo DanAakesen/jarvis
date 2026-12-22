@@ -7,7 +7,7 @@ import { createChatTransport } from "./chat-transport.mjs";
 import { lookupSubmission, voiceExpectation } from "../shared/submission-lookup.mjs";
 import {libraryRecovery} from "./library-recovery.mjs";
 import { preferenceOutbox } from "./preference-outbox.mjs";
-import { checkNowRefusal, linkedFeedbackOperations, linkedFeedbackRefusal, workspaceRequest } from "./workspace-request.mjs";
+import { checkNowRefusal, linkedFeedbackOperations, linkedFeedbackRefusal, voiceSettingsRefusal, workspaceRequest } from "./workspace-request.mjs";
 import { validConflict, validRef, validSettingsConflict } from "../shared/home-briefing-wire.mjs";
 import { mailRoute, isMailOperation, mailDownloadLimit } from "../shared/mail-routes.mjs";
 import { desktopCapturer, dialog, ipcMain, net, safeStorage } from "electron";
@@ -443,7 +443,7 @@ export function registerOwnerService({ owns, userData, send, artifacts, closeDoc
     try{
       if(operation==="preferences") await preferences.retry();
       // The Home reads run alone: a 429 is not retried here and does not start the shared slow-down, so the store alone decides when to read again.
-      response=await ownerRequest(method,path,body,headers,refusable ?? (expectedConflict ? [409] : []),false,undefined,operation.startsWith("homeBriefing"));
+      response=await ownerRequest(method,path,body,headers,refusable ?? (expectedConflict ? (operation==="saveVoiceSettings" ? [409,422] : [409]) : []),false,undefined,operation.startsWith("homeBriefing"));
     }catch(error){
       if(remember&&/could not reach the server|could not confirm the change/.test(error.message)){
         const copy=await cache.load(owner.token,path);
@@ -467,6 +467,12 @@ export function registerOwnerService({ owns, userData, send, artifacts, closeDoc
       return { refused: { status: response.status, message: typeof reason==="string" ? reason.slice(0,400) : "", ...(waits?{retryAfterSeconds:Math.min(after,3600)}:{}), ...(operation==="homeBriefingFeedback"&&response.status===409&&validConflict(said)?{current:said.current}:{}), ...(operation==="homeBriefingSettings"&&response.status===409&&validSettingsConflict(said)?{current:said.current}:{}), ...(operation==="cancelReminder"&&response.status===409&&said?.reminder&&typeof said.reminder==="object"&&!Array.isArray(said.reminder)?{reminder:said.reminder}:{}), ...(operation==="saveXAllowance"&&response.status===409&&Number.isInteger(said?.current?.xDailyPostCap)?{current:{xDailyPostCap:said.current.xDailyPostCap}}:{}) } };
     }
     if (response.status === 409) return { conflict: await response.json().catch(() => null) };
+    if (response.status === 422 && operation === "saveVoiceSettings") {
+      const said = await response.json().catch(() => null);
+      const refusal = voiceSettingsRefusal(operation, 422, said);
+      if (refusal) return refusal;
+      throw new Error(typeof said?.message === "string" && said.message.length > 3 ? said.message.slice(0, 300) : "Jarvis returned HTTP 422.");
+    }
     if(operation==="noteImage"){
       const {bytes,type}=await artifacts.readImage(response);
       if(session?.token!==owner.token)throw Error("The signed-in account changed.");

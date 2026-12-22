@@ -470,7 +470,6 @@ html[data-motion=reduced] :is(.jv-loading__shape, .jv-ph--wait, .jv-kpi:has(.jv-
 .jv-dock__row textarea::placeholder { color: var(--ink-faint); }
 .jv-dock__row .jv-icon-btn { width: 36px; height: 36px; border-radius: calc(var(--jv-r-surface) - 6px); }
 .jv-dock__row .jv-icon-btn:disabled { opacity: .4; cursor: not-allowed; }
-.jv-dock__row .jv-dock__live { flex: none; margin-bottom: 4px; }
 .jv-dock__plus svg { transition: transform var(--jv-fast); } .jv-dock.is-open .jv-dock__plus svg { transform: rotate(45deg); }
 .jv-dock__menu { position: absolute; left: 0; bottom: calc(100% + 8px); z-index: 6; border: 1px solid var(--line); }
 .jv-dock__extras { display: flex; flex-direction: column; gap: 4px; padding: 0 var(--space-1); font-size: 12px; color: var(--ink-muted); }

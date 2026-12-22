@@ -8,6 +8,7 @@ import { createArtifactStore } from "./artifact-store.mjs";
 import { allowsRequest, artifactScheme, guardOwnerFrames, permissionGuards } from "./artifact-guard.mjs";
 import { createArtifactViews, registerArtifactViews } from "./artifact-view.mjs";
 import { registerOwnerService } from "./owner-service.mjs";
+import { registerLiveTrial } from "./live-trial-main.mjs";
 import {
   app,
   BrowserWindow, Tray,
@@ -259,11 +260,10 @@ else {
       const toWindow=(channel,value)=>{ if (win && !win.isDestroyed()) win.webContents.send(channel, value); };
       const pcHost=createPcHost({userData,appVersion:app.getVersion(),emit:value=>toWindow("owner:pc-state",value),onWake:at=>toWindow("owner:pc-wake",at)});
       void pcHost.registerChromeHost().catch(()=>{});
-      // The optional Live trial is entered only here: a private preview package (built with --live-preview, which ships electron/live-preview.json and the Live preload) or an
-      // unpackaged run that sets JARVIS_WINDOWS_LIVE_TRIAL=1. Otherwise no Live channel or preload exists and Realtime is the only path. Neither starts a call: Dan presses Live.
-      const liveTrial=(app.isPackaged?existsSync(resolve(root,"electron/live-preview.json")):process.env.JARVIS_WINDOWS_LIVE_TRIAL==="1")?(await import("./live-trial-main.mjs")).registerLiveTrial:undefined;
-      if(liveTrial)win.webContents.session.registerPreloadScript({type:"frame",filePath:resolve(root,"electron/live-trial-preload.cjs")});
-      const ownerService=registerOwnerService({ owns, userData, artifacts, liveTrial, closeDocuments:()=>artifactViews?.clear(), pcHost, resetPanel:browserPanel.reset, panelDecision:browserPanel.runDecision, panelPassage:browserPanel.resolvePassage, sharedTab:browserPanel.sharedContext, revokeShare:browserPanel.revokeShare, send: (channel, value) => { if (win && !win.isDestroyed()) win.webContents.send(channel, value); } });
+      // The Live call host is part of every package: this is the supported host for the Voice model choice. Whether Dan can pick Live is decided by the server (voice settings) and by
+      // this host's presence, never by the package. Registering it starts nothing: a call starts only when Dan selected Live 1.2 and presses Voice.
+      win.webContents.session.registerPreloadScript({type:"frame",filePath:resolve(root,"electron/live-trial-preload.cjs")});
+      const ownerService=registerOwnerService({ owns, userData, artifacts, liveTrial: registerLiveTrial, closeDocuments:()=>artifactViews?.clear(), pcHost, resetPanel:browserPanel.reset, panelDecision:browserPanel.runDecision, panelPassage:browserPanel.resolvePassage, sharedTab:browserPanel.sharedContext, revokeShare:browserPanel.revokeShare, send: (channel, value) => { if (win && !win.isDestroyed()) win.webContents.send(channel, value); } });
       windowChrome = createWindowChrome(
         win,
         () => screen.getDisplayMatching(win.getBounds()).workArea,
