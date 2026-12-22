@@ -2,7 +2,7 @@ import { dispatchFieldsOf, ToolFailure, ToolRefusal, type RegisteredTool } from 
 import { WorkspaceDispatchError, type WindowsV2DispatchReason } from './workspace-commands.js';
 import type { ToolCallOutcome } from './tool-calls.js';
 import { runWindowsChatControl, type WindowsCommandTerminalStatus } from './reflex.js';
-import { blockWindowsActionsForTurn, windowsOwnerRequestForMessage, windowsTurn } from './windows-origin.js';
+import { blockWindowsActionsForTurn, windowsOwnerRequestForMessage, windowsScrollCueForMessage, windowsTurn } from './windows-origin.js';
 
 function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -144,6 +144,7 @@ export const controlWindowsTool: RegisteredTool = {
       };
     }
 
+    const expectedMotion = windowsScrollCueForMessage(messageId);
     const { action, outcome, replayed } = await runWindowsChatControl(
       ownerRequest,
       classifier,
@@ -151,6 +152,7 @@ export const controlWindowsTool: RegisteredTool = {
       messageId,
       origin,
       signal,
+      expectedMotion === undefined ? {} : { expectedMotion },
     );
     if (!replayed && !action && signal.aborted) {
       throw new DOMException('Aborted', 'AbortError');

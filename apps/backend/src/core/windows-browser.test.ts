@@ -3346,10 +3346,10 @@ describe('the real Windows Chat turn for a web destination', () => {
     const passage = { load: '1735689600000.5', anchor: { id: 'p120' }, digest };
 
     /** `passage` is what the app adds to `stoppedPassage`; the app also names the tab, the motion and the stop, as it does on the wire. Leave it out for an app that sent nothing. */
-    async function scrollingLookupChat(options: { passage?: Record<string, unknown>; stopReceipt?: Record<string, unknown>; conversation?: ConversationModuleOptions; classify?: ReflexClassifier['classify'] } = {}) {
+    async function scrollingLookupChat(options: { passage?: Record<string, unknown>; stopReceipt?: Record<string, unknown>; conversation?: ConversationModuleOptions; classify?: ReflexClassifier['classify']; callControlWindows?: boolean } = {}) {
       let startedMotion = '';
       const chat = await windowsChatApp({
-        callControlWindows: false, holdFirstRound: true,
+        callControlWindows: options.callControlWindows ?? false, holdFirstRound: true,
         stopReceipt: options.stopReceipt ?? (options.passage
           ? (frame) => ({ stoppedPassage: { tabId: frame.tabId, motionId: startedMotion, stopId: frame.id, ...options.passage } })
           : {}),
@@ -3389,6 +3389,68 @@ describe('the real Windows Chat turn for a web destination', () => {
         await pending.then(() => undefined, () => undefined);
       }
     }
+
+    /** The shared tab's scroll ends and a newer one starts, after Dan asked for the first one to stop. */
+    async function replaceScroll(chat: Awaited<ReturnType<typeof scrollingLookupChat>>) {
+      chat.broker.windowsBrowser.scrollEnded(chat.owner, chat.connection.sessionId, chat.motionId, chat.tabId);
+      await chat.broker.requestWindowsBrowser({ ownerId: chat.owner, clientId: chat.lease, surface: 'browser', tabId: chat.tabId, grant: chat.grant }, {
+        kind: 'act', tabId: chat.tabId,
+        input: { tabId: chat.tabId, snapshotId: 'snap-stop', elementIndex: 0, action: 'scroll', direction: 'down', mode: 'continuous' },
+      }, new AbortController().signal);
+    }
+    const stopActs = (chat: Awaited<ReturnType<typeof scrollingLookupChat>>) =>
+      chat.frames.filter((frame) => frame.kind === 'act' && frame.input.mode === 'stop');
+
+    it.each(['steer', 'new turn'])('leaves a newer scroll running when a typed stop (%s) was for the one before', async (path) => {
+      const chat: Awaited<ReturnType<typeof scrollingLookupChat>> = await scrollingLookupChat({
+        classify: async (text, targets) => {
+          const stop = /^stop/iu.test(text);
+          if (stop) await replaceScroll(chat);
+          return { addressed: true, intent: 'action', confidence: 0.96, needsConfirmation: false, wholeRequest: true,
+            target: stop ? targets.find(({ choice }) => choice === 'browser_shared_scroll_stop') ?? null : null };
+        },
+      });
+      if (path === 'new turn') {
+        chat.releaseRound();
+        await chat.turn('Stop scrolling', { shared: true });
+      } else {
+        const pending = chat.turn('Who organized yesterday\'s meeting?', { shared: true });
+        try {
+          await chat.firstRoundStarted;
+          expect((await chat.steer('Stop scrolling')).statusCode).toBe(202);
+        } finally {
+          chat.releaseRound();
+          await pending;
+        }
+      }
+      expect(stopActs(chat)).toEqual([]);
+      expect(chat.app.workContext.entries(chat.owner).filter(({ kind }) => kind === 'scroll_stop')).toEqual([]);
+    });
+
+    it('refuses PI\'s own control_windows stop once the scroll Dan asked about was replaced', async () => {
+      let calls = 0;
+      const chat = await scrollingLookupChat({
+        callControlWindows: true,
+        classify: async (_text, targets) => ({
+          addressed: true, intent: 'action', confidence: 0.96, needsConfirmation: false, wholeRequest: true,
+          // The turn-start check leaves the stop to PI; only PI's own call picks it.
+          target: (calls += 1) === 1 ? null : targets.find(({ choice }) => choice === 'browser_shared_scroll_stop') ?? null,
+        }),
+      });
+      const pending = chat.turn('Hold the page there', { shared: true });
+      try {
+        await chat.firstRoundStarted;
+        await replaceScroll(chat);
+      } finally {
+        chat.releaseRound();
+        await pending;
+      }
+      expect(calls).toBe(2);
+      expect(stopActs(chat)).toEqual([]);
+      expect(chat.controlResults).toEqual([expect.objectContaining({
+        result: expect.objectContaining({ ok: false, message: expect.stringContaining('a newer one is running') }),
+      })]);
+    });
 
     it('lets the lookup finish, stores its answer, and records which motion and stop ended and which passage anchor the page said it rested at', async () => {
       const chat = await scrollingLookupChat({ passage });

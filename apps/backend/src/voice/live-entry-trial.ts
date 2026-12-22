@@ -1,10 +1,12 @@
 import { createHash } from 'node:crypto';
 import { voiceLiveReasoningEffortOptions, voiceLiveVerbosityOptions } from '@jarvis/contracts';
+import { scrollMotionAtCue } from '../core/reflex.js';
 import { defaultSettings, readSettings } from '../core/settings.js';
 import { briefingTurn } from '../home/briefing.js';
 import type { BackendModule } from '../modules.js';
 import { createLiveEntryModule, LIVE_BRIEFING_READ_MS, LIVE_ENTRY_MODULE_ID, systemLiveClock, type LiveEntryBindContext, type LiveEntryBindings } from './live-entry.js';
 import { createLiveFoundryTrialPorts, type LiveFoundryTrialPorts } from './live-foundry-trial.js';
+import { createLiveMotionCues } from './live-motion-cues.js';
 import { createLiveShareDiagnostics } from './live-share-diagnostics.js';
 import { createLiveSharedView, LIVE_SHARED_VIEW_TOOLS } from './live-shared-view.js';
 import { createLiveSpokenReplies, type LiveSpeech } from './live-spoken-replies.js';
@@ -297,6 +299,10 @@ function bindLiveWork(app: LiveTrialApp, context: LiveEntryBindContext, speech: 
     },
   };
   const transcript = createLiveSpokenWords();
+  const motionCues = createLiveMotionCues(transcript, () => {
+    const origin = context.windowsOrigin?.();
+    return origin ? scrollMotionAtCue(request, origin) : undefined;
+  });
   // Messages, Dan's and Jarvis's, are written one after another and never on the audio path: the model gets a result as soon as the
   // executor settles. A delegated request the call has not stored yet waits for them, so History keeps the order of the call.
   let writes: Promise<unknown> = Promise.resolve();
@@ -457,7 +463,7 @@ function bindLiveWork(app: LiveTrialApp, context: LiveEntryBindContext, speech: 
     stopRunningWork: (identity: VoiceToolIdentity, tool: string) => {
       if (tool === VOICE_TOOL_ASK_JARVIS) piTurns.cancel(identity.delegationId ?? identity.callId);
     },
-    observeProvider: event => { transcript.observe(event); replies.observe(event); diagnostics.provider(event); },
+    observeProvider: event => { transcript.observe(event); motionCues.observe(event); replies.observe(event); diagnostics.provider(event); },
     // A typed message follows what was said before it.
     beforeTypedSave: () => { replies.flush(); return writes; },
     typedAnswerStored: (turnId, messageId) => { history.stored('jarvis', answerTo(turnId), messageId); },
@@ -475,11 +481,13 @@ function bindLiveWork(app: LiveTrialApp, context: LiveEntryBindContext, speech: 
       // The origin is the one the host verified at the first offer (`windowsOrigin` getter), re-read per request so a revoked tab grant
       // is gone; none when the offer named none, so the executor marks the call `windowsScopeUnbound`. Never the client's own words.
       const windowsOrigin = context.windowsOrigin?.();
+      const expectedMotion = windowsOrigin ? motionCues.at(delegationId) : undefined;
       return {
         kind: 'final',
         words: {
           turnId: `live-turn:${delegationId}`, text: words.text, messageId: words.messageId, sessionId: context.grant.jarvisSessionId, carPlay: false, typed: false,
           ...(windowsOrigin ? { windowsOrigin } : {}),
+          ...(expectedMotion !== undefined ? { expectedMotion } : {}),
         },
       };
     },

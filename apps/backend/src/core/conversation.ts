@@ -46,8 +46,10 @@ import {
   rememberFastPathAnswer,
   takeFastPathAnswer,
   tryStopActiveWindowsContinuousScroll,
+  scrollMotionAtCue,
   type ActiveScrollStopOutcome,
 } from './reflex.js';
+import type { StopMotion } from './work-context.js';
 import { normalizeVisualContext, visualContextSchema, persistedVisualContextSchema,
   persistedVisualContext, type VisualContext } from './visual-context.js';
 import type { FrameStore } from '../vision/frame-store.js';
@@ -226,6 +228,7 @@ interface PendingChatFollowUp {
   readonly message: ConversationSteeringMessage;
   readonly fastPathReply?: string;
   readonly fastPathNote?: string;
+  readonly expectedMotion?: StopMotion | null;
 }
 
 interface ActiveChatTurn {
@@ -739,6 +742,12 @@ return {
       // Before any await: a stop that lands while this request looks things up or is saved is not the one Dan had in view.
       const requestOwner = draftOwner(request);
       const requestView = requestOwner ? app.workContext?.acceptRequest(requestOwner) : undefined;
+      // The scroll on the shared tab as this message arrived: a stop for it never ends a newer one.
+      const acceptedOrigin = request.body.windowsOrigin && request.principal
+        ? app.workspaceCommands.resolveWindowsOrigin(request.principal.objectId, request.body.windowsOrigin) : undefined;
+      const acceptedTab = request.body.sharedScreenContext?.windowsTab;
+      const motionAtAcceptance = acceptedOrigin && acceptedTab && acceptedOrigin.tabId === acceptedTab.id
+        ? scrollMotionAtCue(request, { ...acceptedOrigin, grant: acceptedTab.grant }) : undefined;
       const turnStartedAt = performance.now();
       const store = app.conversationStore;
       const submission = submissionScope(request, request.body.submissionId);
@@ -988,7 +997,8 @@ return {
           const scrollStop = piRequested && turnWindowsOrigin && app.reflexClassifier && attachmentContext.length === 0 &&
               !visualContext && !homeBriefing && !selection
             ? await tryStopActiveWindowsContinuousScroll(request, app.reflexClassifier, text, turnWindowsOrigin,
-              AbortSignal.any([controller.signal, AbortSignal.timeout(5_000)]))
+              AbortSignal.any([controller.signal, AbortSignal.timeout(5_000)]),
+              motionAtAcceptance === undefined ? {} : { expectedMotion: motionAtAcceptance })
             : null;
           if (scrollStop) {
             recordChatScrollStop(request, scrollStop, { sessionId, revision: userMessage.id, chainId: userMessage.id });
@@ -1003,6 +1013,7 @@ return {
               workspaceSessionId => app.workspaceCommands?.windowsBrowserSessionLive(request.principal!.objectId, workspaceSessionId) === true)
             : undefined;
           let turnMessageId = userMessage.id;
+          let turnMotion = motionAtAcceptance;
           let turnText = text;
           let turnFastPathNote: string | undefined = stopAnswered ? undefined
             : [earlierAnswer, otherSessionWork, scrollStop?.note].filter(Boolean).join('\n') || undefined;
@@ -1090,7 +1101,7 @@ return {
                 if (turnWindowsOrigin && piRequested) {
                   const mail = selection && !isSteering ? { selection, sessionId,
                     active: () => !signal.aborted && !!app.workspaceCommands.resolveWindowsContextUpdate(turnWindowsOrigin,request.body.windowsOrigin) } : undefined;
-                  bindWindowsTurn(turnMessageId, mail ? { ...turnWindowsOrigin, mail } : turnWindowsOrigin, request);
+                  bindWindowsTurn(turnMessageId, mail ? { ...turnWindowsOrigin, mail } : turnWindowsOrigin, request, turnMotion);
                   windowsMessages.add(turnMessageId);
                 }
                 let uiNavigationContext: string | undefined;
@@ -1386,6 +1397,7 @@ return {
               }
               activeTurn.consumedThrough = nextFollowUp.message.id;
               turnMessageId = nextFollowUp.message.id;
+              turnMotion = nextFollowUp.expectedMotion;
               turnText = nextFollowUp.message.text;
               turnFastPathReply = nextFollowUp.fastPathReply;
               turnFastPathAnswer = nextFollowUp.fastPathReply !== undefined ? nextFollowUp.fastPathNote : undefined;
@@ -1559,6 +1571,10 @@ return {
       const owner = draftOwner(request);
       // Before any await: a stop that lands while this steer waits for an earlier write or is saved is not the one in view.
       const requestView = owner ? app.workContext?.acceptRequest(owner) : undefined;
+      // Likewise the scroll on the running turn's shared tab, so a stop delayed behind earlier writes never ends a newer one.
+      const viewedOrigin = activeTurns.get(sessionId)?.windowsOrigin;
+      const motionAtAcceptance = viewedOrigin ? scrollMotionAtCue(request, viewedOrigin) : undefined;
+      const motion = motionAtAcceptance === undefined ? {} : { expectedMotion: motionAtAcceptance };
       if (request.body.draftRevision !== undefined && !owner) return reply.code(403).send({ error: 'Only the owner can send a draft.' });
       const submission = submissionScope(request, request.body.submissionId);
       const priorSteer = await priorSubmission(submission, text, []);
@@ -1606,6 +1622,7 @@ return {
                 text,
                 activeTurn.windowsOrigin,
                 AbortSignal.timeout(5_000),
+                motion,
               )
               : null;
             if (stopOutcome) {
@@ -1615,9 +1632,10 @@ return {
                 message: saved,
                 ...(stopOutcome.wholeRequest ? { fastPathReply: stopOutcome.reply } : {}),
                 fastPathNote: stopOutcome.note,
+                ...motion,
               });
             } else {
-              activeTurn.pendingFollowUps.push({ message: saved });
+              activeTurn.pendingFollowUps.push({ message: saved, ...motion });
             }
           }
         } else if (BigInt(saved.id) > BigInt(activeTurn.consumedThrough)) {
