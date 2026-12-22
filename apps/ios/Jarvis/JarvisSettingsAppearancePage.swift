@@ -623,49 +623,13 @@ struct JarvisSettingsAppearancePage: View {
     }
 
     private var factoryPanel: some View {
-        let colours = factoryColours
-        let enabled = canEdit && serverHasFactoryColours
-        return JarvisSettingsGroupPanel(title: JarvisSettingsCopy.factoryColours) {
-            if registry != nil && !serverHasFactoryColours {
-                JarvisSettingsReadOnlyLine(text: JarvisSettingsCopy.factoryColoursServerLacks, showsDivider: false)
-            }
-            ForEach(JarvisFactoryColorRole.allCases, id: \.self) { role in
-                factoryColourRow(role, hex: colours.hex(role), isEnabled: enabled)
-            }
-            HStack {
-                Spacer(minLength: 0)
-                JarvisLabelledButton(
-                    title: JarvisSettingsCopy.factoryColoursReset, systemImage: "arrow.counterclockwise",
-                    identifier: "settings.appearance.factory.reset", isDisabled: !enabled || colours == .standard,
-                    isCompact: true, role: .ghost
-                ) { change(JarvisFactoryColors.resetFields) }
-            }
-            .jarvisPadding(.horizontal, .medium)
-            .jarvisPadding(.bottom, .medium)
-        }
-    }
-
-    /// The label is the same tag Factory draws, so it previews the colour; the word keeps two equal colours apart.
-    private func factoryColourRow(_ role: JarvisFactoryColorRole, hex: String, isEnabled: Bool) -> some View {
-        let title = JarvisSettingsCopy.factoryColour(role)
-        return VStack(alignment: .leading, spacing: theme.spacing.xSmall) {
-            HStack(spacing: theme.spacing.xSmall) {
-                JarvisStatusTag(tone: .factory(role), title: title)
-                if isUnsaved(role.settingKey) { JarvisSettingsDot() }
-            }
-            HStack(spacing: theme.spacing.small) {
-                JarvisSettingsHueStrip(title: title, hex: hex, isDisabled: !isEnabled) {
-                    change([role.settingKey: .string($0)], delayed: true)
-                }
-                JarvisSettingsHexField(title: title, hex: hex, isDisabled: !isEnabled) {
-                    change([role.settingKey: .string($0)])
-                }
-            }
-        }
-        .jarvisPadding(.horizontal, .medium)
-        .jarvisPadding(.vertical, .small)
-        .accessibilityElement(children: .contain)
-        .accessibilityIdentifier("settings.appearance.factory.\(role.rawValue)")
+        JarvisSettingsFactoryColoursPanel(
+            colours: factoryColours,
+            canEdit: canEdit && serverHasFactoryColours,
+            serverLacksColours: registry != nil && !serverHasFactoryColours,
+            unsavedKeys: Set(draft.keys),
+            onChange: { change($0, delayed: $1) }
+        )
     }
 
     // MARK: Reset
@@ -881,6 +845,64 @@ private extension JarvisMaterialControl {
         case .frost: JarvisSettingsCopy.frostNote
         case .glass: JarvisSettingsCopy.glassNote
         }
+    }
+}
+
+/// The five Factory colours. A view of its own keeps the Appearance page's body type under the size limit (#2454).
+/// The page owns the values and saving; this view only shows them and reports changes.
+struct JarvisSettingsFactoryColoursPanel: View {
+    @Environment(\.jarvisTheme) private var theme
+
+    let colours: JarvisFactoryColors
+    let canEdit: Bool
+    let serverLacksColours: Bool
+    let unsavedKeys: Set<String>
+    /// `delayed` is true while a hue is dragged.
+    let onChange: (_ fields: [String: JarvisSettingsValue], _ delayed: Bool) -> Void
+
+    var body: some View {
+        JarvisSettingsGroupPanel(title: JarvisSettingsCopy.factoryColours) {
+            if serverLacksColours {
+                JarvisSettingsReadOnlyLine(text: JarvisSettingsCopy.factoryColoursServerLacks, showsDivider: false)
+            }
+            ForEach(JarvisFactoryColorRole.allCases, id: \.self) { role in
+                row(role)
+            }
+            HStack {
+                Spacer(minLength: 0)
+                JarvisLabelledButton(
+                    title: JarvisSettingsCopy.factoryColoursReset, systemImage: "arrow.counterclockwise",
+                    identifier: "settings.appearance.factory.reset", isDisabled: !canEdit || colours == .standard,
+                    isCompact: true, role: .ghost
+                ) { onChange(JarvisFactoryColors.resetFields, false) }
+            }
+            .jarvisPadding(.horizontal, .medium)
+            .jarvisPadding(.bottom, .medium)
+        }
+    }
+
+    /// The label is the same tag Factory draws, so it previews the colour; the word keeps two equal colours apart.
+    private func row(_ role: JarvisFactoryColorRole) -> some View {
+        let title = JarvisSettingsCopy.factoryColour(role)
+        let hex = colours.hex(role)
+        return VStack(alignment: .leading, spacing: theme.spacing.xSmall) {
+            HStack(spacing: theme.spacing.xSmall) {
+                JarvisStatusTag(tone: .factory(role), title: title)
+                if unsavedKeys.contains(role.settingKey) { JarvisSettingsDot() }
+            }
+            HStack(spacing: theme.spacing.small) {
+                JarvisSettingsHueStrip(title: title, hex: hex, isDisabled: !canEdit) {
+                    onChange([role.settingKey: .string($0)], true)
+                }
+                JarvisSettingsHexField(title: title, hex: hex, isDisabled: !canEdit) {
+                    onChange([role.settingKey: .string($0)], false)
+                }
+            }
+        }
+        .jarvisPadding(.horizontal, .medium)
+        .jarvisPadding(.vertical, .small)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("settings.appearance.factory.\(role.rawValue)")
     }
 }
 
