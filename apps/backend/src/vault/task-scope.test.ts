@@ -367,4 +367,38 @@ describe('repeating tasks (#2422)', () => {
       )).rejects.toThrow(ToolRefusal);
     } finally { await app.close(); }
   });
+
+  it('never reads a date window as an empty day while open tasks are already overdue', async () => {
+    vi.useFakeTimers({ toFake: ['Date'], now: new Date('2026-05-05T08:00:00Z') });
+    const content = '# Personal\n- [ ] Pay rent 📅 2026-05-01\n- [x] Book flights 📅 2026-05-02\n- [ ] Plan trip 📅 2026-06-01\n- [ ] Someday\n# Work\n- [ ] Send report 📅 2026-05-04\n';
+    const { app, vaultModule } = fixture('Tasks.md', content);
+    const searchTool = vaultModule.tools.find((candidate) => candidate.name === 'vault_search')!;
+    const read = (filters: Record<string, unknown>) => searchTool.execute(
+      { kind: 'tasks', ...filters }, { log: { error() {} } } as unknown as FastifyRequest, AbortSignal.timeout(5_000),
+    ) as Promise<Record<string, unknown>>;
+    const told = (result: unknown, language: 'en' | 'da') => searchTool.readout!(result, { kind: 'tasks' }, language);
+    try {
+      const today = await read({ dueWindowDays: 0 });
+      expect(today).toMatchObject({
+        items: [], total: 0, overdueNotListed: 2,
+        confirmation: '0 open tasks found. 2 overdue open tasks are outside this date window and not listed.',
+      });
+      expect(told(today, 'en')).toBe('Nothing is due in that period, but 2 overdue tasks are still open.');
+      expect(told(today, 'da')).toBe('Der er ingen opgaver med frist i den periode, men 2 forfaldne opgaver er stadig åbne.');
+
+      const later = await read({ dueWindowDays: 30, query: 'r' });
+      expect(later).toMatchObject({ total: 1, overdueNotListed: 2 });
+      expect(told(later, 'da')).toContain('Plan trip');
+      expect(told(later, 'da')).toContain('Derudover er 2 forfaldne opgaver stadig åbne.');
+      const rent = await read({ dueWindowDays: 0, query: 'rent' });
+      expect(told(rent, 'da')).toBe('Der er ingen opgaver med frist i den periode, men 1 forfalden opgave er stadig åben.');
+
+      expect(await read({})).not.toHaveProperty('overdueNotListed');
+      expect(await read({ state: 'done', dueWindowDays: 0 })).not.toHaveProperty('overdueNotListed');
+      expect(told(await read({ dueWindowDays: 0, query: 'someday' }), 'en')).toBe('I found no tasks.');
+    } finally {
+      vi.useRealTimers();
+      await app.close();
+    }
+  });
 });
