@@ -93,6 +93,7 @@ import { fileURLToPath } from 'node:url';
 import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
 import { until } from './live-foundry-fake.testkit.js';
+import { PROPOSED_LIVE_BOUNDS } from './live-webrtc.js';
 import { cleanups, enter, manualClock, offerSdp, ownerId, quiet, startHarness, TYPED, typedId, windowsToken } from './live-entry-harness.test.js';
 // @ts-expect-error The Windows modules are plain ESM JavaScript.
 import { createLiveTransport, liveRefusals } from '../../../windows/electron/live-transport.mjs';
@@ -166,6 +167,8 @@ const hostReserve = process.env.LIVE_CLIENT_RESERVE === '1';
 const reserveKey = hostReserve ? { reserveVideo: true as const } : {};
 // `hostBriefing` is a host that takes the Home briefing a first offer names (backend a3931ce29, on main as 87c538ea4): its entry frame says `homeBriefingVersion: 1` only when the host can read Home, and only to such a host is a `homeBriefingRef` ever sent.
 const hostBriefing = process.env.LIVE_CLIENT_BRIEFING === '1';
+// How long a host waits for a new offer after it lost a session before it ends the call (#2720). A host without it keeps such a call open.
+const reofferMs = (PROPOSED_LIVE_BOUNDS as { reofferMs?: number }).reofferMs;
 const id = (n: number) => typedId(500 + n);
 const BAD_SDP = 'v=0\r\no=- 9 1 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n';
 
@@ -2710,6 +2713,44 @@ describe('Windows Live trial: the shared Voice controls and the renderer peer', 
     w.clock.advance(2000);
     expect(closed()).toEqual([1, 1, 1]);
     w.clock.advance(10_000);
+  }, TEST_MS);
+
+  // SIMULATED: Foundry reporting the connection lost, and the host's clock. The Windows client never offers again by itself.
+  it.skipIf(reofferMs === undefined)('a session the host loses ends the call once, with capture off and nothing restarted, and the next Start is a new call', async () => {
+    const c = await chain(hostReserve ? { entry: { reserveVideo: undefined } } : {});
+    const { w } = c;
+    const r = renderer(c, { video: 'screen', timers: true });
+    const begin = async () => {
+      expect(await r.controller.start()).toBe('live');
+      await until(() => r.voiceText() === 'ready', 'typed ready');
+    };
+    await begin();
+    const lost = w.harness.sid();
+    const feed = r.selected.feed!;
+
+    w.harness.service.closeSession(lost, 'connection_lost');
+    await until(() => r.voiceText() === 'reconnecting', 'the session to end');
+    w.harness.clock.advance(reofferMs! - 1);
+    await quiet();
+    expect({ active: r.controller.active(), errors: r.errors, stopped: r.stopped() }).toEqual({ active: true, errors: [], stopped: false });
+
+    w.harness.clock.advance(1);
+    await until(() => !r.controller.active(), 'the call to end on the page');
+    // What main told the page: a bare socket close would read `disconnected` and show the same words.
+    const why = (c.seen as Array<[string, Frame | null]>).filter(([, value]) => value?.type === 'live.ended').map(([, value]) => value!.reason);
+    expect({ why, errors: r.errors, ended: r.counts.ended, microphone: r.stopped(), picture: feed.track.readyState, jarvis: [r.pcs[0].heard.enabled, r.pcs[0].heard.stops] })
+      .toEqual({ why: ['session_lost'], errors: [liveMessages.lost], ended: 1, microphone: true, picture: 'ended', jarvis: [false, 1] });
+    w.clock.advance(2000);
+    expect(r.pcs[0].closed).toBe(1);
+    expect(r.patches.at(-1)).toMatchObject({ voice: false, voicePhase: 'idle', voiceText: null });
+    expect(await c.live.state()).toMatchObject({ mode: 'idle' });
+    expect({ microphones: r.streams.length, offers: r.offers().length }).toEqual({ microphones: 1, offers: 1 });
+
+    r.selected.feed = null;
+    await begin();
+    expect(w.harness.sid()).not.toBe(lost);
+    expect(r.offers()).toHaveLength(2);
+    expect(await r.controller.sendText(id(1), 'Back again')).toMatchObject({ status: 'accepted' });
   }, TEST_MS);
 
   // SIMULATED dead network: the socket stays "open" to both sides and nothing crosses it, so only the manual clock ends a wait.
