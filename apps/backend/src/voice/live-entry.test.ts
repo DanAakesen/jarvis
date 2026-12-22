@@ -5608,38 +5608,6 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
     expect(provider.runs).toHaveLength(2);
   });
 
-  // With the camera on the model can delegate and speak about what it sees without a word from Dan. Neither may take his words.
-  it.each([
-    ['a report on the view made just before his request', { viewAt: 3_450, narration: [] }],
-    ['a report on the view made while he is still talking', { viewAt: 2_550, narration: [] }],
-    ['Jarvis still talking about the view when he starts', { viewAt: 1_000, narration: [[1_500, 2_300], [2_300, 3_100]] }],
-    ['a report and a remark about the view after he finishes', { viewAt: 3_150, narration: [[3_200, 3_400]] }],
-  ] as const)('gives PI Dan\'s words with the camera on: %s', async (_name, { viewAt, narration }) => {
-    const { service, store, provider, sessionId } = await startTrialCall({ shareCamera: true });
-    const delegate = (n: number, offset_ms: number, name: string, args: Record<string, unknown>) => {
-      service.emit(sessionId, { type: 'session.delegation.created', offset_ms, delegation: { id: `delegation-${n}`, type: 'delegation', target: 'responses', response_id: `resp_${n}` } });
-      service.emit(sessionId, { type: 'response.event', delegation_id: `delegation-${n}`, event: { type: 'response.output_item.done', item: { type: 'function_call', call_id: `call-${n}`, name, arguments: JSON.stringify(args) } } });
-      service.emit(sessionId, { type: 'response.event', delegation_id: `delegation-${n}`, event: { type: 'response.completed' } });
-    };
-    const report = () => delegate(1, viewAt, LIVE_TOOL_REPORT_OBSERVATION, { source: 'camera', observation: 'A desk.' });
-    const hear = (delta: string, start_ms: number) => service.emit(sessionId, { type: 'session.input_transcript.delta', delta, start_ms, end_ms: start_ms + 500 });
-
-    if (viewAt < 2_000) report();
-    for (const [start_ms, end_ms] of narration) service.emit(sessionId, { type: 'session.output_transcript.delta', delta: 'I see a desk. ', start_ms, end_ms });
-    hear('What is on my ', 2_000);
-    if (viewAt > 2_000 && viewAt < 3_000) report();
-    hear('calendar today?', 2_600);
-    if (viewAt > 3_000) report();
-    delegate(2, 3_500, 'ask_jarvis', { request: 'the model\'s paraphrase' });
-
-    await until(() => provider.runs.length === 1, 'the spoken turn');
-    expect(provider.runs[0]!.text).toBe('What is on my calendar today?');
-    provider.runs[0]!.finish('Nothing today.');
-    await until(() => store.messages.some(message => message.model === 'pi'), 'the answer stored');
-    expect(store.messages.filter(message => message.role === 'dan').map(message => message.text)).toEqual(['What is on my calendar today?']);
-    expect(provider.runs).toHaveLength(1);
-  });
-
   it('stores the sentence Dan is saying at End as one message, with the words that arrive after it', async () => {
     const { service, store, device, sessionId } = await startTrialCall();
     const hear = (delta: string, at: number) =>
@@ -6417,21 +6385,6 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
     expect(words.read('d1')).toEqual({ status: 'words', text: 'Check my calendar.' });
     expect(words.read('d2')).toEqual({ status: 'words', text: 'And tomorrow? Please.' });
     expect(words.read('d3')).toEqual({ status: 'uncorrelated' });
-  });
-
-  it('still closes what Dan said before a report on the view, when Jarvis talks about the view after it', () => {
-    const words = createLiveSpokenWords();
-    const say = (delta: string, start_ms: number) => words.observe({ type: 'session.input_transcript.delta', delta, start_ms, end_ms: start_ms + 500 });
-    const delegate = (id: string, offset_ms: number, name: string) => {
-      words.observe({ type: 'session.delegation.created', offset_ms, delegation: { id } });
-      words.observe({ type: 'response.event', delegation_id: id, event: { type: 'response.output_item.done', item: { type: 'function_call', call_id: `call-${id}`, name, arguments: '{}' } } });
-    };
-    say('Nice room.', 500);
-    delegate('view', 1_500, LIVE_TOOL_REPORT_OBSERVATION);
-    words.observe({ type: 'session.output_transcript.delta', delta: 'I see a desk.', start_ms: 2_000, end_ms: 3_000 });
-    say('Check my calendar.', 2_800);
-    delegate('ask', 4_000, 'ask_jarvis');
-    expect(words.read('ask')).toEqual({ status: 'words', text: 'Check my calendar.' });
   });
 
   it('cuts Jarvis\'s speech into messages where Dan took over or time passed, and takes one as a PI answer only where it repeats it', async () => {

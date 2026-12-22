@@ -23,10 +23,11 @@
  * paraphrase, or speech joined to something else, is handed over as ordinary speech: a second copy is visible, a dropped camera
  * description is not.
  */
-import { LIVE_SPEECH_GAP_MS, readLiveFragment, type LiveFragment } from './live-spoken-words.js';
+import { readLiveFragment, type LiveFragment } from './live-spoken-words.js';
 import type { LiveClock, LiveLifecycleEvent } from './live-webrtc.js';
 
 export const LIVE_SPEECH_QUIET_MS = 3_000;
+export const LIVE_SPEECH_GAP_MS = 2_000;
 /** How soon after a PI answer reached the model, or after the last piece of it was said, a repeat of it must start. */
 export const LIVE_SPEECH_VOICING_MS = 15_000;
 export const LIVE_SPEECH_MAX_CHARACTERS = 8_000;
@@ -69,8 +70,6 @@ export function createLiveSpokenReplies(options: {
   readonly emit: (speech: LiveSpeech) => void;
   /** Stores a message of Dan's and resolves with its id. */
   readonly heard: (text: string) => Promise<string | undefined>;
-  /** True for a delegation that only reports the shared view: Dan handed nothing over with it. */
-  readonly reportOnly?: (delegationId: string) => boolean;
 }): LiveSpokenReplies {
   let open: { text: string; readonly start: number; end: number; readonly since: number } | undefined;
   let cancelQuiet: (() => void) | undefined;
@@ -84,10 +83,8 @@ export function createLiveSpokenReplies(options: {
   let heardAt = 0;
   let cancelHeard: (() => void) | undefined;
   const heard: Array<{ readonly text: string; readonly said: readonly LiveFragment[]; claimed?: boolean; stored?: Promise<string | undefined> }> = [];
-  // Where on the timeline Dan's latest handoff to the backend was made, and the latest delegation, which may prove to be only a
-  // report on the view once its call arrives.
+  // Where on the timeline Dan's latest handoff to the backend was made.
   let handedOff = -1;
-  let delegated: { readonly id: string; readonly at: number } | undefined;
   // Messages that have ended, waiting until nothing that started before them is still being said.
   const held: Array<{ readonly start: number; readonly write: () => void }> = [];
   let ended = false;
@@ -167,12 +164,11 @@ export function createLiveSpokenReplies(options: {
     observe: event => {
       if (event.type === 'session.delegation.created') {
         const at = event.offset_ms;
-        if (typeof at === 'number' && at > (delegated?.at ?? -1)) {
-          if (delegated && !options.reportOnly?.(delegated.id)) handedOff = delegated.at;
+        if (typeof at === 'number' && at > handedOff) {
           // Each handoff keeps its own words, so two late tool calls never need the same message.
           closeDan(handedOff);
           release();
-          delegated = { id: String((event.delegation as { readonly id?: unknown } | undefined)?.id), at };
+          handedOff = at;
         }
         // Speech Dan has since talked over goes before his request; speech that began after his words stays open.
         if (open && open.start < danStart) close();
@@ -238,7 +234,6 @@ export function createLiveSpokenReplies(options: {
         seen.clear();
         danStart = -1;
         handedOff = -1;
-        delegated = undefined;
         danWords.length = 0;
         answers.length = 0;
         heard.length = 0;
