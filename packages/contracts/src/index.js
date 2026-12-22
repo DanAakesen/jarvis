@@ -2728,9 +2728,9 @@ const overviewRolloutBases = ['exact', 'later_release', 'no_deploy_run', 'none']
 const overviewWorkers = ['Jarvis', 'Copilot', 'CopilotLocal', 'Codex', 'Dan'];
 const overviewDriftKinds = ['task_issue', 'task_pull_request', 'missed_event'];
 
-function hasExactKeys(value, keys) {
-  return isObject(value) && Object.keys(value).length === keys.length &&
-    keys.every((key) => Object.hasOwn(value, key));
+function hasExactKeys(value, keys, optional = []) {
+  return isObject(value) && keys.every((key) => Object.hasOwn(value, key)) &&
+    Object.keys(value).every((key) => keys.includes(key) || optional.includes(key));
 }
 
 function isOverviewStep(value, index) {
@@ -2752,7 +2752,9 @@ function isOverviewItem(value) {
   if (!hasExactKeys(value, [
     'issue', 'taskId', 'worker', 'priority', 'area', 'milestone', 'phase', 'tone', 'headline', 'action',
     'steps', 'pr', 'rollout', 'updatedAt', 'evidenceAt', 'stale',
-  ])) return false;
+  ], ['awaitingTest'])) return false;
+  // Sent only to clients that ask for it: work that needs Dan because it is ready for his test.
+  if (value.awaitingTest !== undefined && (value.awaitingTest !== true || value.tone !== 'needs_dan')) return false;
   const { issue, pr, area } = value;
   return hasExactKeys(issue, ['number', 'url', 'title']) &&
     Number.isSafeInteger(issue.number) && issue.number > 0 &&
@@ -2796,15 +2798,20 @@ export function isFactoryOverview(value) {
     ['request', 'event', 'reconcile'].includes(value.reason) &&
     typeof value.stale === 'boolean' &&
     Number.isSafeInteger(value.doneWindowHours) && value.doneWindowHours > 0 && value.doneWindowHours <= 24 * 14 &&
-    hasExactKeys(counts, ['needsDan', 'working', 'queued', 'done', 'total']) &&
+    hasExactKeys(counts, ['needsDan', 'working', 'queued', 'done', 'total'], ['awaitingTest']) &&
     ['needsDan', 'working', 'queued', 'done', 'total'].every((key) =>
       Number.isSafeInteger(counts[key]) && counts[key] >= 0 && counts[key] <= 10_000) &&
     counts.total === counts.needsDan + counts.working + counts.queued + counts.done &&
+    // The tests are part of needsDan; the rest of it are decisions.
+    (counts.awaitingTest === undefined ||
+      Number.isSafeInteger(counts.awaitingTest) && counts.awaitingTest >= 0 && counts.awaitingTest <= counts.needsDan) &&
     Array.isArray(value.items) && value.items.length <= 150 && value.items.length <= counts.total &&
     value.items.every(isOverviewItem) &&
     new Set(value.items.map((item) => item.issue.number)).size === value.items.length &&
+    value.items.filter((item) => item.awaitingTest).length <= (counts.awaitingTest ?? 0) &&
     typeof value.truncated === 'boolean' &&
-    (value.truncated || value.items.length === counts.total) &&
+    (value.truncated || value.items.length === counts.total &&
+      value.items.filter((item) => item.awaitingTest).length === (counts.awaitingTest ?? 0)) &&
     Array.isArray(value.drift) && value.drift.length <= 100 &&
     value.drift.every((entry) => hasExactKeys(entry, ['kind', 'issue', 'detail']) &&
       overviewDriftKinds.includes(entry.kind) &&

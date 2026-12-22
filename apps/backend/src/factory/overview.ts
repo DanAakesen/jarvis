@@ -5,7 +5,7 @@ import type {
 import type { GitHubActionsDeploymentRun } from '../github/actions-runs.js';
 import type { ReleaseViewRecords } from './release-view.js';
 import type { TaskRecord } from './task-store.js';
-import { activelyWorked, awaitsDanDecision, blockedReason, boardStopActivity } from './board.js';
+import { activelyWorked, awaitingTestActivity, awaitsDanDecision, awaitsDanTest, blockedReason, boardStopActivity } from './board.js';
 import type { DeployNeed } from './deploy-need.js';
 import { resolveRollout } from './rollout.js';
 
@@ -171,6 +171,25 @@ interface Derived {
   readonly rollout: FactoryOverviewRollout | null;
   readonly lookup: string | null;
   readonly needOf: DeployNeedLookup | null;
+  readonly awaitingTest?: true;
+}
+
+/** Dan's test is all that is left: it counts with what needs him, but is never a decision, running work or a failure. What shipped stays. */
+function asTest(derived: Derived): Derived {
+  return {
+    ...derived,
+    tone: 'needs_dan',
+    headline: derived.rollout?.status === 'failed' ? `${awaitingTestActivity} — the deployment failed` : awaitingTestActivity,
+    action: 'Try it and say whether it works',
+    awaitingTest: true,
+  };
+}
+
+/** The steps of an open issue awaiting his test, from its pull request only: a stopped or claimed agent says nothing about it. */
+function testSteps(pr: BoardCard['pr']): FactoryOverviewStep[] {
+  if (!pr) return [];
+  if (pr.checks === 'passing') return stepsAt(4, 'current', awaitingTestActivity);
+  return stepsAt(3, 'current', pr.checks === 'failing' ? 'Failing' : pr.checks === 'pending' ? 'Running' : null);
 }
 
 function deriveClosed(
@@ -296,17 +315,25 @@ function deriveOpen(card: BoardCard, column: string, task: TaskRecord | undefine
 /**
  * An open issue whose task merged its pull request is told by the delivery evidence, the same reading as a closed issue: delivered stays
  * delivered while the issue cleanup is pending, and a rollout that is running, failed or unconfirmed is told as it is. Only an explicit
- * decision label outranks it, because the issue is then waiting for Dan whatever shipped.
+ * decision label outranks it, because the issue is then waiting for Dan whatever shipped. A test label keeps the shipped evidence but says the
+ * test is what is left.
  */
 function deriveOpenWithEvidence(
   card: BoardCard, column: string, task: TaskRecord | undefined, evidence: IssueEvidence | undefined, input: OverviewInput,
 ): Derived {
-  if (task?.pullRequest?.state === 'merged' && evidence?.pull && !decisionOf(card)) return deriveClosed(card, evidence, input);
-  return deriveOpen(card, column, task);
+  const shipped = task?.pullRequest?.state === 'merged' && evidence?.pull && !decisionOf(card)
+    ? deriveClosed(card, evidence, input) : null;
+  if (awaitsDanTest(card.issue)) {
+    return asTest(shipped ?? {
+      tone: 'needs_dan', headline: awaitingTestActivity, action: null, steps: testSteps(card.pr), rollout: null, lookup: null, needOf: null,
+    });
+  }
+  return shipped ?? deriveOpen(card, column, task);
 }
 
 function driftOf(card: BoardCard, task: TaskRecord | undefined, evidence: IssueEvidence | undefined): FactoryOverviewDrift[] {
-  if (!task) return [];
+  // Work awaiting Dan's test is expected to stay open after its merge, and no task state on it asks for a repair.
+  if (!task || awaitsDanTest(card.issue)) return [];
   const number = card.issue.number;
   const live = ['Ready', 'Running', 'PauseRequested', 'Paused', 'NeedsAttention'].includes(task.state);
   if (card.issue.state === 'open' && task.state === 'Done') {
@@ -322,6 +349,21 @@ function driftOf(card: BoardCard, task: TaskRecord | undefined, evidence: IssueE
     return [{ kind: 'task_pull_request', issue: number, detail: `PR #${evidence.pull.number} is merged but task ${task.id} is still ${task.state}` }];
   }
   return [];
+}
+
+/** Clients built before the test markers reject unknown keys, so only a request with `include=tests` gets them. */
+export function withoutTestMarkers(overview: FactoryOverview): FactoryOverview {
+  const counts = { ...overview.counts };
+  delete counts.awaitingTest;
+  return {
+    ...overview,
+    counts,
+    items: overview.items.map((item) => {
+      const plain = { ...item };
+      delete plain.awaitingTest;
+      return plain;
+    }),
+  };
 }
 
 export function buildFactoryOverview(input: OverviewInput): OverviewBuild {
@@ -350,7 +392,7 @@ export function buildFactoryOverview(input: OverviewInput): OverviewBuild {
       items.push({
         issue: { number: card.issue.number, url: card.issue.url, title: card.issue.title },
         taskId: card.task?.id ?? null,
-        worker: card.issue.labels.includes('CopilotLocal') ? 'CopilotLocal' : card.issue.worker,
+        worker: derived.awaitingTest ? null : card.issue.labels.includes('CopilotLocal') ? 'CopilotLocal' : card.issue.worker,
         priority: priorityOf(card, task),
         area: areaOf(card),
         milestone: input.milestones.get(card.issue.number) ?? null,
@@ -364,14 +406,18 @@ export function buildFactoryOverview(input: OverviewInput): OverviewBuild {
         updatedAt: card.issue.updatedAt,
         evidenceAt: new Date(evidenceAt).toISOString(),
         stale,
+        ...(derived.awaitingTest ? { awaitingTest: true as const } : {}),
       });
     }
   }
   const rank = (item: FactoryOverviewItem) => item.priority === null ? unrankedPriorityRank : priorityRank[item.priority];
-  items.sort((left, right) => toneRank[left.tone] - toneRank[right.tone] || rank(left) - rank(right) ||
+  // Decisions come before tests.
+  items.sort((left, right) => toneRank[left.tone] - toneRank[right.tone] ||
+    Number(Boolean(left.awaitingTest)) - Number(Boolean(right.awaitingTest)) || rank(left) - rank(right) ||
     Date.parse(right.updatedAt) - Date.parse(left.updatedAt) || right.issue.number - left.issue.number);
   const counts = {
     needsDan: items.filter((item) => item.tone === 'needs_dan').length,
+    awaitingTest: items.filter((item) => item.awaitingTest).length,
     working: items.filter((item) => item.tone === 'working').length,
     queued: items.filter((item) => item.tone === 'queued').length,
     done: items.filter((item) => item.tone === 'done').length,

@@ -41,13 +41,23 @@ export const boardStopActivity = {
   sessionExpired: 'Session expired',
   stoppedWithoutPullRequest: 'Agent stopped without a pull request',
 } as const;
-const hasDecisionLabel = (labels: readonly string[]) => labels.some((label) => label.toLowerCase() === decisionLabel);
+const awaitingTestLabel = 'awaiting-test';
+const hasLabel = (labels: readonly string[], name: string) => labels.some((label) => label.toLowerCase() === name);
+/** The task text the board shows on work that only waits for Dan to try it. */
+export const awaitingTestActivity = 'Ready for your test';
 /**
- * The one definition of "Dan has to decide": an open issue that carries the `needs-decision` label, whatever else is going on with it. The board's
- * Needs Dan column, the delivery overview's red and `get_work_status` all read this, so they always count the same issues.
+ * The one definition of "only Dan's test is left": an open issue with the `awaiting-test` label. It is blue, never a decision, running work or a
+ * failure, even when a claim label or an older `needs-decision` label is still on it.
+ */
+export function awaitsDanTest(issue: { readonly state: 'open' | 'closed'; readonly labels: readonly string[] }): boolean {
+  return issue.state === 'open' && hasLabel(issue.labels, awaitingTestLabel);
+}
+/**
+ * The one definition of "Dan has to decide" (red): an open issue with the `needs-decision` label that is not only waiting for his test. The board's
+ * Needs Dan column (which also holds the tests), the delivery overview and `get_work_status` all read these two, so their counts agree.
  */
 export function awaitsDanDecision(issue: { readonly state: 'open' | 'closed'; readonly labels: readonly string[] }): boolean {
-  return issue.state === 'open' && hasDecisionLabel(issue.labels);
+  return issue.state === 'open' && hasLabel(issue.labels, decisionLabel) && !awaitsDanTest(issue);
 }
 /**
  * Why work waits on something technical: its open blocked-by links, else the `blocked` label. The board, the delivery overview and
@@ -1507,8 +1517,8 @@ export function desiredFactoryBoardStatus(
   issue: Pick<FactoryBoardIssue, 'number' | 'labels'> & { blockedBy: number | readonly number[] },
   linkedPullRequests: readonly Pick<FactoryBoardPullRequestSource, 'body' | 'draft'>[],
 ): 'Backlog' | 'Needs Dan' | 'Ready' | 'In progress' | 'In review' {
-  // An open decision comes first: a worker label or a pull request on the issue does not hide that Dan has to answer.
-  if (hasDecisionLabel(issue.labels)) return 'Needs Dan';
+  // An open decision or test comes first: a worker label or a pull request on the issue does not hide that Dan is waited for.
+  if (hasLabel(issue.labels, decisionLabel) || hasLabel(issue.labels, awaitingTestLabel)) return 'Needs Dan';
   const linked = linkedPullRequests.filter((pullRequest) => linkedIssueNumbers(pullRequest.body).has(issue.number));
   if (linked.some((pullRequest) => !pullRequest.draft)) return 'In review';
   const labels = new Set(issue.labels);
@@ -1634,16 +1644,17 @@ export function createFactoryBoard(
       (task.workerFinished === true || task.latestSessionEndReason === 'done'),
     );
     // Work that stopped without a live pull request is waiting on an agent, not on Dan: it sits in Backlog (neither running nor dispatchable
-    // `Ready`) and never enters a restart path by being listed. Only an open `needs-decision` issue is "Needs Dan".
+    // `Ready`) and never enters a restart path by being listed. Only an open decision or test is "Needs Dan".
     const stoppedWork = Boolean(task && linked.length === 0 && !hasMergedPr && (
       hasClosedUnmergedPr ||
       sessionExpired ||
       task.state === 'NeedsAttention' ||
       task.state === 'Cancelled'
     ));
+    const testing = awaitsDanTest(issue);
     const status = issue.state === 'closed'
       ? 'done'
-      : awaitsDanDecision(issue)
+      : testing || awaitsDanDecision(issue)
         ? 'needs_dan'
         // A technical block with no agent on it waits in Backlog too, even when a claim label or a pull request is left over.
         : stoppedWork || (blockedReason(issue) && !activelyWorked(task))
@@ -1658,7 +1669,8 @@ export function createFactoryBoard(
         title: issue.title,
         taskCode: issue.taskCode,
         labels: [...issue.labels],
-        worker: issue.worker,
+        // A claim left on work that waits for Dan's test is not an agent on it.
+        worker: testing ? null : issue.worker,
         state: issue.state,
         updatedAt: issue.updatedAt,
         closedAt: issue.closedAt,
@@ -1672,6 +1684,11 @@ export function createFactoryBoard(
       } : null,
       task: task ? taskOverlay(task, { hasClosedUnmergedPr, sessionExpired, stoppedWithoutPr }) : null,
     };
+    // An agent that stopped on work awaiting his test is history: the card must not read as crashed, expired or failing.
+    if (testing && card.task) {
+      card.task.activity = awaitingTestActivity;
+      card.task.latestSessionEndReason = null;
+    }
     columns.find(({ id }) => id === status)!.cards.push(card);
   }
   for (const column of columns) {

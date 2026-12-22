@@ -11,6 +11,7 @@ const verdicts: Words = {
   waiting: { en: 'waiting', da: 'venter' },
   unconfirmed: { en: 'not confirmed', da: 'ikke bekræftet' },
   needs_attention: { en: 'needs your decision', da: 'kræver din beslutning' },
+  ready_for_test: { en: 'ready for your test', da: 'klar til din test' },
   not_started: { en: 'no sign that work has started', da: 'ingen tegn på, at arbejdet er startet' },
 };
 const issueStates: Words = {
@@ -118,7 +119,9 @@ const wording = {
  * never stronger than what was read: when `partial` is set, or `delivered` is not backed by a merged pull request and a verified (or not
  * needed) deployment, the status is told as incomplete, with no verdict, and a status that read nothing never says "none" or "not started". A failure is
  * told by the typed evidence ("checks failed", "Deployment of the merged change: 1 failed") and never as a request: only `needs_attention`, which the
- * tool gives for an explicit `needs-decision` label on an open issue (even when its change is delivered), says it needs Dan. A verified delivery with its issue still open and no such label is told as delivered.
+ * tool gives for an explicit `needs-decision` label on an open issue (even when its change is delivered), says it needs Dan's decision, and only
+ * `ready_for_test` (the `awaiting-test` label, with no task tally) asks for his test. A verified delivery with its issue still open and neither
+ * label is told as delivered.
  */
 export const workStatusReadout: NonNullable<JarvisTool['readout']> = (result, _input, language) => {
   const lang: ReadoutLanguage = language === 'da' ? 'da' : 'en';
@@ -146,7 +149,8 @@ export const workStatusReadout: NonNullable<JarvisTool['readout']> = (result, _i
       ? words.deliveredIssueOpen(issueNumber)
       : words.issue(issueNumber, issueState ? issueStates[issueState]![lang] : undefined),
     ...waitReasons(result.warnings, lang),
-    tasks.length > 0
+    // Work that waits for Dan's test has no agent to report; a task record left `Running` must not read as one.
+    result.verdict === 'ready_for_test' ? undefined : tasks.length > 0
       ? words.tasks(tasks.length, tally(tasks.map(task => isRecord(task) ? task.state : undefined), taskStateWords, lang))
       : incomplete ? undefined : words.noTask,
     ...shown.map(pull => words.pull(

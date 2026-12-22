@@ -61,6 +61,16 @@ test('rejects inconsistent counts, duplicate issues, extra keys and partial step
   assert.equal(isFactoryOverview(overview([item(1, { steps: item(1).steps.slice(0, 3) })])), false);
 });
 
+test('test markers are optional, only true, only on items that need Dan and never more than them', () => {
+  const testing = item(1, { tone: 'needs_dan', action: 'Try it', awaitingTest: true });
+  const counts = { needsDan: 1, awaitingTest: 1, working: 0, queued: 0, done: 0, total: 1 };
+  assert.equal(isFactoryOverview(overview([testing], { counts })), true);
+  assert.equal(isFactoryOverview(overview([testing], { counts: { ...counts, awaitingTest: 0 } })), false);
+  assert.equal(isFactoryOverview(overview([testing], { counts: { ...counts, awaitingTest: 2 } })), false);
+  assert.equal(isFactoryOverview(overview([{ ...testing, awaitingTest: false }], { counts })), false);
+  assert.equal(isFactoryOverview(overview([item(1, { awaitingTest: true })])), false);
+});
+
 test('a truncated list may hold fewer items than the counts', () => {
   const counts = { needsDan: 0, working: 5, queued: 0, done: 0, total: 5 };
   assert.equal(isFactoryOverview(overview([item(1)], { counts })), false);
