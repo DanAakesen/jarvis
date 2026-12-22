@@ -5527,7 +5527,7 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
   });
 
   // The session body the fake Foundry receives when each device places a call. SIMULATED: Foundry; no Azure service or model is reached.
-  describe('the Live preferences each device saved', () => {
+  describe('the saved Live preferences', () => {
     const preferences = (values: Record<string, unknown>) => {
       const stored = new Map([[VOICE_SETTINGS_STORAGE_KEY, JSON.stringify({ shared: { voice: 'ash' }, windows: {}, iphone: {}, updatedAt: null, ...values })]]);
       const store = { read: async () => ({}), readInternal: async (key: string) => stored.get(key), write: async () => undefined } as unknown as SettingsStore;
@@ -5550,19 +5550,14 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
       }
     });
 
-    it('keeps an earlier device-only choice on that device, and leaves the other on the unchanged default body', async () => {
-      const { store } = preferences({ windows: chosen, iphone: { voiceModel: 'live' } });
-
-      const windows = await startTrialCall({ scope: 'windows', settingsStore: store, modelCatalogue });
-      const sent = windows.service.creates[0]!.session;
-      expect(sent.audio).toEqual({ output: { voice: 'marin' } });
-      expect(responsesOf(sent)).toMatchObject({ reasoning: { effort: 'high' }, text: { verbosity: 'low' } });
-
-      const iphone = await startTrialCall({ settingsStore: store, modelCatalogue });
-      const plain = iphone.service.creates[0]!.session;
-      expect(Object.keys(plain)).toEqual(['model', 'instructions', 'delegation']);
-      expect(responsesOf(plain)).not.toHaveProperty('reasoning');
-      expect(responsesOf(plain)).not.toHaveProperty('text');
+    it('sends an earlier one-device choice with both devices\' calls, and the iPhone\'s where the two differ', async () => {
+      const { store } = preferences({ windows: chosen, iphone: { live: { verbosity: 'high' } } });
+      for (const scope of ['windows', 'iphone'] as const) {
+        const { service } = await startTrialCall({ scope, settingsStore: store, modelCatalogue });
+        const [{ session }] = service.creates as [{ session: Record<string, unknown> }];
+        expect(session.audio).toEqual({ output: { voice: 'marin' } });
+        expect(responsesOf(session)).toMatchObject({ reasoning: { effort: 'high' }, text: { verbosity: 'high' } });
+      }
     });
 
     it('applies a saved change at the next offer, and leaves out an effort the deployment no longer accepts, with a log', async () => {

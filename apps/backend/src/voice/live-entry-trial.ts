@@ -9,11 +9,10 @@ import { createLiveShareDiagnostics } from './live-share-diagnostics.js';
 import { createLiveSharedView, LIVE_SHARED_VIEW_TOOLS } from './live-shared-view.js';
 import { createLiveSpokenWords } from './live-spoken-words.js';
 import { createLiveTrialSessionConfig, type LiveTrialFunctionTool } from './live-trial-config.js';
-import { lookupEnd, type LiveBounds, type LiveCallGrant, type LiveClock } from './live-webrtc.js';
+import { lookupEnd, type LiveBounds, type LiveClock } from './live-webrtc.js';
 import { createPiVoiceTurns, type PiVoiceAgent } from './pi-voice.js';
 import { buildRealtimeInstructions, buildRealtimeTools, foundryRealtimeEndpoint } from './realtime-protocol.js';
 import {
-  liveOverridesFor,
   parseStoredVoiceSettings,
   VOICE_SETTINGS_STORAGE_KEY,
   type VoiceLiveOverrides,
@@ -138,11 +137,11 @@ interface SpokenRequest {
   readonly messageId: string;
 }
 
-/** The saved Live preferences this device uses. An unreadable store gives the service defaults and is logged. */
-async function readLivePreferences(app: LiveTrialApp, origin: LiveCallGrant['origin']): Promise<VoiceLiveOverrides> {
+/** The saved Live preferences. An unreadable store gives the service defaults and is logged. */
+async function readLivePreferences(app: LiveTrialApp): Promise<VoiceLiveOverrides> {
   try {
     const stored = parseStoredVoiceSettings(await app.settingsStore?.readInternal?.(VOICE_SETTINGS_STORAGE_KEY));
-    return liveOverridesFor(stored, origin);
+    return stored.shared.live ?? {};
   } catch {
     app.log.warn({ failure: 'live_settings_unreadable' }, 'voice.live_entry.failed');
     return {};
@@ -402,14 +401,14 @@ export function createLiveTrialModule(options: LiveTrialModuleOptions): BackendM
       configFor(instructions);
       // One session body per call, read when Dan's offer arrives, so an edit to his shared-view Instructions applies to the next call. A blank
       // one (he removed it) drops only the text: the two tools stay, because a share can still be reported on and a watch still registered.
-      const sessionBody = async (grant: LiveCallGrant) => {
+      const sessionBody = async () => {
         let shared: string = defaultSettings.voice.sharedViewInstruction;
         if (app.settingsStore) {
           try { shared = (await readSettings(app.settingsStore)).voice.sharedViewInstruction; } catch {
             app.log.warn({ failure: 'shared_view_instruction_unreadable' }, 'voice.live_entry.failed');
           }
         }
-        let live = await readLivePreferences(app, grant.origin);
+        let live = await readLivePreferences(app);
         // A saved value the backend model does not take would fail the whole call, so it is left out and logged.
         if (live.reasoningEffort !== undefined || live.verbosity !== undefined) {
           const offered = await offeredBackendOptions(app, options.trial.backendDeployment);
