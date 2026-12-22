@@ -206,6 +206,10 @@
 "voice.videoExpand" = "Expand the camera view";
 "voice.videoStop" = "Stop camera";
 "voice.videoPreview" = "Live camera view";
+"voice.videoMoveTopLeft" = "Move to the top left";
+"voice.videoMoveTopRight" = "Move to the top right";
+"voice.videoMoveBottomLeft" = "Move to the bottom left";
+"voice.videoMoveBottomRight" = "Move to the bottom right";
 "voice.videoNotAllowedBody" = "Allow the camera for Jarvis in Settings, then start the camera again.";
 "voice.videoUnavailableBody" = "Voice carries on without video.";
 "voice.photoSending" = "Sending to Jarvis";

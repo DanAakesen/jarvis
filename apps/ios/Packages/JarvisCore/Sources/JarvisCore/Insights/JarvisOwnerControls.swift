@@ -758,6 +758,62 @@ public struct JarvisVoiceModelOffer: Equatable, Sendable {
     }
 }
 
+/// One voice Live 1.2 can speak with, as the server labels it.
+public struct JarvisLiveVoiceOption: Decodable, Equatable, Sendable {
+    public let id: String
+    public let label: String
+    public let detail: String?
+}
+
+/// The Live 1.2 choices, shared with Windows and never taken from the Realtime settings.
+public struct JarvisLiveVoiceValues: Equatable, Sendable {
+    public var voice: String
+    public var startupGreetingEnabled: Bool
+    /// Nil is the service default. Reasoning and verbosity apply to the background work Live delegates.
+    public var reasoningEffort: String?
+    public var verbosity: String?
+
+    public init(voice: String, startupGreetingEnabled: Bool, reasoningEffort: String? = nil, verbosity: String? = nil) {
+        self.voice = voice
+        self.startupGreetingEnabled = startupGreetingEnabled
+        self.reasoningEffort = reasoningEffort
+        self.verbosity = verbosity
+    }
+}
+
+/// The Live 1.2 block of a v4 answer: the saved choices and what the server can apply to the next call.
+public struct JarvisLiveVoiceSettings: Equatable, Sendable {
+    public let values: JarvisLiveVoiceValues
+    public let voices: [JarvisLiveVoiceOption]
+    public let reasoningEfforts: [String]
+    public let verbosities: [String]
+    public let offersStartupGreeting: Bool
+}
+
+/// Changed Live 1.2 fields only.
+public struct JarvisLiveVoicePatch: Equatable, Sendable {
+    public var voice: String?
+    public var startupGreetingEnabled: Bool?
+    /// `.some(nil)` sends null, which returns the field to the service default.
+    public var reasoningEffort: String??
+    public var verbosity: String??
+
+    public init() {}
+
+    public var isEmpty: Bool {
+        voice == nil && startupGreetingEnabled == nil && reasoningEffort == nil && verbosity == nil
+    }
+
+    var body: [String: JarvisJSONValue] {
+        var body: [String: JarvisJSONValue] = [:]
+        if let voice { body["voice"] = .string(voice) }
+        if let startupGreetingEnabled { body["startupGreetingEnabled"] = .bool(startupGreetingEnabled) }
+        if let reasoningEffort { body["reasoningEffort"] = reasoningEffort.map { .string($0) } ?? .null }
+        if let verbosity { body["verbosity"] = verbosity.map { .string($0) } ?? .null }
+        return body
+    }
+}
+
 public struct JarvisVoiceSettings: Decodable, Equatable, Sendable {
     public let revision: String
     public let voice: String
@@ -766,29 +822,47 @@ public struct JarvisVoiceSettings: Decodable, Equatable, Sendable {
     public let noiseReduction: String
     public let interruptResponse: Bool
     public let speed: Double
-    /// The voice model this device's next call uses. Nil on a legacy (v1) read and on a value this build does not know.
+    /// The voice model the next call uses, one choice shared with Windows. Nil when an answer carries none, or one this build does not know.
     public let voiceModel: VoiceModelChoice?
-    /// `options.voiceModels`. Nil on a legacy (v1) read. Models this build does not know are left out.
+    /// False while iPhone and Windows still hold different earlier choices (a new choice from either sets both). Nil on a server that keeps a model per device.
+    public let voiceModelShared: Bool?
+    /// `options.voiceModels`. Nil when an answer carries none. Models this build does not know are left out.
     public let voiceModels: [JarvisVoiceModelOffer]?
     public let voices: [String]
     public let eagernessChoices: [String]
     public let noiseReductionChoices: [String]
     public let speedRange: ClosedRange<Double>
     public let speedStep: Double
+    /// The Live 1.2 choices this iPhone's calls use. Nil on a server without contract v4.
+    public let live: JarvisLiveVoiceSettings?
+    /// What iPhone and Windows still read differently (`unsharedSettings`, and `voiceModelShared` for the model).
+    public let unshared: Set<JarvisVoiceField>
 
     private enum CodingKeys: String, CodingKey {
         case revision, scope, voice, turnDetectionEagerness, startupGreetingEnabled, noiseReduction, interruptResponse
-        case speed, voiceModel, options
+        case speed, voiceModel, voiceModelShared, unsharedSettings, options, live
     }
 
-    private enum OptionKeys: String, CodingKey { case voices, turnDetectionEagerness, noiseReduction, speed, voiceModels }
+    private enum OptionKeys: String, CodingKey { case voices, turnDetectionEagerness, noiseReduction, speed, voiceModels, live }
     private struct SpeedBounds: Decodable { let min: Double; let max: Double; let step: Double }
     private struct RawOffer: Decodable { let id: String; let available: Bool }
+    private struct RawLive: Decodable {
+        let voice: String
+        let startupGreetingEnabled: Bool
+        let reasoningEffort: String?
+        let verbosity: String?
+    }
+    private struct RawLiveOptions: Decodable {
+        let voices: [JarvisLiveVoiceOption]
+        let reasoningEfforts: [String]
+        let verbosities: [String]
+        let startupGreeting: Bool
+    }
 
     /// Live 1.2 can be started now: the server lists it as available. A list without Live means it is not offered.
     public var liveIsAvailable: Bool { voiceModels?.first { $0.id == .live }?.available ?? false }
 
-    /// True when the server speaks the per-device model contract (v3), false for a legacy read.
+    /// True when the answer speaks the voice model contract (v3). A read without it is refused.
     public var choosesVoiceModel: Bool { voiceModel != nil && voiceModels != nil }
 
     public init(from decoder: Decoder) throws {
@@ -805,6 +879,9 @@ public struct JarvisVoiceSettings: Decodable, Equatable, Sendable {
         interruptResponse = try c.decode(Bool.self, forKey: .interruptResponse)
         speed = try c.decode(Double.self, forKey: .speed)
         voiceModel = ((try? c.decodeIfPresent(String.self, forKey: .voiceModel)) ?? nil).flatMap(VoiceModelChoice.init(rawValue:))
+        voiceModelShared = (try? c.decodeIfPresent(Bool.self, forKey: .voiceModelShared)) ?? nil
+        let names = ((try? c.decodeIfPresent([String].self, forKey: .unsharedSettings)) ?? nil) ?? []
+        unshared = Set(names.compactMap(JarvisVoiceField.init(rawValue:)) + (voiceModelShared == false ? [.voiceModel] : []))
         let o = try? c.nestedContainer(keyedBy: OptionKeys.self, forKey: .options)
         voiceModels = ((try? o?.decodeIfPresent([RawOffer].self, forKey: .voiceModels)) ?? nil).map { offers in
             offers.compactMap { offer in
@@ -819,6 +896,20 @@ public struct JarvisVoiceSettings: Decodable, Equatable, Sendable {
         let bounds = ((try? o?.decodeIfPresent(SpeedBounds.self, forKey: .speed)) ?? nil)
         speedRange = bounds.map { $0.min...max($0.min, $0.max) } ?? 0.25...1.5
         speedStep = bounds?.step ?? 0.05
+        let saved = (try? c.decodeIfPresent(RawLive.self, forKey: .live)) ?? nil
+        let offered = (try? o?.decodeIfPresent(RawLiveOptions.self, forKey: .live)) ?? nil
+        live = saved.flatMap { saved in
+            offered.map { offered in
+                JarvisLiveVoiceSettings(
+                    values: JarvisLiveVoiceValues(
+                        voice: saved.voice, startupGreetingEnabled: saved.startupGreetingEnabled,
+                        reasoningEffort: saved.reasoningEffort, verbosity: saved.verbosity
+                    ),
+                    voices: offered.voices, reasoningEfforts: offered.reasoningEfforts,
+                    verbosities: offered.verbosities, offersStartupGreeting: offered.startupGreeting
+                )
+            }
+        }
     }
 
     static let fallbackVoices = ["cedar", "marin", "alloy", "ash", "ballad", "coral", "echo", "sage", "shimmer", "verse"]
@@ -833,12 +924,13 @@ public struct JarvisVoiceSettingsPatch: Equatable, Sendable {
     public var interruptResponse: Bool?
     public var speed: Double?
     public var voiceModel: VoiceModelChoice?
+    public var live: JarvisLiveVoicePatch?
 
     public init() {}
 
     public var isEmpty: Bool {
         voice == nil && turnDetectionEagerness == nil && startupGreetingEnabled == nil && noiseReduction == nil
-            && interruptResponse == nil && speed == nil && voiceModel == nil
+            && interruptResponse == nil && speed == nil && voiceModel == nil && (live?.isEmpty ?? true)
     }
 
     /// Drops every edit that equals the saved value, so only real changes are ever sent.
@@ -851,6 +943,13 @@ public struct JarvisVoiceSettingsPatch: Equatable, Sendable {
         if patch.interruptResponse == saved.interruptResponse { patch.interruptResponse = nil }
         if let speed = patch.speed, abs(speed - saved.speed) <= 0.0001 { patch.speed = nil }
         if patch.voiceModel == saved.voiceModel { patch.voiceModel = nil }
+        if var live = patch.live, let values = saved.live?.values {
+            if live.voice == values.voice { live.voice = nil }
+            if live.startupGreetingEnabled == values.startupGreetingEnabled { live.startupGreetingEnabled = nil }
+            if let effort = live.reasoningEffort, effort == values.reasoningEffort { live.reasoningEffort = nil }
+            if let verbosity = live.verbosity, verbosity == values.verbosity { live.verbosity = nil }
+            patch.live = live.isEmpty ? nil : live
+        }
         return patch
     }
 
@@ -865,6 +964,7 @@ public struct JarvisVoiceSettingsPatch: Equatable, Sendable {
         if let interruptResponse { body["interruptResponse"] = .bool(interruptResponse) }
         if let speed { body["speed"] = .number(speed) }
         if let voiceModel { body["voiceModel"] = .string(voiceModel.rawValue) }
+        if let live, !live.isEmpty { body["live"] = .object(live.body) }
         return body
     }
 }
@@ -886,7 +986,15 @@ extension JarvisPiBudget {
     public var capValue: JarvisBudgetCap { overridden ? .custom(effectiveCapDkk) : .standard }
 }
 
-/// The whole voice form as one comparable value; the patch sent to the server holds only the fields that differ.
+/// One setting of the voice form. The names are the server's, as `unsharedSettings` lists them.
+public enum JarvisVoiceField: String, CaseIterable, Sendable {
+    case voice, turnDetectionEagerness, startupGreetingEnabled, noiseReduction, interruptResponse, speed, voiceModel
+    case liveVoice, liveStartupGreeting, liveReasoningEffort, liveVerbosity
+}
+
+/// The whole voice form as one comparable value. The patch sent to the server holds the fields that differ and the
+/// fields picked here: the server drops Windows' own earlier value of a sent setting, so picking the shown value
+/// again shares it.
 public struct JarvisVoiceValues: Equatable, Sendable {
     public var voice: String
     public var turnDetectionEagerness: String
@@ -894,12 +1002,28 @@ public struct JarvisVoiceValues: Equatable, Sendable {
     public var noiseReduction: String
     public var interruptResponse: Bool
     public var speed: Double
-    /// Nil against a legacy server, which has no per-device model.
+    /// Nil only for an answer that carries no voice model.
     public var voiceModel: VoiceModelChoice?
+    /// Nil against a server without contract v4.
+    public var live: JarvisLiveVoiceValues?
+    /// Fields picked here and not yet saved. Empty in anything read from the server.
+    public var chosen: Set<JarvisVoiceField> = []
+    /// What the two devices still read differently. Only in a value read from the server: it is not part of the form,
+    /// so `==` leaves it out.
+    var unshared: Set<JarvisVoiceField> = []
+    /// Only on the answer to a save: settings its refused attempts showed as set elsewhere. A choice waiting behind
+    /// that save is compared with what was sent, which cannot tell: the other device may have set that same value,
+    /// and naming a setting does not mean the server accepted it. Not part of `==` either.
+    private(set) var setElsewhere: Set<JarvisVoiceField> = []
+
+    public static func == (lhs: JarvisVoiceValues, rhs: JarvisVoiceValues) -> Bool {
+        lhs.chosen == rhs.chosen && !JarvisVoiceField.allCases.contains { lhs.differs($0, from: rhs) }
+    }
 
     public init(
         voice: String, turnDetectionEagerness: String, startupGreetingEnabled: Bool,
-        noiseReduction: String, interruptResponse: Bool, speed: Double, voiceModel: VoiceModelChoice? = nil
+        noiseReduction: String, interruptResponse: Bool, speed: Double, voiceModel: VoiceModelChoice? = nil,
+        live: JarvisLiveVoiceValues? = nil
     ) {
         self.voice = voice
         self.turnDetectionEagerness = turnDetectionEagerness
@@ -908,6 +1032,7 @@ public struct JarvisVoiceValues: Equatable, Sendable {
         self.interruptResponse = interruptResponse
         self.speed = Self.quantized(speed)
         self.voiceModel = voiceModel
+        self.live = live
     }
 
     public init(_ settings: JarvisVoiceSettings) {
@@ -915,40 +1040,107 @@ public struct JarvisVoiceValues: Equatable, Sendable {
             voice: settings.voice, turnDetectionEagerness: settings.turnDetectionEagerness,
             startupGreetingEnabled: settings.startupGreetingEnabled, noiseReduction: settings.noiseReduction,
             interruptResponse: settings.interruptResponse, speed: settings.speed,
-            voiceModel: settings.choosesVoiceModel ? settings.voiceModel : nil
+            voiceModel: settings.choosesVoiceModel ? settings.voiceModel : nil,
+            live: settings.live?.values
         )
+        unshared = settings.unshared
     }
 
     /// Speed compares to four places, so a slider value and the saved value are equal when they should be.
     public static func quantized(_ speed: Double) -> Double { (speed * 10_000).rounded() / 10_000 }
 
-    /// Only the fields that differ from `saved`.
+    /// Only the fields that differ from `saved`, and the ones picked here.
     public func patch(against saved: JarvisVoiceValues) -> JarvisVoiceSettingsPatch {
+        func sends(_ field: JarvisVoiceField) -> Bool { chosen.contains(field) || differs(field, from: saved) }
         var patch = JarvisVoiceSettingsPatch()
-        if voice != saved.voice { patch.voice = voice }
-        if turnDetectionEagerness != saved.turnDetectionEagerness { patch.turnDetectionEagerness = turnDetectionEagerness }
-        if startupGreetingEnabled != saved.startupGreetingEnabled { patch.startupGreetingEnabled = startupGreetingEnabled }
-        if noiseReduction != saved.noiseReduction { patch.noiseReduction = noiseReduction }
-        if interruptResponse != saved.interruptResponse { patch.interruptResponse = interruptResponse }
-        if speed != saved.speed { patch.speed = speed }
-        if let voiceModel, voiceModel != saved.voiceModel { patch.voiceModel = voiceModel }
+        if sends(.voice) { patch.voice = voice }
+        if sends(.turnDetectionEagerness) { patch.turnDetectionEagerness = turnDetectionEagerness }
+        if sends(.startupGreetingEnabled) { patch.startupGreetingEnabled = startupGreetingEnabled }
+        if sends(.noiseReduction) { patch.noiseReduction = noiseReduction }
+        if sends(.interruptResponse) { patch.interruptResponse = interruptResponse }
+        if sends(.speed) { patch.speed = speed }
+        if let voiceModel, sends(.voiceModel) { patch.voiceModel = voiceModel }
+        if let live, saved.live != nil {
+            var change = JarvisLiveVoicePatch()
+            if sends(.liveVoice) { change.voice = live.voice }
+            if sends(.liveStartupGreeting) { change.startupGreetingEnabled = live.startupGreetingEnabled }
+            if sends(.liveReasoningEffort) { change.reasoningEffort = .some(live.reasoningEffort) }
+            if sends(.liveVerbosity) { change.verbosity = .some(live.verbosity) }
+            if !change.isEmpty { patch.live = change }
+        }
         return patch
     }
 
-    /// Rebases a draft built on `from` onto `to`: a field the owner did not change follows the newer value.
+    func differs(_ field: JarvisVoiceField, from other: JarvisVoiceValues) -> Bool {
+        switch field {
+        case .voice: voice != other.voice
+        case .turnDetectionEagerness: turnDetectionEagerness != other.turnDetectionEagerness
+        case .startupGreetingEnabled: startupGreetingEnabled != other.startupGreetingEnabled
+        case .noiseReduction: noiseReduction != other.noiseReduction
+        case .interruptResponse: interruptResponse != other.interruptResponse
+        case .speed: speed != other.speed
+        case .voiceModel: voiceModel != other.voiceModel
+        case .liveVoice: live?.voice != other.live?.voice
+        case .liveStartupGreeting: live?.startupGreetingEnabled != other.live?.startupGreetingEnabled
+        case .liveReasoningEffort: live?.reasoningEffort != other.live?.reasoningEffort
+        case .liveVerbosity: live?.verbosity != other.live?.verbosity
+        }
+    }
+
+    private mutating func take(_ field: JarvisVoiceField, from other: JarvisVoiceValues) {
+        switch field {
+        case .voice: voice = other.voice
+        case .turnDetectionEagerness: turnDetectionEagerness = other.turnDetectionEagerness
+        case .startupGreetingEnabled: startupGreetingEnabled = other.startupGreetingEnabled
+        case .noiseReduction: noiseReduction = other.noiseReduction
+        case .interruptResponse: interruptResponse = other.interruptResponse
+        case .speed: speed = other.speed
+        case .voiceModel: voiceModel = other.voiceModel
+        case .liveVoice: if let source = other.live { live?.voice = source.voice }
+        case .liveStartupGreeting:
+            if let source = other.live { live?.startupGreetingEnabled = source.startupGreetingEnabled }
+        case .liveReasoningEffort: if let source = other.live { live?.reasoningEffort = source.reasoningEffort }
+        case .liveVerbosity: if let source = other.live { live?.verbosity = source.verbosity }
+        }
+    }
+
+    /// This server read as the answer to a save, replacing any marks an earlier answer left.
+    func marking(_ elsewhere: Set<JarvisVoiceField>) -> JarvisVoiceValues {
+        var answer = self
+        answer.setElsewhere = elsewhere
+        return answer
+    }
+
+    func settingsSet(since base: JarvisVoiceValues) -> [JarvisVoiceField] {
+        JarvisVoiceField.allCases.filter { wasSet($0, since: base) }
+    }
+
+    /// Set elsewhere after `base` was read: the value moved, or one the two devices read differently is now shared.
+    /// The latter is a new choice even when this iPhone reads the same value as before.
+    private func wasSet(_ field: JarvisVoiceField, since base: JarvisVoiceValues) -> Bool {
+        setElsewhere.contains(field) || differs(field, from: base)
+            || (base.unshared.contains(field) && !unshared.contains(field))
+    }
+
+    /// The fields picked or edited here since `base` that another device has set to something else in `latest`. The
+    /// newer value stays: they are not written over it.
+    func superseded(by latest: JarvisVoiceValues, since base: JarvisVoiceValues) -> [JarvisVoiceField] {
+        JarvisVoiceField.allCases.filter {
+            (chosen.contains($0) || differs($0, from: base))
+                && latest.wasSet($0, since: base) && latest.differs($0, from: self)
+        }
+    }
+
+    /// Rebases a draft built on `from` onto `next`. A field set elsewhere takes the newer value and is no longer
+    /// sent; every other field keeps what the owner did here.
     public static func merged(draft: JarvisVoiceValues, from: JarvisVoiceValues, onto next: JarvisVoiceValues) -> JarvisVoiceValues {
-        JarvisVoiceValues(
-            voice: draft.voice == from.voice ? next.voice : draft.voice,
-            turnDetectionEagerness: draft.turnDetectionEagerness == from.turnDetectionEagerness
-                ? next.turnDetectionEagerness : draft.turnDetectionEagerness,
-            startupGreetingEnabled: draft.startupGreetingEnabled == from.startupGreetingEnabled
-                ? next.startupGreetingEnabled : draft.startupGreetingEnabled,
-            noiseReduction: draft.noiseReduction == from.noiseReduction ? next.noiseReduction : draft.noiseReduction,
-            interruptResponse: draft.interruptResponse == from.interruptResponse
-                ? next.interruptResponse : draft.interruptResponse,
-            speed: draft.speed == from.speed ? next.speed : draft.speed,
-            voiceModel: draft.voiceModel == from.voiceModel ? next.voiceModel : draft.voiceModel
-        )
+        var result = next
+        result.unshared = []
+        for field in JarvisVoiceField.allCases where !next.wasSet(field, since: from) {
+            if draft.differs(field, from: from) { result.take(field, from: draft) }
+            if draft.chosen.contains(field), !from.chosen.contains(field) { result.chosen.insert(field) }
+        }
+        return result
     }
 }
 
@@ -957,6 +1149,8 @@ enum JarvisJSONValue: Encodable, Equatable, Sendable {
     case string(String)
     case bool(Bool)
     case number(Double)
+    case null
+    case object([String: JarvisJSONValue])
 
     func encode(to encoder: Encoder) throws {
         var container = encoder.singleValueContainer()
@@ -964,6 +1158,8 @@ enum JarvisJSONValue: Encodable, Equatable, Sendable {
         case .string(let value): try container.encode(value)
         case .bool(let value): try container.encode(value)
         case .number(let value): try container.encode(value)
+        case .null: try container.encodeNil()
+        case .object(let value): try container.encode(value)
         }
     }
 }
@@ -1128,35 +1324,35 @@ public final class JarvisOwnerControlsClient: Sendable {
     /// which shares the transport of this client.
     var homeBriefing: JarvisHomeBriefingClient { JarvisHomeBriefingClient(client: client) }
 
-    /// The server's wording when it does not know `version=3` yet. Only this exact refusal means "an older server";
+    /// The server's wording when it does not know `version=4` yet. Only this exact refusal is asked again as v3;
     /// any other 400, a 404, a timeout or a malformed answer is a failure the caller must show.
-    static let legacyVoiceVersionRefusal = "version must be 1 or 2, and version 2 requires scope=windows"
+    static let version3VoiceRefusal =
+        "version must be 1, 2 or 3; version 2 requires scope=windows and version 3 requires scope=windows or iphone"
 
-    private static func isLegacyVoiceVersionRefusal(_ body: Data) -> Bool {
+    private static func isVoiceRefusal(_ body: Data, _ wording: String) -> Bool {
         struct Refusal: Decodable { let error: String }
         guard body.count <= 4_096, let refusal = try? JSONDecoder().decode(Refusal.self, from: body) else { return false }
-        return refusal.error == legacyVoiceVersionRefusal
+        return refusal.error == wording
     }
 
-    private static func voiceQuery(version3: Bool) -> [URLQueryItem] {
-        var query = [URLQueryItem(name: "scope", value: "iphone")]
-        if version3 { query.append(URLQueryItem(name: "version", value: "3")) }
-        return query
+    private static func voiceQuery(version: Int) -> [URLQueryItem] {
+        [URLQueryItem(name: "scope", value: "iphone"), URLQueryItem(name: "version", value: String(version))]
     }
 
-    /// Reads this iPhone's voice settings, preferring contract v3 (which carries the per-device voice model). Only a
-    /// server that refuses `version=3` with its exact legacy answer is read as v1, and that read has no model. `fresh`
-    /// is the read made when a call starts: no cache, one bounded attempt and no retries, so Dan's tap never waits long.
+    /// Reads this iPhone's voice settings. Settings asks for contract v4 (the Live 1.2 choices) and takes v3 from a
+    /// server that does not know it. A server without a voice model is a failure: nothing older is read in its place.
+    /// `fresh` is the read made when a call starts, which needs only the model and so asks for v3: no cache, one
+    /// bounded attempt and no retries, so Dan's tap never waits long.
     public func voiceSettings(fresh: Bool = false) async throws -> JarvisVoiceSettings {
-        let response = try await readVoice(version3: true, fresh: fresh)
+        var response = try await readVoice(version: fresh ? 3 : 4, fresh: fresh)
+        if !fresh, response.statusCode == 400, Self.isVoiceRefusal(response.body, Self.version3VoiceRefusal) {
+            response = try await readVoice(version: 3, fresh: fresh)
+        }
         switch response.statusCode {
         case 404:
             throw JarvisClientError.httpStatus(404)
         case 400:
-            guard Self.isLegacyVoiceVersionRefusal(response.body) else { throw JarvisClientError.httpStatus(400) }
-            let legacy = try await readVoice(version3: false, fresh: fresh)
-            if legacy.statusCode == 404 { throw JarvisClientError.httpStatus(404) }
-            return try decode(legacy)
+            throw JarvisClientError.httpStatus(400)
         default:
             let settings: JarvisVoiceSettings = try decode(response)
             guard settings.choosesVoiceModel else { throw JarvisInsightsError.invalidResponse }
@@ -1166,58 +1362,73 @@ public final class JarvisOwnerControlsClient: Sendable {
 
     static let freshVoiceReadTimeout = Duration.seconds(8)
 
-    private func readVoice(version3: Bool, fresh: Bool) async throws -> HTTPResponse {
+    private func readVoice(version: Int, fresh: Bool) async throws -> HTTPResponse {
         try await client.performAuthenticatedRequest(
             method: .get,
             path: ["settings", "voice"],
-            queryItems: Self.voiceQuery(version3: version3),
+            queryItems: Self.voiceQuery(version: version),
             headers: fresh ? ["Cache-Control": "no-cache"] : [:],
             idempotent: !fresh,
-            additionalSuccessStatuses: version3 ? [400, 404] : [404],
+            additionalSuccessStatuses: [400, 404],
             timeout: fresh ? Self.freshVoiceReadTimeout : nil
         )
     }
 
-    public func updateVoiceSettings(_ patch: JarvisVoiceSettingsPatch, expectedRevision: String) async throws -> JarvisVoiceSettingsWrite {
+    /// `version4` asks for the Live 1.2 choices in the answer; a patch that changes one always does.
+    public func updateVoiceSettings(
+        _ patch: JarvisVoiceSettingsPatch, expectedRevision: String, version4: Bool = false
+    ) async throws -> JarvisVoiceSettingsWrite {
         guard !patch.isEmpty else { throw JarvisInsightsError.invalidRequest }
-        let response = try await sendVoicePatch(patch, expectedRevision: expectedRevision, version3: true)
-        if response.statusCode == 400, Self.isLegacyVoiceVersionRefusal(response.body) {
-            // An older server has no voice model to save: the other edits go through as v1, the model edit cannot.
-            var legacyPatch = patch
-            legacyPatch.voiceModel = nil
-            guard !legacyPatch.isEmpty else { throw JarvisClientError.httpStatus(400) }
-            return try voiceWrite(
-                try await sendVoicePatch(legacyPatch, expectedRevision: expectedRevision, version3: false)
-            )
+        var version = version4 || patch.live != nil ? 4 : 3
+        var response = try await sendVoicePatch(patch, expectedRevision: expectedRevision, version: version)
+        if version == 4, response.statusCode == 400,
+           Self.isVoiceRefusal(response.body, Self.version3VoiceRefusal) {
+            // A server without v4 cannot save a Live choice: nothing is sent in part and reported as saved.
+            guard patch.live == nil else { throw JarvisClientError.httpStatus(400) }
+            version = 3
+            response = try await sendVoicePatch(patch, expectedRevision: expectedRevision, version: version)
         }
-        return try voiceWrite(response)
+        return try voiceWrite(response, version: version, changesLive: patch.live != nil)
     }
 
     private func sendVoicePatch(
-        _ patch: JarvisVoiceSettingsPatch, expectedRevision: String, version3: Bool
+        _ patch: JarvisVoiceSettingsPatch, expectedRevision: String, version: Int
     ) async throws -> HTTPResponse {
         try await client.performAuthenticatedRequest(
             method: .patch,
             path: ["settings", "voice"],
-            queryItems: Self.voiceQuery(version3: version3),
+            queryItems: Self.voiceQuery(version: version),
             body: try JSONEncoder().encode(patch.body(expectedRevision: expectedRevision)),
             idempotent: false,
-            additionalSuccessStatuses: version3 ? [400, 409, 422] : [409]
+            additionalSuccessStatuses: [400, 409, 422]
         )
     }
 
-    private func voiceWrite(_ response: HTTPResponse) throws -> JarvisVoiceSettingsWrite {
+    private func voiceWrite(_ response: HTTPResponse, version: Int, changesLive: Bool) throws -> JarvisVoiceSettingsWrite {
+        // A `current` without the Live block would blank the Live rows, so it is dropped and read again instead.
+        func usable(_ current: JarvisVoiceSettings?) -> JarvisVoiceSettings? {
+            version == 4 && current?.live == nil ? nil : current
+        }
         switch response.statusCode {
         case 400:
             throw JarvisClientError.httpStatus(400)
         case 409:
             struct Conflict: Decodable { let current: JarvisVoiceSettings? }
-            return .conflict((try? JSONDecoder().decode(Conflict.self, from: response.body))?.current)
+            return .conflict(usable((try? JSONDecoder().decode(Conflict.self, from: response.body))?.current))
         case 422:
             struct Refusal: Decodable { let error: String; let message: String?; let current: JarvisVoiceSettings? }
-            guard let refusal = try? JSONDecoder().decode(Refusal.self, from: response.body),
-                  refusal.error == "voice_model_unavailable" else { throw JarvisInsightsError.invalidResponse }
-            return .unavailable(message: refusal.message ?? "", current: refusal.current)
+            guard let refusal = try? JSONDecoder().decode(Refusal.self, from: response.body) else {
+                throw JarvisInsightsError.invalidResponse
+            }
+            let message: String
+            if refusal.error == "voice_model_unavailable" {
+                message = refusal.message ?? ""
+            } else if changesLive {
+                message = refusal.message.flatMap { $0.isEmpty ? nil : $0 } ?? VoiceModelCopy.liveSettingRefused
+            } else {
+                throw JarvisInsightsError.invalidResponse
+            }
+            return .unavailable(message: message, current: usable(refusal.current))
         default:
             return .saved(try decode(response))
         }
