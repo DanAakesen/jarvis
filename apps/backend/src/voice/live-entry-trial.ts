@@ -75,8 +75,8 @@ import { createWindowsVoiceControlTiming } from './windows-control-timing.js';
  * What Jarvis SAID (`live-spoken-replies.ts`): the provider's transcript of the model's own speech is stored as Jarvis messages with
  * the Live deployment as `model`, as Realtime stores its spoken replies, so a description of the camera or screen reaches Chat.
  * It is what the provider generated, never proof Dan heard it, so it is never marked heard or interrupted, starts no PI turn and
- * sends no push. The speech that follows a PI answer is taken to be that answer said aloud and is not stored a second time. No
- * audio, video or picture is stored, and no instruction changes.
+ * sends no push. Speech that repeats a PI answer word for word is not stored a second time; anything else is kept. No audio, video
+ * or picture is stored, and no instruction changes.
  * Joins stay off and Realtime stays separate. The Foundry credential scope is the one Microsoft Learn names for GPT-Live
  * (`https://cognitiveservices.azure.com/.default`), not Realtime's; it, the endpoint shape (T1, T2), the account host derived from
  * the project endpoint and the transcript rule are unverified against a live service.
@@ -227,7 +227,8 @@ function bindLiveWork(app: LiveTrialApp, context: LiveEntryBindContext, speech: 
           // A typed press stores its own answer (the host's `saveTypedAnswer`). A spoken answer is stored only while the job is still
           // Dan's: one he stopped, one a newer turn replaced and one whose grant ended (the signal covers all three) has no answer to keep.
           if (answer.trim() && run.isCurrent() && !run.signal.aborted) {
-            replies.answered(asked.typed ? () => Promise.resolve(true) : () => storeAnswer(asked, answer));
+            // A typed answer reaches the model only once the host has stored it.
+            replies.answered(answer, asked.typed ? () => Promise.resolve(true) : () => storeAnswer(asked, answer));
           }
         }
       }

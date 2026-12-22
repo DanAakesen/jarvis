@@ -917,6 +917,8 @@ describe('structured log export', () => {
     ['voice.live_entry.home_briefing', { scope: 'iphone', outcome: 'stale', where: 'ask' }],
     ['voice.live_entry.answer_stored', { outcome: 'stored' }],
     ['voice.live_entry.answer_stored', { outcome: 'failed', failure: 'TypeError' }],
+    ['voice.live_entry.speech_stored', { outcome: 'failed', failure: 'TypeError' }],
+    ['voice.live_entry.speech_stored', { outcome: 'limit' }],
     ['voice.live_entry.shared_view', { stage: 'share', epoch: 1, source: 'camera', state: 'started' }],
     ['voice.live_entry.shared_view', { stage: 'delegation', epoch: 1, target: 'responses', sharing: 'screen', inputFragments: 0, sinceInputMs: 500 }],
     ['voice.live_entry.shared_view', { stage: 'call', epoch: 1, tool: 'watch_for_change', sharing: 'both', inputFragments: 2 }],
@@ -1114,9 +1116,9 @@ describe('structured log export', () => {
     expect(records.join('') + JSON.stringify(sink.trackTrace.mock.calls)).not.toContain('private');
   });
 
-  it('registers every pi.* and proactive.* event the backend emits, so none is exported as a bare backend.event', () => {
+  it('registers every pi.*, proactive.* and voice.live_entry.* event the backend emits, so none is exported as a bare backend.event', () => {
     const root = new URL('.', import.meta.url);
-    const literal = /['"`]((?:pi|proactive)\.[a-z][a-z0-9_]*)['"`]/gu;
+    const literal = /['"`]((?:pi|proactive|voice\.live_entry)\.[a-z][a-z0-9_]*)['"`]/gu;
     const unregistered = new Set<string>();
     for (const file of readdirSync(root, { recursive: true }) as string[]) {
       if (!file.endsWith('.ts') || /\.(?:test|testkit)\.ts$/u.test(file)) continue;

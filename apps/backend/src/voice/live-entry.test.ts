@@ -5373,7 +5373,7 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
     expect(provider.runs).toEqual([]);
   });
 
-  it('stores a PI answer once although Jarvis also says it, for a spoken and a typed request, and keeps what Jarvis says next', async () => {
+  it('stores a PI answer once: only speech that repeats it word for word is skipped, and filler, descriptions and a file row stay', async () => {
     const { service, store, provider, device, sessionId, clock, commentary } = await startTrialCall();
     const say = (delta: string, at: number) =>
       service.emit(sessionId, { type: 'session.output_transcript.delta', delta, start_ms: at, end_ms: at + 800 });
@@ -5389,14 +5389,27 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
     await until(() => provider.runs.length === 1, 'the spoken turn');
     say('Let me check.', 2_000);
     await quiet(200);
-    provider.runs[0]!.finish('Two meetings today.');
+    provider.runs[0]!.finish('Two meetings today. The first is the standup at nine.');
     await until(() => store.messages.length === 3, 'the filler and the answer stored');
-    say('You have two meetings today.', 3_000);
+    say('Right, here it is.', 3_000);
+    await settle();
+    say('I can see a red mug.', 8_000);
+    await settle();
+    say('Two meetings today.', 12_000);
+    await settle();
+    // A file he sends while the answer is being said: a row of his with no text.
+    await store.store.addMessage({ sessionId: '1', role: 'dan', text: '', model: null, sourceItemId: 'file-row' });
+    say('The first is the standup', 16_000);
+    await settle();
+    say('at nine.', 20_000);
     await settle();
     expect(lines()).toEqual([
       'dan/-: What is on my calendar?',
       'jarvis/gpt-live-1.2: Let me check.',
-      'jarvis/pi: Two meetings today.',
+      'jarvis/pi: Two meetings today. The first is the standup at nine.',
+      'jarvis/gpt-live-1.2: Right, here it is.',
+      'jarvis/gpt-live-1.2: I can see a red mug.',
+      'dan/-: ',
     ]);
 
     await device.waitFor(() => device.typed.view().ready, 'typed ready');
@@ -5404,15 +5417,15 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
     await until(() => provider.runs.length === 2, 'the typed turn');
     provider.runs[1]!.finish('Nothing tomorrow.');
     await until(() => commentary().length === 1, 'the answer written to Foundry');
-    say('There is nothing tomorrow.', 6_000);
+    say('Nothing tomorrow.', 24_000);
     await settle();
     // The typed turn stores its own answer, so what Jarvis says of it adds nothing.
-    expect(lines().slice(3)).toEqual(['dan/-: And tomorrow?', 'jarvis/-: Nothing tomorrow.']);
+    expect(lines().slice(6)).toEqual(['dan/-: And tomorrow?', 'jarvis/-: Nothing tomorrow.']);
 
-    hear('What is this?', 9_000);
-    say('That is a mug.', 10_000);
+    hear('What is this?', 27_000);
+    say('That is a mug.', 28_000);
     await settle();
-    expect(lines().slice(5)).toEqual(['jarvis/gpt-live-1.2: That is a mug.']);
+    expect(lines().slice(8)).toEqual(['jarvis/gpt-live-1.2: That is a mug.']);
     expect(provider.runs).toHaveLength(2);
   });
 
@@ -5763,13 +5776,13 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
     expect(words.read('d3')).toEqual({ status: 'uncorrelated' });
   });
 
-  it('cuts Jarvis\'s speech into messages where Dan took over or time passed, and takes it as a PI answer only while that is plausible', async () => {
+  it('cuts Jarvis\'s speech into messages where Dan took over or time passed, and takes one as a PI answer only where it repeats it', async () => {
     const clock = manualClock();
     const said: Array<{ text: string; voicesAnswer: boolean }> = [];
     const replies = createLiveSpokenReplies({ clock, emit: speech => said.push({ text: speech.text, voicesAnswer: speech.voices !== undefined }) });
     const jarvis = (delta: string, start_ms: number) => replies.observe({ type: 'session.output_transcript.delta', delta, start_ms, end_ms: start_ms + 500 });
     const dan = (delta: string, start_ms: number) => replies.observe({ type: 'session.input_transcript.delta', delta, start_ms, end_ms: start_ms + 500 });
-    const answer = () => replies.answered(async () => true);
+    const answer = () => replies.answered('Rain after noon. Take the blue umbrella.', async () => true);
 
     jarvis('First ', 0);
     dan('mm-hmm', 200); // over Jarvis: the sentence goes on
@@ -5786,18 +5799,27 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
 
     answer();
     clock.advance(LIVE_SPEECH_VOICING_MS + 1);
-    jarvis('Much later.', 7_500);
+    jarvis('Rain after noon.', 7_500); // too long after the answer
     clock.advance(LIVE_SPEECH_QUIET_MS);
     answer();
-    dan('Never mind.', 9_000);
-    jarvis('Fine.', 9_600);
+    jarvis('Blue umbrella.', 11_000); // two words, and not where the reading starts
+    dan('mm-hmm', 12_000); // does not end the reading
+    jarvis('the blue umbrella', 14_000); // three words from anywhere
+    answer();
+    jarvis('Rain after', 17_000); // as the answer begins
+    jarvis('NOON.', 20_000); // and goes on
+    jarvis('It will rain after noon.', 23_000); // not word for word
     replies.lifecycle({ kind: 'ended' } as LiveLifecycleEvent);
-    jarvis('Fine.', 9_600); // a new provider session restarts the timeline: not a redelivery
+    jarvis('Rain after noon.', 23_000); // a new provider session: its own timeline, and no earlier answer
     replies.end();
     expect(said.slice(3)).toEqual([
-      { text: 'Much later.', voicesAnswer: false },
-      { text: 'Fine.', voicesAnswer: false },
-      { text: 'Fine.', voicesAnswer: false },
+      { text: 'Rain after noon.', voicesAnswer: false },
+      { text: 'Blue umbrella.', voicesAnswer: false },
+      { text: 'the blue umbrella', voicesAnswer: true },
+      { text: 'Rain after', voicesAnswer: true },
+      { text: 'NOON.', voicesAnswer: true },
+      { text: 'It will rain after noon.', voicesAnswer: false },
+      { text: 'Rain after noon.', voicesAnswer: false },
     ]);
   });
 });
