@@ -106,14 +106,15 @@ struct JarvisLockFactoryWidgetView: View {
     var body: some View {
         let language = entry.language
         Group {
-            if case .content(let data, _) = entry.factory {
+            if case .content(let data, let stale) = entry.factory {
                 VStack(alignment: .leading, spacing: 1) {
                     Text(title(data, language: language))
                         .font(JarvisWidgetType.text(13.5, .semibold))
                         .lineLimit(1)
-                    Text(second(data, language: language))
+                    Text(second(data, stale: stale))
                         .font(JarvisWidgetType.text(12))
                         .lineLimit(1)
+                        .minimumScaleFactor(0.8)
                     if let third = data.tasks.first(where: { $0.status == .review })?.detail {
                         Text(third)
                             .font(JarvisWidgetType.text(12))
@@ -136,10 +137,11 @@ struct JarvisLockFactoryWidgetView: View {
         return "\(JarvisWidgetCopy.factory.text(language: language)) \u{00b7} \(data.count(.running)) \(running)"
     }
 
-    private func second(_ data: JarvisFactoryWidgetData, language: JarvisAppLanguage) -> String {
-        let waiting = data.count(.awaiting)
-        guard waiting > 0 else { return JarvisWidgetCopy.allQuiet.text(language: language) }
-        return JarvisWidgetPhrase.needsYou(waiting, language: language)
+    /// What waits for you; "All quiet" only while the figures are current.
+    private func second(_ data: JarvisFactoryWidgetData, stale: Bool) -> String {
+        let age = JarvisWidgetPhrase.asOf(data.generatedAt, isStale: stale, now: entry.date, language: entry.language)
+        return JarvisWidgetPhrase.decisionLine(data.count(.awaiting), asOf: age, language: entry.language)
+            ?? JarvisWidgetCopy.allQuiet.text(language: entry.language)
     }
 }
 

@@ -103,6 +103,7 @@ public enum JarvisWidgetPolicy {
         topic: JarvisWidgetTopic,
         generatedAt: (Value) -> Date,
         isEmpty: (Value) -> Bool,
+        isStale: (Value) -> Bool = { _ in false },
         now: Date
     ) -> JarvisWidgetViewState<Value> {
         guard let value = section.value else {
@@ -114,7 +115,7 @@ public enum JarvisWidgetPolicy {
         }
         if isEmpty(value) && section.status == .ok { return .empty }
         let aged = now.timeIntervalSince(generatedAt(value)) >= staleAfter(topic)
-        return .content(value, isStale: aged || section.status == .error || section.status == .offline)
+        return .content(value, isStale: aged || isStale(value) || section.status == .error || section.status == .offline)
     }
 }
 
@@ -197,14 +198,21 @@ public enum JarvisWidgetTimeline {
                 gym: JarvisWidgetPolicy.resolve(
                     snapshot.gym, topic: .gym, generatedAt: \.generatedAt, isEmpty: \.isEmpty, now: date
                 ),
+                // An old or unchecked "nothing" is not an empty state: the widget draws it with its "As of" time.
                 factory: JarvisWidgetPolicy.resolve(
-                    snapshot.factory, topic: .factory, generatedAt: \.generatedAt, isEmpty: \.isEmpty, now: date
+                    snapshot.factory, topic: .factory, generatedAt: \.generatedAt,
+                    isEmpty: {
+                        $0.isEmpty && $0.isStale != true
+                            && date.timeIntervalSince($0.generatedAt) < JarvisWidgetPolicy.staleAfter(.factory)
+                    },
+                    isStale: { $0.isStale == true }, now: date
                 ),
                 notes: JarvisWidgetPolicy.resolve(
                     notes, topic: .notes, generatedAt: \.generatedAt, isEmpty: \.isEmpty, now: date
                 ),
                 home: JarvisWidgetPolicy.resolve(
-                    snapshot.home, topic: .home, generatedAt: \.generatedAt, isEmpty: { _ in false }, now: date
+                    snapshot.home, topic: .home, generatedAt: \.generatedAt, isEmpty: { _ in false },
+                    isStale: { $0.isStale == true }, now: date
                 )
             )
             result.composition = JarvisWidgetPolicy.resolve(snapshot.composition, topic: .gym, generatedAt: \.generatedAt,

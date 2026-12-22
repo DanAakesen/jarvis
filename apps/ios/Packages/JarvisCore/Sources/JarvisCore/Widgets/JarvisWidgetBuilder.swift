@@ -178,7 +178,8 @@ public enum JarvisWidgetBuilder {
         let finished = tasks.filter { $0.state == .done }.compactMap { $0.finishedAt.flatMap(parseDate) }
         let order: [JarvisFactoryWidgetData.Status: Int] = [.awaiting: 0, .failed: 1, .waiting: 2, .running: 3, .review: 4]
         return JarvisFactoryWidgetData(
-            generatedAt: now,
+            generatedAt: decisions.generatedAt,
+            isStale: decisions.isStale,
             lastDay: today,
             running: running,
             awaiting: awaiting,
@@ -228,8 +229,9 @@ public enum JarvisWidgetBuilder {
     }
 
     /// What needs the user (approvals and decisions) and what is running, taken from the Factory numbers so both always agree.
-    public static func home(now: Date, factory: JarvisFactoryWidgetData) -> JarvisHomeWidgetData {
-        JarvisHomeWidgetData(generatedAt: now, approvals: factory.awaiting, running: factory.running)
+    public static func home(factory: JarvisFactoryWidgetData) -> JarvisHomeWidgetData {
+        JarvisHomeWidgetData(generatedAt: factory.generatedAt, isStale: factory.isStale == true,
+                             approvals: factory.awaiting, running: factory.running)
     }
 
     /// The calendar entries that touch today or tomorrow, from a list the app already loaded. With the calendars the
@@ -300,6 +302,6 @@ public extension JarvisWidgetSnapshot {
             decisions: decisions
         )
         factory = .init(status: factoryStatus, value: value)
-        home = .init(status: homeStatus, value: JarvisWidgetBuilder.home(now: now, factory: value))
+        home = .init(status: homeStatus, value: JarvisWidgetBuilder.home(factory: value))
     }
 }

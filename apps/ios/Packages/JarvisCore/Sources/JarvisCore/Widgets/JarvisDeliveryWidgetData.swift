@@ -139,17 +139,23 @@ public extension JarvisWidgetPhrase {
         data.needsDan > 0 ? needsYou(data.needsDan, language: language) : nil
     }
 
-    /// "As of 14:05" in the Delivery header once the figures are not current, with the date instead of the time when
-    /// they are from an earlier day. Nil while they are current.
+    /// "As of 14:05" once figures are not current, with the date instead of the time when they are from an earlier
+    /// day. Nil while they are current.
+    static func asOf(
+        _ checkedAt: Date, isStale: Bool, now: Date, language: JarvisAppLanguage, calendar: Calendar = .current
+    ) -> String? {
+        guard isStale else { return nil }
+        let checked = calendar.isDate(checkedAt, inSameDayAs: now)
+            ? time(checkedAt, language: language, calendar: calendar)
+            : shortDate(checkedAt, language: language, calendar: calendar)
+        return JarvisWidgetCopy.deliveryAsOf.formatted(checked, language: language)
+    }
+
     static func deliveryAsOf(
         _ data: JarvisDeliveryWidgetData, isStale: Bool, now: Date, language: JarvisAppLanguage,
         calendar: Calendar = .current
     ) -> String? {
-        guard isStale || data.isStale else { return nil }
-        let checked = calendar.isDate(data.generatedAt, inSameDayAs: now)
-            ? time(data.generatedAt, language: language, calendar: calendar)
-            : shortDate(data.generatedAt, language: language, calendar: calendar)
-        return JarvisWidgetCopy.deliveryAsOf.formatted(checked, language: language)
+        asOf(data.generatedAt, isStale: isStale || data.isStale, now: now, language: language, calendar: calendar)
     }
 
     /// "Checks 4/7 · High · Windows": where the work is, how urgent and in which area.

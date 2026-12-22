@@ -198,6 +198,13 @@ public enum JarvisWidgetPhrase {
         (count == 1 ? JarvisWidgetCopy.needsYouCount : .deliveryNeedsYou).formatted(String(count), language: language)
     }
 
+    /// The decision count as a line of its own. Zero is left unsaid only while the count is current; with an `asOf`
+    /// it shows, so an old "nothing" never reads as quiet.
+    public static func decisionLine(_ count: Int, asOf: String?, language: JarvisAppLanguage) -> String? {
+        guard let asOf else { return count > 0 ? needsYou(count, language: language) : nil }
+        return "\(needsYou(count, language: language)) \u{00b7} \(asOf)"
+    }
+
     /// The Home "Now" phrase: what needs you first, then runs in progress, otherwise "All quiet".
     public static func now(_ data: JarvisHomeWidgetData, language: JarvisAppLanguage) -> String {
         if data.approvals > 0 { return needsYou(data.approvals, language: language) }

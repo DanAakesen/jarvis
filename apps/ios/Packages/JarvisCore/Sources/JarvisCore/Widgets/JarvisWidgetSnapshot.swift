@@ -247,7 +247,10 @@ public struct JarvisFactoryWidgetData: Codable, Equatable, Sendable {
         }
     }
 
+    /// When the decisions behind the figures were checked, not when the phone wrote them.
     public var generatedAt: Date
+    /// The backend could not recheck those decisions. Absent in snapshots written before it was stored.
+    public var isStale: Bool?
     /// Start of the day of the last bar of `doneLast7Days`.
     public var lastDay: Date
     public var running: Int
@@ -260,6 +263,7 @@ public struct JarvisFactoryWidgetData: Codable, Equatable, Sendable {
 
     public init(
         generatedAt: Date,
+        isStale: Bool = false,
         lastDay: Date,
         running: Int,
         awaiting: Int,
@@ -270,6 +274,7 @@ public struct JarvisFactoryWidgetData: Codable, Equatable, Sendable {
     ) {
         let days = JarvisWidgetSnapshot.days
         self.generatedAt = generatedAt
+        self.isStale = isStale
         self.lastDay = lastDay
         self.running = max(running, 0)
         self.awaiting = max(awaiting, 0)
@@ -364,11 +369,13 @@ public struct JarvisNotesWidgetData: Codable, Equatable, Sendable {
 /// What the Home widgets add to the Gym, Factory and Notes data they also show: what needs the user, and what is running.
 public struct JarvisHomeWidgetData: Codable, Equatable, Sendable {
     public var generatedAt: Date
+    public var isStale: Bool?
     public var approvals: Int
     public var running: Int
 
-    public init(generatedAt: Date, approvals: Int, running: Int) {
+    public init(generatedAt: Date, isStale: Bool = false, approvals: Int, running: Int) {
         self.generatedAt = generatedAt
+        self.isStale = isStale
         self.approvals = max(approvals, 0)
         self.running = max(running, 0)
     }

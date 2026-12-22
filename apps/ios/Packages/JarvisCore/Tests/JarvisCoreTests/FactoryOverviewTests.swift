@@ -343,6 +343,51 @@ final class FactoryOverviewTests: XCTestCase {
         XCTAssertEqual(first.factory.status, .error)
     }
 
+    func testFactoryAndHomeKeepTheCheckedTimeAndNeverReadAsQuietWhenNotCurrent() throws {
+        let value = try parse(overview(items: [], counts: (0, 0, 0, 0)))
+        let written = checkedAt.addingTimeInterval(60)
+        let current = JarvisWidgetBuilder.delivery(now: written, overviews: [value])
+        var partial = current
+        partial.isStale = true
+        var utc = Calendar(identifier: .gregorian)
+        utc.timeZone = try XCTUnwrap(TimeZone(identifier: "UTC"))
+
+        func check(
+            _ delivery: JarvisDeliveryWidgetData,
+            status: JarvisWidgetSnapshot.Section<JarvisDeliveryWidgetData>.Status = .ok,
+            after: TimeInterval = 120, line: String?
+        ) throws {
+            var snapshot = JarvisWidgetSnapshot(delivery: .init(status: status, value: delivery))
+            snapshot.updateFactory(now: written, calendar: utc, language: .default, tasks: [], confirmations: [])
+            XCTAssertEqual(snapshot.factory.value?.generatedAt, checkedAt)
+            let date = checkedAt.addingTimeInterval(after)
+            func entry(_ topic: JarvisWidgetTopic) -> JarvisWidgetEntry {
+                JarvisWidgetTimeline.plan(for: .snapshot(snapshot), topic: topic, now: date).entries[0]
+            }
+
+            guard case .content(let home, let stale) = entry(.home).home else { return XCTFail("No Home figures") }
+            XCTAssertEqual(home.generatedAt, checkedAt)
+            XCTAssertEqual(stale, line != nil)
+            let age = JarvisWidgetPhrase.asOf(
+                home.generatedAt, isStale: stale, now: date, language: .default, calendar: utc
+            )
+            XCTAssertEqual(JarvisWidgetPhrase.decisionLine(home.approvals, asOf: age, language: .default), line)
+
+            // A current "nothing" is the empty state; an old one keeps its figures, marked old.
+            switch entry(.factory).factory {
+            case .empty: XCTAssertNil(line)
+            case .content(_, let factoryStale): XCTAssertEqual([factoryStale, line != nil], [true, true])
+            default: XCTFail("No Factory figures")
+            }
+        }
+
+        let old = "0 need you \u{00b7} As of 12:00"
+        try check(current, line: nil)
+        try check(current, status: .offline, line: old)
+        try check(partial, line: old)
+        try check(current, after: 31 * 60, line: old)
+    }
+
     func testASnapshotWrittenBeforeTheDeliverySectionStillDecodes() throws {
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601

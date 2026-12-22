@@ -4,10 +4,25 @@ import WidgetKit
 
 /// Small pure helpers the calendar and task widgets share: what to list, what is late, and the short lines.
 enum JarvisWidgetAgenda {
-    /// "1 needs you" when approvals or decisions wait, otherwise nothing.
+    /// "1 needs you" when approvals or decisions wait, otherwise nothing. Once the count is not current it shows
+    /// even at zero.
     static func needsYou(_ entry: JarvisWidgetEntry) -> String? {
-        guard case .content(let data, _) = entry.home, data.approvals > 0 else { return nil }
+        guard case .content(let data, _) = entry.home, data.approvals > 0 || decisionsAsOf(entry) != nil else {
+            return nil
+        }
         return JarvisWidgetPhrase.needsYou(data.approvals, language: entry.language)
+    }
+
+    /// "As of 12:00" once the decision count is not current.
+    static func decisionsAsOf(_ entry: JarvisWidgetEntry) -> String? {
+        guard case .content(let data, let stale) = entry.home else { return nil }
+        return JarvisWidgetPhrase.asOf(data.generatedAt, isStale: stale, now: entry.date, language: entry.language)
+    }
+
+    /// The count and, when it is not current, its age, as one line.
+    static func decisionLine(_ entry: JarvisWidgetEntry) -> String? {
+        guard case .content(let data, _) = entry.home else { return nil }
+        return JarvisWidgetPhrase.decisionLine(data.approvals, asOf: decisionsAsOf(entry), language: entry.language)
     }
 
     /// Today's timed entries, keeping one finished entry for context and the ones that are still to come.
