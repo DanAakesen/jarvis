@@ -409,6 +409,8 @@ interface Harness {
   sid(index?: number): string;
   closes(sessionId: string): number;
   voiceAsk(sessionId: string, delegation: string, callId: string): void;
+  /** PI's note before its first tool, handed over by that call's running work. */
+  note(callId: string, text: string): void;
 }
 
 const cleanups: Array<() => Promise<void> | void> = [];
@@ -481,6 +483,8 @@ function simulatedProvider() {
     /** The words of every correction this turn's follow-up requests carried. */
     readonly carried: string[];
     finish(reply: string): void;
+    /** PI's note before its first tool, streamed as the gateway does while the turn still runs. */
+    announce(note: string): void;
     /** The provider fails mid-turn, as a dropped connection would; a string is a plain error, an Error is thrown as it is. */
     fail(error: string | Error): void;
     /** The provider puts a visual on Dan's screen, which can be the whole answer. */
@@ -500,6 +504,8 @@ function simulatedProvider() {
         if (signal.aborted) reject(signal.reason);
         else signal.addEventListener('abort', () => reject(signal.reason), { once: true });
       });
+      let announce: (note: string) => void = () => undefined;
+      const announced = new Promise<string>(resolve => { announce = resolve; });
       const run: ProviderRun = {
         messageId: input.messageId ?? '',
         sessionId: input.sessionId,
@@ -511,6 +517,7 @@ function simulatedProvider() {
         homeBriefing: input.homeBriefing,
         carried: [],
         finish: text => finish(text),
+        announce: text => announce(text),
         fail: error => fail(typeof error === 'string' ? new Error(error) : error),
         visual: () => input.onVisualAnswer?.(),
         followUp(outcome) {
@@ -521,6 +528,11 @@ function simulatedProvider() {
         },
       };
       runs.push(run);
+      const note = await Promise.race([announced, reply.then(() => undefined)]);
+      if (note) {
+        yield note;
+        yield { type: 'acknowledgment' as const, text: note };
+      }
       yield await reply;
     },
   };
@@ -553,6 +565,7 @@ async function startHarness(options: HarnessOptions = {}): Promise<Harness> {
   let spokenGate: { reached(): void; wait: Promise<void> } | undefined;
   const stopLinks: FakeStopLink[] = [];
   const sessionEnd = new AbortController();
+  const notes = new Map<string, (note: string) => void>();
   const real = options.realTurns ? createRealWork(options.realTurns, sessionEnd.signal) : undefined;
 
   // A turn that finishes only when the test says so: the one place a Jarvis work run is observable.
@@ -564,6 +577,7 @@ async function startHarness(options: HarnessOptions = {}): Promise<Harness> {
       }
       run.dispatched();
       started.push({ callId: run.request.callId, signal: run.signal, text: JSON.stringify(run.request), request: run.request });
+      if (run.progress) notes.set(run.request.callId, note => run.progress?.(note));
       return new Promise(resolve => {
         held.set(run.request.callId, answer => {
           resolve({ kind: 'output', identity: voiceToolIdentity(run.request), output: { ok: true, answer }, visualAnswer: false });
@@ -772,6 +786,7 @@ async function startHarness(options: HarnessOptions = {}): Promise<Harness> {
     logged: message => logs.filter(line => line.includes(`"msg":"${message}"`)).length,
     sid: (index = -1) => service.sessionIds().at(index)!,
     closes: sessionId => service.received(sessionId).filter(frame => frame.type === 'session.close').length,
+    note: (callId, text) => { notes.get(callId)?.(text); },
     voiceAsk(sessionId, delegation, callId) {
       service.emit(sessionId, { type: 'session.delegation.created', delegation: { id: delegation, type: 'delegation', target: 'responses', response_id: `resp_${delegation}` } });
       service.emit(sessionId, { type: 'response.event', delegation_id: delegation, event: { type: 'response.output_item.done', item: { type: 'function_call', call_id: callId, name: 'ask_jarvis', arguments: '{"request":"synthetic paraphrase"}' } } });
@@ -2045,6 +2060,20 @@ describe('Live entry: the one Jarvis answer to a typed press', () => {
     await until(() => commentary(harness, call.sessionId).length === 1, 'the answer written to Foundry');
     expect(harness.store.messages.filter(message => message.role === 'jarvis')).toEqual([expect.objectContaining({ sourceItemId: 'typed-answer:1', text: 'Your next meeting is at ten.' })]);
     expect(harness.logs.filter(line => line.includes('"msg":"voice.live_entry.typed_answer"') && line.includes('"outcome":"stored"'))).toHaveLength(1);
+  });
+
+  it('logs what Foundry did with a lookup’s progress note, never its words', async () => {
+    const harness = await startHarness();
+    const call = await enter(harness, harness.device());
+    harness.voiceAsk(call.sessionId, 'delegation-1', 'call-1');
+    await until(() => harness.started.length === 1, 'the lookup to start');
+    harness.note('call-1', 'Checking your calendar.');
+    await until(() => commentary(harness, call.sessionId).length === 1, 'the note written to Foundry');
+    harness.service.emit(call.sessionId, { type: 'session.commentary.appended', client_event_id: commentary(harness, call.sessionId)[0]!.event_id });
+    await until(() => harness.logged('voice.live_entry.progress') === 1, 'the answer to the note to be logged');
+    const line = harness.logs.find(entry => entry.includes('"msg":"voice.live_entry.progress"'))!;
+    expect(JSON.parse(line)).toMatchObject({ outcome: 'acknowledged', epoch: 1 });
+    expect(line).not.toContain('calendar');
   });
 
   it('the log records what Foundry did with the spoken append and whether the model spoke after it, without ever claiming it was heard or logging any text', async () => {
@@ -5412,6 +5441,35 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
     const confirmed = await report();
     expect(confirmed.liveUsage).toMatchObject({ calls: 1, providerSeconds: 23, unconfirmedCalls: 0, mayStillBeCharging: false });
     expect(JSON.stringify(confirmed)).not.toContain(sessionId);
+  });
+
+  it('a typed Send on a slow agenda lookup says PI’s note first, then stores and voices the one answer; the voiced note is its own History message', async () => {
+    const { service, store, provider, device, sessionId, clock, commentary } = await startTrialCall();
+    const say = (delta: string, at: number) =>
+      service.emit(sessionId, { type: 'session.output_transcript.delta', delta, start_ms: at, end_ms: at + 800 });
+    await device.waitFor(() => device.typed.view().ready, 'typed ready');
+    device.sendTyped('What is on my agenda today?');
+    await until(() => provider.runs.length === 1, 'the typed turn');
+    provider.runs[0]!.announce('Checking your calendar.');
+    await until(() => commentary().length === 1, 'the note written to Foundry while the lookup runs');
+    expect(commentary()).toEqual([expect.objectContaining({ delegation_id: null, content: 'Checking your calendar.' })]);
+    expect(store.messages.filter(message => message.role === 'jarvis')).toEqual([]);
+
+    say('Checking your calendar.', 1_000);
+    await quiet(200);
+    provider.runs[0]!.finish('Your next meeting is at ten.');
+    await until(() => commentary().length === 2, 'the answer written to Foundry');
+    say('Your next meeting is at ten.', 8_000);
+    await quiet(200);
+    clock.advance(LIVE_SPEECH_QUIET_MS);
+    await quiet(200);
+    expect(commentary().map(frame => frame.content)).toEqual(['Checking your calendar.', 'Your next meeting is at ten.']);
+    expect(store.messages.map(message => `${message.role}/${message.model ?? '-'}: ${message.text}`)).toEqual([
+      'dan/-: What is on my agenda today?',
+      'jarvis/gpt-live-1.2: Checking your calendar.',
+      'jarvis/-: Your next meeting is at ten.',
+    ]);
+    expect(device.of('jarvis.live.work.finished')).toEqual([expect.objectContaining({ callId: 'typed_1', outcome: 'answered' })]);
   });
 
   it('a typed Send is answered once through the real executor, a second lookup is stopped by name and cancels only its own turn, and a spoken call without verified words is refused', async () => {
