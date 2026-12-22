@@ -180,6 +180,9 @@ import SwiftUI
         case .captureLift:
             guard let capture = request.liftCapture else { throw WatchFailure.invalidRequest }
             return try encoded(WatchLiftCaptureFixture.result(for: capture))
+        case .logWorkout:
+            guard request.sessionInput != nil else { throw WatchFailure.invalidRequest }
+            return WatchReply(id: request.id)
         case .createFactoryTask:
             if let previous = created[request.id] { return previous }
             guard let value = request.factorySubmission else { throw WatchFailure.invalidRequest }

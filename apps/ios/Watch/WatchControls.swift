@@ -154,3 +154,49 @@ private struct WatchDismissOnSignOut: ViewModifier {
 extension View {
     func watchDismissOnSignOut() -> some View { modifier(WatchDismissOnSignOut()) }
 }
+
+/// The label of a row that starts a new entry: "Log lift", "Log session".
+struct WatchNewEntryLabel: View {
+    let title: String
+
+    var body: some View {
+        WatchRow {
+            HStack(spacing: WatchDesignMetrics.gap) {
+                JarvisIcon(.plus).font(WatchFonts.icon(small: true)).foregroundStyle(WatchColor.accentInk)
+                Text(title).watchType(.rowTitle).foregroundStyle(WatchColor.ink)
+            }
+        }
+    }
+}
+
+/// A choice in a short grid that is on or off, such as a muscle group. On shows a check on the accent tint.
+struct WatchChoiceChip: View {
+    let title: String
+    let isOn: Bool
+    var isEnabled = true
+    var identifier = ""
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: WatchDesignMetrics.gap / 2) {
+                if isOn {
+                    JarvisIcon(.checkmark).font(WatchFonts.icon(small: true)).accessibilityHidden(true)
+                }
+                Text(title).watchType(.label).lineLimit(1).minimumScaleFactor(0.6)
+            }
+            .foregroundStyle(isOn ? WatchColor.ink : WatchColor.inkMuted)
+            .padding(.horizontal, WatchDesignMetrics.gap / 2)
+            .frame(maxWidth: .infinity, minHeight: WatchDesignMetrics.pillHeight)
+            .background(isOn ? WatchColor.accentSoft : WatchColor.surfaceRaised,
+                        in: RoundedRectangle(cornerRadius: WatchDesignMetrics.tileRadius))
+            .contentShape(RoundedRectangle(cornerRadius: WatchDesignMetrics.tileRadius))
+        }
+        .buttonStyle(.plain)
+        .disabled(!isEnabled)
+        .opacity(isEnabled ? 1 : WatchDesignMetrics.disabledOpacity)
+        .accessibilityLabel(title)
+        .accessibilityAddTraits(isOn ? .isSelected : [])
+        .accessibilityIdentifier(identifier)
+    }
+}

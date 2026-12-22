@@ -235,6 +235,7 @@ struct WatchHomeView: View {
             }
             .buttonStyle(.plain)
             WatchLogLiftShortcut()
+            WatchLogSessionShortcut()
         }
     }
 

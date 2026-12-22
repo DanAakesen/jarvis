@@ -635,6 +635,10 @@ final class JarvisWatchBridge: NSObject, WCSessionDelegate, VoiceLiveActivityCon
         case .captureLift:
             guard let capture = r.liftCapture else { throw WatchFailure.invalidRequest }
             return try encode(try await health.captureLift(capture))
+        case .logWorkout:
+            guard let session = r.sessionInput else { throw WatchFailure.invalidRequest }
+            _ = try await health.createWorkout(session.workout)
+            return nil
         case .saveLift:
             guard let data = r.data, let value = try? JSONDecoder().decode(WatchLiftInput.self, from: data), value.isValid else { throw WatchFailure.invalidRequest }
             if let id = r.itemID {
