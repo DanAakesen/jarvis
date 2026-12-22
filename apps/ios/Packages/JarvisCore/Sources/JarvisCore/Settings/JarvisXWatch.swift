@@ -1,5 +1,18 @@
 import Foundation
 
+/// One ranking for X watches and news feeds. It guides attention, never delivery.
+public enum JarvisSourcePriority: String, Codable, CaseIterable, Sendable {
+    case critical, high, normal
+
+    public var title: String {
+        switch self {
+        case .critical: "Critical"
+        case .high: "High"
+        case .normal: "Normal"
+        }
+    }
+}
+
 public struct JarvisXWatch: Codable, Equatable, Identifiable, Sendable {
     public enum Delivery: String, Codable, Sendable {
         case inbox, push
@@ -10,14 +23,18 @@ public struct JarvisXWatch: Codable, Equatable, Identifiable, Sendable {
     public var interest: String
     public var delivery: Delivery
     public var enabled: Bool
+    /// Only present when the server was asked for ranked watches (`?watchPriorities=1`) and answered with them.
+    public var priority: JarvisSourcePriority?
 
     public init(id: String = UUID().uuidString.lowercased(), handle: String? = nil,
-                interest: String = "", delivery: Delivery = .inbox, enabled: Bool = true) {
+                interest: String = "", delivery: Delivery = .inbox, enabled: Bool = true,
+                priority: JarvisSourcePriority? = nil) {
         self.id = id
         self.handle = handle
         self.interest = interest
         self.delivery = delivery
         self.enabled = enabled
+        self.priority = priority
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -27,6 +44,7 @@ public struct JarvisXWatch: Codable, Equatable, Identifiable, Sendable {
         try values.encode(interest, forKey: .interest)
         try values.encode(delivery, forKey: .delivery)
         try values.encode(enabled, forKey: .enabled)
+        try values.encodeIfPresent(priority, forKey: .priority)
     }
 
     public static func normalizedHandle(_ input: String) -> String? {
@@ -55,6 +73,7 @@ public struct JarvisXWatch: Codable, Equatable, Identifiable, Sendable {
         if interest != original.interest { updated.interest = interest }
         if delivery != original.delivery { updated.delivery = delivery }
         if enabled != original.enabled { updated.enabled = enabled }
+        if priority != original.priority { updated.priority = priority }
         return updated
     }
 }
@@ -80,5 +99,11 @@ extension JarvisSettingsResponse {
               let result = try? JSONDecoder().decode(JarvisXWatchlist.self, from: JSONEncoder().encode(watchlist))
         else { throw JarvisSettingsClientError.invalidResponse }
         return result
+    }
+
+    /// True only when the server confirmed ranking (marker 1) and every watch carries a priority.
+    public var ranksXWatches: Bool {
+        guard watchPriorities == 1, let watches = try? xWatchlist().watches else { return false }
+        return watches.allSatisfy { $0.priority != nil }
     }
 }

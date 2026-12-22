@@ -263,10 +263,18 @@ struct JarvisNoteReaderView: View {
         }
         .sheet(isPresented: $editing) {
             if let client {
-                JarvisNoteEditorSheet(client: client, copy: copy, mode: .edit(note)) { refreshed in
-                    note = refreshed
-                    onNoteChanged(refreshed)
-                }
+                JarvisNoteEditorSheet(
+                    client: client, copy: copy, mode: .edit(note), graph: graph,
+                    onSaved: { refreshed in
+                        note = refreshed
+                        onNoteChanged(refreshed)
+                    },
+                    onDeleted: { deletedPath in
+                        editing = false
+                        onDeleted(deletedPath)
+                    },
+                    onRelatedChanged: onRetryGraph
+                )
             }
         }
         .sheet(isPresented: $connectionsPresented) {
@@ -383,6 +391,7 @@ struct JarvisConnectionsSheet: View {
         .jarvisPadding(.large)
         .jarvisAmbientBackground()
         .jarvisSheetChrome(detents: [.medium, .large], dragIndicator: .visible)
+        .accessibilityElement(children: .contain)
         .accessibilityIdentifier("connections.sheet")
     }
 }

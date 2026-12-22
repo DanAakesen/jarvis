@@ -341,6 +341,7 @@ public enum JarvisCarPlayPresentation {
     public static func noteExcerpt(_ markdown: String) -> [String] {
         let body = JarvisNoteParts(markdown).body.trimmingCharacters(in: .whitespacesAndNewlines)
         let excerpt = JarvisMarkdownBlock.parse(String(body.prefix(400))).map { block in
+            if let picture = block.picture { return "Picture: " + (picture as NSString).lastPathComponent }
             if let table = block.table {
                 return table.rows.map { $0.joined(separator: " · ") }.joined(separator: "\n")
             }

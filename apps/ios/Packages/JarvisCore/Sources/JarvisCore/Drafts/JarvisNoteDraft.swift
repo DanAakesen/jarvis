@@ -13,13 +13,35 @@ public struct JarvisNoteDraftBody: Codable, Equatable, Sendable {
     public var content: String
     /// The text of the existing note at the base version, so the page knows which edits are the owner's.
     public var baseContent: String?
+    /// The text the server refused, while the draft still holds exactly that text. Nothing sends it again by itself:
+    /// not autosave, Back, a restart or the background resend. Drafts written before it existed decode without it.
+    public var refused: JarvisNoteHeldText?
 
-    public init(path: String?, folder: String = "", title: String = "", content: String, baseContent: String? = nil) {
+    public init(path: String?, folder: String = "", title: String = "", content: String, baseContent: String? = nil,
+                refused: JarvisNoteHeldText? = nil) {
         self.path = path
         self.folder = folder
         self.title = title
         self.content = content
         self.baseContent = baseContent
+        self.refused = refused
+    }
+
+    /// What a refusal holds back: a new note's title and text, or an existing note's whole file text.
+    public func text(isNew: Bool) -> JarvisNoteHeldText {
+        JarvisNoteHeldText(isNew: isNew, title: title, content: content)
+    }
+
+    /// The draft still holds the text the server refused, so only an edit or the owner's own retry sends it.
+    public func isHeld(isNew: Bool) -> Bool {
+        refused != nil && refused == text(isNew: isNew)
+    }
+
+    /// This draft with the hold kept while it still holds the refused text, and dropped once the text changed.
+    public func holding(_ held: JarvisNoteHeldText?, isNew: Bool) -> JarvisNoteDraftBody {
+        var body = self
+        body.refused = held == text(isNew: isNew) ? held : nil
+        return body
     }
 
     /// The file and text a new note is created with. The name is chosen as when the owner leaves the page, so text
@@ -30,6 +52,23 @@ public struct JarvisNoteDraftBody: Codable, Equatable, Sendable {
             unconfirmedPath: path, body: content
         ) else { return nil }
         return (naming.path, JarvisNoteParts(newTitle: naming.title, body: content).content)
+    }
+}
+
+/// The text of a note draft that the server refused (#2530). An existing note keeps its title inside its text, so only
+/// a new note's typed title counts on its own.
+public struct JarvisNoteHeldText: Codable, Equatable, Sendable {
+    public var title: String
+    public var content: String
+
+    public init(isNew: Bool, title: String, content: String) {
+        self.title = isNew ? title : ""
+        self.content = content
+    }
+
+    /// True when `text` is the refused text and the owner did not ask to send it again.
+    public func holdsBack(_ text: JarvisNoteHeldText, ownerRetry: Bool) -> Bool {
+        !ownerRetry && text == self
     }
 }
 
@@ -58,6 +97,9 @@ public enum JarvisNoteDraftOutcome: Equatable, Sendable {
     case conflict(VaultNote)
     /// The note no longer exists on the server. The draft stays, marked as needing the owner, and is not retried.
     case missing
+    /// The server refused this text. Nothing was written. The draft stays, marked as needing the owner, and is not sent
+    /// again by itself: only an edit of it or the owner's own retry sends it.
+    case refused
     /// The draft was discarded or replaced while it was being sent. Nothing was written.
     case changed
     /// Not sent (offline, server error): the draft stays and is tried again.
@@ -79,7 +121,8 @@ public struct JarvisNoteDraftResender: Sendable {
     @discardableResult
     public func resendAll() async -> Int {
         var sent = 0
-        for record in store.all(.note) where !record.needsOwner && !store.isClaimed(.note, key: record.key) {
+        for record in store.all(.note) where !record.needsOwner && !store.isClaimed(.note, key: record.key)
+            && record.body(JarvisNoteDraftBody.self)?.isHeld(isNew: record.isNew) != true {
             if Task.isCancelled { break }
             if await sender.send(record) == .confirmed { sent += 1 }
         }
@@ -107,6 +150,7 @@ public struct JarvisNoteDraftSender: Sendable {
         guard store.isUnchanged(record) else { return .changed }
         guard let target = body.newNoteWrite(stamp: stamp) else { return .failed }
         var record = record
+        var body = body
         if body.path != target.path {
             // The file name is stored before the create, so a retry cannot pick a different one.
             var named = body
@@ -116,6 +160,7 @@ public struct JarvisNoteDraftSender: Sendable {
                 idempotencyKey: record.idempotencyKey, isNew: true, body: named
             ), (try? store.write(updated)) != nil else { return .failed }
             record = updated
+            body = named
         }
         guard store.isUnchanged(record) else { return .changed }
         do {
@@ -127,6 +172,7 @@ public struct JarvisNoteDraftSender: Sendable {
                 guard let existing = try? await transport.readNote(path: target.path) else { return .failed }
                 return existing.content == target.content ? confirm(record) : .conflict(existing)
             }
+            if JarvisNoteSaveFailure.classify(error) == .refused { return refused(record, body) }
             if JarvisNoteSaveFailure.classify(error) == .outcomeUnknown,
                let existing = try? await transport.readNote(path: target.path), existing.content == target.content {
                 return confirm(record)
@@ -153,6 +199,8 @@ public struct JarvisNoteDraftSender: Sendable {
             switch JarvisNoteSaveFailure.classify(error) {
             case .notFound:
                 return gone(record)
+            case .refused:
+                return refused(record, body)
             case .conflict, .outcomeUnknown:
                 // A save whose answer was lost may have landed: the note then already holds this text.
                 guard let current = try? await transport.readNote(path: path) else { return .failed }
@@ -167,6 +215,15 @@ public struct JarvisNoteDraftSender: Sendable {
     /// The note is gone: the draft stays for the owner and the background resend stops trying it.
     private func gone(_ record: JarvisDraftRecord) -> JarvisNoteDraftOutcome {
         store.markNeedsOwner(record) ? .missing : .changed
+    }
+
+    /// The server refused the text: the draft stays for the owner with the refused text recorded in it, so neither the
+    /// background resend nor a page that opens it later sends that text again by itself.
+    private func refused(_ record: JarvisDraftRecord, _ body: JarvisNoteDraftBody) -> JarvisNoteDraftOutcome {
+        var held = body
+        held.refused = body.text(isNew: record.isNew)
+        let payload = try? JarvisDraftStore.encoder().encode(held)
+        return store.markNeedsOwner(record, payload: payload) ? .refused : .changed
     }
 
     private func confirm(_ record: JarvisDraftRecord) -> JarvisNoteDraftOutcome {

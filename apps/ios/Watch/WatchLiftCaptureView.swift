@@ -208,12 +208,7 @@ struct WatchLiftCaptureView: View {
 struct WatchLogLiftShortcut: View {
     var body: some View {
         NavigationLink(value: WatchRoute.logLift) {
-            WatchRow {
-                HStack(spacing: CGFloat(WatchDesignMetrics.gap)) {
-                    JarvisIcon(.plus).font(WatchFonts.icon(small: true)).foregroundStyle(WatchColor.accentInk)
-                    Text("Log lift").watchType(.rowTitle).foregroundStyle(WatchColor.ink)
-                }
-            }
+            WatchNewEntryLabel(title: "Log lift")
         }.buttonStyle(.plain).accessibilityIdentifier("watch.logLift")
     }
 }

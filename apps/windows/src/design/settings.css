@@ -42,6 +42,8 @@
 .jv-setlist { display: flex; flex-direction: column; min-width: 0; border-radius: var(--jv-r-control); background: var(--surface-raised); box-shadow: inset 0 0 0 1px var(--line); }
 .jv-setrow { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 1px var(--space-4); min-height: 48px; padding: 8px 14px; border-bottom: 1px solid var(--line); font-size: 13px; }
 .jv-setrow:last-child { border-bottom: 0; }
+.jv-setrule { margin: 0; padding: 8px 14px; border-bottom: 1px solid var(--line); font-size: 13px; line-height: 18px; color: var(--ink-muted); overflow-wrap: anywhere; user-select: text; }
+.jv-setrule:last-child { border-bottom: 0; }
 .jv-setrow > b { grid-column: 1; font-weight: 500; overflow-wrap: anywhere; } .jv-setrow > b:only-child, .jv-setrow > b:has(+ .jv-setrow__ctl) { grid-row: 1 / span 2; }
 .jv-setrow > small { grid-column: 1; grid-row: 2; font-size: 12px; line-height: 16px; color: var(--ink-muted); overflow-wrap: anywhere; }
 .jv-setrow__ctl { grid-column: 2; grid-row: 1 / span 2; display: flex; align-items: center; justify-content: flex-end; gap: 8px; min-width: 0; color: var(--ink); }

@@ -435,6 +435,8 @@ export function createHandoff(onChange = () => {}) {
     },
     /** With a selection number, clears only that selection: a newer one chosen meanwhile stays. */
     clear(selection) { if (frozen && (selection === undefined || selection === selections)) { frozen = null; emit(); } },
+    /** Lets go of the selection only when it is this message, whichever revision it holds: another message the owner chose stays. */
+    clearMessage(id) { if (frozen && frozen.id === id) { frozen = null; emit(); } },
   };
 }
 
@@ -445,6 +447,8 @@ const announce = () => { for (const listener of [...followListeners]) listener()
 /** The frozen message of a Chat follow-up in progress for the signed-in owner, or null. A composer shows it so the owner sees what the follow-up is about. */
 export const currentFollowUp = () => owned?.handoff.get() ?? null;
 export const forgetFollowUp = selection => owned?.handoff.clear(selection);
+/** A Voice call named this message and it went stale or unavailable: no follow-up for that message stays selected, so nothing later carries it. */
+export const forgetFollowUpOf = id => owned?.handoff.clearMessage(id);
 /** Which selection the follow-up is, for `forgetFollowUp`, so a turn forgets its own message and never a newer one. */
 export const followUpSelection = () => owned?.handoff.selection() ?? 0;
 /** The exact reference a Chat turn carries for that owner, or null. Never another owner's.

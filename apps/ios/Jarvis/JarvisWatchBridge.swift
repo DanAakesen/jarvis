@@ -16,6 +16,7 @@ final class JarvisWatchBridge: NSObject, WCSessionDelegate, VoiceLiveActivityCon
     private var startingVoice = false
     private var stoppingVoice = false
     private var cancelledVoiceStarts = Set<UUID>()
+    private var voiceAccessStops = 0
     private var voice: VoiceSessionClient?
     private var voiceID: UUID?
     private var lastVoiceContact = Date.distantPast
@@ -71,6 +72,9 @@ final class JarvisWatchBridge: NSObject, WCSessionDelegate, VoiceLiveActivityCon
     private var playbackDrops = 0
     private var dashboardSnapshot: WatchDashboardSnapshot?
     private var dashboardBrief: WatchBriefSummary?
+    /// The Home briefing store's latest copy, as the glance reads it. The store is the one holder; this only carries
+    /// its last hand-over into every dashboard snapshot the Watch receives.
+    private var homeBriefing: WatchHomeBriefing?
     private var publishingDashboard = false
     private var credential: WatchDictationCredential?
     private var credentialRefresh: Task<Void, Never>?
@@ -155,6 +159,15 @@ final class JarvisWatchBridge: NSObject, WCSessionDelegate, VoiceLiveActivityCon
         self.client = client; activate()
         Task { await refreshDictationCredential() }
     }
+    /// Access ended away from the sign-in gate, which disconnects: the relayed call and a start still being prepared
+    /// stop, and the Watch keeps its pairing.
+    func stopVoiceForLostAccess() {
+        voiceAccessStops += 1
+        // Only the call held now: the count above withholds one that is still being prepared.
+        guard let id = voiceID else { return }
+        Task { if voiceID == id { await stopVoice() } }
+    }
+
     @discardableResult
     func disconnect() async -> Bool {
         let authenticatedClient = client
@@ -172,7 +185,7 @@ final class JarvisWatchBridge: NSObject, WCSessionDelegate, VoiceLiveActivityCon
             WCSession.default.sendMessage(cleared, replyHandler: nil, errorHandler: { _ in })
         }
         stopDictation()
-        dashboardSnapshot = nil; dashboardBrief = nil
+        dashboardSnapshot = nil; dashboardBrief = nil; homeBriefing = nil
         chatTask?.cancel(); chatTask = nil
         for item in eventInFlight.values { item.timeout.cancel() }
         eventInFlight.removeAll(); eventQueue.removeAll(); eventDeliveryAttempts.removeAll()
@@ -426,10 +439,12 @@ final class JarvisWatchBridge: NSObject, WCSessionDelegate, VoiceLiveActivityCon
         let epoch = generation
         let reply: WatchReply
         do {
-            let data = try await perform(request, client: client)
+            var partial: Bool?
+            let data = try await perform(request, client: client, partial: &partial)
             guard (data?.count ?? 0) <= WatchLimits.payloadBytes else { throw WatchFailure.failed }
             guard epoch == generation else { return .init(id: request.id, failure: .signInRequired) }
-            reply = .init(id: request.id, data: data, voicePipeline: request.action == .startVoice && request.flag == true ? true : nil)
+            reply = .init(id: request.id, data: data, voicePipeline: request.action == .startVoice && request.flag == true ? true : nil,
+                          partial: partial)
         } catch {
             if let known = error as? JarvisWatchTasksClientError, case .failure(let detail) = known {
                 reply = .init(id: request.id, taskError: detail)
@@ -454,7 +469,7 @@ final class JarvisWatchBridge: NSObject, WCSessionDelegate, VoiceLiveActivityCon
         }
         return reply
     }
-    private func perform(_ r: WatchRequest, client: JarvisClient) async throws -> Data? {
+    private func perform(_ r: WatchRequest, client: JarvisClient, partial: inout Bool?) async throws -> Data? {
         let health = JarvisHealthClient(client: client)
         switch r.action {
         case .snapshot:
@@ -469,6 +484,7 @@ final class JarvisWatchBridge: NSObject, WCSessionDelegate, VoiceLiveActivityCon
             var value = try await dashboard(client: client)
             guard epoch == generation else { throw WatchFailure.signInRequired }
             if let dashboardBrief, dashboardBrief.isCurrent(at: Date()) { value.brief = dashboardBrief }
+            value.homeBriefing = homeBriefing
             value = try value.bounded()
             dashboardSnapshot = value
             let data = try encode(value)
@@ -484,6 +500,7 @@ final class JarvisWatchBridge: NSObject, WCSessionDelegate, VoiceLiveActivityCon
             dashboardBrief = value
             if var snapshot = dashboardSnapshot, snapshot.isCurrent(at: Date()) {
                 snapshot.brief = value
+                snapshot.homeBriefing = homeBriefing
                 snapshot = try snapshot.bounded()
                 dashboardSnapshot = snapshot
                 publishContext(dashboard: try encode(snapshot))
@@ -609,10 +626,10 @@ final class JarvisWatchBridge: NSObject, WCSessionDelegate, VoiceLiveActivityCon
             } catch JarvisClientError.signInRequired { throw WatchFailure.signInRequired }
             catch { throw WatchTaskMutationFailure.unknown }
         case .workouts:
-            guard try await health.capabilities().availableSources.contains(JarvisHealthSource.workouts.rawValue) else { throw WatchFailure.healthUnavailable }
-            let period = JarvisHealthPeriod.make(.sevenDays)
-            let result = try await health.query(.init(source: .workouts, period: period, limit: 30))
-            return try encode(WatchHealthHistory.items(from: result))
+            let since = WatchTraining.listStart(now: Date())
+            let training = try await watchTraining(client: client).read(since: since)
+            if !training.complete { partial = true }
+            return try encode(WatchTraining.rows(training.entries))
         case .lifts:
             guard try await health.capabilities().availableSources.contains(JarvisHealthSource.lifts.rawValue) else { throw WatchFailure.healthUnavailable }
             let result = try await health.query(.init(source: .lifts, limit: 30))
@@ -620,6 +637,11 @@ final class JarvisWatchBridge: NSObject, WCSessionDelegate, VoiceLiveActivityCon
         case .captureLift:
             guard let capture = r.liftCapture else { throw WatchFailure.invalidRequest }
             return try encode(try await health.captureLift(capture))
+        case .logWorkout:
+            guard let session = r.sessionInput else { throw WatchFailure.invalidRequest }
+            _ = try await health.createWorkout(session.workout)
+            await JarvisAppCache.invalidateAll(.health)
+            return nil
         case .saveLift:
             guard let data = r.data, let value = try? JSONDecoder().decode(WatchLiftInput.self, from: data), value.isValid else { throw WatchFailure.invalidRequest }
             if let id = r.itemID {
@@ -650,6 +672,7 @@ final class JarvisWatchBridge: NSObject, WCSessionDelegate, VoiceLiveActivityCon
             if dictation != nil { stopDictation() }
             startingVoice = true; defer { startingVoice = false }
             let voiceEpoch = generation
+            let accessStops = voiceAccessStops
             if let id = voiceID, await hasActiveVoice(id: id) {
                 resetInboundAudio()
                 voiceAudioSequence = WatchVoiceSequence(streamID: r.flag == true ? r.id : nil)
@@ -658,7 +681,7 @@ final class JarvisWatchBridge: NSObject, WCSessionDelegate, VoiceLiveActivityCon
             }
             guard voiceEpoch == generation else { throw WatchFailure.signInRequired }
             guard let token = try await KeychainTokenStore().read() else { throw WatchFailure.signInRequired }
-            guard voiceEpoch == generation else { throw WatchFailure.signInRequired }
+            guard voiceEpoch == generation, accessStops == voiceAccessStops else { throw WatchFailure.signInRequired }
             guard !stoppingVoice,
                   VoiceLiveActivityActions.session?.liveActivitySessionID == nil else { throw WatchFailure.busy }
             guard cancelledVoiceStarts.remove(r.id) == nil else { throw WatchFailure.unavailable }
@@ -1032,17 +1055,25 @@ final class JarvisWatchBridge: NSObject, WCSessionDelegate, VoiceLiveActivityCon
         }
         result.dailyKcal = try? await healthSum(store, type: .activeEnergyBurned, start: result.dayStart, end: now).reduce(0, +)
         result.weeklyKcal = try? await healthSum(store, type: .activeEnergyBurned, start: result.weekStart, end: now).reduce(0, +)
-        let workouts: [HKWorkout]? = try? await withCheckedThrowingContinuation { continuation in
-            store.execute(HKSampleQuery(sampleType: .workoutType(), predicate: HKQuery.predicateForSamples(withStart: result.weekStart, end: now), limit: 500, sortDescriptors: nil) { _, samples, error in
-                if let error { continuation.resume(throwing: error) } else { continuation.resume(returning: samples as? [HKWorkout] ?? []) }
-            })
-        }
-        // Empty HealthKit reads cannot distinguish permission denial from no samples.
-        if let workouts, !workouts.isEmpty {
-            result.gym = workouts.filter { [.traditionalStrengthTraining, .functionalStrengthTraining].contains($0.workoutActivityType) }.count
-            result.runs = workouts.filter { $0.workoutActivityType == .running }.count
+        if let training = try? await watchTraining(client: client).read(since: result.weekStart) {
+            // Partial counts would replace good ones on the Watch and drop a workout Apple Health could not give.
+            if training.complete {
+                let counts = WatchTraining.counts(training.entries, since: result.weekStart, now: now)
+                result.gym = counts.gym
+                result.runs = counts.runs
+            } else {
+                result.trainingIncomplete = true
+            }
         }
         return result
+    }
+    private func watchTraining(client: JarvisClient) -> WatchTraining {
+        let health = JarvisHealthClient(client: client)
+        return WatchTraining(
+            saved: JarvisManualWorkoutSource(client: health),
+            device: JarvisHealthKitWorkoutSource(requestsAccess: false),
+            synced: JarvisSyncedWorkoutSource(client: health)
+        )
     }
     func publishSnapshotIfReachable() async {
         await refreshDictationCredential()
@@ -1055,9 +1086,24 @@ final class JarvisWatchBridge: NSObject, WCSessionDelegate, VoiceLiveActivityCon
         defer { publishingDashboard = false }
         guard var dashboard = try? await dashboard(client: client), epoch == generation else { return }
         if let dashboardBrief, dashboardBrief.isCurrent(at: Date()) { dashboard.brief = dashboardBrief }
+        dashboard.homeBriefing = homeBriefing
         guard let bounded = try? dashboard.bounded(), let dashboardData = try? encode(bounded) else { return }
         dashboardSnapshot = bounded
         publishContext(dashboard: dashboardData)
+    }
+    /// The Home briefing store changed: a read, a dismissal, a replacement, an expiry or a sign-out. The Watch gets the
+    /// new copy at once, merged into the dashboard snapshot last sent, so it never keeps showing a message the iPhone
+    /// no longer shows, and the page behind the glance opens the full text of the same message. Nothing is read again
+    /// and no model runs. Before the Watch has asked for a dashboard, or when nobody is signed in, the copy waits for
+    /// the next snapshot.
+    func homeBriefingChanged(_ briefing: WatchHomeBriefing) {
+        homeBriefing = briefing
+        guard client != nil, var snapshot = dashboardSnapshot, WCSession.default.activationState == .activated,
+              WCSession.default.isPaired, WCSession.default.isWatchAppInstalled else { return }
+        snapshot.homeBriefing = homeBriefing
+        guard let bounded = try? snapshot.bounded(), let data = try? encode(bounded) else { return }
+        dashboardSnapshot = bounded
+        publishContext(dashboard: data)
     }
     private func positiveTarget(_ value: Double?) -> Int? {
         guard let value, value.isFinite, value > 0, value < 1_000_000 else { return nil }

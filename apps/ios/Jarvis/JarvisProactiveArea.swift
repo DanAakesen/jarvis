@@ -1,29 +1,34 @@
 import JarvisCore
 import SwiftUI
 
-/// Proactive page in the approved iPhone design: Log and Checks tabs in the bottom floating bar,
-/// passive freshness in the header, day-grouped findings with in-place open cards and thumbs
-/// feedback, and a Checks tab with Latest, Checks and Sources.
+enum JarvisProactiveTab: String, CaseIterable, Identifiable {
+    case log
+    case checks
+    case settings
+
+    var id: String { rawValue }
+}
+
+/// Proactive page in the approved iPhone design: Log, Checks and Settings tabs in the bottom floating bar
+/// alongside Search, Filter and Refresh in the top-right header, day-grouped findings with in-place open
+/// cards and thumbs feedback, a Checks tab with Latest, Checks and Sources, and a Settings tab that is the
+/// single home on iPhone for all proactive options including People and topics on X.
 struct JarvisProactiveArea: View {
     let client: JarvisProactiveClient?
     let notesClient: JarvisNotesClient?
     let settingsClient: JarvisSettingsClient?
+    let settingsModel: JarvisProactiveSettingsModel
     let language: JarvisAppLanguage
     let onRetryConfiguration: () -> Void
     /// Turns a finding into a task through the Notes client; the backend has no proactive route for it.
     let addTask: (JarvisProactiveItem) async throws -> Void
     var onOpenChat: () -> Void = {}
-    var onOpenSettings: () -> Void = {}
+    /// Opens a vault note in Notes by its path.
+    var onOpenNote: (String) -> Void = { _ in }
+    @Binding var selectedTab: JarvisProactiveTab
     var liveUpdates = true
     /// A fixed clock for fixtures; `nil` follows the real time.
     var fixedNow: Date?
-
-    private enum Tab: String, CaseIterable, Identifiable {
-        case log
-        case checks
-
-        var id: String { rawValue }
-    }
 
     private struct PollKey: Hashable {
         let active: Bool
@@ -33,13 +38,21 @@ struct JarvisProactiveArea: View {
     private enum CheckFeedback {
         case started
         case failed
+        case limited
+    }
+
+    /// The Log tab holds three lists; one at a time keeps Outreach one tap away instead of under every finding.
+    private enum LogSection: String, Hashable {
+        case findings
+        case outreach
+        case inbox
     }
 
     @Environment(\.jarvisDesign) private var design
     @Environment(\.jarvisTheme) private var theme
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.jarvisOwnerControls) private var owner
 
-    @State private var tab: Tab = .log
     @State private var filter: JarvisProactiveFilter = .all
     @State private var status: JarvisInsightsLoad<JarvisProactiveStatus> = .loading
     @State private var statusRefreshFailure: JarvisInsightsFailure?
@@ -55,14 +68,25 @@ struct JarvisProactiveArea: View {
 
     @State private var expandedID: String?
     @State private var busyIDs: Set<String> = []
+    /// Findings whose last thumb save failed without an answer: id to "useful". The same tap sends again even when the
+    /// finding already shows that thumb, so a missing mirror onto its message is repaired.
+    @State private var failedThumbs: [String: Bool] = [:]
     @State private var addedTaskIDs: Set<String> = []
     @State private var openingChatID: String?
     @State private var actionFailure: String?
     @State private var checkingNow = false
     @State private var checkFeedback: CheckFeedback?
+    /// Only a wait the server named with its 429; without one nothing is held.
+    @State private var checkHeldUntil: Date?
     @State private var togglingPause = false
+    @State private var isRefreshing = false
     @State private var reloadToken = 0
+    @State private var wakesToken = 0
+    @State private var inboxRefreshToken = 0
     @State private var showsXWatches = false
+    @State private var logSection: LogSection = .findings
+    @State private var inboxSearch = ""
+    @State private var isInboxSearchOpen = false
 
     private var now: Date { fixedNow ?? Date() }
 
@@ -104,17 +128,26 @@ struct JarvisProactiveArea: View {
     var body: some View {
         JarvisPageChromeScaffold(
             header: {
-                // The status is passive information beside the title (`info`), never an action in a bottom bar (#2455).
                 JarvisPageHeader(
                     title: JarvisDestination.proactive.localizedTitle(language: language),
                     language: language,
-                    info: { headerFreshness }
+                    info: { headerControls }
                 )
             },
             content: {
                 ScrollView {
                     JarvisThemeVStack(alignment: .leading, spacing: .medium) {
-                        if client == nil {
+                        if selectedTab == .settings {
+                            // Settings stays accessible even when Log/Checks are loading, empty, failed or off.
+                            JarvisProactiveSettingsTabView(
+                                model: settingsModel,
+                                language: language,
+                                onOpenXWatches: { showsXWatches = true }
+                            )
+                            .accessibilityElement(children: .contain)
+                            .accessibilityIdentifier("proactive.settings.tab")
+                            .jarvisTypeBoundary()
+                        } else if client == nil {
                             JarvisPanel {
                                 JarvisFailureNotice(
                                     title: text(.notConfigured),
@@ -139,7 +172,7 @@ struct JarvisProactiveArea: View {
                         } else {
                             // Each section is its own type (#2454): as one type this page overflowed the phone's stack.
                             topBanners.jarvisTypeBoundary()
-                            if tab == .log {
+                            if selectedTab == .log {
                                 logBody.jarvisTypeBoundary()
                             } else {
                                 checksBody.jarvisTypeBoundary()
@@ -153,7 +186,7 @@ struct JarvisProactiveArea: View {
                 }
                 .accessibilityIdentifier("proactive.scroll")
                 .refreshable {
-                    await refreshAll()
+                    await handleRefreshTap()
                 }
             },
             footer: {
@@ -165,6 +198,7 @@ struct JarvisProactiveArea: View {
                 .jarvisDockClearance()
         }
         .onAppear {
+            bindSettingsModelCallbacks()
             #if DEBUG && targetEnvironment(simulator)
             let arguments = ProcessInfo.processInfo.arguments
             if arguments.contains("--ui-test-navigation"), arguments.contains("--screenshot-x-watches") {
@@ -172,75 +206,54 @@ struct JarvisProactiveArea: View {
             }
             #endif
         }
+        .onDisappear {
+            settingsModel.setCallbacks(
+                onSettingsApplied: { settings in
+                    JarvisDeviceLocation.shared.setLocationSourceEnabled(
+                        settings.sources.first { $0.id == .location }?.enabled ?? false
+                    )
+                },
+                onSettingsChanged: {
+                    await JarvisAppCache.invalidate(.proactive, scope: "status")
+                },
+                onFailure: { error in
+                    if JarvisProactiveSettingsModel.accessFailure(for: error) == .signInRequired {
+                        NotificationCenter.default.post(name: .jarvisSignInRequired, object: nil)
+                    }
+                }
+            )
+            settingsModel.flush()
+        }
         .task(id: PollKey(active: scenePhase == .active, token: reloadToken)) {
             await poll()
         }
-        .task(id: tab) {
-            if tab == .checks, let client, !runsLoaded {
+        .task(id: selectedTab) {
+            if selectedTab == .checks, let client, !runsLoaded {
                 await loadRuns(client, force: false)
+            }
+        }
+        .onChange(of: owner?.linkedItemRatingVersion) {
+            // A message rated here also moved its finding's rating on the server; read the findings again.
+            guard let client else { return }
+            Task {
+                await JarvisAppCache.invalidate(.proactive, scope: "all-items")
+                await JarvisAppCache.invalidate(.proactive, scope: "items")
+                await loadAll(client, force: true)
             }
         }
     }
 
     // MARK: Header & floating bar
 
-    @ViewBuilder
-    private var headerFreshness: some View {
-        if client == nil || isInitialLoading {
-            EmptyView()
-        } else if let failure = statusRefreshFailure ?? statusFailureOnly {
-            JarvisFreshness(
-                state: failure == .offline || failure == .timedOut ? .stale : .failed,
-                text: failure == .offline || failure == .timedOut
-                    ? text(.statusOfflineShort)
-                    : text(.statusErrorShort)
-            )
-        } else if let loadedStatus {
-            switch JarvisProactiveLogic.statusLine(loadedStatus) {
-            case .checking:
-                JarvisFreshness(state: .partial, text: text(.proactiveChecking))
-            case .off:
-                JarvisFreshness(
-                    state: .stale,
-                    text: loadedStatus.paused ? text(.proactiveStatePaused) : text(.proactiveStateOff)
-                )
-            case .unavailable:
-                JarvisFreshness(state: .stale, text: text(.proactiveStateOff))
-            case .quietHours(let next):
-                let detail = next.map { formatted(.proactiveQuietUntil, shortTime($0)) } ?? text(.proactiveQuietHours)
-                JarvisFreshness(state: .stale, text: detail)
-            case .nextCheck(let next):
-                JarvisFreshness(state: .live, text: formatted(.proactiveNextCheckShort, shortTime(next)))
-            case .none:
-                JarvisFreshness(state: .live, text: text(.proactiveStateActive))
-            }
-        }
-    }
-
-    private var statusFailureOnly: JarvisInsightsFailure? {
-        if case .failed(let failure) = status { return failure }
-        return nil
-    }
-
-    private var floatingBar: some View {
-        JarvisFloatingBar(isHug: true) {
-            JarvisFloatingBarTabs(
-                title: JarvisDestination.proactive.localizedTitle(language: language),
-                items: [
-                    JarvisTabItem(tag: Tab.log, title: text(.proactiveTabLog)),
-                    JarvisTabItem(tag: Tab.checks, title: text(.proactiveTabChecks)),
-                ],
-                selection: $tab,
-                isHug: true
-            )
-            JarvisFloatingBarSeparator()
-            if tab == .log {
-                JarvisFloatingBarMenu(
-                    title: filter.title(language: language),
+    private var headerControls: some View {
+        HStack(spacing: theme.spacing.small) {
+            if selectedTab == .log, logSection == .findings, client != nil {
+                JarvisMenuButton(
+                    title: text(.statusFilterLabel),
                     systemImage: "line.3.horizontal.decrease",
-                    showsTitle: filter != .all,
-                    isActive: filter != .all,
-                    identifier: "proactive.filter"
+                    identifier: "proactive.filter",
+                    tint: filter != .all ? design.palette.accentInk : nil,
+                    value: filter.title(language: language)
                 ) {
                     Picker(text(.statusFilterLabel), selection: $filter) {
                         ForEach(JarvisProactiveFilter.allCases) { option in
@@ -249,16 +262,59 @@ struct JarvisProactiveArea: View {
                     }
                 }
             }
-            JarvisFloatingBarButton(
-                title: text(.proactiveCheckNow),
+            JarvisIconButton(
+                title: text(.refresh),
                 systemImage: "arrow.clockwise",
-                isDisabled: !canCheckNow || checkingNow,
-                identifier: "proactive.checkNow"
+                identifier: "proactive.refresh",
+                isBusy: isRefreshing,
+                isDisabled: isRefreshing || (client == nil && settingsClient == nil)
             ) {
-                Task { await checkNow() }
+                Task { await handleRefreshTap() }
             }
         }
-        .jarvisPadding(.bottom, .small)
+    }
+
+    /// Search in the bar belongs to the Inbox list; every other view keeps the bar's page-wide search.
+    private var inboxSearchAvailable: Bool {
+        selectedTab == .log && logSection == .inbox && client != nil && notesClient != nil
+    }
+
+    @ViewBuilder
+    private var floatingBar: some View {
+        if isInboxSearchOpen && inboxSearchAvailable {
+            JarvisSearchBar(text: $inboxSearch, placeholder: "Search Inbox") {
+                inboxSearch = ""
+                isInboxSearchOpen = false
+            }
+            .jarvisPadding(.horizontal, .medium)
+            .jarvisPadding(.bottom, .small)
+            .environment(\.jarvisFloatingBarOpaque, true)
+        } else {
+            JarvisFloatingBar(isHug: true, showsSearch: !inboxSearchAvailable) {
+                JarvisFloatingBarTabs(
+                    title: JarvisDestination.proactive.localizedTitle(language: language),
+                    items: [
+                        JarvisTabItem(tag: JarvisProactiveTab.log, title: text(.proactiveTabLog), identifier: "proactive.tab.log"),
+                        JarvisTabItem(tag: JarvisProactiveTab.checks, title: text(.proactiveTabChecks), identifier: "proactive.tab.checks"),
+                        JarvisTabItem(tag: JarvisProactiveTab.settings, title: text(.proactiveSettings), identifier: "proactive.tab.settings"),
+                    ],
+                    selection: $selectedTab,
+                    isHug: true
+                )
+                if inboxSearchAvailable {
+                    JarvisFloatingBarSeparator()
+                    JarvisFloatingBarButton(
+                        title: "Search Inbox",
+                        systemImage: "magnifyingglass",
+                        isExpanded: !inboxSearch.isEmpty,
+                        identifier: "proactive.inbox.searchOpen"
+                    ) {
+                        isInboxSearchOpen = true
+                    }
+                }
+            }
+            .jarvisPadding(.bottom, .small)
+        }
     }
 
     // MARK: Banners & loading
@@ -297,6 +353,12 @@ struct JarvisProactiveArea: View {
                     isBad: true,
                     actionTitle: text(.retry),
                     action: { Task { await checkNow() } }
+                )
+            case .limited:
+                JarvisStatusBanner(
+                    systemImage: "hourglass",
+                    title: text(.proactiveCheckLimited),
+                    isBad: true
                 )
             }
         }
@@ -337,9 +399,44 @@ struct JarvisProactiveArea: View {
                     .jarvisTypeBoundary()
                     .jarvisStale(isStale)
             }
-            findingsSection
-                .jarvisTypeBoundary()
-                .jarvisStale(isStale)
+            JarvisSegmentedBar(
+                title: "Log section",
+                identifierPrefix: "proactive.log.section",
+                items: [
+                    JarvisTabItem(tag: LogSection.findings, title: "Findings"),
+                    JarvisTabItem(tag: LogSection.outreach, title: "Outreach"),
+                    JarvisTabItem(tag: LogSection.inbox, title: "Inbox"),
+                ],
+                selection: $logSection
+            )
+            switch logSection {
+            case .findings:
+                findingsSection
+                    .jarvisTypeBoundary()
+                    .jarvisStale(isStale)
+            case .outreach:
+                JarvisProactiveOutreachSection(reloadToken: wakesToken, language: language)
+                    .jarvisTypeBoundary()
+            case .inbox:
+                JarvisProactiveInboxFollowupsSection(reloadToken: inboxRefreshToken, language: language)
+                    .jarvisTypeBoundary()
+                if let notesClient {
+                    JarvisProactiveInboxSection(
+                        notesClient: notesClient,
+                        language: language,
+                        refreshToken: inboxRefreshToken,
+                        searchText: inboxSearch,
+                        onOpenNote: onOpenNote
+                    )
+                    .jarvisTypeBoundary()
+                }
+            }
+        }
+        .onChange(of: logSection) { _, section in
+            if section != .inbox {
+                inboxSearch = ""
+                isInboxSearchOpen = false
+            }
         }
     }
 
@@ -351,80 +448,69 @@ struct JarvisProactiveArea: View {
         let limit = status.background?.budget.limitDkk ?? status.budget.monthlyLimitDkk
         let turns = status.background?.today
 
-        return JarvisPanel(isFlush: true) {
-            VStack(alignment: .leading, spacing: 0) {
-                JarvisThemeVStack(alignment: .leading, spacing: .medium) {
-                    HStack(alignment: .top, spacing: theme.spacing.medium) {
-                        JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
-                            HStack(spacing: theme.spacing.xSmall) {
-                                JarvisStatusDot(tone: summaryState.tone)
-                                Text(summaryState.label)
-                                    .jarvisType(.subheading)
-                                    .foregroundStyle(palette.ink)
-                                if let lastCheck = lastCheckText(status) {
-                                    Text("·")
-                                        .jarvisType(.caption)
-                                        .foregroundStyle(palette.inkFaint)
-                                    Text(lastCheck)
-                                        .jarvisType(.caption)
-                                        .foregroundStyle(palette.inkMuted)
-                                }
-                            }
-                            Text(todaySummaryText(todayCount))
-                                .jarvisType(.bodySmall)
-                                .foregroundStyle(palette.inkMuted)
-                        }
-                        Spacer(minLength: theme.spacing.small)
-                        if status.background?.available == true {
-                            let isActive = status.background?.allowsProactiveWakes == true
-                            JarvisLabelledButton(
-                                title: isActive ? text(.proactivePause) : text(.proactiveResume),
-                                systemImage: isActive ? "pause" : "play",
-                                identifier: "proactive.pauseResume",
-                                isBusy: togglingPause,
-                                isDisabled: togglingPause
-                            ) {
-                                Task { await togglePause(currentlyActive: isActive, status: status) }
+        return JarvisPanel {
+            JarvisThemeVStack(alignment: .leading, spacing: .medium) {
+                HStack(alignment: .top, spacing: theme.spacing.medium) {
+                    JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
+                        HStack(spacing: theme.spacing.xSmall) {
+                            JarvisStatusDot(tone: summaryState.tone)
+                            Text(summaryState.label)
+                                .jarvisType(.subheading)
+                                .foregroundStyle(palette.ink)
+                            if let lastCheck = lastCheckText(status) {
+                                Text("·")
+                                    .jarvisType(.caption)
+                                    .foregroundStyle(palette.inkFaint)
+                                Text(lastCheck)
+                                    .jarvisType(.caption)
+                                    .foregroundStyle(palette.inkMuted)
                             }
                         }
+                        Text(summarySubtitle(todayCount: todayCount, detail: summaryState.detail))
+                            .jarvisType(.bodySmall)
+                            .foregroundStyle(palette.inkMuted)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
-
-                    HStack(spacing: theme.spacing.large) {
-                        let budgetValue = limit > 0
-                            ? formatted(
-                                .proactiveBudgetSpend,
-                                formatNumber(spent),
-                                "\(formatNumber(limit)) \(text(.currencyUnit))"
-                            )
-                            : "\(formatNumber(spent)) \(text(.currencyUnit))"
-                        metricPair(
-                            label: text(.usagePeriodThisMonth),
-                            value: budgetValue,
-                            isWarn: status.budget.state != .ok
-                        )
-                        if let turns {
-                            let turnsValue = turns.allowedTurns > 0
-                                ? formatted(.usageProactiveTurnsCount, turns.usedTurns, turns.allowedTurns)
-                                : "\(turns.usedTurns)"
-                            metricPair(
-                                label: text(.usageProactiveDailyTurns),
-                                value: turnsValue,
-                                isWarn: turns.allowedTurns > 0 && turns.usedTurns >= turns.allowedTurns
-                            )
+                    Spacer(minLength: theme.spacing.small)
+                    if status.background?.available == true {
+                        let isActive = status.background?.allowsProactiveWakes == true
+                        JarvisLabelledButton(
+                            title: isActive ? text(.proactivePause) : text(.proactiveResume),
+                            systemImage: isActive ? "pause" : "play",
+                            identifier: "proactive.pauseResume",
+                            isBusy: togglingPause,
+                            isDisabled: togglingPause || settingsModel.readOnly
+                        ) {
+                            Task { await togglePause(currentlyActive: isActive, status: status) }
                         }
-                        Spacer(minLength: 0)
                     }
                 }
-                .jarvisPadding(.large)
 
-                JarvisOpsRow(
-                    title: text(.proactiveSettings),
-                    note: text(.proactiveConfigureNote),
-                    showsChevron: true,
-                    showsTopDivider: true,
-                    identifier: "proactive.settings",
-                    action: onOpenSettings
-                )
+                HStack(spacing: theme.spacing.large) {
+                    let budgetValue = limit > 0
+                        ? formatted(
+                            .proactiveBudgetSpend,
+                            formatNumber(spent),
+                            "\(formatNumber(limit)) \(text(.currencyUnit))"
+                        )
+                        : "\(formatNumber(spent)) \(text(.currencyUnit))"
+                    metricPair(
+                        label: text(.usagePeriodThisMonth),
+                        value: budgetValue,
+                        isWarn: status.budget.state != .ok
+                    )
+                    if let turns {
+                        let turnsValue = turns.allowedTurns > 0
+                            ? formatted(.usageProactiveTurnsCount, turns.usedTurns, turns.allowedTurns)
+                            : "\(turns.usedTurns)"
+                        metricPair(
+                            label: text(.usageProactiveDailyTurns),
+                            value: turnsValue,
+                            isWarn: turns.allowedTurns > 0 && turns.usedTurns >= turns.allowedTurns
+                        )
+                    }
+                    Spacer(minLength: 0)
+                }
             }
         }
         .accessibilityIdentifier("proactive.status")
@@ -723,6 +809,16 @@ struct JarvisProactiveArea: View {
             checksSection
                 .jarvisTypeBoundary()
                 .jarvisStale(isStale)
+            JarvisProactiveWatchesSection(reloadToken: wakesToken, language: language)
+                .jarvisTypeBoundary()
+            JarvisProactiveHomeBriefingSection(reloadToken: wakesToken, language: language)
+                .jarvisTypeBoundary()
+            JarvisProactiveRemindersSection(reloadToken: wakesToken, language: language)
+                .jarvisTypeBoundary()
+            if let client {
+                JarvisProactiveWakesSection(client: client, reloadToken: wakesToken, language: language)
+                    .jarvisTypeBoundary()
+            }
             if let loadedStatus {
                 sourcesSection(loadedStatus.sources)
                     .jarvisTypeBoundary()
@@ -768,6 +864,10 @@ struct JarvisProactiveArea: View {
                         isMono: queued > 0,
                         showsTopDivider: true
                     )
+                }
+                if let diagnostic = brain?.quietDiagnostic {
+                    JarvisProactiveQuietDiagnosticRows(diagnostic: diagnostic, language: language)
+                        .jarvisTypeBoundary()
                 }
             }
         }
@@ -869,12 +969,61 @@ struct JarvisProactiveArea: View {
         }
     }
 
-    private func refreshAll() async {
+    private func bindSettingsModelCallbacks() {
+        settingsModel.setCallbacks(
+            onSettingsApplied: { settings in
+                JarvisDeviceLocation.shared.setLocationSourceEnabled(
+                    settings.sources.first { $0.id == .location }?.enabled ?? false
+                )
+            },
+            onSettingsChanged: {
+                await refreshAfterSettingsChange()
+            },
+            onFailure: { error in
+                handleSettingsFailure(error)
+            }
+        )
+    }
+
+    private func handleSettingsFailure(_ error: Error) {
+        let failure = JarvisInsightsFailure(error)
+        if let access = JarvisProactiveSettingsModel.accessFailure(for: error) {
+            statusRefreshFailure = failure
+            if access == .signInRequired {
+                NotificationCenter.default.post(name: .jarvisSignInRequired, object: nil)
+            }
+        }
+    }
+
+    private func handleRefreshTap() async {
+        guard !isRefreshing else { return }
+        isRefreshing = true
+        defer { isRefreshing = false }
+        if selectedTab == .settings {
+            await settingsModel.load(force: true)
+            await owner?.loadLimits()
+        }
+        await refreshAll()
+    }
+
+    private func refreshAfterSettingsChange() async {
+        await JarvisAppCache.invalidate(.proactive, scope: "status")
         guard let client else { return }
         await loadAll(client, force: true)
-        if tab == .checks || runsLoaded {
+        if selectedTab == .checks || runsLoaded {
             await loadRuns(client, force: true)
         }
+        wakesToken += 1
+    }
+
+    private func refreshAll() async {
+        inboxRefreshToken += 1
+        guard let client else { return }
+        await loadAll(client, force: true)
+        if selectedTab == .checks || runsLoaded {
+            await loadRuns(client, force: true)
+        }
+        wakesToken += 1
     }
 
     private func loadAll(_ client: JarvisProactiveClient, force: Bool) async {
@@ -907,8 +1056,17 @@ struct JarvisProactiveArea: View {
                 let runChanged = last != nil && last?.lastRun != value.lastRun
                 status = .loaded(value)
                 statusRefreshFailure = nil
-                if runChanged, runsLoaded || tab == .checks {
+                if runChanged, runsLoaded || selectedTab == .checks {
                     await loadRuns(client, force: true)
+                }
+                // A finished check can change the wake log, Outreach, Inbox, watches and the Home briefing, so they
+                // read again once it has settled, not only when Check now was tapped.
+                let checkedAtChanged = last != nil
+                    && last?.background?.quietDiagnostic?.lastSuccessfulCheckAt
+                        != value.background?.quietDiagnostic?.lastSuccessfulCheckAt
+                if (runChanged || checkedAtChanged), value.lastRun?.status != .running {
+                    wakesToken += 1
+                    inboxRefreshToken += 1
                 }
                 if checkFeedback == .started, value.lastRun?.status != .running {
                     checkFeedback = nil
@@ -917,6 +1075,7 @@ struct JarvisProactiveArea: View {
             case .refreshing:
                 break
             case .failed(let error, let cached):
+                settingsModel.noteExternalAccessError(error)
                 let failure = JarvisInsightsFailure(error)
                 if let cached {
                     status = .loaded(cached)
@@ -1005,6 +1164,8 @@ struct JarvisProactiveArea: View {
 
     private func checkNow() async {
         guard let client, !checkingNow else { return }
+        if let held = checkHeldUntil, Date() < held { return }
+        checkHeldUntil = nil
         checkingNow = true
         checkFeedback = nil
         defer { checkingNow = false }
@@ -1012,8 +1173,14 @@ struct JarvisProactiveArea: View {
             try await client.checkNow()
             checkFeedback = .started
             await loadAll(client, force: true)
-            if tab == .checks || runsLoaded {
+            if selectedTab == .checks || runsLoaded {
                 await loadRuns(client, force: true)
+            }
+            wakesToken += 1
+        } catch JarvisClientError.rateLimited(let wait) {
+            checkFeedback = .limited
+            if let wait, wait > .zero {
+                checkHeldUntil = Date().addingTimeInterval(min(3600, Double(wait.components.seconds)))
             }
         } catch {
             checkFeedback = .failed
@@ -1021,10 +1188,11 @@ struct JarvisProactiveArea: View {
     }
 
     private func togglePause(currentlyActive: Bool, status: JarvisProactiveStatus) async {
-        guard let client, !togglingPause else { return }
+        guard let client, !togglingPause, !settingsModel.readOnly else { return }
         togglingPause = true
         actionFailure = nil
         defer { togglingPause = false }
+        await settingsModel.settle()
         do {
             if currentlyActive {
                 let current = try await client.settings()
@@ -1041,7 +1209,10 @@ struct JarvisProactiveArea: View {
             }
             await JarvisAppCache.invalidate(.proactive, scope: "status")
             await loadAll(client, force: true)
+            await settingsModel.load(force: true)
         } catch {
+            settingsModel.noteExternalAccessError(error)
+            handleSettingsFailure(error)
             actionFailure = currentlyActive ? text(.proactivePauseFailed) : text(.proactiveResumeFailed)
         }
     }
@@ -1055,9 +1226,69 @@ struct JarvisProactiveArea: View {
 
     private func sendFeedback(_ action: JarvisProactiveItemAction, on item: JarvisProactiveItem) async {
         switch action {
-        case .useful where item.feedback == "useful": return
-        case .wrong where item.feedback == "wrong": return
+        case .useful where owner?.hasUnconfirmedFindingThumb(itemID: item.id, up: true) == true,
+             .wrong where owner?.hasUnconfirmedFindingThumb(itemID: item.id, up: false) == true:
+            await repeatUnconfirmedThumb(on: item)
+        case .useful, .wrong:
+            let failedSame = failedThumbs[item.id] == JarvisProactiveLogic.thumb(action)
+            if JarvisProactiveLogic.isRedundantThumb(action, current: item.feedback, lastSaveFailed: failedSame) { return }
+            await perform(action, on: item)
         default: await perform(action, on: item)
+        }
+    }
+
+    /// The finding holds the thumb but the message it came from does not yet. The finding and its message are read
+    /// again first and the same request is sent only if both are still as they were when the thumb was given, never
+    /// over a newer vote, note or thumb from another device.
+    private func repeatUnconfirmedThumb(on item: JarvisProactiveItem) async {
+        guard let client, let owner, !busyIDs.contains(item.id) else { return }
+        busyIDs.insert(item.id)
+        actionFailure = nil
+        failedThumbs[item.id] = nil
+        defer { busyIDs.remove(item.id) }
+        switch await owner.retryFindingThumb(itemID: item.id, using: client) {
+        case .saved(let updated):
+            await JarvisAppCache.invalidate(.proactive, scope: "all-items")
+            await JarvisAppCache.invalidate(.proactive, scope: "items")
+            adopt(updated)
+        case .partiallySaved:
+            actionFailure = text(.proactiveLinkedFeedbackPending)
+            await refreshItems(client)
+        case .alreadySynced:
+            actionFailure = text(.proactiveLinkedFeedbackAlreadySynced)
+            await refreshItems(client)
+        case .superseded:
+            actionFailure = text(.proactiveLinkedFeedbackSuperseded)
+            await refreshItems(client)
+        case .missing:
+            actionFailure = text(.proactiveLinkedFeedbackMissing)
+            await refreshItems(client)
+        case .failed:
+            actionFailure = text(.proactiveActionFailed)
+        case .notPending:
+            break
+        }
+    }
+
+    private func refreshItems(_ client: JarvisProactiveClient) async {
+        await JarvisAppCache.invalidate(.proactive, scope: "all-items")
+        await JarvisAppCache.invalidate(.proactive, scope: "items")
+        await loadAll(client, force: true)
+        await owner?.loadOutreach()
+    }
+
+    private func adopt(_ updated: JarvisProactiveItem) {
+        if let index = allItems.firstIndex(where: { $0.id == updated.id }) {
+            allItems[index] = updated
+        } else {
+            allItems.insert(updated, at: 0)
+        }
+        if JarvisProactiveLogic.isEffectivelyOpen(updated, now: now) {
+            if let index = openItems.firstIndex(where: { $0.id == updated.id }) {
+                openItems[index] = updated
+            }
+        } else {
+            openItems.removeAll { $0.id == updated.id }
         }
     }
 
@@ -1065,30 +1296,58 @@ struct JarvisProactiveArea: View {
         guard let client, !busyIDs.contains(item.id) else { return }
         busyIDs.insert(item.id)
         actionFailure = nil
+        failedThumbs[item.id] = nil
         defer { busyIDs.remove(item.id) }
+        // A thumb also writes the vote of the message the finding came from, so it is sent only once that vote is known
+        // (a revision, or confirmed unlinked), never as an unconditional write after a failed read or a missing owner session.
+        var linkedVote: JarvisLinkedVoteGuard = .unguarded
+        if let up = JarvisProactiveLogic.thumb(action) {
+            guard let owner else {
+                actionFailure = text(.proactiveLinkedFeedbackUnverified)
+                return
+            }
+            switch await owner.beginFindingThumb(itemID: item.id, up: up, using: client) {
+            case .ready(let guarded):
+                linkedVote = guarded
+            case .changed:
+                actionFailure = text(.proactiveLinkedFeedbackSuperseded)
+                await refreshItems(client)
+                return
+            case .unverified:
+                actionFailure = text(.proactiveLinkedFeedbackUnverified)
+                return
+            case .cancelled:
+                return
+            }
+        }
         do {
-            let updated = try await client.apply(action, to: item.id)
+            let updated = try await client.apply(action, to: item.id, linkedVote: linkedVote)
             await JarvisAppCache.invalidate(.proactive, scope: "all-items")
             await JarvisAppCache.invalidate(.proactive, scope: "items")
-            if let index = allItems.firstIndex(where: { $0.id == item.id }) {
-                allItems[index] = updated
-            } else {
-                allItems.insert(updated, at: 0)
-            }
-            if JarvisProactiveLogic.isEffectivelyOpen(updated, now: now) {
-                if let index = openItems.firstIndex(where: { $0.id == item.id }) {
-                    openItems[index] = updated
-                }
-            } else {
-                openItems.removeAll { $0.id == item.id }
-            }
+            adopt(updated)
             switch action {
             case .dismiss, .snooze:
                 if expandedID == item.id { expandedID = nil }
+            case .useful, .wrong:
+                owner?.endFindingThumb(itemID: item.id)
+                // The server also rates the message this finding was sent as; read the list so both devices agree.
+                await owner?.loadOutreach()
             default:
                 break
             }
+        } catch JarvisInsightsError.linkedFeedbackUnavailable {
+            // The finding's own thumb is saved; only the mirror onto its message is missing. Show what the server holds.
+            owner?.holdUnconfirmedFindingThumb(itemID: item.id)
+            actionFailure = text(.proactiveLinkedFeedbackPending)
+            await refreshItems(client)
+        } catch JarvisInsightsError.outreachRatingChanged {
+            // Nothing was saved: the message was rated or noted on another device. Show what it holds now.
+            await owner?.findingThumbRefused(itemID: item.id)
+            actionFailure = text(.proactiveLinkedFeedbackSuperseded)
+            await refreshItems(client)
         } catch {
+            owner?.failFindingThumb(itemID: item.id)
+            if let thumb = JarvisProactiveLogic.thumb(action) { failedThumbs[item.id] = thumb }
             actionFailure = text(.proactiveActionFailed)
         }
     }
@@ -1129,22 +1388,34 @@ struct JarvisProactiveArea: View {
         String(format: text(key), locale: language.locale, arguments: args)
     }
 
+    /// A time of day on the phone's own clock, so a card reads the same hour as on every other device.
     private func shortTime(_ date: Date) -> String {
-        JarvisInsightsDates.format(date, language: language, dateStyle: .none, timeStyle: .short)
+        JarvisInsightsDates.format(date, language: language, dateStyle: .none, timeStyle: .short, in: .current)
     }
 
     private func itemTimeText(_ item: JarvisProactiveItem) -> String? {
         JarvisInsightsDates.parse(item.createdAt).map(shortTime)
     }
 
-    private func summaryInfo(_ status: JarvisProactiveStatus) -> (label: String, tone: JarvisStatusDot.Tone) {
+    private func summaryInfo(_ status: JarvisProactiveStatus) -> (label: String, detail: String?, tone: JarvisStatusDot.Tone) {
         switch JarvisProactiveLogic.statusLine(status) {
-        case .checking: (text(.proactiveChecking), .accent)
-        case .off: (status.paused ? text(.proactiveStatePaused) : text(.proactiveStateOff), .neutral)
-        case .unavailable: (text(.unavailable), .neutral)
-        case .quietHours: (text(.proactiveQuietHours), .neutral)
-        case .nextCheck, .none: (text(.proactiveStateActive), .ok)
+        case .checking:
+            (text(.proactiveChecking), nil, .accent)
+        case .off:
+            (status.paused ? text(.proactiveStatePaused) : text(.proactiveStateOff), nil, .neutral)
+        case .unavailable:
+            (text(.unavailable), nil, .neutral)
+        case .nextCheck(let next):
+            (text(.proactiveStateActive), formatted(.proactiveNextCheckShort, JarvisProactiveLogic.nextCheckText(next, language: language)), .ok)
+        case .none:
+            (text(.proactiveStateActive), nil, .ok)
         }
+    }
+
+    private func summarySubtitle(todayCount: Int, detail: String?) -> String {
+        let countLine = todaySummaryText(todayCount)
+        guard let detail else { return countLine }
+        return "\(countLine) · \(detail)"
     }
 
     private func lastCheckText(_ status: JarvisProactiveStatus) -> String? {
@@ -1405,5 +1676,491 @@ struct JarvisProactiveArea: View {
 
     private func canRetry(_ failure: JarvisInsightsFailure) -> Bool {
         failure != .signInRequired && failure != .unavailable
+    }
+}
+
+/// Actual Inbox items kept separate from Proactive findings: honest dates, full detail, up/down feedback,
+/// and reversible close from the open list without deletion.
+private struct JarvisProactiveInboxSection: View {
+    private struct LoadKey: Hashable {
+        let scope: JarvisInboxScope?
+        let token: Int
+        let isActive: Bool
+    }
+
+    let notesClient: JarvisNotesClient
+    let language: JarvisAppLanguage
+    let refreshToken: Int
+    /// Typed into the floating bar by the page; filters the loaded notes.
+    let searchText: String
+    let onOpenNote: (String) -> Void
+
+    @Environment(\.jarvisDesign) private var design
+    @Environment(\.jarvisTheme) private var theme
+    @Environment(\.scenePhase) private var scenePhase
+
+    @State private var model: JarvisProactiveInboxModel
+    @State private var localReload = 0
+    @State private var showsClosed = false
+
+    init(
+        notesClient: JarvisNotesClient,
+        language: JarvisAppLanguage,
+        refreshToken: Int,
+        searchText: String,
+        onOpenNote: @escaping (String) -> Void
+    ) {
+        self.notesClient = notesClient
+        self.language = language
+        self.refreshToken = refreshToken
+        self.searchText = searchText
+        self.onOpenNote = onOpenNote
+        _model = State(initialValue: JarvisProactiveInboxModel(notesClient: notesClient))
+    }
+
+    private func text(_ key: JarvisInsightsLocalizationKey) -> String {
+        jarvisInsightsText(key, language)
+    }
+
+    var body: some View {
+        let visibleOpenItems = model.visibleOpenItems
+        let shownOpenItems = model.searchedOpenItems
+        let shownClosedItems = model.searchedClosedItems
+        JarvisThemeVStack(alignment: .leading, spacing: .small) {
+            JarvisGroupHeading(
+                title: "Inbox",
+                count: showsClosed
+                    ? (model.closedLoaded ? shownClosedItems.count : nil)
+                    : (model.loaded && !model.loadUnavailable ? shownOpenItems.count : nil)
+            )
+
+            HStack(spacing: theme.spacing.xSmall) {
+                JarvisChip(title: "Open", isOn: !showsClosed, isLarge: false, identifier: "proactive.inbox.status.open") {
+                    showsClosed = false
+                }
+                JarvisChip(title: "Closed", isOn: showsClosed, isLarge: false, identifier: "proactive.inbox.status.closed") {
+                    showsClosed = true
+                }
+                Spacer(minLength: 0)
+            }
+
+            HStack(spacing: theme.spacing.xSmall) {
+                JarvisChip(
+                    title: text(.editorScopeAll),
+                    isOn: model.scope == nil,
+                    isLarge: false,
+                    identifier: "proactive.inbox.scope.all"
+                ) { model.scope = nil }
+                JarvisChip(
+                    title: text(.editorScopeWork),
+                    isOn: model.scope == .work,
+                    isLarge: false,
+                    identifier: "proactive.inbox.scope.work"
+                ) { model.scope = .work }
+                JarvisChip(
+                    title: text(.editorScopePersonal),
+                    isOn: model.scope == .personal,
+                    isLarge: false,
+                    identifier: "proactive.inbox.scope.personal"
+                ) { model.scope = .personal }
+                Spacer(minLength: 0)
+            }
+
+            if let pending = model.pendingClose {
+                JarvisToast(
+                    text: "Closed \"\(pending.title)\"",
+                    systemImage: "checkmark.circle",
+                    actionTitle: text(.undo),
+                    action: { model.undoPendingClose() }
+                )
+                .accessibilityIdentifier("proactive.inbox.undoClose")
+            }
+
+            if let actionError = model.actionError {
+                JarvisStatusBanner(
+                    systemImage: "exclamationmark.circle",
+                    title: actionError,
+                    isBad: true
+                )
+                .accessibilityIdentifier("proactive.inbox.actionError")
+            }
+
+            if showsClosed {
+                closedList
+            } else if !model.loaded && model.loadError == nil && !model.loadUnavailable {
+                JarvisPanel {
+                    JarvisThemeVStack(alignment: .leading, spacing: .small) {
+                        JarvisSkeletonLine(width: theme.spacing.large * 8)
+                        JarvisSkeletonLine()
+                    }
+                }
+                .accessibilityIdentifier("proactive.inbox.loading")
+            } else if model.loadUnavailable {
+                JarvisPanel {
+                    JarvisEmptyState(
+                        title: "Inbox unavailable",
+                        message: "This server does not expose Inbox items yet."
+                    )
+                }
+                .accessibilityIdentifier("proactive.inbox.unavailable")
+            } else if let loadError = model.loadError, visibleOpenItems.isEmpty {
+                JarvisPanel {
+                    JarvisFailureNotice(
+                        title: "Could not load Inbox",
+                        message: loadError,
+                        actionTitle: text(.retry),
+                        action: { localReload += 1 }
+                    )
+                }
+                .accessibilityIdentifier("proactive.inbox.error")
+            } else if shownOpenItems.isEmpty {
+                JarvisPanel {
+                    JarvisEmptyState(
+                        title: model.isSearching ? "No matching Inbox notes" : "No open Inbox items",
+                        message: model.isSearching
+                            ? "Nothing in the loaded open notes matches your search."
+                            : (model.scope == nil
+                                ? "Open items saved to Inbox appear here."
+                                : "No open items match this scope.")
+                    )
+                }
+                .accessibilityIdentifier("proactive.inbox.empty")
+            } else {
+                ForEach(shownOpenItems) { item in
+                    if model.expandedID == item.id {
+                        openInboxCard(item)
+                    } else {
+                        compactInboxCard(item)
+                    }
+                }
+                .accessibilityIdentifier("proactive.inbox.list")
+            }
+            if model.showsTruncationNote(closed: showsClosed) {
+                Text(model.isSearching
+                    ? "Filtered from the first \(JarvisProactiveInboxModel.loadedNotesLimit) notes. Older notes are not searched."
+                    : (showsClosed
+                        ? "Only the first \(JarvisProactiveInboxModel.loadedNotesLimit) notes were loaded, open ones first. Some closed notes may be missing."
+                        : "Only the first \(JarvisProactiveInboxModel.loadedNotesLimit) notes were loaded. Older notes are not shown."))
+                    .jarvisType(.caption)
+                    .foregroundStyle(design.palette.inkFaint)
+                    .accessibilityIdentifier("proactive.inbox.truncated")
+            }
+        }
+        .task(id: LoadKey(scope: model.scope, token: refreshToken + localReload, isActive: scenePhase == .active)) {
+            guard scenePhase == .active else { return }
+            await model.loadItems()
+            if showsClosed { await model.loadClosedItems() }
+        }
+        .task(id: showsClosed) {
+            if showsClosed { await model.loadClosedItems() }
+        }
+        .onChange(of: searchText, initial: true) { _, value in
+            if model.searchText != value { model.searchText = value }
+        }
+        .onDisappear {
+            model.flushPendingCloseNow()
+        }
+    }
+
+    private var closedList: some View {
+        JarvisThemeVStack(alignment: .leading, spacing: .small) {
+            if let error = model.closedError, !model.closedLoaded {
+                JarvisPanel {
+                    JarvisFailureNotice(
+                        title: "Could not load closed notes", message: error, actionTitle: text(.retry),
+                        action: { Task { await model.loadClosedItems() } }
+                    )
+                }
+                .accessibilityIdentifier("proactive.inbox.closed.error")
+            } else if !model.closedLoaded {
+                JarvisPanel {
+                    JarvisThemeVStack(alignment: .leading, spacing: .small) {
+                        JarvisSkeletonLine(width: theme.spacing.large * 8)
+                        JarvisSkeletonLine()
+                    }
+                }
+                .accessibilityIdentifier("proactive.inbox.closed.loading")
+            } else if model.closedItems.isEmpty || model.searchedClosedItems.isEmpty {
+                let cutShort = model.closedItems.isEmpty && model.closedListMayBeTruncated
+                JarvisPanel {
+                    JarvisEmptyState(
+                        title: cutShort
+                            ? "No closed notes in the first \(JarvisProactiveInboxModel.loadedNotesLimit)"
+                            : (model.isSearching && !model.closedItems.isEmpty ? "No matching closed notes" : "No closed notes"),
+                        message: cutShort
+                            ? "Open notes come first, so closed notes may exist that this list did not reach."
+                            : (model.isSearching && !model.closedItems.isEmpty
+                                ? "Nothing in the loaded closed notes matches your search."
+                                : "Notes you close in Inbox, on any device, show here."))
+                }
+                .accessibilityIdentifier("proactive.inbox.closed.empty")
+            } else {
+                ForEach(model.searchedClosedItems) { item in
+                    closedCard(item)
+                }
+                .accessibilityIdentifier("proactive.inbox.closed.list")
+            }
+        }
+    }
+
+    private func closedCard(_ item: JarvisInboxItem) -> some View {
+        let palette = design.palette
+        let dates = dateSummaryParts(for: item)
+        return JarvisPanel {
+            JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
+                Text(item.title)
+                    .jarvisType(.subheading)
+                    .foregroundStyle(palette.ink)
+                    .fixedSize(horizontal: false, vertical: true)
+                if !item.excerpt.isEmpty {
+                    Text(item.excerpt)
+                        .jarvisType(.bodySmall)
+                        .foregroundStyle(palette.inkMuted)
+                        .lineLimit(3)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                if !dates.isEmpty {
+                    Text(dates.joined(separator: " · "))
+                        .jarvisType(.caption)
+                        .foregroundStyle(palette.inkFaint)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                HStack(spacing: theme.spacing.xSmall) {
+                    JarvisInlineTag(title: "Closed")
+                    if let itemScope = item.scope { JarvisInlineTag(title: scopeLabel(itemScope)) }
+                    if let rating = item.lastFeedback {
+                        JarvisInlineTag(
+                            title: rating == .up ? text(.proactiveUsefulShort) : text(.proactiveNotUsefulShort),
+                            isAccent: rating == .up
+                        )
+                    }
+                    Spacer(minLength: 0)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .accessibilityIdentifier("proactive.inbox.closed.item.\(item.id)")
+    }
+
+    private func compactInboxCard(_ item: JarvisInboxItem) -> some View {
+        let palette = design.palette
+        let dates = dateSummaryParts(for: item)
+
+        return JarvisPanel {
+            Button {
+                model.openDetail(for: item)
+            } label: {
+                JarvisThemeVStack(alignment: .leading, spacing: .small) {
+                    JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
+                        Text(item.title)
+                            .jarvisType(.subheading)
+                            .foregroundStyle(palette.ink)
+                            .multilineTextAlignment(.leading)
+                            .fixedSize(horizontal: false, vertical: true)
+                        if !item.excerpt.isEmpty {
+                            Text(item.excerpt)
+                                .jarvisType(.bodySmall)
+                                .foregroundStyle(palette.inkMuted)
+                                .lineLimit(3)
+                                .multilineTextAlignment(.leading)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        if !dates.isEmpty {
+                            Text(dates.joined(separator: " · "))
+                                .jarvisType(.caption)
+                                .foregroundStyle(palette.inkFaint)
+                                .multilineTextAlignment(.leading)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                    HStack(alignment: .center, spacing: theme.spacing.xSmall) {
+                        if let itemScope = item.scope {
+                            JarvisInlineTag(title: scopeLabel(itemScope))
+                        }
+                        if let rating = item.lastFeedback {
+                            JarvisInlineTag(
+                                title: rating == .up ? text(.proactiveUsefulShort) : text(.proactiveNotUsefulShort),
+                                isAccent: rating == .up
+                            )
+                        }
+                        Spacer(minLength: theme.spacing.xSmall)
+                        Text("Open")
+                            .jarvisType(.caption)
+                            .foregroundStyle(palette.inkFaint)
+                    }
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(model.isBusy(item.id))
+            .accessibilityIdentifier("proactive.inbox.item.\(item.id)")
+        }
+    }
+
+    private func openInboxCard(_ item: JarvisInboxItem) -> some View {
+        let palette = design.palette
+        let detail = model.details[item.id]
+        let isLoadingDetail = model.loadingDetailIDs.contains(item.id) || model.isLoadingItems
+        let detailError = model.detailErrors[item.id]
+        let busy = model.isBusy(item.id)
+        let canClose = model.canClose(item)
+        let effective = detail?.summary ?? item
+        let dates = detailDateLines(for: effective)
+
+        return JarvisOpsOpenCard(
+            title: effective.title,
+            subtitle: effective.scope.map(scopeLabel),
+            closeTitle: text(.closeSheet),
+            closeIdentifier: "proactive.inbox.collapse.\(item.id)",
+            onClose: { model.collapseDetail() }
+        ) {
+            JarvisThemeVStack(alignment: .leading, spacing: .small) {
+                if isLoadingDetail && detail == nil {
+                    JarvisSkeletonLine(width: theme.spacing.large * 10)
+                    JarvisSkeletonLine()
+                } else if let detail {
+                    if !detail.content.isEmpty {
+                        Text(detail.content)
+                            .jarvisType(.bodySmall)
+                            .foregroundStyle(palette.ink)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .textSelection(.enabled)
+                    }
+                } else if !effective.excerpt.isEmpty {
+                    Text(effective.excerpt)
+                        .jarvisType(.bodySmall)
+                        .foregroundStyle(palette.inkMuted)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                if let detailError {
+                    JarvisFailureNotice(
+                        title: detailError,
+                        actionTitle: detail == nil ? text(.retry) : nil,
+                        action: detail == nil ? { Task { await model.fetchDetail(id: item.id) } } : nil
+                    )
+                }
+
+                if !dates.isEmpty {
+                    JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
+                        ForEach(dates, id: \.self) { line in
+                            Text(line)
+                                .jarvisType(.caption)
+                                .foregroundStyle(palette.inkMuted)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                }
+
+                if model.isAmbiguous(item.id) {
+                    Text("More than one note shares this ID, so rating and closing are off here to avoid changing the wrong one.")
+                        .jarvisType(.caption)
+                        .foregroundStyle(palette.inkMuted)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityIdentifier("proactive.inbox.ambiguous.\(item.id)")
+                }
+
+                HStack(alignment: .center, spacing: theme.spacing.small) {
+                    if let detail, !detail.closed, detail.id == item.id, detail.path == item.path {
+                        JarvisFeedbackPair(
+                            selection: feedbackSelection(for: detail.lastFeedback),
+                            isDisabled: busy || model.isAmbiguous(item.id),
+                            usefulLabel: text(.proactiveUsefulShort),
+                            wrongLabel: text(.proactiveNotUsefulShort),
+                            identifierPrefix: "proactive.inbox.feedback.\(item.id)",
+                            onUseful: { Task { await model.sendFeedback(.up, for: item) } },
+                            onWrong: { Task { await model.sendFeedback(.down, for: item) } }
+                        )
+                    }
+                    Spacer(minLength: theme.spacing.small)
+                    // With duplicate IDs the loaded detail may belong to the other note, so open this row's own path.
+                    let notePath = (model.isAmbiguous(item.id) ? item.path : (detail?.path ?? item.path))
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    if JarvisNotesLogic.validNotePath(notePath) {
+                        JarvisLabelledButton(
+                            title: "Open in Notes",
+                            systemImage: "doc.text",
+                            identifier: "proactive.inbox.openInNotes.\(item.id)",
+                            isDisabled: busy,
+                            isCompact: true
+                        ) {
+                            onOpenNote(notePath)
+                        }
+                    }
+                    JarvisLabelledButton(
+                        title: "Close",
+                        systemImage: "checkmark.circle",
+                        identifier: "proactive.inbox.detailClose.\(item.id)",
+                        isBusy: busy,
+                        isDisabled: !canClose,
+                        isCompact: true
+                    ) {
+                        _ = model.stageClose(for: item)
+                    }
+                }
+            }
+        }
+        .accessibilityIdentifier("proactive.inbox.detail.\(item.id)")
+    }
+
+    // MARK: Formatting (honest dates only; never invent timestamps)
+
+    private func scopeLabel(_ scope: JarvisInboxScope) -> String {
+        switch scope {
+        case .work: text(.editorScopeWork)
+        case .personal: text(.editorScopePersonal)
+        }
+    }
+
+    private func feedbackSelection(for feedback: JarvisInboxFeedback?) -> JarvisFeedbackPair.Selection {
+        switch feedback {
+        case .up: .useful
+        case .down: .wrong
+        case nil: .none
+        }
+    }
+
+    private func dateSummaryParts(for item: JarvisInboxItem) -> [String] {
+        var parts: [String] = []
+        if let date = item.date {
+            parts.append(date)
+        }
+        if let created = formatTimestamp(item.createdAt) {
+            parts.append("Created \(created)")
+        }
+        if let nudged = formatTimestamp(item.lastNudgedAt) {
+            parts.append("Nudged \(nudged)")
+        }
+        return parts
+    }
+
+    private func detailDateLines(for item: JarvisInboxItem) -> [String] {
+        var lines: [String] = []
+        if let date = item.date {
+            lines.append("Date: \(date)")
+        }
+        if let created = formatTimestamp(item.createdAt) {
+            lines.append("Created: \(created)")
+        }
+        if let nudged = formatTimestamp(item.lastNudgedAt) {
+            lines.append("Last nudged: \(nudged)")
+        }
+        if let feedbackAt = formatTimestamp(item.lastFeedbackAt) {
+            let ratingText: String
+            switch item.lastFeedback {
+            case .up: ratingText = text(.proactiveUsefulShort)
+            case .down: ratingText = text(.proactiveNotUsefulShort)
+            case nil: ratingText = "Feedback"
+            }
+            lines.append("\(ratingText): \(feedbackAt)")
+        }
+        return lines
+    }
+
+    private func formatTimestamp(_ raw: String?) -> String? {
+        guard let raw, let parsed = JarvisInsightsDates.parse(raw) else { return nil }
+        return JarvisInsightsDates.format(parsed, language: language, dateStyle: .short, timeStyle: .short, in: .current)
     }
 }

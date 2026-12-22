@@ -254,6 +254,8 @@ public enum JarvisNoteSaveRecovery: Equatable, Sendable {
 
 public enum JarvisNoteSaveFailure: Equatable, Sendable {
     case conflict, outcomeUnknown, notFound, signInRequired, other
+    /// The server refused the text itself. Nothing was written; the same text is not sent again by itself.
+    case refused
 
     public static func classify(_ error: Error) -> JarvisNoteSaveFailure {
         if let error = error as? JarvisNotesClientError {
@@ -261,6 +263,7 @@ public enum JarvisNoteSaveFailure: Equatable, Sendable {
             case .noteConflict: return .conflict
             case .writeOutcomeUnknown: return .outcomeUnknown
             case .noteNotFound: return .notFound
+            case .writeRefused: return .refused
             default: return .other
             }
         }

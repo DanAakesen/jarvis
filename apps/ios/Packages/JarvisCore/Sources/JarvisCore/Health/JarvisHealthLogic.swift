@@ -122,35 +122,164 @@ public enum JarvisHealthLogic {
         return (abs(difference), difference < 0)
     }
 
-    public static func workoutKind(_ value: String?) -> WorkoutKind {
-        // Older sync versions encoded the Objective-C enum's debug description instead of its activity name.
-        let raw = (value ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        let numeric = raw.replacingOccurrences(of: #"^HKWorkoutActivityType\(rawValue: ([0-9]+)\)$"#,
-                                               with: "$1", options: .regularExpression)
-        if let code = UInt(numeric) {
-            if [20, 50, 11, 59, 63].contains(code) { return .gym }
-            if code == 37 { return .run }
-        }
+    /// Apple Health types that are too generic/ambiguous to decide by themselves and may fall back to `activity_identifier`.
+    private static let fallbackAppleWorkoutTypes: Set<String> = [
+        "", "other", "3000", "unknown", "treadmill"
+    ]
+
+    private static let nonCountedActivityPattern =
+        #"(?:^|[^\p{L}\p{N}])(?:walk|walking|walks|gå|gåtur|hike|hiking|cycle|cycling|bike|biking|swim|swimming|hiit|cross\s*training|core\s*training|yoga|pilates|rowing|elliptical|stair\s*climbing|stairmaster|mobility|stretch|stretching|sauna)(?:$|[^\p{L}\p{N}])"#
+    private static let manualRunTitlePattern =
+        #"(?:^|[^\p{L}\p{N}])(?:running|run|løb|løbetur)(?:$|[^\p{L}\p{N}])"#
+    private static let manualStrengthTitlePattern =
+        #"(?:^|[^\p{L}\p{N}])(?:strength|weight\s*training|weightlifting|styrke|styrketræning)(?:$|[^\p{L}\p{N}])"#
+    private static let manualGymWordPattern =
+        #"(?:^|[^\p{L}\p{N}])gym(?:$|[^\p{L}\p{N}])"#
+    private static let manualGymDestinationPattern =
+        #"(?:^|[^\p{L}\p{N}])(?:to|from|til|fra)\s+(?:the\s+)?gym(?:$|[^\p{L}\p{N}])"#
+
+    public static func workoutKind(_ value: String?, activityIdentifier: String? = nil) -> WorkoutKind {
         let normalized = normalizedWorkoutType(value)
-        if ["healthkit20", "healthkit50", "healthkit11", "healthkit59", "healthkit63"].contains(normalized) { return .gym }
-        if normalized == "healthkit37" { return .run }
-        if ["gym", "strengthtraining", "traditionalstrengthtraining", "functionalstrengthtraining",
-            "highintensityintervaltraining", "hiit", "crosstraining", "coretraining"].contains(normalized) {
+        let direct = directWorkoutKind(normalized)
+        if direct.isCountedWorkout { return direct }
+        if fallbackAppleWorkoutTypes.contains(normalized), let activityIdentifier {
+            return directWorkoutKind(normalizedWorkoutType(activityIdentifier))
+        }
+        return .other
+    }
+
+    private static func directWorkoutKind(_ normalized: String) -> WorkoutKind {
+        if let code = UInt(normalized) {
+            if code == 20 || code == 50 { return .gym }
+            if code == 37 { return .run }
+            return .other
+        }
+        if [
+            "gym", "gymworkout", "gymsession", "strength", "strengthtraining",
+            "traditionalstrengthtraining", "functionalstrengthtraining", "weighttraining", "weightlifting",
+            "chest", "back", "arms", "legs",
+            "chesttricepscore", "backbicepscore", "armsshoulders", "legscore"
+        ].contains(normalized) {
             return .gym
         }
-        if ["run", "running"].contains(normalized) { return .run }
+        if [
+            "run", "runs", "running",
+            "outdoorrun", "outdoorrunning", "indoorrun", "indoorrunning",
+            "trailrun", "trailrunning", "trackrun", "trackrunning",
+            "treadmillrun", "treadmillrunning"
+        ].contains(normalized) {
+            return .run
+        }
         return .other
+    }
+
+    public static func isCountedWorkout(_ value: String?, activityIdentifier: String? = nil) -> Bool {
+        workoutKind(value, activityIdentifier: activityIdentifier).isCountedWorkout
+    }
+
+    /// Classifies a free-text manual workout title. Known non-counted activities (walks, cycling, HIIT, ...) win over
+    /// conflicting words such as "Treadmill walk" or "Walking to the gym".
+    public static func classifyManualTitle(_ title: String?) -> WorkoutKind {
+        let raw = (title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !raw.isEmpty else { return .other }
+        let normalized = raw
+            .replacingOccurrences(of: #"([a-z0-9])([A-Z])"#, with: "$1 $2", options: .regularExpression)
+            .lowercased()
+            .replacingOccurrences(of: "strenght", with: "strength")
+        if normalized.range(of: nonCountedActivityPattern, options: .regularExpression) != nil {
+            return .other
+        }
+        if normalized.range(of: manualRunTitlePattern, options: .regularExpression) != nil {
+            return .run
+        }
+        if normalized.range(of: manualStrengthTitlePattern, options: .regularExpression) != nil {
+            return .gym
+        }
+        if normalized.range(of: manualGymWordPattern, options: .regularExpression) != nil,
+           normalized.range(of: manualGymDestinationPattern, options: .regularExpression) == nil {
+            return .gym
+        }
+        return .other
+    }
+
+    /// Classifies a workout using its activity type, optional `activity_identifier` fallback, and explicit manual
+    /// metadata (muscle groups, session type, title). Mirrors backend `workout-type.ts`:
+    /// - bare equipment like "treadmill" is ambiguous unless backed by a running identifier
+    /// - a known non-counted Apple Health type (e.g. walking) wins over a conflicting identifier
+    /// - manual cardio counts as a run only when its title names an explicit run ("Morning run", "Løbetur")
+    public static func workoutKind(
+        type: String?,
+        activityIdentifier: String? = nil,
+        session: String? = nil,
+        muscleGroups: [JarvisMuscleGroup] = [],
+        title: String? = nil,
+        isManual: Bool = false
+    ) -> WorkoutKind {
+        let synced = workoutKind(type, activityIdentifier: activityIdentifier)
+        if synced.isCountedWorkout { return synced }
+
+        let normalizedType = normalizedWorkoutType(type)
+        if !isManual && !fallbackAppleWorkoutTypes.contains(normalizedType) {
+            return .other
+        }
+
+        if !muscleGroups.isEmpty {
+            if muscleGroups.contains(where: { $0 != .cardio }) { return .gym }
+            return classifyManualTitle(title) == .run ? .run : .other
+        }
+
+        let normalizedSession = (session ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if [
+            "strength", "gym",
+            "chest", "back", "arms", "legs",
+            "chest_triceps_core", "back_biceps_core", "arms_shoulders", "legs_core"
+        ].contains(normalizedSession) {
+            return .gym
+        }
+        if normalizedSession == "cardio" {
+            return classifyManualTitle(title) == .run ? .run : .other
+        }
+        if !normalizedSession.isEmpty && normalizedSession != "other" {
+            let fromSession = workoutKind(normalizedSession)
+            if fromSession.isCountedWorkout { return fromSession }
+        }
+        return isManual ? classifyManualTitle(title) : .other
+    }
+
+    /// Classifies a query or merged workout row dictionary without requiring target-local `JSONValue` extensions.
+    public static func workoutKind(row: [String: JSONValue]) -> WorkoutKind {
+        func text(_ value: JSONValue?) -> String? {
+            guard case .string(let string) = value else { return nil }
+            return string
+        }
+        let muscleGroups: [JarvisMuscleGroup]
+        if case .array(let items)? = row["muscle_groups"] {
+            muscleGroups = items.compactMap { item -> JarvisMuscleGroup? in
+                guard case .string(let raw) = item else { return nil }
+                return JarvisMuscleGroup(rawValue: raw)
+            }
+        } else {
+            muscleGroups = []
+        }
+        return workoutKind(
+            type: text(row["workout_type"]),
+            activityIdentifier: text(row["activity_identifier"]),
+            session: text(row["session"]),
+            muscleGroups: muscleGroups,
+            title: text(row["title"]),
+            isManual: text(row["manual_workout_id"]) != nil
+        )
     }
 
     public static func normalizedWorkoutType(_ value: String?) -> String {
         let raw = (value ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        let numeric = raw.replacingOccurrences(of: #"^HKWorkoutActivityType\(rawValue: ([0-9]+)\)$"#,
-                                               with: "$1", options: [.regularExpression, .caseInsensitive])
-        return numeric
+        // Older sync versions encoded the Objective-C enum's debug description instead of its activity name.
+        let stripped = raw
             .replacingOccurrences(of: #"^HKWorkoutActivityType[._ -]*"#, with: "", options: [.regularExpression, .caseInsensitive])
             .filter { $0.isLetter || $0.isNumber }
             .lowercased()
-            .replacingOccurrences(of: "strenght", with: "strength")
+            .replacingOccurrences(of: #"^(?:init)?(?:rawvalue|healthkit)([0-9]+)$"#, with: "$1", options: .regularExpression)
+        return stripped.replacingOccurrences(of: "strenght", with: "strength")
     }
 
     /// Metric history can arrive in separate pages and under multiple source names.
@@ -213,6 +342,9 @@ public enum JarvisHealthLogic {
         case gym
         case run
         case other
+
+        /// Only gym (strength) and running sessions count as workouts.
+        public var isCountedWorkout: Bool { self != .other }
     }
 
     public enum BodyMetric: Sendable {
@@ -228,17 +360,33 @@ public struct JarvisHealthWorkoutIdentity: Sendable {
     public enum Source: Sendable { case healthKit, manual }
     public let source: Source
     public let id: String?
+    public let healthKitID: String?
     public let start: Date
     public let kind: JarvisHealthLogic.WorkoutKind
 
-    public init(id: String?, start: Date, kind: JarvisHealthLogic.WorkoutKind, source: Source = .healthKit) {
+    public init(
+        id: String?,
+        start: Date,
+        kind: JarvisHealthLogic.WorkoutKind,
+        source: Source = .healthKit,
+        healthKitID: String? = nil
+    ) {
         self.source = source
-        self.id = id; self.start = start; self.kind = kind
+        self.id = id
+        self.healthKitID = healthKitID ?? (source == .healthKit ? id : nil)
+        self.start = start
+        self.kind = kind
     }
 
     public func matches(_ other: Self) -> Bool {
+        if let healthKitID, let otherHealthKitID = other.healthKitID {
+            return healthKitID.lowercased() == otherHealthKitID.lowercased()
+        }
         if source == other.source, let id, let otherID = other.id { return id.lowercased() == otherID.lowercased() }
+        // Non-workout activities (walks, generic cardio, ...) never merge across manual and HealthKit by time.
+        if source != other.source, !kind.isCountedWorkout { return false }
         guard kind == other.kind else { return false }
-        return abs(start.timeIntervalSince(other.start)) < (kind == .gym ? 7200 : 90)
+        let window: TimeInterval = (source != other.source && kind.isCountedWorkout) || kind == .gym ? 7200 : 90
+        return abs(start.timeIntervalSince(other.start)) < window
     }
 }
