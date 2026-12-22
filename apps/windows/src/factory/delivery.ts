@@ -40,10 +40,13 @@ export const stepOf = (task: Job) => task.pullRequest?.state === "merged" ? "mer
 
 export function ballOf(task: Job, status: Delivery | null): Ball {
   if ((status?.flowStep ?? stepOf(task)) === "merged") return "ok";
-  if (task.state === "NeedsAttention" || status?.flowStages?.some(stage => stage.state === "blocked")) return "bad";
+  // A running agent is still on it, even with a failed check: that is not "Stopped".
+  if (task.state === "NeedsAttention" || task.state !== "Running" && status?.flowStages?.some(stage => stage.state === "blocked")) return "bad";
   if (status?.canMerge || task.state === "Paused") return "you";
   return task.state === "Running" ? "run" : "wait";
 }
+/** A failed or blocked mark is red only when it waits on Dan's decision; otherwise it is the Factory's to fix. */
+export const calm = (tone: string, decision = false) => tone === "critical" && !decision ? "idle" : tone;
 
 /** The floor: one row per task, furthest along first, oldest first within a step. */
 export function floorRows(tasks: Job[], statuses: Record<string, Delivery | null | undefined>): FloorRow[] {

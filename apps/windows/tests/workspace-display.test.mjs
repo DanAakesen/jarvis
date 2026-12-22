@@ -591,8 +591,10 @@ test("generated documents load nothing outside the app and are never granted a d
 
 test("Factory accepts real SQL project IDs and rejects invalid or overflowing identifiers",()=>{
   assert.equal(workspaceRequest("factoryBoard",{project:"42"}).path,"/factory/board?project=42");
+  assert.equal(workspaceRequest("factoryOverview",{project:"42"}).path,"/factory/overview?project=42");
   for(const id of ["0","11/notes","9223372036854775808","1d"]){
     assert.throws(()=>workspaceRequest("factoryTask",{id}));
+    assert.throws(()=>workspaceRequest("factoryOverview",{project:id}));
   }
 });
 test("removed Windows pages expose no catalog or inbox actions",()=>{
