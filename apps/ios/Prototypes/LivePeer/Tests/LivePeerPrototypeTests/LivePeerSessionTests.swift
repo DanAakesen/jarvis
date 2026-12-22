@@ -561,6 +561,25 @@ final class LivePeerSessionTests: XCTestCase {
         XCTAssertEqual(rig.broker.offers.count, 1, "no new offer: the call is not restarted")
     }
 
+    func testARefusedStartArrivesAsAWithdrawalFirstAndItsLateResultChangesNothing() async {
+        // The host writes `share.revoke` before it answers a start it refuses, so the withdrawal settles the request and the
+        // result that follows is an answer to nothing this call still waits for.
+        let rig = await Rig.live(video: true, offerVideo: true, reserving: true)
+        rig.session.startShare(.camera)
+        let started = rig.broker.sent.count - 1
+        rig.receive("share.revoke", #""source":"camera","reason":"video_not_permitted""#)
+        rig.answerLastControl(#"{"status":"rejected","reason":"video_not_permitted"}"#, controlAt: started)
+        XCTAssertEqual(rig.events.filter { $0 == .releaseShare(.camera) }.count, 1)
+        XCTAssertFalse(rig.events.contains(.shareRefused(.camera, .videoNotPermitted)), "one notice, not two")
+        XCTAssertEqual(rig.session.withdrawnShares, [.camera])
+        XCTAssertNil(rig.media.attached)
+        XCTAssertNil(rig.session.activeShare)
+        XCTAssertEqual(rig.broker.sent.map(\.control), [.share(.camera, started: true), .share(.camera, started: false)])
+        XCTAssertEqual(rig.session.phase, .live)
+        XCTAssertEqual(rig.broker.offers.count, 1, "no new offer: the call is not restarted")
+        XCTAssertTrue(rig.session.canStartShare(.screen), "the other source is not tried in its place and stays Dan's to choose")
+    }
+
     func testARevokedSourceOnAReservedCallStaysOffWhileTheOtherCanStillStart() async {
         let rig = await Rig.live(video: true, offerVideo: true, reserving: true)
         rig.session.startShare(.camera)
