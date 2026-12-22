@@ -1479,6 +1479,35 @@ describe('Live entry: the broker\'s grant on every envelope and one closer per o
     expect(outcomes(harness)).toBe(1);
   });
 
+  it('a stopping service does not wait for Foundry to confirm the call it just closed', async () => {
+    const harness = await startHarness({ usage: true });
+    const device = harness.device();
+    const call = await enter(harness, device);
+
+    await harness.app.close();
+
+    await until(() => harness.closes(call.sessionId) === 1, 'session.close');
+    expect(harness.usageRows()).toMatchObject([{ closure: 'unconfirmed' }]);
+  });
+
+  it('a stopping service gives up on a close of its own inside the shutdown deadline, and the row stays unconfirmed', async () => {
+    const harness = await startHarness({ usage: true });
+    const device = harness.device();
+    const call = await enter(harness, device);
+    harness.service.dropSideband(call.sessionId);
+    await device.waitFor(() => device.of('jarvis.live.state').some(frame => frame.state === 'degraded'), 'the degraded state');
+
+    let down = false;
+    const shutdown = harness.app.close().then(() => { down = true; });
+    await until(() => harness.closes(call.sessionId) === 1, 'the closer\'s session.close');
+    await quiet(75);
+    expect(down).toBe(false);
+    harness.clock.advance(3_000);
+    await shutdown;
+    expect(harness.logged('voice.live_entry.orphan_closed')).toBe(0);
+    expect(harness.usageRows()).toMatchObject([{ closure: 'unconfirmed' }]);
+  });
+
   describe('Usage: the host records each provider session once', () => {
     const sessionsOf = (...calls: ReadonlyArray<{ readonly sessionId: string }>) => calls.map(call => call.sessionId);
     // The provider session id is the key of the row and is nothing a client or a log may see.

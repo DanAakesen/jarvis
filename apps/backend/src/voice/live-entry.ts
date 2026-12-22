@@ -379,11 +379,15 @@ export interface LiveEntry {
   /** Dan's owner session was revoked. */
   revoke(): void;
   /**
-   * The service is stopping. Resolves after the call is closed and every orphan close the transport has started has ended. A Foundry
-   * create still pending past its deadline, and a close timer that has not fired yet, start their closer later and are not waited for.
+   * The service is stopping. Resolves after the call is closed and every orphan close the transport has started has ended, or
+   * `closerWaitMs` has passed since that wait began. A Foundry create still pending past its deadline, and a close timer that has not
+   * fired yet, start their closer later and are not waited for.
    */
-  shutdown(): Promise<void>;
+  shutdown(closerWaitMs?: number): Promise<void>;
 }
+
+// The service stops at its 5 s deadline (shutdown.ts) whatever still runs, so it waits less than that for a host close.
+const SHUTDOWN_CLOSER_WAIT_MS = 3_000;
 
 export interface LiveEntryHost {
   open(connection: LiveEntryConnection): LiveEntry;
@@ -889,6 +893,8 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
         log.warn({ outcome: 'dropped', epoch: event.epoch, ...(event.closeCode !== undefined ? { closeCode: event.closeCode } : {}) }, 'voice.live_entry.sideband');
       } else if (event.kind === 'recovered') {
         log.info({ outcome: 'recovered', epoch: event.epoch }, 'voice.live_entry.sideband');
+      } else if (event.kind === 'close_unconfirmed') {
+        log.warn({ epoch: event.epoch, why: event.why, closeCode: event.closeCode }, 'voice.live_entry.close_unconfirmed');
       } else if (event.kind === 'reattach_failed') {
         const { kind, ...failure } = event;
         log.warn({ outcome: kind, ...failure }, 'voice.live_entry.sideband');
@@ -1465,14 +1471,17 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
       revoke() {
         finish('revoked');
       },
-      async shutdown() {
+      async shutdown(closerWaitMs) {
         finish('shutdown');
         await teardown;
         await Promise.allSettled([...inFlight]);
         // A create or an attach that ended after the first `settle` has started its closer by now.
         settle(transport);
-        await idle();
-        // The orphan closers have settled; their Usage writes and a late `session.closed` write finish before the process may stop.
+        await (closerWaitMs === undefined ? idle() : new Promise<void>(resolve => {
+          const cancel = clock.after(closerWaitMs, resolve);
+          void idle().then(() => { cancel(); resolve(); });
+        }));
+        // The Usage writes made so far (a closer's outcome, a late `session.closed`) finish before the process may stop.
         await usageRecorder?.idle();
       },
       async replace(handover = false) {
@@ -1585,7 +1594,7 @@ function registerLiveEntryRoute(app: LiveEntryApp, host: LiveEntryHost): void {
     const unregisterSessionConnection = request.ownerSession
       ? app.ownerSessionConnections?.register(request.ownerSession.id, () => { entry.revoke(); }) ?? (() => {})
       : () => {};
-    const shutdown = async () => { await entry.shutdown(); };
+    const shutdown = () => entry.shutdown(SHUTDOWN_CLOSER_WAIT_MS);
     app.shutdownConnections.add(shutdown);
 
     socket.on('message', (data, binary) => {
@@ -1604,7 +1613,7 @@ function registerLiveEntryRoute(app: LiveEntryApp, host: LiveEntryHost): void {
       unregisterSessionConnection();
       entry.socketClosed();
       // A closer the broker already runs for this call keeps the shutdown hook until Foundry answers or the close deadline passes.
-      void shutdown().finally(() => { app.shutdownConnections.delete(shutdown); });
+      void entry.shutdown().finally(() => { app.shutdownConnections.delete(shutdown); });
     };
     socket.once('close', gone);
     socket.once('error', gone);
