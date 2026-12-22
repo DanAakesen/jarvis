@@ -399,3 +399,71 @@ test("Every way a Live call ends tells the page the call is over, so a late came
   assert.equal(await callWith(refused, { status: "refused", unavailable: true }).start(), "failed");
   assert.deepEqual(refused, ["began", "over"]);
 });
+
+// The answer's video section as Chromium reports it: `inactive` means replaceTrack still resolves and no frame ever leaves this PC.
+async function liveCallWithVideoAnswer(direction) {
+  const { createLivePeer, createLiveVoice } = await import("../shared/live-voice.mjs");
+  class Pc {
+    iceGatheringState = "complete";
+    lines = [];
+    addEventListener() {}
+    addTransceiver(kind) {
+      const line = { kind: typeof kind === "string" ? kind : kind.kind, currentDirection: null, sender: { replaceTrack: async () => {} } };
+      this.lines.push(line);
+      return line;
+    }
+    createDataChannel() { return { close() {} }; }
+    async createOffer() { return { sdp: "v=0\r\na=candidate:1 1 udp 1 127.0.0.1 9 typ host\r\n" }; }
+    async setLocalDescription(description) { this.localDescription = description; }
+    async setRemoteDescription() { for (const line of this.lines) line.currentDirection = line.kind === "video" ? direction : "sendrecv"; }
+    getReceivers() { return []; }
+    close() {}
+  }
+  const track = kind => ({ kind, readyState: "live", enabled: true, stop() { this.readyState = "ended"; } });
+  const capture = () => {
+    const video = track("video");
+    const feed = { source: "camera", label: "Camera", stream: { getVideoTracks: () => [video] }, stopped: false, stop() { this.stopped = true; video.stop(); } };
+    return feed;
+  };
+  const shares = [], notes = [], patches = [];
+  let peer, feed = capture();
+  const control = createLiveVoice({
+    live: {
+      providePeer(value) { peer = value; },
+      start: async () => {
+        const offer = await peer.createOffer({ shares: ["camera"], reserveVideo: true });
+        await peer.applyAnswer("v=0", { video: true });
+        return { status: "started", mode: "live", video: true, share: offer.share, reserved: ["camera"] };
+      },
+      share: async (source, state) => { shares.push(`${source}:${state}`); return { status: "applied" }; },
+      state: async () => ({ mode: "idle" }),
+      stop: async () => {},
+      settleFromHistory: async () => ({ verdicts: [], answers: [] }),
+    },
+    prepareMicrophone: async () => null,
+    openMicrophone: async () => { const mic = track("audio"); return { getTracks: () => [mic], getAudioTracks: () => [mic] }; },
+    createPeer: (stream, picture) => createLivePeer({ RTCPeerConnection: Pc, stream, onRemote() {}, after: () => () => {}, video: picture }),
+    video: { current: () => feed },
+    callbacks: { patch: values => { patches.push(values); if (values.liveNote) notes.push(values.liveNote); }, status() {}, error() {}, ended() {} },
+  });
+  assert.equal(await control.start(), "live");
+  const first = feed;
+  const shared = patches.map(values => values.liveShare).filter(Boolean).at(-1) ?? null;
+  if (direction === "inactive") {
+    feed = capture();
+    await control.startVideo(feed);
+  }
+  return { shares, notes, shared, first, later: feed };
+}
+
+test("A video answer that receives nothing is never shown as shared, and a later camera choice is stopped without telling the host it started", async () => {
+  const { liveMessages } = await import("../shared/live-voice.mjs");
+  const deaf = await liveCallWithVideoAnswer("inactive");
+  assert.equal(deaf.shared, null);
+  assert.deepEqual(deaf.shares, ["camera:stopped"]);
+  assert.deepEqual(deaf.notes, [liveMessages.videoNotTaken, liveMessages.videoNotTaken]);
+  assert.deepEqual([deaf.first.stopped, deaf.later.stopped], [true, true]);
+  const heard = await liveCallWithVideoAnswer("sendonly");
+  assert.equal(heard.shared.state, "running");
+  assert.deepEqual({ shares: heard.shares, notes: heard.notes, stopped: heard.first.stopped }, { shares: [], notes: [], stopped: false });
+});

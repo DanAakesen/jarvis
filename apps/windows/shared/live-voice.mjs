@@ -138,6 +138,7 @@ export function createLivePeer({ RTCPeerConnection, stream, onRemote, after, gat
   let offer;
   let answered = false;
   let offering = false;
+  let videoLine;
   let sender;
   let taken;
   let refused = false;
@@ -177,11 +178,12 @@ export function createLivePeer({ RTCPeerConnection, stream, onRemote, after, gat
       const picture = video && shares.includes(video.source) ? liveVideoTrack(video.stream) : undefined;
       const reserved = reserveVideo === true && shares.length > 0;
       if (picture) {
-        sender = pc.addTransceiver(picture, { direction: "sendonly", streams: [video.stream] }).sender;
+        videoLine = pc.addTransceiver(picture, { direction: "sendonly", streams: [video.stream] });
         taken = picture;
       } else if (reserved) {
-        sender = pc.addTransceiver("video", { direction: "sendonly" }).sender;
+        videoLine = pc.addTransceiver("video", { direction: "sendonly" });
       }
+      sender = videoLine?.sender;
       channel = pc.createDataChannel(EVENTS_CHANNEL);
       const description = await pc.createOffer();
       gone();
@@ -204,9 +206,13 @@ export function createLivePeer({ RTCPeerConnection, stream, onRemote, after, gat
       if (negotiated === false) { refused = true; stopVideo(); }
       await pc.setRemoteDescription({ type: "answer", sdp });
       gone();
+      // An answer can keep the video section and still not receive it (`a=inactive`): replaceTrack then succeeds while nothing leaves this PC.
+      if (["inactive", "recvonly", "stopped"].includes(videoLine?.currentDirection)) { refused = true; stopVideo(); }
     },
     /** True once a video section went into the offer: from then on the capture is the call's to stop. */
     offeredVideo() { return sender !== undefined; },
+    /** True when the answer takes no video, whatever the host reported: nothing chosen on this call can be sent. */
+    videoRefused() { return refused; },
     stopVideo,
     /** Hears the media route's own state (`disconnected`, `connected`, `failed`) until the peer is closed. */
     onConnection(listener) { changed = listener; },
@@ -492,9 +498,12 @@ export function createLiveVoice({ live, prepareMicrophone, openMicrophone, creat
       if (picture && result.sharing !== "unavailable") say(mine, liveMessages.videoUnavailable);
       return;
     }
-    if (!mine.feed || mine.feed.source !== result.share || result.video !== true) {
+    const unsent = mine.peer.videoRefused?.() === true;
+    if (!mine.feed || mine.feed.source !== result.share || result.video !== true || unsent) {
       // Declared but not negotiated: the host shares nothing, so the capture it was offered stops now.
       releaseFeed(mine);
+      // A host that reported video counts the declared share as running, so it is told it stopped.
+      if (unsent && result.video === true) tellStopped(mine, result.share);
       say(mine, liveMessages.videoNotTaken);
       return;
     }
@@ -542,6 +551,7 @@ export function createLiveVoice({ live, prepareMicrophone, openMicrophone, creat
       if (source !== share.source) { drop(); say(mine, liveMessages.videoSource); return; }
     }
     if (mine.between) { drop(); say(mine, liveMessages.videoBetween); return; }
+    if (mine.peer.videoRefused?.()) { drop(); say(mine, liveMessages.videoNotTaken); return; }
     const attempt = mine.starting = { feed, ended: false };
     const finish = () => { if (mine.starting === attempt) mine.starting = null; };
     let result;
