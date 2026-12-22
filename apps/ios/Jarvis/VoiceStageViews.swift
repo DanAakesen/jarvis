@@ -34,10 +34,12 @@ struct VoiceOrbView: View {
     }
 }
 
-/// The line under the orb: a 6 pt dot in the state's colour, the state, an optional faint detail ("try 2 of 8")
-/// and, while the screen is shared, what is being shared.
+/// The line under the orb: a 6 pt dot in the state's colour, the state, the model that is running, an optional faint
+/// detail ("try 2 of 8") and, while the screen is shared, what is being shared.
 struct VoiceStateLine: View {
     let text: String
+    /// The voice model the call resolved to ("Realtime 2.1" or "Live 1.2"), faint beside the state.
+    var model: String?
     var detail: String?
     var sharing: String?
     /// "Camera on" (or "Camera paused") after a thin divider while the live video runs.
@@ -77,6 +79,9 @@ struct VoiceStateLine: View {
             Text(text)
                 .jarvisShimmer(isActive: isWaiting)
                 .foregroundStyle(design.palette.inkMuted)
+            if let model {
+                Text(model).foregroundStyle(design.palette.inkFaint)
+            }
             if let detail {
                 Text(detail).foregroundStyle(design.palette.inkFaint)
             }

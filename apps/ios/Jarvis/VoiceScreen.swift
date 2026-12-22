@@ -496,6 +496,7 @@ struct VoiceScreenView: View {
             VStack(spacing: theme.spacing.medium) {
                 VoiceStateLine(
                     text: stateText,
+                    model: isError ? nil : model.callModelTitle,
                     detail: stateDetail,
                     sharing: model.isScreenSharing || model.liveShowsScreen ? voice(.sharingScreen) : nil,
                     cameraNote: model.isCameraEnabled || model.isCameraStarting || model.liveShowsCamera

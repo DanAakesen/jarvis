@@ -2,6 +2,25 @@ import XCTest
 @testable import JarvisCore
 
 final class VoiceModelChoiceTests: XCTestCase {
+    private func store() -> UserDefaults {
+        let suite = "voice-model-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defaults.removePersistentDomain(forName: suite)
+        return defaults
+    }
+
+    func testTheDeviceChoiceIsRealtimeUntilDanPicksAndNamesTheModelOnTheCall() {
+        let defaults = store()
+        XCTAssertEqual(VoiceModelPreference.load(from: defaults), .realtime)
+        defaults.set("live-2", forKey: VoiceModelPreference.key)
+        XCTAssertEqual(VoiceModelPreference.load(from: defaults), .realtime, "a later build's value is never Live")
+        VoiceModelPreference.save(.live, to: defaults)
+        XCTAssertEqual(VoiceModelPreference.load(from: defaults), .live)
+        VoiceModelPreference.save(.realtime, to: defaults)
+        XCTAssertEqual(VoiceModelPreference.load(from: defaults), .realtime)
+        XCTAssertEqual([VoiceModelChoice.realtime.title, VoiceModelChoice.live.title], ["Realtime 2.1", "Live 1.2"])
+    }
+
     private func settings(model: String?, liveAvailable: Bool = true) throws -> JarvisVoiceSettings {
         try JSONDecoder().decode(
             JarvisVoiceSettings.self,
@@ -15,10 +34,10 @@ final class VoiceModelChoiceTests: XCTestCase {
         var held = try settings(model: "realtime")
         var reads = 0
         func tap() async -> VoiceStartRoute? {
-            await resolver.resolve(read: { reads += 1; return held })
+            await resolver.resolve(read: { reads += 1; return held }, legacyChoice: { .live })
         }
         let first = await tap()
-        XCTAssertEqual(first, .realtime, "Realtime 2.1 is the default and starts at /voice")
+        XCTAssertEqual(first, .realtime, "Realtime 2.1 is the default and starts at /voice, whatever this device holds")
         held = try settings(model: "live")
         let second = await tap()
         XCTAssertEqual(second, .live, "the change applies to the next call, which reads the setting again")
@@ -33,18 +52,24 @@ final class VoiceModelChoiceTests: XCTestCase {
         let resolver = VoiceStartResolver()
         let stored = try settings(model: "live", liveAvailable: false)
         XCTAssertEqual(stored.voiceModel, .live, "a stored Live stays Live while it is unavailable")
-        let refused = await resolver.resolve(read: { stored })
-        XCTAssertEqual(refused, .refused(.liveUnavailable))
+        let refused = await resolver.resolve(read: { stored }, legacyChoice: { .realtime })
+        XCTAssertEqual(refused, .refused(.liveUnavailable), "the server's own Live is refused, not swapped for the device's Realtime")
         struct Offline: Error {}
-        let unreadable = await resolver.resolve(read: { throw Offline() })
-        XCTAssertEqual(unreadable, .refused(.settingsUnreadable), "a failed read starts no provider, not even a guess")
+        let unreadable = await resolver.resolve(read: { throw Offline() }, legacyChoice: { .live })
+        XCTAssertEqual(unreadable, .refused(.settingsUnreadable), "a failed read starts no provider, not even the local choice")
         XCTAssertFalse(resolver.isResolving)
     }
 
-    func testAnOldServerOnlyStartsRealtimeAndNothingOnTheDeviceChoosesTheModel() throws {
-        XCTAssertEqual(VoiceStartRouting.route(for: try settings(model: nil)), .realtime, "an old server has only Realtime 2.1")
-        XCTAssertEqual(VoiceStartRouting.route(for: try settings(model: "realtime")), .realtime)
-        XCTAssertEqual(VoiceStartRouting.route(for: try settings(model: "live")), .live)
+    func testAServerThatListsNoModelsLeavesTheChoiceToThisDevice() throws {
+        let legacy = try settings(model: nil)
+        XCTAssertEqual(VoiceStartRouting.route(for: legacy, legacyChoice: { .live }), .live, "a saved Live is tried, never refused or swapped")
+        XCTAssertEqual(VoiceStartRouting.route(for: legacy, legacyChoice: { .realtime }), .realtime)
+        let defaults = store()
+        VoiceModelPreference.save(.live, to: defaults)
+        XCTAssertEqual(VoiceStartRouting.route(for: legacy, legacyChoice: { VoiceModelPreference.load(from: defaults) }), .live)
+        XCTAssertEqual(VoiceModelPreference.load(from: defaults), .live, "starting a call never rewrites the saved choice")
+        let current = try settings(model: "realtime")
+        XCTAssertEqual(VoiceStartRouting.route(for: current, legacyChoice: { .live }), .realtime, "a server that lists its models is the only authority")
     }
 
     @MainActor
