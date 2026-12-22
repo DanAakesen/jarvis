@@ -4,7 +4,6 @@ import { SentAttachment } from "./SentAttachment";
 import { ReplyHeading, ReplyContent } from "./ReplyContent";
 import { MarkdownText } from "../ui/MarkdownText";
 import { ChatReading, ChatResultSlot, type Reading } from "./ChatResultSlot";
-import {VoiceSharing,NOT_SHARING} from "./useVisualFeed";
 import { openedUnverified, placeTools, type ActivityMessage } from "./ToolActivity";
 import { lazy, Suspense, type UIEvent, useContext, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { AnimatePresence, motion } from "motion/react";
@@ -17,14 +16,15 @@ import {
   ArrowsOutSimple,
   X,
   ArrowCounterClockwise, ChatCircle, CalendarCheck, Lightbulb, ListChecks, ClockCounterClockwise, Quotes,
-  CaretLeft, CaretRight, Sparkle, SquaresFour, Info,
+  Sparkle, SquaresFour, Info,
 } from "@phosphor-icons/react";
 import { ChatOrbStage } from "../orb/ChatOrbStage";
 import { JarvisOrb } from "../orb/JarvisOrb";
-import { callClock, replyNotice } from "../../shared/chat.mjs";
+import { replyNotice } from "../../shared/chat.mjs";
 import type { PreviewChat } from "./usePreviewChat";
 import { ChatComposer } from "./ChatComposer";
-import { LiveStopButtons, LiveWork, liveBarWords } from "./LiveControls";
+import { CallBand, CallControls } from "./CallComposer";
+import { LiveStopButtons, LiveWork } from "./LiveControls";
 import { Button, IconButton } from "../design/Buttons";
 import { ChatSearch } from "./ChatSearch";
 import { HorizonField } from "./HorizonField";
@@ -75,16 +75,6 @@ function VoiceLookups({chat}:{chat:PreviewChat}){
       {(row.state==="running"||row.state==="stopping")&&<Button variant="quiet" disabled={row.state==="stopping"} aria-label={`Stop ${name}`} onClick={()=>void chat.stopLookup(row.callId,row.responseId)}>Stop</Button>}
     </div>;
   })}</>;
-}
-
-function VoiceElapsed({since}:{since:number|null}){
-  const [now,tick]=useState(Date.now);
-  useEffect(()=>{
-    if(since===null)return;
-    const id=window.setInterval(()=>tick(Date.now()),1000);
-    return ()=>window.clearInterval(id);
-  },[since]);
-  return since===null?null:<time className="jv-ic-voice__time">{callClock(Math.max(0,now-since))}</time>;
 }
 
 export function Activity({ chat }: { chat: PreviewChat }) {
@@ -155,7 +145,6 @@ export function ChatView({
   // The exchange being read, measured from the scroll position. -1 until the first measurement means the newest.
   const [readIndex,setReadIndex]=useState(-1);
   const currentIndex=exchanges.length?Math.min(readIndex<0?exchanges.length-1:readIndex,exchanges.length-1):-1;
-  const atLatest=currentIndex===exchanges.length-1;
   // Studio keeps the exchange it was opened on, so reading on never changes which results leave the transcript.
   const [studioId,setStudioId]=useState<string|null>(null);
   const [historyOpen,setHistoryOpen]=useState(false);
@@ -208,10 +197,8 @@ export function ChatView({
     const row=rows[low];
     if(row){reading.id=row.dataset.message;reading.offset=row.getBoundingClientRect().top-top;}
   }
-  // Captions (CC) stay as chosen on this PC. The share buttons of a live session are drawn by VoiceSharing into the row of voice controls.
+  // Captions (CC) stay as chosen on this PC.
   const captions = useVoiceCaptions();
-  const [previewSlot,setPreviewSlot]=useState<HTMLDivElement|null>(null);
-  const [shareSlot,setShareSlot]=useState<HTMLElement|null>(null);
   function toggleCaptions(){setVoiceCaptions(!captions);}
   const anchor=useRef<{row:Element;top:number}|null>(null);
   // Only mount the recent tail on open. Keep its first ID stable while
@@ -284,7 +271,7 @@ export function ChatView({
       element.scrollTop+=saved.row.getBoundingClientRect().top-saved.top;
       anchor.current=null;
     }else if(follow&&!navLock.current&&!releaseRest.current){
-      const frame=requestAnimationFrame(()=>place(element));
+      const frame=requestAnimationFrame(()=>{place(element);syncRead(element);});
       return ()=>cancelAnimationFrame(frame);
     }
   },[threadMessages,state.phase,state.voice,full&&dock.mode!=="expanded"&&state.transcript,chat.tools,chat.voiceWork,follow,start,ready,interactive,interactiveBrowserOpen]);
@@ -384,10 +371,9 @@ export function ChatView({
   };
   type Row=ActivityMessage&{at?:string};
   const rows:Row[]=!ready?[]:threadMessages.slice(start);
-  // Every exchange opens with the message that anchors it; Previous, Next, History and search scroll to these.
+  // Every exchange opens with the message that anchors it; History and search scroll to these.
   const exchangeStarts=useMemo(()=>new Set(exchanges.map(group=>group.id)),[exchanges]);
   const all:Row[]=threadMessages, last=all.at(-1);
-  const sub=!chat.live?"Sample conversation":all.length?all.length+" messages loaded":"";
   const streaming=last?.id==="streaming";
   function followUp(prompt: string) {
     if (state.voice && !full) return "End Voice to add a typed follow-up.";
@@ -474,21 +460,6 @@ export function ChatView({
     if(interactiveBrowserOpen)workspace?.setPanel(false);
     jump(id);
   };
-  const inlineVoiceCaption =
-    state.input === "voice"
-      ? state.transcript || (state.muted ? "Microphone muted" : "Speak when you’re ready.")
-      : state.transcript || (state.muted ? "Microphone muted" : "");
-  const liveWords = liveBarWords(chat);
-  const inlineVoiceControls = voiceInline ? <>
-    <IconButton className="jv-ic-voice__btn" label={captions?"Hide captions":"Show captions"} aria-pressed={captions} onClick={toggleCaptions}><ClosedCaptioning size={18} /></IconButton>
-    <IconButton className="jv-ic-voice__btn" label={state.muted?(state.micWait?"Microphone waiting for Jarvis to take your message":"Unmute microphone"):"Mute microphone"} disabled={state.micWait&&state.muted} aria-pressed={state.muted} onClick={()=>dispatch({type:"mute"})}>
-      {state.muted?<MicrophoneSlash size={18}/>:<Microphone size={18}/>}
-    </IconButton>
-    <span ref={setShareSlot} style={{display:"contents"}}/>
-    <LiveStopButtons chat={chat} className="jv-ic-voice__btn" size={18}/>
-    {!chat.live&&!busy&&<IconButton className="jv-ic-voice__btn" disabled={state.muted||state.input==="voice"} label={state.input==="voice"?"Listening…":"Play a sample voice turn"} onClick={()=>dispatch({type:"capture",input:"voice"})}><Waveform size={18}/></IconButton>}
-    <IconButton className="jv-ic-voice__end" label="End voice and return to typing" onClick={()=>dispatch({type:"voice",active:false})}><PhoneDisconnect size={18}/></IconButton>
-  </> : undefined;
   const exchangeLabel=(group:{question?:Row;replies:Row[]})=>(group.question?.text??group.replies[0]?.text??"").replace(/\s+/g," ").trim().slice(0,90)||"Message";
   const goTo=(index:number)=>{
     setHistoryOpen(false);
@@ -510,14 +481,10 @@ export function ChatView({
     document.addEventListener("pointerdown",close);
     return ()=>document.removeEventListener("pointerdown",close);
   },[historyOpen]);
-  const exchangeNav=interactive&&!interactiveBrowserOpen&&ready&&(exchanges.length>1||!!chat.more||readReplies.length>0||studio)?<nav className="jv-ic-nav" aria-label="Exchanges">
-    <button type="button" className="jv-ic-nav__btn" disabled={currentIndex<=0} onClick={()=>goTo(currentIndex-1)}><CaretLeft size={14} aria-hidden="true"/>Previous exchange</button>
-    <span className="jv-ic-nav__pos" aria-live="polite">{currentIndex+1} of {exchanges.length}</span>
-    <button type="button" className="jv-ic-nav__btn" disabled={atLatest} onClick={()=>goTo(currentIndex+1)}>Next exchange<CaretRight size={14} aria-hidden="true"/></button>
-    {!atLatest&&<button type="button" className="jv-ic-nav__btn is-accent" onClick={()=>goTo(exchanges.length-1)}>Latest exchange</button>}
-    <span className="jv-ic-nav__rule" aria-hidden="true"/>
+  // History and Studio sit in the page header so they take no height from the conversation.
+  const exchangeTools=interactive&&!interactiveBrowserOpen&&ready&&(exchanges.length>1||!!chat.more||readReplies.length>0||studio)?<div className="jv-ic-tools">
     <div className="jv-ic-history" ref={historyRef} onKeyDown={event=>{if(event.key==="Escape"&&historyOpen){event.preventDefault();event.stopPropagation();setHistoryOpen(false);}}}>
-      <button type="button" className="jv-ic-nav__btn" aria-expanded={historyOpen} aria-haspopup="dialog" onClick={()=>setHistoryOpen(open=>!open)}><ClockCounterClockwise size={14} aria-hidden="true"/>History</button>
+      <button type="button" className="jv-btn jv-btn--sm jv-btn--ghost" aria-label="History" title="History" aria-expanded={historyOpen} aria-haspopup="dialog" onClick={()=>setHistoryOpen(open=>!open)}><ClockCounterClockwise size={14} aria-hidden="true"/><span>History</span></button>
       {historyOpen&&<div className="jv-ic-history__list" role="dialog" aria-label="Conversation history">
         {[...exchanges].reverse().map(group=>{
           const index=exchanges.indexOf(group), when=[dayOf(group.messages[0].at),clock(group.messages[0].at)].filter(Boolean).join(" · ");
@@ -528,8 +495,8 @@ export function ChatView({
         {chat.more&&<button type="button" className="jv-ic-history__more" onClick={()=>{setHistoryOpen(false);earlier();}}>Load earlier conversations</button>}
       </div>}
     </div>
-    {(readReplies.length>0||studio)&&<button type="button" className="jv-ic-nav__btn" aria-pressed={studio} onClick={()=>setStudioId(studio?null:exchanges[currentIndex]?.id??null)}><SquaresFour size={14} aria-hidden="true"/>Studio</button>}
-  </nav>:null;
+    {(readReplies.length>0||studio)&&<button type="button" className="jv-btn jv-btn--sm jv-btn--ghost" aria-label="Studio" title="Studio" aria-pressed={studio} onClick={()=>setStudioId(studio?null:exchanges[currentIndex]?.id??null)}><SquaresFour size={14} aria-hidden="true"/><span>Studio</span></button>}
+  </div>:null;
   const studioPane=studio?<aside className="jv-ic-studio" aria-label="Studio">
     <div className="jv-ic-studio__bar">
       <b>Studio</b><span>{studioReplies.length} {studioReplies.length===1?"reply":"replies"} with results</span>
@@ -550,16 +517,17 @@ export function ChatView({
         <button type="button" aria-pressed={chatMode==="manual"} onClick={()=>setChatMode("manual")}>Manual</button>
         <button type="button" aria-pressed={chatMode==="interactive"} onClick={()=>setChatMode("interactive")}><Sparkle size={12} weight="fill" aria-hidden="true"/>Interactive</button>
       </div>}
-      {!beside&&!state.voice&&<span className="jv-sub">{sub}</span>}
+      {!beside&&!state.voice&&!chat.live&&<span className="jv-sub">Sample conversation</span>}
       {chat.live?<span className={"jv-fresh"+(chat.error?" is-failed":"")} title={chat.error||undefined}>{chat.error?"Connection problem":"Connected"}</span>:<span className="jv-fresh is-stale">Preview</span>}
       <span className="jv-grow"/>
       <ChatSearch chat={chat} account={account} jump={jumpMessage}/>
+      {exchangeTools}
       {beside&&<>
         <IconButton label="Expand Chat" onClick={beside.expand}><ArrowsOutSimple size={15}/></IconButton>
         <IconButton label="Close Chat beside page" onClick={beside.close}><X size={15}/></IconButton>
       </>}
     </header>}
-    {full&&state.voice&&<div className="voice-context" ref={setPreviewSlot}>{chat.sharedTab&&<div className="voice-sharing"><span>Sharing · {chat.sharedTab.title}</span><Button variant="quiet" onClick={chat.stopSharing}>Stop sharing</Button></div>}<VoiceLookups chat={chat}/></div>}
+    {full&&state.voice&&<div className="voice-context">{chat.sharedTab&&<div className="voice-sharing"><span>Sharing · {chat.sharedTab.title}</span><Button variant="quiet" onClick={chat.stopSharing}>Stop sharing</Button></div>}<VoiceLookups chat={chat}/></div>}
     {voiceDocked&&dock.mode==="hidden"&&<VoiceDock.Header chat={chat} restore={dock.restore}/> }
     {beside&&!state.voice&&<div className="jv-context-choice">
       <span className="jv-trunc" title={contextLine}>{contextLine.slice(1,-1)}</span>
@@ -570,7 +538,6 @@ export function ChatView({
         }}>{included?"In draft":"Add to draft"}</button>
     </div>}
     <div className="jv-stage"><div className="jv-reading">
-    {exchangeNav}
     {interactiveBrowserOpen&&panelTabs&&workspace?<div className="jv-ic-workspace">
       <Suspense fallback={null}><InteractiveBrowser tabs={panelTabs} workspace={workspace} account={account} onNote={onNote}/></Suspense>
       <div className={"jv-ic-compact"+(voiceInline?" is-voicing":"")} aria-label="Conversation summary">
@@ -682,19 +649,9 @@ export function ChatView({
       onClick={()=>quoteInComposer(quoteSelection.text)}
     ><Quotes size={13} aria-hidden="true"/>Quote in reply</button>}
     {!follow&&<button type="button" className="jv-icon-btn jv-chat__jump" aria-label="Jump to latest message" title="Jump to latest message" onClick={()=>latest()}><ArrowDown size={16} aria-hidden="true"/></button>}
-    {(!state.voice||full)&&<ChatComposer typeDuringCall={full} onSend={()=>latest(!interactive)} chat={chat} reduced={reduced} full={full} composer={composer} onVoice={startVoice} inlineVoice={inlineVoiceControls} voiceBand={voiceInline?<div className={"jv-ic-voice"+(interactiveBrowserOpen?" is-browser":"")} data-muted={state.muted} role="region" aria-label="Voice">
-      <div className="jv-ic-voice__orb"><JarvisOrb reduced={reduced||!backgroundMotion} activity={chat.orbState} levels={chat.levels}/></div>
-      <div className="jv-ic-voice__words">
-        <div className="jv-ic-voice__state">
-          <i className={"jv-ic-voice__dot"+(state.muted?" is-muted":"")} aria-hidden="true"/>
-          <span>{state.muted?"Muted":chat.status}</span>
-          {liveWords.running&&<span>{liveWords.running}</span>}
-          <VoiceElapsed since={chat.voiceSince}/>
-          {!chat.live&&<span className="jv-ic-voice__preview">Preview</span>}
-        </div>
-        <p className="jv-ic-voice__caption" aria-live="polite">{liveWords.note??(captions?inlineVoiceCaption:"")}</p>
-      </div>
-    </div>:undefined}/>}
+    {(!state.voice||full)&&<ChatComposer typeDuringCall={full} onSend={()=>latest(!interactive)} chat={chat} reduced={reduced} full={full} composer={composer} onVoice={startVoice}
+      inlineVoice={voiceInline?<CallControls chat={chat}/>:undefined}
+      voiceBand={voiceInline?<CallBand chat={chat} still={reduced||!backgroundMotion} browser={interactiveBrowserOpen}/>:undefined}/>}
   </div>;
   return (
     <div
@@ -716,7 +673,6 @@ export function ChatView({
         }
       }}
     >
-      {chat.live&&state.voice&&<VoiceSharing slot={shareSlot} preview={previewSlot} live={state.liveCall?state.liveShare??NOT_SHARING:null} choices={state.liveCall?state.liveVideo:null}/>}
       {!interactive&&<VoiceDock dock={dock} chat={chat} full={full}>
       {state.voice&&<ChatOrbStage activity={chat.orbState} still={reduced || !backgroundMotion} levels={chat.levels}/>}
       <AnimatePresence initial={false}>
@@ -731,7 +687,7 @@ export function ChatView({
           >
             <div className="voice-orb-space" aria-hidden="true"/>
             <Activity chat={chat} />
-            <LiveWork chat={chat} />
+            <LiveWork chat={chat} full={full} />
             <div
               ref={transcript}
               onScroll={e=>{
@@ -782,7 +738,6 @@ export function ChatView({
                   <Microphone size={20} />
                 )}
               </IconButton>
-              <span ref={setShareSlot} style={{display:"contents"}}/>
               <LiveStopButtons chat={chat} />
               {chat.live ? null : busy ? (
                 <Button onClick={() => dispatch({ type: "stop" })}>

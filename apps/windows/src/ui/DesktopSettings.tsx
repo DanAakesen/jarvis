@@ -13,7 +13,7 @@ import { ModelAssignments } from "./ModelAssignments";
 import { PiModelSettings } from "./PiModelSettings";
 import type { PiSettingsDraft } from "./pi-settings";
 import { VoiceLocalSettings, VoiceServerSettings } from "./VoiceSettings";
-import { countVoiceDraftChanges, type VoiceSettingsDraft } from "./voice-settings";
+import type { VoiceModel, VoiceSettingsDraft } from "./voice-settings";
 import { settingsDraft } from "./settingsDraft";
 import {ChartGoals} from "./ChartGoals";
 import { WindowsSettings } from "./WindowsSettings";
@@ -117,6 +117,7 @@ export function DesktopSettings({controller}:{controller:AppearanceController}) 
   const [targetRefresh,setTargetRefresh]=useState(0);
   const [piRefresh,setPiRefresh]=useState(0);
   const [voiceRefresh,setVoiceRefresh]=useState(0);
+  const [voiceModel,setVoiceModel]=useState<VoiceModel>();
   const [group,setGroup]=usePageState("group","Instructions"),[query,setQuery]=usePageState("query","");
   const history=useWorkspaceRead(account,"profileHistory",{},emptyProfileHistory,validProfileHistory,group==="Instructions"||!!query.trim());
   const [modelTab,setModelTab]=usePageState("modelTab","Models");
@@ -137,9 +138,6 @@ export function DesktopSettings({controller}:{controller:AppearanceController}) 
   const edits=useSyncExternalStore(draft.subscribe,draft.get), setEdits=draft.set;
   const piEdits=useSyncExternalStore(piDraft.subscribe,piDraft.get);
   const piDirty=Object.keys(piEdits).length>0;
-  const voiceEdits=useSyncExternalStore(voiceDraft.subscribe,voiceDraft.get);
-  const voiceDirtyCount=countVoiceDraftChanges(voiceEdits);
-  const voiceDirty=voiceDirtyCount>0;
   const training=useSyncExternalStore((controller.drafts.training??noDraft).subscribe,(controller.drafts.training??noDraft).get);
   const nutrition=useSyncExternalStore((controller.drafts.nutrition??noDraft).subscribe,(controller.drafts.nutrition??noDraft).get);
   const look=useSyncExternalStore((controller.drafts.appearance??noDraft).subscribe,(controller.drafts.appearance??noDraft).get);
@@ -167,7 +165,7 @@ export function DesktopSettings({controller}:{controller:AppearanceController}) 
   const matches=(f:Field)=>f.label.toLowerCase().includes(search);
   const piSearchText="models assignments pi decisions codex copilot vision image embedding voice transcription model reasoning effort chat legacy handoffs proactive";
   const matchesPi=!search||piSearchText.includes(search);
-  const voiceSearchText="voice cedar marin speed pause eagerness noise reduction interrupt greeting volume captions microphone speaker dictation wake word transcription minimize";
+  const voiceSearchText="voice model live realtime english cedar marin speed pause eagerness noise reduction interrupt greeting volume captions microphone speaker dictation wake word transcription minimize";
   const shown=(name:string)=>(!!groups[name]||name==="Voice"||extras.includes(name))&&(name.toLowerCase().includes(search)||(name==="Voice"&&voiceSearchText.includes(search))||!!groups[name]?.some(matches));
   const available=modelSections;
   const modelMatches=available.filter(name=>shown(name)||(name==="Models"&&piSearchText.includes(search))||modelTabs[modelSections.indexOf(name)].toLowerCase().includes(search));
@@ -351,13 +349,13 @@ export function DesktopSettings({controller}:{controller:AppearanceController}) 
         </section>;
       })}
       {visible==="Models"&&matchesPi&&<PiModelSettings account={account} draft={piDraft} refreshToken={piRefresh}/>}
-      {visible==="Voice"&&<VoiceServerSettings account={account} draft={voiceDraft} refreshToken={voiceRefresh}/>}
+      {visible==="Voice"&&<VoiceServerSettings account={account} draft={voiceDraft} refreshToken={voiceRefresh} onModel={setVoiceModel}/>}
       <fieldset className="jv-setfields settings-fields" disabled={busy}>{fieldLists()}</fieldset>
       {homeFixed?.format.length?<Rules title="Home format rules" note="Fixed text included in the relevant briefing prompt." lines={homeFixed.format}/>:null}
       {homeFixed?.privacy.length?<Rules title="Home privacy rules" note="Fixed text included in the relevant briefing prompt." lines={homeFixed.privacy}/>:null}
       {homeFixed?.checks.length?<Rules title="Home checks" note="Fixed. What the server verifies before an item shows." lines={homeFixed.checks}/>:null}
       {homeFixed?.instruction.length?<Rules title="Home instruction" note="Fixed. What happens to the text you save." lines={homeFixed.instruction}/>:null}
-      {visible==="Voice"&&<VoiceLocalSettings/>}
+      {visible==="Voice"&&<VoiceLocalSettings live={voiceModel==="live"}/>}
       {visible==="Instructions"&&<ProfileHistory entries={history.data?.entries??[]} error={history.error??null}
         busy={busy||!!dirty} onRetry={history.refresh} onRestore={entry=>void restoreProfile(entry)}/>}
     </Pane>;
@@ -369,7 +367,7 @@ export function DesktopSettings({controller}:{controller:AppearanceController}) 
         :remote.error?<span className="jv-fresh is-failed">Not refreshed</span>
         :!!readAt&&<span className="jv-fresh">Synced {clock(readAt)}</span>}
       <span className="jv-grow"/>
-      {!!visible&&!ownRefresh&&<button type="button" className="jv-icon-btn jv-icon-btn--fill" aria-label="Refresh settings" title="Refresh settings" disabled={busy||(!health.includes(visible)&&(!!dirty||(visible==="Models"&&piDirty)||(visible==="Voice"&&voiceDirty)))}
+      {!!visible&&!ownRefresh&&<button type="button" className="jv-icon-btn jv-icon-btn--fill" aria-label="Refresh settings" title="Refresh settings" disabled={busy||(!health.includes(visible)&&(!!dirty||(visible==="Models"&&piDirty)))}
         onClick={()=>{if(health.includes(visible)){setTargetRefresh(n=>n+1);return;}setReceipt(null);remote.refresh();if(visible==="Models")setPiRefresh(n=>n+1);if(visible==="Voice")setVoiceRefresh(n=>n+1);}}><ArrowClockwise/></button>}
     </header>
     <div className="jv-settings">
@@ -378,7 +376,7 @@ export function DesktopSettings({controller}:{controller:AppearanceController}) 
         <nav aria-label="Settings categories">{menu.map(part=><div key={part.group} role="group" aria-label={part.group}>
           <div className="jv-menu-head" aria-hidden="true">{part.group}</div>
           {part.items.map(name=>{
-            const Icon=categories[name]?.icon, changes=name==="Models"?waiting(name)+waiting("Role models")+(piDirty?1:0):name==="Voice"?waiting(name)+voiceDirtyCount:waiting(name);
+            const Icon=categories[name]?.icon, changes=name==="Models"?waiting(name)+waiting("Role models")+(piDirty?1:0):waiting(name);
             return <button type="button" className={"jv-menu-row"+(active===name?" is-active":"")} key={name} aria-current={active===name?"page":undefined}
               data-count={changes||undefined} title={changes?changes+" unsaved "+(changes===1?"change":"changes"):undefined}
               onClick={()=>setGroup(name)}>{Icon&&<Icon/>}<span className="jv-grow">{name}</span></button>;

@@ -1,19 +1,19 @@
 import {
   useCallback,
   useEffect,
+  useId,
   useRef,
   useState,
   useSyncExternalStore,
   type ReactNode,
   type RefObject,
 } from "react";
-import { Camera, X, Image, File, ChatCircle } from "@phosphor-icons/react";
+import { Camera, X, Image, File, ChatCircle, Monitor } from "@phosphor-icons/react";
 import { currentFollowUp, forgetFollowUp, subscribeFollowUp } from "../home/briefing-store.mjs";
 import { ComposerBar } from "./ComposerBar";
 import { ComposerDock } from "./ComposerDock";
 import { VoiceBar } from "./VoiceBar";
-import { NOT_SHARING, offeredSources, useVisualFeed } from "./useVisualFeed";
-import { inCall } from "./live-video";
+import { NOT_SHARING, offeredSources, ShareStatus, useVisualFeed } from "./useVisualFeed";
 import { CameraCapture } from "./CameraCapture";
 import { fileTypes, photoTypes } from "../../shared/attachments.mjs";
 import { Button, IconButton } from "../design/Buttons";
@@ -36,6 +36,7 @@ export function ChatComposer({
   inlineVoice,
   voiceBand,
   typeDuringCall,
+  yieldFocus,
 }: {
   chat: PreviewChat;
   reduced: boolean;
@@ -53,21 +54,30 @@ export function ChatComposer({
   inlineVoice?: ReactNode;
   /** Interactive Voice status band at the top of the composer, so the floating field never covers it. */
   voiceBand?: ReactNode;
-  /** The full Chat window keeps its composer during a call: Send and Enter then message the call itself, never a Chat turn. */
+  /** The full window keeps its composer during a call: Send and Enter then message the call itself, never a Chat turn. */
   typeDuringCall?: boolean;
+  /** Takes the keyboard on appearing only when nothing else holds it, so a page Dan moved to keeps his place. */
+  yieldFocus?: boolean;
 }) {
   const { state, dispatch } = chat;
   // Steer and Stop belong to a typed Chat turn. A Voice call that is speaking or thinking is not one.
   const busy = chat.turnBusy;
   // In a live call, Send and Enter are a message to that call: its own session, never a Chat turn, whatever the microphone does.
   const inVoice = chat.live && state.voice;
-  const voiceHint = !inVoice ? "" : state.voiceSend === "sending" ? "Sending to Jarvis…" : state.voiceText === "connecting" ? "Voice is connecting. Typing opens when it is ready."
+  const voiceHint = chat.voiceStarting ? "Starting Voice…" : !inVoice ? "" : state.voiceSend === "sending" ? "Sending to Jarvis…" : state.voiceText === "connecting" ? "Voice is connecting. Typing opens when it is ready."
     : state.voiceText === "reconnecting" ? "Voice is reconnecting. Your draft stays here." : state.voiceText === "waiting" ? refusals.waiting : state.voiceText === "briefing" ? refusals.briefing : state.micWait ? gateNotice : "";
   const voiceBlocked = inVoice && (state.voiceText !== "ready" || state.voiceSend === "sending");
   const [more, setMore] = useState(false);
   const liveShare=state.liveCall?state.liveShare??NOT_SHARING:null;
   const liveSources=state.liveCall?state.liveVideo as ("camera"|"screen")[]|null:null;
-  const visual=useVisualFeed(false,liveShare);
+  const visual=useVisualFeed();
+  const owner=useId();
+  // With several monitors the "+" menu that asked stays open to choose one.
+  const monitors=visual.picking?.owner===owner?visual.picking.monitors:null;
+  const open=more||!!monitors;
+  const {cancelPick}=visual;
+  const setMenu=useCallback((next:boolean)=>{if(!next)cancelPick(owner);setMore(next);},[cancelPick,owner]);
+  useEffect(()=>()=>cancelPick(owner),[cancelPick,owner]);
   const [camera,setCamera]=useState(false);
   const picker=useRef<HTMLInputElement>(null);
   const pickerTicket=useRef<PickerTicket|undefined>(undefined);
@@ -84,12 +94,12 @@ export function ChatComposer({
       if(input.isConnected)return;
       add(Array.from(input.files??[]),ticket);input.value="";
     },{once:true,signal:late.signal});
-    input.accept=Object.keys(photos?photoTypes:fileTypes).map(key=>"."+key).join(",");setMore(false);input.click();
+    input.accept=Object.keys(photos?photoTypes:fileTypes).map(key=>"."+key).join(",");setMenu(false);input.click();
   }
   const menu = useRef<HTMLDivElement>(null);
   const plus = useRef<HTMLButtonElement>(null);
   // The choices a call offered are not left open after it ends.
-  useEffect(() => { if (!state.voice) setMore(false); }, [state.voice]);
+  useEffect(() => { if (!state.voice) setMenu(false); }, [state.voice, setMenu]);
   const dictating = state.input === "dictation";
   const text=dictating?chat.dictationText:state.draft;
   const wasDictating=useRef(false);
@@ -116,23 +126,23 @@ export function ChatComposer({
   const focusComposer = useCallback(
     (element: HTMLTextAreaElement | null) => {
       composer.current = element;
-      element?.focus({ preventScroll: true });
+      if (!yieldFocus || !document.activeElement || document.activeElement === document.body) element?.focus({ preventScroll: true });
     },
-    [composer],
+    [composer, yieldFocus],
   );
   useEffect(() => {
-    if (!more) return;
+    if (!open) return;
     menu.current?.focus();
     const outside = (event: PointerEvent) => {
       if (
         !menu.current?.contains(event.target as Node) &&
         !plus.current?.contains(event.target as Node)
       )
-        setMore(false);
+        setMenu(false);
     };
     window.addEventListener("pointerdown", outside);
     return () => window.removeEventListener("pointerdown", outside);
-  }, [more]);
+  }, [open, monitors, setMenu]);
   const submit = (value: string) => {
     if ((busy && !chat.live) || !value.trim()) return;
     if(inVoice){dispatch({type:"send",text:value});onSend?.();return;}
@@ -156,17 +166,20 @@ export function ChatComposer({
     }
     submit(text);
   };
-  // "+" and the Voice stage offer camera and screen by one rule (`offeredSources`): on a Live call only where the call takes video, and from the start on a call whose host reserved it.
-  // A Realtime call takes nothing from here: a message typed into it carries no picture, and Jarvis asks for a frame only from the Voice stage's own share, so a choice made in "+" would
-  // show a preview that goes nowhere. A Live call still connecting (`inCall`) is not Realtime: a feed chosen then is offered to the call once it has started.
-  // A Live call has one capture at a time: while one is being asked for or running (from here or from the Voice stage), "+" offers no other one until it is stopped.
-  const realtimeCall=state.voice&&!state.liveCall&&!inCall();
-  const visualActions=realtimeCall||visual.busy?[]:offeredSources(visual.actions,liveShare,liveSources);
-  const menuItems=[{ label: "Photos", Icon: Image },{ label: "Camera", Icon: Camera },{ label: "Files", Icon: File },...visualActions];
+  // "+" is the only place a share starts, on a Realtime call too: the one owner answers its frame requests. On a Live call a source is offered only where the call takes video (`offeredSources`),
+  // and none while one is being asked for or running, until it is stopped. Sharing needs the desktop app; a plain browser preview offers none of it.
+  const visualActions=window.jarvisWindow&&!visual.busy?offeredSources(visual.actions,liveShare,liveSources):[];
+  const attachmentsFull=chat.attachments.items.length>=5||chat.attachments.uploading;
+  // A share is not an attachment, so a full list of files does not disable it.
+  const menuItems=monitors
+    ? monitors.map(monitor=>({label:monitor.name,Icon:Monitor,disabled:false}))
+    : [{ label: "Photos", Icon: Image },{ label: "Camera", Icon: Camera },{ label: "Files", Icon: File },...visualActions.map(({label,Icon})=>({label,Icon,disabled:false}))];
   function choose(label:string){
-    setMore(false);
+    const monitor=monitors?.find(item=>item.name===label);
+    setMenu(false);
+    if(monitor){visual.chooseMonitor(monitor);plus.current?.focus();return;}
     const action=visualActions.find(a=>a.label===label);
-    if(action)void action.run();
+    if(action)action.run(owner);
     else if(label==="Camera"){visual.stop();setCamera(true);}
     else pick(label==="Photos");
   }
@@ -202,7 +215,7 @@ export function ChatComposer({
         {chat.retrySync&&<Button type="button" variant="quiet" onClick={chat.retrySync}>Reconnect</Button>}
       </div>}
   </>;
-  // A call away from its voice screen takes the composer's place until it ends: no typing during a call (#2335).
+  // In the widget, a call away from its voice screen takes the composer's place until it ends (#2335).
   // Ending it from the bar gives the keyboard back to the composer that returns.
   const ended=useRef(false);
   useEffect(()=>{
@@ -216,8 +229,8 @@ export function ChatComposer({
     send={send} steer={steer ?? undefined} stop={()=>dispatch({type:"stop"})} voice={onVoice} toggleDictation={toggleDictation} cancelDictation={()=>dispatch({type:"cancel-capture"})}
     draft={value=>dispatch({type:"draft",text:value})} problem={chat.error||chat.attachments.error||""}/>;
   return <ComposerDock id={full?"home-message":"widget-message"} field={composer} bind={focusComposer} text={text} busy={busy} live={chat.live} dictating={dictating} dictationSend={dictationSend} slot={slot} sendLabel={sendLabel}
-    more={more} setMore={setMore} plus={plus} menu={menu} menuItems={menuItems} choose={choose} menuDisabled={chat.attachments.items.length>=5||chat.attachments.uploading}
+    more={open} setMore={setMenu} menuLabel={monitors?"Choose a screen":undefined} plus={plus} menu={menu} menuItems={menuItems} choose={choose} menuDisabled={attachmentsFull}
     send={send} stop={()=>dispatch({type:"stop"})} voice={onVoice} toggleDictation={toggleDictation} cancelDictation={()=>dispatch({type:"cancel-capture"})}
     draft={value=>{onActivity?.();dispatch({type:"draft",text:value});}} paste={files=>chat.attachments.add(files)} reduced={reduced}
-    inlineVoice={inlineVoice} voiceActive={state.voice} voiceBand={voiceBand} sendBlocked={voiceBlocked?(voiceHint||"Jarvis is confirming your last message."):undefined} placeholder={inlineVoice||state.voice?"Message Jarvis in Voice":undefined}>{visual.controls}{picked}{notices}</ComposerDock>;
+    inlineVoice={inlineVoice} voiceActive={state.voice} voiceBand={voiceBand} sendBlocked={voiceBlocked?(voiceHint||"Jarvis is confirming your last message."):undefined} placeholder={inlineVoice||state.voice?"Message Jarvis in Voice":undefined}><ShareStatus/>{picked}{notices}</ComposerDock>;
 }

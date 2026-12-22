@@ -9,6 +9,9 @@ const {tmpdir}=require("node:os");
 const encoder=new TextEncoder();
 const frame=(name,data)=>"event: "+name+"\ndata: "+JSON.stringify(data)+"\n\n";
 const answer=(status,json,body)=>({status,ok:status<400,json:async()=>json,body,text:async()=>JSON.stringify(json)});
+// The synthetic Voice profile with Realtime 2.1 chosen, so an ordinary Voice press starts Realtime.
+const realtimeVoiceProfile={scope:"windows",revision:"1".repeat(64),voice:"marin",turnDetectionEagerness:"medium",startupGreetingEnabled:true,noiseReduction:"near_field",interruptResponse:true,speed:1,voiceModel:"realtime",voiceModelShared:true,appliesTo:"next_session",
+  options:{voices:["marin","cedar"],turnDetectionEagerness:["auto","medium"],noiseReduction:["near_field","off"],speed:{min:0.25,max:1.5,step:0.05},interruptResponse:true,voiceModels:[{id:"realtime",available:true},{id:"live",available:false}]}};
 // A synthetic voice socket: the real voice transport talks to it exactly as it would to the relay, and the check reads what arrived.
 class FakeSocket extends EventTarget{
   readyState=1;bufferedAmount=0;sent=[];
@@ -276,8 +279,7 @@ function run(options,scenario){
           case "tasks":return {items:[]};
           case "calendar":return {events:[]};
           case "folderOrder":return {orders:[]};
-          // An older server: it refuses the version 3 voice read with its unsupported-version error. Ordinary Voice is Realtime and no Voice model choice exists.
-          case "voiceSettings":return {refused:{status:400,message:"version must be 1 or 2, and version 2 requires scope=windows"}};
+          case "voiceSettings":return realtimeVoiceProfile;
           default:return {};
         }
       },
@@ -337,6 +339,11 @@ function run(options,scenario){
       async press(label,scope){await h.until(()=>p("click",label,scope),"press "+label);await sleep(150);},
       send:(event,data)=>queue.push(event,data),
       close:()=>queue.close(),
+      // Chat's History: opens it, runs the script on its exchange entries `b` (newest first) and closes it again.
+      inHistory:body=>wc.executeJavaScript(`(async()=>{const tick=()=>new Promise(r=>setTimeout(r,60)),h=document.querySelector('.jv-ic-tools [aria-label="History"]');h.click();await tick();const b=[...document.querySelectorAll(".jv-ic-history__list button:not(.jv-ic-history__more)")];const value=(()=>{${body}})();await tick();if(document.querySelector(".jv-ic-history__list"))h.click();await tick();return value})()`),
+      // The exchange History marks as being read, counted from the oldest, such as "3 of 4".
+      reading:()=>h.inHistory(`return (b.length-b.findIndex(x=>x.getAttribute("aria-current")))+" of "+b.length;`),
+      pickExchange:newestFirst=>h.inHistory(`b[${newestFirst}].click();`),
       // A real key press through the input pipeline, not a synthetic DOM event.
       async key(keyCode,modifiers=[]){
         wc.focus();
@@ -385,4 +392,4 @@ function run(options,scenario){
     finish(failures.length?1:0);
   }).catch(e=>{console.error(e);finish(1);});
 }
-module.exports={run};
+module.exports={run,realtimeVoiceProfile};

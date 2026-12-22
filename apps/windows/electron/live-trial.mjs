@@ -7,7 +7,7 @@
 //   { createOffer({shares, reserveVideo?}): Promise<string | {sdp, share?, reserveVideo?}>, applyAnswer(sdp: string, {video}): Promise<void>, close(): void }
 // `createOffer` returns the one non-trickle offer (a bare SDP for a peer with no video; `{sdp, share}` when it holds the video Dan explicitly shares, declared as `share`, only one of the entry's `shares`; `reserveVideo: true` when it keeps a
 // video section with no capture so Dan can choose camera or screen mid-call, asked only of a host whose entry advertised `reserveVideo`), `applyAnswer` takes the
-// host's answer and whether it negotiated the video, and `close` stops the device at once. The tests use a fake
+// host's answer and whether it negotiated the video, and `close` stops microphone, picture and Jarvis at once; the renderer peer keeps its silent connection for two more seconds, so the hangup main sends next goes out while it is still up. The tests use a fake
 // peer with fake SDP; the real one is the renderer's RTCPeerConnection (scripts/live-webrtc/live-device-adapter.js), reached through the trial entry's peer
 // request (live-trial-main.mjs, live-trial-preload.cjs). That renderer side is shared/live-voice.mjs, reached by src/chat/useLiveTrialVoice.ts only when `window.jarvisLive`
 // exists (every package); it is exercised offline with a fake RTCPeerConnection and has not run in Chromium.

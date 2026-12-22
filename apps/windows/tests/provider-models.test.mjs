@@ -26,7 +26,8 @@ test("Defaults and Roles use identical Codex IDs, literal dotted names and suppo
 });
 test("Assignments: one row per job, Codex options never mix in task-only or Foundry names, missing catalogue is not retired",()=>{
   const rows=assignmentsFor(report);
-  assert.deepEqual(rows.map(r=>r.key),["decisions","codex","voice","chat"]);
+  // The pinned Voice role is not an assignment: the Voice model is chosen in Settings → Voice.
+  assert.deepEqual(rows.map(r=>r.key),["decisions","codex","chat"]);
   assert.equal(new Set(rows.map(r=>r.model.path)).size,rows.length);
   const codex=rows.find(r=>r.key==="codex");
   assert.deepEqual(optionsFor(codex.model,report,{}),[sol,astra]);

@@ -12,7 +12,7 @@ export const layout: { group: string; items: string[] }[] = [
 type Category = Omit<Head, "title"> & { icon: Icon };
 export const categories: Record<string, Category> = {
   Instructions: { icon: Sparkle, stored: "synced", text: "How Jarvis thinks, talks and what it knows about you. Jarvis can also update About me on its own; every change is kept below." },
-  Voice: { icon: Microphone, stored: "synced", text: "Your Windows Voice profile across Windows installs (independent of iPhone), plus this PC’s hardware audio, captions, dictation and wake word." },
+  Voice: { icon: Microphone, stored: "synced", text: "How Jarvis sounds in Voice calls, plus this PC’s audio, captions, dictation and wake word." },
   Memory: { icon: Stack, stored: "synced", text: "What Jarvis remembers on its own and how it searches what it knows. Saved memories has the list." },
   "Saved memories": { icon: PushPin, stored: "synced", text: "Everything Jarvis has chosen to remember. Open one to correct it or forget it." },
   Models: { icon: Lightning, stored: "synced", text: "One model and reasoning level for each job Jarvis does. PI is primary. Foundry lists the deployments behind them." },
@@ -37,7 +37,7 @@ export const sections: Record<string, { title?: string; note?: string; paths: st
     { title: "Camera and screen", paths: ["voice.sharedViewInstruction"] },
   ],
   Voice: [
-    { title: "Voice workspace", note: "Shared preference on /settings. Applies the next time you start Voice.", paths: ["voice.minimizeWindowsOnVoiceStart"] },
+    { title: "Voice workspace", note: "Applies the next time you start Voice.", paths: ["voice.minimizeWindowsOnVoiceStart"] },
   ],
   Memory: [
     { paths: ["memory.automaticCapture", "memory.captureHealthAndFinance"] },
