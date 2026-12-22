@@ -3720,6 +3720,73 @@ describe.skipIf(!hostReserve)('Windows Live client: video chosen in the middle o
     await quiet();
   }, TEST_MS);
 
+  it('switching between camera and screen while provider work and a lookup are running leaves every line, the call and the audio alone, and a lookup sent after the switch is answered in the same call', async () => {
+    const c = await chain();
+    const { w } = c;
+    const r = renderer(c);
+    await ready(r);
+    const sid = w.harness.sid();
+    const lines = () => r.rows().map(row => [row.key, row.phase, row.stoppable]);
+    const lookupLine = async (n: number) => `typed_${((await r.controller.sendText(id(n), `Question ${n}?`)) as { messageId: string }).messageId}`;
+
+    w.harness.voiceAsk(sid, 'delegation-1', 'call-1');
+    await until(() => w.harness.started.length === 1, 'the provider work turn');
+    const first = await lookupLine(1);
+    await until(() => r.rows().length === 2, 'the provider line and the lookup line');
+    const both = [['provider:call-1:delegation-1', 'running', true], [`lookup:${first}`, 'running', true]];
+    expect(lines()).toEqual(both);
+
+    // The camera is chosen with both lines running: the share frame is the only thing written, and neither line moves.
+    const mark = callMark(w, sid);
+    const camera = r.makeFeed('camera');
+    await r.controller.startVideo(camera);
+    expect(r.share()).toEqual({ source: 'camera', label: 'Camera', state: 'running' });
+    expect(lines()).toEqual(both);
+
+    // The provider work ends while the camera is shared; the lookup behind it then runs, and the camera neither waits for it nor stops it.
+    w.harness.held.get('call-1')!('Done.');
+    await until(() => w.harness.started.length === 2 && works(w).some(event => event.phase === 'finished' && event.callId === 'call-1'), 'the lookup to run under the camera');
+    expect(lines()).toEqual([[`lookup:${first}`, 'running', true]]);
+    expect(r.share()).toEqual({ source: 'camera', label: 'Camera', state: 'running' });
+
+    // Switching to the screen is Stop, then a new choice, in the same call, with the lookup still running.
+    await r.controller.stopVideo();
+    expect(camera.track.readyState).toBe('ended');
+    expect(lines()).toEqual([[`lookup:${first}`, 'running', true]]);
+    const screen = r.makeFeed('screen');
+    await r.controller.startVideo(screen);
+    expect(r.share()).toEqual({ source: 'screen', label: 'Shared screen', state: 'running' });
+    expect(lines()).toEqual([[`lookup:${first}`, 'running', true]]);
+    expect(sent(w)).toEqual([['camera', 'started'], ['camera', 'stopped'], ['screen', 'started']]);
+    expect(r.replaced).toEqual([camera.track, null, screen.track]);
+
+    // Dan goes on typing under the screen: the new lookup waits behind the first, and each answer takes only its own line off.
+    const second = await lookupLine(2);
+    await until(() => r.rows().length === 2, 'the second lookup line');
+    expect(lines()).toEqual([[`lookup:${first}`, 'running', true], [`lookup:${second}`, 'running', true]]);
+    w.harness.held.get(first)!('Your next meeting is at ten.');
+    await until(() => w.harness.started.length === 3, 'the second lookup to run');
+    await until(() => lines().length === 1, 'the first lookup to leave');
+    expect(lines()).toEqual([[`lookup:${second}`, 'running', true]]);
+    w.harness.held.get(second)!('Nothing else today.');
+    await until(() => r.rows().length === 0, 'the second lookup to leave');
+    expect(r.share()).toEqual({ source: 'screen', label: 'Shared screen', state: 'running' });
+
+    expect(works(w).filter(event => event.phase === 'finished').map(event => event.callId)).toEqual(['call-1', first, second]);
+    expect(w.tap.sent.filter(frame => frame.type === 'jarvis.live.stop')).toEqual([]);
+    expect(w.harness.started[0]!.signal.aborted).toBe(false);
+    expect({ foundryCloses: w.harness.closes(sid), peerCloses: w.peer.closes }).toEqual({ foundryCloses: mark.foundryCloses, peerCloses: mark.peerCloses });
+    expect(w.realtime.start).not.toHaveBeenCalled();
+    expect(w.realtime.stop).not.toHaveBeenCalled();
+    expect(w.tap.sent.filter(frame => frame.type === 'jarvis.live.offer')).toHaveLength(1);
+    expect(await c.live.state()).toMatchObject({ mode: 'live' });
+    expect({ ended: r.counts.ended, errors: r.errors, unavailable: r.unavailable }).toEqual({ ended: 0, errors: [], unavailable: [] });
+    expectNoAuthority(w, r.patches, r.errors, c.seen);
+    r.controller.stop();
+    await quiet();
+    expect(screen.track.readyState).toBe('ended');
+  }, TEST_MS);
+
   it('a host that does not advertise the reservation gets the plain audio offer with no new key, and Dan can choose nothing in the call', async () => {
     const c = await chain({ entry: { reserveVideo: undefined } });
     const r = renderer(c);

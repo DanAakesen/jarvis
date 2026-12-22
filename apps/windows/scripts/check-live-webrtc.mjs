@@ -58,9 +58,9 @@
 // owner-session token, the Windows scope header, both subprotocols), grant, epochs, broker, typed press path and the shared receipt rules; the Windows transport, wire module and
 // socket; the main/preload handlers; the host revision's strict contracts. SIMULATED: the owner token, the media (a fake peer, no ICE or DTLS), Foundry, the in-memory store, the work turn,
 // Realtime (a spy), History, the Electron module and IPC bus, the workspace feed, the socket loss (a clean close) and every frame the rig injects or forges. No Electron or Chromium is looked up.
-// Known host baseline: none at cb339f209, 1247e32a5, b871710ab, d6ba0e83d, 2b0cd93e3, 5a0e48aaa, 0bd7fdf63 or b0268ba83. Any failure of the host's own unmodified live-entry.test.ts stops the run (knownHostDefects below is empty). Only a host whose entry frame advertises BOTH `windowsContext: true`
+// Known host baseline: none at cb339f209, 1247e32a5, b871710ab, d6ba0e83d, 2b0cd93e3, 5a0e48aaa, 0bd7fdf63, 515948461 or b0268ba83. Any failure of the host's own unmodified live-entry.test.ts stops the run (knownHostDefects below is empty). Only a host whose entry frame advertises BOTH `windowsContext: true`
 // (b871710ab) and `windowsUnshare: true` (d6ba0e83d) runs the fixture's shared-tab tests (LIVE_CLIENT_CONTEXT=1 and LIVE_CLIENT_UNSHARE=1); on the older hosts the same fixture proves that the client sends nothing new and says so to Dan, because cb339f209 ends a call that carries an extra field (LIVE_CLIENT_STRICT=1).
-// A host whose entry frame lists `shares` (2b0cd93e3, LIVE_CLIENT_SHARES=1) also runs the fixture's video cases: a `screen` or `camera` offer, Stop and resume in one epoch with the real capture track ended first, a revoke that is answered with `stopped`; 2b0cd93e3 advertises no `windowsUnshare`, so a video share names no tab on it (the fixture proves the same on every host with a bent entry); on every other host the client sends the audio-only offer. A host whose entry also advertises `reserveVideo: true` (b0268ba83, current main; 0bd7fdf63, merged as main 515948461; and its earlier candidate 5a0e48aaa; LIVE_CLIENT_RESERVE=1) additionally runs the fixture's mid-call video cases: the offer keeps an empty send-only video section (`ready.video` only says it was negotiated: nothing is shared, so nothing is stopped or announced for it) and Dan chooses camera or screen later; his Stop ends the capture track on this PC first and only then sends `stopped`, and the call stays.
+// A host whose entry frame lists `shares` (2b0cd93e3, LIVE_CLIENT_SHARES=1) also runs the fixture's video cases: a `screen` or `camera` offer, Stop and resume in one epoch with the real capture track ended first, a revoke that is answered with `stopped`; 2b0cd93e3 advertises no `windowsUnshare`, so a video share names no tab on it (the fixture proves the same on every host with a bent entry); on every other host the client sends the audio-only offer. A host whose entry also advertises `reserveVideo: true` (b0268ba83, current main; 515948461, #2701 merged on main and pinned by its own commit; 0bd7fdf63, the candidate it merged; and its earlier candidate 5a0e48aaa; LIVE_CLIENT_RESERVE=1) additionally runs the fixture's mid-call video cases: the offer keeps an empty send-only video section (`ready.video` only says it was negotiated: nothing is shared, so nothing is stopped or announced for it) and Dan chooses camera or screen later, also while a lookup and the provider's work keep running, and the conversation goes on through every switch; his Stop ends the capture track on this PC first and only then sends `stopped`, and the call stays.
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, rmdirSync, statSync, symlinkSync, copyFileSync, writeFileSync } from "node:fs";
@@ -91,9 +91,9 @@ const revision = positional || (client ? "cb339f209" : handoff ? "fc93067a5" : t
 // another failure; there are none at cb339f209.
 const ENTRY_TESTKIT = "apps/backend/src/voice/live-entry-client.testkit.ts";
 const TYPED_TESTKIT = { "apps/backend/src/voice/live-typed-client.testkit.ts": { commit: "a04ce632a", blob: "a15e016c370eda1cacd9a65f4f1758e92ee50640" }, "apps/backend/src/voice/live-foundry-fake.testkit.ts": { commit: "c74e7717c", blob: "c1202f80572d2eefc097d0a58ef560dd4d92ad74" } };
-// Eight oracles, because the entry client testkit changed with the host that takes the Windows origin on the first offer (1247e32a5), that host's entry frame says so only from b871710ab on (`windowsContext: true`), only from d6ba0e83d does it
+// Nine oracles, because the entry client testkit changed with the host that takes the Windows origin on the first offer (1247e32a5), that host's entry frame says so only from b871710ab on (`windowsContext: true`), only from d6ba0e83d does it
 // also let Dan take the shared tab back (`windowsUnshare: true`; its testkits are unchanged from b871710ab's, only its own live-entry.test.ts differs), 2b0cd93e3 (the merge of the video host) advertises `shares` and takes video (its entry testkit and its own test differ),
-// and only 5a0e48aaa, its final form 0bd7fdf63 (on main as 515948461, byte-identical in live-entry.ts, live-webrtc.ts, the entry testkit and live-entry.test.ts) and main's b0268ba83 (the visual-decisions change: the same testkits, only live-entry.test.ts differs) also advertise `reserveVideo` (LIVE_CLIENT_RESERVE=1): a call may reserve the video section and choose camera or screen mid-call, switching by stopping and choosing.
+// and only 5a0e48aaa, its final form 0bd7fdf63, its merge 515948461 (main, #2701: pinned by its own commit, with the Live and contract files of the reviewed candidate 7908da068, and the same live-entry.ts, live-webrtc.ts, entry testkit and live-entry.test.ts bytes as 0bd7fdf63; only the parity-world testkit, which the Windows client does not use, differs) and main's b0268ba83 (the visual-decisions change: the same testkits, only live-entry.test.ts differs) also advertise `reserveVideo` (LIVE_CLIENT_RESERVE=1): a call may reserve the video section and choose camera or screen mid-call, switching by stopping and choosing.
 // All carry the entry testkit 5c42e291b, which differs from the video host's c9511f7f4 only by the offer's `reserveVideo` key; each one's own live-entry.test.ts differs from the others' (a usage fixture, then the visual decisions), so each is pinned with its own host test and b0268ba83, the newest, is tried first:
 // a revision is judged against the oracle named by its own commit first, and otherwise against the first whose testkits it carries byte for byte, newest first. `context` and `unshare` are what the host's entry frame advertises (LIVE_CLIENT_CONTEXT=1 and
 // LIVE_CLIENT_UNSHARE=1 run the fixture's shared-tab tests; the others prove that the client then sends nothing new, and says so to Dan), `strict` is a host that ENDS a call for an offer key it does not know (LIVE_CLIENT_STRICT=1 runs the fixture's proof of why none is sent).
@@ -108,6 +108,18 @@ const oracles = [
     strict: false,
     testkits: { [ENTRY_TESTKIT]: { commit: "b0268ba83", blob: "5c42e291ba35643dc42129c63f1e74dceb4072ae" }, ...TYPED_TESTKIT },
     host: { file: "apps/backend/src/voice/live-entry.test.ts", blob: "9fd777d2e39a7fcc3fbb5f59ff905ef9d44b0643" },
+    knownHostDefects: [],
+  },
+  {
+    name: "515948461",
+    commit: "515948461",
+    context: true,
+    unshare: false,
+    shares: true,
+    reserve: true,
+    strict: false,
+    testkits: { [ENTRY_TESTKIT]: { commit: "515948461", blob: "5c42e291ba35643dc42129c63f1e74dceb4072ae" }, ...TYPED_TESTKIT },
+    host: { file: "apps/backend/src/voice/live-entry.test.ts", blob: "de2a56e8e8c76b21695f4de3283a33fb31d0da0d" },
     knownHostDefects: [],
   },
   {
