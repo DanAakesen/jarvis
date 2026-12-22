@@ -76,7 +76,7 @@ Browse and edit the owner's Google calendars used by Home, Chat and Voice, in Ag
 
 ### Appearance
 
-iPhone and Windows share the owner Appearance profile: display mode, orb/icon, accents, surface and card overrides, shared finish, opening screen and motion. The paired Watch picks up saved settings when it connects. See [the style guide](docs/ui/style-guide.md#3-glass-and-surfaces) for the native finish.
+iPhone and Windows share the owner Appearance profile: display mode, orb/icon, accents, surface and card overrides, shared finish, opening screen and motion, and the personal backdrop: the dotted page (the default), a custom colour or one private uploaded picture, chosen once and shown on both. Text stays readable on any backdrop without hiding the picture more than it must, and a failed upload never changes the saved choice. The picture is stored privately by the backend, never in the repository. Jarvis can switch the backdrop between dots, a colour and the picture already uploaded through the same Appearance settings as everything else; it cannot upload a picture or read its bytes. Switching never deletes the saved picture, so it stays selectable. Only removing or replacing it deletes the stored copy: the owner's own device does that directly, and Jarvis only as a delete action in a chat or voice turn, never in a background check. The paired Watch picks up saved settings when it connects. See [the style guide](docs/ui/style-guide.md#3-glass-and-surfaces) for the native finish.
 
 ### Workouts
 
