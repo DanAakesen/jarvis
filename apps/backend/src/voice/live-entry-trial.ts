@@ -137,14 +137,14 @@ interface SpokenRequest {
   readonly messageId: string;
 }
 
-/** The saved Live preferences. An unreadable store gives the service defaults and is logged. */
+/** The saved Live preferences. Unreadable settings are logged and fail the call: no defaults are used instead. */
 async function readLivePreferences(app: LiveTrialApp): Promise<VoiceLiveOverrides> {
   try {
     const stored = parseStoredVoiceSettings(await app.settingsStore?.readInternal?.(VOICE_SETTINGS_STORAGE_KEY));
     return stored.shared.live ?? {};
-  } catch {
+  } catch (error) {
     app.log.warn({ failure: 'live_settings_unreadable' }, 'voice.live_entry.failed');
-    return {};
+    throw error;
   }
 }
 
@@ -408,20 +408,7 @@ export function createLiveTrialModule(options: LiveTrialModuleOptions): BackendM
             app.log.warn({ failure: 'shared_view_instruction_unreadable' }, 'voice.live_entry.failed');
           }
         }
-        let live = await readLivePreferences(app);
-        // A saved value the backend model does not take would fail the whole call, so it is left out and logged.
-        if (live.reasoningEffort !== undefined || live.verbosity !== undefined) {
-          const offered = await offeredBackendOptions(app, options.trial.backendDeployment);
-          live = { ...live };
-          if (live.reasoningEffort !== undefined && !offered.reasoningEfforts.includes(live.reasoningEffort)) {
-            app.log.warn({ failure: 'reasoning_effort_not_offered' }, 'voice.live_entry.failed');
-            delete live.reasoningEffort;
-          }
-          if (live.verbosity !== undefined && !offered.verbosities.includes(live.verbosity)) {
-            app.log.warn({ failure: 'verbosity_not_offered' }, 'voice.live_entry.failed');
-            delete live.verbosity;
-          }
-        }
+        const live = await readLivePreferences(app);
         return configFor(shared.trim().length > 0 ? `${instructions}\n\n${shared.trim()}` : instructions, live)();
       };
       const entry = createLiveEntryModule({

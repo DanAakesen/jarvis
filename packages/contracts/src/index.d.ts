@@ -934,8 +934,8 @@ export interface VoiceModelOption {
 
 /**
  * `?scope=windows|iphone&version=3`: `englishStyle` and `options.englishStyle` appear for `windows` only.
- * `voiceModel` is one choice for both devices; `voiceModelShared` is true, and is absent from servers that still
- * keep one choice per device.
+ * `voiceModel` is one choice for both devices; `voiceModelShared` is false only while earlier separate choices differ,
+ * and is absent from servers that still keep one choice per device.
  */
 export interface VoiceSettingsResponseV3 extends VoiceSettingsResponse {
   readonly scope: 'windows' | 'iphone';

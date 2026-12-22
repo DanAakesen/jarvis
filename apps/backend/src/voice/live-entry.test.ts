@@ -5550,30 +5550,30 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
       }
     });
 
-    it('sends an earlier one-device choice with both devices\' calls, and the iPhone\'s where the two differ', async () => {
-      const { store } = preferences({ windows: chosen, iphone: { live: { verbosity: 'high' } } });
-      for (const scope of ['windows', 'iphone'] as const) {
-        const { service } = await startTrialCall({ scope, settingsStore: store, modelCatalogue });
-        const [{ session }] = service.creates as [{ session: Record<string, unknown> }];
-        expect(session.audio).toEqual({ output: { voice: 'marin' } });
-        expect(responsesOf(session)).toMatchObject({ reasoning: { effort: 'high' }, text: { verbosity: 'high' } });
-      }
-    });
-
-    it('applies a saved change at the next offer, and leaves out an effort the deployment no longer accepts, with a log', async () => {
+    it('applies a saved change at the next offer, and sends a saved effort as it is even when the deployment does not list it', async () => {
       const { stored, store } = preferences({});
-      const logs: string[] = [];
-      const { service, device } = await startTrialCall({ settingsStore: store, modelCatalogue, logs });
+      const { service, device } = await startTrialCall({ settingsStore: store, modelCatalogue });
       expect(service.creates[0]!.session).not.toHaveProperty('audio');
 
-      stored.set(VOICE_SETTINGS_STORAGE_KEY, JSON.stringify({ shared: {}, windows: {}, iphone: { live: { voice: 'marin', reasoningEffort: 'medium', verbosity: 'high' } }, updatedAt: null }));
+      stored.set(VOICE_SETTINGS_STORAGE_KEY, JSON.stringify({ shared: { live: { voice: 'marin', reasoningEffort: 'medium', verbosity: 'high' } }, windows: {}, iphone: {}, updatedAt: null }));
       device.offer(offerSdp(2));
       await device.waitFor(() => device.of('jarvis.live.ready').length === 2, 'the second offer');
       const next = service.creates[1]!.session;
       expect(next.audio).toEqual({ output: { voice: 'marin' } });
-      expect(responsesOf(next)).toMatchObject({ text: { verbosity: 'high' } });
-      expect(responsesOf(next)).not.toHaveProperty('reasoning');
-      expect(logs.join('')).toContain('reasoning_effort_not_offered');
+      expect(responsesOf(next)).toMatchObject({ reasoning: { effort: 'medium' }, text: { verbosity: 'high' } });
+    });
+
+    it('refuses the next offer, with no Foundry session on other values, when the saved settings cannot be read', async () => {
+      const { stored, store } = preferences({ shared: chosen });
+      const logs: string[] = [];
+      const { service, device } = await startTrialCall({ settingsStore: store, modelCatalogue, logs });
+
+      stored.set(VOICE_SETTINGS_STORAGE_KEY, '{');
+      device.offer(offerSdp(2));
+      await device.waitFor(() => device.of('jarvis.live.refused').length === 1, 'the refusal');
+      expect(device.of('jarvis.live.refused')).toEqual([{ type: 'jarvis.live.refused', status: 'fallback', reason: 'create_failed' }]);
+      expect(service.creates).toHaveLength(1);
+      expect(logs.join('')).toContain('live_settings_unreadable');
     });
 
     // The backend deployment the Live trial is configured with in production. SIMULATED: the ARM listing, Foundry and both devices.
@@ -5618,22 +5618,11 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
       expect(responsesOf(iphone.service.creates[0]!.session)).toMatchObject({ reasoning: { effort: 'none' }, text: { verbosity: 'high' } });
 
       await save(iphone.app, 'iphone', { reasoningEffort: 'xhigh', verbosity: 'low' });
+      // Saving does not touch a call that is already running.
+      expect(windows.service.received(windows.sessionId).map(frame => frame.type)).not.toContain('session.update');
       windows.device.offer(offerSdp(2));
       await windows.device.waitFor(() => windows.device.of('jarvis.live.ready').length === 2, 'the second offer');
       expect(responsesOf(windows.service.creates[1]!.session)).toMatchObject({ reasoning: { effort: 'xhigh' }, text: { verbosity: 'low' } });
-    });
-
-    // A value the service refuses would fail every call, so nothing unverified may reach the session body.
-    it('still places the call, without them, when the backend model documents neither option or the voice is unverified', async () => {
-      const { store } = preferences({ iphone: { voiceModel: 'live', live: { voice: 'cedar', reasoningEffort: 'high', verbosity: 'low' } } });
-      const logs: string[] = [];
-      const { service } = await startTrialCall({ settingsStore: store, logs });
-      const [{ session }] = service.creates as [{ session: Record<string, unknown> }];
-      expect(session).not.toHaveProperty('audio');
-      expect(responsesOf(session)).not.toHaveProperty('reasoning');
-      expect(responsesOf(session)).not.toHaveProperty('text');
-      expect(logs.join('')).toContain('reasoning_effort_not_offered');
-      expect(logs.join('')).toContain('verbosity_not_offered');
     });
   });
 
