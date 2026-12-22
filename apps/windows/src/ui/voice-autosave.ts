@@ -1,4 +1,5 @@
 import {
+  applyVoicePayload,
   buildVoiceSavePayload,
   changedVoiceFields,
   conflictCurrentProfile,
@@ -94,9 +95,8 @@ export function createVoiceAutoSave(options: {
     update({ profile: null, saving: false, error, replaced: "" });
   }
 
-  /** Takes a newer profile: unsaved changes move onto it, except a setting that changed elsewhere meanwhile. */
-  function rebase(latest: VoiceSettingsState) {
-    const previous = view.profile;
+  /** Takes a newer profile: unsaved changes move onto it, except a setting that changed elsewhere since `previous`. */
+  function rebase(latest: VoiceSettingsState, previous = view.profile) {
     confirm(latest);
     const unsaved = draft.get();
     if (!previous || previous.revision === latest.revision || !Object.keys(unsaved).length) return;
@@ -237,11 +237,13 @@ export function createVoiceAutoSave(options: {
       }
       if (mine !== generation) return;
       const outcome = reconcileVoiceReadback(profile, payload, latest, message);
-      confirm(latest);
       if (outcome.verified) {
         forget(sending, fields);
+        // The readback may also hold newer choices from iPhone; this PC's own write is not one of them.
+        rebase(latest, applyVoicePayload(profile, payload));
         continue;
       }
+      confirm(latest);
       return abandon(outcome.error, outcome.label);
     }
   }

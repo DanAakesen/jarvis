@@ -500,11 +500,16 @@ test("One Voice model for both devices: every pick is sent, and a newer shared c
 
 // A stand-in for /settings/voice: a named setting becomes one value for both devices, even when it stays the same, and a
 // stale revision is refused. The revision covers what every device holds, so a write that changes nothing keeps it.
+// `iphone` names the settings iPhone reads differently; like the backend, a profile lists them in unsharedSettings.
 function voiceServer(initial, iphone = []) {
   let state = structuredClone(initial);
   let revisions = 0;
   const separate = new Set(iphone);
   const writes = [];
+  const shown = () => {
+    const unsharedSettings = [...separate].filter(name => !name.startsWith("live."));
+    return structuredClone(unsharedSettings.length ? { ...state, unsharedSettings } : state);
+  };
   const apply = ({ live, ...fields }) => {
     const named = [...Object.keys(fields), ...Object.keys(live ?? {}).map(key => "live." + key)];
     const joined = named.filter(name => separate.delete(name)).length;
@@ -515,15 +520,15 @@ function voiceServer(initial, iphone = []) {
   return {
     writes,
     separate: () => [...separate],
-    get: () => structuredClone(state),
+    get: shown,
     elsewhere: apply,
     request: async (operation, input) => {
-      if (operation === "voiceSettings") return structuredClone(state);
+      if (operation === "voiceSettings") return shown();
       const { expectedRevision, version, ...patch } = input;
-      if (expectedRevision !== state.revision) return { conflict: { error: "voice_settings_changed", current: structuredClone(state) } };
+      if (expectedRevision !== state.revision) return { conflict: { error: "voice_settings_changed", current: shown() } };
       writes.push(patch);
       apply(patch);
-      return structuredClone(state);
+      return shown();
     },
   };
 }
@@ -532,7 +537,7 @@ function autoSave(initial, { request, iphone, ...options } = {}) {
   const server = voiceServer(initial, iphone);
   const draft = settingsDraft({});
   const saver = createVoiceAutoSave({ draft, request: request ? (...args) => request(server, ...args) : server.request, ...options });
-  saver.adopt(initial);
+  saver.adopt(server.get());
   return { server, draft, saver };
 }
 
@@ -577,6 +582,69 @@ test("A pick made on a stale screen keeps a newer value of that setting; an unre
   await saver.settled();
   assert.deepEqual(server.writes, [{ voice: "marin" }]);
   assert.deepEqual([server.get().turnDetectionEagerness, server.separate().includes("voice"), saver.get().replaced], ["high", false, ""]);
+});
+
+test("A setting iPhone has shared since the screen was read keeps iPhone's choice, even when this PC shows the same value", async () => {
+  const { server, draft, saver } = autoSave(v4State, { iphone: ["voice", "speed"] });
+  server.elsewhere({ voice: "marin" });
+  saver.edit("voice", "cedar");
+  await saver.settled();
+  assert.deepEqual([server.writes, server.get().voice, draft.get()], [[], "marin", {}]);
+  assert.match(saver.get().replaced, /Voice → Cedar/);
+
+  saver.edit("speed", 1.25);
+  await saver.settled();
+  assert.deepEqual(server.writes, [{ speed: 1.25 }]);
+});
+
+test("A failed save of a setting iPhone still reads differently is not reported saved after an unrelated change", async () => {
+  // The revision moves either way, and the value this PC shows already matches what was sent.
+  for (const unrelated of [{ turnDetectionEagerness: "high" }, null]) {
+    const { server, draft, saver } = autoSave(v4State, {
+      iphone: ["voice"],
+      request: async (held, operation, input) => {
+        if (operation !== "saveVoiceSettings") return held.request(operation, input);
+        if (unrelated) held.elsewhere(unrelated);
+        throw new Error("Jarvis returned HTTP 500.");
+      },
+    });
+    saver.edit("voice", "marin");
+    await saver.settled();
+    assert.deepEqual([server.writes, server.separate(), draft.get()], [[], ["voice"], {}]);
+    assert.match(saver.get().error, /^Not saved: Voice → Marin\. .*iPhone still has a different choice/);
+  }
+  const still = { ...v4State, revision: REV_2, unsharedSettings: ["voice"] };
+  assert.equal(saveVoiceReceiptMatches(still, { expectedRevision: REV_1, voice: "marin" }), false);
+  assert.equal(saveVoiceReceiptMatches(still, { expectedRevision: REV_1, speed: 1 }), true);
+});
+
+test("A choice queued behind a lost answer keeps what iPhone saved after this PC's write, and still saves over that write", async () => {
+  for (const [first, queued, phone, writes] of [
+    [["speed", 1.1], ["voice", "cedar"], { voice: "ash" }, [{ speed: 1.1 }]],
+    [["speed", 1.1], ["speed", 1.2], null, [{ speed: 1.1 }, { speed: 1.2 }]],
+    // This PC's own write is what shares the setting; that is not another device's change.
+    [["voice", "marin"], ["voice", "cedar"], null, [{ voice: "marin" }, { voice: "cedar" }]],
+    [["voiceModel", "realtime"], ["voiceModel", "live"], null, [{ voiceModel: "realtime" }, { voiceModel: "live" }]],
+  ]) {
+    let lost = false;
+    let server, saver;
+    ({ server, saver } = autoSave({ ...v4State, voiceModelShared: false }, {
+      iphone: ["voice"],
+      request: async (held, operation, input) => {
+        const answer = await held.request(operation, input);
+        if (operation !== "saveVoiceSettings" || lost) return answer;
+        lost = true;
+        saver.edit(...queued);
+        if (phone) held.elsewhere(phone);
+        throw new Error("Jarvis returned HTTP 500.");
+      },
+    }));
+    saver.edit(...first);
+    await saver.settled();
+    assert.deepEqual(server.writes, writes);
+    if (phone) assert.deepEqual([server.get().voice, /Voice → Cedar/.test(saver.get().replaced)], ["ash", true]);
+    else assert.deepEqual([saver.get().error, saver.get().replaced], ["", ""]);
+  }
 });
 
 test("Each change is saved at once; showing a profile writes nothing, and the shown value chosen again is sent", async () => {

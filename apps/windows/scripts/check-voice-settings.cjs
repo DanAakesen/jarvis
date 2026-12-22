@@ -753,6 +753,7 @@ void app.whenReady().then(async () => {
     if (find('[aria-label="English delivery"] [aria-pressed="true"]')?.textContent !== "Natural" || find('select[name="voice.voice"]').value !== "echo") throw Error("v2 409 did not adopt the carried profile");
     if (Object.keys(controller.drafts.voice.get()).length !== 0) throw Error("v2 409 kept the older edit although the server holds a newer voice");
     if (!/Not saved: Voice → Cedar\. The newer value is shown\./.test(find('[data-voice-settings="ready"] .voice-conflict')?.textContent || "")) throw Error("v2 409 did not say the older edit was dropped");
+    if (voiceText().includes("Saved automatically")) throw Error("A dropped change was still shown as saved");
 
     // 9e. Version 3 server (#2634): Voice model is the first row, shows what the server says, keeps Live 1.2 off with a reason while this app cannot start it,
     // saves a choice at once on the v3 wire, switches back the same way, and never starts a call from Settings.

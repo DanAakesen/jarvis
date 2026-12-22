@@ -61,6 +61,8 @@ export type VoiceSettingsState = {
   voiceModel?: VoiceModel;
   /** Present when the server keeps one Voice model for iPhone and Windows; false while their earlier separate choices still differ. */
   voiceModelShared?: boolean;
+  /** Shared settings iPhone still reads differently from this PC; absent when there are none. */
+  unsharedSettings?: string[];
   /** Present only on a version 4 response. Absent means the server does not offer Live 1.2 preferences. */
   live?: VoiceLiveSettings;
   options: VoiceSettingsOptions;
@@ -161,9 +163,19 @@ export const LOCAL_VOICE_FIELDS: readonly VoiceEditableField[] = ["noiseReductio
 const shownVoiceValue = (state: VoiceSettingsState, field: VoiceEditableField): unknown =>
   isLiveField(field) ? state.live?.[LIVE_FIELDS[field]] : state[field];
 
+/** True while iPhone still holds another value, so the one shown here is this PC's alone. */
+function readDifferently(state: VoiceSettingsState, field: string): boolean {
+  return field === "voiceModel" ? state.voiceModelShared === false : !!state.unsharedSettings?.includes(field);
+}
+
+/** Saving a setting shares it, so a sent one that iPhone still reads differently was not saved, whatever is shown here. */
+function sentStillApart(state: VoiceSettingsState, payload: VoiceSavePayload): boolean {
+  return Object.keys(payload).some(field => readDifferently(state, field));
+}
+
 /** True when the profile already holds this value wherever it applies. A null English delivery means the server default. */
 function voiceValueHeld(state: VoiceSettingsState, field: VoiceEditableField, value: unknown): boolean {
-  if (field === "voiceModel" && state.voiceModelShared === false) return false;
+  if (readDifferently(state, field)) return false;
   if (field === "speed") return typeof value === "number" && sameVoiceSpeed(value, state.speed);
   return shownVoiceValue(state, field) === (field === "englishStyle" ? value ?? DEFAULT_ENGLISH_STYLE : value);
 }
@@ -296,6 +308,7 @@ export function isVoiceSettings(value: unknown): value is VoiceSettingsState {
   // The Voice model and its offered list come together or not at all. Like the contract, a stored model the list does not name is still a valid profile.
   if ((value.voiceModel === undefined) !== (voiceModels === undefined)) return false;
   if (value.voiceModelShared !== undefined && typeof value.voiceModelShared !== "boolean") return false;
+  if (value.unsharedSettings !== undefined && (!Array.isArray(value.unsharedSettings) || !value.unsharedSettings.every(item => isVoiceToken(item)))) return false;
   if (value.voiceModel !== undefined) {
     if (!isVoiceModel(value.voiceModel) || !isVoiceModelList(voiceModels)) return false;
   }
@@ -422,9 +435,9 @@ export type VoiceConflictOutcome = {
  */
 export function reconcileVoiceConflict(previous: VoiceSettingsState, attempted: VoiceSettingsDraft, latest: VoiceSettingsState): VoiceConflictOutcome {
   const wanted = changedVoiceFields(previous, attempted);
-  // Another device that joined two separate model choices changed it, even when it kept the one shown here.
+  // Another device that joined two separate choices made a newer one, even when it kept the value shown here.
   const serverChanged = (field: VoiceEditableField) =>
-    (field === "voiceModel" && previous.voiceModelShared === false && latest.voiceModelShared !== false) ||
+    (readDifferently(previous, field) && !readDifferently(latest, field)) ||
     (field === "speed" ? !sameVoiceSpeed(previous.speed, latest.speed) : shownVoiceValue(previous, field) !== shownVoiceValue(latest, field));
   const payload: VoiceSavePayload = { expectedRevision: latest.revision };
   for (const field of wanted) if (!serverChanged(field)) putVoiceValue(payload, field, attempted[field]);
@@ -689,7 +702,7 @@ export function buildVoiceSavePayload(
   return { payload };
 }
 
-export function payloadMatchesVoiceState(state: VoiceSettingsState, payload: VoiceSavePayload): boolean {
+function shownValuesMatch(state: VoiceSettingsState, payload: VoiceSavePayload): boolean {
   if (payload.voice !== undefined && state.voice !== payload.voice) return false;
   if (payload.voiceModel !== undefined && state.voiceModel !== payload.voiceModel) return false;
   if (payload.englishStyle !== undefined && state.englishStyle !== (payload.englishStyle ?? DEFAULT_ENGLISH_STYLE)) return false;
@@ -701,8 +714,24 @@ export function payloadMatchesVoiceState(state: VoiceSettingsState, payload: Voi
   for (const [key, value] of Object.entries(payload.live ?? {})) {
     if (state.live?.[key as keyof VoiceLiveSettings] !== value) return false;
   }
-  // A sent model choice the devices still hold separately was not written, whatever model is shown.
-  return payload.voiceModel === undefined || state.voiceModelShared !== false;
+  return true;
+}
+
+export function payloadMatchesVoiceState(state: VoiceSettingsState, payload: VoiceSavePayload): boolean {
+  return shownValuesMatch(state, payload) && !sentStillApart(state, payload);
+}
+
+/** The profile this PC's write leaves behind: what was sent, now read by iPhone too. */
+export function applyVoicePayload(state: VoiceSettingsState, payload: VoiceSavePayload): VoiceSettingsState {
+  const { expectedRevision: _revision, version: _version, live, englishStyle, ...sent } = payload;
+  return {
+    ...state,
+    ...sent,
+    ...(englishStyle !== undefined ? { englishStyle: englishStyle ?? DEFAULT_ENGLISH_STYLE } : {}),
+    ...(sent.voiceModel ? { voiceModelShared: true } : {}),
+    ...(live && state.live ? { live: { ...state.live, ...live } } : {}),
+    unsharedSettings: state.unsharedSettings?.filter(field => !Object.hasOwn(sent, field)),
+  };
 }
 
 export function saveVoiceReceiptMatches(response: unknown, payload: VoiceSavePayload): response is VoiceSettingsState {
@@ -764,15 +793,18 @@ export function reconcileVoiceReadback(
 ): VoiceReadbackOutcome {
   // Picking the shown value matches before it is written, so matching values with an unmoved revision prove nothing.
   const moved = latest.revision !== previous.revision;
-  const matches = payloadMatchesVoiceState(latest, payload);
-  if (moved && matches) return { verified: true, error: "" };
+  const matches = shownValuesMatch(latest, payload);
+  const apart = sentStillApart(latest, payload);
+  if (moved && matches && !apart) return { verified: true, error: "" };
   const profile = describeVoiceProfile(latest);
-  const found = moved
-    ? `Readback showed your voice settings changed on the server to ${profile}.`
-    : matches
-      ? `This PC reads ${profile}, but the readback cannot show whether the choice reached iPhone.`
-      : `Readback confirmed your voice settings are still set to ${profile}.`;
-  return { verified: false, error: `${originalMessage} ${found}`, label: !moved && !matches ? "Not saved" : "Could not confirm" };
+  const found = apart && matches
+    ? `This PC reads ${profile}, but iPhone still has a different choice.`
+    : moved
+      ? `Readback showed your voice settings changed on the server to ${profile}.`
+      : matches
+        ? `This PC reads ${profile}, but the readback cannot show whether the choice reached iPhone.`
+        : `Readback confirmed your voice settings are still set to ${profile}.`;
+  return { verified: false, error: `${originalMessage} ${found}`, label: apart || (!moved && !matches) ? "Not saved" : "Could not confirm" };
 }
 
 export function formatVoiceName(voice: string): string {
