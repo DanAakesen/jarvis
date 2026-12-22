@@ -1,6 +1,6 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { GoogleApiError, type GoogleApiClient } from './api-client.js';
-import type { SettingsStore } from '../core/settings.js';
+import type { InternalSettingWrite, SettingsStore } from '../core/settings.js';
 
 type Json = Record<string, unknown>;
 
@@ -84,6 +84,8 @@ export interface WorkMirrorSettings {
   readonly privateVisibility: boolean;
   /** Previous mirror addresses still waiting to be removed from upcoming events. */
   readonly retiringEmails: readonly string[];
+  /** Cleanup token per retiring address (lowercase key), empty for entries queued before tokens existed. */
+  readonly retiringTokens: Readonly<Record<string, string>>;
   /** Active mirror address (if set) plus any retiring addresses still treated as mirror addresses by guards. */
   readonly guardEmails: readonly string[];
 }
@@ -91,12 +93,19 @@ export interface WorkMirrorSettings {
 const EMPTY_WORK_MIRROR_SETTINGS: WorkMirrorSettings = Object.freeze({
   privateVisibility: true,
   retiringEmails: [],
+  retiringTokens: {},
   guardEmails: [],
 });
 
 interface WorkMirrorCleanupState {
   readonly pendingEmails: readonly string[];
   readonly updatedAt: string;
+  /** One token per pending address, replaced whenever the address is queued again, so a stale pass cannot clear a newer cleanup. */
+  readonly tokens?: Readonly<Record<string, string>>;
+}
+
+function cleanupTokenKey(email: string): string {
+  return email.trim().toLowerCase();
 }
 
 function parseCleanupState(raw: string | undefined): WorkMirrorCleanupState | undefined {
@@ -114,9 +123,18 @@ function parseCleanupState(raw: string | undefined): WorkMirrorCleanupState | un
       seen.add(key);
       pendingEmails.push(normalized);
     }
+    const kept = pendingEmails.slice(-MAX_PENDING_CLEANUP_EMAILS);
+    const tokens: Record<string, string> = {};
+    if (isRecord(parsed.tokens)) {
+      for (const email of kept) {
+        const token = parsed.tokens[cleanupTokenKey(email)];
+        if (typeof token === 'string' && token.length > 0 && token.length <= 64) tokens[cleanupTokenKey(email)] = token;
+      }
+    }
     return {
-      pendingEmails: pendingEmails.slice(-MAX_PENDING_CLEANUP_EMAILS),
+      pendingEmails: kept,
       updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : '',
+      tokens,
     };
   } catch {
     return undefined;
@@ -140,8 +158,13 @@ export async function readWorkMirrorSettings(settingsStore?: SettingsStore | nul
   const privateVisibility = typeof rawPrivate === 'boolean' ? rawPrivate : true;
   const cleanup = parseCleanupState(await settingsStore.readInternal?.(WORK_MIRROR_CLEANUP_KEY));
   const retiringEmails = (cleanup?.pendingEmails ?? []).filter((candidate) => !sameEmail(candidate, email));
+  const retiringTokens: Record<string, string> = {};
+  for (const candidate of retiringEmails) {
+    const token = cleanup?.tokens?.[cleanupTokenKey(candidate)];
+    if (token) retiringTokens[cleanupTokenKey(candidate)] = token;
+  }
   const guardEmails = [...(email ? [email] : []), ...retiringEmails];
-  return { ...(email ? { email } : {}), privateVisibility, retiringEmails, guardEmails };
+  return { ...(email ? { email } : {}), privateVisibility, retiringEmails, retiringTokens, guardEmails };
 }
 
 /**
@@ -164,6 +187,82 @@ export async function readWorkMirrorEmail(settingsStore?: SettingsStore | null):
   return (await readWorkMirrorSettings(settingsStore)).email;
 }
 
+export type WorkMirrorStatePlan = {
+  readonly writes: readonly InternalSettingWrite[];
+  readonly runBackground: boolean;
+};
+
+/**
+ * Plans the internal cleanup and backfill markers for a work-mirror address change so they commit in the
+ * same store transaction as the setting itself. The cleanup write is guarded by the raw value read here;
+ * a competing change makes the commit throw `InternalSettingConflict` and the caller re-plans.
+ */
+export async function planWorkMirrorEmailChange(
+  settingsStore: SettingsStore,
+  previousEmail: unknown,
+  nextEmail: unknown,
+  now: Date = new Date(),
+): Promise<WorkMirrorStatePlan> {
+  const previous = normalizeMirrorEmail(previousEmail);
+  const next = normalizeMirrorEmail(nextEmail);
+  const emailChanged = !sameEmail(previous, next) && (previous !== undefined || next !== undefined);
+  const rawCleanup = await settingsStore.readInternal?.(WORK_MIRROR_CLEANUP_KEY);
+  const existingState = parseCleanupState(rawCleanup);
+  const existing = existingState?.pendingEmails ?? [];
+  const updated = existing.filter((candidate) => !sameEmail(candidate, next));
+  const tokens: Record<string, string> = {};
+  for (const candidate of updated) {
+    const token = existingState?.tokens?.[cleanupTokenKey(candidate)];
+    if (token) tokens[cleanupTokenKey(candidate)] = token;
+  }
+  if (previous && !sameEmail(previous, next) && !updated.some((candidate) => sameEmail(candidate, previous))) {
+    updated.push(previous);
+    tokens[cleanupTokenKey(previous)] = randomUUID();
+  }
+  const bounded = updated.slice(-MAX_PENDING_CLEANUP_EMAILS);
+  const boundedTokens: Record<string, string> = {};
+  for (const candidate of bounded) {
+    const token = tokens[cleanupTokenKey(candidate)];
+    if (token) boundedTokens[cleanupTokenKey(candidate)] = token;
+  }
+  const cleanupChanged = bounded.length !== existing.length || bounded.some((item, index) => item !== existing[index]);
+  const writes: InternalSettingWrite[] = [];
+  if (cleanupChanged) {
+    writes.push({
+      key: WORK_MIRROR_CLEANUP_KEY,
+      expected: rawCleanup ?? null,
+      value: JSON.stringify({ pendingEmails: bounded, updatedAt: now.toISOString(), tokens: boundedTokens } satisfies WorkMirrorCleanupState),
+    });
+  }
+  if (emailChanged) {
+    writes.push({
+      key: WORK_MIRROR_BACKFILL_KEY,
+      value: JSON.stringify({
+        emailHash: next ? mirrorEmailHash(next) : '',
+        status: 'pending',
+        updatedAt: now.toISOString(),
+        generation: randomUUID(),
+      } satisfies WorkMirrorBackfillState),
+    });
+  }
+  return { writes, runBackground: bounded.length > 0 || next !== undefined };
+}
+
+/** Marker for a `PATCH /settings` address save that must not trigger retroactive work; commits with the setting. */
+export function planWorkMirrorDefaultsWithoutBackfill(nextEmail: unknown, now: Date = new Date()): readonly InternalSettingWrite[] {
+  const next = normalizeMirrorEmail(nextEmail);
+  return [{
+    key: WORK_MIRROR_BACKFILL_KEY,
+    value: JSON.stringify({
+      emailHash: next ? mirrorEmailHash(next) : '',
+      status: 'completed',
+      updatedAt: now.toISOString(),
+      completedAt: now.toISOString(),
+      generation: randomUUID(),
+    } satisfies WorkMirrorBackfillState),
+  }];
+}
+
 /**
  * Records a change or clear of `calendar.workMirrorEmail` so invitations Jarvis added can be removed
  * from upcoming events in a restart-safe pass (and stays excluded from guest guards until that pass completes), and
@@ -176,31 +275,10 @@ export async function recordWorkMirrorEmailChange(
   nextEmail: unknown,
   now: Date = new Date(),
 ): Promise<boolean> {
-  const previous = normalizeMirrorEmail(previousEmail);
-  const next = normalizeMirrorEmail(nextEmail);
-  const emailChanged = !sameEmail(previous, next) && (previous !== undefined || next !== undefined);
   return withMirrorStateLock(settingsStore, async () => {
-    const existing = parseCleanupState(await settingsStore.readInternal?.(WORK_MIRROR_CLEANUP_KEY))?.pendingEmails ?? [];
-    const updated = existing.filter((candidate) => !sameEmail(candidate, next));
-    if (previous && !sameEmail(previous, next) && !updated.some((candidate) => sameEmail(candidate, previous))) {
-      updated.push(previous);
-    }
-    const bounded = updated.slice(-MAX_PENDING_CLEANUP_EMAILS);
-    const cleanupChanged = bounded.length !== existing.length || bounded.some((item, index) => item !== existing[index]);
-    if (cleanupChanged) {
-      await settingsStore.writeInternal?.(WORK_MIRROR_CLEANUP_KEY, JSON.stringify({
-        pendingEmails: bounded,
-        updatedAt: now.toISOString(),
-      } satisfies WorkMirrorCleanupState));
-    }
-    if (emailChanged) {
-      await settingsStore.writeInternal?.(WORK_MIRROR_BACKFILL_KEY, JSON.stringify({
-        emailHash: next ? mirrorEmailHash(next) : '',
-        status: 'pending',
-        updatedAt: now.toISOString(),
-      } satisfies WorkMirrorBackfillState));
-    }
-    return bounded.length > 0 || next !== undefined;
+    const plan = await planWorkMirrorEmailChange(settingsStore, previousEmail, nextEmail, now);
+    for (const entry of plan.writes) await settingsStore.writeInternal?.(entry.key, entry.value);
+    return plan.runBackground;
   });
 }
 
@@ -566,6 +644,8 @@ interface WorkMirrorBackfillState {
   readonly status: 'pending' | 'completed';
   readonly updatedAt: string;
   readonly completedAt?: string;
+  /** Minted for every address change; a pass may only write or finish the marker it started from. */
+  readonly generation?: string;
 }
 
 function parseBackfillState(raw: string | undefined): WorkMirrorBackfillState | undefined {
@@ -579,29 +659,46 @@ function parseBackfillState(raw: string | undefined): WorkMirrorBackfillState | 
       status: parsed.status,
       updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : '',
       ...(typeof parsed.completedAt === 'string' ? { completedAt: parsed.completedAt } : {}),
+      ...(typeof parsed.generation === 'string' && parsed.generation ? { generation: parsed.generation } : {}),
     };
   } catch {
     return undefined;
   }
 }
 
+/** Writes the backfill marker only while it still holds the raw value this pass read, so an older pass cannot overwrite a newer edit. */
+async function writeBackfillStateIfUnchanged(settingsStore: SettingsStore, expected: string | undefined, value: string): Promise<boolean> {
+  if (settingsStore.compareAndWriteInternal) return (await settingsStore.compareAndWriteInternal(WORK_MIRROR_BACKFILL_KEY, expected, value)).ok;
+  return withMirrorStateLock(settingsStore, async () => {
+    if ((await settingsStore.readInternal?.(WORK_MIRROR_BACKFILL_KEY)) !== expected) return false;
+    await settingsStore.writeInternal?.(WORK_MIRROR_BACKFILL_KEY, value);
+    return true;
+  });
+}
+
 export async function workMirrorNeedsBackfill(settingsStore: SettingsStore): Promise<{
   needed: boolean;
   mirrorEmail?: string;
   retiringEmails?: readonly string[];
+  /** Cleanup token per retiring address as read with the list; the pass may only clear the entry it read. */
+  retiringTokens?: Readonly<Record<string, string>>;
+  /** The marker as read when a pass is needed, for the conditional write that starts it. */
+  marker?: { readonly raw: string | undefined; readonly generation: string };
 }> {
   const settings = await readWorkMirrorSettings(settingsStore);
   const retiringEmails = settings.retiringEmails;
   let needsAdd = false;
+  const rawMarker = await settingsStore.readInternal?.(WORK_MIRROR_BACKFILL_KEY);
+  const state = parseBackfillState(rawMarker);
   if (settings.email) {
-    const state = parseBackfillState(await settingsStore.readInternal?.(WORK_MIRROR_BACKFILL_KEY));
     needsAdd = !(state && state.emailHash === mirrorEmailHash(settings.email) && state.status === 'completed');
   }
   const needed = retiringEmails.length > 0 || needsAdd;
   return {
     needed,
     ...(needsAdd && settings.email ? { mirrorEmail: settings.email } : {}),
-    ...(retiringEmails.length > 0 ? { retiringEmails } : {}),
+    ...(retiringEmails.length > 0 ? { retiringEmails, retiringTokens: settings.retiringTokens } : {}),
+    ...(needed ? { marker: { raw: rawMarker, generation: state?.generation ?? '' } } : {}),
   };
 }
 
@@ -682,6 +779,22 @@ export async function runWorkCalendarMirrorBackfill(options: {
   const { privateVisibility } = await readWorkMirrorSettings(options.settingsStore);
   const startedAt = nowFn();
   const timeMax = new Date(startedAt.getTime() + WORK_MIRROR_BACKFILL_DAYS * 86_400_000);
+  // Every invitation this pass sends must belong to the address and marker generation it started from.
+  let generation = check.marker?.generation ?? '';
+  const isCurrentGeneration = async (email: string): Promise<boolean> => {
+    const latest = await readWorkMirrorEmail(options.settingsStore);
+    if (!latest || mirrorEmailHash(latest) !== mirrorEmailHash(email)) return false;
+    const state = parseBackfillState(await options.settingsStore.readInternal?.(WORK_MIRROR_BACKFILL_KEY));
+    return (state?.generation ?? '') === generation;
+  };
+
+  // A retired address is only removed while the cleanup entry this pass read is still the queued one; an edit that restored
+  // the address, or queued it again, hands the work to that edit's own pass.
+  const isRetirementCurrent = async (email: string): Promise<boolean> => {
+    const latest = await readWorkMirrorSettings(options.settingsStore);
+    if (!latest.retiringEmails.some((candidate) => sameEmail(candidate, email))) return false;
+    return (latest.retiringTokens[cleanupTokenKey(email)] ?? '') === (check.retiringTokens?.[cleanupTokenKey(email)] ?? '');
+  };
 
   let mirrored = 0;
   let removed = 0;
@@ -732,10 +845,14 @@ export async function runWorkCalendarMirrorBackfill(options: {
           await sleepFn(patchDelayMs, options.signal);
           if (options.signal.aborted) return partialResult('aborted');
         }
-        // Replace a retired invitation in one conditional change so the other guests get just one update.
+        // Replace a retired invitation in one conditional change so the other guests get just one update. The new address is
+        // only invited while it is still the saved address and the marker generation this pass started from is unchanged.
+        // Immediately before the write: an edit during the listing or the delay may have restored or re-queued this address.
+        if (!(await isRetirementCurrent(oldEmail))) return partialResult('aborted');
         const nextEmail = check.mirrorEmail;
         const replace = nextEmail && !hasMirrorAttendee(item, nextEmail) &&
-          canMirrorExistingEvent(item, startedAt, options.timeZone, { trustedFutureSeries: true });
+          canMirrorExistingEvent(item, startedAt, options.timeZone, { trustedFutureSeries: true }) &&
+          await isCurrentGeneration(nextEmail);
         const attendees = withoutMirrorAttendee(item.attendees, oldEmail);
         try {
           await options.google.request('calendar', `/calendars/primary/events/${encodeURIComponent(id)}?sendUpdates=all`, {
@@ -775,11 +892,24 @@ export async function runWorkCalendarMirrorBackfill(options: {
     }
     const abortedDuringSave = await withMirrorStateLock(options.settingsStore, async () => {
       if (options.signal.aborted) return true;
-      const latestPending = parseCleanupState(await options.settingsStore.readInternal?.(WORK_MIRROR_CLEANUP_KEY))?.pendingEmails ?? [];
+      const latestState = parseCleanupState(await options.settingsStore.readInternal?.(WORK_MIRROR_CLEANUP_KEY));
+      const latestPending = latestState?.pendingEmails ?? [];
+      // Only the entry this pass read may be cleared; a newer queueing of the same address keeps its own cleanup.
+      const queuedToken = latestState?.tokens?.[cleanupTokenKey(oldEmail)] ?? '';
+      if (latestPending.some((candidate) => sameEmail(candidate, oldEmail)) &&
+          queuedToken !== (check.retiringTokens?.[cleanupTokenKey(oldEmail)] ?? '')) {
+        return false;
+      }
       const remaining = latestPending.filter((candidate) => !sameEmail(candidate, oldEmail));
+      const remainingTokens: Record<string, string> = {};
+      for (const candidate of remaining) {
+        const token = latestState?.tokens?.[cleanupTokenKey(candidate)];
+        if (token) remainingTokens[cleanupTokenKey(candidate)] = token;
+      }
       await options.settingsStore.writeInternal?.(WORK_MIRROR_CLEANUP_KEY, JSON.stringify({
         pendingEmails: remaining,
         updatedAt: nowFn().toISOString(),
+        tokens: remainingTokens,
       } satisfies WorkMirrorCleanupState));
       return false;
     });
@@ -792,11 +922,12 @@ export async function runWorkCalendarMirrorBackfill(options: {
     const { retiringEmails } = await readWorkMirrorSettings(options.settingsStore);
     const emailHash = mirrorEmailHash(mirrorEmail);
     const pendingAt = nowFn().toISOString();
-    await withMirrorStateLock(options.settingsStore, async () => {
-      await options.settingsStore.writeInternal?.(WORK_MIRROR_BACKFILL_KEY, JSON.stringify({
-        emailHash, status: 'pending', updatedAt: pendingAt,
-      } satisfies WorkMirrorBackfillState));
-    });
+    generation = generation || randomUUID();
+    const pendingRaw = JSON.stringify({
+      emailHash, status: 'pending', updatedAt: pendingAt, generation,
+    } satisfies WorkMirrorBackfillState);
+    // Only the marker this pass read may become pending; a newer edit keeps its own marker and this pass stops.
+    if (!(await writeBackfillStateIfUnchanged(options.settingsStore, check.marker?.raw, pendingRaw))) return partialResult('aborted');
 
     let pageToken: string | undefined;
     const seenTokens = new Set<string>();
@@ -835,6 +966,8 @@ export async function runWorkCalendarMirrorBackfill(options: {
           await sleepFn(patchDelayMs, options.signal);
           if (options.signal.aborted) return partialResult('aborted');
         }
+        // An edit made while this pass was listing or waiting stops it before any invitation to the stale address.
+        if (!(await isCurrentGeneration(mirrorEmail))) return partialResult('aborted');
         try {
           await options.google.request('calendar', `/calendars/primary/events/${encodeURIComponent(id)}?sendUpdates=all`, {
             method: 'PATCH',
@@ -871,21 +1004,15 @@ export async function runWorkCalendarMirrorBackfill(options: {
       pageToken = next;
     }
 
-    // Only mark completed when the pass finished in full and the address did not change mid-pass.
-    const abortedDuringSave = await withMirrorStateLock(options.settingsStore, async () => {
-      if (options.signal.aborted) return true;
-      const latestEmail = await readWorkMirrorEmail(options.settingsStore);
-      const currentState = parseBackfillState(await options.settingsStore.readInternal?.(WORK_MIRROR_BACKFILL_KEY));
-      if (latestEmail && mirrorEmailHash(latestEmail) === emailHash &&
-          currentState?.emailHash === emailHash && currentState.updatedAt === pendingAt) {
-        const finishedAt = nowFn().toISOString();
-        await options.settingsStore.writeInternal?.(WORK_MIRROR_BACKFILL_KEY, JSON.stringify({
-          emailHash, status: 'completed', updatedAt: finishedAt, completedAt: finishedAt,
-        } satisfies WorkMirrorBackfillState));
-      }
-      return false;
-    });
-    if (abortedDuringSave) return partialResult('aborted');
+    // Only mark completed when the pass finished in full and no edit replaced the marker it wrote.
+    if (options.signal.aborted) return partialResult('aborted');
+    const latestEmail = await readWorkMirrorEmail(options.settingsStore);
+    if (latestEmail && mirrorEmailHash(latestEmail) === emailHash) {
+      const finishedAt = nowFn().toISOString();
+      await writeBackfillStateIfUnchanged(options.settingsStore, pendingRaw, JSON.stringify({
+        emailHash, status: 'completed', updatedAt: finishedAt, completedAt: finishedAt, generation,
+      } satisfies WorkMirrorBackfillState));
+    }
   }
   options.log?.info({ outcome: 'completed', mirrored, removed, skipped, refused, failed, truncated: false }, 'calendar.work_mirror_backfill');
   return { status: 'completed', mirrored, removed, skipped, refused, failed, truncated: false };

@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { sanitizeManagedProviderCause, type ManagedProviderCause } from '../managed-provider-cause.js';
-import { normalizeFoundryProjectEndpoint } from '../voice/live-protocol.js';
+import { normalizeFoundryProjectEndpoint } from '../voice/realtime-protocol.js';
 import type { VisualContext } from './visual-context.js';
 
 export const CHAT_AGENT_PHASES = [
@@ -50,6 +50,12 @@ export interface ConversationAgentInput {
   /** True only when a typed Windows Chat turn has an explicitly shared embedded browser tab; never carries the grant. */
   readonly windowsTabShared?: boolean;
   readonly windowsSurface?: import('./windows-origin.js').WindowsSurface;
+  /** Trusted note: the Decision fast path already acted on this message before the turn started (see core/reflex.ts). */
+  readonly fastPathNote?: string;
+  /** Trusted note: the screen the originating Windows app shows and the visible controls it lists (WorkspaceCommandBroker.windowsScreen). */
+  readonly windowsScreen?: string;
+  /** Trusted note: foreground Jarvis UI screen context or a verified reviewed local draft save request for PI. */
+  readonly uiNavigationContext?: string;
   readonly smoke?: boolean;
   readonly smokeHistory?: readonly { readonly role: 'user' | 'assistant'; readonly text: string }[];
   readonly smokeApproval?: boolean;
@@ -64,12 +70,22 @@ export interface ConversationAgentInput {
     readonly context: string;
   }[];
   readonly reflexNote?: string;
+  readonly homeBriefing?: import('../home/briefing.js').BriefingTurn;
   readonly proactiveContext?: string;
   readonly steering?: boolean;
   readonly onVisualResult?: (result: ConversationVisualResult) => void;
   readonly onAgentPhaseTimings?: (timings: AgentPhaseTimings) => void;
   readonly onAgentSessionTelemetry?: (telemetry: FoundryAgentSessionTelemetry) => void;
   readonly onAgentToolCalls?: (calls: readonly ConversationAgentToolCall[]) => void;
+  readonly onToolActivity?: (activity: { readonly state: 'started' | 'finished'; readonly id: string }) => void;
+  readonly onWriteReceipts?: (receipts: readonly import('../pi/turns.js').PiTurnWriteOutcome[]) => void;
+  /** Told when the turn ends with no text because an attached visual Dan can see is the whole answer. */
+  readonly onVisualAnswer?: () => void;
+  /**
+   * Told once when the turn ends, from the server's own tool ledger and never from a tool having started: whether anything the turn did
+   * could have changed something. `false` means every tool that ran was a verified read or none ran, so a retry is safe.
+   */
+  readonly onEffects?: (possible: boolean) => void;
 }
 
 export interface ConversationAgentToolCall {

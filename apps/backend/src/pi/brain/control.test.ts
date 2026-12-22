@@ -19,7 +19,7 @@ const apps: ReturnType<typeof buildApp>[] = [];
 afterEach(async () => { await Promise.all(apps.splice(0).map((app) => app.close())); });
 
 function setup(options: { watchesReadable?: boolean; wired?: boolean; lastTick?: { at: Date; outcome: BrainTickOutcome }; nextDueAt?: Date;
-  lastOutreach?: { at: Date; outcome: 'sent' | 'quiet' | 'held'; reason?: string } } = {}) {
+  lastOutreach?: { at: Date; outcome: 'sent' | 'quiet' | 'held'; reason?: string }; wakePreflightDkk?: () => number | null } = {}) {
   const now = () => new Date('2026-11-16T10:00:00Z');
   const piStore = createMemoryPiStore(now);
   const proactive = createMemoryProactiveStore(config.auth.ownerObjectId);
@@ -27,6 +27,7 @@ function setup(options: { watchesReadable?: boolean; wired?: boolean; lastTick?:
   const control = createBrainControl({
     owner: config.auth.ownerObjectId, store: piStore, proactive, now,
     watchesReadable: async () => options.watchesReadable ?? true,
+    ...(options.wakePreflightDkk ? { wakePreflightDkk: options.wakePreflightDkk } : {}),
     situation: {
       async read() {
         return {
@@ -69,6 +70,21 @@ function setup(options: { watchesReadable?: boolean; wired?: boolean; lastTick?:
 }
 
 describe('the brain test switch', () => {
+  it('uses the reserve for the cap state and excludes it from reported wake spend', async () => {
+    const { call, piStore, proactive } = setup({});
+    await proactive.spend.record({ runId: 'known', month: '2026-11', inputTokens: 1, outputTokens: 1,
+      estimatedDkk: 99.5, createdAt: new Date('2026-11-10T00:00:00Z') });
+    await proactive.spend.record({ runId: 'unknown', month: '2026-11', inputTokens: 100_000, outputTokens: 2_000,
+      estimatedDkk: 0, capAccountedDkk: 0.737, createdAt: new Date('2026-11-16T10:00:00Z') });
+    await piStore.recordTurn({ kind: 'brain', messageId: null, model: 'gpt-6.1-terra', inputTokens: 100_000,
+      cachedTokens: 0, outputTokens: 2_000, costDkk: 0, costStatus: 'unverified', firstTextMs: 1,
+      totalMs: 10, outcome: 'ok' }, new AbortController().signal);
+    expect((await call('GET', ownerToken)).json()).toMatchObject({
+      budget: { limitDkk: 100, spentDkk: 99.5, state: 'exhausted' },
+      month: { costDkk: 0 }, lastWake: { costDkk: 0, costStatus: 'unverified' },
+    });
+  });
+
   it('is off until the owner turns it on, and reports budget, spend and what is pending', async () => {
     const { call, piStore, proactive } = setup({ watchesReadable: false });
     await proactive.spend.record({ runId: 'r', month: '2026-11', inputTokens: 1, outputTokens: 1, estimatedDkk: 82, createdAt: new Date('2026-11-10T00:00:00Z') });
@@ -82,6 +98,11 @@ describe('the brain test switch', () => {
       lastWake: { inputTokens: 12000, cachedTokens: 9000, outputTokens: 100, costDkk: 0.12, outcome: 'ok' },
       slots: { queue: { pending: 0, leased: 0, retrying: 0 } },
     });
+    await proactive.settings.patch({ monthlyBudgetDkk: 500, backgroundTurnsPerDay: 30 });
+    const raised = (await call('GET', ownerToken)).json();
+    expect(raised.budget).toMatchObject({ limitDkk: 500, spentDkk: 82, state: 'ok' });
+    expect(raised.cost.estimatedThirtyDayMaxDkk).toBeGreaterThan(100);
+    expect(raised.cost.estimatedThirtyDayMaxDkk).toBeLessThanOrEqual(500);
   });
 
   it('tells a switched-off brain from an idle one: the last pass of the ticker and when it looks again', async () => {
@@ -129,6 +150,19 @@ describe('the brain test switch', () => {
     const { call } = setup({ wired: false });
     expect((await call('GET', ownerToken)).json()).toMatchObject({ available: false, enabled: false });
   });
+
+  it('keeps /pi/brain wire-compatible with finite preflightWorstCaseDkk and explicit pricingStatus=unverified without any 1001 sentinel', async () => {
+    const { call } = setup({ wakePreflightDkk: () => null });
+    const response = await call('GET', ownerToken);
+    expect(response.statusCode).toBe(200);
+    const body = response.json();
+    expect(typeof body.cost.preflightWorstCaseDkk).toBe('number');
+    expect(Number.isFinite(body.cost.preflightWorstCaseDkk)).toBe(true);
+    expect(body.cost.preflightWorstCaseDkk).toBeGreaterThan(0);
+    expect(body.cost.preflightWorstCaseDkk).toBeLessThan(100);
+    expect(body.cost.pricingStatus).toBe('unverified');
+    expect(JSON.stringify(body)).not.toContain('1001');
+  });
 });
 
 describe('who reads the event queue', () => {
@@ -138,12 +172,12 @@ describe('who reads the event queue', () => {
     expect(() => createEventPath({ ...base, enabled: true, brain: () => ({ wake() {}, async start() {}, async tick() {} }) })).toThrow(ConfigurationError);
   });
 
-  it('feeds the queue to the brain, wakes it when a producer enqueues, and has no outreach store of the old pipeline', async () => {
+  it('feeds the queue to the brain, wakes it when a producer enqueues, and mounts the outreach store for feedback routes', async () => {
     let woken = 0;
     let given: unknown;
     const path = createEventPath({ ...base, enabled: false, brain: (queue) => { given = queue; return { wake() { woken += 1; }, async start() {}, async tick() { return 'brain'; } }; } })!;
     expect(given).toBeDefined();
-    expect(path.outreach).toBeUndefined();
+    expect(path.outreach).toBeDefined();
     await path.sink.enqueue({ source: 'worker', kind: 'task.done', dedupeKey: 'w:1', summary: 'Task 1 is done.', occurredAt: new Date() });
     expect(woken).toBe(1);
     expect(await path.tick(new AbortController().signal)).toBe('brain');

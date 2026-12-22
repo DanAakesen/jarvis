@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { coreModule } from '../../../core/index.js';
+import { fallbackModelCatalogue } from '../../../core/model-catalog.js';
 import type { OwnerInteractionService } from '../../../core/owner-interactions.js';
 import { factoryModule } from '../../../factory/index.js';
 import { executeCase, turnKindFor } from '../callable.testkit.js';
@@ -22,6 +23,20 @@ const factory: GroupFactory = (context) => {
     ...group,
     appOptions: {
       ...group.appOptions,
+      modelCatalogue: {
+        read: async () => ({
+          ...fallbackModelCatalogue(),
+          codex: {
+            source: 'runner',
+            codexCliVersion: '0.177.3',
+            models: [
+              { id: 'gpt-6.2-sol', reasoningEfforts: ['low', 'medium', 'high', 'xhigh'] },
+              { id: 'gpt-6.2-astra', reasoningEfforts: ['low', 'medium', 'high', 'xhigh'] },
+              { id: 'gpt-6.3-astra', reasoningEfforts: ['low', 'medium', 'high', 'xhigh'] },
+            ],
+          },
+        }),
+      },
       settingsStore: { read: async () => ({}), write: async () => {} },
       ownerInteractions: { runRequested: async (_kind: unknown, _summary: unknown, action: () => Promise<unknown>) => action() } as unknown as OwnerInteractionService,
     },

@@ -1,3 +1,5 @@
+import type { NewsFeedItem, SourcePriority } from '@jarvis/contracts';
+
 export const sourceIds = ['todos', 'calendar', 'mail', 'weather', 'factory', 'news', 'travel', 'x', 'health', 'nutrition', 'notes', 'memory', 'location'] as const;
 export type SourceId = typeof sourceIds[number];
 export const findingCategories = [
@@ -57,6 +59,7 @@ export interface SourceFact {
   identity?: string;
   taskScope?: 'personal' | 'work';
   projectRelated?: boolean;
+  mailSubjectFingerprint?: string;
   kind: 'todo' | 'event' | 'mail' | 'weather' | 'factory' | 'news' | 'travel' | 'health' | 'nutrition' | 'note' | 'memory' | 'commitment' | 'location';
   label: string;
   text: string;
@@ -72,7 +75,16 @@ export interface SourceFact {
   highPriority?: boolean;
 }
 
+export interface NewsArticle {
+  key: string;
+  evidence: { key: string; content: string }[];
+  priority: SourcePriority;
+  publishedAt: Date;
+}
+
 export interface SourceResult {
+  /** Poll input before the smaller situation snapshot limit. Never a second fetch. */
+  newsBatch?: { feeds: string[]; articles: NewsArticle[] };
   source: SourceId;
   state: 'ok' | 'unavailable';
   reason: string | null;
@@ -80,10 +92,19 @@ export interface SourceResult {
   observedAt: string;
 }
 
+export interface ProactiveSchedule {
+  briefingTimes: { morning: string; evening: string };
+  digestTimes: string[];
+}
+
 export interface ProactiveSettings {
   paused: boolean;
   monthlyBudgetDkk: number;
   backgroundTurnsPerDay: number;
+  /** Max ordinary proactive outreach messages per Copenhagen local day (0..24; default 8). Action receipts and requested reminders stay exempt. */
+  dailyOutreachLimit?: number;
+  /** Max X-triggered prompt wakes per Copenhagen local day (0..24; default 6). Independent of X daily post-read allowance and ordinary outreach. */
+  dailyXWatchChecksLimit?: number;
   sources: Record<SourceId, boolean>;
   /**
    * Whether repository (GitHub) events are put on the event queue. Off unless true. It is not one of `sourceIds`: the
@@ -94,13 +115,17 @@ export interface ProactiveSettings {
   categories: Record<FindingCategory, boolean>;
   suggestionScope: SuggestionScopePreference;
   newsFeeds: string[];
+  newsFeedItems?: NewsFeedItem[];
   brainInstructions?: string;
+  schedule?: ProactiveSchedule;
 }
 
 export interface SourceContext {
   admittedWake?: boolean;
   /** A scheduled look: where its list of the mail that arrived since the previous look starts (#2412). */
   mailSince?: Date;
+  /** Bounded untrusted summaries/snippets from the current wake's incoming events for matching relevant open tasks. */
+  wakeEventTexts?: readonly string[];
   calendarFacts?: readonly SourceFact[];
   now: Date;
   signal: AbortSignal;

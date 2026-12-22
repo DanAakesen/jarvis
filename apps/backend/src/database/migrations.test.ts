@@ -85,6 +85,81 @@ describe('committed SQL manifest', () => {
     expect((await readDownMigration('0102_owner_reminder_delivery_outbox.sql')).sql)
       .toContain('DROP TABLE dbo.owner_reminder_deliveries');
   });
+
+  it('ships 0146_proactive_daily_limits up and down migrations for independent daily limits, X wake flags, and atomic urgent bypass dedupe', async () => {
+    const migrations = await readMigrations();
+    const up = migrations.find((m) => m.name === '0146_proactive_daily_limits.sql');
+    expect(up).toBeDefined();
+    expect(up!.sql).toContain('daily_outreach_limit');
+    expect(up!.sql).toContain('daily_x_watch_checks_limit');
+    expect(up!.sql).toContain('urgent_bypass_key');
+    expect(up!.sql).toContain('urgent_bypass_reason');
+    expect(up!.sql).toContain('x_watch_prompt_wake');
+    expect(up!.sql).toContain('UQ_proactive_event_batches_owner_urgent_bypass_key');
+
+    const down = await readDownMigration('0146_proactive_daily_limits.sql');
+    expect(down.sql).toContain('DROP INDEX UQ_proactive_event_batches_owner_urgent_bypass_key');
+    expect(down.sql).toContain('DROP COLUMN urgent_bypass_key');
+    expect(down.sql).toContain('DROP COLUMN daily_outreach_limit');
+    expect(down.sql).toContain('DROP COLUMN daily_x_watch_checks_limit');
+  });
+
+  it('refuses to roll back stored typed Voice press receipts instead of deleting their duplicate-write evidence', async () => {
+    const { sql } = await readDownMigration('0154_conversation_voice_press.sql');
+    expect(sql).toMatch(/IF EXISTS \(SELECT 1 FROM dbo\.conversation_submissions WHERE kind = 'voice'\)\s+THROW 51154/u);
+    expect(sql).not.toMatch(/\bDELETE\b/iu);
+    expect(sql.indexOf('THROW')).toBeLessThan(sql.indexOf('DROP CONSTRAINT'));
+  });
+
+  it('refuses to roll back an undispatched typed Voice press marker, the only record that it was never handed to the model', async () => {
+    const { sql } = await readDownMigration('0155_conversation_voice_press_undispatched.sql');
+    expect(sql).toMatch(/IF EXISTS \(SELECT 1 FROM dbo\.conversation_submissions WHERE undispatched_at IS NOT NULL\)\s+THROW 51155/u);
+    expect(sql.indexOf('THROW')).toBeLessThan(sql.indexOf('DROP COLUMN'));
+    expect(sql).toContain('DROP COLUMN undispatched_at;');
+    expect(sql).not.toMatch(/\b(DELETE|TRUNCATE|UPDATE)\b/iu);
+  });
+
+  it('refuses to roll back draft handoff and superseded-revision markers, the evidence of which revision held a passage and what was already sent', async () => {
+    const { sql } = await readDownMigration('0156_conversation_draft_handoff.sql');
+    expect(sql).toMatch(/IF EXISTS \(SELECT 1 FROM dbo\.conversation_drafts WHERE handoff_revision IS NOT NULL OR superseded_revision IS NOT NULL\)\s+THROW 51156/u);
+    expect(sql.indexOf('THROW')).toBeLessThan(sql.indexOf('DROP COLUMN'));
+    expect(sql).toContain('DROP COLUMN handoff_revision, handoff_id, handoff_start, handoff_digest, superseded_revision;');
+    expect(sql).not.toMatch(/\b(DELETE|TRUNCATE|UPDATE)\b/iu);
+  });
+
+  it('refuses to roll back draft handoff runs, the evidence that lets a Send leave every stopped passage and refuse the stale composites', async () => {
+    const { sql } = await readDownMigration('0157_conversation_draft_handoff_run.sql');
+    expect(sql).toMatch(/IF EXISTS \(SELECT 1 FROM dbo\.conversation_drafts WHERE handoff_run IS NOT NULL\)\s+THROW 51157/u);
+    expect(sql.indexOf('THROW')).toBeLessThan(sql.indexOf('DROP CONSTRAINT'));
+    expect(sql.indexOf('DROP CONSTRAINT CK_conversation_drafts_handoff_run;')).toBeLessThan(sql.indexOf('DROP COLUMN'));
+    expect(sql).toContain('DROP COLUMN handoff_run;');
+    expect(sql).not.toMatch(/\b(DELETE|TRUNCATE|UPDATE)\b/iu);
+  });
+
+  it('refuses to roll back GPT-Live call rows, the only record of provider-reported seconds and of whether the provider confirmed each close', async () => {
+    const { sql } = await readDownMigration('0158_live_voice_calls.sql');
+    expect(sql).toMatch(/IF EXISTS \(SELECT 1 FROM dbo\.live_voice_calls\)\s+THROW 51158/u);
+    expect(sql.indexOf('THROW')).toBeLessThan(sql.indexOf('DROP INDEX'));
+    expect(sql.indexOf('DROP INDEX')).toBeLessThan(sql.indexOf('DROP TABLE dbo.live_voice_calls;'));
+    expect(sql).not.toMatch(/\b(DELETE|TRUNCATE|UPDATE)\b/iu);
+  });
+
+  it('refuses to roll back Chat receipts and sent-draft markers while any exist, and still rolls back an empty table', async () => {
+    const receipts = (await readDownMigration('0153_conversation_submissions.sql')).sql;
+    expect(receipts).toMatch(/IF EXISTS \(SELECT 1 FROM dbo\.conversation_submissions\)\s+THROW 51153/u);
+    expect(receipts.indexOf('THROW')).toBeLessThan(receipts.indexOf('DROP TABLE'));
+    expect(receipts).toContain('DROP TABLE dbo.conversation_submissions;');
+
+    const sent = (await readDownMigration('0152_conversation_draft_sent.sql')).sql;
+    expect(sent).toMatch(/IF EXISTS \(SELECT 1 FROM dbo\.conversation_drafts WHERE sent_revision IS NOT NULL OR sent_message_id IS NOT NULL\)\s+THROW 50152/u);
+    expect(sent.indexOf('THROW')).toBeLessThan(sent.indexOf('DROP COLUMN'));
+    expect(sent).toContain('DROP COLUMN sent_revision, sent_message_id;');
+
+    for (const script of [receipts, sent]) {
+      expect(script).not.toMatch(/\b(DELETE|TRUNCATE|UPDATE)\b/iu);
+    }
+  });
+
   it('reads down scripts from down/ without treating them as forward migrations', async () => {
     const path = await directory();
     await mkdir(join(path, 'down'));

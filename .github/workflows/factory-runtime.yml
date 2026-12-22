@@ -78,6 +78,13 @@ jobs:
           docker push "$REGISTRY_HOST/jarvis-runner-dotnet:$IMAGE_TAG"
           digest=$(az acr manifest show-metadata --registry "$REGISTRY" --name "jarvis-runner-dotnet:$IMAGE_TAG" --query digest --output tsv --subscription "$SUBSCRIPTION_ID")
           echo "WORKER_IMAGE=$REGISTRY_HOST/jarvis-runner-dotnet@$digest" >> "$GITHUB_ENV"
+          base_cid=$(docker create "$REGISTRY_HOST/jarvis-runner-base:$IMAGE_TAG")
+          dotnet_cid=$(docker create "$REGISTRY_HOST/jarvis-runner-dotnet:$IMAGE_TAG")
+          trap 'docker rm -f "$base_cid" "$dotnet_cid" >/dev/null 2>&1 || true' EXIT
+          docker cp "$base_cid:/opt/cli/codex-models.json" "$RUNNER_TEMP/sandbox-base-codex-models.json"
+          docker cp "$dotnet_cid:/opt/cli/codex-models.json" "$RUNNER_TEMP/sandbox-codex-models.json"
+          cmp -s "$RUNNER_TEMP/sandbox-base-codex-models.json" "$RUNNER_TEMP/sandbox-codex-models.json"
+          rm -f "$RUNNER_TEMP/sandbox-base-codex-models.json"
       - name: Create disposable qualification storage and scope its access
         id: qa-storage
         run: |
@@ -113,5 +120,6 @@ jobs:
           path: |
             ${{ runner.temp }}/pool-config.json
             ${{ runner.temp }}/pool-canary.json
+            ${{ runner.temp }}/sandbox-codex-models.json
           if-no-files-found: warn
           retention-days: 14

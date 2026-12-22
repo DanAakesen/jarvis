@@ -1,6 +1,9 @@
 import type { RuntimeTest } from './runtime-session.js';
-import type { ChatBlock } from '@jarvis/contracts';
+import type { ChatBlock, NativeResult } from '@jarvis/contracts';
 import type { VisualContext } from './visual-context.js';
+import type {
+  SubmissionConflictReason, SubmissionEvidence, SubmissionKind, SubmissionReceipt, TypedAnswerRefusal, UndispatchedRefusal, VoiceJoinRefusal,
+} from './conversation-submissions.js';
 
 export type ConversationChannel = 'chat' | 'voice' | 'phone';
 export type ConversationLanguage = 'da' | 'en';
@@ -28,6 +31,8 @@ export interface ConversationMessage {
   readonly metadata?: { readonly visualContext: VisualContext };
   /** Structured content saved with an assistant reply; never changes after the reply is stored. */
   readonly blocks?: readonly ChatBlock[];
+  /** Server-derived interactive result descriptors linked to same-message blocks (#2588). */
+  readonly nativeResults?: readonly NativeResult[];
 }
 
 export interface ProactiveConversationEvidence {
@@ -42,9 +47,19 @@ export interface ProactiveConversationEvidence {
 }
 
 export type AddProactiveMessageResult =
-  | { readonly status: 'stored'; readonly message: ConversationMessage; readonly pushDeliveries?: number }
+  | { readonly status: 'stored'; readonly message: ConversationMessage; readonly pushDeliveries?: number; readonly outreachId?: string }
   | { readonly status: 'existing'; readonly message: ConversationMessage }
-  | { readonly status: 'daily_limit' | 'duplicate' | 'session_missing'; readonly message: null };
+  | { readonly status: 'daily_limit'; readonly message: null; readonly limit?: number }
+  | { readonly status: 'duplicate' | 'session_missing'; readonly message: null };
+
+/** The dated outreach-history row a stored PI message adds in its own transaction. */
+export interface ProactiveOutreachHistoryEntry {
+  readonly tier: 'low' | 'medium' | 'high';
+  readonly title: string;
+  readonly why: string;
+  readonly category: string;
+  readonly eventIds: readonly string[];
+}
 
 export interface ConversationToolCall {
   readonly id: string;
@@ -71,6 +86,21 @@ export interface ConversationHistoryMessage extends ConversationMessage {
   readonly attachments: readonly ConversationAttachmentReference[];
   /** Present when every push delivery row for this Jarvis message ended in a terminal failure without delivery. */
   readonly pushDelivery?: 'abandoned';
+  /**
+   * Proof that this stored owner message answers one client submission, read from the receipt written in the message's own transaction.
+   * Only for the owner's own Send, Steer or typed Voice press that carried a submission ID; `sourceTurnId` is the turn it belongs to
+   * (its own id for a turn or a press, the running press's message for a correction that joined it). The stored Jarvis answer to a
+   * typed press names that press's message in `replyToTurnId`.
+   */
+  readonly submissionId?: string;
+  readonly submissionKind?: SubmissionKind;
+  readonly sourceTurnId?: string;
+  /**
+   * Typed Voice press only: the press's first writer recorded that it was saved and never handed to the model. Absent means unknown,
+   * not "sent": an older server, a crash, an ambiguous failure and the normal path all leave it absent. It never clears an answer
+   * and is never inferred from a missing one.
+   */
+  readonly submissionDispatch?: 'undispatched';
 }
 
 export interface ConversationSteeringMessage {
@@ -91,14 +121,90 @@ export interface ConversationSearchInput {
   readonly limit: number;
 }
 
+/**
+ * What the draft row records about one revision made by adding a verified Windows passage: the stop it came from, the SHA-256 (hex)
+ * of the passage and where the passage starts in the text. It is written in the same statement that makes the revision.
+ */
+export interface DraftProvenance {
+  readonly id: string;
+  readonly digest: string;
+  readonly start: number;
+  /** Set by the store only, from the locked row; a value a caller passes in is ignored. */
+  readonly run?: DraftRun;
+}
+
+/**
+ * The passages the backend added with consecutive exact writes, ending at the revision this provenance describes: one entry per
+ * accepted passage, oldest first, so a run of any length has evidence for every boundary. A revision the backend did not write
+ * (Dan's own edit) is a jump in the revisions, and the entries on either side of it are separate chains: the newest chain is the
+ * one the draft text can still be checked against, and the chains before it stay as evidence of which revisions were composites
+ * (the store keeps only the most recent ones, never the text).
+ */
+export type DraftRun = readonly DraftRunPassage[];
+
+/**
+ * The revisions one chain of passages covers: the text of revision `base` is the start of every later revision up to `last`, because
+ * each of those revisions is the one before it plus one passage the backend added.
+ */
+export interface DraftSpan {
+  readonly base: number;
+  readonly last: number;
+}
+
+/**
+ * The evidence for one accepted boundary: `revision` is the revision that passage made, `start` is where it starts in the text
+ * (after the blank line that ends the text before it) and `digest` is the SHA-256 (hex) of that passage alone. The text of the
+ * revision before it is therefore the text before `start` less the blank line.
+ */
+export interface DraftRunPassage {
+  readonly revision: number;
+  readonly start: number;
+  readonly digest: string;
+}
+
 export interface ConversationDraft {
   readonly text: string;
   readonly revision: number;
+  /** Set by the store only when the provenance was written together with exactly this revision; any later write ends it. */
+  readonly handoff?: DraftProvenance;
 }
+
+/**
+ * `exact` makes `applied` mean that this very call wrote revision `expectedRevision + 1`. Without it a write of the words already
+ * stored is also reported applied (a retried PUT cannot tell its own write from another device's), which is right for a client
+ * saving its own draft and wrong for a caller that must know it made the revision, such as the stopped-passage handoff.
+ * `handoff` is honoured only with `exact`, and is stored with the revision this call made, in the same statement. A store that
+ * cannot keep it simply makes no claim.
+ */
+export interface DraftWriteOptions {
+  readonly exact?: boolean;
+  readonly handoff?: DraftProvenance;
+}
+
+/** What stays in the draft when a send of `sentRevision` commits after that revision was already added to; `undefined` cuts nothing. */
+export type DraftRemainder = (draft: ConversationDraft, sentRevision: number) => string | undefined;
+
+/** `unavailable` stores nothing: the owner has no saved press of this conversation to answer, or the press joined another turn. */
+export type TypedAnswerResult =
+  | { readonly status: 'stored' | 'existing'; readonly message: ConversationMessage }
+  | { readonly status: 'unavailable'; readonly reason: TypedAnswerRefusal };
+
+/** `unavailable` writes nothing; `existing` is a repeat of an earlier record and `stored` is the first one. */
+export type UndispatchedResult =
+  | { readonly status: 'stored' | 'existing' }
+  | { readonly status: 'unavailable'; readonly reason: UndispatchedRefusal };
 
 export interface ConversationStore {
   readDraft?(owner: string): Promise<ConversationDraft>;
-  writeDraft?(owner: string, text: string, expectedRevision: number): Promise<{ applied: boolean; draft: ConversationDraft }>;
+  writeDraft?(owner: string, text: string, expectedRevision: number, options?: DraftWriteOptions): Promise<{ applied: boolean; draft: ConversationDraft }>;
+  /** What was accepted for a client submission ID, read without a lock; `addMessage` decides under the key's lock. */
+  readSubmission?(owner: string, submissionId: string): Promise<SubmissionReceipt | null>;
+  /**
+   * The owner's stored evidence for one press, by its ID: the receipt with its conversation's channel and the stored answer's ID. `null`
+   * for no receipt, another owner's receipt and a runtime-test conversation alike. It holds no words, hash or grant, and it is read from
+   * stored rows only, so it is the same after a restart and for any late receipt, however old.
+   */
+  readSubmissionEvidence?(owner: string, submissionId: string): Promise<SubmissionEvidence | null>;
   initialize?(): Promise<void>;
   createSession(input: {
     readonly channel: ConversationChannel;
@@ -114,12 +220,47 @@ export interface ConversationStore {
     readonly allowWallClockFallback?: boolean;
   }): Promise<boolean>;
   /** Upserts the window in the voice session that owns the authoritative user turn. */
-  saveVoiceWindow?(owner: string, turnId: string, sourceItemId: string, block: Extract<ChatBlock, { type: 'voice-window' }>): Promise<boolean>;
+  saveVoiceWindow?(
+    owner: string,
+    turnId: string,
+    sourceItemId: string,
+    block: Extract<ChatBlock, { type: 'voice-window' }>,
+    nativeResult?: NativeResult,
+  ): Promise<boolean>;
   /** Updates the originating typed chat's background window, including after the reply finishes. */
-  saveChatWindow?(owner: string, turnId: string, sourceItemId: string, block: Extract<ChatBlock, { type: 'view' }>): Promise<boolean>;
+  saveChatWindow?(
+    owner: string,
+    turnId: string,
+    sourceItemId: string,
+    block: Extract<ChatBlock, { type: 'view' }>,
+    nativeResult?: NativeResult,
+  ): Promise<boolean>;
   addMessage(input: {
-    /** Only an explicit send from the shared composer may consume its last observed revision. */
-    readonly draft?: { readonly owner: string; readonly revision: number };
+    /**
+     * Only an explicit send from the shared composer may consume its last observed revision. The same transaction records the
+     * revision as sent, and refuses with `ConversationDraftAlreadySentError` when it, or a later one, already was.
+     * `remainder` is asked, under the row lock, only when the stored draft is exactly one revision past the sent one: it names what
+     * stays when that later revision is proven to be the sent one plus one added passage (then the passage alone is kept at the
+     * revision after it, and the sent revision is recorded). `undefined` keeps the stored draft whole.
+     */
+    readonly draft?: { readonly owner: string; readonly revision: number; readonly remainder?: DraftRemainder };
+    /**
+     * The client's ID for this one Send, Steer or typed Voice press. The same transaction that stores the message records the receipt,
+     * so exactly one message exists for the ID. Checked before anything is stored: an ID already accepted with the same payload
+     * throws `ConversationSubmissionReceivedError`; one accepted with different words, voice context, kind or conversation throws
+     * `ConversationSubmissionConflictError`. `turnId` is the running turn a steer joins, or the running press a typed Voice
+     * correction joins (then verified against the owner's unanswered press in this conversation, else
+     * `ConversationSubmissionJoinError`); a turn or a press is its own. For a typed Voice press the joined press is part of its
+     * identity: the ID retried with an explicit `turnId` other than the one it was saved with (or one for a press saved on its
+     * own) throws `ConversationSubmissionConflictError('target')`, and a retry without one is answered with the saved binding.
+     */
+    readonly submission?: {
+      readonly owner: string;
+      readonly id: string;
+      readonly kind: SubmissionKind;
+      readonly payloadHash: string;
+      readonly turnId?: string;
+    };
     /** Cancels an uncommitted plain-text write; already committed messages remain history. */
     readonly signal?: AbortSignal;
     readonly sessionId: string;
@@ -135,6 +276,7 @@ export interface ConversationStore {
     readonly attachmentRetentionDays?: number;
     readonly visualContext?: VisualContext;
     readonly blocks?: readonly ChatBlock[];
+    readonly nativeResults?: readonly NativeResult[];
     readonly replyToTurnId?: string;
     readonly replyNotification?: {
       readonly ownerObjectId: string;
@@ -144,6 +286,33 @@ export interface ConversationStore {
       readonly evidence?: Readonly<Record<string, unknown>>;
     };
   }): Promise<ConversationMessage | null>;
+  /**
+   * Stores the one Jarvis answer to a typed Voice press, in the conversation the press was saved in. The answer's identity is derived
+   * here from the press's stored message and is checked against the owner's receipt in the same transaction: no receipt for this
+   * owner and conversation stores nothing. A second call for the same press, from any connection or replica, stores nothing and
+   * returns the answer already saved.
+   */
+  addTypedAnswer?(input: {
+    readonly owner: string;
+    readonly sessionId: string;
+    /** The stored message of the press, as `addMessage` returned it. */
+    readonly requestMessageId: string;
+    readonly text: string;
+    readonly model: string | null;
+    readonly language?: ConversationLanguage;
+  }): Promise<TypedAnswerResult>;
+  /**
+   * Records, once, that a freshly stored typed Voice press was never handed to the model. Only the press's first writer may call it,
+   * and only when it can prove it attempted no dispatch; a repeat, a replay or an uncertain failure must not. The owner's receipt is
+   * checked in the same transaction as in `addTypedAnswer`. A press that already has its own stored answer was dispatched: nothing
+   * is written. It records evidence only, and never starts a dispatch, a retry or a new press.
+   */
+  markPressUndispatched?(input: {
+    readonly owner: string;
+    readonly sessionId: string;
+    /** The stored message of the press, as `addMessage` returned it. */
+    readonly requestMessageId: string;
+  }): Promise<UndispatchedResult>;
   /** Atomically stores a proactive chat message and its durable continuation receipt. */
   addProactiveMessage?(input: {
     readonly signal?: AbortSignal;
@@ -178,7 +347,18 @@ export interface ConversationStore {
     readonly at: Date;
     readonly dayStart: Date;
     readonly maxMessages: number;
+    /**
+     * Reads the owner's current daily outreach limit under the same lock and transaction as the count, so a limit lowered while this
+     * message is in flight still applies. `maxMessages` is the fallback when no setting is stored.
+     */
+    readonly dailyLimitFromSettings?: boolean;
+    /** Adds the dated outreach-history row (the message, its rating handle) in the same transaction as the message. */
+    readonly outreachHistory?: ProactiveOutreachHistoryEntry;
   }): Promise<AddProactiveMessageResult>;
+  /** Count of ordinary proactive outreach messages stored since `dayStart` (exempting subscriptions, legacy notices, and action receipts). */
+  countProactiveMessagesSince?(ownerObjectId: string, dayStart: Date): Promise<number>;
+  /** Durable receipt for a subscription whose queue acknowledgement may have failed. */
+  hasProactiveRun?(ownerObjectId: string, runId: string): Promise<boolean>;
   setVisualContext?(input: {
     readonly sessionId: string;
     readonly messageId: string;
@@ -206,6 +386,8 @@ export interface ConversationStore {
     readonly before?: string;
     /** UI feed only; internal context/source reads retain global history. */
     readonly excludeRuntimeTests?: boolean;
+    /** The owner's object ID. Only then are the owner's submission receipts attached to their messages; any other caller gets none. */
+    readonly submissionOwner?: string;
   }): Promise<ConversationHistoryPage>;
   searchMessages?(
     input: ConversationSearchInput,
@@ -222,5 +404,66 @@ export class InvalidConversationAttachmentsError extends Error {
   constructor() {
     super('One or more attachments are unavailable.');
     this.name = 'InvalidConversationAttachmentsError';
+  }
+}
+
+/**
+ * `addMessage` stored nothing: the submission ID was already accepted with this payload, and `receipt` is what was stored.
+ */
+export class ConversationSubmissionReceivedError extends Error {
+  constructor(readonly receipt: SubmissionReceipt) {
+    super('This message was already received. Nothing new was sent.');
+    this.name = 'ConversationSubmissionReceivedError';
+  }
+}
+
+/** `addMessage` stored nothing: the submission ID was already accepted with different words or attachments, or as another kind or conversation. */
+export class ConversationSubmissionConflictError extends Error {
+  constructor(readonly reason: SubmissionConflictReason = 'payload') {
+    super('This submission ID was already used for different words. Nothing new was sent.');
+    this.name = 'ConversationSubmissionConflictError';
+  }
+}
+
+/** `addMessage` stored nothing: a typed correction named a running press that is not this owner's unanswered press in this conversation. */
+export class ConversationSubmissionJoinError extends Error {
+  constructor(readonly reason: VoiceJoinRefusal) {
+    super('This typed message could not join the earlier one. Nothing new was sent.');
+    this.name = 'ConversationSubmissionJoinError';
+  }
+}
+
+/**
+ * `addMessage` stored nothing: a message was already accepted for this draft revision or a later one. `messageId` and
+ * `sessionId` are set only when it was exactly this revision, so the sender can tell its own accepted copy from a newer send.
+ *
+ * `sentMessageId` and `sentSessionId` name the message accepted for `sentRevision` when that is a different revision from the
+ * one refused. `currentRevision` is set only for a superseded composite: the refused revision was a passage added to a revision
+ * that was sent (`sentRevision`), so sending it again would send that text twice. The draft is now at `currentRevision`.
+ */
+export class ConversationDraftAlreadySentError extends Error {
+  readonly draftRevision: number;
+  readonly sentRevision: number;
+  readonly messageId: string | undefined;
+  readonly sessionId: string | undefined;
+  readonly sentMessageId: string | undefined;
+  readonly sentSessionId: string | undefined;
+  readonly currentRevision: number | undefined;
+
+  constructor(
+    draftRevision: number,
+    sentRevision: number,
+    accepted?: { messageId: string; sessionId?: string },
+    evidence: { sent?: { messageId: string; sessionId?: string }; currentRevision?: number } = {},
+  ) {
+    super('This draft was already sent. Nothing new was sent.');
+    this.name = 'ConversationDraftAlreadySentError';
+    this.draftRevision = draftRevision;
+    this.sentRevision = sentRevision;
+    this.messageId = accepted?.messageId;
+    this.sessionId = accepted?.sessionId;
+    this.sentMessageId = evidence.sent?.messageId;
+    this.sentSessionId = evidence.sent?.sessionId;
+    this.currentRevision = evidence.currentRevision;
   }
 }

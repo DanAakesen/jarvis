@@ -7,6 +7,7 @@ import {
 import type { MemoryStore } from '../database/memory-store.js';
 import { ToolFailure, ToolRefusal, type JarvisTool } from '../core/tool-registry.js';
 import { about } from '../core/tool-receipt.js';
+import { listReadout } from '../core/list-readout.js';
 import type { BackendModule } from '../modules.js';
 import type { InboxIndex } from './item-index.js';
 import { MAX_NUDGE_STYLE_CHARACTERS, NUDGE_STYLE_KEY, type InboxOpsStore } from './ops.js';
@@ -89,7 +90,14 @@ function verbatim(source: string, requested: string | undefined): string {
   return `${clipped}…`;
 }
 
-export function itemSummary(item: InboxItem, row?: { lastNudgedAt: Date | null; lastFeedback: string | null }) {
+export function itemSummary(
+  item: InboxItem,
+  row?: {
+    readonly lastNudgedAt: Date | null;
+    readonly lastFeedback: string | null;
+    readonly lastFeedbackAt?: Date | null;
+  },
+) {
   return {
     id: item.id,
     title: item.title,
@@ -100,6 +108,7 @@ export function itemSummary(item: InboxItem, row?: { lastNudgedAt: Date | null; 
     ...(item.scope ? { scope: item.scope } : {}),
     ...(row?.lastNudgedAt ? { lastNudgedAt: row.lastNudgedAt.toISOString() } : {}),
     ...(row?.lastFeedback ? { lastFeedback: row.lastFeedback } : {}),
+    ...(row?.lastFeedbackAt ? { lastFeedbackAt: row.lastFeedbackAt.toISOString() } : {}),
   };
 }
 
@@ -237,6 +246,12 @@ export function createInboxModule(options: {
       execution: { defaultEffect: 'read' },
       sensitive: true,
       denyOnPhone: true,
+      // Items are told by title only; the excerpt and the note are Dan's loose text and are never read out. A read of one item by id is not a list.
+      readout: listReadout({
+        items: 'items',
+        noun: { en: { one: 'item in your Inbox', many: 'items in your Inbox' }, da: { one: 'element i din indbakke', many: 'elementer i din indbakke' } },
+        describe: item => [item.title],
+      }),
       validateInput: validItems,
       explainInvalidInput: () => 'Optional: query, includeClosed (boolean), limit (1-50) or id (hex).',
       execute: async (value, request, signal) => {

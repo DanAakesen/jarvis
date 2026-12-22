@@ -31,7 +31,7 @@ function span(scale: Scale, index: number, figure: (value: number) => string, un
 /** Resting heart rate, heart rate variability and VO₂ max, each with what it means: the level it is at, where that sits
  *  between poor and excellent, whether it moved for the better, and what to aim for. */
 export function Recovery() {
-  const view = useWindow(), { today, span: days } = useHealth(), group = useSyncExternalStore(watchGroup, readGroup), opener = useRef<HTMLButtonElement>(null);
+  const view = useWindow(), { today } = useHealth(), group = useSyncExternalStore(watchGroup, readGroup), opener = useRef<HTMLButtonElement>(null);
   const reads = [useMetric("resting_heart_rate"), useMetric("heart_rate_variability"), useMetric("vo2_max")];
   const rows = metrics.map((metric, i) => {
     const year = valuesOf(reads[i].data?.items, "metric_date", view.year), at = lastKnown(year);
@@ -41,7 +41,7 @@ export function Recovery() {
     // Whether it moved: the period against the same number of days before it; a year against its own last 30 days.
     const recent = average(view.weekly ? year.slice(-30) : view.cut(year)), prior = average(view.weekly ? year : view.before(year)?.values ?? []);
     return { ...metric, now, scale, at: scale && place(scale, now), late: at < year.length - 8 ? view.year[at] : null, trend: known(view.cut(smooth)),
-      moved: recent !== null && prior !== null ? verdict(recent, prior, metric.lower) : null, against: view.weekly ? "your year" : "the " + days + " days before" };
+      moved: recent !== null && prior !== null ? verdict(recent, prior, metric.lower) : null, against: view.weekly ? "your year" : "the " + view.days.length + " days before" };
   }).filter(row => row !== null);
   const standard = !!group && rows.some(row => row.scale && !row.scale.own);
   return <Panel title="Recovery" sub={view.text} w={3} flush reads={reads} controls={<CompareWith button={opener} group={group} />}
@@ -57,7 +57,7 @@ export function Recovery() {
             {at && Icon && <span className={"jv-status jv-status--" + at.tone}><Icon weight="fill" aria-hidden="true" />{at.name}</span>}</div>
           <div className="jv-hl-rec__now"><b className="num-md">{rolled(row.format(row.now))}{row.unit && <small className="jv-unit">{row.unit}</small>}</b>
             <span className="jv-faint">{row.late ? "last reading " + dayText(row.late) : row.week ? "7-day average" : "latest"}</span>
-            {row.trend.length > 1 && <Spark mark={type as Mark} data={row.trend} width={84} height={26} label={row.name + " over the last " + view.text} />}</div>
+            {row.trend.length > 1 && <Spark mark={type as Mark} data={row.trend} width={84} height={26} label={row.name + " " + view.inPeriod} />}</div>
           {scale && at && <Levels names={scale.names} tones={scale.tones} index={at.index} share={at.share} cuts={scale.cuts.map(row.format)}
             titles={scale.names.map((name, i) => name + ": " + span(scale, i, row.format, unit))} label={row.name + ": " + at.name + ", level " + (at.index + 1) + " of " + scale.names.length + " from worst to best"} />}
           <p className="jv-hl-rec__note">{row.lead}.{" "}

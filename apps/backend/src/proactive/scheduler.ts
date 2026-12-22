@@ -1,6 +1,6 @@
 import { errorClassName } from '../logging.js';
 import type { ProactiveStore } from './store.js';
-import { isQuietHour, latestSlotAtOrBefore } from './time.js';
+import { canonicalBriefingSlotIdentity, latestSlotAtOrBefore } from './time.js';
 import type { RunSummary } from './types.js';
 
 /** Where the scheduler failed: what `proactive.failed` says besides `internal_error`. */
@@ -37,28 +37,25 @@ export function createProactiveScheduler(options: ProactiveSchedulerOptions) {
   async function evaluate() {
     if (stopped || !options.run) return;
     const now = options.now();
-    if (isQuietHour(now)) {
-      active?.controller.abort('quiet_hours');
-      return;
-    }
     if (active) return;
-    const slot = latestSlotAtOrBefore(now);
-    if (handledSlots.has(slot.key)) return;
+    const settings = await options.store.settings.read();
+    if (stopped) return;
+    const slot = latestSlotAtOrBefore(now, settings.schedule);
+    const slotIdentity = canonicalBriefingSlotIdentity(slot.key) ?? slot.key;
+    if (handledSlots.has(slotIdentity)) return;
     const age = now.getTime() - slot.at.getTime();
     if (age >= 12 * 60 * 60_000) {
-      handledSlots.add(slot.key);
+      handledSlots.add(slotIdentity);
       return;
     }
     if (options.deferSlot && await options.deferSlot(slot.key, now)) return;
-    const settings = await options.store.settings.read();
-    if (stopped) return;
     const claim = await options.store.runs.claim({
       trigger: age < 5 * 60_000 ? 'scheduled' : 'catchup',
       slot: slot.key,
       now,
     });
     // Only a read and a claim that were answered settle the slot. One that threw is tried again on the next tick, until the slot is 12 hours old.
-    handledSlots.add(slot.key);
+    handledSlots.add(slotIdentity);
     if (!claim) return;
     const skip = settings.paused ? 'paused'
       : !Object.values(settings.sources).some(Boolean) ? 'no_sources' : null;
@@ -68,12 +65,11 @@ export function createProactiveScheduler(options: ProactiveSchedulerOptions) {
     }
     const controller = new AbortController();
     if (stopped) controller.abort('interrupted_by_restart');
-    else if (isQuietHour(options.now())) controller.abort('quiet_hours');
     const task = Promise.resolve().then(async () => {
       try {
         if (controller.signal.aborted) {
           await options.store.runs.finish(claim.run.id, claim.generation, 'cancelled',
-            controller.signal.reason === 'quiet_hours' ? 'quiet_hours' : 'interrupted_by_restart', 0, options.now());
+            'interrupted_by_restart', 0, options.now());
         } else await options.run!(claim, controller.signal);
       } catch (error) {
         const aborted = controller.signal.aborted;

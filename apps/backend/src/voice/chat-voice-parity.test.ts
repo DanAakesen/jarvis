@@ -1,28 +1,28 @@
 import { setImmediate } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
 import { afterAll, describe, expect, it } from 'vitest';
-import { failureCopy } from '@jarvis/contracts';
+import { failureCopy, recoveryCopy } from '@jarvis/contracts';
 import { createApprovalInterpreter } from '../core/approval-interpreter.js';
 import { GoogleApiError } from '../google/api-client.js';
 import { answerClientTool } from '../pi/client-tools.js';
 import type { PiMessageRecord } from '../pi/store.js';
-import { VOICE_TURN_QUIET_MS } from './live-protocol.js';
 import type { McpRecord, ScriptedResponse } from './parity-foundry.testkit.js';
 import {
-  compare, facetsOf, observeChat, observeVoice, renderTable, type FacetRow, type IntentionalRule, type Observation, type Rules,
+  chatProactiveContextHeader, compare, facetsOf, liveDifferences, observeChat, observeLive, observeVoice, renderTable, voiceProactiveContextHeader,
+  type FacetRow, type IntentionalRule, type Observation, type Rules,
 } from './parity-report.testkit.js';
 import {
-  closeParityWorlds, createParityWorld, parityOwner, sleep, until, type ChatTurn, type ParityWorld, type VoiceCall, type WorldOptions,
+  closeParityWorlds, createParityWorld, parityOwner, until, type ChatTurn, type LiveCall, type ParityWorld, type VoiceCall, type WorldOptions,
 } from './parity-world.testkit.js';
 
 /**
  * The same owner request and the same scripted model, through the chat route and through the voice relay, with the real PI gateway,
- * the real Jarvis MCP door and tool route, and a stub Foundry harness and stub GPT-Live. Every facet of the two outcomes must be equal,
+ * the real Jarvis MCP door and tool route, and a stub Foundry harness and stub GPT-Realtime 2.1. Every facet of the two outcomes must be equal,
  * unless the facet is an intentional channel difference that is declared and checked, here or in `channelDifferences`:
  *
  *   - Voice carries a [Channel: voice] line in the PI input and returns a short spoken text; chat streams markdown.
- *   - Voice speaks the first progress note and the answer; chat shows every progress note and streams the answer.
- *   - A spoken reply is stored as GPT-Live's transcript (model gpt-live-1, progress note included, no reply push); a chat reply is
+ *   - Voice returns the verified PI answer via `function_call_output` while showing orb tool activity; chat shows every progress note and streams the answer.
+ *   - A spoken reply is stored as GPT-Realtime 2.1's transcript (model gpt-realtime-2.1, no reply push); a chat reply is
  *     stored as PI's text (model pi, reply push queued).
  *   - The voice session warms PI when it opens; the chat clients call POST /pi/warm.
  *   - A stopped chat turn shows a notice; a stopped or superseded voice turn says nothing.
@@ -60,7 +60,11 @@ interface Drive {
   readonly setup?: (world: ParityWorld) => Promise<void> | void;
   readonly chat: (world: ParityWorld) => Promise<ChatTurn[]>;
   readonly voice: (world: ParityWorld, call: VoiceCall) => Promise<VoiceCall[] | void>;
+  /** Also speak the same request to the opt-in Live trial entry in a third world; its observation is compared with Voice's. */
+  readonly live?: (world: ParityWorld, call: LiveCall) => Promise<LiveCall[] | void>;
   readonly rules?: Rules;
+  /** Rules for the Voice-versus-Live comparison only, on top of `liveDifferences`. */
+  readonly liveRules?: Rules;
   readonly extra?: (chat: ParityWorld, voice: ParityWorld) => Promise<Extra> | Extra;
   /** Texts a background wake stored in the conversation; they are compared on their own, not as part of the reply flow. */
   readonly background?: (text: string, role: string) => boolean;
@@ -88,11 +92,46 @@ async function voiceTurn(world: ParityWorld, voice: VoiceCall, turns: number, sp
   }
 }
 
-async function runBoth(drive: Drive): Promise<{ chat: Observation; voice: Observation; rows: FacetRow[]; chatWorld: ParityWorld; voiceWorld: ParityWorld }> {
+interface RunResult {
+  chat: Observation; voice: Observation; rows: FacetRow[]; chatWorld: ParityWorld; voiceWorld: ParityWorld;
+  /** Only when the drive has a `live` side. */
+  live?: Observation; liveRows?: FacetRow[]; liveWorld?: ParityWorld;
+}
+
+/**
+ * Live is finished with a turn when PI finished it and the model has been handed the `ask_jarvis` result. Live stores PI's confirmed answer from the
+ * executor settlement, not from a provider transcript, so there is nothing further to wait for; the memory store takes that write within the
+ * microtasks that precede the next poll.
+ */
+async function liveTurn(world: ParityWorld, live: LiveCall, turns: number): Promise<void> {
+  await until(
+    () => world.logs.filter(record => record.msg === 'voice.pi_turn').length >= turns && live.outputs().length >= turns,
+    `Live turn ${turns} to finish`, 60_000,
+  );
+}
+
+async function runBoth(drive: Drive): Promise<RunResult> {
+  // A Live drive stands up three worlds, each a Fastify app with its own fake Foundry; only a few at once keeps them inside their start-up limits.
+  if (!drive.live) return runWorlds(drive);
+  await liveSlots.take();
+  try { return await runWorlds(drive); } finally { liveSlots.give(); }
+}
+
+const liveSlots = (() => {
+  let free = 3;
+  const waiting: Array<() => void> = [];
+  return {
+    take: () => free > 0 ? (free -= 1, Promise.resolve()) : new Promise<void>(resolve => waiting.push(resolve)),
+    give() { const next = waiting.shift(); if (next) next(); else free += 1; },
+  };
+})();
+
+async function runWorlds(drive: Drive): Promise<RunResult> {
   const chatWorld = await createParityWorld(drive.world);
   const voiceWorld = await createParityWorld(drive.world);
+  const liveWorld = drive.live ? await createParityWorld({ ...drive.world, live: true }) : undefined;
   try {
-    for (const world of [chatWorld, voiceWorld]) {
+    for (const world of [chatWorld, voiceWorld, ...(liveWorld ? [liveWorld] : [])]) {
       if (drive.script) world.foundry.enqueue(...(typeof drive.script === 'function' ? drive.script(world) : drive.script));
       await drive.setup?.(world);
     }
@@ -105,9 +144,16 @@ async function runBoth(drive: Drive): Promise<{ chat: Observation; voice: Observ
     const rows = compare(chat, voice, drive.rules, extra);
     tables.push({ key: keyOf(drive.title), text: renderTable(drive.title, rows) });
     await first.end();
-    return { chat, voice, rows, chatWorld, voiceWorld };
+    if (!liveWorld || !drive.live) return { chat, voice, rows, chatWorld, voiceWorld };
+    const liveFirst = await liveWorld.openLive();
+    const liveMore = (await drive.live(liveWorld, liveFirst)) ?? [];
+    const live = observeLive(liveWorld, [liveFirst, ...liveMore.filter(other => other !== liveFirst)], options);
+    const liveRows = compare(voice, live, { ...drive.rules, ...drive.liveRules }, undefined, liveDifferences);
+    tables.push({ key: keyOf(drive.title), text: renderTable(`${drive.title} - Voice against Live (synthetic GPT-Live provider and Foundry)`, liveRows, 46, ['voice', 'live']) });
+    await liveFirst.end();
+    return { chat, voice, rows, chatWorld, voiceWorld, live, liveRows, liveWorld };
   } finally {
-    await Promise.all([chatWorld.close(), voiceWorld.close()]);
+    await Promise.all([chatWorld.close(), voiceWorld.close(), liveWorld?.close()]);
   }
 }
 
@@ -123,9 +169,17 @@ const sequence = (say: readonly string[]): Pick<Drive, 'chat' | 'voice'> => ({
   },
 });
 
-const expectParity = (rows: readonly FacetRow[]) => {
+/** The same requests, spoken to Live as well. */
+const sequenceLive = (say: readonly string[]): Pick<Drive, 'chat' | 'voice' | 'live'> => ({
+  ...sequence(say),
+  async live(world, live) {
+    for (const [index, text] of say.entries()) { live.say(text); await liveTurn(world, live, index + 1); }
+  },
+});
+
+const expectParity = (rows: readonly FacetRow[], labels: readonly [string, string] = ['chat', 'voice']) => {
   const show = (value: unknown) => JSON.stringify(value) ?? 'undefined';
-  expect(rows.filter(row => row.verdict === 'DIFFERENT').map(row => `${row.facet}: ${row.why}\n  chat:  ${show(row.chat)}\n  voice: ${show(row.voice)}`)).toEqual([]);
+  expect(rows.filter(row => row.verdict === 'DIFFERENT').map(row => `${row.facet}: ${row.why}\n  ${labels[0]}: ${show(row.chat)}\n  ${labels[1]}: ${show(row.voice)}`)).toEqual([]);
 };
 const noTurnLedger: Rules = {
   'ledger: activation type and source': { why: 'the turn was refused before it began, so no ledger row of its own names a channel', allowed: true, holds: ((chat: unknown[][], voice: unknown[][]) => chat.every(row => row[0] === null) && voice.every(row => row[0] === null)) as never },
@@ -137,15 +191,10 @@ const warmedBeforehand: Rules = {
   'ledger: warm-up rows': { why: 'one warm-up was billed', allowed: true, holds: ((chat: number, voice: number) => chat === 1 && voice === 1) as never },
 };
 const rule = (why: string, holds: (chat: never, voice: never) => boolean, allowed?: true): IntentionalRule => ({ why, holds, ...(allowed ? { allowed } : {}) });
-/** What the relay has passed on to the client so far: GPT-Live's speech, and Dan's words as the relay received them. */
-const relayed = (voice: VoiceCall, type: 'jarvis.voice.output_transcript.delta' | 'jarvis.voice.input_transcript.delta') =>
-  collapse(voice.received.filter(event => event.type === type).map(event => String(event.delta)).join(''));
-/** Whether a spoken text has been stored as a transcript of its own. */
-const storedAlone = (world: ParityWorld, text: string) => world.store.messages.some(message => message.role === 'jarvis' && collapse(message.text) === text);
 
 /**
- * GPT-Live starts speaking the first progress note late, and what follows is quick, as it is once a response is under way. The outcome
- * must not depend on how late: the note can reach the relay after Dan has already said the next thing.
+ * GPT-Realtime 2.1 may deliver the first progress-delayed turn at different timings. The outcome
+ * must not depend on how late the PI tool response arrives.
  */
 const NOTE_LAGS_MS = [0, 1_800] as const;
 const firstNoteLate = (lagMs: number): WorldOptions => ({ speechLagMs: text => text === 'Checking your calendar.' ? lagMs : 0 });
@@ -199,7 +248,7 @@ describe.concurrent('Chat and Voice behave the same for the same owner request',
       const path = 'Personal/Bluebird plan.md';
       const details = 'Bring a thermos and meet at the north gate at nine.';
       const content = `# Bluebird plan\n\n${details}`;
-      const expected = lateRateLimit ? `Read vault note: ${path}. ${failureCopy.reply_not_written.chat}` : details;
+      const expected = lateRateLimit ? `I found 1 matching note. Bluebird plan. I read the note Bluebird plan. ${failureCopy.reply_not_written.chat}` : details;
       const { rows, chat, voice, chatWorld, voiceWorld } = await runBoth({
         title: `S2a: find a note and read it${lateRateLimit ? ' before an upstream failure' : ''}`,
         ...sequence(['Find my Bluebird plan note and tell me what is inside.']),
@@ -477,7 +526,6 @@ describe.concurrent('Chat and Voice behave the same for the same owner request',
         expect(world.store.messages.filter(message => message.role === 'dan').map(message => message.text)).toEqual([note, task]);
         expect(world.daily.vault.files.get('Personal/Tandlæge.md')?.content).toBe('Tandlægen er torsdag klokken ni.');
       }
-      expect(voice.commentary.maxBytes).toBeLessThanOrEqual(256);
       expect(voice.turns[1]!.reply).toContain('æøå');
       expect(voice.turns[1]!.reply).not.toContain('\uFFFD');
       expectParity(rows);
@@ -514,15 +562,11 @@ describe.concurrent('Chat and Voice behave the same for the same owner request',
         async voice(world, voice) {
           voice.say('What is on my calendar tomorrow?');
           await world.foundry.reached('stop');
-          // The session ends while the first note is being spoken, not before it has reached the relay: speech that arrives after the end is dropped.
-          await until(() => relayed(voice, 'jarvis.voice.output_transcript.delta').includes('Checking your calendar.'), 'the first progress note to reach the relay as speech');
           await voice.end();
           await voiceTurn(world, voice, 1, false);
         },
         rules: {
           ...warmedBeforehand, ...stopped('explicit stop', 'chat Stop / voice session end'),
-          'speech stored for turns that gave no answer': rule('the progress note spoken before the stop stays as a transcript; chat stores nothing for a stopped turn',
-            ((chat: string[], voice: string[]) => chat.length === 0 && voice.length === 1 && voice[0] === 'Checking your calendar.') as never),
         },
         extra: async (chatSide, voiceSide) => ({ 'turn reference replayed after the turn is refused': { chat: await stale(chatSide), voice: await stale(voiceSide) } }),
       });
@@ -536,14 +580,10 @@ describe.concurrent('Chat and Voice behave the same for the same owner request',
       expectParity(rows);
     }, 90_000);
 
-    it.each(NOTE_LAGS_MS)('S12b chat steering adds to the turn while a new voice delegation interrupts speech (first note %i ms late)', async (lag) => {
+    it.each(NOTE_LAGS_MS)('S12b chat steering adds to the turn while a new voice delegation runs after the first, which speaking over Jarvis does not stop (first note %i ms late)', async (lag) => {
       const finalOnly = (why: string) => rule(why, ((chat: unknown[], voice: unknown[]) => voice.length === chat.length + 1 && isDeepStrictEqual(chat.at(-1), voice.at(-1))) as never);
-      const completedThenInterrupted = rule('chat completes the first provider response and voice interrupts it; both complete the follow-up',
-        (chat: { outcome: string }[], voice: { outcome: string }[]) =>
-          chat.length === 2 && voice.length === 2 && chat[0]!.outcome === 'ok' && voice[0]!.outcome === 'cancelled' &&
-          isDeepStrictEqual(chat[1], voice[1]));
       const { rows, chat, voice, chatWorld, voiceWorld } = await runBoth({
-        title: lagged('S12b Additive chat steering and interrupted voice delegation', lag),
+        title: lagged('S12b Additive chat steering and a second voice delegation behind the first', lag),
         world: firstNoteLate(lag),
         setup: prewarmed,
         script: world => [
@@ -560,42 +600,28 @@ describe.concurrent('Chat and Voice behave the same for the same owner request',
         async voice(world, voice) {
           voice.say('What is on my calendar tomorrow?');
           await world.foundry.reached('first');
-          // PI is held mid-turn. Dan speaks again once the first note has been spoken and stored on its own: speech that reaches the relay
-          // after his next words have begun joins the reply to those words, and then the two turns' transcripts run together.
-          await until(() => storedAlone(world, 'Checking your calendar.'), 'the first progress note to be stored as a transcript');
           voice.say('Actually, check Friday instead.');
+          // The second request waits behind the first for the single PI conversation; speaking over Jarvis does not end it.
+          world.foundry.release('first');
           await voiceTurn(world, voice, 2);
         },
         rules: {
           ...warmedBeforehand,
-          'Foundry: cancels sent': rule('only voice cancels the previous response', (chat, voice) => chat === 0 && voice === 1),
-          'grant: ended with the turn': rule('both grants close; only voice aborts its first grant', (chat, voice) =>
-            isDeepStrictEqual(chat, [0, [false, false]]) && isDeepStrictEqual(voice, [0, [true, false]])),
-          'ledger: turn rows': completedThenInterrupted,
-          'pi.turn logs: content': completedThenInterrupted,
-          'budget: usage records': rule('the first chat response reports usage; interrupted voice usage is estimated',
-            (chat: { inputTokens: number }[], voice: { inputTokens: number }[]) => chat.length === 2 && voice.length === 2 &&
-              chat[0]!.inputTokens === 11_000 && voice[0]!.inputTokens === 18_000 && isDeepStrictEqual(chat[1], voice[1])),
-          'speech stored for turns that gave no answer': rule('the superseded turn keeps the progress note it spoke as a transcript; chat stores nothing for it',
-            ((chat: string[], voice: string[]) => chat.length === 0 && voice.length === 1 && voice[0] === 'Checking your calendar.') as never),
-          'what Dan gets: kind': finalOnly('chat steering continues one stream; voice runs the second delegation as its own turn, and the first says nothing'),
-          'what Dan gets: reply text': finalOnly('chat steering continues one stream; voice runs the second delegation as its own turn'),
-          'what Dan gets: failure text': finalOnly('chat steering continues one stream; voice runs the second delegation as its own turn'),
-          'what Dan gets: failure code': finalOnly('chat steering continues one stream; voice runs the second delegation as its own turn'),
-          'reply text, flattened': finalOnly('chat steering continues one stream; voice runs the second delegation as its own turn'),
-          'what Dan gets: progress notes': rule('chat shows both progress notes in its one stream; voice speaks the first note of each turn',
-            ((chat: string[][], voice: string[][]) => chat.at(-1)!.at(-1) === voice.at(-1)![0]) as never),
+          'what Dan gets: kind': finalOnly('chat steering continues one stream; voice runs the second tool call as its own turn, and the first ends on its own'),
+          'what Dan gets: reply text': finalOnly('chat steering continues one stream; voice runs the second tool call as its own turn'),
+          'what Dan gets: failure text': finalOnly('chat steering continues one stream; voice runs the second tool call as its own turn'),
+          'what Dan gets: failure code': finalOnly('chat steering continues one stream; voice runs the second tool call as its own turn'),
+          'reply text, flattened': finalOnly('chat steering continues one stream; voice runs the second tool call as its own turn'),
         },
         extra: async (chatSide, voiceSide) => ({ 'turn reference replayed after the turn is refused': { chat: await stale(chatSide), voice: await stale(voiceSide) } }),
       });
       expect(chat.turns[0]?.reply).toBe('Friday is free.');
       expect(chat.grants.map(grant => grant.aborted)).toEqual([false, false]);
-      expect(voice.grants.map(grant => grant.aborted)).toEqual([true, false]);
+      expect(voice.grants.map(grant => grant.aborted)).toEqual([false, false]);
       for (const world of [chatWorld, voiceWorld]) {
-        const outcomes = world === chatWorld ? ['ok', 'ok'] : ['cancelled', 'ok'];
-        expect(world.piStore.turns.filter(turn => turn.kind === 'chat').map(turn => turn.outcome)).toEqual(outcomes);
-        expect(world.piTurnLogs().map(record => record.outcome)).toEqual(outcomes);
-        expect(world.foundry.cancels).toHaveLength(world === chatWorld ? 0 : 1);
+        expect(world.piStore.turns.filter(turn => turn.kind === 'chat').map(turn => turn.outcome)).toEqual(['ok', 'ok']);
+        expect(world.piTurnLogs().map(record => record.outcome)).toEqual(['ok', 'ok']);
+        expect(world.foundry.cancels).toEqual([]);
         expect(world.registrySize()).toBe(0);
         const owners = world.store.messages.filter(message => message.role === 'dan');
         expect(world.grantFacts().map(grant => grant.messageId)).toEqual(owners.map(message => message.id));
@@ -603,10 +629,10 @@ describe.concurrent('Chat and Voice behave the same for the same owner request',
       expectParity(rows);
     }, 90_000);
 
-    it.each(NOTE_LAGS_MS)('S12c more speech or a second typed message while PI works never cancels the turn in flight (first note %i ms late)', async (lag) => {
+    it.each(NOTE_LAGS_MS)('S12c second typed message gets 409 while Voice barge-in speech leaves the lookup in flight running (first note %i ms late)', async (lag) => {
       const side = { second: 0 };
-      const { rows, chatWorld, voiceWorld } = await runBoth({
-        title: lagged('S12c A second message while PI works (chat POST / voice speech without a delegation)', lag),
+      const { chatWorld, voiceWorld } = await runBoth({
+        title: lagged('S12c A second message while PI works (chat POST 409 / voice barge-in speech_started stops the audio, not the lookup)', lag),
         world: firstNoteLate(lag),
         setup: prewarmed,
         script: world => [{ steps: [
@@ -624,27 +650,20 @@ describe.concurrent('Chat and Voice behave the same for the same owner request',
           voice.say('What is on my calendar tomorrow?');
           await world.foundry.reached('working');
           voice.say('Also, what about Friday?', { delegate: false });
-          // The relay stores the aside once it has been quiet for its quiet window, counted from the relay's receipt of the last word. Waiting for
-          // that receipt first, then the window, means no delay in delivering the words can leave the aside short of it when the answer starts.
-          await until(() => relayed(voice, 'jarvis.voice.input_transcript.delta').endsWith('Also, what about Friday?'), 'the aside to reach the relay');
-          await sleep(VOICE_TURN_QUIET_MS + 250);
+          await until(() => world.store.messages.some(message => message.role === 'dan' && message.text === 'Also, what about Friday?'), 'the barge-in utterance to be persisted');
+          expect(world.foundry.cancels).toEqual([]);
           world.foundry.release('working');
           await voiceTurn(world, voice, 1);
         },
         background: (text, role) => role === 'dan' && text === 'Also, what about Friday?',
-        rules: {
-          ...warmedBeforehand,
-          'messages stored outside the reply flow (a proactive push, a spoken aside)': rule(
-            'a spoken aside is stored as Dan\'s next message; a second typed message is refused with 409 while a reply is in flight, and stores nothing',
-            ((chat: string[], voice: string[]) => chat.length === 0 && voice.length === 1) as never),
-        },
+        rules: warmedBeforehand,
       });
       expect(side.second).toBe(409);
-      for (const world of [chatWorld, voiceWorld]) {
-        expect(world.piStore.turns.filter(turn => turn.kind === 'chat').map(turn => turn.outcome)).toEqual(['ok']);
-        expect(world.foundry.cancels).toEqual([]);
-      }
-      expectParity(rows);
+      expect(chatWorld.piStore.turns.filter(turn => turn.kind === 'chat').map(turn => turn.outcome)).toEqual(['ok']);
+      expect(chatWorld.foundry.cancels).toEqual([]);
+      expect(voiceWorld.piStore.turns.filter(turn => turn.kind === 'chat').map(turn => turn.outcome)).toEqual(['ok']);
+      expect(voiceWorld.foundry.cancels).toEqual([]);
+      expect(voiceWorld.registrySize()).toBe(0);
     }, 90_000);
 
     it('S17 a brain wake in the middle of a turn leaves both channels untouched', async () => {
@@ -704,7 +723,12 @@ describe.concurrent('Chat and Voice behave the same for the same owner request',
         expect(world.grantFacts()[0]).toMatchObject({ messageId: owner.id, sessionId: owner.sessionId });
         expect(world.store.messages.filter(message => message.text.startsWith('Heads up'))).toHaveLength(1);
         const second = world.foundry.requests.filter(request => request.kind === 'turn')[1]!;
-        expect(second.text).toContain('[Jarvis recently told Dan this, and he may be replying to it]');
+        if (world === voiceWorld) {
+          expect(second.text).toContain(`${voiceProactiveContextHeader}\n`);
+        } else {
+          expect(second.text).toContain(`${chatProactiveContextHeader}\n`);
+          expect(second.text).not.toContain(voiceProactiveContextHeader);
+        }
         expect(second.text).toContain('"text":"Heads up: rain is coming tomorrow."');
       }
       expectParity(rows);
@@ -752,6 +776,13 @@ describe.concurrent('Chat and Voice behave the same for the same owner request',
         },
       });
       for (const world of [chatWorld, voiceWorld]) {
+        const turn = world.foundry.requests.find(request => request.kind === 'turn')!;
+        if (world === voiceWorld) {
+          expect(turn.text).toContain(`${voiceProactiveContextHeader}\n`);
+        } else {
+          expect(turn.text).toContain(`${chatProactiveContextHeader}\n`);
+          expect(turn.text).not.toContain(voiceProactiveContextHeader);
+        }
         expect(result(world.foundry.mcp)).toMatchObject({ text: task });
         const inbox = world.daily.vault.files.get('Personal/Personal tasks.md')!.content;
         expect(inbox).toContain(`- [ ] ${task}`);
@@ -787,15 +818,15 @@ describe.concurrent('Chat and Voice behave the same for the same owner request',
           await voiceTurn(world, voice, 1);
           const stored = world.store.messages.map(message => message.id);
           const requests = world.foundry.requests.length;
-          const delegated = () => world.logs.filter(record => record.msg === 'voice.delegation_received').length;
+          const piTurnCount = () => world.logs.filter(record => record.msg === 'voice.pi_turn').length;
           const echoed = () => voice.received.filter(event => event.type === 'jarvis.voice.input_transcript.delta').map(event => event.eventId);
-          const before = delegated();
+          const before = piTurnCount();
           said.replay();
-          // Once the relay has taken the replay in, a duplicate it wrongly accepted has already shown: a second delegation, or a word echoed twice.
+          // Once the relay has taken the replay in, a duplicate it wrongly accepted has already shown: a second tool run, or a word echoed twice.
           // What it would then do with them (store a second owner message, send a second request) is checked at the end, after the session closes.
           await voice.settle();
           side.voice.unchanged = isDeepStrictEqual(world.store.messages.map(message => message.id), stored) && world.foundry.requests.length === requests
-            && delegated() === before && new Set(echoed()).size === echoed().length;
+            && piTurnCount() === before && new Set(echoed()).size === echoed().length;
           await voice.end();
           const reconnected = await world.openVoice();
           reconnected.say('And the day after?');
@@ -860,6 +891,14 @@ describe.concurrent('Chat and Voice behave the same for the same owner request',
       for (const run of Object.values(runs)) expect(run.deliveries).toEqual({ persona: 1, situation: 1, capability: 1 });
       expectParity(rows);
     }, 90_000);
+
+    it('the Voice agent takes a correction exactly when the real gateway does', async () => {
+      const world = await createParityWorld();
+      try {
+        expect(world.gateway.takesCorrections).toBe(true);
+        expect(world.voiceAgent.takesCorrections).toBe(world.gateway.takesCorrections);
+      } finally { await world.close(); }
+    }, 30_000);
 
     it.each(['voice', 'chat'] as const)('a %s reply in flight lets the other channel queue without losing either request', async (firstChannel) => {
       const otherEntered = Promise.withResolvers<void>();
@@ -961,7 +1000,7 @@ describe.concurrent('Chat and Voice behave the same for the same owner request',
       },
       { title: 'S18b a response that fails', script: [{ steps: [{ say: 'Let me' }], failWith: 'content_filter' }] as Script },
       {
-        title: 'S18c an unexpected error inside PI', script: [] as Script,
+        title: 'S18c an unexpected error inside PI', script: [] as Script, expected: recoveryCopy.generic.en,
         setup: (world: ParityWorld) => { world.piStore.getConversation = async () => { throw new Error('SQL unavailable'); }; },
         rules: {
           ...noTurnLedger,
@@ -970,7 +1009,7 @@ describe.concurrent('Chat and Voice behave the same for the same owner request',
         } as Rules,
       },
       { title: 'S18d PI sends no answer', script: [{ steps: [] }] as Script },
-    ])('$title is told the same way in both channels', async ({ title, script, setup, rules }) => {
+    ])('$title is told the same way in both channels', async ({ title, script, setup, rules, expected }) => {
       const { rows, chat, voice } = await runBoth({
         title: `${title}: what Dan reads and what Dan hears`,
         ...sequence(['What is on my calendar tomorrow?']),
@@ -981,6 +1020,8 @@ describe.concurrent('Chat and Voice behave the same for the same owner request',
       expect(chat.turns[0]!.kind).toBe('failure');
       expect(voice.turns[0]!.kind).toBe('failure');
       expect(voice.turns[0]!.failure).toBe(chat.turns[0]!.failure);
+      // Nothing had run when the store failed, so neither channel warns that part of it may be done.
+      if (expected) expect(chat.turns[0]!.failure).toBe(expected);
       expectParity(rows);
     }, 60_000);
 
@@ -1051,8 +1092,12 @@ describe.concurrent('Chat and Voice behave the same for the same owner request',
       expectParity(rows);
     }, 60_000);
 
+    // The lookup that found the task ran before the write that completed it, in the same module, so it is told after the write and marked as from before it.
+    const savedReceipt = (copy: string) => expect.stringMatching(new RegExp(
+      `^Completed task: Pay rent\\. ${recoveryCopy.earlier.en} I found 1 task\\. Pay rent, due [^.]+\\. ${copy.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')}$`, 'u'));
+
     it('S18f does not replay an accepted native stream after a write; Dan gets the saved receipt instead of partial model text', async () => {
-      const expected = `Completed task: Pay rent. ${failureCopy.reply_not_written.chat}`;
+      const expected = savedReceipt(failureCopy.reply_not_written.chat);
       const { rows, chat, voice, chatWorld, voiceWorld } = await runBoth({
         title: 'S18f: an accepted response is rate limited after completing a task',
         ...taskSequence,
@@ -1097,7 +1142,7 @@ describe.concurrent('Chat and Voice behave the same for the same owner request',
         ],
       });
       for (const observation of [chat, voice]) expect(observation.turns[0]).toMatchObject({
-        kind: 'receipt', reply: `Completed task: Pay rent. ${failureCopy.reply_not_written.chat}`,
+        kind: 'receipt', reply: savedReceipt(failureCopy.reply_not_written.chat),
       });
       for (const world of [chatWorld, voiceWorld]) {
         expect(world.foundry.requests.filter(request => request.kind !== 'warmup').map(request => request.kind)).toEqual(['turn', 'follow_up', 'follow_up', 'follow_up']);
@@ -1108,16 +1153,405 @@ describe.concurrent('Chat and Voice behave the same for the same owner request',
       expectParity(rows);
     }, 60_000);
 
-    it('S18h says what the work-status read proved without pretending to have written its summary', async () => {
+    it.each([
+      ['English', 'What is the status of the Jarvis project?', 'Status for Jarvis: in progress. 1 Factory task: 1 running. Pull request #2004: merged. Deployment of the merged change: 1 pending.'],
+      ['Danish', 'Hvad er status på Jarvis-projektet?', 'Status for Jarvis: i gang. 1 Factory-opgave: 1 kører. Pull request #2004: merget. Udrulning af den mergede ændring: 1 afventer.'],
+    ])('S18h tells the verified work status in %s in both channels when the model wrote no answer, without the task title', async (language, question, words) => {
       const { rows, chat, voice } = await runBoth({
-        title: 'S18h: an accepted response is rate limited after loading work status',
-        ...sequence(['What is the status of the Jarvis project?']),
+        title: `S18h: an accepted response is rate limited after loading work status (${language})`,
+        ...sequence([question]),
         script: [{ steps: [find('work status'), call('get_work_status', { project: 'jarvis' })], failWith: 'rate_limit_exceeded' }],
       });
-      for (const observation of [chat, voice]) expect(observation.turns[0]).toMatchObject({
-        kind: 'receipt', reply: `I got the work status. ${failureCopy.reply_not_written.chat}`,
-      });
+      for (const observation of [chat, voice]) {
+        expect(observation.turns[0]).toMatchObject({ kind: 'receipt', reply: words });
+        expect(observation.turns[0]!.reply).not.toContain('Keep chat and voice');
+      }
+      expect(voice.turns[0]!.reply).toBe(chat.turns[0]!.reply);
       expectParity(rows);
     }, 60_000);
+
+    const emptyCalendar = async (_api: string, path: string) => (path.includes('calendarList') ? { items: [{ id: 'fixture.owner@gmail.com', primary: true, accessRole: 'owner' }] } : { items: [] });
+    const calendarRead = (world: ParityWorld) => [{ steps: [find('calendar list events'), call('calendar_list_events', { start: world.tomorrow, end: world.tomorrow })] }];
+
+    it.each([
+      ['English', 'What is on my calendar tomorrow?', /^There is nothing in your calendar on /u],
+      ['Danish', 'Hvad er der i min kalender i morgen, og hvad har jeg på programmet?', /^Der er ikke noget i din kalender på /u],
+    ])('S18i tells the verified empty day in %s in both channels when the model wrote no answer', async (language, question, words) => {
+      const { rows, chat, voice, chatWorld, voiceWorld } = await runBoth({
+        title: `S18i: a calendar read ends with no text (${language})`,
+        world: { google: emptyCalendar },
+        ...sequence([question]),
+        script: calendarRead,
+      });
+      for (const observation of [chat, voice]) expect(observation.turns[0]).toMatchObject({ kind: 'receipt', reply: expect.stringMatching(words) });
+      expect(voice.turns[0]!.reply).toBe(chat.turns[0]!.reply);
+      for (const world of [chatWorld, voiceWorld]) {
+        expect(world.foundry.requests.filter(request => request.kind !== 'warmup').map(request => request.kind)).toEqual(['turn']);
+        // The words come from the saved receipt and stay out of the log.
+        expect(JSON.stringify(world.logs)).not.toMatch(/nothing in your calendar|ikke noget i din kalender/u);
+      }
+      expectParity(rows);
+    }, 60_000);
+
+    it.each([
+      ['English', 'What is on my calendar tomorrow?', recoveryCopy.generic.en],
+      ['Danish', 'Hvad er der i min kalender i morgen, og hvad har jeg på programmet?', recoveryCopy.generic.da],
+    ])('S18j never calls a day clear when the calendars could not all be read, in either channel (%s)', async (language, question, generic) => {
+      const { rows, chat, voice } = await runBoth({
+        title: `S18j: a calendar read that failed ends with no text (${language})`,
+        ...sequence([question]),
+        script: calendarRead,
+      });
+      for (const observation of [chat, voice]) {
+        expect(observation.turns[0]).toMatchObject({ kind: 'failure', reply: null, failure: generic });
+        expect(observation.turns[0]!.failure).not.toMatch(/nothing in your calendar|ikke noget i din kalender|calendar coverage/u);
+      }
+      expect(voice.turns[0]!.failure).toBe(chat.turns[0]!.failure);
+      expectParity(rows);
+    }, 60_000);
+
+    const withUnreadableCalendar = (events: Record<string, unknown>[]) => async (_api: string, path: string) => {
+      if (path.includes('calendarList')) {
+        return { items: [
+          { id: 'fixture.owner@gmail.com', primary: true, accessRole: 'owner' },
+          { id: 'fixture@group.calendar.google.com', dataOwner: 'fixture.owner@gmail.com', accessRole: 'reader' },
+        ] };
+      }
+      if (path.includes('fixture%40group')) throw new GoogleApiError('forbidden', 403);
+      return { items: events };
+    };
+    const nextRead = [{ steps: [find('calendar next event'), call('calendar_next_event', {})] }];
+    const visit = { id: 'visit', summary: 'Visit', start: { dateTime: '2026-11-23T10:00:00+01:00' }, end: { dateTime: '2026-11-23T12:00:00+01:00' } };
+
+    it.each([
+      ['English', 'When is my next event?', [], /^I couldn't find your next event in the part of your calendar I read, so I can't say whether/u],
+      ['Danish', 'Hvornår er min næste aftale?', [visit], /^Den næste aftale, jeg fandt, er mandag den 23\. november, 10:00 til 12:00, Visit\. Nogle kalendere kunne ikke læses/u],
+    ])('S18k never calls the next event certain or none coming when a calendar could not be read, in both channels (%s)', async (language, question, events, words) => {
+      const { rows, chat, voice } = await runBoth({
+        title: `S18k: a next-event read with an unreadable calendar ends with no text (${language})`,
+        world: { google: withUnreadableCalendar(events) },
+        ...sequence([question]),
+        script: nextRead,
+      });
+      for (const observation of [chat, voice]) {
+        expect(observation.turns[0]).toMatchObject({ kind: 'receipt', reply: expect.stringMatching(words) });
+        expect(observation.turns[0]!.reply).not.toMatch(/nothing in your calendar|ikke noget i din kalender|Your next event|Din næste aftale er/u);
+      }
+      expect(voice.turns[0]!.reply).toBe(chat.turns[0]!.reply);
+      expectParity(rows);
+    }, 60_000);
+  });
+});
+
+/**
+ * Live joins the comparison. The same scripted PI steps run a third time through the opt-in Live trial entry (/voice/live?scope=iphone), over the same
+ * real PI gateway, Jarvis MCP door (`find_tools`, `call_tool`), tool registry, ledger and tools, and the same `askJarvis` executor Voice uses.
+ *
+ * MOCKS, all synthetic and offline: the GPT-Live provider and the Foundry harness (loopback fakes), the Google API (calendar and Gmail answers below)
+ * and the vault. The Live host's own gaps are asserted as they are today, not hidden: `liveDifferences` in `parity-report.testkit.ts` lists them one
+ * by one and fails when one starts or stops being true.
+ *
+ * UNSUPPORTED in this world, so not exercised: typed Send on Live (the in-memory store has no press or submission methods), Live vision and screen
+ * capture (no device), the Windows origin of a spoken Live request (the world's offer names none; `live-entry.test.ts` covers it), and any
+ * provider-side behaviour (G1-G10 need a live service).
+ *
+ * The suite is not `describe.concurrent`, so it starts after the Chat and Voice suite has finished (two concurrent top-level suites would run together and starve each
+ * other's loopback servers). Inside it, at most three Live drives run at once (`liveSlots`), and the suite's timeout also covers waiting for a slot.
+ */
+describe('Live joins Chat and Voice for the same owner request (synthetic GPT-Live provider and Foundry, no paid call)', { timeout: 300_000 }, () => {
+  const owner = { id: 'fixture.owner@gmail.com', primary: true, accessRole: 'owner' };
+  const dentist = { id: 'e1', summary: 'Dentist', start: { dateTime: '2026-11-22T09:00:00+01:00' }, end: { dateTime: '2026-11-22T09:30:00+01:00' } };
+  const lunch = { id: 'e2', summary: 'Lunch with Maja', start: { dateTime: '2026-11-22T12:00:00+01:00' }, end: { dateTime: '2026-11-22T13:00:00+01:00' } };
+  const mailbox = [
+    { id: 'mail-1', thread: 'thread-1', subject: 'Invoice 4411 due Friday', from: 'Maja Hansen <maja@fixture.example>', text: 'Please pay invoice 4411 by Friday.', at: Date.UTC(2026, 10, 21, 8, 0) },
+    { id: 'mail-2', thread: 'thread-2', subject: 'Dentist confirmation', from: 'Clinic <clinic@fixture.example>', text: 'Your visit is confirmed.', at: Date.UTC(2026, 10, 20, 15, 30) },
+  ];
+  /** MOCK: the Google API. One personal calendar with two events and a two-message Gmail box; it ignores the requested range and query. */
+  const syntheticGoogle: NonNullable<WorldOptions['google']> = async (api, path, method) => {
+    if (api === 'gmail') {
+      const id = /\/users\/me\/messages\/([^?/]+)/u.exec(path)?.[1];
+      if (id === undefined) return { messages: mailbox.map(message => ({ id: message.id })) };
+      const message = mailbox.find(entry => entry.id === decodeURIComponent(id))!;
+      return {
+        id: message.id, threadId: message.thread, internalDate: String(message.at), snippet: message.text,
+        payload: {
+          mimeType: 'text/plain',
+          headers: [{ name: 'Subject', value: message.subject }, { name: 'From', value: message.from }],
+          body: { data: Buffer.from(message.text, 'utf8').toString('base64url') },
+        },
+      };
+    }
+    if (method === 'POST') return { id: 'created-event' };
+    if (path.includes('calendarList')) return { items: [owner] };
+    return path.includes('/events') ? { items: [dentist, lunch] } : {};
+  };
+  const day = '2026-11-22';
+  const calendarRead = [find('calendar list events'), call('calendar_list_events', { start: day, end: day })];
+  const mailRead = [find('mail search'), call('mail_search', { query: 'from:maja' })];
+  const noteRead = [find('vault_search'), call('vault_search', { kind: 'notes', query: 'Bluebird plan' }), find('vault_read'), call('vault_read', (tools: Tools) => ({ path: result(tools, -2).results[0].path }))];
+  const bluebird = { path: 'Personal/Bluebird plan.md', content: '# Bluebird plan\n\nBring a thermos and meet at the north gate at nine.' };
+  const seedBluebird = async (world: ParityWorld) => {
+    world.daily.vault.files.set(bluebird.path, { sha: 'a'.repeat(40), content: bluebird.content });
+    await world.daily.indexVault();
+  };
+  const liveOutcomes = (world: ParityWorld) => world.logs.filter(record => record.msg === 'voice.pi_turn').map(record => [record.channel, record.outcome, record.acknowledged]);
+
+  it.concurrent('S20 Calendar then Tasks: read tomorrow, then add a task for it, in one conversation', async () => {
+    const { rows, liveRows, chat, voice, live, chatWorld, voiceWorld, liveWorld } = await runBoth({
+      title: 'S20 Calendar then Tasks: "what is on my calendar tomorrow", "add a task to prepare for the dentist"',
+      world: { google: syntheticGoogle },
+      ...sequenceLive(['What is on my calendar tomorrow?', 'Add a task to prepare for the dentist.']),
+      script: [
+        { steps: [
+          { say: 'Checking your calendar.' }, ...calendarRead,
+          { say: tools => `You have ${result(tools).events.length} events tomorrow: ${(result(tools).events as Array<Record<string, unknown>>).map(event => event.subject).join(' and ')}.` },
+        ] },
+        { steps: [
+          { say: 'Adding that task.' }, find('create task'), call('vault_task_create', { text: 'Prepare for the dentist' }),
+          { say: tools => confirmation(tools) },
+        ] },
+      ],
+    });
+    for (const observation of [chat, voice, live!]) expect(observation.turns.map(turn => turn.kind)).toEqual(['reply', 'reply']);
+    expect(live!.turns[0]!.reply).toBe('You have 2 events tomorrow: Dentist and Lunch with Maja.');
+    for (const world of [chatWorld, voiceWorld, liveWorld!]) {
+      expect(world.store.toolCalls.map(entry => entry.tool)).toEqual(['calendar_list_events', 'vault_task_create']);
+      expect(world.daily.vault.files.get('Personal/Personal tasks.md')!.content).toContain('- [ ] Prepare for the dentist');
+    }
+    expect(liveOutcomes(liveWorld!)).toEqual([['voice', 'ok', true], ['voice', 'ok', true]]);
+    expectParity(rows);
+    expectParity(liveRows!, ['voice', 'live']);
+  });
+
+  it.concurrent('S21 Mail: search the mailbox and say what came in', async () => {
+    const { rows, liveRows, live, liveWorld } = await runBoth({
+      title: 'S21 Mail: "what did Maja email me about" (synthetic Gmail mock)',
+      world: { google: syntheticGoogle },
+      ...sequenceLive(['What did Maja email me about?']),
+      script: [{ steps: [
+        { say: 'Checking your mail.' }, ...mailRead,
+        { say: tools => `${result(tools).messages.length} emails: ${(result(tools).messages as Array<Record<string, unknown>>).map(message => message.subject).join(' and ')}.` },
+      ] }],
+    });
+    expect(live!.turns[0]).toMatchObject({ kind: 'reply', reply: '2 emails: Invoice 4411 due Friday and Dentist confirmation.' });
+    expect(liveWorld!.store.toolCalls.map(entry => [entry.tool, entry.outcome])).toEqual([['mail_search', 'ok']]);
+    expectParity(rows);
+    expectParity(liveRows!, ['voice', 'live']);
+  });
+
+  it.concurrent('S22 Notes: find a note and read it', async () => {
+    const { rows, liveRows, live, liveWorld } = await runBoth({
+      title: 'S22 Notes: "find my Bluebird plan and tell me what is inside"',
+      ...sequenceLive(['Find my Bluebird plan note and tell me what is inside.']),
+      setup: seedBluebird,
+      script: [{ steps: [...noteRead, { say: tools => String(result(tools).content).split('\n\n').at(-1)! }] }],
+    });
+    expect(live!.turns[0]).toMatchObject({ kind: 'reply', reply: 'Bring a thermos and meet at the north gate at nine.' });
+    expect(liveWorld!.store.toolCalls.map(entry => entry.tool)).toEqual(['vault_search', 'vault_read']);
+    expectParity(rows);
+    expectParity(liveRows!, ['voice', 'live']);
+  });
+
+  it.concurrent('S23 "do that" after a proactive message: Voice and Live tell PI what Jarvis said, from the same read', async () => {
+    const suggestion = 'Snow could delay the airport drive. I can add a task to check the motorway before leaving.';
+    const receipt = {
+      evidence: [{
+        source: 'calendar', ref: 'calendar:airport', identity: 'calendar-event:airport', label: 'Airport trip',
+        observedAt: '2026-11-21T21:00:00Z', verifiedAt: '2026-11-21T21:00:02Z',
+      }],
+      followUpIds: ['departure:airport'],
+    } satisfies Pick<PiMessageRecord, 'evidence' | 'followUpIds'>;
+    await liveSlots.take();
+    const voiceWorld = await createParityWorld();
+    const liveWorld = await createParityWorld({ live: true });
+    try {
+      for (const world of [voiceWorld, liveWorld]) {
+        world.foundry.enqueue({ steps: [{ say: 'Which one do you mean?' }] });
+        await world.deliverProactive(suggestion, receipt);
+      }
+      const voice = await voiceWorld.openVoice();
+      voice.say('Do that.');
+      await voiceTurn(voiceWorld, voice, 1);
+      const live = await liveWorld.openLive();
+      live.say('Do that.');
+      await liveTurn(liveWorld, live, 1);
+      const turn = (world: ParityWorld) => world.foundry.requests.find(request => request.kind === 'turn')!.text!;
+      const block = (world: ParityWorld) => turn(world).slice(turn(world).indexOf(voiceProactiveContextHeader));
+      expect(turn(voiceWorld)).toContain('{"outgoingProactiveMessage"');
+      expect(turn(voiceWorld)).toContain(voiceProactiveContextHeader);
+      // Live carries the same block under the same Voice header (`voice-context.ts`, one read for both), so "Do that." is not a bare phrase to PI.
+      expect(turn(liveWorld)).toContain('{"outgoingProactiveMessage"');
+      expect(turn(liveWorld)).toContain(voiceProactiveContextHeader);
+      expect(turn(liveWorld)).not.toContain(chatProactiveContextHeader);
+      expect(turn(liveWorld)).toContain(suggestion);
+      expect(turn(liveWorld)).toMatch(/\nDo that\.$/u);
+      expect(block(liveWorld)).toBe(block(voiceWorld));
+      // The scripted provider only asks which one Dan means, so what this proves is what PI was told, never what GPT-Live would do with it.
+      expect(liveWorld.store.toolCalls).toEqual([]);
+      await Promise.all([voice.end(), live.end()]);
+    } finally {
+      await Promise.all([voiceWorld.close(), liveWorld.close()]);
+      liveSlots.give();
+    }
+  });
+
+  it.concurrent('S24 a lookup in flight: PI writes a progress note, Chat shows it, and neither Voice nor Live speaks it (shared, not a Live-only gap)', async () => {
+    const { rows, liveRows, chat, voice, live, voiceWorld, liveWorld } = await runBoth({
+      title: 'S24 A lookup in flight: "what is on my calendar tomorrow" (held calendar read)',
+      world: { google: syntheticGoogle },
+      setup: prewarmed,
+      script: [{ steps: [
+        { say: 'Checking your calendar.' }, find('calendar list events'), { hold: 'slow' },
+        call('calendar_list_events', { start: day, end: day }), { say: 'You have two events tomorrow.' },
+      ] }],
+      async chat(world) {
+        const started = await world.chat.start('What is on my calendar tomorrow?');
+        await world.foundry.reached('slow');
+        world.foundry.release('slow');
+        return [await started.ended];
+      },
+      async voice(world, call) {
+        call.say('What is on my calendar tomorrow?');
+        await world.foundry.reached('slow');
+        world.foundry.release('slow');
+        await voiceTurn(world, call, 1);
+      },
+      async live(world, call) {
+        call.say('What is on my calendar tomorrow?');
+        await world.foundry.reached('slow');
+        world.foundry.release('slow');
+        await liveTurn(world, call, 1);
+      },
+      rules: warmedBeforehand,
+    });
+    expect(chat.turns[0]!.progress).toEqual(['Checking your calendar.']);
+    // PI wrote the note on every surface; ordinary Voice and Live both give `createPiVoiceTurns` a `speak` that does nothing for it.
+    for (const world of [voiceWorld, liveWorld!]) {
+      const notes = world.taps.filter(tap => tap.channel === 'voice').flatMap(tap => tap.chunks).filter(chunk => typeof chunk !== 'string' && chunk.type === 'acknowledgment');
+      expect(notes).toHaveLength(1);
+    }
+    expect(voice.turns[0]).toMatchObject({ kind: 'reply', reply: 'You have two events tomorrow.', progress: [] });
+    expect(live!.turns[0]).toMatchObject({ kind: 'reply', reply: 'You have two events tomorrow.', progress: [] });
+    expect(live!.commentary.parts).toBe(0);
+    expectParity(rows);
+    expectParity(liveRows!, ['voice', 'live']);
+  });
+
+  it.concurrent('S25a Jarvis work and Workouts: status, create an issue, log a lift, list lifts', async () => {
+    const { rows, liveRows, chat, voice, live, chatWorld, voiceWorld, liveWorld } = await runBoth({
+      title: 'S25a Jarvis work and Workouts: "status of my Jarvis work", "create an issue", "log a bench press", "what did I lift"',
+      ...sequenceLive([
+        'What is the status of my Jarvis work?', 'Create an issue for the missing reply notifications on voice.',
+        'Log a bench press, 80 kilos for 5 reps.', 'What did I lift?',
+      ]),
+      script: [
+        { steps: [
+          { say: 'Checking your Jarvis work.' }, find('work status'), call('get_work_status', { query: 'Jarvis work' }),
+          { say: tools => `One task is running: ${result(tools).tasks[0].title}.` },
+        ] },
+        { steps: [
+          { say: 'Creating that issue.' }, find('create issue'),
+          call('create_issue', { title: 'Reply notifications on voice', body: 'Voice replies are heard live and queue no push.', executor: 'none' }),
+          { say: tools => `Done: issue ${result(tools).issue} (${result(tools).taskCode}) is created.` },
+        ] },
+        { steps: [
+          { say: 'Logging that lift.' }, find('gym lifts'),
+          call('gym_lifts', { operation: 'create', values: { exerciseName: 'Bench press', weightKg: 80, reps: 5 } }),
+          { say: tools => `Logged ${result(tools).entry.exerciseName}, ${result(tools).entry.weightKg} kilos for ${result(tools).entry.reps} reps.` },
+        ] },
+        { steps: [
+          { say: 'Checking your lifts.' }, find('gym lifts'), call('gym_lifts', { operation: 'list', limit: 100 }),
+          { say: tools => `You lifted ${(result(tools).items as Array<Record<string, unknown>>).map(item => `${item.exerciseName} ${item.weightKg} kilos`).join(' and ')}.` },
+        ] },
+      ],
+    });
+    for (const observation of [chat, voice, live!]) expect(observation.turns.map(turn => turn.kind)).toEqual(['reply', 'reply', 'reply', 'reply']);
+    for (const world of [chatWorld, voiceWorld, liveWorld!]) {
+      expect(world.daily.factory.issues).toHaveLength(1);
+      expect(world.daily.gym.lifts.filter(entry => entry.exerciseName === 'Bench press')).toHaveLength(1);
+    }
+    expectParity(rows);
+    expectParity(liveRows!, ['voice', 'live']);
+  });
+
+  it.concurrent('S25b Calendar write: book the dentist, one turn and one Google write on every surface', async () => {
+    const { rows, liveRows, chat, voice, live, chatWorld, voiceWorld, liveWorld } = await runBoth({
+      title: 'S25b Calendar write: "book the dentist tomorrow at nine for half an hour" (synthetic Google mock)',
+      world: { google: syntheticGoogle },
+      ...sequenceLive(['Book the dentist tomorrow at nine for half an hour.']),
+      script: [{ steps: [
+        { say: 'Booking that.' }, find('calendar create event'),
+        call('calendar_create_event', { subject: 'Dentist', startDateTime: `${day}T09:00:00+01:00`, endDateTime: `${day}T09:30:00+01:00` }),
+        { say: tools => confirmation(tools) },
+      ] }],
+    });
+    for (const observation of [chat, voice, live!]) expect(observation.turns[0]).toMatchObject({ kind: 'reply', reply: 'The calendar change is done.' });
+    for (const world of [chatWorld, voiceWorld, liveWorld!]) expect(world.googleCalls.filter(entry => entry.method === 'POST')).toHaveLength(1);
+    expect(liveWorld!.googleCalls.filter(entry => entry.method === 'POST').map(entry => entry.body)).toEqual(voiceWorld.googleCalls.filter(entry => entry.method === 'POST').map(entry => entry.body));
+    expectParity(rows);
+    expectParity(liveRows!, ['voice', 'live']);
+  });
+
+  it.concurrent('S25c a tool fails with a plain cause (Google sign-in expired): every surface says the same thing', async () => {
+    const { rows, liveRows, chat, voice, live, chatWorld, voiceWorld, liveWorld } = await runBoth({
+      title: 'S25c Tool failure with a plain cause (Google sign-in expired), calendar and mail',
+      world: { google: async () => { throw new GoogleApiError('credentials-expired'); } },
+      ...sequenceLive(['What is on my calendar tomorrow?', 'What did Maja email me about?']),
+      script: [
+        { steps: [
+          { say: 'Checking your calendar.' }, find('calendar list events'), call('calendar_list_events', { start: day, end: day }),
+          { say: tools => `I could not read your calendar: ${result(tools).error}` },
+        ] },
+        { steps: [
+          { say: 'Checking your mail.' }, ...mailRead,
+          { say: tools => `I could not read your mail: ${result(tools).error}` },
+        ] },
+      ],
+    });
+    const cause = 'Google credentials have expired. Dan must reconnect Google before using calendar or mail.';
+    for (const observation of [chat, voice, live!]) {
+      expect(observation.turns.map(turn => turn.kind)).toEqual(['reply', 'reply']);
+      for (const turn of observation.turns) expect(turn.reply).toContain(cause);
+    }
+    for (const world of [chatWorld, voiceWorld, liveWorld!]) expect(world.store.toolCalls.map(entry => [entry.tool, entry.outcome])).toEqual([['calendar_list_events', 'error'], ['mail_search', 'error']]);
+    expectParity(rows);
+    expectParity(liveRows!, ['voice', 'live']);
+  }, 120_000);
+
+  /**
+   * The model reply is missing: the model wrote no text after the read, or the provider was rate limited after it. Each source's read tells its own
+   * verified words through the one `toldBy` rule in `pi/tool-telling.ts` (a `readout`, or search evidence plus a closing sentence), and a read with
+   * neither says the reply was not written. The expectation is the same on every surface; a difference is a failing path and is printed in the table.
+   */
+  describe.each([
+    ['Calendar (read with a readout)', { google: syntheticGoogle }, calendarRead, undefined, 'What is on my calendar tomorrow?', { kind: 'receipt', told: ['Dentist', 'Lunch with Maja'], closes: false }],
+    ['Mail (search evidence)', { google: syntheticGoogle }, mailRead, undefined, 'What did Maja email me about?', { kind: 'receipt', told: ['Invoice 4411 due Friday', 'Dentist confirmation'], closes: true }],
+    ['Notes (search and read)', {}, noteRead, seedBluebird, 'Find my Bluebird plan note and tell me what is inside.', { kind: 'receipt', told: ['Bluebird plan'], closes: true }],
+    ['Jarvis work (read with a readout)', {}, [find('work status'), call('get_work_status', { project: 'jarvis' })], undefined, 'What is the status of the Jarvis project?', { kind: 'receipt', told: ['Status for Jarvis: in progress.', 'Pull request #2004: merged.', 'Deployment of the merged change: 1 pending.'], closes: false }],
+  ] as const)('S26 missing model reply: %s', (source, world, steps, setup, question, expected) => {
+    it.concurrent.each([
+      ['no text after the read', {}],
+      ['rate limit after the read', { failWith: 'rate_limit_exceeded' as const }],
+    ])('%s', async (mode, ending) => {
+      const { rows, liveRows, chat, voice, live } = await runBoth({
+        title: `S26 ${source}: ${mode}`,
+        world,
+        ...sequenceLive([question]),
+        ...(setup ? { setup } : {}),
+        script: [{ steps: [...steps], ...ending }],
+      });
+      // Dan is told what the read verified, or that the reply was not written; never silence, never a lookup that "failed", on any surface.
+      for (const observation of [chat, voice, live!]) {
+        const turn = observation.turns[0]!;
+        expect(turn.kind).toBe(expected.kind);
+        const words = turn.reply ?? turn.failure ?? '';
+        for (const part of expected.told) expect(words).toContain(part);
+        if (expected.closes) expect(words).toContain(recoveryCopy.replyNotWritten.en);
+        else expect(words).not.toContain(recoveryCopy.replyNotWritten.en);
+      }
+      expect(live!.turns[0]!.reply ?? live!.turns[0]!.failure).toBe(voice.turns[0]!.reply ?? voice.turns[0]!.failure);
+      expectParity(rows);
+      expectParity(liveRows!, ['voice', 'live']);
+    });
   });
 });

@@ -1,20 +1,22 @@
+import { terraRates } from './usage-pricing.js';
 import { modelCapabilities, reasoningEfforts } from '@jarvis/contracts';
 import type { ModelCapability, ModelCatalogue, ModelDeployment, ModelRole, ReasoningEffort } from '@jarvis/contracts';
+import type { CodexCatalogueReader, CodexCatalogueReadResult } from './codex-model-catalog.js';
 
 const armScope = 'https://management.azure.com/.default';
-const apiVersion = '2024-10-01';
+export const armApiVersion = '2025-06-01';
 const requestTimeoutMs = 10_000;
 const maxResponseBytes = 512 * 1024;
 const maxPages = 10;
 const maxDeployments = 1_000;
-const resourceIdPattern = /^\/subscriptions\/[a-f\d-]+\/resourceGroups\/[a-z\d._()-]+\/providers\/Microsoft\.CognitiveServices\/accounts\/[a-z\d-]+$/iu;
+export const accountResourceIdPattern = /^\/subscriptions\/([a-f\d-]+)\/resourceGroups\/[a-z\d._()-]+\/providers\/Microsoft\.CognitiveServices\/accounts\/[a-z\d-]+$/iu;
 const fallback: ModelDeployment[] = [
   {
     name: 'gpt-6.1-terra', model: 'gpt-6.1-terra', version: '2026-10-26', sku: 'GlobalStandard',
     capacity: 600, capabilities: ['chat', 'responses', 'image'], reasoningEfforts: ['none', 'low', 'medium', 'high', 'xhigh'],
   },
   {
-    name: 'gpt-live-1', model: 'gpt-live-1', version: '2026-09-10', sku: 'GlobalStandard',
+    name: 'gpt-realtime-2.1', model: 'gpt-realtime-2.1', version: '2026-07-07', sku: 'GlobalStandard',
     capacity: 10, capabilities: ['realtime'], reasoningEfforts: ['none'],
   },
   {
@@ -48,13 +50,13 @@ function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-async function readJson(response: Response): Promise<unknown> {
+export async function readBoundedJson(response: Response, maxBytes = maxResponseBytes): Promise<unknown> {
   const contentLength = Number(response.headers.get('content-length'));
-  if (Number.isFinite(contentLength) && contentLength > maxResponseBytes) {
+  if (Number.isFinite(contentLength) && contentLength > maxBytes) {
     await response.body?.cancel();
-    throw new Error('Foundry model catalogue response was too large');
+    throw new Error('Foundry ARM response was too large');
   }
-  if (!response.body) throw new Error('Foundry model catalogue response was empty');
+  if (!response.body) throw new Error('Foundry ARM response was empty');
   const reader = response.body.getReader();
   const chunks: Uint8Array[] = [];
   let size = 0;
@@ -63,7 +65,7 @@ async function readJson(response: Response): Promise<unknown> {
       const { done, value } = await reader.read();
       if (done) break;
       size += value.byteLength;
-      if (size > maxResponseBytes) throw new Error('Foundry model catalogue response was too large');
+      if (size > maxBytes) throw new Error('Foundry ARM response was too large');
       chunks.push(value);
     }
   } catch (error) {
@@ -79,16 +81,52 @@ async function readJson(response: Response): Promise<unknown> {
     offset += chunk.byteLength;
   }
   try { return JSON.parse(new TextDecoder().decode(bytes)) as unknown; }
-  catch { throw new Error('Foundry model catalogue response was invalid'); }
+  catch { throw new Error('Foundry ARM response was invalid'); }
 }
+
+export const deploymentDiscoveryCapabilities = [
+  ...modelCapabilities,
+  'transcription',
+  'decision',
+] as const;
+
+export type DeploymentDiscoveryCapability = typeof deploymentDiscoveryCapabilities[number];
 
 function enabled(value: unknown): boolean {
   return value === true || (typeof value === 'string' && value.toLowerCase() === 'true');
 }
 
-function inferCapabilities(model: string, raw: unknown): ModelCapability[] {
-  const capabilities = new Set<ModelCapability>();
+function isMicrosoftFormat(format: string | undefined): boolean {
+  return format === undefined || format === 'Microsoft';
+}
+
+export function inferDiscoveryCapabilities(
+  model: string,
+  raw: unknown,
+  format?: string,
+): DeploymentDiscoveryCapability[] {
   const key = model.toLowerCase();
+  const normalizedRawEntries = isObject(raw)
+    ? Object.entries(raw).map(([name, value]) => [name.toLowerCase().replace(/[^a-z]/gu, ''), value] as const)
+    : [];
+  const hasRawEnabled = (names: readonly string[]) =>
+    normalizedRawEntries.some(([normalized, value]) => names.includes(normalized) && enabled(value));
+
+  if (/mai-transcribe|transcribe|whisper/u.test(key) ||
+      hasRawEnabled(['transcription', 'audiotranscription', 'speechtotext'])) {
+    return ['transcription'];
+  }
+
+  const decisionModelName = /^microsoft-decision(?:[.-]|$)/u.test(key);
+  const decisionRawCapability = hasRawEnabled(['decision']);
+  if (decisionModelName || (decisionRawCapability && isMicrosoftFormat(format))) {
+    // Dedicated Microsoft Decision capability: honor exact Microsoft format and never classify as chat/voice.
+    return isMicrosoftFormat(format) ? ['decision'] : [];
+  }
+  // A non-Microsoft deployment (for example OpenAI gpt-6-luna) can list `decision: true` next to chat,
+  // Responses and agent flags; the flag is not exclusive there, so the remaining capabilities apply.
+
+  const capabilities = new Set<DeploymentDiscoveryCapability>();
   if (/^gpt-[56](?:[.-]|$)/u.test(key)) {
     capabilities.add('chat');
     capabilities.add('responses');
@@ -98,18 +136,20 @@ function inferCapabilities(model: string, raw: unknown): ModelCapability[] {
   }
   if (/embedding/u.test(key)) capabilities.add('embeddings');
   if (/vision|image|gpt-6/u.test(key)) capabilities.add('image');
-  if (isObject(raw)) {
-    for (const [name, value] of Object.entries(raw)) {
-      if (!enabled(value)) continue;
-      const normalized = name.toLowerCase().replace(/[^a-z]/gu, '');
-      if (['chat', 'chatcompletion', 'chatcompletions'].includes(normalized)) capabilities.add('chat');
-      if (['responses', 'responsesapi', 'responseapi'].includes(normalized)) capabilities.add('responses');
-      if (['realtime', 'realtimeapi', 'realtimespeech'].includes(normalized)) capabilities.add('realtime');
-      if (['embedding', 'embeddings'].includes(normalized)) capabilities.add('embeddings');
-      if (['image', 'images', 'vision', 'visioninput'].includes(normalized)) capabilities.add('image');
-    }
+  for (const [normalized, value] of normalizedRawEntries) {
+    if (!enabled(value)) continue;
+    if (['chat', 'chatcompletion', 'chatcompletions'].includes(normalized)) capabilities.add('chat');
+    if (['responses', 'responsesapi', 'responseapi'].includes(normalized)) capabilities.add('responses');
+    if (['realtime', 'realtimeapi', 'realtimespeech'].includes(normalized)) capabilities.add('realtime');
+    if (['embedding', 'embeddings'].includes(normalized)) capabilities.add('embeddings');
+    if (['image', 'images', 'vision', 'visioninput'].includes(normalized)) capabilities.add('image');
   }
-  return modelCapabilities.filter((capability) => capabilities.has(capability));
+  return deploymentDiscoveryCapabilities.filter((capability) => capabilities.has(capability));
+}
+
+export function inferCapabilities(model: string, raw: unknown, format?: string): ModelCapability[] {
+  const discovered = new Set<DeploymentDiscoveryCapability>(inferDiscoveryCapabilities(model, raw, format));
+  return modelCapabilities.filter((capability) => discovered.has(capability));
 }
 
 function inferredEfforts(model: string, raw: unknown): ReasoningEffort[] {
@@ -132,7 +172,7 @@ function inferredEfforts(model: string, raw: unknown): ReasoningEffort[] {
   return ['none'];
 }
 
-function parseDeployment(value: unknown): ModelDeployment {
+function parseDeployment(value: unknown): ModelDeployment | null {
   if (!isObject(value)) throw new Error('Foundry deployment was incomplete');
   const properties = value.properties;
   const sku = value.sku;
@@ -152,9 +192,12 @@ function parseDeployment(value: unknown): ModelDeployment {
       typeof capacity !== 'number' || !Number.isSafeInteger(capacity) || capacity < 0) {
     throw new Error('Foundry deployment was incomplete');
   }
+  // Keep pending, failed, deleting or unknown-state deployments out of usable models and role options.
+  if (properties.provisioningState !== 'Succeeded') return null;
   const rawCapabilities = isObject(model.capabilities) ? model.capabilities : properties.capabilities;
   const reasoningRaw = isObject(rawCapabilities) ? rawCapabilities : properties.capabilities;
-  const capabilities = inferCapabilities(modelName, rawCapabilities);
+  const format = typeof model.format === 'string' && model.format.trim().length > 0 ? model.format.trim() : undefined;
+  const capabilities = inferCapabilities(modelName, rawCapabilities, format);
   const reasoningEffortList = inferredEfforts(modelName, reasoningRaw);
   return {
     name,
@@ -167,11 +210,17 @@ function parseDeployment(value: unknown): ModelDeployment {
   };
 }
 
-function isSafeNextLink(value: string): boolean {
+export function isSafeArmUrl(value: string, expectedPathPrefix: string): boolean {
   try {
     const url = new URL(value);
-    return url.protocol === 'https:' && url.hostname === 'management.azure.com' &&
-      !url.username && !url.password && !url.hash;
+    if (url.protocol !== 'https:' || url.hostname !== 'management.azure.com' || url.port !== '' ||
+        url.username || url.password || url.hash) {
+      return false;
+    }
+    if (url.pathname.includes('..') || /%2e|%2f|%5c/iu.test(url.pathname)) return false;
+    const actual = url.pathname.toLowerCase();
+    const expected = expectedPathPrefix.toLowerCase().replace(/\/+$/u, '');
+    return actual === expected || actual.startsWith(`${expected}/`);
   } catch {
     return false;
   }
@@ -183,9 +232,10 @@ export function createArmModelCatalogueReader({
   fetcher = fetch,
   now = Date.now,
 }: ArmModelCatalogueOptions): ModelCatalogueReader {
-  if (!resourceIdPattern.test(resourceId)) throw new Error('Invalid Foundry account resource ID');
-  const url = new URL(`https://management.azure.com${resourceId}/deployments`);
-  url.searchParams.set('api-version', apiVersion);
+  if (!accountResourceIdPattern.test(resourceId)) throw new Error('Invalid Foundry account resource ID');
+  const deploymentsPath = `${resourceId}/deployments`;
+  const url = new URL(`https://management.azure.com${deploymentsPath}`);
+  url.searchParams.set('api-version', armApiVersion);
   let cached: ModelCatalogue | undefined;
   let cachedAt = 0;
   let inFlight: Promise<ModelCatalogue> | undefined;
@@ -207,14 +257,17 @@ export function createArmModelCatalogueReader({
         await response.body?.cancel().catch(() => undefined);
         throw new Error('Foundry model catalogue request failed');
       }
-      const body = await readJson(response);
+      const body = await readBoundedJson(response);
       if (!isObject(body) || !Array.isArray(body.value)) throw new Error('Foundry model catalogue response was incomplete');
-      deployments.push(...body.value.map(parseDeployment));
+      for (const entry of body.value) {
+        const parsed = parseDeployment(entry);
+        if (parsed) deployments.push(parsed);
+      }
       if (deployments.length > maxDeployments) throw new Error('Foundry model catalogue exceeded its limit');
       const nextLink = body.nextLink;
       if (nextLink === undefined || nextLink === null || nextLink === '') {
         next = undefined;
-      } else if (typeof nextLink === 'string' && isSafeNextLink(nextLink)) {
+      } else if (typeof nextLink === 'string' && isSafeArmUrl(nextLink, deploymentsPath)) {
         next = new URL(nextLink);
       } else {
         throw new Error('Foundry model catalogue pagination link was invalid');
@@ -260,24 +313,61 @@ export function createArmModelCatalogueReader({
   };
 }
 
+export async function readCatalogueWithCodex(
+  base: ModelCatalogueReader,
+  codex?: CodexCatalogueReader | null,
+  options?: { fresh?: boolean },
+): Promise<ModelCatalogue> {
+  const [armCatalogue, codexResult] = await Promise.all([
+    base.read(options),
+    codex
+      ? codex.read(options).catch((): CodexCatalogueReadResult => ({
+          reason: 'Published Codex runner model catalogue is unavailable.',
+          reasonCode: 'unavailable',
+        }))
+      : Promise.resolve(undefined),
+  ]);
+  if (!codexResult) return armCatalogue;
+  return {
+    ...armCatalogue,
+    ...(codexResult.codex ? { codex: codexResult.codex } : {}),
+    ...(codexResult.reason ? { codexReason: codexResult.reason } : {}),
+    ...(!codexResult.codex && codexResult.reasonCode ? { codexReasonCode: codexResult.reasonCode } : {}),
+  };
+}
+
+export function composeModelCatalogueReader(
+  base: ModelCatalogueReader,
+  codex?: CodexCatalogueReader,
+): ModelCatalogueReader {
+  if (!codex) return base;
+  return {
+    read: (options) => readCatalogueWithCodex(base, codex, options),
+    invalidate() {
+      base.invalidate?.();
+      codex.invalidate?.();
+    },
+  };
+}
+
 export const defaultRoleModels: Readonly<Record<ModelRole, string>> = Object.freeze({
   chat: 'gpt-6.1-terra',
   vision: 'gpt-6.1-terra',
   image: 'gpt-6-luna',
-  voice: 'gpt-live-1',
+  voice: 'gpt-realtime-2.1',
   embedding: 'text-embedding-3-small',
   codex: 'gpt-6.2-sol',
   copilot: 'gpt-6.2-sol',
 });
 
-// Astra is available only when explicitly selecting a model for a Factory task.
-export const codexModels = ['gpt-6.2-sol', 'gpt-6.1-terra', 'gpt-6-luna'] as const;
+// 6.2 Astra is available only when explicitly selecting a model for a Factory task.
+export const imageModels = ['gpt-6.2-sol', 'gpt-6.1-terra', 'gpt-6-luna'] as const;
 export const advancedCodingModel = 'gpt-6.2-astra';
 const retiredAzureModels = new Set(['gpt-5.6-luna', 'gpt-6.1-sol', 'gpt-6-astra']);
 export const routineModel = 'gpt-6-luna';
 
 export const copilotModels = [
-  ...codexModels,
+  'gpt-6.2-sol', 'gpt-6.1-terra', 'gpt-6-luna',
   'claude-fable-5', 'claude-fable-5.1', 'claude-haiku-4.5', 'claude-haiku-5.5',
   'claude-opus-4.8', 'claude-opus-5', 'claude-opus-5.5',
   'claude-sonnet-4.6', 'claude-sonnet-5', 'claude-sonnet-5.5',
@@ -286,9 +376,9 @@ export const copilotModels = [
 ] as const;
 export const copilotReasoningEfforts: readonly ReasoningEffort[] = ['none', 'low', 'medium', 'high'];
 
-export const gptLiveModels = ['gpt-live-1'] as const;
+export const realtimeVoiceModels = ['gpt-realtime-2.1'] as const;
 export const visionModelRatesDkkPerMillionTokens: ReadonlyMap<string, { input: number; output: number }> = new Map([
-  ['gpt-6.1-terra', { input: 6.5785, output: 32.8925 }],
+  ['gpt-6.1-terra', { input: terraRates.input, output: terraRates.output }],
   ['gpt-6-luna', { input: 0.6579, output: 3.2893 }],
 ]);
 
@@ -299,12 +389,100 @@ const roleCapabilities: Partial<Record<ModelRole, readonly ModelCapability[]>> =
   embedding: ['embeddings'],
 };
 
-export function modelsForRole(catalogue: ModelCatalogue, role: ModelRole): string[] {
-  if (role === 'codex' || role === 'image') return [...codexModels];
+export type FactoryAgent = 'codex' | 'copilot';
+
+export function codexTaskModels(catalogue: ModelCatalogue): string[] {
+  return catalogue.codex?.models.map((model) => model.id) ?? [];
+}
+
+export function taskEligibleModels(catalogue: ModelCatalogue, agent: FactoryAgent): string[] {
+  if (agent === 'codex') return codexTaskModels(catalogue);
+  return [...new Set([...modelsForRole(catalogue, 'copilot'), advancedCodingModel])];
+}
+
+export function taskModelOptionsForAgent(catalogue: ModelCatalogue, agent: FactoryAgent): string[] {
+  return ['default', ...taskEligibleModels(catalogue, agent)];
+}
+
+export function taskReasoningOptionsForAgent(
+  catalogue: ModelCatalogue,
+  agent: FactoryAgent,
+  model: string,
+  defaultCodexModel?: string,
+): readonly string[] {
+  if (agent === 'codex') {
+    const models = codexTaskModels(catalogue);
+    const resolved = model === 'default'
+      ? (defaultCodexModel && models.includes(defaultCodexModel)
+        ? defaultCodexModel
+        : models.includes(defaultRoleModels.codex)
+          ? defaultRoleModels.codex
+          : models[0])
+      : model;
+    return ['default', ...(resolved ? reasoningForModel(catalogue, 'codex', resolved) : [])];
+  }
+  if (model === 'default' || model === advancedCodingModel) {
+    return copilotReasoningEfforts;
+  }
+  return reasoningForModel(catalogue, agent, model);
+}
+
+export function taskOnlyModelsForAgent(
+  catalogue: ModelCatalogue,
+  agent: FactoryAgent,
+): { models: string[]; reasoningEffortsByModel: Record<string, string[]> } {
+  const roleModels = new Set(modelsForRole(catalogue, agent));
+  const models = taskEligibleModels(catalogue, agent).filter(
+    (model) => model !== 'default' && !roleModels.has(model),
+  );
+  const reasoningEffortsByModel = Object.fromEntries(models.map((model) => [
+    model,
+    [...taskReasoningOptionsForAgent(catalogue, agent, model)],
+  ]));
+  return { models, reasoningEffortsByModel };
+}
+
+export function isTranscriptionDeployment(
+  deployment: Pick<ModelDeployment, 'model' | 'capabilities'>,
+): boolean {
+  return inferDiscoveryCapabilities(deployment.model, undefined).includes('transcription');
+}
+
+export function isDecisionDeployment(
+  deployment: Pick<ModelDeployment, 'model' | 'capabilities'>,
+): boolean {
+  return inferDiscoveryCapabilities(deployment.model, undefined).includes('decision');
+}
+
+export function isCompatibleVoiceDeployment(
+  deployment: Pick<ModelDeployment, 'name' | 'model' | 'capabilities'>,
+): boolean {
+  return !isTranscriptionDeployment(deployment) &&
+    !isDecisionDeployment(deployment) &&
+    deployment.capabilities.includes('realtime') &&
+    realtimeVoiceModels.includes(deployment.model.toLowerCase() as typeof realtimeVoiceModels[number]);
+}
+
+export function modelsForRole(
+  catalogue: ModelCatalogue,
+  role: ModelRole,
+  configuredVoice?: string,
+): string[] {
+  if (role === 'codex') {
+    return codexTaskModels(catalogue).filter((model) => model !== advancedCodingModel);
+  }
+  if (role === 'image') return [...imageModels];
   if (role === 'copilot') return [...copilotModels];
   if (role === 'voice') {
-    return gptLiveModels.filter((model) =>
-      catalogue.deployments.some((deployment) => deployment.name === model && deployment.capabilities.includes('realtime')));
+    const target = configuredVoice?.trim().toLowerCase();
+    return catalogue.deployments
+      .filter((deployment) =>
+        isCompatibleVoiceDeployment(deployment) &&
+        (target
+          ? deployment.name.toLowerCase() === target
+          : realtimeVoiceModels.includes(deployment.name.toLowerCase() as typeof realtimeVoiceModels[number])))
+      .map((deployment) => deployment.name)
+      .sort();
   }
   if (role === 'vision') {
     return catalogue.deployments
@@ -315,18 +493,41 @@ export function modelsForRole(catalogue: ModelCatalogue, role: ModelRole): strin
   }
   const required = roleCapabilities[role] ?? [];
   return catalogue.deployments
-    .filter((deployment) => deployment.model !== advancedCodingModel && !retiredAzureModels.has(deployment.model) && required.some((capability) => deployment.capabilities.includes(capability)))
+    .filter((deployment) =>
+      !isTranscriptionDeployment(deployment) &&
+      !isDecisionDeployment(deployment) &&
+      deployment.model !== advancedCodingModel &&
+      !retiredAzureModels.has(deployment.model) &&
+      required.some((capability) => deployment.capabilities.includes(capability)))
     .map((deployment) => deployment.name)
     .sort();
 }
 
 export function reasoningForModel(
   catalogue: ModelCatalogue,
+  role: 'codex',
+  model: string,
+): readonly string[];
+export function reasoningForModel(
+  catalogue: ModelCatalogue,
+  role: Exclude<ModelRole, 'codex'>,
+  model: string,
+): readonly ReasoningEffort[];
+export function reasoningForModel(
+  catalogue: ModelCatalogue,
   role: ModelRole,
   model: string,
-): readonly ReasoningEffort[] {
-  if (role === 'codex' || role === 'image') {
-    return codexModels.includes(model as typeof codexModels[number]) ? reasoningEfforts : [];
+): readonly string[];
+export function reasoningForModel(
+  catalogue: ModelCatalogue,
+  role: ModelRole,
+  model: string,
+): readonly string[] {
+  if (role === 'codex') {
+    return catalogue.codex?.models.find((entry) => entry.id === model)?.reasoningEfforts ?? [];
+  }
+  if (role === 'image') {
+    return imageModels.includes(model as typeof imageModels[number]) ? reasoningEfforts : [];
   }
   if (role === 'copilot') {
     return copilotModels.includes(model as typeof copilotModels[number]) ? copilotReasoningEfforts : [];
@@ -341,8 +542,67 @@ export function isRoleModelSupported(
   model: string,
   effort: string,
 ): boolean {
-  return modelsForRole(catalogue, role).includes(model) &&
-    reasoningForModel(catalogue, role, model).includes(effort as ReasoningEffort);
+  if (!modelsForRole(catalogue, role).includes(model)) return false;
+  if (role === 'codex') {
+    return effort === 'default' || reasoningForModel(catalogue, 'codex', model).includes(effort);
+  }
+  return reasoningForModel(catalogue, role, model).includes(effort as ReasoningEffort);
+}
+
+export interface PiModelOptions {
+  readonly models: string[];
+  readonly reasoningEffortsByModel: Record<string, string[]>;
+  /** Lowercased underlying ARM model id keyed by lowercased deployment name, across all live ARM deployments. */
+  readonly underlyingModelByDeployment: Readonly<Record<string, string>>;
+}
+
+/**
+ * Discover live Foundry deployments and reasoning efforts eligible for `jarvis-pi`.
+ * Requires live ARM provider metadata (`source === 'arm'`) and the OpenAI Responses capability
+ * used by Foundry's `microsoft_copilot_preview` prompt agent endpoint. Open to all otherwise
+ * eligible Responses deployments irrespective of the static token price list; excludes non-Responses,
+ * realtime, embedding, transcription, decision, retired, and CLI-only models.
+ */
+export function piModelOptions(catalogue: ModelCatalogue): PiModelOptions | null {
+  if (catalogue.source !== 'arm') return null;
+  const underlyingModelByDeployment: Record<string, string> = {};
+  for (const deployment of catalogue.deployments) {
+    const deploymentKey = deployment.name.trim().toLowerCase();
+    const underlying = deployment.model.trim().toLowerCase();
+    if (deploymentKey && underlying) {
+      underlyingModelByDeployment[deploymentKey] = underlying;
+    }
+  }
+  const eligible = catalogue.deployments
+    .filter((deployment) =>
+      !isTranscriptionDeployment(deployment) &&
+      !isDecisionDeployment(deployment) &&
+      !retiredAzureModels.has(deployment.model.toLowerCase()) &&
+      deployment.model.toLowerCase() !== advancedCodingModel &&
+      deployment.capabilities.includes('responses') &&
+      !deployment.capabilities.includes('realtime') &&
+      !deployment.capabilities.includes('embeddings') &&
+      deployment.reasoningEfforts.length > 0)
+    .sort((a, b) => a.name.localeCompare(b.name));
+  const models = eligible.map((deployment) => deployment.name);
+  const reasoningEffortsByModel = Object.fromEntries(
+    eligible.map((deployment) => [deployment.name, [...deployment.reasoningEfforts]]),
+  );
+  return { models, reasoningEffortsByModel, underlyingModelByDeployment };
+}
+
+export function transcriptionModels(catalogue: ModelCatalogue): string[] {
+  return catalogue.deployments
+    .filter((deployment) => isTranscriptionDeployment(deployment))
+    .map((deployment) => deployment.name)
+    .sort();
+}
+
+export function decisionModels(catalogue: ModelCatalogue): string[] {
+  return catalogue.deployments
+    .filter((deployment) => isDecisionDeployment(deployment))
+    .map((deployment) => deployment.name)
+    .sort();
 }
 
 export function fallbackModelCatalogue(): ModelCatalogue {

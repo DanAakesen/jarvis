@@ -2,12 +2,16 @@ import { chatAgentFailureReasons, chatAgentInvocationReasons } from '../system-s
 import { presentNutritionList } from './food-presentation.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { RecoverableChat } from './recoverable-chat.js';
-import { draftOwner, draftRevisionSchema, registerConversationDraftRoutes, rejectCoercedDraftRevision } from './conversation-drafts.js';
+import { draftOwner, draftRevisionSchema, draftToSend, registerConversationDraftRoutes, rejectCoercedDraftRevision } from './conversation-drafts.js';
 import { registerSseShutdown } from './sse.js';
-import { bindWindowsTurn, releaseWindowsTurn, windowsTurn, windowsOriginSchema, type WindowsOriginInput } from './windows-origin.js';
+import { briefingTurn, BriefingTurnError, type BriefingTurn } from '../home/briefing.js';
+import { homeBriefingRefSchema, type HomeBriefingRef, mailSelectionSchema, type MailSelection } from '@jarvis/contracts';
+import { mailNote } from '../google/mail-selection.js';
+import { bindWindowsTurn, releaseWindowsTurn, windowsOriginSchema, type WindowsOriginInput, type WindowsTurnOrigin } from './windows-origin.js';
 import { forgetSharedScreen, rememberSharedScreen } from './shared-screen.js';
 import type { FastifyRequest } from 'fastify';
-import { chatBlockLimits, type ConversationSearchPage } from '@jarvis/contracts';
+import { chatBlockLimits, nativeResultsSchema, uiNavigationHeaders, type ConversationSearchPage } from '@jarvis/contracts';
+import type { PiTurnWriteOutcome } from '../pi/turns.js';
 import type { BackendModule } from '../modules.js';
 import type {
   ConversationChannel,
@@ -15,8 +19,12 @@ import type {
   ConversationRole,
   ConversationSteeringMessage,
 } from './conversation-store.js';
-import { InvalidConversationAttachmentsError } from './conversation-store.js';
+import { ConversationDraftAlreadySentError, ConversationSubmissionConflictError, ConversationSubmissionReceivedError,
+  InvalidConversationAttachmentsError } from './conversation-store.js';
+import { decideSubmission, decideSubmissionLookup, submissionIdSchema, submissionKey, submissionPayloadHash,
+  type SubmissionDecision, type SubmissionKind } from './conversation-submissions.js';
 import { ToolRefusal, type JarvisTool } from './tool-registry.js';
+import { attachmentListReadout, conversationSearchReadout } from './conversation-readout.js';
 import {
   ChatAgentError,
   ChatAgentInvocationError,
@@ -35,31 +43,26 @@ import {
 } from './attachment-files.js';
 import type { ConversationAttachmentContext } from '../database/conversation-attachment-store.js';
 import {
-  executeReflexAction,
-  registerChatReflex,
-  reflexTargets,
-  logReflexDecision,
-  type ReflexClassifier,
-  type ReflexActionResult,
-  type ReflexClassification,
-  type ReflexTarget,
+  rememberFastPathAnswer,
+  takeFastPathAnswer,
+  tryStopActiveWindowsContinuousScroll,
 } from './reflex.js';
-import { isJevFailure } from './jev.js';
-import type { DecisionProviderId } from './decision-provider.js';
 import { normalizeVisualContext, visualContextSchema, persistedVisualContextSchema,
   persistedVisualContext, type VisualContext } from './visual-context.js';
 import type { FrameStore } from '../vision/frame-store.js';
+import { mapVisionErrorReason, type VoiceFrameCaptioner } from '../voice/iphone-vision.js';
 import { registerConversationSummaryRoutes } from './conversation-summary.js';
 import { approvalDeciderFor } from './approval-interpreter.js';
 import { readRuntimeTests, runtimeTestUnavailableMessage } from './runtime-test-availability.js';
 import { PiGatewayError } from '../pi/errors.js';
+import { failureWords } from '../pi/tool-telling.js';
+import { detectLanguage } from '../proactive/language.js';
 import { failureCopy } from '@jarvis/contracts';
 import { createUnconfiguredPiAgent } from '../pi/gateway.js';
 import { registerManagedRuntimeRoutes } from './managed-runtime-routes.js';
 import { showInChatTool } from './chat-blocks.js';
 
 const maxSqlBigInt = 9_223_372_036_854_775_807n;
-const chatReflexBudgetMs = 800;
 const idSchema = { type: 'string', pattern: '^[1-9][0-9]{0,18}$' };
 const errorResponse = {
   type: 'object',
@@ -129,6 +132,8 @@ const conversationSearchTool: JarvisTool = {
   name: 'conversation_search',
   description: 'Search saved chat, voice and phone messages for keywords. Use UTC date-only bounds and the source filter when known. Use the returned message IDs and excerpts as evidence for past decisions.',
   sensitive: true,
+  readout: conversationSearchReadout,
+  searchEvidence: () => true,
   inputSchema: {
     type: 'object',
     properties: {
@@ -161,6 +166,7 @@ const attachmentListTool: JarvisTool = {
   name: 'attachment_list',
   description: 'List files Dan sent in conversation history. Returns metadata only; use attachment_read to inspect a file.',
   sensitive: true,
+  readout: attachmentListReadout,
   inputSchema: { type: 'object', properties: {}, additionalProperties: false },
   async execute(_value, request) {
     const attachments = request.server.conversationAttachments;
@@ -215,21 +221,63 @@ const steeringMessagesSchema = {
   additionalProperties: false,
 };
 
+interface PendingChatFollowUp {
+  readonly message: ConversationSteeringMessage;
+  readonly fastPathReply?: string;
+  readonly fastPathNote?: string;
+}
+
 interface ActiveChatTurn {
   readonly sessionId: string;
   readonly language: ConversationLanguage;
   readonly runtimeTest?: 'current' | 'copilot';
+  readonly windowsOrigin?: WindowsTurnOrigin;
+  /** The owner session that started the turn. It is compared with the caller's and never sent to a client. */
+  readonly ownerSessionId?: string;
+  /** The owner and lowercase ID of the client submission that opened the turn. Only that owner is told the ID. */
+  readonly submission?: { readonly owner: string; readonly id: string };
   rootMessageId: string;
   phase: 'model' | 'tools' | 'finishing';
   consumedThrough: string;
   roundController: AbortController | null;
   steeringWrites: Promise<void>;
-  readonly pendingFollowUps: ConversationSteeringMessage[];
+  readonly pendingFollowUps: PendingChatFollowUp[];
 }
 
 function validId(value: string): boolean {
   return /^[1-9]\d{0,18}$/.test(value) && BigInt(value) <= maxSqlBigInt;
 }
+
+// Whether the caller's own owner session started the turn. Unknown, so left out, when the caller has no owner session to compare.
+function startedByCaller(turn: ActiveChatTurn, caller: { ownerSession: { id: string } | null }): { own: boolean } | undefined {
+  return caller.ownerSession ? { own: turn.ownerSessionId === caller.ownerSession.id } : undefined;
+}
+
+// A refused steer says which of four different reasons applied; none of them is replayable as a new turn. A refused draft says
+// the draft was already accepted, which is the one refusal that also tells the sender its text is stored.
+const steerConflictResponse = {
+  type: 'object',
+  properties: {
+    error: { type: 'string' },
+    code: { type: 'string', enum: ['no_active_turn', 'turn_stopping', 'turn_finishing', 'turn_mismatch', 'draft_already_sent',
+      'submission_received', 'submission_conflict'] },
+    sessionId: idSchema,
+    turnId: idSchema,
+    messageId: idSchema,
+    sourceTurnId: idSchema,
+    submissionId: { type: 'string' },
+    kind: { type: 'string', enum: ['turn', 'steer'] },
+    draftRevision: draftRevisionSchema,
+    sentRevision: draftRevisionSchema,
+    sentMessageId: idSchema,
+    sentSessionId: idSchema,
+    currentRevision: draftRevisionSchema,
+    reason: { type: 'string', enum: ['superseded_composite'] },
+    own: { type: 'boolean' },
+  },
+  required: ['error'],
+  additionalProperties: false,
+};
 
 const sessionSchema = {
   type: 'object',
@@ -263,6 +311,10 @@ const historySchema = {
           replyToTurnId: idSchema,
           reminderItemId: { type: 'string', format: 'uuid' },
           pushDelivery: { type: 'string', enum: ['abandoned'] },
+          submissionId: { type: 'string', format: 'uuid' },
+          submissionKind: { type: 'string', enum: ['turn', 'steer', 'voice'] },
+          submissionDispatch: { type: 'string', enum: ['undispatched'] },
+          sourceTurnId: idSchema,
           interrupted: { type: 'boolean' },
           voiceMinutes: { type: ['number', 'null'], minimum: 0 },
           metadata: {
@@ -273,6 +325,7 @@ const historySchema = {
           },
           at: { type: 'string', format: 'date-time' },
           blocks: { type: 'array', maxItems: chatBlockLimits.blocksPerMessage, items: { type: 'object', additionalProperties: true } },
+          nativeResults: nativeResultsSchema,
           toolCalls: {
             type: 'array',
             items: {
@@ -318,9 +371,9 @@ function streamEvent(event: string, data: unknown): string {
   return `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
 }
 
-/** The model finished without saying anything. Dan gets one plain sentence for it, not the generic one. */
+/** The model finished without saying anything. Dan gets one plain sentence for it, not the generic one. `nothingRan` is set only when tool starts were reported and none came. */
 class EmptyReplyError extends Error {
-  constructor() {
+  constructor(readonly nothingRan = false) {
     super('Chat response was empty');
     this.name = 'EmptyReplyError';
   }
@@ -328,7 +381,7 @@ class EmptyReplyError extends Error {
 
 function logChatLatency(
   request: FastifyRequest,
-  phase: 'reflex_targets' | 'jev' | 'agent_first_byte' | 'turn_first_token' | 'turn_complete',
+  phase: 'reflex_targets' | 'jev' | 'reflex_action' | 'agent_first_byte' | 'turn_first_token' | 'turn_complete',
   startedAt: number,
 ): void {
   request.log.info({
@@ -338,78 +391,21 @@ function logChatLatency(
   }, 'chat.latency');
 }
 
-async function raceWithAbort<T>(operation: Promise<T>, signal: AbortSignal): Promise<T | undefined> {
-  if (signal.aborted) return undefined;
-  let onAbort: (() => void) | undefined;
-  const aborted = new Promise<undefined>((resolve) => {
-    onAbort = () => resolve(undefined);
-    signal.addEventListener('abort', onAbort, { once: true });
-  });
-  try {
-    return await Promise.race([operation, aborted]);
-  } finally {
-    if (onAbort) signal.removeEventListener('abort', onAbort);
-  }
+export interface ConversationModuleOptions {
+  /**
+   * Offline trial, off by default. A Chat turn also receives a facts-only note of what the owner's other conversation sessions
+   * recently established (where scrolling stopped, what Jarvis answered, in message order). That changes what PI sees and departs
+   * from the session-scoped fast-path memory, so it needs Dan's approval before it is switched on.
+   */
+  readonly crossSessionWorkContext?: boolean;
+  /**
+   * Turns a frame the client uploaded as a handle (`POST /screen/frames` with `mode: "handle"`) into the real vision description PI reads,
+   * because PI is text-only and never receives the image. Without it, a handle-only Chat turn ends as `cannot_see_frame`.
+   */
+  readonly frameCaptioner?: VoiceFrameCaptioner;
 }
 
-async function runChatReflex(
-  request: FastifyRequest,
-  classifier: ReflexClassifier,
-  text: string,
-  messageId: string,
-  signal: AbortSignal,
-): Promise<ReflexActionResult | null> {
-  const budgetController = new AbortController();
-  const timeout = setTimeout(() => budgetController.abort(), chatReflexBudgetMs);
-  const classificationSignal = AbortSignal.any([signal, budgetController.signal]);
-  const startedAt = performance.now();
-  let attempted = false;
-  let classification: ReflexClassification | null = null;
-  let action: ReflexActionResult | null = null;
-  let failureReason: string | undefined;
-  let failedProvider: DecisionProviderId | undefined;
-  try {
-    const targetsStartedAt = performance.now();
-    let targets: ReflexTarget[];
-    try {
-      const resolvedTargets = await raceWithAbort(reflexTargets(request, text), classificationSignal);
-      if (resolvedTargets === undefined) return null;
-      targets = resolvedTargets;
-    } finally {
-      logChatLatency(request, 'reflex_targets', targetsStartedAt);
-    }
-    if (classificationSignal.aborted) return null;
-
-    const jevStartedAt = performance.now();
-    attempted = true;
-    try {
-      const result = await raceWithAbort(
-        classifier.classify(text, targets, classificationSignal),
-        classificationSignal,
-      );
-      if (result === undefined) return null;
-      if (isJevFailure(result)) {
-        failureReason = result.failure;
-        failedProvider = result.provider;
-      } else classification = result;
-    } finally {
-      logChatLatency(request, 'jev', jevStartedAt);
-    }
-    if (classificationSignal.aborted) return null;
-    action = await executeReflexAction(classification, request, messageId, signal);
-    return action;
-  } catch {
-    // Reflex is best effort; the agent stream owns the chat response.
-    return null;
-  } finally {
-    if (attempted) {
-      logReflexDecision(request, classification, 'chat', startedAt, classificationSignal, action, failureReason, failedProvider);
-    }
-    clearTimeout(timeout);
-  }
-}
-
-export function createConversationModule(frameStore?: FrameStore): BackendModule {
+export function createConversationModule(frameStore?: FrameStore, moduleOptions: ConversationModuleOptions = {}): BackendModule {
 return {
   id: 'conversation',
   tools: [conversationSearchTool, attachmentListTool, attachmentReadTool, showInChatTool],
@@ -423,14 +419,83 @@ return {
     });
     const activeTurns = new Map<string, ActiveChatTurn>();
     const recoverableTurns = new Map<string, RecoverableChat>();
+    // The turn is named only when the accepted message started one that can still be attached to; a steered message did not.
+    const draftAlreadySent = (error: ConversationDraftAlreadySentError) => ({
+      error: error.message,
+      code: 'draft_already_sent' as const,
+      draftRevision: error.draftRevision,
+      sentRevision: error.sentRevision,
+      ...(error.messageId === undefined ? {} : { messageId: error.messageId }),
+      ...(error.sessionId === undefined ? {} : { sessionId: error.sessionId }),
+      ...(error.messageId !== undefined && recoverableTurns.has(error.messageId) ? { turnId: error.messageId } : {}),
+      ...(error.sentMessageId === undefined ? {} : { sentMessageId: error.sentMessageId }),
+      ...(error.sentSessionId === undefined ? {} : { sentSessionId: error.sentSessionId }),
+      // The refused revision was the sent one plus a passage, so only `sentMessageId` holds its words, and the draft moved on.
+      ...(error.currentRevision === undefined ? {} : { reason: 'superseded_composite' as const, currentRevision: error.currentRevision }),
+    });
+    // A client's ID for one Send or Steer counts only for the owner, on a store that keeps receipts. It is echoed so a client can tell
+    // an upgraded backend from an older one that ignores the field.
+    const submissionScope = (request: FastifyRequest, submissionId: string | undefined) => {
+      const owner = submissionId !== undefined && app.conversationStore?.readSubmission ? draftOwner(request) : undefined;
+      return owner && submissionId !== undefined ? { owner: owner.toLowerCase(), id: submissionId } : undefined;
+    };
+    type SubmissionScope = NonNullable<ReturnType<typeof submissionScope>>;
+    // `sourceTurnId` is the turn the message belongs to (its own id for a turn). `turnId` is named only while that turn can be attached to.
+    const submissionAnswer = (id: string, outcome: Exclude<SubmissionDecision, { accept: true }>) => 'replay' in outcome ? {
+      error: 'This message was already received. Nothing new was sent.',
+      code: 'submission_received' as const,
+      submissionId: id,
+      kind: outcome.replay.kind,
+      sessionId: outcome.replay.sessionId,
+      messageId: outcome.replay.messageId,
+      sourceTurnId: outcome.replay.turnId,
+      ...(recoverableTurns.has(outcome.replay.turnId) ? { turnId: outcome.replay.turnId } : {}),
+    } : {
+      error: 'This submission ID was already used for different words. Nothing new was sent.',
+      code: 'submission_conflict' as const,
+      submissionId: id,
+    };
+    // Answered before every other refusal, so a retry after a lost response, a stale target or a finished turn still learns what was
+    // accepted. Nothing here compares text with earlier messages: only the client's own ID names an earlier press.
+    const priorSubmission = async (scope: SubmissionScope | undefined, text: string, attachmentIds: readonly string[]) => {
+      if (!scope || !text) return undefined;
+      const receipt = await app.conversationStore!.readSubmission!(scope.owner, submissionKey(scope.id));
+      const decision = decideSubmission(receipt ?? undefined, submissionPayloadHash(text, attachmentIds));
+      return 'accept' in decision ? undefined : submissionAnswer(scope.id, decision);
+    };
+    // The same answer when the store's own transaction found the ID already used, which only a concurrent request can cause.
+    const thrownSubmission = (error: unknown, scope: SubmissionScope | undefined) => {
+      if (!scope) return undefined;
+      if (error instanceof ConversationSubmissionReceivedError) return submissionAnswer(scope.id, { replay: error.receipt });
+      return error instanceof ConversationSubmissionConflictError
+        ? submissionAnswer(scope.id, { conflict: true, reason: error.reason }) : undefined;
+    };
+    const submissionInput = (scope: SubmissionScope | undefined, kind: SubmissionKind, text: string,
+      attachmentIds: readonly string[], turnId?: string) => scope ? { submission: {
+      owner: scope.owner, id: submissionKey(scope.id), kind, payloadHash: submissionPayloadHash(text, attachmentIds),
+      ...(turnId === undefined ? {} : { turnId }),
+    } } : {};
     const ownerStopped = new DOMException('Chat reply was stopped', 'AbortError');
+    // A stop is acknowledged at once, but the session is reusable only when the turn has unwound and left `activeTurns`: work that
+    // ignores the abort finishes first and its answer is never stored. Until then the turn is stopping, and neither a new turn nor
+    // a steer can use it.
+    const isStopping = (turn: ActiveChatTurn) => recoverableTurns.get(turn.rootMessageId)?.controller.signal.aborted === true;
     app.addHook('onClose', async () => {
       for (const turn of recoverableTurns.values()) turn.controller.abort();
     });
-    app.get('/conversation/turns/active', async () => ({
+    // `submissionId` names the press that opened the turn, so a client reattaching after a lost response recognises its own Send by
+    // the ID it minted. `own` cannot: every turn from the same owner, on any device, is `own`. Left out for a turn that carried no
+    // ID and for every caller but the owner.
+    const submittedByCaller = (turn: ActiveChatTurn, request: FastifyRequest) => {
+      const owner = draftOwner(request)?.toLowerCase();
+      return owner !== undefined && turn.submission?.owner === owner ? { submissionId: turn.submission.id } : undefined;
+    };
+    app.get('/conversation/turns/active', async (request) => ({
       turns: [...activeTurns.values()].filter(active => active.runtimeTest === undefined).flatMap(active => {
         const turn = recoverableTurns.get(active.rootMessageId);
-        return turn ? [{ sessionId: turn.sessionId, messageId: turn.messageId, language: active.language }] : [];
+        return turn ? [{ sessionId: turn.sessionId, messageId: turn.messageId, language: active.language,
+          ...(isStopping(active) ? { stopping: true } : {}), ...startedByCaller(active, request),
+          ...submittedByCaller(active, request) }] : [];
       }),
     }));
     app.get<{ Params: { sessionId: string; messageId: string } }>(
@@ -595,7 +660,10 @@ return {
         /** Older clients may explicitly name PI; normal chat never selects another engine. */
         engine?: 'pi';
         windowsOrigin?: WindowsOriginInput;
+        mailSelection?: MailSelection;
+        homeBriefingRef?: HomeBriefingRef;
         draftRevision?: number;
+        submissionId?: string;
         attachmentIds?: string[];
         screenContext?: string;
         visualContext?: VisualContext;
@@ -605,6 +673,10 @@ return {
       preValidation: async (request, reply) => {
         if (rejectCoercedDraftRevision(request, reply)) return reply;
         const body: unknown = request.body;
+        if (body && typeof body === 'object' && 'homeBriefingRef' in body &&
+          (!homeBriefingRefSchema.safeParse(body.homeBriefingRef).success || 'mailSelection' in body || !('windowsOrigin' in body))) {
+          return reply.code(400).send({ error: 'invalid_briefing_request' });
+        }
         if (typeof body !== 'object' || body === null || !Object.hasOwn(body, 'visualContext')) return;
         if (!normalizeVisualContext((body as Record<string, unknown>).visualContext)) {
           return reply.code(400).send({ error: 'Invalid visual context' });
@@ -618,7 +690,12 @@ return {
             text: { type: 'string', minLength: 1, maxLength: 20_000 },
             engine: { type: 'string', enum: ['pi'] },
             windowsOrigin: windowsOriginSchema,
+            homeBriefingRef: { type: 'object', properties: { id: { type: 'string' }, revision: { type: 'string' } },
+              required: ['id', 'revision'], additionalProperties: false },
+            mailSelection: { type:'object',required:['accountId','threadId','messageId','revision'],additionalProperties:false,
+              properties:Object.fromEntries(['accountId','threadId','messageId','revision'].map(key => [key,{type:'string',maxLength:1024}])) },
             draftRevision: draftRevisionSchema,
+            submissionId: submissionIdSchema,
             attachmentIds: {
               type: 'array',
               minItems: 0,
@@ -647,14 +724,24 @@ return {
         response: { 400: errorResponse, 404: errorResponse, 503: errorResponse },
       },
     }, async (request, reply) => {
+      // Before any await: a stop that lands while this request looks things up or is saved is not the one Dan had in view.
+      const requestOwner = draftOwner(request);
+      const requestView = requestOwner ? app.workContext?.acceptRequest(requestOwner) : undefined;
       const turnStartedAt = performance.now();
       const store = app.conversationStore;
+      const submission = submissionScope(request, request.body.submissionId);
+      const priorTurn = await priorSubmission(submission, request.body.text.trim(), request.body.attachmentIds ?? []);
+      if (priorTurn) return reply.code(409).send(priorTurn);
       const explicitEngine = request.body.engine;
       const origin = request.body.windowsOrigin && request.principal
         ? app.workspaceCommands.resolveWindowsOrigin(request.principal.objectId, request.body.windowsOrigin) : undefined;
       const sharedTab = request.body.sharedScreenContext?.windowsTab;
-      if (sharedTab && (!origin?.tabId || origin.tabId !== sharedTab.id)) return reply.code(409).send({ error: 'The shared Jarvis tab changed' });
-      if (request.body.windowsOrigin && !origin) return reply.code(409).send({error:'Windows workspace connection changed'});
+      if (sharedTab && (!origin?.tabId || origin.tabId !== sharedTab.id)) {
+        return reply.code(409).send({ error: 'The shared Jarvis tab changed', code: 'windows_tab_changed' });
+      }
+      if (request.body.windowsOrigin && !origin) {
+        return reply.code(409).send({ error: 'Windows workspace connection changed', code: 'windows_connection_changed' });
+      }
       if (!store) return reply.code(503).send({ error: 'Conversation storage unavailable' });
       const { sessionId } = request.params;
       if (!validId(sessionId)) return reply.code(400).send({ error: 'Invalid conversation session ID' });
@@ -676,8 +763,6 @@ return {
       if (request.body.visualContext !== undefined && !visualContext) {
         return reply.code(400).send({ error: 'Invalid visual context' });
       }
-      // Resolve the server-owned selection before accepting a message. No notification prose is stored as a turn.
-      await app.proactiveConversationContext?.read(request.principal!.objectId);
       const attachmentIds = request.body.attachmentIds ?? [];
       if (attachmentIds.length > 0 && !app.conversationAttachments) {
         return reply.code(503).send({ error: 'Conversation attachments are unavailable.' });
@@ -694,6 +779,19 @@ return {
       // Isolated runtime tests keep their session's selected runtime, independent of the normal chat default.
       // A turn on PI never falls back: an unconfigured PI ends the turn with its own honest error.
       const piRequested = !session.runtimeTest;
+      let homeBriefing: BriefingTurn | undefined;
+      if (request.body.homeBriefingRef) {
+        if (!owner || !origin || !piRequested) return reply.code(400).send({ error: 'invalid_briefing_request' });
+        const item = await app.homeBriefing?.resolve(request.body.homeBriefingRef, AbortSignal.timeout(5000)).catch(() => undefined);
+        if (item === 'stale') return reply.code(409).send({ error: 'stale_briefing' });
+        if (!app.homeBriefing || !item || item === 'unavailable' || !app.piAgent) return reply.code(503).send({ error: 'briefing_unavailable' });
+        homeBriefing = briefingTurn(request.body.homeBriefingRef, app.homeBriefing,
+          () => !!app.workspaceCommands.resolveWindowsContextUpdate(origin, request.body.windowsOrigin));
+      }
+      const selection = request.body.mailSelection;
+      if (selection && (!owner || !piRequested || !app.mailService || !origin || !mailSelectionSchema.safeParse(selection).success)) {
+        return reply.code(409).send({ error: 'Mail selection unavailable', code: 'mail_selection_unavailable' });
+      }
       const agent = piRequested ? (app.piAgent ?? createUnconfiguredPiAgent()) : app.conversationAgent;
       if (!agent) return reply.code(503).send({ error: 'Chat is unavailable until the Jarvis agent is configured' });
       const runtimeOption = session.runtimeTest ? (await runtimeTests())[session.runtimeTest] : undefined;
@@ -718,15 +816,36 @@ return {
         if (oldestCompleted) recoverableTurns.delete(oldestCompleted[0]);
       }
       if (recoverableTurns.size >= 20) return reply.code(429).send({ error: 'Too many recent replies. Try again shortly.' });
-      if (activeTurns.has(sessionId)) return reply.code(409).send({ error: failureCopy.still_answering.chat });
+      const busyTurn = activeTurns.get(sessionId);
+      if (busyTurn) {
+        // Nothing is stored for the refused request, so it has no turn id. The typed body lets a client queue it as its own next
+        // turn instead of steering a turn it does not own; turnId is the running turn, only when it can be attached to.
+        const running = busyTurn.runtimeTest === undefined && recoverableTurns.has(busyTurn.rootMessageId) ? busyTurn.rootMessageId : undefined;
+        return reply.code(409).send({
+          error: failureCopy.still_answering.chat,
+          code: 'chat_turn_active',
+          sessionId,
+          ...(running === undefined ? {} : { turnId: running }),
+          ...(isStopping(busyTurn) ? { stopping: true } : {}),
+          ...startedByCaller(busyTurn, request),
+          ...(request.body.draftRevision === undefined ? {} : { draftRevision: request.body.draftRevision }),
+        });
+      }
       const agentSessionId = createFoundryAgentSessionId(request.principal!.objectId, sessionId);
       const visualTurnKey = visualContext?.turnId ?? visualContext?.frameId;
       const sourceItemId = visualTurnKey === undefined ? undefined
         : `screen:chat:${createHash('sha256').update(`${sessionId}:${visualTurnKey}`).digest('hex')}`;
+      const turnWindowsOrigin = origin && sharedTab && origin.tabId === sharedTab.id
+        ? { ...origin, grant: sharedTab.grant }
+        : origin;
+      const turnSubmission = session.runtimeTest ? undefined : submission;
       const activeTurn: ActiveChatTurn = {
         sessionId,
         language: session.language,
         ...(session.runtimeTest ? { runtimeTest: session.runtimeTest } : {}),
+        ...(turnWindowsOrigin ? { windowsOrigin: turnWindowsOrigin } : {}),
+        ...(request.ownerSession ? { ownerSessionId: request.ownerSession.id } : {}),
+        ...(turnSubmission ? { submission: { owner: turnSubmission.owner, id: submissionKey(turnSubmission.id) } } : {}),
         rootMessageId: '',
         phase: 'model',
         consumedThrough: '',
@@ -744,7 +863,7 @@ return {
       try {
         if (sourceItemId && await store.getDanMessageIdBySourceItemId(sourceItemId)) {
           activeTurns.delete(sessionId);
-          return reply.code(409).send({ error: 'This visual turn has already been received' });
+          return reply.code(409).send({ error: 'This visual turn has already been received', code: 'visual_turn_received' });
         }
         userMessage = await store.addMessage({
           sessionId,
@@ -752,7 +871,8 @@ return {
           text,
           model: null,
           ...(owner && request.body.draftRevision !== undefined && !session.runtimeTest
-            ? { draft: { owner, revision: request.body.draftRevision } } : {}),
+            ? { draft: draftToSend(app, owner, request.body.draftRevision) } : {}),
+          ...submissionInput(turnSubmission, 'turn', text, attachmentIds),
           ...(sourceItemId === undefined ? {} : { sourceItemId }),
           ...(visualContext ? { visualContext: persistedVisualContext(visualContext) } : {}),
           ...(attachmentIds.length > 0 ? {
@@ -770,14 +890,22 @@ return {
         if (error instanceof InvalidConversationAttachmentsError) {
           return reply.code(400).send({ error: error.message });
         }
+        if (error instanceof ConversationDraftAlreadySentError) {
+          return reply.code(409).send(draftAlreadySent(error));
+        }
+        const submissionRefusal = thrownSubmission(error, turnSubmission);
+        if (submissionRefusal) return reply.code(409).send(submissionRefusal);
         throw error;
       }
       activeTurn.rootMessageId = userMessage.id;
+      if (owner && requestView) app.workContext?.noteRequest(owner, userMessage.id, requestView);
       activeTurn.consumedThrough = userMessage.id;
       let agentVisualContext = visualContext;
       let visualResult: ConversationVisualResult | undefined;
       let agentPhaseTimings: AgentPhaseTimings | undefined;
       let boundVisualFrame = false;
+      // The frame is single-use, so its caption is tried once for the turn, never again by a later round.
+      let visualCaptionAttempted = false;
       if (visualContext?.frameId) {
         const authorized = request.principal &&
           request.principal.objectId.toLowerCase() === app.ownerObjectId.toLowerCase() &&
@@ -812,32 +940,53 @@ return {
       reply.header('Content-Type', 'text/event-stream; charset=utf-8')
         .header('Cache-Control', 'no-cache, no-transform')
         .header('X-Accel-Buffering', 'no');
-      const abortedReply = () => streamEvent('error', controller.signal.reason === ownerStopped
-        ? { code: 'stopped', error: failureCopy.stopped.chat }
-        : { error: failureCopy.cut_off.chat });
       const source = (async function* () {
-        yield streamEvent('user', userMessage);
+        yield streamEvent('user', turnSubmission ? { ...userMessage, submissionId: turnSubmission.id } : userMessage);
         publishActivity('thinking');
         app.chatBlocks.discard(sessionId);
         const sharedScreenMessages = new Set<string>();
         const windowsMessages = new Set<string>();
+        const uiNavigationMessages = new Set<string>();
+        const nativeResultMessages = new Set<string>([userMessage.id]);
+        const readHeader = (name: string): string => {
+          const raw = request.headers[name];
+          return typeof raw === 'string' ? raw.trim() : '';
+        };
+        const uiNavigationSessionHeader = readHeader(uiNavigationHeaders.session);
+        const uiNavigationDeviceHeader = readHeader(uiNavigationHeaders.device);
+        const uiNavigationBindingHeader = readHeader(uiNavigationHeaders.binding);
+        const uiDraftRevisionHeader = readHeader(uiNavigationHeaders.draftRevision);
+        const uiDraftTargetRefHeader = readHeader(uiNavigationHeaders.targetRef);
+        let toolStarted = false;
+        // From the server's own tool ledger when the engine reports it (the PI gateway always does): whether the round could have changed anything.
+        let effectsPossible: boolean | undefined;
+        const nothingRan = () => (effectsPossible === undefined ? !toolStarted : !effectsPossible);
+        // A failure that gave no words. Without the ledger the engine may have done part of it; with it, a retry can be known to be safe.
+        // The message is one plain sentence in the owner's language, and it warns only when something may have changed.
+        const cutOffCopy = () => failureWords(detectLanguage([text]), !nothingRan());
+        // Only the owner's stop is named as a stop. Any other abort (a service shutdown) is a cut-off and is worded from the ledger like one.
+        const abortedReply = () => streamEvent('error', controller.signal.reason === ownerStopped
+          ? { code: 'stopped', error: failureCopy.stopped.chat }
+          : { error: piRequested ? cutOffCopy() : failureCopy.cut_off.chat });
         try {
-          const classifier = request.requireSharedScreenContext ? undefined : app.reflexClassifier;
-          const finishReflex = classifier ? registerChatReflex(userMessage.id) : undefined;
-          if (classifier && finishReflex) {
-            void windowsTurn.run(origin, () => runChatReflex(
-              request,
-              classifier,
-              text,
-              userMessage.id,
-              controller.signal,
-            )).then(finishReflex, () => finishReflex(null));
-          }
+          // Chat goes straight to PI with zero blanket Decision pre-classification; PI explicitly calls control_windows on
+          // authenticated Windows turns when a Windows app or shared-browser control action is needed.
+          // A turn a targeted fast path (such as active continuous-scroll stop on /steer) answered without PI is reported once now.
+          const earlierAnswer = piRequested ? takeFastPathAnswer(request.principal!.objectId, 'chat', sessionId) : undefined;
+          // Offline trial: facts other conversation sessions established, for the first round only.
+          const otherSessionWork = piRequested && moduleOptions.crossSessionWorkContext === true
+            ? app.workContext?.noteFor(request.principal!.objectId, sessionId,
+              workspaceSessionId => app.workspaceCommands?.windowsBrowserSessionLive(request.principal!.objectId, workspaceSessionId) === true)
+            : undefined;
           let turnMessageId = userMessage.id;
           let turnText = text;
+          let turnFastPathNote: string | undefined = [earlierAnswer, otherSessionWork].filter(Boolean).join('\n') || undefined;
+          let turnFastPathReply: string | undefined;
+          let turnFastPathAnswer: string | undefined;
           let isSteering = false;
           let firstTurnTokenLogged = false;
           while (!controller.signal.aborted) {
+            nativeResultMessages.add(turnMessageId);
             let partial = '';
             let partialBytes = 0;
             let lastCodeUnit = NaN;
@@ -851,6 +1000,8 @@ return {
             let interrupted = false;
             let receiptFailure: PiGatewayError | undefined;
             let activationFailure: Error | undefined;
+            toolStarted = false;
+            effectsPossible = undefined;
             let invitationId: string | undefined;
             let foodResult: string | undefined;
             const invitations: string[] = [];
@@ -873,103 +1024,270 @@ return {
               }
             });
             try {
-              const proactiveContext = session.runtimeTest ? undefined
-                : await app.proactiveConversationContext?.read(request.principal!.objectId);
-              if (origin && piRequested) {
-                bindWindowsTurn(turnMessageId, origin);
-                windowsMessages.add(turnMessageId);
-              }
-              if (piRequested && request.sharedScreenContext) {
-                // The PI agent calls its tools in requests of their own; they find the shared page by this message.
-                rememberSharedScreen(turnMessageId, request.sharedScreenContext);
-                sharedScreenMessages.add(turnMessageId);
-              }
-              agentIterator = agent.stream({
-                messageId: turnMessageId,
-                ...(origin ? { windowsSurface: origin.surface } : {}),
-                ...(origin?.surface === 'browser' && sharedTab ? { windowsTabShared: true } : {}),
-                requestId: request.id,
-                agentSessionId,
-                text: turnText,
-                ...(proactiveContext ? { proactiveContext } : {}),
-                turnId: activeTurn.rootMessageId,
-                ...(piRequested ? { sessionId } : {}),
-                onAgentPhaseTimings: (timings) => {
-                  const replyTimings: AgentPhaseTimings = {};
-                  for (const phase of CHAT_AGENT_PHASES) {
-                    const durationMs = timings[phase];
-                    if (durationMs !== undefined) replyTimings[phase] = durationMs;
-                  }
-                  agentPhaseTimings = Object.keys(replyTimings).length > 0 ? replyTimings : undefined;
-                  for (const phase of [...CHAT_AGENT_PHASES, ...CHAT_AGENT_DIAGNOSTIC_PHASES]) {
-                    const durationMs = timings[phase];
-                    if (durationMs !== undefined) {
-                      request.log.info({ msg: 'chat.latency', phase, durationMs }, 'chat.latency');
-                    }
-                  }
-                },
-                onAgentSessionTelemetry: (telemetry) => {
-                  request.log.info({ ...telemetry }, 'chat.agent_session');
-                },
-                ...(isSteering ? { steering: true } : {}),
-                ...(!isSteering && agentVisualContext !== undefined
-                  ? { visualContext: agentVisualContext, sessionId,
-                    onVisualResult: (result: ConversationVisualResult) => { visualResult = result; } }
-                  : {}),
-                ...(!isSteering && attachmentContext.length > 0
-                  ? { attachments: attachmentContext }
-                  : {}),
-              }, authorization, signal)[Symbol.asyncIterator]();
-              let next = agentIterator.next();
-              while (true) {
-                const result = await Promise.race([
-                  next.then(chunk => ({ chunk })),
-                  invitationReady.then(() => null),
-                ]);
-                while (invitations.length) yield invitations.shift()!;
-                invitationReady = new Promise<void>(resolve => { wakeInvitation = resolve; });
-                if (result === null) continue;
-                const { chunk } = result;
-                if (chunk.done) break;
-                const delta = chunk.value;
-                if (typeof delta !== 'string') {
-                  const interim = partial.trimStart();
-                  const progress = delta.text.trimStart();
-                  // Progress is its own event. Text that was already streamed as reply is moved out of the reply; a repeated
-                  // or unmatched line is only shown as progress and never ends the turn.
-                  if (progress && interim.startsWith(progress)) {
-                    partial = interim.slice(progress.length);
-                    partialBytes = Buffer.byteLength(partial);
-                    lastCodeUnit = partial.charCodeAt(partial.length - 1);
-                  }
-                  yield streamEvent(delta.type, { text: delta.text });
-                  next = agentIterator.next();
-                  continue;
-                }
-                if (!firstByteLogged) {
-                  firstByteLogged = true;
-                  logChatLatency(request, 'agent_first_byte', agentStartedAt);
-                }
+              if (turnFastPathReply !== undefined) {
+                partial = turnFastPathReply;
                 if (!firstTurnTokenLogged) {
                   firstTurnTokenLogged = true;
                   logChatLatency(request, 'turn_first_token', turnStartedAt);
                 }
-                partialBytes += Buffer.byteLength(delta);
-                // Separately encoded surrogate halves cost six bytes. Once joined they cost four.
-                const first = delta.charCodeAt(0);
-                if (lastCodeUnit >= 0xd800 && lastCodeUnit <= 0xdbff && first >= 0xdc00 && first <= 0xdfff) partialBytes -= 2;
-                if (delta.length) lastCodeUnit = delta.charCodeAt(delta.length - 1);
-                if (partialBytes > 512 * 1024) throw new Error('Chat response exceeded the size limit');
-                partial += delta;
-                yield streamEvent('delta', { text: delta });
-                next = agentIterator.next();
+                yield streamEvent('delta', { text: partial });
+                if (turnFastPathAnswer) {
+                  rememberFastPathAnswer(request.principal!.objectId, 'chat', sessionId, turnFastPathAnswer);
+                }
+              } else {
+                let proactiveContext: string | undefined;
+                if (!session.runtimeTest && app.proactiveConversationContext) {
+                  const readPromise = app.proactiveConversationContext.read(request.principal!.objectId);
+                  try {
+                    if (signal.aborted) {
+                      void readPromise.catch(() => {});
+                      throw signal.reason ?? new DOMException('Aborted', 'AbortError');
+                    }
+                    proactiveContext = await new Promise<string | undefined>((resolve, reject) => {
+                      const onAbort = () => {
+                        void readPromise.catch(() => {});
+                        reject(signal.reason ?? new DOMException('Aborted', 'AbortError'));
+                      };
+                      signal.addEventListener('abort', onAbort, { once: true });
+                      readPromise.then(
+                        (value) => { signal.removeEventListener('abort', onAbort); resolve(value); },
+                        (error) => { signal.removeEventListener('abort', onAbort); reject(error); },
+                      );
+                    });
+                  } catch (error) {
+                    if (signal.aborted) throw error;
+                    request.log.warn(
+                      { failure: error instanceof Error ? error.name : 'unknown' },
+                      'conversation.proactive_context_unavailable',
+                    );
+                  }
+                }
+                if (turnWindowsOrigin && piRequested) {
+                  const mail = selection && !isSteering ? { selection, sessionId,
+                    active: () => !signal.aborted && !!app.workspaceCommands.resolveWindowsContextUpdate(turnWindowsOrigin,request.body.windowsOrigin) } : undefined;
+                  bindWindowsTurn(turnMessageId, mail ? { ...turnWindowsOrigin, mail } : turnWindowsOrigin, request);
+                  windowsMessages.add(turnMessageId);
+                }
+                let uiNavigationContext: string | undefined;
+                let uiDraftCommitToken: string | undefined;
+                let uiDraftCommitSettled = false;
+                const uiDraftWriteReceipts: PiTurnWriteOutcome[] = [];
+                let uiDraftSaveBlockedReply: string | undefined;
+                if (
+                  uiNavigationSessionHeader &&
+                  uiNavigationDeviceHeader &&
+                  uiNavigationBindingHeader &&
+                  piRequested &&
+                  request.principal
+                ) {
+                  if (app.uiNavigation.bindChatTurn(
+                    request.principal.objectId,
+                    turnMessageId,
+                    uiNavigationSessionHeader,
+                    uiNavigationDeviceHeader,
+                    uiNavigationBindingHeader,
+                    request.ownerSession?.id,
+                  )) {
+                    uiNavigationMessages.add(turnMessageId);
+                    const hasDraftHeader = Boolean(uiDraftRevisionHeader && turnMessageId === userMessage.id);
+                    if (app.uiNavigation.shouldGateDraftSave(
+                      request.principal.objectId,
+                      uiNavigationSessionHeader,
+                      turnText,
+                      hasDraftHeader,
+                    )) {
+                      const expectedRef = (hasDraftHeader || (uiDraftTargetRefHeader && turnMessageId === userMessage.id))
+                        ? {
+                            ...(hasDraftHeader ? { draftRevision: uiDraftRevisionHeader } : {}),
+                            ...(uiDraftTargetRefHeader && turnMessageId === userMessage.id
+                              ? { targetRef: uiDraftTargetRefHeader }
+                              : {}),
+                          }
+                        : undefined;
+                      const prepared = app.uiNavigation.preparePiDraftSave(
+                        request.principal.objectId,
+                        uiNavigationSessionHeader,
+                        {
+                          turnId: turnMessageId,
+                          bindingToken: uiNavigationBindingHeader,
+                          ...(expectedRef ? { expectedRef } : {}),
+                        },
+                      );
+                      if (prepared.status === 'ready_for_pi') {
+                        uiDraftCommitToken = prepared.commitToken;
+                        uiNavigationContext = prepared.piContextNote;
+                      } else {
+                        uiDraftSaveBlockedReply = prepared.message;
+                      }
+                    } else {
+                      uiNavigationContext = app.uiNavigation.buildPiUiContextNote(
+                        request.principal.objectId,
+                        uiNavigationSessionHeader,
+                      );
+                    }
+                  }
+                }
+                if (uiDraftSaveBlockedReply !== undefined) {
+                  partial = uiDraftSaveBlockedReply;
+                  if (!firstTurnTokenLogged) {
+                    firstTurnTokenLogged = true;
+                    logChatLatency(request, 'turn_first_token', turnStartedAt);
+                  }
+                  yield streamEvent('delta', { text: partial });
+                } else {
+                if (piRequested && request.sharedScreenContext) {
+                  // The PI agent calls its tools in requests of their own; they find the shared page by this message.
+                  rememberSharedScreen(turnMessageId, request.sharedScreenContext);
+                  sharedScreenMessages.add(turnMessageId);
+                }
+                // The rail and other select controls the originating Windows screen lists, so PI can use them too (#2553).
+                const screenNote = [origin ? app.workspaceCommands.windowsScreen(origin) : undefined,
+                  selection && !isSteering ? mailNote : undefined].filter(Boolean).join('\n');
+                try {
+                // PI reads text only. A handle-only frame is captioned once by the vision model, bound to this saved message; when it fails
+                // nothing is invented and PI still refuses the frame as cannot_see_frame.
+                if (!isSteering && !visualCaptionAttempted && boundVisualFrame && piRequested && moduleOptions.frameCaptioner &&
+                    visualContext?.frameId && !agentVisualContext?.description && request.principal) {
+                  visualCaptionAttempted = true;
+                  const question = visualContext.question ?? (Array.from(text.trim()).slice(0, 500).join('') || undefined);
+                  try {
+                    const caption = await moduleOptions.frameCaptioner.captionFrame({
+                      ownerObjectId: request.principal.objectId, sessionId, frameId: visualContext.frameId,
+                      messageId: userMessage.id, signal, capturedAt: new Date(visualContext.capturedAt),
+                      ...(visualContext.turnId === undefined ? {} : { turnId: visualContext.turnId }),
+                      ...(question === undefined ? {} : { question }),
+                    });
+                    agentVisualContext = { ...persistedVisualContext(visualContext), description: caption.description };
+                    visualResult = { visualPath: 'caption', visualReason: 'image_accepted',
+                      description: caption.description, captionMs: caption.captionMs };
+                  } catch (error) {
+                    if (signal.aborted) throw error;
+                    visualResult = { visualPath: 'caption', visualReason: mapVisionErrorReason(error) };
+                  }
+                }
+                agentIterator = agent.stream({
+                  messageId: turnMessageId,
+                  ...(origin ? { windowsSurface: origin.surface } : {}),
+                  ...(screenNote ? { windowsScreen: screenNote } : {}),
+                  ...(uiNavigationContext ? { uiNavigationContext } : {}),
+                  ...(turnFastPathNote ? { fastPathNote: turnFastPathNote } : {}),
+                  ...(origin?.surface === 'browser' && sharedTab ? { windowsTabShared: true } : {}),
+                  requestId: request.id,
+                  agentSessionId,
+                  text: turnText,
+                  ...(homeBriefing && !isSteering ? { homeBriefing } : {}),
+                  ...(proactiveContext ? { proactiveContext } : {}),
+                  turnId: activeTurn.rootMessageId,
+                  ...(piRequested ? {
+                    sessionId,
+                    onToolActivity: (activity: { readonly state: 'started' | 'finished' }) => { if (activity.state === 'started') toolStarted = true; },
+                    onEffects: (possible: boolean) => { effectsPossible = possible; },
+                  } : {}),
+                  ...(uiDraftCommitToken
+                    ? {
+                        onWriteReceipts: (receipts: readonly PiTurnWriteOutcome[]) => {
+                          uiDraftWriteReceipts.push(...receipts);
+                        },
+                      }
+                    : {}),
+                  onAgentPhaseTimings: (timings) => {
+                    const replyTimings: AgentPhaseTimings = {};
+                    for (const phase of CHAT_AGENT_PHASES) {
+                      const durationMs = timings[phase];
+                      if (durationMs !== undefined) replyTimings[phase] = durationMs;
+                    }
+                    agentPhaseTimings = Object.keys(replyTimings).length > 0 ? replyTimings : undefined;
+                    for (const phase of [...CHAT_AGENT_PHASES, ...CHAT_AGENT_DIAGNOSTIC_PHASES]) {
+                      const durationMs = timings[phase];
+                      if (durationMs !== undefined) {
+                        request.log.info({ msg: 'chat.latency', phase, durationMs }, 'chat.latency');
+                      }
+                    }
+                  },
+                  onAgentSessionTelemetry: (telemetry) => {
+                    request.log.info({ ...telemetry }, 'chat.agent_session');
+                  },
+                  ...(isSteering ? { steering: true } : {}),
+                  ...(!isSteering && agentVisualContext !== undefined
+                    ? { visualContext: agentVisualContext, sessionId,
+                      onVisualResult: (result: ConversationVisualResult) => { visualResult = result; } }
+                    : {}),
+                  ...(!isSteering && attachmentContext.length > 0
+                    ? { attachments: attachmentContext }
+                    : {}),
+                }, authorization, signal)[Symbol.asyncIterator]();
+                let next = agentIterator.next();
+                while (true) {
+                  const result = await Promise.race([
+                    next.then(chunk => ({ chunk })),
+                    invitationReady.then(() => null),
+                  ]);
+                  while (invitations.length) yield invitations.shift()!;
+                  invitationReady = new Promise<void>(resolve => { wakeInvitation = resolve; });
+                  if (result === null) continue;
+                  const { chunk } = result;
+                  // A stop was acknowledged while this chunk was still coming: nothing of the stopped turn reaches the stream.
+                  if (controller.signal.aborted) break;
+                  if (chunk.done) break;
+                  const delta = chunk.value;
+                  if (typeof delta !== 'string') {
+                    const interim = partial.trimStart();
+                    const progress = delta.text.trimStart();
+                    // Progress is its own event. Text that was already streamed as reply is moved out of the reply; a repeated
+                    // or unmatched line is only shown as progress and never ends the turn.
+                    if (progress && interim.startsWith(progress)) {
+                      partial = interim.slice(progress.length);
+                      partialBytes = Buffer.byteLength(partial);
+                      lastCodeUnit = partial.charCodeAt(partial.length - 1);
+                    }
+                    yield streamEvent(delta.type, { text: delta.text });
+                    next = agentIterator.next();
+                    continue;
+                  }
+                  if (!firstByteLogged) {
+                    firstByteLogged = true;
+                    logChatLatency(request, 'agent_first_byte', agentStartedAt);
+                  }
+                  if (!firstTurnTokenLogged) {
+                    firstTurnTokenLogged = true;
+                    logChatLatency(request, 'turn_first_token', turnStartedAt);
+                  }
+                  partialBytes += Buffer.byteLength(delta);
+                  // Separately encoded surrogate halves cost six bytes. Once joined they cost four.
+                  const first = delta.charCodeAt(0);
+                  if (lastCodeUnit >= 0xd800 && lastCodeUnit <= 0xdbff && first >= 0xdc00 && first <= 0xdfff) partialBytes -= 2;
+                  if (delta.length) lastCodeUnit = delta.charCodeAt(delta.length - 1);
+                  if (partialBytes > 512 * 1024) throw new Error('Chat response exceeded the size limit');
+                  partial += delta;
+                  yield streamEvent('delta', { text: delta });
+                  next = agentIterator.next();
+                }
+                if (uiDraftCommitToken) {
+                  uiDraftCommitSettled = true;
+                  app.uiNavigation.settlePiDraftSaveFromReceipts(
+                    uiDraftCommitToken,
+                    uiDraftWriteReceipts,
+                    { turnCompleted: true },
+                  );
+                }
+                } finally {
+                  if (uiDraftCommitToken && !uiDraftCommitSettled) {
+                    uiDraftCommitSettled = true;
+                    app.uiNavigation.settlePiDraftSaveFromReceipts(
+                      uiDraftCommitToken,
+                      uiDraftWriteReceipts,
+                      { turnCompleted: false },
+                    );
+                  }
+                }
+                }
               }
             } catch (error) {
               if (controller.signal.aborted) throw error;
               if (roundController.signal.aborted) interrupted = true;
               else if (error instanceof PiGatewayError && error.receipt) {
                 receiptFailure = error;
-                partial = error.receipt;
+                partial = error.userMessage;
               } else if (piRequested) {
                 activationFailure = error instanceof Error ? error : new Error('PI activation failed');
               } else throw error;
@@ -983,14 +1301,16 @@ return {
             await activeTurn.steeringWrites;
             if (controller.signal.aborted) break;
             // Each owner message needs its own activation. Tools verify and deduplicate writes against that message ID.
-            const nextFollowUp = piRequested ? activeTurn.pendingFollowUps.shift() : (await store.getDanMessagesAfter({
-              sessionId, after: activeTurn.consumedThrough, limit: 1,
-            }))[0];
+            const nextFollowUp: PendingChatFollowUp | undefined = piRequested
+              ? activeTurn.pendingFollowUps.shift()
+              : (await store.getDanMessagesAfter({
+                sessionId, after: activeTurn.consumedThrough, limit: 1,
+              })).map(message => ({ message }))[0];
             if (activationFailure) {
               if (!nextFollowUp) throw activationFailure;
               // Keep the failure in the transcript. Each admitted follow-up can still run independently.
               request.log.warn({ code: activationFailure instanceof PiGatewayError ? activationFailure.code : 'pi_failed' }, 'conversation.reply_failed');
-              partial = activationFailure instanceof PiGatewayError ? activationFailure.userMessage : failureCopy.cut_off.chat;
+              partial = activationFailure instanceof PiGatewayError ? activationFailure.userMessage : cutOffCopy();
               interrupted = true;
             }
             if (foodResult && !receiptFailure && !activationFailure) {
@@ -1011,21 +1331,40 @@ return {
             }
             if (nextFollowUp) {
               activeTurn.phase = 'model';
-              const partialBlocks = app.chatBlocks.take(sessionId);
+              const partialTaken = app.chatBlocks.takeFor(sessionId, turnMessageId);
+              if (partialTaken.late > 0) request.log.warn({ late: partialTaken.late }, 'conversation.late_block_rejected');
+              const rawPartialBlocks = partialTaken.blocks;
+              const finalizedPartial = app.nativeResults?.finalizeChatReply({
+                app,
+                ownerId: app.ownerObjectId,
+                turnId: turnMessageId,
+                blocks: rawPartialBlocks,
+              });
+              const partialBlocks = finalizedPartial?.blocks ?? rawPartialBlocks;
+              const partialNativeResults = finalizedPartial?.nativeResults;
               const partialMessage = partial.trim() || partialBlocks.length > 0
                 ? await store.addMessage({
                   sessionId,
                   role: 'jarvis',
                   text: partial,
-                  model: piRequested ? 'pi' : null,
+                  model: piRequested && turnFastPathReply === undefined ? 'pi' : null,
                   interrupted,
                   ...(partialBlocks.length > 0 ? { blocks: partialBlocks } : {}),
+                  ...(partialNativeResults && partialNativeResults.length > 0 ? { nativeResults: partialNativeResults } : {}),
                 })
                 : null;
               if (partialMessage) yield streamEvent(interrupted ? 'interrupted' : 'continued', partialMessage);
-              activeTurn.consumedThrough = nextFollowUp.id;
-              turnMessageId = nextFollowUp.id;
-              turnText = nextFollowUp.text;
+              if (partialMessage && !interrupted && piRequested && turnFastPathReply === undefined) {
+                app.workContext?.recordReply(request.principal!.objectId, {
+                  sessionId, channel: 'chat', revision: turnMessageId, chainId: userMessage.id, text: partial,
+                });
+              }
+              activeTurn.consumedThrough = nextFollowUp.message.id;
+              turnMessageId = nextFollowUp.message.id;
+              turnText = nextFollowUp.message.text;
+              turnFastPathReply = nextFollowUp.fastPathReply;
+              turnFastPathAnswer = nextFollowUp.fastPathReply !== undefined ? nextFollowUp.fastPathNote : undefined;
+              turnFastPathNote = nextFollowUp.fastPathReply === undefined ? nextFollowUp.fastPathNote : undefined;
               isSteering = true;
               activeTurn.roundController = null;
               continue;
@@ -1034,8 +1373,18 @@ return {
             if (interrupted) {
               throw new Error('Chat turn was interrupted without a steering message');
             }
-            const replyBlocks = app.chatBlocks.take(sessionId);
-            if (!partial.trim() && !replyBlocks.length) throw new EmptyReplyError();
+            const replyTaken = app.chatBlocks.takeFor(sessionId, turnMessageId);
+            if (replyTaken.late > 0) request.log.warn({ late: replyTaken.late }, 'conversation.late_block_rejected');
+            const rawReplyBlocks = replyTaken.blocks;
+            const finalizedReply = app.nativeResults?.finalizeChatReply({
+              app,
+              ownerId: app.ownerObjectId,
+              turnId: turnMessageId,
+              blocks: rawReplyBlocks,
+            });
+            const replyBlocks = finalizedReply?.blocks ?? rawReplyBlocks;
+            const replyNativeResults = finalizedReply?.nativeResults;
+            if (!partial.trim() && !replyBlocks.length) throw new EmptyReplyError(piRequested && nothingRan());
             if (app.replyNotificationsEnabled) {
               await app.awaitReplyNotificationApproval(turnMessageId);
             }
@@ -1043,9 +1392,10 @@ return {
               sessionId,
               role: 'jarvis',
               text: partial,
-              model: piRequested ? 'pi' : null,
+              model: piRequested && turnFastPathReply === undefined ? 'pi' : null,
               replyToTurnId: userMessage.id,
               ...(replyBlocks.length > 0 ? { blocks: replyBlocks } : {}),
+              ...(replyNativeResults && replyNativeResults.length > 0 ? { nativeResults: replyNativeResults } : {}),
               ...(app.replyNotificationsEnabled ? {
                 replyNotification: {
                   ownerObjectId: request.principal!.objectId,
@@ -1054,6 +1404,11 @@ return {
               } : {}),
             });
             if (!assistantMessage) throw new Error('Chat session ended');
+            if (piRequested && !receiptFailure && turnFastPathReply === undefined) {
+              app.workContext?.recordReply(request.principal!.objectId, {
+                sessionId, channel: 'chat', revision: turnMessageId, chainId: userMessage.id, text: partial,
+              });
+            }
             if (receiptFailure) request.log.warn({ failure: receiptFailure.message }, 'conversation.reply_failed');
             publishActivity(receiptFailure ? 'failed' : 'ended');
             try {
@@ -1097,6 +1452,10 @@ return {
               'conversation.reply_failed',
             );
             publishActivity('failed');
+            if (error instanceof BriefingTurnError) {
+              yield streamEvent('error', { error: 'The selected Home item is no longer available.', code: error.message });
+              return;
+            }
             if (error instanceof PiGatewayError) {
               yield streamEvent('error', { error: error.userMessage, code: error.code });
               return;
@@ -1105,7 +1464,9 @@ return {
               ? error.code : error instanceof ChatAgentInvocationError && chatAgentInvocationReasons.has(error.reason)
                 ? error.reason : undefined;
             yield streamEvent('error', {
-              error: error instanceof EmptyReplyError ? failureCopy.no_reply.chat : failureCopy.cut_off.chat,
+              error: error instanceof EmptyReplyError
+                ? (error.nothingRan ? failureCopy.no_reply_stream.chat : piRequested ? cutOffCopy() : failureCopy.no_reply.chat)
+                : (piRequested ? cutOffCopy() : failureCopy.cut_off.chat),
               ...(code === undefined ? {} : { code }),
               ...(error instanceof ChatAgentError && error.providerCause
                 ? { providerCause: error.providerCause } : {}),
@@ -1118,8 +1479,12 @@ return {
           }
           activeTurn.roundController = null;
           app.chatBlocks.discard(sessionId);
+          for (const id of nativeResultMessages) app.nativeResults?.discardTurn(app.ownerObjectId, id);
           for (const id of sharedScreenMessages) forgetSharedScreen(id);
           for (const id of windowsMessages) releaseWindowsTurn(id);
+          if (request.principal) {
+            for (const id of uiNavigationMessages) app.uiNavigation.unbindChatTurn(request.principal.objectId, id);
+          }
           if (activeTurns.get(sessionId) === activeTurn) activeTurns.delete(sessionId);
           if (!activityFinished) publishActivity(controller.signal.aborted ? 'interrupted' : 'ended');
         }
@@ -1142,7 +1507,7 @@ return {
 
     app.post<{
       Params: { sessionId: string };
-      Body: { text: string; draftRevision?: number };
+      Body: { text: string; draftRevision?: number; submissionId?: string };
     }>('/conversation/sessions/:sessionId/steer', {
       preValidation: async (request, reply) => rejectCoercedDraftRevision(request, reply),
       schema: {
@@ -1152,11 +1517,12 @@ return {
           properties: {
             text: { type: 'string', minLength: 1, maxLength: 20_000 },
             draftRevision: draftRevisionSchema,
+            submissionId: submissionIdSchema,
           },
           required: ['text'],
           additionalProperties: false,
         },
-        response: { 202: { type: 'object', additionalProperties: true }, 400: errorResponse, 404: errorResponse, 409: errorResponse, 503: errorResponse },
+        response: { 202: { type: 'object', additionalProperties: true }, 400: errorResponse, 404: errorResponse, 409: steerConflictResponse, 503: errorResponse },
       },
     }, async (request, reply) => {
       const store = app.conversationStore;
@@ -1165,26 +1531,77 @@ return {
       if (!validId(sessionId)) return reply.code(400).send({ error: 'Invalid conversation session ID' });
       const text = request.body.text.trim();
       if (!text) return reply.code(400).send({ error: 'Message text cannot be empty' });
-      const activeTurn = activeTurns.get(sessionId);
       const owner = draftOwner(request);
+      // Before any await: a stop that lands while this steer waits for an earlier write or is saved is not the one in view.
+      const requestView = owner ? app.workContext?.acceptRequest(owner) : undefined;
       if (request.body.draftRevision !== undefined && !owner) return reply.code(403).send({ error: 'Only the owner can send a draft.' });
+      const submission = submissionScope(request, request.body.submissionId);
+      const priorSteer = await priorSubmission(submission, text, []);
+      if (priorSteer) return reply.code(409).send(priorSteer);
+      // Read only after the receipt lookup: the turn can finish or be replaced while it waits, and nothing may await before the write is queued.
+      const activeTurn = activeTurns.get(sessionId);
+      const steerSubmission = activeTurn?.runtimeTest ? undefined : submission;
       const target = request.headers['x-jarvis-turn-id'];
-      if (!activeTurn?.rootMessageId || activeTurn.phase === 'finishing' ||
-          (target !== undefined && target !== activeTurn.rootMessageId)) {
-        return reply.code(409).send({ error: 'No active chat turn to steer' });
+      const refusal = !activeTurn?.rootMessageId ? 'no_active_turn' as const
+        : isStopping(activeTurn) ? 'turn_stopping' as const
+          : activeTurn.phase === 'finishing' ? 'turn_finishing' as const
+            : target !== undefined && target !== activeTurn.rootMessageId ? 'turn_mismatch' as const : undefined;
+      if (!activeTurn || refusal) {
+        // The turn that is running now, so a client can show it and let Dan choose; nothing here retargets or replays the text.
+        const running = activeTurn?.rootMessageId && activeTurn.runtimeTest === undefined && recoverableTurns.has(activeTurn.rootMessageId)
+          ? activeTurn.rootMessageId : undefined;
+        return reply.code(409).send({
+          error: 'No active chat turn to steer',
+          code: refusal ?? 'no_active_turn',
+          sessionId,
+          ...(running === undefined ? {} : { turnId: running }),
+          ...(activeTurn ? startedByCaller(activeTurn, request) : {}),
+          ...(request.body.draftRevision === undefined ? {} : { draftRevision: request.body.draftRevision }),
+        });
       }
       // Register the write before yielding so a response finishing concurrently waits for admitted steering.
       const write = activeTurn.steeringWrites.then(async () => {
         const saved = await store.addMessage({ sessionId, role: 'dan', text, model: null,
           ...(owner && request.body.draftRevision !== undefined && !activeTurn.runtimeTest
-            ? { draft: { owner, revision: request.body.draftRevision } } : {}),
+            ? { draft: draftToSend(app, owner, request.body.draftRevision) } : {}),
+          ...submissionInput(steerSubmission, 'steer', text, [], activeTurn.rootMessageId),
         });
         if (!saved) return null;
+        // Pin the stop in view before this steer's own stop attempt, which records a newer one against saved.id.
+        if (owner && requestView) app.workContext?.noteRequest(owner, saved.id, requestView);
         const handled = await app.ownerInteractions?.resolveFoodEstimateReply?.(
           saved, approvalDeciderFor(request), AbortSignal.timeout(10_000),
         );
         if (!activeTurn.runtimeTest) {
-          if (!handled) activeTurn.pendingFollowUps.push(saved);
+          if (!handled) {
+            const stopOutcome = activeTurn.windowsOrigin && app.reflexClassifier
+              ? await tryStopActiveWindowsContinuousScroll(
+                request,
+                app.reflexClassifier,
+                text,
+                activeTurn.windowsOrigin,
+                AbortSignal.timeout(5_000),
+              )
+              : null;
+            if (stopOutcome) {
+              if (stopOutcome.stopped && request.principal) {
+                // Evidence for later turns: which motion stopped, where the page said it rested, and which message stopped it.
+                app.workContext?.recordScrollStop(request.principal.objectId, {
+                  sessionId, channel: 'chat', revision: saved.id, chainId: activeTurn.rootMessageId,
+                  ...(stopOutcome.motion ? { motion: stopOutcome.motion } : {}),
+                  ...(stopOutcome.stopId ? { stopId: stopOutcome.stopId } : {}),
+                  ...(stopOutcome.evidence ? { evidence: stopOutcome.evidence } : {}),
+                });
+              }
+              activeTurn.pendingFollowUps.push({
+                message: saved,
+                ...(stopOutcome.wholeRequest ? { fastPathReply: stopOutcome.reply } : {}),
+                fastPathNote: stopOutcome.note,
+              });
+            } else {
+              activeTurn.pendingFollowUps.push({ message: saved });
+            }
+          }
         } else if (BigInt(saved.id) > BigInt(activeTurn.consumedThrough)) {
           if (handled) activeTurn.consumedThrough = saved.id;
           else if (activeTurn.phase === 'model') activeTurn.roundController?.abort();
@@ -1192,9 +1609,18 @@ return {
         return saved;
       });
       activeTurn.steeringWrites = write.then(() => {}, () => {});
-      const message = await write;
+      let message;
+      try {
+        message = await write;
+      } catch (error) {
+        if (error instanceof ConversationDraftAlreadySentError) return reply.code(409).send(draftAlreadySent(error));
+        const submissionRefusal = thrownSubmission(error, steerSubmission);
+        if (submissionRefusal) return reply.code(409).send(submissionRefusal);
+        throw error;
+      }
       if (!message) return reply.code(404).send({ error: 'Active chat session not found' });
-      return reply.code(202).send(message);
+      return reply.code(202).send({ ...message, sourceTurnId: activeTurn.rootMessageId,
+        ...(steerSubmission ? { submissionId: steerSubmission.id } : {}) });
     });
 
     app.post<{
@@ -1376,6 +1802,97 @@ return {
       return reply.code(201).send(message);
     });
 
+    // One press by its client-minted ID, for its owner only: what was stored, in which conversation, and whether a Jarvis answer or an
+    // explicit non-dispatch is stored for it. It answers from stored rows alone, so it is the same after a restart and for a receipt
+    // far older than the History page a client holds. Every case without the owner's own receipt is one and the same answer.
+    const submissionLookupFailure = (code: 'submission_unknown' | 'submission_conflict' | 'submission_lookup_unavailable', id: string) => ({
+      error: code === 'submission_unknown'
+        ? 'No saved message was found for this ID. That does not show whether it was sent.'
+        : code === 'submission_conflict'
+          ? 'This ID belongs to a different message than the one described. Nothing was changed.'
+          : 'Looking up a saved message is unavailable. Nothing was changed.',
+      code,
+      submissionId: id,
+    });
+    const lookupFailureSchema = {
+      type: 'object',
+      properties: { error: { type: 'string' }, code: { type: 'string' }, submissionId: { type: 'string' } },
+      required: ['error', 'code', 'submissionId'],
+      additionalProperties: false,
+    };
+    app.get<{
+      Params: { submissionId: string };
+      Querystring: { sessionId?: string; channel?: ConversationChannel; kind?: SubmissionKind; sourceTurnId?: string };
+    }>('/conversation/submissions/:submissionId', {
+      schema: {
+        params: {
+          type: 'object',
+          properties: { submissionId: submissionIdSchema },
+          required: ['submissionId'],
+        },
+        querystring: {
+          type: 'object',
+          properties: {
+            sessionId: idSchema,
+            channel: { type: 'string', enum: searchSourceValues },
+            kind: { type: 'string', enum: ['turn', 'steer', 'voice'] },
+            sourceTurnId: idSchema,
+          },
+          additionalProperties: false,
+        },
+        response: {
+          200: {
+            type: 'object',
+            properties: {
+              submissionId: { type: 'string' },
+              kind: { type: 'string', enum: ['turn', 'steer', 'voice'] },
+              channel: { type: 'string', enum: searchSourceValues },
+              sessionId: { type: 'string' },
+              messageId: { type: 'string' },
+              sourceTurnId: { type: 'string' },
+              answerMessageId: { type: 'string' },
+              dispatch: { type: 'string', enum: ['undispatched'] },
+            },
+            required: ['submissionId', 'kind', 'channel', 'sessionId', 'messageId', 'sourceTurnId'],
+            additionalProperties: false,
+          },
+          400: errorResponse,
+          404: lookupFailureSchema,
+          409: lookupFailureSchema,
+          503: lookupFailureSchema,
+        },
+      },
+    }, async (request, reply) => {
+      reply.header('Cache-Control', 'no-store');
+      const { submissionId } = request.params;
+      const { sessionId, channel, kind, sourceTurnId } = request.query;
+      if (sessionId !== undefined && !validId(sessionId) || sourceTurnId !== undefined && !validId(sourceTurnId)) {
+        return reply.code(400).send({ error: 'Invalid press description.' });
+      }
+      // Another principal can hold no receipt of its own, and must not learn whether the owner has one.
+      const owner = draftOwner(request);
+      if (!owner) return reply.code(404).send(submissionLookupFailure('submission_unknown', submissionId));
+      if (!app.conversationStore?.readSubmissionEvidence) {
+        return reply.code(503).send(submissionLookupFailure('submission_lookup_unavailable', submissionId));
+      }
+      const lookup = decideSubmissionLookup(
+        await app.conversationStore.readSubmissionEvidence(owner.toLowerCase(), submissionKey(submissionId)),
+        {
+          ...(sessionId === undefined ? {} : { sessionId }), ...(channel === undefined ? {} : { channel }),
+          ...(kind === undefined ? {} : { kind }), ...(sourceTurnId === undefined ? {} : { sourceTurnId }),
+        },
+      );
+      if ('unknown' in lookup) return reply.code(404).send(submissionLookupFailure('submission_unknown', submissionId));
+      if ('conflict' in lookup) return reply.code(409).send(submissionLookupFailure('submission_conflict', submissionId));
+      const { found } = lookup;
+      return {
+        submissionId, kind: found.kind, channel: found.channel, sessionId: found.sessionId, messageId: found.messageId,
+        sourceTurnId: found.turnId,
+        ...(found.answerMessageId === undefined ? {} : { answerMessageId: found.answerMessageId }),
+        ...(found.undispatched ? { dispatch: 'undispatched' as const } : {}),
+      };
+    });
+
     app.get<{ Querystring: { before?: string; limit?: number; sessionId?: string; sourceMessageId?: string } }>('/conversation/history', {
       schema: {
         querystring: {
@@ -1406,12 +1923,14 @@ return {
       }
       const session = resolvedSessionId ? await app.conversationStore.getSession(resolvedSessionId) : null;
       if (resolvedSessionId && !session) return reply.code(404).send({ error: 'Conversation source not found.' });
-      // The stored source selects the test scope. A request flag never chooses its runtime.
+      // The stored source selects the test scope. A request flag never chooses its runtime. Only the owner's own receipts are attached.
+      const submissionOwner = draftOwner(request);
       const page = await app.conversationStore.getHistory({
         limit,
         ...(before === undefined ? {} : { before }),
         ...(sessionId || session?.runtimeTest ? { sessionId: resolvedSessionId! } : {}),
         ...(!sourceMessageId && !sessionId ? { excludeRuntimeTests: true } : {}),
+        ...(submissionOwner && app.conversationStore.readSubmission ? { submissionOwner: submissionOwner.toLowerCase() } : {}),
       });
       return { ...page, ...(sourceMessageId && session?.runtimeTest ? { runtimeTest: session.runtimeTest } : {}) };
     });

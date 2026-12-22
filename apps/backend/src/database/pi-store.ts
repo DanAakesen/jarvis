@@ -1,8 +1,12 @@
 import sql from 'mssql';
-import type {
-  PiConversationRow, PiProactiveMessageContext, PiProactiveMessageFeedback, PiStore, PiStoredTurn, PiTurnKind,
+import {
+  piTurnCostStatus,
+  type PiConversationRow, type PiProactiveMessageContext, type PiProactiveMessageFeedback, type PiStore, type PiStoredTurn, type PiTurnKind,
 } from '../pi/store.js';
 import { databaseReadRequest } from './wake-retry.js';
+import { messageVoteApplySql, writeFindingVoteSql, writeMessageVoteSql } from './proactive-message-vote.js';
+import { itemPolicySql } from './proactive-store.js';
+import type { ProactiveSettings } from '../proactive/types.js';
 
 async function query<T>(request: sql.Request, statement: string, signal: AbortSignal): Promise<sql.IResult<T>> {
   signal.throwIfAborted();
@@ -40,21 +44,25 @@ interface TurnRecord {
   activation_result: PiStoredTurn['activationResult'] | null;
 }
 
-const toTurn = (row: TurnRecord): PiStoredTurn => ({
-  at: row.at, kind: row.kind, messageId: row.message_id, model: row.model, inputTokens: row.input_tokens,
-  cachedTokens: row.cached_tokens, outputTokens: row.output_tokens, costDkk: Number(row.cost_dkk),
-  firstTextMs: row.first_text_ms, totalMs: row.total_ms, outcome: row.outcome,
-  ...(row.activation_id ? { activationId: row.activation_id.toLowerCase() } : {}),
-  ...(row.activation_type ? { activationType: row.activation_type } : {}),
-  activationSource: row.activation_source,
-  slotKey: row.slot_key,
-  stateRevision: row.state_revision === null ? null : Number(row.state_revision),
-  staleSourceCount: Number(row.stale_source_count),
-  toolCount: Number(row.tool_count),
-  actionCount: Number(row.action_count),
-  pushCount: Number(row.push_count),
-  ...(row.activation_result ? { activationResult: row.activation_result } : {}),
-});
+const toTurn = (row: TurnRecord): PiStoredTurn => {
+  const costDkk = Number(row.cost_dkk);
+  return {
+    at: row.at, kind: row.kind, messageId: row.message_id, model: row.model, inputTokens: row.input_tokens,
+    cachedTokens: row.cached_tokens, outputTokens: row.output_tokens, costDkk,
+    costStatus: piTurnCostStatus({ costDkk, inputTokens: row.input_tokens, outputTokens: row.output_tokens }),
+    firstTextMs: row.first_text_ms, totalMs: row.total_ms, outcome: row.outcome,
+    ...(row.activation_id ? { activationId: row.activation_id.toLowerCase() } : {}),
+    ...(row.activation_type ? { activationType: row.activation_type } : {}),
+    activationSource: row.activation_source,
+    slotKey: row.slot_key,
+    stateRevision: row.state_revision === null ? null : Number(row.state_revision),
+    staleSourceCount: Number(row.stale_source_count),
+    toolCount: Number(row.tool_count),
+    actionCount: Number(row.action_count),
+    pushCount: Number(row.push_count),
+    ...(row.activation_result ? { activationResult: row.activation_result } : {}),
+  };
+};
 
 const toRow = (row: ConversationRecord): PiConversationRow => ({
   agentName: row.agent_name, conversationId: row.conversation_id, warmedAt: row.warmed_at, contextHash: row.context_hash,
@@ -62,8 +70,11 @@ const toRow = (row: ConversationRecord): PiConversationRow => ({
 
 const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu;
 
-/** Azure SQL implementation of the PI conversation binding and turn ledger (migration 0086). */
-export function createPiStore(pool: sql.ConnectionPool): PiStore {
+/**
+ * Azure SQL implementation of the PI conversation binding and turn ledger (migration 0086). `readSettings` gates the linked
+ * finding a message vote mirrors onto; without it a vote never writes a finding.
+ */
+export function createPiStore(pool: sql.ConnectionPool, readSettings?: () => Promise<ProactiveSettings>): PiStore {
   return {
     async getConversation(owner, signal) {
       const result = await query<ConversationRecord>(
@@ -144,12 +155,32 @@ export function createPiStore(pool: sql.ConnectionPool): PiStore {
         WHERE activation_id = @activationId;`, signal);
     },
     async spendSince(from, kinds, signal) {
-      const result = await query<{ cost: number | null; turns: number }>(
+      const result = await query<{
+        cost: number | null;
+        turns: number;
+        unverified_turns: number | null;
+        unverified_input_tokens: number | null;
+        unverified_output_tokens: number | null;
+      }>(
         databaseReadRequest(pool).input('from', sql.DateTime2, from).input('kinds', sql.VarChar(64), kinds.join(',')),
-        `SELECT COALESCE(SUM(cost_dkk), 0) AS cost, COUNT(*) AS turns FROM dbo.pi_turn
+        `SELECT COALESCE(SUM(cost_dkk), 0) AS cost,
+                COUNT(*) AS turns,
+                COALESCE(SUM(CASE WHEN cost_dkk = 0 AND (input_tokens > 0 OR output_tokens > 0) THEN 1 ELSE 0 END), 0) AS unverified_turns,
+                COALESCE(SUM(CASE WHEN cost_dkk = 0 AND (input_tokens > 0 OR output_tokens > 0) THEN input_tokens ELSE 0 END), 0) AS unverified_input_tokens,
+                COALESCE(SUM(CASE WHEN cost_dkk = 0 AND (input_tokens > 0 OR output_tokens > 0) THEN output_tokens ELSE 0 END), 0) AS unverified_output_tokens
+           FROM dbo.pi_turn
           WHERE at >= @from AND kind IN (SELECT value FROM STRING_SPLIT(@kinds, ','));`, signal);
       const row = result.recordset[0];
-      return { costDkk: Number(row?.cost ?? 0), turns: Number(row?.turns ?? 0) };
+      const unverifiedTurns = Number(row?.unverified_turns ?? 0);
+      return {
+        costDkk: Number(row?.cost ?? 0),
+        turns: Number(row?.turns ?? 0),
+        ...(unverifiedTurns > 0 ? {
+          unverifiedTurns,
+          unverifiedInputTokens: Number(row?.unverified_input_tokens ?? 0),
+          unverifiedOutputTokens: Number(row?.unverified_output_tokens ?? 0),
+        } : {}),
+      };
     },
     async recentTurns(limit, kinds, signal) {
       const result = await query<TurnRecord>(databaseReadRequest(pool).input('limit', sql.Int, limit).input('kinds', sql.VarChar(64), kinds.join(',')),
@@ -197,18 +228,56 @@ export function createPiStore(pool: sql.ConnectionPool): PiStore {
         );`, signal);
     },
     async recordProactiveMessageFeedback(owner, messageId, rating, at, signal) {
-      const result = await query(pool.request()
+      const request = pool.request()
         .input('owner', sql.UniqueIdentifier, owner)
         .input('message', sql.BigInt, BigInt(messageId))
-        .input('feedback', sql.NVarChar(128), JSON.stringify({ rating, at: at.toISOString() })),
-      `UPDATE message SET metadata = JSON_MODIFY(COALESCE(message.metadata, N'{}'), '$.piFeedback', JSON_QUERY(@feedback))
-        FROM dbo.messages AS message
-        WHERE message.id = @message AND EXISTS (
-          SELECT 1 FROM dbo.pi_message AS receipt
-          WHERE receipt.owner_object_id = @owner AND receipt.message_id = message.id
-            AND receipt.session_id = message.jarvis_session_id AND receipt.message_text IS NOT NULL
-        );`, signal);
-      return result.rowsAffected[0] === 1;
+        .input('messageRating', sql.NVarChar(8), rating)
+        .input('outreachRating', sql.NVarChar(8), rating === 'useful' ? 'up' : 'down')
+        .input('at', sql.DateTime2, at);
+      // The linked finding is written under the owner's settings, as `rate` does. Without a settings reader the finding is
+      // left alone rather than written unchecked, so a hidden finding is never touched.
+      const settings = await readSettings?.();
+      const findingSql = settings
+        ? `IF @item IS NOT NULL AND EXISTS (SELECT 1 FROM @voted WHERE id = @latest) ${writeFindingVoteSql(itemPolicySql(request, settings))}`
+        : '';
+      const result = await query<{ changed: number }>(request,
+      // One transaction. The finding's newest linked Outreach row is locked first (the order `rate` and `rateByItem` use), so a
+      // concurrent vote from either device waits and the stores end on the same vote. The same rating keeps the Outreach note
+      // and time; a changed one drops the note. Only the newest linked row speaks for the finding, so a vote on a message whose
+      // row is older never replaces the current finding feedback. READ COMMITTED is set because a pooled connection keeps the
+      // SERIALIZABLE level of an earlier transaction, and the pre-read's shared locks would then deadlock with another vote.
+      `SET XACT_ABORT ON;
+        SET TRANSACTION ISOLATION LEVEL READ COMMITTED;
+        BEGIN TRANSACTION;
+        DECLARE @voteAt datetime2(7) = @at, @item uniqueidentifier, @latest uniqueidentifier;
+        DECLARE @voted TABLE (id uniqueidentifier, rated_at datetime2(7));
+        SELECT TOP (1) @item = outreach.item_id FROM dbo.proactive_outreach AS outreach
+          WHERE outreach.owner_object_id = @owner AND outreach.message_id = @message AND EXISTS (
+            SELECT 1 FROM dbo.messages AS message
+            INNER JOIN dbo.pi_message AS receipt ON receipt.message_id = message.id AND receipt.session_id = message.jarvis_session_id
+            WHERE message.id = @message AND receipt.owner_object_id = @owner AND receipt.message_text IS NOT NULL
+          ) ORDER BY outreach.created_at DESC;
+        IF @item IS NOT NULL
+          SELECT TOP (1) @latest = id FROM dbo.proactive_outreach WITH (UPDLOCK, HOLDLOCK)
+            WHERE owner_object_id = @owner AND item_id = @item ORDER BY created_at DESC;
+        UPDATE outreach SET
+          rated_at = CASE WHEN outreach.rating = @outreachRating THEN COALESCE(outreach.rated_at, @at) ELSE @at END,
+          rating_note = CASE WHEN outreach.rating = @outreachRating THEN outreach.rating_note ELSE NULL END,
+          rating = @outreachRating
+        OUTPUT inserted.id, inserted.rated_at INTO @voted
+        FROM dbo.proactive_outreach AS outreach
+        WHERE outreach.owner_object_id = @owner AND outreach.message_id = @message AND EXISTS (
+          SELECT 1 FROM dbo.messages AS message
+          INNER JOIN dbo.pi_message AS receipt ON receipt.message_id = message.id AND receipt.session_id = message.jarvis_session_id
+          WHERE message.id = @message AND receipt.owner_object_id = @owner AND receipt.message_text IS NOT NULL
+        );
+        SET @voteAt = COALESCE((SELECT MAX(rated_at) FROM @voted), @at);
+        ${findingSql}
+        ${writeMessageVoteSql}
+        DECLARE @changed int = @@ROWCOUNT;
+        COMMIT TRANSACTION;
+        SELECT @changed AS changed;`, signal);
+      return result.recordset[0]?.changed === 1;
     },
     async recentMorningCheckIns(owner, before, signal) {
       const result = await query<{ text: string }>(databaseReadRequest(pool)
@@ -219,7 +288,7 @@ export function createPiStore(pool: sql.ConnectionPool): PiStore {
           ON run.id = TRY_CONVERT(uniqueidentifier, receipt.run_id) AND run.owner_object_id = receipt.owner_object_id
         WHERE receipt.owner_object_id = @owner AND receipt.message_text IS NOT NULL
           AND receipt.at BETWEEN DATEADD(day, -7, @before) AND @before
-          AND RIGHT(run.slot_key, 6) = N'T07:00'
+          AND (RIGHT(run.slot_key, 6) = N'T07:00' OR RIGHT(run.slot_key, 5) = N'#morn')
         ORDER BY receipt.at DESC, receipt.id DESC;`, signal);
       return result.recordset.map(row => row.text);
     },
@@ -239,10 +308,7 @@ export function createPiStore(pool: sql.ConnectionPool): PiStore {
       `SELECT TOP (1) CONVERT(varchar(19), receipt.message_id) AS messageId, receipt.message_text AS text, feedback.rating
         FROM dbo.pi_message AS receipt
         INNER JOIN dbo.messages AS message ON message.id = receipt.message_id AND message.jarvis_session_id = receipt.session_id
-        CROSS APPLY (VALUES (
-          JSON_VALUE(message.metadata, '$.piFeedback.rating'),
-          TRY_CONVERT(datetime2(7), JSON_VALUE(message.metadata, '$.piFeedback.at'), 127)
-        )) AS feedback(rating, rated_at)
+        ${messageVoteApplySql}
         WHERE receipt.owner_object_id = @owner AND receipt.message_text IS NOT NULL
           AND feedback.rated_at IS NOT NULL AND feedback.rating IN (N'useful', N'wrong')
         ORDER BY feedback.rated_at DESC, receipt.id DESC;`, signal);
@@ -270,40 +336,64 @@ export function createPiStore(pool: sql.ConnectionPool): PiStore {
           , signal);
       return { count: result.recordset.length, textHashes: result.recordset.map(row => row.text_hash.trim()) };
     },
-    async latestProactiveMessage(owner, since, signal) {
+    async recentProactiveMessages(owner, since, limit, signal) {
+      const bounded = Math.max(1, Math.min(8, Math.trunc(limit)));
       const result = await query<{
         run_id: string; session_id: string | number; message_id: string | number; text_hash: string;
         message_text: string | null; evidence_json: string; follow_up_ids_json: string; at: Date;
       }>(databaseReadRequest(pool)
         .input('owner', sql.UniqueIdentifier, owner)
-        .input('since', sql.DateTime2, since),
-      `SELECT TOP (1) run_id, CONVERT(varchar(19), session_id) AS session_id,
+        .input('since', sql.DateTime2, since)
+        .input('limit', sql.Int, bounded),
+      `SELECT TOP (@limit) run_id, CONVERT(varchar(19), session_id) AS session_id,
           CONVERT(varchar(19), message_id) AS message_id, text_hash, message_text, evidence_json,
           follow_up_ids_json, at
         FROM dbo.pi_message
         WHERE owner_object_id = @owner AND at >= @since
         ORDER BY at DESC, id DESC;`, signal);
-      const row = result.recordset[0];
-      if (!row) return undefined;
-      let evidence: unknown = [];
-      let followUpIds: unknown = [];
-      try { evidence = JSON.parse(row.evidence_json); } catch { /* Invalid JSON cannot make a delivery current. */ }
-      try { followUpIds = JSON.parse(row.follow_up_ids_json); } catch { /* Same for follow-up identities. */ }
-      return {
-        ownerObjectId: owner.toLowerCase(),
-        runId: row.run_id.trim(),
-        sessionId: String(row.session_id),
-        messageId: String(row.message_id),
-        textHash: row.text_hash.trim(),
-        text: row.message_text ?? '',
-        evidence: Array.isArray(evidence)
-          ? evidence.filter(proactiveEvidence)
-          : [],
-        followUpIds: Array.isArray(followUpIds)
-          ? followUpIds.filter((value): value is string => typeof value === 'string').slice(0, 16)
-          : [],
-        at: row.at,
-      };
+      return result.recordset.map((row) => {
+        let evidence: unknown = [];
+        let followUpIds: unknown = [];
+        try { evidence = JSON.parse(row.evidence_json); } catch { /* Invalid JSON cannot make a delivery current. */ }
+        try { followUpIds = JSON.parse(row.follow_up_ids_json); } catch { /* Same for follow-up identities. */ }
+        return {
+          ownerObjectId: owner.toLowerCase(),
+          runId: row.run_id.trim(),
+          sessionId: String(row.session_id),
+          messageId: String(row.message_id),
+          textHash: row.text_hash.trim(),
+          text: row.message_text ?? '',
+          evidence: Array.isArray(evidence)
+            ? evidence.filter(proactiveEvidence)
+            : [],
+          followUpIds: Array.isArray(followUpIds)
+            ? followUpIds.filter((value): value is string => typeof value === 'string').slice(0, 16)
+            : [],
+          at: row.at,
+        };
+      });
+    },
+    async latestProactiveMessage(owner, since, signal) {
+      const rows = await this.recentProactiveMessages!(owner, since, 1, signal);
+      return rows[0];
+    },
+    async recentAzureCostReceipts(owner, since, signal) {
+      const result = await query<{ run_id: string; evidence_json: string; at: Date }>(databaseReadRequest(pool)
+        .input('owner', sql.UniqueIdentifier, owner)
+        .input('since', sql.DateTime2, since),
+      `SELECT TOP (64) run_id, evidence_json, at
+        FROM dbo.pi_message
+        WHERE owner_object_id = @owner AND at >= @since AND run_id LIKE 'azure-cost:%'
+        ORDER BY at DESC, id DESC;`, signal);
+      return result.recordset.map((row) => {
+        let evidence: unknown = [];
+        try { evidence = JSON.parse(row.evidence_json); } catch { /* Invalid JSON cannot supply cost evidence. */ }
+        return {
+          runId: row.run_id.trim(),
+          evidence: Array.isArray(evidence) ? evidence.filter(proactiveEvidence) : [],
+          at: row.at,
+        };
+      });
     },
   };
 }

@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { flattenSettings, readSettings, validateSettingsPatch, type SettingsPatch } from './settings.js';
+import { defaultSettings, flattenSettings, readSettings, validateSettingsPatch, type SettingsPatch } from './settings.js';
 import { fallbackModelCatalogue } from './model-catalog.js';
 import { applySettingsPatch, getSettingsTool, updateProfileTool, updateSettingsTool } from './settings-tools.js';
 import { confirmToolCall } from './tool-calls.js';
@@ -39,6 +39,34 @@ describe('shared profile settings', () => {
     expect((await readSettings(store)).calendar.eventAlerts).toBe(true);
     // The planner listens for this to plan the alerts at once.
     expect(publish).toHaveBeenCalledWith({ type: 'settings_changed' });
+  });
+
+  it('keeps the shared-view Instructions text visible, editable and bounded, also through update_settings in Chat', async () => {
+    const stored: Record<string, string> = {};
+    const store = {
+      read: async () => stored,
+      write: async (patch: SettingsPatch) => {
+        for (const { key, value } of flattenSettings(patch)) stored[key] = value;
+      },
+    };
+    const exact = 'While Dan shares his camera or screen, use your judgment to notice and respond to what matters, even when he hasn\'t asked you to watch for anything. When Dan asks you to watch for something and react, register the request once. Report relevant observations from the shared camera or screen as they occur, without waiting for another spoken instruction.';
+    expect((await readSettings(store)).voice.sharedViewInstruction).toBe(exact);
+    expect(defaultSettings.voice.sharedViewInstruction).toBe(exact);
+
+    const edit = { voice: { sharedViewInstruction: 'Tell me only when a build fails.' } };
+    expect(validateSettingsPatch(edit)).toEqual(edit);
+    expect(validateSettingsPatch({ voice: { sharedViewInstruction: '' } })).toEqual({ voice: { sharedViewInstruction: '' } });
+    for (const bad of ['x'.repeat(2_001), 'bell\u0007', 7, null]) expect(validateSettingsPatch({ voice: { sharedViewInstruction: bad } })).toBeNull();
+
+    const request = {
+      server: { settingsStore: store, modelCatalogue: { read: async () => fallbackModelCatalogue() }, nowEventHub: { publish: vi.fn() } },
+    } as unknown as FastifyRequest;
+    await applySettingsPatch(request, edit, new AbortController().signal);
+    expect(stored['voice.shared_view_instruction']).toBe(JSON.stringify('Tell me only when a build fails.'));
+    expect((await readSettings(store)).voice.sharedViewInstruction).toBe('Tell me only when a build fails.');
+    // A blank text is kept as the owner's choice and is not replaced by the default.
+    await applySettingsPatch(request, { voice: { sharedViewInstruction: '' } }, new AbortController().signal);
+    expect((await readSettings(store)).voice.sharedViewInstruction).toBe('');
   });
 
   it('accepts a bounded About me field and includes it in global reads', async () => {

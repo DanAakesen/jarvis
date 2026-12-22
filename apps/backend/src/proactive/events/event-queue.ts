@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
+import type { UrgentSpacingBypassReason } from '@jarvis/contracts';
 import {
   compareEventsForClaim, EVENT_DETAIL_MAX_BYTES, EVENT_KIND_PATTERN, EVENT_SOURCE_PATTERN, EVENT_SUMMARY_MAX,
   isOwnerEvent, isPromptXWatchEvent,
@@ -6,8 +7,11 @@ import {
 } from './types.js';
 import { dayBudget } from '../budget.js';
 import { monthKey } from '../time.js';
+import { digestWindowAliases } from './digest.js';
+import { mergeNewsEvidence } from './news-evidence.js';
 import { withSafeContent } from './content.js';
 import { normalizeSignals } from './priority/signals.js';
+import { matchesRanking } from './priority/stamp.js';
 import { decayFactor } from './priority/scoring.js';
 import {
   type EventExplainQuery, type EventPriority, type EventPriorityRecord, type EventSignals, type TrackRecord,
@@ -212,14 +216,17 @@ export interface EventSettlement {
 
 /** What the priority screening reads and writes. The scheduled sweeps still use `claim`'s owner-first, arrival order. */
 export interface PriorityQueueStore {
+  /** Only source references are needed to invalidate stale rankings before a full window is selected. */
+  sourceReferences(now: Date): Promise<Pick<QueuedEvent, 'id' | 'source' | 'kind' | 'signals' | 'detail'>[]>;
+  invalidateImportance(changes: readonly { id: string; importance: NonNullable<EventSignals['importance']> }[]): Promise<void>;
   /**
    * Due events with their signals and score, in the order the screening will claim them: unscored first, then by decayed
    * score. Decay is computed by the store from the stored score and the timestamps, so the window is the effective order
-   * and an old high score cannot crowd out a newer event. Nothing is claimed.
+   * and an old high score cannot crowd out a newer event. A null prefix ignores every score. Nothing is claimed.
    */
-  peekWindow(now: Date, limit: number, decay: { readonly targetMinutes: number; readonly halfLifeMinutes: number }): Promise<QueuedEvent[]>;
+  peekWindow(now: Date, limit: number, decay: { readonly targetMinutes: number; readonly halfLifeMinutes: number }, contextPrefix: string | null): Promise<QueuedEvent[]>;
   /** Stores scores on events that are still waiting. */
-  recordScores(scores: readonly { readonly id: string; readonly priority: EventPriority }[]): Promise<void>;
+  recordScores(scores: readonly { readonly id: string; readonly priority: EventPriority; readonly importance?: EventSignals['importance']; readonly fingerprint?: string | undefined }[]): Promise<void>;
   /** Claims exactly these events when they are still due, in the order given. */
   claimIds(now: Date, ids: readonly string[], leaseMs: number): Promise<QueuedEvent[]>;
   /** How events of each class ended since `since`, keyed by `source:kind`. */
@@ -256,6 +263,14 @@ export interface EventBatchReserveInput {
   readonly xWatchPromptWake?: boolean;
   readonly xWatchPromptLimit?: number;
   readonly xWatchTurnReserve?: number;
+  /**
+   * Server-verified urgent development allowed to bypass the 10-minute wake spacing rule at most once per unique
+   * development key. Never relaxes paused, policy revision, digest, daily turn, daily budget, X watch, or monthly spend caps.
+   */
+  readonly urgentSpacingBypass?: {
+    readonly key: string;
+    readonly reason: UrgentSpacingBypassReason;
+  };
   readonly allowQuiet: boolean;
   readonly minimumGapMs: number;
   readonly expectedPolicyRevision: string;
@@ -277,6 +292,7 @@ export interface EventBatchReserveResult {
   readonly allowed: boolean;
   readonly reason?: 'paused' | 'quiet_hours' | 'spaced' | 'daily_cap' | 'daily_budget' | 'policy_changed' | 'budget_exhausted'
     | 'digest_reserved';
+  readonly urgentSpacingBypassed?: UrgentSpacingBypassReason;
   readonly status: {
     readonly used: number;
     readonly allowed: number;
@@ -291,7 +307,7 @@ export interface EventQueueStore extends PriorityQueueStore {
     readonly changed: boolean;
     readonly pending: boolean;
   }>;
-  enqueue(input: ProactiveEventInput, now: Date): Promise<{ id: string; inserted: boolean }>;
+  enqueue(input: ProactiveEventInput, now: Date): Promise<{ id: string; inserted: boolean; updated?: boolean }>;
   /** Cancels one stable identity without deleting its evidence. */
   cancel(identity: string, now: Date, reason: string): Promise<boolean>;
   /** Closes every unprocessed event of one source without reading it. Idempotent; a closed event is not reopened. */
@@ -323,6 +339,7 @@ export interface EventQueueStore extends PriorityQueueStore {
   /** Event batches since `since` that handled a prompt X watch match without an owner-class event. */
   xWatchPromptBatchesSince(since: Date): Promise<number>;
   lastBatch(): Promise<EventBatchReservation | null>;
+  lastUrgentSpacingBypass?(): Promise<{ readonly at: Date; readonly reason: UrgentSpacingBypassReason } | null>;
   recovery(now: Date): Promise<{
     readonly pending: number;
     readonly leased: number;
@@ -418,6 +435,12 @@ function archivedDedupeKey(key: string, generationId: string): string {
     : `sha256:${createHash('sha256').update(archived).digest('hex')}`;
 }
 
+/** A later successful poll may disclose another feed for an already pending story. */
+export function mergedNewsSupport(previous: Record<string, unknown>, event: NormalizedEvent) {
+  if (event.source !== 'news' || !Array.isArray(previous.feedKeys) || !Array.isArray(event.detail.feedKeys)) return;
+  return mergeNewsEvidence(previous, event.detail);
+}
+
 function materialDedupeKey(key: string, materialHash: string): string {
   return `${key.slice(0, 175)}:${materialHash.slice(0, 24)}`;
 }
@@ -425,11 +448,25 @@ function materialDedupeKey(key: string, materialHash: string): string {
 export function createMemoryEventQueueStore(): EventQueueStore & { protect(id: string): void } {
   const rows = new Map<string, MemoryRow>();
   const byKey = new Map<string, string>();
-  const batches: EventBatchReservation[] = [];
-  const batchIds = new Map<string, EventBatchReservation>();
+  const batches: Array<EventBatchReservation & { readonly xWatchPromptWake?: boolean }> = [];
+  const batchIds = new Map<string, EventBatchReservation & { readonly xWatchPromptWake?: boolean }>();
   const digestWindows = new Set<string>();
+  const usedUrgentBypassKeys = new Set<string>();
+  let latestUrgentBypass: { at: Date; reason: UrgentSpacingBypassReason } | null = null;
   const reservedDkk = new Map<string, { amount: number; month: string }>();
   let continuationReservationInFlight = false;
+  let reserveTail: Promise<void> = Promise.resolve();
+  const withReserveLock = async <T>(work: () => Promise<T>): Promise<T> => {
+    const previous = reserveTail;
+    let release!: () => void;
+    reserveTail = new Promise<void>((resolve) => { release = resolve; });
+    await previous;
+    try {
+      return await work();
+    } finally {
+      release();
+    }
+  };
   const view = (row: MemoryRow): QueuedEvent => ({
     id: row.id, source: row.source, kind: row.kind, dedupeKey: row.dedupeKey, summary: row.summary,
     detail: structuredClone(row.detail), occurredAt: row.occurredAt, receivedAt: row.receivedAt, attempts: row.attempts,
@@ -458,7 +495,14 @@ export function createMemoryEventQueueStore(): EventQueueStore & { protect(id: s
       const event = normalizeEvent(input);
       const active = [...rows.values()].find((row) =>
         row.identity === event.identity && row.processedAt === null);
-      if (active?.materialHash === event.materialHash) return { id: active.id, inserted: false };
+      if (active?.materialHash === event.materialHash) {
+        const merged = mergedNewsSupport(active.detail, event);
+        if (!merged) return { id: active.id, inserted: false };
+        active.detail = merged;
+        if (!('scoreSource' in merged) || active.signals?.importance !== event.signals?.importance) active.priority = undefined;
+        active.signals = event.signals;
+        return { id: active.id, inserted: false, updated: true };
+      }
       const existing = byKey.get(event.dedupeKey);
       const existingRow = existing ? rows.get(existing) : undefined;
       if (existingRow && event.source === 'cost' && event.kind === 'spike.daily') {
@@ -563,17 +607,35 @@ export function createMemoryEventQueueStore(): EventQueueStore & { protect(id: s
       }
       return claimed.map(view);
     },
-    async peekWindow(now, limit, decay) {
-      const rank = (row: MemoryRow): number => row.priority ? row.priority.score * decayFactor(row, now, decay) : UNSCORED_RANK;
+    async sourceReferences(now) {
+      return [...rows.values()].filter(row => due(row, now) && (row.detail.feedKeys || row.detail.watchIds))
+        .map(({ id, source, kind, signals, priority, detail: { feedKeys, feedVersions, watchIds, watchRevision, delivery, scoreSource } }) =>
+          ({ id, source, kind, signals, detail: { feedKeys, feedVersions, watchIds, watchRevision, delivery, scoreSource, scored: !!priority?.contextHash } }));
+    },
+    async invalidateImportance(changes) {
+      for (const { id, importance } of changes) {
+        const row = rows.get(id);
+        if (!row || row.processedAt) continue;
+        row.signals = { ...row.signals, importance };
+        row.priority = undefined;
+      }
+    },
+    async peekWindow(now, limit, decay, contextPrefix) {
       return [...rows.values()].filter((row) => due(row, now))
-        .sort((left, right) => rank(right) - rank(left) || compareEventsForClaim(left, right) ||
-          (left.id < right.id ? -1 : left.id > right.id ? 1 : 0))
-        .slice(0, limit).map(view);
+        .map(row => ({ row, rank: row.priority && matchesRanking(contextPrefix, row.priority)
+          ? row.priority.score * decayFactor(row, now, decay) : UNSCORED_RANK }))
+        .sort((left, right) => right.rank - left.rank || compareEventsForClaim(left.row, right.row) ||
+          (left.row.id < right.row.id ? -1 : left.row.id > right.row.id ? 1 : 0))
+        .slice(0, limit).map(({ row }) => view(row));
     },
     async recordScores(scores) {
-      for (const { id, priority } of scores) {
+      for (const { id, priority, importance, fingerprint } of scores) {
         const row = rows.get(id);
-        if (row && row.processedAt === null) row.priority = priority;
+        if (row && row.processedAt === null) {
+          row.priority = priority;
+          if (fingerprint) row.detail = { ...row.detail, scoreSource: fingerprint };
+          if (importance) row.signals = { ...row.signals, importance };
+        }
       }
     },
     async claimIds(now, ids, leaseMs) {
@@ -606,7 +668,7 @@ export function createMemoryEventQueueStore(): EventQueueStore & { protect(id: s
         .sort((left, right) => right.receivedAt.getTime() - left.receivedAt.getTime())
         .slice(0, limit)
         .map((row): EventPriorityRecord => ({
-          id: row.id, source: row.source, kind: row.kind, receivedAt: row.receivedAt, processedAt: row.processedAt,
+          occurredAt: row.occurredAt, id: row.id, source: row.source, kind: row.kind, receivedAt: row.receivedAt, processedAt: row.processedAt,
           outcome: row.outcome, priority: row.priority ?? null, collapsedCount: row.collapsedCount ?? 0,
           collapsedInto: row.collapsedInto, protected: row.priorityProtected === true,
           subjectAt: row.signals?.subjectAt ?? null, ownerDirect: row.signals?.ownerDirect ?? null,
@@ -651,96 +713,132 @@ export function createMemoryEventQueueStore(): EventQueueStore & { protect(id: s
     },
     async reconcileBatch(batchId) { reservedDkk.delete(batchId); },
     async reserveBatch(input) {
-      const existing = batchIds.get(input.batchId);
-      const last = batches.at(-1) ?? null;
-      const sampled = input.sampleTime();
-      const { at, dayStart, quiet } = sampled;
-      const used = batches.filter(({ at: createdAt }) => createdAt >= dayStart).length;
-      const denied = (reason: NonNullable<EventBatchReserveResult['reason']>): EventBatchReserveResult => ({
-        allowed: false,
-        reason,
-        status: { used, allowed: input.fallbackAllowed, last },
-      });
-      if (existing) {
-        if (input.continuationObservedDkk !== undefined) {
-          if (continuationReservationInFlight) return denied('budget_exhausted');
-          continuationReservationInFlight = true;
-          try {
-            const currentMonth = monthKey(at);
-            const currentReserved = reservedDkk.get(input.batchId);
-            if (!currentReserved || currentReserved.month !== currentMonth) return denied('budget_exhausted');
-            const target = Math.max(currentReserved.amount, input.continuationObservedDkk + input.worstCaseDkk);
-            const fallbackSpent = input.fallbackSpentDkkForMonth
-              ? await input.fallbackSpentDkkForMonth(currentMonth)
-              : input.fallbackSpentDkk ?? 0;
-            const otherReserved = [...reservedDkk.entries()]
-              .filter(([id, reservation]) => id !== input.batchId && reservation.month === currentMonth)
-              .reduce((sum, [, reservation]) => sum + reservation.amount, 0);
-            // Memory mode tracks only unreconciled batches; SQL uses its owner lock and spend rows for production admission.
-            if (input.fallbackBudgetDkk !== undefined &&
-                fallbackSpent + otherReserved + target > input.fallbackBudgetDkk + 1e-9) {
-              return denied('budget_exhausted');
+      return withReserveLock(async () => {
+        const existing = batchIds.get(input.batchId);
+        const last = batches.at(-1) ?? null;
+        const sampled = input.sampleTime();
+        const { at, dayStart } = sampled;
+        const used = batches.filter(({ at: createdAt }) => createdAt >= dayStart).length;
+        const denied = (reason: NonNullable<EventBatchReserveResult['reason']>): EventBatchReserveResult => ({
+          allowed: false,
+          reason,
+          status: { used, allowed: input.fallbackAllowed, last },
+        });
+        if (existing) {
+          if (input.continuationObservedDkk !== undefined) {
+            if (continuationReservationInFlight) return denied('budget_exhausted');
+            continuationReservationInFlight = true;
+            try {
+              const currentMonth = monthKey(at);
+              const currentReserved = reservedDkk.get(input.batchId);
+              if (!currentReserved || currentReserved.month !== currentMonth) return denied('budget_exhausted');
+              const target = Math.max(currentReserved.amount, input.continuationObservedDkk + input.worstCaseDkk);
+              const fallbackSpent = input.fallbackSpentDkkForMonth
+                ? await input.fallbackSpentDkkForMonth(currentMonth)
+                : input.fallbackSpentDkk ?? 0;
+              const otherReserved = [...reservedDkk.entries()]
+                .filter(([id, reservation]) => id !== input.batchId && reservation.month === currentMonth)
+                .reduce((sum, [, reservation]) => sum + reservation.amount, 0);
+              // Memory mode tracks only unreconciled batches; SQL uses its owner lock and spend rows for production admission.
+              if (input.fallbackBudgetDkk !== undefined &&
+                  fallbackSpent + otherReserved + target > input.fallbackBudgetDkk + 1e-9) {
+                return denied('budget_exhausted');
+              }
+              reservedDkk.set(input.batchId, { amount: target, month: currentMonth });
+            } finally {
+              continuationReservationInFlight = false;
             }
-            reservedDkk.set(input.batchId, { amount: target, month: currentMonth });
-          } finally {
-            continuationReservationInFlight = false;
           }
+          return {
+            allowed: true,
+            status: { used, allowed: input.fallbackAllowed, last },
+          };
+        }
+        if (input.continuationObservedDkk !== undefined) return denied('budget_exhausted');
+        if (input.digestWindow && digestWindowAliases(input.digestWindow).some((key) => digestWindows.has(key))) {
+          return denied('digest_reserved');
+        }
+        if (used >= input.fallbackAllowed) return denied('daily_cap');
+        const isSpaced = last !== null && at.getTime() - last.at.getTime() < input.minimumGapMs;
+        const applyUrgentBypass = isSpaced &&
+          input.urgentSpacingBypass !== undefined &&
+          !usedUrgentBypassKeys.has(input.urgentSpacingBypass.key);
+        if (isSpaced && !applyUrgentBypass) return denied('spaced');
+        if (input.fallbackBudgetDkk !== undefined) {
+          const currentMonth = monthKey(at);
+          const fallbackSpent = input.fallbackSpentDkkForMonth
+            ? await input.fallbackSpentDkkForMonth(currentMonth)
+            : input.fallbackSpentDkk ?? 0;
+          const otherReserved = [...reservedDkk.values()]
+            .filter((reservation) => reservation.month === currentMonth)
+            .reduce((sum, reservation) => sum + reservation.amount, 0);
+          if (input.fallbackBudgetDkk <= 0 ||
+              fallbackSpent + otherReserved + input.worstCaseDkk > input.fallbackBudgetDkk + 1e-9) {
+            return denied('budget_exhausted');
+          }
+        }
+        if (input.backgroundOnly && input.fallbackBudgetDkk !== undefined && input.fallbackDayTotals &&
+            dayBudget(input.fallbackBudgetDkk, await input.fallbackDayTotals(monthKey(at), dayStart), at).spent) {
+          return denied('daily_budget');
+        }
+        if (input.xWatchPromptWake) {
+          const reserve = input.xWatchTurnReserve ?? 0;
+          if (input.fallbackAllowed - used <= reserve) return denied('daily_budget');
+          if (input.xWatchPromptLimit !== undefined) {
+            let xUsed = 0;
+            for (const [batchId, batch] of batchIds) {
+              if (batch.at < dayStart) continue;
+              if (batch.xWatchPromptWake === true) {
+                xUsed += 1;
+                continue;
+              }
+              if (batch.activationType !== 'event') continue;
+              let hasPromptX = false;
+              let hasOwner = false;
+              for (const row of rows.values()) {
+                if (row.batchId !== batchId) continue;
+                if (isPromptXWatchEvent(row)) hasPromptX = true;
+                if (isOwnerEvent(row)) hasOwner = true;
+              }
+              if (hasPromptX && !hasOwner) xUsed += 1;
+            }
+            if (xUsed >= input.xWatchPromptLimit) return denied('daily_budget');
+          }
+        }
+        const reservation = {
+          at: new Date(at),
+          activationType: input.activationType,
+          ...(input.xWatchPromptWake ? { xWatchPromptWake: true } : {}),
+        } as const;
+        batches.push(reservation);
+        batchIds.set(input.batchId, reservation);
+        reservedDkk.set(input.batchId, { amount: input.worstCaseDkk, month: monthKey(at) });
+        if (input.digestWindow) digestWindows.add(input.digestWindow);
+        if (applyUrgentBypass && input.urgentSpacingBypass) {
+          usedUrgentBypassKeys.add(input.urgentSpacingBypass.key);
+          latestUrgentBypass = { at: new Date(at), reason: input.urgentSpacingBypass.reason };
         }
         return {
           allowed: true,
-          status: { used, allowed: input.fallbackAllowed, last },
+          ...(applyUrgentBypass && input.urgentSpacingBypass ? { urgentSpacingBypassed: input.urgentSpacingBypass.reason } : {}),
+          status: {
+            used: used + 1,
+            allowed: input.fallbackAllowed,
+            last: { at: reservation.at, activationType: reservation.activationType },
+          },
         };
-      }
-      if (input.continuationObservedDkk !== undefined) return denied('budget_exhausted');
-      if (input.digestWindow && digestWindows.has(input.digestWindow)) return denied('digest_reserved');
-      if (quiet && !input.allowQuiet) return denied('quiet_hours');
-      if (used >= input.fallbackAllowed) return denied('daily_cap');
-      if (last && at.getTime() - last.at.getTime() < input.minimumGapMs) return denied('spaced');
-      if (input.backgroundOnly && input.fallbackBudgetDkk !== undefined && input.fallbackDayTotals &&
-          dayBudget(input.fallbackBudgetDkk, await input.fallbackDayTotals(monthKey(at), dayStart), at).spent) {
-        return denied('daily_budget');
-      }
-      if (input.xWatchPromptWake) {
-        const reserve = input.xWatchTurnReserve ?? 0;
-        if (input.fallbackAllowed - used <= reserve) return denied('daily_budget');
-        if (input.xWatchPromptLimit !== undefined) {
-          let xUsed = 0;
-          for (const [batchId, batch] of batchIds) {
-            if (batch.at < dayStart || batch.activationType !== 'event') continue;
-            let hasPromptX = false;
-            let hasOwner = false;
-            for (const row of rows.values()) {
-              if (row.batchId !== batchId) continue;
-              if (isPromptXWatchEvent(row)) hasPromptX = true;
-              if (isOwnerEvent(row)) hasOwner = true;
-            }
-            if (hasPromptX && !hasOwner) xUsed += 1;
-          }
-          if (xUsed >= input.xWatchPromptLimit) return denied('daily_budget');
-        }
-      }
-      const reservation = {
-        at: new Date(at),
-        activationType: input.activationType,
-      } as const;
-      batches.push(reservation);
-      batchIds.set(input.batchId, reservation);
-      reservedDkk.set(input.batchId, { amount: input.worstCaseDkk, month: monthKey(at) });
-      if (input.digestWindow) digestWindows.add(input.digestWindow);
-      return {
-        allowed: true,
-        status: {
-          used: used + 1,
-          allowed: input.fallbackAllowed,
-          last: reservation,
-        },
-      };
+      });
     },
     async modelBatchesSince(since) { return batches.filter(({ at }) => at >= since).length; },
     async xWatchPromptBatchesSince(since) {
       let count = 0;
       for (const [batchId, batch] of batchIds) {
-        if (batch.at < since || batch.activationType !== 'event') continue;
+        if (batch.at < since) continue;
+        if (batch.xWatchPromptWake === true) {
+          count += 1;
+          continue;
+        }
+        if (batch.activationType !== 'event') continue;
         let hasPromptX = false;
         let hasOwner = false;
         for (const row of rows.values()) {
@@ -756,6 +854,9 @@ export function createMemoryEventQueueStore(): EventQueueStore & { protect(id: s
       if (batches.length === 0) return null;
       const value = batches.reduce((latest, entry) => entry.at > latest.at ? entry : latest);
       return { ...value, at: new Date(value.at) };
+    },
+    async lastUrgentSpacingBypass() {
+      return latestUrgentBypass ? { at: new Date(latestUrgentBypass.at), reason: latestUrgentBypass.reason } : null;
     },
     async recovery(now) {
       const open = [...rows.values()].filter((row) => row.processedAt === null);

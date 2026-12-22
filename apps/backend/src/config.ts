@@ -4,7 +4,7 @@ import { ConfigurationError } from './configuration-error.js';
 import { defaultWebSearchDailyCreditCap, defaultWebSearchMonthlyCreditCap } from './core/web-search.js';
 import { loadBackendLogsConfig, type BackendLogsConfig } from './operations/backend-logs.js';
 import { loadBackendLogProbeConfig, type BackendLogProbeConfig } from './operations/backend-log-authorization.js';
-import { JARVIS_VOICE_AGENT_NAME, normalizeFoundryProjectEndpoint } from './voice/live-protocol.js';
+import { GPT_REALTIME_DEPLOYMENT, MAI_TRANSCRIBE_DEPLOYMENT, normalizeFoundryProjectEndpoint } from './voice/realtime-protocol.js';
 export { ConfigurationError } from './configuration-error.js';
 
 export interface BackendConfig {
@@ -15,7 +15,11 @@ export interface BackendConfig {
   backendLogs?: BackendLogsConfig;
   backendLogProbe?: BackendLogProbeConfig;
   keyVaultUri?: string;
-  foundryVoiceAgentName?: string;
+  foundryVoiceDeploymentName?: string;
+  voiceTranscriptionModel?: string;
+  microsoftDecisionDeploymentName?: string;
+  /** The opt-in GPT-Live trial (`JARVIS_LIVE_TRIAL_DEPLOYMENT` and `JARVIS_LIVE_TRIAL_BACKEND_DEPLOYMENT`, both or neither). Absent: no `/voice/live` route. */
+  liveTrial?: { deployment: string; backendDeployment: string };
   foundryEndpoints?: {
     admin: string;
     runtime: string;
@@ -48,8 +52,17 @@ export interface BackendConfig {
   inboxEnabled: boolean;
   /** Inbox follow-up nudges inside the proactive slots; needs JARVIS_INBOX_ENABLED and JARVIS_PROACTIVE_ENABLED. Exact "true" only. */
   inboxNudgesEnabled: boolean;
+  /**
+   * Durable Mail mirror (JARVIS_MAIL_MIRROR_ENABLED). Only the exact string "true" mounts it; the default is off, so a deploy
+   * alone leaves `/mail/sync/*`, the PI port, start-up resume, refresh and write hooks unmounted and starts no import.
+   */
+  mailMirrorEnabled: boolean;
   /** Owner session tokens (JARVIS_OWNER_SESSION_ENABLED). False keeps the backend accepting Entra tokens only. */
   ownerSessionEnabled: boolean;
+  /** Backend Voice startup greeting announcement (`JARVIS_VOICE_STARTUP_GREETING === 'true'`). */
+  voiceStartupGreetingEnabled: boolean;
+  /** P0 Windows Voice control timing v1 (JARVIS_VOICE_CONTROL_TIMING_ENABLED). Default true; set false to roll back. */
+  voiceControlTimingEnabled: boolean;
   phone?: {
     acsEndpoint: string;
     acsResourceId: string;
@@ -149,12 +162,40 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): BackendConfig 
   if (foundryChatAgentName !== undefined && foundryProjectEndpoint === undefined) {
     throw new ConfigurationError('FOUNDRY_PROJECT_ENDPOINT is required when JARVIS_CHAT_AGENT_NAME is configured');
   }
-  const foundryVoiceAgentName = env.JARVIS_VOICE_AGENT_NAME || undefined;
-  if (foundryVoiceAgentName !== undefined && foundryVoiceAgentName !== JARVIS_VOICE_AGENT_NAME) {
-    throw new ConfigurationError(`JARVIS_VOICE_AGENT_NAME must be ${JARVIS_VOICE_AGENT_NAME}`);
+  const foundryVoiceDeploymentName = env.JARVIS_VOICE_DEPLOYMENT_NAME || undefined;
+  if (foundryVoiceDeploymentName !== undefined && foundryVoiceDeploymentName !== GPT_REALTIME_DEPLOYMENT) {
+    throw new ConfigurationError(`JARVIS_VOICE_DEPLOYMENT_NAME must be ${GPT_REALTIME_DEPLOYMENT}`);
   }
-  if (foundryVoiceAgentName !== undefined && foundryProjectEndpoint === undefined) {
-    throw new ConfigurationError('FOUNDRY_PROJECT_ENDPOINT is required when JARVIS_VOICE_AGENT_NAME is configured');
+  if (foundryVoiceDeploymentName !== undefined && foundryProjectEndpoint === undefined) {
+    throw new ConfigurationError('FOUNDRY_PROJECT_ENDPOINT is required when JARVIS_VOICE_DEPLOYMENT_NAME is configured');
+  }
+  const voiceTranscriptionModel = env.JARVIS_VOICE_TRANSCRIPTION_MODEL?.trim() ||
+    (foundryVoiceDeploymentName ? MAI_TRANSCRIBE_DEPLOYMENT : undefined);
+  if (voiceTranscriptionModel !== undefined &&
+      !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/u.test(voiceTranscriptionModel)) {
+    throw new ConfigurationError('JARVIS_VOICE_TRANSCRIPTION_MODEL must be a valid deployment name');
+  }
+  if (voiceTranscriptionModel !== undefined && foundryProjectEndpoint === undefined) {
+    throw new ConfigurationError('FOUNDRY_PROJECT_ENDPOINT is required when JARVIS_VOICE_TRANSCRIPTION_MODEL is configured');
+  }
+  const microsoftDecisionDeploymentName = env.JARVIS_DECISION_DEPLOYMENT_NAME?.trim() || undefined;
+  if (microsoftDecisionDeploymentName !== undefined &&
+      !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/u.test(microsoftDecisionDeploymentName)) {
+    throw new ConfigurationError('JARVIS_DECISION_DEPLOYMENT_NAME must be a valid deployment name');
+  }
+  // The opt-in GPT-Live trial: both deployments or neither, never the production Realtime deployment, and only with a project to reach.
+  const liveTrialDeployment = env.JARVIS_LIVE_TRIAL_DEPLOYMENT?.trim() || undefined;
+  const liveTrialBackendDeployment = env.JARVIS_LIVE_TRIAL_BACKEND_DEPLOYMENT?.trim() || undefined;
+  if ((liveTrialDeployment === undefined) !== (liveTrialBackendDeployment === undefined)) {
+    throw new ConfigurationError('JARVIS_LIVE_TRIAL_DEPLOYMENT and JARVIS_LIVE_TRIAL_BACKEND_DEPLOYMENT must be configured together');
+  }
+  for (const [name, value] of [['JARVIS_LIVE_TRIAL_DEPLOYMENT', liveTrialDeployment], ['JARVIS_LIVE_TRIAL_BACKEND_DEPLOYMENT', liveTrialBackendDeployment]] as const) {
+    if (value !== undefined && (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/u.test(value) || value === GPT_REALTIME_DEPLOYMENT)) {
+      throw new ConfigurationError(`${name} must be a valid deployment name other than ${GPT_REALTIME_DEPLOYMENT}`);
+    }
+  }
+  if (liveTrialDeployment !== undefined && foundryProjectEndpoint === undefined) {
+    throw new ConfigurationError('FOUNDRY_PROJECT_ENDPOINT is required when the Live trial deployments are configured');
   }
   const copilotAgentName = env.FOUNDRY_COPILOT_AGENT_NAME || undefined;
   const copilotVersion = env.FOUNDRY_COPILOT_AGENT_VERSION || undefined;
@@ -332,6 +373,18 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): BackendConfig 
   if (ownerSessionSetting !== undefined && ownerSessionSetting !== 'true' && ownerSessionSetting !== 'false') {
     throw new ConfigurationError('JARVIS_OWNER_SESSION_ENABLED must be true or false');
   }
+  const mailMirrorSetting = env.JARVIS_MAIL_MIRROR_ENABLED;
+  if (mailMirrorSetting !== undefined && mailMirrorSetting !== 'true' && mailMirrorSetting !== 'false') {
+    throw new ConfigurationError('JARVIS_MAIL_MIRROR_ENABLED must be true or false');
+  }
+  const voiceStartupGreetingSetting = env.JARVIS_VOICE_STARTUP_GREETING;
+  if (voiceStartupGreetingSetting !== undefined && voiceStartupGreetingSetting !== 'true' && voiceStartupGreetingSetting !== 'false') {
+    throw new ConfigurationError('JARVIS_VOICE_STARTUP_GREETING must be true or false');
+  }
+  const voiceControlTimingSetting = env.JARVIS_VOICE_CONTROL_TIMING_ENABLED;
+  if (voiceControlTimingSetting !== undefined && voiceControlTimingSetting !== 'true' && voiceControlTimingSetting !== 'false') {
+    throw new ConfigurationError('JARVIS_VOICE_CONTROL_TIMING_ENABLED must be true or false');
+  }
   const auth = loadAuthConfig(env);
   const backendLogs = loadBackendLogsConfig(env);
   const backendLogProbe = loadBackendLogProbeConfig(env);
@@ -345,7 +398,12 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): BackendConfig 
     ...(origin === undefined ? {} : { staticWebAppOrigin: origin }),
     ...(connectionString === undefined ? {} : { applicationInsightsConnectionString: connectionString }),
     ...(keyVaultUri === undefined ? {} : { keyVaultUri }),
-    ...(foundryVoiceAgentName === undefined ? {} : { foundryVoiceAgentName }),
+    ...(foundryVoiceDeploymentName === undefined ? {} : { foundryVoiceDeploymentName }),
+    ...(voiceTranscriptionModel === undefined ? {} : { voiceTranscriptionModel }),
+    ...(microsoftDecisionDeploymentName === undefined ? {} : { microsoftDecisionDeploymentName }),
+    ...(liveTrialDeployment === undefined || liveTrialBackendDeployment === undefined ? {} : {
+      liveTrial: { deployment: liveTrialDeployment, backendDeployment: liveTrialBackendDeployment },
+    }),
     ...(foundryAdminEndpoint === undefined || foundryRuntimeEndpoint === undefined ? {} : {
       foundryEndpoints: { admin: foundryAdminEndpoint, runtime: foundryRuntimeEndpoint },
     }),
@@ -371,7 +429,10 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): BackendConfig 
     healthUploadEnabled: healthUploadSetting === 'true',
     inboxEnabled: env.JARVIS_INBOX_ENABLED === 'true',
     inboxNudgesEnabled: env.JARVIS_INBOX_NUDGES_ENABLED === 'true',
+    mailMirrorEnabled: mailMirrorSetting === 'true',
     ownerSessionEnabled: ownerSessionSetting === 'true',
+    voiceStartupGreetingEnabled: voiceStartupGreetingSetting === 'true',
+    voiceControlTimingEnabled: voiceControlTimingSetting !== 'false',
     ...(phone ? { phone } : {}),
     ...(healthSetting === 'true' ? { healthEnabled: true as const } : {}),
   };

@@ -1,8 +1,8 @@
 import { FOUNDRY_SCOPE } from '../foundry/client.js';
-import { DKK_PER_USD, foundryTokenCosts } from '../core/usage-pricing.js';
+import { DKK_PER_USD, inputCache, recordedTokenCosts, type InputCache } from '../core/usage-pricing.js';
 import { defaultSettings } from '../core/settings.js';
 import type { PcActVisionModel } from '../pc/pc-act.js';
-import { normalizeFoundryProjectEndpoint } from '../voice/live-protocol.js';
+import { normalizeFoundryProjectEndpoint } from '../voice/realtime-protocol.js';
 import { normalizeScreenQuestion, type ScreenVisionModel, type ScreenVisionResult } from './screen.js';
 
 const MAX_RESPONSE_BYTES = 1_048_576;
@@ -57,16 +57,17 @@ async function readBoundedJson(response: Response): Promise<unknown> {
   }
 }
 
-/** One JPEG and a system prompt in, one JSON object answer out. The caller owns the prompt and validates the answer. */
+/** One image (JPEG/PNG/WebP) and a system prompt in, one JSON object answer out. The caller owns the prompt and validates the answer. */
 export interface ImageJsonModel {
   imageJson(input: {
     readonly image: Buffer;
+    readonly contentType?: 'image/jpeg' | 'image/png' | 'image/webp';
     readonly model: string;
     readonly reasoningEffort: string;
     readonly system: string;
     readonly maxCompletionTokens: number;
     readonly signal: AbortSignal;
-  }): Promise<{ readonly content: string | null; readonly inputTokens: number; readonly outputTokens: number }>;
+  }): Promise<{ readonly cache?: InputCache; readonly content: string | null; readonly inputTokens: number; readonly outputTokens: number }>;
 }
 
 export function createFoundryScreenVisionModel(
@@ -150,10 +151,12 @@ export function createFoundryScreenVisionModel(
         Number(body['usage']['prompt_tokens']) >= 0 &&
         Number.isSafeInteger(body['usage']['completion_tokens']) &&
         Number(body['usage']['completion_tokens']) >= 0;
-      const costs = hasTokenUsage ? foundryTokenCosts(model, inputTokens, outputTokens) : null;
+      const split = inputCache(body['usage']['prompt_tokens_details'], inputTokens);
+      const costs = hasTokenUsage ? recordedTokenCosts(model, inputTokens, outputTokens, split.cache) : null;
       const costDkk = costs ? costs.inputDkk + costs.outputDkk : undefined;
       const costUsd = costs ? costs.inputUsd + costs.outputUsd : undefined;
       return {
+        ...split,
         description: choice['message']['content'],
         inputTokens,
         outputTokens,
@@ -243,8 +246,9 @@ export function createFoundryScreenVisionModel(
         };
       });
     },
-    async imageJson({ image, model, reasoningEffort, system, maxCompletionTokens, signal }) {
-      if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/u.test(model) || !/^[a-z]{1,16}$/u.test(reasoningEffort) ||
+    async imageJson({ image, contentType = 'image/jpeg', model, reasoningEffort, system, maxCompletionTokens, signal }) {
+      if ((contentType !== 'image/jpeg' && contentType !== 'image/png' && contentType !== 'image/webp') ||
+          !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/u.test(model) || !/^[a-z]{1,16}$/u.test(reasoningEffort) ||
           !Number.isSafeInteger(maxCompletionTokens) || maxCompletionTokens < 1 || maxCompletionTokens > 8_192) {
         throw new Error('Invalid image model request');
       }
@@ -263,7 +267,7 @@ export function createFoundryScreenVisionModel(
             { role: 'system', content: system },
             { role: 'user', content: [{
               type: 'image_url',
-              image_url: { url: `data:image/jpeg;base64,${image.toString('base64')}`, detail: 'auto' },
+              image_url: { url: `data:${contentType};base64,${image.toString('base64')}`, detail: 'auto' },
             }] },
           ],
           response_format: { type: 'json_object' },
@@ -289,7 +293,7 @@ export function createFoundryScreenVisionModel(
       const message = isObject(choice) && isObject(choice['message']) ? choice['message'] : undefined;
       const content = isObject(choice) && choice['finish_reason'] === 'stop' && message && !message['refusal'] &&
         typeof message['content'] === 'string' ? message['content'] : null;
-      return { content, inputTokens, outputTokens };
+      return { content, inputTokens, outputTokens, ...inputCache(body['usage']['prompt_tokens_details'], inputTokens) };
     },
   };
 }

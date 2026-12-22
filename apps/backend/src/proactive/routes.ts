@@ -1,4 +1,9 @@
-import { backgroundTurnAllowance } from '@jarvis/contracts';
+import { feedItems } from './source-priority.js';
+import { validateFeedUrl } from './sources/news-url.js';
+import {
+  backgroundTurnAllowance, isSourcePriority, isProactiveBriefingTimes, isProactiveDigestTimes, proactiveDailyLimitBounds,
+  proactiveScheduleDefaults, xDailyPostCapBounds,
+} from '@jarvis/contracts';
 import { defaultBrainInstructions, maxBrainInstructionLength } from './brain-instructions.js';
 import type {
   FastifyBaseLogger, FastifyInstance, FastifyPluginAsync, FastifyReply, FastifyRequest,
@@ -6,13 +11,20 @@ import type {
 } from 'fastify';
 import type { IncomingMessage, Server, ServerResponse } from 'node:http';
 import { approvalDeciderFor } from '../core/approval-interpreter.js';
+import type { XDailyPostCapWrite } from '../core/settings.js';
 import { errorClassName } from '../logging.js';
 import {
-  budgetState, canRunWithinBudget, dayBudget, effectiveProactiveBudget, estimateCost,
+  PROACTIVE_HARD_CAP_DKK, budgetState, canRunWithinBudget, dayBudget, effectiveProactiveBudget, estimateCost,
 } from './budget.js';
-import { copenhagenDayStart, monthKey, nextSlotAfter, isQuietHour } from './time.js';
-import { itemFeedback, itemIdPattern as uuidPattern, outreachFeedback } from './feedback.js';
-import type { OutreachStore } from './events/outreach-store.js';
+import {
+  copenhagenDayStart, effectiveProactiveSchedule, monthKey, nextCopenhagenDayStart, nextSlotAfter,
+} from './time.js';
+import { nextDigestAt } from './events/digest.js';
+import { classifyWakeQuietDiagnostic } from './quiet-diagnostics.js';
+import { feedbackWriteUnavailable, itemFeedback, itemIdPattern as uuidPattern, outreachFeedback, outreachRevision, outreachView } from './feedback.js';
+import { OutreachRatingConflictError, type OutreachStore, type OutreachVoteState } from './events/outreach-store.js';
+import type { OwnerReminderStore } from './owner-reminder-store.js';
+import { createOwnerReminderHandlers } from './owner-reminders-http.js';
 import { withoutRefusalCode } from './events/event-queue.js';
 import {
   findingCategories, sourceIds, type Item, type RunSummary, type SourceId, type SourceStatus,
@@ -23,16 +35,13 @@ import {
   type ProactiveStore,
 } from './store.js';
 import {
+  effectiveDailyOutreachLimit, effectiveDailyXWatchChecksLimit,
   explicitProactivePreferenceIntent, patchForProactivePreference, proactivePreferenceCandidates, proactivePreferenceHelp,
   resolveProactivePreferenceIntent,
   proactiveSettingsRevision, understoodProactivePreferences, ProactiveSettingsConflictError,
 } from './preferences.js';
 import type { BrainControl } from '../pi/brain/control.js';
 import { LOCATION_FRESHNESS_MS } from './sources/location.js';
-import {
-  parsePriorityPolicyPatch, PriorityPolicyConflictError, PriorityPolicyInvalidError, priorityNumbers, priorityPolicyLimits,
-  type PriorityPolicy, type PriorityPolicyPatch,
-} from './events/priority/policy.js';
 import type { DecisionExplanation } from './events/priority/explain.js';
 import type { EventExplainQuery } from './events/priority/types.js';
 
@@ -48,7 +57,7 @@ export interface ProactiveRouteOptions {
   registerItemDetail: boolean;
   now: () => Date;
   run?: (claim: { run: RunSummary; generation: number }, signal?: AbortSignal) => Promise<void>;
-  worstCaseDkk?: () => number | Promise<number>;
+  worstCaseDkk?: () => number | null | Promise<number | null>;
   /** Present when the event-driven path is on. */
   outreach?: OutreachStore;
   /** Why queued events were late or dropped, from their stored scores. Present when the event queue is. */
@@ -59,6 +68,12 @@ export interface ProactiveRouteOptions {
   xStatus?: () => Pick<SourceStatus, 'state' | 'reason' | 'observedAt'>;
   /** Unique X posts read on the current UTC day against the owner's cap; `received` is null before the stream has counted. */
   xDailyPosts?: () => Promise<{ utcDay: string; received: number | null; cap: number }>;
+  /** Writes the owner's daily X post cap into the shared settings, where the stream and the Settings screen read it. */
+  writeXDailyPostCap?: (cap: number, expected: number) => Promise<XDailyPostCapWrite>;
+  /** Count of ordinary proactive outreach messages stored since the Copenhagen local day start. */
+  outreachSentToday?: (dayStart: Date) => Promise<number>;
+  /** Owner-requested task reminders for `/proactive/reminders` list and guarded cancel. */
+  ownerReminders?: OwnerReminderStore;
 }
 
 function validUrl(value: unknown): value is string {
@@ -90,8 +105,9 @@ async function parseSettingsPatch(
       : { error: 'unsupported_preference' };
   }
   if (Object.keys(body).some((key) =>
-    !['paused', 'monthlyBudgetDkk', 'backgroundTurnsPerDay', 'sources', 'repositoryEvents', 'categories', 'suggestionScope', 'newsFeeds', 'brainInstructions',
-      'expectedRevision'].includes(key))) {
+    !['paused', 'monthlyBudgetDkk', 'backgroundTurnsPerDay', 'dailyOutreachLimit', 'dailyXWatchChecksLimit',
+      'sources', 'repositoryEvents', 'categories', 'suggestionScope', 'newsFeeds', 'newsFeedItems', 'brainInstructions',
+      'schedule', 'expectedRevision'].includes(key))) {
     return undefined;
   }
   if (Object.hasOwn(body, 'expectedRevision') &&
@@ -103,7 +119,7 @@ async function parseSettingsPatch(
   }
   if (Object.hasOwn(body, 'monthlyBudgetDkk')) {
     if (!Number.isInteger(body.monthlyBudgetDkk) ||
-        (body.monthlyBudgetDkk as number) < 0 || (body.monthlyBudgetDkk as number) > 100) {
+        (body.monthlyBudgetDkk as number) < 0 || (body.monthlyBudgetDkk as number) > PROACTIVE_HARD_CAP_DKK) {
       return undefined;
     }
     patch.monthlyBudgetDkk = body.monthlyBudgetDkk as number;
@@ -115,6 +131,24 @@ async function parseSettingsPatch(
       return undefined;
     }
     patch.backgroundTurnsPerDay = body.backgroundTurnsPerDay as number;
+  }
+  if (Object.hasOwn(body, 'dailyOutreachLimit')) {
+    if (!Number.isInteger(body.dailyOutreachLimit) ||
+        (body.dailyOutreachLimit as number) < proactiveDailyLimitBounds.dailyOutreachLimit.minimum ||
+        (body.dailyOutreachLimit as number) > proactiveDailyLimitBounds.dailyOutreachLimit.maximum ||
+        typeof body.expectedRevision !== 'string') {
+      return undefined;
+    }
+    patch.dailyOutreachLimit = body.dailyOutreachLimit as number;
+  }
+  if (Object.hasOwn(body, 'dailyXWatchChecksLimit')) {
+    if (!Number.isInteger(body.dailyXWatchChecksLimit) ||
+        (body.dailyXWatchChecksLimit as number) < proactiveDailyLimitBounds.dailyXWatchChecksLimit.minimum ||
+        (body.dailyXWatchChecksLimit as number) > proactiveDailyLimitBounds.dailyXWatchChecksLimit.maximum ||
+        typeof body.expectedRevision !== 'string') {
+      return undefined;
+    }
+    patch.dailyXWatchChecksLimit = body.dailyXWatchChecksLimit as number;
   }
   if (Object.hasOwn(body, 'sources')) {
     if (!Array.isArray(body.sources)) return undefined;
@@ -155,6 +189,20 @@ async function parseSettingsPatch(
     }
     patch.suggestionScope = body.suggestionScope;
   }
+  if (Object.hasOwn(body, 'newsFeedItems')) {
+    if (typeof body.expectedRevision !== 'string' || Object.hasOwn(body, 'newsFeeds') ||
+        !Array.isArray(body.newsFeedItems) || body.newsFeedItems.length > 10) return undefined;
+    const seen = new Set<string>();
+    patch.newsFeedItems = [];
+    for (const item of body.newsFeedItems) {
+      if (!item || typeof item !== 'object' || Array.isArray(item) || Object.keys(item).length !== 2 ||
+          !validUrl(item.url) || !isSourcePriority(item.priority)) return undefined;
+      const url = validateFeedUrl(item.url)?.href;
+      if (!url || url.length > 300 || seen.has(url)) return undefined;
+      seen.add(url);
+      patch.newsFeedItems.push({ url, priority: item.priority });
+    }
+  }
   if (Object.hasOwn(body, 'newsFeeds')) {
     if (!Array.isArray(body.newsFeeds) || body.newsFeeds.length > 10 || !body.newsFeeds.every(validUrl)) return undefined;
     patch.newsFeeds = body.newsFeeds as string[];
@@ -164,43 +212,146 @@ async function parseSettingsPatch(
         !body.brainInstructions.trim() || body.brainInstructions.length > maxBrainInstructionLength) return undefined;
     patch.brainInstructions = body.brainInstructions;
   }
+  if (Object.hasOwn(body, 'schedule')) {
+    if (typeof body.expectedRevision !== 'string' || typeof body.schedule !== 'object' || body.schedule === null || Array.isArray(body.schedule)) return undefined;
+    const rawSchedule = body.schedule as Record<string, unknown>;
+    const scheduleKeys = Object.keys(rawSchedule);
+    if (scheduleKeys.length === 0 || scheduleKeys.some((key) => !['timeZone', 'briefingTimes', 'digestTimes'].includes(key))) {
+      return undefined;
+    }
+    if (Object.hasOwn(rawSchedule, 'timeZone') && rawSchedule.timeZone !== 'Europe/Copenhagen') return undefined;
+    const schedulePatch: NonNullable<ProactiveSettingsPatch['schedule']> = {};
+    let hasScheduleField = false;
+    if (Object.hasOwn(rawSchedule, 'briefingTimes')) {
+      if (!isProactiveBriefingTimes(rawSchedule.briefingTimes)) return undefined;
+      schedulePatch.briefingTimes = {
+        morning: rawSchedule.briefingTimes.morning,
+        evening: rawSchedule.briefingTimes.evening,
+      };
+      hasScheduleField = true;
+    }
+    if (Object.hasOwn(rawSchedule, 'digestTimes')) {
+      if (!isProactiveDigestTimes(rawSchedule.digestTimes)) return undefined;
+      schedulePatch.digestTimes = [...rawSchedule.digestTimes];
+      hasScheduleField = true;
+    }
+    if (!hasScheduleField) return undefined;
+    patch.schedule = schedulePatch;
+  }
   return {
     patch,
     ...(typeof body.expectedRevision === 'string' ? { expectedRevision: body.expectedRevision } : {}),
   };
 }
 
-function responsePriority(policy: PriorityPolicy) {
-  return {
-    text: policy.text,
-    version: policy.version,
-    updatedAt: policy.updatedAt.toISOString(),
-    ...priorityNumbers(policy),
-    limits: priorityPolicyLimits,
-  };
+function xDailyPostsView(usage: { utcDay: string; received: number | null; cap: number } | null) {
+  return usage
+    ? {
+      utcDay: usage.utcDay,
+      received: usage.received,
+      cap: usage.cap,
+      remaining: usage.received === null ? null : Math.max(0, usage.cap - usage.received),
+      resetPeriod: xDailyPostCapBounds.resetPeriod,
+      pausedByCap: usage.cap === 0 || (usage.received !== null && usage.received >= usage.cap),
+    }
+    : null;
 }
 
-/** The policy is its own body, so a failed settings check can never leave a half-applied change. */
-function parsePriorityBody(value: unknown): { patch: PriorityPolicyPatch; expectedVersion?: number } | undefined {
-  const patch = parsePriorityPolicyPatch(value, ['expectedVersion']);
-  if (!patch) return undefined;
+/** The owner-facing cap with its bounds, usage and reset. Added to the settings answers; older clients ignore it. */
+async function xDailyPostCapSettings(options: ProactiveRouteOptions) {
+  const usage = await options.xDailyPosts?.().catch(() => null) ?? null;
+  return usage
+    ? { xDailyPostCap: usage.cap, xDailyPostCapBounds, xDailyPosts: xDailyPostsView(usage) }
+    : {};
+}
+
+function parseXDailyPostCapBody(value: unknown): { cap: number; expected: number } | undefined {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined;
   const body = value as Record<string, unknown>;
-  if (!Object.hasOwn(body, 'expectedVersion')) return { patch };
-  const expected = body.expectedVersion;
-  if (typeof expected !== 'number' || !Number.isInteger(expected) || expected < 1) return undefined;
-  return { patch, expectedVersion: expected };
+  if (Object.keys(body).some((key) => key !== 'xDailyPostCap' && key !== 'expectedXDailyPostCap')) return undefined;
+  const { xDailyPostCap: cap, expectedXDailyPostCap: expected } = body;
+  const inBounds = (entry: unknown): entry is number => typeof entry === 'number' && Number.isInteger(entry) &&
+    entry >= xDailyPostCapBounds.minimum && entry <= xDailyPostCapBounds.maximum;
+  return inBounds(cap) && inBounds(expected) ? { cap, expected } : undefined;
+}
+
+function parseDailyLimitsPatch(
+  value: unknown,
+): { patch: Pick<ProactiveSettingsPatch, 'dailyOutreachLimit' | 'dailyXWatchChecksLimit'>; expectedRevision: string } | undefined {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined;
+  const body = value as Record<string, unknown>;
+  if (Object.keys(body).some((key) =>
+    key !== 'dailyOutreachLimit' && key !== 'dailyXWatchChecksLimit' && key !== 'expectedRevision')) {
+    return undefined;
+  }
+  if (typeof body.expectedRevision !== 'string' || !/^[a-f0-9]{64}$/u.test(body.expectedRevision)) {
+    return undefined;
+  }
+  const patch: Pick<ProactiveSettingsPatch, 'dailyOutreachLimit' | 'dailyXWatchChecksLimit'> = {};
+  if (Object.hasOwn(body, 'dailyOutreachLimit')) {
+    if (!Number.isInteger(body.dailyOutreachLimit) ||
+        (body.dailyOutreachLimit as number) < proactiveDailyLimitBounds.dailyOutreachLimit.minimum ||
+        (body.dailyOutreachLimit as number) > proactiveDailyLimitBounds.dailyOutreachLimit.maximum) {
+      return undefined;
+    }
+    patch.dailyOutreachLimit = body.dailyOutreachLimit as number;
+  }
+  if (Object.hasOwn(body, 'dailyXWatchChecksLimit')) {
+    if (!Number.isInteger(body.dailyXWatchChecksLimit) ||
+        (body.dailyXWatchChecksLimit as number) < proactiveDailyLimitBounds.dailyXWatchChecksLimit.minimum ||
+        (body.dailyXWatchChecksLimit as number) > proactiveDailyLimitBounds.dailyXWatchChecksLimit.maximum) {
+      return undefined;
+    }
+    patch.dailyXWatchChecksLimit = body.dailyXWatchChecksLimit as number;
+  }
+  if (patch.dailyOutreachLimit === undefined && patch.dailyXWatchChecksLimit === undefined) {
+    return undefined;
+  }
+  return { patch, expectedRevision: body.expectedRevision };
+}
+
+function buildDailyLimitsUsage(
+  settings: Awaited<ReturnType<ProactiveStore['settings']['read']>>,
+  outreachSentToday: number | null,
+  xWatchChecksUsed: number | null,
+) {
+  const outreachLimit = effectiveDailyOutreachLimit(settings);
+  const xWatchChecksLimit = effectiveDailyXWatchChecksLimit(settings);
+  return {
+    outreach: {
+      used: outreachSentToday,
+      limit: outreachLimit,
+      remaining: outreachSentToday === null ? null : Math.max(0, outreachLimit - outreachSentToday),
+      disabledByLimit: outreachLimit === 0,
+    },
+    xWatchChecks: {
+      used: xWatchChecksUsed,
+      limit: xWatchChecksLimit,
+      remaining: xWatchChecksUsed === null ? null : Math.max(0, xWatchChecksLimit - xWatchChecksUsed),
+      disabledByLimit: xWatchChecksLimit === 0,
+    },
+  };
 }
 
 function responseSettings(settings: Awaited<ReturnType<ProactiveStore['settings']['read']>>) {
   return {
     paused: settings.paused,
     monthlyBudgetDkk: effectiveProactiveBudget(settings.monthlyBudgetDkk),
+    monthlyBudgetMaxDkk: PROACTIVE_HARD_CAP_DKK,
     backgroundTurnsPerDay: settings.backgroundTurnsPerDay,
+    dailyOutreachLimit: effectiveDailyOutreachLimit(settings),
+    dailyXWatchChecksLimit: effectiveDailyXWatchChecksLimit(settings),
+    dailyLimitBounds: proactiveDailyLimitBounds,
     sources: sourceIds.map((id) => ({ id, enabled: settings.sources[id] })),
     repositoryEvents: settings.repositoryEvents === true,
     categories: findingCategories.map((id) => ({ id, enabled: settings.categories[id] })),
     suggestionScope: settings.suggestionScope,
     newsFeeds: settings.newsFeeds,
+    newsFeedItems: feedItems(settings),
+    schedule: {
+      timeZone: proactiveScheduleDefaults.timeZone,
+      ...effectiveProactiveSchedule(settings.schedule),
+    },
     // Older iPhone builds require this key to decode settings. About me lives in /settings.
     guidance: '',
     brainInstructions: settings.brainInstructions ?? defaultBrainInstructions,
@@ -234,18 +385,22 @@ function registerRoutes<Logger extends FastifyBaseLogger>(
     }
 
     app.get('/proactive/status', async (request, reply) => {
+      reply.header('Cache-Control', 'private, no-store');
       if (!owner(request, reply)) return;
       const now = options.now();
-      const [settings, lastRun, estimatedSpendDkk, scoringSpendDkk, day, storedStatuses, background, liveLocation, xDailyPosts] = await Promise.all([
+      const dayStart = copenhagenDayStart(now);
+      const [settings, lastRun, capAccountedDkk, estimatedSpendDkk, scoringSpendDkk, day, storedStatuses, background, liveLocation, xDailyPosts, outreachSentToday] = await Promise.all([
         options.store.settings.read(),
         options.store.runs.latest(),
         options.store.spend.monthTotal(monthKey(now)),
+        options.store.spend.monthTotal(monthKey(now), 'reported'),
         options.store.spend.monthTotalOfKind(monthKey(now), 'scoring'),
-        options.store.spend.dayTotals(monthKey(now), copenhagenDayStart(now)),
+        options.store.spend.dayTotals(monthKey(now), dayStart),
         options.store.sources.list(),
         options.background?.read(AbortSignal.timeout(10_000)) ?? Promise.resolve(null),
         options.locationStatus?.() ?? Promise.resolve(null),
         options.xDailyPosts?.().catch(() => null) ?? Promise.resolve(null),
+        options.outreachSentToday?.(dayStart).catch(() => null) ?? Promise.resolve(null),
       ]);
       const byId = new Map(storedStatuses.map((entry) => [entry.id, entry]));
       const liveX = options.xStatus?.();
@@ -273,14 +428,19 @@ function registerRoutes<Logger extends FastifyBaseLogger>(
       });
       return {
         paused: settings.paused,
-        quietNow: isQuietHour(now),
-        nextSlotAt: settings.paused ? null : nextSlotAfter(now).at.toISOString(),
+        quietNow: false,
+        schedule: {
+          timeZone: proactiveScheduleDefaults.timeZone,
+          ...effectiveProactiveSchedule(settings.schedule),
+        },
+        nextSlotAt: settings.paused ? null : nextSlotAfter(now, settings.schedule).at.toISOString(),
+        nextDigestAt: settings.paused ? null : nextDigestAt(now, settings.schedule).toISOString(),
         lastRun: lastRun && { ...lastRun, reason: withoutRefusalCode(lastRun.reason) },
         budget: {
           month: monthKey(now),
           monthlyLimitDkk: budgetLimit,
           estimatedSpendDkk,
-          state: budgetState(budgetLimit, estimatedSpendDkk),
+          state: budgetState(budgetLimit, capAccountedDkk),
           // The part of estimatedSpendDkk spent on scoring queued events, not on PI turns.
           scoringSpendDkk,
           // Wake and scoring spend today, and the allowance background-only wakes are held to (owner and scheduled wakes are not).
@@ -288,7 +448,18 @@ function registerRoutes<Logger extends FastifyBaseLogger>(
           dailyAllowanceDkk: today.dailyAllowanceDkk,
         },
         sources,
-        xDailyPosts,
+        xDailyPosts: xDailyPostsView(xDailyPosts),
+        dailyLimits: (() => {
+          const xWatchChecksUsed = typeof background?.slots?.xWatchPromptUsed === 'number'
+            ? background.slots.xWatchPromptUsed
+            : null;
+          return {
+            resetTimeZone: proactiveDailyLimitBounds.resetTimeZone,
+            resetAt: nextCopenhagenDayStart(now).toISOString(),
+            bounds: proactiveDailyLimitBounds,
+            ...buildDailyLimitsUsage(settings, outreachSentToday, xWatchChecksUsed),
+          };
+        })(),
         capabilities: {
           todoWrites: options.todoWritesEnabled,
           alerts: options.alertsEnabled && options.pushEnabled,
@@ -306,7 +477,8 @@ function registerRoutes<Logger extends FastifyBaseLogger>(
         return reply.code(400).send({ error: 'invalid_request' });
       }
       try {
-        return { wakes: await options.store.recentWakes(Number(limit)) };
+        const wakes = await options.store.recentWakes(Number(limit));
+        return { wakes: wakes.map((wake) => ({ ...wake, ...classifyWakeQuietDiagnostic(wake) })) };
       } catch {
         return reply.code(503).send({ error: 'wake_log_unavailable' });
       }
@@ -343,7 +515,12 @@ function registerRoutes<Logger extends FastifyBaseLogger>(
           return reply.code(409).send({ error: 'no_sources' });
         }
         const spent = await options.store.spend.monthTotal(monthKey(now));
-        const worstCase = await (options.worstCaseDkk?.() ?? estimateCost('unknown', 100_000, 8_000).estimatedDkk);
+        const worstCase = options.worstCaseDkk
+          ? await options.worstCaseDkk()
+          : estimateCost('unknown', 100_000, 8_000).estimatedDkk;
+        if (worstCase === null) {
+          return reply.code(503).send({ error: 'pricing_unavailable' });
+        }
         const budgetLimit = effectiveProactiveBudget(settings.monthlyBudgetDkk);
         if (budgetLimit === 0 || !canRunWithinBudget(budgetLimit, spent, worstCase)) {
           return reply.code(409).send({ error: 'budget_exhausted' });
@@ -383,16 +560,66 @@ function registerRoutes<Logger extends FastifyBaseLogger>(
       }
     });
 
+    async function readLimitsSnapshot() {
+      const now = options.now();
+      const dayStart = copenhagenDayStart(now);
+      const [settings, background, outreachSentToday] = await Promise.all([
+        options.store.settings.read(),
+        options.background?.read(AbortSignal.timeout(10_000)) ?? Promise.resolve(null),
+        options.outreachSentToday?.(dayStart).catch(() => null) ?? Promise.resolve(null),
+      ]);
+      const xWatchChecksUsed = typeof background?.slots?.xWatchPromptUsed === 'number'
+        ? background.slots.xWatchPromptUsed
+        : null;
+      return {
+        version: 1 as const,
+        revision: proactiveSettingsRevision(settings),
+        resetTimeZone: proactiveDailyLimitBounds.resetTimeZone,
+        resetAt: nextCopenhagenDayStart(now).toISOString(),
+        dailyOutreachLimit: effectiveDailyOutreachLimit(settings),
+        dailyXWatchChecksLimit: effectiveDailyXWatchChecksLimit(settings),
+        bounds: proactiveDailyLimitBounds,
+        usage: buildDailyLimitsUsage(settings, outreachSentToday, xWatchChecksUsed),
+      };
+    }
+
+    app.get('/proactive/limits', async (request, reply) => {
+      reply.header('Cache-Control', 'private, no-store');
+      if (!owner(request, reply)) return;
+      return readLimitsSnapshot();
+    });
+
+    app.patch('/proactive/limits', async (request, reply) => {
+      reply.header('Cache-Control', 'private, no-store');
+      if (!owner(request, reply)) return;
+      const parsed = parseDailyLimitsPatch(request.body);
+      if (!parsed) return reply.code(400).send({ error: 'invalid_request' });
+      try {
+        await options.store.settings.patch(parsed.patch, parsed.expectedRevision);
+        return readLimitsSnapshot();
+      } catch (error) {
+        if (error instanceof ProactiveSettingsConflictError) {
+          return reply.code(409).send({
+            error: 'settings_changed',
+            current: await readLimitsSnapshot(),
+          });
+        }
+        throw error;
+      }
+    });
+
     app.get('/proactive/settings', async (request, reply) => {
+      reply.header('Cache-Control', 'private, no-store');
       if (!owner(request, reply)) return;
       return {
         ...responseSettings(await options.store.settings.read()),
-        eventPriority: responsePriority(await options.store.priorities.current()),
+        ...await xDailyPostCapSettings(options),
       };
     });
 
     app.get('/proactive/events/explain', async (request, reply) => {
       if (!owner(request, reply)) return;
+      reply.header('Cache-Control', 'private, no-store');
       if (!options.explainEvents) return reply.code(404).send({ error: 'not_found' });
       const query = request.query as Record<string, unknown>;
       const limitValue = query.limit ?? '20';
@@ -413,6 +640,7 @@ function registerRoutes<Logger extends FastifyBaseLogger>(
     });
 
     app.patch('/proactive/settings', async (request, reply) => {
+      reply.header('Cache-Control', 'private, no-store');
       if (!owner(request, reply)) return;
       const controller = new AbortController();
       const abortRequest = () => controller.abort();
@@ -421,14 +649,17 @@ function registerRoutes<Logger extends FastifyBaseLogger>(
       reply.raw.once('close', abortResponse);
       try {
         const raw = request.body;
-        if (typeof raw === 'object' && raw !== null && Object.hasOwn(raw, 'eventPriority')) {
-          const parsedPriority = Object.keys(raw).length === 1
-            ? parsePriorityBody((raw as Record<string, unknown>).eventPriority) : undefined;
-          if (!parsedPriority) return reply.code(400).send({ error: 'invalid_request' });
-          return {
-            eventPriority: responsePriority(await options.store.priorities.update(
-              parsedPriority.patch, parsedPriority.expectedVersion, options.now())),
-          };
+        const parsedCap = typeof raw === 'object' && raw !== null && Object.hasOwn(raw, 'xDailyPostCap')
+          ? parseXDailyPostCapBody(raw) : undefined;
+        if (typeof raw === 'object' && raw !== null && Object.hasOwn(raw, 'xDailyPostCap')) {
+          if (!parsedCap) return reply.code(400).send({ error: 'invalid_request' });
+          if (!options.writeXDailyPostCap || !options.xDailyPosts) return reply.code(503).send({ error: 'unavailable' });
+          // The compare and the write are one store transaction; consumption stays what the stream counted, so zero pauses without clearing the watches.
+          const saved = await options.writeXDailyPostCap(parsedCap.cap, parsedCap.expected);
+          if (!saved.ok) {
+            return reply.code(409).send({ error: 'settings_changed', current: { xDailyPostCap: saved.current } });
+          }
+          return { ...(await xDailyPostCapSettings(options)) };
         }
         const parsed = await parseSettingsPatch(request.body, async (text) => {
           const explicit = explicitProactivePreferenceIntent(text);
@@ -445,19 +676,10 @@ function registerRoutes<Logger extends FastifyBaseLogger>(
         if (!parsed) return reply.code(400).send({ error: 'invalid_request' });
         if ('error' in parsed) return reply.code(422).send({ error: parsed.error });
         await options.store.settings.patch(parsed.patch, parsed.expectedRevision);
-        return {
-          ...responseSettings(await options.store.settings.read()),
-          eventPriority: responsePriority(await options.store.priorities.current()),
-        };
+        return responseSettings(await options.store.settings.read());
       } catch (error) {
         if (error instanceof ProactiveSettingsConflictError) {
           return reply.code(409).send({ error: 'settings_changed' });
-        }
-        if (error instanceof PriorityPolicyConflictError) {
-          return reply.code(409).send({ error: 'priority_policy_changed' });
-        }
-        if (error instanceof PriorityPolicyInvalidError) {
-          return reply.code(400).send({ error: 'invalid_request', field: error.field });
         }
         throw error;
       } finally {
@@ -485,11 +707,22 @@ function registerRoutes<Logger extends FastifyBaseLogger>(
 
     if (options.registerItemDetail) {
       app.get<{ Params: { id: string } }>('/proactive/items/:id', async (request, reply) => {
+        reply.header('Cache-Control', 'private, no-store');
         if (!owner(request, reply)) return;
         if (!uuidPattern.test(request.params.id)) return reply.code(404).send({ error: 'not_found' });
         const item = await options.store.items.get(request.params.id, true);
         if (!item) return reply.code(404).send({ error: 'not_found' });
-        return item;
+        if (!options.outreach) return item;
+        // The linked-vote token of the newest outreach for this visible finding: a string, or null once the lookup confirmed
+        // that none is linked. A failed lookup says so with `outreachRevisionUnavailable` and carries no token, so a client
+        // never reads a read failure as "unlinked"; a server without an outreach store sends neither (legacy).
+        try {
+          const linked = await options.outreach.getByItem(item.id);
+          return { ...item, outreachRevision: linked ? outreachRevision(linked) : null };
+        } catch {
+          app.log.warn({ reason: 'outreach_lookup_failed' }, 'proactive.failed');
+          return { ...item, outreachRevisionUnavailable: true };
+        }
       });
     }
 
@@ -498,19 +731,73 @@ function registerRoutes<Logger extends FastifyBaseLogger>(
       if (!uuidPattern.test(request.params.id)) return reply.code(404).send({ error: 'not_found' });
       const feedback = itemFeedback(request.body, options.now());
       if (!feedback) return reply.code(400).send({ error: 'invalid_request' });
+      // The outreach row orders a thumb, and a finding with an outreach is rated together with it in one atomic write; a
+      // failure saves neither and answers 503 feedback_write_unavailable. Only after the finding is known to be visible, as
+      // before. A finding without an outreach is rated alone. With `expectedRevision` the thumb is written only while the
+      // linked outreach vote still is what the client read, or already is the rating asked for (a retry that keeps the note).
+      if (options.outreach && (feedback.action === 'useful' || feedback.action === 'wrong')) {
+        const visible = await options.store.items.get(request.params.id);
+        if (!visible) return reply.code(404).send({ error: 'not_found' });
+        const rating = feedback.action === 'useful' ? 'up' : 'down';
+        const outreach = options.outreach;
+        try {
+          // A token is only honoured against a row that still exists: a link that vanished since the client read it is a
+          // change, never a licence to overwrite. `expectedRevision: null` is a confirmed absence, written under the store's lock.
+          let expected: OutreachVoteState | undefined;
+          if (feedback.expectedRevision !== undefined) {
+            const current = await outreach.getByItem(visible.id);
+            if (!current) {
+              if (feedback.expectedRevision !== null) return reply.code(409).send({ error: 'outreach_rating_changed' });
+              if (!await outreach.rateUnlinked(visible.id, rating)) return reply.code(404).send({ error: 'not_found' });
+              const rated = await options.store.items.get(visible.id).catch(() => undefined) ?? visible;
+              return { ...rated, outreachRevision: null };
+            }
+            const sameRating = current.rating === rating;
+            if (feedback.expectedRevision === null ? !sameRating
+              : outreachRevision(current) !== feedback.expectedRevision && !sameRating) {
+              return reply.code(409).send({ error: 'outreach_rating_changed', current: outreachView(current) });
+            }
+            expected = { rating: current.rating, note: current.ratingNote };
+          }
+          if (await outreach.rateByItem(visible.id, rating, expected)) {
+            // The vote is saved; a failed read-back must not turn it into a 503.
+            const rated = await options.store.items.get(visible.id).catch(() => undefined) ?? visible;
+            const linked = await outreach.getByItem(visible.id).catch(() => undefined);
+            return linked ? { ...rated, outreachRevision: outreachRevision(linked) } : rated;
+          }
+          // A token was sent for a link that no longer exists: that is a change, not a finding-only write.
+          if (feedback.expectedRevision !== undefined) return reply.code(409).send({ error: 'outreach_rating_changed' });
+        } catch (error) {
+          if (error instanceof OutreachRatingConflictError) {
+            // Without a readable current vote nothing is saved either: 409 when the link is gone, 503 when it cannot be read.
+            const current = await outreach.getByItem(visible.id).catch(() => null);
+            if (current !== null) {
+              return reply.code(409).send({ error: 'outreach_rating_changed', ...(current ? { current: outreachView(current) } : {}) });
+            }
+          }
+          app.log.warn({ reason: 'outreach_rating_failed' }, 'proactive.failed');
+          return reply.code(503).send({ error: feedbackWriteUnavailable });
+        }
+      }
       const item = await options.store.items.applyFeedback(request.params.id, feedback.action, feedback.snoozeUntil);
       if (!item) return reply.code(404).send({ error: 'not_found' });
-      // The finding of an event outreach carries the thumbs; keep the outreach ledger in step.
-      if (options.outreach && (feedback.action === 'useful' || feedback.action === 'wrong')) {
-        await options.outreach.rateByItem(item.id, feedback.action === 'useful' ? 'up' : 'down')
-          .catch(() => app.log.warn({ reason: 'outreach_rating_failed' }, 'proactive.failed'));
-      }
       return item;
     });
+
+    const reminderHandlers = createOwnerReminderHandlers({
+      ...(options.ownerReminders ? { store: options.ownerReminders } : {}),
+      now: options.now,
+      uuidPattern,
+      checkOwner: owner,
+    });
+    app.get('/proactive/reminders', async (request, reply) => reminderHandlers.list(request, reply));
+    app.post<{ Params: { id: string } }>('/proactive/reminders/:id/cancel', async (request, reply) =>
+      reminderHandlers.cancel(request, reply));
 
     if (options.outreach) {
       const outreach = options.outreach;
       app.get('/proactive/outreach', async (request, reply) => {
+        reply.header('Cache-Control', 'private, no-store');
         if (!owner(request, reply)) return;
         const query = request.query as Record<string, unknown>;
         const value = query.limit ?? '20';
@@ -518,21 +805,43 @@ function registerRoutes<Logger extends FastifyBaseLogger>(
         if (Object.keys(query).some((key) => key !== 'limit') || !Number.isInteger(limit) || limit < 1 || limit > 50) {
           return reply.code(400).send({ error: 'invalid_request' });
         }
-        return { outreach: await outreach.recent(limit, new Date(options.now().getTime() - 90 * 86_400_000)) };
+        return { outreach: (await outreach.recent(limit, new Date(options.now().getTime() - 90 * 86_400_000))).map(outreachView) };
       });
 
       app.post<{ Params: { id: string } }>('/proactive/outreach/:id/feedback', async (request, reply) => {
+        reply.header('Cache-Control', 'private, no-store');
         if (!owner(request, reply)) return;
         if (!uuidPattern.test(request.params.id)) return reply.code(404).send({ error: 'not_found' });
         const feedback = outreachFeedback(request.body);
         if (!feedback) return reply.code(400).send({ error: 'invalid_request' });
-        const record = await outreach.rate(request.params.id.toLowerCase(), feedback.rating, feedback.note);
-        if (!record) return reply.code(404).send({ error: 'not_found' });
-        if (record.itemId) {
-          await options.store.items.applyFeedback(record.itemId, feedback.rating === 'up' ? 'useful' : 'wrong')
-            .catch(() => app.log.warn({ reason: 'item_rating_failed' }, 'proactive.failed'));
+        const id = request.params.id.toLowerCase();
+        const changed = async () => {
+          const current = await outreach.get(id);
+          return current ? reply.code(409).send({ error: 'outreach_rating_changed', current: outreachView(current) })
+            : reply.code(404).send({ error: 'not_found' });
+        };
+        try {
+          // With `expectedRevision` the vote is written only while it still is what the client read, or already is what the
+          // client asks for (a retry). The store repeats that check atomically with the write.
+          let expected: { rating: 'up' | 'down' | null; note: string | null } | undefined;
+          if (feedback.expectedRevision !== undefined) {
+            const current = await outreach.get(id);
+            if (!current) return reply.code(404).send({ error: 'not_found' });
+            if (outreachRevision(current) !== feedback.expectedRevision &&
+                !(current.rating === feedback.rating && current.ratingNote === feedback.note)) {
+              return reply.code(409).send({ error: 'outreach_rating_changed', current: outreachView(current) });
+            }
+            expected = { rating: current.rating, note: current.ratingNote };
+          }
+          // Saving is idempotent (same rating and note keep `ratedAt`). The linked finding, or the vote on the linked chat
+          // message, is written in the same atomic step: a failure saves nothing, so the client simply sends it again.
+          const record = await outreach.rate(id, feedback.rating, feedback.note, expected);
+          return record ? outreachView(record) : reply.code(404).send({ error: 'not_found' });
+        } catch (error) {
+          if (error instanceof OutreachRatingConflictError) return changed();
+          app.log.warn({ reason: 'outreach_rating_failed' }, 'proactive.failed');
+          return reply.code(503).send({ error: feedbackWriteUnavailable });
         }
-        return record;
       });
     }
   };

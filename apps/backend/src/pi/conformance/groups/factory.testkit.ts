@@ -1,6 +1,6 @@
 import { expect } from 'vitest';
 import { createEventHub } from '../../../core/event-hub.js';
-import { codexModels, copilotModels, fallbackModelCatalogue, reasoningForModel } from '../../../core/model-catalog.js';
+import { copilotModels, defaultRoleModels, fallbackModelCatalogue, reasoningForModel } from '../../../core/model-catalog.js';
 import { factoryModule } from '../../../factory/index.js';
 import type { TaskEventMessage } from '../../../factory/task-store.js';
 import { createGitHubIssueClient } from '../../../github/issues.js';
@@ -48,7 +48,7 @@ const startedTask = (result: unknown) => {
 const catalogue = fallbackModelCatalogue();
 const copilotModel = copilotModels[0];
 const copilotReasoning = copilotModel ? reasoningForModel(catalogue, 'copilot', copilotModel)[0] : undefined;
-const codexModel = codexModels[0];
+const codexModel = defaultRoleModels.codex;
 const mainHead = sha(0x691);
 
 export const factoryCases: Readonly<Record<string, readonly ToolCase[]>> = {

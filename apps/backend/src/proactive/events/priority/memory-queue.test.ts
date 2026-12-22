@@ -1,11 +1,13 @@
 import { describe, expect, it } from 'vitest';
 import { backgroundOutreachReceipt } from '../event-queue.js';
+import { scoreStamp } from './stamp.js';
 import { PRIORITY_FLOOR_OUTCOME, type EventPriority } from './types.js';
 import { arrive, memoryQueue, minutesAfter, minutesBefore, NOW } from './priority.testkit.js';
 
-const priority = (score: number): EventPriority => ({
-  score, reasons: ['policy_match'], policyVersion: 1, method: 'model', scoredAt: NOW,
-});
+const priority = (score: number): EventPriority => {
+  const entry: EventPriority = { score, reasons: ['policy_match'], policyVersion: 1, method: 'model', scoredAt: NOW };
+  return { ...entry, contextHash: scoreStamp('p0:test', entry) };
+};
 const decay = { targetMinutes: 120, halfLifeMinutes: 360 };
 
 describe('the queue window the scorer and the claim read', () => {
@@ -18,8 +20,8 @@ describe('the queue window the scorer and the claim read', () => {
     await queue.recordScores([{ id: stale, priority: priority(80) }, { id: newer, priority: priority(30) }, { id: closed, priority: priority(20) }]);
     await queue.settle([{ id: closed, outcome: 'closed' }], NOW);
     // 80 halved three times is 10, below the 30 of the newer row.
-    expect((await queue.peekWindow(NOW, 10, decay)).map(({ id }) => id)).toEqual([unscored, newer, stale]);
-    expect((await queue.peekWindow(NOW, 2, decay)).map(({ id }) => id)).toEqual([unscored, newer]);
+    expect((await queue.peekWindow(NOW, 10, decay, 'p0:test')).map(({ id }) => id)).toEqual([unscored, newer, stale]);
+    expect((await queue.peekWindow(NOW, 2, decay, 'p0:test')).map(({ id }) => id)).toEqual([unscored, newer]);
 
     // A tie in score goes to the owner-class-first, arrival order of the plain claim.
     const tied = memoryQueue();
@@ -27,7 +29,7 @@ describe('the queue window the scorer and the claim read', () => {
     const mail = await arrive(tied, minutesBefore(5), 'mail', 'message.new');
     const late = await arrive(tied, minutesBefore(10), 'github', 'push.commits');
     await tied.recordScores([{ id: early, priority: priority(50) }, { id: mail, priority: priority(50) }, { id: late, priority: priority(50) }]);
-    expect((await tied.peekWindow(NOW, 10, decay)).map(({ id }) => id)).toEqual([mail, early, late]);
+    expect((await tied.peekWindow(NOW, 10, decay, 'p0:test')).map(({ id }) => id)).toEqual([mail, early, late]);
   });
 });
 

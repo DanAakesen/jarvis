@@ -5,10 +5,16 @@ import { readDanBookmarks } from "./chrome-bookmarks.mjs";
 import { registerPanelBrowser } from "./panel-browser.mjs";
 import { externalWebUrl } from "../shared/markdown-links.mjs";
 import { createArtifactStore } from "./artifact-store.mjs";
+import { allowsRequest, artifactScheme, guardOwnerFrames, permissionGuards } from "./artifact-guard.mjs";
+import { createArtifactViews, registerArtifactViews } from "./artifact-view.mjs";
 import { registerOwnerService } from "./owner-service.mjs";
+import { registerLiveTrial } from "./live-trial-main.mjs";
 import {
   app,
   BrowserWindow, Tray,
+  View,
+  WebContentsView,
+  session,
   ipcMain,
   screen,
   shell,
@@ -25,7 +31,7 @@ import { fileURLToPath } from "node:url";
 import { basename, dirname, resolve } from "node:path";
 import { validWidgetSize } from "../shared/resize.mjs";
 import { newerRelease } from "./update-check.mjs";
-import { registerAppZoom } from "./app-zoom.mjs";
+import { registerAppZoom, zoomAction } from "./app-zoom.mjs";
 import { createPcHost } from "./pc-host.mjs";
 import { spawn } from "node:child_process";
 import {
@@ -46,7 +52,7 @@ import {
   widgetLayout,
   EDGES,
 } from "../shared/geometry.mjs";
-protocol.registerSchemesAsPrivileged([{scheme:"jarvis-artifact",privileges:{standard:true,secure:true}}]);
+protocol.registerSchemesAsPrivileged([artifactScheme]);
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const development = !app.isPackaged && process.env.JARVIS_WINDOWS_DEV === "1";
 // Keep the existing preview profile (including Mini/Orb preference) when branding the app.
@@ -243,16 +249,21 @@ else {
         if (!owns(event) || !fullApp) throw Error("Open desktop Chat to see bookmarks.");
         return readDanBookmarks();
       });
-      const browserPanel=registerPanelBrowser({window:win,owns,allowed:()=>fullApp,profile:()=>ownerService.browserKey(),ipcMain,userData,
+      const browserPanel=registerPanelBrowser({window:win,owns,allowed:()=>fullApp,profile:()=>ownerService.browserKey(),onShareChange:()=>ownerService.voiceContextChanged(),ipcMain,userData,
         scale:()=>screen.getDisplayMatching(win.getBounds()).scaleFactor});
       app.on("will-quit",()=>browserPanel.shutdown());
       const artifacts=createArtifactStore();
-      protocol.handle("jarvis-artifact",request=>artifacts.serve(request));
+      // The owner window serves stored pictures only; a generated document is served to the views that draw it (artifact-view.mjs).
+      protocol.handle("jarvis-artifact",request=>artifacts.serve(request,{documents:false}));
+      let artifactViews;
       // The app is the PC host: it acts on the PC for Jarvis, in place of the old PC bridge.
       const toWindow=(channel,value)=>{ if (win && !win.isDestroyed()) win.webContents.send(channel, value); };
       const pcHost=createPcHost({userData,appVersion:app.getVersion(),emit:value=>toWindow("owner:pc-state",value),onWake:at=>toWindow("owner:pc-wake",at)});
       void pcHost.registerChromeHost().catch(()=>{});
-      const ownerService=registerOwnerService({ owns, userData, artifacts, pcHost, resetPanel:browserPanel.reset, panelDecision:browserPanel.runDecision, sharedTab:browserPanel.sharedContext, send: (channel, value) => { if (win && !win.isDestroyed()) win.webContents.send(channel, value); } });
+      // The Live call host is part of every package: this is the supported host for the Voice model choice. Whether Dan can pick Live is decided by the server (voice settings) and by
+      // this host's presence, never by the package. Registering it starts nothing: a call starts only when Dan selected Live 1.2 and presses Voice.
+      win.webContents.session.registerPreloadScript({type:"frame",filePath:resolve(root,"electron/live-trial-preload.cjs")});
+      const ownerService=registerOwnerService({ owns, userData, artifacts, liveTrial: registerLiveTrial, closeDocuments:()=>artifactViews?.clear(), pcHost, resetPanel:browserPanel.reset, panelDecision:browserPanel.runDecision, panelPassage:browserPanel.resolvePassage, sharedTab:browserPanel.sharedContext, revokeShare:browserPanel.revokeShare, send: (channel, value) => { if (win && !win.isDestroyed()) win.webContents.send(channel, value); } });
       windowChrome = createWindowChrome(
         win,
         () => screen.getDisplayMatching(win.getBounds()).workArea,
@@ -261,6 +272,19 @@ else {
       if (process.platform === "win32")
         installTitlebarDoubleClick(win, () => fullApp, windowChrome);
       const appZoom = registerAppZoom({ contents: win.webContents, file: resolve(userData, "window-zoom.json"), desktop: () => fullApp });
+      // Every generated document is drawn in a view of its own (see artifact-view.mjs), so the window keeps normal WebRTC for Voice.
+      artifactViews = createArtifactViews({
+        WebContentsView, View, session, window: win, artifacts,
+        send: (channel, value) => toWindow(channel, value),
+        keys: (input) => {
+          const action = zoomAction(input);
+          if (!action) return false;
+          appZoom.change(action);
+          return true;
+        },
+      });
+      registerArtifactViews({ ipcMain, owns, views: artifactViews });
+      win.once("closed", () => void artifactViews.clear());
       ipcMain.handle("widget:placement", (event) =>
         owns(event) ? placement : null,
       );
@@ -454,46 +478,26 @@ else {
         place();
         if (!active) rememberDock();
       });
-      win.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
-      win.webContents.on("will-frame-navigate",event=>{
-        if(!event.isMainFrame && !artifacts.has(event.url))event.preventDefault();
-      });
-      win.webContents.on("will-navigate", (event) => event.preventDefault());
-      win.webContents.on("will-attach-webview", (event) =>
-        event.preventDefault(),
-      );
-      const ownsMedia=(contents,permission,details)=>
-        isOwnerContents(contents) && permission==="media" && details.isMainFrame===true &&
-        details.requestingUrl===ownerContents.getURL();
+      guardOwnerFrames(win.webContents);
+      artifacts.arm();
       win.webContents.session.setDisplayMediaRequestHandler((request,done)=>{
         if(!isOwnerContents(ownerContents)||request.frame!==ownerContents.mainFrame||!request.videoRequested||request.audioRequested)return done({});
         const video=ownerService.takeDisplay();
         done(video?{video}:{});
       });
-      const allowedDisplay=(contents,permission,details)=>
-        permission==="display-capture"&&isOwnerContents(contents)&&details.isMainFrame===true&&ownerService.canShare();
-      const allowedMedia=type=>type==="video"?ownerService.canUseCamera():type==="audio"&&ownerService.canUseMicrophone();
+      const permissions=permissionGuards({isOwnerContents,ownerUrl:()=>ownerContents.getURL(),canShare:()=>ownerService.canShare(),
+        canUseCamera:()=>ownerService.canUseCamera(),canUseMicrophone:()=>ownerService.canUseMicrophone()});
       for(const event of ["lock-screen","suspend"]){
         powerMonitor.on(event,ownerService.stopMedia);
         win.once("closed",()=>powerMonitor.off(event,ownerService.stopMedia));
       }
-      win.webContents.session.setPermissionRequestHandler((contents,permission,callback,details)=>{
-        callback(allowedDisplay(contents,permission,details)||ownsMedia(contents,permission,details) && details.mediaTypes?.length===1 && allowedMedia(details.mediaTypes[0]));
-      });
-      win.webContents.session.setPermissionCheckHandler((contents,permission,_origin,details)=>
-        allowedDisplay(contents,permission,details)||ownsMedia(contents,permission,details) && allowedMedia(details.mediaType));
+      win.webContents.session.setPermissionRequestHandler(permissions.request);
+      win.webContents.session.setPermissionCheckHandler(permissions.check);
       win.webContents.on("render-process-gone",ownerService.close);
       win.once("closed",ownerService.close);
       win.webContents.session.webRequest.onBeforeRequest(
         (details, callback) => {
-          const url = new URL(details.url);
-          const local = artifacts.has(details.url) ||
-            ["file:", "devtools:"].includes(url.protocol) ||
-            (development &&
-              ["http:", "ws:"].includes(url.protocol) &&
-              url.hostname === "127.0.0.1" &&
-              url.port === "5178");
-          callback({ cancel: !local });
+          callback({ cancel: !allowsRequest(details.url, { artifacts, development }) });
         },
       );
       win.on("blur", () => {

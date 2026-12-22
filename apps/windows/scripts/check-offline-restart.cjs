@@ -68,6 +68,7 @@ async function exercise(stage){
       if(op==="tasks")return {items:[{id:"existing-task",path:"Phone.md",line:4,text:stage==="write"?"Original task":"Phone task edit",
         version:stage==="write"?"before":"after",priority:"normal",scope:"personal",done:false}]};
       if(op==="note")return storedNotes.get(input.path);
+      if(op==="settings")return {settings:{}};
       if(!fixtureOnline)throw Error("Attempted offline write");
       calls[op]=(calls[op]||0)+1;
       if(op==="saveEvent"){if(input.etag!=='"old"'||input.subject!=="Edited calendar entry")throw Error("Wrong saved calendar edit");throw Error("Event changed on phone");}

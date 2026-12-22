@@ -5,7 +5,7 @@ import {
   detectBrowserInterstitial, isNavigationOnlyGoal, navigationMatchesSnapshot,
   type BrowserJevPlanner, type BrowserSnapshot, type BrowserTextModel,
 } from './browser-agent.js';
-import { ToolRefusal } from './tool-registry.js';
+import { ToolFailure, ToolRefusal } from './tool-registry.js';
 
 const live = () => new AbortController().signal;
 const snapshot = { tabId: 'tab_1', snapshotId: '2ed79a11-b638-5283-84d6-a362ee8fc50f', title: 'Wikipedia', url: 'https://en.wikipedia.org/', elements: [] } as BrowserSnapshot;
@@ -59,6 +59,59 @@ describe('a browser task that cannot start says why and what to do', () => {
     expect(error.message).toBe(
       'The external browser (Chrome) has no single focused tab, so I cannot tell which one to use. Give the url to open, or the tabId of a tab listed by pc_browser_tabs.',
     );
+  });
+});
+
+describe('a browser task keeps what already happened when Decision then stops it', () => {
+  const owner = '11111111-2222-4333-8444-555555555555';
+  const text: BrowserTextModel = { generateText: async () => null, verifyCompletion: async () => ({ status: 'not_complete' }) };
+  const url = 'https://example.org/';
+
+  function run(tools: Record<string, unknown>, planner: BrowserJevPlanner, input: { goal: string; url?: string }) {
+    const warnings: unknown[] = [];
+    const request = {
+      log: { info: () => undefined, warn: (fields: unknown) => warnings.push(fields) }, agentPrincipal: null, principal: { objectId: owner },
+      server: { ownerObjectId: owner, workspaceCommands: { execute: async () => undefined }, jarvisTools: { get: (name: string) => ({ execute: async () => tools[name] }) } },
+    } as unknown as FastifyRequest;
+    return { warnings, result: createBrowserAgent(planner, text).runTask(input, request, live()) };
+  }
+  const page = (pageUrl: string, title: string) => ({
+    ...snapshot, tabId: 'tab_1', url: pageUrl, title, elements: [{ index: 0, role: 'button', name: 'Continue', value: '' }],
+  });
+  const opened = (seen: unknown) => ({
+    pc_open: { opened: true }, pc_browser_tabs: { tabs: [{ id: 'tab_1', title: 'Example', url, focused: true }], nextOffset: null }, pc_browser_snapshot: seen,
+  });
+
+  it('no first step after an observed open: opened, unverified, with the observed page and nothing clicked', async () => {
+    const { result, warnings } = run(opened(page(url, 'Example')), { decide: async () => null }, { goal: 'Open example.org and click Docs', url });
+    await expect(result).resolves.toMatchObject({
+      status: 'unverified', verification: 'unavailable', acted: false, navigated: true, observed: { url },
+      result: 'Opened https://example.org/ in the external browser (Chrome), but the next step could not be decided, so completion was not checked; nothing was clicked or changed. The rest of the request was not done. Check the page before repeating.',
+    });
+    expect(warnings).toContainEqual({ reason: 'decision_unavailable', surface: 'chrome' });
+  });
+
+  it('names the sign-in page it actually reached instead of claiming the requested page', async () => {
+    const { result } = run(opened(page('https://example.org/login', 'Sign in')), { decide: async () => null }, { goal: 'Open example.org and click Docs', url });
+    await expect(result).resolves.toMatchObject({
+      status: 'unverified', interstitial: 'login',
+      result: expect.stringMatching(/^Reached a sign-in page at https:\/\/example\.org\/login in the external browser \(Chrome\) instead,/u),
+    });
+  });
+
+  it('a real click followed by a refusal is reported as possibly done, with the refusal, never as a plain refusal', async () => {
+    const decisions = [{ operation: 'click', targetIndex: 0, confidence: 1 }, { operation: 'blocked', confidence: 1 }] as const;
+    const tools = {
+      pc_browser_tabs: { tabs: [{ id: 'tab_1', title: 'Checkout', url, focused: true }], nextOffset: null },
+      pc_browser_snapshot: page(url, 'Checkout'),
+      pc_browser_act: { acted: true, action: 'click' },
+    };
+    let calls = 0;
+    const { result } = run(tools, { decide: async () => decisions[Math.min(decisions.length - 1, (calls += 1) - 1)]! }, { goal: 'Click Continue then pay' });
+    const error = await result.then(() => undefined, (failure: unknown) => failure);
+    expect(error).toBeInstanceOf(ToolFailure);
+    expect(error).toMatchObject({ outcomeUnknown: true });
+    expect((error as ToolFailure).message).toMatch(/^Already ran page actions in the external browser \(Chrome\), but choosing the next step failed: BLOCKED: .* Check the page before repeating\.$/u);
   });
 });
 
@@ -162,5 +215,334 @@ describe('navigation-only goal allowlist, URL matching, and interstitial detecti
       title: 'Example',
       elements: [{ index: 0, role: 'heading', name: '404 Page Not Found', value: '' }],
     })).toBe('error');
+  });
+
+  it('enforces scroll-area contract in Jev questions and validation, and keeps legacy page-level fallback', async () => {
+    const resolveTarget = async () => ({
+      provider: 'jev' as const,
+      endpoint: 'https://jev.example.test/v1/decide',
+      model: 'jev-test',
+      token: 'fake-token',
+    });
+
+    // 1. Confirmed scroll area targets: root "Page" + inner "Comments" + ordinary link.
+    const scrollAreaSnapshot = {
+      ...snapshot,
+      elements: [
+        { index: 0, role: 'scroll area', name: 'Page', value: 'more below' },
+        { index: 1, role: 'scroll area', name: 'Comments', value: 'more above' },
+        { index: 2, role: 'link', name: 'Nyheder', value: '' },
+      ],
+    };
+    let capturedQuestions: Record<string, { instructions: string; criteria: Record<string, string> }> | undefined;
+    const areaFetcher = (answers: Record<string, unknown>): typeof fetch => (async (_url, init) => {
+      const body = JSON.parse(String(init?.body)) as {
+        questions: Record<string, { instructions: string; criteria: Record<string, string> }>;
+      };
+      capturedQuestions = body.questions;
+      return new Response(JSON.stringify({ answers }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    }) as typeof fetch;
+
+    const okPlanner = createJevBrowserPlanner(resolveTarget, areaFetcher({
+      operation: { type: 'choice', choice: 'scroll_down', confidence: 0.92 },
+      target_scroll: { type: 'choice', choice: 'element_0', confidence: 0.92 },
+      completes_goal: { type: 'noul', noul: 0.95 },
+    }));
+    let capturedState: Record<string, unknown> | undefined;
+    const stateCapturingPlanner = createJevBrowserPlanner(resolveTarget, (async (_url, init) => {
+      const body = JSON.parse(String(init?.body)) as {
+        state: Record<string, unknown>;
+        questions: Record<string, { instructions: string; criteria: Record<string, string> }>;
+      };
+      capturedState = body.state;
+      capturedQuestions = body.questions;
+      return new Response(JSON.stringify({
+        answers: {
+          operation: { type: 'choice', choice: 'scroll_down', confidence: 0.92 },
+          target_scroll: { type: 'choice', choice: 'element_0', confidence: 0.92 },
+          completes_goal: { type: 'noul', noul: 0.95 },
+        },
+      }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }) as typeof fetch);
+    await expect(stateCapturingPlanner.decide({
+      goal: 'Scroll down on the page',
+      snapshot: scrollAreaSnapshot,
+      previousActions: [],
+      step: 1,
+      navigatedUrl: 'https://www.dr.dk/',
+    }, live())).resolves.toEqual({ operation: 'scroll_down', confidence: 0.92, targetIndex: 0, completesGoal: true });
+    expect(capturedState?.openedUrl).toBe('https://www.dr.dk/');
+    expect(capturedQuestions?.completes_goal).toBeDefined();
+    await expect(okPlanner.decide({
+      goal: 'Scroll down on the page',
+      snapshot: scrollAreaSnapshot,
+      previousActions: [],
+      step: 1,
+    }, live())).resolves.toEqual({ operation: 'scroll_down', confidence: 0.92, targetIndex: 0, completesGoal: true });
+
+    // Multi-step goal returns completesGoal: false; malformed completes_goal returns invalid_answer.
+    const multiStepPlanner = createJevBrowserPlanner(resolveTarget, areaFetcher({
+      operation: { type: 'choice', choice: 'scroll_down', confidence: 0.92 },
+      target_scroll: { type: 'choice', choice: 'element_0', confidence: 0.92 },
+      completes_goal: { type: 'noul', noul: 0.05 },
+    }));
+    await expect(multiStepPlanner.decide({
+      goal: 'Scroll down and open Nyheder',
+      snapshot: scrollAreaSnapshot,
+      previousActions: [],
+      step: 1,
+    }, live())).resolves.toEqual({ operation: 'scroll_down', confidence: 0.92, targetIndex: 0, completesGoal: false });
+
+    const invalidNoulPlanner = createJevBrowserPlanner(resolveTarget, areaFetcher({
+      operation: { type: 'choice', choice: 'scroll_down', confidence: 0.92 },
+      target_scroll: { type: 'choice', choice: 'element_0', confidence: 0.92 },
+      completes_goal: { type: 'noul', noul: 'yes' },
+    }));
+    await expect(invalidNoulPlanner.decide({
+      goal: 'Scroll down on the page',
+      snapshot: scrollAreaSnapshot,
+      previousActions: [],
+      step: 1,
+    }, live())).resolves.toMatchObject({ failure: 'invalid_answer' });
+
+    // Non-scroll target lists must exclude scroll area elements; target_scroll lists scroll areas with hints only.
+    expect(capturedQuestions?.target_click?.criteria).not.toHaveProperty('element_0');
+    expect(capturedQuestions?.target_click?.criteria).not.toHaveProperty('element_1');
+    expect(capturedQuestions?.target_click?.criteria).toHaveProperty('element_2');
+    expect(capturedQuestions?.target_type?.criteria).not.toHaveProperty('element_0');
+    expect(capturedQuestions?.target_select?.criteria).not.toHaveProperty('element_0');
+    expect(capturedQuestions?.target_wait?.criteria).not.toHaveProperty('element_0');
+    expect(capturedQuestions?.target_scroll?.criteria.element_0).toContain('Page');
+    expect(capturedQuestions?.target_scroll?.criteria.element_0).toContain('more below');
+    expect(capturedQuestions?.target_scroll?.criteria.element_1).toContain('Comments');
+    expect(capturedQuestions?.target_scroll?.criteria.element_1).toContain('more above');
+    expect(capturedQuestions?.target_scroll?.criteria).not.toHaveProperty('element_2');
+
+    // Non-scroll actions on a scroll area are rejected as invalid_answer.
+    const badClickPlanner = createJevBrowserPlanner(resolveTarget, areaFetcher({
+      operation: { type: 'choice', choice: 'click', confidence: 0.95 },
+      target_click: { type: 'choice', choice: 'element_0', confidence: 0.95 },
+    }));
+    await expect(badClickPlanner.decide({
+      goal: 'Click Page',
+      snapshot: scrollAreaSnapshot,
+      previousActions: [],
+      step: 1,
+    }, live())).resolves.toMatchObject({ failure: 'invalid_answer' });
+
+    // 2. Legacy snapshot without scroll areas still allows target_scroll "none" without lowering confidence threshold.
+    const legacySnapshot = {
+      ...snapshot,
+      elements: [{ index: 0, role: 'link', name: 'Nyheder', value: '' }],
+    };
+    const legacyHigh = createJevBrowserPlanner(resolveTarget, areaFetcher({
+      operation: { type: 'choice', choice: 'scroll_down', confidence: 0.92 },
+      target_scroll: { type: 'choice', choice: 'none', confidence: 0.92 },
+    }));
+    await expect(legacyHigh.decide({
+      goal: 'Scroll down on the page',
+      snapshot: legacySnapshot,
+      previousActions: [],
+      step: 1,
+    }, live())).resolves.toEqual({ operation: 'scroll_down', confidence: 0.92 });
+
+    const legacyLow = createJevBrowserPlanner(resolveTarget, areaFetcher({
+      operation: { type: 'choice', choice: 'scroll_down', confidence: 0.75 },
+      target_scroll: { type: 'choice', choice: 'none', confidence: 0.75 },
+    }));
+    await expect(legacyLow.decide({
+      goal: 'Scroll down on the page',
+      snapshot: legacySnapshot,
+      previousActions: [],
+      step: 1,
+    }, live())).resolves.toEqual({ operation: 'scroll_down', confidence: 0.75 });
+  });
+});
+
+describe('browser automation progress cards do not archive into Voice Chat history (#2563)', () => {
+  it('suppresses Browser task cards in saveVoiceWindow while preserving live desktop updates, requested views, and browser receipts', async () => {
+    const { voiceWindowTurn } = await import('./chat-blocks.js');
+    const { WorkspaceCommandBroker, workspaceCommandTool } = await import('./workspace-commands.js');
+    const { windowsTurn } = await import('./windows-origin.js');
+
+    const ownerId = 'owner-browser-voice';
+    const broker = new WorkspaceCommandBroker();
+    const dispatchedViews: Array<{ viewId?: string; title?: string }> = [];
+    let sessionId = '';
+    const tab = broker.connect(ownerId, (_event, data) => {
+      const command = (data as { command?: { commandId: string; operation: string; viewId?: string; view?: { title?: string } } }).command;
+      if (command) {
+        dispatchedViews.push({ viewId: command.viewId, title: command.view?.title });
+        queueMicrotask(() => {
+          broker.acknowledge(ownerId, sessionId, command.commandId, true);
+        });
+      }
+      return true;
+    }, false, 'client-1');
+    sessionId = tab.sessionId;
+
+    const savedVoiceWindows: Array<{ sourceItemId: string; title: string }> = [];
+    const chromeTools: Record<string, unknown> = {
+      pc_open: { opened: true },
+      pc_browser_tabs: { tabs: [{ id: 'tab_1', title: 'Example', url: 'https://example.com/', focused: true }], nextOffset: null },
+      pc_browser_snapshot: {
+        ...snapshot,
+        tabId: 'tab_1',
+        title: 'Example',
+        url: 'https://example.com/',
+        elements: [],
+      },
+    };
+    const appStub = {
+      ownerObjectId: ownerId,
+      workspaceCommands: broker,
+      nowEventHub: { publish: () => {} },
+      jarvisTools: { get: (name: string) => (name in chromeTools ? { execute: async () => chromeTools[name] } : undefined), list: () => [] },
+      settingsStore: undefined,
+      conversationStore: {
+        saveVoiceWindow: vi.fn(async (_owner: string, _turnId: string, sourceItemId: string, block: { data: { view: { title: string } } }) => {
+          savedVoiceWindows.push({ sourceItemId, title: block.data.view.title });
+          return true;
+        }),
+      },
+    };
+
+    const browserReq = {
+      headers: {},
+      agentPrincipal: { kind: 'agent' },
+      principal: { objectId: ownerId },
+      server: appStub,
+      log: { info: vi.fn(), warn: vi.fn() },
+    } as unknown as FastifyRequest;
+
+    const agent = createBrowserAgent(
+      { decide: async () => ({ operation: 'done', confidence: 1 }) },
+      { generateText: async () => null, verifyCompletion: async () => ({ status: 'complete' }) },
+    );
+
+    const outcome = await voiceWindowTurn.run({ app: appStub as never, turnId: '701' }, () =>
+      windowsTurn.run({ ownerId, clientId: 'client-1', surface: 'voice' }, async () => {
+        const result = await agent.runTask({ goal: 'Open https://example.com', url: 'https://example.com' }, browserReq, live());
+        // A user-requested view on the same Voice turn still archives normally.
+        await workspaceCommandTool.execute(
+          {
+            commandId: '2ed79a11-b638-5283-84d6-a362ee8fc50e',
+            operation: 'create',
+            viewId: 'requested-summary',
+            view: {
+              version: 1,
+              title: 'Requested items',
+              renderer: 'list',
+              source: { id: 'now', status: 'complete', updatedAt: '2026-04-20T08:00:00.000Z' },
+              data: { items: [{ title: 'Item A' }] },
+            },
+          },
+          browserReq,
+          live(),
+        );
+        return result;
+      }),
+    );
+
+    expect(outcome).toMatchObject({
+      status: 'completed',
+      tabId: 'tab_1',
+      result: 'The goal was independently verified in the external browser (Chrome).',
+    });
+    expect(dispatchedViews.some((v) => v.title === 'Browser task')).toBe(true);
+    expect(savedVoiceWindows.map((w) => w.title)).toEqual(['Requested items']);
+  });
+
+  it('stops boundedly after repeated unverified done on an unchanged opened page without spinning inspections or extra verify calls (#2563)', async () => {
+    const { WorkspaceCommandBroker } = await import('./workspace-commands.js');
+    const { windowsTurn } = await import('./windows-origin.js');
+    const ownerId = 'owner-1';
+    const clientId = '11111111-1111-4111-8111-111111111111';
+    const broker = new WorkspaceCommandBroker();
+    let openCalls = 0;
+    let inspectCalls = 0;
+    let verifyCalls = 0;
+    let sessionId = '';
+    const tab = broker.connect(ownerId, (_event, data) => {
+      const command = (data as { command?: { commandId: string; operation: string } }).command;
+      if (command) {
+        queueMicrotask(() => {
+          broker.acknowledge(ownerId, sessionId, command.commandId, true);
+        });
+      }
+      return true;
+    }, false, clientId);
+    sessionId = tab.sessionId;
+    expect(broker.updateSnapshot(ownerId, sessionId, { device: { kind: 'desktop' }, windows: [], contextPanelOpen: false }, clientId)).toBe(true);
+
+    const loadedSnapshot = {
+      url: 'https://example.org/',
+      title: 'Example Home',
+      elements: [{ index: 0, role: 'link', name: 'News', value: '' }],
+    };
+    broker.windowsBrowser.connect(ownerId, sessionId, (frame) => {
+      if (frame.kind === 'open') {
+        openCalls += 1;
+        setImmediate(() => broker.windowsBrowser.receipt(ownerId, sessionId, frame.id, frame.tabId, true, { tabId: frame.tabId }));
+        return true;
+      }
+      if (frame.kind === 'inspect') {
+        inspectCalls += 1;
+        const snapshotId = `snap-${inspectCalls}`;
+        setImmediate(() => broker.windowsBrowser.receipt(ownerId, sessionId, frame.id, frame.tabId, true, {
+          tabId: frame.tabId,
+          snapshotId,
+          ...loadedSnapshot,
+        }));
+        return true;
+      }
+      return false;
+    });
+    const appStub = {
+      ownerObjectId: ownerId,
+      workspaceCommands: broker,
+      nowEventHub: { publish: () => {} },
+      jarvisTools: { get: () => undefined, list: () => [] },
+      settingsStore: undefined,
+    };
+
+    const browserReq = {
+      headers: {},
+      agentPrincipal: { kind: 'agent' },
+      principal: { objectId: ownerId },
+      server: appStub,
+      log: { info: vi.fn(), warn: vi.fn() },
+    } as unknown as FastifyRequest;
+
+    const agent = createBrowserAgent(
+      { decide: async () => ({ operation: 'done', confidence: 1 }) },
+      {
+        generateText: async () => null,
+        verifyCompletion: async () => {
+          verifyCalls += 1;
+          return { status: 'not_complete' };
+        },
+      },
+    );
+
+    const { createBrowserAgentModule } = await import('./browser-agent.js');
+    const browserDo = createBrowserAgentModule(agent).tools.find((t) => t.name === 'browser_do')!;
+    const outcome = await windowsTurn.run({ ownerId, clientId, surface: 'desktop' }, () =>
+      browserDo.execute({ goal: 'Open example.org and check the homepage', url: 'https://example.org/' }, browserReq, live()));
+
+    expect(outcome).toMatchObject({
+      status: 'unverified',
+      acted: false,
+      navigated: true,
+      steps: 2,
+      observed: { url: 'https://example.org/', title: 'Example Home' },
+    });
+    expect(outcome.result).toContain('completion could not be independently verified');
+    expect(openCalls).toBe(1);
+    expect(inspectCalls).toBe(3);
+    expect(verifyCalls).toBe(1);
   });
 });

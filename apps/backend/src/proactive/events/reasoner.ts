@@ -1,3 +1,4 @@
+import { inputCache, type InputCache } from '../../core/usage-pricing.js';
 import { isRoleModelSupported, type ModelCatalogueReader } from '../../core/model-catalog.js';
 import { FOUNDRY_SCOPE } from '../../foundry/client.js';
 import { estimateCost } from '../budget.js';
@@ -16,7 +17,7 @@ export interface ReasonerResult {
   reason?: 'model_unavailable' | 'invalid_model_output';
   decisions: OutreachDecision[];
   quiet: QuietDecision[];
-  usage?: { model: string; inputTokens: number; outputTokens: number };
+  usage?: { cache?: InputCache; model: string; inputTokens: number; outputTokens: number };
 }
 
 export interface EventReasoner {
@@ -139,7 +140,7 @@ export function createFoundryEventReasoner(options: FoundryEventReasonerOptions)
           const tokens = object(result.usage);
           if (![tokens.prompt_tokens, tokens.completion_tokens].every((count) =>
             typeof count === 'number' && Number.isSafeInteger(count) && count >= 0)) throw new InvalidModelOutput();
-          usage = { model: EVENT_REASONER_MODEL, inputTokens: tokens.prompt_tokens as number, outputTokens: tokens.completion_tokens as number };
+          usage = { ...inputCache(tokens.prompt_tokens_details, tokens.prompt_tokens as number), model: EVENT_REASONER_MODEL, inputTokens: tokens.prompt_tokens as number, outputTokens: tokens.completion_tokens as number };
           stage = 'completion_incomplete';
           if (!Array.isArray(result.choices) || result.choices.length !== 1) throw new InvalidModelOutput();
           const choice = object(result.choices[0]);

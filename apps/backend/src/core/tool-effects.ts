@@ -41,6 +41,8 @@ export const writingTools: Readonly<Record<string, ToolExecutionMetadata>> = Obj
   codex_prompt: action,
   confirm_create_issue: action,
   confirm_project_archive: action,
+  control_windows: action,
+  navigate_jarvis_ui: action,
   create_html_view: action,
   create_issue: action,
   create_project: action,

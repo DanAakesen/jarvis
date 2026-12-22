@@ -35,6 +35,7 @@ void app.whenReady().then(async()=>{
  }
 
  await click("Open Chat");await click("Expand to full app");await delay(750);
+ await click("Manual");await delay(240);
 
  for(let i=0;i<40&&!await run(()=>!!document.querySelector('[aria-label="Copy table"]'));i++)await delay(100);
  assert(await run(()=>{
@@ -73,8 +74,8 @@ void app.whenReady().then(async()=>{
  for(const width of [900,1600,1920]){
    win.setContentSize(width,920);await delay(600);
    const dims=await measure();console.log(width,dims);
-   // The thread is one readable column and the dock floats at the bottom centre of the page.
-   assert(dims.scroll&&dims.rows===14&&dims.form<=600&&dims.form>=Math.min(600,dims.page-48)-1&&dims.thread<=720&&dims.centre<=1&&dims.gap<=1&&dims.overflow<=1);
+   // The thread is one readable column and the dock floats at the bottom centre of the page; Manual keeps both to the 760 px field column.
+   assert(dims.scroll&&dims.rows===14&&dims.form<=760&&dims.form>=Math.min(760,dims.page-120)-1&&dims.thread<=760&&dims.centre<=1&&dims.gap<=1&&dims.overflow<=1);
    if(width===1600&&process.env.JARVIS_CHAT_PREVIEW){
      await run(()=>{const feed=document.querySelector('.jv-chatscroll');feed.scrollTop=feed.scrollHeight-feed.clientHeight-18;});
      await delay(180);
@@ -86,12 +87,12 @@ void app.whenReady().then(async()=>{
  assert(await run(()=>!document.querySelector(".jv-thread .orb-canvas")));
  const reply='[data-message="11"] ';
  assert(await run(s=>{
-   const head=document.querySelector(s+".jv-reply-head"), steps=head.querySelector(".jv-toolsum");
-   if(steps.ariaExpanded!=="false"||!steps.textContent.includes("2 steps")||head.querySelector(".is-bad"))return false;
-   steps.click();return true;
+   const act=document.querySelector(s+".jv-activity"), toggle=act&&act.querySelector(".jv-activity__toggle");
+   if(!toggle||toggle.ariaExpanded!=="false"||!toggle.textContent.includes("2 updates")||act.querySelector(".jv-activity__warn")||document.querySelector(s+".jv-toolsum"))return false;
+   toggle.click();return true;
  },reply));
  await delay(120);
- assert(await run(s=>document.querySelector(s+".jv-tools .is-unverified").textContent.includes("verification unavailable"),reply));
+ assert(await run(s=>document.querySelector(s+".jv-activity__list .is-unverified").textContent.includes("unverified"),reply));
  for(const expected of ["Calendar","Notes","Calendar"]){
    await run(s=>document.querySelector(s+'[aria-label="Sort by Area"]').click(),reply);
    await delay(100);
@@ -108,6 +109,6 @@ void app.whenReady().then(async()=>{
  for(let i=0;i<60&&(await measure()).page>1400;i++)await delay(50);
  await delay(400);
  const dims=await measure();console.log("split",dims);
- assert(dims.page<1400&&dims.form<=600&&dims.centre<=1&&dims.overflow<=1&&dims.gap<=1);
+ assert(dims.page<1400&&dims.form<=760&&dims.centre<=1&&dims.overflow<=1&&dims.gap<=1);
  clearTimeout(deadline);win.destroy();app.exit(0);
 }).catch(error=>{console.error(error);app.exit(1)});

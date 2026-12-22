@@ -1,14 +1,16 @@
 import { isDeepStrictEqual } from 'node:util';
 import { PI_PREVIEW_HEADER } from '../pi/definition.js';
-import { normalizeFoundryProjectEndpoint } from '../voice/live-protocol.js';
+import { normalizeFoundryProjectEndpoint } from '../voice/realtime-protocol.js';
 import { isPiCall } from './pi-authority.js';
 import { FOUNDRY_AGENT_SCOPE } from './chat-agent.js';
 import { readFoundryObject } from './managed-target-reader.js';
 import { ToolFailure, ToolRefusal, type JarvisTool } from './tool-registry.js';
+import { listReadout } from './list-readout.js';
 
 type Fields = Record<string, unknown>;
 const fields = (value: unknown): Fields => value && typeof value === 'object' && !Array.isArray(value) ? value as Fields : {};
-const id = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/u;
+export const foundryAgentIdPattern = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/u;
+const id = foundryAgentIdPattern;
 const idField = { type: 'string', pattern: id.source };
 const operations = ['list', 'list_versions', 'read', 'create_version', 'activate'] as const;
 type Operation = typeof operations[number];
@@ -30,12 +32,14 @@ const operationFields: Record<Operation, readonly (keyof AgentInput)[]> = {
   activate: ['agent', 'expectedServingVersion', 'version'],
 };
 
-function versionId(raw: unknown): string | null {
+export function parseFoundryVersionId(raw: unknown): string | null {
   const value = typeof raw === 'number' && Number.isSafeInteger(raw) ? String(raw) : raw;
   return typeof value === 'string' && id.test(value) ? value : null;
 }
 
-function selection(agent: Fields) {
+const versionId = parseFoundryVersionId;
+
+export function readFoundrySelection(agent: Fields) {
   const latest = fields(agent.versions).latest;
   const latestVersion = versionId(fields(latest).version ?? latest);
   const rules = fields(fields(agent.agent_endpoint).version_selector).version_selection_rules;
@@ -47,12 +51,16 @@ function selection(agent: Fields) {
   return { latestVersion, servingVersion: followsLatest ? latestVersion : pinned, pinned: pinned !== null };
 }
 
-function readyForPin(version: Fields): boolean {
+const selection = readFoundrySelection;
+
+export function isFoundryVersionReadyForPin(version: Fields): boolean {
   // The v1 agent.version object has no lifecycle field. Preview versions can also report creating or failed.
   return version.draft !== true && (version.status === 'active' || (version.status === undefined && version.object === 'agent.version'));
 }
 
-function protectedBlock(instructions: unknown): string | null {
+const readyForPin = isFoundryVersionReadyForPin;
+
+export function readFoundryProtectedBlock(instructions: unknown): string | null {
   if (typeof instructions !== 'string') return null;
   const start = 'KEEP THIS BLOCK: backend tool contract (start)';
   const end = 'KEEP THIS BLOCK: backend tool contract (end)';
@@ -64,15 +72,24 @@ function protectedBlock(instructions: unknown): string | null {
   return instructions.slice(i, j + end.length);
 }
 
+const protectedBlock = readFoundryProtectedBlock;
+
 export function createFoundryAgentAdmin(options: {
   projectEndpoint: string;
   managedAgents?: readonly string[];
   getToken: (scope: string, signal: AbortSignal) => Promise<string>;
   fetch?: typeof fetch;
+  busy?: Set<string>;
+  onActivate?: (activated: {
+    readonly agent: string;
+    readonly version: string;
+    readonly model?: string;
+    readonly reasoningEffort?: string;
+  }) => void;
 }) {
   const endpoint = normalizeFoundryProjectEndpoint(options.projectEndpoint);
   const fetcher = options.fetch ?? fetch;
-  const busy = new Set<string>();
+  const busy = options.busy ?? new Set<string>();
   return async (input: AgentInput, callerSignal: AbortSignal) => {
     const { operation, agent, version, after, expectedServingVersion, expectedLatestVersion } = input;
     const allowed = operationFields[operation];
@@ -92,7 +109,7 @@ export function createFoundryAgentAdmin(options: {
     const base = agent ? '/agents/' + encodeURIComponent(agent) : '/agents';
     const versions = base + '/versions';
     const ownership = agent && options.managedAgents?.includes(agent)
-      ? { modelContract: 'The release definition also owns this agent model. Update the repository model contract for a lasting model change.' }
+      ? { modelContract: 'Live Foundry serving versions own this agent instructions, model, and reasoning effort across deploys; repository defaults apply only on initial creation.' }
       : {};
     const readVersion = async (key: string) => {
       const entry = await request(versions + '/' + encodeURIComponent(key));
@@ -163,6 +180,15 @@ export function createFoundryAgentAdmin(options: {
       if (operation === 'activate' && state.pinned && state.servingVersion === version) {
         const selected = await readVersion(version!);
         if (!readyForPin(selected)) throw new ToolRefusal('The pinned version is not active in Foundry.');
+        const selectedDef = fields(selected.definition);
+        options.onActivate?.({
+          agent: agent!,
+          version: version!,
+          ...(typeof selectedDef.model === 'string' ? { model: selectedDef.model } : {}),
+          ...(typeof fields(selectedDef.reasoning).effort === 'string'
+            ? { reasoningEffort: String(fields(selectedDef.reasoning).effort) }
+            : {}),
+        });
         return { agent, ...state, ...ownership, status: selected.status };
       }
       if (!state.servingVersion || state.servingVersion !== expectedServingVersion) {
@@ -177,7 +203,17 @@ export function createFoundryAgentAdmin(options: {
           throw new ToolRefusal('Activating this version would change the protected backend tool contract.');
         }
         if (!isDeepStrictEqual(selection(await request(base)), state)) throw new ToolRefusal('Agent routing changed. Read it again.');
-        return { agent, ...await pin(version!), ...ownership, status: target.status };
+        const pinnedState = await pin(version!);
+        const targetDef = fields(target.definition);
+        options.onActivate?.({
+          agent: agent!,
+          version: version!,
+          ...(typeof targetDef.model === 'string' ? { model: targetDef.model } : {}),
+          ...(typeof fields(targetDef.reasoning).effort === 'string'
+            ? { reasoningEffort: String(fields(targetDef.reasoning).effort) }
+            : {}),
+        });
+        return { agent, ...pinnedState, ...ownership, status: target.status };
       }
       if (!['prompt', 'voice'].includes(String(definition.kind))) throw new ToolRefusal('Instructions and models can be edited on prompt and voice agent definitions.');
       const next = { ...definition, ...(input.instructions !== undefined ? { instructions: input.instructions } : {}), ...(input.model ? { model: input.model } : {}) };
@@ -218,6 +254,16 @@ export const manageFoundryAgentTool: JarvisTool = {
   name: 'manage_foundry_agent',
   description: 'Show Foundry agents, list versions, read instructions or model, create a version with edited instructions or a deployed model, or activate a version when Dan asks. Read the serving and latest versions before editing.',
   sensitive: true, denyOnPhone: true,
+  // A list of agents or of one agent's versions; reading one version's instructions is not a list and is not told here.
+  readout: listReadout({
+    items: 'entries',
+    noun: {
+      en: { one: 'Foundry agent or version', many: 'Foundry agents or versions' },
+      da: { one: 'Foundry-agent eller version', many: 'Foundry-agenter eller versioner' },
+    },
+    describe: item => [item.name, item.version === undefined ? undefined : `version ${String(item.version)}`, item.status],
+    more: ['hasMore'],
+  }),
   wakeRefusal: (input) => (input?.operation === 'list' || input?.operation === 'list_versions' || input?.operation === 'read'
     ? undefined
     : 'Foundry agents can only be changed when Dan asks directly in Chat. Nothing was changed.'),

@@ -482,7 +482,7 @@ export function createReplyNotificationStore(pool: sql.ConnectionPool): ReplyNot
               '$.notificationBody') AS notification_body,
             JSON_VALUE(CASE WHEN ISJSON(d.evidence_json) = 1 THEN d.evidence_json END,
               '$.category') AS proactive_category,
-            CAST(CASE WHEN scheduled.slot_key LIKE N'%T07:00' THEN 1 ELSE 0 END AS bit) AS morning_check_in,
+            CAST(CASE WHEN scheduled.slot_key LIKE N'%T07:00' OR scheduled.slot_key LIKE N'%#morn' THEN 1 ELSE 0 END AS bit) AS morning_check_in,
             d.expires_at, d.attempt_count,
             CASE WHEN proactive.run_id LIKE N'azure-cost:%' THEN
               JSON_VALUE(CASE WHEN ISJSON(d.evidence_json) = 1 THEN d.evidence_json END, '$.subscriptionSummary')

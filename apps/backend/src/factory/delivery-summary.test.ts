@@ -163,6 +163,14 @@ describe('Factory delivery status', () => {
     expect(merged.state).toBe('merged');
   });
 
+  it('never looks up a deployment for a merge into a round branch', async () => {
+    const fixture = app({ ...pull, state: 'merged', mergeSha: 'c'.repeat(40), baseBranch: 'round/windows-1' });
+    const issueForActions = vi.fn(async () => 'actions-token');
+    Object.assign(fixture.githubAppTokenIssuer!, { issueForActions });
+    expect((await readFactoryDelivery(fixture, '25'))?.deployment).toEqual({ status: 'unknown', url: null });
+    expect(issueForActions).not.toHaveBeenCalled();
+  });
+
   it('marks a worker that failed before PR creation and still ends the rail at merge', async () => {
     const fixture = app(pull);
     const taskStore = fixture.taskStore as unknown as { get: ReturnType<typeof vi.fn> };

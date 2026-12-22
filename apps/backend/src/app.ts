@@ -18,6 +18,7 @@ import type { OwnerSessionService } from './auth/session/service.js';
 import { OwnerSessionConnectionRegistry } from './auth/session/connections.js';
 import type { TokenVerifier } from './auth/verify.js';
 import { coreModule } from './core/index.js';
+import { microsoftDecisionDeployment } from './core/decision-provider.js';
 import { createEventHub } from './core/event-hub.js';
 import type { JarvisActivityHub } from './core/activity.js';
 import { BackgroundJobRegistry } from './core/jobs.js';
@@ -42,8 +43,10 @@ import { HealthProcessingWorker } from './health/health/worker.js';
 import type { SqlHealthProcessor } from './health/health/processor.js';
 import { registerHealthCapabilityRoutes } from './health/health-upload/capability-routes.js';
 import type { SqlHealthCapabilities } from './health/health-upload/sql-capabilities.js';
-import type { SettingsStore } from './core/settings.js';
+import { createPiBudgetSettings, type PiBudgetSettings } from './pi/budget-settings.js';
+import type { RuntimeModelAssignments, SettingsStore } from './core/settings.js';
 import { fallbackModelCatalogue, type ModelCatalogueReader } from './core/model-catalog.js';
+import type { CodexCatalogueReader } from './core/codex-model-catalog.js';
 import type { NowFeedEventHub, NowFeedStore, NowFeedUpdate } from './core/now.js';
 import type { CredentialStatusStore } from './credentials/credential-status.js';
 import { SystemHealthDiagnostics } from './core/system-health.js';
@@ -60,9 +63,13 @@ import type { TaskStatusNotificationStore } from './database/task-status-notific
 import type { GitHubIssueClient } from './github/issues.js';
 import { recordIssueTaskProgress } from './factory/issues.js';
 import { WorkspaceCommandBroker } from './core/workspace-commands.js';
+import { WindowsAppDecisionTurnLedger } from './core/windows-app-decision-adapter.js';
+import { UiNavigationBroker } from './ui-navigation/index.js';
+import type { DecisionResolver } from './core/decision-provider.js';
 import type { AppleMapsServer } from './core/apple-maps-server.js';
 import type { WorkspaceHtmlArtifactStore } from './database/workspace-html-artifact-store.js';
 import type { ConversationAttachmentStore } from './database/conversation-attachment-store.js';
+import type { AppearanceBackdropStore } from './database/appearance-backdrop-store.js';
 import type { ConversationSummaryStore } from './database/conversation-summary-store.js';
 import { startConversationAttachmentCleanupJob } from './core/conversation-attachment-cleanup.js';
 import { createTaskStatusNotificationHandler } from './factory/task-status-notifications.js';
@@ -90,6 +97,9 @@ import { installInboxCaptureLimits } from './auth/inbox-rate-limit.js';
 import type { InboxCaptureCredentials } from './auth/inbox-capture-credential.js';
 import type { PiAuth } from './auth/pi-credential.js';
 import { ChatBlockBuffer } from './core/chat-blocks.js';
+import { WorkContext } from './core/work-context.js';
+import { DraftHandoffs } from './core/draft-handoff.js';
+import { NativeResultBuffer } from './core/native-results.js';
 
 export interface BuildAppOptions {
   readonly watchTranscriber?: WatchTranscriber;
@@ -135,7 +145,10 @@ export interface BuildAppOptions {
   readonly eventHub?: TaskEventHub;
   readonly settingsStore?: SettingsStore;
   readonly modelCatalogue?: ModelCatalogueReader;
+  readonly codexModelCatalogue?: CodexCatalogueReader;
+  readonly runtimeModelAssignments?: () => RuntimeModelAssignments;
   readonly foundryAgentAdmin?: FoundryAgentAdmin | null;
+  readonly piSettings?: import('./pi/settings.js').PiSettingsService | null;
   readonly modelDeploymentWorkflow?: ModelDeploymentWorkflow | null;
   readonly credentialStatusStore?: CredentialStatusStore;
   readonly renewCodexCredential?: () => ReturnType<typeof runCodexRenewalOnce>;
@@ -150,6 +163,7 @@ export interface BuildAppOptions {
   readonly jarvisActivityHub?: JarvisActivityHub;
   readonly conversationStore?: ConversationStore;
   readonly conversationAttachments?: ConversationAttachmentStore;
+  readonly appearanceBackdrop?: AppearanceBackdropStore;
   readonly conversationSummaryStore?: ConversationSummaryStore;
   readonly attachmentVision?: {
     (image: Buffer, contentType: string, signal: AbortSignal): Promise<string>;
@@ -166,6 +180,18 @@ export interface BuildAppOptions {
   readonly phoneSessionStore?: PhoneSessionStore | null;
   readonly taskStatusNotificationStore?: TaskStatusNotificationStore | null;
   readonly workspaceCommands?: WorkspaceCommandBroker;
+  /** Shared per-app turn ledger for once-only Windows v2 fast-path dispatch across Chat and Voice (#2563). */
+  readonly windowsAppTurnLedger?: WindowsAppDecisionTurnLedger;
+  /** Contextual Jarvis UI navigation broker for iPhone and Windows sessions (#2611). */
+  readonly uiNavigation?: UiNavigationBroker;
+  /** Optional single-attempt Decision provider for ambiguous UI navigation disambiguation (#2611). */
+  readonly uiNavigationDecisionProvider?: DecisionResolver;
+  /** Canonical IANA time zone for owner-relative date resolution (defaults to config.googleTimeZone ?? 'Europe/Copenhagen'). */
+  readonly ownerTimeZone?: string;
+  /** Shared PI monthly budget settings resolver/editor for `/settings/pi-budget` and PI admission/status. */
+  readonly piBudgetSettings?: PiBudgetSettings;
+  /** Deployed PI monthly cap in DKK used when `piBudgetSettings` is not supplied directly. */
+  readonly piDefaultMonthlyCapDkk?: number;
   /** Apple Maps Server API; production supplies it only when the APPLE_MAPS_* settings are present. */
   readonly appleMapsServer?: AppleMapsServer;
   readonly workspaceHtmlArtifacts?: Pick<WorkspaceHtmlArtifactStore, 'read'> & Partial<Pick<WorkspaceHtmlArtifactStore, 'readVersion'>>;
@@ -181,6 +207,9 @@ declare module 'fastify' {
   }
   interface FastifyInstance {
     ownerObjectId: string;
+    voiceStartupGreetingDefault: boolean;
+    /** Shared by reference with every module context: set by the Live trial module once its call route is mounted. */
+    liveVoiceAvailability: { enabled: boolean };
     backendLogsConfigured: boolean;
     backendLogAuthorizationProbe: BackendLogAuthorizationProbe | null;
     ownerSessionConnections: OwnerSessionConnectionRegistry | null;
@@ -196,13 +225,17 @@ declare module 'fastify' {
     githubIssueClient: GitHubIssueClient | null;
     factoryBoardReader: FactoryBoardReader;
     factoryBoardCache: FactoryBoardCache;
-    publishFactoryBoardChange(projectId: string, origin: 'task_event' | 'github_webhook' | 'factory_action', reqId?: string): void;
+    publishFactoryBoardChange(projectId: string, origin: 'task_event' | 'github_webhook' | 'factory_action' | 'reconcile', reqId?: string): void;
     githubRepositoryCatalog: GitHubRepositoryCatalog | null;
     taskController: TaskController | null;
     eventHub: TaskEventHub;
     settingsStore: SettingsStore | null;
+    piBudgetSettings: PiBudgetSettings | null;
     modelCatalogue: ModelCatalogueReader;
+    codexModelCatalogue: CodexCatalogueReader | null;
+    runtimeModelAssignments: () => RuntimeModelAssignments;
     foundryAgentAdmin: FoundryAgentAdmin | null;
+    piSettings: import('./pi/settings.js').PiSettingsService | null;
     modelDeploymentWorkflow: ModelDeploymentWorkflow | null;
     credentialStatusStore: CredentialStatusStore | null;
     renewCodexCredential: (() => ReturnType<typeof runCodexRenewalOnce>) | null;
@@ -212,6 +245,7 @@ declare module 'fastify' {
     jarvisActivityHub: JarvisActivityHub;
     conversationStore: ConversationStore | null;
     conversationAttachments: ConversationAttachmentStore | null;
+    appearanceBackdrop: AppearanceBackdropStore | null;
     conversationSummaryStore: ConversationSummaryStore | null;
     attachmentVision: BuildAppOptions['attachmentVision'] | null;
     onConversationSessionEnded: (sessionId: string) => void;
@@ -233,6 +267,10 @@ declare module 'fastify' {
     taskStatusNotificationStore: TaskStatusNotificationStore | null;
     reconcileFactoryDelivery: (mapping: GithubWebhookMapping) => Promise<void>;
     workspaceCommands: WorkspaceCommandBroker;
+    windowsAppTurnLedger: WindowsAppDecisionTurnLedger;
+    uiNavigation: UiNavigationBroker;
+    uiNavigationDecisionProvider: DecisionResolver | undefined;
+    ownerTimeZone: string;
     appleMapsServer: AppleMapsServer | null;
     workspaceHtmlArtifacts: NonNullable<BuildAppOptions['workspaceHtmlArtifacts']> | null;
     backgroundJobs: BackgroundJobRegistry;
@@ -285,6 +323,7 @@ export function buildApp(config: BackendConfig, logger: Logger = createLogger(co
   app.decorateRequest('requestStartedAt', 0);
   app.addHook('onRequest', async (request, reply) => {
     request.requestStartedAt = performance.now();
+    if (request.routeOptions.url?.startsWith('/mail/')) reply.header('Cache-Control','private, no-store');
     request.log.info({
       method: request.method,
       ...(request.routeOptions.url === undefined ? {} : { route: request.routeOptions.url }),
@@ -310,6 +349,8 @@ export function buildApp(config: BackendConfig, logger: Logger = createLogger(co
   if (options.inboxCapture) installInboxCaptureLimits(app, config.auth.ownerObjectId);
   installAuthentication(app, config, options.auth, options.nutritionExportAuth, options.healthUpload?.enabled === true, ownerSessions, options.watchCredentials, options.inboxCapture?.credentials, options.piAuth);
   app.decorate('ownerObjectId', config.auth.ownerObjectId);
+  app.decorate('voiceStartupGreetingDefault', config.voiceStartupGreetingEnabled);
+  app.decorate('liveVoiceAvailability', { enabled: false });
   app.decorate('notifyApproval', options.notifyApproval ?? (() => {}));
   app.decorate('awaitReplyNotificationApproval', options.awaitReplyNotificationApproval ?? (async () => {}));
   app.decorate('notifyReply', options.notifyReply ?? (() => {}));
@@ -376,7 +417,7 @@ export function buildApp(config: BackendConfig, logger: Logger = createLogger(co
   const factoryBoardVersions = new Map<string, number>();
   app.decorate('publishFactoryBoardChange', (
     projectId: string,
-    origin: 'task_event' | 'github_webhook' | 'factory_action',
+    origin: 'task_event' | 'github_webhook' | 'factory_action' | 'reconcile',
     reqId?: string,
   ) => {
     const version = (factoryBoardVersions.get(projectId) ?? 0) + 1;
@@ -414,12 +455,36 @@ export function buildApp(config: BackendConfig, logger: Logger = createLogger(co
   app.decorate('onConversationSessionEnded', options.onConversationSessionEnded ?? (() => {}));
   const workspaceCommands = options.workspaceCommands ?? new WorkspaceCommandBroker();
   app.decorate('workspaceCommands', workspaceCommands);
+  // Each Windows internal-browser frame is logged by fixed kind and outcome only (#2553).
+  workspaceCommands.windowsBrowser.log ??= app.log;
+  const uiNavigation = options.uiNavigation ?? new UiNavigationBroker({ logger: app.log });
+  app.decorate('uiNavigation', uiNavigation);
+  app.decorate('uiNavigationDecisionProvider', options.uiNavigationDecisionProvider);
   app.decorate('appleMapsServer', options.appleMapsServer ?? null);
   app.decorate('workspaceHtmlArtifacts', options.workspaceHtmlArtifacts ?? null);
   app.addHook('onClose', async () => { workspaceCommands.dispose(); });
   app.decorate('settingsStore', options.settingsStore ?? null);
+  app.decorate('piBudgetSettings', options.piBudgetSettings ?? (options.settingsStore
+    ? createPiBudgetSettings({
+      settingsStore: options.settingsStore,
+      defaultCapDkk: options.piDefaultMonthlyCapDkk ?? config.pi?.monthlyCapDkk ?? 100,
+    })
+    : null));
   app.decorate('modelCatalogue', options.modelCatalogue ?? { read: async () => fallbackModelCatalogue() });
+  app.decorate('codexModelCatalogue', options.codexModelCatalogue ?? null);
+  const foundryConfigured = Boolean(config.foundryEndpoints || config.foundryProjectEndpoint);
+  app.decorate('runtimeModelAssignments', options.runtimeModelAssignments ?? (() => ({
+    ...(config.foundryVoiceDeploymentName ? { voice: config.foundryVoiceDeploymentName } : {}),
+    ...(config.voiceTranscriptionModel ? { transcription: config.voiceTranscriptionModel } : {}),
+    ...(foundryConfigured || config.microsoftDecisionDeploymentName
+      ? {
+        decision: config.microsoftDecisionDeploymentName ?? microsoftDecisionDeployment,
+        decisionProviderConfigured: foundryConfigured,
+      }
+      : {}),
+  })));
   app.decorate('foundryAgentAdmin', options.foundryAgentAdmin ?? null);
+  app.decorate('piSettings', options.piSettings ?? null);
   app.decorate('modelDeploymentWorkflow', options.modelDeploymentWorkflow ?? null);
   app.decorate('credentialStatusStore', options.credentialStatusStore ?? null);
   app.decorate('renewCodexCredential', options.renewCodexCredential ?? null);
@@ -428,11 +493,19 @@ export function buildApp(config: BackendConfig, logger: Logger = createLogger(co
   if (options.usageBilling) app.addHook('onClose', () => options.usageBilling!.close());
   app.decorate('conversationStore', options.conversationStore ?? null);
   app.decorate('chatBlocks', new ChatBlockBuffer());
+  app.decorate('workContext', new WorkContext());
+  app.decorate('draftHandoffs', new DraftHandoffs());
+  // Every confirmed Windows scroll stop reaches the owner's work context, including one a Voice command made that no Chat turn saw.
+  workspaceCommands.windowsBrowser.onScrollStopped = ({ owner, motion, stopId, evidence }) => {
+    app.workContext.recordScrollStop(owner, { motion, stopId, ...(evidence ? { evidence } : {}) });
+  };
+  app.decorate('nativeResults', new NativeResultBuffer());
   app.decorate('proactiveConversationContext', options.proactiveConversationContext ?? null);
   app.decorate('conversationRuntimeTests', options.conversationRuntimeTests ?? null);
   app.decorate('managedRuntime', options.managedRuntime ?? null);
   app.decorate('piAgent', options.piAgent ?? null);
   app.decorate('conversationAttachments', options.conversationAttachments ?? null);
+  app.decorate('appearanceBackdrop', options.appearanceBackdrop ?? null);
   app.decorate('conversationSummaryStore', options.conversationSummaryStore ?? null);
   if (options.conversationAttachments) {
     const store = options.conversationAttachments;
@@ -452,6 +525,8 @@ export function buildApp(config: BackendConfig, logger: Logger = createLogger(co
   }
   app.decorate('conversationAgent', options.conversationAgent ?? null);
   app.decorate('reflexClassifier', options.reflexClassifier ?? null);
+  app.decorate('windowsAppTurnLedger', options.windowsAppTurnLedger ?? new WindowsAppDecisionTurnLedger());
+  app.decorate('ownerTimeZone', options.ownerTimeZone ?? config.googleTimeZone ?? 'Europe/Copenhagen');
   app.decorate('approvalInterpreter', options.approvalInterpreter ?? createApprovalInterpreter());
   app.decorate('browserAgent', options.browserAgent ?? null);
   app.decorate('ownerInteractions', options.ownerInteractions ?? null);

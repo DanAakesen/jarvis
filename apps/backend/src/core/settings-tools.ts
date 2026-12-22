@@ -1,19 +1,22 @@
 import { modelRoles } from '@jarvis/contracts';
 import type { FastifyRequest } from 'fastify';
 import {
-  publishSettingsChanged, readSettings, settingsFieldsForCatalogue, settingsOptionsForCatalogue, settingsPatchRefusal,
+  InternalSettingConflict, publishSettingsChanged, readSettings, settingsFieldsForCatalogue, settingsOptionsForCatalogue, settingsPatchRefusal,
   validateSettingsPatch, type SettingsPatch,
 } from './settings.js';
+import { readCatalogueWithCodex } from './model-catalog.js';
 import { ToolRefusal, type JarvisTool } from './tool-registry.js';
 import { isRecord, receiptName, type ToolReceipt } from './tool-receipt.js';
 import { hasCredentialMarker } from './memory-policy.js';
-import { recordWorkMirrorEmailChange } from '../google/calendar-mirror.js';
+import { planWorkMirrorEmailChange } from '../google/calendar-mirror.js';
 import { readDeviceLocation } from '../proactive/sources/location.js';
+import { backdropPictureProblem, backdropPictureRemoved, pruneAfterBackdropSave } from './appearance-backdrop.js';
+import { isPiWake } from './pi-authority.js';
 
 const getSettingsSchema = {
   type: 'object',
   properties: {
-    area: { type: 'string', enum: ['identity', 'aboutMe', 'roles', 'voice', 'memory', 'calendar', 'timeouts', 'appearance', 'personality', 'decisions', 'homeBrief', 'location'] },
+    area: { type: 'string', enum: ['identity', 'aboutMe', 'roles', 'voice', 'memory', 'calendar', 'timeouts', 'appearance', 'personality', 'decisions', 'homeBrief', 'homeBriefing', 'location'] },
   },
   additionalProperties: false,
 } as const;
@@ -29,6 +32,11 @@ const updateSettingsSchema = {
 
 function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function touchesCodexSettings(value: unknown): boolean {
+  if (!isObject(value)) return false;
+  return Object.hasOwn(value, 'codex') || (isObject(value.roles) && Object.hasOwn(value.roles, 'codex'));
 }
 
 function confirmationSummary(patch: SettingsPatch): string | null {
@@ -64,33 +72,64 @@ export async function applySettingsPatch(
   }
   const store = request.server.settingsStore;
   if (!store) throw new ToolRefusal('Settings are unavailable.');
-  const catalogue = await request.server.modelCatalogue.read();
+  const catalogue = touchesCodexSettings(value)
+    ? await readCatalogueWithCodex(request.server.modelCatalogue, request.server.codexModelCatalogue)
+    : await request.server.modelCatalogue.read();
   const current = await readSettings(store, catalogue);
   const patch = validateSettingsPatch(value, catalogue, current);
   if (!patch) throw new ToolRefusal(settingsPatchRefusal(value, catalogue, current));
 
   const summary = confirmationSummary(patch);
+  // A picture is only ever one the owner has stored; PI names it by its revision and never sends or reads its bytes.
+  const namedPictureProblem = await backdropPictureProblem(request.server.appearanceBackdrop, patch.appearance?.['backdrop-image']);
+  if (namedPictureProblem) throw new ToolRefusal(namedPictureProblem.error);
+  // Removing or replacing the saved picture deletes the owner's stored copy, so it follows the existing DELETE rule:
+  // never from a background check, and through the same owner interaction as any other PI delete.
+  const removal = backdropPictureRemoved(current.appearance['backdrop-image'], patch.appearance);
+  if (removal && isPiWake(request)) {
+    throw new ToolRefusal('A background check never deletes Dan’s saved backdrop picture. Nothing was changed.');
+  }
   const save = async () => {
     signal.throwIfAborted();
     const latest = await readSettings(store, catalogue);
     const acceptedPatch = validateSettingsPatch(value, catalogue, latest);
     if (!acceptedPatch) throw new ToolRefusal(settingsPatchRefusal(value, catalogue, latest));
+    const pictureProblem = await backdropPictureProblem(request.server.appearanceBackdrop, acceptedPatch.appearance?.['backdrop-image']);
+    if (pictureProblem) throw new ToolRefusal(pictureProblem.error);
+    // A removal that was not the one authorised above, because the saved picture changed meanwhile, is not carried out.
+    const removed = backdropPictureRemoved(latest.appearance['backdrop-image'], acceptedPatch.appearance);
+    if (removed !== null && removed !== removal) throw new ToolRefusal('The saved backdrop picture changed. Nothing was changed.');
     const embeddingModelChanged = acceptedPatch.roles?.embedding?.model !== undefined &&
       acceptedPatch.roles.embedding.model !== latest.roles.embedding.model;
-    await store.write(acceptedPatch);
-    const workMirrorChanged = acceptedPatch.calendar?.workMirrorEmail !== undefined
-      ? await recordWorkMirrorEmailChange(store, latest.calendar.workMirrorEmail, acceptedPatch.calendar.workMirrorEmail)
-      : false;
+    let workMirrorChanged: boolean;
+    for (let attempt = 0; ; attempt += 1) {
+      const plan = acceptedPatch.calendar?.workMirrorEmail !== undefined
+        ? await planWorkMirrorEmailChange(store, latest.calendar.workMirrorEmail, acceptedPatch.calendar.workMirrorEmail)
+        : undefined;
+      try {
+        await store.write(acceptedPatch, undefined, undefined, undefined, plan?.writes);
+        workMirrorChanged = plan?.runBackground ?? false;
+        break;
+      } catch (error) {
+        if (!(error instanceof InternalSettingConflict) || attempt >= 4) throw error;
+      }
+    }
     publishSettingsChanged(request.server);
     if (embeddingModelChanged) await request.server.onEmbeddingModelChanged?.(request.server.backgroundJobs);
     if (workMirrorChanged) await request.server.onCalendarWorkMirrorChanged?.(request.server.backgroundJobs);
-    return readSettings(store, catalogue);
+    const saved = await readSettings(store, catalogue);
+    if (acceptedPatch.appearance && Object.keys(acceptedPatch.appearance).some((key) => key.startsWith('backdrop'))) {
+      await pruneAfterBackdropSave(request.server.appearanceBackdrop, saved.appearance['backdrop-image'], removed,
+        () => request.log.warn('appearance.backdrop_prune_failed'));
+    }
+    return saved;
   };
 
-  if (!summary) return save();
+  if (!summary && !removal) return save();
   const notifications = request.server.ownerInteractions;
   if (!notifications) throw new ToolRefusal('Action execution is unavailable; no settings were changed.');
-  return notifications.runRequested('other', summary, save, signal);
+  const actionSummary = [summary, removal ? 'Remove your saved backdrop picture.' : null].filter(Boolean).join(' ');
+  return notifications.runRequested(removal ? 'delete' : 'other', actionSummary, save, signal);
 }
 
 export const getCurrentLocationTool: JarvisTool = {
@@ -175,7 +214,7 @@ const updateSettingsReceipt: ToolReceipt = {
 
 export const getSettingsTool: JarvisTool = {
   name: 'get_settings',
-  description: 'Read non-secret settings and valid options before updates. Use the calendar area for work calendar mirror (calendar.workMirrorEmail, calendar.workMirrorPrivate) and phone event alerts (calendar.eventAlerts). Use the aboutMe or identity area in an owner turn for recent profile changes and their sources. The location area reports only the last passive approximate observation and its time. Use get_current_location for the current position.',
+  description: 'Read non-secret settings and valid options before updates. Use the calendar area for work calendar mirror (calendar.workMirrorEmail, calendar.workMirrorPrivate) and phone event alerts (calendar.eventAlerts). Use the aboutMe or identity area in an owner turn for recent profile changes and their sources. The location area reports only the last passive approximate observation and its time. The read-only Home briefing rules (options.homeBriefingFixed) come in full with the homeBriefing area; the all-areas read holds only a pointer to them and the notice about a withheld instruction. Use get_current_location for the current position.',
   inputSchema: getSettingsSchema,
   sensitive: true,
   async execute(input, request, signal) {
@@ -183,12 +222,14 @@ export const getSettingsTool: JarvisTool = {
     const area = isObject(input) ? input.area : undefined;
     if (area === 'location') return readDeviceLocation(store ?? undefined, new Date(), signal);
     if (!store) throw new ToolRefusal('Settings are unavailable.');
-    const catalogue = await request.server.modelCatalogue.read();
+    const catalogue = area === undefined || area === 'roles'
+      ? await readCatalogueWithCodex(request.server.modelCatalogue, request.server.codexModelCatalogue)
+      : await request.server.modelCatalogue.read();
     const settings = await readSettings(store, catalogue);
-    const options = settingsOptionsForCatalogue(catalogue);
+    const options = settingsOptionsForCatalogue(catalogue, request.server.runtimeModelAssignments?.(), settings);
     const fields = settingsFieldsForCatalogue(catalogue, settings);
     const optionKeys = {
-      roles: ['roles', 'reasoningEfforts', 'jarvisModels', 'codexModels', 'codexReasoningEfforts', 'copilotModels', 'copilotReasoningEfforts'],
+      roles: ['roles', 'reasoningEfforts', 'jarvisModels', 'codexModels', 'codexReasoningEfforts', 'copilotModels', 'copilotReasoningEfforts', 'taskOnlyModels'],
       voice: [],
       memory: ['memorySettings'],
       calendar: [],
@@ -198,9 +239,15 @@ export const getSettingsTool: JarvisTool = {
       identity: [],
       aboutMe: [],
       homeBrief: [],
-      decisions: ['decisionProviders'],
+      homeBriefing: ['homeBriefingFixed'],
+      decisions: ['decisionProviders', 'decisionProviderModels'],
     } as const;
-    if (area === undefined) return { settings, options, fields };
+    if (area === undefined) {
+      // The full Home briefing rules are long and come with area homeBriefing; a short pointer keeps the all-areas read under the call_tool size limit and still says where they are.
+      const { homeBriefingFixed, ...rest } = options;
+      const pointer = { read: 'Call get_settings with area homeBriefing for the fixed Home rules, what the code checks and how your instruction is sent.', notice: homeBriefingFixed.notice };
+      return { settings, options: { ...rest, homeBriefingFixed: pointer }, fields };
+    }
     if (typeof area !== 'string' || !Object.hasOwn(optionKeys, area)) {
       throw new ToolRefusal(`Invalid area. Valid values: ${Object.keys(optionKeys).join(', ')}.`);
     }

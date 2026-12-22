@@ -32,6 +32,14 @@ describe('proactive_x_watch', () => {
     await expect(call({ operation: 'list' })).resolves.toEqual({ watches: [existing, watch] });
   });
 
+  it('keeps ranked rows across the PI add and the next settings read', async () => {
+    const { call, setWatches } = fixture();
+    const ranked = { ...existing, priority: 'normal' };
+    setWatches([ranked]);
+    await call({ operation: 'add', kind: 'topic', interest: 'Station repairs' });
+    expect(await call({ operation: 'list' })).toMatchObject({ watches: [ranked, { priority: 'normal' }] });
+  });
+
   it('rebases an add over an edit from another device', async () => {
     const { call, write, setWatches } = fixture();
     const edited = { ...existing, enabled: false };

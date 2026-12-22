@@ -57,8 +57,9 @@ export interface NowFeedStore {
 export type NowFeedStatusKind = 'pull_request_ready' | 'deployment_failed' | 'approval_pending';
 
 export type NowFeedUpdate =
+  | { type:'mail_send_receipt'; data:import('@jarvis/contracts').MailSendEvent }
   | { type: 'refresh' }
-  | { type: 'settings_changed' }
+  | { type: 'settings_changed'; scope?: 'models' }
   | { type: 'status'; kind: NowFeedStatusKind }
   | { type: 'food_estimate_result'; sessionId: string; sourceMessageId: string; summary: string }
   | { type: 'food_estimate_pending'; sessionId: string; sourceMessageId: string; confirmation: BrowserConfirmation }
@@ -248,7 +249,15 @@ export function registerNowRoutes(app: FastifyInstance) {
     };
     unsubscribe = app.nowEventHub.subscribe((event) => {
       if (closed) return;
-      if (event.type === 'settings_changed') return;
+      if (event.type === 'mail_send_receipt') {
+        if (windowsSessionId && !writeSseEvent(response,{event:'mail_send_receipt',data:event.data})) end();
+        return;
+      }
+      if (event.type === 'settings_changed') {
+        if (event.scope !== 'models') return;
+        if (!writeSseEvent(response, { event: 'settings_changed', data: {} })) end();
+        return;
+      }
       const frame: NowSseEvent = event.type === 'board'
         ? { event: 'board', data: { projectId: event.projectId, version: event.version } }
         : { event: 'now', data: {} };
@@ -267,7 +276,14 @@ export function registerNowRoutes(app: FastifyInstance) {
     if (request.ownerSession) {
       unregisterSessionConnection = app.ownerSessionConnections?.register(request.ownerSession.id, end) ?? (() => {});
     }
+    let windowsSessionId: string | undefined;
     const heartbeat = setInterval(() => {
+      if (
+        windowsSessionId &&
+        app.workspaceCommands.tryRecoverStaleWindowsSession(principal.objectId, windowsSessionId)
+      ) {
+        return;
+      }
       if (!response.write(': heartbeat\n\n')) end();
     }, 25_000);
     response.once('close', cleanup);
@@ -282,12 +298,21 @@ export function registerNowRoutes(app: FastifyInstance) {
     });
     response.flushHeaders();
     const viewValidation = generatedViewValidationOptions(app);
-    // Older web bundles also identify their fetch through browser-supplied headers.
+    // Distinguish native Windows (`owner-service.mjs` uses Node global fetch, which sends `sec-fetch-mode: cors`
+    // alone without `sec-fetch-site`/`sec-fetch-dest`/`origin`) from same-origin or cross-origin browsers.
     const windowsClientId = request.headers['x-jarvis-windows-client'];
-    const windows = isWindowsClientId(windowsClientId) && !request.headers.origin &&
-      request.query.client !== 'browser';
-    const browser = !windows && (request.query.client === 'browser' || typeof request.headers.origin === 'string' ||
-      typeof request.headers['sec-fetch-mode'] === 'string');
+    const fetchMode = request.headers['sec-fetch-mode'];
+    const hasBrowserFetchMetadata =
+      typeof request.headers['sec-fetch-site'] === 'string' ||
+      typeof request.headers['sec-fetch-dest'] === 'string' ||
+      typeof request.headers['sec-fetch-user'] === 'string' ||
+      (typeof fetchMode === 'string' && fetchMode.toLowerCase() !== 'cors');
+    const browserClient = request.query.client === 'browser' ||
+      typeof request.headers.origin === 'string' ||
+      hasBrowserFetchMetadata;
+    const windows = isWindowsClientId(windowsClientId) && !browserClient;
+    const browser = !windows && (browserClient || typeof fetchMode === 'string');
+    const htmlDelivery = request.headers['x-jarvis-html-delivery'] === '1';
     const workspaceConnection = app.workspaceCommands.connect(principal.objectId, (event, data) => {
       if(event==='windows-map'){
         if(!windows||closed||response.destroyed||response.writableEnded||response.writableLength>512*1024)return false;
@@ -299,7 +324,8 @@ export function registerNowRoutes(app: FastifyInstance) {
       const frame = formatSseEvent(workspaceEvent);
       if (response.writableLength + Buffer.byteLength(frame) > 1024 * 1024) return false;
       return writeSseEvent(response, workspaceEvent);
-    }, browser, windows ? windowsClientId : undefined);
+    }, browser, windows ? windowsClientId : undefined, windows ? end : undefined, request.ownerSession?.id, htmlDelivery);
+    if (windows) windowsSessionId = workspaceConnection.sessionId;
     const detachBrowser = windows && request.headers['x-jarvis-panel-browser'] === '1' ?
       app.workspaceCommands.windowsBrowser.connect(principal.objectId, workspaceConnection.sessionId, frame => {
         if (closed || response.destroyed || response.writableEnded || response.writableLength > 512 * 1024) return false;
@@ -317,12 +343,39 @@ data: ${JSON.stringify(frame.data)}
 `);
         return true;
       }) : undefined;
-    closeWorkspace = () => { detachBrowser?.(); detachPc?.(); workspaceConnection.close(); };
+    // Bind contextual Jarvis UI navigation strictly to this authenticated SSE stream's server-issued
+    // `workspaceConnection.sessionId` (and optional owner session). Clients negotiate capabilities
+    // against this live `sessionId`, receive a fresh `bindingToken`, and teardown revokes everything.
+    const detachUiNavigation = app.uiNavigation.registerStreamConnection(
+      principal.objectId,
+      workspaceConnection.sessionId,
+      (frame) => {
+        if (closed || response.destroyed || response.writableEnded || response.writableLength > 512 * 1024) return false;
+        const sseEvent = frame.kind === 'command'
+          ? { event: 'ui-navigation-command' as const, data: frame.command }
+          : { event: 'ui-navigation-cancel' as const, data: frame.cancel };
+        if (!isNowSseEvent(sseEvent, viewValidation)) return false;
+        return writeSseEvent(response, sseEvent);
+      },
+      request.ownerSession?.id,
+    );
+    closeWorkspace = () => {
+      detachUiNavigation();
+      detachBrowser?.();
+      detachPc?.();
+      workspaceConnection.close();
+    };
     const trustedBlobHost = viewValidation.trustedBlobHost;
-    const ready = {
+    const ready: Extract<NowSseEvent, { event: 'workspace-ready' }>['data'] = {
       sessionId: workspaceConnection.sessionId,
-      ...(windows ? {windowsTurnOrigin: true, windowsVoiceTab: !!detachBrowser, ...(detachPc ? {pcHost: true} : {})} : {}),
+      ...(windows ? {
+        windowsControlVersion: 2 as const,
+        windowsTurnOrigin: true as const,
+        windowsVoiceTab: !!detachBrowser,
+        ...(detachPc ? { pcHost: true as const } : {}),
+      } : {}),
       ...(trustedBlobHost ? { trustedBlobHost } : {}),
+      ...(htmlDelivery ? { htmlDelivery: true as const } : {}),
     };
     if (!writeSseEvent(response, { event: 'workspace-ready', data: ready })) {
       end();

@@ -1,12 +1,15 @@
-import { isHtmlArtifact } from "@jarvis/contracts";
+import { prepareHtmlArtifact } from "./html-artifact.mjs";
 import { workspaceFeed } from "./workspace-feed.mjs";
 import { attachmentForm, attachmentType, validAttachmentId } from "../shared/attachments.mjs";
 import { locateDevice, createDictation, dictationLanguages } from "./dictation.mjs";
 import { createVoiceTransport } from "./voice-transport.mjs";
 import { createChatTransport } from "./chat-transport.mjs";
+import { lookupSubmission, voiceExpectation } from "../shared/submission-lookup.mjs";
 import {libraryRecovery} from "./library-recovery.mjs";
 import { preferenceOutbox } from "./preference-outbox.mjs";
-import { workspaceRequest } from "./workspace-request.mjs";
+import { checkNowRefusal, linkedFeedbackOperations, linkedFeedbackRefusal, voiceSettingsRefusal, workspaceRequest } from "./workspace-request.mjs";
+import { validConflict, validRef, validSettingsConflict } from "../shared/home-briefing-wire.mjs";
+import { mailRoute, isMailOperation, mailDownloadLimit } from "../shared/mail-routes.mjs";
 import { desktopCapturer, dialog, ipcMain, net, safeStorage } from "electron";
 import { authorizeOwner } from "./owner-authorization.mjs";
 import { retryableSignIn } from "./sign-in-browser.mjs";
@@ -19,10 +22,19 @@ const clientId = "36dc1d0c-5c0d-43bc-825d-5a14a610a386";
 const scope = "api://9f751b64-ea0f-484f-bf09-f08276a69e2f/access_as_user";
 import {createHash} from "node:crypto";
 import {offlineStore,cachedReads} from "./offline-store.mjs";
+import {mailboxStore} from "./mailbox-blobs.mjs";
 import {readQueue} from "./read-queue.mjs";
 const origin = "https://ca-jarvis-backend-rmw7kae3bza6a.gentlewave-c06098a7.swedencentral.azurecontainerapps.io";
 
-export function registerOwnerService({ owns, userData, send, artifacts, resetPanel, panelDecision, sharedTab, pcHost }) {
+// The account a Live call is made for. A session saved by the first Windows builds holds only the token and the name (sign-in saved no account key then), and the server
+// names no account to a client: its session record keeps the account server-side and `/me` answers only the name. Such a session is still valid until the server ends it, so the
+// call is made for the session itself: a one-way hash of the server-issued token, the same credential identity the offline store, the mailbox and the browser key already use
+// (`ownerKey||token`). It is derived on each read and never saved, sent, shown or logged, so it changes no stored file, and a new sign-in names the account by its key as before.
+const liveAccount = session => typeof session.ownerKey === "string" && session.ownerKey
+  ? session.ownerKey
+  : "session:" + createHash("sha256").update("jarvis-windows-live-account\n" + session.token).digest("hex");
+
+export function registerOwnerService({ owns, userData, send, artifacts, closeDocuments, resetPanel, panelDecision, panelPassage, sharedTab, revokeShare, pcHost, liveTrial }) {
   const file = join(userData, "owner-session.dat");
   let session;
   let connected=true;
@@ -32,6 +44,7 @@ export function registerOwnerService({ owns, userData, send, artifacts, resetPan
   // Six reads at a time: a page that asks for twenty at once is served in turn instead of timing out.
   const reads=readQueue({limit:6});
   const cache=offlineStore(userData,safeStorage,()=>session);
+  const mailbox=mailboxStore(userData,safeStorage,()=>session);
   let transition;
   let micUntil=0, cameraUntil=0;
   let voiceIntent;
@@ -52,13 +65,14 @@ export function registerOwnerService({ owns, userData, send, artifacts, resetPan
   async function request(token, method, path, body, headers = {}, allowed = [], stream = false, signal, queued=false) {
     // A health query is a read that is posted because of its size.
     const read=method==="GET"||path==="/health/query";
+    const locationLookup=path==="/settings/location/current";
     const fetchOnce=async()=>{
       if(queued&&session?.token!==token) throw Error("The signed-in account changed.");
       for(let attempt=0;;attempt++) try {
         if(!net.isOnline())throw Error("Offline");
         const result=await fetch(new URL(path, origin), {
-          method, redirect: "error", signal: AbortSignal.any([AbortSignal.timeout(stream ? 30 * 60_000 : path === "/now/workspace/maps/nearest" ? 50000 : path === "/status" ? 35000 : 25000),...(signal?[signal]:[])]),
-          ...(path === "/status" ? { cache: "no-store" } : {}),
+          method, redirect: "error", signal: AbortSignal.any([AbortSignal.timeout(stream ? 30 * 60_000 : path === "/now/workspace/maps/nearest" || path === "/mail/reply-suggestion" ? 50000 : locationLookup||path === "/status" ? 35000 : 25000),...(signal?[signal]:[])]),
+          ...(locationLookup||["/status","/settings","/settings/pi","/settings/voice","/models","/models/deployment-options","/home/briefing","/home/briefing/status","/home/briefing/settings"].includes(path.split("?")[0]) ? { cache: "no-store" } : {}),
           headers: { Authorization: "Bearer " + token, ...(body && !(body instanceof FormData) ? {"Content-Type":"application/json"} : {}), ...headers },
           ...(body ? { body: body instanceof FormData ? body : JSON.stringify(body) } : {})
         });
@@ -70,12 +84,19 @@ export function registerOwnerService({ owns, userData, send, artifacts, resetPan
         if(read&&!stream&&!attempt&&!signal?.aborted&&net.isOnline())continue;
         // A slow answer is not a lost connection, so it does not put the app in its offline state.
         if(!signal?.aborted&&!slow)connectivity(false);
+        if(locationLookup)throw Error(slow?"The iPhone location request timed out.":"Unable to reach the location service.");
         throw new Error(!read ? "The server could not confirm the change. Refresh before retrying." : slow ? "Jarvis could not reach the server in time." : "Jarvis could not reach the server.");
       }
     };
-    const response=queued?await reads(fetchOnce,signal):await fetchOnce();
-    if(response.status===429)throw Error("Jarvis is limiting requests. Please retry shortly.");
+    const response=queued?await reads(fetchOnce,signal,{alone:queued==="alone"}):await fetchOnce();
+    if(response.status===429&&!allowed.includes(429))throw Error("Jarvis is limiting requests. Please retry shortly.");
     if (!response.ok && response.status !== 304 && !allowed.includes(response.status)) {
+      if(locationLookup&&response.status!==401){
+        if(response.status===404)throw Error("This server does not support precise location requests yet.");
+        if(response.status===409)throw Error("Open Jarvis on your iPhone and check that Precise Location is enabled.");
+        if(response.status===504)throw Error("The iPhone location request timed out.");
+        throw Error("A precise iPhone location is unavailable.");
+      }
       if (response.status === 401 && session?.token === token) {
         session = null;
         // An expired Jarvis session is not a sign-out: the browser keeps its sign-ins for when the owner is back.
@@ -85,17 +106,18 @@ export function registerOwnerService({ owns, userData, send, artifacts, resetPan
       // The server says in a sentence why it refused a request; that is worth more to the owner than the status code.
       // 404 and 409 keep the plain wording, which the notes and the activity list look for.
       let reason = "";
-      if (response.status >= 400 && response.status < 500 && ![401, 404, 409].includes(response.status)) {
+      if (response.status >= 400 && response.status < 500 && (![401, 404, 409].includes(response.status) || (response.status === 409 && path.split("/")[1] === "models" && path.split("/")[2] === "deployments"))) {
         try { const said = await response.clone().json(); reason = [said?.error, said?.message].find(text => typeof text === "string" && text.length > 3 && text !== "Bad Request")?.slice(0, 300) ?? ""; } catch { /* No sentence in the answer. */ }
       }
       throw new Error(response.status === 401 ? "Your session has expired. Sign in again." : reason || "Jarvis returned HTTP " + response.status + ".");
     }
     return response;
   }
-  async function ownerRequest(method, path, body, headers, allowed, stream, signal) {
+  async function ownerRequest(method, path, body, headers, allowed, stream, signal, alone) {
     const owner = await current();
     if (!owner) throw new Error("Sign in to Jarvis to load your data.");
-    return request(owner.token, method, path, body, headers, allowed, stream, signal, method==="GET"||path==="/health/query");
+    const read=method==="GET"||path==="/health/query";
+    return request(owner.token, method, path, body, headers, allowed, stream, signal, read&&alone?"alone":read);
   }
   async function signIn(openBrowser,received) {
     if (!safeStorage.isEncryptionAvailable()) throw new Error("Windows credential storage is unavailable.");
@@ -148,10 +170,36 @@ export function registerOwnerService({ owns, userData, send, artifacts, resetPan
     dictation.start(id,language);
   });
   handle("dictation-stop",dictation.stop);
-  const feed=workspaceFeed(ownerRequest,event=>send("owner:workspace-event",event),panelDecision,sharedTab,pcHost);
+  const feed=workspaceFeed(ownerRequest,event=>send("owner:workspace-event",event),panelDecision,sharedTab,pcHost,panelPassage);
   handle("pc-settings",()=>pcHost.settings());
   handle("pc-settings-change",patch=>pcHost.change(patch));
-  const voice=createVoiceTransport({origin,owner:current,request:ownerRequest,origins:feed,emit:event=>send("owner:voice-event",event)});
+  const voice=createVoiceTransport({origin,owner:current,request:ownerRequest,origins:feed,revokeShare:(id,grant)=>{revokeShare?.(id,grant);feed.pruneStops();},emit:event=>send("owner:voice-event",event)});
+  // The optional Live trial (electron/live-trial-main.mjs) exists only when main injects it; it gets the session, the one-shot media intent and the shipped Voice path
+  // as ports, so its token, account key and grant stay in this process. `windows` is the Windows context of the press and is only for a tab Dan explicitly shared: `shared` names that tab, and
+  // `resolve` returns the same origin and the same explicitly shared tab grant that Realtime resolves for its own call (`voice-transport.mjs` `contextOf`), released the same way when the call ends.
+  // The trial names it on the first offer only when the host's entry frame advertised `windowsContext` and `windowsUnshare` (live-trial.mjs). `holds` is how the trial learns that Dan took the tab back: the panel
+  // no longer shares that tab under that grant (its Share was turned off or started again, or the tab closed), which `voiceContextChanged` below reports to the open call.
+  const live=liveTrial?.({
+    ipcMain,owns,send,origin,
+    windows:{
+      shared:captured=>captured?.share?{tabId:captured.tabId,title:captured.share.sharedWindowTitle}:undefined,
+      resolve:async captured=>({origin:await feed.resolveOrigin(captured),grant:feed.liveGrant(captured)}),
+      revoke:(id,grant)=>{revokeShare?.(id,grant);feed.pruneStops();},
+      holds:(id,grant)=>sharedTab?.(id,grant)?.windowsTab?.grant===grant
+    },
+    owner:async()=>{const s=await current();return s?{token:s.token,ownerId:liveAccount(s)}:null;},
+    takeMedia:()=>{
+      const intent=voiceIntent;voiceIntent=undefined;
+      if(!intent||Date.now()>=micUntil)throw Error("Start voice from the composer.");
+      return intent.captured;
+    },
+    realtime:{start:(captured,ref)=>voice.start(captured,ref),stop:()=>voice.stop(),sendText:(id,text)=>voice.sendText(id,text)},
+    // The newest History page as the signed-in owner, straight from the server: never the offline cache of the workspace feed, which could settle a doubt from a stale page.
+    history:async()=>{const{method,path}=workspaceRequest("history",{limit:100});return(await ownerRequest(method,path)).json();},
+    // One press by its own id, as the owner: a refusal comes back as a response, and the session token is only compared, never read.
+    lookup:path=>ownerRequest("GET",path,undefined,undefined,[404,409,503]),
+    epoch:()=>session?.token??null,
+  });
   let choices=[], selectedDisplay, displayUntil=0, selectionEpoch=0;
   handle("display-list",async()=>{
     selectedDisplay=undefined;choices=[];displayUntil=0;
@@ -185,27 +233,35 @@ export function registerOwnerService({ owns, userData, send, artifacts, resetPan
     micUntil=Date.now()+15000;
     return captured.share?{id:captured.tabId,title:captured.share.sharedWindowTitle}:null;
   });
-  handle("voice-start",async()=>{
+  handle("voice-start",async homeBriefingRef=>{
+    if(live&&["starting","live"].includes(live.mode()))throw Error("A Live call is running. End it first.");
     const intent=voiceIntent;voiceIntent=undefined;
     if(!intent)throw Error("Start voice from the composer.");
-    await voice.start(intent.captured);
+    if(homeBriefingRef!==undefined&&!validRef(homeBriefingRef))throw Error("Invalid Home message.");
+    await voice.start(intent.captured,homeBriefingRef);
   });
   handle("voice-stop",voice.stop);
   ipcMain.on("owner:voice-frame",(event,frame)=>{if(owns(event))voice.send(frame);});
+  handle("voice-text",(clientMessageId,text,signal)=>voice.sendText(clientMessageId,text,signal?.microphoneSuspended===true?{microphoneSuspended:true}:undefined));
+  // Stops one lookup the running call announced, by the exact pair. It sends nothing else and nothing again; the transport throws when this connection did not advertise it.
+  handle("voice-work-stop",(callId,responseId)=>voice.stopWork(callId,responseId));
+  // One owner-scoped, read-only lookup of one typed Voice press by its own id, over the conversation that call confirmed (never the Chat that may have taken over). It sends no words and
+  // opens no call. The signed-in session is the epoch: an answer that arrives after the account changed is stale and settles nothing. Whatever it cannot prove is `unknown`, never a refusal.
+  handle("voice-lookup",async(id,held)=>{
+    await current().catch(()=>null);
+    return lookupSubmission({read:path=>ownerRequest("GET",path,undefined,undefined,[404,409,503]),epoch:()=>session?.token??null},id,voiceExpectation(held));
+  });
   handle("workspace-connect",async lease=>{if(!await current())throw Error("Sign in to connect your workspace.");await pcHost?.start();feed.start(lease);});
   handle("workspace-disconnect",lease=>feed.stop(lease));
-  handle("workspace-snapshot",feed.publish);
+  // A live call revokes a grant Dan moved away from at once, and tells its server where he is once this snapshot reached it.
+  handle("workspace-snapshot",async(...snapshot)=>{const published=feed.publish(...snapshot);void voice.refresh();await published;});
   handle("workspace-receipt",feed.ack);
-  handle("prepare-artifact",async (kind,id,theme)=>{
+  handle("ui-navigation-context",feed.publishUi);
+  handle("ui-navigation-receipt",feed.receiptUi);
+  handle("prepare-artifact",async (kind,id,theme,version)=>{
     const start=await current();
     if(!start)throw Error("Sign in to open this artifact.");
-    if(kind==="html"){
-      const route=workspaceRequest("htmlArtifact",{id});
-      const doc=await (await ownerRequest("GET",route.path)).json();
-      if(!isHtmlArtifact(doc)||doc.id.toLowerCase()!==id.toLowerCase())throw Error("The server returned an invalid document.");
-      if(start!==await current())throw Error("The account changed.");
-      return {url:artifacts.html(doc.html,theme),title:doc.title};
-    }
+    if(kind==="html")return prepareHtmlArtifact({id,version,theme,ownerRequest,artifacts,current,start});
     if(kind==="attachment"){
       const image=await artifacts.loadImage(await attachmentLink(id));
       if(start!==await current())throw Error("The account changed.");
@@ -260,6 +316,14 @@ export function registerOwnerService({ owns, userData, send, artifacts, resetPan
     await writeFile(result.filePath,Buffer.concat(chunks));
     return true;
   });
+  handle("mail-save",async (name,bytes)=>{
+    if(typeof name!=="string"||!(bytes instanceof Uint8Array)||bytes.byteLength>mailDownloadLimit)throw Error("That attachment cannot be saved.");
+    const defaultPath=name.split(/[\\/]/).pop().replace(/[<>:"|?*\u0000-\u001f]/g,"_").replace(/[. ]+$/,"")||"attachment";
+    const result=await dialog.showSaveDialog({title:"Save attachment",defaultPath});
+    if(result.canceled||!result.filePath)return false;
+    await writeFile(result.filePath,bytes);
+    return true;
+  });
   handle("upload-attachment",async (name,bytes)=>{
     const form=attachmentForm(name,bytes);
     const response=await ownerRequest("POST","/conversation/attachments",form);
@@ -273,11 +337,15 @@ export function registerOwnerService({ owns, userData, send, artifacts, resetPan
     voiceIntent=undefined;
     dictation.close();
     voice.reset();
+    live?.end();
     send("owner:media-stop",null);
   }
-  function clearDevices(preserve=false){resetPanel?.(preserve);stopMedia();chat.reset();feed.stop();if(!preserve)pcHost?.stop();artifacts.clear();}
+  // A sign-out also clears what a Live call left in doubt; a session expiry or a closed window keeps it for the same account.
+  function clearDevices(preserve=false){resetPanel?.(preserve);stopMedia();if(!preserve)live?.reset();voice.selectMail(null);chat.reset();feed.stop();if(!preserve)pcHost?.stop();artifacts.clear();closeDocuments?.();}
+  handle("mail-selection",value=>{voice.selectMail(value);});
   handle("chat-send",chat.send);
   handle("chat-resume",chat.resume);
+  handle("chat-find",chat.find);
   handle("chat-stop",chat.stop);
   handle("chat-steer",chat.steer);
   handle("account", async () => {
@@ -289,7 +357,7 @@ export function registerOwnerService({ owns, userData, send, artifacts, resetPan
     await ownerRequest("DELETE", all===true?"/auth/sessions":"/auth/session");
     clearDevices();
     session = null;
-    await Promise.all([rm(file,{force:true}),recovery.clear(),cache.clear()]);
+    await Promise.all([rm(file,{force:true}),recovery.clear(),cache.clear(),mailbox.clear()]);
   }));
   const queueFile=join(userData,"owner-note-preferences.dat");
   const preferences=preferenceOutbox({
@@ -307,6 +375,38 @@ export function registerOwnerService({ owns, userData, send, artifacts, resetPan
       return response.status===409?{conflict:data}:data;
     },
   });
+  // Mail answers with its own status and body, so the page can tell a stale draft from a refused scope or a throttled account.
+  // Everything but a sign-in failure comes back as an answer; a call that got none throws and the page treats a write as unconfirmed.
+  handle("mail", async (operation, input) => {
+    if (!isMailOperation(operation)) throw Error("Unknown Mail request.");
+    const route = mailRoute(operation, input ?? {});
+    const response = await ownerRequest(route.method, route.path, route.body, route.headers, [400, 403, 404, 405, 409, 413, 422, 429, 500, 501, 502, 503, 504], false, undefined, true);
+    if (route.binary) {
+      if (!response.ok) return { status: response.status, body: await response.json().catch(() => null) };
+      if (Number(response.headers.get("content-length")) > mailDownloadLimit) throw Error("That attachment is too large to open here.");
+      const bytes = new Uint8Array(await response.arrayBuffer());
+      if (bytes.length > mailDownloadLimit) throw Error("That attachment is too large to open here.");
+      return { status: response.status, bytes, mimeType: (response.headers.get("content-type") ?? "").split(";")[0].slice(0, 127) };
+    }
+    const body = response.status === 204 ? null : await response.json().catch(() => null);
+    // The header is the service's own word on how long to wait; the page holds the account for it. A body that already says so wins.
+    const after = Number(response.headers.get("retry-after"));
+    if (response.status === 429 && Number.isInteger(after) && after > 0 && body?.retryAfterSeconds === undefined) return { status: 429, body: { ...(body && typeof body === "object" && !Array.isArray(body) ? body : {}), retryAfterSeconds: Math.min(after, 3600) } };
+    return { status: response.status, body };
+  });
+  // The durable copy of the signed-in owner's Mail (see mailbox-blobs.mjs): the page works with a lease from `begin`, and a lease of an earlier sign-in is refused.
+  handle("mailbox", (operation, input) => {
+    const i = input ?? {};
+    switch (operation) {
+      case "begin": return current().then(() => mailbox.begin());
+      case "read": return mailbox.read(i.lease, i.account, i.name);
+      case "write": return mailbox.write(i.lease, i.account, i.name, i.data);
+      case "remove": return mailbox.remove(i.lease, i.account, i.name);
+      case "list": return mailbox.list(i.lease, i.account, i.prefix);
+      case "purge": return mailbox.purge(i.lease, i.account);
+      default: throw Error("Unknown Mail store request.");
+    }
+  });
   handle("workspace", async (operation, input) => {
     if(operation==="preferenceOperations"){
       if(!await current())throw new Error("Sign in to sync Notes.");
@@ -320,16 +420,30 @@ export function registerOwnerService({ owns, userData, send, artifacts, resetPan
       return operation==="loadLocal"?cache.load(owner.token,input.key):cache.save(owner.token,input.key,input.value);
     }
     const {method, path, body, headers}=workspaceRequest(operation,input);
-    const expectedConflict = ["writeDraft","factoryControl","writePreferences","createNote","saveNote"].includes(operation);
+    const expectedConflict = ["writeDraft","factoryControl","writePreferences","createNote","saveNote","savePiSettings","saveVoiceSettings"].includes(operation);
     // A refused folder change says why (too large, a fixed folder, a count that changed); the page shows that reason as it is.
     const folderChange = operation==="renameFolder"||operation==="deleteFolder";
     // So does a refused GitHub action on a Factory task: a missing permission, a guard, a rate limit or GitHub being away.
-    const refusable = folderChange ? [400,404,409,422,503] : operation==="factoryGithubAction" ? [403,404,409,429,502,503] : null;
+    // A Voice read that an older server rejects returns its status, so the page can try the exact version 1 route once.
+    const refusable = folderChange ? [400,404,409,422,503] : operation==="factoryGithubAction" ? [403,404,409,429,502,503] : operation==="voiceSettings" ? [400,404,405,422]
+      // An older server has no briefing routes. A refused write says why; a stale vote carries the current briefing.
+      : operation==="homeBriefing" ? [404,405,429,501,503] : operation==="homeBriefingStatus" ? [404,405,429,501,503] : operation==="homeBriefingFeedback"||operation==="homeBriefingRefresh" ? [400,404,405,409,429,503]
+      // The ceiling is written once: a stale revision is a 409 the page answers with one read, and nothing here repeats the write.
+      : operation==="homeBriefingSettings" ? [400,404,405,409,422,429,503]
+      // An older server has no GitHub usage route; the page says so instead of showing a failure.
+      : operation==="githubUsage" ? [404,405,501]
+      // Owner controls an older server may not have yet. The page tells "not on this server" (404) from "try again" (503) from "not allowed" (403).
+      : ["proactiveLimits","proactiveReminders","inboxStatus","piWatches","piBrain"].includes(operation) ? [403,404,405,501,503]
+      // A stale revision is answered with the current value so the page can say what changed. Nothing here repeats the write.
+      : operation==="cancelReminder" ? [400,404,409,503] : operation==="saveXAllowance" ? [400,404,409,422,503] : operation==="saveProactive" ? [400,404,409,422,503]
+      // Only a 503 that says the linked write failed or a 409 that carries the linked message is an answer; anything else stays the generic failure below.
+      : linkedFeedbackOperations.has(operation) ? [409,503] : operation==="runProactive" ? [409,503] : null;
     const remember=method==="GET"&&cachedReads.has(operation)&&!input?.query&&!input?.before&&!(operation==="history"&&input?.limit===1);
     let response;
     try{
       if(operation==="preferences") await preferences.retry();
-      response=await ownerRequest(method,path,body,headers,refusable ?? (expectedConflict ? [409] : []));
+      // The Home reads run alone: a 429 is not retried here and does not start the shared slow-down, so the store alone decides when to read again.
+      response=await ownerRequest(method,path,body,headers,refusable ?? (expectedConflict ? (operation==="saveVoiceSettings" ? [409,422] : [409]) : []),false,undefined,operation.startsWith("homeBriefing"));
     }catch(error){
       if(remember&&/could not reach the server|could not confirm the change/.test(error.message)){
         const copy=await cache.load(owner.token,path);
@@ -339,10 +453,31 @@ export function registerOwnerService({ owns, userData, send, artifacts, resetPan
       throw error;
     }
     if (refusable && !response.ok) {
-      const reason=(await response.json().catch(()=>null))?.error;
-      return { refused: { status: response.status, message: typeof reason==="string" ? reason.slice(0,400) : "" } };
+      const said=await response.json().catch(()=>null), reason=said?.error;
+      if(linkedFeedbackOperations.has(operation)){
+        const linked=linkedFeedbackRefusal(operation,response.status,said,input?.id);
+        if(linked)return linked;
+        throw new Error("Jarvis returned HTTP "+response.status+".");
+      }
+      const check=checkNowRefusal(operation,response.status,said);
+      if(check)return check;
+      // The service's own word on how long to wait, for the briefing requests that can be told to slow down.
+      const after=Number(response.headers.get("retry-after")), waits=operation.startsWith("homeBriefing")&&[429,503].includes(response.status)&&Number.isInteger(after)&&after>0;
+      // A stale vote comes back with the current briefing, so the page adopts it without another read.
+      return { refused: { status: response.status, message: typeof reason==="string" ? reason.slice(0,400) : "", ...(waits?{retryAfterSeconds:Math.min(after,3600)}:{}), ...(operation==="homeBriefingFeedback"&&response.status===409&&validConflict(said)?{current:said.current}:{}), ...(operation==="homeBriefingSettings"&&response.status===409&&validSettingsConflict(said)?{current:said.current}:{}), ...(operation==="cancelReminder"&&response.status===409&&said?.reminder&&typeof said.reminder==="object"&&!Array.isArray(said.reminder)?{reminder:said.reminder}:{}), ...(operation==="saveXAllowance"&&response.status===409&&Number.isInteger(said?.current?.xDailyPostCap)?{current:{xDailyPostCap:said.current.xDailyPostCap}}:{}) } };
     }
-    if (response.status === 409) return { conflict: await response.json() };
+    if (response.status === 409) return { conflict: await response.json().catch(() => null) };
+    if (response.status === 422 && operation === "saveVoiceSettings") {
+      const said = await response.json().catch(() => null);
+      const refusal = voiceSettingsRefusal(operation, 422, said);
+      if (refusal) return refusal;
+      throw new Error(typeof said?.message === "string" && said.message.length > 3 ? said.message.slice(0, 300) : "Jarvis returned HTTP 422.");
+    }
+    if(operation==="noteImage"){
+      const {bytes,type}=await artifacts.readImage(response);
+      if(session?.token!==owner.token)throw Error("The signed-in account changed.");
+      return {url:artifacts.image(bytes,type)};
+    }
     const value=response.status===204?null:await response.json();
     if(remember)void cache.save(owner.token,path,value).catch(()=>send("owner:offline-error",null));
     return value;
@@ -369,5 +504,6 @@ export function registerOwnerService({ owns, userData, send, artifacts, resetPan
     const res = await ownerRequest("PATCH", "/settings", {settings:{appearance:changes}});
     await res.body?.cancel();
   });
-  return {stopMedia,takeDisplay,canShare:()=>!!selectedDisplay&&Date.now()<displayUntil,canUseCamera:()=>Date.now()<cameraUntil,canUseMicrophone:()=>Date.now()<micUntil,browserKey:()=>session?createHash("sha256").update(session.ownerKey||session.token).digest("hex"):null,close:()=>clearDevices(true)};
+  // A share began or ended in the panel. Local first: the grants Jarvis holds are pruned, then an open Live call takes back a tab the panel no longer shares (the host is told after the local stop), then Realtime refreshes.
+  return {stopMedia,takeDisplay,voiceContextChanged:()=>{feed.pruneStops();live?.shareChanged?.();void voice.refresh();},canShare:()=>!!selectedDisplay&&Date.now()<displayUntil,canUseCamera:()=>Date.now()<cameraUntil,canUseMicrophone:()=>Date.now()<micUntil,browserKey:()=>session?createHash("sha256").update(session.ownerKey||session.token).digest("hex"):null,close:()=>clearDevices(true)};
 }

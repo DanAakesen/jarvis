@@ -19,7 +19,12 @@ export function validDateParts(value: string): { year: number; month: number; da
     : undefined;
 }
 
-export function localDateTimeUtc(value: string, timeZone: string): Date | undefined {
+export interface LocalDateTimeOptions {
+  /** Resolve ambiguous repeated wall-clock times (such as DST fall-back) to the first or last UTC instant. */
+  disambiguation?: 'earlier' | 'later';
+}
+
+export function localDateTimeUtc(value: string, timeZone: string, options?: LocalDateTimeOptions): Date | undefined {
   const match = /^(\d{4}-\d{2}-\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,3}))?$/u.exec(value);
   const dateParts = match ? validDateParts(match[1]!) : undefined;
   if (!match || !dateParts) return undefined;
@@ -43,15 +48,30 @@ export function localDateTimeUtc(value: string, timeZone: string): Date | undefi
     second: '2-digit',
     hourCycle: 'h23',
   });
-  for (let attempt = 0; attempt < 4; attempt += 1) {
-    const parts = format.formatToParts(new Date(candidate));
+  const represented = (instant: number) => {
+    const parts = format.formatToParts(new Date(instant));
     const part = (type: string) => Number(parts.find((item) => item.type === type)?.value);
     const representedDate = new Date(0);
     representedDate.setUTCFullYear(part('year'), part('month') - 1, part('day'));
     representedDate.setUTCHours(part('hour'), part('minute'), part('second'), 0);
-    const adjustment = target - representedDate.getTime();
-    candidate += adjustment;
-    if (adjustment === 0) break;
+    return representedDate.getTime();
+  };
+  let lastAdjustment = 0;
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    lastAdjustment = target - represented(candidate);
+    candidate += lastAdjustment;
+    if (lastAdjustment === 0) break;
+  }
+  if (options?.disambiguation && (lastAdjustment === 0 || represented(candidate) === target)) {
+    const direction = options.disambiguation === 'earlier' ? -1 : 1;
+    // Probe before/after the converged instant so any transition delta (30m, 45m, 1h, 2h, etc.) is discovered from Intl.
+    for (const lookback of [3 * 3_600_000, 24 * 3_600_000]) {
+      const probe = candidate + direction * lookback;
+      const alternate = target - (represented(probe) - probe);
+      if ((direction < 0 ? alternate < candidate : alternate > candidate) && represented(alternate) === target) {
+        candidate = alternate;
+      }
+    }
   }
   return new Date(candidate + millisecond);
 }

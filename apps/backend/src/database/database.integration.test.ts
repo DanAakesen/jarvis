@@ -12,16 +12,21 @@ import { createWatchCredentialStore, WatchCredentials } from '../auth/watch-cred
 import { MEMORY_EMBEDDING_DIMENSIONS } from '../core/memory-embeddings.js';
 import { createInboxIndexStore } from './inbox-index-store.js';
 import { createInboxOpsStore } from './inbox-ops-store.js';
+import { createScreenFrameUsageStore, WATCH_FRAME_PENDING_COST_DKK } from './screen-usage-store.js';
+import { createUsageStore } from './usage-store.js';
+import { createLiveUsageStore } from './live-usage-store.js';
 import { createPiStore } from './pi-store.js';
 import { createNotesPreferencesStore } from './notes-preferences-store.js';
 import { createXPostStore } from './x-post-store.js';
 import { createSettingsStore } from './settings-store.js';
+import { compareAndWriteXDailyPostCap } from '../core/settings.js';
 import { createNotesFolderOrderStore } from './notes-folder-order-store.js';
 import { createPiSituationStore } from './pi-situation-store.js';
 import { parsePiSituationState } from '../pi/situation.js';
 import { sourceIds } from '../proactive/types.js';
 import { createInboxCaptureCredentialStore, InboxCaptureCredentialLimit, InboxCaptureCredentials } from '../auth/inbox-capture-credential.js';
 import { createMemoryStore, createVaultIndexStore } from './memory-store.js';
+import { readVaultPathHits } from '../pi/vault-context.js';
 import { createMemoryProactiveStore, defaultProactiveSettings } from '../proactive/store.js';
 import { createSourceChangePoller } from '../proactive/events/scheduled-producers.js';
 import { createPiActivationService } from '../pi/activation.js';
@@ -32,6 +37,8 @@ import { createProactiveEventStore } from './proactive-event-store.js';
 import { createProactiveStore } from './proactive-store.js';
 import { createPiBackgroundSlotService, MIN_WAKE_GAP_MS } from '../pi/activation-slots.js';
 import { proactiveSettingsRevision } from '../proactive/preferences.js';
+import { createHomeGenerationStore, homeLeaseMs, nilRevision } from '../home/generation.js';
+import { createSqlHomeBackend } from './home-generation-store.js';
 
 const configuration = loadDatabaseConfig();
 if (!configuration || process.env.NODE_ENV !== 'test' || configuration.server !== '127.0.0.1') {
@@ -51,6 +58,237 @@ async function cleanupSoulStyleMigrationFixture() {
 const first = migration('0001_fixture.sql', `CREATE TABLE dbo.migration_fixture (id int NOT NULL PRIMARY KEY, value nvarchar(32) NOT NULL);
   INSERT dbo.migration_fixture VALUES (1, N'original');`);
 
+/** Migration 0151 and the Home generation store against the PI ledger schema built by the caller. Synthetic owners only. */
+async function homeGenerationScenario() {
+  const signal = new AbortController().signal;
+  const at = new Date('2026-11-15T10:00:00.000Z');
+  const dayStart = new Date('2026-11-14T23:00:00.000Z');
+  const schema = async (table: string) => {
+    const { recordset } = await pool.request().input('table', sql.NVarChar(128), table).query<{
+      name: string; type: string; length: number | null; precision: number | null; scale: number | null; nullable: boolean;
+    }>(`SELECT c.name, t.name AS type, c.max_length AS length, c.precision, c.scale, c.is_nullable AS nullable
+      FROM sys.columns c JOIN sys.types t ON t.user_type_id = c.user_type_id
+      WHERE c.object_id = OBJECT_ID(N'dbo.' + @table)`);
+    return Object.fromEntries(recordset.map(({ name, type, length, precision, scale, nullable }) => [name,
+      `${type === 'decimal' ? `decimal(${precision},${scale})` : type === 'datetime2' ? `datetime2(${scale})`
+        : type === 'varchar' || type === 'char' ? `${type}(${length})` : type}${nullable ? ' null' : ''}`]));
+  };
+  expect(await schema('home_briefing_settings')).toEqual({
+    owner_object_id: 'uniqueidentifier', revision: 'uniqueidentifier', monthly_ceiling_dkk: 'decimal(9,4) null', updated_at: 'datetime2(7)',
+  });
+  expect(await schema('home_briefing_generation')).toEqual({
+    owner_object_id: 'uniqueidentifier', run_id: 'uniqueidentifier null', run_trigger: 'varchar(16) null',
+    lease_until: 'datetime2(7) null', reserved_dkk: 'decimal(9,4)', month_key: 'char(7) null', attempted_at: 'datetime2(7) null',
+    outcome: 'varchar(16) null', outcome_at: 'datetime2(7) null', failures: 'int', retry_at: 'datetime2(7) null',
+    failed_basis: 'char(64) null', day_key: 'char(10) null', runs_today: 'int',
+  });
+  expect((await schema('proactive_spend')).kind).toBe('varchar(16)');
+  const kindConstraint = await pool.request().query<{ definition: string }>(
+    "SELECT definition FROM sys.check_constraints WHERE name = 'CK_proactive_spend_kind' AND parent_object_id = OBJECT_ID(N'dbo.proactive_spend')");
+  expect(kindConstraint.recordset).toHaveLength(1);
+  expect(kindConstraint.recordset[0]!.definition).toContain("'home'");
+
+  const fresh = async (monthlyBudgetDkk: number) => {
+    const owner = randomUUID();
+    const proactive = createProactiveStore(pool, owner);
+    await proactive.settings.patch({ monthlyBudgetDkk, backgroundTurnsPerDay: 12 });
+    const queue = createProactiveEventStore(pool, owner);
+    const policy = proactiveSettingsRevision(await proactive.settings.read());
+    const home = createHomeGenerationStore(createSqlHomeBackend(pool, owner));
+    return {
+      owner, home, proactive,
+      pi: (worstCaseDkk: number, when = at) => queue.reserveBatch({
+        batchId: randomUUID(), sampleTime: () => ({ at: when, dayStart, quiet: false }), eventCount: 1, activationType: 'event',
+        allowQuiet: true, minimumGapMs: 0, fallbackAllowed: 12, expectedPolicyRevision: policy, worstCaseDkk,
+      }),
+      claim: (runId: string, worstCaseDkk: number, trigger: 'manual' | 'scheduled' | 'material' = 'material', now = at) =>
+        home.claim({ runId, trigger, basis: 'a'.repeat(64), now, worstCaseDkk }, signal),
+      held: async () => Number((await pool.request().input('owner', sql.UniqueIdentifier, owner).query<{ held: number }>(`
+        SELECT (SELECT ISNULL(SUM(reserved_dkk), 0) FROM dbo.proactive_event_batches WHERE owner_object_id = @owner AND actual_dkk IS NULL)
+          + (SELECT ISNULL(SUM(reserved_dkk), 0) FROM dbo.home_briefing_generation WHERE owner_object_id = @owner) AS held`)).recordset[0]!.held),
+      homeSpend: async () => (await pool.request().input('owner', sql.UniqueIdentifier, owner).query<{ run_id: string; estimated_dkk: number }>(`
+        SELECT LOWER(CONVERT(char(36), run_id)) AS run_id, estimated_dkk FROM dbo.proactive_spend
+        WHERE owner_object_id = @owner AND kind = 'home' ORDER BY estimated_dkk`)).recordset,
+    };
+  };
+
+  // Home holds the cap, then PI is refused; once Home settles below the cap PI is admitted and then holds the cap against Home.
+  const sequential = await fresh(1);
+  const firstRun = randomUUID();
+  expect(await sequential.claim(firstRun, 0.6)).toEqual({ ok: true });
+  expect(await sequential.pi(0.6)).toMatchObject({ allowed: false, reason: 'budget_exhausted' });
+  expect(await sequential.held()).toBe(0.6);
+  expect(await sequential.claim(randomUUID(), 0.1)).toEqual({ ok: false, reason: 'running' });
+  expect(await sequential.home.settle({
+    runId: firstRun, now: at, outcome: 'published', basis: 'a'.repeat(64), spend: { inputTokens: 10, outputTokens: 5, costDkk: 0.1 },
+  }, signal)).toBe('settled');
+  expect(await sequential.pi(0.6)).toMatchObject({ allowed: true });
+  expect(await sequential.claim(randomUUID(), 0.6)).toEqual({ ok: false, reason: 'budget' });
+  expect(await sequential.homeSpend()).toEqual([{ run_id: firstRun, estimated_dkk: 0.1 }]);
+  const afterSettle = await sequential.home.peek('2026-11', signal);
+  expect(afterSettle.run).toMatchObject({ runId: null, reservedDkk: 0, outcome: 'published', failures: 0 });
+  expect(afterSettle.ledger).toMatchObject({ budgetLimitDkk: 1, paused: false, homeSpentDkk: 0.1, homeHeldDkk: 0, sharedSpentDkk: 0.1, otherReservedDkk: 0.6 });
+
+  // Concurrent claimants on one cap: exactly one fits whichever side wins the lock, and never more than the cap is held.
+  const outcomes = await Promise.all(Array.from({ length: 6 }, async () => {
+    const racer = await fresh(1);
+    const [homeResult, piResult] = await Promise.all([racer.claim(randomUUID(), 0.6), racer.pi(0.6)]);
+    expect(Number(homeResult.ok) + Number(piResult.allowed)).toBe(1);
+    if (!homeResult.ok) expect(homeResult).toMatchObject({ reason: 'budget' });
+    if (!piResult.allowed) expect(piResult).toMatchObject({ reason: 'budget_exhausted' });
+    expect(await racer.held()).toBe(0.6);
+    return homeResult.ok;
+  }));
+  expect(outcomes).toHaveLength(6);
+  const twoHome = await fresh(1);
+  const homeRace = await Promise.all([twoHome.claim(randomUUID(), 0.4), twoHome.claim(randomUUID(), 0.4)]);
+  expect(homeRace.filter(({ ok }) => ok)).toHaveLength(1);
+  expect(homeRace.find(({ ok }) => !ok)).toMatchObject({ reason: 'running' });
+
+  // Settling a PI wake's spend takes the same owner slot lock as admission and Home runs, so it waits for one in flight.
+  const slotted = await fresh(100);
+  expect(await slotted.pi(0.1)).toMatchObject({ allowed: true });
+  const slottedBatch = (await pool.request().input('owner', sql.UniqueIdentifier, slotted.owner)
+    .query<{ id: string }>('SELECT id FROM dbo.proactive_event_batches WHERE owner_object_id = @owner')).recordset[0]!.id;
+  const settleWake = (owner: Awaited<ReturnType<typeof fresh>>, runId: string) => owner.proactive.spend.record({
+    runId, month: '2026-11', inputTokens: 10, outputTokens: 5, estimatedDkk: 0.05, createdAt: at,
+  });
+  const slot = new sql.Transaction(pool);
+  await slot.begin();
+  await new sql.Request(slot).input('owner', sql.UniqueIdentifier, slotted.owner).query(`DECLARE @r int;
+    DECLARE @resource nvarchar(255) = CONCAT(N'jarvis.pi.background:', LOWER(CONVERT(nvarchar(36), @owner)));
+    EXEC @r = sys.sp_getapplock @Resource = @resource, @LockMode = 'Exclusive', @LockOwner = 'Transaction', @LockTimeout = 10000;`);
+  let settled = false;
+  const waiting = settleWake(slotted, slottedBatch).then(() => { settled = true; });
+  await new Promise(resolve => setTimeout(resolve, 400));
+  expect(settled).toBe(false);
+  await slot.rollback();
+  await waiting;
+  expect(settled).toBe(true);
+
+  // Wake settlement, replayed settlement and a Home run racing for one owner never deadlock. Owners run one after another:
+  // across owners, the near-empty test tables are scanned whole, which range-locks neighbouring owners' rows.
+  for (let round = 0; round < 8; round++) {
+    const racer = await fresh(100);
+    expect(await racer.pi(0.1)).toMatchObject({ allowed: true });
+    const batch = (await pool.request().input('owner', sql.UniqueIdentifier, racer.owner)
+      .query<{ id: string }>('SELECT id FROM dbo.proactive_event_batches WHERE owner_object_id = @owner')).recordset[0]!.id;
+    const runId = randomUUID();
+    await Promise.all([
+      settleWake(racer, batch), settleWake(racer, batch),
+      (async () => {
+        expect(await racer.claim(runId, 0.2)).toEqual({ ok: true });
+        expect(await racer.home.settle({ runId, now: at, outcome: 'published', basis: 'a'.repeat(64),
+          spend: { inputTokens: 1, outputTokens: 1, costDkk: 0.05 } }, signal)).toBe('settled');
+      })(),
+    ]);
+    const stored = await pool.request().input('owner', sql.UniqueIdentifier, racer.owner).query<{ run_id: string; kind: string }>(
+      'SELECT LOWER(CONVERT(char(36), run_id)) AS run_id, kind FROM dbo.proactive_spend WHERE owner_object_id = @owner');
+    expect(stored.recordset.map(row => `${row.kind}:${row.run_id}`).sort())
+      .toEqual([`turn:${batch.toLowerCase()}`, `home:${runId}`].sort());
+    expect(await racer.held()).toBe(0);
+  }
+
+  // A run that died holding its reservation keeps it against PI until a later claim turns it into a hold.
+  const crashed = await fresh(1);
+  const lost = randomUUID();
+  expect(await crashed.claim(lost, 0.6)).toEqual({ ok: true });
+  const afterLease = new Date(at.getTime() + homeLeaseMs + 1_000);
+  expect(await crashed.pi(0.6, afterLease)).toMatchObject({ allowed: false, reason: 'budget_exhausted' });
+  expect(await crashed.held()).toBe(0.6);
+  expect((await crashed.home.peek('2026-11', signal)).run).toMatchObject({ runId: lost, reservedDkk: 0.6 });
+  expect(await crashed.claim(randomUUID(), 0.1, 'manual', afterLease)).toEqual({ ok: true });
+  expect(await crashed.pi(0.6, afterLease)).toMatchObject({ allowed: false, reason: 'budget_exhausted' });
+  expect((await crashed.home.peek('2026-11', signal)).ledger).toMatchObject({ homeSpentDkk: 0.6, homeHeldDkk: 0.6 });
+  expect(await crashed.proactive.spend.monthTotal('2026-11', 'reported')).toBe(0);
+
+  // A reclaimed lease charges its reservation once, a late settle is refused, and a replayed spend never doubles.
+  const settling = await fresh(10);
+  const stale = randomUUID();
+  const next = randomUUID();
+  expect(await settling.claim(stale, 0.3)).toEqual({ ok: true });
+  const later = new Date(at.getTime() + homeLeaseMs + 1_000);
+  expect(await settling.claim(next, 0.2, 'manual', later)).toEqual({ ok: true });
+  expect(await settling.home.settle({ runId: stale, now: later, outcome: 'published', basis: 'a'.repeat(64),
+    spend: { inputTokens: 1, outputTokens: 1, costDkk: 0.3 } }, signal)).toBe('lost');
+  const settleNext = () => settling.home.settle({ runId: next, now: later, outcome: 'failed', basis: 'b'.repeat(64),
+    spend: { inputTokens: 5, outputTokens: 5, costDkk: 0.15 } }, signal);
+  expect(await settleNext()).toBe('settled');
+  expect(await settleNext()).toBe('lost');
+  const backend = createSqlHomeBackend(pool, settling.owner);
+  const replay = { runId: randomUUID(), month: '2026-11', inputTokens: 1, outputTokens: 1, estimatedDkk: 0.05, createdAt: later };
+  await Promise.all([1, 2, 3].map(() => backend.transact(tx => tx.recordSpend(replay), signal)));
+  expect(await settling.homeSpend()).toEqual([
+    { run_id: replay.runId, estimated_dkk: 0.05 }, { run_id: next, estimated_dkk: 0.15 }, { run_id: stale, estimated_dkk: 0.3 },
+  ]);
+  const failed = await settling.home.peek('2026-11', signal);
+  expect(failed.run).toMatchObject({ runId: null, reservedDkk: 0, outcome: 'failed', failures: 2, failedBasis: 'b'.repeat(64) });
+  expect(failed.run.retryAt).toBe(later.getTime() + 60 * 60_000);
+  expect(failed.run.attemptedAt).toBe(later.getTime());
+  expect(failed.ledger).toMatchObject({ homeSpentDkk: 0.5, homeHeldDkk: 0.3, sharedSpentDkk: 0.5, otherReservedDkk: 0 });
+  // A hold counts toward the cap and is not reported spend, so Home's status and the usage view show the same figure.
+  const reported = await settling.proactive.spend.monthTotal('2026-11', 'reported');
+  expect(reported).toBeCloseTo(0.2, 4);
+  expect(await settling.proactive.spend.monthTotal('2026-11')).toBeCloseTo(0.5, 4);
+  expect(failed.ledger.homeSpentDkk - failed.ledger.homeHeldDkk).toBeCloseTo(reported, 4);
+  expect(await settling.proactive.spend.monthTotalOfKind('2026-11', 'home')).toBeCloseTo(0.5, 4);
+  expect(await settling.claim(randomUUID(), 0.1, 'scheduled', new Date(later.getTime() + 60_000))).toMatchObject({ ok: false, reason: 'backoff' });
+  expect(await settling.claim(randomUUID(), 0.1, 'manual', new Date(later.getTime() + 60_000))).toEqual({ ok: true });
+
+  // The settings revision is a compare-and-set, including the first write, and zero disables Home without touching PI.
+  const settings = await fresh(10);
+  expect((await settings.home.peek('2026-11', signal)).settings).toEqual({ revision: nilRevision, monthlyCeilingDkk: null });
+  expect(await settings.home.patchSettings('not-a-guid', 1, signal)).toBe('conflict');
+  const created = await Promise.all(Array.from({ length: 6 }, (_, index) => settings.home.patchSettings(nilRevision, index, signal)));
+  const winner = created.filter(result => result !== 'conflict');
+  expect(winner).toHaveLength(1);
+  const stored = winner[0]!;
+  expect(stored.revision).not.toBe(nilRevision);
+  expect((await settings.home.peek('2026-11', signal)).settings).toEqual(stored);
+  expect(await settings.home.patchSettings(nilRevision, 7, signal)).toBe('conflict');
+  const contenders = await Promise.all([3, 4].map(ceiling => settings.home.patchSettings(stored.revision, ceiling, signal)));
+  expect(contenders.filter(result => result !== 'conflict')).toHaveLength(1);
+  const current = (await settings.home.peek('2026-11', signal)).settings;
+  expect(current.revision).not.toBe(stored.revision);
+  expect(await settings.home.patchSettings(stored.revision, 1, signal)).toBe('conflict');
+  await expect(settings.home.patchSettings(current.revision, -0.01, signal)).rejects.toThrow();
+  await expect(settings.home.patchSettings(current.revision, 1000.0001, signal)).rejects.toThrow();
+  expect((await settings.home.peek('2026-11', signal)).settings).toEqual(current);
+  const disabled = await settings.home.patchSettings(current.revision, 0, signal);
+  expect(disabled).toMatchObject({ monthlyCeilingDkk: 0 });
+  expect(await settings.claim(randomUUID(), 0.1, 'manual')).toEqual({ ok: false, reason: 'disabled' });
+  expect(await settings.held()).toBe(0);
+  expect(await settings.pi(0.6)).toMatchObject({ allowed: true });
+  const limited = await settings.home.patchSettings((disabled as { revision: string }).revision, 0.5, signal);
+  expect(await settings.claim(randomUUID(), 0.6, 'manual')).toEqual({ ok: false, reason: 'ceiling' });
+  const small = randomUUID();
+  expect(await settings.claim(small, 0.4, 'manual')).toEqual({ ok: true });
+  expect(await settings.home.settle({ runId: small, now: at, outcome: 'empty', basis: 'a'.repeat(64),
+    spend: { inputTokens: 1, outputTokens: 1, costDkk: 0.4 } }, signal)).toBe('settled');
+  expect(await settings.claim(randomUUID(), 0.2, 'manual')).toEqual({ ok: false, reason: 'ceiling' });
+  expect(await settings.home.patchSettings((limited as { revision: string }).revision, 1000, signal)).toMatchObject({ monthlyCeilingDkk: 1000 });
+
+  // Constraints: the spend kind accepts home only from this migration, and the run row refuses impossible values.
+  const rawSpend = (kind: string) => pool.request().input('owner', sql.UniqueIdentifier, settings.owner)
+    .input('kind', sql.VarChar(16), kind).query(`INSERT dbo.proactive_spend
+      (id, owner_object_id, run_id, month_key, input_tokens, output_tokens, estimated_dkk, kind)
+      VALUES (NEWID(), @owner, NEWID(), '2026-11', 0, 0, 0, @kind)`);
+  await rawSpend('home');
+  await expect(rawSpend('unknown')).rejects.toThrow(/CK_proactive_spend_kind/);
+  const rawRun = (assignment: string) => pool.request().input('owner', sql.UniqueIdentifier, settings.owner)
+    .query(`UPDATE dbo.home_briefing_generation SET ${assignment} WHERE owner_object_id = @owner`);
+  await expect(rawRun('reserved_dkk = -0.0001')).rejects.toThrow(/CK_home_briefing_generation_reserved/);
+  await expect(rawRun("outcome = 'bogus'")).rejects.toThrow(/CK_home_briefing_generation_outcome/);
+  await expect(pool.request().input('owner', sql.UniqueIdentifier, settings.owner).query(
+    'UPDATE dbo.home_briefing_settings SET monthly_ceiling_dkk = 1000.0001 WHERE owner_object_id = @owner')).rejects.toThrow(/CK_home_briefing_settings_ceiling/);
+
+  // The rollback refuses to drop what counts toward the cap or holds the owner's ceiling.
+  const down = await readFile(new URL('../../../../db/migrations/down/0151_home_briefing_generation.sql', import.meta.url), 'utf8');
+  await expect(pool.request().batch(down)).rejects.toThrow(/Home briefing spend rows exist/);
+  await pool.request().batch("DELETE FROM dbo.proactive_spend WHERE kind = 'home';");
+  await expect(pool.request().batch(down)).rejects.toThrow(/Preserve the Home briefing monthly ceiling/);
+}
+
 beforeAll(async () => {
   await administrator.connect();
   await administrator.request().batch(`CREATE DATABASE [${database}];`);
@@ -67,6 +305,39 @@ afterAll(async () => {
 });
 
 describe('real SQL Server migration contract', () => {
+  it('keeps the image cap hold and both unpriced quantities exactly once on replay', async () => {
+    await pool.request().batch(`
+      CREATE TABLE dbo.jarvis_sessions (id bigint PRIMARY KEY, ended_at datetime2 NULL);
+      INSERT dbo.jarvis_sessions VALUES (1, NULL);
+      CREATE TABLE dbo.usage (
+        jarvis_session_id bigint, source nvarchar(32), metric nvarchar(32), quantity decimal(19,6),
+        cost_dkk decimal(19,8), cost_usd decimal(19,8), cost_status nvarchar(16), role nvarchar(24),
+        model nvarchar(128), source_event_id nvarchar(300), at datetime2, task_id bigint, project_id bigint,
+        UNIQUE(source_event_id, metric)
+      );
+      CREATE TABLE dbo.sandbox_sessions (task_id bigint, size nvarchar(8), started_at datetime2, ended_at datetime2, status nvarchar(16));
+      CREATE TABLE dbo.tasks (id bigint, project_id bigint);`);
+    try {
+      const store = createScreenFrameUsageStore(pool);
+      const at = new Date('2026-12-01T10:00:00Z');
+      const image = { sessionId: '1', eventId: 'image:' + 'a'.repeat(64), model: 'gpt-6.1-terra' };
+      expect(await store.reserveImage!({ ...image, at, limitDkk: 1 })).toBe('reserved');
+      const observed = { ...image, inputTokens: 100_000, outputTokens: 2_000 };
+      await store.recordImageTokens!(observed);
+      await store.recordImageTokens!(observed);
+      await store.recordImageTokens!({ ...image, inputTokens: 0, outputTokens: 0 });
+      expect((await pool.request().query('SELECT metric, quantity, cost_status, cost_dkk FROM dbo.usage ORDER BY metric')).recordset)
+        .toEqual([
+          { metric: 'input_tokens', quantity: 100_000, cost_status: 'unverified', cost_dkk: WATCH_FRAME_PENDING_COST_DKK },
+          { metric: 'output_tokens', quantity: 2_000, cost_status: 'unverified', cost_dkk: null },
+        ]);
+      expect(await store.readWatchBudget(at)).toBe(WATCH_FRAME_PENDING_COST_DKK);
+      expect(await createUsageStore(pool).totalCostDkk!(at, new Date(at.getTime() + 1000))).toBe(0);
+    } finally {
+      await pool.request().batch('DROP TABLE dbo.usage, dbo.jarvis_sessions, dbo.sandbox_sessions, dbo.tasks;');
+    }
+  });
+
   it('folds explicit legacy Soul style into Soul and restores it without losing later Soul edits', async () => {
     const migrations = new URL('../../../../db/migrations/', import.meta.url);
     const core = await readFile(new URL('0001_core_tables.sql', migrations), 'utf8');
@@ -268,6 +539,32 @@ describe('real SQL Server migration contract', () => {
     }
   });
 
+  it('commits only one of two competing shared X post cap saves, keeps zero, and treats an absent row as the default', async () => {
+    const migrations = new URL('../../../../db/migrations/', import.meta.url);
+    const core = '0001_core_tables.sql';
+    await pool.request().batch(await readFile(new URL(core, migrations), 'utf8'));
+    try {
+      const store = createSettingsStore(pool);
+      const stored = async () => (await pool.request().query<{ value: string }>(
+        `SELECT value FROM dbo.settings WHERE scope=N'global' AND [key]=N'global.x_daily_post_cap'`)).recordset[0]?.value;
+      expect(await stored()).toBeUndefined();
+      const results = await Promise.all([compareAndWriteXDailyPostCap(store, 100, 0), compareAndWriteXDailyPostCap(store, 100, 60)]);
+      expect(results.filter(result => result.ok)).toEqual([{ ok: true, changed: true }]);
+      const winner = Number(await stored());
+      expect([0, 60]).toContain(winner);
+      expect(results.find(result => !result.ok)).toEqual({ ok: false, current: winner });
+      // A legacy plain write still overwrites without a compare.
+      await store.write({ global: { xDailyPostCap: 0 } });
+      expect(await stored()).toBe('0');
+      expect(await compareAndWriteXDailyPostCap(store, 0, 0)).toEqual({ ok: true, changed: false });
+      expect(await compareAndWriteXDailyPostCap(store, 100, 5)).toEqual({ ok: false, current: 0 });
+      expect(await compareAndWriteXDailyPostCap(store, 0, 7)).toEqual({ ok: true, changed: true });
+      expect(await stored()).toBe('7');
+    } finally {
+      await pool.request().batch(await readFile(new URL('down/' + core, migrations), 'utf8'));
+    }
+  });
+
   it('counts an X post once per UTC day and shares estimated cost across overlapping watches', async () => {
     const migrationPath = new URL('../../../../db/migrations/0113_x_watch_reads.sql', import.meta.url);
     await pool.request().batch(await readFile(migrationPath, 'utf8'));
@@ -321,6 +618,13 @@ describe('real SQL Server migration contract', () => {
       { id: 'beta', postReads: 1, estimatedUsd: 0.0025 },
       { id: 'research:recent', postReads: 1, estimatedUsd: 0.005 },
     ]);
+    // A verified reset under a lower priority keeps its fact for PI without requesting a direct alert.
+    const reset = { ...notice, id: '127', title: 'Codex reset update', resetFact: 'Codex reset update',
+      watchIds: ['alpha'], priority: 'high' as const, watchRevision: 'a'.repeat(64) };
+    await events.receive(reset.id, reset.watchIds, at, reset);
+    const restarted = await createXPostStore(pool).next();
+    expect(restarted?.notice).toMatchObject(reset);
+    await events.acknowledge(restarted!);
   });
   it('serializes concurrent backend replicas and applies the same migration exactly once', async () => {
     const other = new sql.ConnectionPool({ ...configuration, database });
@@ -394,6 +698,18 @@ describe('real SQL Server migration contract', () => {
       await store.replaceFile(legacyPath, sha, 'Old title', repaired, [], signal, { onlyIfCurrent: true });
       expect(await store.graphFiles(signal, [legacyPath])).toMatchObject([{ path: legacyPath, title: 'Newer title', blobSha: newSha }]);
       expect(await store.searchByTerms(['Newer'], 5, signal)).toMatchObject([{ path: legacyPath }]);
+
+      const p0Chunks = Array.from({ length: 85 }, (_, index) => ({
+        ...repaired[0]!, index, heading: `Section ${index}`, content: `Priority ${index}`,
+      }));
+      await store.replaceFile('p0.md', sha, 'p0', p0Chunks, [], signal);
+      const firstPath = await store.searchByPath!('p0.md', 40, signal);
+      expect(firstPath.map(({ heading }) => heading)).toEqual(p0Chunks.slice(0, 40).map(({ heading }) => heading));
+      expect((await store.searchByPath!('p0.md', 40, signal, 80)).map(({ heading }) => heading))
+        .toEqual(p0Chunks.slice(80).map(({ heading }) => heading));
+      await expect(store.searchByPath!('p0.md', 41, signal)).rejects.toThrow(RangeError);
+      expect((await readVaultPathHits(store, 'p0.md', signal)).map(({ heading }) => heading))
+        .toEqual(p0Chunks.map(({ heading }) => heading));
 
       const linkSource = 'Work/Links.md';
       await store.replaceFile(linkSource, sha, 'Links', [], ['Work/Beta/a.md', 'Work/Betamax/a.md', 'Work/Beta/b.md'], signal);
@@ -600,8 +916,47 @@ describe('real SQL Server migration contract', () => {
         expect((await store.get('bbbbbbbb', signal))?.lastNudgedAt).toEqual(at);
         expect(await store.markNudged('aaaaaaaa', at, signal, 'ABCDEF01-0000-4000-8000-000000000001')).toBe(true);
         expect((await store.get('aaaaaaaa', signal))?.lastNudgeItemId).toBe('abcdef01-0000-4000-8000-000000000001');
-        expect(await store.setFeedback('aaaaaaaa', 'down', at, signal)).toBe(true);
+        // Stale nudge-item expectation fails without mutating feedback or nudge binding.
+        expect(await store.setFeedback('aaaaaaaa', 'down', at, signal, {
+          expectedNudgeItemId: '00000000-0000-4000-8000-000000000000', detachNudgeCard: true,
+        })).toBe(false);
+        expect((await store.get('aaaaaaaa', signal))?.lastFeedback).toBeNull();
+        // Matching nudge-item expectation commits feedback and detaches the card atomically.
+        expect(await store.setFeedback('aaaaaaaa', 'down', at, signal, {
+          expectedNudgeItemId: 'abcdef01-0000-4000-8000-000000000001', detachNudgeCard: true,
+        })).toBe(true);
+        expect((await store.get('aaaaaaaa', signal))?.lastNudgeItemId).toBeNull();
+        // Older feedback timestamp and mismatched optimistic feedback guard are rejected.
+        expect(await store.setFeedback('aaaaaaaa', 'up', new Date(at.getTime() - 1_000), signal)).toBe(false);
+        expect(await store.setFeedback('aaaaaaaa', 'up', new Date(at.getTime() + 1_000), signal, {
+          expectedFeedback: 'up', expectedFeedbackAt: at,
+        })).toBe(false);
+        // Missing row without createIfMissing fails; createIfMissing inserts, and removeIfUnchanged only deletes an unchanged row.
         expect(await store.setFeedback('cccccccc', 'up', at, signal)).toBe(false);
+        const createdPath = 'Inbox/2026-11-01 Created.md';
+        const createdSha = '9'.repeat(40);
+        expect(await store.setFeedback('cccccccc', 'up', at, signal, {
+          createIfMissing: true, path: createdPath, sha: createdSha,
+        })).toBe(true);
+        expect(await store.removeIfUnchanged('cccccccc', {
+          path: createdPath, sha: createdSha, lastFeedback: 'down', lastFeedbackAt: at,
+        }, signal)).toBe(false);
+        expect(await store.removeIfUnchanged('cccccccc', {
+          path: createdPath, sha: createdSha, lastFeedback: 'up', lastFeedbackAt: at,
+        }, signal)).toBe(true);
+        expect(await store.get('cccccccc', signal)).toBeNull();
+        // Re-create then advance the row; guarded cleanup must not delete the newer row.
+        expect(await store.setFeedback('cccccccc', 'up', at, signal, {
+          createIfMissing: true, path: createdPath, sha: createdSha,
+        })).toBe(true);
+        const newerAt = new Date(at.getTime() + 1_000);
+        expect(await store.setFeedback('cccccccc', 'down', newerAt, signal, {
+          expectedFeedback: 'up', expectedFeedbackAt: at,
+        })).toBe(true);
+        expect(await store.removeIfUnchanged('cccccccc', {
+          path: createdPath, sha: createdSha, lastFeedback: 'up', lastFeedbackAt: at,
+        }, signal)).toBe(false);
+        expect((await store.get('cccccccc', signal))?.lastFeedback).toBe('down');
         await store.upsert({ itemId: 'aaaaaaaa', path: 'Inbox/renamed.md', sha: 'c'.repeat(40) }, signal);
         expect(await store.get('aaaaaaaa', signal)).toMatchObject({
           path: 'Inbox/renamed.md', sha: 'c'.repeat(40), lastNudgedAt: at, lastFeedback: 'down', lastFeedbackAt: at,
@@ -661,6 +1016,65 @@ describe('real SQL Server migration contract', () => {
       expect((await pool.request().query("SELECT OBJECT_ID(N'dbo.inbox_spend', N'U') AS id")).recordset).toEqual([{ id: null }]);
     });
   });
+  describe('GPT-Live usage (#2634)', () => {
+    it('folds ready, an unconfirmed end and the provider close of one provider session into a single confirmed row', async () => {
+      const schema = await readFile(new URL('../../../../db/migrations/0158_live_voice_calls.sql', import.meta.url), 'utf8');
+      const down = await readFile(new URL('../../../../db/migrations/down/0158_live_voice_calls.sql', import.meta.url), 'utf8');
+      await pool.request().batch(schema);
+      // The app's own store, which the Live entry host records through; synthetic ids only.
+      const record = createUsageStore(pool).recordLiveCall!;
+      const read = (from: Date | null, to: Date) => createLiveUsageStore(pool).liveUsage(from, to);
+      const providerSessionId = 'synthetic-live-session-0001';
+      const started = new Date('2026-12-01T10:00:00.000Z');
+      const at = (seconds: number) => new Date(started.getTime() + seconds * 1000);
+      const window = [new Date('2026-12-01T00:00:00.000Z'), new Date('2026-12-02T00:00:00.000Z')] as const;
+      try {
+        await record({ providerSessionId, jarvisSessionId: '1', epoch: 1, at: started });
+        expect(await read(...window)).toMatchObject({
+          calls: 1, providerSeconds: null, unreportedCalls: 1, unconfirmedCalls: 1, mayStillBeCharging: true,
+          recent: [{ closure: 'unconfirmed', endedAt: null, providerSeconds: null, providerSecondsFinal: false }],
+        });
+
+        // The host's own end is not the provider's word: the call stays unconfirmed with no provider seconds.
+        await record({ providerSessionId, jarvisSessionId: '1', epoch: 1, at: at(218), ended: true, elapsedSeconds: 218.5 });
+        expect(await read(...window)).toMatchObject({
+          calls: 1, providerSeconds: null, elapsedSeconds: 218.5, mayStillBeCharging: true,
+          recent: [{ closure: 'unconfirmed', endedAt: at(218).toISOString(), providerSeconds: null }],
+        });
+
+        // The provider's close arrives on the same id: the one row is confirmed with the final seconds. A duplicate close and a
+        // late unconfirmed observation change nothing.
+        const close = { providerSessionId, jarvisSessionId: '1', epoch: 1, at: at(220), ended: true, providerSeconds: 216, providerSecondsFinal: true, closure: 'confirmed' as const };
+        await record(close);
+        await record({ ...close, at: at(221), providerSeconds: 999 });
+        await record({ providerSessionId, jarvisSessionId: '1', epoch: 1, at: at(222), ended: true });
+        const usage = await read(...window);
+        expect(usage).toEqual({
+          model: 'gpt-live-1.2', calls: 1, providerSeconds: 216, unreportedCalls: 0, elapsedSeconds: 218.5,
+          cost: { status: 'unverified', usd: null, dkk: null }, unconfirmedCalls: 0, mayStillBeCharging: false,
+          recent: [{
+            jarvisSessionId: '1', epoch: 1, startedAt: started.toISOString(), endedAt: at(218).toISOString(),
+            elapsedSeconds: 218.5, providerSeconds: 216, providerSecondsFinal: true, closure: 'confirmed',
+          }],
+        });
+        expect(JSON.stringify(usage)).not.toContain(providerSessionId);
+        expect((await pool.request().query('SELECT COUNT(*) AS rows_, MIN(provider_seconds) AS seconds FROM dbo.live_voice_calls')).recordset)
+          .toEqual([{ rows_: 1, seconds: 216 }]);
+
+        // Window scope: the call counts in the period it started in; `from` is inclusive and `to` exclusive.
+        expect(await read(started, at(0.001))).toMatchObject({ calls: 1 });
+        expect(await read(started, started)).toBeUndefined();
+        expect(await read(at(0.001), window[1])).toBeUndefined();
+
+        // The rollback keeps the only record of what the provider reported.
+        await expect(pool.request().batch(down)).rejects.toThrow(/Live voice calls exist/);
+      } finally {
+        await pool.request().batch('DELETE FROM dbo.live_voice_calls;');
+        await pool.request().batch(down);
+      }
+      expect((await pool.request().query("SELECT OBJECT_ID(N'dbo.live_voice_calls', N'U') AS id")).recordset).toEqual([{ id: null }]);
+    });
+  });
   describe('PI conversation and turn ledger', () => {
     it('binds one conversation per owner, re-binds on a new agent, and sums spend by month', async () => {
       const proactiveSchema = await readFile(new URL('../../../../db/migrations/0054_proactive_push.sql', import.meta.url), 'utf8');
@@ -714,6 +1128,10 @@ describe('real SQL Server migration contract', () => {
       await pool.request().batch(await readFile(new URL('../../../../db/migrations/0131_pi_event_priority.sql', import.meta.url), 'utf8'));
       await pool.request().batch(await readFile(new URL('../../../../db/migrations/0134_pi_event_wake_score.sql', import.meta.url), 'utf8'));
       await pool.request().batch(await readFile(new URL('../../../../db/migrations/0142_proactive_wake_log.sql', import.meta.url), 'utf8'));
+      await pool.request().batch(await readFile(new URL('../../../../db/migrations/0145_proactive_schedule.sql', import.meta.url), 'utf8'));
+      await pool.request().batch(await readFile(new URL('../../../../db/migrations/0146_proactive_daily_limits.sql', import.meta.url), 'utf8'));
+      await pool.request().batch(await readFile(new URL('../../../../db/migrations/0149_home_briefing.sql', import.meta.url), 'utf8'));
+      await pool.request().batch(await readFile(new URL('../../../../db/migrations/0151_home_briefing_generation.sql', import.meta.url), 'utf8'));
       const signal = new AbortController().signal;
       const store = createPiStore(pool);
       const owner = randomUUID();
@@ -983,6 +1401,15 @@ describe('real SQL Server migration contract', () => {
             SELECT reserved_dkk, actual_dkk FROM dbo.proactive_event_batches WHERE owner_object_id = @owner;`);
         expect(rejectedTopUp.recordset).toMatchObject([{ reserved_dkk: 1, actual_dkk: null }]);
 
+        const unverified = { runId: continuationRun, month: '2026-11', inputTokens: 100_000, outputTokens: 2_000,
+          estimatedDkk: 0, capAccountedDkk: 0.737, createdAt: continuationAt };
+        await continuationStore.spend.record(unverified);
+        await continuationStore.spend.record({ ...unverified, capAccountedDkk: 0 });
+        expect(await continuationStore.spend.monthTotal('2026-11')).toBe(0.737);
+        expect(await continuationStore.spend.monthTotal('2026-11', 'reported')).toBe(0);
+        expect(await continuationStore.spend.dayTotals('2026-11', new Date('2026-11-15T00:00:00Z')))
+          .toMatchObject({ day: 0.737, reportedDay: 0 });
+
         const rolloverOwner = randomUUID();
         const rolloverStore = createProactiveStore(pool, rolloverOwner);
         await rolloverStore.settings.patch({ monthlyBudgetDkk: 1, backgroundTurnsPerDay: 1 });
@@ -1027,6 +1454,132 @@ describe('real SQL Server migration contract', () => {
           expectedPolicyRevision: stalePolicy,
           worstCaseDkk: 0.01,
         })).resolves.toMatchObject({ allowed: false, reason: 'policy_changed' });
+
+        // Proactive schedule persistence (0145), independent SQL daily limits, reservation-time X-watch wake cap,
+        // and atomic urgent spacing bypass dedupe (0146).
+        const limitsOwner = randomUUID();
+        const limitsStore = createProactiveStore(pool, limitsOwner);
+        const limitsQueue = createProactiveEventStore(pool, limitsOwner);
+        const limitsAt = new Date('2026-11-15T10:00:00.000Z');
+        const limitsDayStart = new Date('2026-11-14T23:00:00.000Z');
+        const customSchedule = {
+          briefingTimes: { morning: '08:15', evening: '19:30' },
+          digestTimes: ['11:00', '16:00'],
+        };
+        const updatedLimits = await limitsStore.settings.patch({
+          monthlyBudgetDkk: 50,
+          backgroundTurnsPerDay: 12,
+          dailyOutreachLimit: 0,
+          dailyXWatchChecksLimit: 0,
+          schedule: customSchedule,
+        });
+        expect(updatedLimits).toMatchObject({
+          dailyOutreachLimit: 0,
+          dailyXWatchChecksLimit: 0,
+          schedule: customSchedule,
+        });
+        expect(await limitsStore.settings.read()).toMatchObject({
+          dailyOutreachLimit: 0,
+          dailyXWatchChecksLimit: 0,
+          schedule: customSchedule,
+        });
+        const morningClaim = await limitsStore.runs.claim({ trigger: 'scheduled', slot: '2026-11-15#morn', now: limitsAt });
+        expect(morningClaim?.run.slot).toBe('2026-11-15#morn');
+        expect(await limitsStore.runs.finish(morningClaim!.run.id, morningClaim!.generation, 'done', null, 0, limitsAt)).toBe(true);
+        expect(await limitsStore.runs.claim({ trigger: 'scheduled', slot: '2026-11-15T07:00', now: limitsAt })).toBeNull();
+        const limitsRev = proactiveSettingsRevision(updatedLimits);
+        // dailyXWatchChecksLimit=0 blocks X-triggered wakes while ordinary wakes remain allowed.
+        await expect(limitsQueue.reserveBatch({
+          batchId: randomUUID(),
+          sampleTime: () => ({ at: limitsAt, dayStart: limitsDayStart, quiet: false }),
+          eventCount: 1,
+          activationType: 'event',
+          xWatchPromptWake: true,
+          allowQuiet: true,
+          minimumGapMs: 10 * 60_000,
+          fallbackAllowed: 12,
+          expectedPolicyRevision: limitsRev,
+          worstCaseDkk: 0.2,
+        })).resolves.toMatchObject({ allowed: false, reason: 'daily_budget' });
+        await expect(limitsQueue.reserveBatch({
+          batchId: randomUUID(),
+          sampleTime: () => ({ at: limitsAt, dayStart: limitsDayStart, quiet: false }),
+          eventCount: 1,
+          activationType: 'event',
+          allowQuiet: true,
+          minimumGapMs: 10 * 60_000,
+          fallbackAllowed: 12,
+          expectedPolicyRevision: limitsRev,
+          worstCaseDkk: 0.2,
+        })).resolves.toMatchObject({ allowed: true });
+
+        // Concurrent duplicate urgent spacing bypass inside 10m window: exactly 1 admitted, 1 spaced.
+        const urgentAt = new Date(limitsAt.getTime() + 2 * 60_000);
+        const bypassKey = 'urgent:' + 'f'.repeat(48);
+        const urgentRace = await Promise.all([
+          limitsQueue.reserveBatch({
+            batchId: randomUUID(),
+            sampleTime: () => ({ at: urgentAt, dayStart: limitsDayStart, quiet: false }),
+            eventCount: 1,
+            activationType: 'event',
+            allowQuiet: true,
+            minimumGapMs: 10 * 60_000,
+            fallbackAllowed: 12,
+            expectedPolicyRevision: limitsRev,
+            worstCaseDkk: 0.2,
+            urgentSpacingBypass: { key: bypassKey, reason: 'imminent_owner_event' },
+          }),
+          limitsQueue.reserveBatch({
+            batchId: randomUUID(),
+            sampleTime: () => ({ at: urgentAt, dayStart: limitsDayStart, quiet: false }),
+            eventCount: 1,
+            activationType: 'event',
+            allowQuiet: true,
+            minimumGapMs: 10 * 60_000,
+            fallbackAllowed: 12,
+            expectedPolicyRevision: limitsRev,
+            worstCaseDkk: 0.2,
+            urgentSpacingBypass: { key: bypassKey, reason: 'imminent_owner_event' },
+          }),
+        ]);
+        expect(urgentRace.filter((r) => r.allowed)).toHaveLength(1);
+        expect(urgentRace.filter((r) => r.urgentSpacingBypassed === 'imminent_owner_event')).toHaveLength(1);
+        expect(urgentRace.filter((r) => !r.allowed && r.reason === 'spaced')).toHaveLength(1);
+        expect(await limitsQueue.lastUrgentSpacingBypass!()).toMatchObject({ reason: 'imminent_owner_event' });
+
+        // Concurrent X-watch prompt wakes when dailyXWatchChecksLimit=1: reservation-time atomic cap admits at most 1.
+        const xEnabledRev = proactiveSettingsRevision(await limitsStore.settings.patch({ dailyXWatchChecksLimit: 1 }));
+        const xAt = new Date(urgentAt.getTime() + 11 * 60_000);
+        const xRace = await Promise.all([
+          limitsQueue.reserveBatch({
+            batchId: randomUUID(),
+            sampleTime: () => ({ at: xAt, dayStart: limitsDayStart, quiet: false }),
+            eventCount: 1,
+            activationType: 'event',
+            xWatchPromptWake: true,
+            allowQuiet: true,
+            minimumGapMs: 0,
+            fallbackAllowed: 12,
+            expectedPolicyRevision: xEnabledRev,
+            worstCaseDkk: 0.2,
+          }),
+          limitsQueue.reserveBatch({
+            batchId: randomUUID(),
+            sampleTime: () => ({ at: xAt, dayStart: limitsDayStart, quiet: false }),
+            eventCount: 1,
+            activationType: 'event',
+            xWatchPromptWake: true,
+            allowQuiet: true,
+            minimumGapMs: 0,
+            fallbackAllowed: 12,
+            expectedPolicyRevision: xEnabledRev,
+            worstCaseDkk: 0.2,
+          }),
+        ]);
+        expect(xRace.filter((r) => r.allowed)).toHaveLength(1);
+        expect(xRace.filter((r) => !r.allowed && r.reason === 'daily_budget')).toHaveLength(1);
+        expect(await limitsQueue.xWatchPromptBatchesSince(limitsDayStart)).toBe(1);
+
         await budgetStore.settings.patch({ sources: { mail: false } });
         await budgetStore.settings.patch({ sources: { mail: true } });
         const disabled = (await budgetStore.sources.list()).find(({ id }) => id === 'mail')!;
@@ -1105,6 +1658,22 @@ describe('real SQL Server migration contract', () => {
         expect(await situations.read(owner, signal)).toMatchObject({
           revision: 2, hash: stored.hash, lastActivation: { id: activation.id, type: 'event' },
         });
+
+        const evidenceOwner = randomUUID();
+        const evidenceStore = createProactiveStore(pool, evidenceOwner);
+        const evidenceService = () => createPiSituationService({
+          owner: evidenceOwner, store: createPiSituationStore(pool), proactive: evidenceStore, sources: [], now: () => at,
+        });
+        const observedAt = at.toISOString();
+        await evidenceService().observe('mail', { source: 'mail', state: 'ok', reason: null, observedAt,
+          facts: [{ ref: 'gmail-message:fixture', kind: 'mail', label: 'Mail', text: 'From Fixture | A client invoice for May', observedAt }],
+        }, signal);
+        const evidence = await evidenceService().read(signal);
+        expect([...evidence.evidence!.values()]).toEqual([{ scope: 'work', subject: expect.stringMatching(/^20:[a-f0-9]{16}(?:,[a-f0-9]{16})*$/u) }]);
+        expect(JSON.stringify(evidence.state)).not.toContain('A client invoice for May');
+        // The observation commits an outbox row even when there are no follow-up actions.
+        await expect(createProactiveEventStore(pool, evidenceOwner).reconcileSituationOutbox(at, signal))
+          .resolves.toMatchObject({ pending: false });
 
         const boundedOwner = randomUUID();
         const boundedProactive = createProactiveStore(pool, boundedOwner);
@@ -1933,19 +2502,66 @@ describe('real SQL Server migration contract', () => {
             FROM dbo.pi_situation_outbox
             WHERE owner_object_id = @owner AND applied_at IS NULL;`))
           .recordset[0]?.pending).toBe(0);
+
+        // Non-default daily limits (including 0) are part of the policy revision that both situation writers re-read.
+        const limitedOwner = randomUUID();
+        const limitedProactive = createProactiveStore(pool, limitedOwner);
+        const defaultPolicy = proactiveSettingsRevision(await limitedProactive.settings.read());
+        const outreachOnlyPolicy = proactiveSettingsRevision(
+          await limitedProactive.settings.patch({ dailyOutreachLimit: 0 }),
+        );
+        const limitedPolicy = proactiveSettingsRevision(
+          await limitedProactive.settings.patch({ dailyXWatchChecksLimit: 7 }),
+        );
+        expect(new Set([defaultPolicy, outreachOnlyPolicy, limitedPolicy]).size).toBe(3);
+        const limitedBlank = await situations.initialize(limitedOwner, situation, at, signal);
+        const limitedCommit = (policyRevision: string) => situations.commit({
+          owner: limitedOwner,
+          expectedRevision: limitedBlank.revision,
+          expectedHash: limitedBlank.hash,
+          state: situation,
+          activation: { ...activation, id: randomUUID() },
+          policyRevision,
+          followUpActions: [],
+          authoritativeRefs: [],
+          observations: [],
+        }, signal);
+        await expect(limitedCommit(defaultPolicy)).rejects.toMatchObject({ code: 'conflict' });
+        await expect(limitedCommit(outreachOnlyPolicy)).rejects.toMatchObject({ code: 'conflict' });
+        const limitedStored = await limitedCommit(limitedPolicy);
+        expect(limitedStored.revision).toBe(limitedBlank.revision + 1);
+
+        const limitedLookup = { ...firstLookup, id: 'calendar:limited', identity: 'calendar-event:limited' };
+        await expect(situations.recordLookupAuthority(limitedOwner, limitedLookup, defaultPolicy, signal))
+          .rejects.toMatchObject({ code: 'conflict' });
+        await expect(situations.recordLookupAuthority(limitedOwner, limitedLookup, outreachOnlyPolicy, signal))
+          .rejects.toMatchObject({ code: 'conflict' });
+        await situations.recordLookupAuthority(limitedOwner, limitedLookup, limitedPolicy, signal);
+        expect((await situations.read(limitedOwner, signal))?.authoritativeRefs)
+          .toEqual([expect.objectContaining({ id: limitedLookup.id })]);
+
+        await homeGenerationScenario();
       } finally {
         await pool.request().batch('DELETE FROM dbo.pi_situation_outbox;');
         await pool.request().batch('DELETE FROM dbo.pi_situational_state;');
         await pool.request().batch(
           'DELETE FROM dbo.proactive_events; DELETE FROM dbo.proactive_event_batches; ' +
           'DELETE FROM dbo.pi_message; DELETE FROM dbo.pi_turn; DELETE FROM dbo.proactive_spend; ' +
-          'DELETE FROM dbo.proactive_source_status; DELETE FROM dbo.proactive_settings;',
+          'DELETE FROM dbo.proactive_runs; DELETE FROM dbo.proactive_source_status; DELETE FROM dbo.proactive_settings; ' +
+          'DELETE FROM dbo.home_briefing_settings;',
         );
         const rollback = async (name: string, script: string) => {
           try { await pool.request().batch(script); }
           catch (error) { throw new Error(`Database rollback ${name} failed`, { cause: error }); }
         };
+        // Home spend and settings must be gone before 0151 rolls back: its down script refuses to drop them.
+        await pool.request().batch(
+          "DELETE FROM dbo.proactive_spend WHERE kind = 'home'; DELETE FROM dbo.home_briefing_settings;");
         await pool.request().batch('DELETE FROM dbo.pi_situation_ref_authority;');
+        await rollback('0151', await readFile(new URL('../../../../db/migrations/down/0151_home_briefing_generation.sql', import.meta.url), 'utf8'));
+        await rollback('0149', await readFile(new URL('../../../../db/migrations/down/0149_home_briefing.sql', import.meta.url), 'utf8'));
+        await rollback('0146', await readFile(new URL('../../../../db/migrations/down/0146_proactive_daily_limits.sql', import.meta.url), 'utf8'));
+        await rollback('0145', await readFile(new URL('../../../../db/migrations/down/0145_proactive_schedule.sql', import.meta.url), 'utf8'));
         await rollback('0142', await readFile(new URL('../../../../db/migrations/down/0142_proactive_wake_log.sql', import.meta.url), 'utf8'));
         await rollback('0134', await readFile(new URL('../../../../db/migrations/down/0134_pi_event_wake_score.sql', import.meta.url), 'utf8'));
         await rollback('0131', priorityDown);

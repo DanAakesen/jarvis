@@ -1,0 +1,405 @@
+import { Writable } from 'node:stream';
+import Fastify from 'fastify';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { isFactoryOverview, type FactoryOverview } from '@jarvis/contracts';
+import { buildApp } from '../app.js';
+import { AuthenticationDenied } from '../auth/verify.js';
+import { loadConfig } from '../config.js';
+import { createEventHub } from '../core/event-hub.js';
+import { createLogger } from '../logging.js';
+import type { FactoryBoardIssue, FactoryBoardSource, WorkPullRequest } from './board.js';
+import type { DeployNeed } from './deploy-need.js';
+import { createFactoryOverviewService, registerFactoryOverview, type FactoryOverviewDeps } from './overview-service.js';
+import type { Project } from './projects.js';
+import type { ReleaseViewRecords } from './release-view.js';
+import type { TaskRecord } from './task-store.js';
+
+const start = Date.parse('2026-05-10T12:00:00Z');
+const minutes = (count: number) => count * 60_000;
+const seconds = (count: number) => count * 1000;
+const sha = 'c'.repeat(40);
+const project: Project = {
+  id: '2', name: 'App', description: null, repo: 'acme/app', default_branch: 'main', default_agent: 'copilot',
+  policy: 'deliver_pr', merge_rules: null, sandbox_size: '1x2', tech: 'node', max_parallel_tasks: 1, active: true,
+};
+const emptyRecords: ReleaseViewRecords = { releases: [], pullRequests: [], workflowRuns: [], deployments: [] };
+const deploying: ReleaseViewRecords = {
+  releases: [{ id: '1', version: '1', sha, status: 'deploying', createdAt: new Date(start).toISOString(), releasedAt: null }],
+  pullRequests: [],
+  workflowRuns: [{
+    id: '1', workflow: 'Deploy', trigger: 'push', headSha: sha, status: 'in_progress', conclusion: null,
+    startedAt: new Date(start).toISOString(), completedAt: null, releaseId: '1', pullRequestNumber: null, taskId: null,
+  }],
+  deployments: [],
+};
+const live: ReleaseViewRecords = {
+  releases: [{ ...deploying.releases[0]!, status: 'released', releasedAt: new Date(start + minutes(3)).toISOString() }],
+  pullRequests: [],
+  workflowRuns: [{ ...deploying.workflowRuns[0]!, status: 'completed', conclusion: 'success' }],
+  deployments: [{ id: '1', releaseId: '1', environment: 'production', status: 'success', at: new Date(start + minutes(3)).toISOString() }],
+};
+
+function issue(number: number, overrides: Partial<FactoryBoardIssue> = {}): FactoryBoardIssue {
+  return {
+    number, url: `https://github.com/acme/app/issues/${number}`, title: `Issue ${number}`, taskCode: null,
+    labels: [], worker: null, state: 'open', updatedAt: new Date(start - minutes(30)).toISOString(), closedAt: null,
+    blockedBy: [], blockedByCount: 0, body: null, ...overrides,
+  };
+}
+
+function merged(number: number, linked: number, mergeSha: string | null = sha): WorkPullRequest {
+  return {
+    number, url: `https://github.com/acme/app/pull/${number}`, state: 'merged', draft: false, checks: 'passed',
+    mergeSha, baseBranch: 'main', linkedIssues: [linked],
+  };
+}
+
+function harness() {
+  let now = start;
+  const world = {
+    issues: [issue(1)] as FactoryBoardIssue[],
+    records: emptyRecords,
+    tasks: [] as TaskRecord[],
+    pulls: new Map<number, WorkPullRequest>(),
+    readFails: false,
+    pullReadFails: false,
+    readGate: null as Promise<void> | null,
+    action: null as Awaited<ReturnType<FactoryOverviewDeps['deployments']['latestDeployment']>>,
+    deployNeed: 'not_needed' as DeployNeed,
+    deployNeedFails: false,
+  };
+  const read = vi.fn(async (): Promise<FactoryBoardSource> => {
+    const issues = world.issues;
+    await world.readGate;
+    if (world.readFails) throw new Error('GitHub is down');
+    return { issues, pullRequests: [] };
+  });
+  const issuePullRequests = vi.fn(async (_repo: string, _token: string, number: number) => {
+    if (world.pullReadFails) throw new Error('rate limited');
+    return world.pulls.has(number) ? [world.pulls.get(number)!.number] : [];
+  });
+  const readPullRequest = vi.fn(async (_repo: string, _token: string, number: number) => {
+    const pull = [...world.pulls.values()].find((candidate) => candidate.number === number);
+    if (!pull) throw new Error('Not found');
+    return pull;
+  });
+  const latestDeployment = vi.fn(async () => world.action);
+  const readDeployNeed = vi.fn(async () => {
+    if (world.deployNeedFails) throw new Error('rate limited');
+    return world.deployNeed;
+  });
+  const announce = vi.fn();
+  const service = createFactoryOverviewService({
+    now: () => now,
+    projects: { list: async () => [project, { ...project, id: '3', active: false }] },
+    tasks: { list: async () => world.tasks },
+    releases: { read: async () => world.records },
+    reader: { read, issuePullRequests, readPullRequest, readDeployNeed },
+    tokens: { issueForRepositoryRead: async () => 'token' },
+    deployments: { latestDeployment },
+    announce,
+  });
+  return {
+    service, world, read, issuePullRequests, readPullRequest, latestDeployment, readDeployNeed, announce,
+    advance: (ms: number) => { now += ms; },
+    item: (overview: FactoryOverview, number: number) => overview.items.find((candidate) => candidate.issue.number === number)!,
+  };
+}
+
+describe('Factory overview service', () => {
+  it('serves one build to concurrent requests and keeps it for a minute', async () => {
+    const h = harness();
+    const [first, second] = await Promise.all([h.service.get(project), h.service.get(project)]);
+    expect(first).toBe(second);
+    expect(isFactoryOverview(first)).toBe(true);
+    h.advance(seconds(59));
+    await h.service.get(project);
+    expect(h.read).toHaveBeenCalledTimes(1);
+    h.advance(seconds(2));
+    await h.service.get(project);
+    expect(h.read).toHaveBeenCalledTimes(2);
+  });
+
+  it('rebuilds after an event, including one that arrives while a build is running', async () => {
+    const h = harness();
+    await h.service.get(project);
+    h.service.invalidate(project.id);
+    h.world.issues = [issue(1, { labels: ['needs-decision'] })];
+    expect(h.item(await h.service.get(project), 1)).toMatchObject({ tone: 'needs_dan' });
+    expect((await h.service.get(project)).reason).toBe('event');
+
+    let release!: () => void;
+    h.world.readGate = new Promise<void>((resolve) => { release = resolve; });
+    h.service.invalidate(project.id);
+    const slow = h.service.get(project);
+    await vi.waitFor(() => expect(h.read).toHaveBeenCalledTimes(3));
+    h.world.issues = [issue(1)];
+    h.service.invalidate(project.id);
+    const afterEvent = h.service.get(project);
+    h.world.readGate = null;
+    release();
+    expect(h.item(await slow, 1)).toMatchObject({ tone: 'needs_dan' });
+    expect(h.item(await afterEvent, 1)).toMatchObject({ tone: 'queued' });
+    expect(h.read).toHaveBeenCalledTimes(4);
+  });
+
+  it('reconciles without an LLM or GitHub event, announces only a real change and names what the events missed', async () => {
+    const h = harness();
+    await h.service.get(project);
+    h.advance(minutes(15));
+    await h.service.reconcile();
+    expect(h.announce).not.toHaveBeenCalled();
+    const unchanged = await h.service.get(project);
+    expect(unchanged).toMatchObject({ reason: 'reconcile', drift: [] });
+    expect(unchanged.reconciledAt).toBe(new Date(start + minutes(15)).toISOString());
+
+    h.advance(minutes(15));
+    h.world.issues = [issue(1, { labels: ['needs-decision'] })];
+    await h.service.reconcile();
+    expect(h.announce).toHaveBeenCalledTimes(1);
+    expect(h.announce).toHaveBeenCalledWith(project.id);
+    const changed = await h.service.get(project);
+    expect(h.item(changed, 1)).toMatchObject({ tone: 'needs_dan' });
+    expect(changed.drift).toEqual([{
+      kind: 'missed_event', issue: 1, detail: 'Issue #1 moved from ready to needs_dan with no GitHub event',
+    }]);
+    h.advance(minutes(15));
+    await h.service.reconcile();
+    expect(h.announce).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not call a change missed when an event arrived for it, and skips inactive projects', async () => {
+    const h = harness();
+    await h.service.get(project);
+    h.service.invalidate(project.id);
+    h.world.issues = [issue(1, { labels: ['needs-decision'] })];
+    await h.service.reconcile();
+    expect((await h.service.get(project)).drift).toEqual([]);
+    expect(h.read).toHaveBeenCalledTimes(2);
+  });
+
+  it('turns a pending deployment green after the worker is gone, reading the merged pull request only once', async () => {
+    const h = harness();
+    const closedAt = new Date(start - minutes(5)).toISOString();
+    h.world.issues = [issue(20, { state: 'closed', closedAt, updatedAt: closedAt, labels: ['CopilotLocal'] })];
+    h.world.pulls.set(20, merged(77, 20));
+    h.world.records = deploying;
+    const pending = h.item(await h.service.get(project), 20);
+    expect(pending).toMatchObject({ tone: 'working', rollout: { status: 'pending' }, stale: false });
+
+    h.advance(minutes(4));
+    h.world.records = live;
+    h.service.invalidate(project.id);
+    const verified = await h.service.get(project);
+    expect(h.item(verified, 20)).toMatchObject({ tone: 'done', rollout: { status: 'verified' } });
+    expect(verified.counts).toMatchObject({ done: 1, working: 0, needsDan: 0 });
+    expect(h.readPullRequest).toHaveBeenCalledTimes(1);
+    expect(h.latestDeployment).not.toHaveBeenCalled();
+  });
+
+  it('asks GitHub Actions once for a merge that left no deploy record, then caches the answer', async () => {
+    const h = harness();
+    const closedAt = new Date(start - minutes(40)).toISOString();
+    h.world.issues = [issue(21, { state: 'closed', closedAt, updatedAt: closedAt })];
+    h.world.pulls.set(21, merged(78, 21));
+    h.world.action = null;
+    expect(h.item(await h.service.get(project), 21)).toMatchObject({
+      tone: 'done', rollout: { status: 'not_required' },
+    });
+    h.service.invalidate(project.id);
+    await h.service.get(project);
+    expect(h.latestDeployment).toHaveBeenCalledTimes(1);
+    expect(h.latestDeployment).toHaveBeenCalledWith('acme/app', 'main', undefined, sha);
+    expect(h.readDeployNeed).toHaveBeenCalledTimes(1);
+    expect(h.readDeployNeed).toHaveBeenCalledWith('acme/app', 'token', { number: 78, mergeSha: sha, defaultBranch: 'main' });
+  });
+
+  it('keeps a merge with no run unconfirmed when its changed files cannot be read, and retries', async () => {
+    const h = harness();
+    const closedAt = new Date(start - minutes(40)).toISOString();
+    h.world.issues = [issue(21, { state: 'closed', closedAt, updatedAt: closedAt })];
+    h.world.pulls.set(21, merged(78, 21));
+    h.world.deployNeedFails = true;
+    const unread = await h.service.get(project);
+    expect(h.item(unread, 21)).toMatchObject({ tone: 'queued', rollout: { status: 'unknown' } });
+    expect(unread.counts.done).toBe(0);
+
+    h.world.deployNeedFails = false;
+    h.advance(seconds(61));
+    expect(h.item(await h.service.get(project), 21)).toMatchObject({ tone: 'done', rollout: { status: 'not_required' } });
+    expect(h.readDeployNeed).toHaveBeenCalledTimes(2);
+  });
+
+  it('lets a later merge into main replace a round-branch merge as the delivery evidence', async () => {
+    const h = harness();
+    const closedAt = new Date(start - minutes(40)).toISOString();
+    h.world.issues = [issue(24, { state: 'closed', closedAt, updatedAt: closedAt })];
+    h.world.pulls.set(24, { ...merged(81, 24), baseBranch: 'round/windows-1', mergedAt: closedAt });
+    const branchOnly = await h.service.get(project);
+    expect(h.item(branchOnly, 24)).toMatchObject({ tone: 'queued', headline: 'PR #81 merged into round/windows-1 — not in main yet' });
+
+    const onMain = { ...merged(82, 24, 'd'.repeat(40)), mergedAt: new Date(start - minutes(38)).toISOString() };
+    h.issuePullRequests.mockResolvedValue([81, 82]);
+    h.readPullRequest.mockImplementation(async (_repo, _token, number) => number === 82 ? onMain : h.world.pulls.get(24)!);
+    h.advance(minutes(16));
+    expect(h.item(await h.service.get(project), 24)).toMatchObject({ tone: 'done', rollout: { status: 'not_required' } });
+  });
+
+  it('keeps a delivery that cannot be read grey and stale, and retries it', async () => {
+    const h = harness();
+    const closedAt = new Date(start - minutes(5)).toISOString();
+    h.world.issues = [issue(22, { state: 'closed', closedAt, updatedAt: closedAt })];
+    h.world.records = live;
+    h.world.pullReadFails = true;
+    const unread = await h.service.get(project);
+    expect(h.item(unread, 22)).toMatchObject({ tone: 'queued', stale: true });
+    expect(unread).toMatchObject({ stale: true, counts: { done: 0 } });
+
+    h.world.pullReadFails = false;
+    h.world.pulls.set(22, merged(79, 22));
+    h.advance(seconds(61));
+    expect(h.item(await h.service.get(project), 22)).toMatchObject({ tone: 'done', stale: false });
+  });
+
+  it('reads the merged pull request of an open issue and shows the delivery as done while the issue is still open', async () => {
+    const h = harness();
+    h.world.issues = [issue(23, { labels: ['CopilotLocal'] })];
+    h.world.tasks = [{
+      id: '23', projectId: '2', issueNumber: 23, originMessageId: null, title: 'Work', request: 'Work', source: 'board',
+      agent: 'copilot', modelOverride: null, reasoningOverride: null, state: 'Done', activity: 'Done', priority: 0, attemptCount: 1,
+      nextAttemptAt: null, branch: 'feature/work', pullRequest: { number: 80, url: 'https://github.com/acme/app/pull/80', state: 'merged' },
+      checks: null, createdAt: new Date(start - minutes(90)).toISOString(), startedAt: new Date(start - minutes(80)).toISOString(),
+      finishedAt: new Date(start - minutes(6)).toISOString(),
+    }];
+    h.world.pulls.set(23, { ...merged(80, 23), mergedAt: new Date(start - minutes(5)).toISOString() });
+    h.world.records = live;
+    const overview = await h.service.get(project);
+    expect(h.item(overview, 23)).toMatchObject({ tone: 'done', rollout: { status: 'verified' } });
+    expect(overview.counts).toMatchObject({ done: 1, needsDan: 0 });
+    expect(overview.drift).toEqual([{
+      kind: 'task_issue', issue: 23, detail: 'Task 23 is done but issue #23 is still open',
+    }]);
+  });
+
+  it('reads at most 40 closed issues per build and finishes the rest on the next one', async () => {
+    const h = harness();
+    const closedAt = new Date(start - minutes(5)).toISOString();
+    h.world.issues = Array.from({ length: 45 }, (_, index) =>
+      issue(100 + index, { state: 'closed', closedAt, updatedAt: closedAt }));
+    for (let index = 0; index < 45; index += 1) h.world.pulls.set(100 + index, merged(500 + index, 100 + index));
+    h.world.records = live;
+    const first = await h.service.get(project);
+    expect(h.issuePullRequests).toHaveBeenCalledTimes(40);
+    expect(first.counts).toMatchObject({ queued: 5, done: 40 });
+    expect(first.stale).toBe(true);
+    h.advance(seconds(11));
+    const second = await h.service.get(project);
+    expect(h.issuePullRequests).toHaveBeenCalledTimes(45);
+    expect(second.counts).toMatchObject({ queued: 0, done: 45 });
+  });
+
+  it('falls back to the last answer marked stale when GitHub fails, and fails when there is none', async () => {
+    const h = harness();
+    h.world.readFails = true;
+    await expect(h.service.get(project)).rejects.toThrow('GitHub is down');
+    h.world.readFails = false;
+    await h.service.get(project);
+    h.world.readFails = true;
+    h.service.invalidate(project.id);
+    const fallback = await h.service.get(project);
+    expect(fallback.stale).toBe(true);
+    expect(fallback.items.every((item) => item.stale)).toBe(true);
+  });
+});
+
+describe('GET /factory/overview', () => {
+  const apps: ReturnType<typeof Fastify>[] = [];
+  afterEach(async () => { await Promise.all(apps.splice(0).map((app) => app.close())); });
+
+  async function route(options: { stores?: boolean; readFails?: boolean } = {}) {
+    const app = Fastify();
+    const hub = createEventHub<{ type: 'board'; projectId: string; version: number }>();
+    const read = vi.fn(async () => {
+      if (options.readFails) throw new Error('GitHub is down');
+      return { issues: [issue(1, { labels: ['needs-decision'] })], pullRequests: [] };
+    });
+    Object.assign(app, {
+      projectStore: { list: async () => [project] },
+      taskStore: { list: async () => [] },
+      releaseViewStore: options.stores === false ? undefined : { read: async () => emptyRecords },
+      githubAppTokenIssuer: { issueForRepositoryRead: async () => 'token' },
+      factoryBoardReader: { read, issuePullRequests: async () => [], readPullRequest: vi.fn() },
+      nowEventHub: hub,
+      publishFactoryBoardChange: vi.fn(),
+      isStopping: false,
+    });
+    registerFactoryOverview(app, 60_000);
+    await app.ready();
+    apps.push(app);
+    return { app, read, hub };
+  }
+
+  it('refuses a caller who is not the owner before reading any project or GitHub data', async () => {
+    const config = loadConfig({});
+    const sink = { trackTrace: vi.fn(), flush: vi.fn(async () => {}), shutdown: vi.fn(async () => {}) };
+    const quiet = new Writable({ write(_chunk, _encoding, done) { done(); } });
+    const read = vi.fn(async () => ({ issues: [issue(1)], pullRequests: [] }));
+    const list = vi.fn(async () => [project]);
+    let owner = false;
+    const app = buildApp(config, createLogger(config, sink, quiet), {
+      auth: async () => {
+        if (!owner) throw new AuthenticationDenied(403);
+        return { objectId: config.auth.ownerObjectId, tenantId: config.auth.tenantId, displayName: 'Dan Aakesen' };
+      },
+      projectStore: { list } as never,
+      taskStore: { list: async () => [] } as never,
+      releaseViewStore: { read: async () => emptyRecords } as never,
+      factoryBoardReader: { read, issuePullRequests: async () => [], readPullRequest: vi.fn() } as never,
+      githubAppTokenIssuer: { issueForRepositoryRead: async () => 'token' } as never,
+    });
+    apps.push(app as unknown as ReturnType<typeof Fastify>);
+    await app.ready();
+    list.mockClear();
+    const request = (headers: Record<string, string>) =>
+      app.inject({ method: 'GET', url: '/factory/overview?project=2', headers });
+
+    expect((await request({})).statusCode).toBe(401);
+    expect((await request({ authorization: 'Bearer someone.else.token' })).statusCode).toBe(403);
+    expect(read).not.toHaveBeenCalled();
+    expect(list).not.toHaveBeenCalled();
+
+    owner = true;
+    expect((await request({ authorization: 'Bearer owner.signed.token' })).statusCode).toBe(200);
+    expect(read).toHaveBeenCalledTimes(1);
+  });
+
+  it('returns a validated, uncached overview and refreshes on a board event', async () => {
+    const { app, read, hub } = await route();
+    const response = await app.inject({ method: 'GET', url: '/factory/overview?project=2' });
+    expect(response.statusCode).toBe(200);
+    expect(response.headers['cache-control']).toBe('no-store');
+    const body = response.json() as FactoryOverview;
+    expect(isFactoryOverview(body)).toBe(true);
+    expect(body.counts).toMatchObject({ needsDan: 1, total: 1 });
+
+    await app.inject({ method: 'GET', url: '/factory/overview?project=2' });
+    expect(read).toHaveBeenCalledTimes(1);
+    hub.publish({ type: 'board', projectId: '2', version: 1 });
+    await app.inject({ method: 'GET', url: '/factory/overview?project=2' });
+    expect(read).toHaveBeenCalledTimes(2);
+  });
+
+  it('rejects bad project ids, unknown projects, missing stores and unreadable GitHub', async () => {
+    const { app } = await route();
+    for (const [url, status] of [
+      ['/factory/overview', 400], ['/factory/overview?project=abc', 400], ['/factory/overview?project=0', 400],
+      ['/factory/overview?project=9223372036854775808', 400], ['/factory/overview?project=99', 404],
+    ] as const) {
+      expect((await app.inject({ method: 'GET', url })).statusCode, url).toBe(status);
+    }
+    const unavailable = await route({ stores: false });
+    expect((await unavailable.app.inject({ method: 'GET', url: '/factory/overview?project=2' })).statusCode).toBe(503);
+    const down = await route({ readFails: true });
+    expect((await down.app.inject({ method: 'GET', url: '/factory/overview?project=2' })).statusCode).toBe(502);
+  });
+});

@@ -37,9 +37,10 @@ app.whenReady().then(async()=>{
   token="different session";
   await assert.rejects(reopened.store(next.lease,data));
   assert.deepEqual((await reopened.load()).data,initial.data);
+  // Another session's load sets the saved drafts aside, so switching back does not bring them back.
   token="sample session";
   const resume=await reopened.load();
-  assert.deepEqual(resume.data,data);
+  assert.deepEqual(resume.data,initial.data);
   await Promise.all([reopened.store(resume.lease,data),reopened.store(resume.lease,initial.data)]);
   assert.deepEqual((await reopened.load()).data,initial.data);
   await reopened.clear();

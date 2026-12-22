@@ -23,6 +23,10 @@ PI_ENV = {
     "JARVIS_PI_AZURE_MCP_URL",
     "JARVIS_PI_AZURE_MCP_CLIENT_ID",
 }
+VOICE_ENV = {
+    "JARVIS_VOICE_AGENT_NAME",
+    "JARVIS_VOICE_STARTUP_GREETING",
+}
 
 
 class InvalidConfiguration(ValueError):
@@ -51,19 +55,29 @@ def configuration(backends: object, secrets: object, fallback_agent: str) -> dic
     if not isinstance(secrets, list):
         raise InvalidConfiguration("pi_secrets_invalid")
     env_items = []
+    voice_items = []
     if backends:
         candidate = backends[0].get("pi") if isinstance(backends[0], dict) else None
         if not isinstance(candidate, list):
             raise InvalidConfiguration("pi_environment_invalid")
         env_items = candidate
+        raw_voice = backends[0].get("voice") if isinstance(backends[0], dict) else None
+        if raw_voice is not None:
+            if not isinstance(raw_voice, list):
+                raise InvalidConfiguration("voice_environment_invalid")
+            voice_items = raw_voice
     if any(not isinstance(item, dict) or item.get("name") not in PI_ENV for item in env_items):
         raise InvalidConfiguration("pi_environment_invalid")
+    if any(not isinstance(item, dict) or item.get("name") not in VOICE_ENV for item in voice_items):
+        raise InvalidConfiguration("voice_environment_invalid")
     mcp_secret = secret(secrets, "pi-mcp-secret") or ""
     agent_name = one(env_items, "JARVIS_PI_AGENT_NAME") or (fallback_agent if mcp_secret else "")
     github_token = secret(secrets, "pi-github-token") or ""
     github_fingerprint = one(env_items, "JARVIS_PI_GITHUB_FP") or (
         hashlib.sha256(github_token.encode("utf-8")).hexdigest()[:16] if github_token else ""
     )
+    voice_agent_name = one(voice_items, "JARVIS_VOICE_AGENT_NAME") or ""
+    voice_startup_greeting = one(voice_items, "JARVIS_VOICE_STARTUP_GREETING") or ""
     values = {
         "agentName": agent_name,
         "mcpSecret": mcp_secret,
@@ -72,6 +86,8 @@ def configuration(backends: object, secrets: object, fallback_agent: str) -> dic
         "azureMcpUrl": one(env_items, "JARVIS_PI_AZURE_MCP_URL") or "",
         "azureMcpClientId": one(env_items, "JARVIS_PI_AZURE_MCP_CLIENT_ID") or "",
         "monthlyCapDkk": one(env_items, "JARVIS_PI_MONTHLY_CAP_DKK") or "",
+        "voiceAgentName": voice_agent_name,
+        "voiceStartupGreeting": voice_startup_greeting,
     }
     if bool(values["agentName"]) != bool(values["mcpSecret"]):
         raise InvalidConfiguration("pi_core_configuration_incomplete")
@@ -99,6 +115,10 @@ def configuration(backends: object, secrets: object, fallback_agent: str) -> dic
         or not 1 <= int(values["monthlyCapDkk"]) <= 100000
     ):
         raise InvalidConfiguration("pi_monthly_cap_invalid")
+    if values["voiceAgentName"] and not AGENT_PATTERN.fullmatch(values["voiceAgentName"]):
+        raise InvalidConfiguration("voice_agent_name_invalid")
+    if values["voiceStartupGreeting"] and values["voiceStartupGreeting"] not in {"true", "false"}:
+        raise InvalidConfiguration("voice_startup_greeting_invalid")
     return values
 
 
@@ -120,7 +140,8 @@ def main() -> int:
         return 1
     descriptor = os.open(args.output, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
-        os.fchmod(stream.fileno(), 0o600)
+        if hasattr(os, "fchmod"):
+            os.fchmod(stream.fileno(), 0o600)
         json.dump({"parameters": {"piAgentConfiguration": {"value": values}}}, stream)
     return 0
 

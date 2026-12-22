@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { createAzureCostReader, usagePeriodDays } from './azure-cost.js';
+import { AzureUsageError, createAzureCostReader, postingStatus, usagePeriodDays } from './azure-cost.js';
 import { UsageNotConnected } from './usage-cache.js';
 
 // Invented scope, budget and amounts; no call leaves the test.
@@ -19,6 +19,14 @@ function reader(...responses: Response[]) {
 }
 
 describe('Usage periods', () => {
+  it('distinguishes billing lag from an open UTC day across the local month boundary', () => {
+    const at = new Date('2026-11-30T23:30:00Z');
+    expect(postingStatus('2026-12-01', null, at)).toEqual({ partial: true, delayed: true });
+    expect(postingStatus('2026-11-30', '2026-11-29', at)).toEqual({ partial: true, delayed: false });
+    expect(postingStatus('2026-10-31', '2026-10-31', at)).toEqual({ partial: false, delayed: false });
+    expect(postingStatus('2026-10-31', '2026-10-30', at)).toEqual({ partial: true, delayed: true });
+  });
+
   it.each([
     // Copenhagen is already in December while UTC is still in November.
     ['current_month', '2026-12-01', '2026-12-01', '2026-12-01', '2026-11-30', '2026-11-30'],
@@ -50,13 +58,16 @@ describe('Azure bill', () => {
       timePeriod: { from: '2026-12-02T00:00:00Z', to: '2026-12-08T23:59:59Z' },
       dataset: { granularity: 'Daily', grouping: [{ type: 'Dimension', name: 'ServiceName' }] },
     });
+    const previous = await azure.previous('7d', 'service', new Date('2026-12-07T23:30:00Z'), signal);
+    expect(previous).toMatchObject({ from: '2026-11-25', to: '2026-12-01', total: 9.3 });
+    expect(previous.costs.get('Models')).toBe(300_000);
     expect(body(1)).toMatchObject({ timePeriod: { from: '2026-11-25T00:00:00Z', to: '2026-12-01T23:59:59Z' }, dataset: { granularity: 'None' } });
     expect(bill).toMatchObject({
       currency: 'DKK', from: '2026-12-02', to: '2026-12-08', days: 7, billedThrough: '2026-12-07',
-      total: 4.25, previous: { from: '2026-11-25', to: '2026-12-01', total: 9.3 },
+      total: 4.25, previous: null,
       series: ['Apps', 'Models', 'Database', 'Logs', 'Registry', 'Other'], groupCount: 7,
     });
-    expect(bill.groups[1]).toEqual({ name: 'Models', cost: 0.9, previousCost: 0.3 });
+    expect(bill.groups[1]).toEqual({ name: 'Models', cost: 0.9, previousCost: 0 });
     expect(bill.daily[0]).toEqual({ date: '2026-12-02', complete: true, total: 3, costs: [0.6, 0.9, 0.5, 0.4, 0.3, 0.3] });
     expect(bill.daily.map(day => day.complete)).toEqual([true, true, true, true, true, false, false]);
   });
@@ -70,7 +81,21 @@ describe('Azure bill', () => {
       costResponse(['PreTaxCost', 'UsageDate', 'Meter', 'Currency'], [[1, 20261210, 'vCPU', 'DKK'], [1, 20261210, 'vCPU', 'USD']]),
       costResponse(['PreTaxCost', 'Meter', 'Currency'], []),
     );
-    await expect(mixed.azure.bill('7d', 'meter', new Date('2026-12-12T10:00:00Z'), signal)).rejects.toThrow('more than one currency');
+    await expect(mixed.azure.bill('7d', 'meter', new Date('2026-12-12T10:00:00Z'), signal))
+      .rejects.toMatchObject({ reason: 'unexpected_currency' });
+  });
+
+  it('names the failed step, status and Azure\'s wait without Azure\'s text (#2546)', async () => {
+    const at = new Date('2026-12-12T10:00:00Z');
+    const throttled = reader(new Response('quota-secret', {
+      status: 429, headers: { 'x-ms-ratelimit-microsoft.costmanagement-entity-retry-after': '45' },
+    }));
+    const limited = await throttled.azure.bill('30d', 'service', at, signal).catch((error: unknown) => error);
+    expect(limited).toBeInstanceOf(AzureUsageError);
+    expect(limited).toMatchObject({ reason: 'cost_query', kind: 'http', statusCode: 429, retryAfterMs: 45_000 });
+    expect(String((limited as Error).message)).not.toContain('secret');
+    const undated = reader(costResponse(['PreTaxCost', 'UsageDate', 'ServiceName', 'Currency'], [[1, 20261340, 'Apps', 'DKK']]));
+    await expect(undated.azure.bill('30d', 'service', at, signal)).rejects.toMatchObject({ reason: 'unexpected_date', kind: 'protocol' });
   });
 });
 
@@ -103,5 +128,49 @@ describe('Azure budget', () => {
     expect(await azure.budget(now, signal)).toMatchObject({
       spent: 50.5, alert: 'threshold_reached', forecast: { status: 'not_connected', reason: expect.stringContaining('forecast') },
     });
+  });
+});
+
+describe('azureRetryAfterMs and azureRetryScope', () => {
+  it('picks the longest Azure Cost Management retry header, supports HTTP-date Retry-After, and distinguishes shared vs entity limits', async () => {
+    const { azureRetryAfterMs, azureRetryScope } = await import('./azure-cost.js');
+    const nowMs = Date.parse('2026-12-15T10:00:00Z');
+    const multi = new Response(null, {
+      status: 429,
+      headers: {
+        'x-ms-ratelimit-microsoft.costmanagement-qpu-retry-after': '15',
+        'x-ms-ratelimit-microsoft.costmanagement-entity-retry-after': '90',
+        'retry-after': '30',
+      },
+    });
+    expect(azureRetryAfterMs(multi, nowMs)).toBe(90_000);
+    expect(azureRetryScope(multi, nowMs)).toBe('shared');
+
+    const entityOnly = new Response(null, {
+      status: 429,
+      headers: { 'x-ms-ratelimit-microsoft.costmanagement-entity-retry-after': '45' },
+    });
+    expect(azureRetryAfterMs(entityOnly, nowMs)).toBe(45_000);
+    expect(azureRetryScope(entityOnly, nowMs)).toBe('entity');
+
+    const httpDate = new Response(null, {
+      status: 503,
+      headers: { 'retry-after': 'Tue, 15 Dec 2026 10:02:30 GMT' },
+    });
+    expect(azureRetryAfterMs(httpDate, nowMs)).toBe(150_000);
+    expect(azureRetryScope(httpDate, nowMs)).toBe('shared');
+
+    const consumptionHeader = new Response(null, {
+      status: 429,
+      headers: { 'x-ms-ratelimit-microsoft.consumption-retry-after': '7200' },
+    });
+    expect(azureRetryAfterMs(consumptionHeader, nowMs)).toBe(7_200_000);
+    expect(azureRetryScope(consumptionHeader, nowMs)).toBe('shared');
+
+    const oversized = new Response(null, {
+      status: 429,
+      headers: { 'retry-after': '99999999999999999999' },
+    });
+    expect(azureRetryAfterMs(oversized, nowMs)).toBe(86_400_000);
   });
 });

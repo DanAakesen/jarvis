@@ -54,6 +54,14 @@ ordinary revision keeps PI. The script fails when that configuration is
 incomplete or invalid, and the object is empty before the first backend app
 exists. It goes into a protected temporary parameters file; never put its values
 in the repository, in `main.parameters.json` or in logs.
+`liveTrialConfiguration` is an optional, non-secret object with the two
+deployment names of the experimental Live 1.2 trial.
+[`live_trial_configuration.py`](../.github/scripts/live_trial_configuration.py)
+reads `JARVIS_LIVE_TRIAL_DEPLOYMENT` and `JARVIS_LIVE_TRIAL_BACKEND_DEPLOYMENT`
+from the running backend app, and Bicep re-applies them only when both are set.
+An environment without the pair, or one where the owner removed it, stays off.
+A half-set, malformed or Realtime-named pair fails Deploy instead of being
+dropped. Bicep never creates the Live deployment.
 `backendImage` is optional: empty skips the backend app,
 which the Deploy workflow uses only before ACR holds the first backend image.
 The workflow takes the IDs from `bootstrap.output.json` and deploys as
@@ -100,15 +108,31 @@ Foundry resource names use the 14-digit UTC timestamp (`yyyyMMddHHmmss`) in
 a new value creates a different account and project. Change it only for an
 authorised rebuild after the previous account is removed.
 
-### Decision-1 deployment
+### Foundry model deployments
 
-[`main.bicep`](main.bicep) also deploys `Microsoft-Decision-1` version `1` as
-the Foundry deployment `decision-1` (GlobalStandard, capacity 60). The backend
-uses it when Settings select the Microsoft [Decision](../docs/architecture.md#stack-overview)
-provider; Jev is the default. The deployment name cannot contain "microsoft", a
-reserved word. The Bicep comment records the model's quota as 60 requests per
-minute. As with Terra, Deploy validates Azure's current limits, not offline
-Bicep CI.
+[`main.bicep`](main.bicep) deploys Foundry account model deployments
+incrementally in a serialized `dependsOn` chain: `gpt-realtime-2.1`
+(`GlobalStandard`, capacity `10`), `MAI-Transcribe-2-Streaming` (`Microsoft`,
+`2026-08-06`, `GlobalStandard`, capacity `10`), `text-embedding-3-small`,
+`text-embedding-3-large`, `gpt-6-luna` (`GlobalStandard`, capacity `50`),
+`gpt-6.1-terra` (`GlobalStandard`, `terraChatCapacity`), `decision-1`, and
+`decision-1.1`. Obsolete `gpt-6.2-astra` and `gpt-6.2-sol` deployments are
+absent from the template so Incremental Deploy will not recreate them, while
+existing rollback or separately managed account deployments (such as
+`gpt-live-1` and `gpt-6.3-astra-2026-12-11`) remain untouched.
+
+### Decision deployment
+
+[`main.bicep`](main.bicep) deploys `Microsoft-Decision-1.1` version `1` (format `Microsoft`) as
+the Foundry deployment `decision-1.1` (GlobalStandard, capacity 60) and wires
+`JARVIS_DECISION_DEPLOYMENT_NAME` to `decision-1.1` on the backend container app
+after the deployment is provisioned. The existing `Microsoft-Decision-1`
+(`decision-1`) deployment remains intact in Bicep for rollback while migrating.
+The backend uses the configured deployment when Settings select the Microsoft
+[Decision](../docs/architecture.md#stack-overview) provider; Jev remains the
+default. The deployment name cannot contain "microsoft", a reserved word. The
+Bicep comment records the model's quota as 60 requests per minute. As with
+Terra, Deploy validates Azure's current limits, not offline Bicep CI.
 
 ## GitHub vault setup
 
@@ -306,6 +330,6 @@ deleting an individual message requires Dan's existing browser confirmation.
 
 ### Daily Azure cost report
 
-From 09:00 Copenhagen time the backend queries Azure for posted charges from the start of the current UTC billing month through report time. It posts once per day through the notification outbox. The push shows the month and subscription total. Chat also shows the resource-group share. Each report reads the full period again to include billing revisions. If Azure has posted no charges yet, the report says so. Posting requires no model turn.
+From 09:00 Copenhagen time the backend queries Azure sequentially per scope for posted charges from the start of the current UTC billing month through report time and posts through the notification outbox without a model turn. The push shows the month and subscription summary; Chat also shows the resource-group share. Each report shares the Usage cache for both scopes, refreshes expired totals over the full period to include billing revisions, and explicitly labels missing permission or unposted data. On transient failures or HTTP 429 throttling it honours Azure retry headers with bounded backoff without re-querying settled scopes; if a scope is still unavailable at 12:00 Copenhagen it sends one labelled fallback (showing any same-month last-known amount with its observation time and period, never mixing months) and continues bounded recovery until 22:00 Copenhagen to send at most one fresh update when both scopes settle.
 
 The resource-group deployment grants Cost Management Reader for the group. Before enabling the subscription total, an authorized subscription administrator can deploy `billing-reader.bicep` at subscription scope with the backend identity's `principalId` as `backendPrincipalId`. The report labels inaccessible scopes explicitly.

@@ -1,8 +1,9 @@
 import { createHash, randomUUID } from 'node:crypto';
 import sql from 'mssql';
 import { databaseReadRequest } from './wake-retry.js';
+import { messageVoteApplySql } from './proactive-message-vote.js';
 import {
-  normalizeEvent,
+  normalizeEvent, mergedNewsSupport,
   digestDecision,
   backgroundOutreachDecision,
   quietOutcomes,
@@ -15,6 +16,7 @@ import {
   compareEventsForClaim, EVENT_CLAIM_ORDER_SQL, OWNER_EVENT_SQL_PREDICATE, PROMPT_X_WATCH_EVENT_SQL_PREDICATE,
   type QueuedEvent,
 } from '../proactive/events/types.js';
+import { digestWindowAliases } from '../proactive/events/digest.js';
 import { MAX_HALF_LIVES } from '../proactive/events/priority/scoring.js';
 import {
   priorityReasonCodes,
@@ -31,7 +33,7 @@ import {
 import { proactiveSettingsFromRow, readDayTotals, type ProactiveSettingsRow } from './proactive-store.js';
 import { defaultProactiveSettings } from '../proactive/store.js';
 import { dayBudget, effectiveProactiveBudget } from '../proactive/budget.js';
-import { proactiveSettingsRevision } from '../proactive/preferences.js';
+import { effectiveDailyXWatchChecksLimit, proactiveSettingsRevision } from '../proactive/preferences.js';
 import { monthKey } from '../proactive/time.js';
 import { LOCATION_FRESHNESS_MS } from '../proactive/sources/location.js';
 
@@ -151,23 +153,33 @@ async function enqueueInTransaction(
   owner: string,
   input: Parameters<EventQueueStore['enqueue']>[0],
   now: Date,
-): Promise<{ id: string; inserted: boolean }> {
+): Promise<{ id: string; inserted: boolean; updated?: boolean }> {
   const event = normalizeEvent(input);
   const id = randomUUID();
   const lock = await new sql.Request(transaction)
     .input('owner', sql.UniqueIdentifier, owner)
     .input('identity', sql.NVarChar(200), event.identity)
-    .query<{ id: string; material_hash: string | null }>(`DECLARE @lockResult int;
+    .query<{ id: string; material_hash: string | null; detail_json: string }>(`DECLARE @lockResult int;
       DECLARE @resource nvarchar(255) =
         CONCAT(N'jarvis.proactive.event:', LOWER(CONVERT(nvarchar(36), @owner)), N':', @identity);
       EXEC @lockResult = sys.sp_getapplock @Resource = @resource, @LockMode = 'Exclusive',
         @LockOwner = 'Transaction', @LockTimeout = 10000;
       IF @lockResult < 0 THROW 51001, 'Could not acquire proactive event identity lock', 1;
-      SELECT id, material_hash FROM dbo.proactive_events WITH (UPDLOCK, HOLDLOCK)
+      SELECT id, material_hash, CASE WHEN source=N'news' THEN detail_json END AS detail_json
+        FROM dbo.proactive_events WITH (UPDLOCK, HOLDLOCK)
         WHERE owner_object_id = @owner AND identity_key = @identity AND processed_at IS NULL;`);
   const active = lock.recordset[0];
   if (active?.material_hash?.trim() === event.materialHash) {
-    return { id: active.id.toLowerCase(), inserted: false };
+    const merged = event.source === 'news' && mergedNewsSupport(JSON.parse(active.detail_json), event);
+    if (!merged) return { id: active.id.toLowerCase(), inserted: false };
+    await new sql.Request(transaction).input('owner', sql.UniqueIdentifier, owner)
+      .input('id', sql.UniqueIdentifier, active.id).input('detail', sql.NVarChar(sql.MAX), JSON.stringify(merged))
+      .input('importance', sql.VarChar(16), event.signals?.importance ?? null)
+      .input('keepScore', sql.Bit, 'scoreSource' in merged)
+      .query(`UPDATE dbo.proactive_events SET detail_json=@detail, signal_importance=@importance,
+          priority_context=CASE WHEN @keepScore=1 AND signal_importance=@importance THEN priority_context END
+        WHERE owner_object_id=@owner AND id=@id AND processed_at IS NULL;`);
+    return { id: active.id.toLowerCase(), inserted: false, updated: true };
   }
   const existing = await new sql.Request(transaction)
     .input('owner', sql.UniqueIdentifier, owner)
@@ -356,8 +368,9 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
           IF @lockResult < 0 THROW 51001, 'Could not acquire PI situation outbox lock', 1;`);
         activeRequest = new sql.Request(transaction).input('owner', sql.UniqueIdentifier, owner);
         const settingsRow = await activeRequest.query<ProactiveSettingsRow>(`
-          SELECT paused, monthly_budget_dkk, background_turns_per_day, sources_json,
-            categories_json, suggestion_scope, news_feeds_json, brain_instructions
+          SELECT paused, monthly_budget_dkk, background_turns_per_day,
+            daily_outreach_limit, daily_x_watch_checks_limit, sources_json,
+            categories_json, suggestion_scope, news_feeds_json, brain_instructions, schedule_json
           FROM dbo.proactive_settings WITH (UPDLOCK, HOLDLOCK)
           WHERE owner_object_id = @owner;`);
         const settings = settingsRow.recordset[0]
@@ -733,13 +746,41 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
       }
     },
 
+    async sourceReferences(now) {
+      const { recordset } = await databaseReadRequest(pool)
+        .input('owner', sql.UniqueIdentifier, owner).input('now', sql.DateTime2, now)
+        .query<{ id: string; source: string; kind: string; importance: EventImportance; feeds: string | null;
+          versions: string | null; scoreSource: string | null; scored: boolean;
+          watches: string | null; revision: string | null; delivery: string | null }>(`SELECT id, source, kind,
+            signal_importance AS importance, JSON_QUERY(detail_json,'$.feedKeys') AS feeds,
+            JSON_QUERY(detail_json,'$.feedVersions') AS versions, JSON_VALUE(detail_json,'$.scoreSource') AS scoreSource,
+            CAST(IIF(priority_context IS NULL, 0, 1) AS bit) AS scored,
+            JSON_QUERY(detail_json,'$.watchIds') AS watches, JSON_VALUE(detail_json,'$.watchRevision') AS revision,
+            JSON_VALUE(detail_json,'$.delivery') AS delivery
+          FROM dbo.proactive_events WHERE owner_object_id = @owner AND ${dueClause}
+            AND ((source='news' AND kind='observation.changed') OR (source='x' AND kind='watch.matched'));`);
+      return recordset.map(row => ({ id: row.id.toLowerCase(), source: row.source, kind: row.kind,
+        signals: { importance: row.importance }, detail: { feedKeys: row.feeds && JSON.parse(row.feeds),
+          feedVersions: row.versions && JSON.parse(row.versions), scoreSource: row.scoreSource, scored: row.scored,
+          watchIds: row.watches && JSON.parse(row.watches), watchRevision: row.revision, delivery: row.delivery } }));
+    },
+    async invalidateImportance(changes) {
+      if (!changes.length) return;
+      await pool.request().input('owner', sql.UniqueIdentifier, owner)
+        .input('changes', sql.NVarChar(sql.MAX), JSON.stringify(changes))
+        .query(`UPDATE e SET signal_importance = c.importance, priority_context = NULL
+          FROM dbo.proactive_events AS e INNER JOIN OPENJSON(@changes) WITH
+            (id uniqueidentifier '$.id', importance varchar(16) '$.importance') AS c ON c.id=e.id
+          WHERE e.owner_object_id=@owner AND e.processed_at IS NULL;`);
+    },
     // The claim order is the decayed score, computed here from the stored score and the two timestamps, so a high score
     // that has aged cannot crowd out a newer event. The shape matches `decayFactor` in priority/scoring.ts; the same
     // elapsed time, half-life and cap apply. Unscored rows rank first so the next screening scores them.
-    async peekWindow(now, limit, decay) {
+    async peekWindow(now, limit, decay, contextPrefix) {
       const { recordset } = await databaseReadRequest(pool)
         .input('owner', sql.UniqueIdentifier, owner).input('now', sql.DateTime2, now)
         .input('limit', sql.Int, limit)
+        .input('contextPrefix', sql.VarChar(32), contextPrefix)
         .input('target', sql.Float, decay.targetMinutes).input('half', sql.Float, decay.halfLifeMinutes)
         .input('maxHalfLives', sql.Float, MAX_HALF_LIVES)
         .query<PriorityEventRow>(`SELECT TOP (@limit) ${PRIORITY_COLUMN_LIST.map((name) => `e.${name}`).join(', ')}
@@ -756,19 +797,25 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
             WHEN (el.elapsed - @target) / @half > @maxHalfLives THEN @maxHalfLives
             ELSE (el.elapsed - @target) / @half END AS halfLives) AS decayed
           WHERE e.owner_object_id = @owner AND ${dueClause}
-          ORDER BY CASE WHEN e.priority_score IS NULL THEN CAST(${UNSCORED_RANK} AS float)
+          ORDER BY CASE WHEN e.priority_score IS NULL OR @contextPrefix IS NULL OR e.priority_context IS NULL
+              -- Match scoreStamp before TOP. A mixed-version writer can leave the old context on a new score.
+              OR LEFT(e.priority_context, 32) <> @contextPrefix
+              OR RIGHT(e.priority_context, 32) <> LOWER(LEFT(CONVERT(varchar(64), HASHBYTES('SHA2_256', CONCAT(
+                DATEDIFF_BIG(millisecond, CAST('19700101' AS datetime2), e.priority_scored_at), '|', e.priority_method, '|',
+                e.priority_score, '|', e.priority_policy_version, '|', e.priority_reasons)), 2), 32))
+              THEN CAST(${UNSCORED_RANK} AS float)
             ELSE e.priority_score * POWER(CAST(0.5 AS float), decayed.halfLives) END DESC, ${EVENT_CLAIM_ORDER_SQL};`);
       return recordset.map(mapPriorityRow);
     },
 
     async recordScores(scores) {
       const groups = new Map<number, { at: Date; items: object[] }>();
-      for (const { id, priority } of scores) {
+      for (const { id, priority, importance, fingerprint } of scores) {
         const key = priority.scoredAt.getTime();
         const group = groups.get(key) ?? { at: priority.scoredAt, items: [] };
         group.items.push({
           id, score: Math.min(100, Math.max(0, Math.round(priority.score))), reasons: priority.reasons.join(','),
-          version: priority.policyVersion, method: priority.method, picture: priority.contextHash,
+          version: priority.policyVersion, method: priority.method, picture: priority.contextHash, importance, fingerprint,
         });
         groups.set(key, group);
       }
@@ -777,12 +824,14 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
           .input('owner', sql.UniqueIdentifier, owner)
           .input('at', sql.DateTime2, at)
           .input('scores', sql.NVarChar(sql.MAX), JSON.stringify(items))
-          .query(`UPDATE e SET priority_score = s.score, priority_reasons = s.reasons,
+          .query(`UPDATE e SET signal_importance = COALESCE(s.importance, e.signal_importance), priority_score = s.score, priority_reasons = s.reasons,
+              detail_json = CASE WHEN s.fingerprint IS NULL THEN e.detail_json ELSE JSON_MODIFY(e.detail_json, '$.scoreSource', s.fingerprint) END,
               priority_context = s.picture, priority_policy_version = s.version, priority_method = s.method, priority_scored_at = @at
             FROM dbo.proactive_events AS e
             INNER JOIN OPENJSON(@scores) WITH (
               id uniqueidentifier '$.id', score int '$.score', reasons varchar(120) '$.reasons',
-              version int '$.version', method varchar(8) '$.method', picture char(64) '$.picture'
+              version int '$.version', method varchar(8) '$.method', picture char(64) '$.picture', importance varchar(16) '$.importance',
+              fingerprint varchar(32) '$.fingerprint'
             ) AS s ON s.id = e.id
             WHERE e.owner_object_id = @owner AND e.processed_at IS NULL;`);
       }
@@ -830,7 +879,8 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
         .input('owner', sql.UniqueIdentifier, owner).input('since', sql.DateTime2, since);
       sentOutcomes.forEach((value, index) => request.input(`sent${index}`, sql.NVarChar(400), value));
       quietOutcomes.forEach((value, index) => request.input(`quiet${index}`, sql.NVarChar(400), value));
-      // A rating belongs to a message and a message to a batch, so it counts for every class in that batch.
+      // A rating belongs to a message and a message to a batch, so it counts for every class in that batch. A message
+      // rated on its linked Outreach row counts the same as one rated in chat.
       const { recordset } = await request.query<{
         source: string; kind: string; sent: number; quiet: number; useful: number; wrong: number;
       }>(`SELECT e.source, e.kind,
@@ -839,11 +889,12 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
           SUM(COALESCE(rated.useful, 0)) AS useful, SUM(COALESCE(rated.wrong, 0)) AS wrong
         FROM dbo.proactive_events AS e
         OUTER APPLY (
-          SELECT MAX(CASE WHEN JSON_VALUE(message.metadata, '$.piFeedback.rating') = N'useful' THEN 1 ELSE 0 END) AS useful,
-            MAX(CASE WHEN JSON_VALUE(message.metadata, '$.piFeedback.rating') = N'wrong' THEN 1 ELSE 0 END) AS wrong
+          SELECT MAX(CASE WHEN feedback.rating = N'useful' THEN 1 ELSE 0 END) AS useful,
+            MAX(CASE WHEN feedback.rating = N'wrong' THEN 1 ELSE 0 END) AS wrong
           FROM dbo.pi_message AS receipt
           INNER JOIN dbo.messages AS message
             ON message.id = receipt.message_id AND message.jarvis_session_id = receipt.session_id
+          ${messageVoteApplySql}
           WHERE receipt.owner_object_id = e.owner_object_id AND receipt.message_text IS NOT NULL
             AND TRY_CONVERT(uniqueidentifier, receipt.run_id) = e.batch_id
         ) AS rated
@@ -860,20 +911,20 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
         .input('owner', sql.UniqueIdentifier, owner).input('limit', sql.Int, limit)
         .input('id', sql.UniqueIdentifier, eventId ?? null).input('since', sql.DateTime2, since ?? null)
         .query<{
-          id: string; source: string; kind: string; received_at: Date | string; processed_at: Date | string | null;
-          outcome: string | null; priority_score: number | null; priority_reasons: string | null;
+          id: string; source: string; kind: string; occurred_at: Date | string; received_at: Date | string; processed_at: Date | string | null;
+          outcome: string | null; priority_context: string | null; priority_score: number | null; priority_reasons: string | null;
           priority_policy_version: number | null; priority_method: ScoreMethod | null;
           priority_scored_at: Date | string | null; burst_count: number; collapsed_into: string | null;
           priority_protected: boolean; signal_subject_at: Date | string | null; signal_owner_direct: boolean | null;
           signal_importance: EventImportance | null; signal_group: string | null; attempts: number;
-        }>(`SELECT TOP (@limit) id, source, kind, received_at, processed_at, outcome, priority_score, priority_reasons,
+        }>(`SELECT TOP (@limit) id, source, kind, occurred_at, received_at, processed_at, outcome, priority_context, priority_score, priority_reasons,
             priority_policy_version, priority_method, priority_scored_at, burst_count, collapsed_into, priority_protected,
             signal_subject_at, signal_owner_direct, signal_importance, signal_group, attempts
-          FROM dbo.proactive_event_priority
+          FROM dbo.proactive_events
           WHERE owner_object_id = @owner AND (@id IS NULL OR id = @id) AND (@since IS NULL OR received_at >= @since)
           ORDER BY received_at DESC, id;`);
       return recordset.map((row): EventPriorityRecord => ({
-        id: row.id.toLowerCase(), source: row.source, kind: row.kind, receivedAt: date(row.received_at),
+        occurredAt: date(row.occurred_at), id: row.id.toLowerCase(), source: row.source, kind: row.kind, receivedAt: date(row.received_at),
         processedAt: row.processed_at ? date(row.processed_at) : null, outcome: row.outcome,
         priority: priorityOf(row) ?? null, collapsedCount: row.burst_count,
         collapsedInto: row.collapsed_into?.toLowerCase() ?? null, protected: row.priority_protected,
@@ -933,7 +984,8 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
         const policyRow = await new sql.Request(transaction)
           .input('owner', sql.UniqueIdentifier, owner)
           .query<ProactiveSettingsRow>(`SELECT paused, monthly_budget_dkk, background_turns_per_day,
-              sources_json, categories_json, suggestion_scope, news_feeds_json, brain_instructions
+              daily_outreach_limit, daily_x_watch_checks_limit,
+              sources_json, categories_json, suggestion_scope, news_feeds_json, brain_instructions, schedule_json
             FROM dbo.proactive_settings WITH (UPDLOCK, HOLDLOCK)
             WHERE owner_object_id = @owner;`);
         const settings = policyRow.recordset[0]
@@ -944,6 +996,9 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
         const configuredTurns = Math.min(input.fallbackAllowed, settings.backgroundTurnsPerDay);
         const allowedTurns = configuredTurns < 1 ? input.fallbackAllowed : configuredTurns;
         const budgetLimit = effectiveProactiveBudget(settings.monthlyBudgetDkk);
+        const xWatchPromptLimit = input.xWatchPromptWake === true
+          ? effectiveDailyXWatchChecksLimit(settings)
+          : input.xWatchPromptLimit ?? null;
         // Read under the same lock and transaction; a background-only wake is refused once today's spend reaches the allowance.
         const allowanceSpent = input.backgroundOnly === true && input.continuationObservedDkk === undefined && dayBudget(budgetLimit,
           await readDayTotals(new sql.Request(transaction), owner, monthKey(sampled.at), sampled.dayStart), sampled.at).spent;
@@ -954,15 +1009,15 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
           .input('dayStart', sql.DateTime2, sampled.dayStart)
           .input('count', sql.Int, input.eventCount)
           .input('activationType', sql.VarChar(10), input.activationType)
-          .input('allowQuiet', sql.Bit, input.allowQuiet)
-          .input('quiet', sql.Bit, sampled.quiet)
           .input('minimumGapMs', sql.Int, input.minimumGapMs)
           .input('fallbackAllowed', sql.Int, input.fallbackAllowed)
           .input('allowedTurns', sql.Int, allowedTurns)
           .input('allowanceSpent', sql.Bit, allowanceSpent)
           .input('xWatchPromptWake', sql.Bit, input.xWatchPromptWake === true)
-          .input('xWatchPromptLimit', sql.Int, input.xWatchPromptLimit ?? null)
+          .input('xWatchPromptLimit', sql.Int, xWatchPromptLimit)
           .input('xWatchTurnReserve', sql.Int, input.xWatchTurnReserve ?? 0)
+          .input('urgentBypassKey', sql.NVarChar(128), input.urgentSpacingBypass?.key.slice(0, 128) ?? null)
+          .input('urgentBypassReason', sql.NVarChar(64), input.urgentSpacingBypass?.reason ?? null)
           .input('paused', sql.Bit, settings.paused)
           .input('policyMatches', sql.Bit, policyMatches)
           .input('policyRevision', sql.Char(64), input.expectedPolicyRevision)
@@ -970,11 +1025,15 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
           .input('worstCase', sql.Decimal(9, 4), input.worstCaseDkk)
           .input('monthKey', sql.Char(7), monthKey(sampled.at))
           .input('digestWindow', sql.NVarChar(16), input.digestWindow ?? null)
+          .input('digestWindowAlt', sql.NVarChar(16), input.digestWindow
+            ? digestWindowAliases(input.digestWindow).find((alias) => alias !== input.digestWindow) ?? null
+            : null)
           .input('continuation', sql.Bit, input.continuationObservedDkk !== undefined)
           .input('observedDkk', sql.Decimal(9, 4), input.continuationObservedDkk ?? 0)
           .query<{
             allowed: boolean;
             reason: EventBatchReserveResult['reason'] | null;
+            urgent_bypassed: boolean;
             used: number;
             allowed_turns: number;
             last_at: Date | string | null;
@@ -991,14 +1050,19 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
                 FROM dbo.proactive_event_batches AS b WITH (UPDLOCK, HOLDLOCK)
                 WHERE b.owner_object_id = @owner
                   AND b.created_at >= @dayStart
-                  AND b.activation_type = 'event'
-                  AND EXISTS (
-                    SELECT 1 FROM dbo.proactive_events
-                      WHERE owner_object_id = @owner AND processed_at >= @dayStart AND batch_id = b.id AND ${PROMPT_X_WATCH_EVENT_SQL_PREDICATE}
-                  )
-                  AND NOT EXISTS (
-                    SELECT 1 FROM dbo.proactive_events
-                      WHERE owner_object_id = @owner AND processed_at >= @dayStart AND batch_id = b.id AND ${OWNER_EVENT_SQL_PREDICATE}
+                  AND (
+                    b.x_watch_prompt_wake = 1
+                    OR (
+                      b.activation_type = 'event'
+                      AND EXISTS (
+                        SELECT 1 FROM dbo.proactive_events
+                          WHERE owner_object_id = @owner AND processed_at >= @dayStart AND batch_id = b.id AND ${PROMPT_X_WATCH_EVENT_SQL_PREDICATE}
+                      )
+                      AND NOT EXISTS (
+                        SELECT 1 FROM dbo.proactive_events
+                          WHERE owner_object_id = @owner AND processed_at >= @dayStart AND batch_id = b.id AND ${OWNER_EVENT_SQL_PREDICATE}
+                      )
+                    )
                   )
             ) ELSE 0 END;
             DECLARE @lastAt datetime2(7);
@@ -1007,13 +1071,29 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
               FROM dbo.proactive_event_batches WITH (UPDLOCK, HOLDLOCK)
               WHERE owner_object_id = @owner
               ORDER BY created_at DESC, id DESC;
+            DECLARE @isSpaced bit = CASE WHEN @lastAt IS NOT NULL
+                AND DATEDIFF_BIG(millisecond, @lastAt, @at) < @minimumGapMs THEN 1 ELSE 0 END;
+            DECLARE @urgentBypassUsed bit = CASE WHEN @isSpaced = 1 AND @urgentBypassKey IS NOT NULL AND EXISTS (
+              SELECT 1 FROM dbo.proactive_event_batches WITH (UPDLOCK, HOLDLOCK)
+                WHERE owner_object_id = @owner AND urgent_bypass_key = @urgentBypassKey
+            ) THEN 1 ELSE 0 END;
+            DECLARE @applyUrgentBypass bit = CASE WHEN @isSpaced = 1 AND @urgentBypassKey IS NOT NULL AND @urgentBypassUsed = 0 THEN 1 ELSE 0 END;
             DECLARE @spent decimal(19,4) = (
-              SELECT ISNULL(SUM(estimated_dkk), 0) FROM dbo.proactive_spend WITH (UPDLOCK, HOLDLOCK)
-                WHERE owner_object_id = @owner AND month_key = @monthKey
+              SELECT ISNULL(SUM(COALESCE(b.actual_dkk, s.estimated_dkk)), 0)
+              FROM dbo.proactive_spend s WITH (UPDLOCK, HOLDLOCK)
+              LEFT JOIN dbo.proactive_event_batches b WITH (UPDLOCK, HOLDLOCK)
+                ON b.owner_object_id = s.owner_object_id AND b.id = s.run_id
+              WHERE s.owner_object_id = @owner AND s.month_key = @monthKey
             );
             DECLARE @reserved decimal(19,4) = (
               SELECT ISNULL(SUM(reserved_dkk), 0) FROM dbo.proactive_event_batches WITH (UPDLOCK, HOLDLOCK)
                 WHERE owner_object_id = @owner AND month_key = @monthKey AND actual_dkk IS NULL
+            ) + (
+              -- An in-flight Home assessment holds its worst case under the same lock until it settles. The row is only
+              -- written under this owner's applock, so it is read without hints: a range lock on a missing row would
+              -- reach into other owners' keys and deadlock against their Home runs.
+              SELECT ISNULL(SUM(reserved_dkk), 0) FROM dbo.home_briefing_generation
+                WHERE owner_object_id = @owner AND month_key = @monthKey
             );
             DECLARE @existingPolicy char(64);
             DECLARE @existingBatch bit = 0;
@@ -1053,18 +1133,15 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
               SET @reason = NULL;
             END
             ELSE IF @digestWindow IS NOT NULL AND EXISTS (SELECT 1 FROM dbo.proactive_event_batches
-                WHERE owner_object_id = @owner AND digest_window = @digestWindow)
+                WHERE owner_object_id = @owner AND (digest_window = @digestWindow OR (@digestWindowAlt IS NOT NULL AND digest_window = @digestWindowAlt)))
               SET @reason = 'digest_reserved';
             ELSE IF @continuation = 1
               SET @reason = 'policy_changed';
             ELSE IF @paused = 1
               SET @reason = 'paused';
-            ELSE IF @quiet = 1 AND @allowQuiet = 0
-              SET @reason = 'quiet_hours';
             ELSE IF @used >= @allowedTurns
               SET @reason = 'daily_cap';
-            ELSE IF @lastAt IS NOT NULL
-                AND DATEDIFF_BIG(millisecond, @lastAt, @at) < @minimumGapMs
+            ELSE IF @isSpaced = 1 AND @applyUrgentBypass = 0
               SET @reason = 'spaced';
             ELSE IF @spent + @reserved + @worstCase > @budgetLimit
               SET @reason = 'budget_exhausted';
@@ -1079,10 +1156,14 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
             BEGIN
               INSERT dbo.proactive_event_batches (
                 id, owner_object_id, created_at, event_count, activation_type,
-                policy_revision, month_key, reserved_dkk, digest_window
+                policy_revision, month_key, reserved_dkk, digest_window,
+                urgent_bypass_key, urgent_bypass_reason, x_watch_prompt_wake
               ) VALUES (
                 @id, @owner, @at, @count, @activationType,
-                @policyRevision, @monthKey, @worstCase, @digestWindow
+                @policyRevision, @monthKey, @worstCase, @digestWindow,
+                CASE WHEN @applyUrgentBypass = 1 THEN @urgentBypassKey ELSE NULL END,
+                CASE WHEN @applyUrgentBypass = 1 THEN @urgentBypassReason ELSE NULL END,
+                @xWatchPromptWake
               );
               SET @used += 1;
               SET @lastAt = @at;
@@ -1090,7 +1171,9 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
             END;
 
             SELECT CAST(CASE WHEN @reason IS NULL THEN 1 ELSE 0 END AS bit) AS allowed,
-              @reason AS reason, @used AS used, @allowedTurns AS allowed_turns,
+              @reason AS reason,
+              CAST(CASE WHEN @reason IS NULL AND @applyUrgentBypass = 1 THEN 1 ELSE 0 END AS bit) AS urgent_bypassed,
+              @used AS used, @allowedTurns AS allowed_turns,
               @lastAt AS last_at, @lastType AS activation_type;`);
         await transaction.commit();
         const row = recordset[0]!;
@@ -1101,6 +1184,7 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
         return {
           allowed: row.allowed,
           ...(row.reason ? { reason: row.reason } : {}),
+          ...(row.urgent_bypassed && input.urgentSpacingBypass ? { urgentSpacingBypassed: input.urgentSpacingBypass.reason } : {}),
           status: { used: Number(row.used), allowed: Number(row.allowed_turns), last },
         };
       } catch (error) {
@@ -1126,14 +1210,19 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
           FROM dbo.proactive_event_batches AS b
           WHERE b.owner_object_id = @owner
             AND b.created_at >= @since
-            AND b.activation_type = 'event'
-            AND EXISTS (
-              SELECT 1 FROM dbo.proactive_events
-                WHERE owner_object_id = @owner AND processed_at >= @since AND batch_id = b.id AND ${PROMPT_X_WATCH_EVENT_SQL_PREDICATE}
-            )
-            AND NOT EXISTS (
-              SELECT 1 FROM dbo.proactive_events
-                WHERE owner_object_id = @owner AND processed_at >= @since AND batch_id = b.id AND ${OWNER_EVENT_SQL_PREDICATE}
+            AND (
+              b.x_watch_prompt_wake = 1
+              OR (
+                b.activation_type = 'event'
+                AND EXISTS (
+                  SELECT 1 FROM dbo.proactive_events
+                    WHERE owner_object_id = @owner AND processed_at >= @since AND batch_id = b.id AND ${PROMPT_X_WATCH_EVENT_SQL_PREDICATE}
+                )
+                AND NOT EXISTS (
+                  SELECT 1 FROM dbo.proactive_events
+                    WHERE owner_object_id = @owner AND processed_at >= @since AND batch_id = b.id AND ${OWNER_EVENT_SQL_PREDICATE}
+                )
+              )
             );`);
       return recordset[0]?.count ?? 0;
     },
@@ -1151,6 +1240,22 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
         at: date(row.last_at),
         activationType: row.activation_type,
       } : null;
+    },
+
+    async lastUrgentSpacingBypass() {
+      const { recordset } = await databaseReadRequest(pool)
+        .input('owner', sql.UniqueIdentifier, owner)
+        .query<{ created_at: Date | string; urgent_bypass_reason: string }>(
+          `SELECT TOP (1) created_at, urgent_bypass_reason
+            FROM dbo.proactive_event_batches
+            WHERE owner_object_id = @owner AND urgent_bypass_reason IS NOT NULL
+            ORDER BY created_at DESC, id DESC;`);
+      const row = recordset[0];
+      if (!row) return null;
+      const reason = row.urgent_bypass_reason === 'imminent_owner_event' ||
+          row.urgent_bypass_reason === 'critical_time_sensitive_development'
+        ? row.urgent_bypass_reason : null;
+      return reason ? { at: date(row.created_at), reason } : null;
     },
 
     async recovery(now) {

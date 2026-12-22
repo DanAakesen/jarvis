@@ -6,6 +6,7 @@ import {
 import type { FastifyRequest } from 'fastify';
 import { chatReplySession, deliverChatWindow, isCarPlayVisualTurn } from '../../core/chat-blocks.js';
 import { generatedViewValidationOptions } from '../../core/generated-view-validation.js';
+import { nativeResultTurn } from '../../core/native-results.js';
 import { ToolFailure, ToolRefusal, type JarvisTool } from '../../core/tool-registry.js';
 import { resolveHealthOwner } from '../owner.js';
 import type { HealthQueryService } from '../query.js';
@@ -145,7 +146,7 @@ function parse(raw: unknown): ShowRequest {
 
 /** Refreshes the view when it is open and opens it when it is not, so asking again never stacks a duplicate. */
 async function publish(
-  request: FastifyRequest, ownerId: string, build: HealthViewBuild, signal: AbortSignal, sessionId: string | null,
+  request: FastifyRequest, ownerId: string, build: Extract<HealthViewBuild, { view: object }>, signal: AbortSignal, sessionId: string | null,
 ): Promise<'created' | 'refreshed' | 'attached'> {
   const broker = request.server.workspaceCommands;
   const command = (operation: 'create' | 'update') => {
@@ -178,7 +179,7 @@ async function publish(
 export function healthShowTool(service: Pick<HealthQueryService, 'query'>): JarvisTool {
   return {
     name: 'health_show',
-    description: 'Show retained Health data on screen in the signed-in workspace when a visual is useful or explicitly requested; otherwise answer through health_query in the conversation. Understand the request in Danish or English: infer its source, metric/nutrient, period, comparison and preferred form from meaning, not exact trigger phrases. Honor explicit table/chart requests. A simple fact or explanation does not need an extra view; use a chart for a clear trend/comparison when one comparable metric is selected. Measurements, the metric catalogue, sleep, workouts, meals and nutrition days need startDate and endDate (YYYY-MM-DD, Europe/Copenhagen, at most 366 days); heart rate needs the exact workoutId from a workouts result; favourites, meal plans and sync take no dates. Nutrition-day totals are derived from retained non-deleted meals; nutrients missing from every meal are Unknown, and partial totals are lower bounds. For measurements and heart rate, metric selects one exact metric_name or readable name and filtering happens before the bounded page. For nutrition days, metric selects one nutrient key: energy_kcal, protein_grams, carbohydrates_grams, fat_grams or fiber_grams. Charts show workout duration, sleep hours, one measurement, one per-day nutrient, or heart rate during a workout; unsupported or incomparable requests fall back to a table with a note. Workout durations are seconds by date. Nutrition charts use returned per-day totals without summing, filling gaps or changing units; partial nutrient totals are lower bounds and unknown values are not plotted. The view adds no calculations, estimates or fill-ins; unknown is never zero, and completeness/freshness are not established. Each source, form and selected metric keeps one view, so asking again refreshes it rather than opening another. This is one bounded page: when partial or hasMore is returned, disclose that and never claim the entire period was shown. Brief history and one workout are not shown here; use health_query then the existing workspace text/detail view when requested. Report the actual view.renderer, its notes and returned facts. This is private health data, unavailable on the phone; nothing is logged, changed or sent.',
+    description: 'Show retained Health data on screen in the signed-in workspace when a visual is useful or explicitly requested; otherwise answer through health_query in the conversation. Understand the request in Danish or English: infer its source, metric/nutrient, period, comparison and preferred form from meaning, not exact trigger phrases. Honor explicit table/chart requests. A simple fact or explanation does not need an extra view; use a chart for a clear trend/comparison when one comparable metric is selected. Measurements, the metric catalogue, sleep, workouts, meals and nutrition days need startDate and endDate (YYYY-MM-DD, Europe/Copenhagen, at most 366 days); heart rate needs the exact workoutId from a workouts result; favourites, meal plans and sync take no dates. Nutrition-day totals are derived from retained non-deleted meals; nutrients missing from every meal are Unknown, and partial totals are lower bounds. For measurements and heart rate, metric selects one exact metric_name or readable name and filtering happens before the bounded page. For nutrition days, metric selects one nutrient key: energy_kcal, protein_grams, carbohydrates_grams, fat_grams or fiber_grams. Charts show workout duration, sleep hours, one measurement, one per-day nutrient, or heart rate during a workout; unsupported or incomparable requests fall back to a table with a note. Workout durations are seconds by date. Nutrition charts use returned per-day totals without summing, filling gaps or changing units; partial nutrient totals are lower bounds and unknown values are not plotted. The view adds no calculations, estimates or fill-ins; unknown is never zero, and completeness/freshness are not established. Each source, form and selected metric keeps one view, so asking again refreshes it rather than opening another. This is one bounded page: when partial or hasMore is returned, disclose that and never claim the entire period was shown. Brief history and one workout are not shown here; use health_query and answer in words, or a detail view of real fields when one is requested. Report the actual view.renderer, its notes and returned facts. When view.operation is not_shown (no rows, or none matching), nothing is on screen: give the returned answer in words and never put it in a window. This is private health data, unavailable on the phone; nothing is logged, changed or sent.',
     inputSchema,
     bodyLimit: 2048,
     sensitive: true,
@@ -197,9 +198,36 @@ export function healthShowTool(service: Pick<HealthQueryService, 'query'>): Jarv
         const result = await service.query(query, request, operationSignal);
         operationSignal.throwIfAborted();
         const build = buildHealthView(result, { display, metric, workoutId });
-        const operation = await publish(request, ownerId, build, operationSignal, sessionId);
-        // A late success after the abort or the deadline must not look like one.
-        operationSignal.throwIfAborted();
+        // An empty or unmatched read is a sentence, not a window: the model gets it to say or write, and nothing is shown.
+        if (build.answer !== undefined) {
+          return {
+            view: { viewId: build.viewId, operation: 'not_shown', ...build.receipt },
+            answer: build.answer,
+            confirmation: 'Nothing was shown on screen. Give this answer in words, in speech or the Chat reply, and do not put it in a window.',
+            result,
+          };
+        }
+        const nativeTurn = nativeResultTurn.getStore();
+        const trainingPayload = query.source === sources.workouts &&
+          typeof query.startDate === 'string' && typeof query.endDate === 'string'
+          ? { kind: 'training' as const, startDate: query.startDate, endDate: query.endDate }
+          : undefined;
+        if (nativeTurn) {
+          if (trainingPayload) {
+            request.server.nativeResults?.bindWindow(nativeTurn.ownerId, nativeTurn.turnId, build.viewId, build.view, trainingPayload);
+          } else {
+            request.server.nativeResults?.clearWindow(nativeTurn.ownerId, nativeTurn.turnId, build.viewId);
+          }
+        }
+        let operation: Awaited<ReturnType<typeof publish>>;
+        try {
+          operation = await publish(request, ownerId, build, operationSignal, sessionId);
+          // A late success after the abort or the deadline must not look like one.
+          operationSignal.throwIfAborted();
+        } catch (error) {
+          if (nativeTurn) request.server.nativeResults?.clearWindow(nativeTurn.ownerId, nativeTurn.turnId, build.viewId);
+          throw error;
+        }
         return { view: { viewId: build.viewId, operation, ...build.receipt }, result };
       } catch (error) {
         // An outer abort passes through untouched; only this tool's own deadline becomes a clear failure.

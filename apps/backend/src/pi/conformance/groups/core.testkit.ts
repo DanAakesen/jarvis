@@ -17,14 +17,14 @@ import {
   attachmentIds, attachmentVisionFake, createAttachmentsFake, createBackgroundJobFake, createCodexRenewalFake,
   createContainerAppScalerFake, createConversationSummaryFake, createCredentialStatusFake, createLogAnalyticsFetch, createModelCatalogueFake,
   createModelDeploymentFake, createNotesFolderOrderFake, createNowFeedFake, createOwnerInteractionsFake, createPhoneSessionFake,
-  createSettingsFake, createSystemStatusFake, createTaskStatusNotificationFake, createUsageFake, createWebhookDeliveryFake,
+  createSettingsFake, createSystemStatusFake, createTaskStatusNotificationFake, createUiNavigationFake, createUsageFake, createWebhookDeliveryFake,
   createWorkspaceTabFake, installConversationSearch, seededJobIds, startRunningJobs, systemSmokeProbesFake, tabWindows,
 } from './core-stubs.testkit.js';
 
 const logsAppName = 'ca-jarvis-backend-test';
 
-const textView = (title: string, content: string) => ({
-  version: 1, title, renderer: 'text', source: { id: 'now', status: 'complete' }, data: { format: 'plain', content },
+const chartView = (title: string, points: readonly { x: string; y: number }[]) => ({
+  version: 1, title, renderer: 'chart', source: { id: 'now', status: 'complete' }, data: { kind: 'line', series: [{ name: 'Temperature (°C)', points }] },
 });
 const listView = (title: string, items: readonly { title: string; description?: string }[]) => ({
   version: 1, title, renderer: 'list', source: { id: 'now', status: 'complete' }, data: { items },
@@ -53,6 +53,7 @@ export const coreGroup: GroupFactory = (context) => {
   const credentialStatusStore = createCredentialStatusFake();
   const scaler = createContainerAppScalerFake();
   const workspaceCommands = createWorkspaceTabFake(context);
+  const uiNavigation = createUiNavigationFake(context);
   const logsConfig = loadBackendLogsConfig({
     JARVIS_BACKEND_LOGS_ENABLED: 'true',
     JARVIS_BACKEND_LOGS_WORKSPACE_ID: '00000000-0000-4000-8000-000000000001',
@@ -101,6 +102,7 @@ export const coreGroup: GroupFactory = (context) => {
       { label: 'roles', arguments: { area: 'roles' } },
       { label: 'appearance', arguments: { area: 'appearance' } },
       { label: 'home brief', arguments: { area: 'homeBrief' } },
+      { label: 'home briefing', arguments: { area: 'homeBriefing' } },
     ],
     update_profile: [
       { label: 'update the owner profile', arguments: { aboutMe: 'Short project updates are useful.' },
@@ -153,18 +155,32 @@ export const coreGroup: GroupFactory = (context) => {
       { label: 'find a nearby station on a connected iPhone', arguments: { query: 'station', nearby: 'category', mode: 'walking' },
         check: (result) => expectFields(result, { matches: 1, nearbyRadiusMeters: 10_000 }) },
     ],
+    control_windows: [
+      { label: 'refuse unbound non-Windows turn fail-closed', arguments: { request: 'Open settings' }, expect: 'refused' },
+    ],
+    add_windows_passage_to_draft: [
+      { label: 'refuse when no Windows stop was confirmed', arguments: {}, expect: 'refused' },
+    ],
+    navigate_jarvis_ui: [
+      {
+        label: 'navigate bound foreground Jarvis app to Health',
+        arguments: { request: 'Open Health' },
+        turn: 'ui_navigation',
+        check: (result) => expectFields(result, { ok: true, outcome: 'applied', action: 'navigate', route: 'health', saved: false }),
+      },
+    ],
     workspace_command: [
       { label: 'navigate to a settings section', arguments: { commandId: 'nav-settings', operation: 'navigate', page: 'settings', section: 'appearance' } },
       { label: 'navigate to the home page', arguments: { commandId: 'nav-home', operation: 'navigate', page: 'home' } },
       { label: 'navigate to a factory task', arguments: { commandId: 'nav-task', operation: 'navigate', page: 'factory', taskId: '5' } },
       {
-        label: 'create a text view', arguments: { commandId: 'create-summary', operation: 'create', viewId: 'summary-view', view: textView('Summary', 'You spent 5,000 DKK this month.') },
+        label: 'create a chart view', arguments: { commandId: 'create-forecast', operation: 'create', viewId: 'forecast-view', view: chartView('Today', [{ x: '08:00', y: 2.4 }, { x: '09:00', y: 3.1 }]) },
         check: (result) => expectFields(result, { type: 'generated-view' }),
       },
       {
         label: 'create a list view', arguments: { commandId: 'create-hotels', operation: 'create', viewId: 'hotels-found', view: listView('Hotels found', [{ title: 'Hotel Alpha', description: 'Booked 12 Nov, 3 nights' }]) },
       },
-      { label: 'update a view', arguments: { commandId: 'update-summary', operation: 'update', viewId: 'summary-view', view: textView('Summary', 'You spent 5,200 DKK this month.') } },
+      { label: 'update a view', arguments: { commandId: 'update-forecast', operation: 'update', viewId: 'forecast-view', view: chartView('Today', [{ x: '08:00', y: 2.4 }, { x: '09:00', y: 3.3 }]) } },
       { label: 'show a window', arguments: { commandId: 'show-chart', operation: 'show', viewId: tabWindows.chart } },
       { label: 'focus a window', arguments: { commandId: 'focus-chart', operation: 'focus', viewId: tabWindows.chart } },
       { label: 'minimise a window', arguments: { commandId: 'minimise-notes', operation: 'minimise', viewId: tabWindows.notes } },
@@ -182,7 +198,7 @@ export const coreGroup: GroupFactory = (context) => {
       { label: 'show the conversation', arguments: { commandId: 'conversation-show', operation: 'conversation', action: 'show' } },
       { label: 'turn the camera off', arguments: { commandId: 'session-camera', operation: 'session', action: 'camera', value: 'off' } },
       { label: 'end the voice session', arguments: { commandId: 'session-voice', operation: 'session', action: 'voice', value: 'end' } },
-      { label: 'open the context panel on a view', arguments: { commandId: 'panel-open', operation: 'context-panel', action: 'open', view: textView('Context', 'Notes for the meeting.') } },
+      { label: 'open the context panel on a view', arguments: { commandId: 'panel-open', operation: 'context-panel', action: 'open', view: listView('Context', [{ title: 'Agenda', description: 'Budget review' }]) } },
       { label: 'close the context panel', arguments: { commandId: 'panel-close', operation: 'context-panel', action: 'close' } },
       { label: 'close a window', arguments: { commandId: 'close-notes', operation: 'close', viewId: tabWindows.notes } },
       { label: 'close everything', arguments: { commandId: 'close-everything', operation: 'close-all' } },
@@ -283,6 +299,7 @@ export const coreGroup: GroupFactory = (context) => {
         },
       },
       workspaceCommands,
+      uiNavigation,
       systemStatusReader: createSystemStatusFake(),
       systemSmokeProbes: systemSmokeProbesFake as Partial<Record<SystemSmokeCheckId, SystemStatusProbe>>,
       phoneSessionStore: createPhoneSessionFake(),

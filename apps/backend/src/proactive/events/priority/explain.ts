@@ -1,6 +1,12 @@
+import type { JarvisQuietReason } from '@jarvis/contracts';
+import { classifyEventExplainQuietDiagnostic } from '../../quiet-diagnostics.js';
 import { nextSlotAfter } from '../../time.js';
+import type { ProactiveSchedule } from '../../types.js';
+import { eventMaxAgeMs } from '../types.js';
 import { closeBlock, wakeDecision, type CloseBlock, type CloseCandidate } from './plan.js';
 import type { PriorityPolicy, PriorityPolicyStore } from './policy.js';
+import type { PriorityServiceOptions } from './service.js';
+import { dueForRescore, matchesRanking, rankingPrefix } from './stamp.js';
 import { effectiveScore } from './scoring.js';
 import {
   COLLAPSED_OUTCOME_PREFIX, PRIORITY_FLOOR_OUTCOME, priorityReasonLabels,
@@ -8,6 +14,7 @@ import {
 } from './types.js';
 
 const MINUTE_MS = 60_000;
+const HOUR_MS = 60 * MINUTE_MS;
 
 export type DecisionState = 'waiting' | 'handled' | 'closed_below_floor' | 'collapsed' | 'closed_other';
 
@@ -23,6 +30,7 @@ export interface DecisionExplanation {
   readonly state: DecisionState;
   readonly outcome: string | null;
   readonly score: number | null;
+  readonly importance: EventPriorityRecord['importance'];
   /** The score after waiting: what the claim order and the floor use now. */
   readonly effectiveScore: number | null;
   readonly reasons: readonly PriorityReason[];
@@ -43,12 +51,15 @@ export interface DecisionExplanation {
   /** For an event that waits: the latest moment a full wake or scheduled look takes it, by its own deadline or the next look. */
   readonly waitUntil: string | null;
   readonly why: string;
+  readonly quietReason: JarvisQuietReason | null;
+  readonly deliveryConfirmed: boolean;
 }
 
 function stateOf(record: EventPriorityRecord): DecisionState {
   if (record.processedAt === null) return 'waiting';
   if (record.outcome === PRIORITY_FLOOR_OUTCOME) return 'closed_below_floor';
   if (record.collapsedInto !== null || record.outcome?.startsWith(COLLAPSED_OUTCOME_PREFIX)) return 'collapsed';
+  if (record.outcome === 'x:chat_saved' || record.outcome === 'x:inbox_only') return 'handled';
   return ['background_outreach:', 'digest ', 'quiet_after_hold:', 'held_notice_sent:'].some(prefix => record.outcome?.startsWith(prefix))
     ? 'handled' : 'closed_other';
 }
@@ -88,15 +99,36 @@ function sentence(
   const next = nextStepSentence(context.step, context.waitUntil, context.forced);
   switch (state) {
     case 'waiting':
-      if (!record.priority) return `${scored} It is still waiting.`;
+      if (context.step === null) return `${scored} It is awaiting screening.`;
       if (context.below && context.block) return `${scored} It is still waiting. ${blockSentences[context.block]}${next}`;
       if (context.below) return `${scored} It is still waiting; its score is now below the floor, so it is closed on the next screening if a turn is available.`;
       return `${scored} It is still waiting.${next}`;
     case 'closed_below_floor': return `${scored} Its score fell below the floor, so it was closed without a turn.`;
     case 'collapsed': return `${scored} It was folded into a similar event instead of getting a turn of its own.`;
-    case 'handled': return `${scored} It was part of a turn.`;
-    case 'closed_other': return `${scored} It was closed with: ${record.outcome ?? 'no outcome'}.`;
+    case 'handled':
+      if (record.outcome === 'x:chat_saved') return 'The alert was saved to Inbox and Chat. Device delivery is unconfirmed.';
+      if (record.outcome === 'x:inbox_only') return 'The alert was saved to Inbox only.';
+      return `${scored} It was part of a turn.`;
+    case 'closed_other':
+      if (record.outcome === 'stale') return `${scored} ${staleSentence(record)}`;
+      if (record.outcome === 'baseline') return 'It was already there when its source was first read, so it was recorded without a review.';
+      return `${scored} It was closed with: ${record.outcome ?? 'no outcome'}.`;
   }
+}
+
+/**
+ * A stale event was found after its age window closed; the age is measured from when it happened to when it was found.
+ * The window named here is today's, so it is only claimed when the age exceeds it: a row closed under an earlier,
+ * shorter rule (news at 30 hours, before the 48-hour window) says what was recorded and nothing more.
+ */
+function staleSentence(record: EventPriorityRecord): string {
+  const windowHours = Math.round(eventMaxAgeMs(record) / HOUR_MS);
+  if (!record.occurredAt) return `It was found after its ${windowHours}-hour window, so it was not reviewed.`;
+  const ageMs = record.receivedAt.getTime() - record.occurredAt.getTime();
+  const ageHours = Math.round(ageMs / HOUR_MS);
+  return ageMs > windowHours * HOUR_MS
+    ? `It was found ${ageHours} hours after it happened, past its ${windowHours}-hour window, so it was not reviewed.`
+    : `It was found ${ageHours} hours after it happened and was closed as too old when it was found, so it was not reviewed.`;
 }
 
 async function readCurrent(policies: Pick<PriorityPolicyStore, 'current'>): Promise<PriorityPolicy | undefined> {
@@ -109,20 +141,33 @@ export async function explainEvents(
   policies: Pick<PriorityPolicyStore, 'current'>,
   query: EventExplainQuery,
   now: Date,
+  schedule?: ProactiveSchedule,
+  context?: PriorityServiceOptions['context'],
+  promptAvailable?: () => Promise<boolean>,
 ): Promise<DecisionExplanation[]> {
   const records = await queue.explain(query);
   const current = records.length > 0 ? await readCurrent(policies) : undefined;
+  // The SQL row is audit evidence. Only project a pending decision if the scorer could reuse it now.
+  let prefix: string | undefined;
+  if (current && context && records.some(record => !record.processedAt && record.priority?.contextHash?.startsWith('p0:'))) {
+    const picture = await context(AbortSignal.timeout(5_000)).catch(() => undefined);
+    if (picture && !picture.unavailable) prefix = rankingPrefix(picture);
+  }
+  const allowPrompt = promptAvailable && records.some(record => !record.processedAt && record.source === 'x' && record.kind === 'watch.matched')
+    ? await promptAvailable().catch(() => false) : false;
   const explanations: DecisionExplanation[] = [];
   for (const record of records) {
     const state = stateOf(record);
     const waitedMinutes = Math.max(0, Math.round(((record.processedAt ?? now).getTime() - record.receivedAt.getTime()) / MINUTE_MS));
-    const effective = record.priority && current
+    const applicable = state !== 'waiting' || (record.priority && matchesRanking(prefix, record.priority) && !dueForRescore(record.priority, now));
+    const effective = applicable && record.priority && current
       ? effectiveScore({ source: record.source, kind: record.kind, receivedAt: record.receivedAt,
         signals: { ...(record.subjectAt ? { subjectAt: record.subjectAt } : {}) }, priority: record.priority }, now, current)
       : null;
     const below = state === 'waiting' && effective !== null && current !== undefined && effective < current.floorScore;
-    const candidate: CloseCandidate | undefined = record.priority ? {
+    const candidate: CloseCandidate | undefined = applicable && record.priority ? {
       id: record.id, source: record.source, kind: record.kind, receivedAt: record.receivedAt,
+      ...(record.occurredAt ? { occurredAt: record.occurredAt } : {}),
       signals: {
         ...(record.subjectAt ? { subjectAt: record.subjectAt } : {}),
         ...(record.ownerDirect === null ? {} : { ownerDirect: record.ownerDirect }),
@@ -131,16 +176,18 @@ export async function explainEvents(
       priority: record.priority, ...(record.protected ? { priorityProtected: true } : {}),
       attempts: record.attempts, collapsedCount: record.collapsedCount,
     } : undefined;
-    const block = below && current && candidate ? closeBlock(candidate, current, now) : undefined;
+    const block = below && current && candidate ? closeBlock(candidate, current, now, undefined, schedule) : undefined;
     const decision = state === 'waiting' && current && candidate && !(below && !block)
-      ? wakeDecision(candidate, current, now) : undefined;
+      ? wakeDecision(candidate, current, now, undefined, allowPrompt, true, schedule) : undefined;
     const step: NextStep | null = state !== 'waiting' || !current || !candidate ? null
       : below && !block ? 'close' : decision!.decision;
-    const waitUntil = step !== 'wait' ? null : decision?.forcedAt ?? nextSlotAfter(now).at;
+    const waitUntil = step !== 'wait' ? null : decision?.forcedAt ?? nextSlotAfter(now, schedule).at;
+    const why = sentence(state, record, { effective, block, below, step, waitUntil, forced: decision?.forcedAt !== undefined });
+    const diagnostic = classifyEventExplainQuietDiagnostic({ state, outcome: record.outcome, nextStep: step, why });
     explanations.push({
       id: record.id, source: record.source, kind: record.kind, receivedAt: record.receivedAt.toISOString(),
       state, outcome: record.outcome,
-      score: record.priority?.score ?? null,
+      score: record.priority?.score ?? null, importance: record.importance,
       effectiveScore: effective === null ? null : Math.round(effective),
       reasons: record.priority?.reasons ?? [],
       policyVersion: record.priority?.policyVersion ?? null,
@@ -153,7 +200,9 @@ export async function explainEvents(
       wakeScore: current?.wakeScore ?? null,
       nextStep: step,
       waitUntil: waitUntil?.toISOString() ?? null,
-      why: sentence(state, record, { effective, block, below, step, waitUntil, forced: decision?.forcedAt !== undefined }),
+      why,
+      quietReason: diagnostic.quietReason,
+      deliveryConfirmed: diagnostic.deliveryConfirmed,
     });
   }
   return explanations;

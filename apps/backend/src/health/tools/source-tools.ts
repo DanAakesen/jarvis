@@ -1,6 +1,7 @@
 import type { FastifyRequest } from 'fastify';
 import { healthQuerySources, isHealthQuery } from '@jarvis/contracts';
 import type { HealthCursor } from '../health/read-model.js';
+import { classifySyncedWorkout } from '../health/workout-type.js';
 import { ToolFailure, ToolRefusal, type JarvisTool } from '../../core/tool-registry.js';
 import { dateOnly } from '../health/value.js';
 import { activeEnergyMetrics } from '../nutrition/budget.js';
@@ -138,11 +139,13 @@ async function healthSummary(data: HealthData, request: FastifyRequest, signal: 
   const sleepRows = rows(sleep);
   const workoutRows = rows(workouts);
   const weeklyRows = rows(weeklyWorkouts);
+  const countedWeeklyWorkouts = weeklyRows.filter(row =>
+    classifySyncedWorkout(row.workout_type, row.activity_identifier) !== null);
   return {
     status: metricRows.length || sleepRows.length || workoutRows.length ? 'available' : 'empty',
     timeZone: 'Europe/Copenhagen',
     today: { date: today, metrics: metricRows, sleep: sleepRows, workouts: workoutRows },
-    rolling7: { startDate: weekStart, endDate: today, workouts: weeklyRows, workoutCount: weeklyWorkouts.truncated ? null : weeklyRows.length },
+    rolling7: { startDate: weekStart, endDate: today, workouts: weeklyRows, workoutCount: weeklyWorkouts.truncated ? null : countedWeeklyWorkouts.length },
     sync: { feeds: sync.feeds, heartbeat: sync.heartbeat, inbox: sync.inbox },
     targets: data.trainingTargets
       ? presentTrainingTargets(await data.trainingTargets(request).read(signal))

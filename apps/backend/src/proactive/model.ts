@@ -1,4 +1,4 @@
-import { normalizeFoundryProjectEndpoint } from '../voice/live-protocol.js';
+import { normalizeFoundryProjectEndpoint } from '../voice/realtime-protocol.js';
 
 /** What the old event reasoner (`events/reasoner.ts`) still reads a one-shot model answer with. They go with it (#1887). */
 export const MAX_PROACTIVE_RESPONSE_BYTES = 32 * 1024;

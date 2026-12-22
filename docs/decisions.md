@@ -21,6 +21,318 @@ Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for 
 
 Add confirmed decisions here, newest first. When an entry is older than 14 days, keep a dated link to its text in Git history in the relevant [monthly index](#index-of-older-decisions). Preserve existing IDs and anchors; do not duplicate the text.
 
+### 2026-12-22 · End a stranded Live call ([#2720](https://github.com/DanAakesen/jarvis/pull/2720))
+
+Allow five seconds for a replacement session while a call remains open. Let pending lookups finish before ending with session_lost. Hang-up and server shutdown bypass this wait. Record the stage of a failed sideband connection. Only session.closed confirms provider closure.
+
+### 2026-12-22 · Keep missing decision data visible in Windows Factory ([#2721](https://github.com/DanAakesen/jarvis/pull/2721))
+
+When the decision lookup fails, show its status and Retry in the task panel even if the list is empty. Keep the last available decision and its age visible until fresh data arrives. Only an open decision makes that status red.
+
+### 2026-12-22 · Show incomplete Windows Live usage ([#2718](https://github.com/DanAakesen/jarvis/pull/2718))
+
+Show missing reports as unknown and direct users to All time for undated calls. Label elapsed time as a lower bound when a listed call lacks a duration. Only the newest 20 calls are listed, so earlier gaps may go undetected. Show local call times and UTC reporting periods.
+
+### 2026-12-22 · Date Live usage by wall clock ([#2714](https://github.com/DanAakesen/jarvis/pull/2714))
+
+Use wall time for reporting dates and a monotonic clock for elapsed time. Process uptime had placed calls in 1970, outside recent reports. Preserve old records without inferring dates or charges. Three regression tests reproduced the error. The fix passed 285 focused checks and SQL CI. Deploy 1247 accepted the reviewed tree.
+
+### 2026-12-22 · Use one Windows Voice button ([#2711](https://github.com/DanAakesen/jarvis/pull/2711))
+
+Read the saved device model from the server at each start. If Live cannot start, explain why and leave the call stopped. Switching silently to Realtime would change the voice, cost and privacy expectations. Offline checks confirmed a refused Live start opened neither a call nor the microphone.
+
+### 2026-12-22 · Share delivery evidence across Factory, Chat and Voice ([#2708](https://github.com/DanAakesen/jarvis/pull/2708))
+
+Reserve red for open issues labelled needs-decision. Show technical waits in grey with the reason and active recovery in yellow. A missing deployment run alone cannot prove delivery. Require a default-branch merge and evidence of deployment or a complete file list and workflow filters showing no deployment was needed. When the model gives no answer, use the same status in English or Danish without repeating the action.
+
+### 2026-12-22 · Keep the saved background when changing styles ([#2709](https://github.com/DanAakesen/jarvis/pull/2709))
+
+Store the private photo separately from the active background style. Dots, colour and unrelated settings preserve the photo. Only an explicit removal or replacement clears it. A background wake cannot remove it. The next upload or background save cleans up abandoned uploads older than an hour.
+
+### 2026-12-22 · Keep the selected Home briefing through Live ([#2707](https://github.com/DanAakesen/jarvis/pull/2707))
+
+Validate the selected message ID and revision before starting a call and again when Live first delegates a question to Jarvis. Use the selection once. If it has expired or cannot be checked, tell the client and withhold that request. Never substitute a newer briefing or automatically replay the question. Later questions can continue without the selection.
+
+### 2026-12-22 · Separate Mail recovery from import ([#2703](https://github.com/DanAakesen/jarvis/pull/2703))
+
+Migration 0159 prepares storage while the mirror stays off by default. Ordinary Mail and PI search keep using Gmail directly. Enabling the mirror permits an authenticated read, including a background search, to start import. A cold mirror must confirm the linked mailbox before serving it. Attachment eviction uses a sequence because two writes can share a timestamp. SQL Server tests verified ordering and account isolation. Reader recovery for damaged messages works independently of the mirror.
+
+### 2026-12-22 · Bind visual decisions to the active share ([#2704](https://github.com/DanAakesen/jarvis/pull/2704))
+
+The transport identifies the active source. Stopping, switching or reconnecting retires observations tied to the previous source. Offline tests confirmed that unrelated work continues. The editable instruction allows proactive observations without a prior request. Diagnostics record stages and counts only. Keep shareContext disabled until a production caller handles refusals and Dan approves its wording. Real perception and spontaneous speech still need device verification.
+
+### 2026-12-22 · Switch video during a Live call ([#2701](https://github.com/DanAakesen/jarvis/pull/2701))
+
+An advertised video reservation lets a compatible client add a camera or screen on the same connection. Capture still requires an explicit choice. A switch stops the old source before starting the new one and preserves unrelated work. The optional shareContext signal remains disabled. Offline checks covered switching during a lookup. Real provider negotiation, perception and billing remain unverified.
+
+### 2026-12-21 · Make Home briefing instructions editable ([#2702](https://github.com/DanAakesen/jarvis/pull/2702))
+
+Home can address Dan and ask questions. Its generator and PI review receive the editable instruction separately from evidence and keep their own existing format and privacy guidance. A deliberately blank instruction stays blank. The planned Settings integration exposes the guidance and explains when credential-like text is withheld without repeating it. The calendar Daily brief stays separate. Offline checks covered both paths. Actual generated messages and device delivery still need verification.
+
+### 2026-12-21 · Choose the Voice model per device ([#2699](https://github.com/DanAakesen/jarvis/pull/2699))
+
+Voice settings v3 stores the iPhone and Windows choices separately. Realtime is the default. Changing the choice leaves an active call alone. If Live becomes unavailable, preserve the saved choice and show its status without silently switching models. Older clients preserve the choice on the new backend. After a backend rollback, writing settings can lose it.
+
+### 2026-12-21 · Consolidate Windows on main ([#2686](https://github.com/DanAakesen/jarvis/pull/2686))
+
+New Windows work starts on main so Chat, encrypted Mail, Usage and Live share one baseline. Older signed-in sessions use an in-memory identifier for local matching without changing server authentication. Camera and screen sharing grant no browser control. A tab grant requires both windowsContext and windowsUnshare. The reviewed merge tree matched the qualified head and the preview differed only in documentation.
+
+### 2026-12-21 · Caption uploaded Chat frames ([#2695](https://github.com/DanAakesen/jarvis/pull/2695))
+
+The backend captions the frame bound to the Chat turn before handing it to the text agent. Keep that work in the shared vision budget and avoid duplicate client captioning. Continuous Live video follows its own path.
+
+### 2026-12-21 · Declare the shared Live video source on each offer ([#2691](https://github.com/DanAakesen/jarvis/pull/2691))
+
+The client declares camera or screen for each new offer. Sharing requires negotiated video. The device must detach the track on Stop because the host only records the sharing state. An unrelated tool call carries no visual evidence and must never replay a previous Stop.
+
+### 2026-12-21 · Preserve the Live opt-in across infrastructure deployments ([#2681](https://github.com/DanAakesen/jarvis/pull/2681))
+
+Deploy reads both Live deployment names from the running backend and passes them together to Bicep. Removing both keeps Live off. An invalid or incomplete pair fails deployment visibly. Bicep creates no model deployment and Realtime remains the default.
+
+### 2026-12-21 · Keep failed TestFlight deployments out of Now ([#2679](https://github.com/DanAakesen/jarvis/pull/2679))
+
+The shared Now feed filters failed deployments at read time using the exact environment title written by the producer for ios-testflight. It leaves other alerts intact and preserves diagnostic history without deleting or dismissing records.
+
+### 2026-12-21 · Verify each Vault change against its request ([#2682](https://github.com/DanAakesen/jarvis/pull/2682))
+
+Evaluate each proposed note change against the corresponding owner request. A referenced attachment from that same message may supply facts about the named person or item. Only the owner can authorize an action and choose its destination. Report a verifier outage or missing readable evidence separately from a refusal when text alone cannot establish the request.
+
+### 2026-12-21 · Share Voice context and confirmed answers ([#2678](https://github.com/DanAakesen/jarvis/pull/2678))
+
+Live, Realtime and Chat share proactive and prior-turn context. The host verifies Windows origin and tab identity on the app channel at the first offer. Clients preserve the requested context on failure. Sharing ends with the call. Earlier revocation requires a separate unshare message. The backend stores each confirmed PI answer once in History. A speech request alone cannot establish that Dan heard it.
+
+### 2026-12-21 · Keep Live usage, closure and charges separate ([#2675](https://github.com/DanAakesen/jarvis/pull/2675))
+
+The host records one row per provider session in migration 0158. Reports group calls by start time. Only a provider receipt confirms closure. Keep provider seconds separate from elapsed time and leave missing figures unknown. Azure supplies charge evidence. A failed Live query sets `liveUsageUnavailable` and leaves ordinary Usage readable. Provider session identifiers stay internal.
+
+### 2026-12-21 · Verify Live closure separately from End ([#2673](https://github.com/DanAakesen/jarvis/pull/2673))
+
+End returns immediately. If the control link is lost, the backend makes up to four attempts to close the orphaned session. Only Foundry’s `session.closed` confirms closure. Keep host elapsed time, provider-reported duration and billed cost separate. Azure aggregate usage provides a delayed cross-check.
+
+### 2026-12-21 · Keep a Realtime follow-up tied to its own words ([#2672](https://github.com/DanAakesen/jarvis/pull/2672))
+
+When a lookup resumes, a fresh `ask_jarvis` can serve one distinct unanswered request using Dan’s stored words. Ignore equivalent repeats and turns superseded by later executed work. Keep device controls bound to their original turn. Rephrasing may still cause a second write, and a short acknowledgement may trigger an extra reply. Track device evidence on [#2634](https://github.com/DanAakesen/jarvis/issues/2634).
+
+### 2026-12-21 · Keep Live 1.2 opt-in ([#2669](https://github.com/DanAakesen/jarvis/pull/2669))
+
+Realtime remains the default. The separate Live route requires both trial deployments and an explicit Start from the client. A spoken lookup uses the provider transcript. History keeps the spoken request, omits the spoken answer and retains both sides of a typed exchange. End the call manually and verify provider closure separately.
+
+The Windows channel keeps active motion during idle cleanup and ends motion when its share is replaced. Ordinary commands under an older share still reach the app for a sharing-ended response.
+
+### 2026-12-21 · Separate Voice playback, active work and delivery ([#2668](https://github.com/DanAakesen/jarvis/pull/2668))
+
+Speaking or typing interrupts playback. A dispatched lookup continues until completion or an explicit Stop for that lookup on a supporting relay. Voice and Chat share tool execution and result handling.
+
+Store a typed Voice request before dispatch. Only a completed final answer links to that request. History checks are read-only and a retry is a new press. Migrations 0155–0157 preserve evidence of undispatched requests and earlier draft versions so a late receipt cannot resend old text or remove a later edit.
+
+### 2026-12-21 · Keep visuals and recover tool results in Chat and Voice ([#2666](https://github.com/DanAakesen/jarvis/pull/2666))
+
+When the closing reply is missing, Chat and Voice use the tool's declared owner-facing fields (`readout`, `listReadout` or `searchEvidence`). Model notes and free text stay out of the summary. Memory results use keys or categories only. Search matches are partial evidence, so an empty search cannot establish absence. Day labels use Copenhagen time.
+
+Chat keeps a completed visual beside a failed lookup or an unconfirmed change and explains each outcome separately. Add coverage for the remaining reads when trustworthy fields become available or actual use shows a gap.
+
+### 2026-12-21 · Recover completed work when the closing reply is missing ([#2663](https://github.com/DanAakesen/jarvis/pull/2663))
+
+Chat and Voice use the same tool results when the model omits its closing reply. Report confirmed changes first, in call order. Keep unrelated reads. Mark an earlier result as predating a change if the change could have affected it. Mail and Notes searches prove a match only. Report incomplete lists as potentially cut off. Releases use the same list reader as other structured results.
+
+A visual can stand alone when every call supplied its own visible result or successfully presented one. A confirmed display settles a presentation-only call. It does not settle another read or prove a write. Preserve separate read results and uncertainty about failed, partial, running, staged or unconfirmed work. Apply the same rule at completion, on a broken stream and at the deadline. Keep the underlying timeout in the record.
+
+### 2026-12-21 · Keep one Chat message per Send or Steer ([#2664](https://github.com/DanAakesen/jarvis/pull/2664))
+
+A lost reply can leave Dan unsure whether to press Send again. Store the owner's optional `submissionId` with the message, attachments and draft update in one transaction. An explicit retry with the same ID and payload returns `409 submission_received` without starting work again. Reusing the ID for a different request returns `409 submission_conflict`. A refusal leaves the ID available. A new press can repeat the same words. Keep later edits and return `409 draft_already_sent` for the sent revision or an older one.
+
+Check the original turn ID after looking up the receipt so a targeted Steer cannot land on a replacement turn. A stopping turn accepts no more corrections. Show the press ID only to the owner in active turns and History. Match the Chat channel, session and press ID. A receipt proves storage. Delivery and the answer need separate evidence.
+
+Concurrent writers deadlocked in SQL testing. Take the owner's receipt lock first and release it with the transaction. A five-second lock timeout stores nothing and leaves the draft intact. Migrations 0152–0154 protect stored evidence on rollback. The [SQL Server 2022 checks](https://github.com/DanAakesen/jarvis/actions/runs/50733089624/job/156551513214) passed. The Voice storage code has no active transport in this release.
+
+### 2026-12-21 · Recover tool answers, interrupt Voice and preserve Proactive votes ([#2660](https://github.com/DanAakesen/jarvis/pull/2660))
+
+Chat and Voice can receive a final answer without streamed text. Use that answer once. If it is missing, report only what the completed tools establish, without running them again. Keep failed reads brief and flag uncertainty when a write may have happened. Missing calendar sources leave both the next event and an empty day uncertain. Keep delivery instructions out of the answer and diagnostics limited to counts and recognized terms.
+
+Track queued audio by reply so a typed message can interrupt an earlier reply. Release abandoned microphone claims using voice activity and the optional capture suspension signal. Preserve pending speech and unrelated work.
+
+Check the vote and note on the newest linked finding inside the feedback transaction so an older edit cannot replace a newer one. Keep independent items separate. A pooled connection can carry over its isolation level, so the four voting transactions explicitly use `READ COMMITTED`. The [SQL Server run](https://github.com/DanAakesen/jarvis/actions/runs/50716916354/job/156500264498) passed all seven suites.
+
+### 2026-12-19 · Review missed News articles on first sync and after gaps ([#2635](https://github.com/DanAakesen/jarvis/pull/2635))
+
+News now uses the feed’s 48-hour discovery window and retains publication time. Other sources keep their 24-hour limit. Each poll admits up to 12 new or updated articles. Duplicate offers after a restart leave room for older unseen articles. Previously closed baseline records stay closed. Explanations for old decisions avoid attributing them to a newer rule that would have admitted the article.
+
+PI scores RSS articles alongside watched X posts when the live post text is available. The same announcement can still have separate X and RSS records. Recent delivery context helps PI avoid repetition, but cannot guarantee a single alert across sources.
+
+### 2026-12-19 · Rank individual news articles and X posts together in PI ([#2630](https://github.com/DanAakesen/jarvis/pull/2630))
+
+Feed and watch importance (Critical, High or Normal) informs PI’s existing scoring, fallback and scheduling. Vault `p0.md` remains the sole free-text source of personal priorities. Recheck each subscription before delivery. Combine routine X checks and deduplicate matching articles.
+
+Editing the built-in Tibo watch’s interest had disabled immediate delivery. A confirmed Critical reset now retains that route through interest edits. Lower importance uses ordinary PI review. Pause, source controls, delivery preference and spending limits still apply. A stored Chat receipt cannot prove phone delivery.
+
+At the daily cap, stop provider reads and settle admitted writes before clearing the recovery checkpoint. A failed overlapping write retains the gap and attempts a separate billing receipt. Recovery covers at most four hours.
+
+### 2026-12-19 · Retain Azure Usage through backend replacement ([#2631](https://github.com/DanAakesen/jarvis/pull/2631))
+
+Migration 0150 keeps successful Azure readings, access denials and quota waits in SQL by owner and scope. Coordinate refreshes across replicas. Keep the original reading time, separate subscription and resource group totals, and preserve independently authorized Consumption data. An empty daily response cannot establish zero spend or support a forecast.
+
+Enforce a denial locally and retry a failed SQL write once with its original timestamp so newer authorization still wins. Subsequent access checks can retry persistence. If the process disappears before SQL accepts any write, the denial can be lost. Offline tests covered throttling, replacement, denial and renewed access.
+
+### 2026-12-19 · Build the Windows Home briefing during existing PI wakes ([#2629](https://github.com/DanAakesen/jarvis/pull/2629))
+
+PI can publish up to seven useful items during an eligible wake. Morning, midday and afternoon opportunities start at 06:00, 11:00 and 15:00 Copenhagen time. Changes and refresh requests can prompt another assessment after 15 minutes. Reading or rotating the feed makes no model call. The Calendar summary stays separate.
+
+Migration 0149 stores the feed and feedback per owner. Recheck permissions, source revisions and freshness before publication, display and an explicitly selected Chat or Voice follow-up. Items expire within 24 hours. Follow-ups use a temporary provider conversation. Count publication only after a confirmed write or matching readback. Offline checks caught copied source identifiers and substantial excerpts. Short quotations and paraphrases can still escape detection.
+
+### 2026-12-18 · Keep Windows Mail cancellation independent of Gmail ([#2621](https://github.com/DanAakesen/jarvis/pull/2621))
+
+SQL holds each queued send for ten seconds. The owner can cancel or recover a receipt through Jarvis even when Gmail is unavailable. A worker claims a due send once and checks the account and draft revision before dispatch. If delivery is uncertain, check Gmail before taking further action. Never resend automatically.
+
+Bind Chat and Voice to the selected message and its revision. Keep the reply source separate from the saved draft. Gmail credential expiry asks the owner to reconnect Google while leaving the Jarvis session intact.
+
+### 2026-12-18 · Separate Azure billing from usage estimates ([#2618](https://github.com/DanAakesen/jarvis/pull/2618))
+
+Use month-to-date Azure ActualCost for `rg-jarvis` as the default bill. Label the subscription separately. Share cached reads with the morning report and retain the current bill when a comparison, budget or breakdown fails. Mark older figures as stale.
+
+Count cached input once. When Terra cache details are missing, retain observed token quantities and mark the estimate unverified. Reserve budget capacity separately so an unpriced turn cannot bypass the cap or inflate displayed spending. Leave historical records unchanged.
+
+### 2026-12-18 · Keep spoken commands tied to their originating workspace ([#2616](https://github.com/DanAakesen/jarvis/pull/2616))
+
+Jev and PI act on the owner's final transcript and the authenticated workspace that sent it. Use the live snapshot to identify open visuals. An archived result or an ambiguous focus cannot identify the current window. When a device disconnects before acknowledging a command, another device's refusal cannot prove that nothing happened.
+
+Keep audio playback independent of transcript storage. Give a direct reply up to 1.5 seconds to wait for its question before writing it. Drain pending writes before ending the session. A later transcript can still appear after the reply in saved history, even though PI receives the question first in the active conversation.
+
+### 2026-12-18 · Let Voice control the current screen and keep PI responsible for saves ([#2613](https://github.com/DanAakesen/jarvis/pull/2613))
+
+Bind navigation, selection, filtering and draft edits to the foreground device, session and view. Ordinary turns need no extra Decision call. Use one Windows execution per utterance, even when Realtime resumes. A save needs the reviewed draft and evidence that PI changed the right record and field. A request identifies an attempted change. Only the tool can confirm what it stored. If a response is lost, keep the text and the uncertain outcome to prevent a duplicate. A known failure before sending allows retry. Calendar cleanup checks the current address generation before each change.
+
+Use the owner's enabled sources for personal greetings and follow-ups, keep CarPlay brief and allow useful observations alongside PI answers. Rank by relevance and revisit topics when circumstances change. Read up to 512 priority chunks and report incomplete coverage as unknown. Ordinary English and Danish tasks provide context without authorizing actions.
+
+Windows Voice preferences apply on the next connection. The original settings contract stays available. Version 2 defaults to Cedar and requests masculine British delivery for English when unset. Transcription can reconnect once before sending audio. Commands need the owner's final words. Log connection stages, wait outcomes and actual dispatch counts without transcript text.
+
+Keep separate daily limits for ordinary outreach and X checks. Shorten spacing only for verified urgent developments and honor linked snoozes. Check settings revisions inside the write transaction. Deduct unverified cost reserves from available budget while reporting measured spend separately. Preserve model assignments during discovery outages and report a missing sandbox catalogue explicitly. OpenAI deployments can support several roles.
+
+### 2026-12-17 · Choose the model and reasoning on the serving PI agent ([#2610](https://github.com/DanAakesen/jarvis/pull/2610))
+
+Foundry owns the model and reasoning effort for `jarvis-pi` after bootstrap. The owner can read the active assignment and eligible deployments through `GET /settings/pi`. A save checks the version, preserves instructions and tools, pins the new version and verifies it. Later releases preserve that choice. Delayed reads cannot replace a newer selection or allow deletion of the serving deployment. Ordinary Chat and Voice turns use the cached assignment.
+
+When pricing is unknown, interactive turns remain available within the cap. Record tokens as unverified and reserve budget separately from actual spend. Pause automatic wakes and warm-ups until pricing is available.
+
+### 2026-12-17 · Discover Codex choices from the packaged runner ([#2605](https://github.com/DanAakesen/jarvis/pull/2605))
+
+Settings, Factory task creation and dispatch use the model IDs and reasoning levels supported by the packaged Codex CLI and its adapter. Azure deployment names do not establish Codex eligibility. Keep task-only choices separate and preserve saved assignments during catalogue outages. Ordinary Chat and Voice requests skip runner metadata.
+
+The owner approved the verified OpenAI release archives for CLI 0.177.3 while the package mirror lacked that version. The lockfile pins their integrity. [Both Linux images](https://github.com/DanAakesen/jarvis/actions/runs/49986393381/job/154079574600) produced identical catalogues and accepted GPT-6.3 Astra with every advertised reasoning level offline.
+
+### 2026-12-17 · Give later priorities room in PI briefings and keep Inbox actions reversible ([#2606](https://github.com/DanAakesen/jarvis/pull/2606))
+
+Share the existing priority excerpt across headings so a long opening section cannot crowd out later topics. Suppress recent mentions across Chat and Voice. Give PI due questions even without a feed, distinguish standing interests from new findings and recheck their sources before delivery. Keep private notes out of spoken greetings.
+
+Remove blanket overnight suppression while preserving pause, snooze, source preferences, reminders, scheduled windows and budget limits. Expose a monthly ceiling of 1,000 DKK and retain the 100 DKK default and saved values. Keep Inbox notes separate from Findings. Check the reviewed note revision for ratings and reversible close. Record ratings in SQL before appending note history. Show the filename date when available and omit unknown capture times.
+
+### 2026-12-17 · Let PI handle Chat and let Realtime choose Voice tools ([#2601](https://github.com/DanAakesen/jarvis/pull/2601))
+
+Sending every request through Decision could turn an ordinary calendar question into a request for clarification. Chat now goes directly to PI with the conversation context. GPT-Realtime 2.1 handles Danish and English speech in one session, answers general questions directly and calls `ask_jarvis` for personal information and actions. MAI-Transcribe-2-Streaming supplies captions and the owner's words for history and tools. A failed or incomplete transcription cannot authorize a tool call.
+
+PI and Realtime can select `control_windows` on an authenticated desktop. Decision validates the selected control. Steering an active scroll retains a separate stop check. This replaces speculative routing during speech. Preserve the original receipt on replay and never retry an uncertain effect automatically.
+
+Keep Jev as the default decision provider, target Decision 1.1 for Microsoft and preserve saved choices. Show the active Voice and Transcription deployments separately in Settings. Provision the models before switching the backend and retain the prior resources for rollback. [CI](https://github.com/DanAakesen/jarvis/actions/runs/49962900726) qualified the tree merged at `2cca71099`. Live speech and desktop effects still need device confirmation.
+
+### 2026-12-16 · Bind Windows actions to the requesting session ([#2598](https://github.com/DanAakesen/jarvis/pull/2598))
+
+Chat and Voice use the same Windows v2 routing rules. Bind each control to the owner, active session and current snapshot. Dispatch a confirmed command once. If routing is unavailable, PI can continue the conversation with Windows actions disabled. Ask for separate requests when a browser command combines uncertain steps. Report only the movement observed, and never repeat a click or scroll to resolve an uncertain result.
+
+A shared tab advertises continuous scrolling and reports when motion ends. A short follow-up can reuse the last confirmed direction for three minutes on the same page. Stop remains available independently. Windows Voice prepares targets as speech arrives without running commands. Timing requires client negotiation. Both features default on and each can be disabled separately. The Windows training reply counts manual gym sessions and runs and identifies the exclusion of synced workouts.
+
+[CI](https://github.com/DanAakesen/jarvis/actions/runs/49755198257) qualified the same tree that reached main. Offline replay covered single actions, refusals and duplicate prevention. A short Danish scroll continuation could still be refused. Real desktop effects and speech-to-action latency need device confirmation.
+
+### 2026-12-15 · Keep routine acknowledgements brief ([#2595](https://github.com/DanAakesen/jarvis/pull/2595))
+
+A clear service response is enough to report the outcome it establishes. Keep failures and unresolved writes distinct so a successful action does not prompt a redundant warning and an uncertain one is not repeated. Voice passes the request to PI silently and speaks each result once unless the owner asks for repetition or a detail needs clarification or approval.
+
+### 2026-12-15 · Bind native actions to verified results ([#2593](https://github.com/DanAakesen/jarvis/pull/2593))
+
+Only the server can link a native action to a specific result for the signed-in owner. Keep each Voice turn separate in history. Recheck the approved target and available capacity before changing a model deployment. The deployment configuration controls Voice startup greetings so a normal deployment can disable them without rewriting live instructions.
+
+Request a fresh iPhone location only on demand and keep the result transient. Count gym sessions and runs toward training while retaining other activities in history.
+
+### 2026-12-15 · Use recent context for greetings and alert replies ([#2591](https://github.com/DanAakesen/jarvis/pull/2591))
+
+Chat and Voice share recent owner context. An alert can identify an open task. PI checks for a single current match before acting on a clear confirmation. Keep spoken startup greetings opt-in until the live Foundry instructions are aligned so the owner hears one greeting.
+
+Use the public subject for X topic matching and keep the owner's reasons available to PI. Reuse billing message receipts to prevent duplicate reports. During throttling, label earlier readings with their observation time and allow one recovery update.
+
+### 2026-12-14 · Alert feedback and meal portions in Chat and Voice ([#2567](https://github.com/DanAakesen/jarvis/issues/2567))
+
+In [#2568](https://github.com/DanAakesen/jarvis/pull/2568) (`6da792c36`), PI interprets the authenticated owner's direct request once. A second intent check could veto an ordinary request to snooze an alert or log a favorite. The server still verifies the owner, target and write. For alerts it compares the most recent prior recall with the item opened by the owner, checks that the finding is unchanged and allows one operation per message. Reopening refreshes the snapshot. A restart can require another open or recall.
+
+For exact meals, PI identifies the food and supplies the label column, consumed quantity and unit in `label.basis`, with package size, item count, quoted portion and attachment reference as applicable. The server checks the owner's words and the selected photo, keeps each quantity with its food and verifies the arithmetic against one label column. It distinguishes stated consumption from label definitions and questions. A rejected fraction cannot be reused as a shorter quote or silently become a full package. A missing portion prompts a question. Estimates still require confirmation of the specific proposal.
+
+The photo follow-up lasts up to ten minutes within the same session and the last 20 messages. A new photo, history truncation or a restart can require an explicit reference. Offline tests reproduced two incorrect saves before the final fix. All 43 food request tests passed afterward, including a positive control for the photo reader and a check that uncertain portions skip image reads. Real label transcription and live Chat and Voice behavior still need owner verification.
+
+### 2026-12-14 · Jarvis interprets direct task requests once ([#2565](https://github.com/DanAakesen/jarvis/issues/2565))
+
+A second model could refuse a task after Jarvis had already understood it. At the owner's request, [#2566](https://github.com/DanAakesen/jarvis/pull/2566) (`2f75e6803`) gives PI the same responsibility for ordinary Chat and Voice tasks as for standalone reminders. Creating, editing and completing tasks, including timed reminders and follow-ups, no longer requires a second interpretation of the conversation. The server verifies the active owner turn, target, version and write result. Tests exercised direct creation and edits with the secondary interpreter unavailable.
+
+This supersedes the [7 December export rule](#2026-12-07--private-memory-and-vault-export-intent) only for direct interactive task writes. Private note exports and background continuations using an earlier owner message retain their checks. Permanent deletion still requires confirmation. The unused task edit verifier was removed. Remaining JSON-mode requests explicitly ask for JSON and log only approved failure metadata.
+
+### 2026-12-14 · Mid-call Windows Voice tab sharing, default selected-tab reuse, explicit new tabs and PI screen controls ([#2553](https://github.com/DanAakesen/jarvis/issues/2553))
+
+[PR #2562](https://github.com/DanAakesen/jarvis/pull/2562) (`3dacee9a4`, [deployed on 14 December](https://github.com/DanAakesen/jarvis/actions/runs/49259001112)) lets Windows Voice change its tab, surface and share mid-call only through `jarvis.voice.windows.context`. Each message is a full replacement with a strictly increasing per-socket revision; it applies to the next utterance only and never retargets an utterance already heard. Any replaced, dropped, refused, cross-tab-reused or ended grant is revoked immediately (including on graceful `jarvis.session.end`), cancelling pending browser reads and rejecting already-revoked grants. When `windowsVoiceContextUpdates` is advertised, the client binds first audio without a grant and sends revision 1 with the grant; the server's `applied` result gates the client's shared indicator.
+
+On Windows desktop turns with no originating browser tab, plain web opens in both the Decision fast path and PI reuse the first `web-<uuid>` entry in the originating app's own `snapshot.windows` (`create: false`, unshared, no cross-app fallback, no fake browser origin). Default `create: true` requires a verified absence of web tabs below the 32-window snapshot cap; `tab_unavailable` refuses without creating a duplicate. Explicit `newTab: true` always creates a fresh unshared tab (`create: true`) in the originating app without navigating or inheriting the current tab. On Windows turns, PI receives the originating `controlContext.surface` (authoritative over legacy `view.page`) and only its listed `select` controls, and reports a screen or page open only from an `applied` acknowledgement. All 15 CI checks and an independent review re-check passed on `00ead4c60`; live Windows Voice acceptance with signed build `31EE09CBE87F` remains open.
+
+### 2026-12-14 · Open a named website directly in Windows Chat and Voice ([#2553](https://github.com/DanAakesen/jarvis/issues/2553))
+
+[The server](https://github.com/DanAakesen/jarvis/pull/2560) can finish a simple website request from the Windows browser receipt. This avoids starting PI for a single open, which the owner reported could take 10–20 seconds. Offer the shortcut only for a plain English or Danish request with one destination and no user attachment or chosen picture. Use a verified address for YouTube or Orca, or the explicit web address the owner supplied. Decision selects the action and must score it at least 0.9 as the whole request. Neither the model nor page content supplies the address.
+
+Open and read once, then stop. A shared tab now navigates under its existing grant. Tasks on the current page keep their separate route. Report the observed result, including a sign-in or consent page. The next PI turn for the same owner, channel and session can use the latest receipt once. The note expires after 30 minutes and is lost on restart or a different replica. An interruption before the Voice reply can lose the open ([review follow-up](https://github.com/DanAakesen/jarvis/issues/2246)).
+
+[Offline tests](https://github.com/DanAakesen/jarvis/actions/runs/49234852917/job/151467370636) exercised both channels with and without tab sharing. Eligible cases ran Decision, one open and one read with no PI start. A deliberately mistaken Decision caused no website opens in 43 excluded requests. Device timing remains a separate check.
+
+### 2026-12-14 · Keep a valid X post when the optional long text fails ([#2527](https://github.com/DanAakesen/jarvis/issues/2527))
+
+Revision `0000993` rejected a post before PI because only its optional long-text field failed validation. [Use the post’s own validated ordinary text](https://github.com/DanAakesen/jarvis/pull/2558) when the long text is absent or unusable. Apply the same rule to the stream, catch-up and quoted posts. Keep all required fields and reference checks strict. A shortened post can omit a topic or an exclusion word. Record uses of the fallback as `noteFallback`, without post content or identifiers. The [automated tests](https://github.com/DanAakesen/jarvis/actions/runs/49177274405) cover the input cases. The owner confirmed [one ordinary push](https://github.com/DanAakesen/jarvis/issues/2527) and the matching X link in Chat on 14 December.
+
+### 2026-12-14 · Stop after opening a web address on Windows ([#2553](https://github.com/DanAakesen/jarvis/issues/2553))
+
+The original [direct opening rule](https://github.com/DanAakesen/jarvis/pull/2555), extended by [#2560](https://github.com/DanAakesen/jarvis/pull/2560) above, required one explicit web address (`http://`, `https://` or `www.`). Without a shared tab, the server let the internal browser open and read the page once. It stopped before any click or typing, even after a redirect or sign-in prompt. The receipt described what the app actually saw. At this stage, site names, bare domains, requests for Chrome, compact widget turns and compound tasks stayed with PI. This avoids guessing a destination or using a signed-in browser by mistake.
+
+### 2026-12-13 · Count why X posts fail validation ([#2527](https://github.com/DanAakesen/jarvis/issues/2527))
+
+The first connection with counters received two data lines and rejected both before PI. The documented post format passed the existing checks offline. Keep validation and watch filters unchanged. [Record only counts](https://github.com/DanAakesen/jarvis/pull/2557) for a missing field, a wrong type or a malformed value, using a fixed set of field names. Exclude raw values, field paths and identifiers. The [tests](https://github.com/DanAakesen/jarvis/actions/runs/49171927129) cover accepted posts and rejected variants. The earlier rejections remain unexplained.
+
+### 2026-12-13 · Keep valid X posts when optional data is malformed ([#2527](https://github.com/DanAakesen/jarvis/issues/2527))
+
+A single invalid quoted post could discard a valid watched post. One bad row could also lose the rest of a catch-up page. [The fix](https://github.com/DanAakesen/jarvis/pull/2556) checks each entry separately and preserves the existing watch filters, primary validation and read limits. Exclude a quote if an invalid entry gives the same ID. The [automated checks](https://github.com/DanAakesen/jarvis/actions/runs/49166593976) cover both paths with simulated posts.
+
+Use cumulative connection counts to distinguish a quiet feed from dropped data. Compare with the read ledger, event queue, message and push records. The owner judges delivery by a normal X push reaching his phone. The cause of the earlier silence is unconfirmed.
+
+### 2026-12-13 · Use the focused Windows screen for Chat and Voice ([#2553](https://github.com/DanAakesen/jarvis/issues/2553))
+
+A Windows workspace command took 224 ms in a turn that took about nine seconds to reach the first tool result. Let the shared Decision path handle a simple navigation request before PI starts. The focused app advertises a revision, visible items in order, recent items and available actions. Count only items that support the requested action. In Tasks, “open the second one” skips the scope buttons. The originating app checks the revision and confirms the result. Direct owner calls keep their existing permissions.
+
+Keep evidence of a browser action if later verification fails. An acknowledged open and a failed page read are separate facts. A receipt for another tab cannot confirm navigation. If the browser already clicked or typed, report the uncertain outcome to PI to prevent a repeat. The owner still needs to check speed and accuracy in both Chat and Voice.
+
+### 2026-12-13 · Reserve Voice windows for visuals ([#2550](https://github.com/DanAakesen/jarvis/issues/2550))
+
+The owner saw a paragraph in a forecast window and no sign of the lookup. Speak plain answers in Voice and write them directly in Chat. Use a window for a visual built from real data. For a forecast request, use hourly temperatures in °C against local time and omit missing hours. If a text window is refused, give the answer directly and do not retry the same words in another format. Keep older stored results readable.
+
+[The backend](https://github.com/DanAakesen/jarvis/pull/2551) reports Working from the start and finish of each Jarvis tool request, including overlapping calls and cancellation. Other servers retain their stream events. The [checks](https://github.com/DanAakesen/jarvis/actions/runs/49159697546) cover the signal, text refusals, a forecast chart and an empty Health result. The owner's phone check remains open.
+
+### 2026-12-13 · Save setup reminders in Notes and explain Azure billing failures ([#2546](https://github.com/DanAakesen/jarvis/issues/2546))
+
+The Notes editor checked the whole document on every save. An ordinary reference to an app password could block an unrelated edit or a photo link. [#2547](https://github.com/DanAakesen/jarvis/pull/2547) (`4fd7b087c`) allows two forms in owner-created and edited notes. One is a setup reminder with an optional short purpose. The other is a labelled list of instructions that mentions an app password alongside plain words or a file path in backticks. The rest of the note still goes through the credential check. A nearby bare value or a grouped code can cancel the exception, including when Markdown hides the groups. Prose and filenames can still be ambiguous. Agent writes, Memory, Dictate, paths and commit messages keep their existing checks.
+
+The Azure Usage failure event used to lose its diagnostic fields. The backend now records the failed billing step and a limited set of error fields without returning Azure data in logs. A rate limit pauses refreshes of the affected cache entry for five minutes to an hour. Bill and Budget can recover separately and keep the last good figures with their age. The original cause still needs evidence from a real failure.
+
+### 2026-12-13 · Chat can use the address on the iPhone map card ([#2525](https://github.com/DanAakesen/jarvis/issues/2525))
+
+The iPhone could show a destination while Jarvis could not confirm its address. [#2548](https://github.com/DanAakesen/jarvis/pull/2548) (`669e66027`) gives PI the numbered names and street addresses from that lookup only when its Apple Maps card accompanies the Chat reply. The handoff adds no storage. The existing card expires within five minutes. Coordinates and images stay out of the result, and the audit record stays redacted. A reply can repeat an address in saved conversation history. The [existing question about Apple Maps terms](#2026-12-09--routes-and-place-searches-work-without-the-iphone-from-apple-maps-on-the-server) remains open.
+
+For a requested drive after an event, PI should keep the event location and use the owner's timing or a route from that place at the event's end. The calendar tool preserves manual durations, walks and venue changes. Only the inbound drive can be automatic. Real tool choice and device behaviour still need verification.
+
+### 2026-12-13 · Notify the owner when an unread X post cannot be read in time ([#2226](https://github.com/DanAakesen/jarvis/issues/2226))
+
+A failed review can outlast the 15 minutes Jarvis holds an X post in memory. [#2549](https://github.com/DanAakesen/jarvis/pull/2549) (`400c4aa35`) sends a short Chat notice with a verified link only if a review had the text and failed, a later look could no longer read it, and the watch still allows pushes. A late first look, an Inbox watch or an explicit quiet decision stays silent. The notice describes the missed review without guessing what the post said.
+
+The server groups retries under the usual message limit and repeat check. Retrying uses no extra PI turn or X read. Deployment and readiness passed. A real notice still needs confirmation on the phone. Updates [Live X post text survives a failed wake within its 15-minute window](#2026-12-13--live-x-post-text-survives-a-failed-wake-within-its-15-minute-window-2226).
+
 ### 2026-12-13 · iCloud calendars through the server, behind the shared personal calendar reader ([#2292](https://github.com/DanAakesen/jarvis/issues/2292))
 
 The server part of iCloud calendars is merged into `main` ([#2494](https://github.com/DanAakesen/jarvis/pull/2494), merge `aaabefe65`, 13 December; updates [iCloud calendars wait until PI reads every calendar, and the password is stored by a one-time PC script](#2026-12-13--icloud-calendars-wait-until-pi-reads-every-calendar-and-the-password-is-stored-by-a-one-time-pc-script-2292)). It does nothing until the secret exists, and [#2292](https://github.com/DanAakesen/jarvis/issues/2292) stays open for the owner's test with a real account and the app screens.
@@ -74,10 +386,6 @@ Server work for iCloud calendars sits in draft pull request [#2494](https://gith
 ### 2026-12-13 · Old research reports and research jobs deleted from production ([#2283](https://github.com/DanAakesen/jarvis/issues/2283))
 
 Deleted on 13 December at 13:42 on the owner's go-ahead ("delete", given on 12 and 13 December): the two saved research reports from October with their stored text (one pinned) and the two research jobs that never produced a report (one cancelled in November, one failed in December). The deletion ran as one transaction that would have rolled back if the row counts had differed, leaving zero research reports and zero research jobs in production; the 11 saved HTML apps and all other jobs were untouched. Nothing was copied first, so the deleted rows cannot be brought back. Updates [Remove the old research code and paid Runner check](#2026-12-13--remove-the-old-research-code-and-paid-runner-check-2283). Still left on [#2283](https://github.com/DanAakesen/jarvis/issues/2283): confirm that an autonomous PI run still loads its skills (first chance at the 18:00 run on 13 December), and the owner switches on pay-as-you-go at the web search provider so search 1,001 in a month is not refused.
-
-### 2026-12-13 · Notify the owner when an unread X post cannot be read in time ([#2226](https://github.com/DanAakesen/jarvis/issues/2226))
-
-On 13 December the owner agreed that Jarvis should send a short notice with the link when a relevant X post could not be read in time and the second look fails too (today it is recorded without telling him). Decided, not started (one small server change; closes when a real case reaches the owner's phone or a test shows the notice). Updates [Live X post text survives a failed wake within its 15-minute window](#2026-12-13--live-x-post-text-survives-a-failed-wake-within-its-15-minute-window-2226).
 
 ### 2026-12-13 · Make "Add to tasks" match across iPhone and Windows ([#2199](https://github.com/DanAakesen/jarvis/issues/2199))
 
@@ -935,10 +1243,6 @@ Medium Gym uses real dates for 30-day trends, seven daily step bars and a seven-
 
 Log a clear label when asked. For an uncertain portion, store the exact proposal and wait for a later yes. The intake receipt belongs to the originating request, so repeating it does not add another meal. [#2136](https://github.com/DanAakesen/jarvis/pull/2136).
 
-### 2026-11-29 · CarPlay, Training and widgets
-
-Use native car tabs and the shared Voice orb; reserve generated visuals for the phone. Pair workout count with measured workout energy, not total daily active energy. Keep installed Tasks widgets working as Upcoming and give the 30-day Gym trends one scale per metric. [#2124](https://github.com/DanAakesen/jarvis/pull/2124).
-
 ## Open questions and proposals
 
 The [plan](../PLAN.md#open-decisions-af) owns unresolved choices and acceptance. Provider call-ID support and live/device behavior are verification questions, not design decisions.
@@ -960,6 +1264,7 @@ The [October index](archive/decisions-index-2026-10.md) links to P7-23, the hist
 <a name="1517-november-2026--use-the-vault-for-loose-ends-and-keep-the-harness-built-ins"></a>
 <a name="16-november-2026--keep-one-vault-layout-and-the-harness-built-ins"></a>
 <a name="1819-november-2026--pi-is-the-normal-runtime-situational-state-is-not-the-source-archive-1910-1964"></a>
+<a name="2026-11-29--carplay-training-and-widgets"></a>
 <a name="2026-11-27--background-context-is-not-a-wake-trigger"></a>
 <a name="2026-11-27--calendar-gated-background-weather"></a>
 <a name="2026-11-26--github-is-project-context"></a>
@@ -1004,4 +1309,4 @@ The [October index](archive/decisions-index-2026-10.md) links to P7-23, the hist
 <a name="23-november-2026--iphone-entry-points-and-watch-navigation"></a>
 <a name="23-november-2026--scoped-azure-mcp-capabilities"></a>
 
-The [November index](archive/decisions-index-2026-11.md) links to PI runtime selection, the Daily rename, the original Inbox design, the decisions of 19–27 November and other November decisions.
+The [November index](archive/decisions-index-2026-11.md) links to PI runtime selection, the Daily rename, the original Inbox design, the decisions of 19–29 November and other November decisions.

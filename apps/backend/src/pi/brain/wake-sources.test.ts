@@ -280,4 +280,118 @@ describe('sources on an admitted review', () => {
     await readWakeSources([], ctx, undefined, undefined, google());
     expect(asked).toEqual([]);
   });
+
+  it('surfaces bounded matching open tasks beyond the 6-item sample from the same todos read and records todos evidence (#2584)', async () => {
+    const ctx: SourceContext = {
+      ...context(),
+      wakeEventTexts: ['Municipal parking permit invoice arrived for North Harbor zone'],
+    };
+    const read = vi.fn(async () => ({
+      source: 'todos' as const,
+      state: 'ok' as const,
+      reason: null,
+      observedAt: ctx.now.toISOString(),
+      facts: [
+        ...Array.from({ length: 7 }, (_, i) => ({
+          ref: `todo:sample-${i}`,
+          kind: 'todo' as const,
+          label: `Routine task ${i}`,
+          text: `Routine household errand ${i}`,
+          observedAt: ctx.now.toISOString(),
+        })),
+        {
+          ref: 'todo:match-permit',
+          identity: 'task:permit',
+          kind: 'todo' as const,
+          label: 'Renew municipal parking permit',
+          text: 'Renew municipal parking permit before Friday',
+          dueAt: '2026-12-04T00:00:00.000Z',
+          observedAt: ctx.now.toISOString(),
+        },
+        {
+          ref: 'todo:match-harbor',
+          kind: 'todo' as const,
+          label: 'Check North Harbor locker key',
+          text: 'Return North Harbor locker key',
+          observedAt: ctx.now.toISOString(),
+        },
+        {
+          ref: 'todo:secret-permit',
+          kind: 'todo' as const,
+          label: 'Permit secret',
+          text: 'Parking permit password=secret-token',
+          observedAt: ctx.now.toISOString(),
+        },
+      ],
+    }));
+    const recorded: unknown[] = [];
+    const sections = await readWakeSources([{ id: 'todos', label: 'Todo list', read }], ctx, undefined, (ev) => recorded.push(ev));
+    const joined = sections.join('\n');
+    expect(read).toHaveBeenCalledTimes(1);
+    expect(joined).toContain('Relevant open Vault tasks beyond sample for current events');
+    expect(joined).toContain('Renew municipal parking permit before Friday');
+    expect(joined).toContain('Return North Harbor locker key');
+    expect(joined).not.toContain('Routine household errand 6');
+    expect(joined).not.toContain('secret-token');
+    expect(recorded).toContainEqual(expect.objectContaining({
+      source: 'todos',
+      ref: 'todo:match-permit',
+      identity: 'task:permit',
+      origin: 'direct',
+    }));
+  });
+
+  it('fairly represents later EN/DA p0.md sections in background wake review, bounds length, strips secrets, and rotates overflow by hour', async () => {
+    const longEarlySection = Array.from({ length: 28 }, (_, i) =>
+      `- Early platform milestone ${i + 1}: coordinate infrastructure rollout, telemetry checks, and deployment verification steps.`,
+    ).join('\n');
+    const p0Markdown = [
+      '# Platform Work',
+      longEarlySection,
+      '## Privat & Økonomi',
+      '- Tjek realkreditlån rentetilpasning før fristen',
+      '- Compare home insurance renewal offer',
+      '## Sundhed',
+      '- Bestil tid til lægetjek i næste uge',
+      '## Credentials',
+      '- Vault password=UltraSecretValue123',
+      '- Bank kodeord: Hemmelig999',
+      ...Array.from({ length: 16 }, (_, i) =>
+        `## Senere Område ${i + 1}\n- Følg op på senere prioritet ${i + 1} med tidsplan, ansvar og næste skridt før deadline.`,
+      ),
+    ].join('\n');
+    expect(p0Markdown.length).toBeGreaterThan(5_000);
+
+    const readP0At = async (isoTime: string) => {
+      const ctx = {
+        now: new Date(isoTime),
+        admittedWake: true,
+        signal: new AbortController().signal,
+        settings: {
+          paused: false,
+          sources: { notes: true, calendar: false, mail: false, todos: false, factory: false, location: false },
+        },
+      };
+      const vault = {
+        read: vi.fn(async (path: string) => path === 'p0.md' ? { content: p0Markdown, sha: 'sha-p0-long' } : undefined),
+      };
+      const sections = await readWakeSources([], ctx as never, vault);
+      return sections.join('\n');
+    };
+
+    const hour0 = await readP0At('2026-12-01T08:00:00.000Z');
+    const hour1 = await readP0At('2026-12-01T09:00:00.000Z');
+    const hour2 = await readP0At('2026-12-01T10:00:00.000Z');
+    const combined = `${hour0}\n${hour1}\n${hour2}`;
+
+    expect(hour0).toContain('Current priorities from vault p0.md @ sha-p0-long');
+    expect(combined).toContain('Privat & Økonomi');
+    expect(combined).toContain('realkreditlån');
+    expect(combined).toContain('Sundhed');
+    expect(combined).toContain('Senere Område');
+    expect(combined).not.toContain('UltraSecretValue123');
+    // Bounded per wake (never recites the entire note) and overflow rotates across hours.
+    expect(hour0.length).toBeLessThan(p0Markdown.length);
+    expect(hour1).not.toBe(hour0);
+  });
 });

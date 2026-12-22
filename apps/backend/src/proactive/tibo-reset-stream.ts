@@ -3,6 +3,7 @@ import type { XWatchlist } from '@jarvis/contracts';
 import { sqlErrorFields, type SqlErrorFields } from '../database/sql-error.js';
 import { readBoundedJson } from './sources/bounded-json.js';
 import type { SourceStatus } from './types.js';
+import { isResetWatch, watchPriority } from './source-priority.js';
 import { desiredWatchRules, managedTag, matchWatchPost, type WatchNotice, type WatchRule } from './x-watch-rules.js';
 
 const streamUrl = 'https://api.x.com/2/tweets/search/stream';
@@ -22,6 +23,8 @@ export const X_CATCHUP_MAX_QUERIES = 25;
 /** Results requested per recent-search query (X API v2 minimum is 10). */
 export const X_CATCHUP_PAGE_SIZE = 10;
 const CHECKPOINT_HEARTBEAT_MS = 2 * 60_000;
+/** While a stream stays open, its content-free counts are logged on the first chunk after this long, and once more when it closes. */
+export const X_STREAM_COUNTS_MS = 30 * 60_000;
 /** A heartbeat checkpoint that timed out or that the database refused is tried again on the first heartbeat after this, not a full interval later. */
 const CHECKPOINT_RETRY_MS = 30_000;
 const MAX_RATE_WAIT_MS = 15 * 60_000;
@@ -55,24 +58,71 @@ const rulesSchema = z.object({
   }).optional(),
   errors: z.array(z.unknown()).optional(),
 });
+const postIdShape = /^[1-9]\d{0,19}$/u;
+const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value);
+/**
+ * A post's text for PI (#2527): the full text of a long post when X sent a usable `note_tweet.text`, otherwise the post's own
+ * validated `text`. `note_tweet` is optional, so a malformed one (not an object, or its `text` missing, not a string or blank)
+ * never rejects the post; it falls back to the ordinary text, which X always sends for a long post too, and is counted as
+ * `noteFallback`. The required fields stay strict.
+ */
+function withPostText<T extends { text: string; note_tweet?: unknown }>(post: T): Omit<T, 'note_tweet'> & { text: string; noteFallback: boolean } {
+  const { note_tweet: note, ...rest } = post;
+  const long = isRecord(note) && typeof note.text === 'string' && note.text.trim() ? note.text : undefined;
+  return { ...rest, text: long ?? post.text, noteFallback: note !== undefined && long === undefined };
+}
 const streamTweetSchema = z.object({
-  id: z.string().regex(/^[1-9]\d{0,19}$/u), author_id: z.string(), text: z.string(), created_at: z.iso.datetime({ offset: true }),
-  note_tweet: z.object({ text: z.string() }).optional(),
+  id: z.string().regex(postIdShape), author_id: z.string(), text: z.string(), created_at: z.iso.datetime({ offset: true }),
+  note_tweet: z.unknown().optional(),
   referenced_tweets: z.array(z.object({ type: z.string(), id: z.string().optional() })).optional(),
-});
+}).transform(withPostText);
 const includedTweetSchema = z.object({
-  id: z.string().regex(/^[1-9]\d{0,19}$/u),
+  id: z.string().regex(postIdShape),
   text: z.string(),
-  note_tweet: z.object({ text: z.string() }).optional(),
-});
+  note_tweet: z.unknown().optional(),
+}).transform(withPostText);
+// Expansions are read entry by entry (readExpansions), so a malformed included post never discards the valid primary post.
 const postSchema = z.object({
   data: streamTweetSchema,
-  includes: z.object({ tweets: z.array(includedTweetSchema).optional() }).optional(),
+  includes: z.unknown().optional(),
   matching_rules: z.array(z.object({ id: z.string() })),
 });
+/**
+ * Why a stream post was rejected (#2527), as fixed count names only: which validated field failed and how. `Missing` means
+ * the field is absent, `Type` that it holds the wrong JSON type (null included), `Form` that the type is right but the
+ * value is not (an ID or time in another form, or a malformed entry inside a list or object). `rejectedDataType` is a
+ * `data` that is not one object; `rejectedOther` is any other path. A post can count under several names. Never a value.
+ */
+const rejectionFields = {
+  id: 'Id', author_id: 'AuthorId', text: 'Text', created_at: 'CreatedAt',
+  referenced_tweets: 'ReferencedTweets', matching_rules: 'MatchingRules',
+} as const;
+const rejectionKinds = ['Missing', 'Type', 'Form'] as const;
+type RejectionKey = 'rejectedDataType' | 'rejectedOther' |
+  `rejected${typeof rejectionFields[keyof typeof rejectionFields]}${typeof rejectionKinds[number]}`;
+export const tiboRejectionKeys: readonly RejectionKey[] = [
+  'rejectedDataType', 'rejectedOther',
+  ...Object.values(rejectionFields).flatMap(field => rejectionKinds.map(kind => `rejected${field}${kind}` as const)),
+];
+
+function rejectionReasons(event: Record<string, unknown>, issues: readonly z.core.$ZodIssue[]): Set<RejectionKey> {
+  const reasons = new Set<RejectionKey>();
+  const data = event.data;
+  if (!isRecord(data)) return reasons.add('rejectedDataType');
+  for (const { path } of issues) {
+    const field = path[0] === 'matching_rules' ? 'matching_rules' : path[0] === 'data' ? path[1] : undefined;
+    if (typeof field !== 'string' || !Object.hasOwn(rejectionFields, field)) { reasons.add('rejectedOther'); continue; }
+    const name = rejectionFields[field as keyof typeof rejectionFields];
+    const value = field === 'matching_rules' ? event.matching_rules : data[field];
+    const rightType = field === 'referenced_tweets' || field === 'matching_rules' ? Array.isArray(value) : typeof value === 'string';
+    reasons.add(`rejected${name}${value === undefined ? 'Missing' : rightType ? 'Form' : 'Type'}`);
+  }
+  return reasons;
+}
+// Rows and expansions are read one by one, so one malformed entry never discards the page's valid posts.
 const recentSearchSchema = z.object({
-  data: z.array(streamTweetSchema).optional(),
-  includes: z.object({ tweets: z.array(includedTweetSchema).optional() }).optional(),
+  data: z.array(z.unknown()).optional(),
+  includes: z.unknown().optional(),
   meta: z.object({ result_count: z.number(), next_token: z.string().optional() }).optional(),
 });
 
@@ -81,7 +131,7 @@ export const tiboStreamStates = [
   'credits_required', 'rule_error', 'mixed_rules', 'disconnected', 'provider_error', 'credential_error', 'idle', 'received_post', 'settings_error',
   'lease_acquired', 'lease_wait', 'lease_lost', 'lease_released', 'lease_error', 'checkpoint_error', 'status_error', 'retry_capped',
   'connecting', 'closed', 'retry', 'delivery_failed', 'connection_limit', 'heartbeat_timeout', 'disconnect_notice', 'catchup_started', 'catchup_cap',
-  'daily_cap', 'catchup_completed', 'catchup_failed', 'catchup_aborted', 'catchup_truncated',
+  'daily_cap', 'catchup_completed', 'catchup_failed', 'catchup_aborted', 'catchup_truncated', 'stream_counts',
 ] as const;
 type State = typeof tiboStreamStates[number];
 /**
@@ -103,7 +153,7 @@ function sourceState(state: State): Omit<StreamSourceStatus, 'observedAt'> | und
     case 'catchup_failed': return { state: 'stale', reason: 'read_failed' };
     case 'connecting': case 'closed': case 'retry': case 'catchup_started': case 'catchup_cap':
     case 'delivery_retry': case 'received_reset': case 'received_post':
-    case 'catchup_completed': case 'catchup_aborted': case 'catchup_truncated': return;
+    case 'catchup_completed': case 'catchup_aborted': case 'catchup_truncated': case 'stream_counts': return;
     default: return { state: 'unavailable', reason: 'read_failed' };
   }
 }
@@ -153,7 +203,7 @@ export interface XDailyPosts { utcDay: string; received: number; cap: number }
 const utcDay = (at: Date) => at.toISOString().slice(0, 10);
 const untilNextUtcDay = (at: Date) => Date.UTC(at.getUTCFullYear(), at.getUTCMonth(), at.getUTCDate() + 1) - at.getTime();
 
-interface StreamFields extends SqlErrorFields {
+interface StreamFields extends SqlErrorFields, Partial<StreamCounts>, Partial<Record<RejectionKey, number>> {
   cause?: CheckpointCause;
   endpoint?: 'rules' | 'stream' | 'recent';
   refusal?: 'connection' | 'request' | 'unknown';
@@ -168,6 +218,38 @@ interface StreamFields extends SqlErrorFields {
   returned?: number;
   processed?: number;
   matched?: number;
+}
+
+/**
+ * What one open stream connection received, as counts only: blank keep-alive lines, non-blank lines, and how each line ended.
+ * No ID, text, rule or error ever goes in. Logged as `stream_counts` while open and on `closed`.
+ */
+interface StreamCounts {
+  openMs: number;
+  /** Blank lines: X's keep-alive, about every 20 seconds. */
+  keepalives: number;
+  /** Non-blank lines of any kind. */
+  lines: number;
+  /** Lines that could not be decoded as UTF-8 JSON; the first one closes the connection. */
+  unreadable: number;
+  /** Lines without a post that were not a disconnect notice. */
+  ignored: number;
+  /** Lines with a post whose primary fields or rule list failed validation: never delivered. Split by field in the `rejected…` counts. */
+  rejected: number;
+  /** Posts naming a rule this connection does not own; the first one closes the connection (`mixed_rules`). */
+  unknownRules: number;
+  /** Valid posts without a matching watch rule. */
+  unmatched: number;
+  /** Valid posts already handled by the running catch-up. */
+  duplicates: number;
+  /** Valid posts stored with an alert notice for PI. */
+  eligible: number;
+  /** Valid posts stored for billing only, because the watch filters declined them. */
+  filtered: number;
+  /** Malformed included posts dropped from otherwise valid posts. */
+  dropped: number;
+  /** Valid posts, primary or included, whose malformed optional long text fell back to their ordinary text. */
+  noteFallback: number;
 }
 
 class StreamError extends Error {
@@ -291,15 +373,56 @@ interface DailyCount {
 type StreamTweet = z.infer<typeof streamTweetSchema>;
 type IncludedTweet = z.infer<typeof includedTweetSchema>;
 
+/** The included posts X returned with a post or page, read one by one. */
+interface Expansions {
+  /** Included posts that passed validation: the only source of quoted text. */
+  readonly valid: readonly IncludedTweet[];
+  /** Every included post ID X returned in a readable form, valid or not, because X bills each one. */
+  readonly billedIds: readonly string[];
+  /** IDs carried by a malformed entry. A quote with one of these IDs is never attributed. */
+  readonly suspectIds: ReadonlySet<string>;
+  /** Malformed entries dropped (an unreadable `includes` or `includes.tweets` counts as one). */
+  readonly dropped: number;
+  /** Valid entries whose malformed long text fell back to their ordinary text. */
+  readonly noteFallback: number;
+}
+const noExpansions: Expansions = { valid: [], billedIds: [], suspectIds: new Set(), dropped: 0, noteFallback: 0 };
+
+function readExpansions(includes: unknown): Expansions {
+  if (includes === undefined) return noExpansions;
+  if (typeof includes !== 'object' || includes === null || Array.isArray(includes)) return { ...noExpansions, dropped: 1 };
+  const tweets = (includes as { tweets?: unknown }).tweets;
+  if (tweets === undefined) return noExpansions;
+  if (!Array.isArray(tweets)) return { ...noExpansions, dropped: 1 };
+  const valid: IncludedTweet[] = [];
+  const billedIds: string[] = [];
+  const suspectIds = new Set<string>();
+  let dropped = 0;
+  let noteFallback = 0;
+  for (const entry of tweets) {
+    const parsed = includedTweetSchema.safeParse(entry);
+    if (parsed.success) {
+      valid.push(parsed.data);
+      billedIds.push(parsed.data.id);
+      if (parsed.data.noteFallback) noteFallback += 1;
+      continue;
+    }
+    dropped += 1;
+    const id: unknown = typeof entry === 'object' && entry !== null ? (entry as { id?: unknown }).id : undefined;
+    if (typeof id === 'string' && postIdShape.test(id)) { billedIds.push(id); suspectIds.add(id); }
+  }
+  return { valid, billedIds, suspectIds, dropped, noteFallback };
+}
+
 function extractQuotedPost(
   referencedTweets: StreamTweet['referenced_tweets'],
-  includedTweets: readonly IncludedTweet[] | undefined,
+  expansions: Expansions,
 ): { id: string; text: string } | undefined {
   const quotedRef = referencedTweets?.find(ref => ref.type === 'quoted' && typeof ref.id === 'string');
-  if (!quotedRef?.id || !includedTweets?.length) return undefined;
-  const match = includedTweets.find(tweet => tweet.id === quotedRef.id);
+  if (!quotedRef?.id || !expansions.valid.length || expansions.suspectIds.has(quotedRef.id)) return undefined;
+  const match = expansions.valid.find(tweet => tweet.id === quotedRef.id);
   if (!match) return undefined;
-  const text = (match.note_tweet?.text ?? match.text).trim();
+  const text = match.text.trim();
   return text ? { id: match.id, text } : undefined;
 }
 
@@ -307,51 +430,60 @@ function isoSeconds(at: Date): string {
   return at.toISOString().replace(/\.\d{3}Z$/u, 'Z');
 }
 
+/** How a delivered post ended: stored with an alert notice, stored for billing only, or no watch to store it for. */
+type Delivery = 'eligible' | 'filtered' | 'unmatched';
+
+function noticeFor(data: StreamTweet, candidates: WatchRule[]) {
+  const reply = data.referenced_tweets?.some(ref => ref.type === 'replied_to');
+  const eligible = reply ? candidates.map(rule => ({ ...rule, criteria: rule.criteria.filter(item => item.mode !== 'person') })) : candidates;
+  const excludedRef = data.referenced_tweets?.some(ref => ref.type === 'retweeted') ?? false;
+  return excludedRef ? null : matchWatchPost({
+    id: data.id, authorId: data.author_id, text: data.text, createdAt: data.created_at,
+  }, eligible);
+}
+
 async function deliverWatchPost(
   options: Options,
   data: StreamTweet,
-  includedTweets: readonly IncludedTweet[] | undefined,
+  expansions: Expansions,
   candidates: WatchRule[],
-  daily: DailyCount,
   signal: AbortSignal,
-  shutdown: AbortSignal,
-  now: () => Date,
-  countExpanded = true,
-  onMatch?: () => void,
-): Promise<void> {
+  receivedAt: Date,
+): Promise<Delivery> {
   const watchIds = [...new Set(candidates.flatMap(rule => rule.criteria.map(item => item.watch.id)))];
-  if (!watchIds.length) return;
-  const liveText = data.note_tweet?.text ?? data.text;
-  const quoted = extractQuotedPost(data.referenced_tweets, includedTweets);
-  const receivedAt = now();
-  const personOnly = candidates.every(rule => rule.criteria.every(item => item.mode === 'person'));
-  const excludedRef = data.referenced_tweets?.some(ref => ref.type === 'retweeted' || (personOnly && ref.type === 'replied_to')) ?? false;
-  const notice = excludedRef ? null : matchWatchPost({
-    id: data.id, authorId: data.author_id, text: liveText, createdAt: data.created_at,
-  }, candidates);
-  // Finish an already received event even if watch settings change during its delivery.
+  if (!watchIds.length) return 'unmatched';
+  const liveText = data.text;
+  const quoted = extractQuotedPost(data.referenced_tweets, expansions);
+  const notice = noticeFor(data, candidates);
   let retryMs = 1000;
   for (;;) {
-    shutdown.throwIfAborted();
+    signal.throwIfAborted();
     try {
-      await options.receive(data.id, watchIds, receivedAt, notice, shutdown, liveText, quoted?.text);
+      await options.receive(data.id, watchIds, receivedAt, notice, signal, liveText, quoted?.text);
       break;
     } catch {
-      shutdown.throwIfAborted();
+      signal.throwIfAborted();
       if (retryMs > 4_000) throw new StreamError('delivery_failed', X_CATCHUP_MIN_GAP_MS);
       options.log('delivery_retry', { delayMs: retryMs });
-      await wait(retryMs, shutdown);
+      await wait(retryMs, signal);
       retryMs *= 2;
     }
   }
-  if (notice) {
-    onMatch?.();
-    options.log(notice.reset ? 'received_reset' : 'received_post');
-  }
-  // referenced_tweets.id also expands replied_to parents; bill every returned included ID even though only quoted text goes to PI.
-  const expandedIds = countExpanded
-    ? [...new Set((includedTweets ?? []).map(tweet => tweet.id).filter(id => id !== data.id))]
-    : [];
+  if (notice) options.log(notice.reset ? 'received_reset' : 'received_post');
+  return notice ? 'eligible' : 'filtered';
+}
+
+// Only the result of the storage write determines whether a replay has a receipt.
+// Counting a successfully stored live post can independently stop the provider.
+type LiveWrite = { at: Date; stored: Promise<boolean> };
+
+async function countLivePost(
+  options: Options, data: StreamTweet, expansions: Expansions, receivedAt: Date,
+  daily: DailyCount, signal: AbortSignal, shutdown: AbortSignal,
+) {
+  // referenced_tweets.id also expands replied_to parents; bill every returned included ID, malformed entries too,
+  // even though only valid quoted text goes to PI.
+  const expandedIds = [...new Set(expansions.billedIds.filter(id => id !== data.id))];
   if (expandedIds.length && options.recordExpandedReads) {
     await options.recordExpandedReads(expandedIds, receivedAt, shutdown).catch(() => {});
   }
@@ -375,30 +507,67 @@ async function runGapCatchup(
   fetcher: typeof fetch,
   headers: Record<string, string>,
   daily: DailyCount,
-  seenOnStream: Set<string>,
+  liveWrites: ReadonlyMap<string, LiveWrite>,
   seenInCatchup: Set<string>,
+  cap: AbortController,
   signal: AbortSignal,
   shutdown: AbortSignal,
   now: () => Date,
-): Promise<{ hitDailyCap?: StreamError; aborted?: boolean }> {
+): Promise<{ aborted: boolean }> {
+  // The cap stops provider traffic in both directions. Work already admitted is still
+  // subject to connection loss, owner settings, shutdown and lease cancellation.
+  const reads = AbortSignal.any([signal, cap.signal]);
   const sinceUtcDay = utcDay(new Date(startTime.getTime() - 60 * 60_000));
   const startIso = isoSeconds(startTime);
   let processedPosts = 0;
   let queries = 0;
   let returned = 0;
   let matched = 0;
+  let rejected = 0;
+  let dropped = 0;
+  let noteFallback = 0;
   let failure: StreamFields | undefined;
   // Recent search lags the live stream. Keep reading live while the last second of the gap indexes.
   const endTime = new Date(Math.ceil(connectedAt.getTime() / 1000) * 1000);
   options.log('catchup_started');
-  await wait(11_000, signal);
+  await wait(11_000, reads);
   let failed = false;
   let aborted = false;
   let truncated = windowTruncated || rules.length > X_CATCHUP_MAX_QUERIES;
-  let hitDailyCap: StreamError | undefined;
 
-  for (const rule of rules.slice(0, X_CATCHUP_MAX_QUERIES)) {
-    if (signal.aborted || shutdown.aborted) { aborted = true; break; }
+  // The provider searches one rule per request. A later page may supply a stronger match
+  // for the same ID. Keep at most one pass of candidates in memory and charge each page at once.
+  type Candidate = { row: StreamTweet; included: Expansions; rules: WatchRule[]; at: Date };
+  const pending = new Map<string, Candidate>();
+  async function flush(onlyResets: boolean) {
+    for (const [id, candidate] of pending) {
+      // A live replay owns this write, but may still be retrying. Settle the
+      // independent rows first so their bounded retries can run concurrently.
+      if (liveWrites.has(id)) continue;
+      if (signal.aborted || shutdown.aborted || aborted) { aborted = true; break; }
+      // The verified reset is the sole authority for that alert, independent of other rules.
+      if (onlyResets && !noticeFor(candidate.row, candidate.rules)?.reset) continue;
+      seenInCatchup.add(id);
+      try {
+        const matchedRules = rules.filter(rule => candidate.rules.includes(rule));
+        const outcome = await deliverWatchPost(options, candidate.row, candidate.included, matchedRules, signal, candidate.at);
+        if (outcome === 'eligible') matched++;
+        pending.delete(id);
+      } catch {
+        seenInCatchup.delete(id);
+        aborted = true;
+        break;
+      }
+    }
+  }
+
+  // With limited credit, search the most important rules first. Never infer unqueried matches.
+  const rank = (rule: WatchRule) => Math.max(...rule.criteria.map(({ watch }) =>
+    isResetWatch(watch) ? 3 : ['normal', 'high', 'critical'].indexOf(watchPriority(watch))));
+  const ordered = [...rules].sort((a, b) => rank(b) - rank(a));
+  for (const rule of ordered.slice(0, X_CATCHUP_MAX_QUERIES)) {
+    if (aborted || signal.aborted || shutdown.aborted) { aborted = true; break; }
+    if (cap.signal.aborted) break;
     if (processedPosts >= X_CATCHUP_MAX_POSTS) { truncated = true; break; }
     const remaining = daily.remaining();
     if (remaining !== null && remaining <= 0) break;
@@ -416,7 +585,7 @@ async function runGapCatchup(
     try {
       const response = await fetcher(url, {
         headers,
-        signal: AbortSignal.any([signal, AbortSignal.timeout(15_000)]),
+        signal: AbortSignal.any([reads, AbortSignal.timeout(15_000)]),
         redirect: 'error',
       });
       await checkStatus(response, 'recent');
@@ -429,26 +598,40 @@ async function runGapCatchup(
     } catch (cause) {
       if (cause instanceof StreamError) failure = cause.fields;
       if (signal.aborted || shutdown.aborted) aborted = true;
-      else failed = true;
+      else if (!cap.signal.aborted) failed = true;
       break;
     }
 
-    const rows = parsed.data ?? [];
-    returned += rows.length;
-    const included = parsed.includes?.tweets ?? [];
+    const rows: StreamTweet[] = [];
+    // A malformed row is never delivered, but X billed it: keep its ID when it has a readable one.
+    const rejectedIds: string[] = [];
+    for (const entry of parsed.data ?? []) {
+      const row = streamTweetSchema.safeParse(entry);
+      if (row.success) {
+        rows.push(row.data);
+        if (row.data.noteFallback) noteFallback += 1;
+        continue;
+      }
+      rejected += 1;
+      const id: unknown = typeof entry === 'object' && entry !== null ? (entry as { id?: unknown }).id : undefined;
+      if (typeof id === 'string' && postIdShape.test(id)) rejectedIds.push(id);
+    }
+    returned += parsed.data?.length ?? 0;
+    const included = readExpansions(parsed.includes);
+    dropped += included.dropped;
+    noteFallback += included.noteFallback;
     if (parsed.meta?.next_token) truncated = true;
-    const allPageIds = [...new Set([...rows.map(row => row.id), ...included.map(tweet => tweet.id)])];
+    const allPageIds = [...new Set([...rows.map(row => row.id), ...rejectedIds, ...included.billedIds])];
     if (!allPageIds.length) continue;
 
     const pageReceivedAt = now();
-    const deliveredPrimaryIds = new Set<string>();
     let known = new Set<string>();
 
     // X recent search returns newest-first; reverse to deliver chronologically.
     const chronological = [...rows].reverse();
     const candidateIds = chronological
       .map(row => row.id)
-      .filter(id => !seenOnStream.has(id) && !seenInCatchup.has(id));
+      .filter(id => !liveWrites.has(id) && !seenInCatchup.has(id) && !pending.has(id));
 
     if (candidateIds.length && options.alreadyRead) {
       try {
@@ -459,41 +642,30 @@ async function runGapCatchup(
       }
     }
 
-    if (!aborted && !failed && candidateIds.length) {
+    if (!aborted) {
+      let left = daily.remaining() ?? X_CATCHUP_MAX_POSTS;
       for (const row of chronological) {
-        if (seenOnStream.has(row.id) || seenInCatchup.has(row.id) || known.has(row.id)) continue;
-        if (signal.aborted || shutdown.aborted) { aborted = true; break; }
-        if (processedPosts >= X_CATCHUP_MAX_POSTS) { truncated = true; break; }
-        const left = daily.remaining();
-        if (left !== null && left <= 0) break;
-        seenInCatchup.add(row.id);
-        processedPosts += 1;
-        try {
-          await deliverWatchPost(options, row, included, [rule], daily, signal, shutdown, now, false, () => { matched++; });
-          deliveredPrimaryIds.add(row.id);
-        } catch (cause) {
-          if (cause instanceof StreamError && cause.state === 'daily_cap') {
-            deliveredPrimaryIds.add(row.id);
-            hitDailyCap = cause;
-            break;
-          }
-          if (cause instanceof StreamError && cause.state === 'delivery_failed') {
-            // A billing-only receipt is excluded by knownWatchPostIds. Keep live delivery eligible too.
-            seenInCatchup.delete(row.id);
-            aborted = true;
-            break;
-          }
-          if (signal.aborted || shutdown.aborted) { aborted = true; break; }
-          failed = true;
-          break;
+        if (liveWrites.has(row.id) || seenInCatchup.has(row.id) || known.has(row.id)) continue;
+        const prior = pending.get(row.id);
+        if (prior) {
+          if (!prior.rules.includes(rule)) prior.rules.push(rule);
+          const quote = prior.row.referenced_tweets?.find(ref => ref.type === 'quoted')?.id;
+          if (quote && !prior.included.suspectIds.has(quote) &&
+            (included.suspectIds.has(quote) || !extractQuotedPost(prior.row.referenced_tweets, prior.included))) prior.included = included;
+          continue;
         }
+        if (failed) continue;
+        if (processedPosts >= X_CATCHUP_MAX_POSTS || !left) { truncated = true; continue; }
+        pending.set(row.id, { row, included, rules: [rule], at: pageReceivedAt });
+        processedPosts++;
+        left--;
       }
     }
 
     // X billed every post and expanded tweet returned on this page, including posts skipped by caps or aborts.
     const alreadyCountedToday = sinceUtcDay === utcDay(pageReceivedAt) ? known : undefined;
     const billedIds = allPageIds.filter(id => !alreadyCountedToday?.has(id));
-    const unrecorded = billedIds.filter(id => !deliveredPrimaryIds.has(id));
+    const unrecorded = billedIds.filter(id => !pending.has(id) && !seenInCatchup.has(id) && !liveWrites.has(id));
     if (unrecorded.length && options.recordExpandedReads) {
       await options.recordExpandedReads(unrecorded, pageReceivedAt, shutdown).catch(() => {});
     }
@@ -501,26 +673,38 @@ async function runGapCatchup(
       try {
         await daily.received(billedIds, shutdown);
       } catch (cause) {
-        if (cause instanceof StreamError && cause.state === 'daily_cap') hitDailyCap ??= cause;
+        if (cause instanceof StreamError && cause.state === 'daily_cap') cap.abort(cause);
       }
     }
 
-    if (hitDailyCap || aborted || failed) break;
+    if (cap.signal.aborted || aborted || failed) break;
+    if (rule.criteria.some(item => isResetWatch(item.watch))) await flush(true);
   }
 
-  const counts = { queries, returned, processed: processedPosts, matched };
-  if (hitDailyCap) {
-    options.log('catchup_cap', counts);
-    if (truncated) options.log('catchup_truncated');
-    return { hitDailyCap };
+  // A failed later search cannot erase a successful earlier lookup. An aborted delivery
+  // remains eligible for retry, with a billing-only receipt for every unprocessed ID.
+  await flush(false);
+  // Include live-first overlaps too, which never entered pending. Snapshot the
+  // writes at the end of this pass so later traffic cannot extend the checkpoint.
+  const unprocessed = new Map([...pending].map(([id, candidate]) => [id, candidate.at]));
+  for (const [id, write] of [...liveWrites]) {
+    if (await write.stored) unprocessed.delete(id);
+    else {
+      aborted = true;
+      unprocessed.set(id, write.at);
+    }
   }
-  if (aborted) {
-    options.log('catchup_aborted', counts);
-    return { aborted: true };
+  for (const [id, at] of unprocessed) {
+    await options.recordExpandedReads?.([id], at, shutdown).catch(() => {});
   }
+
+  const counts = { queries, returned, processed: processedPosts, matched, ...(rejected ? { rejected } : {}), ...(dropped ? { dropped } : {}),
+    ...(noteFallback ? { noteFallback } : {}) };
   if (truncated) options.log('catchup_truncated');
-  options.log(failed ? 'catchup_failed' : 'catchup_completed', { ...counts, ...failure });
-  return {};
+  if (aborted) options.log('catchup_aborted', counts);
+  else if (cap.signal.aborted) options.log('catchup_cap', counts);
+  else options.log(failed ? 'catchup_failed' : 'catchup_completed', { ...counts, ...failure });
+  return { aborted };
 }
 
 interface ReadStreamHooks {
@@ -554,7 +738,9 @@ async function readStream(
   url.searchParams.set('tweet.fields', tweetFields);
   url.searchParams.set('expansions', tweetExpansions);
   const idle = new AbortController();
-  const connection = AbortSignal.any([signal, idle.signal]);
+  const cap = new AbortController();
+  const active = AbortSignal.any([signal, idle.signal]);
+  const connection = AbortSignal.any([active, cap.signal]);
   // X sends a blank line every 20 seconds. Allow transmission jitter on the next heartbeat.
   let timer: NodeJS.Timeout | undefined;
   let timedOut = false;
@@ -570,11 +756,10 @@ async function readStream(
       return;
     }
     const connectedAt = now();
-    const seenOnStream = new Set<string>();
+    const liveWrites = new Map<string, LiveWrite>();
     const seenInCatchup = new Set<string>();
     const catchupPlan = await hooks.onConnected(connectedAt, response.status);
     let catchupActive = Boolean(catchupPlan);
-    let catchupCapError: StreamError | undefined;
     const catchupTask = catchupPlan
       ? (async () => {
         try {
@@ -587,43 +772,61 @@ async function readStream(
             fetcher,
             headers,
             daily,
-            seenOnStream,
+            liveWrites,
             seenInCatchup,
-            connection,
+            cap,
+            active,
             shutdown,
             now,
           );
-          await catchupPlan.finish(Boolean(result.aborted) || shutdown.aborted);
-          if (result.hitDailyCap) {
-            catchupCapError = result.hitDailyCap;
-            idle.abort();
-          }
+          await catchupPlan.finish(result.aborted || active.aborted);
         } finally {
           catchupActive = false;
-          seenOnStream.clear();
+          liveWrites.clear();
         }
       })()
       : undefined;
     const reader = response.body.getReader();
     const cancel = () => { void reader.cancel().catch(() => {}); };
     connection.addEventListener('abort', cancel, { once: true });
+    const counts: StreamCounts = {
+      openMs: 0, keepalives: 0, lines: 0, unreadable: 0, ignored: 0, rejected: 0, unknownRules: 0,
+      unmatched: 0, duplicates: 0, eligible: 0, filtered: 0, dropped: 0, noteFallback: 0,
+    };
+    // Only the rejection reasons seen on this connection, so a quiet connection logs none of them.
+    const reasons: Partial<Record<RejectionKey, number>> = {};
+    const snapshot = (): StreamFields => ({ ...counts, ...reasons, openMs: Math.max(0, now().getTime() - connectedAt.getTime()) });
+    let countsLoggedAt = connectedAt.getTime();
     try {
       let pending = '';
       const decoder = new TextDecoder('utf-8', { fatal: true });
       for (;;) {
-        if (connection.aborted) throw catchupCapError ?? new StreamError('disconnected');
+        if (connection.aborted) throw cap.signal.reason ?? new StreamError('disconnected');
         const { value, done } = await reader.read();
         clearTimeout(timer);
-        if (catchupCapError) throw catchupCapError;
+        cap.signal.throwIfAborted();
         if (done) throw new StreamError('disconnected');
-        pending += decoder.decode(value, { stream: true });
+        try {
+          pending += decoder.decode(value, { stream: true });
+        } catch (cause) {
+          counts.unreadable += 1;
+          throw cause;
+        }
         let end: number;
         while ((end = pending.indexOf('\n')) >= 0) {
+          cap.signal.throwIfAborted();
           const line = pending.slice(0, end).trim();
           pending = pending.slice(end + 1);
-          if (!line) continue;
+          if (!line) { counts.keepalives += 1; continue; }
+          counts.lines += 1;
           if (line.length > 128 * 1024) throw new StreamError('provider_error');
-          const event = JSON.parse(line);
+          let event: ReturnType<typeof JSON.parse>;
+          try {
+            event = JSON.parse(line);
+          } catch (cause) {
+            counts.unreadable += 1;
+            throw cause;
+          }
           if (!event?.data) {
             if (tooManyConnections(event)) {
               throw new StreamError('connection_limit', 0, { endpoint: 'stream', refusal: 'connection' });
@@ -635,30 +838,58 @@ async function readStream(
           // A rule may be added while connected. Stop consuming if X starts sending that traffic.
           if (event?.data?.id && Array.isArray(event.matching_rules) &&
               event.matching_rules.some((match: { id?: unknown } | null) => typeof match?.id === 'string' && !rules.has(match.id))) {
+            counts.unknownRules += 1;
             throw new StreamError('mixed_rules', 300_000);
           }
           const parsed = postSchema.safeParse(event);
-          if (!parsed.success) continue;
+          if (!parsed.success) {
+            if (event?.data) {
+              counts.rejected += 1;
+              for (const key of rejectionReasons(event, parsed.error.issues)) reasons[key] = (reasons[key] ?? 0) + 1;
+            } else counts.ignored += 1;
+            continue;
+          }
           const { data, includes, matching_rules } = parsed.data;
+          if (data.noteFallback) counts.noteFallback += 1;
           const candidates = matching_rules.flatMap(match => rules.get(match.id) ?? []);
-          if (!candidates.length) continue;
-          if (seenInCatchup.has(data.id)) continue;
-          if (catchupActive) seenOnStream.add(data.id);
-          await deliverWatchPost(options, data, includes?.tweets, candidates, daily, signal, shutdown, now);
+          if (!candidates.length) { counts.unmatched += 1; continue; }
+          if (seenInCatchup.has(data.id) || liveWrites.has(data.id)) { counts.duplicates += 1; continue; }
+          const expansions = readExpansions(includes);
+          counts.dropped += expansions.dropped;
+          counts.noteFallback += expansions.noteFallback;
+          const at = now();
+          // While recovery owns the checkpoint, a replay observes the same owner
+          // cancellation as its recovered counterpart, independently of the read cap.
+          const write = deliverWatchPost(options, data, expansions, candidates, catchupActive ? active : shutdown, at);
+          if (catchupActive) liveWrites.set(data.id, { at, stored: write.then(() => true, () => false) });
+          const outcome = await write;
+          await countLivePost(options, data, expansions, at, daily, signal, shutdown);
+          counts[outcome] += 1;
         }
         if (pending.length > 128 * 1024) throw new StreamError('provider_error');
+        // Riding on the heartbeat: no timer of its own, and one line per interval however many chunks arrive.
+        if (now().getTime() - countsLoggedAt >= X_STREAM_COUNTS_MS) {
+          countsLoggedAt = now().getTime();
+          options.log('stream_counts', snapshot());
+        }
         await hooks.onHeartbeat();
         arm();
       }
     } catch (cause) {
-      if (catchupCapError) throw catchupCapError;
-      throw cause;
+      if (cause instanceof StreamError && cause.state === 'daily_cap') cap.abort(cause);
+      // A cap still owns the provider backoff. Report a simultaneous failed
+      // write separately, and let recovery retain its checkpoint and bill the ID.
+      if (cap.signal.aborted && cause instanceof StreamError && cause.state === 'delivery_failed') options.log('delivery_failed');
+      throw cap.signal.reason ?? cause;
     } finally {
+      clearTimeout(timer);
       connection.removeEventListener('abort', cancel);
       await reader.cancel().catch(() => {});
-      options.log('closed');
+      options.log('closed', snapshot());
       reader.releaseLock();
-      idle.abort();
+      // A real disconnect cancels recovery. A cap only cancels the outstanding provider
+      // request, so the existing delivery retries can settle before the checkpoint is saved.
+      if (!cap.signal.aborted) idle.abort();
       await catchupTask?.catch(() => {});
     }
   } catch (cause) {
@@ -883,7 +1114,9 @@ export function createTiboResetStream(options: Options) {
         if (limited) retryUntil = now().getTime() + delayMs;
         if (error.state === 'daily_cap') {
           hasConnected = false;
-          await saveCheckpoint({ lastConnectedAt: null, gapStartedAt: null }, signal);
+          // Successful recovery cleared its gap. Keep an unresolved one across the cap
+          // so an interrupted or failed write can be retried on the next permitted connection.
+          await saveCheckpoint({ lastConnectedAt: activeGapStartedAt ? lastConnectedAt : null, gapStartedAt: activeGapStartedAt }, signal);
         } else {
           // A silent socket may have stopped delivering long before the read failed.
           const lostTraffic = ['heartbeat_timeout', 'disconnected', 'delivery_failed'].includes(error.state);

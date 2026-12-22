@@ -1,3 +1,5 @@
+import { z } from 'zod';
+import { briefingSubmission } from '../../home/briefing.js';
 import type { FastifyRequest } from 'fastify';
 import { ToolFailure, ToolRefusal, type JarvisTool } from '../../core/tool-registry.js';
 import { InboxError, appendTrail, noteId } from '../../inbox/note.js';
@@ -25,6 +27,7 @@ import {
   proactiveEvidenceSourcesAllowed,
 } from '../../proactive/policy.js';
 import { supportsWeatherMessage } from '../../proactive/sources/daily-weather.js';
+import { isMorningSlotKey } from '../../proactive/time.js';
 import type { ProactiveStore } from '../../proactive/store.js';
 import { isCorrectableHold, outreachRefusalReason, type OutreachRefusalCode } from '../../proactive/events/event-queue.js';
 import { PiSituationError, type PiSituationService } from '../situation.js';
@@ -32,6 +35,7 @@ import type { PiProactiveEvidence } from '../store.js';
 import { shouldRedact } from '../../vault/index.js';
 import { MAX_WAKE_EVENTS } from './wake.js';
 import type { createXFindingDelivery } from '../../proactive/x-watch-delivery.js';
+import { picturePath } from '../watch/picture.js';
 
 const noteName = /^[^/\\:*?"<>|#%^[\]\p{Cc}\p{Cf}.][^/\\:*?"<>|#%^[\]\p{Cc}\p{Cf}]{0,95}$/u;
 
@@ -215,8 +219,8 @@ export function createBrainTools(options: {
     },
     execute: async (input, request, signal) => {
       const grant = wake(registry, request);
-      if (grant.activation?.slotKey?.endsWith('T07:00')) {
-        throw new ToolRefusal('The 07:00 morning check-in is delivered from your final answer; do not call message_dan for this slot.');
+      if (isMorningSlotKey(grant.activation?.slotKey)) {
+        throw new ToolRefusal('The morning check-in is delivered from your final answer; do not call message_dan for this slot.');
       }
       const brain = grant.brain!;
       // The hold describes the latest call: a retry that succeeds must leave nothing held.
@@ -431,15 +435,27 @@ export function createBrainTools(options: {
         if (canonicalEvidence.length === 0) {
           return refuse('no_evidence', `A proactive message needs exact evidence: cite the waking event in eventIds, or a tuple copied from a read result. ${correctAndRetry}`);
         }
+        const extraWatchSources: SourceId[] = [];
         for (const event of brain.watchChanges ?? []) {
-          const cited = canonicalEvidence.some(e => e.origin === 'event' && e.ref === event.id);
-          if (!cited) continue;
+          const citedEntry = canonicalEvidence.find(e => e.origin === 'event' && e.ref === event.id);
+          if (!citedEntry) continue;
           const link = brain.readChanges?.get(event.id);
           if (!link || !text.includes(link)) return refuse('no_evidence', 'Read watch_list with eventIds first and include its exact source link.');
-          if (options.picture && !(await options.picture.active(signal)).some(f => f.id === event.detail.watchId))
-            return refuse('source_off_since', 'The watch has stopped.');
+          const watchId = typeof event.detail.watchId === 'string' ? event.detail.watchId : '';
+          if (!watchId || !options.picture) return refuse('source_off_since', 'The watch could not be verified.');
+          const check = await options.picture.verifyCitation(watchId, citedEntry.verifiedAt, signal, statusBySource);
+          if (!check.ok) return refuse(check.code === 'unavailable' ? 'source_off_since' : check.code, check.reason);
+          extraWatchSources.push(...check.sources);
         }
-        const declaredSources = [...new Set(canonicalEvidence.map(({ source }) => source as SourceId))];
+        for (const entry of canonicalEvidence) {
+          if (entry.origin !== 'event' || entry.identity !== picturePath || !entry.ref?.startsWith('watch:')) continue;
+          const watchId = entry.ref.slice('watch:'.length);
+          if (!options.picture) return refuse('source_off_since', 'The derived watch could not be verified.');
+          const check = await options.picture.verifyCitation(watchId, entry.verifiedAt, signal, statusBySource);
+          if (!check.ok) return refuse(check.code === 'unavailable' ? 'source_off_since' : check.code, check.reason);
+          extraWatchSources.push(...check.sources);
+        }
+        const declaredSources = [...new Set([...canonicalEvidence.map(({ source }) => source as SourceId), ...extraWatchSources])];
         if (canonicalEvidence.some(entry => entry.xDelivery === 'inbox_only')) {
           return refuse('x_inbox_only', 'The owner selected Inbox for this watched X post. Add the finding to its Inbox item.');
         }
@@ -681,5 +697,20 @@ export function createBrainTools(options: {
       },
     });
   }
+  const schema = z.toJSONSchema(briefingSubmission, { target: 'draft-7' });
+  tools.push({
+    name: 'stage_home_briefing',
+    sensitive: true,
+    description: 'Stage a complete Windows Home briefing only when invited by this wake. Cite every supporting current situation ref id, primary first. Use UTC Z expiry within 24 hours. An empty array clears the feed. No messages or actions.',
+    execution: { defaultEffect: 'action' },
+    inputSchema: { type: 'object', properties: schema.properties, required: ['items'], additionalProperties: false },
+    execute: async (input, request) => {
+      const brain = wake(registry, request).brain!;
+      if (brain.rehearsal || !brain.stageBriefing?.(input)) {
+        throw new ToolRefusal('No open Home assessment or invalid, duplicate, dismissed or unverified items. Nothing staged.');
+      }
+      return { staged: true, changed: false };
+    },
+  });
   return tools;
 }

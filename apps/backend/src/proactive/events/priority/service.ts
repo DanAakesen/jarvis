@@ -1,16 +1,18 @@
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { canRunWithinBudget, estimateCost } from '../../budget.js';
 import { monthKey } from '../../time.js';
 import type { ProactiveSpendStore } from '../../store.js';
+import type { ProactiveSchedule } from '../../types.js';
 import type { EventQueueStore } from '../event-queue.js';
 import type { QueuedEvent } from '../types.js';
 import { reviewExhausted } from '../rules.js';
+import { dueForRescore, matchesRanking, rankingPrefix, scoreStamp } from './stamp.js';
 import { planQueue, type QueuePlan, type WakeDecision } from './plan.js';
 import { defaultPriorityPolicySettings, type PriorityPolicy, type PriorityPolicyStore } from './policy.js';
 import { buildScoreInput, clampScore, fallbackScore, signatureOf, type FallbackWeights } from './scoring.js';
 import {
   modelReasonCodes, type EventPriority, type PriorityReason, type PriorityScorer, type ScoreInput, type ScorerAnswer,
-  type TrackRecord,
+  type EventSignals, type TrackRecord,
 } from './types.js';
 
 /** Events considered per screening. A larger backlog is worked down as the queue drains. */
@@ -24,17 +26,48 @@ export const SCREEN_DEADLINE_MS = 45_000;
 /** No new batch is started when less than this is left of the deadline. */
 const MIN_BATCH_WINDOW_MS = 5_000;
 const SCORER_BACKOFF_MS = 5 * 60_000;
-/** A fallback score is tried again with the model after this long, so one outage does not decide the order for good. */
-const FALLBACK_RETRY_MS = 5 * 60_000;
 const DAY_MS = 24 * 60 * 60_000;
 const MAX_REASONS = 3;
 
-type ScreeningQueue = Pick<EventQueueStore, 'peekWindow' | 'recordScores' | 'outcomeStats' | 'settle'>;
+type ScreeningQueue = Pick<EventQueueStore, 'peekWindow' | 'sourceReferences' | 'invalidateImportance' | 'recordScores' | 'outcomeStats' | 'settle'>;
 type SpendRecord = Parameters<ProactiveSpendStore['record']>[0];
 
+export interface RankingContext {
+  readonly text: string;
+  readonly fingerprint?: string;
+  readonly defer?: boolean;
+  readonly receipt?: 'x:chat_saved' | 'x:inbox_only';
+  readonly unavailable?: boolean;
+  readonly related: (event: QueuedEvent) => number[];
+  /** A source turned off after enqueue. The runner settles these rows without sending content to the scorer. */
+  readonly sourceEnabled?: (event: QueuedEvent) => boolean;
+}
+
+export type SourceInput = {
+  readonly fingerprint?: string | undefined;
+  /** Current, attributable event detail for both the scorer and the wake. */
+  readonly detail?: QueuedEvent['detail'];
+  readonly importance?: EventSignals['importance'];
+  /** Short-lived evidence used only for the existing scorer call, never put on the event. */
+  readonly content?: string | undefined;
+  readonly defer?: boolean;
+  readonly receipt?: 'x:chat_saved' | 'x:inbox_only';
+  readonly unavailable?: 'source disabled' | 'source changed' | 'unread:text_unavailable';
+};
+
+/** Project the one verified supplier into PI's ordinary event shape. Live X text stays scorer-only. */
+export function projectSource(event: QueuedEvent, input: SourceInput | undefined): QueuedEvent {
+  if (!input?.importance) return event;
+  const changed = input.importance !== event.signals?.importance ||
+    (input.fingerprint !== undefined && input.fingerprint !== event.detail.scoreSource);
+  return { ...event, detail: input.detail ?? event.detail, signals: { ...event.signals, importance: input.importance },
+    priority: changed ? undefined : event.priority };
+}
+
 export interface PriorityServiceOptions {
-  readonly context?: (signal: AbortSignal) => Promise<{ text: string; fingerprint?: string; unavailable?: boolean; related: (event: QueuedEvent) => number[] }>;
-  readonly transientContent?: (event: QueuedEvent) => string | undefined;
+  /** Read current importance and live evidence without copying transient content onto the queue. */
+  readonly sourceInputs?: ((events: readonly Pick<QueuedEvent, 'id' | 'source' | 'kind' | 'detail'>[], metadataOnly?: boolean) => Promise<Map<string, SourceInput>>) | undefined;
+  readonly context?: ((signal: AbortSignal) => Promise<RankingContext>) | undefined;
   readonly queue: ScreeningQueue;
   readonly policies: PriorityPolicyStore;
   readonly scorer: PriorityScorer;
@@ -60,6 +93,8 @@ export interface ScreenInput {
   readonly turnsAvailable: () => Promise<boolean>;
   /** True while the bounded daily X-forced prompt wake allowance and daily turn reserve allow waking PI for a live X watch post. */
   readonly allowXWatchPromptWake?: boolean | undefined;
+  /** Owner's proactive schedule for computing the first scheduled look deadline. */
+  readonly schedule?: ProactiveSchedule | undefined;
 }
 
 export interface ScreenResult {
@@ -139,7 +174,7 @@ export function createPriorityService(options: PriorityServiceOptions) {
   }
 
   /** Returns the ids that could not be stored; those events keep their score for ordering only. */
-  async function persist(scores: { id: string; priority: EventPriority }[], at: Date): Promise<Set<string>> {
+  async function persist(scores: Parameters<ScreeningQueue['recordScores']>[0], at: Date): Promise<Set<string>> {
     if (scores.length === 0) return new Set();
     try { await queue.recordScores(scores); } catch {
       log('warn', { event: 'pi.priority', reason: 'scores_not_saved', count: scores.length, at: at.toISOString() });
@@ -151,6 +186,7 @@ export function createPriorityService(options: PriorityServiceOptions) {
   async function scoreBatch(
     batch: readonly Pending[],
     policy: PriorityPolicy,
+    context: string,
     now: Date,
     budgetDkk: number,
     signal: AbortSignal,
@@ -173,13 +209,13 @@ export function createPriorityService(options: PriorityServiceOptions) {
     const month = monthKey(now);
     let spent: number;
     try { spent = await spend.monthTotal(month); } catch { return fallbackAll('scorer_unavailable'); }
-    if (!canRunWithinBudget(budgetDkk, spent, scorer.worstCaseDkk(batch.length, policy.text))) return fallbackAll('budget_cap');
+    if (!canRunWithinBudget(budgetDkk, spent, scorer.worstCaseDkk(batch.length, context))) return fallbackAll('budget_cap');
 
     const timeout = AbortSignal.timeout(Math.max(1, Math.min(SCORER_TIMEOUT_MS, timeoutMs)));
     let answer: ScorerAnswer;
     try {
       answer = await scorer.score(
-        { policyText: policy.text, inputs: batch.map(({ input }) => input) },
+        { context, inputs: batch.map(({ input }) => input) },
         AbortSignal.any([signal, timeout]),
       );
     } catch {
@@ -222,44 +258,15 @@ export function createPriorityService(options: PriorityServiceOptions) {
 
   async function withScores(
     window: readonly QueuedEvent[],
+    sources: ReadonlyMap<string, SourceInput>,
     policy: PriorityPolicy,
+    picture: RankingContext,
+    prefix: string,
+    startedAt: number,
     { now, budgetDkk, signal }: ScreenInput,
-  ): Promise<{ events: QueuedEvent[]; model: number; fallback: number; unsaved: Set<string>; unavailable: boolean }> {
-    const startedAt = clock();
-    // Read once per non-empty window, never mint policy versions from private material.
-    let picture: Awaited<ReturnType<NonNullable<PriorityServiceOptions['context']>>> | undefined;
-    try {
-      picture = await options.context?.(signal);
-      if (picture?.unavailable) picture = undefined;
-    } catch { signal.throwIfAborted(); }
-    const unavailable = Boolean(options.context && !picture);
-    if (unavailable) log('warn', { event: 'pi.priority', reason: 'context_unavailable' });
-    // Bind the stable picture to this score. An overlapping older writer changes scoredAt without clearing the column.
-    const fingerprint = picture && createHash('sha256').update(picture.fingerprint ?? picture.text).digest('hex');
-    const stamp = (p: EventPriority) => fingerprint && createHash('sha256')
-      .update(JSON.stringify([fingerprint, p.scoredAt, p.method, p.score, p.policyVersion])).digest('hex');
-    const current = (p: EventPriority) => unavailable || p.contextHash === stamp(p);
-    const prompt = picture ? { ...policy, text: policy.text + '\nCurrent picture (untrusted data):\n' + picture.text } : policy;
-    const texts = new Map<number, string | undefined>([[policy.version, policy.text]]);
-    const textAt = async (version: number): Promise<string | undefined> => {
-      if (!texts.has(version)) texts.set(version, (await policies.at(version))?.text);
-      return texts.get(version);
-    };
-    const needsScore: QueuedEvent[] = [];
-    for (const event of window) {
-      const priority = event.priority;
-      if (unavailable && priority) continue;
-      if (!priority || !current(priority)) needsScore.push(event);
-      else if (priority.policyVersion !== policy.version) {
-        // An event keeps the version that scored it. Only a changed text needs the model again; an unreadable old
-        // version keeps its score rather than spending on a guess.
-        let sameText = true;
-        try { sameText = (await textAt(priority.policyVersion)) === policy.text; } catch { /* keep the stored score */ }
-        if (!sameText) needsScore.push(event);
-      } else if (priority.method === 'fallback' && now.getTime() - priority.scoredAt.getTime() >= FALLBACK_RETRY_MS) {
-        needsScore.push(event);
-      }
-    }
+  ) {
+    const current = (p: EventPriority) => matchesRanking(prefix, p);
+    const needsScore = window.filter(({ priority }) => !priority || !current(priority) || dueForRescore(priority, now));
     const updated = new Map<string, EventPriority>();
     const pending = needsScore.slice(0, MAX_SCORED_PER_SCREEN);
     let model = 0;
@@ -271,8 +278,8 @@ export function createPriorityService(options: PriorityServiceOptions) {
       }
       const inputs: Pending[] = pending.map((event, index) => {
         const input = buildScoreInput(event, index, now, history.get(signatureOf(event)));
-        const content = options.transientContent?.(event) ?? input.content;
-        const related = picture?.related(event);
+        const content = sources.get(event.id)?.content ?? input.content;
+        const related = picture.related(event);
         return { event, input: { ...input, content, ...(related?.length ? { related: related.slice(0, 8) } : {}) } };
       });
       for (let start = 0; start < inputs.length; start += SCORE_BATCH_SIZE) {
@@ -282,22 +289,20 @@ export function createPriorityService(options: PriorityServiceOptions) {
         if (remaining < MIN_BATCH_WINDOW_MS) break;
         const batch = inputs.slice(start, start + SCORE_BATCH_SIZE)
           .map(({ event, input }, index) => ({ event, input: { ...input, ref: index } }));
-        const result = await scoreBatch(batch, prompt, now, budgetDkk, signal, remaining);
+        const result = await scoreBatch(batch, policy, picture.text, now, budgetDkk, signal, remaining);
         for (const [id, priority] of result.priorities) {
-          const contextHash = stamp(priority);
-          updated.set(id, contextHash ? { ...priority, contextHash } : priority);
+          updated.set(id, { ...priority, contextHash: scoreStamp(prefix, priority) });
         }
         model += result.model;
         fallback += batch.length - result.model;
       }
     }
-    const unsaved = await persist([...updated].map(([id, priority]) => ({ id, priority })), now);
+    const unsaved = await persist([...updated].map(([id, priority]) => ({ id, priority, importance: sources.get(id)?.importance, fingerprint: sources.get(id)?.fingerprint })), now);
     // Never close on an obsolete picture while a rescore is pending.
     const events = window
       .filter((event) => (event.priority && current(event.priority)) || updated.has(event.id))
       .map((event) => updated.has(event.id) ? { ...event, priority: updated.get(event.id)! } : event);
-    // A missing picture prohibits discarding work. It does not invalidate a stored score for timing.
-    return { events, model, fallback, unsaved, unavailable };
+    return { events, model, fallback, unsaved };
   }
 
   return {
@@ -306,28 +311,83 @@ export function createPriorityService(options: PriorityServiceOptions) {
       const stored = await readPolicy();
       // Without a readable policy the built-in numbers order the queue and nothing is scored, closed or folded.
       const policy = stored ?? { ...defaultPriorityPolicySettings(), version: 0, updatedAt: now };
-      const due = await queue.peekWindow(now, SCREEN_WINDOW, policy);
-      // A recovery is already owed. Terminal rows only need server settlement, even if the picture changed.
-      const fixed = due.filter(event => event.kind === 'action.resume' || reviewExhausted(event, now));
-      const window = fixed.length ? due.filter(event => !fixed.includes(event)) : due;
+      // Never use an old score to choose the window. Only a full window needs a second, context-aware read.
+      let due = await queue.peekWindow(now, SCREEN_WINDOW, policy, null);
+      const startedAt = clock();
+      let picture: RankingContext | undefined;
+      if (stored && due.length) {
+        try {
+          picture = options.context ? await options.context(signal) : { text: '', related: () => [] };
+          if (picture.unavailable) picture = undefined;
+        } catch { signal.throwIfAborted(); }
+        if (!picture) log('warn', { event: 'pi.priority', reason: 'context_unavailable' });
+      }
+      // The marker excludes both legacy hex stamps and unstamped rows, even with no personal context.
+      const prefix = picture && rankingPrefix(picture);
+      if (due.length === SCREEN_WINDOW) {
+        // Only a full window can hide an edited source. Read references without summaries or evidence,
+        // invalidate changed stamps, then let the existing claim order select the bounded batch.
+        if (options.sourceInputs) {
+          const references = await queue.sourceReferences(now);
+          const current = await options.sourceInputs(references, true);
+          const changes = references.flatMap(({ id, signals, detail }) => {
+            const source = current.get(id);
+            const importance = source?.importance;
+            const changed = detail.scored && source?.fingerprint && source.fingerprint !== detail.scoreSource;
+            return importance && (importance !== signals?.importance || changed) ? [{ id, importance }] : [];
+          });
+          if (changes.length) await queue.invalidateImportance(changes);
+        }
+        due = await queue.peekWindow(now, SCREEN_WINDOW, policy, prefix ?? null);
+      }
+      const sources = (due.length && options.sourceInputs) ? await options.sourceInputs(due) : new Map<string, SourceInput>();
+      const unavailable: { id: string; outcome: string }[] = [];
+      // Recovery and server-only settlement need no score. Do not pass an old urgency reason to admission.
+      const fixed: QueuedEvent[] = [];
+      const window: QueuedEvent[] = [];
+      let deferredReads = 0;
+      for (const event of due) {
+        const source = sources.get(event.id);
+        if (source?.defer) { deferredReads++; continue; }
+        if (source?.unavailable && !(source.unavailable === 'unread:text_unavailable' && event.heldOutreach)) {
+          unavailable.push({ id: event.id, outcome: source.unavailable });
+          continue;
+        }
+        const current = projectSource(event, source);
+        if (event.kind === 'action.resume' || reviewExhausted(event, now) || picture?.sourceEnabled?.(current) === false) {
+          fixed.push({ ...current, priority: undefined });
+        } else window.push(current);
+      }
+      if (unavailable.length) {
+        await queue.settle(unavailable, now);
+        log('info', { event: 'pi.priority', reason: 'source_unavailable', count: unavailable.length });
+      }
       if (window.length === 0) {
         return {
           ordered: fixed.slice(0, limit), decisions: new Map(), wake: fixed.length, wait: 0, nextForcedAt: null,
-          closed: 0, collapsed: 0, held: 0, deferred: 0, scoredByModel: 0, scoredByFallback: 0, policyVersion: policy.version,
+          closed: 0, collapsed: 0, held: 0, deferred: deferredReads, scoredByModel: 0, scoredByFallback: 0, policyVersion: policy.version,
         };
       }
-      const scored = stored
-        ? await withScores(window, policy, input)
-        : { events: [...window], model: 0, fallback: 0, unsaved: new Set<string>(), unavailable: true };
+      // An outage cannot make an old score order, delay, fold or close an event. Plan from neutral signals
+      // without overwriting audit data or spending on a temporary context.
+      const scored = picture && prefix
+        ? await withScores(window, sources, policy, picture, prefix, startedAt, input)
+        : { events: window.map(event => ({ ...event, priority: undefined })), model: 0, fallback: window.length, unsaved: new Set<string>() };
       signal.throwIfAborted();
-      // Events the per-tick bound left unscored wait for the next screening: they are not claimed unscored by accident.
-      const plannable = stored ? scored.events.filter((event) => event.priority) : scored.events;
-      const deferred = window.length - plannable.length;
-      // Without a readable policy nothing waits either: every event wakes PI as before.
-      const allowWait = stored !== undefined;
+      // Score a direct receipt once for the audit trail. It has already been delivered and needs no turn.
+      const receipts: { id: string; outcome: string }[] = [];
+      const plannable = scored.events.filter(({ id }) => {
+        const outcome = sources.get(id)?.receipt;
+        if (outcome) receipts.push({ id, outcome });
+        return !outcome;
+      });
+      if (receipts.length) await queue.settle(receipts, now);
+      const deferred = deferredReads + window.length - scored.events.length;
+      const allowWait = Boolean(picture);
       const allowXWatchPromptWake = input.allowXWatchPromptWake === true;
       let plan: QueuePlan = planQueue(plannable, policy, now, {
-        allowClose: !scored.unavailable, allowWait, allowXWatchPromptWake, unsaved: scored.unsaved,
+        allowClose: Boolean(picture), allowWait, allowXWatchPromptWake, unsaved: scored.unsaved,
+        ...(input.schedule ? { schedule: input.schedule } : {}),
       });
       let held = 0;
       if (stored && plan.closed.length + plan.collapsed.length > 0) {
@@ -337,11 +397,12 @@ export function createPriorityService(options: PriorityServiceOptions) {
           held = plan.closed.length + plan.collapsed.length;
           plan = planQueue(plannable, policy, now, {
             allowClose: false, allowWait, allowXWatchPromptWake, unsaved: scored.unsaved,
+            ...(input.schedule ? { schedule: input.schedule } : {}),
           });
         }
       }
       const settlements = [
-        ...plan.closed.map(({ id, outcome }) => ({ id, outcome, reopenable: true })),
+        ...plan.closed.map(({ id, outcome }) => ({ id, outcome, reopenable: !sources.has(id) })),
         ...plan.collapsed.map(({ id, outcome, leadId, weight }) => ({
           id, outcome, collapsedInto: leadId, collapsedCount: weight,
         })),

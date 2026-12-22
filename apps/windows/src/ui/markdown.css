@@ -15,3 +15,6 @@
 .markdown-table {max-width:100%;overflow:auto;}.markdown-table table {border-collapse:collapse;}.markdown-table :is(td,th) {padding:5px 10px;text-align:start;border-bottom:1px solid var(--line,var(--control-line));}
 .note-readable-body {padding:8px;min-height:5em;cursor:text;border-radius:6px;}.note-readable-body:focus-visible {outline:1px solid var(--focus,var(--amber));}.note-readable-body>span {color:var(--ink-muted,var(--muted));}
 .chat-message .jarvis-markdown p {white-space:normal;margin:0 0 .72em;}.chat-message .jarvis-markdown p:last-child {margin:0;}
+
+.jarvis-markdown .note-photo {display:block;margin-block:var(--space-2);max-width:100%;}
+.jarvis-markdown .note-photo img {display:block;max-width:100%;height:auto;border-radius:var(--jv-r-control);}

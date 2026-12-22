@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { z } from 'zod';
 import { GoogleOAuthError, type GoogleTokenProvider } from './oauth.js';
 
 const ORIGINS = {
@@ -33,7 +34,17 @@ export interface GoogleReadSession {
   get(path: string): Promise<Record<string, unknown>>;
 }
 
+export interface GmailSession {
+  /** Process-local credential generation, never a mailbox identity or a log field. */
+  readonly cacheKey?: string;
+  /** The linked Google grant, stable across access-token refreshes and different after a reconnect or account switch. Opaque, never logged. */
+  readonly grantKey?: string;
+  readonly scopes: readonly string[];
+  call(path: string, options?: Omit<GoogleApiRequest, 'signal'>): Promise<Record<string, unknown>>;
+}
+
 export interface GoogleApiClient {
+  openGmailSession?(signal: AbortSignal): Promise<GmailSession>;
   readonly calendarProviders?: readonly import('../proactive/sources/calendar-reader.js').CalendarProvider[];
   readonly calendarCounts?: (counts: import('../proactive/sources/calendar-reader.js').CalendarCounts) => void;
   openReadSession?(api: GoogleApi, signal: AbortSignal): Promise<GoogleReadSession>;
@@ -50,13 +61,15 @@ export interface GoogleApiClient {
  * Why Google refused, when it said so: the stored sign-in lacks the scope (`insufficient-scope`), the API is not enabled in the
  * Google Cloud project (`api-disabled`), or a download was larger than the caller allowed (`too-large`).
  */
-export type GoogleApiErrorReason = 'insufficient-scope' | 'api-disabled' | 'too-large';
+export type GoogleApiErrorReason = 'insufficient-scope' | 'api-disabled' | 'too-large' | 'rate-limit' | 'quota';
 
 export class GoogleApiError extends Error {
   constructor(
     readonly kind: 'throttled' | 'unavailable' | 'forbidden' | 'not-found' | 'rejected' | 'uncertain' | 'credentials-expired',
     readonly statusCode?: number,
     readonly reason?: GoogleApiErrorReason,
+    /** Seconds Google asked us to wait, from a throttle's Retry-After header, bounded to 1-300. */
+    readonly retryAfterSeconds?: number,
   ) {
     super('Google API request failed');
     this.name = 'GoogleApiError';
@@ -116,26 +129,52 @@ async function readJson(response: Response, maxBytes = MAX_RESPONSE_BYTES): Prom
   return payload as Record<string, unknown>;
 }
 
-/**
- * Reads why a 403 happened from Google's answer: the RFC 6750 challenge, or the error reason in a small body. Nothing of the body is
- * kept or logged; only the reason is.
- */
-async function forbiddenReason(response: Response): Promise<GoogleApiErrorReason | undefined> {
+const rateReasons = new Set(['rateLimitExceeded', 'userRateLimitExceeded', 'RATE_LIMIT_EXCEEDED', 'USER_RATE_LIMIT_EXCEEDED']);
+const quotaReasons = new Set(['quotaExceeded', 'dailyLimitExceeded', 'QUOTA_EXCEEDED', 'DAILY_LIMIT_EXCEEDED']);
+const gmailRefusal = z.object({error:z.object({
+  errors:z.array(z.object({reason:z.string()})).default([]),
+  details:z.array(z.object({reason:z.string().optional()})).default([]),
+})});
+
+/** Read the challenge or a bounded error envelope. Retain only the fixed reason. */
+async function forbiddenReason(response: Response, gmail: boolean): Promise<GoogleApiErrorReason | undefined> {
   if (/insufficient_scope/iu.test(response.headers.get('www-authenticate') ?? '')) return 'insufficient-scope';
   let text: string;
   try { text = new TextDecoder().decode(await readBytes(response, 16_384, () => new GoogleApiError('unavailable'))); }
   catch { return undefined; }
+  if (gmail) {
+    // Never infer a throttle from prose, a malformed body or mixed permission and quota errors.
+    try {
+      const { error } = gmailRefusal.parse(JSON.parse(text));
+      const reasons = [...error.errors, ...error.details].map(item => item.reason).filter(reason => reason !== undefined);
+      if (reasons.includes('ACCESS_TOKEN_SCOPE_INSUFFICIENT') || reasons.includes('insufficientPermissions')) return 'insufficient-scope';
+      if (reasons.includes('SERVICE_DISABLED') || reasons.includes('accessNotConfigured')) return 'api-disabled';
+      if (reasons.length && reasons.every(reason => rateReasons.has(reason) || quotaReasons.has(reason))) {
+        return reasons.some(reason => quotaReasons.has(reason)) ? 'quota' : 'rate-limit';
+      }
+    } catch { /* unknown 403 */ }
+    return undefined;
+  }
   if (/ACCESS_TOKEN_SCOPE_INSUFFICIENT|"insufficientPermissions"/u.test(text)) return 'insufficient-scope';
   if (/SERVICE_DISABLED|"accessNotConfigured"/u.test(text)) return 'api-disabled';
   return undefined;
 }
 
-function requestError(statusCode: number, write: boolean, reason?: GoogleApiErrorReason): GoogleApiError {
+/** Retry-After as whole seconds (delta or HTTP date), or undefined when absent or unusable. */
+function retryAfter(response: Response, now = Date.now()): number | undefined {
+  const value = response.headers.get('retry-after')?.trim();
+  if (!value) return undefined;
+  const seconds = /^\d{1,9}$/u.test(value) ? Number(value) : (Date.parse(value) - now) / 1000;
+  return Number.isFinite(seconds) ? Math.min(300, Math.max(1, Math.ceil(seconds))) : undefined;
+}
+
+function requestError(statusCode: number, write: boolean, reason?: GoogleApiErrorReason, retryAfterSeconds?: number): GoogleApiError {
   if (write && statusCode >= 500) return new GoogleApiError('uncertain', statusCode);
   if (statusCode === 401) return new GoogleApiError('credentials-expired', statusCode);
+  if (statusCode === 403 && (reason === 'rate-limit' || reason === 'quota')) return new GoogleApiError('throttled', statusCode, reason, retryAfterSeconds);
   if (statusCode === 403) return new GoogleApiError('forbidden', statusCode, reason);
   if (statusCode === 404) return new GoogleApiError('not-found', statusCode);
-  if (statusCode === 429) return new GoogleApiError('throttled', statusCode);
+  if (statusCode === 429) return new GoogleApiError('throttled', statusCode, undefined, retryAfterSeconds);
   if (statusCode >= 500) return new GoogleApiError('unavailable', statusCode);
   return new GoogleApiError('rejected', statusCode);
 }
@@ -171,10 +210,11 @@ export function createGoogleApiClient({
   }
 
   /** A failed answer as an error, with the 403 reason read first. The body is always released. */
-  async function failedResponse(response: Response, write: boolean): Promise<GoogleApiError> {
-    const reason = response.status === 403 ? await forbiddenReason(response) : undefined;
+  async function failedResponse(response: Response, write: boolean, gmail = false): Promise<GoogleApiError> {
+    const reason = response.status === 403 ? await forbiddenReason(response, gmail) : undefined;
+    const wait = retryAfter(response);
     await response.body?.cancel().catch(() => undefined);
-    return requestError(response.status, write, reason);
+    return requestError(response.status, write, reason, wait);
   }
 
   async function request(api: GoogleApi, path: string, options: GoogleApiRequest, boundToken?: string): Promise<Record<string, unknown>> {
@@ -206,7 +246,7 @@ export function createGoogleApiClient({
     } catch {
       throw new GoogleApiError(write ? 'uncertain' : 'unavailable');
     }
-    if (!response.ok) throw await failedResponse(response, write);
+    if (!response.ok) throw await failedResponse(response, write, api === 'gmail');
     if (response.status === 204) {
       await response.body?.cancel().catch(() => undefined);
       return {};
@@ -282,6 +322,17 @@ export function createGoogleApiClient({
       if (!response.ok) throw await failedResponse(response, true);
       try { return await readJson(response); }
       catch { throw new GoogleApiError('uncertain', response.status); }
+    },
+    // Profile, preconditions and writes must use the very same credential even across a refresh.
+    async openGmailSession(signal) {
+      const token = await accessToken(signal);
+      const grantKey = tokens.grantKeyFor?.(token);
+      return {
+        cacheKey: createHash('sha256').update(token).digest('hex'),
+        ...(grantKey ? { grantKey } : {}),
+        scopes: tokens.scopesFor?.(token) ?? [],
+        call: (path, options) => request('gmail', '/users/me' + path, { ...options, signal }, token),
+      };
     },
     async openReadSession(api, signal) {
       const token = await accessToken(signal);

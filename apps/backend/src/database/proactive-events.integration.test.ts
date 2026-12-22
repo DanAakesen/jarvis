@@ -8,6 +8,13 @@ import { createProactiveEventStore } from './proactive-event-store.js';
 import { createGoogleChangeStore } from './google-change-store.js';
 import { createProactiveOutreachStore } from './proactive-outreach-store.js';
 import { createNowCardChannel, createPushChannel } from '../proactive/events/channels.js';
+import { createSourceInputs } from '../proactive/source-inputs.js';
+import { watchRevision } from '../proactive/x-watch-rules.js';
+import { newsDetail } from '../proactive/events/news-evidence.js';
+import { createFakeScorer } from '../proactive/events/priority/priority.testkit.js';
+import { groupKey } from '../proactive/events/priority/signals.js';
+import { createPriorityService, SCREEN_WINDOW } from '../proactive/events/priority/service.js';
+import { rankingPrefix, scoreStamp } from '../proactive/events/priority/stamp.js';
 import { createEventPipeline } from '../proactive/events/pipeline.js';
 import { createMemoryProactiveStore } from '../proactive/store.js';
 
@@ -20,6 +27,9 @@ const administrator = new sql.ConnectionPool({ ...configuration, database: 'mast
 const pool = new sql.ConnectionPool({ ...configuration, database });
 const owner = randomUUID();
 const now = new Date('2026-11-15T10:00:00.000Z');
+const outreachStore = (ownerId: string) => createProactiveOutreachStore(pool, ownerId, async () => {
+  throw new Error('this fixture has no proactive settings');
+});
 
 beforeAll(async () => {
   await administrator.connect();
@@ -48,6 +58,8 @@ beforeAll(async () => {
   await pool.request().batch('CREATE TABLE dbo.proactive_spend (id uniqueidentifier NOT NULL PRIMARY KEY);');
   await pool.request().batch(await readFile(new URL('../../../../db/migrations/0131_pi_event_priority.sql', import.meta.url), 'utf8'));
   await pool.request().batch(await readFile(new URL('../../../../db/migrations/0134_pi_event_wake_score.sql', import.meta.url), 'utf8'));
+  await pool.request().batch(await readFile(new URL('../../../../db/migrations/0139_priority_context.sql', import.meta.url), 'utf8'));
+  await pool.request().batch(await readFile(new URL('../../../../db/migrations/0147_outreach_message_link.sql', import.meta.url), 'utf8'));
 });
 it('admits one forecast per owner and local day across independent concurrent claimants', async () => {
   const clients = Array.from({ length: 6 }, () => createDailyWeatherStore(pool, owner));
@@ -98,6 +110,85 @@ const event = (key: string, extra: Record<string, unknown> = {}) => ({
 
 describe('proactive event queue on SQL Server', () => {
   const queue = createProactiveEventStore(pool, owner);
+
+  it('merges pending news support, invalidates the score and exposes only IDs for priority refresh', async () => {
+    const isolated = createProactiveEventStore(pool, randomUUID());
+    const story = { source: 'news', kind: 'observation.changed', dedupeKey: 'news:article:one', material: 'one',
+      summary: 'Article', occurredAt: now, detail: { content: 'Synthetic headline', feedKeys: ['a'] },
+      signals: { importance: 'normal' as const } };
+    const { id } = await isolated.enqueue(story, now);
+    const priority = { score: 25, reasons: ['policy_match'], policyVersion: 1, method: 'model', scoredAt: now } as const;
+    const contextHash = scoreStamp(rankingPrefix({ text: '' }), priority);
+    await isolated.recordScores([{ id, priority: { ...priority, contextHash } }]);
+    expect(await isolated.enqueue({ ...story, detail: { ...story.detail, feedKeys: ['b'] },
+      signals: { importance: 'critical' } }, now)).toMatchObject({ id, inserted: false, updated: true });
+    const references = await isolated.sourceReferences(now);
+    expect(references).toMatchObject([{ id, signals: { importance: 'critical' }, detail: { feedKeys: ['b', 'a'] } }]);
+    expect(JSON.stringify(references)).not.toContain('Synthetic headline');
+    await isolated.invalidateImportance([{ id, importance: 'high' }]);
+    const [row] = await isolated.explain({ eventId: id, limit: 1 });
+    expect(row?.importance).toBe('high');
+    expect(row?.priority?.contextHash).toBeUndefined();
+  });
+
+  it('rescans changed evidence at equal importance before SQL TOP, without selecting content for the backlog', async () => {
+    const ownerId = randomUUID();
+    const isolated = createProactiveEventStore(pool, ownerId);
+    const store = createMemoryProactiveStore();
+    const feeds = ['first', 'second'].map(host => ({ url: 'https://' + host + '.test/rss', priority: 'high' as const }));
+    await store.settings.patch({ sources: { x: true }, newsFeedItems: feeds });
+    const watches = ['Foundry', 'GitHub'].map(interest => ({ id: interest.toLowerCase(), handle: 'sample', interest,
+      priority: 'high' as const, delivery: 'inbox' as const, enabled: true }));
+    await isolated.enqueue({ ...event('watch'), source: 'x', kind: 'watch.matched', detail: { postId: '44', delivery: 'inbox',
+      watchIds: watches.map(watch => watch.id), watchRevision: watchRevision(watches) } }, now);
+    await isolated.enqueue({ ...event('story'), source: 'news', kind: 'observation.changed',
+      detail: newsDetail(feeds.map(({ url }, i) => ({ key: groupKey('news-feed', url)!, content: 'Headline ' + i }))) }, now);
+    const scorer = createFakeScorer();
+    const screen = () => createPriorityService({ queue: isolated, policies: store.priorities, spend: store.spend, scorer,
+      sourceInputs: createSourceInputs(() => store.settings.read(), async () => ({ watches }), () => 'Transient text') })
+      .screen({ now, limit: 2, budgetDkk: 100, signal: AbortSignal.timeout(10_000), turnsAvailable: async () => true });
+    await screen();
+    const references = await isolated.sourceReferences(now);
+    expect(references).toHaveLength(2);
+    for (const row of references) expect(row.detail.scoreSource).toMatch(/^[a-f0-9]{32}$/u);
+    expect(JSON.stringify(references)).not.toMatch(/Foundry|GitHub|Headline|Transient text/);
+    const ids = Array.from({ length: SCREEN_WINDOW }, () => randomUUID());
+    await pool.request().input('owner', sql.UniqueIdentifier, ownerId).input('now', sql.DateTime2, now)
+      .input('ids', sql.NVarChar(sql.MAX), JSON.stringify(ids))
+      .query(`INSERT dbo.proactive_events (id, owner_object_id, source, kind, dedupe_key, summary, detail_json, occurred_at, received_at)
+        SELECT CONVERT(uniqueidentifier, value), @owner, 'github', 'push.commits', value, 'Change', '{}', @now, @now FROM OPENJSON(@ids);`);
+    const priority = { score: 100, reasons: ['policy_match'], policyVersion: 1, method: 'model', scoredAt: now } as const;
+    const contextHash = scoreStamp(rankingPrefix({ text: '' }), priority);
+    await isolated.recordScores(ids.map(id => ({ id, priority: { ...priority, contextHash } })));
+    await screen();
+    expect(scorer.calls).toHaveLength(1);
+    watches.shift();
+    await store.settings.patch({ newsFeedItems: [feeds[1]!] });
+    await screen();
+    expect(scorer.calls[1]?.inputs.map(input => input.content).sort()).toEqual(['Headline 1', 'Watch: GitHub | Transient text']);
+  });
+
+  it('projects score stamps and validates the whole stamp before applying the SQL row limit', async () => {
+    const isolated = createProactiveEventStore(pool, randomUUID());
+    const first = await isolated.enqueue(event('first'), now);
+    const second = await isolated.enqueue(event('second'), new Date(now.getTime() + 1));
+    const at = new Date(now.getTime() + 123);
+    const prefix = rankingPrefix({ text: 'Example' });
+    const priority = { score: 80, reasons: ['policy_match', 'owner_direct'], policyVersion: 1, method: 'model', scoredAt: at } as const;
+    const low = { ...priority, score: 25 };
+    const contextHash = scoreStamp(prefix, priority);
+    await isolated.recordScores([
+      { id: first.id, priority: { ...low, contextHash: scoreStamp(prefix, low) } },
+      { id: second.id, priority: { ...priority, contextHash } },
+    ]);
+    const firstInWindow = async () => (await isolated.peekWindow(at, 1, { targetMinutes: 120, halfLifeMinutes: 360 }, prefix))[0]!.id;
+    expect(await firstInWindow()).toBe(second.id);
+    expect((await isolated.explain({ eventId: second.id, limit: 1 }))[0]?.priority).toEqual({ ...priority, contextHash });
+    // The old writer leaves priority_context untouched. Its new low score must enter the window as unscored.
+    await pool.request().input('id', sql.UniqueIdentifier, first.id)
+      .query('UPDATE dbo.proactive_events SET priority_score = 1 WHERE id = @id');
+    expect(await firstInWindow()).toBe(first.id);
+  });
 
   it('can read pending context before admission and defers a held turn without spending a retry', async () => {
     const isolated = createProactiveEventStore(pool, randomUUID());
@@ -334,7 +425,7 @@ describe('event pipeline on SQL Server', () => {
   it('runs an event from the queue to a pushed outreach, a Now card and a rating', async () => {
     await pool.request().query('DELETE dbo.proactive_events; DELETE dbo.proactive_outreach;');
     const queue = createProactiveEventStore(pool, owner);
-    const outreach = createProactiveOutreachStore(pool, owner);
+    const outreach = outreachStore(owner);
     const pushes: unknown[] = [];
     const cards: unknown[] = [];
     const pipeline = createEventPipeline({
@@ -375,29 +466,68 @@ describe('event pipeline on SQL Server', () => {
 });
 
 describe('proactive outreach ledger on SQL Server', () => {
-  const outreach = createProactiveOutreachStore(pool, owner);
+  const outreach = outreachStore(owner);
   const itemId = randomUUID();
   const decision = {
     eventIds: ['e1'], tier: 'medium' as const, title: 'Deploy failed', body: 'Main is red.', why: 'blocks work',
     category: 'status' as const,
   };
 
-  it('creates, delivers, rates and reads back an outreach, including from the linked item', async () => {
+  // Rating, linked findings and chat messages need the settings and chat tables; the full-chain fixture in
+  // reply-notification-store.integration.test.ts covers them.
+  it('creates, delivers and reads back an outreach, including from the linked item', async () => {
     await pool.request().query('DELETE dbo.proactive_outreach');
     const created = await outreach.create({ decision, batchId: randomUUID(), itemId }, now);
     expect(created).toMatchObject({ tier: 'medium', rating: null, itemId, eventIds: ['e1'], delivery: [] });
     await outreach.recordDelivery(created.id, [{ channel: 'push', status: 'sent', reason: null }], now);
     expect(await outreach.pushesSince(new Date(now.getTime() - 1_000))).toBe(1);
-    expect((await outreach.rate(created.id, 'down', 'too noisy'))).toMatchObject({ rating: 'down', ratingNote: 'too noisy' });
-    expect(await outreach.rateByItem(itemId, 'up')).toBe(true);
-    expect(await outreach.rateByItem(randomUUID(), 'up')).toBe(false);
     const [row] = await outreach.recent(5, new Date(now.getTime() - 1_000));
-    expect(row).toMatchObject({ id: created.id, rating: 'up', delivery: [{ channel: 'push', status: 'sent' }] });
-    expect(await createProactiveOutreachStore(pool, randomUUID()).get(created.id)).toBeUndefined();
+    expect(row).toMatchObject({ id: created.id, rating: null, delivery: [{ channel: 'push', status: 'sent' }] });
+    expect(await outreach.getByItem(itemId)).toMatchObject({ id: created.id });
+    expect(await outreachStore(randomUUID()).get(created.id)).toBeUndefined();
   });
 
   it('rejects a tier outside low, medium and high', async () => {
     await expect(outreach.create({ decision: { ...decision, tier: 'urgent' as never }, batchId: randomUUID(), itemId: null }, now)).rejects.toThrow();
+  });
+
+  it('keeps rows written before 0147 readable, and rolls 0147 back to the old shape without cutting a stored message (#2611)', async () => {
+    await pool.request().query('DELETE dbo.proactive_outreach');
+    const insert = (id: string, body: string, withMessage: boolean) => pool.request()
+      .input('id', sql.UniqueIdentifier, id).input('owner', sql.UniqueIdentifier, owner)
+      .input('body', sql.NVarChar(1500), body).input('batch', sql.UniqueIdentifier, randomUUID())
+      .query(`INSERT dbo.proactive_outreach (id, owner_object_id, tier, title, body, why, category, event_ids_json, batch_id${withMessage ? ', message_id' : ''})
+        VALUES (@id, @owner, N'low', N'Synthetic', @body, N'why', N'status', N'[]', @batch${withMessage ? ', 4242' : ''});`);
+    const oldId = randomUUID();
+    const wideId = randomUUID();
+    const wide = 'W'.repeat(1500);
+    // A row from before the link (the old writer names no message_id) and a whole 1500 character message with its link.
+    await insert(oldId, 'Old row.', false);
+    await insert(wideId, wide, true);
+    expect(await outreach.get(oldId)).toMatchObject({ body: 'Old row.', messageId: null });
+    expect(await outreach.get(wideId)).toMatchObject({ body: wide, messageId: '4242' });
+
+    const down = await readFile(new URL('../../../../db/migrations/down/0147_outreach_message_link.sql', import.meta.url), 'utf8');
+    await pool.request().batch(down);
+    const shape = async () => (await pool.request().query<{ link: number; wide: number; indexes: number }>(`SELECT
+      (SELECT COUNT(*) FROM sys.columns WHERE object_id = OBJECT_ID(N'dbo.proactive_outreach') AND name = N'message_id') AS link,
+      (SELECT max_length FROM sys.columns WHERE object_id = OBJECT_ID(N'dbo.proactive_outreach') AND name = N'body') AS wide,
+      (SELECT COUNT(*) FROM sys.indexes WHERE object_id = OBJECT_ID(N'dbo.proactive_outreach') AND name = N'IX_proactive_outreach_message') AS indexes;`)).recordset[0];
+    // The link and its index are gone; the wider body stays so an older revision never cuts or fails on a stored message.
+    expect(await shape()).toEqual({ link: 0, wide: 3000, indexes: 0 });
+    const body = (id: string) => pool.request().input('id', sql.UniqueIdentifier, id)
+      .query<{ body: string }>('SELECT body FROM dbo.proactive_outreach WHERE id = @id;').then(({ recordset }) => recordset[0]?.body);
+    expect(await body(wideId)).toBe(wide);
+    await pool.request().input('id', sql.UniqueIdentifier, randomUUID()).input('owner', sql.UniqueIdentifier, owner)
+      .input('batch', sql.UniqueIdentifier, randomUUID())
+      .query(`INSERT dbo.proactive_outreach (id, owner_object_id, tier, title, body, why, category, event_ids_json, batch_id)
+        VALUES (@id, @owner, N'low', N'Older writer', N'Fits 400.', N'why', N'status', N'[]', @batch);`);
+
+    // Applying it again restores the link; every existing row keeps a null message id.
+    await pool.request().batch(await readFile(new URL('../../../../db/migrations/0147_outreach_message_link.sql', import.meta.url), 'utf8'));
+    expect(await shape()).toEqual({ link: 1, wide: 3000, indexes: 1 });
+    expect(await outreach.get(wideId)).toMatchObject({ body: wide, messageId: null });
+    expect(await outreach.get(oldId)).toMatchObject({ messageId: null });
   });
 
   it('refuses rollback while outreach exists and drops both tables once it does not', async () => {

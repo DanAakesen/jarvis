@@ -100,6 +100,8 @@ export function createPiGroup(context: ConformanceContext) {
     situation_commit: [
       { label: 'replace the state with a complete bounded one', arguments: situation.current({ state: situation.bareState() }), check: (result) => expect(result).toMatchObject({ committed: true, revision: expect.any(Number) }) },
     ],
+    stage_home_briefing: [{ label: 'a quiet Home assessment', turn: 'wake', arguments: { items: [] },
+      check: result => expect(result).toEqual({ staged: true, changed: false }) }],
     message_dan: [
       {
         label: 'tell Dan, citing the evidence the situation holds', turn: 'wake',

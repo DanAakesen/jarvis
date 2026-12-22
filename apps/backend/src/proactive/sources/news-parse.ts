@@ -12,7 +12,7 @@ export interface ParsedNewsItem {
   identity?: string;
   /** The item's own https page, when the feed names one. */
   link?: string;
-  /** The start of its summary or content as plain text, at most `EXCERPT_MAX_CHARS`. Standing watches read it; News does not. */
+  /** The start of its summary or content as plain text, at most `EXCERPT_MAX_CHARS`. Used by both standing watches and news screening. */
   excerpt?: string;
 }
 

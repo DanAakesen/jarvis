@@ -1,5 +1,6 @@
 import type { FastifyInstance } from 'fastify';
 import type {
+  LiveUsage,
   UsageCostTotal,
   UsageEntry,
   UsagePeriod,
@@ -10,6 +11,7 @@ import type {
 } from '@jarvis/contracts';
 import type { JarvisTool } from './tool-registry.js';
 import { ToolFailure } from './tool-registry.js';
+import type { LiveCallObservation } from './live-usage.js';
 import { validImageItemId, validSessionId } from '../vision/screen.js';
 
 export type {
@@ -26,13 +28,36 @@ export interface HealthToolCount {
   count: string;
 }
 
+export interface FoundryTokenModalityBreakdown {
+  readonly textInputTokens?: number;
+  readonly cachedTextInputTokens?: number;
+  readonly audioInputTokens?: number;
+  readonly cachedAudioInputTokens?: number;
+  readonly imageInputTokens?: number;
+  readonly cachedImageInputTokens?: number;
+  readonly textOutputTokens?: number;
+  readonly audioOutputTokens?: number;
+  /** True when the provider omitted or reported an inconsistent modality/cache split; cost must remain unverified. */
+  readonly incomplete?: boolean;
+}
+
 export interface FoundryModelUsage {
   role: UsageRole;
   model: string;
   inputTokens: number;
   outputTokens: number;
   eventId: string;
+  breakdown?: FoundryTokenModalityBreakdown;
+  cache?: import('./usage-pricing.js').InputCache;
   imageReservation?: { sessionId: string; itemId: string };
+  /** True when the underlying ARM model could not be verified (e.g., unresolved deployment alias); forces cost_status='unverified' with null cost. */
+  pricingUnverified?: boolean;
+}
+
+export interface AudioTranscriptionUsage {
+  readonly model: string;
+  readonly audioSeconds: number;
+  readonly eventId: string;
 }
 
 export interface UsageStore {
@@ -45,8 +70,15 @@ export interface UsageStore {
     healthCostTotals?: UsageCostTotal[];
     monthlyCostTotals?: UsageCostTotal[];
     toolCalls?: UsageToolCallCount[];
+    /** GPT-Live 1.2 calls that started in [from, to); absent when there were none. Never part of `entries` or the cost totals. */
+    liveUsage?: LiveUsage;
+    /** Set (to true) only when the Live read failed: the rest of the report is intact and the Live figures are unknown, not zero. Never alongside `liveUsage`. */
+    liveUsageUnavailable?: true;
   }>;
   recordFoundryUsage?(usage: FoundryModelUsage): Promise<void>;
+  recordAudioTranscriptionUsage?(usage: AudioTranscriptionUsage): Promise<void>;
+  /** The host's one hook for a GPT-Live provider session (see `liveObservationFromLifecycle`); idempotent per provider session. */
+  recordLiveCall?(observation: LiveCallObservation): Promise<void>;
 }
 
 const periodDays: Record<Exclude<UsagePeriod, 'current_month' | 'last_month'>, number | null> = {
@@ -75,7 +107,13 @@ const roleCoverage: UsageRoleCoverage[] = [
     role: 'voice',
     usageStatus: 'measured',
     costStatus: 'estimated',
-    note: 'Foundry-reported model tokens; list-price costs are estimates, not provider invoices.',
+    note: 'Foundry-reported GPT-Realtime 2.1 tokens use verified Sweden Central Global modality/cached list rates when full breakdown is reported; MAI-Transcribe-2-Streaming bills actual streamed audio at $0.54/audio hour introductory pricing through end of 2026.',
+  },
+  {
+    role: 'live',
+    usageStatus: 'measured',
+    costStatus: 'unverified',
+    note: 'GPT-Live 1.2 provider-reported duration (seconds, not billed time), recorded once per provider session in liveUsage and kept apart from GPT-Realtime. No amount is derived from it: no Live rate is verified, and the only evidence of an actual charge is the Azure bill, which posts about a day late. A call without a provider closure receipt may still be open and charging.',
   },
   {
     role: 'vision',
@@ -116,8 +154,10 @@ function summarizeSpend(entries: UsageEntry[], key: (entry: UsageEntry) => strin
   for (const entry of entries) {
     const label = key(entry);
     const total = groups.get(label) ?? { usd: 0, dkk: 0, estimatedEntries: 0, unverifiedEntries: 0 };
-    total.usd += entry.costUsd ?? 0;
-    total.dkk += entry.costDkk ?? 0;
+    if (entry.costStatus !== 'unverified') {
+      total.usd += entry.costUsd ?? 0;
+      total.dkk += entry.costDkk ?? 0;
+    }
     if (entry.costStatus === 'estimated') total.estimatedEntries += 1;
     if (entry.costStatus === 'unverified') total.unverifiedEntries += 1;
     groups.set(label, total);
@@ -181,6 +221,7 @@ export async function registerUsageRoutes(app: FastifyInstance) {
       // SQL excludes the next month's midnight. Show the final included day in calendar reports.
       to: (period === 'last_month' ? new Date(to.getTime() - 1) : to).toISOString(),
       ...usageReport,
+      pricing: { basis: 'estimate', historicalEstimates: 'may_include_full_rate_cached_input', unverifiedCosts: 'excluded' },
       healthToolUsage: {
         date: now.toISOString().slice(0, 10),
         tools: healthToolCounts,
@@ -207,6 +248,10 @@ export async function registerUsageRoutes(app: FastifyInstance) {
           role: { type: 'string', enum: [...foundryUsageRoles] },
           model: { type: 'string', minLength: 1, maxLength: 128, pattern: '^[A-Za-z0-9][A-Za-z0-9._-]*$' },
           inputTokens: { type: 'integer', minimum: 0, maximum: 10_000_000 },
+          cache: { type: 'object', properties: {
+            cachedTokens: { type: 'integer', minimum: 0, maximum: 10_000_000 },
+            cacheWriteTokens: { type: 'integer', minimum: 0, maximum: 10_000_000 },
+          }, required: ['cachedTokens'], additionalProperties: false },
           outputTokens: { type: 'integer', minimum: 0, maximum: 10_000_000 },
           eventId: { type: 'string', format: 'uuid' },
           imageReservation: { type: 'object', properties: {

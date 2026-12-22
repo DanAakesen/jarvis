@@ -1,4 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
+import type { FastifyRequest } from 'fastify';
+import { ToolRefusal } from './tool-registry.js';
 
 export type WindowsSurface = 'widget' | 'desktop' | 'browser';
 export interface WindowsOriginInput {
@@ -6,12 +8,27 @@ export interface WindowsOriginInput {
   surface: WindowsSurface;
   tabId?: string;
 }
+/**
+ * How a Live call is named across the host: the server-side Live grant it was made under (`LiveGrantedToolCall.grantId`, minted
+ * per grant of Dan's and never reused), and its epoch and call id in that grant's ledger. Epoch and call id alone repeat across
+ * two overlapping grants of one owner, so a call is never named without its grant. This is not the Windows tab share `grant` of
+ * the origin, which is a different identity. Live cannot tell which device command a call started, so the host that dispatches
+ * the call states this on the turn's origin, and nothing a client sends can set it.
+ */
+export interface LiveWorkName {
+  readonly liveGrantId: string;
+  readonly epoch: number;
+  readonly callId: string;
+}
 export interface WindowsTurnOrigin {
+  readonly mail?: import('../google/mail-selection.js').BoundMail;
   readonly clientId: string;
   readonly ownerId: string;
   readonly surface: WindowsSurface;
   readonly grant?: string;
   readonly tabId?: string;
+  /** The Live call this turn runs for, when it does: the device motion it starts is then reported back against that call. */
+  readonly liveWork?: LiveWorkName;
 }
 const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/iu;
 export function isWindowsClientId(value: unknown): value is string {
@@ -33,16 +50,111 @@ export const windowsOriginSchema = {
   required: ['sessionId', 'surface'], additionalProperties: false,
 } as const;
 
-// Separate PI tool requests inherit only the origin bound by the authenticated turn handler.
+// Separate PI tool requests inherit only the origin (and live owner Chat request) bound by the authenticated turn handler.
 const turns = new Map<string, WindowsTurnOrigin>();
-export const windowsTurn = new AsyncLocalStorage<WindowsTurnOrigin | undefined>();
-export function bindWindowsTurn(messageId: string, origin: WindowsTurnOrigin) {
-  turns.set(messageId, origin);
+const turnOwnerRequests = new Map<string, FastifyRequest>();
+// Turns that fell back to PI for safe conversation only (unclassified pre-dispatch failure or close noncommand):
+// PI may answer conversationally, but Windows app, browser, and PC action tools are refused server-side for that turn.
+const blockedActionTurns = new Map<string, { readonly ownerId: string; readonly reason: string }>();
+export const windowsActionsBlockedRefusalMessage =
+  'Windows app, browser, and PC actions are disabled on this turn because fast command classification did not confirm a safe command. Answer conversationally or ask Dan to clarify.';
+export const weatherReportBlockedRefusalMessage =
+  'Windows app, browser, and PC actions are disabled on this turn because fast command classification did not confirm a safe command. Use weather with report: false for a read-only forecast, answer conversationally, or ask Dan to clarify.';
+const blockedWindowsActionTools = new Set([
+  'control_windows',
+  'workspace_command',
+  'workspaces_open',
+  'folio_open',
+  'workspaces_manage',
+  'folio_manage',
+  'pin_restore',
+  'show_knowledge',
+  'create_html_view',
+  'update_html_view',
+  'health_show',
+  'image_generation',
+  'browser_do',
+  'browser_do_shared',
+]);
+// Windows-scoped Voice turns without a validated origin: the scope header names the surface, never authority, so
+// implicit workspace commands (no explicit device) are refused on these turns instead of landing on any desktop.
+const unboundScopeTurns = new Map<string, string>();
+export const windowsUnboundTurn = new AsyncLocalStorage<{ readonly ownerId: string } | undefined>();
+export const windowsUnboundImplicitRefusalMessage =
+  'This Voice turn came from the Windows app, but the app could not be identified, so nothing was sent to any window. Ask Dan to reconnect the Windows app, or have him name a device explicitly.';
+export function markWindowsScopeUnbound(messageId: string, ownerId: string) {
+  unboundScopeTurns.set(messageId, ownerId);
 }
-export function releaseWindowsTurn(messageId: string) { turns.delete(messageId); }
+export function isWindowsScopeUnboundForMessage(ownerId: string, messageId: string): boolean {
+  return unboundScopeTurns.get(messageId)?.toLowerCase() === ownerId.toLowerCase();
+}
+export function assertImplicitWindowsTargetAllowed(ownerId: string): void {
+  const unbound = windowsUnboundTurn.getStore();
+  if (unbound && unbound.ownerId.toLowerCase() === ownerId.toLowerCase()) {
+    throw new ToolRefusal(windowsUnboundImplicitRefusalMessage);
+  }
+}
+export const windowsTurn = new AsyncLocalStorage<WindowsTurnOrigin | undefined>();
+export const windowsActionsBlockedTurn = new AsyncLocalStorage<
+  { readonly ownerId: string; readonly reason: string } | undefined
+>();
+export function isWindowsActionsBlockedInContext(ownerId: string): boolean {
+  const blocked = windowsActionsBlockedTurn.getStore();
+  return blocked !== undefined && blocked.ownerId.toLowerCase() === ownerId.toLowerCase();
+}
+export function assertWindowsActionsAllowed(ownerId: string): void {
+  if (isWindowsActionsBlockedInContext(ownerId)) {
+    throw new ToolRefusal(windowsActionsBlockedRefusalMessage);
+  }
+}
+export function windowsActionsBlockedToolRefusal(
+  tool: { readonly name: string; readonly moduleId?: string },
+  input: unknown,
+): string | undefined {
+  if (blockedWindowsActionTools.has(tool.name) || tool.name.startsWith('pc_') || tool.moduleId === 'pc') {
+    return windowsActionsBlockedRefusalMessage;
+  }
+  if (tool.name === 'weather') {
+    const reportFlag = input !== null && typeof input === 'object' && !Array.isArray(input)
+      ? (input as Record<string, unknown>).report
+      : undefined;
+    if (reportFlag !== false) return weatherReportBlockedRefusalMessage;
+  }
+  return undefined;
+}
+export function bindWindowsTurn(messageId: string, origin: WindowsTurnOrigin, ownerRequest?: FastifyRequest) {
+  blockedActionTurns.delete(messageId);
+  turns.set(messageId, origin);
+  if (ownerRequest) {
+    turnOwnerRequests.set(messageId, ownerRequest);
+  } else {
+    turnOwnerRequests.delete(messageId);
+  }
+}
+export function blockWindowsActionsForTurn(messageId: string, ownerId: string, reason: string) {
+  turns.delete(messageId);
+  turnOwnerRequests.delete(messageId);
+  blockedActionTurns.set(messageId, { ownerId, reason });
+}
+export function releaseWindowsTurn(messageId: string) {
+  turns.delete(messageId);
+  turnOwnerRequests.delete(messageId);
+  blockedActionTurns.delete(messageId);
+  unboundScopeTurns.delete(messageId);
+}
 export function windowsOriginForMessage(ownerId: string, messageId: string) {
+  if (blockedActionTurns.has(messageId)) return undefined;
   const origin = turns.get(messageId);
   return origin?.ownerId === ownerId ? origin : undefined;
+}
+export function windowsOwnerRequestForMessage(ownerId: string, messageId: string): FastifyRequest | undefined {
+  if (blockedActionTurns.has(messageId)) return undefined;
+  const origin = turns.get(messageId);
+  return origin?.ownerId === ownerId ? turnOwnerRequests.get(messageId) : undefined;
+}
+export function isWindowsActionsBlockedForMessage(ownerId: string, messageId: string): string | undefined {
+  const entry = blockedActionTurns.get(messageId);
+  return entry && entry.ownerId.toLowerCase() === ownerId.toLowerCase() ? entry.reason : undefined;
 }
 // Only an authenticated Windows browser origin can name a shared Voice tab.
 export function withVoiceTab(origin: WindowsTurnOrigin | undefined, grant: unknown): WindowsTurnOrigin | undefined {
@@ -54,6 +166,16 @@ export function sharedVoiceTab(origin: WindowsTurnOrigin | undefined) {
   if (!origin?.grant || !origin.tabId || origin.surface !== 'browser') return undefined;
   return { screenDescription: 'The owner shared the originating internal browser tab.',
     windowsTab: { id: origin.tabId, grant: origin.grant } };
+}
+/**
+ * The authenticated owner request a Windows turn acts under: the caller's own request, narrowed to the one shared internal
+ * browser tab when the origin names one. Never builds authority; it only wraps a request the caller already authenticated.
+ */
+export function windowsTurnRequest(request: FastifyRequest, origin: WindowsTurnOrigin): FastifyRequest {
+  const shared = sharedVoiceTab(origin);
+  return shared
+    ? Object.assign(Object.create(request) as FastifyRequest, { requireSharedScreenContext: true, sharedScreenContext: shared })
+    : request;
 }
 export function windowsPresentation(surface: WindowsSurface, tabShared = false): string {
   const sharedBrowser = surface === 'browser' && tabShared;
@@ -78,7 +200,12 @@ export function windowsPresentation(surface: WindowsSurface, tabShared = false):
         'By default, web navigation ("go to", "open", "show me") and reading tasks use the internal browser via browser_do (omitting surface or using surface "panel"); on an unshared internal browser tab, pass url to navigate it, or ask Dan to share the tab before reading what is already on it. ' +
         'Do not start a search-and-type, button/form-entry, key-input or signed-in task in an unshared internal browser tab only to fail after navigation: tell Dan what the internal browser needs and ask whether to share the tab or use the external browser (Chrome) instead of switching silently. ' +
         'Use the external browser (Chrome) (browser_do with surface "chrome" or pc_open) ONLY when Dan explicitly asks for it ("in Chrome", "in my browser", "external"). Act instead of saying a control is missing; pc_ tools handle other PC apps, files, media and windows. Keep the originating tab even if focus changes.';
+  const windowsControlGuidance =
+    'For explicit Windows app controls (Home v2 controls such as enable/disable/recent/resume/show-data, app navigation, or fast shared internal browser controls like scroll/stop/open), ' +
+    'discover control_windows via find_tools and then invoke it once via call_tool with Dan’s resolved request; it validates against the live Windows snapshot, executes once with receipts, and returns the exact outcome so you never repeat or redo the action. ' +
+    'Do not call control_windows without discovering it first, and do not use it for ordinary conversation, mail, calendar, Vault, search, or non-Windows tasks. ';
   return '[Current surface: ' + location + '. The owner has one ongoing Chat. Present results on this Windows client. ' +
     (surface === 'widget' ? 'Keep the reply concise; use desktop Chat for a larger visual. ' : 'Use the right Chat pane for visual results. ') +
+    windowsControlGuidance +
     browserGuidance + ']';
 }

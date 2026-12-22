@@ -160,7 +160,12 @@ class Worker:
                 for agent in ("codex", "copilot"):
                     credentials = await runner._credentials_for(agent, include_github_token=False)
                     credentials.clear()
+                catalogue, digest = runner._load_codex_catalogue()
+                if catalogue is None or digest is None:
+                    raise RuntimeError("Worker Codex model catalogue is missing or invalid")
                 result["credentialsAccessible"] = True
+                result["codex_models_digest"] = digest
+                result["codex_cli_version"] = catalogue["codexCliVersion"]
             elif operation == "delete-session":
                 await runner._stop_running_turn(command["sessionId"], "cancel")
                 await runner._stop_session_client(command["sessionId"])

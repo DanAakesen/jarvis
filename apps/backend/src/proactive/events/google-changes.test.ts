@@ -290,6 +290,27 @@ describe('Google proactive synchronization', () => {
     expect(requested).toContain('/users/me/messages/b');
   });
 
+  it('keeps the healthy messages of a Gmail thread readable beside one that cannot be read', async () => {
+    const f = fixture(path => {
+      if (path.pathname === '/users/me/threads/t') return { id: 't', messages: [{ id: 'a' }, { id: 'b' }, { id: 'c' }] };
+      if (path.pathname.endsWith('/attachments/x')) throw new GoogleApiError('not-found', 404);
+      if (path.pathname.endsWith('/b')) throw new GoogleApiError('rejected', 413, 'too-large');
+      const part = (body: Record<string, unknown>, headers: { name: string; value: string }[] = []) =>
+        ({ internalDate: '1750000000000', payload: { headers, mimeType: 'text/plain', body } });
+      return path.pathname.endsWith('/c') ? part({ attachmentId: 'x', size: 10 })
+        : part({ data: Buffer.from('Kære Dan, kan du svare?', 'latin1').toString('base64url') }, [{ name: 'Content-Type', value: 'text/plain; charset=ISO-8859-1' }]);
+    });
+    const tools = createGoogleModule(f.google, { timeZone: 'Europe/Copenhagen' }).tools;
+    const result = await tools.find(tool => tool.name === 'mail_search')!.execute({ threadId: 't', maxResults: 3 }, {} as FastifyRequest, new AbortController().signal);
+    expect(result).toMatchObject({ truncated: false, messages: [
+      { id: 'a', body: 'Kære Dan, kan du svare?', contentWarnings: [] },
+      { id: 'b', body: '', contentWarnings: ['This message is too large to read.'] },
+      { id: 'c', bodySource: 'unavailable' },
+    ] });
+    expect((result as { messages: { contentWarnings: string[] }[] }).messages[2]!.contentWarnings)
+      .toContain('Text-body retrieval exceeds the supported size or request limit.');
+  });
+
   it('mirrors eligible upcoming events on calendar sync, stays silent on add/accept/tentative, and wakes once on work decline', async () => {
     const mirrorEmail = 'work@example.com';
     let retiring: string[] = [];

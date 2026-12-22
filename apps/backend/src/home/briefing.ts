@@ -1,0 +1,514 @@
+import { createHash, randomUUID } from 'node:crypto';
+import { z } from 'zod';
+import {
+  homeBriefingItemSchema, homeBriefingSchema, type HomeBriefing, type HomeBriefingConflict,
+  type HomeBriefingFeedback, type HomeBriefingItem, type HomeBriefingRef, type HomeBriefingRefresh,
+} from '@jarvis/contracts';
+import { BriefingEvidence, containsIdentifier } from './briefing-evidence.js';
+import { homeInstructionForModel } from './instructions.js';
+import { hasCredentialMarker } from '../core/memory-policy.js';
+import { retainsObservedText, type PiSituationService, type PiSituationView } from '../pi/situation.js';
+import { copiesSubject, normalizeEvidence } from '../proactive/evidence-policy.js';
+import { findingAllowed, hasTravelEvidence, proactiveEvidenceSourcesAllowed, suggestionScopeWord } from '../proactive/policy.js';
+import { dayKey, localTimeLabel } from '../proactive/time.js';
+import { findingCategories, type ProactiveSettings } from '../proactive/types.js';
+
+const draft = z.strictObject({
+  headline: z.string().max(120), body: z.string().max(400),
+  highlights: z.array(z.string().max(64)).min(1).max(2),
+  expiresAt: z.iso.datetime(), category: z.enum(findingCategories),
+  scope: z.enum(['personal', 'work', 'unknown']),
+  refIds: z.array(z.string().min(1).max(120)).min(1).max(4),
+});
+export const briefingSubmission = z.strictObject({ items: z.array(draft).max(7) });
+type Draft = z.infer<typeof draft>;
+type Entry = Pick<Draft, 'refIds' | 'scope' | 'category'> & {
+  item: HomeBriefingItem; stamps: string[];
+};
+type Document = {
+  generatedAt: string | null;
+  assessmentId?: string;
+  pending: boolean;
+  requestedAt: number;
+  entries: Entry[];
+  dismissed: { copy: string; evidence: string }[];
+  /** Digest of the usable evidence behind the last published assessment; a different digest is a material change. */
+  basis?: string;
+  /** Set when Dan dismissed the last item, so a dismissed assessment is not mistaken for an intentionally empty one. */
+  closed?: 'dismissed';
+};
+export interface BriefingStore {
+  read(signal?: AbortSignal): Promise<{ revision: string; state: Document } | null>;
+  save(expected: string | null, state: Document, signal?: AbortSignal): Promise<boolean>;
+}
+export type BriefingAssessment = {
+  prompt: string;
+  stage(input: unknown): boolean;
+  publish(signal: AbortSignal): Promise<'published' | 'skipped' | 'superseded'>;
+  /**
+   * Whether the stored assessment is still the one this was planned against and a manual request it serves is still
+   * pending. False means another replica or PI has published since, so a paid call would duplicate it.
+   */
+  current(signal: AbortSignal): Promise<boolean>;
+  /** Items staged for publication; zero is an intentionally empty assessment. */
+  items(): number;
+};
+type Options = {
+  store: BriefingStore;
+  situation: Pick<PiSituationService, 'read'>;
+  settings(signal: AbortSignal): Promise<ProactiveSettings | null>;
+  budget(settings: ProactiveSettings, at: Date): Promise<'budget' | 'unavailable' | 'ok'>;
+  /** The person's saved Home briefing instruction, verbatim. An empty string is a deliberate empty instruction, never a missing one. */
+  instruction(): Promise<string>;
+  now(): Date;
+  /** Called after a manual request is saved so an independent generator can act at once. It must not throw or block. */
+  onRequested?(): void;
+};
+
+const minute = 60_000;
+const maxAge = 24 * 60 * minute;
+export const unavailableBriefing: HomeBriefing = { state: 'unavailable', generatedAt: null, items: [] };
+const digest = (data: unknown) => createHash('sha256').update(JSON.stringify(data)).digest('hex');
+const copyKey = (item: HomeBriefingItem) => digest(normalizeEvidence(item.headline + ' ' + item.body));
+const financialDetail = /(?:\p{Sc}\s*\d|\d[\d.,]*\s*(?:\p{Sc}|dkk|usd|eur|kr\b)|\b(?:dkk|usd|eur|kr)\s*\d)/iu;
+const privateCopy = /https?:\/\/|<[^>]+>|\*\*|`|\[[^\]]+\]\(|\S+@\S+\.\S+|^(?:from|subject|fra|emne):/iu;
+
+const evidenceKey = (stamps: string[]) => digest([...stamps].sort());
+const identity = (entry: Entry) => digest([copyKey(entry.item), evidenceKey(entry.stamps), entry.scope, entry.category]);
+const dismissalFor = (entry: Entry) => ({
+  copy: copyKey(entry.item), evidence: digest([evidenceKey(entry.stamps), normalizeEvidence(entry.item.body)]),
+});
+const suppressed = (state: Document, entry: Entry) => {
+  const key = dismissalFor(entry);
+  return state.dismissed.some(d => d.copy === key.copy || d.evidence === key.evidence);
+};
+
+// Check either direction, including a quotation inside original prose. The candidate is bounded to 521 characters.
+function overlapsMail(copy: string, source: string) {
+  if (source.length < 12 || copy.length < 12) return false;
+  if (copy.includes(source) || source.includes(copy)) return true;
+  for (let i = 0; i + 24 <= copy.length; i++) {
+    if (source.includes(copy.slice(i, i + 24))) return true;
+  }
+  return false;
+}
+
+// Digest of the evidence a model could use. A different digest means something material changed.
+// The version changes only when what a candidate carries changes, so one reassessment follows such a release.
+const candidateShape = 'observed-text-v1';
+function basisOf(view: PiSituationView, settings: ProactiveSettings, at: number) {
+  const state = view.state;
+  const refs = (state?.refs ?? []).filter(r => refUsable(view, settings, r, at))
+    .map(r => [r.id, material(state!, r.id, r.materialHash!)]).sort((a, b) => a[0]!.localeCompare(b[0]!));
+  return digest([candidateShape, settings.sources, settings.categories, settings.suggestionScope, refs]);
+}
+
+// A ref that has only a label is still offered when its source keeps no text (mail, location). For any other source the
+// text is read once per process, so until it arrives the ref cannot be judged and counts as pending, not as quiet.
+function candidatesOf(view: PiSituationView, settings: ProactiveSettings, at: number) {
+  const state = view.state;
+  if (!state) return { offered: [], pending: 0 };
+  const offered: {
+    refId: string; source: string; label: string; expiresAt: string | null;
+    facts: string[]; followUps: { text: string; dueAt: string | null }[]; evidence?: string;
+  }[] = [];
+  let pending = 0;
+  for (const r of state.refs) {
+    if (!refUsable(view, settings, r, at)) continue;
+    const facts = state.facts.filter(f => !f.stale && f.refIds.includes(r.id)).map(f => f.text.slice(0, 300));
+    const followUps = state.followUps.filter(f => f.refIds.includes(r.id)).map(f => ({ text: f.text.slice(0, 200), dueAt: f.dueAt }));
+    const seen = view.observed?.get(r.id);
+    const text = seen && seen.materialHash === r.materialHash ? seen.text : undefined;
+    if (text === undefined && !facts.length && !followUps.length && view.observed && retainsObservedText(r.source)) {
+      pending += 1;
+      continue;
+    }
+    // The scope policy in refUsable already read the whole fact, so this bounded text cannot hold a contradicting scope.
+    offered.push({
+      refId: r.id, source: r.source, label: r.label.slice(0, 120), expiresAt: r.expiresAt ?? null, facts, followUps,
+      ...(text ? { evidence: text } : {}),
+    });
+  }
+  return { offered, pending };
+}
+
+function material(state: NonNullable<PiSituationView['state']>, id: string, hash: string) {
+  const facts = state.facts.filter(f => f.refIds.includes(id)).map(f => [f.id, f.text]);
+  const followUps = state.followUps.filter(f => f.refIds.includes(id));
+  return digest([id, hash, facts, followUps]);
+}
+
+const windowKey = (at: Date) => {
+  const hour = Number(localTimeLabel(at).slice(0, 2));
+  return dayKey(at) + (hour < 6 ? 'night' : hour < 11 ? 'morning' : hour < 15 ? 'midday' : 'late');
+};
+
+export type BriefingTrigger = 'manual' | 'never' | 'scheduled' | 'material';
+export type BriefingPlan =
+  | { kind: 'skip'; reason: 'unavailable' | 'paused' | 'idle' | 'waiting_for_sources' }
+  | { kind: 'empty' | 'run'; trigger: BriefingTrigger; basis: string; requestedAt: number; assessment: BriefingAssessment };
+export type BriefingInspection = {
+  assessment: 'never' | 'ready' | 'empty' | 'expired' | 'dismissed';
+  blocked?: 'paused' | 'unavailable';
+  generatedAt: string | null;
+  queued: boolean;
+  /** A request is pending but no source is fresh, so nothing can serve it yet. */
+  waiting: boolean;
+  /** Nothing can be judged now: no source is fresh, or the fresh ones have not delivered their text since this process started. */
+  starved: boolean;
+};
+/** Upper bound of the JSON-encoded prompt in bytes. Bytes, not characters: a character can take up to four. */
+export const homePromptMaxBytes = 16_000;
+const encodedBytes = (prompt: string) => Buffer.byteLength(JSON.stringify(prompt), 'utf8');
+// How long before the last valid item lapses a replacement is planned.
+const expiryLead = 30 * 60_000;
+
+const oppositeScope = (settings: ProactiveSettings) =>
+  settings.suggestionScope === 'all' ? undefined : settings.suggestionScope === 'personal' ? 'work' : 'personal';
+
+/** The saved instruction as the model reads it. The one rule for both paths is `homeInstructionForModel`. */
+const instructionData = (saved: string) => homeInstructionForModel(saved).text;
+
+// The text-independent checks a ref must pass before an item may cite it or the generator may offer it.
+function refUsable(view: PiSituationView, settings: ProactiveSettings, ref: NonNullable<PiSituationView['state']>['refs'][number], at: number) {
+  if (!ref.materialHash || !ref.verifiedAt || !view.freshSources.includes(ref.source) ||
+      !proactiveEvidenceSourcesAllowed(settings, [ref.source]) ||
+      !(Date.parse(ref.verifiedAt) <= at && Date.parse(ref.verifiedAt) > at - maxAge) ||
+      (ref.expiresAt && Date.parse(ref.expiresAt) <= at)) return false;
+  if ((ref.source === 'weather' && !settings.categories.weather) || (ref.source === 'travel' && !settings.categories.travel)) return false;
+  const opposite = oppositeScope(settings);
+  const policy = view.evidence?.get(ref.id);
+  // Pre-migration receipts acquire policy metadata on their next normal observation.
+  if (view.evidence && !policy && (ref.source === 'mail' || opposite)) return false;
+  return !(opposite && (policy?.scope === opposite || policy?.scope === 'mixed'));
+}
+
+// Only refs retained by the situation authority and seen in this activation are eligible.
+// Reobserving identical material keeps votes. Changes to attached facts, watches or follow-ups retire the copy.
+function stampsFor(view: PiSituationView, settings: ProactiveSettings, entry: Omit<Entry, 'stamps'>, at: number) {
+  const { item, category, scope, refIds } = entry;
+  const state = view.state;
+  if (!state || !Number.isFinite(Date.parse(item.expiresAt)) || Date.parse(item.expiresAt) <= at ||
+      Date.parse(item.expiresAt) > at + maxAge || !refIds.length || new Set(refIds).size !== refIds.length) return;
+  const stamps: string[] = [];
+  // The Lock Screen and widgets show the headline and highlights without opening Jarvis, so they carry the strictest rules.
+  const glance = [item.headline, ...item.highlights];
+  const text = [item.headline, item.body, ...item.highlights].join(' ');
+  if (hasCredentialMarker(text) || privateCopy.test(text) || glance.some(value => financialDetail.test(value)) ||
+      !findingAllowed(settings, category, scope, hasTravelEvidence(text, []) ? ['travel'] : [])) return;
+  const normalized = normalizeEvidence(text);
+  const identifiers = [
+    ...state.refs.flatMap(r => [r.id, r.identity, r.materialHash]),
+    ...state.facts.map(f => f.id), ...state.followUps.map(f => f.id),
+  ];
+  if (identifiers.some(id => id && containsIdentifier(text, normalized, id))) return;
+  // A copied subject remains private even if the draft cites a different source.
+  if (view.evidence && copiesSubject(normalized, view.evidence.values())) return;
+  const opposite = oppositeScope(settings);
+  if (opposite && suggestionScopeWord(text, opposite)) return;
+  const sources = refIds.map(id => state.refs.find(r => r.id === id)?.source);
+  if ((sources.includes('weather') || category === 'weather') &&
+      (!sources.includes('weather') || !sources.includes('calendar') || !settings.categories.weather)) return;
+  if (sources.includes('travel') && !settings.categories.travel) return;
+  for (const id of refIds) {
+    const ref = state.refs.find(r => r.id === id);
+    if (!ref || !refUsable(view, settings, ref, at)) return;
+    const facts = state.facts.filter(f => f.refIds.includes(id)).map(f => f.text);
+    if (opposite && suggestionScopeWord([ref.label, ref.identity, ...facts].join(' '), opposite)) return;
+    if (ref.source === 'mail' && [ref.label, ...facts].some(value => overlapsMail(normalized, normalizeEvidence(value)))) return;
+    if (['health', 'nutrition'].includes(ref.source) && glance.some(value => /\d/u.test(value))) return;
+    stamps.push(material(state, id, ref.materialHash!));
+  }
+  return stamps;
+}
+
+// A read may safely be abandoned. A dispatched write must settle before the wake records its outcome.
+async function boundedRead<T>(signal: AbortSignal, read: () => Promise<T>): Promise<T> {
+  signal.throwIfAborted();
+  let stop!: () => void;
+  const aborted = new Promise<never>((_, reject) => {
+    stop = () => reject(signal.reason);
+    signal.addEventListener('abort', stop, { once: true });
+  });
+  try { return await Promise.race([read(), aborted]); }
+  finally { signal.removeEventListener('abort', stop); }
+}
+
+export function createHomeBriefing(options: Options) {
+  const { store, now } = options;
+  async function snapshot(signal: AbortSignal, activation?: PiSituationView) {
+    const settings = await options.settings(signal);
+    if (!settings || settings.paused || !Object.values(settings.sources).some(Boolean)) return;
+    const [row, view] = await Promise.all([store.read(signal), activation ?? options.situation.read(signal)]);
+    signal.throwIfAborted();
+    const state: Document = row?.state ?? { generatedAt: null, pending: false, requestedAt: 0, entries: [], dismissed: [] };
+    const at = now().getTime();
+    const valid = (entry: Entry) => {
+      const stamps = stampsFor(view, settings, entry, at);
+      return stamps && stamps.every((value, i) => value === entry.stamps[i]) &&
+        !suppressed(state, entry);
+    };
+    const entries = state.entries.filter(valid);
+    const current = homeBriefingSchema.parse({
+      state: entries.length ? 'ready' : 'empty', generatedAt: state.generatedAt, items: entries.map(e => e.item),
+    });
+    return { current, state, entries, settings, valid, view, save: (next: Document) => {
+      signal.throwIfAborted();
+      return store.save(row?.revision ?? null, next, signal);
+    } };
+  }
+  async function read(signal: AbortSignal) {
+    return (await snapshot(signal))?.current ?? unavailableBriefing;
+  }
+  async function resolve(ref: HomeBriefingRef, signal: AbortSignal) {
+    const current = await read(signal);
+    const item = current.items.find(i => i.id === ref.id && i.revision === ref.revision);
+    if (!item) return current.state === 'unavailable' ? 'unavailable' : 'stale';
+    return { headline: item.headline, body: item.body };
+  }
+  async function feedback(id: string, input: HomeBriefingFeedback, signal: AbortSignal): Promise<HomeBriefing | HomeBriefingConflict> {
+    for (let attempt = 0; attempt < 4; attempt++) {
+      const snap = await snapshot(signal);
+      const target = snap?.entries.find(e => e.item.id === id && e.item.revision === input.expectedRevision);
+      if (!snap || !target) return { error: 'stale_briefing', current: snap?.current ?? unavailableBriefing };
+      const next = { ...snap.state, entries: snap.entries };
+      if (input.action === 'dismiss') {
+        next.entries = snap.entries.filter(e => e !== target);
+        const dismissal = dismissalFor(target);
+        next.dismissed = [...next.dismissed, dismissal].slice(-256);
+        if (!next.entries.length) next.closed = 'dismissed';
+      } else {
+        target.item = { ...target.item, feedback: input.action, revision: randomUUID() };
+      }
+      if (await snap.save(next)) return read(signal);
+    }
+    throw new Error('briefing_contention');
+  }
+  async function refresh(signal: AbortSignal): Promise<HomeBriefingRefresh> {
+    for (let attempt = 0; attempt < 4; attempt++) {
+      const snap = await snapshot(signal);
+      const result = (outcome: HomeBriefingRefresh['outcome'], retryAfterSeconds: number | null = null) =>
+        ({ outcome, retryAfterSeconds, current: snap?.current ?? unavailableBriefing });
+      if (!snap) return result('paused');
+      const at = now();
+      const budget = await options.budget(snap.settings, at);
+      if (budget !== 'ok') return result(budget);
+      const elapsed = at.getTime() - snap.state.requestedAt;
+      if (snap.state.pending && elapsed < maxAge) return result('coalesced');
+      if (snap.state.requestedAt && elapsed < 15 * minute) return result('cooldown', Math.ceil((15 * minute - elapsed) / 1000));
+      if (await snap.save({ ...snap.state, pending: true, requestedAt: at.getTime() })) {
+        try { options.onRequested?.(); } catch { /* the saved request is the durable signal; the ticker still finds it */ }
+        return result('queued');
+      }
+    }
+    throw new Error('briefing_contention');
+  }
+  async function prepare(view: PiSituationView, changed: boolean, signal: AbortSignal, wake: string | BriefingEvidence = ''): Promise<BriefingAssessment | undefined> {
+    const snap = await snapshot(signal, view);
+    if (!snap) return;
+    const { state } = snap;
+    const at = now();
+    const previous = state.generatedAt && new Date(state.generatedAt);
+    const due = localTimeLabel(at) >= '06:00' && (!previous || windowKey(previous) !== windowKey(at));
+    const requested = state.pending && at.getTime() - state.requestedAt < maxAge;
+    if (!requested && !due && (!changed || (previous && at.getTime() - previous.getTime() < 15 * minute))) return;
+    const instruction = await options.instruction();
+    signal.throwIfAborted();
+    const prior = snap.entries.map(({ item, refIds }) => [refIds[0], item.headline, item.feedback]);
+    return build(snap, view, wake, JSON.stringify({ instruction: instructionData(instruction), prior }));
+  }
+  function build(snap: NonNullable<Awaited<ReturnType<typeof snapshot>>>, view: PiSituationView, wake: string | BriefingEvidence, prompt: string): BriefingAssessment {
+    const { state, settings } = snap;
+    const at = now();
+    const evidence = typeof wake === 'string' ? BriefingEvidence.fromText(wake) : wake;
+    const assessmentId = randomUUID();
+    const basis = basisOf(view, settings, at.getTime());
+    let staged: Entry[] | undefined;
+    return {
+      prompt,
+      stage(input) {
+        const parsed = briefingSubmission.safeParse(input);
+        if (!parsed.success || staged) return false;
+        const entries: Entry[] = [];
+        for (const { refIds, category, scope, ...copy } of parsed.data.items) {
+          const item = homeBriefingItemSchema.safeParse({ ...copy, id: randomUUID(), revision: randomUUID(), feedback: null });
+          if (!item.success) return false;
+          // Catch pasted correspondence in the supplied wake without reading or retaining another copy of a mailbox.
+          if (evidence.matches(copy.headline, copy.body)) return false;
+          const data = { item: item.data, refIds, category, scope };
+          const stamps = stampsFor(view, settings, data, at.getTime());
+          if (!stamps || suppressed(state, { ...data, stamps }) ||
+              entries.some(e => evidenceKey(e.stamps) === evidenceKey(stamps) || copyKey(e.item) === copyKey(data.item))) return false;
+          entries.push({ ...data, stamps });
+        }
+        staged = entries;
+        return true;
+      },
+      async publish(publicationSignal) {
+        if (!staged) return 'skipped';
+        for (let attempt = 0; attempt < 4; attempt++) {
+          if (publicationSignal.aborted) return 'skipped';
+          const latest = await boundedRead(publicationSignal, () => snapshot(publicationSignal)).catch(error => {
+            if (publicationSignal.aborted) return null;
+            throw error;
+          });
+          if (publicationSignal.aborted) return 'skipped';
+          if (!latest || latest.state.assessmentId !== state.assessmentId || !staged.every(latest.valid)) return 'superseded';
+          // An empty assessment keeps whatever is still valid at this moment, at its original expiry and with its feedback.
+          const entries = !staged.length ? latest.entries : staged.map(entry => {
+            const prior = latest.entries.find(e => identity(e) === identity(entry));
+            if (!prior) return entry;
+            const same = prior.item.headline === entry.item.headline && prior.item.body === entry.item.body &&
+              prior.item.expiresAt === entry.item.expiresAt && digest(prior.item.highlights) === digest(entry.item.highlights);
+            return { ...entry, item: { ...entry.item, id: prior.item.id, feedback: prior.item.feedback,
+              revision: same ? prior.item.revision : entry.item.revision } };
+          });
+          try {
+            const kept: Document = { ...latest.state };
+            delete kept.closed;
+            // Accepted assessments move generatedAt strictly forward, even across replicas with skewed clocks.
+            const previousAt = latest.state.generatedAt ? Date.parse(latest.state.generatedAt) : 0;
+            const generatedAt = new Date(Math.max(now().getTime(), previousAt + 1)).toISOString();
+            if (await latest.save({ ...kept, entries, assessmentId, generatedAt, basis,
+              pending: latest.state.pending && latest.state.requestedAt !== state.requestedAt })) return 'published';
+          } catch (error) {
+            // Cancellation or a lost acknowledgement may race a committed CAS. Never retry an ambiguous write.
+            const check = AbortSignal.timeout(3000);
+            const observed = await boundedRead(check, () => store.read(check));
+            if (observed?.state.assessmentId === assessmentId) return 'published';
+            if (observed?.state.assessmentId !== state.assessmentId) return 'superseded';
+            throw error;
+          }
+        }
+        throw new Error('briefing_contention');
+      },
+      async current(checkSignal) {
+        const latest = await boundedRead(checkSignal, () => snapshot(checkSignal));
+        if (!latest || latest.state.assessmentId !== state.assessmentId) return false;
+        return !state.pending || (latest.state.pending && latest.state.requestedAt === state.requestedAt);
+      },
+      items: () => staged?.length ?? 0,
+    };
+  }
+  /** The independent generator's decision. It reads the situation but never calls a model. */
+  async function plan(signal: AbortSignal): Promise<BriefingPlan> {
+    const settings = await options.settings(signal);
+    if (!settings || !Object.values(settings.sources).some(Boolean)) return { kind: 'skip', reason: 'unavailable' };
+    if (settings.paused) return { kind: 'skip', reason: 'paused' };
+    const view = await options.situation.read(signal);
+    const snap = await snapshot(signal, view);
+    if (!snap) return { kind: 'skip', reason: 'unavailable' };
+    const { state } = snap;
+    const at = now();
+    const atMs = at.getTime();
+    const basis = basisOf(view, settings, atMs);
+    const previous = state.generatedAt ? new Date(state.generatedAt) : undefined;
+    const manual = state.pending && atMs - state.requestedAt < maxAge;
+    const due = localTimeLabel(at) >= '06:00' && (!previous || windowKey(previous) !== windowKey(at));
+    const changed = state.basis !== basis;
+    const latestExpiry = Math.max(0, ...snap.entries.map(e => Date.parse(e.item.expiresAt)));
+    const trigger: BriefingTrigger | undefined = manual ? 'manual'
+      : !previous ? 'never'
+      : due && (changed || (!snap.entries.length && state.entries.length)) ? 'scheduled'
+      // Everything published has expired or gone stale: renew it within the hour rather than at the next morning window.
+      : !snap.entries.length && state.entries.length && atMs - previous.getTime() >= 60 * minute ? 'scheduled'
+      // Assess once, before the last valid item lapses. An accepted assessment moves generatedAt past the window, so this cannot repeat.
+      : snap.entries.length && latestExpiry - atMs <= expiryLead && previous.getTime() < latestExpiry - expiryLead ? 'scheduled'
+      : state.basis !== undefined && changed && atMs - previous.getTime() >= 15 * minute ? 'material'
+      : undefined;
+    if (!trigger) return { kind: 'skip', reason: 'idle' };
+    const { offered: candidates, pending } = candidatesOf(view, settings, atMs);
+    const requestedAt = manual ? state.requestedAt : 0;
+    if (!candidates.length) {
+      // A fresh source whose text has not arrived yet is not a quiet one. Waiting costs a minute; a false "nothing" costs a morning.
+      if (!view.freshSources.length || pending) return { kind: 'skip', reason: 'waiting_for_sources' };
+      // Sources are fresh but offer nothing worth saying: publish that fact without a model call.
+      const assessment = build(snap, view, '', '');
+      assessment.stage({ items: [] });
+      return { kind: 'empty', trigger, basis, requestedAt, assessment };
+    }
+    const instruction = instructionData(await options.instruction());
+    signal.throwIfAborted();
+    const prior = snap.entries.map(({ item, refIds }) => [refIds[0], item.headline, item.feedback]);
+    const summary = view.state?.summary.slice(0, 600) ?? '';
+    const compose = (kept: typeof candidates, context = true) => JSON.stringify({
+      now: at.toISOString(), instruction, prior: context ? prior : [], summary: context ? summary : '', candidates: kept,
+    });
+    const fits = (prompt: string) => encodedBytes(prompt) <= homePromptMaxBytes;
+    let kept = candidates;
+    while (kept.length > 1 && !fits(compose(kept))) kept = kept.slice(0, -1);
+    // One candidate can still be too large (many long non-ASCII facts): shed its detail from the end, then the context.
+    const first = kept[0]!;
+    let prompt = compose(kept);
+    for (let n = Math.max(first.facts.length, first.followUps.length); !fits(prompt) && n > 0; n--) {
+      prompt = compose([{ ...first, facts: first.facts.slice(0, n - 1), followUps: first.followUps.slice(0, n - 1) }]);
+    }
+    // The model port measures the real request and refuses one that still exceeds the bound.
+    if (!fits(prompt)) {
+      const label = { ...first, facts: [], followUps: [] };
+      delete label.evidence;
+      prompt = compose([label], false);
+    }
+    const assessment = build(snap, view, '', prompt);
+    return { kind: 'run', trigger, basis, requestedAt, assessment };
+  }
+  /** Read-only state for the status endpoint. Never calls a model. */
+  async function inspect(signal: AbortSignal): Promise<BriefingInspection> {
+    const settings = await options.settings(signal);
+    const at = now().getTime();
+    const row = await store.read(signal);
+    const state = row?.state;
+    const blocked = !settings || !Object.values(settings.sources).some(Boolean) ? 'unavailable' as const
+      : settings.paused ? 'paused' as const : undefined;
+    const snap = blocked ? undefined : await snapshot(signal);
+    const live = snap ? snap.entries.length : (state?.entries.filter(e => Date.parse(e.item.expiresAt) > at).length ?? 0);
+    const assessment = !state || state.generatedAt === null ? 'never' as const
+      : live ? 'ready' as const
+      : !state.entries.length ? (state.closed ? 'dismissed' as const : 'empty' as const)
+      : 'expired' as const;
+    const pending = !!state && state.pending && at - state.requestedAt < maxAge;
+    // A request only counts as queued while a run could still serve it; without fresh sources it waits unserved.
+    const fresh = !!snap && snap.view.freshSources.length > 0;
+    const judged = snap && fresh ? candidatesOf(snap.view, snap.settings, at) : undefined;
+    return {
+      assessment, ...(blocked ? { blocked } : {}), generatedAt: state?.generatedAt ?? null,
+      queued: pending && (blocked ? true : fresh), waiting: pending && !blocked && !fresh,
+      starved: !blocked && !!snap && (!judged || (judged.offered.length === 0 && judged.pending > 0)),
+    };
+  }
+  // A failed manual request must not linger as pending, which would look like a retry loop.
+  async function clearRequest(requestedAt: number, signal: AbortSignal) {
+    for (let attempt = 0; attempt < 4; attempt++) {
+      const row = await store.read(signal);
+      if (!row || !row.state.pending || row.state.requestedAt !== requestedAt) return false;
+      if (await store.save(row.revision, { ...row.state, pending: false }, signal)) return true;
+    }
+    return false;
+  }
+  return { read, resolve, feedback, refresh, prepare, plan, inspect, clearRequest };
+}
+export type HomeBriefingService = ReturnType<typeof createHomeBriefing>;
+
+export class BriefingTurnError extends Error {
+  constructor(readonly status: 'stale' | 'unavailable') {
+    super(status === 'stale' ? 'stale_briefing' : 'briefing_unavailable');
+  }
+}
+
+// Keep the opaque selection in the request closure. Never serialize it into conversation history or tool context.
+export function briefingTurn(
+  ref: HomeBriefingRef, service: Pick<HomeBriefingService, 'resolve'>, currentOrigin: () => boolean,
+  reject?: (status: 'stale' | 'unavailable') => void,
+) {
+  return {
+    async resolve(signal: AbortSignal) {
+      const item = await service.resolve(ref, AbortSignal.any([signal, AbortSignal.timeout(5000)])).catch(() => 'unavailable' as const);
+      signal.throwIfAborted();
+      if (typeof item !== 'string' && currentOrigin()) return item;
+      const status = typeof item === 'string' ? item : 'unavailable';
+      reject?.(status);
+      throw new BriefingTurnError(status);
+    },
+  };
+}
+export type BriefingTurn = ReturnType<typeof briefingTurn>;

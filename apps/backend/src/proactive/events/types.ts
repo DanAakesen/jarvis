@@ -7,6 +7,16 @@ export type OutreachRating = 'up' | 'down';
 
 export const EVENT_SUMMARY_MAX = 400;
 export const EVENT_DETAIL_MAX_BYTES = 4_096;
+const HOUR_MS = 60 * 60_000;
+export const EVENT_MAX_AGE_MS = 24 * HOUR_MS;
+/** A feed is polled for articles from the last 48 hours, so an article found late in that window is still reviewed. */
+export const NEWS_EVENT_MAX_AGE_MS = 48 * HOUR_MS;
+
+/** How long after the subject happened an event may still be reviewed when it is first found. */
+export function eventMaxAgeMs(event: Pick<ProactiveEventInput, 'source'>): number {
+  return event.source === 'news' ? NEWS_EVENT_MAX_AGE_MS : EVENT_MAX_AGE_MS;
+}
+
 export const EVENT_SOURCE_PATTERN = /^[a-z][a-z0-9_.-]{0,63}$/u;
 export const EVENT_KIND_PATTERN = /^[a-z][a-z0-9_.:-]{0,95}$/u;
 
@@ -94,13 +104,16 @@ export function isOwnerEvent(event: Pick<ProactiveEventInput, 'source' | 'kind' 
   return eventClass(event) === 'owner';
 }
 
-/** Claim order: owner class first, then the order events arrived. Background starvation is bounded by that arrival order. */
+// Break ties before the bounded scoring window, and after PI's score. Keep the owner class first.
+function importanceOrder(event: Pick<QueuedEvent, 'signals'>) {
+  return event.signals?.importance === 'critical' ? 0 : event.signals?.importance === 'high' ? 1 : 2;
+}
 export function compareEventsForClaim(
-  left: Pick<QueuedEvent, 'source' | 'kind' | 'detail' | 'receivedAt'>,
-  right: Pick<QueuedEvent, 'source' | 'kind' | 'detail' | 'receivedAt'>,
+  left: Pick<QueuedEvent, 'source' | 'kind' | 'detail' | 'receivedAt' | 'signals'>,
+  right: Pick<QueuedEvent, 'source' | 'kind' | 'detail' | 'receivedAt' | 'signals'>,
 ): number {
   return Number(!isOwnerEvent(left)) - Number(!isOwnerEvent(right)) ||
-    left.receivedAt.getTime() - right.receivedAt.getTime();
+    importanceOrder(left) - importanceOrder(right) || left.receivedAt.getTime() - right.receivedAt.getTime();
 }
 
 const sqlLiteral = (value: string) => `N'${value.replaceAll("'", "''")}'`;
@@ -124,7 +137,7 @@ export const PROMPT_X_WATCH_EVENT_SQL_PREDICATE =
   `NOT IN (N'already_notified', N'inbox_only'))`;
 
 /** Owner class sorts first. */
-export const EVENT_CLAIM_ORDER_SQL = `CASE WHEN ${OWNER_EVENT_SQL_PREDICATE} THEN 0 ELSE 1 END, received_at, id`;
+export const EVENT_CLAIM_ORDER_SQL = `CASE WHEN ${OWNER_EVENT_SQL_PREDICATE} THEN 0 ELSE 1 END, CASE signal_importance WHEN 'critical' THEN 0 WHEN 'high' THEN 1 ELSE 2 END, received_at, id`;
 
 /** The Proactive source switch that governs a bare event source, if there is one: GitHub and Worker results belong to Factory. */
 export function eventSourceSwitch(source: string): SourceId | undefined {
@@ -184,7 +197,7 @@ export interface QueuedEvent {
   materialHash?: string | null;
   notBeforeAt?: Date | null;
   signals?: EventSignals | undefined;
-  /** Set once the event is scored against the owner's priorities policy. */
+  /** Set once the event is scored by the priority screen. */
   priority?: EventPriority | undefined;
   /** How many similar events were folded into this one instead of waking the brain separately. */
   collapsedCount?: number | undefined;
@@ -195,7 +208,8 @@ export interface QueuedEvent {
 }
 
 export interface ProactiveEventSink {
-  enqueue(event: ProactiveEventInput): Promise<void>;
+  /** A sink that can tell reports what the queue did; one that cannot returns nothing, and callers must not rely on it. */
+  enqueue(event: ProactiveEventInput): Promise<void | { inserted: boolean; updated?: boolean }>;
 }
 
 export const outreachCategories = [
@@ -230,6 +244,9 @@ export interface OutreachRecord extends OutreachDecision {
   pushedAt: string | null;
   rating: OutreachRating | null;
   ratingNote: string | null;
+  ratedAt?: string | null;
+  /** The chat message that carried this outreach, when it was a PI message (the full text, not a 400 character cut). */
+  messageId?: string | null;
   createdAt: string;
 }
 

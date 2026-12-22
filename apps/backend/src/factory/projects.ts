@@ -1,3 +1,4 @@
+import { factoryProjectDefaultsOptions } from '@jarvis/contracts';
 import type { FastifyInstance, FastifyPluginAsync } from 'fastify';
 import { readSettings } from '../core/settings.js';
 import type { GitHubRepositoryCatalog, GitHubRepositoryListing } from '../github-app.js';
@@ -90,7 +91,7 @@ export const projectFields = {
   default_branch: { type: 'string', minLength: 1, maxLength: 255, pattern: '\\S' },
   default_agent: { type: 'string', enum: ['codex', 'copilot'] },
   policy: { type: 'string', enum: ['deliver_pr', 'complete_without_deployment'] },
-  merge_rules: { anyOf: [{ type: 'string', maxLength: 4000 }, { type: 'null' }] },
+  merge_rules: { type: ['string', 'null'], maxLength: 4000 },
   sandbox_size: { type: 'string', enum: ['1x2', '2x4'] },
   tech: { type: 'string', minLength: 1, maxLength: 32, pattern: '^[a-z][a-z0-9_.-]*$(?![\\s\\S])' },
   max_parallel_tasks: { type: 'integer', minimum: 1, maximum: 2147483647 },
@@ -146,7 +147,13 @@ function storeOrUnavailable(store: ProjectStore | null, reply: { code(statusCode
 }
 
 export const projectRoutes: FastifyPluginAsync = async (app) => {
+  app.get('/defaults-options', async (_request, reply) => {
+    reply.header('Cache-Control', 'private, no-store');
+    return factoryProjectDefaultsOptions;
+  });
+
   app.get('/', async (_request, reply) => {
+    reply.header('Cache-Control', 'private, no-store');
     const store = storeOrUnavailable(app.projectStore, reply);
     if (!store) return;
     return store.list();
@@ -200,6 +207,7 @@ export const projectRoutes: FastifyPluginAsync = async (app) => {
     schema: updateSchema,
     preValidation: validateBodyProperties(Object.keys(projectFields), stringWidths),
   }, async (request, reply) => {
+    reply.header('Cache-Control', 'private, no-store');
     if (!isValidId(request.params.id)) return reply.code(400).send({ error: 'Invalid request' });
     const store = storeOrUnavailable(app.projectStore, reply);
     if (!store) return;

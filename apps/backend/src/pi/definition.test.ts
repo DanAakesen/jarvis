@@ -30,21 +30,38 @@ describe('PI definition', () => {
 describe('PI instructions', () => {
   const instructions = readFileSync(new URL('../../../../agents/pi/instructions.md', import.meta.url), 'utf8');
 
-  it('seeds the live voice front end to delegate display requests and repeat visuals', () => {
+  it('defines the GA GPT-Realtime 2.1 voice deployment and guidance for visuals and repeat requests', () => {
     const voice = JSON.parse(readFileSync(new URL('../../../../agents/pi/voice-definition.json', import.meta.url), 'utf8')) as {
-      delegation: { type: string }; instructionsFile: string;
+      deploymentName: string; model: string; modelVersion: string; instructionsFile: string;
+      audio: { format: { type: string; rate: number }; output: { voice: string } };
     };
-    expect(voice.delegation.type).toBe('client');
+    expect(voice.deploymentName).toBe('gpt-realtime-2.1');
+    expect(voice.model).toBe('gpt-realtime-2.1');
+    expect(voice.modelVersion).toBe('2026-07-07');
+    expect(voice.audio).toEqual({ format: { type: 'audio/pcm', rate: 24000 }, output: { voice: 'marin' } });
     const seed = readFileSync(new URL('../../../../agents/pi/' + voice.instructionsFile, import.meta.url), 'utf8');
-    expect(seed).toContain('delegate requests to show, draw or make an on-screen visual');
-    expect(seed).toContain('Delegate follow-ups such as “one more”');
+    expect(seed).toContain('ask_jarvis');
+    expect(seed).toContain('requests to show, draw or make an on-screen visual');
+    expect(seed).toContain('the Windows app');
+    expect(seed).toContain('follow-ups such as “one more”');
     expect(seed).toContain('in words calls for a spoken description');
+    expect(seed).not.toContain('Do not add advice or a second interpretation');
+    expect(seed).toContain('add one brief, relevant observation or suggestion');
+    expect(seed).toContain('clearly distinguishing advice or suggestion from the confirmed outcome');
+    expect(seed).toContain('never implying a new action or repeating one');
   });
 
   it('send the capability overview through discovery, not the smoke-only operation', () => {
     expect(instructions).not.toContain('list_capabilities');
     expect(instructions).toContain('capability overview');
     expect(instructions).toMatch(/capability overview[^\n]*`find_tools`/u);
+  });
+
+  it('seeds Voice visuals for the device Dan speaks on, not the phone only, outside the protected block', () => {
+    const afterKeep = instructions.split('KEEP THIS BLOCK: backend tool contract (end)')[1] ?? '';
+    expect(afterKeep).toContain('the screen of the device Dan is speaking on');
+    expect(afterKeep).toContain('in the Windows app a window in that app');
+    expect(afterKeep).not.toContain('Dan has his phone in front of him');
   });
 });
 

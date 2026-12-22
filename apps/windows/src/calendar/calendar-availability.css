@@ -1,0 +1,125 @@
+/* Server-verified Calendar free periods: flat native panel band and dashed Day timeline markers.
+   Follows jarvis-design ScreenCalendarDayDesktop and works across every dark and light theme. */
+.jv-calfree {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-2) var(--space-3) var(--jv-pad);
+  background: var(--surface);
+  border-bottom: 1px solid var(--line-strong);
+}
+
+.jv-calfree__head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.jv-calfree__head h3 {
+  margin: 0;
+  font-size: 13px;
+  line-height: 18px;
+  font-weight: 600;
+  color: var(--ink);
+  white-space: nowrap;
+}
+
+.jv-calfree__meta {
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--ink-muted);
+  font-variant-numeric: tabular-nums;
+  min-width: 0;
+}
+
+.jv-calfree__list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  max-height: 136px;
+  overflow-y: auto;
+  scrollbar-width: thin;
+  padding-right: var(--space-1);
+}
+
+.jv-calfree__slot {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 26px;
+  padding: 0 9px;
+  border: 1px dashed var(--line-strong);
+  border-radius: var(--jv-r-control);
+  background: var(--fill-control);
+  color: var(--ink);
+  font-size: 12px;
+  line-height: 16px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.jv-calfree__slot:hover {
+  background: var(--fill-selected);
+  border-color: var(--ink-muted);
+}
+
+.jv-calfree__slot:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 1px;
+}
+
+.jv-calfree__slot time {
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.jv-calfree__slot small {
+  font-size: 11px;
+  color: var(--ink-muted);
+}
+
+.jv-calfree__empty {
+  margin: 0;
+  padding: 6px 10px;
+  border: 1px dashed var(--line-strong);
+  border-radius: var(--jv-r-control);
+  background: var(--fill-control);
+  color: var(--ink-muted);
+  font-size: 12.5px;
+  line-height: 18px;
+}
+
+/* Verified free slots on the Day hour grid: dashed outline, non-blocking so drag-to-create and event actions stay native. */
+.jv-cal--day .jv-ev.is-free {
+  z-index: 0;
+  pointer-events: none;
+  background: none;
+  box-shadow: none;
+  border: 1px dashed var(--line-strong);
+  color: var(--ink-faint);
+  justify-content: center;
+  align-items: center;
+  gap: 4px;
+  font-size: 11.5px;
+}
+
+.jv-cal--day .jv-ev.is-free span {
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+}
+
+.jv-cal--day .jv-ev.is-free small {
+  color: var(--ink-faint);
+  font-variant-numeric: tabular-nums;
+}
+
+.jv-cal--day .jv-ev.is-free.is-short {
+  flex-direction: row;
+  gap: 6px;
+  padding-top: 0;
+  padding-bottom: 0;
+}

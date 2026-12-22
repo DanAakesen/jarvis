@@ -4,7 +4,8 @@ import type { InboxStore } from '../inbox/store.js';
 import type { InboxIndex } from '../inbox/item-index.js';
 import { withoutIdComment } from '../inbox/note.js';
 import { BrainCommsRefusal, MAX_BRAIN_MESSAGE_CHARACTERS } from '../pi/brain/comms.js';
-import { watchAlertText, type WatchNotice } from './x-watch-rules.js';
+import { isResetWatch, strongestPriority, watchPriority } from './source-priority.js';
+import { watchAlertText, currentMatches, type WatchNotice } from './x-watch-rules.js';
 import type { ProactiveEventSink } from './events/types.js';
 import { groupKey } from './events/priority/signals.js';
 import type { PiProactiveEvidence } from '../pi/store.js';
@@ -23,9 +24,12 @@ export function createXFindingDelivery(inbox: Pick<InboxStore, 'create'>, index?
     let inboxOnly = evidence.some(entry => entry.xDelivery === 'inbox');
     if (readWatchlist) {
       const { watches } = await readWatchlist();
-      const matches = evidence.map(entry => watches.filter(watch => watch.enabled && entry.xWatchIds?.includes(watch.id)));
-      if (matches.some(group => !group.length)) throw new BrainCommsRefusal('This X finding no longer has an active watch.');
-      inboxOnly = matches.some(group => group.every(watch => watch.delivery === 'inbox'));
+      for (const entry of evidence) {
+        const matches = currentMatches(watches, entry.xWatchIds, entry.xWatchRevision);
+        if (!matches) throw new BrainCommsRefusal('The X watch changed since this post was received.');
+        if (!matches.length) throw new BrainCommsRefusal('This X finding no longer has an active watch.');
+        inboxOnly ||= matches.every(watch => watch.delivery === 'inbox');
+      }
     }
     if (!inboxOnly && Array.from(message).length > MAX_BRAIN_MESSAGE_CHARACTERS) {
       throw new BrainCommsRefusal('Shorten the finding so the message and its source links fit in the notification.');
@@ -40,33 +44,64 @@ export function createXFindingDelivery(inbox: Pick<InboxStore, 'create'>, index?
 }
 
 export function createXWatchDelivery(
-  inbox: Pick<InboxStore, 'create'>,
+  inbox: Pick<InboxStore, 'create'> & Partial<Pick<InboxStore, 'find'>>,
   index: Pick<InboxIndex, 'complete'> | undefined,
   pushMessage: (id: string, text: string, signal: AbortSignal, title?: string) => Promise<void>,
   review?: ProactiveEventSink,
+  readActive?: () => Promise<XWatchlist>,
+  onSkipped?: (reason: 'watch_changed' | 'watch_inactive') => void,
+  chatSaved?: (postId: string) => Promise<boolean>,
 ) {
-  return async (notice: DeliveryNotice, signal: AbortSignal) => {
+  async function current(received: DeliveryNotice) {
+    if (!readActive) return received;
+    const { watches } = await readActive();
+    const ids = received.watchIds ?? (received.reset ? watches.filter(isResetWatch).map(watch => watch.id) : []);
+    const active = currentMatches(watches, ids, received.watchRevision);
+    if (!active) { onSkipped?.('watch_changed'); return; }
+    const matches = received.reset || received.resetFact ? active.filter(isResetWatch) : active;
+    if (!matches.length) { onSkipped?.('watch_inactive'); return; }
+    const priority = strongestPriority(matches.map(watchPriority));
+    return { ...received, priority, reset: received.reset && priority === 'critical',
+      push: received.push && matches.some(watch => watch.delivery === 'push') };
+  }
+  return async (received: DeliveryNotice, signal: AbortSignal) => {
+    const notice = await current(received);
+    if (!notice) return;
     const url = 'https://x.com/i/web/status/' + notice.id;
     let itemDetail: Record<string, string> = {};
     let delivery = notice.push ? 'push' : 'inbox';
-    if (notice.reset) {
+    // A prior attempt may have committed Inbox or Chat before the event enqueue failed.
+    // Reconcile those receipts before letting a downgrade change the post's delivery path.
+    const id = createHash('sha256').update('x-watch-post:' + notice.id).digest('hex').slice(0, 32);
+    const changed = received.reset && (!notice.reset || received.push !== notice.push);
+    const saved = changed && await chatSaved?.(notice.id);
+    const prior = changed && !saved && await inbox.find?.(id, signal);
+    if (saved || prior) {
+      itemDetail = { inboxId: id, ...(prior ? { path: prior.path } : {}) };
+      delivery = saved ? 'already_notified' : 'inbox_only';
+    } else if (notice.reset) {
       // The owner's immediate reset alert contains the derived Copenhagen time and source link.
-      const id = createHash('sha256').update('x-watch-post:' + notice.id).digest('hex').slice(0, 32);
       const text = watchAlertText(notice);
       const { item } = await inbox.create({ id, title: notice.title, fileTitle: 'X post ' + notice.id,
         note: text, source: 'People and topics on X', at: new Date(notice.createdAt) }, signal);
       if (!item.closed) await index?.complete(id, item.path, item.sha, signal);
-      if (notice.push) await pushMessage(notice.id, text, signal, notice.title);
       if (item.closed) return;
+      const latest = await current(notice);
+      if (!latest) return;
+      const push = latest.reset && latest.push;
+      if (push) await pushMessage(notice.id, text, signal, notice.title);
       itemDetail = { inboxId: id, path: item.path };
-      delivery = notice.push ? 'already_notified' : 'inbox_only';
+      delivery = push ? 'already_notified' : 'inbox_only';
     }
-    // Posts of the same watch share a group, so a busy day folds into one summary item instead of one wake line each.
-    const group = notice.reset ? undefined : groupKey('x-watch', ...[...new Set(notice.watchIds ?? [])].sort());
+    // PI may share the wake across posts. Each post still receives its own review outcome.
+    const group = itemDetail.inboxId ? undefined : groupKey('x-watch', ...[...new Set(notice.watchIds ?? [])].sort());
     await review?.enqueue({
       source: 'x', kind: 'watch.matched', dedupeKey: 'x:watched-post:' + notice.id, material: notice.id,
-      occurredAt: new Date(notice.createdAt), summary: notice.title, ...(group ? { signals: { group } } : {}),
+      occurredAt: new Date(notice.createdAt), summary: notice.title,
+      signals: { group, importance: notice.priority },
       detail: { postId: notice.id, url, watchIds: notice.watchIds ?? [], delivery, ...itemDetail,
+        ...(notice.watchRevision ? { watchRevision: notice.watchRevision } : {}),
+        ...(notice.resetFact ? { content: notice.resetFact } : {}),
         ...(notice.semanticReviewCandidate ? { semanticReviewCandidate: true } : {}) },
     });
   };

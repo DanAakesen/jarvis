@@ -1,18 +1,18 @@
 import { describe, expect, it } from 'vitest';
 import { createMemoryProactiveStore } from '../../store.js';
 import { explainEvents } from './explain.js';
-import { arrive, createFakeScorer, memoryQueue, minutesAfter, minutesBefore, NOW } from './priority.testkit.js';
+import { arrive, createFakeScorer, memoryQueue, minutesAfter, minutesBefore, NOW, sampleRanking } from './priority.testkit.js';
 import { createPriorityService } from './service.js';
 
 async function screened(scorer = createFakeScorer()) {
   const queue = memoryQueue();
   const store = createMemoryProactiveStore();
   const policies = store.priorities;
-  const service = createPriorityService({ queue, policies, scorer, spend: store.spend });
+  const service = createPriorityService({ queue, policies, scorer, context: sampleRanking, spend: store.spend });
   const run = (now: Date = NOW) => service.screen({
     now, limit: 30, budgetDkk: 100, signal: new AbortController().signal, turnsAvailable: async () => true,
   });
-  return { queue, policies, run, explain: (query: Parameters<typeof explainEvents>[2], now: Date = NOW) => explainEvents(queue, policies, query, now) };
+  return { queue, policies, run, explain: (query: Parameters<typeof explainEvents>[2], now: Date = NOW) => explainEvents(queue, policies, query, now, undefined, sampleRanking) };
 }
 
 describe('explaining a decision', () => {
@@ -28,8 +28,35 @@ describe('explaining a decision', () => {
     });
     expect(entry!.why).toBe('Scored 90 of 100 because it matches the priorities document; it concerns the owner directly. It is still waiting. It wakes PI as soon as a wake is admitted.');
 
-    await policies.update({ targetMinutes: 30 }, 1, NOW);
+    const previous = await policies.current();
+    policies.current = async () => ({ ...previous, targetMinutes: 30, version: 2 });
     expect((await explain({ eventId: mail, limit: 1 }))[0]).toMatchObject({ policyVersion: 1, currentPolicyVersion: 2, lateMinutes: 120 });
+  });
+
+  it('says plainly why a late article or a first-read item was never reviewed, with a filtered reason and no stale-source label', async () => {
+    const { queue, explain } = await screened();
+    const hoursBefore = (hours: number) => new Date(NOW.getTime() - hours * 3_600_000);
+    const news = (key: string, baseline = false) => ({
+      source: 'news', kind: 'observation.changed', dedupeKey: `news:article:${key}`, summary: 'News article', occurredAt: hoursBefore(52), baseline,
+    });
+    const late = await queue.enqueue(news('late'), NOW);
+    await queue.settle([{ id: late.id, outcome: 'stale', reopenable: true }], NOW);
+    const first = await queue.enqueue(news('first', true), NOW);
+    const calendar = await queue.enqueue({ ...news('calendar'), source: 'calendar', kind: 'event.created', occurredAt: hoursBefore(30) }, NOW);
+    await queue.settle([{ id: calendar.id, outcome: 'stale', reopenable: true }], NOW);
+    // Closed under the earlier 24-hour rule: today's 48-hour window must not be claimed as exceeded.
+    const historical = await queue.enqueue({ ...news('historical'), occurredAt: hoursBefore(30) }, NOW);
+    await queue.settle([{ id: historical.id, outcome: 'stale', reopenable: true }], NOW);
+
+    const entries = await explain({ limit: 10 });
+    const byId = (id: string) => entries.find(entry => entry.id === id);
+    expect(byId(late.id)).toMatchObject({ state: 'closed_other' });
+    expect(byId(late.id)!.why).toContain('found 52 hours after it happened, past its 48-hour window');
+    expect(byId(calendar.id)!.why).toContain('found 30 hours after it happened, past its 24-hour window');
+    expect(byId(historical.id)!.why).toContain('found 30 hours after it happened and was closed as too old when it was found');
+    expect(byId(historical.id)!.why).not.toContain('48-hour');
+    expect(byId(first.id)).toMatchObject({ state: 'closed_other', outcome: 'baseline' });
+    expect(byId(first.id)!.why).toBe('It was already there when its source was first read, so it was recorded without a review.');
   });
 
   it('says that an event below the floor was closed without a turn, never carries its content, and says which summary a folded event went into', async () => {
@@ -74,9 +101,43 @@ describe('explaining a decision', () => {
     const fallback = await screened(createFakeScorer({ answer: () => ({ scores: [], failure: 'unavailable' }) }));
     const todo = await arrive(fallback.queue, minutesBefore(5), 'todos', 'observation.changed');
     await fallback.run();
-    await fallback.policies.update({ floorScore: 90 }, 1, NOW);
+    const previous = await fallback.policies.current();
+    fallback.policies.current = async () => ({ ...previous, floorScore: 90, version: 2 });
     const [entry] = await fallback.explain({ eventId: todo, limit: 1 }, late);
     expect(entry).toMatchObject({ state: 'waiting', method: 'fallback' });
-    expect(entry!.why).toContain('only order events and never close one');
+    expect(entry!.why).toContain('awaiting screening');
+    expect(entry!.nextStep).toBeNull();
+    expect((await fallback.explain({ eventId: todo, limit: 1 }))[0]!.why).toContain('only order events and never close one');
   });
+});
+
+it('keeps an obsolete score as history without predicting a close when the screen wakes during a P0 outage', async () => {
+  const queue = memoryQueue();
+  const store = createMemoryProactiveStore();
+  const id = await arrive(queue, NOW, 'github', 'push.commits');
+  await queue.recordScores([{ id, priority: { score: 1, method: 'model', reasons: ['policy_demoted'], scoredAt: NOW, policyVersion: 1 } }]);
+  const scorer = createFakeScorer();
+  const service = createPriorityService({ queue, policies: store.priorities, spend: store.spend, scorer,
+    context: async () => { throw new Error('Vault unavailable'); } });
+  expect(await service.screen({ now: NOW, limit: 30, budgetDkk: 100, signal: new AbortController().signal,
+    turnsAvailable: async () => true })).toMatchObject({ wake: 1, closed: 0 });
+  const [entry] = await explainEvents(queue, store.priorities, { eventId: id, limit: 1 }, NOW);
+  expect(entry).toMatchObject({ score: 1, reasons: ['policy_demoted'], nextStep: null, waitUntil: null, effectiveScore: null });
+  expect(entry!.why).toContain('awaiting screening');
+  expect(scorer.calls).toHaveLength(0);
+});
+
+it('projects only a verified current score and keeps its history across changes, failures and mixed writers', async () => {
+  const { queue, policies, run } = await screened();
+  const id = await arrive(queue, NOW, 'todos', 'item.changed');
+  const priority = (await run()).ordered[0]!.priority!;
+  const explain = async (context?: Parameters<typeof explainEvents>[5]) =>
+    (await explainEvents(queue, policies, { eventId: id, limit: 1 }, NOW, undefined, context))[0]!;
+  expect(await explain(sampleRanking)).toMatchObject({ nextStep: 'wait', score: 25 });
+  for (const context of [undefined, async () => ({ text: 'Changed', related: () => [] }),
+    async () => ({ ...await sampleRanking(), unavailable: true }), async () => { throw new Error('unreadable'); }]) {
+    expect(await explain(context)).toMatchObject({ nextStep: null, waitUntil: null, effectiveScore: null, score: 25 });
+  }
+  await queue.recordScores([{ id, priority: { ...priority, score: 1 } }]);
+  expect(await explain(sampleRanking)).toMatchObject({ nextStep: null, effectiveScore: null, score: 1 });
 });

@@ -13,7 +13,7 @@ export function clampScore(value: number): number {
   return Math.min(SCORE_MAX, Math.max(SCORE_MIN, Math.round(value)));
 }
 
-/** The event class as opaque data. Code never branches on its parts; the policy text and the track record do the work. */
+/** The event class as opaque data. Scoring code never branches on its parts. */
 export function signatureOf(event: { readonly source: string; readonly kind: string }): string {
   return `${event.source}:${event.kind}`;
 }

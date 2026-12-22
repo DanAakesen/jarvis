@@ -17,9 +17,12 @@ export function Menu({ anchor, point, label, width = 216, onClose, children }: {
       top: (below ? box.bottom + 6 : Math.max(8, box.top - 6 - height)) - frame.top,
     });
   }, [anchor, host, width, point?.x, point?.y]);
+  // A hidden menu cannot take focus, so the first row is focused once the menu is placed and shown, and not again when the parent redraws.
+  const placed = !!place;
   useEffect(() => {
-    const first = menu.current?.querySelector<HTMLElement>("button:not(:disabled)");
-    first?.focus();
+    if (placed) menu.current?.querySelector<HTMLElement>("button:not(:disabled)")?.focus();
+  }, [placed]);
+  useEffect(() => {
     const outside = (event: PointerEvent) => {
       const target = event.target as Node;
       // A context menu is not toggled by its row: a click on the row closes it like any other outside click.
@@ -35,7 +38,7 @@ export function Menu({ anchor, point, label, width = 216, onClose, children }: {
     else if (event.key === "ArrowDown" || event.key === "ArrowUp") {
       event.preventDefault();
       rows[(index + (event.key === "ArrowDown" ? 1 : rows.length - 1)) % rows.length]?.focus();
-    } else if (event.key === "Tab") onClose();
+    } else if (event.key === "Tab") { onClose(); anchor.focus(); }
   }
   return createPortal(<div ref={menu} className="jv-float jv-menu jv-menu--placed" role="menu" aria-label={label} onKeyDown={keys}
     style={{ width, left: place?.left, top: place?.top, visibility: place ? "visible" : "hidden" }}>{children}</div>, host);

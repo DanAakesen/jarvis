@@ -5,7 +5,13 @@ export {
 } from './health.js';
 export { healthQuerySources, healthQuerySourcesV1, healthQuerySourcesV2, healthQuerySourcesV3, healthQuerySourcesV5, healthQuerySourcesV6, healthQuerySourcesV6WithoutTrainingTargets, healthCapabilitiesVersion, healthCapabilitiesAccept, healthQuerySchema, isHealthQuery } from './health.js';
 export { vaultMirrorStatusSchema, vaultMirrorStatusViewSchema } from './vault-mirror.js';
-export { failureCopy, clientFailureCopy } from './failure-copy.js';
+export { failureCopy, clientFailureCopy, recoveryCopy } from './failure-copy.js';
+import { backdropImageRevisionPattern, backdropModes, isBackdropRevision } from './backdrop.js';
+export {
+  backdropModes, backdropImageRevisionPattern, backdropImageLimits, backdropContrast, backdropPalettes, backdropVeilGrid,
+  isBackdropRevision, isBackdropSelection, contrastRatio, backdropPageAmount, readableBackdropColor, backdropScrimOpacity,
+  backdropToneGrid, backdropVeil,
+} from './backdrop.js';
 import {
   createChatBlockInputSchema, createChatBlockValidator,
 } from './chat-blocks.js';
@@ -13,9 +19,70 @@ export {
   chatBlockVersion, chatBlockTypes, chatBlockForecastSymbols, chatBlockChartKinds, chatBlockViewRenderers,
   chatBlockLimits,
 } from './chat-blocks.js';
+export {
+  nativeResultVersion, nativeResultKinds, nativeResultEligibleBlockTypes,
+  nativeResultCostSources, nativeResultCostUsagePeriods, nativeResultCostAzurePeriods,
+  nativeResultLimits, nativeResultSchema, nativeResultsSchema, nativeResultScheduleDataSchema,
+  isNativeResultCalendarEvent, isNativeResultScheduleEvent, isNativeResultScheduleData, isNativeResult, isNativeResults, filterNativeResultsForBlocks,
+} from './native-results.js';
+import { nativeResultScheduleDataSchema as scheduleDataSchema, isNativeResultScheduleData as isScheduleData } from './native-results.js';
+export {
+  voiceSettingsScopes, voiceSupportedVoices, voiceTurnDetectionEagernessOptions,
+  voiceNoiseReductionOptions, voiceSpeedOptions, voiceDefaultSpeed,
+  voiceInterruptResponseSupported, voiceSettingsRevisionPattern,
+  isVoiceSettingsScope, isVoiceSupportedVoice, isVoiceTurnDetectionEagerness,
+  isVoiceNoiseReduction, isVoiceSettingsRevision, normalizeVoiceSpeed, isVoiceSpeed,
+  isVoiceSettingsPatch, isVoiceSettingsResponse,
+  voiceEnglishStyleOptions, voiceDefaultWindowsEnglishStyle, isVoiceEnglishStyle,
+  isVoiceSettingsPatchV2, isVoiceSettingsResponseV2,
+  voiceModelOptions, voiceDefaultModel, isVoiceModel,
+  isVoiceSettingsPatchV3, isVoiceSettingsResponseV3,
+} from './voice-settings.js';
 
 import { appleMapsQuerySchema, appleMapsViewSchema, isAppleMapsQuery, isAppleMapsView } from './apple-maps.js';
 export { appleMapsQuerySchema, appleMapsViewSchema, isAppleMapsQuery, isAppleMapsView };
+export {
+  piBudgetBounds,
+  isPiBudgetUpdate,
+  proactiveScheduleDefaults,
+  isLocalTimeHhMm,
+  isProactiveBriefingTimes,
+  isProactiveDigestTimes,
+  xDailyPostCapBounds,
+  proactiveDailyLimitBounds,
+  urgentSpacingBypassReasons,
+  jarvisQuietReasons,
+  isJarvisQuietReason,
+  reminderCancelScopes,
+  isReminderCancelRequest,
+  factoryProjectDefaultsOptions,
+} from './owner-controls.js';
+import {
+  isUiNavigationCancelFrame,
+  isUiNavigationCommand,
+} from './ui-navigation.js';
+export {
+  uiNavigationProtocolVersion,
+  uiNavigationHeaders,
+  uiNavigationPlatforms,
+  uiNavigationRoutes,
+  uiNavigationCommands,
+  uiNavigationEditableFields,
+  uiNavigationDraftStatuses,
+  uiNavigationDraftSaveOutcomes,
+  uiNavigationReceiptOutcomes,
+  uiNavigationCancelReasons,
+  uiNavigationLimits,
+  isUiNavigationBindingToken,
+  isUiNavigationEditableField,
+  isUiNavigationCapability,
+  isUiNavigationContextSnapshot,
+  isUiNavigationCommand,
+  isUiNavigationCancelFrame,
+  isUiNavigationReceipt,
+  isUiNavigationReviewedDraftRef,
+  uiNavigationFixtures,
+} from './ui-navigation.js';
 export const appearanceBuiltInThemeIds = Object.freeze(['orange', 'red', 'teal', 'blue']);
 export const appearanceBuiltInThemeAccents = Object.freeze({
   orange: Object.freeze({ accent: '#FFB45C', 'accent-secondary': '#5F9FF9' }),
@@ -90,6 +157,15 @@ const baseAppearanceFields = {
   'surface-tint': color('advanced', 'Surface tint', 'Fladefarve'),
   ...Object.fromEntries(Object.entries(surfaceLabels).map(([key, labels]) => [key, color('advanced', ...labels)])),
   background: choice('advanced', 'Background', 'Baggrund', 'living-aurora', ['living-aurora', 'daylight-studio']),
+  // The personal backdrop is not part of a theme: it stays when a theme is picked.
+  backdrop: choice('basic', 'Backdrop', 'Baggrund', 'dots', backdropModes),
+  'backdrop-color': color('basic', 'Backdrop colour', 'Baggrundsfarve'),
+  'backdrop-image': {
+    group: 'basic',
+    label: appearanceLabels('Backdrop image', 'Baggrundsbillede'),
+    default: null,
+    schema: { type: ['string', 'null'], pattern: backdropImageRevisionPattern, minLength: 32, maxLength: 32 },
+  },
   glow: scalar('advanced', 'Glow', 'Glød', 1, 0, 1),
   density: { ...choice('advanced', 'Density', 'Tæthed', 'cosy', ['compact', 'cosy', 'standard', 'spacious', 'comfortable']), nativeEditor: true },
   motion: { ...choice('advanced', 'Motion', 'Bevægelse', 'full', ['full', 'calm', 'reduced']), nativeEditor: true },
@@ -185,6 +261,7 @@ export function isAppearanceFieldValue(key, value) {
   if (!Object.hasOwn(appearanceFieldSchemas, key)) return false;
   if (key === 'themes') return isAppearanceThemes(value);
   if (key === 'theme-id') return value === null || isAppearanceThemeId(value);
+  if (key === 'backdrop-image') return isBackdropRevision(value);
   const schema = appearanceFieldSchemas[key];
   if (Array.isArray(schema.type)) return typeof value === 'string' && /^#[0-9a-f]{6}$/iu.test(value);
   if (schema.type === 'boolean') return typeof value === 'boolean';
@@ -320,6 +397,46 @@ export const homeLocationSettingsSchema = Object.freeze({
     }),
   }),
 });
+const codexModelIdPattern = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/u;
+const codexReasoningEffortPattern = /^[a-z][a-z0-9_-]{0,31}$/u;
+
+export function isCodexModelId(value) {
+  return typeof value === 'string' && codexModelIdPattern.test(value);
+}
+
+export function isCodexReasoningEffort(value) {
+  return typeof value === 'string' && value !== 'default' && codexReasoningEffortPattern.test(value);
+}
+
+export function isCodexModelCatalogue(value) {
+  if (!isObject(value) || value.source !== 'runner' ||
+      !boundedText(value.codexCliVersion, 64) ||
+      !Array.isArray(value.models) || value.models.length === 0 || value.models.length > 200 ||
+      Object.keys(value).some((key) =>
+        !['source', 'codexCliVersion', 'codexAcpVersion', 'generatedAt', 'publishedAt', 'runnerDigest', 'models'].includes(key)) ||
+      (value.codexAcpVersion !== undefined && !boundedText(value.codexAcpVersion, 64)) ||
+      (value.generatedAt !== undefined && !boundedText(value.generatedAt, 64)) ||
+      (value.publishedAt !== undefined && !boundedText(value.publishedAt, 64)) ||
+      (value.runnerDigest !== undefined && !boundedText(value.runnerDigest, 128))) return false;
+  const ids = new Set();
+  return value.models.every((model) => {
+    if (!isObject(model) ||
+        Object.keys(model).some((key) =>
+          !['id', 'name', 'defaultReasoningEffort', 'reasoningEfforts'].includes(key)) ||
+        !isCodexModelId(model.id) || ids.has(model.id) ||
+        (model.name !== undefined && !boundedText(model.name, 128)) ||
+        !Array.isArray(model.reasoningEfforts) ||
+        model.reasoningEfforts.length === 0 || model.reasoningEfforts.length > 32 ||
+        !model.reasoningEfforts.every((effort) => isCodexReasoningEffort(effort)) ||
+        new Set(model.reasoningEfforts).size !== model.reasoningEfforts.length ||
+        (model.defaultReasoningEffort !== undefined &&
+          (!isCodexReasoningEffort(model.defaultReasoningEffort) ||
+            !model.reasoningEfforts.includes(model.defaultReasoningEffort)))) return false;
+    ids.add(model.id);
+    return true;
+  });
+}
+
 export function isModelCatalogue(value) {
   if (!isObject(value) || !['arm', 'fallback'].includes(value.source) ||
       !Array.isArray(value.deployments) || value.deployments.length > 1_000 ||
@@ -346,10 +463,54 @@ export function isModelCatalogue(value) {
   });
 }
 
+const piIdentifierPattern = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/u;
+
+export const piSettingsUpdateSchema = Object.freeze({
+  type: 'object',
+  additionalProperties: false,
+  required: Object.freeze(['model', 'reasoningEffort', 'expectedVersion']),
+  properties: Object.freeze({
+    model: Object.freeze({ type: 'string', minLength: 1, maxLength: 128, pattern: piIdentifierPattern.source }),
+    reasoningEffort: Object.freeze({ type: 'string', enum: reasoningEfforts }),
+    expectedVersion: Object.freeze({ type: 'string', minLength: 1, maxLength: 128, pattern: piIdentifierPattern.source }),
+  }),
+});
+
+export function isPiSettingsUpdate(value) {
+  return isObject(value) &&
+    Object.keys(value).length === 3 &&
+    typeof value.model === 'string' && piIdentifierPattern.test(value.model) &&
+    typeof value.reasoningEffort === 'string' && reasoningEfforts.includes(value.reasoningEffort) &&
+    typeof value.expectedVersion === 'string' && piIdentifierPattern.test(value.expectedVersion);
+}
+
+export function isPiSettings(value) {
+  if (!isObject(value) ||
+      Object.keys(value).length !== 5 ||
+      typeof value.model !== 'string' || !piIdentifierPattern.test(value.model) ||
+      typeof value.reasoningEffort !== 'string' || !reasoningEfforts.includes(value.reasoningEffort) ||
+      typeof value.version !== 'string' || !piIdentifierPattern.test(value.version) ||
+      !Array.isArray(value.models) || value.models.length > 1_000 ||
+      !value.models.every((model) => typeof model === 'string' && piIdentifierPattern.test(model)) ||
+      new Set(value.models).size !== value.models.length ||
+      !isObject(value.reasoningEffortsByModel)) return false;
+  const effortKeys = Object.keys(value.reasoningEffortsByModel);
+  if (effortKeys.length !== value.models.length ||
+      effortKeys.some((key) => !value.models.includes(key))) return false;
+  return effortKeys.every((key) => {
+    const efforts = value.reasoningEffortsByModel[key];
+    return Array.isArray(efforts) && efforts.length > 0 &&
+      efforts.every((effort) => typeof effort === 'string' && reasoningEfforts.includes(effort)) &&
+      new Set(efforts).size === efforts.length;
+  });
+}
+
 export const generatedViewRenderers = Object.freeze([
   'table', 'list', 'detail', 'text', 'timeline', 'chart', 'task-card', 'status', 'image', 'html-app',
-  'knowledge-graph', 'code', 'map',
+  'knowledge-graph', 'code', 'map', 'calendar-schedule',
 ]);
+/** Renderers only the server produces, from verified tool results. The model can never author them. */
+const serverOnlyGeneratedViewRenderers = Object.freeze(['map', 'calendar-schedule']);
 export const generatedViewActionTypes = Object.freeze(['open-route', 'open-link', 'call-tool', 'window']);
 
 const maxBytes = 256 * 1024;
@@ -538,6 +699,7 @@ export const htmlArtifactFrameSchema = Object.freeze(htmlArtifactFrameSchemaValu
 const cell = { anyOf: [string(2_000), { type: 'number' }, { type: 'boolean' }, { type: 'null' }] };
 const dataSchemas = {
   map: appleMapsViewSchema,
+  'calendar-schedule': scheduleDataSchema,
   table: object({
     columns: array(string(80, 1), 20, 1),
     rows: array(array(cell, 20), rowLimit),
@@ -615,7 +777,7 @@ export const generatedViewSchema = Object.freeze({
 });
 
 // Map views carry a lookup already performed on the phone. Only apple_maps produces them.
-const modelViewSchema = { oneOf: generatedViewSchema.oneOf.filter(view => view.properties.renderer.const !== 'map') };
+const modelViewSchema = { oneOf: generatedViewSchema.oneOf.filter(view => !serverOnlyGeneratedViewRenderers.includes(view.properties.renderer.const)) };
 
 const workspaceCommandId = {
   ...string(128, 1),
@@ -679,10 +841,177 @@ function isWorkspaceDevice(value) {
     (value.label === undefined || boundedString(value.label, 60, 1));
 }
 
+export const workspaceControlV1Actions = Object.freeze(['open', 'select', 'resume']);
+export const workspaceControlExtendedActions = Object.freeze([
+  'activate', 'enable', 'disable', 'append', 'replace', 'save', 'grow', 'shrink', 'move-before', 'move-after',
+]);
+export const workspaceControlActions = Object.freeze([...workspaceControlV1Actions, ...workspaceControlExtendedActions]);
+export const workspaceShowDataTopics = Object.freeze(['steps', 'sleep', 'training', 'tasks', 'calendar', 'usage', 'note']);
+export const workspaceShowDataPeriods = Object.freeze(['today', 'tomorrow', 'last_month', 'week', 'month']);
+export const workspaceShowDataStepsPeriods = Object.freeze(['today', 'week', 'month']);
+export const workspaceShowDataTrendPeriods = Object.freeze(['week', 'month', 'last_month']);
+export const workspaceShowDataTaskPeriods = Object.freeze(['today', 'tomorrow']);
+export const workspaceShowDataCalendarPeriods = workspaceShowDataPeriods;
+export const workspaceShowDataCalendarFreePeriods = Object.freeze(['today', 'tomorrow']);
+export const workspaceShowDataTopicPeriods = Object.freeze({
+  steps: workspaceShowDataStepsPeriods,
+  sleep: workspaceShowDataTrendPeriods,
+  training: workspaceShowDataTrendPeriods,
+  tasks: workspaceShowDataTaskPeriods,
+  calendar: workspaceShowDataCalendarPeriods,
+  usage: workspaceShowDataTrendPeriods,
+});
+export const workspaceShowDataScopes = Object.freeze(['work', 'personal', 'all']);
+export const workspaceShowDataFilters = Object.freeze(['overdue', 'free']);
+const workspaceControlTokenPattern = /^[A-Za-z0-9_-]{1,64}$/;
+const workspaceControlSurfacePattern = /^[a-z][a-z0-9-]{0,39}$/;
+const workspaceControlMaxV2Actions = 8;
+const workspaceCalendarAvailabilityMinMinutes = 15;
+const workspaceCalendarAvailabilityMaxMinutes = 480;
+const workspaceCalendarAvailabilityMaxSlots = 100;
+const workspaceCalendarAvailabilityMaxDayMs = 26 * 60 * 60 * 1000;
+const ianaTimeZonePattern = /^[A-Za-z][A-Za-z0-9_+-]{0,63}(?:\/[A-Za-z0-9_+-]{1,64})*$/;
+
+function isUniqueEnumArray(value, allowed) {
+  return Array.isArray(value) && value.length >= 1 && value.length <= allowed.length &&
+    new Set(value).size === value.length &&
+    value.every((item) => typeof item === 'string' && allowed.includes(item));
+}
+
+function isWorkspaceMuscle(value) {
+  return boundedString(value, 64, 1) && !hasControlCharacters(value) && Boolean(value.trim());
+}
+
+export function isWorkspaceNotePath(value) {
+  if (typeof value !== 'string' || value.length < 1 || value.length > 180 || value !== value.trim() ||
+    value !== value.normalize('NFC') || /^[A-Za-z][A-Za-z0-9+.-]*:/.test(value) ||
+    /[\\?#%]|\p{Cc}|\p{Cs}/u.test(value) || !/\.md$/iu.test(value)) {
+    return false;
+  }
+  const segments = value.split('/');
+  return segments.every((segment, index) => {
+    if (segment.length === 0 || segment.trim().length === 0 || segment.startsWith('.')) return false;
+    if (index === segments.length - 1 && segment.slice(0, -3).trim().length === 0) return false;
+    return true;
+  });
+}
+
+export function isWorkspaceControlText(value) {
+  if (typeof value !== 'string' || value.length < 1 || value.length > 4000 || !value.trim()) return false;
+  for (let index = 0; index < value.length; index += 1) {
+    const code = value.charCodeAt(index);
+    if ((code < 32 && code !== 9 && code !== 10 && code !== 13) || code === 127) return false;
+  }
+  return true;
+}
+
+function isWorkspaceControlShowData(value) {
+  if (!Array.isArray(value) || value.length > workspaceShowDataTopics.length) return false;
+  const topics = new Set();
+  return value.every((entry) => {
+    if (!isObject(entry) || typeof entry.topic !== 'string' ||
+      !workspaceShowDataTopics.includes(entry.topic) || topics.has(entry.topic)) return false;
+    topics.add(entry.topic);
+    const keys = Object.keys(entry);
+    switch (entry.topic) {
+      case 'note':
+        return keys.every((key) => key === 'topic');
+      case 'training':
+        return keys.every((key) => ['topic', 'periods', 'muscle'].includes(key)) &&
+          (entry.periods === undefined || isUniqueEnumArray(entry.periods, workspaceShowDataTopicPeriods.training)) &&
+          (entry.muscle === undefined || entry.muscle === true);
+      case 'tasks':
+        return keys.every((key) => ['topic', 'periods', 'scopes', 'filters'].includes(key)) &&
+          (entry.periods === undefined || isUniqueEnumArray(entry.periods, workspaceShowDataTopicPeriods.tasks)) &&
+          (entry.scopes === undefined || isUniqueEnumArray(entry.scopes, workspaceShowDataScopes)) &&
+          (entry.filters === undefined || isUniqueEnumArray(entry.filters, ['overdue']));
+      case 'calendar':
+        return keys.every((key) => ['topic', 'periods', 'filters'].includes(key)) &&
+          (entry.periods === undefined || isUniqueEnumArray(entry.periods, workspaceShowDataTopicPeriods.calendar)) &&
+          (entry.filters === undefined || isUniqueEnumArray(entry.filters, ['free']));
+      case 'steps':
+      case 'sleep':
+      case 'usage':
+        return keys.every((key) => ['topic', 'periods'].includes(key)) &&
+          (entry.periods === undefined || isUniqueEnumArray(entry.periods, workspaceShowDataTopicPeriods[entry.topic]));
+      default:
+        return false;
+    }
+  });
+}
+
+function isWorkspaceControlEntries(value, max, isV2) {
+  if (!Array.isArray(value) || value.length > max) return false;
+  const refs = new Set();
+  const allowedKeys = isV2 ? ['ref', 'label', 'actions', 'checked'] : ['ref', 'label', 'actions'];
+  const allowedActions = isV2 ? workspaceControlActions : workspaceControlV1Actions;
+  const maxActions = isV2 ? workspaceControlMaxV2Actions : workspaceControlV1Actions.length;
+  return value.every((entry) => {
+    if (!isObject(entry) || !Object.keys(entry).every((key) => allowedKeys.includes(key)) ||
+      typeof entry.ref !== 'string' || !workspaceControlTokenPattern.test(entry.ref) || refs.has(entry.ref) ||
+      !boundedString(entry.label, 120, 1) || hasControlCharacters(entry.label) || !entry.label.trim() ||
+      !Array.isArray(entry.actions) || entry.actions.length < 1 || entry.actions.length > maxActions ||
+      new Set(entry.actions).size !== entry.actions.length ||
+      !entry.actions.every((action) => allowedActions.includes(action))) return false;
+    if (isV2) {
+      const hasEnable = entry.actions.includes('enable');
+      const hasDisable = entry.actions.includes('disable');
+      const hasChecked = Object.hasOwn(entry, 'checked');
+      if (hasEnable !== hasDisable) return false;
+      if (hasEnable ? typeof entry.checked !== 'boolean' : hasChecked) return false;
+    }
+    refs.add(entry.ref);
+    return true;
+  });
+}
+
+/**
+ * What the focused Windows surface offers for context-aware control: visible targets in display order and recent
+ * items, most recent first. Refs are opaque, per client and valid for this revision only.
+ */
+export function isWorkspaceControlContext(value) {
+  if (!isObject(value)) return false;
+  const hasVersion = Object.hasOwn(value, 'version');
+  if (hasVersion && value.version !== 2) return false;
+  const isV2 = hasVersion;
+  const allowedKeys = isV2
+    ? ['version', 'revision', 'surface', 'targets', 'recent', 'showData']
+    : ['revision', 'surface', 'targets', 'recent'];
+  return Object.keys(value).every((key) => allowedKeys.includes(key)) &&
+    typeof value.revision === 'string' && workspaceControlTokenPattern.test(value.revision) &&
+    typeof value.surface === 'string' && workspaceControlSurfacePattern.test(value.surface) &&
+    isWorkspaceControlEntries(value.targets, 40, isV2) &&
+    isWorkspaceControlEntries(value.recent, 10, isV2) &&
+    (!isV2 || value.showData === undefined || isWorkspaceControlShowData(value.showData));
+}
+
+const workspaceControlShowDataSchema = object({
+  topic: { type: 'string', enum: [...workspaceShowDataTopics] },
+  periods: { type: 'array', minItems: 1, maxItems: workspaceShowDataPeriods.length, uniqueItems: true, items: { type: 'string', enum: [...workspaceShowDataPeriods] } },
+  scopes: { type: 'array', minItems: 1, maxItems: workspaceShowDataScopes.length, uniqueItems: true, items: { type: 'string', enum: [...workspaceShowDataScopes] } },
+  filters: { type: 'array', minItems: 1, maxItems: workspaceShowDataFilters.length, uniqueItems: true, items: { type: 'string', enum: [...workspaceShowDataFilters] } },
+  muscle: { type: 'boolean', const: true },
+}, ['topic']);
+const workspaceControlEntrySchema = object({
+  ref: { type: 'string', pattern: '^[A-Za-z0-9_-]{1,64}$', maxLength: 64 },
+  label: string(120, 1),
+  actions: { type: 'array', minItems: 1, maxItems: workspaceControlMaxV2Actions, uniqueItems: true, items: { type: 'string', enum: [...workspaceControlActions] } },
+  checked: { type: 'boolean' },
+}, ['ref', 'label', 'actions']);
+export const workspaceControlContextSchema = Object.freeze(object({
+  version: { type: 'integer', const: 2 },
+  revision: { type: 'string', pattern: '^[A-Za-z0-9_-]{1,64}$', maxLength: 64 },
+  surface: { type: 'string', pattern: '^[a-z][a-z0-9-]{0,39}$', maxLength: 40 },
+  targets: array(workspaceControlEntrySchema, 40),
+  recent: array(workspaceControlEntrySchema, 10),
+  showData: array(workspaceControlShowDataSchema, workspaceShowDataTopics.length),
+}, ['revision', 'surface', 'targets', 'recent']));
+
 export function isWorkspaceSnapshot(value) {
   return isObject(value) &&
-    Object.keys(value).every((key) => ['windows', 'contextPanelOpen', 'frame', 'view', 'device'].includes(key)) &&
+    Object.keys(value).every((key) => ['windows', 'contextPanelOpen', 'frame', 'view', 'device', 'controlContext'].includes(key)) &&
     (value.device === undefined || isWorkspaceDevice(value.device)) &&
+    (value.controlContext === undefined || isWorkspaceControlContext(value.controlContext)) &&
     Array.isArray(value.windows) && value.windows.length <= 32 &&
     value.windows.every((window) => isObject(window) &&
       Object.keys(window).every((key) =>
@@ -709,7 +1038,7 @@ export const workspaceCommandSchema = Object.freeze({
   properties: {
     commandId: workspaceCommandId,
     target: { enum: workspaceCommandTargets },
-    operation: { type: 'string', enum: ['create', 'update', 'show', 'close', 'minimise', 'restore', 'focus', 'move', 'resize', 'layout', 'context-panel', 'navigate', 'conversation', 'session', 'voice-window', 'place', 'arrange', 'minimise-all', 'restore-all', 'close-all', 'pin', 'unpin'] },
+    operation: { type: 'string', enum: ['create', 'update', 'show', 'close', 'minimise', 'restore', 'focus', 'move', 'resize', 'layout', 'context-panel', 'navigate', 'conversation', 'session', 'voice-window', 'place', 'arrange', 'minimise-all', 'restore-all', 'close-all', 'pin', 'unpin', 'control'] },
     page: { type: 'string', enum: [...workspaceNavigationPages] },
     section: { type: 'string', enum: [...workspaceSettingsSections] },
     taskId: { type: 'string', pattern: '^[1-9][0-9]{0,18}$', maxLength: 19 },
@@ -724,8 +1053,10 @@ export const workspaceCommandSchema = Object.freeze({
     width: { type: 'number', minimum: 0.32, maximum: 0.92 },
     height: { type: 'number', minimum: 0.34, maximum: 0.92 },
     arrangement: { enum: ['tiled', 'layered'] },
-    action: { enum: ['open', 'close', 'toggle', 'show', 'hide', 'voice', 'camera', 'previous', 'next'] },
+    action: { enum: ['open', 'close', 'toggle', 'show', 'hide', 'voice', 'camera', 'previous', 'next', 'select', 'resume'] },
     value: { type: 'string', enum: ['end', 'front', 'rear', 'off'] },
+    revision: { type: 'string', pattern: '^[A-Za-z0-9_-]{1,64}$', maxLength: 64 },
+    ref: { type: 'string', pattern: '^[A-Za-z0-9_-]{1,64}$', maxLength: 64 },
   },
   required: ['commandId', 'operation'],
   additionalProperties: false,
@@ -909,6 +1240,9 @@ function validData(renderer, data, trustedBlobHost) {
             ['open-route', 'open-link'].includes(item.action.type) && validAction(item.action))));
     case 'map':
       return isAppleMapsView(data);
+    case 'calendar-schedule':
+      return Object.keys(data).every((key) => ['viewId', 'timeZone', 'range', 'complete', 'events'].includes(key)) &&
+        typeof data.viewId === 'string' && isScheduleData(data);
     case 'detail':
       return Object.keys(data).every((key) => key === 'fields') && Array.isArray(data.fields) &&
         data.fields.length <= 100 && data.fields.every((field) => isObject(field) &&
@@ -1038,6 +1372,91 @@ function validIsoDateTime(value) {
     Number.isFinite(Date.parse(value)) && new Date(value).toISOString() === value;
 }
 
+function isValidIanaTimeZone(value) {
+  if (typeof value !== 'string' || value.length < 1 || value.length > 64 || !ianaTimeZonePattern.test(value)) {
+    return false;
+  }
+  try {
+    new Intl.DateTimeFormat('en-US', { timeZone: value });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function localCalendarDay(ms, formatter) {
+  const parts = formatter.formatToParts(new Date(ms));
+  let year = 0;
+  let month = 0;
+  let day = 0;
+  for (const part of parts) {
+    if (part.type === 'year') year = Number(part.value);
+    else if (part.type === 'month') month = Number(part.value);
+    else if (part.type === 'day') day = Number(part.value);
+  }
+  return { year, month, day };
+}
+
+function sameCalendarDay(left, right) {
+  return left.year === right.year && left.month === right.month && left.day === right.day;
+}
+
+function nextCalendarDay({ year, month, day }) {
+  const next = new Date(0);
+  next.setUTCFullYear(year, month - 1, day + 1);
+  return { year: next.getUTCFullYear(), month: next.getUTCMonth() + 1, day: next.getUTCDate() };
+}
+
+function isOneLocalDayRange(timeZone, startMs, endMs) {
+  if (!Number.isFinite(startMs) || !Number.isFinite(endMs) ||
+    endMs <= startMs || endMs - startMs > workspaceCalendarAvailabilityMaxDayMs) return false;
+  const formatter = new Intl.DateTimeFormat('en-US', {
+    timeZone,
+    calendar: 'gregory',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  });
+  const startDay = localCalendarDay(startMs, formatter);
+  const beforeStart = localCalendarDay(startMs - 1, formatter);
+  const endDay = localCalendarDay(endMs, formatter);
+  const beforeEnd = localCalendarDay(endMs - 1, formatter);
+  return !sameCalendarDay(beforeStart, startDay) &&
+    sameCalendarDay(beforeEnd, startDay) &&
+    sameCalendarDay(endDay, nextCalendarDay(startDay));
+}
+
+export function isWorkspaceCalendarAvailability(value) {
+  if (!isObject(value)) return false;
+  const keys = Object.keys(value);
+  if (keys.length !== 5 ||
+    !keys.every((key) => ['timeZone', 'start', 'end', 'minimumMinutes', 'slots'].includes(key))) return false;
+  if (!isValidIanaTimeZone(value.timeZone) ||
+    !validIsoDateTime(value.start) || !validIsoDateTime(value.end)) return false;
+  if (typeof value.minimumMinutes !== 'number' || !Number.isInteger(value.minimumMinutes) ||
+    value.minimumMinutes < workspaceCalendarAvailabilityMinMinutes ||
+    value.minimumMinutes > workspaceCalendarAvailabilityMaxMinutes) return false;
+  const startMs = Date.parse(value.start);
+  const endMs = Date.parse(value.end);
+  if (!isOneLocalDayRange(value.timeZone, startMs, endMs)) return false;
+  if (!Array.isArray(value.slots) || value.slots.length > workspaceCalendarAvailabilityMaxSlots) return false;
+  const minDurationMs = value.minimumMinutes * 60_000;
+  let previousEndMs = -Infinity;
+  for (const slot of value.slots) {
+    if (!isObject(slot)) return false;
+    const slotKeys = Object.keys(slot);
+    if (slotKeys.length !== 2 || !Object.hasOwn(slot, 'start') || !Object.hasOwn(slot, 'end')) return false;
+    if (!validIsoDateTime(slot.start) || !validIsoDateTime(slot.end)) return false;
+    const slotStartMs = Date.parse(slot.start);
+    const slotEndMs = Date.parse(slot.end);
+    if (slotStartMs < startMs || slotEndMs > endMs) return false;
+    if (slotEndMs - slotStartMs < minDurationMs) return false;
+    if (slotStartMs < previousEndMs) return false;
+    previousEndMs = slotEndMs;
+  }
+  return true;
+}
+
 export function isWorkspaceItem(value) {
   return isObject(value) && Object.keys(value).length === 6 &&
     /^[a-z_]+:[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(value.id) &&
@@ -1050,7 +1469,8 @@ export const isFolioItem = isWorkspaceItem;
 
 export function isHtmlArtifact(value) {
   if (!isObject(value) || Object.keys(value).some((key) =>
-    !['id', 'kind', 'title', 'html', 'sources', 'createdAt', 'pinned'].includes(key)) ||
+    !['id', 'kind', 'title', 'html', 'sources', 'createdAt', 'pinned', 'version'].includes(key)) ||
+    value.version !== undefined && (!Number.isSafeInteger(value.version) || value.version < 1 || value.version > 2_147_483_647) ||
     !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(value.id) ||
     value.kind !== 'html' || !boundedString(value.title, 200, 1) ||
     value.title !== value.title.trim() || !validHtml(value.html) ||
@@ -1168,6 +1588,59 @@ export function isWorkspaceCommand(value, options = {}) {
     case 'voice-window':
       return hasOnly('action') && (value.target === undefined || value.target === 'phone') &&
         ['previous', 'next', 'close'].includes(value.action);
+    case 'control': {
+      if (typeof value.revision !== 'string' || !workspaceControlTokenPattern.test(value.revision) ||
+        typeof value.ref !== 'string' || !workspaceControlTokenPattern.test(value.ref) ||
+        typeof value.action !== 'string' || !workspaceControlActions.includes(value.action)) return false;
+      const isExtended = workspaceControlExtendedActions.includes(value.action);
+      if (isExtended && value.target !== undefined && value.target !== 'desktop') return false;
+      if (value.action === 'append') {
+        return hasOnly('revision', 'ref', 'action', 'text') && isWorkspaceControlText(value.text);
+      }
+      if (value.action === 'replace') {
+        return hasOnly('revision', 'ref', 'action', 'match', 'text') &&
+          isWorkspaceControlText(value.match) && isWorkspaceControlText(value.text);
+      }
+      if (value.action === 'move-before' || value.action === 'move-after') {
+        return hasOnly('revision', 'ref', 'action', 'relativeRef') &&
+          typeof value.relativeRef === 'string' && workspaceControlTokenPattern.test(value.relativeRef) &&
+          value.relativeRef !== value.ref;
+      }
+      return hasOnly('revision', 'ref', 'action');
+    }
+    case 'show-data': {
+      if (value.target !== undefined && value.target !== 'desktop') return false;
+      switch (value.topic) {
+        case 'note':
+          return hasOnly('topic', 'notePath') && isWorkspaceNotePath(value.notePath);
+        case 'training':
+          return hasOnly('topic', 'period', 'muscle') &&
+            (value.period === undefined || workspaceShowDataTopicPeriods.training.includes(value.period)) &&
+            (value.muscle === undefined || isWorkspaceMuscle(value.muscle));
+        case 'tasks':
+          return hasOnly('topic', 'period', 'scope', 'filter') &&
+            (value.period === undefined || workspaceShowDataTopicPeriods.tasks.includes(value.period)) &&
+            (value.scope === undefined || workspaceShowDataScopes.includes(value.scope)) &&
+            (value.filter === undefined || value.filter === 'overdue') &&
+            !(value.period !== undefined && value.filter === 'overdue');
+        case 'calendar':
+          if (value.filter === 'free') {
+            return hasOnly('topic', 'period', 'filter', 'availability') &&
+              workspaceShowDataCalendarFreePeriods.includes(value.period) &&
+              isWorkspaceCalendarAvailability(value.availability);
+          }
+          return hasOnly('topic', 'period', 'filter') &&
+            (value.period === undefined || workspaceShowDataTopicPeriods.calendar.includes(value.period)) &&
+            value.filter === undefined;
+        case 'steps':
+        case 'sleep':
+        case 'usage':
+          return hasOnly('topic', 'period') &&
+            (value.period === undefined || workspaceShowDataTopicPeriods[value.topic].includes(value.period));
+        default:
+          return false;
+      }
+    }
     case 'conversation':
       return hasOnly('action') && ['show', 'hide'].includes(value.action);
     case 'session':
@@ -1178,7 +1651,8 @@ export function isWorkspaceCommand(value, options = {}) {
     case 'update':
       return hasOnly('viewId', 'view') &&
         typeof value.viewId === 'string' && /^[A-Za-z][A-Za-z0-9_-]{0,63}$/.test(value.viewId) &&
-        isGeneratedView(value.view, options);
+        isGeneratedView(value.view, options) &&
+        (value.view.renderer !== 'calendar-schedule' || value.view.data.viewId === value.viewId);
     case 'show':
     case 'close':
     case 'minimise':
@@ -1228,11 +1702,29 @@ export function isWorkspaceCommand(value, options = {}) {
   }
 }
 
+const modelWorkspaceOperations = Object.freeze(new Set(workspaceCommandSchema.properties.operation.enum));
+
+/**
+ * Validates only commands permitted on the model-facing `workspace_command` tool surface
+ * (`workspaceCommandSchema`): excludes server-only `show-data`, v2 extended `control` actions,
+ * `current-location`, and `apple-maps`.
+ */
+export function isWorkspaceModelCommand(value, options = {}) {
+  if (!isObject(value) || typeof value.operation !== 'string' || !modelWorkspaceOperations.has(value.operation)) {
+    return false;
+  }
+  if (value.operation === 'control' &&
+    (typeof value.action !== 'string' || !workspaceControlV1Actions.includes(value.action))) {
+    return false;
+  }
+  return isWorkspaceCommand(value, options) && value.view?.renderer !== 'calendar-schedule';
+}
+
 const workspaceProblemLimit = 3;
 const workspaceViewIdPattern = /^[A-Za-z][A-Za-z0-9_-]{0,63}$/;
 const workspaceViewIdHint = 'must start with a letter, then letters, digits, _ or - (up to 64 characters)';
 const operationShape = (keys, required = keys) => Object.freeze({ keys, required });
-const workspaceOperationShapes = Object.freeze({
+const modelWorkspaceOperationShapes = Object.freeze({
   create: operationShape(['viewId', 'view']),
   update: operationShape(['viewId', 'view']),
   show: operationShape(['viewId']),
@@ -1255,9 +1747,25 @@ const workspaceOperationShapes = Object.freeze({
   'close-all': operationShape([]),
   pin: operationShape(['viewId']),
   unpin: operationShape(['viewId']),
+  control: operationShape(['revision', 'ref', 'action']),
 });
-const workspaceActionValues = Object.freeze({
+const wireWorkspaceOperationShapes = Object.freeze({
+  ...modelWorkspaceOperationShapes,
+  control: operationShape(['revision', 'ref', 'action', 'text', 'match', 'relativeRef'], ['revision', 'ref', 'action']),
+  'show-data': operationShape(['topic', 'period', 'muscle', 'scope', 'filter', 'notePath', 'availability'], ['topic']),
+});
+const modelWorkspaceKnownExtraKeys = Object.freeze(new Set(Object.keys(workspaceCommandSchema.properties)));
+const wireWorkspaceKnownExtraKeys = Object.freeze(new Set([
+  ...modelWorkspaceKnownExtraKeys,
+  'text', 'match', 'relativeRef', 'topic', 'period', 'muscle', 'scope', 'filter', 'notePath', 'availability',
+]));
+const modelWorkspaceActionValues = Object.freeze({
   'voice-window': ['previous', 'next', 'close'], conversation: ['show', 'hide'], session: ['voice', 'camera'], 'context-panel': ['open', 'close', 'toggle'],
+  control: workspaceControlV1Actions,
+});
+const wireWorkspaceActionValues = Object.freeze({
+  ...modelWorkspaceActionValues,
+  control: workspaceControlActions,
 });
 const workspaceSessionValues = Object.freeze({ voice: ['end'], camera: ['front', 'rear', 'off'] });
 const generatedViewKeys = Object.freeze(['version', 'title', 'renderer', 'source', 'data', 'actions']);
@@ -1266,6 +1774,7 @@ const generatedViewExample =
   '{"version":1,"title":"...","renderer":"list","source":{"id":"now","status":"complete"},"data":{"items":[{"title":"..."}]}}';
 const generatedDataShapes = Object.freeze({
   map: { example: 'Use apple_maps for a result from the iPhone.', keys: Object.keys(appleMapsViewSchema.properties), required: appleMapsViewSchema.required },
+  'calendar-schedule': { example: 'The server produces calendar-schedule views from verified calendar reads.', keys: [], required: [] },
   table: { example: '{"columns":["A","B"],"rows":[["x","y"]]}', keys: ['columns', 'rows'], required: ['columns', 'rows'] },
   list: { example: '{"items":[{"title":"..."}]}', keys: ['items'], required: ['items'] },
   detail: { example: '{"fields":[{"label":"...","value":"..."}]}', keys: ['fields'], required: ['fields'] },
@@ -1312,7 +1821,7 @@ function eachWorkspaceItem(items, problems, visit) {
   for (let index = 0; index < items.length && problems.length < workspaceProblemLimit; index += 1) visit(items[index], index);
 }
 
-function workspaceFieldProblem(command, key) {
+function workspaceFieldProblem(command, key, wire = false) {
   const value = command[key];
   const range = (min, max) => Number.isFinite(value) && value >= min && value <= max
     ? undefined : `must be a number from ${min} to ${max}`;
@@ -1353,8 +1862,54 @@ function workspaceFieldProblem(command, key) {
         ? `must leave room for ${key === 'x' ? 'width' : 'height'} (${key} plus ${key === 'x' ? 'width' : 'height'} must not exceed 1)`
         : undefined;
     }
+    case 'revision':
+    case 'ref':
+      return typeof value === 'string' && workspaceControlTokenPattern.test(value)
+        ? undefined : 'must be the exact value from the current controlContext (1-64 letters, digits, _ or -)';
+    case 'relativeRef':
+      if (typeof value !== 'string' || !workspaceControlTokenPattern.test(value)) {
+        return 'must be the exact sibling ref from the current controlContext (1-64 letters, digits, _ or -)';
+      }
+      return value === command.ref ? 'must differ from ref' : undefined;
+    case 'text':
+    case 'match':
+      return isWorkspaceControlText(value)
+        ? undefined : 'must be 1-4000 nonblank characters (LF, CR and tab allowed, no other control characters)';
+    case 'topic':
+      return workspaceShowDataTopics.includes(value) ? undefined : `must be one of ${listText(workspaceShowDataTopics)}`;
+    case 'period': {
+      if (command.topic === 'calendar' && command.filter === 'free') {
+        return workspaceShowDataCalendarFreePeriods.includes(value)
+          ? undefined : `must be ${listText(workspaceShowDataCalendarFreePeriods)} for topic calendar with filter free`;
+      }
+      const topicPeriods = typeof command.topic === 'string' && Object.hasOwn(workspaceShowDataTopicPeriods, command.topic)
+        ? workspaceShowDataTopicPeriods[command.topic] : workspaceShowDataPeriods;
+      return topicPeriods.includes(value)
+        ? undefined
+        : `must be one of ${listText(topicPeriods)}${typeof command.topic === 'string' && Object.hasOwn(workspaceShowDataTopicPeriods, command.topic) ? ` for topic ${command.topic}` : ''}`;
+    }
+    case 'muscle':
+      return isWorkspaceMuscle(value) ? undefined : 'must be 1-64 nonblank characters with no control characters';
+    case 'scope':
+      return workspaceShowDataScopes.includes(value) ? undefined : `must be one of ${listText(workspaceShowDataScopes)}`;
+    case 'filter':
+      if (command.topic === 'tasks') {
+        if (value !== 'overdue') return 'must be overdue for topic tasks';
+        if (command.period !== undefined) return 'cannot be combined with period for topic tasks';
+        return undefined;
+      }
+      if (command.topic === 'calendar') return value === 'free' ? undefined : 'must be free for topic calendar';
+      return workspaceShowDataFilters.includes(value) ? undefined : `must be one of ${listText(workspaceShowDataFilters)}`;
+    case 'notePath':
+      return isWorkspaceNotePath(value)
+        ? undefined
+        : 'must be an NFC vault-relative .md path of at most 180 characters with / separators, non-blank segments and filename stem, no drive or leading /, no hidden or dot segments, no control characters and no ?, # or %';
+    case 'availability':
+      return isWorkspaceCalendarAvailability(value)
+        ? undefined
+        : 'must be an object with timeZone, start, end, minimumMinutes and slots';
     case 'action': {
-      const actions = workspaceActionValues[command.operation];
+      const actions = (wire ? wireWorkspaceActionValues : modelWorkspaceActionValues)[command.operation];
       return actions.includes(value) ? undefined : `must be ${listText(actions)}`;
     }
     case 'value': {
@@ -1666,9 +2221,10 @@ function generatedViewProblems(view, options, problems) {
     addWorkspaceProblem(problems, 'view', `has an unexpected property, and takes ${listText(generatedViewKeys, 'and')} only`);
   }
   if (view.version !== generatedViewVersion) addWorkspaceProblem(problems, 'view.version', `${requiredText(view.version)}must be the number 1`);
-  const renderer = generatedViewRenderers.includes(view.renderer) ? view.renderer : undefined;
+  const modelRenderers = generatedViewRenderers.filter((name) => name !== 'calendar-schedule');
+  const renderer = modelRenderers.includes(view.renderer) ? view.renderer : undefined;
   if (renderer === undefined) {
-    addWorkspaceProblem(problems, 'view.renderer', `${requiredText(view.renderer)}must be one of ${listText(generatedViewRenderers)}`);
+    addWorkspaceProblem(problems, 'view.renderer', `${requiredText(view.renderer)}must be one of ${listText(modelRenderers)}`);
   }
   addWorkspaceProblem(problems, 'view.title', stringProblem(view.title, 1, 200));
   generatedSourceProblems(view.source, problems);
@@ -1686,13 +2242,134 @@ function generatedViewProblems(view, options, problems) {
   }
 }
 
-/**
- * Explains why `isWorkspaceCommand(value, options)` rejects a command (or why the tool schema would), as up to
- * three `{ path, problem }` entries. Paths are known property names and array indexes; problems are static text,
- * enumerations and counts. It never repeats a value from `value`, so the result is safe to show to the model.
- * It returns `[]` when it finds nothing concrete to say.
- */
-export function workspaceCommandProblems(value, options = {}) {
+function calendarAvailabilityProblems(availability, problems) {
+  if (!isObject(availability)) {
+    addWorkspaceProblem(problems, 'availability', 'must be an object with timeZone, start, end, minimumMinutes and slots');
+    return;
+  }
+  const allowedKeys = ['timeZone', 'start', 'end', 'minimumMinutes', 'slots'];
+  if (Object.keys(availability).some((key) => !allowedKeys.includes(key))) {
+    addWorkspaceProblem(problems, 'availability', 'has an unexpected property');
+  }
+  const timeZoneValid = isValidIanaTimeZone(availability.timeZone);
+  if (!timeZoneValid) {
+    addWorkspaceProblem(problems, 'availability.timeZone', `${requiredText(availability.timeZone)}must be a valid IANA time zone`);
+  }
+  const startValid = validIsoDateTime(availability.start);
+  if (!startValid) {
+    addWorkspaceProblem(problems, 'availability.start',
+      `${requiredText(availability.start)}must be a canonical UTC ISO timestamp with milliseconds and Z`);
+  }
+  const endValid = validIsoDateTime(availability.end);
+  if (!endValid) {
+    addWorkspaceProblem(problems, 'availability.end',
+      `${requiredText(availability.end)}must be a canonical UTC ISO timestamp with milliseconds and Z`);
+  }
+  const startMs = startValid ? Date.parse(availability.start) : NaN;
+  const endMs = endValid ? Date.parse(availability.end) : NaN;
+  const rangeValid = timeZoneValid && startValid && endValid && isOneLocalDayRange(availability.timeZone, startMs, endMs);
+  if (timeZoneValid && startValid && endValid && !rangeValid) {
+    addWorkspaceProblem(problems, 'availability.end', 'must end exactly one local day after start in timeZone');
+  }
+  const minValid = typeof availability.minimumMinutes === 'number' && Number.isInteger(availability.minimumMinutes) &&
+    availability.minimumMinutes >= workspaceCalendarAvailabilityMinMinutes &&
+    availability.minimumMinutes <= workspaceCalendarAvailabilityMaxMinutes;
+  if (!minValid) {
+    addWorkspaceProblem(problems, 'availability.minimumMinutes',
+      `${requiredText(availability.minimumMinutes)}must be an integer from ${workspaceCalendarAvailabilityMinMinutes} to ${workspaceCalendarAvailabilityMaxMinutes}`);
+  }
+  if (!Array.isArray(availability.slots) || availability.slots.length > workspaceCalendarAvailabilityMaxSlots) {
+    addWorkspaceProblem(problems, 'availability.slots',
+      `${requiredText(availability.slots)}must be an array of at most ${workspaceCalendarAvailabilityMaxSlots} { start, end } intervals`);
+    return;
+  }
+  const minDurationMs = minValid ? availability.minimumMinutes * 60_000 : NaN;
+  let previousEndMs = -Infinity;
+  eachWorkspaceItem(availability.slots, problems, (slot, index) => {
+    const slotPath = `availability.slots[${index}]`;
+    if (!isObject(slot) || Object.keys(slot).some((key) => key !== 'start' && key !== 'end')) {
+      addWorkspaceProblem(problems, slotPath, 'must be an object with start and end only');
+      return;
+    }
+    const slotStartValid = validIsoDateTime(slot.start);
+    const slotEndValid = validIsoDateTime(slot.end);
+    if (!slotStartValid) {
+      addWorkspaceProblem(problems, `${slotPath}.start`,
+        `${requiredText(slot.start)}must be a canonical UTC ISO timestamp with milliseconds and Z`);
+    }
+    if (!slotEndValid) {
+      addWorkspaceProblem(problems, `${slotPath}.end`,
+        `${requiredText(slot.end)}must be a canonical UTC ISO timestamp with milliseconds and Z`);
+    }
+    if (!slotStartValid || !slotEndValid) return;
+    const slotStartMs = Date.parse(slot.start);
+    const slotEndMs = Date.parse(slot.end);
+    if (rangeValid && (slotStartMs < startMs || slotEndMs > endMs)) {
+      addWorkspaceProblem(problems, slotPath, 'must stay within the availability start and end range');
+    }
+    if (minValid && slotEndMs - slotStartMs < minDurationMs) {
+      addWorkspaceProblem(problems, slotPath, 'must be at least minimumMinutes long');
+    } else if (!minValid && slotEndMs <= slotStartMs) {
+      addWorkspaceProblem(problems, slotPath, 'end must be after start');
+    }
+    if (slotStartMs < previousEndMs) {
+      addWorkspaceProblem(problems, slotPath, 'must be sorted and disjoint from earlier slots');
+    }
+    if (slotEndMs > previousEndMs) previousEndMs = slotEndMs;
+  });
+}
+
+function workspaceOperationEffectiveShape(operation, value, wire = false) {
+  const shapes = wire ? wireWorkspaceOperationShapes : modelWorkspaceOperationShapes;
+  const shape = shapes[operation];
+  if (operation === 'context-panel') {
+    return {
+      allowed: value.action !== 'open' ? ['action'] : shape.keys,
+      required: shape.required,
+    };
+  }
+  if (!wire) {
+    return { allowed: shape.keys, required: shape.required };
+  }
+  if (operation === 'control') {
+    if (value.action === 'append') {
+      return { allowed: ['revision', 'ref', 'action', 'text'], required: ['revision', 'ref', 'action', 'text'] };
+    }
+    if (value.action === 'replace') {
+      return { allowed: ['revision', 'ref', 'action', 'match', 'text'], required: ['revision', 'ref', 'action', 'match', 'text'] };
+    }
+    if (value.action === 'move-before' || value.action === 'move-after') {
+      return { allowed: ['revision', 'ref', 'action', 'relativeRef'], required: ['revision', 'ref', 'action', 'relativeRef'] };
+    }
+    if (typeof value.action === 'string' && workspaceControlActions.includes(value.action)) {
+      return { allowed: ['revision', 'ref', 'action'], required: ['revision', 'ref', 'action'] };
+    }
+    return { allowed: shape.keys, required: shape.required };
+  }
+  if (operation === 'show-data') {
+    switch (value.topic) {
+      case 'note':
+        return { allowed: ['topic', 'notePath'], required: ['topic', 'notePath'] };
+      case 'training':
+        return { allowed: ['topic', 'period', 'muscle'], required: ['topic'] };
+      case 'tasks':
+        return { allowed: ['topic', 'period', 'scope', 'filter'], required: ['topic'] };
+      case 'calendar':
+        return value.filter === 'free'
+          ? { allowed: ['topic', 'period', 'filter', 'availability'], required: ['topic', 'period', 'filter', 'availability'] }
+          : { allowed: ['topic', 'period', 'filter'], required: ['topic'] };
+      case 'steps':
+      case 'sleep':
+      case 'usage':
+        return { allowed: ['topic', 'period'], required: ['topic'] };
+      default:
+        return { allowed: shape.keys, required: shape.required };
+    }
+  }
+  return { allowed: shape.keys, required: shape.required };
+}
+
+function collectWorkspaceCommandProblems(value, options, wire) {
   if (!isObject(value)) return [{ path: 'arguments', problem: 'must be a JSON object' }];
   const problems = [];
   if (typeof value.commandId !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(value.commandId)) {
@@ -1702,40 +2379,75 @@ export function workspaceCommandProblems(value, options = {}) {
     addWorkspaceProblem(problems, 'target', `must be one of ${listText(workspaceCommandTargets)}`);
   } else if (value.operation === 'voice-window' && value.target !== undefined && value.target !== 'phone') {
     addWorkspaceProblem(problems, 'target', 'must be phone for a Voice result');
+  } else if (wire && (value.operation === 'show-data' ||
+    (value.operation === 'control' && typeof value.action === 'string' && workspaceControlExtendedActions.includes(value.action))) &&
+    value.target !== undefined && value.target !== 'desktop') {
+    addWorkspaceProblem(problems, 'target', 'must be desktop or omitted for this command');
   }
-  const operation = typeof value.operation === 'string' && Object.hasOwn(workspaceOperationShapes, value.operation)
+  const shapes = wire ? wireWorkspaceOperationShapes : modelWorkspaceOperationShapes;
+  const knownExtraKeys = wire ? wireWorkspaceKnownExtraKeys : modelWorkspaceKnownExtraKeys;
+  const operation = typeof value.operation === 'string' && Object.hasOwn(shapes, value.operation)
     ? value.operation : undefined;
   if (operation === undefined) {
     addWorkspaceProblem(problems, 'operation',
-      `${requiredText(value.operation)}must be one of ${listText(Object.keys(workspaceOperationShapes))}`);
+      `${requiredText(value.operation)}must be one of ${listText(Object.keys(shapes))}`);
     return problems;
   }
-  const shape = workspaceOperationShapes[operation];
-  const allowed = operation === 'context-panel' && value.action !== 'open' ? ['action'] : shape.keys;
+  const shape = shapes[operation];
+  const { allowed, required } = workspaceOperationEffectiveShape(operation, value, wire);
   const extra = Object.keys(value).filter((key) => !['commandId', 'operation', 'target', ...allowed].includes(key));
-  const knownExtra = extra.filter((key) => Object.hasOwn(workspaceCommandSchema.properties, key));
+  const knownExtra = extra.filter((key) => knownExtraKeys.has(key));
   if (knownExtra.length > 0) {
     let notAllowed = `not allowed with operation ${operation}, which takes ${allowed.length > 0 ? `${listText(allowed, 'and')} only` : 'no other properties'}`;
     if (operation === 'create' || operation === 'update') {
       notAllowed += ' (position a view with a separate place, arrange, move or resize command)';
     } else if (operation === 'context-panel' && value.action !== 'open') {
       notAllowed += ' (view is only allowed when action is open)';
+    } else if (wire && operation === 'control' && typeof value.action === 'string' && workspaceControlActions.includes(value.action)) {
+      notAllowed += ` for action ${value.action}`;
+    } else if (wire && operation === 'show-data' && typeof value.topic === 'string' && workspaceShowDataTopics.includes(value.topic)) {
+      notAllowed += ` for topic ${value.topic}`;
+      if (value.topic === 'calendar' && knownExtra.includes('availability')) {
+        notAllowed += ' (availability is only allowed when filter is free)';
+      }
     }
     addWorkspaceProblem(problems, knownExtra.join(', '), notAllowed);
   }
   if (extra.length > knownExtra.length) addWorkspaceProblem(problems, 'arguments', 'has an unexpected property');
-  for (const key of shape.required) {
+  for (const key of required) {
     if (value[key] !== undefined) continue;
-    const hint = key === 'view' ? `a JSON object like ${generatedViewExample}` : workspaceFieldProblem(value, key);
+    const hint = key === 'view' ? `a JSON object like ${generatedViewExample}` : workspaceFieldProblem(value, key, wire);
     addWorkspaceProblem(problems, key, `is required${hint === undefined ? '' : `, and ${key === 'view' ? 'must be ' : ''}${hint}`}`);
   }
   for (const key of shape.keys) {
-    if (key !== 'view' && allowed.includes(key) && value[key] !== undefined) {
-      addWorkspaceProblem(problems, key, workspaceFieldProblem(value, key));
+    if (key !== 'view' && key !== 'availability' && allowed.includes(key) && value[key] !== undefined) {
+      addWorkspaceProblem(problems, key, workspaceFieldProblem(value, key, wire));
     }
   }
   if (allowed.includes('view') && value.view !== undefined) generatedViewProblems(value.view, options, problems);
+  if (wire && allowed.includes('availability') && value.availability !== undefined) {
+    calendarAvailabilityProblems(value.availability, problems);
+  }
   return problems;
+}
+
+/**
+ * Explains why `isWorkspaceModelCommand(value, options)` / `workspaceCommandSchema` rejects a command, as up to
+ * three `{ path, problem }` entries. Mirrors only the model-facing schema surface (never discloses or coaches
+ * server-only `show-data`, v2 extended control actions/fields, or `availability`). Paths are known model property
+ * names and array indexes; problems are static text, enumerations and counts, never repeating values from `value`.
+ * It returns `[]` when it finds nothing concrete to say.
+ */
+export function workspaceCommandProblems(value, options = {}) {
+  return collectWorkspaceCommandProblems(value, options, false);
+}
+
+/**
+ * Internal/wire diagnostic explainer for full `isWorkspaceCommand(value, options)` payloads (including server-only
+ * `show-data`, v2 extended `control` actions/fields, and calendar `availability`). Never expose to model tool refusals.
+ */
+export function workspaceWireCommandProblems(value, options = {}) {
+  return collectWorkspaceCommandProblems(value, options, true);
 }
 
 const activityIdPattern = /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i;
@@ -1867,8 +2579,8 @@ export function isBackgroundJobEvent(value) {
 }
 
 export const nowSseEventNames = Object.freeze([
-  'mode', 'now', 'voice-wake', 'job', 'jarvis-activity', 'workspace-ready', 'workspace-command',
-  'workspace-cancel', 'board',
+  'mode', 'now', 'settings_changed', 'mail_send_receipt', 'voice-wake', 'job', 'jarvis-activity', 'workspace-ready', 'workspace-command',
+  'workspace-cancel', 'board', 'ui-navigation-command', 'ui-navigation-cancel',
 ]);
 export const factoryBoardColumnIds = Object.freeze([
   'backlog', 'needs_dan', 'ready', 'in_progress', 'in_review', 'done',
@@ -1877,6 +2589,16 @@ export const factoryBoardColumnIds = Object.freeze([
 const taskEventSources = Object.freeze(['runner', 'backend', 'github', 'dan']);
 const taskEventIdPattern = /^[1-9][0-9]{0,18}$/;
 const workspaceSessionIdPattern = /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i;
+const htmlDeliveryIdPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;
+
+/** The saved Chat block id and exact version for a live Voice html-app window. Only an html-app create or update carries one. */
+function isHtmlDelivery(value, command) {
+  return isObject(value) && Object.keys(value).length === 2 &&
+    typeof value.id === 'string' && htmlDeliveryIdPattern.test(value.id) &&
+    Number.isInteger(value.artifactVersion) && value.artifactVersion >= 1 && value.artifactVersion <= 2147483647 &&
+    isObject(command) && (command.operation === 'create' || command.operation === 'update') &&
+    isObject(command.view) && command.view.renderer === 'html-app';
+}
 
 function isTaskEventId(value) {
   return typeof value === 'string' && taskEventIdPattern.test(value) && BigInt(value) <= maxSqlBigInt;
@@ -1996,6 +2718,100 @@ export function isFactoryBoardUpdate(value) {
     Number.isSafeInteger(value.version) && value.version > 0;
 }
 
+export const factoryOverviewTones = Object.freeze(['needs_dan', 'working', 'queued', 'done']);
+export const factoryOverviewStepIds = Object.freeze([
+  'queued', 'coding', 'pull_request', 'checks', 'review', 'merged', 'released',
+]);
+const overviewStepStates = ['complete', 'current', 'pending', 'needs_dan', 'unknown'];
+const overviewRolloutStatuses = ['verified', 'pending', 'failed', 'unknown', 'not_required'];
+const overviewRolloutBases = ['exact', 'later_release', 'no_deploy_run', 'none'];
+const overviewWorkers = ['Jarvis', 'Copilot', 'CopilotLocal', 'Codex', 'Dan'];
+const overviewDriftKinds = ['task_issue', 'task_pull_request', 'missed_event'];
+
+function hasExactKeys(value, keys) {
+  return isObject(value) && Object.keys(value).length === keys.length &&
+    keys.every((key) => Object.hasOwn(value, key));
+}
+
+function isOverviewStep(value, index) {
+  return hasExactKeys(value, ['id', 'state', 'detail']) &&
+    value.id === factoryOverviewStepIds[index] &&
+    overviewStepStates.includes(value.state) &&
+    (value.detail === null || boundedString(value.detail, 200, 1));
+}
+
+function isOverviewRollout(value) {
+  return hasExactKeys(value, ['status', 'basis', 'sha', 'detail']) &&
+    overviewRolloutStatuses.includes(value.status) &&
+    overviewRolloutBases.includes(value.basis) &&
+    (value.sha === null || typeof value.sha === 'string' && /^[0-9a-f]{40}$/i.test(value.sha)) &&
+    boundedString(value.detail, 200, 1);
+}
+
+function isOverviewItem(value) {
+  if (!hasExactKeys(value, [
+    'issue', 'taskId', 'worker', 'priority', 'area', 'milestone', 'phase', 'tone', 'headline', 'action',
+    'steps', 'pr', 'rollout', 'updatedAt', 'evidenceAt', 'stale',
+  ])) return false;
+  const { issue, pr, area } = value;
+  return hasExactKeys(issue, ['number', 'url', 'title']) &&
+    Number.isSafeInteger(issue.number) && issue.number > 0 &&
+    safeHttpsUrl(issue.url, githubHosts) &&
+    boundedString(issue.title, 500, 1) &&
+    (value.taskId === null || isTaskEventId(value.taskId)) &&
+    (value.worker === null || overviewWorkers.includes(value.worker)) &&
+    (value.priority === null || ['high', 'normal', 'low'].includes(value.priority)) &&
+    (area === null || hasExactKeys(area, ['name', 'source']) &&
+      boundedString(area.name, 40, 1) && ['label', 'branch', 'title'].includes(area.source)) &&
+    (value.milestone === null || boundedString(value.milestone, 200, 1)) &&
+    (value.phase === null || typeof value.phase === 'string' && /^P\d{1,2}$/.test(value.phase)) &&
+    factoryOverviewTones.includes(value.tone) &&
+    boundedString(value.headline, 200, 1) &&
+    // The action is the only place red may ask something of Dan.
+    (value.tone === 'needs_dan' ? boundedString(value.action, 300, 1) : value.action === null) &&
+    Array.isArray(value.steps) && (value.steps.length === 0 || value.steps.length === factoryOverviewStepIds.length) &&
+    value.steps.every(isOverviewStep) &&
+    (pr === null || hasExactKeys(pr, ['number', 'url', 'draft', 'checks']) &&
+      Number.isSafeInteger(pr.number) && pr.number > 0 &&
+      safeHttpsUrl(pr.url, githubHosts) &&
+      typeof pr.draft === 'boolean' &&
+      ['none', 'pending', 'passing', 'failing'].includes(pr.checks)) &&
+    (value.rollout === null || isOverviewRollout(value.rollout)) &&
+    validIsoDateTime(value.updatedAt) &&
+    validIsoDateTime(value.evidenceAt) &&
+    typeof value.stale === 'boolean';
+}
+
+export function isFactoryOverview(value) {
+  if (!hasExactKeys(value, [
+    'project', 'generatedAt', 'reconciledAt', 'reason', 'stale', 'doneWindowHours', 'counts', 'items',
+    'truncated', 'drift',
+  ])) return false;
+  const { project, counts } = value;
+  return hasExactKeys(project, ['id', 'repo']) &&
+    isTaskEventId(project.id) &&
+    boundedString(project.repo, 140, 3) && /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(project.repo) &&
+    validIsoDateTime(value.generatedAt) &&
+    (value.reconciledAt === null || validIsoDateTime(value.reconciledAt)) &&
+    ['request', 'event', 'reconcile'].includes(value.reason) &&
+    typeof value.stale === 'boolean' &&
+    Number.isSafeInteger(value.doneWindowHours) && value.doneWindowHours > 0 && value.doneWindowHours <= 24 * 14 &&
+    hasExactKeys(counts, ['needsDan', 'working', 'queued', 'done', 'total']) &&
+    ['needsDan', 'working', 'queued', 'done', 'total'].every((key) =>
+      Number.isSafeInteger(counts[key]) && counts[key] >= 0 && counts[key] <= 10_000) &&
+    counts.total === counts.needsDan + counts.working + counts.queued + counts.done &&
+    Array.isArray(value.items) && value.items.length <= 150 && value.items.length <= counts.total &&
+    value.items.every(isOverviewItem) &&
+    new Set(value.items.map((item) => item.issue.number)).size === value.items.length &&
+    typeof value.truncated === 'boolean' &&
+    (value.truncated || value.items.length === counts.total) &&
+    Array.isArray(value.drift) && value.drift.length <= 100 &&
+    value.drift.every((entry) => hasExactKeys(entry, ['kind', 'issue', 'detail']) &&
+      overviewDriftKinds.includes(entry.kind) &&
+      (entry.issue === null || Number.isSafeInteger(entry.issue) && entry.issue > 0) &&
+      boundedString(entry.detail, 300, 1));
+}
+
 export function isNowSseEvent(value, options = {}) {
   if (!isObject(value) || Object.keys(value).length !== 2 ||
     !Object.keys(value).every((key) => ['event', 'data'].includes(key)) ||
@@ -2003,7 +2819,10 @@ export function isNowSseEvent(value, options = {}) {
   switch (value.event) {
     case 'mode':
     case 'now':
+    case 'settings_changed':
       return isEmptyObject(value.data);
+    case 'mail_send_receipt':
+      return mailSendEventSchema.safeParse(value.data).success;
     case 'board':
       return isFactoryBoardUpdate(value.data);
     case 'voice-wake':
@@ -2014,19 +2833,30 @@ export function isNowSseEvent(value, options = {}) {
       return isJarvisActivityEvent(value.data);
     case 'workspace-ready':
       return isObject(value.data) &&
-        Object.keys(value.data).every((key) => ['sessionId', 'trustedBlobHost'].includes(key)) &&
+        Object.keys(value.data).every((key) =>
+          ['sessionId', 'trustedBlobHost', 'windowsControlVersion', 'windowsTurnOrigin', 'windowsVoiceTab', 'pcHost', 'htmlDelivery'].includes(key)) &&
         Object.keys(value.data).includes('sessionId') &&
         typeof value.data.sessionId === 'string' && workspaceSessionIdPattern.test(value.data.sessionId) &&
         (value.data.trustedBlobHost === undefined ||
-          boundedText(value.data.trustedBlobHost, 253));
+          boundedText(value.data.trustedBlobHost, 253)) &&
+        (value.data.windowsControlVersion === undefined || value.data.windowsControlVersion === 2) &&
+        (value.data.windowsTurnOrigin === undefined || value.data.windowsTurnOrigin === true) &&
+        (value.data.windowsVoiceTab === undefined || typeof value.data.windowsVoiceTab === 'boolean') &&
+        (value.data.pcHost === undefined || value.data.pcHost === true) &&
+        (value.data.htmlDelivery === undefined || value.data.htmlDelivery === true);
     case 'workspace-command':
-      return isObject(value.data) && Object.keys(value.data).length === 2 &&
-        Object.keys(value.data).every((key) => ['command', 'expiresAt'].includes(key)) &&
+      return isObject(value.data) && Object.keys(value.data).every((key) => ['command', 'expiresAt', 'delivery'].includes(key)) &&
+        Object.keys(value.data).includes('command') && Object.keys(value.data).includes('expiresAt') &&
         isWorkspaceCommand(value.data.command, options) &&
-        Number.isSafeInteger(value.data.expiresAt) && value.data.expiresAt > 0;
+        Number.isSafeInteger(value.data.expiresAt) && value.data.expiresAt > 0 &&
+        (value.data.delivery === undefined || isHtmlDelivery(value.data.delivery, value.data.command));
     case 'workspace-cancel':
       return isObject(value.data) && Object.keys(value.data).length === 1 &&
         typeof value.data.commandId === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(value.data.commandId);
+    case 'ui-navigation-command':
+      return isUiNavigationCommand(value.data);
+    case 'ui-navigation-cancel':
+      return isUiNavigationCancelFrame(value.data);
     default:
       return false;
   }
@@ -2062,12 +2892,25 @@ export function normalizeXWatchHandle(input) {
 }
 
 export function normalizeXWatches(value) {
+  return normalizeWatchRows(value, false);
+}
+
+export function isSourcePriority(value) {
+  return value === 'critical' || value === 'high' || value === 'normal';
+}
+
+export function normalizePrioritizedXWatches(value) {
+  return normalizeWatchRows(value, true);
+}
+
+function normalizeWatchRows(value, prioritized) {
   if (!Array.isArray(value) || value.length > 50) return null;
   const watches = [];
   const ids = new Set();
   for (const entry of value) {
     if (!entry || typeof entry !== 'object' || Array.isArray(entry) ||
-        Object.keys(entry).some(key => !['id', 'handle', 'interest', 'delivery', 'enabled'].includes(key)) ||
+        Object.keys(entry).some(key => !(prioritized && key === 'priority') && !['id', 'handle', 'interest', 'delivery', 'enabled'].includes(key)) ||
+        (prioritized && !isSourcePriority(entry.priority)) ||
         typeof entry.id !== 'string' || !/^[a-zA-Z0-9_-]{1,64}$/.test(entry.id) ||
         typeof entry.enabled !== 'boolean' || !['inbox', 'push'].includes(entry.delivery) ||
         typeof entry.interest !== 'string' || /\p{Cc}/u.test(entry.interest.replace(/[\t\r\n]/gu, ''))) return null;
@@ -2076,7 +2919,14 @@ export function normalizeXWatches(value) {
     const interest = entry.interest.replace(/\r\n?/gu, '\n').trim().replace(/[^\S\n]+/gu, ' ');
     if (ids.has(id) || (entry.handle !== null && !handle) || !/[\p{L}\p{N}]/u.test(interest)) return null;
     ids.add(id);
-    watches.push({ id, handle, interest, delivery: entry.delivery, enabled: entry.enabled });
+    watches.push({ id, handle, interest, delivery: entry.delivery, enabled: entry.enabled,
+      ...(prioritized ? { priority: entry.priority } : {}) });
   }
   return watches;
 }
+export * from './mail.js';
+export * from './mail-sync.js';
+import { mailSendEventSchema } from './mail.js';
+export * from './home-briefing.js';
+export * from './voice-typed-input.js';
+export * from './windows-device-receipt.js';

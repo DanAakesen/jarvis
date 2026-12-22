@@ -77,10 +77,15 @@ class DefinitionTest(unittest.TestCase):
             {"type": "skill_reference", "name": "jarvis-watches", "version": "1"},
             {"type": "skill_reference", "name": "jarvis-situational-context", "version": "1"}])
 
-    def test_fingerprint_changes_with_spec_url_and_skill_content_only_never_with_instructions(self):
+    def test_fingerprint_changes_with_code_owned_spec_url_and_skill_content_never_live_owned_fields(self):
         base = pi.fingerprint(self.spec, "https://b/pi/mcp", self.skills)
         self.assertEqual(base, pi.fingerprint(self.spec, "https://b/pi/mcp", self.skills))
-        self.assertNotEqual(base, pi.fingerprint({**self.spec, "reasoningEffort": "high"}, "https://b/pi/mcp", self.skills))
+        self.assertEqual(base, pi.fingerprint({**self.spec, "model": "gpt-6.2-sol"}, "https://b/pi/mcp", self.skills))
+        self.assertEqual(base, pi.fingerprint({**self.spec, "reasoningEffort": "high"}, "https://b/pi/mcp", self.skills))
+        self.assertNotEqual(
+            base,
+            pi.fingerprint({**self.spec, "mcp": {**self.spec["mcp"], "connection": "other-connection"}}, "https://b/pi/mcp", self.skills),
+        )
         self.assertNotEqual(base, pi.fingerprint(self.spec, "https://c/pi/mcp", self.skills))
         changed = [dict(self.skills[0], sha256="0" * 64)]
         self.assertNotEqual(base, pi.fingerprint(self.spec, "https://b/pi/mcp", changed))
@@ -152,12 +157,15 @@ class DefinitionTest(unittest.TestCase):
 
         with mock.patch.object(pi, "Az", Fake), mock.patch.object(pi, "configure_backend", return_value="S" * 43), \
                 mock.patch.object(pi, "wait_ready", return_value="ca-jarvis--revision-1"), \
-                mock.patch.object(pi, "provision_voice_agent", return_value={
-                    "agent": "jarvis-pi-live", "version": "2", "created": True, "model": "gpt-live-1",
-                }), mock.patch.object(pi, "configure_voice_backend", return_value="ca-jarvis--revision-1"), \
-                mock.patch.object(pi, "delete_replaced_voice_deployments", return_value=[]), \
+                mock.patch.object(pi, "verify_voice_readiness", return_value={
+                    "deployment": "gpt-realtime-2.1", "model": "gpt-realtime-2.1", "modelVersion": "2026-07-07",
+                    "sku": "GlobalStandard", "capacity": 10, "startupGreeting": True,
+                }), mock.patch.object(pi, "configure_voice_backend", return_value="ca-jarvis--revision-1") as voice_backend, \
                 mock.patch.object(pi, "arm_request", fake_arm):
             result = pi.provision(args)
+        voice_backend.assert_called_once_with(
+            "app", "rg", "sub", "gpt-realtime-2.1", True, "MAI-Transcribe-2-Streaming",
+        )
         # The Jarvis connection is written, and the two old harness connections (GitHub with the token, Azure) are removed.
         self.assertEqual([m for m, _ in arm], ["GET", "PUT", "DELETE", "DELETE"])
         self.assertTrue(arm[1][1].endswith("/accounts/acct/projects/proj/connections/jarvis-pi-mcp"))
@@ -167,6 +175,8 @@ class DefinitionTest(unittest.TestCase):
         self.assertEqual(result["connection"], "jarvis-pi-mcp")
         self.assertEqual(result["version"], "1")
         self.assertTrue(result["created"])
+        self.assertEqual(result["voiceDeployment"]["deployment"], "gpt-realtime-2.1")
+        self.assertNotIn("replacedVoiceDeploymentsDeleted", result)
         self.assertNotIn(("POST", "/agents"), calls)
         self.assertIn(("POST", "/agents/jarvis-pi/versions"), calls)
         self.assertEqual(calls[-1], ("PATCH", "/agents/jarvis-pi"))
@@ -244,8 +254,12 @@ class MainAgentInstructionsTest(unittest.TestCase):
                 if method == "POST" and path == "/agents/jarvis-pi/versions":
                     posted.append(body)
                     versions["9"] = {"status": "active", "definition": body["definition"], "metadata": body["metadata"]}
+                    if "description" in body:
+                        versions["9"]["description"] = body["description"]
                     if live["agent"] is None or not live["agent"].get("agent_endpoint"):
                         live["agent"] = {"versions": {"latest": {"version": 9}}}
+                    else:
+                        live["agent"] = {**live["agent"], "versions": {"latest": {"version": 9}}}
                     return {"version": 9}
                 if method == "POST" and path.startswith("/skills/"):
                     return {"version": 2}
@@ -258,9 +272,11 @@ class MainAgentInstructionsTest(unittest.TestCase):
 
         with mock.patch.object(pi, "Az", Fake), mock.patch.object(pi, "configure_backend", return_value="S" * 43), \
                 mock.patch.object(pi, "arm_request", fake_arm), \
-                mock.patch.object(pi, "provision_voice_agent", return_value={"agent": "jarvis-pi-live", "version": "1", "created": False, "model": "gpt-live-1"}), \
+                mock.patch.object(pi, "verify_voice_readiness", return_value={
+                    "deployment": "gpt-realtime-2.1", "model": "gpt-realtime-2.1", "modelVersion": "2026-07-07",
+                    "sku": "GlobalStandard", "capacity": 10, "startupGreeting": True,
+                }), \
                 mock.patch.object(pi, "configure_voice_backend", return_value="rev-1"), \
-                mock.patch.object(pi, "delete_replaced_voice_deployments", return_value=[]), \
                 mock.patch.dict("os.environ", {}, clear=True):
             result = pi.provision(self.args)
         return result, calls, posted
@@ -283,9 +299,151 @@ class MainAgentInstructionsTest(unittest.TestCase):
 
     def test_an_unpinned_latest_version_with_a_matching_fingerprint_is_still_verified_before_it_is_pinned(self):
         # An earlier run can have died after the POST (which stores the fingerprint) and before verify and pin.
-        versions = {"3": self.version(model="another-model")}
-        with self.assertRaisesRegex(pi.Blocked, "readback_model_mismatch"):
-            self.run_provision({"versions": {"latest": {"version": "3"}}}, versions)
+        drifted = self.version()
+        drifted["definition"]["tools"][1]["project_connection_id"] = "wrong-connection"
+        with self.assertRaisesRegex(pi.Blocked, "readback_mcp_connection_mismatch"):
+            self.run_provision({"versions": {"latest": {"version": "3"}}}, {"3": drifted})
+
+    def test_a_live_model_and_reasoning_selection_is_preserved_without_any_write(self):
+        selected = self.version(model="gpt-6.2-sol")
+        selected["definition"]["reasoning"] = {"effort": "high"}
+        result, calls, posted = self.run_provision(self.pinned("4"), {"4": selected})
+        self.assertEqual((result["version"], result["created"]), ("4", False))
+        self.assertEqual(posted, [])
+        self.assertNotIn(("PATCH", "/agents/jarvis-pi"), calls)
+
+    def test_a_code_owned_change_carries_forward_live_model_and_reasoning_effort(self):
+        stale = [dict(skill, sha256="0" * 64) for skill in self.skills]
+        previous = self.version(model="gpt-6.2-sol", skills=stale, fingerprint=pi.fingerprint(self.spec, self.url, stale))
+        previous["definition"]["reasoning"] = {"effort": "high"}
+        previous["metadata"] = {**previous["metadata"], "owner_tag": "preserve-me"}
+        previous["description"] = "Personal intelligence agent"
+        result, calls, posted = self.run_provision(self.pinned("4"), {"4": previous})
+        self.assertEqual((result["version"], result["created"]), ("9", True))
+        self.assertEqual(len(posted), 1)
+        self.assertEqual(posted[0]["definition"]["instructions"], self.live)
+        self.assertEqual(posted[0]["definition"]["model"], "gpt-6.2-sol")
+        self.assertEqual(posted[0]["definition"]["reasoning"], {"effort": "high"})
+        self.assertEqual(posted[0]["metadata"], {
+            "owner_tag": "preserve-me",
+            pi.FINGERPRINT_KEY: pi.fingerprint(self.spec, self.url, self.skills),
+        })
+        self.assertEqual(posted[0]["description"], "Personal intelligence agent")
+        self.assertEqual(calls[-1], ("PATCH", "/agents/jarvis-pi"))
+
+    def test_at_latest_rule_resolves_latest_safely_and_pins_on_unchanged_or_drift(self):
+        at_latest_agent = {
+            "versions": {"latest": {"version": "5"}},
+            "agent_endpoint": {
+                "version_selector": {
+                    "version_selection_rules": [
+                        {"type": "FixedRatio", "agent_version": "@latest", "traffic_percentage": 100},
+                    ],
+                },
+            },
+        }
+        result, calls, posted = self.run_provision(at_latest_agent, {"5": self.version()})
+        self.assertEqual((result["version"], result["created"]), ("5", False))
+        self.assertEqual(posted, [])
+        self.assertIn(("PATCH", "/agents/jarvis-pi"), calls)
+
+        stale = self.stale_skills()
+        stale["description"] = "Keep through @latest drift"
+        stale["metadata"]["custom"] = "ok"
+        drift_result, drift_calls, drift_posted = self.run_provision(at_latest_agent, {"5": stale})
+        self.assertEqual((drift_result["version"], drift_result["created"]), ("9", True))
+        self.assertEqual(len(drift_posted), 1)
+        self.assertEqual(drift_posted[0]["description"], "Keep through @latest drift")
+        self.assertEqual(drift_posted[0]["metadata"]["custom"], "ok")
+        self.assertEqual(drift_calls[-1], ("PATCH", "/agents/jarvis-pi"))
+
+    def test_ambiguous_split_non_100_or_unknown_routing_fails_closed(self):
+        invalid_agents = [
+            # Split traffic across two versions
+            {
+                "versions": {"latest": {"version": "2"}},
+                "agent_endpoint": {
+                    "version_selector": {
+                        "version_selection_rules": [
+                            {"type": "FixedRatio", "agent_version": "1", "traffic_percentage": 50},
+                            {"type": "FixedRatio", "agent_version": "2", "traffic_percentage": 50},
+                        ],
+                    },
+                },
+            },
+            # Single rule with <100% traffic
+            {
+                "versions": {"latest": {"version": "2"}},
+                "agent_endpoint": {
+                    "version_selector": {
+                        "version_selection_rules": [
+                            {"type": "FixedRatio", "agent_version": "2", "traffic_percentage": 80},
+                        ],
+                    },
+                },
+            },
+            # Non-FixedRatio routing rule type
+            {
+                "versions": {"latest": {"version": "2"}},
+                "agent_endpoint": {
+                    "version_selector": {
+                        "version_selection_rules": [
+                            {"type": "HeaderMatch", "agent_version": "2", "traffic_percentage": 100},
+                        ],
+                    },
+                },
+            },
+            # Unknown field inside version_selector
+            {
+                "versions": {"latest": {"version": "2"}},
+                "agent_endpoint": {
+                    "version_selector": {
+                        "version_selection_rules": [
+                            {"type": "FixedRatio", "agent_version": "2", "traffic_percentage": 100},
+                        ],
+                        "fallback_version": "1",
+                    },
+                },
+            },
+            # Boolean traffic_percentage
+            {
+                "versions": {"latest": {"version": "2"}},
+                "agent_endpoint": {
+                    "version_selector": {
+                        "version_selection_rules": [
+                            {"type": "FixedRatio", "agent_version": "2", "traffic_percentage": True},
+                        ],
+                    },
+                },
+            },
+        ]
+        for bad_agent in invalid_agents:
+            with self.subTest(bad_agent=bad_agent), self.assertRaisesRegex(pi.Blocked, "agent_version_unknown"):
+                self.run_provision(bad_agent, {"1": self.version(), "2": self.version()})
+
+    def test_an_existing_agent_with_unreadable_model_or_reasoning_fails_closed(self):
+        bad_model = self.stale_skills()
+        bad_model["definition"]["model"] = ""
+        with self.assertRaisesRegex(pi.Blocked, "agent_model_unreadable"):
+            self.run_provision(self.pinned("2"), {"2": bad_model})
+
+        bad_effort = self.stale_skills()
+        bad_effort["definition"]["reasoning"] = {"effort": "turbo"}
+        with self.assertRaisesRegex(pi.Blocked, "agent_reasoning_unreadable"):
+            self.run_provision(self.pinned("2"), {"2": bad_effort})
+
+    def test_a_live_model_change_during_deploy_aborts_instead_of_overwriting(self):
+        def change_model(method, path, live):
+            if (method, path) == ("POST", "/skills/jarvis-inbox-triage/versions"):
+                updated = self.version(model="gpt-6.2-sol")
+                updated["definition"]["reasoning"] = {"effort": "medium"}
+                versions["3"] = updated
+                live["agent"] = self.pinned("3")
+
+        versions = {"2": self.stale_skills()}
+        with self.assertRaisesRegex(pi.Blocked, "agent_changed_during_deploy"):
+            self.run_provision(self.pinned("2"), versions, change_model)
+        self.assertNotIn("9", versions)
 
     def test_an_instructions_only_edit_never_creates_a_version(self):
         for text in (self.live, "", self.seed + "\nand one more line"):
@@ -320,18 +478,24 @@ class MainAgentInstructionsTest(unittest.TestCase):
         self.assertEqual(posted[0]["definition"]["instructions"], self.live)
         self.assertEqual(posted[0]["definition"]["tools"][1]["server_url"], "https://other.example/pi/mcp")
 
-    def test_a_changed_setting_also_carries_the_live_text_forward(self):
-        changed = {**self.spec, "reasoningEffort": "high"}
+    def test_a_changed_code_owned_setting_carries_live_text_model_and_reasoning_forward(self):
+        changed = {**self.spec, "mcp": {**self.spec["mcp"], "connection": "jarvis-pi-mcp-v2"}}
+        previous = self.version(model="gpt-6.2-sol")
+        previous["definition"]["reasoning"] = {"effort": "medium"}
         with mock.patch.object(pi, "load_spec", return_value=changed):
-            _result, _calls, posted = self.run_provision(self.pinned("2"), {"2": self.version()})
+            _result, _calls, posted = self.run_provision(self.pinned("2"), {"2": previous})
         self.assertEqual(posted[0]["definition"]["instructions"], self.live)
-        self.assertEqual(posted[0]["definition"]["reasoning"], {"effort": "high"})
+        self.assertEqual(posted[0]["definition"]["model"], "gpt-6.2-sol")
+        self.assertEqual(posted[0]["definition"]["reasoning"], {"effort": "medium"})
+        self.assertEqual(posted[0]["definition"]["tools"][1]["project_connection_id"], "jarvis-pi-mcp-v2")
 
-    def test_a_missing_agent_is_seeded_from_the_repo_text_and_pinned_once(self):
+    def test_a_missing_agent_is_seeded_from_the_repo_text_model_and_reasoning_and_pinned_once(self):
         result, calls, posted = self.run_provision(None, {})
         self.assertEqual((result["version"], result["created"]), ("9", True))
         self.assertEqual([call for call in calls if call == ("POST", "/agents/jarvis-pi/versions")], [("POST", "/agents/jarvis-pi/versions")])
         self.assertEqual(posted[0]["definition"]["instructions"], self.seed)
+        self.assertEqual(posted[0]["definition"]["model"], self.spec["model"])
+        self.assertEqual(posted[0]["definition"]["reasoning"], {"effort": self.spec["reasoningEffort"]})
         self.assertEqual([call for call in calls if call[0] == "PATCH"], [("PATCH", "/agents/jarvis-pi")])
 
     def stale_skills(self):
@@ -413,114 +577,205 @@ class MainAgentInstructionsTest(unittest.TestCase):
         pi.verify(self.version(""), self.spec)
 
 
-class VoiceAgentTest(unittest.TestCase):
+class VoiceDeploymentTest(unittest.TestCase):
     def setUp(self):
-        self.spec, _instructions, self.seed = pi.load_voice_spec()
+        self.spec = pi.load_voice_spec()
 
-    def foundry(self, agent, versions):
+    def active_deployment(self, **overrides):
+        deployment = {
+            "name": "gpt-realtime-2.1",
+            "sku": {"name": "GlobalStandard", "capacity": 10},
+            "properties": {
+                "provisioningState": "Succeeded",
+                "model": {"format": "OpenAI", "name": "gpt-realtime-2.1", "version": "2026-07-07"},
+            },
+        }
+        deployment.update(overrides)
+        return deployment
+
+    def test_voice_spec_requires_ga_gpt_realtime_2_1_full_marin_24khz(self):
+        self.assertEqual(self.spec["deploymentName"], "gpt-realtime-2.1")
+        self.assertEqual(self.spec["model"], "gpt-realtime-2.1")
+        self.assertEqual(self.spec["modelVersion"], "2026-07-07")
+        self.assertEqual(self.spec["audio"], {"format": {"type": "audio/pcm", "rate": 24000}, "output": {"voice": "marin"}})
+        self.assertIs(self.spec["backendStartupGreeting"], True)
+        self.assertFalse(hasattr(pi, "delete_replaced_voice_deployments"))
+        self.assertFalse(hasattr(pi, "REPLACED_VOICE_DEPLOYMENTS"))
+
+    def test_verify_voice_readiness_checks_deployment_with_get_only_and_never_deletes(self):
         calls = []
 
-        class Fake:
-            def rest(_self, method, path, body=None, **options):
-                calls.append((method, path))
-                if method == "GET" and path == "/agents/jarvis-pi-live":
-                    if agent is None:
-                        raise pi.Blocked("foundry_get_failed:/agents/jarvis-pi-live:not_found [code=NotFound]")
-                    return agent
-                if method == "GET" and path.startswith("/agents/jarvis-pi-live/versions/"):
-                    return versions[path.rsplit("/", 1)[-1]]
-                if method == "POST":
-                    versions["1"] = {"status": "active", "definition": body["definition"]}
-                    return {"version": "1"}
-                return {}
+        def fake_arm(method, account, name, group, subscription):
+            calls.append((method, account, name, group, subscription))
+            if name == "MAI-Transcribe-2-Streaming":
+                return {
+                    "name": "MAI-Transcribe-2-Streaming",
+                    "sku": {"name": "GlobalStandard", "capacity": 10},
+                    "properties": {
+                        "provisioningState": "Succeeded",
+                        "model": {"format": "Microsoft", "name": "MAI-Transcribe-2-Streaming", "version": "2026-08-06"},
+                    },
+                }
+            return self.active_deployment()
 
-        return Fake(), calls
+        with mock.patch.object(pi, "arm_deployment_request", fake_arm):
+            result = pi.verify_voice_readiness(self.spec, "acct", "rg", "sub")
+        self.assertEqual(calls, [
+            ("GET", "acct", "gpt-realtime-2.1", "rg", "sub"),
+            ("GET", "acct", "MAI-Transcribe-2-Streaming", "rg", "sub"),
+        ])
+        self.assertEqual(result["deployment"], "gpt-realtime-2.1")
+        self.assertEqual(result["modelVersion"], "2026-07-07")
+        self.assertEqual(result["transcriptionDeployment"], "MAI-Transcribe-2-Streaming")
+        self.assertEqual(result["transcriptionModelVersion"], "2026-08-06")
+        self.assertIs(result["startupGreeting"], True)
 
-    def edited(self, **changes):
-        definition = json.loads(json.dumps(self.seed))
-        definition["instructions"] = "Edited in the Foundry portal."
-        definition["audio"]["output"]["voice"] = "cedar"
-        definition["greeting"] = "Evening, Dan."
-        definition.update(changes)
-        return {"status": "active", "definition": definition}
+    def test_arm_deployment_request_refuses_non_get_methods(self):
+        with self.assertRaisesRegex(pi.Blocked, "arm_deployment_method_unsupported"):
+            pi.arm_deployment_request("DELETE", "acct", "gpt-live-1", "rg", "sub")
 
-    def provision(self, agent, versions):
-        foundry, calls = self.foundry(agent, versions)
-        with mock.patch.object(pi, "arm_deployment_request", return_value={
-            "name": "gpt-live-1", "sku": {"name": "GlobalStandard", "capacity": 10},
-            "properties": {"provisioningState": "Succeeded", "model": {"format": "OpenAI", "name": "gpt-live-1", "version": "2026-09-10"}},
-        }):
-            return pi.provision_voice_agent(foundry, self.spec, self.seed, "acct", "rg", "sub"), calls
+    def test_verify_voice_deployment_rejects_missing_inactive_or_wrong_model_version(self):
+        with self.assertRaisesRegex(pi.Blocked, "voice_deployment_missing"):
+            pi.verify_voice_deployment(None, self.spec)
 
-    def pinned(self, version):
-        rule = {"type": "FixedRatio", "agent_version": version, "traffic_percentage": 100}
-        return {"agent_endpoint": {"version_selector": {"version_selection_rules": [rule]}}}
+        creating = self.active_deployment()
+        creating["properties"]["provisioningState"] = "Creating"
+        with self.assertRaisesRegex(pi.Blocked, "voice_deployment_not_active"):
+            pi.verify_voice_deployment(creating, self.spec)
 
-    def test_the_voice_is_no_longer_required_to_be_marin(self):
-        spec = json.loads((pi.PI / "voice-definition.json").read_text(encoding="utf-8"))
-        spec["audio"]["output"]["voice"] = "cedar"
-        with mock.patch.object(pathlib.Path, "read_text", side_effect=[json.dumps(spec), (pi.PI / "voice-instructions.md").read_text(encoding="utf-8")]):
-            self.assertEqual(pi.load_voice_spec()[2]["audio"]["output"]["voice"], "cedar")
+        mini = self.active_deployment()
+        mini["properties"]["model"]["name"] = "gpt-realtime-2.1-mini"
+        with self.assertRaisesRegex(pi.Blocked, "voice_deployment_model_mismatch"):
+            pi.verify_voice_deployment(mini, self.spec)
 
-    def test_an_existing_agent_edited_in_foundry_passes_without_any_write(self):
-        versions = {"1": {"status": "active", "definition": self.seed}, "2": self.edited()}
-        agent = {**self.pinned("2"), "versions": {"latest": {"version": "3"}}}
-        result, calls = self.provision(agent, versions)
-        self.assertEqual((result["version"], result["created"]), ("2", False))
-        self.assertEqual({method for method, _ in calls}, {"GET"})
+        wrong_sku = self.active_deployment(sku={"name": "Standard", "capacity": 10})
+        with self.assertRaisesRegex(pi.Blocked, "voice_deployment_sku_mismatch"):
+            pi.verify_voice_deployment(wrong_sku, self.spec)
 
-    def test_store_true_saved_by_the_portal_passes_without_any_write(self):
-        versions = {"1": {"status": "active", "definition": self.seed}, "13": self.edited(store=True)}
-        result, calls = self.provision(self.pinned("13"), versions)
-        self.assertEqual((result["version"], result["created"]), ("13", False))
-        self.assertEqual({method for method, _ in calls}, {"GET"})
-
-    def test_without_a_pin_rule_the_latest_version_is_verified(self):
-        versions = {"1": {"status": "active", "definition": self.seed}, "3": self.edited(delegation={"type": "server"})}
-        for latest in ({"version": "3"}, 3):
-            with self.assertRaisesRegex(pi.Blocked, "voice_readback_delegation_mismatch"):
-                self.provision({"versions": {"latest": latest}}, versions)
-        versions["3"] = self.edited()
-        result, calls = self.provision({"versions": {"latest": {"version": "3"}}}, versions)
-        self.assertEqual(result["version"], "3")
-        self.assertIn(("GET", "/agents/jarvis-pi-live/versions/3"), calls)
-        self.assertEqual({method for method, _ in calls}, {"GET"})
-
-    def test_drift_in_the_technical_contract_fails_with_its_reason_and_fixes_nothing(self):
-        drift = {
-            "voice_readback_delegation_mismatch": {"delegation": {"type": "server"}},
-            "voice_readback_audio_format_mismatch": {"audio": {"format": {"type": "audio/pcm", "rate": 16000}}},
-            "voice_readback_model_mismatch": {"model": "gpt-live-2"},
-            "voice_readback_kind_mismatch": {"kind": "prompt"},
+        wrong_format = {
+            "name": "MAI-Transcribe-2-Streaming",
+            "sku": {"name": "GlobalStandard", "capacity": 10},
+            "properties": {
+                "provisioningState": "Succeeded",
+                "model": {"format": "OpenAI", "name": "MAI-Transcribe-2-Streaming", "version": "2026-08-06"},
+            },
         }
-        for code, change in drift.items():
-            foundry, calls = self.foundry(self.pinned("2"), {"2": self.edited(**change)})
-            with mock.patch.object(pi, "arm_deployment_request", return_value={
-                "name": "gpt-live-1", "sku": {"name": "GlobalStandard", "capacity": 10},
-                "properties": {"provisioningState": "Succeeded", "model": {"format": "OpenAI", "name": "gpt-live-1", "version": "2026-09-10"}},
-            }), self.assertRaisesRegex(pi.Blocked, code):
-                pi.provision_voice_agent(foundry, self.spec, self.seed, "acct", "rg", "sub")
-            self.assertEqual({method for method, _ in calls}, {"GET"}, code)
+        with self.assertRaisesRegex(pi.Blocked, "voice_deployment_model_mismatch"):
+            pi.verify_voice_deployment(wrong_format, self.spec["transcriptionDeployment"])
 
-    def test_an_existing_agent_without_a_usable_version_fails_instead_of_being_reseeded(self):
-        with self.assertRaisesRegex(pi.Blocked, "voice_agent_version_unknown"):
-            self.provision({"versions": {}}, {})
+    def test_backend_startup_greeting_is_validated_strictly_boolean(self):
+        base = json.loads((pi.PI / "voice-definition.json").read_text(encoding="utf-8"))
+        instructions = (pi.PI / "voice-instructions.md").read_text(encoding="utf-8")
 
-    def test_a_missing_agent_is_created_from_the_seed_and_pinned_once(self):
-        versions = {}
-        foundry, calls = self.foundry(None, versions)
-        patched = []
-        with mock.patch.object(pi, "arm_deployment_request", return_value={
-            "name": "gpt-live-1", "sku": {"name": "GlobalStandard", "capacity": 10},
-            "properties": {"provisioningState": "Succeeded", "model": {"format": "OpenAI", "name": "gpt-live-1", "version": "2026-09-10"}},
-        }), mock.patch.object(pi, "pin", side_effect=lambda *args: patched.append(args[2])), \
-                mock.patch.object(pi, "current_state", return_value={"pinned": "1", "status": "active"}):
-            result = pi.provision_voice_agent(foundry, self.spec, self.seed, "acct", "rg", "sub")
-        self.assertEqual((result["version"], result["created"]), ("1", True))
-        self.assertEqual([call for call in calls if call[0] == "POST"], [("POST", "/agents/jarvis-pi-live/versions")])
-        self.assertEqual(patched, ["1"])
-        self.assertEqual(versions["1"]["definition"]["audio"]["output"]["voice"], "marin")
-        self.assertIs(versions["1"]["definition"]["store"], False)
+        disabled = {**base, "backendStartupGreeting": False}
+        with mock.patch.object(pathlib.Path, "read_text", side_effect=[json.dumps(disabled), instructions]):
+            loaded_spec = pi.load_voice_spec()
+        self.assertIs(loaded_spec["backendStartupGreeting"], False)
+
+        missing = {key: value for key, value in base.items() if key != "backendStartupGreeting"}
+        for bad_spec in (
+            missing,
+            {**base, "backendStartupGreeting": None},
+            {**base, "backendStartupGreeting": "true"},
+            {**base, "backendStartupGreeting": "false"},
+            {**base, "backendStartupGreeting": 1},
+            {**base, "backendStartupGreeting": 0},
+        ):
+            with mock.patch.object(pathlib.Path, "read_text", return_value=json.dumps(bad_spec)), \
+                    self.assertRaisesRegex(pi.Blocked, "voice_startup_greeting_invalid"):
+                pi.load_voice_spec()
+
+    def test_configure_voice_backend_opt_in_idempotency_rollback_obsolete_cleanup_and_invalid_input(self):
+        def run(current_env, startup_greeting):
+            commands = []
+
+            def fake_shell(*command):
+                commands.append(command)
+                if command[:3] == ("az", "containerapp", "show"):
+                    return json.dumps(current_env)
+                return ""
+
+            wait = mock.Mock(return_value="ca-jarvis--rev-9")
+            with mock.patch.object(pi, "shell", fake_shell), mock.patch.object(pi, "wait_ready", wait):
+                revision = pi.configure_voice_backend("app", "rg", "sub", "gpt-realtime-2.1", startup_greeting)
+            updates = [cmd for cmd in commands if cmd[:3] == ("az", "containerapp", "update")]
+            return revision, commands, updates, wait
+
+        unrelated = [
+            {"name": "JARVIS_PI_MCP_SECRET", "secretRef": "pi-mcp-secret"},
+            {"name": "UNRELATED_SETTING", "value": "keep"},
+        ]
+
+        # Cutover preserves legacy JARVIS_VOICE_AGENT_NAME for rollback safety while setting deployment, ASR, and greeting.
+        revision, _commands, updates, wait = run(
+            [*unrelated, {"name": "JARVIS_VOICE_AGENT_NAME", "value": "jarvis-pi-live"}],
+            True,
+        )
+        self.assertEqual(revision, "ca-jarvis--rev-9")
+        self.assertEqual(len(updates), 1)
+        self.assertIn("JARVIS_VOICE_DEPLOYMENT_NAME=gpt-realtime-2.1", updates[0])
+        self.assertIn("JARVIS_VOICE_TRANSCRIPTION_MODEL=MAI-Transcribe-2-Streaming", updates[0])
+        self.assertIn("JARVIS_VOICE_STARTUP_GREETING=true", updates[0])
+        self.assertNotIn("--remove-env-vars", updates[0])
+        self.assertNotIn("JARVIS_VOICE_AGENT_NAME", updates[0])
+        self.assertNotIn("UNRELATED_SETTING=keep", updates[0])
+        wait.assert_called_once_with("app", "rg", "sub")
+
+        # Opt-in when missing: single update setting deployment, ASR model, and greeting without --remove-env-vars.
+        _revision, _commands, updates, wait = run(unrelated, True)
+        self.assertEqual(len(updates), 1)
+        self.assertIn("JARVIS_VOICE_DEPLOYMENT_NAME=gpt-realtime-2.1", updates[0])
+        self.assertIn("JARVIS_VOICE_TRANSCRIPTION_MODEL=MAI-Transcribe-2-Streaming", updates[0])
+        self.assertIn("JARVIS_VOICE_STARTUP_GREETING=true", updates[0])
+        self.assertNotIn("--remove-env-vars", updates[0])
+        wait.assert_called_once_with("app", "rg", "sub")
+
+        # Idempotent when all three already match (enabled and disabled): no update, existing wait_ready still runs.
+        for greeting_flag, expected_value in ((True, "true"), (False, "false")):
+            revision, _commands, updates, wait = run(
+                [
+                    *unrelated,
+                    {"name": "JARVIS_VOICE_DEPLOYMENT_NAME", "value": "gpt-realtime-2.1"},
+                    {"name": "JARVIS_VOICE_TRANSCRIPTION_MODEL", "value": "MAI-Transcribe-2-Streaming"},
+                    {"name": "JARVIS_VOICE_STARTUP_GREETING", "value": expected_value},
+                ],
+                greeting_flag,
+            )
+            self.assertEqual(revision, "ca-jarvis--rev-9")
+            self.assertEqual(updates, [])
+            wait.assert_called_once_with("app", "rg", "sub")
+
+        # Explicit false rollback from true: single update writing JARVIS_VOICE_STARTUP_GREETING=false.
+        revision, _commands, updates, wait = run(
+            [
+                *unrelated,
+                {"name": "JARVIS_VOICE_DEPLOYMENT_NAME", "value": "gpt-realtime-2.1"},
+                {"name": "JARVIS_VOICE_TRANSCRIPTION_MODEL", "value": "MAI-Transcribe-2-Streaming"},
+                {"name": "JARVIS_VOICE_STARTUP_GREETING", "value": "true"},
+            ],
+            False,
+        )
+        self.assertEqual(revision, "ca-jarvis--rev-9")
+        self.assertEqual(len(updates), 1)
+        self.assertIn("JARVIS_VOICE_DEPLOYMENT_NAME=gpt-realtime-2.1", updates[0])
+        self.assertIn("JARVIS_VOICE_TRANSCRIPTION_MODEL=MAI-Transcribe-2-Streaming", updates[0])
+        self.assertIn("JARVIS_VOICE_STARTUP_GREETING=false", updates[0])
+        self.assertNotIn("--remove-env-vars", updates[0])
+        wait.assert_called_once_with("app", "rg", "sub")
+
+        # Invalid deployment name or non-boolean startup flag fails before touching Azure.
+        with mock.patch.object(pi, "shell") as shell_mock, mock.patch.object(pi, "wait_ready") as wait_mock, \
+                self.assertRaisesRegex(pi.Blocked, "voice_deployment_name_invalid"):
+            pi.configure_voice_backend("app", "rg", "sub", "gpt-live-1", True)
+        shell_mock.assert_not_called()
+        wait_mock.assert_not_called()
+
+        for bad in (None, "true", "false", 1, 0):
+            with mock.patch.object(pi, "shell") as shell_mock, mock.patch.object(pi, "wait_ready") as wait_mock, \
+                    self.assertRaisesRegex(pi.Blocked, "voice_startup_greeting_invalid"):
+                pi.configure_voice_backend("app", "rg", "sub", "gpt-realtime-2.1", bad)
+            shell_mock.assert_not_called()
+            wait_mock.assert_not_called()
 
 
 class ReachTest(unittest.TestCase):
@@ -626,10 +881,10 @@ class ReachTest(unittest.TestCase):
         with mock.patch.dict("os.environ", {"PI_GITHUB_TOKEN": self.token}, clear=True), mock.patch.object(pi, "Az", Fake), \
                 mock.patch.object(pi, "configure_backend", configure), \
                 mock.patch.object(pi, "wait_ready", return_value="ca-jarvis--revision-2"), \
-                mock.patch.object(pi, "provision_voice_agent", return_value={
-                    "agent": "jarvis-pi-live", "version": "2", "created": True, "model": "gpt-live-1",
+                mock.patch.object(pi, "verify_voice_readiness", return_value={
+                    "deployment": "gpt-realtime-2.1", "model": "gpt-realtime-2.1", "modelVersion": "2026-07-07",
+                    "sku": "GlobalStandard", "capacity": 10, "startupGreeting": True,
                 }), mock.patch.object(pi, "configure_voice_backend", return_value="ca-jarvis--revision-2"), \
-                mock.patch.object(pi, "delete_replaced_voice_deployments", return_value=[]), \
                 mock.patch.object(pi, "arm_request", fake_arm):
             result = pi.provision(args)
         self.assertEqual([tool["server_label"] for tool in stored["definition"]["tools"] if tool["type"] == "mcp"], ["jarvis"])
@@ -822,6 +1077,21 @@ class SmokeReportTest(unittest.TestCase):
         self.assertIn("PI wrote a sentence before the tool call: yes", text)
         self.assertIn("voice-channel replies read as speech (plain words, no markdown or lists, short) | pass", text)
         self.assertIn("a voice turn ran a Jarvis tool through the MCP server and its own result was ok | **FAIL**", text)
+
+    def test_render_shows_unverified_costs_without_crashing(self):
+        unverified_turn = dict(self.turn(1500, 10000), costDkk=None, costStatus="unverified")
+        data = {
+            "cold": unverified_turn,
+            "warm": [unverified_turn],
+            "tools": dict(unverified_turn, toolResults=[{"tool": "list_jobs", "outcome": "ok"}]),
+            "cancel": {"abortToCloseMs": 120, "partialCharacters": 31, "followUpOk": True},
+            "totalCostDkk": None,
+            "costStatus": "unverified",
+            "checks": {"streaming": True, "tools_over_mcp": True, "cancellation": True, "warm_faster_than_cold": True},
+        }
+        text = report.render(data)
+        self.assertIn("| cold, new conversation | 1500 ms | 2300 ms | 9 | 11000 | 10000 | 20 | unverified |", text)
+        self.assertIn("Smoke cost: unverified (pricing unavailable for active model).", text)
 
 
 if __name__ == "__main__":

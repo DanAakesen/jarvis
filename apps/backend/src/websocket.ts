@@ -35,10 +35,11 @@ export function registerWebSocketPlugin<Logger extends FastifyBaseLogger>(
       perMessageDeflate: false,
       handleProtocols: (protocols, request) => {
         const path = request.url?.split('?')[0];
+        const voice = path === '/voice' || path === '/voice/live';
         const expected = path === '/pc-bridge/connect'
           ? PC_BRIDGE_SUBPROTOCOL
-          : path === '/voice' ? VOICE_SUBPROTOCOL : undefined;
-        if (path === '/voice' && protocols.has('jarvis.voice.v1')) return false;
+          : voice ? VOICE_SUBPROTOCOL : undefined;
+        if (voice && protocols.has('jarvis.voice.v1')) return false;
         return expected && protocols.has(expected) ? expected : false;
       },
     },

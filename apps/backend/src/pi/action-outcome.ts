@@ -41,27 +41,45 @@ const DONE_STATUSES: ReadonlySet<string> = new Set([
 const UNCHANGED_STATUSES: ReadonlySet<string> = new Set([
   'unchanged', 'no_change', 'noop', 'already_exists', 'already_applied', 'already_deleted', 'already_done',
   'already_closed', 'already_open', 'existing', 'duplicate', 'replayed', 'skipped', 'none', 'ignored', 'no_offer', 'stale',
+  // Live's answer to a stop when no call was running: nothing was stopped and nothing changed. It says nothing about the device.
+  'nothing_running',
 ]);
 /** Statuses that say work was requested, queued or started, not finished. */
 const REQUESTED_OR_QUEUED_STATUSES: ReadonlySet<string> = new Set([
   'requested', 'queued', 'pending', 'dispatched', 'rerun_requested', 'accepted', 'running', 'building', 'pausing',
+  // A Voice correction the provider answered: it was handed over, and that does not say the answer used it.
+  'delivered',
+  // Live's own close of an orphaned session that Foundry has not confirmed yet: asked for, not known to be over.
+  'closing',
 ]);
 /** Statuses that ask the owner for confirmation, consent, choice or more information before acting. */
 const AWAITING_CONFIRMATION_STATUSES: ReadonlySet<string> = new Set([
   'awaiting_confirmation', 'needs_confirmation', 'needs_consent', 'needs_details', 'needs_estimate',
-  'needs_label_or_estimate', 'needs_favorite_name', 'needs_clarification', 'needs_revised_estimate',
+  'needs_label_or_estimate', 'needs_portion', 'needs_favorite_name', 'needs_clarification', 'needs_revised_estimate',
   'choose_attachment', 'unanswered',
 ]);
 /** Statuses that say only part of the work succeeded. */
 const PARTIAL_STATUSES: ReadonlySet<string> = new Set(['partial', 'degraded']);
-/** Statuses that say a change was attempted and may have happened without proof. */
-const UNVERIFIED_STATUSES: ReadonlySet<string> = new Set(['unverified', 'opened_unverified', 'unknown', 'interrupted']);
+/**
+ * Statuses that say a change was attempted and may have happened without proof. A bare `stopped` is one of them: it is also what a
+ * reminder answer returns when nothing completed, so the word proves nothing. Only `confirmsScrollStop` makes it a stop.
+ */
+const UNVERIFIED_STATUSES: ReadonlySet<string> = new Set([
+  'unverified', 'opened_unverified', 'unknown', 'interrupted', 'unconfirmed', 'stopped',
+  // A Voice call cut off after its request went out: an effect may already exist.
+  'interrupted_after_dispatch',
+]);
 /** Statuses that say the action or read definitely did not succeed. */
 const NOT_DONE_STATUSES: ReadonlySet<string> = new Set([
   'conflict', 'cancelled', 'canceled', 'declined', 'rejected', 'refused', 'blocked', 'unavailable',
   'failed', 'failure', 'timeout', 'error', 'not_attempted', 'not_found', 'not_complete', 'not_completed', 'mismatch', 'down',
   'daily_limit', 'limit', 'invalid_range', 'session_missing', 'too_large', 'no_text', 'unreadable',
-  'unsupported', 'not_configured', 'unsafe_content', 'label_failed',
+  'unsupported', 'not_configured', 'unsafe_content', 'label_failed', 'not_stopped',
+  // What the Voice relay hands the model when it refuses or cancels a call before anything ran, and a Voice correction no turn took.
+  'cancelled_before_dispatch', 'refused_ambiguous', 'transcription_unavailable', 'uncorrelated_turn', 'invalid_arguments', 'too_late',
+  // What a Live call's handshake answers when it refuses the device (`denied`) or hands it to the existing Realtime path
+  // (`fallback`). Neither means a Live call exists. Only a Live door returns `status: 'fallback'`: elsewhere the word is an `outcome` or a source.
+  'denied', 'fallback',
 ]);
 
 const ALREADY_PREFIX = /^already_/u;
@@ -85,6 +103,26 @@ export function classifyResultStatus(value: unknown): ResultStatusCategory | und
   if (NOT_DONE_STATUSES.has(status)) return 'not_done';
   if (DONE_STATUSES.has(status)) return 'done_with_proof';
   return undefined;
+}
+
+const isText = (value: unknown): value is string => typeof value === 'string' && value.trim().length > 0;
+
+/**
+ * True only for the app's confirmed receipt of a continuous-scroll stop: `stopped` with the shared tab, the motion that ended on that
+ * same tab and the stop command it answered. A `stopped` that lacks any of them, or names a motion on another tab, is not one.
+ */
+export function confirmsScrollStop(result: Record<string, unknown>): boolean {
+  if (normalizeResultStatus(result.status) !== 'stopped') return false;
+  const { outcome } = result;
+  if (!isRecord(outcome) || outcome.stopped !== true) return false;
+  const { tabId, motion, stopId } = outcome;
+  return isText(tabId) && isText(stopId) && isRecord(motion) &&
+    isText(motion.workspaceSessionId) && isText(motion.motionId) && motion.tabId === tabId;
+}
+
+/** The category of a whole result: its status, except that a matching scroll-stop receipt is proof where a bare `stopped` is not. */
+export function classifyResult(result: Record<string, unknown>): ResultStatusCategory | undefined {
+  return confirmsScrollStop(result) ? 'done_with_proof' : classifyResultStatus(result.status);
 }
 
 /** True when a returned object carries an explicit flag saying no new write happened. */
@@ -134,7 +172,7 @@ export function receiptOutcome(receipt: ToolReceipt, input: unknown, result: unk
     }
     if (completed.length < items.length) return { kind: 'unconfirmed', confirmation: mixedBatchConfirmation(items, completed) };
   } else {
-    const category = classifyResultStatus(result.status);
+    const category = classifyResult(result);
     if (category === 'partial' || category === 'unverified') return unconfirmed();
     if (category === 'unchanged' || category === 'requested_or_queued' ||
         category === 'awaiting_confirmation' || category === 'not_done') {

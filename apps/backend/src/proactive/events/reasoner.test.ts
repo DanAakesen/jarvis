@@ -110,6 +110,8 @@ describe('cheap rules', () => {
 
   it('drops stale events, disabled sources, over-rate sources and exhausted retries', () => {
     expect(applyRules(event({ occurredAt: new Date(NOW.getTime() - 25 * 3_600_000) }), base).reason).toBe('stale');
+    expect(applyRules(event({ source: 'news', occurredAt: new Date(NOW.getTime() - 25 * 3_600_000) }), base).keep).toBe(true);
+    expect(applyRules(event({ source: 'news', occurredAt: new Date(NOW.getTime() - 49 * 3_600_000) }), base).reason).toBe('stale');
     expect(applyRules(event({}), { ...base, sourceEnabled: false }).reason).toBe('source_disabled');
     expect(applyRules(event({}), { ...base, escalatedLastHour: 20 }).reason).toBe('source_rate_limited');
     expect(applyRules(event({ attempts: 5 }), base).reason).toBe('gave_up_after_retries');

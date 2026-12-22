@@ -1,7 +1,7 @@
 import sql from 'mssql';
 import type { ScreenFrameUsageStore } from '../vision/screen.js';
 import type { VisionWatchUsageStore } from '../vision/watch.js';
-import { foundryTokenCosts } from '../core/usage-pricing.js';
+import { recordedTokenCosts } from '../core/usage-pricing.js';
 import { databaseReadRequest } from './wake-retry.js';
 
 /**
@@ -243,17 +243,17 @@ export function createScreenFrameUsageStore(pool: sql.ConnectionPool): ScreenFra
       }
     },
 
-    async recordImageTokens({ sessionId, eventId, model, inputTokens, outputTokens, role, imageOnly }) {
+    async recordImageTokens({ sessionId, eventId, model, inputTokens, outputTokens, cache, role, imageOnly }) {
       const costs = inputTokens === 0 && outputTokens === 0
         ? { inputDkk: 0, outputDkk: 0, inputUsd: 0, outputUsd: 0 }
-        : imageOnly ? null : foundryTokenCosts(model, inputTokens, outputTokens);
+        : imageOnly ? null : recordedTokenCosts(model, inputTokens, outputTokens, cache);
       if (!/^image:[0-9a-f]{64}$/u.test(eventId) ||
           !Number.isSafeInteger(inputTokens) || inputTokens < 0 || inputTokens > 10_000_000 ||
           !Number.isSafeInteger(outputTokens) || outputTokens < 0 || outputTokens > 10_000_000 ||
           (imageOnly && outputTokens !== 0)) {
         throw new Error('Invalid image usage');
       }
-      if (!costs && !imageOnly) return;
+
       const transaction = new sql.Transaction(pool);
       try {
         await transaction.begin();
@@ -268,6 +268,7 @@ export function createScreenFrameUsageStore(pool: sql.ConnectionPool): ScreenFra
           .input('outputDkk', sql.Decimal(19, 8), costs?.outputDkk ?? null)
           .input('inputUsd', sql.Decimal(19, 8), costs?.inputUsd ?? null)
           .input('outputUsd', sql.Decimal(19, 8), costs?.outputUsd ?? null)
+          .input('imageOnly', sql.Bit, imageOnly ?? false)
           .input('costStatus', sql.NVarChar(16), costs ? 'estimated' : 'unverified')
           .query(`DECLARE @frameAt datetime2(7), @lockResource nvarchar(255), @lock_result int;
             SELECT @frameAt = at FROM dbo.usage WITH (READCOMMITTEDLOCK)
@@ -281,17 +282,21 @@ export function createScreenFrameUsageStore(pool: sql.ConnectionPool): ScreenFra
             IF EXISTS (SELECT 1 FROM dbo.usage WITH (UPDLOCK, HOLDLOCK)
               WHERE jarvis_session_id = @sessionId AND source = N'jarvis_model'
                 AND metric = N'input_tokens' AND source_event_id = @eventId AND cost_status = N'unverified')
+              -- An output row marks a completed observation, including zero output. Do not rewrite it on replay.
+              AND NOT EXISTS (SELECT 1 FROM dbo.usage WITH (UPDLOCK, HOLDLOCK)
+                WHERE jarvis_session_id = @sessionId AND source = N'jarvis_model'
+                  AND metric = N'output_tokens' AND source_event_id = @eventId)
             BEGIN
               UPDATE dbo.usage SET quantity = @inputTokens, cost_dkk = COALESCE(@inputDkk, cost_dkk),
                 cost_usd = COALESCE(@inputUsd, cost_usd), cost_status = @costStatus, role = @role
               WHERE jarvis_session_id = @sessionId AND source = N'jarvis_model'
                 AND metric = N'input_tokens' AND source_event_id = @eventId;
-              IF @costStatus = N'estimated'
+              IF @imageOnly = 0 OR @costStatus = N'estimated'
               INSERT INTO dbo.usage
                 (jarvis_session_id, source, metric, quantity, cost_dkk, cost_usd,
                   cost_status, role, model, source_event_id, at)
               VALUES (@sessionId, N'jarvis_model', N'output_tokens', @outputTokens, @outputDkk,
-                @outputUsd, N'estimated', @role, @model, @eventId, @frameAt);
+                @outputUsd, @costStatus, @role, @model, @eventId, @frameAt);
             END;`);
         await transaction.commit();
       } catch {

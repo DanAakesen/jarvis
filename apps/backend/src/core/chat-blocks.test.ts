@@ -10,6 +10,7 @@ import { createImageRunnerStub } from '../pi/conformance/groups/workspace-servic
 import type { BackendModule } from '../modules.js';
 import { ChatBlockBuffer, deliverChatWindow, finalizeChatBlock, showInChatTool } from './chat-blocks.js';
 import { createConversationModule } from './conversation.js';
+import { PiGatewayError } from '../pi/errors.js';
 import type { ConversationAgent } from './chat-agent.js';
 import type { ConversationMessage, ConversationStore } from './conversation-store.js';
 import { ToolRefusal } from './tool-registry.js';
@@ -111,6 +112,35 @@ describe('chat block buffer', () => {
     const given = finalizeChatBlock({ ...forecastInput, source: { label: 'Open-Meteo', issuedAt: '2026-11-15T08:00:00Z' } });
     expect(given.source.issuedAt).toBe('2026-11-15T08:00:00Z');
   });
+
+  it('leaves out a block an older round produced when a newer round takes its reply', () => {
+    const buffer = new ChatBlockBuffer();
+    const older = finalizeChatBlock({ ...forecastInput, title: 'Old date' });
+    const newer = finalizeChatBlock({ ...forecastInput, title: 'Corrected date' });
+    const unattributed = finalizeChatBlock({ ...forecastInput, title: 'No owner message' });
+    buffer.add('7', newer, Date.now(), '12');
+    buffer.add('7', older, Date.now(), '9');
+    buffer.add('7', unattributed);
+    const taken = buffer.takeFor('7', '12');
+    expect(taken.blocks.map(block => block.title)).toEqual(['Corrected date', 'No owner message']);
+    expect(taken.late).toBe(1);
+    expect(buffer.take('7')).toEqual([]);
+  });
+
+  it('keeps a block of the newer round when the older round only takes its own', () => {
+    const buffer = new ChatBlockBuffer();
+    buffer.add('7', finalizeChatBlock({ ...forecastInput, title: 'Newer' }), Date.now(), '12');
+    expect(buffer.takeFor('7', '9').blocks.map(block => block.title)).toEqual(['Newer']);
+  });
+
+  it('never rewrites a window of a newer round from an older round that settles later', () => {
+    const buffer = new ChatBlockBuffer();
+    const window = (title: string) => finalizeChatBlock({ version: 1, type: 'view', title, windowId: 'schedule', source: { label: 'Calendar' },
+      summary: title, data: { view: { version: 1, renderer: 'list', title, data: { items: [] }, source: { id: 'calendar', status: 'complete' } } } } as never);
+    expect(buffer.add('7', window('Corrected date'), Date.now(), '12')).toBe(true);
+    expect(buffer.add('7', window('Old date'), Date.now(), '9')).toBe(false);
+    expect(buffer.takeFor('7', '12').blocks.map(block => block.title)).toEqual(['Corrected date']);
+  });
 });
 
 describe('show_in_chat', () => {
@@ -127,6 +157,16 @@ describe('show_in_chat', () => {
     const bad = { ...forecastInput, data: { ...forecastInput.data, lowC: 30 } };
     await expect(showInChatTool.execute(bad, toolRequest(app, { 'x-jarvis-message-id': '1' }), signal)).rejects.toBeInstanceOf(ToolRefusal);
     await expect(showInChatTool.execute(forecastInput, toolRequest(app, {}), signal)).rejects.toThrow(/no chat reply/u);
+    expect(app.chatBlocks.take('7')).toEqual([]);
+  });
+
+  it('refuses prose as a block for good, so the words go in the reply instead', async () => {
+    const { app } = setup(async function* () { yield 'unused'; });
+    const prose = { version: 1, type: 'view', title: 'Weather today', source: { label: 'Open-Meteo' }, summary: 'Cloudy, about four degrees.',
+      data: { view: { version: 1, title: 'Weather today', renderer: 'text', source: { id: 'now', status: 'complete' },
+        data: { format: 'plain', content: 'Cloudy, about four degrees.' } } } };
+    await expect(showInChatTool.execute(prose, toolRequest(app, { 'x-jarvis-message-id': '1' }), new AbortController().signal))
+      .rejects.toThrow(/final for these words.*typed reply/su);
     expect(app.chatBlocks.take('7')).toEqual([]);
   });
 
@@ -199,6 +239,50 @@ describe('chat turn with blocks', () => {
     expect(dispatch).not.toHaveBeenCalled();
   });
 
+  it('keeps a model-composed interactive app as the whole reply, then revises it in place in a later turn', async () => {
+    const id = randomUUID();
+    const saved = new Map<string, { title: string; version: number }>();
+    const artifacts = {
+      create: async (_owner: string, title: string) => { saved.set(id, { title, version: 1 }); return { id, title }; },
+      update: async (artifactId: string, _owner: string, _html: string, _signal: AbortSignal, title?: string) => {
+        const current = saved.get(artifactId)!;
+        const next = { title: title ?? current.title, version: current.version + 1 };
+        saved.set(artifactId, next);
+        return { id: artifactId, ...next };
+      },
+    };
+    const tools = createHtmlViewModule(artifacts as never).tools;
+    const create = tools.find(tool => tool.name === 'create_html_view')!;
+    const update = tools.find(tool => tool.name === 'update_html_view')!;
+    // Synthetic input no prompt or fixture knows: a dial that rescales a bar, then a revised layout with a second control.
+    const dial = '<!doctype html><html><head><title>Dial</title></head><body><label>Gain <input id="g" type="range" min="1" max="9" value="3"></label>' +
+      '<svg width="120" height="20"><rect id="b" height="20" width="30"/></svg><script>g.oninput=()=>b.setAttribute("width",g.value*10)</script></body></html>';
+    const revised = dial.replace('</label>', '</label><label>Offset <input id="o" type="number" value="0"></label>');
+    let turns = 0;
+    const { app, turn, messages } = setup(async function* (server) {
+      const request = Object.assign(toolRequest(server, { 'x-jarvis-message-id': String(turns * 2 + 1) }), { agentPrincipal: { kind: 'jarvis-agent' } });
+      const signal = new AbortController().signal;
+      turns += 1;
+      if (turns === 1) await create.execute({ title: 'Dial', html: dial, sources: [] }, request, signal);
+      else await update.execute({ artifactId: id, html: revised }, request, signal);
+      // The window is the answer: the model adds no words, and the turn still completes.
+      yield* [];
+    });
+    const first = (await turn()).at(-1)!;
+    expect(first.name).toBe('done');
+    expect(first.data.blocks).toMatchObject([{ type: 'view', title: 'Dial', artifactVersion: 1, data: { view: { renderer: 'html-app', data: { artifactId: id } } } }]);
+    const second = (await turn()).at(-1)!;
+    expect(second.name).toBe('done');
+    expect(second.data.blocks).toMatchObject([{ type: 'view', artifactVersion: 2, data: { view: { renderer: 'html-app', data: { artifactId: id } } } }]);
+    const [original, revision] = [(first.data.blocks as { windowId: string }[])[0]!, (second.data.blocks as { windowId: string }[])[0]!];
+    expect(revision.windowId).toBe(original.windowId);
+    // History reopens each reply at the version it showed.
+    const history = await app.inject({ method: 'GET', url: '/conversation/history?sessionId=7', headers: { authorization: 'Bearer a.b.c' } });
+    const stored = history.json().messages.filter((message: { role: string }) => message.role === 'jarvis') as { blocks: { artifactVersion: number }[] }[];
+    expect(stored.map((message) => message.blocks[0]!.artifactVersion)).toEqual([1, 2]);
+    expect(messages.filter((message) => message.role === 'jarvis')).toHaveLength(2);
+  });
+
   it('saves two generated apps inline with their revisions and retains them after another turn', async () => {
     const artifacts = { create: async (_owner: string, title: string) => ({ id: randomUUID(), title }),
       update: async (id: string) => ({ id, title: 'First, edited', version: 2 }) };
@@ -251,6 +335,22 @@ describe('chat turn with blocks', () => {
     expect(messages.at(-1)!.blocks).toEqual(done.data.blocks);
   });
 
+  it('does not show an obsolete block an older round settled late under the reply of the corrected request', async () => {
+    const { app, turn, messages } = setup(async function* (server) {
+      server.chatBlocks.add('7', finalizeChatBlock({ ...forecastInput, title: 'Thursday (obsolete)' }), Date.now(), '3');
+      server.chatBlocks.add('7', finalizeChatBlock({ ...forecastInput, title: 'Friday (corrected)' }), Date.now(), '9');
+      yield 'Friday is mostly cloudy.';
+    });
+    for (let id = 1; id <= 8; id += 1) {
+      messages.push({ id: String(id), sessionId: '7', role: id % 2 ? 'dan' : 'jarvis', text: `Earlier ${id}`, model: null, at: new Date() } as ConversationMessage);
+    }
+    const done = (await turn()).at(-1)!;
+    expect(done.name).toBe('done');
+    expect((done.data.blocks as Array<{ title: string }>).map(block => block.title)).toEqual(['Friday (corrected)']);
+    expect((messages.at(-1)!.blocks as Array<{ title: string }>).map(block => block.title)).toEqual(['Friday (corrected)']);
+    expect(app.chatBlocks.take('7')).toEqual([]);
+  });
+
   it('leaves a reply without blocks alone and drops blocks of a failed turn', async () => {
     const first = setup(async function* () { yield 'Just text.'; });
     expect((await first.turn()).at(-1)!.data).not.toHaveProperty('blocks');
@@ -258,6 +358,37 @@ describe('chat turn with blocks', () => {
     const failed = setup(async function* (app) { app.chatBlocks.add('7', finalizeChatBlock(forecastInput)); throw new Error('provider failed'); });
     expect((await failed.turn()).at(-1)!.name).toBe('error');
     expect(failed.app.chatBlocks.take('7')).toEqual([]);
+  });
+
+  it('keeps the blocks beside a told warning when the turn ended in a failed read or an unconfirmed write, and not beside a bare error', async () => {
+    const warning = 'I couldn\'t finish writing the reply. That didn\'t work. I couldn\'t confirm whether that went through.';
+    const shown = async (app: ReturnType<typeof buildApp>) => {
+      // The real tool, so its own note for the model is what would leak if anything copied it into the reply.
+      const note = await showInChatTool.execute(forecastInput, toolRequest(app, { 'x-jarvis-message-id': '1' }), new AbortController().signal);
+      return JSON.stringify(note);
+    };
+    for (const kind of ['reply_not_written', 'cut_off', 'took_too_long'] as const) {
+      const inner: { note?: string } = {};
+      // eslint-disable-next-line require-yield
+      const { turn, messages } = setup(async function* (app) {
+        inner.note = await shown(app);
+        throw new PiGatewayError(kind === 'took_too_long' ? 'pi_timeout' : 'pi_failed', kind, { receipt: warning, words: warning });
+      });
+      const events = await turn();
+      expect(events.map(event => event.name)).not.toContain('error');
+      const done = events.at(-1)!;
+      expect(done.name).toBe('done');
+      expect(done.data).toMatchObject({ text: warning, replyIncomplete: true });
+      expect(done.data.blocks).toHaveLength(1);
+      expect(messages.at(-1)).toMatchObject({ role: 'jarvis', text: warning });
+      expect(messages.at(-1)!.blocks).toEqual(done.data.blocks);
+      expect(inner.note).toMatch(/block will appear/iu);
+      expect(JSON.stringify(done.data)).not.toMatch(/block will appear|already shows|marked partial/iu);
+    }
+    // eslint-disable-next-line require-yield
+    const bare = setup(async function* (app) { await shown(app); throw new PiGatewayError('pi_failed', 'cut_off', { words: warning }); });
+    expect((await bare.turn()).at(-1)!.name).toBe('error');
+    expect(bare.app.chatBlocks.take('7')).toEqual([]);
   });
 
   it('waits for exact-turn approval reconciliation before storing and queuing the reply', async () => {

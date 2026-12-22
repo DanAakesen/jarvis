@@ -2,12 +2,14 @@ import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { afterAll, describe, expect, it, vi } from 'vitest';
+import { recoveryCopy } from '@jarvis/contracts';
 import { MAX_CATALOGUE_BYTES, MAX_TOOL_DESCRIPTION_CHARACTERS, effectOf, isCurrentAssistantTool, isSituationActivationTool, isWakeTool, type RegisteredTool } from '../core/tool-registry.js';
 import { readOnlyTools, writingTools } from '../core/tool-effects.js';
 import { isBrainOnlyTool } from './brain/policy.js';
 import { shapeSchema } from './mcp.js';
 import { allGroups, buildConformanceWorld } from './conformance/world.testkit.js';
 import { coreGroup } from './conformance/groups/core.testkit.js';
+import { conformanceUiNavSessionId } from './conformance/groups/core-stubs.testkit.js';
 import { hours } from './conformance/groups/notes-cases.testkit.js';
 import { notesGroup } from './conformance/groups/notes.testkit.js';
 import { piClock } from './conformance/groups/pi-situation.testkit.js';
@@ -15,6 +17,7 @@ import { goldenIntents, phraseTable } from './conformance/phrases.testkit.js';
 import { descriptionViolations, harnessManagedNames, nameViolations, schemaViolations, tokensOf } from './conformance/schema.testkit.js';
 import type { ConformanceTurn } from './conformance/mcp-client.testkit.js';
 import { executeCase, exerciseTool, openTurn, testTimeoutMs, turnKindFor, type CallableStatus } from './conformance/callable.testkit.js';
+import { recoveryWords, unresolvedReceipt } from './tool-telling.js';
 import type { ConformanceGroup } from './conformance/types.testkit.js';
 import { largestSchemas, renderReport, renderTextTable, summarize, type ToolRow } from './conformance/report.testkit.js';
 
@@ -236,6 +239,155 @@ describe('daily reads and writes through the existing MCP door', () => {
     }
   });
 
+  it('tells a read from its own readout when the model wrote nothing, for a real non-calendar tool and without a line written for it', async () => {
+    const turn = world.client.openTurn();
+    try {
+      world.context.ownerMessage.id = '9301';
+      world.context.ownerMessage.text = 'Find the nearest station';
+      await world.client.find(turn, 'apple_maps');
+      const call = await world.client.call(turn, 'apple_maps', { query: 'station', nearby: 'category', mode: 'walking' });
+      expect(call.outcome, call.raw).toBe('ok');
+      const apple = world.app.jarvisTools.get('apple_maps')!;
+      const said = apple.readout!(call.result, { query: 'station', nearby: 'category', mode: 'walking' }, 'en');
+      expect(said).toBeTruthy();
+      expect(turn.grant.receipts).toEqual([expect.objectContaining({ action: false, answer: said })]);
+      expect(recoveryWords({ receipts: turn.grant.receipts, language: 'en', unverified: false, effects: false })).toEqual({ words: said, spoken: said, told: true, answered: true, readSucceeded: true });
+      expect(turn.grant.actions.count).toBe(0);
+    } finally { turn.close(); }
+  });
+
+  describe('a read that finished and left no model words, through the real handlers', () => {
+    let messageId = 9400;
+    // The last value is what Dan hears when the model wrote nothing: the tool's own verified words, a list that only says what a search
+    // found (never that a message was read), only what its dispatcher said, or nothing.
+    const reads: readonly [string, string, Record<string, unknown>, string, 'answer' | 'partial' | 'silent'][] = [
+      ['a Factory task list', 'list_tasks', {}, 'which tasks are running right now', 'answer'],
+      ['an empty Factory task search', 'list_tasks', { search: 'nothing matches this' }, 'is there a task about the moon', 'answer'],
+      ['Mail', 'mail_search', { query: 'from:anna invoice' }, 'find the email from Anna about the invoice', 'partial'],
+      ['Mail drafts', 'mail_list_drafts', {}, 'which drafts do I have', 'answer'],
+      ['Dan\'s own tasks', 'vault_search', { kind: 'tasks' }, 'what are my open tasks', 'answer'],
+      ['Notes', 'vault_search', { query: 'reading list' }, 'find my reading list note', 'partial'],
+      ['Calendar, the next event', 'calendar_next_event', { after: '2026-11-23T13:30:00+01:00' }, 'what is my next event after lunch', 'answer'],
+      ['Calendar, nothing ahead', 'calendar_next_event', { after: '2027-06-01T00:00:00+02:00' }, 'what is my next event after the summer holiday', 'answer'],
+      ['Calendar, free time', 'calendar_find_free_slots', { startDateTime: '2026-11-23T08:00:00+01:00', endDateTime: '2026-11-23T18:00:00+01:00', durationMinutes: 60 }, 'when am I free for an hour', 'answer'],
+      ['Maps', 'apple_maps', { query: 'station', nearby: 'category', mode: 'walking' }, 'find the nearest station', 'answer'],
+      ['a Factory project list', 'list_projects', {}, 'which projects do I have', 'answer'],
+      ['a Factory release list', 'list_releases', { projectId: '1' }, 'what releases does jarvis have', 'answer'],
+      ['Factory work in progress', 'get_work_status', { project: 'Jarvis', issueNumber: 701 }, 'what is the status of the Jarvis work', 'answer'],
+      ['Factory work delivered', 'get_work_status', { project: 'Jarvis', issueNumber: 690 }, 'is the Jarvis work delivered', 'answer'],
+      ['a read no tool has declared words for', 'get_release', { releaseId: '11' }, 'is release eleven deployed', 'silent'],
+    ];
+
+    it.each(reads)('%s is told as a finished read and never as a failure, in both languages', async (_name, tool, args, text, told) => {
+      for (const language of ['en', 'da'] as const) {
+        const turn = world.client.openTurn();
+        try {
+          messageId += 1;
+          world.context.ownerMessage.id = String(messageId);
+          world.context.ownerMessage.text = text;
+          turn.grant.language = language;
+          await world.client.find(turn, tool);
+          const call = await world.client.call(turn, tool, args);
+          expect(call.outcome, call.raw).toBe('ok');
+          expect(turn.grant.receipts).toHaveLength(1);
+          const [receipt] = turn.grant.receipts;
+          const recovered = recoveryWords({ receipts: turn.grant.receipts, language, unverified: false, effects: false });
+          expect(recovered.readSucceeded).toBe(true);
+          expect(recovered.words).not.toContain(recoveryCopy.generic[language]);
+          expect(recovered.words).not.toContain(recoveryCopy.unsure[language]);
+          expect(receipt!.answer !== undefined).toBe(told === 'answer');
+          expect(receipt!.partial !== undefined).toBe(told === 'partial');
+          expect(recovered.answered).toBe(receipt!.answer !== undefined);
+          expect(recovered.told).toBe(told !== 'silent');
+          if (!recovered.told) expect(recovered.words).toBe(recoveryCopy.replyNotWritten[language]);
+          expect(turn.grant.actions.count).toBe(0);
+        } finally { turn.close(); }
+      }
+    });
+
+    it('tells a work status from its own words through the real door, runs it once, and keeps an incomplete read and an unresolved write from sounding done', async () => {
+      const recorded = vi.spyOn(world.app.systemHealthDiagnostics, 'recordWork');
+      const read = async (args: Record<string, unknown>, language: 'en' | 'da', githubDown = false) => {
+        const turn = world.client.openTurn();
+        messageId += 1;
+        world.context.ownerMessage.id = String(messageId);
+        world.context.ownerMessage.text = 'what is the status of the Jarvis work';
+        turn.grant.language = language;
+        if (githubDown) world.context.down.add('github');
+        try {
+          await world.client.find(turn, 'get_work_status');
+          const call = await world.client.call(turn, 'get_work_status', args);
+          expect(call.outcome, call.raw).toBe('ok');
+          return { turn, call };
+        } finally { world.context.down.delete('github'); }
+      };
+      try {
+        for (const language of ['en', 'da'] as const) {
+          recorded.mockClear();
+          const { turn, call } = await read({ project: 'Jarvis', issueNumber: 701 }, language);
+          try {
+            const status = call.result as { issue: { title: string; url: string }; pullRequests: { url: string }[]; warnings: string[]; partial: boolean };
+            expect(status.partial).toBe(false);
+            const [receipt] = turn.grant.receipts;
+            expect(turn.grant.receipts).toHaveLength(1);
+            expect(receipt!.answer).toMatch(language === 'da' ? /^Status for Jarvis: i gang\. Issue #701 er åben\. 1 Factory-opgave: 1 kører\. Pull request #705: åben/u : /^Status for Jarvis: in progress\. Issue #701 is open\. 1 Factory task: 1 running\. Pull request #705: open/u);
+            const told = recoveryWords({ receipts: turn.grant.receipts, language, unverified: false, effects: false });
+            expect(told).toEqual({ words: receipt!.answer, spoken: receipt!.answer, told: true, answered: true, readSucceeded: true });
+            for (const raw of [status.issue.title, status.issue.url, ...status.pullRequests.map(pull => pull.url), ...status.warnings]) {
+              if (raw) expect(told.words).not.toContain(raw);
+            }
+            expect(turn.grant.actions.count).toBe(0);
+            // Telling it again, and in the other language, never asks the tool again.
+            recoveryWords({ receipts: turn.grant.receipts, language: language === 'da' ? 'en' : 'da', unverified: false, effects: false });
+            expect(recorded).toHaveBeenCalledTimes(1);
+          } finally { turn.close(); }
+        }
+
+        for (const language of ['en', 'da'] as const) {
+          const { turn, call } = await read({ project: 'Jarvis', issueNumber: 701 }, language, true);
+          try {
+            expect(call.result).toMatchObject({ partial: true });
+            const incomplete = recoveryWords({ receipts: turn.grant.receipts, language, unverified: false, effects: false });
+            expect(incomplete.words).toBe(language === 'da'
+              ? 'Jeg kunne ikke læse status for det arbejde i Jarvis, så jeg kan ikke sige, hvor langt det er.'
+              : "I couldn't read the status of that work in Jarvis, so I can't say where it stands.");
+            expect(incomplete.words).not.toMatch(/delivered|leveret|Status for|in progress|i gang|no sign|ingen tegn|found no|fandt ingen/u);
+
+            // A write that may or may not have happened keeps its own uncertainty beside the read, and is not hidden by it.
+            turn.grant.receipts.push(unresolvedReceipt('', 'save the note'));
+            const mixed = recoveryWords({ receipts: turn.grant.receipts, language, unverified: false, effects: false });
+            expect(mixed.words).toContain(incomplete.words);
+            expect(mixed.words).toContain(language === 'da' ? recoveryCopy.unsure.da : 'save the note');
+            expect(mixed.words).not.toMatch(/^Done\./u);
+            expect(mixed.answered).toBe(false);
+          } finally { turn.close(); }
+        }
+      } finally { recorded.mockRestore(); }
+    });
+
+    it('tells a refused read as a failure, and a refused read beside a finished one as both', async () => {
+      const turn = world.client.openTurn();
+      try {
+        messageId += 1;
+        world.context.ownerMessage.id = String(messageId);
+        world.context.ownerMessage.text = 'what tasks are open, and find my notes';
+        await world.client.find(turn, 'vault_search');
+        await world.client.find(turn, 'list_tasks');
+        const refused = await world.client.call(turn, 'vault_search', { kind: 'notes' });
+        expect(refused.outcome).toBe('refused');
+        const failedOnly = recoveryWords({ receipts: turn.grant.receipts, language: 'en', unverified: false, effects: false });
+        expect(failedOnly).toEqual({ words: recoveryCopy.generic.en, spoken: recoveryCopy.generic.en, told: false, answered: false, readSucceeded: false });
+        expect((await world.client.call(turn, 'list_tasks', {})).outcome).toBe('ok');
+        const said = turn.grant.receipts.find(receipt => receipt.answer !== undefined)!.answer!;
+        for (const language of ['en', 'da'] as const) {
+          const mixed = recoveryWords({ receipts: turn.grant.receipts, language, unverified: false, effects: false });
+          expect(mixed).toMatchObject({ readSucceeded: true, told: true, answered: false });
+          expect(mixed.words).toBe(`${said} ${recoveryCopy.generic[language]}`);
+        }
+      } finally { turn.close(); }
+    });
+  });
+
   it('discovers reminders, validates the schema, and replays a write without another dispatch', async () => {
     const reminders = await buildConformanceWorld({ groups: [coreGroup, notesGroup] });
     reminders.context.ownerMessage.text = 'Remind me in two hours to call the dentist';
@@ -297,18 +449,23 @@ describe('static: the harness contract', () => {
 
 const searches = new Map<string, Promise<{ readonly top: readonly string[]; readonly listed: readonly string[] }>>();
 const chatTurn: ConformanceTurn = world.client.openTurn();
+const uiNavTurn: ConformanceTurn = world.client.openTurn({
+  messageId: '4201',
+  uiNavigationSessionId: conformanceUiNavSessionId,
+});
 const wakeTurn: ConformanceTurn = world.client.openTurn({ wake: true });
-afterAll(() => { chatTurn.close(); wakeTurn.close(); });
+afterAll(() => { chatTurn.close(); uiNavTurn.close(); wakeTurn.close(); });
 
 /**
  * What find_tools returns for a query: `top` are the 3 tools it describes in full, `listed` adds the five compact otherMatches
  * entries, which can be called by exact name too.
  */
-async function search(query: string, kind: 'chat' | 'wake' = 'chat') {
+async function search(query: string, kind: 'chat' | 'ui_navigation' | 'wake' = 'chat') {
   const key = `${kind}:${query}`;
   let found = searches.get(key);
   if (!found) {
-    found = world.client.find(kind === 'wake' ? wakeTurn : chatTurn, query).then((answer) => ({
+    const turn = kind === 'wake' ? wakeTurn : kind === 'ui_navigation' ? uiNavTurn : chatTurn;
+    found = world.client.find(turn, query).then((answer) => ({
       top: answer.tools.map((tool) => tool.name),
       listed: [...answer.tools, ...answer.otherMatches].map((tool) => tool.name),
     }));
@@ -316,7 +473,7 @@ async function search(query: string, kind: 'chat' | 'wake' = 'chat') {
   }
   return found;
 }
-const topThree = async (query: string, kind: 'chat' | 'wake' = 'chat') => (await search(query, kind)).top;
+const topThree = async (query: string, kind: 'chat' | 'ui_navigation' | 'wake' = 'chat') => (await search(query, kind)).top;
 
 const stopWords = new Set(['the', 'and', 'for', 'with', 'from', 'that', 'this', 'when', 'what', 'into', 'only', 'does', 'not', 'are', 'was', 'his', 'her', 'its', 'one', 'any', 'all', 'use', 'used', 'using', 'dan', 'dans', 'tool', 'tools']);
 const wordsOf = (text: string) => text.toLowerCase().split(/[^\p{L}\p{N}]+/u).filter((word) => word.length >= 4 && !stopWords.has(word));
@@ -343,9 +500,10 @@ const curated = phraseTable.flatMap((row) => [
 ]);
 /** The first phrase of the table (English before Danish) that puts the tool in the top 3. Searched here, so the report does not depend on test order. */
 async function curatedHitFor(name: string): Promise<{ phrase: string; language: string; rank: number } | undefined> {
+  const kind = name === 'navigate_jarvis_ui' ? 'ui_navigation' : visibilityOf(name) === 'wake' ? 'wake' : 'chat';
   for (const entry of curated) {
     if (!entry.tools.includes(name)) continue;
-    const rank = (await topThree(entry.phrase)).indexOf(name) + 1;
+    const rank = (await topThree(entry.phrase, kind)).indexOf(name) + 1;
     if (rank > 0) return { phrase: entry.phrase, language: entry.language, rank };
   }
   return undefined;
@@ -353,14 +511,15 @@ async function curatedHitFor(name: string): Promise<{ phrase: string; language: 
 
 describe('discoverable: Dan’s words find the right tool in the top 3 of the first search', () => {
   it.each(curated.map((entry) => [`${entry.intent} (${entry.language}): ${entry.phrase}`, entry] as const))('%s', async (_title, entry) => {
-    const top = await topThree(entry.phrase);
+    const kind = entry.tools.every((tool) => tool === 'navigate_jarvis_ui') ? 'ui_navigation' : 'chat';
+    const top = await topThree(entry.phrase, kind);
     const rank = top.findIndex((name) => entry.tools.includes(name));
     expect(rank, `top 3 for "${entry.phrase}": ${top.join(', ')}; expected one of ${entry.tools.join(', ')}`).toBeGreaterThanOrEqual(0);
   });
 
   it.each(names.filter((name) => visibilityOf(name) !== 'legacy'))('every tool is found by a phrase of its own: %s', async (name) => {
     const tool = world.app.jarvisTools.get(name)!;
-    const kind = visibilityOf(name) === 'wake' ? 'wake' : 'chat';
+    const kind = name === 'navigate_jarvis_ui' ? 'ui_navigation' : visibilityOf(name) === 'wake' ? 'wake' : 'chat';
     const curatedHit = await curatedHitFor(name);
     if (curatedHit) { reportFor(name).discover = { ...curatedHit, source: 'curated' }; return; }
     // The first derived query that puts the tool in the top 3 wins; failing that, the best listed rank (callable by exact name).
@@ -383,6 +542,15 @@ describe('discoverable: Dan’s words find the right tool in the top 3 of the fi
     for (const name of legacy) {
       const answer = await world.client.find(chatTurn, name.replace(/_/gu, ' '));
       expect([...answer.tools, ...answer.otherMatches].map((entry) => entry.name)).not.toContain(name);
+    }
+  });
+
+  it('never offers navigate_jarvis_ui to an unbound chat turn or a background wake turn', async () => {
+    for (const turn of [chatTurn, wakeTurn]) {
+      for (const query of ['navigate_jarvis_ui', 'navigate Jarvis UI and open the second visible item']) {
+        const answer = await world.client.find(turn, query);
+        expect([...answer.tools, ...answer.otherMatches].map((entry) => entry.name)).not.toContain('navigate_jarvis_ui');
+      }
     }
   });
 });

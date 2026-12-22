@@ -32,6 +32,11 @@ export interface JarvisTool {
   readonly execution?: ToolExecutionMetadata;
   /** Persist only outcome metadata for tools whose arguments or results contain private data. */
   readonly sensitive?: boolean;
+  /**
+   * The tool's only effect is showing Dan a visual (it is still classified as an action). A turn whose receipts are all
+   * successful presentations of a visual Dan can see needs no words; any other action still does.
+   */
+  readonly presentationOnly?: true;
   /** The reflex may execute this tool directly after a high-confidence, no-confirmation decision. */
   readonly reflexSafe?: boolean;
   /** Phone sessions may execute this tool without a P7-03 Teams approval. */
@@ -49,6 +54,24 @@ export interface JarvisTool {
   readonly validateInput?: (input: unknown) => boolean;
   /** How a result of this tool becomes a receipt for an autonomous change. Without it the tool never produces an "I did X" claim. */
   readonly receipt?: ToolReceipt;
+  /**
+   * What Dan is told from a successful read when the model never wrote its answer: plain words made from the recorded result alone,
+   * in the language of his words this turn (`da` or `en`; English when unknown). It is kept in memory for that one turn, never sent
+   * to the model, logged or stored, and is used only for a read. Return undefined when the result cannot be trusted as an answer;
+   * it must not throw.
+   */
+  readonly readout?: (result: unknown, input: unknown, language?: 'da' | 'en') => string | undefined;
+  /**
+   * A sentence with a link that makes the readout actionable, such as the Apple Maps link of a server lookup. Chat shows it after the
+   * readout and Voice never speaks it, because a link read aloud is noise. Return undefined when the result has no link of its own.
+   * It must not throw.
+   */
+  readonly readoutLink?: (result: unknown, input: unknown, language?: 'da' | 'en') => string | undefined;
+  /**
+   * True when the readout lists what a search matched, not what a match says, such as the subjects of a mail search. It is still told
+   * when no reply was written, but never as the complete answer, because a list of matches does not show that any of them was read.
+   */
+  readonly searchEvidence?: (result: unknown, input: unknown) => boolean;
   /**
    * Why a background wake may not make this call with these arguments, or undefined when it may. PI's tool door checks it before the
    * call runs or is stubbed, so a rehearsal refuses what a real wake would; the tool checks it again itself.
@@ -118,6 +141,30 @@ export class ToolFailure extends Error {
     this.name = 'ToolFailure';
     this.outcomeUnknown = options.outcomeUnknown === true;
   }
+}
+
+/** Whether a command frame reached a client before a refusal or failure; carried by typed errors, never inferred from text. */
+export type DispatchState = 'not_sent' | 'sent_refused' | 'uncertain';
+
+const DISPATCH_STATES: ReadonlySet<string> = new Set<DispatchState>(['not_sent', 'sent_refused', 'uncertain']);
+
+/**
+ * The delivery state a typed refusal or failure carries, as fields for the tool result so a caller can tell a command that
+ * never left the backend from one a client declined or left unacknowledged. An untyped error has none.
+ */
+export function dispatchFieldsOf(error: unknown): {
+  readonly dispatched: boolean;
+  readonly dispatchState: DispatchState;
+  readonly dispatchReason?: string;
+} | undefined {
+  if (typeof error !== 'object' || error === null) return undefined;
+  const { dispatchState, dispatchReason } = error as { dispatchState?: unknown; dispatchReason?: unknown };
+  if (typeof dispatchState !== 'string' || !DISPATCH_STATES.has(dispatchState)) return undefined;
+  return {
+    dispatched: dispatchState !== 'not_sent',
+    dispatchState: dispatchState as DispatchState,
+    ...(typeof dispatchReason === 'string' && /^[a-z_]{1,40}$/u.test(dispatchReason) ? { dispatchReason } : {}),
+  };
 }
 
 export interface RegisteredTool extends JarvisTool {

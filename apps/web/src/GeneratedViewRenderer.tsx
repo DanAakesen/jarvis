@@ -106,6 +106,8 @@ export function GeneratedViewRenderer({  view,
       );
     case 'map':
       return <p>{view.data.request ? `${view.data.request.query} · ` : ''}Open Jarvis on iPhone to see the Apple map.</p>;
+    case 'calendar-schedule':
+      return <p>Open the Jarvis desktop app to see this calendar week.</p>;
     case 'detail':
       return (
         <>

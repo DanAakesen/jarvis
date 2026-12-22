@@ -2,6 +2,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import type { FastifyRequest } from 'fastify';
 import pino from 'pino';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { localDateTimeUtc } from '../calendar-time.js';
 import { vaultCredentials, type Account, type ICloudCredentials } from '../icloud/credentials.js';
 import { ICloudCalendar } from '../icloud/calendar.js';
 import { calendarDiscovery } from '../proactive/sources/calendar-reader.js';
@@ -46,21 +47,26 @@ function scriptedGoogle(options: {
   events?: Json[];
   calendarProviders?: GoogleApiClient['calendarProviders'];
   calendars?: Json[];
+  calendarList?: Json;
   secondary?: Json[];
   calendarPage?: (query: URLSearchParams) => Json;
   fail?: (call: Call, nth: number) => GoogleApiError | undefined;
+  onRequest?: (call: Call, signal?: AbortSignal) => Promise<void> | void;
   normalizeCalendarWrite?: (event: Json) => Json;
 } = {}) {
   const events = options.events ?? [];
   const calls: Call[] = [];
   const client: GoogleApiClient = {
     calendarProviders: options.calendarProviders ?? [],
-    async request(_api, path, { method = 'GET', ifMatch, body }) {
+    async request(_api, path, { method = 'GET', ifMatch, body, signal }) {
+      signal?.throwIfAborted();
       const call = { method, path: path.split('?')[0]!, sendUpdates: new URLSearchParams(path.split('?')[1] ?? '').get('sendUpdates'), ...(ifMatch ? { ifMatch } : {}), ...(body ? { body } : {}) };
       calls.push(call);
+      await options.onRequest?.(call, signal);
+      signal?.throwIfAborted();
       const failure = options.fail?.(call, calls.filter((other) => other.method === method && other.path === call.path).length);
       if (failure) throw failure;
-      if (call.path === '/users/me/calendarList') return { items: options.calendars ?? [{ id: 'fixture.owner@gmail.com', primary: true, accessRole: 'owner' }] };
+      if (call.path === '/users/me/calendarList') return options.calendarList ?? { items: options.calendars ?? [{ id: 'fixture.owner@gmail.com', primary: true, accessRole: 'owner' }] };
       if (call.path.startsWith('/calendars/fixture%40group.calendar.google.com/events')) {
         const rows = options.secondary ?? [];
         if (path.includes('privateExtendedProperty')) return { items: [] };
@@ -98,16 +104,18 @@ function tools(options: Parameters<typeof scriptedGoogle>[0] = {}, settingsStore
     agentPrincipal: wakeRunId ? { objectId: 'pi' } : null, ...(wakeRunId ? { jarvisPi: 'wake' } : {}), log: { error() {} },
     ...(message ? { jarvisConversationMessage: message } : {}),
   }) as unknown as FastifyRequest;
-  const call = async (name: string, input: Json, message: typeof danMessage | null = danMessage, wakeRunId?: string) => {
+  const call = async (name: string, input: Json, message: typeof danMessage | null = danMessage, wakeRunId?: string, signal: AbortSignal = AbortSignal.timeout(5_000)) => {
     try {
-      return { outcome: 'ok', result: await module.tools.find((tool) => tool.name === name)!.execute(input, request(message, wakeRunId), AbortSignal.timeout(5_000)) };
+      return { outcome: 'ok', result: await module.tools.find((tool) => tool.name === name)!.execute(input, request(message, wakeRunId), signal) };
     } catch (error) {
       if (error instanceof ToolRefusal) return { outcome: 'refused', result: { refused: error.message } };
       if (error instanceof ToolFailure) return { outcome: 'error', result: { error: error.message } };
       throw error;
     }
   };
-  return { call, calls, events };
+  const readout = (name: string, result: unknown, input: Json, language?: 'da' | 'en') => module.tools.find((tool) => tool.name === name)!.readout?.(result, input, language);
+  const evidence = (name: string, result: unknown, input: Json) => module.tools.find((tool) => tool.name === name)!.searchEvidence?.(result, input);
+  return { call, calls, events, readout, evidence };
 }
 
 const writes = (calls: readonly Call[]) => calls.filter((call) => call.method !== 'GET');
@@ -167,10 +175,54 @@ describe('personal calendar coverage', () => {
     expect(await call('calendar_today_agenda', {})).toMatchObject({ result: { events: [{ id: 'visit' }] } });
   });
 
-  it('uses primary silently for an unverified owner but cannot establish free time after a temporary list failure', async () => {
-    const { call, calls } = tools({ calendars: [{ ...calendars[0], id: 'owner@example.test' }, ...calendars.slice(1)],
-      fail: (c, nth) => c.path === '/users/me/calendarList' && nth === 2 ? throttled() : undefined });
-    expect(await call('calendar_find_free_slots', slot)).toEqual(await tools().call('calendar_find_free_slots', slot));
+  describe('the words for a read the model never answered', () => {
+    it('tells a verified empty day apart from one that could not be fully read, and names the day it covered', async () => {
+      const { call, readout } = tools();
+      const { result } = await call('calendar_today_agenda', {});
+      expect(result).toMatchObject({ date: '2026-11-23', events: [] });
+      expect(readout('calendar_today_agenda', result, {})).toBe('There is nothing in your calendar today, Monday 23 November.');
+      expect(readout('calendar_today_agenda', { ...(result as Json), partial: true }, {})).toContain("couldn't read all of your calendars");
+      // A result recorded before midnight is not "today" once the day has changed.
+      expect(readout('calendar_today_agenda', { ...(result as Json), date: '2026-11-22' }, {})).toBe('There is nothing in your calendar on Sunday 22 November.');
+    });
+
+    it('reads the recorded agenda back and leaves the model-visible result unchanged', async () => {
+      const { call, readout } = tools({ events: [event('visit', 'Visit', '10:00', '12:00')] });
+      const { result } = await call('calendar_today_agenda', {});
+      expect(readout('calendar_today_agenda', result, {})).toBe('You have one event today, Monday 23 November. 10:00 to 12:00, Visit.');
+      expect(JSON.stringify(result)).not.toContain('You have one event');
+    });
+
+    it('answers in the language of the turn, from the same verified result', async () => {
+      const { call, readout } = tools({ events: [event('visit', 'Visit', '10:00', '12:00')] });
+      const empty = tools();
+      const { result } = await call('calendar_today_agenda', {});
+      expect(readout('calendar_today_agenda', result, {}, 'da')).toBe('Du har én aftale i dag, mandag den 23. november. 10:00 til 12:00, Visit.');
+      expect(readout('calendar_today_agenda', (await empty.call('calendar_today_agenda', {})).result, {}, 'da')).toBe('Der er ikke noget i din kalender i dag, mandag den 23. november.');
+      const input = { start: '2026-11-23', end: '2026-11-23' };
+      const ranged = await call('calendar_list_events', input);
+      expect(readout('calendar_list_events', ranged.result, input, 'da')).toContain('mandag den 23. november');
+    });
+
+    it('answers a ranged search from its own range, and not an event lookup or a result of another shape', async () => {
+      const { call, readout } = tools({ events: [event('visit', 'Visit', '10:00', '12:00')] });
+      const input = { start: '2026-11-23', end: '2026-11-23', query: 'visit' };
+      const { result } = await call('calendar_list_events', input);
+      expect(readout('calendar_list_events', result, input)).toBe('Your calendar on Monday 23 November has one event that matches that search. 10:00 to 12:00, Visit.');
+      expect(readout('calendar_list_events', result, { eventId: 'visit' })).toBeUndefined();
+      expect(readout('calendar_list_events', { event: { id: 'visit' } }, input)).toBeUndefined();
+      expect(readout('calendar_list_events', result, { start: 'soon', end: 'later' })).toBeUndefined();
+    });
+  });
+
+  it('uses primary silently for ordinary reads on an unverified owner but refuses free-slot verification on primary-only or list failure', async () => {
+    const { call, calls } = tools({
+      calendars: [{ ...calendars[0], id: 'owner@example.test' }, ...calendars.slice(1)],
+      events: [event('visit', 'Visit', '10:00', '11:00')],
+      fail: (c, nth) => c.path === '/users/me/calendarList' && nth === 3 ? throttled() : undefined,
+    });
+    expect(await call('calendar_today_agenda', {})).toMatchObject({ outcome: 'ok', result: { events: [{ id: 'visit' }] } });
+    expect(await call('calendar_find_free_slots', slot)).toMatchObject({ outcome: 'error', result: { error: expect.stringContaining('incomplete') } });
     expect(await call('calendar_find_free_slots', slot)).toMatchObject({ outcome: 'error', result: { error: expect.stringContaining('incomplete') } });
     expect(calls.filter(c => c.path.includes('/events')).map(c => c.path)).toEqual(['/calendars/primary/events']);
   });
@@ -207,6 +259,113 @@ describe('personal calendar coverage', () => {
     expect(writes(calls).map(c => [c.path, (c.body as Json).summary])).toEqual([
       ['/calendars/primary/events', 'Workshop'], ['/calendars/primary/events', 'Return estimate'],
     ]);
+  });
+
+  it('marks calendar_list_events partial on incomplete range coverage while omitting partial on complete and maxResults-truncated reads', async () => {
+    const range = { start: '2026-11-23', end: '2026-11-23' };
+
+    // Complete empty read (with an unconnected optional provider) omits partial.
+    const completeEmpty = tools({
+      calendars,
+      calendarProviders: [{ bestEffort: true, discover: async () => ({ state: 'not_connected' }) }],
+    });
+    const emptyOut = await completeEmpty.call('calendar_list_events', range);
+    expect(emptyOut).toEqual({
+      outcome: 'ok',
+      result: { timeZone: 'Europe/Copenhagen', events: [], truncated: false },
+    });
+    expect('partial' in (emptyOut.result as Json)).toBe(false);
+
+    // Complete nonempty read over maxResults reports truncated: true without partial.
+    const completeTruncated = tools({
+      calendars,
+      events: [event('e1', 'First', '09:00', '10:00'), event('e2', 'Second', '11:00', '12:00')],
+      secondary: [event('e3', 'Third', '13:00', '14:00')],
+    });
+    const truncOut = await completeTruncated.call('calendar_list_events', { ...range, maxResults: 2 });
+    expect(truncOut).toMatchObject({
+      outcome: 'ok',
+      result: { events: [{ id: 'e1' }, { id: 'e2' }], truncated: true },
+    });
+    expect('partial' in (truncOut.result as Json)).toBe(false);
+    // eventId path stays intact without partial.
+    const byId = await completeTruncated.call('calendar_list_events', { eventId: 'e1' });
+    expect(byId).toMatchObject({ outcome: 'ok', result: { event: { id: 'e1', subject: 'First' } } });
+    expect('partial' in (byId.result as Json)).toBe(false);
+
+    // Cached primaryOnly discovery marks both empty and nonempty range reads partial without altering legacy agenda or strict free slots.
+    for (const primaryEvents of [[], [event('visit', 'Visit', '10:00', '11:00')]]) {
+      const degradedList = tools({
+        events: primaryEvents,
+        fail: c => c.path === '/users/me/calendarList' ? new GoogleApiError('forbidden', 403) : undefined,
+      });
+      await calendarDiscovery.run({}, async () => {
+        const first = await degradedList.call('calendar_list_events', range);
+        const second = await degradedList.call('calendar_list_events', range);
+        for (const out of [first, second]) {
+          expect(out).toMatchObject({
+            outcome: 'ok',
+            result: { events: primaryEvents.map(e => ({ id: e.id })), truncated: false, partial: true },
+          });
+        }
+        const agenda = await degradedList.call('calendar_today_agenda', {});
+        expect(agenda).toMatchObject({ outcome: 'ok', result: { events: primaryEvents.map(e => ({ id: e.id })), truncated: false, partial: true } });
+        expect(await degradedList.call('calendar_find_free_slots', slot)).toMatchObject({
+          outcome: 'error', result: { error: expect.stringContaining('incomplete') },
+        });
+      });
+      expect(degradedList.calls.filter(c => c.path === '/users/me/calendarList')).toHaveLength(1);
+    }
+
+    // Stale unavailable Google secondary calendar (403 empty, 404 nonempty) preserves best-effort events with partial: true.
+    const secondaryEmpty = tools({
+      calendars,
+      fail: c => c.path.includes('fixture%40') ? new GoogleApiError('forbidden', 403) : undefined,
+    });
+    expect(await secondaryEmpty.call('calendar_list_events', range)).toEqual({
+      outcome: 'ok',
+      result: { timeZone: 'Europe/Copenhagen', events: [], truncated: false, partial: true, warning: expect.any(String) },
+    });
+
+    const secondaryNonEmpty = tools({
+      calendars,
+      events: [event('visit', 'Visit', '10:00', '11:00')],
+      fail: c => c.path.includes('fixture%40') ? new GoogleApiError('not-found', 404) : undefined,
+    });
+    expect(await secondaryNonEmpty.call('calendar_list_events', range)).toMatchObject({
+      outcome: 'ok',
+      result: { events: [{ id: 'visit' }], truncated: false, partial: true },
+    });
+
+    // Optional provider discovery failure (empty) and incomplete range with maxResults truncation (nonempty) both set partial: true.
+    const providerDown = tools({
+      calendars,
+      calendarProviders: [{ bestEffort: true, discover: async () => ({ state: 'unavailable' }) }],
+    });
+    expect(await providerDown.call('calendar_list_events', range)).toEqual({
+      outcome: 'ok',
+      result: { timeZone: 'Europe/Copenhagen', events: [], truncated: false, partial: true, warning: expect.any(String) },
+    });
+
+    const providerIncomplete = tools({
+      calendars,
+      events: [event('e1', 'First', '09:00', '10:00'), event('e2', 'Second', '11:00', '12:00')],
+      calendarProviders: [{
+        bestEffort: true,
+        discover: async () => ({
+          state: 'connected',
+          calendars: () => [{
+            key: 'icloud:family',
+            exact: async () => undefined,
+            range: async () => ({ events: [], incomplete: true, truncated: false }),
+          }],
+        }),
+      }],
+    });
+    expect(await providerIncomplete.call('calendar_list_events', { ...range, maxResults: 1 })).toMatchObject({
+      outcome: 'ok',
+      result: { events: [{ id: 'e1' }], truncated: true, partial: true },
+    });
   });
 });
 
@@ -249,6 +408,298 @@ describe('finding free time', () => {
       .toMatchObject({ outcome: 'ok', result: { slots: [
         { start: '2026-11-23T08:00:00.000Z', end: '2026-11-23T09:00:00.000Z' }, { start: '2026-11-23T10:00:00.000Z', end: '2026-11-23T11:00:00.000Z' },
       ] } });
+  });
+
+  const dayWindow = { startDateTime: '2026-11-23T09:00:00+01:00', endDateTime: '2026-11-23T17:00:00+01:00', durationMinutes: 60 };
+  const ownedCalendars = [
+    { id: 'fixture.owner@gmail.com', primary: true, accessRole: 'owner' },
+    { id: 'fixture@group.calendar.google.com', dataOwner: 'fixture.owner@gmail.com', accessRole: 'reader' },
+    { id: 'work@example.test', accessRole: 'owner' },
+  ];
+  const incompleteError = { outcome: 'error', result: { error: expect.stringContaining('incomplete') } };
+
+  it('returns verified empty and fully busy windows while preserving transparent, declined, overlapping, all-day and unconnected provider semantics', async () => {
+    const empty = tools({
+      calendars: ownedCalendars,
+      calendarProviders: [{ bestEffort: true, discover: async () => ({ state: 'not_connected' }) }],
+    });
+    expect(await empty.call('calendar_find_free_slots', dayWindow)).toEqual({
+      outcome: 'ok',
+      result: {
+        timeZone: 'Europe/Copenhagen',
+        durationMinutes: 60,
+        slots: [{
+          start: '2026-11-23T08:00:00.000Z',
+          end: '2026-11-23T16:00:00.000Z',
+          startLocal: '23 November 2026 at 09:00',
+          endLocal: '23 November 2026 at 17:00',
+        }],
+        truncated: false,
+      },
+    });
+    expect(empty.calls.some(c => c.path.includes('work%40'))).toBe(false);
+
+    const overlapping = tools({
+      calendars: ownedCalendars,
+      events: [
+        event('outer', 'Outer', '10:00', '12:00'),
+        event('inner', 'Inner', '10:30', '11:00'),
+        event('free-all-day', 'Trip', '00:00', '00:00', { start: { date: '2026-11-23' }, end: { date: '2026-11-24' }, transparency: 'transparent' }),
+      ],
+      secondary: [
+        event('overlap', 'Overlap', '11:30', '13:00'),
+        event('declined-sec', 'Declined', '13:00', '15:00', { attendees: [{ self: true, responseStatus: 'declined' }] }),
+      ],
+    });
+    expect(await overlapping.call('calendar_find_free_slots', dayWindow)).toMatchObject({
+      outcome: 'ok',
+      result: {
+        truncated: false,
+        slots: [
+          { start: '2026-11-23T08:00:00.000Z', end: '2026-11-23T09:00:00.000Z' },
+          { start: '2026-11-23T12:00:00.000Z', end: '2026-11-23T16:00:00.000Z' },
+        ],
+      },
+    });
+
+    const busyAllDay = tools({
+      calendars: ownedCalendars,
+      secondary: [{ id: 'ooo', summary: 'Out of office', start: { date: '2026-11-23' }, end: { date: '2026-11-24' } }],
+    });
+    expect(await busyAllDay.call('calendar_find_free_slots', dayWindow)).toEqual({
+      outcome: 'ok',
+      result: { timeZone: 'Europe/Copenhagen', durationMinutes: 60, slots: [], truncated: false },
+    });
+  });
+
+  it.each([
+    ['unavailable', async () => ({ state: 'unavailable' as const })],
+    ['needs_sign_in', async () => ({ state: 'needs_sign_in' as const })],
+    ['thrown error', async () => { throw new Error('Apple CalDAV unavailable'); }],
+  ])('refuses free slots when an optional provider discovery fails (%s) while keeping ordinary reads working', async (_label, discover) => {
+    const { call } = tools({
+      events: [event('visit', 'Visit', '10:00', '11:00')],
+      calendarProviders: [{ bestEffort: true, discover }],
+    });
+    await calendarDiscovery.run({}, async () => {
+      expect(await call('calendar_today_agenda', {})).toMatchObject({ outcome: 'ok', result: { events: [{ id: 'visit' }] } });
+      expect(await call('calendar_find_free_slots', dayWindow)).toMatchObject(incompleteError);
+      expect(await call('calendar_list_events', { start: '2026-11-23', end: '2026-11-23' })).toMatchObject({
+        outcome: 'ok', result: { events: [{ id: 'visit' }] },
+      });
+    });
+  });
+
+  it.each([
+    ['rejected range', async () => { throw new Error('CalDAV timeout'); }],
+    ['incomplete page', async () => ({ events: [], incomplete: true, truncated: false })],
+    ['truncated page', async () => ({ events: [], incomplete: false, truncated: true })],
+  ])('refuses free slots when an optional provider range fails or is partial (%s) even after cached discovery', async (_label, range) => {
+    let healthy = true;
+    const { call } = tools({
+      events: [event('visit', 'Visit', '10:00', '11:00')],
+      calendarProviders: [{
+        bestEffort: true,
+        discover: async () => ({ state: 'connected', calendars: () => [{
+          key: 'icloud:personal',
+          exact: async () => undefined,
+          range: async () => healthy ? { events: [], incomplete: false, truncated: false } : range(),
+        }] }),
+      }],
+    });
+    await calendarDiscovery.run({}, async () => {
+      expect(await call('calendar_today_agenda', {})).toMatchObject({ outcome: 'ok', result: { events: [{ id: 'visit' }] } });
+      healthy = false;
+      expect(await call('calendar_find_free_slots', dayWindow)).toMatchObject(incompleteError);
+      expect(await call('calendar_today_agenda', {})).toMatchObject({ outcome: 'ok', result: { events: [{ id: 'visit' }] } });
+    });
+  });
+
+  it.each([
+    [400, new GoogleApiError('rejected', 400)],
+    [403, new GoogleApiError('forbidden', 403)],
+    [404, new GoogleApiError('not-found', 404)],
+  ])('refuses free slots when a Google secondary calendar fails (%i) without breaking stale secondary skips on ordinary reads', async (status, failure) => {
+    const { call } = tools({
+      calendars: ownedCalendars,
+      events: [event('visit', 'Visit', '10:00', '11:00')],
+      fail: c => c.path.includes('fixture%40') ? failure : undefined,
+    });
+    expect(await call('calendar_find_free_slots', dayWindow)).toMatchObject(incompleteError);
+    if (status !== 400) {
+      expect(await call('calendar_today_agenda', {})).toMatchObject({ outcome: 'ok', result: { events: [{ id: 'visit' }] } });
+    }
+  });
+
+  it.each([
+    ['list 400', { fail: (c: Call) => c.path === '/users/me/calendarList' ? new GoogleApiError('rejected', 400) : undefined }],
+    ['list 403', { fail: (c: Call) => c.path === '/users/me/calendarList' ? new GoogleApiError('forbidden', 403) : undefined }],
+    ['list 429', { fail: (c: Call) => c.path === '/users/me/calendarList' ? throttled() : undefined }],
+    ['list 503', { fail: (c: Call) => c.path === '/users/me/calendarList' ? new GoogleApiError('unavailable', 503) : undefined }],
+    ['missing primary', { calendars: [{ id: 'fixture@group.calendar.google.com', dataOwner: 'fixture.owner@gmail.com', accessRole: 'owner' }] }],
+    ['work-excluded primary', { calendars: [{ id: 'fixture.owner@gmail.com', primary: true, accessRole: 'owner' }] }],
+  ])('refuses free slots on failed or degraded discovery (%s), including cached primary-only discovery', async (label, opts) => {
+    const workSettings: SettingsStore | undefined = label === 'work-excluded primary'
+      ? { read: async () => ({ [WORK_MIRROR_EMAIL_KEY]: JSON.stringify('fixture.owner@gmail.com') }), write: async () => {} }
+      : undefined;
+    const { call, calls } = tools({ events: [event('visit', 'Visit', '10:00', '11:00')], ...opts }, workSettings);
+    await calendarDiscovery.run({}, async () => {
+      if (label === 'list 400' || label === 'list 403' || label === 'missing primary' || label === 'work-excluded primary') {
+        expect(await call('calendar_today_agenda', {})).toMatchObject({ outcome: 'ok', result: { events: [{ id: 'visit' }] } });
+      }
+      const eventsBefore = calls.filter(c => c.path.includes('/events')).length;
+      expect(await call('calendar_find_free_slots', dayWindow)).toMatchObject(incompleteError);
+      expect(calls.filter(c => c.path.includes('/events')).length).toBe(eventsBefore);
+    });
+  });
+
+  it('refuses free slots on malformed calendar data across primary, optional providers and calendar list while legacy optional reads still recover', async () => {
+    const badPrimary = tools({ events: [{ id: 'bad', summary: 'Corrupt', start: { dateTime: '2026-11-23T12:00:00Z' }, end: { dateTime: '2026-11-23T10:00:00Z' } }] });
+    expect(await badPrimary.call('calendar_find_free_slots', dayWindow)).toMatchObject(incompleteError);
+
+    const mixedAllDay = tools({ events: [{ id: 'mix', start: { date: '2026-11-23' }, end: { dateTime: '2026-11-23T12:00:00Z' } }] });
+    expect(await mixedAllDay.call('calendar_find_free_slots', dayWindow)).toMatchObject(incompleteError);
+
+    const badList = tools({ calendarList: { items: 'not-an-array' } });
+    expect(await badList.call('calendar_find_free_slots', dayWindow)).toMatchObject(incompleteError);
+
+    const truncatedGoogle = tools({ calendarPage: () => ({ items: [event('loop', 'Loop', '10:00', '11:00')], nextPageToken: 'same' }) });
+    expect(await truncatedGoogle.call('calendar_find_free_slots', dayWindow)).toMatchObject(incompleteError);
+
+    const badOptional = tools({
+      events: [event('visit', 'Visit', '10:00', '11:00')],
+      calendarProviders: [{
+        bestEffort: true,
+        discover: async () => ({ state: 'connected', calendars: () => [{
+          key: 'icloud:family',
+          exact: async () => undefined,
+          range: async () => ({
+            events: [null as unknown as Json, { id: 'bad-opt', start: { dateTime: 'not-a-date' }, end: { dateTime: '2026-11-23T12:00:00Z' } }],
+            incomplete: false,
+            truncated: false,
+          }),
+        }] }),
+      }],
+    });
+    expect(await badOptional.call('calendar_today_agenda', {})).toMatchObject({ outcome: 'ok', result: { events: [{ id: 'visit' }] } });
+    expect(await badOptional.call('calendar_find_free_slots', dayWindow)).toMatchObject(incompleteError);
+  });
+
+  it('propagates cancellation before discovery, during optional provider discovery and during range reads without emitting free slots', async () => {
+    const preAborted = new AbortController();
+    preAborted.abort(new DOMException('cancelled', 'AbortError'));
+    const pre = tools();
+    await expect(pre.call('calendar_find_free_slots', dayWindow, danMessage, undefined, preAborted.signal)).rejects.toMatchObject({ name: 'AbortError' });
+    expect(pre.calls).toEqual([]);
+
+    const duringDiscover = new AbortController();
+    const discoverRun = tools({
+      calendarProviders: [{
+        bestEffort: true,
+        discover: async (signal) => {
+          duringDiscover.abort(new DOMException('cancelled', 'AbortError'));
+          expect(signal.aborted).toBe(true);
+          // Match ICloudCalendar converting aborted discovery into an unavailable error.
+          throw new Error('Calendar unavailable');
+        },
+      }],
+    });
+    await expect(discoverRun.call('calendar_find_free_slots', dayWindow, danMessage, undefined, duringDiscover.signal)).rejects.toMatchObject({ name: 'AbortError' });
+
+    const duringRange = new AbortController();
+    const rangeRun = tools({
+      calendarProviders: [{
+        bestEffort: true,
+        discover: async () => ({ state: 'connected', calendars: (signal) => [{
+          key: 'icloud:family',
+          exact: async () => undefined,
+          range: async () => {
+            duringRange.abort(new DOMException('cancelled', 'AbortError'));
+            expect(signal.aborted).toBe(true);
+            throw new Error('Calendar unavailable');
+          },
+        }] }),
+      }],
+    });
+    await expect(rangeRun.call('calendar_find_free_slots', dayWindow, danMessage, undefined, duringRange.signal)).rejects.toMatchObject({ name: 'AbortError' });
+  });
+});
+
+describe('the words for a next event or free time the model never answered', () => {
+  const dayWindow = { startDateTime: '2026-11-23T09:00:00+01:00', endDateTime: '2026-11-23T17:00:00+01:00', durationMinutes: 60 };
+  const meeting = (id: string) => event(id, id, '14:00', '15:00');
+
+  it('names the next event from the verified result in both languages, and leaves the model-visible result unchanged', async () => {
+    const { call, readout } = tools({ events: [event('visit', 'Visit', '10:00', '12:00')] });
+    const { result } = await call('calendar_next_event', {});
+    expect(readout('calendar_next_event', result, {})).toBe('Your next event is Monday 23 November, 10:00 to 12:00, Visit.');
+    expect(readout('calendar_next_event', result, {}, 'da')).toBe('Din næste aftale er mandag den 23. november, 10:00 til 12:00, Visit.');
+    expect(JSON.stringify(result)).not.toContain('Your next event');
+  });
+
+  it('says nothing is coming only when the search finished, and not when it stopped at the page limit', async () => {
+    const empty = tools();
+    const finished = (await empty.call('calendar_next_event', {})).result;
+    const none = empty.readout('calendar_next_event', finished, {});
+    expect(none).toContain('nothing in your calendar in the next 60 days');
+    const declined = (id: string) => ({ ...meeting(id), attendees: [{ self: true, responseStatus: 'declined' }] });
+    const busy = tools({ calendarPage: calendarPages([
+      Array.from({ length: 49 }, (_, i) => declined('first-' + i)),
+      Array.from({ length: 50 }, (_, i) => declined('second-' + i)),
+      [declined('hundredth'), meeting('beyond-limit')],
+    ]) });
+    const stopped = (await busy.call('calendar_next_event', {})).result;
+    expect(stopped).toMatchObject({ event: null, truncated: true });
+    for (const language of ['en', 'da'] as const) {
+      expect(busy.readout('calendar_next_event', stopped, {}, language)).not.toBe(empty.readout('calendar_next_event', finished, {}, language));
+    }
+  });
+
+  it('never calls the next event certain, or none coming, when a calendar could not be read, and leaves a complete read as it was', async () => {
+    const providerDown = (): GoogleApiClient['calendarProviders'] => [{ bestEffort: true, discover: async () => ({ state: 'unavailable' }) }];
+    const found = tools({ events: [event('visit', 'Visit', '10:00', '12:00')], calendarProviders: providerDown() });
+    const seen = (await found.call('calendar_next_event', {})).result;
+    expect(seen).toMatchObject({ event: { id: 'visit' }, truncated: false, partial: true, warning: expect.any(String) });
+    expect(found.readout('calendar_next_event', seen, {}))
+      .toBe('The next event I found is Monday 23 November, 10:00 to 12:00, Visit. Some calendars could not be read, so there may be an earlier one.');
+    expect(found.readout('calendar_next_event', seen, {}, 'da')).toContain('Den næste aftale, jeg fandt, er mandag den 23. november');
+    const none = tools({ calendarProviders: providerDown() });
+    const unseen = (await none.call('calendar_next_event', {})).result;
+    expect(unseen).toMatchObject({ event: null, truncated: false, partial: true });
+    expect(none.readout('calendar_next_event', unseen, {})).toContain("can't say whether");
+    expect(none.readout('calendar_next_event', unseen, {}, 'da')).toContain('kan ikke sige');
+    const whole = tools({ events: [event('visit', 'Visit', '10:00', '12:00')] });
+    const complete = (await whole.call('calendar_next_event', {})).result;
+    expect(complete).not.toHaveProperty('partial');
+    expect(complete).not.toHaveProperty('warning');
+    expect(whole.readout('calendar_next_event', complete, {})).toBe('Your next event is Monday 23 November, 10:00 to 12:00, Visit.');
+  });
+
+  it('lists the open stretches of the asked window in both languages, and says plainly when none is open', async () => {
+    const { call, readout } = tools({ events: [event('dentist', 'Dentist', '11:00', '12:00')] });
+    const { result } = await call('calendar_find_free_slots', dayWindow);
+    expect(readout('calendar_find_free_slots', result, dayWindow)).toBe(
+      'You have 2 open stretches of at least 60 minutes on Monday 23 November between 09:00 and 17:00. 09:00 to 11:00. 12:00 to 17:00.',
+    );
+    expect(readout('calendar_find_free_slots', result, dayWindow, 'da')).toContain('Du har 2 ledige tidsrum');
+    const full = tools({ events: [event('all-day', 'Offsite', '00:00', '23:59')] });
+    const { result: none } = await full.call('calendar_find_free_slots', dayWindow);
+    expect(none).toMatchObject({ slots: [] });
+    expect(full.readout('calendar_find_free_slots', none, dayWindow)).toContain('no open stretch');
+  });
+
+  it('gives no words for a window it cannot read, or a result of another shape', async () => {
+    const { call, readout } = tools();
+    const { result } = await call('calendar_find_free_slots', dayWindow);
+    expect(readout('calendar_find_free_slots', result, { startDateTime: 'soon', endDateTime: 'later' })).toBeUndefined();
+    expect(readout('calendar_find_free_slots', { event: null }, dayWindow)).toBeUndefined();
+    expect(readout('calendar_next_event', { slots: [] }, {})).toBeUndefined();
+  });
+
+  it('keeps a mail search as evidence of the search, never as what a message says, and a calendar answer as the answer', () => {
+    const { evidence } = tools();
+    expect(evidence('mail_search', { messages: [] }, { query: 'invoice' })).toBe(true);
+    expect(evidence('calendar_next_event', { event: null }, {})).toBeUndefined();
   });
 });
 
@@ -577,6 +1028,11 @@ describe('the receipts the Google tools declare', () => {
     const { outcome, calls } = await outcomeOf('mail_archive', { messageId: 'mail-1' }, { events: [mail(['Label_1'])] });
     expect(outcome).toEqual({ kind: 'unchanged' });
     expect(writes(calls)).toHaveLength(0);
+  });
+
+  it('archives an unread mail without touching its read status', async () => {
+    const archived = await outcomeOf('mail_archive', { messageId: 'mail-1' }, { events: [mail(['INBOX', 'UNREAD'])] });
+    expect(writes(archived.calls).map(call => call.body)).toEqual([{ removeLabelIds: ['INBOX'] }]);
   });
 });
 
@@ -1583,9 +2039,10 @@ describe('work calendar mirror', () => {
     raw[WORK_MIRROR_PRIVATE_KEY] = JSON.stringify(privateVisibility);
     const store: SettingsStore = {
       read: async () => ({ ...raw }),
-      write: async (patch) => {
+      write: async (patch, _appearance, _watches, _profile, internalWrites) => {
         if (patch.calendar?.workMirrorEmail !== undefined) raw[WORK_MIRROR_EMAIL_KEY] = JSON.stringify(patch.calendar.workMirrorEmail);
         if (patch.calendar?.workMirrorPrivate !== undefined) raw[WORK_MIRROR_PRIVATE_KEY] = JSON.stringify(patch.calendar.workMirrorPrivate);
+        for (const entry of internalWrites ?? []) internal.set(entry.key, entry.value);
       },
       readInternal: async (key) => internal.get(key),
       writeInternal: async (key, value) => { internal.set(key, value); },
@@ -1756,14 +2213,15 @@ describe('work calendar mirror', () => {
       expect(del.statusCode).toBe(204);
       expect(calls.find((c) => c.method === 'DELETE')).toMatchObject({ sendUpdates: 'all' });
 
-      // Clearing workMirrorEmail records the retiring address for cleanup and triggers the background pass.
+      // Clearing workMirrorEmail via PATCH /settings updates defaults only without triggering retroactive
+      // updates, invitations, cleanup passes, or mail for existing events.
       const cleared = await app.inject({
         method: 'PATCH', url: '/settings', headers: owner,
         payload: { settings: { calendar: { workMirrorEmail: '' } } },
       });
       expect(cleared.statusCode).toBe(200);
-      expect(mirrorChanges).toBe(1);
-      expect(internal.get(WORK_MIRROR_CLEANUP_KEY)).toContain(mirrorEmail);
+      expect(mirrorChanges).toBe(0);
+      expect(internal.get(WORK_MIRROR_CLEANUP_KEY)).toBeUndefined();
     } finally {
       await app.close();
     }
@@ -1908,6 +2366,126 @@ describe('work calendar mirror', () => {
     await recordWorkMirrorEmailChange(store, '', mirrorEmail, now());
     expect(await pass()).toMatchObject({ mirrored: 0 });
     expect(writes(google.calls)).toHaveLength(1);
+  });
+
+  it('stops a stale backfill worker after an address edit and never sends it a retroactive invitation or overwrites the newer marker', async () => {
+    const nextEmail = 'other@example.com';
+    const { store, raw, internal } = makeSettings(mirrorEmail, true);
+    const google = scriptedGoogle({
+      events: [event('late', 'Late', '10:00', '11:00', { etag: '"l"', organizer: { self: true } })],
+    });
+    let edited = false;
+    const racing: GoogleApiClient = {
+      async request(api, path, opts) {
+        if (!edited && (opts.method ?? 'GET') === 'GET') {
+          edited = true;
+          raw[WORK_MIRROR_EMAIL_KEY] = JSON.stringify(nextEmail);
+          await recordWorkMirrorEmailChange(store, mirrorEmail, nextEmail, now());
+        }
+        return google.client.request(api, path, opts);
+      },
+    };
+    const markerAfterEdit = () => internal.get(WORK_MIRROR_BACKFILL_KEY);
+    const stale = await runWorkCalendarMirrorBackfill({
+      google: racing, settingsStore: store, timeZone: 'UTC', now, signal: AbortSignal.timeout(2000), patchDelayMs: 0,
+    });
+    expect(stale).toMatchObject({ status: 'partial', reason: 'aborted', mirrored: 0 });
+    expect(writes(google.calls).filter((call) => call.sendUpdates === 'all' && JSON.stringify(call.body).includes(mirrorEmail))).toHaveLength(0);
+    // The edit's marker survives: it names the new address and is still pending.
+    expect(markerAfterEdit()).toContain('"status":"pending"');
+    expect(markerAfterEdit()).toContain(mirrorEmailHash(nextEmail));
+
+    const current = await runWorkCalendarMirrorBackfill({
+      google: google.client, settingsStore: store, timeZone: 'UTC', now, signal: AbortSignal.timeout(2000), patchDelayMs: 0,
+    });
+    expect(current).toMatchObject({ status: 'completed', mirrored: 1 });
+    expect(writes(google.calls).every((call) => JSON.stringify(call.body).includes(nextEmail))).toBe(true);
+  });
+
+  it('checks the saved address before every invitation: an edit during the pause stops the next one, and only the already-sent one stays', async () => {
+    const nextEmail = 'other@example.com';
+    const { store, raw, internal } = makeSettings(mirrorEmail, true);
+    const google = scriptedGoogle({
+      events: [
+        event('one', 'One', '10:00', '11:00', { etag: '"1"', organizer: { self: true } }),
+        event('two', 'Two', '11:00', '12:00', { etag: '"2"', organizer: { self: true } }),
+      ],
+    });
+    const result = await runWorkCalendarMirrorBackfill({
+      google: google.client, settingsStore: store, timeZone: 'UTC', now, signal: AbortSignal.timeout(2000), patchDelayMs: 1,
+      sleep: async () => {
+        raw[WORK_MIRROR_EMAIL_KEY] = JSON.stringify(nextEmail);
+        await recordWorkMirrorEmailChange(store, mirrorEmail, nextEmail, now());
+      },
+    });
+    expect(result).toMatchObject({ status: 'partial', reason: 'aborted', mirrored: 1 });
+    // The invitation sent before the edit cannot be recalled; the second one is never dispatched to the old address.
+    const invitations = writes(google.calls).filter((call) => call.sendUpdates === 'all');
+    expect(invitations).toHaveLength(1);
+    expect(JSON.stringify(invitations[0]!.body)).toContain(mirrorEmail);
+    expect(internal.get(WORK_MIRROR_BACKFILL_KEY)).toContain(mirrorEmailHash(nextEmail));
+  });
+
+  it('never removes or replaces a retired address after an A to B to A edit restored it, and a stale cleanup cannot erase a newer one', async () => {
+    const addressB = 'other@example.com';
+    const addressC = 'third@example.com';
+    const { store, raw, internal } = makeSettings(mirrorEmail, true);
+    raw[WORK_MIRROR_EMAIL_KEY] = JSON.stringify(addressB);
+    await recordWorkMirrorEmailChange(store, mirrorEmail, addressB, now());
+    const addedByJarvis = () => event('swap', 'Dentist', '10:00', '11:00', {
+      etag: '"s1"', organizer: { self: true }, extendedProperties: { private: { jarvisWorkMirror: 'added:' + mirrorEmailHash(mirrorEmail) } },
+      attendees: [{ email: mirrorEmail, responseStatus: 'accepted' }],
+    });
+    const google = scriptedGoogle({ events: [addedByJarvis()] });
+    let edited = false;
+    const racing: GoogleApiClient = {
+      async request(api, path, opts) {
+        if (!edited && (opts.method ?? 'GET') === 'GET') {
+          edited = true;
+          raw[WORK_MIRROR_EMAIL_KEY] = JSON.stringify(mirrorEmail);
+          await recordWorkMirrorEmailChange(store, addressB, mirrorEmail, now());
+        }
+        return google.client.request(api, path, opts);
+      },
+    };
+    const stale = await runWorkCalendarMirrorBackfill({
+      google: racing, settingsStore: store, timeZone: 'UTC', now, signal: AbortSignal.timeout(2000), patchDelayMs: 0,
+    });
+    expect(stale).toMatchObject({ status: 'partial', reason: 'aborted', removed: 0, mirrored: 0 });
+    expect(writes(google.calls)).toHaveLength(0);
+    expect(internal.get(WORK_MIRROR_CLEANUP_KEY)).not.toContain(mirrorEmail);
+
+    // A newer cleanup of the same address survives a stale pass that finishes with nothing left to remove.
+    raw[WORK_MIRROR_EMAIL_KEY] = JSON.stringify(addressB);
+    await recordWorkMirrorEmailChange(store, mirrorEmail, addressB, now());
+    let listed = false;
+    const emptyList: GoogleApiClient = {
+      async request(_api, _path, opts) {
+        if ((opts.method ?? 'GET') === 'GET' && !listed) {
+          listed = true;
+          raw[WORK_MIRROR_EMAIL_KEY] = JSON.stringify(mirrorEmail);
+          await recordWorkMirrorEmailChange(store, addressB, mirrorEmail, now());
+          raw[WORK_MIRROR_EMAIL_KEY] = JSON.stringify(addressC);
+          await recordWorkMirrorEmailChange(store, mirrorEmail, addressC, now());
+        }
+        return { items: [] };
+      },
+    };
+    await runWorkCalendarMirrorBackfill({
+      google: emptyList, settingsStore: store, timeZone: 'UTC', now, signal: AbortSignal.timeout(2000), patchDelayMs: 0,
+    });
+    expect(internal.get(WORK_MIRROR_CLEANUP_KEY)).toContain(mirrorEmail);
+
+    // The legitimate cleanup of the newer entry still removes the old address and invites the saved one.
+    const cleanup = scriptedGoogle({ events: [addedByJarvis()] });
+    const result = await runWorkCalendarMirrorBackfill({
+      google: cleanup.client, settingsStore: store, timeZone: 'UTC', now, signal: AbortSignal.timeout(2000), patchDelayMs: 0,
+    });
+    expect(result).toMatchObject({ status: 'completed', removed: 1, mirrored: 1 });
+    expect(writes(cleanup.calls)).toHaveLength(1);
+    expect(JSON.stringify(writes(cleanup.calls)[0]!.body)).toContain(addressC);
+    expect(JSON.stringify(writes(cleanup.calls)[0]!.body)).not.toContain(mirrorEmail);
+    expect(internal.get(WORK_MIRROR_CLEANUP_KEY)).not.toContain(mirrorEmail);
   });
 
   it('keeps cap-truncated backfill and cleanup unfinished until the next pass completes the rest', async () => {
@@ -2619,7 +3197,7 @@ describe('iCloud in the owner Calendar API', () => {
   const base = '/calendar/events';
   const connect = '/calendar/icloud';
   const hold = (id: string, lines: string) => `BEGIN:VCALENDAR\nVERSION:2.0\nBEGIN:VEVENT\nUID:${id}\nSUMMARY:${id}\n${lines}\nEND:VEVENT\nEND:VCALENDAR`;
-  function fixture(store?: ICloudCredentials) {
+  function fixture(store?: ICloudCredentials, options?: { filterReportUtc?: boolean }) {
     const google = scriptedGoogle({ calendarPage: () => ({ items: [{ id: 'g', summary: 'Google', start: { date: '2026-03-28' }, end: { date: '2026-03-29' } }] }) });
     const files = new Map([
       ['daily', hold('daily', 'DTSTART;TZID=Europe/Copenhagen:20260328T090000\nDTEND;TZID=Europe/Copenhagen:20260328T100000\nRRULE:FREQ=DAILY;COUNT=3')],
@@ -2628,7 +3206,21 @@ describe('iCloud in the owner Calendar API', () => {
     const state = { stored: undefined as Account | undefined, password: pair.appPassword, missingStatus: 404,
       down: false, slow: false, race: false, discoveryDelay: 0, discoveries: 0, elapsed: 0 };
     const writes: string[] = [];
+    const reports: Array<{ start: string; end: string }> = [];
     let version = 1;
+    const parseStamp = (value: string) => Date.parse(
+      `${value.slice(0, 4)}-${value.slice(4, 6)}-${value.slice(6, 8)}T${value.slice(9, 11)}:${value.slice(11, 13)}:${value.slice(13, 15)}Z`,
+    );
+    const matchesUtcDateRange = (text: string, rangeStart: number, rangeEnd: number) => {
+      const startDate = /DTSTART;VALUE=DATE:(\d{4})(\d{2})(\d{2})/u.exec(text);
+      if (!startDate) return true;
+      const startMs = Date.UTC(Number(startDate[1]), Number(startDate[2]) - 1, Number(startDate[3]));
+      const endDate = /DTEND;VALUE=DATE:(\d{4})(\d{2})(\d{2})/u.exec(text);
+      const endMs = endDate
+        ? Date.UTC(Number(endDate[1]), Number(endDate[2]) - 1, Number(endDate[3]))
+        : startMs + 86_400_000;
+      return startMs < rangeEnd && endMs > rangeStart;
+    };
     const multi = (rows: string) => new Response(`<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">${rows}</d:multistatus>`, { status: 207 });
     const row = (href: string, props: string) => `<d:response><d:href>${href}</d:href><d:propstat><d:prop>${props}</d:prop>
       <d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>`;
@@ -2656,7 +3248,13 @@ describe('iCloud in the owner Calendar API', () => {
       const etag = `"v${version}"`;
       if (request.method === 'REPORT') {
         if (!url.pathname.endsWith('/family/')) return multi('');
-        return multi([...files].map(([name, text]) => row(url.pathname + name + '.ics',
+        const body = await request.text();
+        const range = /<c:time-range start="([^"]+)" end="([^"]+)"\/>/u.exec(body);
+        if (range) reports.push({ start: range[1]!, end: range[2]! });
+        const entries = options?.filterReportUtc && range
+          ? [...files].filter(([, text]) => matchesUtcDateRange(text, parseStamp(range[1]!), parseStamp(range[2]!)))
+          : [...files];
+        return multi(entries.map(([name, text]) => row(url.pathname + name + '.ics',
           `<d:getetag>${etag}</d:getetag><c:calendar-data content-type="text/calendar" version="2.0"><![CDATA[${text}]]></c:calendar-data>`)).join(''));
       }
       const name = url.pathname.split('/').at(-1)!.slice(0, -4);
@@ -2684,7 +3282,7 @@ describe('iCloud in the owner Calendar API', () => {
       expect(result.iCloud).toBe('connected');
       return result.calendars;
     };
-    return { app, google, module, files, state, writes, get, calendars, iCloud };
+    return { app, google, module, files, state, writes, reports, get, calendars, iCloud };
   }
 
   it('starts without a vault secret and refuses connection changes before parsing the body', async ({ onTestFinished }) => {
@@ -2818,7 +3416,10 @@ describe('iCloud in the owner Calendar API', () => {
       });
       expect(writes(calls)).toEqual([]);
       state.down = true;
-      expect(await call('calendar_today_agenda', {})).toEqual(await tools().call('calendar_today_agenda', {}));
+      const { partial, warning, ...agenda } = (await call('calendar_today_agenda', {})).result as Json;
+      expect(partial).toBe(true);
+      expect(warning).toEqual(expect.any(String));
+      expect(agenda).toEqual((await tools().call('calendar_today_agenda', {})).result);
       expect(await call('calendar_create_event', { ...booking, subject: 'Missing' }, null, 'wake')).toMatchObject({ result: { status: 'completed' } });
     });
     expect(state.discoveries).toBe(1);
@@ -2850,6 +3451,7 @@ describe('iCloud in the owner Calendar API', () => {
     expect(writes).toEqual([]);
     const tool = module.tools.find((item) => item.name === 'calendar_list_events')!;
     const agenda = await tool.execute({ start: '2026-03-26', end: '2026-04-01' }, {} as FastifyRequest, AbortSignal.timeout(5000));
+    expect('partial' in (agenda as Json)).toBe(false);
     const id = (agenda as { events: Json[] }).events.find(e => e.start === occurrence.start)!.id;
     expect(id).toMatch(/^pc_[\w-]{1,117}$/u);
     const reference = 'calendar-event:' + id;
@@ -2863,6 +3465,9 @@ describe('iCloud in the owner Calendar API', () => {
     state.elapsed += 16 * 60_000;
     expect(await get('/calendar/calendars')).toMatchObject({ iCloud: 'unavailable', calendars: [{ source: 'google' }] });
     expect(await get(url)).toMatchObject({ events: [{ id: 'g' }], failedCalendarIds: [family.id, shared.id], iCloud: 'unavailable' });
+    expect(await tool.execute({ start: '2026-03-26', end: '2026-04-01' }, {} as FastifyRequest, AbortSignal.timeout(5000))).toMatchObject({
+      events: [{ id: 'g' }], truncated: false, partial: true,
+    });
   });
 
   it('edits an untitled Apple event without rewriting its embedded zone, folded location or other properties', async ({ onTestFinished }) => {
@@ -2986,5 +3591,251 @@ describe('iCloud in the owner Calendar API', () => {
     expect(files.has(id)).toBe(false);
     expect(writes).toEqual(['PUT', 'PUT', 'PUT', 'DELETE']);
     expect(google.calls).toEqual([]);
+  });
+
+  it('rejects equal all-day bounds in Google and iCloud free-slot checks while keeping valid implicit, cancelled, timed-marker and unrelated-day events', async ({ onTestFinished }) => {
+    const { app, files, state, iCloud } = fixture();
+    onTestFinished(() => app.close());
+    state.stored = pair;
+    files.clear();
+    const incomplete = { outcome: 'error', result: { error: 'Personal calendar coverage is incomplete. Check Google Calendar and connected calendars again later.' } };
+
+    // Google equal all-day bounds fail closed for both local sub-day and whole-day queries.
+    const badGoogle = tools({
+      events: [{ id: 'bad', summary: 'Broken', start: { date: '2026-11-23' }, end: { date: '2026-11-23' } }],
+    });
+    for (const range of [
+      { startDateTime: '2026-11-23T09:00:00+01:00', endDateTime: '2026-11-23T17:00:00+01:00', durationMinutes: 60 },
+      { startDateTime: '2026-11-23T00:00:00+01:00', endDateTime: '2026-11-24T00:00:00+01:00', durationMinutes: 60 },
+    ]) {
+      const outcome = await badGoogle.call('calendar_find_free_slots', range);
+      expect(outcome).toMatchObject(incomplete);
+      expect((outcome.result as Json).slots).toBeUndefined();
+    }
+    const okGoogle = tools({
+      events: [
+        { id: 'c', status: 'cancelled', start: { date: '2026-11-23' }, end: { date: '2026-11-23' } },
+        { id: 'z', summary: 'Marker', start: { dateTime: '2026-11-23T10:00:00+01:00' }, end: { dateTime: '2026-11-23T10:00:00+01:00' } },
+      ],
+    });
+    expect(await okGoogle.call('calendar_find_free_slots', {
+      startDateTime: '2026-11-23T09:00:00+01:00', endDateTime: '2026-11-23T17:00:00+01:00', durationMinutes: 60,
+    })).toMatchObject({ outcome: 'ok', result: { truncated: false, slots: [{ start: '2026-11-23T08:00:00.000Z', end: '2026-11-23T16:00:00.000Z' }] } });
+
+    // Real synthetic ICS through ICloudCalendar adapter + calendar_find_free_slots.
+    const { call } = tools({ events: [], calendarProviders: [iCloud] });
+    files.set('malformed', hold('malformed', 'DTSTART;VALUE=DATE:20261123\nDTEND;VALUE=DATE:20261123'));
+    for (const range of [
+      { startDateTime: '2026-11-23T09:00:00+01:00', endDateTime: '2026-11-23T17:00:00+01:00', durationMinutes: 60 },
+      { startDateTime: '2026-11-23T00:00:00+01:00', endDateTime: '2026-11-24T00:00:00+01:00', durationMinutes: 60 },
+    ]) {
+      const outcome = await call('calendar_find_free_slots', range);
+      expect(outcome).toMatchObject(incomplete);
+      expect((outcome.result as Json).slots).toBeUndefined();
+    }
+    // Unrelated day is not poisoned by malformed event on 2026-11-23.
+    expect(await call('calendar_find_free_slots', {
+      startDateTime: '2026-11-24T09:00:00+01:00', endDateTime: '2026-11-24T17:00:00+01:00', durationMinutes: 60,
+    })).toMatchObject({ outcome: 'ok', result: { truncated: false, slots: [{ start: '2026-11-24T08:00:00.000Z', end: '2026-11-24T16:00:00.000Z' }] } });
+
+    // Recurring malformed all-day fails on covered day without poisoning later unrelated day;
+    // a malformed detached exception on an unrelated day does not poison a valid recurring occurrence.
+    files.clear();
+    files.set('rec-bad', hold('rec-bad', 'DTSTART;VALUE=DATE:20261123\nDTEND;VALUE=DATE:20261123\nRRULE:FREQ=DAILY;COUNT=2'));
+    expect(await call('calendar_find_free_slots', {
+      startDateTime: '2026-11-23T09:00:00+01:00', endDateTime: '2026-11-23T17:00:00+01:00', durationMinutes: 60,
+    })).toMatchObject(incomplete);
+    expect(await call('calendar_find_free_slots', {
+      startDateTime: '2026-11-25T09:00:00+01:00', endDateTime: '2026-11-25T17:00:00+01:00', durationMinutes: 60,
+    })).toMatchObject({ outcome: 'ok', result: { truncated: false, slots: [{ start: '2026-11-25T08:00:00.000Z', end: '2026-11-25T16:00:00.000Z' }] } });
+
+    files.clear();
+    files.set('rec-exc', [
+      'BEGIN:VCALENDAR', 'VERSION:2.0',
+      'BEGIN:VEVENT', 'UID:rec-exc', 'SUMMARY:Standup',
+      'DTSTART;TZID=Europe/Copenhagen:20261122T100000', 'DTEND;TZID=Europe/Copenhagen:20261122T110000',
+      'RRULE:FREQ=DAILY;COUNT=3', 'END:VEVENT',
+      'BEGIN:VEVENT', 'UID:rec-exc', 'SUMMARY:Broken past day',
+      'RECURRENCE-ID;TZID=Europe/Copenhagen:20261122T100000',
+      'DTSTART;VALUE=DATE:20261122', 'DTEND;VALUE=DATE:20261122', 'END:VEVENT',
+      'END:VCALENDAR',
+    ].join('\r\n'));
+    expect(await call('calendar_find_free_slots', {
+      startDateTime: '2026-11-24T09:00:00+01:00', endDateTime: '2026-11-24T12:00:00+01:00', durationMinutes: 60,
+    })).toMatchObject({
+      outcome: 'ok',
+      result: { truncated: false, slots: [
+        { start: '2026-11-24T08:00:00.000Z', end: '2026-11-24T09:00:00.000Z' },
+        { start: '2026-11-24T10:00:00.000Z', end: '2026-11-24T11:00:00.000Z' },
+      ] },
+    });
+
+    // Valid implicit one-day DTEND omission blocks the whole day without failing.
+    files.clear();
+    files.set('implicit', hold('implicit', 'DTSTART;VALUE=DATE:20261123'));
+    expect(await call('calendar_find_free_slots', {
+      startDateTime: '2026-11-23T09:00:00+01:00', endDateTime: '2026-11-23T17:00:00+01:00', durationMinutes: 60,
+    })).toMatchObject({ outcome: 'ok', result: { truncated: false, slots: [] } });
+    expect(await call('calendar_find_free_slots', {
+      startDateTime: '2026-11-24T09:00:00+01:00', endDateTime: '2026-11-24T17:00:00+01:00', durationMinutes: 60,
+    })).toMatchObject({ outcome: 'ok', result: { truncated: false, slots: [{ start: '2026-11-24T08:00:00.000Z', end: '2026-11-24T16:00:00.000Z' }] } });
+
+    // Cancelled equal all-day and valid zero-length timed marker in ICS stay verified free.
+    files.clear();
+    files.set('cancelled', hold('cancelled', 'STATUS:CANCELLED\nDTSTART;VALUE=DATE:20261123\nDTEND;VALUE=DATE:20261123'));
+    files.set('timed-zero', hold('timed-zero', 'DTSTART:20261123T090000Z\nDTEND:20261123T090000Z'));
+    expect(await call('calendar_find_free_slots', {
+      startDateTime: '2026-11-23T09:00:00+01:00', endDateTime: '2026-11-23T17:00:00+01:00', durationMinutes: 60,
+    })).toMatchObject({ outcome: 'ok', result: { truncated: false, slots: [{ start: '2026-11-23T08:00:00.000Z', end: '2026-11-23T16:00:00.000Z' }] } });
+  });
+
+  it('overfetches bounded CalDAV REPORT windows so UTC-evaluated floating DATE events are never missed on short local subranges, adjacent days or DST', async ({ onTestFinished }) => {
+    const { app, files, state, reports, iCloud } = fixture(undefined, { filterReportUtc: true });
+    onTestFinished(() => app.close());
+    state.stored = pair;
+    const { call } = tools({ events: [], calendarProviders: [iCloud] });
+
+    // Summer UTC+2: 2026-07-10 00:00-01:30 local is 2026-07-09T22:00Z-23:30Z (previous UTC day).
+    files.clear();
+    files.set('prev', hold('prev', 'DTSTART;VALUE=DATE:20260709\nDTEND;VALUE=DATE:20260710'));
+    files.set('target', hold('target', 'DTSTART;VALUE=DATE:20260710\nDTEND;VALUE=DATE:20260711'));
+    files.set('next', hold('next', 'DTSTART;VALUE=DATE:20260711\nDTEND;VALUE=DATE:20260712'));
+    reports.length = 0;
+    expect(await call('calendar_find_free_slots', {
+      startDateTime: '2026-07-10T00:00:00+02:00', endDateTime: '2026-07-10T01:30:00+02:00', durationMinutes: 30,
+    })).toMatchObject({ outcome: 'ok', result: { truncated: false, slots: [] } });
+    // Bounded overfetch: 26h before 2026-07-09T22:00Z and 26h after 2026-07-09T23:30Z.
+    expect(reports.at(-1)).toEqual({ start: '20260708T200000Z', end: '20260711T013000Z' });
+
+    // Removing 2026-07-10 leaves adjacent-day events that overfetch returns, but exact owner-local overlap excludes them.
+    files.delete('target');
+    expect(await call('calendar_find_free_slots', {
+      startDateTime: '2026-07-10T00:00:00+02:00', endDateTime: '2026-07-10T01:30:00+02:00', durationMinutes: 30,
+    })).toMatchObject({
+      outcome: 'ok',
+      result: { truncated: false, slots: [{ start: '2026-07-09T22:00:00.000Z', end: '2026-07-09T23:30:00.000Z' }] },
+    });
+
+    // Spring-forward (2026-03-29) and fall-back (2026-10-25) early-morning local subranges.
+    for (const [prev, day, next, startDateTime, endDateTime, utcStart, utcEnd] of [
+      ['20260328', '20260329', '20260330', '2026-03-29T00:00:00+01:00', '2026-03-29T00:45:00+01:00', '2026-03-28T23:00:00.000Z', '2026-03-28T23:45:00.000Z'],
+      ['20261024', '20261025', '20261026', '2026-10-25T00:00:00+02:00', '2026-10-25T01:30:00+02:00', '2026-10-24T22:00:00.000Z', '2026-10-24T23:30:00.000Z'],
+    ] as const) {
+      files.clear();
+      files.set('p', hold('p', `DTSTART;VALUE=DATE:${prev}\nDTEND;VALUE=DATE:${day}`));
+      files.set('d', hold('d', `DTSTART;VALUE=DATE:${day}\nDTEND;VALUE=DATE:${next}`));
+      files.set('n', hold('n', `DTSTART;VALUE=DATE:${next}`));
+      expect(await call('calendar_find_free_slots', { startDateTime, endDateTime, durationMinutes: 30 })).toMatchObject({
+        outcome: 'ok', result: { truncated: false, slots: [] },
+      });
+      files.delete('d');
+      expect(await call('calendar_find_free_slots', { startDateTime, endDateTime, durationMinutes: 30 })).toMatchObject({
+        outcome: 'ok', result: { truncated: false, slots: [{ start: utcStart, end: utcEnd }] },
+      });
+    }
+
+    // Cancellation propagates cleanly and exceeding the 2000-event cap fails closed.
+    const controller = new AbortController();
+    controller.abort(new DOMException('Aborted', 'AbortError'));
+    await expect(call(
+      'calendar_find_free_slots',
+      { startDateTime: '2026-07-10T00:00:00+02:00', endDateTime: '2026-07-10T01:30:00+02:00', durationMinutes: 30 },
+      danMessage,
+      undefined,
+      controller.signal,
+    )).rejects.toMatchObject({ name: 'AbortError' });
+
+    files.clear();
+    files.set('a', hold('a', 'DTSTART:20260710T000000Z\nDTEND:20260710T000100Z\nRRULE:FREQ=MINUTELY;COUNT=1500'));
+    files.set('b', hold('b', 'DTSTART:20260710T000000Z\nDTEND:20260710T000100Z\nRRULE:FREQ=MINUTELY;COUNT=600'));
+    expect(await call('calendar_find_free_slots', {
+      startDateTime: '2026-07-10T00:00:00+02:00', endDateTime: '2026-07-11T04:00:00+02:00', durationMinutes: 30,
+    })).toMatchObject({
+      outcome: 'error',
+      result: { error: 'Personal calendar coverage is incomplete. Check Google Calendar and connected calendars again later.' },
+    });
+  });
+
+  it('resolves ambiguous DST fall-back TZID starts to first occurrence across hour and non-hour zones while preserving explicit UTC and write safety', async ({ onTestFinished }) => {
+    // Default localDateTimeUtc behavior stays intact; opt-in disambiguation handles 1h, 30m and 45m zones.
+    expect(localDateTimeUtc('2026-10-25T02:00:00', 'Europe/Copenhagen')?.toISOString()).toBe('2026-10-25T01:00:00.000Z');
+    expect(localDateTimeUtc('2026-10-25T02:00:00', 'Europe/Copenhagen', { disambiguation: 'earlier' })?.toISOString()).toBe('2026-10-25T00:00:00.000Z');
+    expect(localDateTimeUtc('2026-10-25T03:00:00', 'Europe/Copenhagen', { disambiguation: 'earlier' })?.toISOString()).toBe('2026-10-25T02:00:00.000Z');
+    expect(localDateTimeUtc('2026-04-05T01:30:00', 'Australia/Lord_Howe')?.toISOString()).toBe('2026-04-04T15:00:00.000Z');
+    expect(localDateTimeUtc('2026-04-05T01:30:00', 'Australia/Lord_Howe', { disambiguation: 'earlier' })?.toISOString()).toBe('2026-04-04T14:30:00.000Z');
+    expect(localDateTimeUtc('2026-04-05T02:00:00', 'Australia/Lord_Howe', { disambiguation: 'earlier' })?.toISOString()).toBe('2026-04-04T15:30:00.000Z');
+    expect(localDateTimeUtc('2026-04-05T02:45:00', 'Pacific/Chatham', { disambiguation: 'earlier' })?.toISOString()).toBe('2026-04-04T13:00:00.000Z');
+
+    const { app, files, state, calendars, get, iCloud } = fixture();
+    onTestFinished(() => app.close());
+    const [, family] = await calendars();
+    const { call } = tools({ events: [], calendarProviders: [iCloud] });
+
+    // Copenhagen 2026-10-25 02:00-03:00 TZID event is busy across BOTH 02:00-03:00 hours (00:00Z-02:00Z).
+    files.clear();
+    files.set('fallback', hold('fallback', 'DTSTART;TZID=Europe/Copenhagen:20261025T020000\nDTEND;TZID=Europe/Copenhagen:20261025T030000'));
+    expect(await call('calendar_find_free_slots', {
+      startDateTime: '2026-10-25T01:00:00+02:00', endDateTime: '2026-10-25T04:00:00+01:00', durationMinutes: 30,
+    })).toMatchObject({
+      outcome: 'ok',
+      result: { truncated: false, slots: [
+        { start: '2026-10-24T23:00:00.000Z', end: '2026-10-25T00:00:00.000Z' },
+        { start: '2026-10-25T02:00:00.000Z', end: '2026-10-25T03:00:00.000Z' },
+      ] },
+    });
+    expect(await call('calendar_find_free_slots', {
+      startDateTime: '2026-10-25T00:00:00Z', endDateTime: '2026-10-25T01:00:00Z', durationMinutes: 30,
+    })).toMatchObject({ outcome: 'ok', result: { truncated: false, slots: [] } });
+    expect(await call('calendar_find_free_slots', {
+      startDateTime: '2026-10-25T01:00:00Z', endDateTime: '2026-10-25T02:00:00Z', durationMinutes: 30,
+    })).toMatchObject({ outcome: 'ok', result: { truncated: false, slots: [] } });
+
+    // Write safety at events.ts:154 rejects writing either ambiguous instant, while non-time edits preserve DTSTART.
+    const page = await get(base + '?from=2026-10-24T22:00:00Z&to=2026-10-25T04:00:00Z&calendarIds=' + family.id);
+    const row = page.events.find((item: Json) => item.subject === 'fallback');
+    expect(row).toMatchObject({ start: '2026-10-25T00:00:00.000Z', end: '2026-10-25T02:00:00.000Z' });
+    const eventUrl = base + '/' + row.id;
+    const keepEdit = await app.inject({
+      method: 'PATCH', url: eventUrl, headers: { ...owner, 'if-match': row.etag },
+      payload: { calendarId: family.id, subject: 'fallback', start: row.start, end: row.end, allDay: false, description: 'Notes' },
+    });
+    expect(keepEdit.statusCode).toBe(204);
+    expect(files.get('fallback')).toContain('DTSTART;TZID=Europe/Copenhagen:20261025T020000');
+
+    files.set('unambig', hold('unambig', 'DTSTART;TZID=Europe/Copenhagen:20261025T030000\nDTEND;TZID=Europe/Copenhagen:20261025T040000'));
+    const uPage = await get(base + '?from=2026-10-24T22:00:00Z&to=2026-10-25T04:00:00Z&calendarIds=' + family.id);
+    const uRow = uPage.events.find((item: Json) => item.subject === 'unambig');
+    for (const ambiguousStart of ['2026-10-25T00:00:00Z', '2026-10-25T01:00:00Z']) {
+      const res = await app.inject({
+        method: 'PATCH', url: base + '/' + uRow.id, headers: { ...owner, 'if-match': uRow.etag },
+        payload: { calendarId: family.id, subject: 'unambig', start: ambiguousStart, end: '2026-10-25T02:00:00Z', allDay: false },
+      });
+      expect(res.statusCode).toBe(400);
+      expect(res.json()).toEqual({ error: 'Choose an unambiguous local time.' });
+    }
+
+    // Explicit UTC event is preserved verbatim (first hour 00:00Z-01:00Z stays free).
+    files.clear();
+    files.set('utc-only', hold('utc-only', 'DTSTART:20261025T010000Z\nDTEND:20261025T020000Z'));
+    expect(await call('calendar_find_free_slots', {
+      startDateTime: '2026-10-25T00:00:00Z', endDateTime: '2026-10-25T02:00:00Z', durationMinutes: 30,
+    })).toMatchObject({
+      outcome: 'ok',
+      result: { truncated: false, slots: [{ start: '2026-10-25T00:00:00.000Z', end: '2026-10-25T01:00:00.000Z' }] },
+    });
+
+    // Non-hour 30-minute DST fall-back (Australia/Lord_Howe 2026-04-05 01:30-02:00 -> busy 14:30Z-15:30Z).
+    files.clear();
+    files.set('lord-howe', hold('lord-howe', 'DTSTART;TZID=Australia/Lord_Howe:20260405T013000\nDTEND;TZID=Australia/Lord_Howe:20260405T020000'));
+    state.stored = pair;
+    expect(await call('calendar_find_free_slots', {
+      startDateTime: '2026-04-04T14:00:00Z', endDateTime: '2026-04-04T16:00:00Z', durationMinutes: 30,
+    })).toMatchObject({
+      outcome: 'ok',
+      result: { truncated: false, slots: [
+        { start: '2026-04-04T14:00:00.000Z', end: '2026-04-04T14:30:00.000Z' },
+        { start: '2026-04-04T15:30:00.000Z', end: '2026-04-04T16:00:00.000Z' },
+      ] },
+    });
   });
 });

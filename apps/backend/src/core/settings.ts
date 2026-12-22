@@ -1,28 +1,73 @@
 import type { FastifyInstance } from 'fastify';
-import { defaultTiboResetWatch, normalizeXWatches, type XWatch, type XWatchlist } from '@jarvis/contracts';
+import { legacyWatches, prioritizedWatches, storedWatches } from '../proactive/source-priority.js';
+import { defaultTiboResetWatch, normalizePrioritizedXWatches, normalizeXWatches, type XWatch, type XWatchlist } from '@jarvis/contracts';
 import { canMatchXInterest } from '../proactive/x-watch-interest.js';
 import { JARVIS_REPOSITORY, projectContext } from '../factory/project-context.js';
 import { capabilityInstructions, CAPABILITY_INSTRUCTIONS_MAX_CODE_POINTS } from './capability-instructions.js';
 import { capabilityIndex } from './capability-index.js';
 import {
   appearanceBuiltInThemeAccents, appearanceBuiltInThemeIds, appearanceClearableKeys, appearanceDefaults, appearanceFieldRegistry, appearanceFieldSchemas, appearanceOrbPresets,
-  calendarSettingsSchema, homeLocationSettingsSchema, isAppearanceFieldValue, isModelCatalogue, isValidAppearanceThemeId, modelRoles, reasoningEfforts, researchDepths, researchSettingsBounds,
+  calendarSettingsSchema, homeLocationSettingsSchema, isAppearanceFieldValue, isBackdropSelection, isCodexReasoningEffort, isModelCatalogue, isPiSettings, isPiSettingsUpdate, isValidAppearanceThemeId, modelRoles, reasoningEfforts, researchDepths, researchSettingsBounds,
   memorySettingsBounds, memorySettingsSchema,
   timeoutSettingsBounds, timeoutSettingsSchema,
 } from '@jarvis/contracts';
 import type {
   AppearancePreferences, CalendarSettings, HomeLocationSettings, MemorySettings, ModelCatalogue, ModelRole, ReasoningEffort, TimeoutSettings,
 } from '@jarvis/contracts';
-import { recordWorkMirrorEmailChange, validWorkMirrorEmail, WORK_MIRROR_EMAIL_KEY, WORK_MIRROR_PRIVATE_KEY } from '../google/calendar-mirror.js';
+import { PiSettingsError } from '../pi/settings.js';
+import { planWorkMirrorDefaultsWithoutBackfill, validWorkMirrorEmail, WORK_MIRROR_EMAIL_KEY, WORK_MIRROR_PRIVATE_KEY } from '../google/calendar-mirror.js';
 import {
-  defaultRoleModels, fallbackModelCatalogue, isRoleModelSupported, modelsForRole, reasoningForModel,
+  defaultRoleModels, fallbackModelCatalogue, isCompatibleVoiceDeployment, isDecisionDeployment, isRoleModelSupported,
+  isTranscriptionDeployment, modelsForRole, readCatalogueWithCodex, realtimeVoiceModels, reasoningForModel,
+  taskOnlyModelsForAgent, transcriptionModels,
 } from './model-catalog.js';
-import { decisionProviders, defaultDecisionProvider, type DecisionProviderId } from './decision-provider.js';
+import {
+  decisionProviders, defaultDecisionProvider, jevDecisionModel, microsoftDecisionDeployment,
+  microsoftDecisionModel, microsoftDecisionVersion, type DecisionProviderId,
+} from './decision-provider.js';
 import { identityCompositionRevision, identityContract } from './identity-composition.js';
+import { defaultHomeBriefingInstruction, homeBriefingFixed, homeBriefingFixedFor, homeBriefingInstructionLimit } from '../home/instructions.js';
+import { backdropPictureProblem, backdropPictureRemoved, pruneAfterBackdropSave, registerAppearanceBackdropRoutes } from './appearance-backdrop.js';
 
-export interface RoleModelSettings {
+export interface RoleModelSettings<T extends string = ReasoningEffort> {
   model: string;
-  reasoningEffort: ReasoningEffort;
+  reasoningEffort: T;
+}
+
+export type RoleSettingsMap = {
+  [Role in ModelRole]: Role extends 'codex' ? RoleModelSettings<string> : RoleModelSettings<ReasoningEffort>;
+};
+
+export interface RuntimeModelAssignments {
+  readonly voice?: string;
+  readonly transcription?: string;
+  readonly decision?: string;
+  readonly decisionProviderConfigured?: boolean;
+}
+
+export interface DecisionProviderModelsMetadata {
+  readonly jev: {
+    readonly model: string;
+  };
+  readonly microsoft: {
+    readonly model: string;
+    readonly deployment: string;
+    readonly version: string;
+    readonly available: boolean;
+  };
+}
+
+export interface RuntimeRoleAssignmentInfo {
+  readonly configuredDeployment: string | null;
+  readonly activeDeployment: string | null;
+  readonly deployed: boolean;
+  readonly compatibleDeployments: readonly string[];
+  readonly readOnly: true;
+}
+
+export interface RuntimeRoleAssignmentsMetadata {
+  readonly voice: RuntimeRoleAssignmentInfo;
+  readonly transcription: RuntimeRoleAssignmentInfo;
 }
 
 
@@ -35,12 +80,17 @@ export interface Settings {
   presentation: {
     showWork: boolean;
   };
+  /** The calendar Daily brief at /home/brief. The Home briefing that PI writes is `homeBriefing`. */
   homeBrief: {
     instruction: string;
     maxVisibleLines: number;
   };
+  /** The Home briefing, the Lock Screen and the widgets. An unsaved value reads as the default; a saved one, even empty, replaces it. */
+  homeBriefing: {
+    instruction: string;
+  };
   decisions: {
-    /** Which service scores decisions: Jev (Typesafe) or Microsoft-Decision-1 (Foundry). */
+    /** Which service scores decisions: Jev (Typesafe) or Microsoft-Decision-1.1 (Foundry). */
     provider: DecisionProviderId;
   };
   appearance: AppearancePreferences;
@@ -54,6 +104,8 @@ export interface Settings {
   };
   voice: {
     minimizeWindowsOnVoiceStart: boolean;
+    /** What Live is told about the camera or screen Dan shares: when to notice and react, and when to register a request. Dan edits it; blank removes it. */
+    sharedViewInstruction: string;
   };
   timeouts: TimeoutSettings;
   memory: MemorySettings;
@@ -66,7 +118,7 @@ export interface Settings {
   copilot: {
     model: string;
   };
-  roles: Record<ModelRole, RoleModelSettings>;
+  roles: RoleSettingsMap;
   global: {
     maxParallelTasks: number;
     maxCheckAttempts: number;
@@ -93,7 +145,7 @@ export type SettingsPatch = {
       modeInstructions?: Partial<Settings['personality']['modeInstructions']>;
     }
     : Area extends 'roles'
-      ? Partial<Record<ModelRole, Partial<RoleModelSettings>>>
+      ? Partial<{ [Role in ModelRole]: Partial<RoleSettingsMap[Role]> }>
     : Area extends 'appearance'
       ? { [Key in keyof Settings['appearance']]?: Key extends ClearableAppearanceKey
         ? Settings['appearance'][Key] | null
@@ -108,9 +160,12 @@ type ClearableAppearanceKey = typeof clearableAppearanceKeys[number];
 export type LegacyAppearance = Pick<Settings['appearance'], 'app-icon' | 'opening-screen' | 'background-motion'>;
 export interface SettingsStore {
   read(area?: 'appearance'): Promise<Record<string, unknown>>;
-  write(settings: SettingsPatch, initializeAppearance?: LegacyAppearance, expectedXWatches?: XWatch[], profileChange?: ProfileChange): Promise<void>;
+  /** `internalWrites` commit in the same transaction as the settings, so a crash cannot leave one without the other. */
+  write(settings: SettingsPatch, initializeAppearance?: LegacyAppearance, expectedXWatches?: XWatch[], profileChange?: ProfileChange, internalWrites?: readonly InternalSettingWrite[]): Promise<void>;
   readInternal?(key: string): Promise<string | undefined>;
   writeInternal?(key: string, value: string): Promise<void>;
+  /** Transactional compare-and-set on the stored raw value; `expected` undefined means the key must be absent. */
+  compareAndWriteInternal?(key: string, expected: string | undefined, value: string): Promise<InternalCompareResult>;
   readProfileHistory?(): Promise<ProfileHistoryEntry[]>;
   readXUsage?(month: string): Promise<{ id: string; postReads: number; estimatedUsd: number }[]>;
 }
@@ -120,8 +175,47 @@ export interface ProfileHistoryEntry { readonly field: 'soul' | 'about_me'; read
 
 export class XWatchlistConflict extends Error {}
 
+export type InternalCompareResult = { readonly ok: true } | { readonly ok: false; readonly current: string | undefined };
+/** With `expected` set (null: key must be absent) the write commits only if the stored raw value still matches. */
+export interface InternalSettingWrite { readonly key: string; readonly value: string; readonly expected?: string | null }
+export class InternalSettingConflict extends Error {
+  constructor(readonly key: string) { super('An internal setting changed concurrently.'); }
+}
+
 export function publishSettingsChanged(app: Pick<FastifyInstance, 'nowEventHub'>): void {
   app.nowEventHub.publish({ type: 'settings_changed' });
+}
+
+export type XDailyPostCapWrite =
+  | { readonly ok: true; readonly changed: boolean }
+  | { readonly ok: false; readonly current: number };
+
+/**
+ * Saves the shared X post cap only while it still equals `expected` (an absent or unreadable row counts as the
+ * default). The stored raw value is compared inside the store transaction, so a competing save cannot be
+ * overwritten. A writer that stored the same logical value in the meantime is not a conflict. Nothing is written
+ * when the value is unchanged, and the caller publishes `settings_changed` only when `changed` is true.
+ */
+export async function compareAndWriteXDailyPostCap(
+  store: SettingsStore,
+  expected: number,
+  cap: number,
+): Promise<XDailyPostCapWrite> {
+  const key = settingKeys.global.xDailyPostCap;
+  for (let attempt = 0; ; attempt += 1) {
+    const raw = (await store.read())[key];
+    const current = mergeSettings(parseStoredValues({ [key]: raw })).global.xDailyPostCap;
+    if (current !== expected) return { ok: false, current };
+    if (cap === current) return { ok: true, changed: false };
+    try {
+      await store.write({}, undefined, undefined, undefined, [{
+        key, value: JSON.stringify(cap), expected: raw === undefined ? null : String(raw),
+      }]);
+      return { ok: true, changed: true };
+    } catch (error) {
+      if (!(error instanceof InternalSettingConflict) || attempt >= 4) throw error;
+    }
+  }
 }
 
 export const builtInModeInstructions: Readonly<Record<'present' | 'away' | 'on_the_move', string>> = Object.freeze({
@@ -139,6 +233,7 @@ export const defaultSettings: Settings = {
     instruction: 'Give a concise, useful brief of my day. Prioritise time-sensitive commitments and helpful connections in the available data. Be specific and honest about missing or stale sources.',
     maxVisibleLines: 3,
   },
+  homeBriefing: { instruction: defaultHomeBriefingInstruction },
   decisions: { provider: defaultDecisionProvider },
   appearance: { theme: appearanceDefaults.theme },
   jarvis: { model: defaultRoleModels.chat, reasoning: 'none' },
@@ -148,6 +243,7 @@ export const defaultSettings: Settings = {
   },
   voice: {
     minimizeWindowsOnVoiceStart: false,
+    sharedViewInstruction: 'While Dan shares his camera or screen, use your judgment to notice and respond to what matters, even when he hasn\'t asked you to watch for anything. When Dan asks you to watch for something and react, register the request once. Report relevant observations from the shared camera or screen as they occur, without waiting for another spoken instruction.',
   },
   timeouts: {
     toolTimeoutSeconds: 30,
@@ -167,8 +263,8 @@ export const defaultSettings: Settings = {
   copilot: { model: defaultRoleModels.copilot },
   roles: Object.fromEntries(modelRoles.map((role) => [role, {
     model: defaultRoleModels[role],
-    reasoningEffort: 'none',
-  }])) as Record<ModelRole, RoleModelSettings>,
+    reasoningEffort: role === 'codex' ? 'default' : 'none',
+  }])) as RoleSettingsMap,
   global: {
     maxParallelTasks: 1,
     maxCheckAttempts: 3,
@@ -201,6 +297,8 @@ export const settingsOptions = {
   projectVisibilities: ['private', 'public'],
   projectAgents: ['codex', 'copilot'],
   projectPolicies: ['deliver_pr', 'complete_without_deployment'],
+  /** Read-only: the fixed Home rules that stay beside the editable Home briefing instruction. */
+  homeBriefingFixed,
 } as const;
 
 export const xWatchlistStoreKey = 'x_watchlist.watches';
@@ -211,6 +309,7 @@ const settingKeys = {
   aboutMe: { text: 'profile.about_me', interview: 'profile.interview' },
   presentation: { showWork: 'presentation.show_work' },
   homeBrief: { instruction: 'homeBrief.instruction', maxVisibleLines: 'homeBrief.maxVisibleLines' },
+  homeBriefing: { instruction: 'homeBriefing.instruction' },
   decisions: { provider: 'decisions.provider' },
   appearance: Object.fromEntries(Object.keys(appearanceFieldRegistry).map(key =>
     [key, `appearance.${key}`])) as Record<keyof AppearancePreferences, string>,
@@ -225,6 +324,7 @@ const settingKeys = {
   },
   voice: {
     minimizeWindowsOnVoiceStart: 'voice.minimize_windows_on_voice_start',
+    sharedViewInstruction: 'voice.shared_view_instruction',
   },
   timeouts: {
     toolTimeoutSeconds: 'timeouts.tool_timeout_seconds',
@@ -285,8 +385,8 @@ function isOption(value: unknown, options: readonly string[]): value is string {
   return typeof value === 'string' && options.includes(value);
 }
 
-function validInstruction(value: unknown): value is string {
-  return typeof value === 'string' && value.length <= 2_000 &&
+function validInstruction(value: unknown, limit = 2_000): value is string {
+  return typeof value === 'string' && value.length <= limit &&
     ![...value].some((character) => {
       const code = character.charCodeAt(0);
       return code < 0x20 && character !== '\n' && character !== '\r' && character !== '\t';
@@ -309,11 +409,12 @@ function validSetting(
 ): boolean {
   if (area === 'identity') return key === 'description' && validProfileText(value);
   if (area === 'aboutMe') return key === 'text' ? validProfileText(value) : key === 'interview' && typeof value === 'boolean';
-  if (area === 'xWatchlist') return key === 'watches' && normalizeXWatches(value) !== null;
+  if (area === 'xWatchlist') return key === 'watches' && storedWatches(value) !== null;
   if (area === 'homeBrief') {
     if (key === 'instruction') return validInstruction(value);
     if (key === 'maxVisibleLines') return typeof value === 'number' && Number.isInteger(value) && value >= 1 && value <= 6;
   }
+  if (area === 'homeBriefing') return key === 'instruction' && validInstruction(value, homeBriefingInstructionLimit);
   if (area === 'presentation') return key === 'showWork' && typeof value === 'boolean';
   if (area === 'decisions') return key === 'provider' && isOption(value, settingsOptions.decisionProviders);
   if (area === 'appearance') return isAppearanceFieldValue(key, value);
@@ -333,6 +434,7 @@ function validSetting(
   }
   if (area === 'voice') {
     if (key === 'minimizeWindowsOnVoiceStart') return typeof value === 'boolean';
+    if (key === 'sharedViewInstruction') return validInstruction(value);
   }
   if (area === 'timeouts') {
     if (!Object.hasOwn(timeoutSettingsBounds, key)) return false;
@@ -378,7 +480,7 @@ function validSetting(
   }
   if (area === 'codex') {
     if (key === 'model') return typeof value === 'string' && modelsForRole(catalogue, 'codex').includes(value);
-    if (key === 'reasoning') return isOption(value, ['default', ...reasoningEfforts]);
+    if (key === 'reasoning') return value === 'default' || isCodexReasoningEffort(value);
   }
   if (area === 'copilot' && key === 'model') {
     return typeof value === 'string' && modelsForRole(catalogue, 'copilot').includes(value);
@@ -429,13 +531,19 @@ function validSetting(
 
 const selectSchema = (values: readonly string[]) => ({ type: 'string', enum: [...values] });
 const boundedModelSchema = { type: 'string', minLength: 1, maxLength: 128 };
+const codexReasoningEffortSchema = {
+  type: 'string',
+  minLength: 1,
+  maxLength: 32,
+  pattern: '^(?:default|[a-z][a-z0-9_-]{0,31})$',
+};
 const rolesSchema = {
   type: 'object', minProperties: 1, additionalProperties: false,
   properties: Object.fromEntries(modelRoles.map((role) => [role, {
     type: 'object', minProperties: 1, additionalProperties: false,
     properties: {
       model: boundedModelSchema,
-      reasoningEffort: selectSchema(reasoningEfforts),
+      reasoningEffort: role === 'codex' ? codexReasoningEffortSchema : selectSchema(reasoningEfforts),
     },
   }])),
 };
@@ -474,6 +582,10 @@ const settingsPatchSchema = {
             instruction: { type: 'string', maxLength: 2_000 },
             maxVisibleLines: { type: 'integer', minimum: 1, maximum: 6 },
           },
+        },
+        homeBriefing: {
+          type: 'object', minProperties: 1, additionalProperties: true,
+          properties: { instruction: { type: 'string', maxLength: homeBriefingInstructionLimit } },
         },
         presentation: {
           type: 'object', minProperties: 1, additionalProperties: true,
@@ -514,6 +626,7 @@ const settingsPatchSchema = {
           type: 'object', minProperties: 1, additionalProperties: true,
           properties: {
             minimizeWindowsOnVoiceStart: { type: 'boolean' },
+            sharedViewInstruction: { type: 'string', maxLength: 2_000 },
           },
         },
         timeouts: {
@@ -527,7 +640,7 @@ const settingsPatchSchema = {
           type: 'object', minProperties: 1, additionalProperties: true,
           properties: {
             model: boundedModelSchema,
-            reasoning: selectSchema(['default', ...reasoningEfforts]),
+            reasoning: codexReasoningEffortSchema,
           },
         },
         copilot: {
@@ -603,6 +716,7 @@ const modelFieldRoles: Record<string, ModelRole> = {
 };
 
 const settingFieldDescriptions: Readonly<Record<string, string>> = {
+  'homeBriefing.instruction': 'The owner\'s wording for the Home briefing on Home, the Lock Screen and widgets: voice, what to share and what to leave out. Not the calendar Daily brief (homeBrief.instruction). An empty value is kept as saved and nothing replaces it. Each Home path keeps its own fixed rules beside it. They are listed read-only in options.homeBriefingFixed (read with area homeBriefing), with what the code checks and a notice when a credential-like saved instruction is not sent.',
   'calendar.workMirrorEmail': 'Owner work email address for the work calendar mirror (empty string disables it). Invites this address to eligible personal primary-calendar events so the work calendar shows busy; never reads the work calendar or work mail. First save or change triggers a bounded backfill sending invitations for up to 100 upcoming eligible events per pass (also notifying any other guests on those events).',
   'calendar.workMirrorPrivate': 'When true (default), marks newly mirrored personal events private (visibility: "private") unless the event already has an explicit visibility.',
   'calendar.eventAlerts': 'When true, Jarvis sends an iPhone push notification shortly before upcoming calendar events (default false). Not email and unrelated to calendar.workMirrorEmail.',
@@ -622,7 +736,7 @@ export function settingsFieldsForCatalogue(catalogue: ModelCatalogue, current: S
       const allowedValues = role
         ? modelField ? modelsForRole(catalogue, role)
           : [
-            ...(path === 'codex.reasoning' ? ['default'] : []),
+            ...(role === 'codex' ? ['default'] : []),
             ...reasoningForModel(catalogue, role, current.roles[role].model),
           ]
         : schema.enum ?? (schema.type === 'boolean' ? [true, false] : undefined);
@@ -716,7 +830,7 @@ export function settingsPatchRefusal(value: unknown, catalogue: ModelCatalogue, 
       return hint(path, {
         path, type: 'string', nowConfirmation: true,
         allowedValues: [
-          ...(path === 'codex.reasoning' ? ['default'] : []),
+          ...(role === 'codex' ? ['default'] : []),
           ...reasoningForModel(catalogue, role, model),
         ],
       });
@@ -732,9 +846,9 @@ function isObject(value: unknown): value is Record<string, unknown> {
 function isRolePatch(
   role: ModelRole,
   value: unknown,
-  current: RoleModelSettings,
+  current: RoleModelSettings<string>,
   catalogue: ModelCatalogue,
-): value is Partial<RoleModelSettings> {
+): value is Partial<RoleModelSettings<string>> {
   if (!isObject(value) || Object.keys(value).length === 0 ||
       Object.keys(value).some((key) => !['model', 'reasoningEffort'].includes(key))) return false;
   const model = value.model ?? current.model;
@@ -781,6 +895,14 @@ function isSettingsPatch(
       const nextThemes = Array.isArray(appearance.themes) ? appearance.themes : (current.appearance.themes ?? []);
       if (!isValidAppearanceThemeId(appearance['theme-id'], nextThemes as AppearancePreferences['themes'])) return false;
     }
+    if (area === 'appearance' && keys.some((key) => key.startsWith('backdrop'))) {
+      // A chosen colour or picture always has its payload, so a device never reads a half-saved Backdrop.
+      const merged: Record<string, unknown> = { ...current.appearance, ...(values as Record<string, unknown>) };
+      for (const key of keys) {
+        if ((values as Record<string, unknown>)[key] === null) delete merged[key];
+      }
+      if (!isBackdropSelection(merged)) return false;
+    }
   }
   return true;
 }
@@ -804,20 +926,39 @@ function mergeSettings(stored: Partial<Settings>, catalogue: ModelCatalogue = fa
     }
   }
   for (const role of modelRoles) {
+    if (role === 'codex') {
+      const saved = stored.roles?.codex;
+      const model = saved?.model ?? stored.codex?.model ?? merged.roles.codex.model;
+      const rawEffort = saved?.reasoningEffort ?? stored.codex?.reasoning ?? 'default';
+      const supported = reasoningForModel(catalogue, 'codex', model);
+      let effort: string;
+      if (rawEffort === 'default') {
+        effort = 'default';
+      } else if (supported.length > 0) {
+        effort = supported.includes(rawEffort) ? rawEffort : 'default';
+      } else if (rawEffort === 'none') {
+        effort = 'default';
+      } else if (isCodexReasoningEffort(rawEffort)) {
+        effort = rawEffort;
+      } else {
+        effort = 'default';
+      }
+      merged.roles.codex = { model, reasoningEffort: effort };
+      continue;
+    }
     const legacy = role === 'chat'
       ? { model: stored.jarvis?.model, reasoningEffort: stored.jarvis?.reasoning }
       : role === 'voice'
         ? {}
-        : role === 'codex'
-          ? {
-            model: stored.codex?.model,
-            reasoningEffort: stored.codex?.reasoning === 'default' ? 'none' : stored.codex?.reasoning,
-          }
-          : role === 'copilot'
-            ? { model: stored.copilot?.model }
-            : {};
+        : role === 'copilot'
+          ? { model: stored.copilot?.model }
+          : {};
     const saved = stored.roles?.[role];
-    const model = saved?.model ?? legacy.model ?? merged.roles[role].model;
+    const rawModel = saved?.model ?? legacy.model ?? merged.roles[role].model;
+    const model = role === 'voice' &&
+        !realtimeVoiceModels.includes(rawModel.toLowerCase() as typeof realtimeVoiceModels[number])
+      ? defaultRoleModels.voice
+      : rawModel;
     const effort = saved?.reasoningEffort ?? legacy.reasoningEffort ?? 'none';
     const supported = reasoningForModel(catalogue, role, model);
     const knownEfforts = supported.length ? supported : reasoningEfforts;
@@ -832,7 +973,7 @@ function mergeSettings(stored: Partial<Settings>, catalogue: ModelCatalogue = fa
   };
   merged.codex = {
     model: merged.roles.codex.model,
-    reasoning: merged.roles.codex.reasoningEffort === 'none' ? 'default' : merged.roles.codex.reasoningEffort,
+    reasoning: merged.roles.codex.reasoningEffort,
   };
   merged.copilot.model = merged.roles.copilot.model;
   return merged;
@@ -843,7 +984,7 @@ function parseStoredValues(
   catalogue: ModelCatalogue = fallbackModelCatalogue(),
 ): Partial<Settings> {
   const stored: Record<string, Record<string, unknown>> = {};
-  const storedRoles: Partial<Record<ModelRole, Partial<RoleModelSettings>>> = {};
+  const storedRoles: Partial<Record<ModelRole, Partial<RoleModelSettings<string>>>> = {};
   for (const area of Object.keys(settingKeys).filter((key) => key !== 'roles') as Exclude<keyof Settings, 'roles'>[]) {
     for (const [key, storeKey] of Object.entries(settingKeys[area])) {
       if (typeof storeKey === 'string') {
@@ -880,7 +1021,11 @@ function parseStoredValues(
     if (typeof model === 'string' && /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/u.test(model)) {
       (storedRoles[role] ??= {}).model = model;
     }
-    if (typeof effort === 'string' && (reasoningEfforts as readonly string[]).includes(effort)) {
+    if (role === 'codex') {
+      if (effort === 'default' || isCodexReasoningEffort(effort)) {
+        (storedRoles.codex ??= {}).reasoningEffort = effort;
+      }
+    } else if (typeof effort === 'string' && (reasoningEfforts as readonly string[]).includes(effort)) {
       (storedRoles[role] ??= {}).reasoningEffort = effort as ReasoningEffort;
     }
   }
@@ -932,8 +1077,8 @@ function flattenSettings(settings: SettingsPatch): { key: string; value: string 
 }
 
 function withRoleSettings(settings: SettingsPatch): SettingsPatch {
-  const roles: Partial<Record<ModelRole, Partial<RoleModelSettings>>> = {};
-  const merge = (role: ModelRole, update: Partial<RoleModelSettings>) => {
+  const roles: Partial<Record<ModelRole, Partial<RoleModelSettings<string>>>> = {};
+  const merge = (role: ModelRole, update: Partial<RoleModelSettings<string>>) => {
     roles[role] = { ...roles[role], ...update };
   };
   const explicitRoles = settings.roles;
@@ -946,16 +1091,14 @@ function withRoleSettings(settings: SettingsPatch): SettingsPatch {
   if (settings.codex) {
     merge('codex', {
       ...(settings.codex.model === undefined ? {} : { model: settings.codex.model }),
-      ...(settings.codex.reasoning === undefined || settings.codex.reasoning === 'default'
-        ? settings.codex.reasoning === 'default' ? { reasoningEffort: 'none' } : {}
-        : { reasoningEffort: settings.codex.reasoning as ReasoningEffort }),
+      ...(settings.codex.reasoning === undefined ? {} : { reasoningEffort: settings.codex.reasoning }),
     });
   }
   if (settings.copilot?.model !== undefined) merge('copilot', { model: settings.copilot.model });
-  for (const [role, update] of Object.entries(explicitRoles ?? {}) as [ModelRole, Partial<RoleModelSettings>][]) {
+  for (const [role, update] of Object.entries(explicitRoles ?? {}) as [ModelRole, Partial<RoleModelSettings<string>>][]) {
     merge(role, update);
   }
-  return { ...settings, ...(Object.keys(roles).length === 0 ? {} : { roles }) };
+  return { ...settings, ...(Object.keys(roles).length === 0 ? {} : { roles: roles as NonNullable<SettingsPatch['roles']> }) };
 }
 
 export function validateSettingsPatch(
@@ -990,28 +1133,129 @@ export function validateSettingsPatch(
     };
   }
   if (patch.xWatchlist?.watches) {
-    const watches = normalizeXWatches(patch.xWatchlist.watches);
+    const watches = storedWatches(patch.xWatchlist.watches);
     if (!watches || watches.some(watch => !canMatchXInterest(watch.interest))) return null;
     patch.xWatchlist = { watches };
   }
   return isSettingsPatch(patch, catalogue, current) ? patch : null;
 }
 
-export function settingsOptionsForCatalogue(catalogue: ModelCatalogue) {
+export function decisionProviderModelsForCatalogue(
+  catalogue: ModelCatalogue,
+  assignments?: RuntimeModelAssignments,
+): DecisionProviderModelsMetadata {
+  const configuredDeployment = assignments?.decision?.trim() || microsoftDecisionDeployment;
+  const providerConfigured = assignments?.decisionProviderConfigured !== false;
+  const liveArm = catalogue.source === 'arm';
+  const matched = liveArm && providerConfigured
+    ? catalogue.deployments.find((deployment) =>
+      deployment.name.toLowerCase() === configuredDeployment.toLowerCase() &&
+      isDecisionDeployment(deployment))
+    : undefined;
+  const fallbackModel = configuredDeployment.toLowerCase() === 'decision-1'
+    ? 'Microsoft-Decision-1'
+    : microsoftDecisionModel;
+  return {
+    jev: { model: jevDecisionModel },
+    microsoft: matched
+      ? {
+        model: matched.model,
+        deployment: matched.name,
+        version: matched.version,
+        available: true,
+      }
+      : {
+        model: fallbackModel,
+        deployment: configuredDeployment,
+        version: microsoftDecisionVersion,
+        available: false,
+      },
+  };
+}
+
+export function runtimeRoleAssignmentsForCatalogue(
+  catalogue: ModelCatalogue,
+  assignments?: RuntimeModelAssignments,
+): RuntimeRoleAssignmentsMetadata {
+  const configuredVoice = assignments?.voice?.trim() || null;
+  const configuredTranscription = assignments?.transcription?.trim() || null;
+  const liveArm = catalogue.source === 'arm';
+  const compatibleVoice = liveArm ? modelsForRole(catalogue, 'voice', configuredVoice ?? undefined) : [];
+  const compatibleTranscription = liveArm ? transcriptionModels(catalogue) : [];
+  const activeVoice = liveArm && configuredVoice
+    ? catalogue.deployments.find((deployment) =>
+      deployment.name.toLowerCase() === configuredVoice.toLowerCase() &&
+      isCompatibleVoiceDeployment(deployment))?.name ?? null
+    : null;
+  const activeTranscription = liveArm && configuredTranscription
+    ? catalogue.deployments.find((deployment) =>
+      deployment.name.toLowerCase() === configuredTranscription.toLowerCase() &&
+      isTranscriptionDeployment(deployment))?.name ?? null
+    : null;
+  return {
+    voice: {
+      configuredDeployment: configuredVoice,
+      activeDeployment: activeVoice,
+      deployed: activeVoice !== null,
+      compatibleDeployments: compatibleVoice,
+      readOnly: true,
+    },
+    transcription: {
+      configuredDeployment: configuredTranscription,
+      activeDeployment: activeTranscription,
+      deployed: activeTranscription !== null,
+      compatibleDeployments: compatibleTranscription,
+      readOnly: true,
+    },
+  };
+}
+
+export function settingsOptionsForCatalogue(
+  catalogue: ModelCatalogue,
+  assignments?: RuntimeModelAssignments,
+  current?: Settings,
+) {
+  const configuredVoice = assignments?.voice?.trim() || undefined;
   const roles = Object.fromEntries(modelRoles.map((role) => {
-    const models = modelsForRole(catalogue, role);
+    const models = role === 'voice'
+      ? modelsForRole(catalogue, 'voice', configuredVoice)
+      : modelsForRole(catalogue, role);
     return [role, {
       models,
-      reasoningEffortsByModel: Object.fromEntries(models.map((model) =>
-        [model, [...reasoningForModel(catalogue, role, model)]])),
+      reasoningEffortsByModel: Object.fromEntries(models.map((model) => [
+        model,
+        role === 'codex'
+          ? ['default', ...reasoningForModel(catalogue, 'codex', model)]
+          : [...reasoningForModel(catalogue, role, model)],
+      ])),
     }];
   }));
+  const codexModels = modelsForRole(catalogue, 'codex');
+  const codexEffortModel = current && codexModels.includes(current.roles.codex.model)
+    ? current.roles.codex.model
+    : codexModels.includes(defaultRoleModels.codex)
+      ? defaultRoleModels.codex
+      : codexModels[0];
+  const taskOnlyModels = {
+    codex: taskOnlyModelsForAgent(catalogue, 'codex'),
+    copilot: taskOnlyModelsForAgent(catalogue, 'copilot'),
+  };
   return {
     ...settingsOptions,
+    homeBriefingFixed: homeBriefingFixedFor(current?.homeBriefing.instruction),
+    ...(!catalogue.codex && catalogue.codexReasonCode
+      ? { codexSource: { status: 'unavailable', reason: catalogue.codexReasonCode } as const }
+      : {}),
+    decisionProviderModels: decisionProviderModelsForCatalogue(catalogue, assignments),
     roles,
+    taskOnlyModels,
+    ...(assignments ? { runtimeRoles: runtimeRoleAssignmentsForCatalogue(catalogue, assignments) } : {}),
     jarvisModels: modelsForRole(catalogue, 'chat'),
-    codexModels: modelsForRole(catalogue, 'codex'),
-    codexReasoningEfforts: ['default', ...reasoningForModel(catalogue, 'codex', defaultRoleModels.codex)],
+    codexModels,
+    codexReasoningEfforts: [
+      'default',
+      ...(codexEffortModel ? reasoningForModel(catalogue, 'codex', codexEffortModel) : []),
+    ],
     copilotModels: modelsForRole(catalogue, 'copilot'),
     copilotReasoningEfforts: reasoningForModel(catalogue, 'copilot', defaultRoleModels.copilot),
   };
@@ -1047,6 +1291,53 @@ export async function buildAgentSettingsPayload(
   };
 }
 
+export function buildClientSettingsResponse(
+  settings: Settings,
+  catalogue: ModelCatalogue,
+  runtimeAssignments: RuntimeModelAssignments = {},
+) {
+  const options = settingsOptionsForCatalogue(catalogue, runtimeAssignments, settings);
+  const activeVoice = options.runtimeRoles?.voice.activeDeployment ?? null;
+  const configuredVoice = runtimeAssignments.voice?.trim();
+  const effectiveVoiceModel = activeVoice ??
+    (configuredVoice && realtimeVoiceModels.includes(configuredVoice.toLowerCase() as typeof realtimeVoiceModels[number])
+      ? configuredVoice
+      : realtimeVoiceModels.includes(settings.roles.voice.model.toLowerCase() as typeof realtimeVoiceModels[number])
+        ? settings.roles.voice.model
+        : defaultRoleModels.voice);
+  const activeTranscription = options.runtimeRoles?.transcription.activeDeployment ?? null;
+  const clientRoles: Record<string, unknown> = {
+    ...settings.roles,
+    voice: { model: effectiveVoiceModel, reasoningEffort: 'none' },
+    ...(activeTranscription ? { transcription: { model: activeTranscription, reasoningEffort: 'none' } } : {}),
+    research: { model: 'retired', reasoningEffort: 'none' },
+  };
+  const clientRoleOptions: Record<string, unknown> = {
+    ...options.roles,
+    ...(activeTranscription ? {
+      transcription: {
+        models: [activeTranscription],
+        reasoningEffortsByModel: { [activeTranscription]: ['none'] },
+        readOnly: true,
+      },
+    } : {}),
+    research: { models: ['retired'], reasoningEffortsByModel: { retired: ['none'] } },
+  };
+  return {
+    settings: {
+      ...settings,
+      roles: clientRoles,
+      research: { depth: 'quick', maxSources: 50, timeoutSeconds: 305 },
+    },
+    options: {
+      ...options,
+      roles: clientRoleOptions,
+      researchDepths,
+      researchSettings: researchSettingsBounds,
+    },
+  };
+}
+
 export async function registerSettingsRoutes(app: import('fastify').FastifyInstance) {
   app.post<{ Params: { name: string } }>('/settings/credentials/:name/renew', async (request, reply) => {
     if (request.principal?.objectId !== app.ownerObjectId) {
@@ -1078,14 +1369,36 @@ export async function registerSettingsRoutes(app: import('fastify').FastifyInsta
     }
   });
 
+  function wantsFreshModelCatalogue(
+    request: { readonly query?: unknown; readonly headers: Record<string, unknown> },
+  ): boolean {
+    const query = request.query;
+    if (query && typeof query === 'object') {
+      const fresh = (query as Record<string, unknown>).fresh;
+      if (fresh === '1' || fresh === 'true' || fresh === true) return true;
+    }
+    const cacheControl = request.headers['cache-control'];
+    if (typeof cacheControl === 'string' && /(?:^|[,\s])(no-cache|no-store)(?:$|[,\s=])/iu.test(cacheControl)) {
+      return true;
+    }
+    return false;
+  }
+
   app.get('/models', async (request, reply) => {
-    if (request.principal?.objectId !== app.ownerObjectId) {
+    if (request.principal?.objectId.toLowerCase() !== app.ownerObjectId.toLowerCase()) {
       return reply.code(403).send({ error: 'Forbidden' });
     }
-    const catalogue = await app.modelCatalogue.read();
-    if (!isModelCatalogue(catalogue)) throw new Error('Foundry model catalogue was invalid');
-    reply.header('Cache-Control', 'private, max-age=300');
-    return catalogue;
+    const catalogue = wantsFreshModelCatalogue(request)
+      ? await app.modelCatalogue.read({ fresh: true })
+      : await app.modelCatalogue.read();
+    const payload: ModelCatalogue = {
+      source: catalogue.source,
+      deployments: catalogue.deployments,
+      ...(catalogue.reason !== undefined ? { reason: catalogue.reason } : {}),
+    };
+    if (!isModelCatalogue(payload)) throw new Error('Foundry model catalogue was invalid');
+    reply.header('Cache-Control', 'private, no-cache');
+    return payload;
   });
 
   app.get('/settings/x-usage', async (request, reply) => {
@@ -1095,6 +1408,55 @@ export async function registerSettingsRoutes(app: import('fastify').FastifyInsta
     if (!app.settingsStore?.readXUsage) return reply.code(503).send({ error: 'Usage unavailable' });
     const month = new Date().toISOString().slice(0, 7);
     return { month, watches: await app.settingsStore.readXUsage(month) };
+  });
+
+  app.get('/settings/pi', async (request, reply) => {
+    reply.header('Cache-Control', 'no-store');
+    if (request.principal?.objectId.toLowerCase() !== app.ownerObjectId.toLowerCase()) {
+      return reply.code(403).send({ error: 'Forbidden' });
+    }
+    if (!app.piSettings) {
+      return reply.code(503).send({ error: 'PI settings are unavailable.' });
+    }
+    try {
+      const payload = await app.piSettings.read({ fresh: wantsFreshModelCatalogue(request) });
+      if (!isPiSettings(payload)) {
+        return reply.code(503).send({ error: 'PI settings are unavailable.' });
+      }
+      return payload;
+    } catch (error) {
+      if (error instanceof PiSettingsError) {
+        return reply.code(error.statusCode).send({ error: error.message });
+      }
+      request.log.warn('pi.settings_read_failed');
+      return reply.code(503).send({ error: 'PI settings are unavailable.' });
+    }
+  });
+
+  app.patch('/settings/pi', async (request, reply) => {
+    reply.header('Cache-Control', 'no-store');
+    if (request.principal?.objectId.toLowerCase() !== app.ownerObjectId.toLowerCase()) {
+      return reply.code(403).send({ error: 'Forbidden' });
+    }
+    if (!app.piSettings) {
+      return reply.code(503).send({ error: 'PI settings are unavailable.' });
+    }
+    if (!isPiSettingsUpdate(request.body)) {
+      return reply.code(400).send({ error: 'Provide model, reasoningEffort, and expectedVersion.' });
+    }
+    try {
+      const payload = await app.piSettings.update(request.body);
+      if (!isPiSettings(payload)) {
+        return reply.code(503).send({ error: 'PI settings verification failed.' });
+      }
+      return payload;
+    } catch (error) {
+      if (error instanceof PiSettingsError) {
+        return reply.code(error.statusCode).send({ error: error.message });
+      }
+      request.log.warn('pi.settings_update_failed');
+      return reply.code(503).send({ error: 'PI settings update failed.' });
+    }
   });
 
   app.get('/settings/appearance', async (request, reply) => {
@@ -1121,19 +1483,17 @@ export async function registerSettingsRoutes(app: import('fastify').FastifyInsta
 
   // Older clients require every role before showing any model settings.
   // Keep the retired values on this HTTP boundary only, never in the store or PI tools.
-  async function clientSettings(settings: Settings, catalogue: ModelCatalogue) {
-    const options = settingsOptionsForCatalogue(catalogue);
+  // When live ARM confirms the effective configured transcription deployment, surface it here as a
+  // read-only active assignment (single active deployment option, never faked in fallback and never editable).
+  function wantsPriorities(request: { query: unknown }) {
+    return isObject(request.query) && request.query.watchPriorities === '1';
+  }
+
+  async function clientSettings(settings: Settings, catalogue: ModelCatalogue, prioritized: boolean) {
+    const watches = (prioritized ? prioritizedWatches : legacyWatches)(settings.xWatchlist.watches);
+    const runtimeAssignments = app.runtimeModelAssignments?.() ?? {};
     return {
-      settings: {
-        ...settings,
-        roles: { ...settings.roles, research: { model: 'retired', reasoningEffort: 'none' } },
-        research: { depth: 'quick', maxSources: 50, timeoutSeconds: 305 },
-      },
-      options: {
-        ...options,
-        roles: { ...options.roles, research: { models: ['retired'], reasoningEffortsByModel: { retired: ['none'] } } },
-        researchDepths, researchSettings: researchSettingsBounds,
-      },
+      ...buildClientSettingsResponse({ ...settings, xWatchlist: { watches } }, catalogue, runtimeAssignments),
       credentials: await app.credentialStatusStore?.list() ?? [],
     };
   }
@@ -1143,8 +1503,14 @@ export async function registerSettingsRoutes(app: import('fastify').FastifyInsta
       return reply.code(403).send({ error: 'Forbidden' });
     }
     if (!app.settingsStore) return reply.code(503).send({ error: 'Settings unavailable' });
-    const catalogue = await app.modelCatalogue.read();
-    return clientSettings(await readSettings(app.settingsStore, catalogue), catalogue);
+    const catalogue = await readCatalogueWithCodex(
+      app.modelCatalogue,
+      app.codexModelCatalogue,
+      wantsFreshModelCatalogue(request) ? { fresh: true } : undefined,
+    );
+    const prioritized = wantsPriorities(request);
+    const response = await clientSettings(await readSettings(app.settingsStore, catalogue), catalogue, prioritized);
+    return prioritized ? { ...response, watchPriorities: 1 } : response;
   });
 
   app.get('/settings/profile-history', async (request, reply) => {
@@ -1170,7 +1536,7 @@ export async function registerSettingsRoutes(app: import('fastify').FastifyInsta
                 type: 'object',
                 properties: {
                   model: { type: 'string', minLength: 1, maxLength: 128 },
-                  reasoningEffort: selectSchema(reasoningEfforts),
+                  reasoningEffort: role === 'codex' ? codexReasoningEffortSchema : selectSchema(reasoningEfforts),
                 },
                 required: ['model', 'reasoningEffort'],
                 additionalProperties: false,
@@ -1254,8 +1620,10 @@ export async function registerSettingsRoutes(app: import('fastify').FastifyInsta
       const raw = request.body as { settings?: { xWatchlist?: unknown }; expectedXWatches?: unknown } | undefined;
       if (raw?.settings?.xWatchlist !== undefined || raw?.expectedXWatches !== undefined) {
         const area = raw.settings?.xWatchlist;
-        const watches = isObject(area) && Object.keys(area).length === 1 ? normalizeXWatches(area.watches) : null;
-        if (!watches || (raw.expectedXWatches !== undefined && !normalizeXWatches(raw.expectedXWatches))) {
+        const optedIn = wantsPriorities(request);
+        const normalize = optedIn ? normalizePrioritizedXWatches : normalizeXWatches;
+        const watches = isObject(area) && Object.keys(area).length === 1 ? normalize(area.watches) : null;
+        if (!watches || ((optedIn || raw.expectedXWatches !== undefined) && !normalize(raw.expectedXWatches))) {
           return reply.code(400).send({ error: 'Enter a valid X handle for each person and describe what to look for.' });
         }
         if (watches.some(watch => !canMatchXInterest(watch.interest))) {
@@ -1289,9 +1657,12 @@ export async function registerSettingsRoutes(app: import('fastify').FastifyInsta
       const calendar = (request.body as {
         settings?: { calendar?: Record<string, unknown> };
       } | undefined)?.settings?.calendar;
-      // AJV would otherwise coerce a string such as "false" to a boolean.
-      if (calendar && typeof calendar === 'object' && !Array.isArray(calendar) &&
-          calendar.eventAlerts !== undefined && typeof calendar.eventAlerts !== 'boolean') {
+      // AJV would otherwise coerce a string such as "false" to a boolean or a number to a string.
+      if (calendar && typeof calendar === 'object' && !Array.isArray(calendar) && (
+        (calendar.eventAlerts !== undefined && typeof calendar.eventAlerts !== 'boolean') ||
+        (calendar.workMirrorPrivate !== undefined && typeof calendar.workMirrorPrivate !== 'boolean') ||
+        (calendar.workMirrorEmail !== undefined && typeof calendar.workMirrorEmail !== 'string')
+      )) {
         return reply.code(400).send({ error: 'Invalid setting value' });
       }
       const budget = (request.body as {
@@ -1339,7 +1710,7 @@ export async function registerSettingsRoutes(app: import('fastify').FastifyInsta
     }
     if (!app.settingsStore) return reply.code(503).send({ error: 'Settings unavailable' });
     const body = request.body as { settings?: unknown; initializeAppearance?: LegacyAppearance; expectedXWatches?: XWatch[] };
-    const catalogue = await app.modelCatalogue.read();
+    const catalogue = await readCatalogueWithCodex(app.modelCatalogue, app.codexModelCatalogue);
     const current = await readSettings(app.settingsStore, catalogue);
     const input = body.settings;
     if (isObject(input)) {
@@ -1350,27 +1721,53 @@ export async function registerSettingsRoutes(app: import('fastify').FastifyInsta
         if (!Object.keys(input.roles).length) delete input.roles;
       }
       if (legacy && !Object.keys(input).length) {
-        if (!body.initializeAppearance) return clientSettings(current, catalogue);
+        if (!body.initializeAppearance) return clientSettings(current, catalogue, wantsPriorities(request));
         body.settings = undefined;
       }
     }
     const patch = body.settings === undefined && body.initializeAppearance ? {} : validateSettingsPatch(body.settings, catalogue, current);
     if (!patch) return reply.code(400).send({ error: 'Invalid setting value' });
+    // The owner's own device clearing or replacing the picture is the owner's explicit removal; anything else leaves it stored.
+    const backdropTouched = patch.appearance !== undefined && Object.keys(patch.appearance).some((key) => key.startsWith('backdrop'));
+    const removedPicture = backdropPictureRemoved(current.appearance['backdrop-image'], patch.appearance);
+    const backdropProblem = await backdropPictureProblem(app.appearanceBackdrop, patch.appearance?.['backdrop-image']);
+    if (backdropProblem) return reply.code(backdropProblem.status).send({ error: backdropProblem.error });
     const embeddingModelChanged = patch.roles?.embedding?.model !== undefined &&
       patch.roles.embedding.model !== current.roles.embedding.model;
     try {
-      await app.settingsStore.write(patch, body.initializeAppearance, normalizeXWatches(body.expectedXWatches) ?? undefined);
+      const internalWrites = patch.calendar?.workMirrorEmail !== undefined
+        // Saving calendar defaults via PATCH /settings applies only to future event creates/edits
+        // and never triggers retroactive work; the settled marker commits with the address.
+        ? planWorkMirrorDefaultsWithoutBackfill(patch.calendar.workMirrorEmail)
+        : undefined;
+      // Compare the client's own representation, then guard the complete stored snapshot under the SQL write lock.
+      const prior = current.xWatchlist.watches;
+      if (patch.xWatchlist?.watches) {
+        const optedIn = wantsPriorities(request);
+        const visible = optedIn ? prioritizedWatches(prior) : legacyWatches(prior);
+        if (body.expectedXWatches && JSON.stringify(storedWatches(body.expectedXWatches)) !== JSON.stringify(visible)) {
+          throw new XWatchlistConflict();
+        }
+        if (!optedIn) patch.xWatchlist.watches = prioritizedWatches(patch.xWatchlist.watches, prior);
+      }
+      await app.settingsStore.write(patch, body.initializeAppearance, patch.xWatchlist ? prior : undefined, undefined, internalWrites);
     } catch (error) {
       if (error instanceof XWatchlistConflict) return reply.code(409).send({ error: 'Your X settings changed on another device. Refresh and try again.' });
       throw error;
     }
-    const workMirrorChanged = patch.calendar?.workMirrorEmail !== undefined
-      ? await recordWorkMirrorEmailChange(app.settingsStore, current.calendar.workMirrorEmail, patch.calendar.workMirrorEmail)
-      : false;
     publishSettingsChanged(app);
     if (embeddingModelChanged) await app.onEmbeddingModelChanged?.(app.backgroundJobs);
-    if (workMirrorChanged) await app.onCalendarWorkMirrorChanged?.(app.backgroundJobs);
-    return clientSettings(await readSettings(app.settingsStore, catalogue), catalogue);
+    const saved = await readSettings(app.settingsStore, catalogue);
+    if (backdropTouched) {
+      await pruneAfterBackdropSave(app.appearanceBackdrop, saved.appearance['backdrop-image'], removedPicture,
+        () => request.log.warn('appearance.backdrop_prune_failed'));
+    }
+    return clientSettings(saved, catalogue, wantsPriorities(request));
+  });
+  registerAppearanceBackdropRoutes(app, async () => {
+    if (!app.settingsStore) return undefined;
+    const saved = parseStoredValues(await app.settingsStore.read('appearance')).appearance?.['backdrop-image'];
+    return typeof saved === 'string' ? saved : null;
   });
 }
 

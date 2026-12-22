@@ -1,10 +1,12 @@
 import sql from 'mssql';
-import { foundryTokenCosts, DKK_PER_USD } from '../core/usage-pricing.js';
-import type { FoundryModelUsage } from '../core/usage.js';
+import { audioTranscriptionCosts, recordedTokenCosts, DKK_PER_USD } from '../core/usage-pricing.js';
+import type { AudioTranscriptionUsage, FoundryModelUsage } from '../core/usage.js';
 import { databaseReadRequest } from './wake-retry.js';
 import type { HealthToolCount, UsageEntry, UsageStore } from '../core/usage.js';
 import { imageUsageEventId } from '../vision/screen.js';
 import { createScreenFrameUsageStore } from './screen-usage-store.js';
+import { createLiveUsageStore } from './live-usage-store.js';
+import type { LiveUsage } from '@jarvis/contracts';
 
 interface UsageRow extends Omit<UsageEntry, 'at'> {
   at: Date | string;
@@ -20,6 +22,7 @@ interface CostTotalRow {
   unverifiedEntries: number;
 }
 
+// Screen reservations may retain a cap hold on unverified rows. Only the screen cap reads that hold as money.
 // Split running sessions at UTC midnight. The same rows feed the detail table and the cost chart.
 const usageRows = `WITH open_sessions AS (
   SELECT task_id, size,
@@ -30,8 +33,8 @@ const usageRows = `WITH open_sessions AS (
 ),
 usage_rows AS (
   SELECT task_id AS taskId, project_id AS projectId, source, metric, quantity,
-    CASE WHEN source NOT IN (N'codex', N'copilot') THEN cost_dkk END AS costDkk,
-    CASE WHEN source NOT IN (N'codex', N'copilot') THEN cost_usd END AS costUsd,
+    CASE WHEN source NOT IN (N'codex', N'copilot') AND cost_status <> N'unverified' THEN cost_dkk END AS costDkk,
+    CASE WHEN source NOT IN (N'codex', N'copilot') AND cost_status <> N'unverified' THEN cost_usd END AS costUsd,
     cost_status AS costStatus, role, model, at,
     CONVERT(bit, CASE WHEN cost_status = N'estimated' OR source IN (N'sandbox', N'voice') OR
       (source = N'jarvis_model' AND metric = N'screen_frames') THEN 1 ELSE 0 END) AS estimated
@@ -55,8 +58,15 @@ usage_rows AS (
   WHERE d.dayStart < @to
 )`;
 
-export function createUsageStore(pool: sql.ConnectionPool): UsageStore {
+export interface UsageStoreOptions {
+  /** Told when the Live section could not be read, so the report is served without it. Receives the error for its class only: never log its message. */
+  onLiveUsageError?: (error: unknown) => void;
+}
+
+export function createUsageStore(pool: sql.ConnectionPool, options: UsageStoreOptions = {}): UsageStore {
+  const live = createLiveUsageStore(pool);
   return {
+    recordLiveCall: live.recordLiveCall,
     async totalCostDkk(from, to) {
       const { recordset } = await databaseReadRequest(pool)
         .input('from', sql.DateTime2, from)
@@ -161,6 +171,16 @@ export function createUsageStore(pool: sql.ConnectionPool): UsageStore {
         estimatedEntries: Number(estimatedEntries),
         unverifiedEntries: Number(unverifiedEntries),
       }));
+      // Only the Live read is isolated: when it fails the ordinary report is still served, and the failure is said out loud
+      // (`liveUsageUnavailable`) so no client reads a missing section as "no calls" or a zero.
+      let liveUsage: LiveUsage | undefined;
+      let liveUsageUnavailable = false;
+      try {
+        liveUsage = await live.liveUsage(from, to);
+      } catch (error) {
+        liveUsageUnavailable = true;
+        try { options.onLiveUsageError?.(error); } catch { /* A failing logger must not cost the owner the ordinary report. */ }
+      }
       return {
         entries,
         totalEntries: recordset[0]?.totalEntries ?? '0',
@@ -168,19 +188,21 @@ export function createUsageStore(pool: sql.ConnectionPool): UsageStore {
         healthCostTotals: totals.filter((_, index) => costTotals.recordset[index]?.period === 'daily'),
         monthlyCostTotals: totals.filter((_, index) => costTotals.recordset[index]?.period === 'monthly'),
         toolCalls: meteredTools.recordset.map(({ tool, count }) => ({ tool, count, costStatus: 'unverified' as const })),
+        ...(liveUsage ? { liveUsage } : {}),
+        ...(liveUsageUnavailable ? { liveUsageUnavailable: true as const } : {}),
       };
     },
-    async recordFoundryUsage({ role, model, inputTokens, outputTokens, eventId, imageReservation }: FoundryModelUsage) {
+    async recordFoundryUsage({ role, model, inputTokens, outputTokens, eventId, breakdown, cache, imageReservation, pricingUnverified }: FoundryModelUsage) {
       if (imageReservation) {
         if (role !== 'chat') throw new Error('Invalid image usage role');
         await createScreenFrameUsageStore(pool).recordImageTokens!({
           sessionId: imageReservation.sessionId,
           eventId: imageUsageEventId(imageReservation.sessionId, imageReservation.itemId),
-          model, inputTokens, outputTokens, role,
+          model, inputTokens, outputTokens, role, ...(cache ? { cache } : {}),
         });
         return;
       }
-      const costs = foundryTokenCosts(model, inputTokens, outputTokens);
+      const costs = pricingUnverified ? null : recordedTokenCosts(model, inputTokens, outputTokens, cache, breakdown);
       const status = costs ? 'estimated' : 'unverified';
       const transaction = new sql.Transaction(pool);
       try {
@@ -213,6 +235,36 @@ export function createUsageStore(pool: sql.ConnectionPool): UsageStore {
       } catch {
         try { await transaction.rollback(); } catch { /* Preserve the stable persistence error. */ }
         throw new Error('Foundry usage could not be recorded');
+      }
+    },
+    async recordAudioTranscriptionUsage({ model, audioSeconds, eventId }: AudioTranscriptionUsage) {
+      if (!Number.isFinite(audioSeconds) || audioSeconds <= 0) return;
+      const audioMinutes = Number((audioSeconds / 60).toFixed(6));
+      if (audioMinutes <= 0) return;
+      const costs = audioTranscriptionCosts(model, audioSeconds);
+      const status = costs ? 'estimated' : 'unverified';
+      const transaction = new sql.Transaction(pool);
+      try {
+        await transaction.begin(sql.ISOLATION_LEVEL.SERIALIZABLE);
+        await transaction.request()
+          .input('model', sql.NVarChar(128), model)
+          .input('minutes', sql.Decimal(19, 6), costs?.audioMinutes ?? audioMinutes)
+          .input('costDkk', sql.Decimal(19, 8), costs?.costDkk ?? null)
+          .input('costUsd', sql.Decimal(19, 8), costs?.costUsd ?? null)
+          .input('costStatus', sql.NVarChar(16), status)
+          .input('eventId', sql.NVarChar(300), eventId)
+          .query(`INSERT INTO dbo.usage
+            (source, metric, quantity, cost_dkk, cost_usd, cost_status, role, model, source_event_id, at)
+            SELECT N'voice', N'minutes', @minutes, @costDkk, @costUsd, @costStatus, N'voice', @model, @eventId, SYSUTCDATETIME()
+            WHERE NOT EXISTS (
+              SELECT 1 FROM dbo.usage WITH (UPDLOCK, HOLDLOCK)
+              WHERE task_id IS NULL AND source = N'voice' AND metric = N'minutes'
+                AND source_event_id = @eventId
+            );`);
+        await transaction.commit();
+      } catch {
+        try { await transaction.rollback(); } catch { /* Preserve the stable persistence error. */ }
+        throw new Error('Audio transcription usage could not be recorded');
       }
     },
   };

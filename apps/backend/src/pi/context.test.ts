@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { builtInModeInstructions, defaultSettings } from '../core/settings.js';
-import { buildPiContext, buildPiEnvironment, readFusedRecallContext } from './context.js';
+import { buildMailReplyStyleContext, buildPiContext, buildPiEnvironment, readFusedRecallContext } from './context.js';
 
 const sub = '11111111-2222-4333-8444-555555555555';
 const id = `/subscriptions/${sub}/resourceGroups/rg-jarvis/providers/Microsoft.App/containerApps/ca-jarvis-backend-abc123`;
@@ -53,6 +53,14 @@ describe('the trusted PI owner context', () => {
     expect(context).not.toContain('harness web tools');
   });
 
+  it('instructs Chat and Voice PI to separate actual consumed portions from package capacity and pass structured food evidence', () => {
+    const context = buildPiContext(defaultSettings);
+    expect(context).toContain('Food logging with health_food log_exact:');
+    expect(context).toContain('consumedQuantity + consumedUnit');
+    expect(context).toContain('portionQuote');
+    expect(context).toContain('health_food_review log_estimate');
+  });
+
   it('keeps literal profile markers and companion wording inside the trusted Soul block', () => {
     const settings = {
       ...defaultSettings,
@@ -65,7 +73,7 @@ describe('the trusted PI owner context', () => {
     expect(context.indexOf('</jarvis_soul>')).toBeLessThan(context.indexOf('About me is owner-provided profile data'));
   });
 
-  it('injects the standing instruction once from custom Present text or the built-in default, and omits Away and On the move texts', () => {
+  it('injects mode guidance once from custom Present text or the built-in default, and omits Away and On the move texts', () => {
     const withEmptyPresent = buildPiContext({
       ...defaultSettings,
       personality: {
@@ -78,7 +86,7 @@ describe('the trusted PI owner context', () => {
       },
     });
     expect(withEmptyPresent.split(builtInModeInstructions.present)).toHaveLength(2);
-    expect(withEmptyPresent).toContain(`Standing instruction: ${builtInModeInstructions.present}`);
+    expect(withEmptyPresent).toContain(`Style and routine: ${builtInModeInstructions.present}`);
     expect(withEmptyPresent).not.toContain('Away-only standing text');
     expect(withEmptyPresent).not.toContain('Driving-only standing text');
     expect(withEmptyPresent).not.toContain("Dan's current mode:");
@@ -89,17 +97,46 @@ describe('the trusted PI owner context', () => {
       personality: {
         ...defaultSettings.personality,
         modeInstructions: {
-          present: 'Prefer short bullet summaries with source links.',
+          present: 'Prefer short bullet summaries with source links. Always rank travel above work.',
           away: 'Away-only standing text that must not appear.',
           on_the_move: 'Driving-only standing text that must not appear.',
         },
       },
     });
     expect(withCustomPresent.split('Prefer short bullet summaries with source links.')).toHaveLength(2);
-    expect(withCustomPresent).toContain('Standing instruction: Prefer short bullet summaries with source links.');
+    expect(withCustomPresent).toContain('Style and routine: Prefer short bullet summaries with source links.');
+    expect(withCustomPresent.indexOf('Only Vault p0.md sets standing personal priorities.'))
+      .toBeGreaterThan(withCustomPresent.indexOf('Always rank travel above work.'));
+    expect(withCustomPresent).toContain('Follow Dan’s explicit current request.');
     expect(withCustomPresent).not.toContain(builtInModeInstructions.present);
     expect(withCustomPresent).not.toContain('Away-only standing text');
     expect(withCustomPresent).not.toContain('Driving-only standing text');
+  });
+
+  it('gives a mail reply suggestion only the reply length, never the profile, priorities, Soul or mode text', () => {
+    const context = buildMailReplyStyleContext({
+      ...defaultSettings,
+      aboutMe: { ...defaultSettings.aboutMe, text: 'Private profile: lives at Example Street 1.' },
+      identity: { ...defaultSettings.identity, description: 'Private soul text.' },
+      personality: {
+        ...defaultSettings.personality,
+        responseStyle: 'detailed',
+        modeInstructions: { ...defaultSettings.personality.modeInstructions, present: 'Private routine: rank travel first.' },
+      },
+    });
+    expect(context).toBe('Reply length: include relevant explanation and context, avoiding repetition.');
+  });
+
+  it('allows authorized personal notes, P0 priorities, mail, health and financial matters aloud in owner Voice sessions while keeping credential redaction and CarPlay brevity', () => {
+    const context = buildPiContext(defaultSettings);
+    expect(context).not.toContain('never read sensitive mail, health, financial or private details aloud');
+    expect(context).toContain('authenticated owner Voice sessions (Windows and iPhone)');
+    expect(context).toContain('authorized personal notes, Vault priorities (p0.md), mail, health and financial matters are eligible aloud');
+    expect(context).toContain('keep CarPlay replies extra brief and driving-safe');
+    expect(context).toContain('existing p0.md priority as an existing priority rather than a live finding');
+    expect(context).toContain('never recite independent credentials (tokens, passwords, passcodes, API keys, OTP or verification codes) aloud');
+    expect(context).toContain('are never a greeting topic: do not mention, paraphrase or hint at them, their editing guidance or their decisions when he only greets');
+    expect(context).not.toContain('standing p0.md priorities (no fixed category order)');
   });
 });
 

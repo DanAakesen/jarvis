@@ -1,3 +1,4 @@
+import { canForceXWatchPromptWake, createPiBackgroundSlotService } from '../../pi/activation-slots.js';
 import type sql from 'mssql';
 import type { FastifyBaseLogger } from 'fastify';
 import type { ActivityAlert } from '../../alerts.js';
@@ -39,6 +40,7 @@ export interface EventConsumer {
 }
 
 export interface EventPathOptions {
+  rankingContext?: import('./priority/service.js').PriorityServiceOptions['context'];
   pollWatches?: ((sink: ProactiveEventSink, signal: AbortSignal) => Promise<void>) | undefined;
   /** The old one-shot pipeline (switched off in production, deleted with #1887). */
   enabled: boolean;
@@ -64,7 +66,7 @@ export interface EventPathOptions {
 
 export interface EventPath {
   sink: ProactiveEventSink;
-  /** Only the old pipeline records outreach. */
+  /** Persists proactive outreach records and feedback ratings for /proactive/outreach. */
   outreach?: OutreachStore | undefined;
   tick(signal: AbortSignal): Promise<unknown>;
   start(): Promise<void>;
@@ -83,7 +85,9 @@ export function createEventPath(options: EventPathOptions): EventPath | undefine
   if (!options.enabled && !options.brain) return undefined;
   const queue = options.pool
     ? createProactiveEventStore(options.pool, options.ownerObjectId) : createMemoryEventQueueStore();
-  let outreach: OutreachStore | undefined;
+  const outreach: OutreachStore = options.pool
+    ? createProactiveOutreachStore(options.pool, options.ownerObjectId, () => options.store.settings.read())
+    : createMemoryOutreachStore(undefined, options.store.items);
   let pipeline: EventConsumer;
   if (options.brain) {
     pipeline = options.brain(queue);
@@ -93,8 +97,6 @@ export function createEventPath(options: EventPathOptions): EventPath | undefine
       return undefined;
     }
     const getToken = options.getCredentialToken;
-    outreach = options.pool
-      ? createProactiveOutreachStore(options.pool, options.ownerObjectId) : createMemoryOutreachStore();
     const channels: OutreachChannel[] = [
       ...(options.nowCardFeed ? [createNowCardChannel(options.nowCardFeed)] : []),
       ...(options.systemPushSender ? [createPushChannel(options.systemPushSender)] : []),
@@ -132,7 +134,8 @@ export function createEventPath(options: EventPathOptions): EventPath | undefine
         if (event.source === 'github' && repositoryEvents !== true) return;
       }
       const result = await queue.enqueue(event, options.now());
-      if (result.inserted && event.baseline !== true) pipeline.wake();
+      if (result.updated || (result.inserted && event.baseline !== true)) pipeline.wake();
+      return result;
     },
   };
   // Repository events already queued when they are off (a deploy, or the owner switching them off) are closed unread.
@@ -179,7 +182,14 @@ export function createEventPath(options: EventPathOptions): EventPath | undefine
   });
   return {
     sink, outreach, runScheduled: pipeline.runScheduled, deferScheduledSlot: pipeline.deferScheduledSlot,
-    explain: (query) => explainEvents(queue, options.store.priorities, query, options.now()),
+    explain: async (query) => {
+      const now = options.now();
+      const { schedule } = await options.store.settings.read();
+      return explainEvents(queue, options.store.priorities, query, now, schedule, options.rankingContext, async () => {
+        const slots = createPiBackgroundSlotService({ queue, proactive: options.store, now: () => now });
+        return canForceXWatchPromptWake(await slots.status(), now, schedule);
+      });
+    },
     tick: async (signal) => {
       if (closeRepositoryEventsDue) await closeRepositoryEvents();
       try {

@@ -292,7 +292,14 @@ describe('inbox status and nudge-style tool', () => {
       ['Inbox/2026-11-15 Imported.md', note('Imported', '22222222')],
     ]);
     const { rows, store } = indexStoreFor(files);
-    rows.set('11111111', { ...rows.get('11111111')!, lastNudgedAt: new Date('2026-11-14T06:00:00Z'), lastNudgeItemId: randomUUID(), lastFeedback: 'up' });
+    const nudgeItemId = randomUUID();
+    rows.set('11111111', {
+      ...rows.get('11111111')!,
+      lastNudgedAt: new Date('2026-11-14T06:00:00Z'),
+      lastNudgeItemId: nudgeItemId,
+      lastFeedback: 'up',
+      lastFeedbackAt: new Date('2026-11-14T07:15:00Z'),
+    });
     // The initial vault import starts this item's cooldown before any proactive card has been issued.
     rows.set('22222222', { ...rows.get('22222222')!, lastNudgedAt: sundayEvening });
     const memory = memoryVault();
@@ -308,12 +315,30 @@ describe('inbox status and nudge-style tool', () => {
       const headers = { authorization: `${['Bear', 'er'].join('')} a.b.c` };
       const response = await app.inject({ method: 'GET', url: '/inbox/status', headers });
       expect(response.statusCode).toBe(200);
+      expect(response.headers['cache-control']).toBe('private, no-store');
       expect(response.json()).toMatchObject({
         nudgesEnabled: true,
         items: { live: 2, nudgedLast7Days: 1, thumbsUp: 1, thumbsDown: 0 },
-        spend: { dailyCeiling: 1, today: 0.05, last30Days: 0.07, byKindLast30Days: { review: { calls: 2, dkk: 0.05 }, triage: { calls: 1, dkk: 0.02 } } },
+        spend: {
+          dailyCeiling: 1,
+          dailyCeilingReadOnly: true,
+          today: 0.05,
+          last30Days: 0.07,
+          byKindLast30Days: { review: { calls: 2, dkk: 0.05 }, triage: { calls: 1, dkk: 0.02 } },
+        },
+        activity: {
+          resurfaced: [
+            { itemId: '22222222', path: 'Inbox/2026-11-15 Imported.md', lastNudgedAt: sundayEvening.toISOString(), lastNudgeItemId: null, lastFeedback: null, lastFeedbackAt: null },
+            { itemId: '11111111', path: 'Inbox/2026-11-01 Padel.md', lastNudgedAt: '2026-11-14T06:00:00.000Z', lastNudgeItemId: nudgeItemId, lastFeedback: 'up', lastFeedbackAt: '2026-11-14T07:15:00.000Z' },
+          ],
+          recentRatings: [
+            { itemId: '11111111', path: 'Inbox/2026-11-01 Padel.md', rating: 'up', ratedAt: '2026-11-14T07:15:00.000Z' },
+          ],
+        },
         nudgeStyleSet: true, lastAuditDay: '2026-11-14', lastWeeklyReviewDay: null,
       });
+      // Index row creation/rebuild timestamps must never be surfaced as capture time.
+      expect(JSON.stringify(response.json().activity)).not.toContain('createdAt');
       expect((await other.inject({ method: 'GET', url: '/inbox/status', headers })).statusCode).toBe(403);
     } finally {
       await app.close();

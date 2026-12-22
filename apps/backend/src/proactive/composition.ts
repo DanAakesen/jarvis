@@ -27,14 +27,15 @@ import { createReminderTicker } from './reminder-ticker.js';
 import { createVaultPushReminderPass } from './vault-push-reminders.js';
 import type { SystemPushOutcome, SystemPushRequest } from './push-delivery.js';
 import type { ActivityAlert } from '../alerts.js';
-import { createEventPath, type EventConsumer } from './events/wiring.js';
+import { createEventPath, type EventConsumer, type EventPathOptions } from './events/wiring.js';
+import type { OutreachStore } from './events/outreach-store.js';
 import type { EventQueueStore } from './events/event-queue.js';
 import type { ProactiveEventSink } from './events/types.js';
 import type { BrainControl } from '../pi/brain/control.js';
 import type { FindingsStoredContext } from './types.js';
 import { PI_WAKE_PREFLIGHT_DKK } from '../pi/pricing.js';
 import { createProactiveAlertHook } from './alerts.js';
-import { readSettings } from '../core/settings.js';
+import { compareAndWriteXDailyPostCap, publishSettingsChanged, readSettings } from '../core/settings.js';
 import type { PiSituationService } from '../pi/situation.js';
 
 const uuidPattern = /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/iu;
@@ -53,12 +54,17 @@ export interface ProactiveCompositionOptions extends ContextDependencies {
   xStatus?: NonNullable<ProactiveRouteOptions['xStatus']>;
   /** The stream's own count of today's posts against the cap, once it has counted. */
   xDailyPosts?: () => { utcDay: string; received: number; cap: number } | null;
+  /** Persistent read count for a UTC day when the live stream has not cached today's counter (e.g. cap=0 or fresh start). */
+  xReadsOnDay?: (utcDay: string) => Promise<number>;
+  /** Count of ordinary proactive outreach messages stored since the Copenhagen local day start. */
+  outreachSentToday?: (dayStart: Date) => Promise<number>;
   modelCatalogue?: ModelCatalogueReader;
   getCredentialToken?: (scope: string, signal?: AbortSignal) => Promise<string | undefined>;
   foundryProjectEndpoint?: string;
   usageStore?: UsageStore;
   taskStore?: TaskStore;
   registerVaultPushHandler?: (handler: () => void) => void;
+  piWakePreflightDkk?: () => number | null;
   pushStore?: PushStore;
   alertLedgerStore?: AlertLedgerStore;
   reminderStore?: ProactiveReminderStore;
@@ -76,6 +82,7 @@ export interface ProactiveCompositionOptions extends ContextDependencies {
   logger?: FastifyBaseLogger;
   /** The old one-shot event pipeline (#1858), switched off in production. It cannot run together with the PI brain. */
   eventsEnabled?: boolean;
+  rankingContext?: EventPathOptions['rankingContext'];
   /** The PI brain as the reader of the event queue, built once the queue exists. Cannot be combined with `eventsEnabled`. */
   brain?: (queue: EventQueueStore, afterScheduledWake?: (context: FindingsStoredContext) => Promise<void>) => EventConsumer;
   reviewInbox?: (context: FindingsStoredContext) => Promise<void>;
@@ -84,6 +91,8 @@ export interface ProactiveCompositionOptions extends ContextDependencies {
   /** Hands producers outside this module (webhook, alerts) the queue's entrance. */
   pollWatches?: ((sink: ProactiveEventSink, signal: AbortSignal) => Promise<void>) | undefined;
   registerEventSink?: (sink: ProactiveEventSink) => void;
+  /** Hands the chat finding-feedback tool the outreach store the routes use, so a chat thumb is the same linked write. */
+  registerOutreachStore?: (outreach: OutreachStore) => void;
   background?: BrainControl;
   situation?: PiSituationService;
 }
@@ -134,6 +143,7 @@ export function registerProactive<Logger extends FastifyBaseLogger>(
     if (context.findings.length) await alertHook?.(context);
   });
   const events = createEventPath({
+    rankingContext: options.rankingContext,
     pollWatches: options.pollWatches,
     enabled: options.eventsEnabled === true,
     settingsStore: options.settingsStore,
@@ -155,6 +165,7 @@ export function registerProactive<Logger extends FastifyBaseLogger>(
     logger: options.logger,
   });
   if (events) options.registerEventSink?.(events.sink);
+  if (events?.outreach) options.registerOutreachStore?.(events.outreach);
   // Event alerts reuse the owner reminder schedule, ticker and outbox; with the setting off nothing is read or planned.
   const eventAlertSettings = options.settingsStore;
   const eventAlertsReady = ownerReminderReady && options.calendarEventAlertStore !== undefined &&
@@ -242,14 +253,35 @@ export function registerProactive<Logger extends FastifyBaseLogger>(
     databaseAvailable: options.pool !== undefined,
     registerItemDetail: options.pushEnabled !== true,
     now,
-    ...(events?.runScheduled ? { run: events.runScheduled, worstCaseDkk: () => options.brain ? PI_WAKE_PREFLIGHT_DKK : 0.79 } : {}),
+    ...(events?.runScheduled ? {
+      run: events.runScheduled,
+      worstCaseDkk: () => options.brain
+        ? (options.piWakePreflightDkk ? options.piWakePreflightDkk() : PI_WAKE_PREFLIGHT_DKK)
+        : 0.79,
+    } : {}),
     ...(events?.outreach ? { outreach: events.outreach } : {}),
+    ...(options.ownerReminderStore ? { ownerReminders: options.ownerReminderStore } : {}),
     ...(events ? { explainEvents: events.explain } : {}),
     ...(options.background ? { background: options.background } : {}),
     ...(options.xStatus ? { xStatus: options.xStatus } : {}),
+    ...(options.outreachSentToday ? { outreachSentToday: options.outreachSentToday } : {}),
     ...(options.settingsStore ? {
-      xDailyPosts: async () => options.xDailyPosts?.() ??
-        { utcDay: now().toISOString().slice(0, 10), received: null, cap: (await readSettings(options.settingsStore!)).global.xDailyPostCap },
+      writeXDailyPostCap: async (cap: number, expected: number) => {
+        const saved = await compareAndWriteXDailyPostCap(options.settingsStore!, expected, cap);
+        if (saved.ok && saved.changed) publishSettingsChanged(app);
+        return saved;
+      },
+      xDailyPosts: async () => {
+        const utcDay = now().toISOString().slice(0, 10);
+        const cap = (await readSettings(options.settingsStore!)).global.xDailyPostCap;
+        const live = options.xDailyPosts?.();
+        const received = live && live.utcDay === utcDay
+          ? live.received
+          : options.xReadsOnDay
+            ? await options.xReadsOnDay(utcDay).catch(() => null)
+            : null;
+        return { utcDay, received, cap };
+      },
     } : {}),
     ...(options.settingsStore ? {
       locationStatus: async () => {

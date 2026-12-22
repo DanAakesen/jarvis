@@ -1,3 +1,4 @@
+import "./check-contracts.mjs";
 import {packager} from "@electron/packager";
 import {build} from "vite";
 import {cp, mkdir, mkdtemp, rm, writeFile} from "node:fs/promises";
@@ -21,6 +22,7 @@ try{
   await mkdir(join(stage,"public"));
   for(const icon of ["jarvis.ico","jarvis-tray-on-dark.ico","jarvis-tray-on-light.ico"])await cp("public/"+icon,join(stage,"public",icon));
   await cp("electron/preload.cjs",join(stage,"electron/preload.cjs"));
+  await cp("electron/live-trial-preload.cjs",join(stage,"electron/live-trial-preload.cjs"));
   await cp("dist",join(stage,"dist"),{recursive:true});
   await writeFile(join(stage,"package.json"),JSON.stringify({
     name:pkg.name,productName:"Jarvis",version:pkg.version,type:"module",main:pkg.main

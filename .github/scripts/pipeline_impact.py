@@ -34,8 +34,8 @@ def deploy_parts(path: str) -> set[str]:
     # These Markdown/JSON files really enter the backend image.
     if path in {"docs/features.md", "agents/jarvis/identity-contract.json"}:
         return {"backend"} | ({"agent"} if path.startswith("agents/") else set())
-    # The backend Dockerfile copies this one PI skill into the image.
-    if path == "agents/pi/skills/jarvis-brain/SKILL.md":
+    # The backend Dockerfile copies these two PI files into the image.
+    if path in {"agents/pi/skills/jarvis-brain/SKILL.md", "agents/pi/voice-instructions.md"}:
         return {"backend"}
     if is_documentation(path):
         return set()
@@ -66,7 +66,8 @@ def deploy_parts(path: str) -> set[str]:
     if path.startswith("agents/pi/"):
         return set()
     if path in {".github/scripts/backend_log_preflight.py", ".github/scripts/backend_log_probe_parameters.py",
-                ".github/scripts/backend_log_sources.py", ".github/scripts/pi_backend_configuration.py"}:
+                ".github/scripts/backend_log_sources.py", ".github/scripts/pi_backend_configuration.py",
+                ".github/scripts/live_trial_configuration.py"}:
         return {"infra"}
     if path == ".github/scripts/deploy_bicep.sh":
         return {"infra", "backend"}

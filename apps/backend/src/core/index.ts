@@ -1,3 +1,4 @@
+import { verifySelection } from '../google/mail-selection.js';
 import { backendLogAuthorizationSchema } from '../operations/backend-log-authorization.js';
 import { randomUUID } from 'node:crypto';
 import { generatedViewSchema, isGeneratedView, type JarvisToolCallStatus } from '@jarvis/contracts';
@@ -5,8 +6,11 @@ import { isOpenedUnverifiedBrowserResult } from './browser-agent.js';
 import { isPiDispatch } from './pi-authority.js';
 import type { BackendModule } from '../modules.js';
 import { confirmToolCall, unexpectedToolFailure, type ToolCallOutcome } from './tool-calls.js';
-import { declaredEffectOf, effectOf, isCurrentAssistantTool, ToolFailure, ToolRefusal } from './tool-registry.js';
+import { declaredEffectOf, dispatchFieldsOf, effectOf, isCurrentAssistantTool, ToolFailure, ToolRefusal } from './tool-registry.js';
 import { registerSettingsRoutes } from './settings.js';
+import { registerSettingsLocationRoutes } from './settings-location.js';
+import { registerVoiceSettingsRoutes } from '../voice/settings.js';
+import { registerPiBudgetRoutes } from '../pi/budget-settings.js';
 import { setThemeTool } from './theme.js';
 import { registerNowRoutes } from './now.js';
 import { getUsageTool, registerUsageRoutes } from './usage.js';
@@ -21,17 +25,38 @@ import { getStatusSummaryTool } from './status.js';
 import { getSystemHealthTool } from './system-health.js';
 import { generatedViewValidationOptions } from './generated-view-validation.js';
 import { appleMapsTool } from './apple-maps.js';
-import { registerWorkspaceCommandRoutes, workspaceCommandTool } from './workspace-commands.js';
+import { workspaceCommandTool, registerWorkspaceCommandRoutes } from './workspace-commands.js';
+import { controlWindowsTool } from './windows-control-tool.js';
+import { addWindowsPassageToDraftTool } from './windows-passage-tool.js';
+import { navigateJarvisUiTool } from '../ui-navigation/tool.js';
+import { registerUiNavigationRoutes } from '../ui-navigation/routes.js';
 import { readWindowTool } from './read-window.js';
 import { cancelJobTool, getJobTool, listJobsTool, registerJobRoutes } from './jobs.js';
 import { findChatReflexReplay } from './reflex.js';
-import { sharedVoiceTab, windowsOriginForMessage, windowsTurn } from './windows-origin.js';
+import {
+  isWindowsActionsBlockedForMessage,
+  isWindowsScopeUnboundForMessage,
+  sharedVoiceTab,
+  windowsActionsBlockedToolRefusal,
+  windowsActionsBlockedTurn,
+  windowsOriginForMessage,
+  windowsTurn,
+  windowsUnboundTurn,
+} from './windows-origin.js';
+import { phoneOriginForMessage, phoneTurn } from './phone-origin.js';
 import { sharedScreenForMessage } from './shared-screen.js';
 import { executePhoneTool } from '../phone/approval.js';
 import { systemSmokeHttpResponse, systemSmokeResponseSchema, systemStatusResponseSchema } from '../system-status.js';
 import { toolArgumentRefusal, unexpectedToolArgument } from './tool-arguments.js';
-import { startWorkPresentation } from './work-presentation.js';
-import { voiceWindowTurn } from './chat-blocks.js';
+import { startWorkPresentation, type PresentationOutcome } from './work-presentation.js';
+import { archiveVoiceWindow, voiceWindowTurn } from './chat-blocks.js';
+import {
+  extractCalendarResultTitles,
+  nativeResultTurn,
+  visualAttachedNote,
+  type NativeResultTurnContext,
+  type VoiceCalendarArchiveInput,
+} from './native-results.js';
 import { withConfirmationTurn } from './owner-interactions.js';
 import { safeErrorFields } from '../logging.js';
 
@@ -54,12 +79,27 @@ function smokeToolAllowed(toolName: string, input: unknown): boolean {
   return toolName === 'list_jobs';
 }
 
-// Keep deletable memory content out of the durable generic tool-call audit.
+// Keep deletable memory content, free-text Windows control requests, and UI draft text out of the durable generic tool-call audit.
 function auditToolArguments(toolName: string, value: unknown): unknown {
-  return toolName.startsWith('memory_') ? {} : value;
+  if (toolName.startsWith('memory_')) return {};
+  if (toolName === 'control_windows' || toolName === 'navigate_jarvis_ui') return { redacted: true };
+  return value;
 }
 
 function auditToolResult(toolName: string, outcome: ToolCallOutcome, result: unknown): unknown {
+  if (toolName === 'control_windows' || toolName === 'navigate_jarvis_ui') {
+    if (!isObject(result)) return { redacted: true };
+    return {
+      redacted: true,
+      ...(typeof result.ok === 'boolean' ? { ok: result.ok } : {}),
+      ...(typeof result.status === 'string' ? { status: result.status } : {}),
+      ...(typeof result.outcome === 'string' ? { outcome: result.outcome } : {}),
+      ...(typeof result.action === 'string' ? { action: result.action } : {}),
+      ...(typeof result.tool === 'string' ? { tool: result.tool } : {}),
+      ...(typeof result.dispatched === 'boolean' ? { dispatched: result.dispatched } : {}),
+      ...(result.alreadyExecuted === true ? { alreadyExecuted: true } : {}),
+    };
+  }
   if (toolName === 'image_generation') {
     const artifactId = isObject(result) && typeof result.artifactId === 'string' &&
       /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu.test(result.artifactId)
@@ -83,14 +123,18 @@ function isObject(value: unknown): value is Record<string, unknown> {
 
 export const coreModule: BackendModule = {
   id: 'core',
-  tools: [setThemeTool, getCurrentLocationTool, getSettingsTool, updateSettingsTool, updateProfileTool, proactiveXWatchTool, renewCredentialTool, setJarvisModelTool, manageModelDeploymentTool, manageFoundryAgentTool, getStatusSummaryTool, getSystemHealthTool, workspaceCommandTool, appleMapsTool, readWindowTool, listJobsTool, getJobTool, cancelJobTool, getUsageTool],
+  tools: [setThemeTool, getCurrentLocationTool, getSettingsTool, updateSettingsTool, updateProfileTool, proactiveXWatchTool, renewCredentialTool, setJarvisModelTool, manageModelDeploymentTool, manageFoundryAgentTool, getStatusSummaryTool, getSystemHealthTool, workspaceCommandTool, controlWindowsTool, addWindowsPassageToDraftTool, navigateJarvisUiTool, appleMapsTool, readWindowTool, listJobsTool, getJobTool, cancelJobTool, getUsageTool],
   registerRoutes: async (app) => {
     await registerSettingsRoutes(app);
+    registerSettingsLocationRoutes(app);
+    registerVoiceSettingsRoutes(app, { runtimeStartupGreetingDefault: app.voiceStartupGreetingDefault });
+    registerPiBudgetRoutes(app);
     registerModelDeploymentRoutes(app);
     registerNowRoutes(app);
     await registerUsageRoutes(app);
     registerUsageBillingRoutes(app);
     registerWorkspaceCommandRoutes(app);
+    registerUiNavigationRoutes(app);
     registerJobRoutes(app);
     app.get('/database/status', {
       schema: { response: { 200: { type: 'object', properties: { waking: { type: 'boolean' } }, required: ['waking'], additionalProperties: false } } },
@@ -249,16 +293,28 @@ export const coreModule: BackendModule = {
           request.jarvisMemorySourceMessageId = messageId;
         }
         // The page Dan shares with a chat message belongs to the PI turn for that message, never to anything a caller sends.
-        const windowsOrigin = request.jarvisPi === 'turn' && validMessageId ? windowsOriginForMessage(app.ownerObjectId, messageId!) : undefined;
-        const sharedScreen = sharedVoiceTab(windowsOrigin) ??
-          (request.jarvisPi === 'turn' && validMessageId ? sharedScreenForMessage(messageId!) : undefined);
+        // When a Windows turn fell back to PI for safe conversation only (unclassified pre-dispatch failure or close noncommand),
+        // Windows app, browser, and PC action tools are blocked server-side and refused with an audit record.
+        const windowsActionsBlocked = validMessageId
+          ? isWindowsActionsBlockedForMessage(app.ownerObjectId, messageId!)
+          : undefined;
+        const windowsOrigin = windowsActionsBlocked === undefined && request.jarvisPi === 'turn' && validMessageId
+          ? windowsOriginForMessage(app.ownerObjectId, messageId!)
+          : undefined;
+        const phoneOrigin = !windowsOrigin && windowsActionsBlocked === undefined && request.jarvisPi === 'turn' && validMessageId
+          ? phoneOriginForMessage(app.ownerObjectId, messageId!)
+          : undefined;
+        const sharedScreen = windowsActionsBlocked === undefined
+          ? (sharedVoiceTab(windowsOrigin) ??
+            (request.jarvisPi === 'turn' && validMessageId ? sharedScreenForMessage(messageId!) : undefined))
+          : undefined;
         if (sharedScreen) {
           request.requireSharedScreenContext = true;
           request.sharedScreenContext = sharedScreen;
         }
         if (validMessageId && !app.toolCallStore) return reply.code(503).send({ error: 'Tool execution unavailable' });
-        if (validMessageId && phoneSessionId === undefined && voiceItemHeader === undefined &&
-            (tool.reflexSafe || tool.name === 'workspace_command')) {
+        if (windowsActionsBlocked === undefined && validMessageId && phoneSessionId === undefined && voiceItemHeader === undefined &&
+            (tool.reflexSafe || tool.name === 'workspace_command' || tool.name === 'browser_do_shared')) {
           const reflex = await findChatReflexReplay(messageId!, tool.name, request.body);
           if (reflex) {
             return {
@@ -295,14 +351,37 @@ export const coreModule: BackendModule = {
         };
         request.raw.once('aborted', abortOnRequest);
         reply.raw.once('close', abortOnClose);
+        const isVoiceTurn = request.jarvisPi === 'turn' && request.headers['x-jarvis-pi-channel'] === 'voice' && validMessageId;
         const carPlay = request.jarvisPi === 'turn' && request.headers['x-jarvis-pi-channel'] === 'voice' &&
           request.headers['x-jarvis-voice-surface'] === 'carplay';
-        const presentation = smoke || brain ? undefined : windowsTurn.run(windowsOrigin, () => startWorkPresentation(tool.name, request.body, request, activityId,
-          messageId ?? (typeof voiceItemHeader === 'string' ? voiceItemHeader : activityId), controller.signal,
-          carPlay ? 'carplay' : voiceItemHeader !== undefined || phoneSessionId !== undefined ? 'voice' : 'chat'));
+        const presentationSurface = carPlay
+          ? 'carplay'
+          : isVoiceTurn || voiceItemHeader !== undefined || phoneSessionId !== undefined
+            ? 'voice'
+            : 'chat';
+        const presentation = smoke || brain || windowsActionsBlocked !== undefined
+          ? undefined
+          : windowsTurn.run(windowsOrigin, () => phoneTurn.run(phoneOrigin, () => startWorkPresentation(tool.name, request.body, request, activityId,
+            messageId ?? (typeof voiceItemHeader === 'string' ? voiceItemHeader : activityId), controller.signal,
+            presentationSurface)));
+        const archiveVoiceResult = (isVoiceTurn || (voiceItemHeader !== undefined && validMessageId)) && phoneSessionId === undefined;
+        const nativeTurnContext: NativeResultTurnContext | undefined = validMessageId && !smoke && !brain
+          ? { ownerId: app.ownerObjectId, turnId: messageId!, staged: [], deletedCalendarEvents: [] }
+          : undefined;
         let outcome: ToolCallOutcome = 'ok';
         let result: unknown;
+        // `automaticVisual`: Jarvis derived a visual from this result (a task card, a usage summary). `attachedVisual`: any visual for Dan.
+        let automaticVisual = false;
+        let attachedVisual = false;
+        let phoneVisual: PresentationOutcome | undefined;
         try {
+          const blockedRefusal = windowsActionsBlocked !== undefined
+            ? windowsActionsBlockedToolRefusal(tool, request.body)
+            : undefined;
+          if (blockedRefusal) {
+            throw new ToolRefusal(blockedRefusal);
+          }
+          if (windowsOrigin?.mail) await verifySelection(request, windowsOrigin.mail, tool, controller.signal);
           const execute = async () => phoneSessionId === undefined
             ? tool.execute(request.body, request, controller.signal)
             : executePhoneTool({
@@ -314,10 +393,21 @@ export const coreModule: BackendModule = {
               signal: controller.signal,
               execute: () => tool.execute(request.body, request, controller.signal),
             });
-          const run = request.jarvisPi === 'turn' && request.headers['x-jarvis-pi-channel'] === 'voice' && validMessageId
-            ? () => voiceWindowTurn.run({ app, turnId: messageId!, carPlay }, execute) : execute;
+          const withNativeTurn = nativeTurnContext
+            ? () => nativeResultTurn.run(nativeTurnContext, execute)
+            : execute;
+          const withVoiceTurn = isVoiceTurn
+            ? () => voiceWindowTurn.run({ app, turnId: messageId!, carPlay }, withNativeTurn) : withNativeTurn;
+          const blockedContext = windowsActionsBlocked !== undefined
+            ? { ownerId: app.ownerObjectId, reason: windowsActionsBlocked }
+            : undefined;
+          const unboundContext = request.jarvisPi === 'turn' && validMessageId &&
+            isWindowsScopeUnboundForMessage(app.ownerObjectId, messageId!)
+            ? { ownerId: app.ownerObjectId }
+            : undefined;
+          const run = () => windowsActionsBlockedTurn.run(blockedContext, () => windowsUnboundTurn.run(unboundContext, withVoiceTurn));
           result = validMessageId
-            ? await windowsTurn.run(windowsOrigin, () => withConfirmationTurn(messageId!, run))
+            ? await windowsTurn.run(windowsOrigin, () => phoneTurn.run(phoneOrigin, () => withConfirmationTurn(messageId!, run)))
             : await run();
           if (smoke && tool.name === 'github_read') {
             const issue = isObject(result) ? result : {};
@@ -339,10 +429,10 @@ export const coreModule: BackendModule = {
         } catch (error) {
           if (error instanceof ToolRefusal && !controller.signal.aborted) {
             outcome = 'refused';
-            result = { refused: error.message };
+            result = { refused: error.message, ...dispatchFieldsOf(error) };
           } else if (error instanceof ToolFailure && !controller.signal.aborted) {
             outcome = 'error';
-            result = { error: error.message, ...(error.outcomeUnknown ? { outcomeUnknown: true } : {}) };
+            result = { error: error.message, ...(error.outcomeUnknown ? { outcomeUnknown: true } : {}), ...dispatchFieldsOf(error) };
           } else {
             const unexpected = unexpectedToolFailure(error, controller.signal.aborted, effectOf(tool, request.body));
             outcome = 'error';
@@ -351,7 +441,44 @@ export const coreModule: BackendModule = {
           }
         } finally {
           if (outcome === 'error') app.systemHealthDiagnostics.record('failed');
-          presentation?.finish(result, outcome === 'ok');
+          let committedCalendarResult: VoiceCalendarArchiveInput | undefined;
+          if (outcome === 'ok' && nativeTurnContext) {
+            const committed = app.nativeResults?.recordToolResult({
+              ownerId: nativeTurnContext.ownerId,
+              turnId: nativeTurnContext.turnId,
+              toolName: tool.name,
+              toolInput: request.body,
+              result,
+              staged: nativeTurnContext.staged,
+              deletedCalendarEvents: nativeTurnContext.deletedCalendarEvents,
+            });
+            committedCalendarResult = committed?.calendarResult;
+            // A task card derives from a write, which always needs its receipt in words, so only a read's summary counts as the answer.
+            if (committed?.voiceArchive?.payload?.kind === 'cost') automaticVisual = true;
+            if (committedCalendarResult?.payload.kind === 'calendar-schedule') attachedVisual = true;
+            // Only a staged calendar visual can be repeated by a model-authored list; a plain read leaves no view.
+            if (archiveVoiceResult && committedCalendarResult?.payload.kind === 'calendar-schedule') {
+              const titles = extractCalendarResultTitles(result, committedCalendarResult?.fallbackView);
+              if (titles) {
+                app.nativeResults?.recordVoiceCalendarView(
+                  nativeTurnContext.ownerId,
+                  nativeTurnContext.turnId,
+                  `google-${messageId!}`,
+                  titles,
+                );
+              }
+            }
+            if (archiveVoiceResult && committed?.voiceArchive && app.conversationStore?.saveVoiceWindow) {
+              void archiveVoiceWindow(
+                { app, turnId: messageId! },
+                committed.voiceArchive.viewId,
+                committed.voiceArchive.view,
+                committed.voiceArchive.payload,
+              ).catch(() => {});
+            }
+          }
+          // Only the phone calendar visual returns a result here: the model is told whether the asking phone showed it.
+          phoneVisual = await presentation?.finish(result, outcome === 'ok', archiveVoiceResult ? committedCalendarResult : undefined) ?? undefined;
           request.raw.removeListener('aborted', abortOnRequest);
           reply.raw.removeListener('close', abortOnClose);
         }
@@ -365,8 +492,8 @@ export const coreModule: BackendModule = {
             await app.toolCallStore!.record({
               messageId: messageId!,
               tool: tool.name,
-              arguments: tool.sensitive ? { redacted: true } : auditToolArguments(tool.name, request.body),
-              result: tool.sensitive && tool.name !== 'image_generation'
+              arguments: tool.sensitive || windowsOrigin?.mail ? { redacted: true } : auditToolArguments(tool.name, request.body),
+              result: windowsOrigin?.mail || (tool.sensitive && tool.name !== 'image_generation')
                 ? (toolCallStatus ? { redacted: true, status: toolCallStatus } : { redacted: true })
                 : auditToolResult(tool.name, outcome, result),
               outcome,
@@ -383,7 +510,15 @@ export const coreModule: BackendModule = {
           ...(tool.receipt ? { receipt: tool.receipt } : {}),
           input: request.body,
         });
-        return { tool: tool.name, outcome, result, confirmation };
+        // Voice counts only a window a client confirmed: a staged card or schedule may exist only in the archive there, and CarPlay
+        // has no screen. In Chat every attached visual counts.
+        const visual = outcome === 'ok' && !carPlay &&
+          (nativeTurnContext?.visual === true || phoneVisual?.shown === true || (presentationSurface === 'chat' && (automaticVisual || attachedVisual)));
+        const derivedNote = outcome === 'ok' && !carPlay && automaticVisual && presentationSurface === 'chat' && nativeTurnContext?.visual !== true
+          ? ` ${visualAttachedNote}`
+          : '';
+        const phoneNote = outcome === 'ok' && phoneVisual?.note ? ` ${phoneVisual.note}` : '';
+        return { tool: tool.name, outcome, result, confirmation: `${confirmation}${derivedNote}${phoneNote}`, ...(visual ? { visual: true } : {}) };
       });
     }
   },

@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import type { FastifyInstance } from 'fastify';
 import type { BackgroundJobEvent, JarvisActivityEvent, JarvisVoiceWakeEvent } from '@jarvis/contracts';
 import { ToolFailure, ToolRefusal } from './tool-registry.js';
+import { assertWindowsActionsAllowed, windowsActionsBlockedTurn } from './windows-origin.js';
 
 /** The one refusal every PC tool gives when nothing on the PC is connected. */
 export const pcNotOpen = 'Jarvis is not open on the PC.';
@@ -96,6 +97,10 @@ export class DesktopPcChannel {
   get connected(): boolean { return this.host?.status !== undefined; }
   get controlPaused(): boolean { return this.host?.status?.controlPaused === true; }
 
+  hasPendingForSession(session: string): boolean {
+    return this.host?.session === session && this.pending.size > 0;
+  }
+
   serves(command: string): boolean {
     return this.host?.status?.capabilities.some((group) => (pcCapabilityGroups[group] as readonly string[]).includes(command)) === true;
   }
@@ -114,6 +119,10 @@ export class DesktopPcChannel {
 
   /** Sends one command and resolves with the app's raw receipt body (`{type:'result',…}` or `{type:'error',…}`). */
   request(command: string, args: Record<string, unknown>, signal: AbortSignal): Promise<unknown> {
+    const blocked = windowsActionsBlockedTurn.getStore();
+    if (blocked && (!this.host || this.host.owner.toLowerCase() === blocked.ownerId.toLowerCase())) {
+      assertWindowsActionsAllowed(blocked.ownerId);
+    }
     const host = this.host;
     if (!host?.status) throw new ToolRefusal(pcNotOpen);
     if (signal.aborted) throw pcCancellation(signal);

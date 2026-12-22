@@ -23,6 +23,7 @@ export function createInboxStatusRoute(options: {
       if (request.principal?.objectId.toLowerCase() !== options.ownerObjectId.toLowerCase()) {
         return reply.code(403).send({ error: 'Forbidden' });
       }
+      reply.header('Cache-Control', 'private, no-store');
       const signal = AbortSignal.timeout(15_000);
       const at = now();
       // The ledger is written with Copenhagen dates, so it is read with them.
@@ -44,6 +45,28 @@ export function createInboxStatusRoute(options: {
           entry.dkk = Math.round((entry.dkk + row.estimatedDkk) * 1e6) / 1e6;
         }
         const round = (value: number) => Math.round(value * 1e4) / 1e4;
+        const resurfaced = live
+          .filter((row) => row.lastNudgedAt !== null)
+          .sort((left, right) => right.lastNudgedAt!.getTime() - left.lastNudgedAt!.getTime())
+          .slice(0, 20)
+          .map((row) => ({
+            itemId: row.itemId,
+            path: row.path!,
+            lastNudgedAt: row.lastNudgedAt!.toISOString(),
+            lastNudgeItemId: row.lastNudgeItemId,
+            lastFeedback: row.lastFeedback,
+            lastFeedbackAt: row.lastFeedbackAt?.toISOString() ?? null,
+          }));
+        const recentRatings = live
+          .filter((row) => row.lastFeedback !== null && row.lastFeedbackAt !== null)
+          .sort((left, right) => right.lastFeedbackAt!.getTime() - left.lastFeedbackAt!.getTime())
+          .slice(0, 20)
+          .map((row) => ({
+            itemId: row.itemId,
+            path: row.path!,
+            rating: row.lastFeedback!,
+            ratedAt: row.lastFeedbackAt!.toISOString(),
+          }));
         return {
           nudgesEnabled: options.nudgesEnabled,
           items: {
@@ -57,9 +80,14 @@ export function createInboxStatusRoute(options: {
             currency: 'DKK',
             basis: 'estimated from list prices; not an invoice',
             dailyCeiling: INBOX_DAILY_CEILING_DKK,
+            dailyCeilingReadOnly: true,
             today: round(spend.filter((row) => row.day === today).reduce((sum, row) => sum + row.estimatedDkk, 0)),
             last30Days: round(spend.reduce((sum, row) => sum + row.estimatedDkk, 0)),
             byKindLast30Days: byKind,
+          },
+          activity: {
+            resurfaced,
+            recentRatings,
           },
           nudgeStyleSet: style !== null,
           lastAuditDay: audit,

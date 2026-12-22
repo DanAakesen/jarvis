@@ -1,4 +1,4 @@
-import { queryAzureActualCost } from './azure-cost.js';
+import { type AzureQuotaFetch, AzureUsageError, azureRetryAfterMs, queryAzureActualCost } from './azure-cost.js';
 import type { ActivityAlert } from '../alerts.js';
 import type { AlertActivityStore } from '../database/alert-store.js';
 
@@ -30,7 +30,7 @@ export interface BudgetReader {
  * saving the reached threshold.
  */
 export const budgetCheckFailures = [
-  'token', 'budget_read', 'budget_response', 'budget_unsupported', 'budget_period', 'budget_amount',
+  'cost_cooldown', 'budget_cooldown', 'token', 'budget_read', 'budget_response', 'budget_unsupported', 'budget_period', 'budget_amount',
   'cost_query', 'cost_response', 'cost_paged', 'cost_columns',
   'unexpected_date', 'unexpected_currency', 'unexpected_amount', 'alert_record',
 ] as const;
@@ -65,20 +65,8 @@ export class BudgetCheckError extends Error {
   }
 }
 
-/**
- * Cost Management names its back-off in `x-ms-ratelimit-microsoft.costmanagement-qpu-retry-after`, in seconds; other
- * Azure APIs use `Retry-After`. Only a number of seconds is read; anything else falls back to the monitor's back-off.
- */
-function retryAfterMs(response: Response): number | undefined {
-  for (const name of ['x-ms-ratelimit-microsoft.costmanagement-qpu-retry-after', 'retry-after']) {
-    const value = response.headers.get(name)?.trim();
-    if (value && /^\d+(\.\d+)?$/u.test(value)) return Math.ceil(Number(value) * 1000);
-  }
-  return undefined;
-}
-
 function refused(reason: 'budget_read' | 'cost_query', response: Response) {
-  const wait = response.status === 429 ? retryAfterMs(response) : undefined;
+  const wait = response.status === 429 ? azureRetryAfterMs(response) : undefined;
   return new BudgetCheckError(reason, { statusCode: response.status, ...(wait === undefined ? {} : { retryAfterMs: wait }) });
 }
 
@@ -86,6 +74,10 @@ async function step<T>(reason: BudgetCheckFailure, work: () => Promise<T>): Prom
   try {
     return await work();
   } catch (error) {
+    if (error instanceof AzureUsageError && error.statusCode === 429) {
+      const step = error.reason === 'cost_cooldown' || error.reason === 'budget_cooldown' ? error.reason : reason;
+      throw new BudgetCheckError(step, { statusCode: 429, retryAfterMs: error.retryAfterMs ?? 0 });
+    }
     throw error instanceof BudgetCheckError ? error : new BudgetCheckError(reason, { cause: error });
   }
 }
@@ -94,6 +86,8 @@ interface ArmBudgetReaderOptions {
   resourceId: string;
   getToken: (scope: string, signal: AbortSignal) => Promise<string>;
   fetcher?: typeof fetch;
+  quotaFetch?: AzureQuotaFetch;
+  onAccessDenied?: (kind: 'group' | 'budget', id: string) => Promise<void>;
 }
 
 function object(value: unknown): value is Record<string, unknown> {
@@ -137,16 +131,31 @@ async function readJson(response: Response): Promise<unknown> {
 export function createArmBudgetReader({
   resourceId,
   getToken,
-  fetcher = fetch,
+  quotaFetch,
+  onAccessDenied,
+  fetcher = quotaFetch ?? fetch,
 }: ArmBudgetReaderOptions): BudgetReader {
   if (!budgetResourceIdPattern.test(resourceId)) throw new Error('Invalid Azure budget resource ID');
+  const scope = resourceId.slice(0, resourceId.toLowerCase().indexOf('/providers/'));
   const url = new URL(`https://management.azure.com${resourceId}`);
   url.searchParams.set('api-version', apiVersion);
+
+  async function checkAccess(response: Response, reason: 'budget_read' | 'cost_query') {
+    if (response.ok && !response.redirected) return;
+    await response.body?.cancel().catch(() => undefined);
+    if (!response.redirected && [401, 403, 404].includes(response.status)) {
+      if (reason === 'budget_read') await onAccessDenied?.('budget', resourceId);
+      else await onAccessDenied?.('group', scope);
+    }
+    throw refused(reason, response);
+  }
 
   return {
     async read(signal, at) {
       const timeout = AbortSignal.timeout(requestTimeoutMs);
       const boundedSignal = AbortSignal.any([signal, timeout]);
+      // An alert always requires a fresh UTC cost query. Skip even the resource GET while that query is blocked.
+      if (quotaFetch) await step('cost_query', () => quotaFetch.checkCost(scope, boundedSignal));
       const token = await step('token', () => getToken(armScope, boundedSignal));
       if (!token.trim() || /[\r\n]/u.test(token)) throw new BudgetCheckError('token');
       const response = await step('budget_read', () => fetcher(url, {
@@ -154,10 +163,7 @@ export function createArmBudgetReader({
         redirect: 'error',
         signal: boundedSignal,
       }));
-      if (response.redirected || !response.ok) {
-        await response.body?.cancel().catch(() => undefined);
-        throw refused('budget_read', response);
-      }
+      await checkAccess(response, 'budget_read');
       const result = await step('budget_response', () => readJson(response));
       if (!object(result) || !object(result.properties)) throw new BudgetCheckError('budget_response');
       const properties = result.properties;
@@ -178,14 +184,10 @@ export function createArmBudgetReader({
       }
       const month = at.toISOString().slice(0, 7);
       const from = month + '-01T00:00:00Z';
-      const scope = resourceId.slice(0, resourceId.toLowerCase().indexOf('/providers/'));
       const costs = await step('cost_query', () => queryAzureActualCost(scope, from, at.toISOString(), token, fetcher,
         boundedSignal, 'Daily', object(properties.filter) ? properties.filter : undefined));
       if (costs.status === 204) return 'no_costs';
-      if (!costs.ok || costs.redirected) {
-        await costs.body?.cancel().catch(() => undefined);
-        throw refused('cost_query', costs);
-      }
+      await checkAccess(costs, 'cost_query');
       const resultRows = await step('cost_response', () => readJson(costs));
       const data = object(resultRows) ? resultRows.properties : null;
       if (!object(data) || !Array.isArray(data.rows) || !Array.isArray(data.columns)) {

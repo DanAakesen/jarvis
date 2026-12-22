@@ -1,9 +1,15 @@
+import { updateFeeds } from './source-priority.js';
 import { backgroundTurnAllowance } from '@jarvis/contracts';
 import { randomUUID } from 'node:crypto';
-import { copenhagenDayStart } from './time.js';
-import { proactiveSettingsRevision, ProactiveSettingsConflictError } from './preferences.js';
+import { briefingSlotAliases, copenhagenDayStart, effectiveProactiveSchedule, isDefaultProactiveSchedule } from './time.js';
 import {
-  findingCategories, sourceIds, type FindingCategory, type Item, type ProactiveSettings,
+  effectiveDailyOutreachLimit,
+  effectiveDailyXWatchChecksLimit,
+  proactiveSettingsRevision,
+  ProactiveSettingsConflictError,
+} from './preferences.js';
+import {
+  findingCategories, sourceIds, type FindingCategory, type Item, type ProactiveSchedule, type ProactiveSettings,
   type RunSummary, type SourceId, type SourceStatus, type SuggestionScope, type SuggestionScopePreference,
 } from './types.js';
 import { findingAllowed, itemAllowed } from './policy.js';
@@ -57,10 +63,16 @@ export function defaultProactiveSettings(): ProactiveSettings {
   };
 }
 
-export type ProactiveSettingsPatch = Partial<Pick<ProactiveSettings, 'paused' | 'monthlyBudgetDkk' | 'backgroundTurnsPerDay' | 'newsFeeds' | 'brainInstructions' | 'repositoryEvents'>> & {
+export type ProactiveSchedulePatch = Partial<Pick<ProactiveSchedule, 'briefingTimes' | 'digestTimes'>>;
+
+export type ProactiveSettingsPatch = Partial<Pick<ProactiveSettings,
+  'paused' | 'monthlyBudgetDkk' | 'backgroundTurnsPerDay' | 'dailyOutreachLimit' | 'dailyXWatchChecksLimit' |
+  'newsFeeds' | 'newsFeedItems' | 'brainInstructions' | 'repositoryEvents'
+>> & {
   sources?: Partial<Record<SourceId, boolean>>;
   categories?: Partial<Record<FindingCategory, boolean>>;
   suggestionScope?: SuggestionScopePreference;
+  schedule?: ProactiveSchedulePatch;
 };
 export type FeedbackAction = 'seen' | 'dismiss' | 'snooze' | 'useful' | 'wrong' | 'fewer' | 'undo_fewer';
 export type FeedbackGuard = Pick<Item, 'state' | 'snoozedUntil' | 'feedback' | 'title' | 'body' | 'dueAt' | 'urgency'>;
@@ -103,6 +115,8 @@ export interface ProactiveItemsStore {
   list(state: 'new' | 'seen' | 'open' | 'earlier' | 'all' | 'fewer' | 'asked_in_chat', limit: number, now: Date): Promise<Item[]>;
   get(id: string, markLoaded?: boolean): Promise<Item | undefined>;
   getMany(ids: readonly string[]): Promise<Pick<Item, 'id' | 'state'>[]>;
+  /** Every finding whose snooze is still running, regardless of any list page size. Ids only. */
+  snoozedIds(now: Date): Promise<string[]>;
   applyFeedback(id: string, action: FeedbackAction, snoozeUntil?: string, expected?: FeedbackGuard): Promise<Item | undefined>;
   upsertFinding(input: FindingInput, guard?: FindingWriteGuard): Promise<Item>;
   markTodoAdded(itemIds: readonly string[]): Promise<void>;
@@ -122,23 +136,28 @@ export interface ProactiveSourceStatusStore {
   list(): Promise<SourceStatus[]>;
   upsert(status: SourceStatus, xStreamHolder?: string): Promise<void>;
 }
-export type ProactiveSpendKind = 'turn' | 'scoring' | 'rehearsal';
+export type ProactiveSpendKind = 'turn' | 'scoring' | 'rehearsal' | 'home';
 export interface ProactiveSpendStore {
-  /** A call without a kind is a model turn. Scoring and rehearsal spend are stored with their own kind but count toward the same monthly cap. */
+  /** A call without a kind is a model turn. Scoring, rehearsal and Home spend are stored with their own kind but count toward the same monthly cap; only turns and scoring count against the daily wake allowance. */
   record(input: {
     runId: string; month: string; inputTokens: number; outputTokens: number; estimatedDkk: number; createdAt: Date;
+    /** Total cap charge, including any unpriced usage reserve. Never add this to estimatedDkk. */
+    capAccountedDkk?: number;
     kind?: ProactiveSpendKind;
     wake?: WakeFacts;
   }): Promise<void>;
-  /** Everything spent in the month, whatever its kind. This is the figure the monthly cap is checked against. */
-  monthTotal(month: string): Promise<number>;
+  /**
+   * Everything spent in the month, whatever its kind. This is the figure the monthly cap is checked against. The
+   * `reported` view is observed spend only: it leaves out Home's zero-token holds, which still count toward the cap.
+   */
+  monthTotal(month: string, view?: 'reported'): Promise<number>;
   /** The part of the month's spend that one kind accounts for. */
   monthTotalOfKind(month: string, kind: ProactiveSpendKind): Promise<number>;
   /**
    * The figures the daily allowance needs: everything spent in the month before `dayStart`, and what wakes and scoring spent
    * since then. Rehearsal spend counts toward the month but not toward the day.
    */
-  dayTotals(month: string, dayStart: Date): Promise<{ readonly beforeDay: number; readonly day: number }>;
+  dayTotals(month: string, dayStart: Date): Promise<{ readonly beforeDay: number; readonly day: number; readonly reportedDay?: number }>;
 }
 export interface ProactiveStore {
   recentWakes(limit: number): Promise<WakeLogEntry[]>;
@@ -147,7 +166,7 @@ export interface ProactiveStore {
   runs: ProactiveRunsStore;
   sources: ProactiveSourceStatusStore;
   spend: ProactiveSpendStore;
-  /** The owner-editable priorities document that scores queued events. */
+  /** Read-only operational settings for event screening. */
   priorities: PriorityPolicyStore;
 }
 
@@ -184,13 +203,27 @@ export function createMemoryProactiveStore(
   const materials = new Map<string, string>();
   const runs: (RunSummary & { generation: number; leaseUntil: number })[] = [];
   const sources = new Map<SourceId, SourceStatus>();
-  const spend: { month: string; estimatedDkk: number; runId: string; kind: ProactiveSpendKind; createdAt: Date }[] = [];
+  const spend: {
+    capAccountedDkk: number; month: string; estimatedDkk: number; runId: string; kind: ProactiveSpendKind; createdAt: Date;
+    /** A Home reservation held for an unknown outcome: it counts toward the cap but is not observed spend. */
+    hold: boolean;
+  }[] = [];
   // Mirrors the SQL row mapper: a stored allowance above the contract maximum is read as the maximum.
-  const clamped = (): ProactiveSettings => ({
-    ...settings, sources: { ...settings.sources }, categories: { ...settings.categories },
-    newsFeeds: [...settings.newsFeeds],
-    backgroundTurnsPerDay: Math.min(settings.backgroundTurnsPerDay, backgroundTurnAllowance.maximum),
-  });
+  const copySchedule = (schedule: ProactiveSchedule | undefined): ProactiveSchedule | undefined =>
+    schedule && !isDefaultProactiveSchedule(schedule)
+      ? { briefingTimes: { ...schedule.briefingTimes }, digestTimes: [...schedule.digestTimes] }
+      : undefined;
+  const clamped = (): ProactiveSettings => {
+    const schedule = copySchedule(settings.schedule);
+    return {
+      ...settings, sources: { ...settings.sources }, categories: { ...settings.categories },
+      ...(settings.newsFeedItems ? updateFeeds(settings, {}) : { newsFeeds: [...settings.newsFeeds] }),
+      ...(schedule ? { schedule } : {}),
+      ...(settings.dailyOutreachLimit === undefined ? {} : { dailyOutreachLimit: effectiveDailyOutreachLimit(settings) }),
+      ...(settings.dailyXWatchChecksLimit === undefined ? {} : { dailyXWatchChecksLimit: effectiveDailyXWatchChecksLimit(settings) }),
+      backgroundTurnsPerDay: Math.min(settings.backgroundTurnsPerDay, backgroundTurnAllowance.maximum),
+    };
+  };
 
   const wakes: WakeLogEntry[] = [];
   return {
@@ -207,15 +240,29 @@ export function createMemoryProactiveStore(
         const previousScope = settings.suggestionScope;
         const previousPaused = settings.paused;
         const previousTurns = clamped().backgroundTurnsPerDay;
+        const previousOutreachLimit = effectiveDailyOutreachLimit(settings);
+        const previousXWatchLimit = effectiveDailyXWatchChecksLimit(settings);
         const previousSources = { ...settings.sources };
         const previousRepositoryEvents = settings.repositoryEvents === true;
+        const previousSchedule = JSON.stringify(effectiveProactiveSchedule(settings.schedule));
+        const currentEffectiveSchedule = effectiveProactiveSchedule(settings.schedule);
+        const nextSchedule = patch.schedule === undefined
+          ? copySchedule(settings.schedule)
+          : copySchedule(effectiveProactiveSchedule({
+            briefingTimes: patch.schedule.briefingTimes ?? currentEffectiveSchedule.briefingTimes,
+            digestTimes: patch.schedule.digestTimes ?? currentEffectiveSchedule.digestTimes,
+          }));
+        const { schedule: _ignoredSchedule, ...restPatch } = patch;
+        void _ignoredSchedule;
         settings = {
           ...settings,
-          ...patch,
+          ...restPatch,
           sources: { ...settings.sources, ...patch.sources },
           categories: { ...settings.categories, ...patch.categories },
-          newsFeeds: patch.newsFeeds === undefined ? [...settings.newsFeeds] : [...patch.newsFeeds],
+          ...updateFeeds(settings, patch),
+          ...(nextSchedule ? { schedule: nextSchedule } : {}),
         };
+        if (!nextSchedule) delete settings.schedule;
         for (const source of sourceIds) {
           if (previousSources[source] && !settings.sources[source]) {
             const previous = sources.get(source);
@@ -238,9 +285,12 @@ export function createMemoryProactiveStore(
             });
           }
         }
-        if (previousPaused !== settings.paused ||
+        if (patch.newsFeedItems || patch.newsFeeds || previousPaused !== settings.paused ||
             previousTurns !== clamped().backgroundTurnsPerDay ||
+            previousOutreachLimit !== effectiveDailyOutreachLimit(settings) ||
+            previousXWatchLimit !== effectiveDailyXWatchChecksLimit(settings) ||
             previousRepositoryEvents !== (settings.repositoryEvents === true) ||
+            previousSchedule !== JSON.stringify(effectiveProactiveSchedule(settings.schedule)) ||
             sourceIds.some((source) => previousSources[source] !== settings.sources[source]) ||
             previousScope !== settings.suggestionScope ||
             findingCategories.some((category) => previousCategories[category] !== settings.categories[category])) {
@@ -277,6 +327,11 @@ export function createMemoryProactiveStore(
           const item = items.get(id.toLowerCase());
           return item && itemAllowed(settings, item) ? [{ id: item.id, state: item.state }] : [];
         });
+      },
+      async snoozedIds(now) {
+        return [...items.values()]
+          .filter((item) => item.state === 'snoozed' && item.snoozedUntil !== null && Date.parse(item.snoozedUntil) > now.getTime())
+          .map((item) => item.id);
       },
       async applyFeedback(id, action, snoozeUntil, expected) {
         const key = id.toLowerCase();
@@ -401,7 +456,8 @@ export function createMemoryProactiveStore(
           }
         }
         const active = runs.some((run) => run.status === 'running' && run.leaseUntil > now.getTime());
-        if (active || (slot !== null && runs.some((run) => run.slot === slot))) return null;
+        const slotKeys = slot === null ? null : new Set(briefingSlotAliases(slot));
+        if (active || (slotKeys !== null && runs.some((run) => run.slot !== null && slotKeys.has(run.slot)))) return null;
         if (trigger === 'manual') {
           const manual = runs.filter((run) => run.trigger === 'manual');
           if (manual.some((run) => Date.parse(run.startedAt) > now.getTime() - 5 * 60_000) ||
@@ -488,21 +544,29 @@ export function createMemoryProactiveStore(
           eventCount: input.wake.eventCount ?? 0, events: [], messages: [], actions: [], turnOutcome: null, result: null,
         }));
         spend.push({
+          capAccountedDkk: input.capAccountedDkk ?? input.estimatedDkk,
           month: input.month, estimatedDkk: input.estimatedDkk, runId: input.runId, kind: input.kind ?? 'turn',
           createdAt: new Date(input.createdAt),
+          hold: input.kind === 'home' && input.inputTokens === 0 && input.outputTokens === 0,
         });
       },
-      async monthTotal(month) { return spend.filter((entry) => entry.month === month).reduce((total, entry) => total + entry.estimatedDkk, 0); },
+      async monthTotal(month, view) {
+        return spend.filter(entry => entry.month === month && !(view === 'reported' && entry.hold))
+          .reduce((total, entry) => total + (view === 'reported' ? entry.estimatedDkk : entry.capAccountedDkk), 0);
+      },
       async monthTotalOfKind(month, kind) {
         return spend.filter((entry) => entry.month === month && entry.kind === kind)
           .reduce((total, entry) => total + entry.estimatedDkk, 0);
       },
       async dayTotals(month, dayStart) {
         const inMonth = spend.filter((entry) => entry.month === month);
-        const sum = (entries: typeof spend) => entries.reduce((total, entry) => total + entry.estimatedDkk, 0);
+        const sum = (entries: typeof spend) => entries.reduce((total, entry) => total + entry.capAccountedDkk, 0);
+        const today = inMonth.filter(entry => entry.createdAt >= dayStart && entry.kind !== 'rehearsal' && entry.kind !== 'home');
+        const day = sum(today);
+        const reportedDay = today.reduce((total, entry) => total + entry.estimatedDkk, 0);
         return {
           beforeDay: sum(inMonth.filter((entry) => entry.createdAt < dayStart)),
-          day: sum(inMonth.filter((entry) => entry.createdAt >= dayStart && entry.kind !== 'rehearsal')),
+          day, ...(reportedDay === day ? {} : { reportedDay }),
         };
       },
     },

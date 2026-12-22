@@ -37,16 +37,22 @@ void app.whenReady().then(async()=>{
      receive(type,extra={}){this.dispatchEvent(new MessageEvent("message",{data:JSON.stringify({type,...extra})}));}
      audio(){return this.frames.filter(f=>f.type==="jarvis.voice.input_audio.append");}
    }
-   let panelEvent;
-   const origin={surface:"widget",clientId:"sample"};
+   let panelEvent,shared=true;
+   const captureOrigin=()=>({lease:"sample",surface:"widget",clientId:"sample",
+     ...(shared?{tabId:"sample-tab",share:{sharedWindowTitle:"Forecast",windowsTab:{grant:"sample-grant"}}}:{})});
+   const origins={
+     captureOrigin,
+     liveGrant:c=>shared&&c?.share?.windowsTab.grant==="sample-grant"?"sample-grant":undefined,
+     resolveOrigin:async c=>({sessionId:"sample-session",surface:c.surface,clientId:c.clientId,...(c.tabId?{tabId:c.tabId}:{})}),
+   };
    const transport=createVoiceTransport({origin:"https://jarvis.invalid",owner:async()=>({token:"fixture"}),
-     origins:{resolveOrigin:async o=>o},emit:e=>emit?.(e),connect:()=>{const s=new Socket();sockets.push(s);return s;}});
+     origins,emit:e=>emit?.(e),connect:()=>{const s=new Socket();sockets.push(s);return s;},diagnostics:false});
    window.jarvisWindow={
      prepareMicrophone:async()=>({id:"sample-tab",title:"Forecast"}),onMediaStop:()=>()=>{},
      onPanelBrowser:cb=>{panelEvent=cb;return ()=>{};},
-     panelBrowser:async(id,action,value)=>{check(id==="sample-tab"&&action==="share"&&value===false,"wrong tab");panelEvent({id,shared:false});},
+     panelBrowser:async(id,action,value)=>{check(id==="sample-tab"&&action==="share"&&value===false,"wrong tab");shared=false;panelEvent({id,shared:false});void transport.refresh();},
      onVoiceEvent:fn=>{emit=fn;return()=>{emit=null}},
-     startVoice:()=>transport.start(origin),stopVoice:async()=>transport.stop(),voiceFrame:transport.send
+     startVoice:()=>transport.start(captureOrigin()),stopVoice:async()=>transport.stop(),voiceFrame:transport.send
    };
    function Test(){
      voice=useDesktopVoice("sample",{patch:p=>Object.assign(state,p),status:s=>status=s,error:e=>error=e,ended:()=>ended++});
@@ -56,11 +62,15 @@ void app.whenReady().then(async()=>{
    root.render(React.createElement(Test));await wait(()=>voice);
    await voice.start();await voice.start();
    check(!error&&sockets.length===1&&!track.enabled,"start must wait for relay");
-   const a=sockets[0];a.receive("jarvis.session.ready");
+   const a=sockets[0];a.receive("jarvis.session.ready",{windowsVoiceContextUpdates:true});
    await wait(()=>a.audio().some(f=>/[^A=]/.test(f.audio)));
    check(a.audio()[0].windowsOrigin.surface==="widget","origin missing");
+   await wait(()=>a.frames.some(f=>f.type==="jarvis.voice.windows.context"&&f.revision===1&&f.windowsTabGrant==="sample-grant"));
+   check(!voice.sharedTab,"share shown before server confirmation");
+   a.receive("jarvis.voice.windows.context.result",{revision:1,applied:true});
    await wait(()=>voice.sharedTab?.title==="Forecast");
    panelEvent({id:"other",title:"Wrong page"});
+   check(voice.sharedTab?.title==="Forecast","unrelated panel event changed shared tab");
    voice.stopSharing();await wait(()=>!voice.sharedTab);
    check(state.voice&&!ended,"unsharing ended the call");
    voice.mute(true);const count=a.audio().length;
@@ -81,7 +91,7 @@ void app.whenReady().then(async()=>{
    await wait(()=>b.frames.some(f=>f.type==="jarvis.voice.playback.completed"));
    reply("audio.delta",{delta:btoa(String.fromCharCode(0).repeat(4800))});
    reply("output_transcript.delta",{delta:"late"});
-   check(state.transcript==="Welcome"&&state.phase==="idle"&&status==="Listening","late response");
+   check(state.transcript==="Welcome"&&state.voicePhase==="idle"&&status==="Listening","late response");
    voice.stop();
    check(track.readyState==="ended"&&!state.voice&&ended===1&&!error,"release");
    check(b.frames.at(-1).type==="jarvis.session.end","end frame");

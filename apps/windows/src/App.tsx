@@ -1,3 +1,4 @@
+import {notify as notifyReply} from "./design/Feedback";
 import {EventDraft} from "./chat/EventDraft";
 import {MapDrafts} from "./ui/MapDrafts";
 import { useAppearance, useTheme } from "./ui/useAppearance";
@@ -46,6 +47,8 @@ import { AccountAccess } from "./ui/AccountAccess";
 import { Activity, useActivity } from "./ui/Activity";
 import { ChatView } from "./chat/ChatView";
 import { ChatComposer } from "./chat/ChatComposer";
+import { useChatMode } from "./chat/chat-mode";
+import { replyToastAction } from "./chat/reply-toast.mjs";
 import FullChatApp from "./chat/FullChatApp";
 import { NotesView, TasksView } from "./library/LibraryView";
 import { useExitGuard } from "./ui/useExitGuard";
@@ -73,6 +76,7 @@ import { transition, createInitialState } from "../shared/state.mjs";
 
 import type { Destination, DesktopPage, Section } from "./chat/DesktopNavigation";
 import { useWorkspaceDisplay } from "./chat/useWorkspaceDisplay";
+import { ControlScope, useNoteRecents, useScreenControls } from "./control/useWorkspaceControl";
 import { usePanelTabs } from "./chat/usePanelTabs";
 type DisplayMode = "orb" | "mini";
 const displayModeKey = "jarvis.windows.displayMode";
@@ -608,7 +612,10 @@ export function App() {
     if (!fullApp) void changeWindowMode(true);
   }
   const account = appearance.account?.name ?? null;
-  const workspace = useWorkspaceDisplay(account, fullApp ? desktopPage ?? section : "widget", openDestination, chat.state.voice);
+  const workspace = useWorkspaceDisplay(account, fullApp ? desktopPage ?? section : "widget", openDestination, chat.state.voice,
+    () => library.saving || !!document.querySelector("[data-layout-draft=true], .jv-setrow.is-dirty") || [library.notes, library.tasks].some(({draft,anchor,edits},index) =>
+      !!draft && !!document.querySelector(index===0?".jv-note-sheet":".jv-tasks-page .jv-lib-detail") &&
+      (!anchor || edits.has(draft.id) || Object.entries(draft).some(([key,value])=>Reflect.get(anchor,key)!==value))), !!reduced);
   const attention = useActivity(account, workspace.focus, item=>{
     const {draft,anchor}=library.tasks;
     if(library.saving||draft&&(!anchor||JSON.stringify(anchor)!==JSON.stringify(draft)))return false;
@@ -619,6 +626,9 @@ export function App() {
     return true;
   },()=>openDestination("factory"),()=>{if(fullApp)openDestination("chat");else openChat();});
   const panelTabs = usePanelTabs(workspace, account);
+  const [chatMode, setChatMode] = useChatMode();
+  useNoteRecents(workspace.control, library, openDestination);
+  useScreenControls(workspace.control, account, fullApp ? desktopPage ?? section : "widget");
   const deliveredReplies=useRef(new Set<string>());
   const [replyTarget,setReplyTarget]=useState<string|null>(null);
   useEffect(()=>{
@@ -630,9 +640,19 @@ export function App() {
   useEffect(()=>window.jarvisWindow?.onWidgetReply?.(id=>{
     if(deliveredReplies.current.has(id))setWidgetReplyIds(ids=>new Set([...ids,id]));
   }),[account]);
+  const latestReply=useRef({account,owner:chat.state.owner,messages:chat.state.messages,open:openDestination});
+  latestReply.current={account,owner:chat.state.owner,messages:chat.state.messages,open:openDestination};
+  // A toast outlives the render that created it, so read the current state on click. Only target a reply that is still shown.
+  function openReply(id:string,toastAccount:string){
+    const now=latestReply.current;
+    const action=replyToastAction({toastAccount,account:now.account,owner:now.owner,messages:now.messages,id});
+    if(!action)return;
+    now.open("chat");
+    setReplyTarget(action.target);
+  }
   const seenActivity=useRef<string|null>(null);
   useEffect(()=>{window.jarvisWindow?.backgroundAlerts?.(!!account&&device.notifications);},[account,device.notifications]);
-  const approvalId=attention.pending.at(-1)?.id;
+  const approval=attention.pending.at(-1);
   useEffect(()=>{
     const api=window.jarvisWindow;
     if(!api||!account||chat.state.owner!==account)return;
@@ -641,13 +661,15 @@ export function App() {
       if(message.role!=="assistant"||message.historical!==false||deliveredReplies.current.has(message.id))continue;
       deliveredReplies.current.add(message.id);
       delivered=true;
+      if(fullApp&&document.hasFocus()&&!document.querySelector(".jv-chatscroll, .jv-ic-compact"))notifyReply("New reply in Chat",{source:"reply",open:()=>openReply(message.id,account)});
       api.notify("reply",message.id,!fullApp&&mode!=="open");
     }
     if(delivered&&fullApp)chat.dispatch({type:"dismiss-reply",request:chat.state.request});
   },[chat.state.messages,chat.state.owner,account,fullApp,mode]);
   useEffect(()=>{
-    if(account&&device.notifications&&approvalId)window.jarvisWindow?.notify("approval",approvalId);
-  },[approvalId,device.notifications,account]);
+    if(account&&device.notifications&&approval)window.jarvisWindow?.notify("approval",approval.id,false,device.approvalButtons?approval.summary:undefined);
+    return ()=>window.jarvisWindow?.notify("approval");
+  },[approval?.id,approval?.summary,device.notifications,device.approvalButtons,account]);
   useEffect(()=>{seenActivity.current=null;},[account,device.notifications]);
   useEffect(()=>{
     if(!account||!device.notifications||!attention.data)return;
@@ -657,8 +679,14 @@ export function App() {
     seenActivity.current=newest;
     if(previous!==null&&previous!==newest)window.jarvisWindow?.notify("activity",newest);
   },[account,device.notifications,attention.data]);
-  useEffect(()=>window.jarvisWindow?.onNotificationOpen(({kind,id})=>{
+  const latestActivity=useRef(attention);
+  latestActivity.current=attention;
+  useEffect(()=>window.jarvisWindow?.onNotificationOpen(({kind,id,decision,summary})=>{
     if(!account)return;
+    if(kind==="approval"&&decision&&device.notifications&&device.approvalButtons&&
+      (decision==="approve"||decision==="reject")&&latestActivity.current.pending.some(c=>c.id===id&&summary===c.summary&&Date.parse(c.expiresAt)>Date.now())){
+      void latestActivity.current.decide(id,decision);return;
+    }
     if(kind==="activity"||kind==="reminder"){
       if(!fullApp)openChat();
       attention.setTarget(kind+":"+id);return;
@@ -666,7 +694,7 @@ export function App() {
     if(fullApp)openDestination("chat");else openChat();
     if(kind==="approval")attention.setTarget(id);
     else setReplyTarget(id);
-  }),[account,fullApp,section]);
+  }),[account,fullApp,section,device.notifications,device.approvalButtons]);
   function renderSection(full: boolean) {
     if(native && !appearance.account) return <AccountAccess controller={appearance}/>;
     if (section === "notes") return <NotesView library={library} full={full} />;
@@ -685,9 +713,14 @@ export function App() {
       openReminder={id=>attention.setTarget("reminder:"+id)}
       onNote={(path,directory)=>{library.setFolder(directory);void library.notes.open(path);select("notes");}}
       onExpand={full?undefined:()=>void changeWindowMode(true)}
+      chatMode={full?chatMode:"manual"}
+      setChatMode={full?setChatMode:undefined}
+      panelTabs={full?panelTabs:undefined}
+      workspace={full?workspace:undefined}
       chat={chat} reduced={reduced} backgroundMotion={appearance.profile?.effective["background-motion"] !== false} full={full} />;
   }
   return (
+    <ControlScope.Provider value={workspace.control}>
     <EventDraft owner={account}>
     <MapDrafts owner={appearance.account?.name??null}>
     <div className={native ? "app native" : "app preview"}>
@@ -1050,6 +1083,7 @@ export function App() {
             workspace={workspace}
             panelTabs={panelTabs}
             attention={attention}
+            chatMode={chatMode}
             reduced={reduced}
             onReturn={() => void changeWindowMode(false)}
           >
@@ -1126,5 +1160,6 @@ export function App() {
     </div>
     </MapDrafts>
     </EventDraft>
+    </ControlScope.Provider>
   );
 }

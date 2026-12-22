@@ -22,6 +22,7 @@ export type MessageNeed = (typeof messageNeeds)[number];
 
 /** What the brain did in one wake, recorded by the tools themselves (never taken from model text). */
 export interface PiBrainRun {
+  stageBriefing?: (input: unknown) => boolean;
   readonly startJob?: ReturnType<typeof import('./brain/job.js').jobQueue> | undefined;
   readonly reviewWatches?: boolean;
   readonly mailContext?: boolean;
@@ -135,6 +136,31 @@ export interface PiActionRun {
  */
 export type PiReplayCheck = 'on' | 'no_id' | 'id_reused';
 
+/**
+ * Server-observed outcome of one tool call executed through PI's MCP door, used to verify
+ * whether an authorized write actually succeeded against the intended target without trusting
+ * model text or inferring a commit from reads or unrelated tools.
+ */
+export interface PiTurnWriteOutcome {
+  readonly tool: string;
+  readonly effect: 'read' | 'action' | 'unclassified';
+  readonly outcome: 'ok' | 'refused' | 'error';
+  readonly outcomeUnknown?: boolean;
+  /** True only when the server observed a concrete write commit (false for unchanged/pending/refused/reads). */
+  readonly changed?: boolean;
+  /** Normalized operation/action argument when a multi-operation tool (such as owner_reminders) runs. */
+  readonly operation?: string;
+  /** Server-extracted target identifiers from the tool arguments and result (ids, paths, keys, messageIds, etc.). */
+  readonly targetIds?: readonly string[];
+  /**
+   * The record a refused, failed or unanswered draft-capable call was aimed at. Never a confirmed identity: it can only keep a
+   * write that may have happened from being mistaken for no write.
+   */
+  readonly attemptedTargetIds?: readonly string[];
+  /** SHA-256 of each persisted-content argument (keyed by argument name) of a draft-capable write tool, to bind a write to reviewed text. */
+  readonly contentDigests?: Readonly<Record<string, string>>;
+}
+
 export interface PiTurnGrant {
   readonly calendarDiscovery: CalendarDiscovery;
   chatTravel?: import('../core/chat-travel.js').ChatTravel;
@@ -151,9 +177,28 @@ export interface PiTurnGrant {
   readonly discovered: Set<string>;
   /** What each tool this turn actually ran returned, recorded by the MCP server itself, never taken from model text. */
   readonly results: { readonly tool: string; readonly outcome: 'ok' | 'refused' | 'error' }[];
-  /** Owner-facing confirmations from the dispatcher, once per actual call, for a reply the model could not finish. */
-  readonly receipts: { readonly confirmation: string; readonly action: boolean; readonly failed?: boolean }[];
-  /** Bridge calls which might have changed something but did not return a trusted, local confirmation. */
+  /** Structured server-observed tool call outcomes for verified write-receipt reconciliation. */
+  readonly writeOutcomes: PiTurnWriteOutcome[];
+  /**
+   * What each call this turn made left behind, recorded by the MCP server itself from the dispatcher's own outcome and never from model
+   * text, for a reply the model could not finish. `confirmation` is the dispatcher's sentence (diagnostics and fallbacks; it can be a
+   * stock phrase). The three fields after `presentationOnly` are the owner-facing facts, set by `pi/tool-telling.ts`.
+   */
+  readonly receipts: { readonly confirmation: string; readonly action: boolean; readonly failed?: boolean; readonly visual?: boolean; readonly presentationOnly?: boolean;
+    /** Verified words that complete this call for the owner: a read's own readout (`JarvisTool.readout`) or the receipt of an action that changed something. */
+    readonly answer?: string;
+    /** Verified words that are true but not the answer, such as "Found 5 notes." A reply that only has these still needs its closing text. */
+    readonly partial?: string;
+    /** A sentence holding a link that makes `answer` actionable (`JarvisTool.readoutLink`). Chat shows it after the answer; Voice never speaks it. */
+    readonly link?: string;
+    /** An action that may have changed something the server could not confirm. `intent` completes "I tried to …" when the tool declares one. */
+    readonly unresolved?: { readonly intent?: string };
+    /** The door saw a positive sign that this action changed something. An `answer` alone is not that proof. */
+    readonly changed?: boolean;
+    /** The module the tool belongs to, so a read can be told apart from a change in another module. Absent when the tool has none. */
+    readonly area?: string;
+  }[];
+  /** Bridge calls still in flight or with an unknown outcome (not cleanly answered by the remote service). */
   readonly remote: { unverified: number };
   /** Content-free diagnostics from the latest completed discovery and from authenticated Azure call attempts. */
   readonly azure: {
@@ -190,10 +235,20 @@ export interface PiTurnGrant {
   readonly pushes: { count: number };
   /** MCP requests entered and replies ready, including discovery, replays and refusals that produce no tool result. */
   readonly requests: { count: number; completed: number };
+  /**
+   * Told when this server starts and finishes running a `find_tools` or `call_tool` request of the turn, so a caller that shows
+   * work (the voice orb) sees the real call, not a guess. `id` is opaque and pairs the two. Set by the gateway only for a caller
+   * that asked; it must not throw or wait.
+   */
+  onToolRun?: (state: 'started' | 'finished', id: string) => void;
+  /** Told whenever the MCP server records a structured tool outcome on this turn. Must not throw or wait. */
+  onWriteOutcome?: (outcome: PiTurnWriteOutcome) => void;
+  /** The language of the owner's words this turn, for the fixed words of a read's readout. Unset means English. Set by the gateway. */
+  language?: 'da' | 'en';
 }
 
 export interface PiTurnRegistry {
-  open(input: Omit<PiTurnGrant, 'calendarDiscovery' | 'turn' | 'discovered' | 'results' | 'receipts' | 'remote' | 'azure' | 'actions' | 'actionRuns' | 'remoteTools' | 'identities' | 'pushes' | 'requests'>): PiTurnGrant;
+  open(input: Omit<PiTurnGrant, 'calendarDiscovery' | 'turn' | 'discovered' | 'results' | 'writeOutcomes' | 'receipts' | 'remote' | 'azure' | 'actions' | 'actionRuns' | 'remoteTools' | 'identities' | 'pushes' | 'requests'>): PiTurnGrant;
   resolve(turn: unknown): PiTurnGrant | undefined;
   resolveActivation(id: unknown): PiTurnGrant | undefined;
   /** The live grant of a brain wake, by run id. Brain-only tools prove they run inside a real wake with it. */
@@ -227,7 +282,7 @@ export function createPiTurnRegistry(): PiTurnRegistry {
       if (grants.size >= maxOpenTurns) throw new Error('Too many open PI turns');
       const turn = `jt-${randomBytes(16).toString('base64url')}`;
       const grant: PiTurnGrant = {
-        ...input, turn, calendarDiscovery: calendarDiscovery.getStore() ?? {}, discovered: new Set(), results: [], receipts: [], remote: { unverified: 0 },
+        ...input, turn, calendarDiscovery: calendarDiscovery.getStore() ?? {}, discovered: new Set(), results: [], writeOutcomes: [], receipts: [], remote: { unverified: 0 },
         azure: { catalogue: 'not_searched', attempts: 0, undiscoveredRefusals: 0 },
         actions: { count: 0 }, actionRuns: [], remoteTools: new Map(), identities: { asked: new Map(), reused: false },
         pushes: { count: 0 }, requests: { count: 0, completed: 0 },

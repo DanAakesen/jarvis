@@ -7,6 +7,8 @@ namespace Jarvis.PcHost;
 
 public sealed class WindowsUiAutomationProvider : IUiAutomationProvider
 {
+    // Keep extra cross-process state queries out of ordinary PC commands.
+    internal bool ObserveCheckedState { get; init; }
     private const int MaxVisitedElements = 1_000;
     private const int MaxTreeDepth = 12;
     private static readonly TimeSpan ObservationLimit = TimeSpan.FromSeconds(1);
@@ -116,7 +118,7 @@ public sealed class WindowsUiAutomationProvider : IUiAutomationProvider
         cancellationToken.ThrowIfCancellationRequested();
     }
 
-    private static void AddControl(AutomationElement element, ICollection<UiAutomationControl> controls)
+    private void AddControl(AutomationElement element, ICollection<UiAutomationControl> controls)
     {
         try
         {
@@ -146,11 +148,42 @@ public sealed class WindowsUiAutomationProvider : IUiAutomationProvider
                 canClick,
                 canType,
                 canScroll,
-                element));
+                element,
+                ObserveCheckedState && !isPassword ? TryObserveChecked(element, current.ControlType) : null));
         }
         catch (ElementNotAvailableException)
         {
         }
+    }
+
+    private static bool? TryObserveChecked(AutomationElement element, ControlType controlType)
+    {
+        try
+        {
+            if (element.TryGetCurrentPattern(TogglePattern.Pattern, out var toggle))
+            {
+                return ((TogglePattern)toggle).Current.ToggleState switch
+                {
+                    ToggleState.On => true,
+                    ToggleState.Off => false,
+                    _ => null,
+                };
+            }
+
+            if (controlType == ControlType.RadioButton &&
+                element.TryGetCurrentPattern(SelectionItemPattern.Pattern, out var selection))
+            {
+                return ((SelectionItemPattern)selection).Current.IsSelected;
+            }
+        }
+        catch (ElementNotAvailableException)
+        {
+        }
+        catch (InvalidOperationException)
+        {
+        }
+
+        return null;
     }
 
     private static bool HasPattern(AutomationElement element, AutomationPattern pattern) =>

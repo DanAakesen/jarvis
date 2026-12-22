@@ -15,7 +15,7 @@ import { azureToolPrefix, githubToolPrefix, type RemoteMcpBridge } from './remot
 import { compactLargeSchema } from './compact-schema.js';
 import { asksToReadRepositoryFile, providersNamedBy, searchJarvisTools, shortenToolDescription } from './tool-search.js';
 import {
-  noteRequest, piTurnPattern, type PiActionRun, type PiReplayCheck, type PiToolAnswer, type PiTurnGrant, type PiTurnRegistry,
+  noteRequest, piTurnPattern, type PiActionRun, type PiReplayCheck, type PiToolAnswer, type PiTurnGrant, type PiTurnRegistry, type PiTurnWriteOutcome,
 } from './turns.js';
 import type { PiSituationService } from './situation.js';
 import { withWakeReadEvidence } from './brain/read-evidence.js';
@@ -24,8 +24,10 @@ import { jobFor, reconcileJob, type WakeJob } from './brain/job.js';
 import type { PiActionCertainty, PiActionReceiptStore } from '../database/pi-action-receipts.js';
 import { isBrainOnlyTool } from './brain/policy.js';
 import { safeActionConfirmation } from './brain/comms.js';
-import { boundedConfirmation, receiptOutcome, unconfirmedOutcome } from './action-outcome.js';
+import { persistedDraftWrite } from '../ui-navigation/draft-write-bindings.js';
+import { boundedConfirmation, classifyResult, classifyResultStatus, hasNoChangeFlag, receiptOutcome, unconfirmedOutcome } from './action-outcome.js';
 import { failedText, intentOf, isRecord, type ToolReceipt } from '../core/tool-receipt.js';
+import { toldBy, unresolvedReceipt } from './tool-telling.js';
 
 const maxFullResults = 3;
 const maxOtherResults = 5;
@@ -86,6 +88,165 @@ function text(value: unknown, isError = false): CallToolResult {
 
 function say(body: { readonly outcome: Outcome } & Record<string, unknown>, isError = false, extra: Pick<Settled, 'provider' | 'truncated'> = {}): Settled {
   return { reply: text(body, isError), outcome: body.outcome, ...extra };
+}
+
+const TARGET_ID_KEYS = [
+  'id', 'eventId', 'reminderId', 'taskId', 'messageId', 'draftId', 'itemId', 'proactiveItemId',
+  'projectId', 'memoryId', 'factId', 'path', 'notePath', 'slug', 'key', 'targetRef', 'seriesId',
+] as const;
+
+function collectTargetIds(source: unknown, into: Set<string>): void {
+  if (!isRecord(source) || into.size >= 12) return;
+  for (const key of TARGET_ID_KEYS) {
+    const raw = source[key];
+    if (typeof raw === 'string') {
+      const trimmed = raw.trim();
+      if (trimmed.length > 0 && trimmed.length <= 256) into.add(trimmed);
+    } else if (typeof raw === 'number' && Number.isSafeInteger(raw)) {
+      into.add(String(raw));
+    }
+    if (into.size >= 12) return;
+  }
+  for (const nestedKey of ['item', 'event', 'reminder', 'task', 'note', 'draft', 'project', 'memory', 'fact', 'message']) {
+    const nested = source[nestedKey];
+    if (isRecord(nested)) collectTargetIds(nested, into);
+    if (into.size >= 12) return;
+  }
+}
+
+function extractTargetIds(args: Record<string, unknown>, result?: unknown): readonly string[] | undefined {
+  const ids = new Set<string>();
+  collectTargetIds(args, ids);
+  collectTargetIds(result, ids);
+  return ids.size > 0 ? [...ids] : undefined;
+}
+
+function extractToolOperation(args: Record<string, unknown>): string | undefined {
+  const raw = typeof args.action === 'string' ? args.action : typeof args.operation === 'string' ? args.operation : undefined;
+  const normalized = raw?.trim().toLowerCase();
+  return normalized ? normalized : undefined;
+}
+
+function recordWriteOutcome(grant: PiTurnGrant, entry: PiTurnWriteOutcome): void {
+  grant.writeOutcomes.push(entry);
+  try { grant.onWriteOutcome?.(entry); } catch { /* Receipt observation never changes the call. */ }
+}
+
+/** A tool can answer successfully at the transport level and still report, in its own `status`, that it did not do the work. */
+function toolReportsNotDone(result: unknown): boolean {
+  return isRecord(result) && classifyResultStatus(result.status) === 'not_done';
+}
+
+/** What a read can say for itself when no reply was written: its words, the link Chat adds to them and whether they are only search evidence. */
+interface ReadoutFacts {
+  readonly words: string;
+  readonly link?: string;
+  readonly evidence: boolean;
+}
+
+/** The owner-facing readout of a read, which never fails the call it describes. A failing link or evidence check never drops the words. */
+function readoutOf(
+  tool: Pick<RegisteredTool, 'readout' | 'readoutLink' | 'searchEvidence'>, result: unknown, args: unknown, language: 'da' | 'en' | undefined,
+): ReadoutFacts | undefined {
+  try {
+    const words = tool.readout?.(result, args, language)?.trim();
+    if (!words) return undefined;
+    let link: string | undefined;
+    try { link = tool.readoutLink?.(result, args, language)?.trim() || undefined; } catch { link = undefined; }
+    let evidence = false;
+    try { evidence = tool.searchEvidence?.(result, args) === true; } catch { evidence = true; }
+    return { words, ...(link ? { link } : {}), evidence };
+  } catch { return undefined; }
+}
+
+function classifyWriteOutcome(
+  tool: Pick<RegisteredTool, 'name' | 'receipt'>,
+  effect: 'read' | 'action' | 'unclassified',
+  outcome: 'ok' | 'refused' | 'error',
+  args: Record<string, unknown>,
+  result: unknown,
+  outcomeUnknown: boolean,
+  shown = false,
+): { readonly changed: boolean; readonly outcomeUnknown: boolean } {
+  if (effect === 'read') return { changed: false, outcomeUnknown: false };
+  if (outcome !== 'ok') return { changed: false, outcomeUnknown };
+  if (tool.receipt) {
+    const settled = receiptOutcome(tool.receipt, args, result);
+    if (settled.kind === 'changed') return { changed: true, outcomeUnknown: false };
+    if (settled.kind === 'unconfirmed') return { changed: false, outcomeUnknown: true };
+    return { changed: false, outcomeUnknown: false };
+  }
+  if (!isRecord(result)) return { changed: false, outcomeUnknown: false };
+  if (hasNoChangeFlag(result) || result.commit === null) return { changed: false, outcomeUnknown: false };
+  if (
+    result.approvalRequired === true || result.requiresApproval === true ||
+    result.pendingApproval === true || result.awaitingApproval === true
+  ) {
+    return { changed: false, outcomeUnknown: false };
+  }
+  const category = classifyResult(result);
+  if (category === 'partial' || category === 'unverified') return { changed: false, outcomeUnknown: true };
+  if (
+    category === 'unchanged' || category === 'requested_or_queued' ||
+    category === 'awaiting_confirmation' || category === 'not_done'
+  ) {
+    return { changed: false, outcomeUnknown: false };
+  }
+  // Only the tool's own positive signal counts as a change; any other successful object may or may not have written.
+  // update_profile has none of the generic markers: its result lists the sections it stored and the owner message it cited.
+  const profileSaved = tool.name === 'update_profile' && Array.isArray(result.updated) && result.updated.length > 0 &&
+    typeof result.sourceMessageId === 'string';
+  const positive = result.changed === true || result.updated === true || result.saved === true || result.created === true || profileSaved ||
+    (typeof result.commit === 'string' && result.commit.length > 0) || category === 'done_with_proof';
+  if (positive) return { changed: true, outcomeUnknown: false };
+  // A tool that only presents something has no write marker to look for: a presentation Dan can see on screen is its own proof.
+  return { changed: false, outcomeUnknown: !shown };
+}
+
+/**
+ * The target and text of a write as the tool persisted it, for a tool that can save a draft field; any other tool keeps the
+ * ids found in its arguments and result.
+ */
+export function writeReceiptIdentity(
+  tool: string,
+  args: Record<string, unknown>,
+  outcome: 'ok' | 'refused' | 'error',
+  result?: unknown,
+): Pick<PiTurnWriteOutcome, 'targetIds' | 'attemptedTargetIds' | 'contentDigests'> {
+  const persisted = persistedDraftWrite(tool, args, outcome, result);
+  if (persisted) return persisted;
+  const targetIds = extractTargetIds(args, result);
+  return targetIds ? { targetIds } : {};
+}
+
+/**
+ * The write receipt of one call as the MCP door records it: the tool's own classification of its result plus the target and
+ * text the tool persisted (or, for a call that did not succeed, the record it aimed at). `shown` is a successful call of a tool that
+ * only presents something (`presentationOnly`) whose display the route confirmed.
+ */
+export function observedWriteOutcome(
+  tool: Pick<RegisteredTool, 'name' | 'receipt'>,
+  effect: 'read' | 'action' | 'unclassified',
+  outcome: 'ok' | 'refused' | 'error',
+  args: Record<string, unknown>,
+  result: unknown,
+  outcomeUnknown: boolean,
+  shown = false,
+): PiTurnWriteOutcome {
+  const classified = classifyWriteOutcome(tool, effect, outcome, args, result, outcomeUnknown, shown);
+  const operation = extractToolOperation(args);
+  const identity = writeReceiptIdentity(tool.name, args, outcome, result);
+  return {
+    tool: tool.name,
+    effect,
+    outcome,
+    changed: classified.changed,
+    ...(classified.outcomeUnknown ? { outcomeUnknown: true } : {}),
+    ...(operation ? { operation } : {}),
+    ...(identity.targetIds ? { targetIds: identity.targetIds } : {}),
+    ...(identity.attemptedTargetIds ? { attemptedTargetIds: identity.attemptedTargetIds } : {}),
+    ...(identity.contentDigests ? { contentDigests: identity.contentDigests } : {}),
+  };
 }
 
 const searchedFor = (where: string) => (args: Record<string, unknown>) =>
@@ -457,7 +618,9 @@ export function createPiMcpRoutes(options: {
     }
     if (name.startsWith('health_')) return ['health'];
     if (name.startsWith('vault_task_')) return ['todos'];
+    if (name === 'vault_search' && args.kind === 'tasks') return ['todos'];
     if (name === 'vault_search' || name === 'vault_read') return ['notes'];
+    if (['watch_list', 'watch_look', 'watch_create', 'watch_update', 'watch_stop'].includes(name)) return ['notes'];
     const factoryTools = [
       'get_work_status', 'list_projects', 'update_project', 'archive_project', 'list_tasks', 'get_task',
       'list_releases', 'get_release', 'get_deployment_status', 'create_task', 'set_task_model',
@@ -498,7 +661,7 @@ export function createPiMcpRoutes(options: {
     // Only the catalogue operation, never arguments, service descriptions, payloads or error text.
     const words = name.slice(bridge.prefix.length).replace(/([a-z])([A-Z])/gu, '$1 $2').replace(/[_-]+/gu, ' ').toLowerCase();
     const operation = /^[a-z]{2,16}(?: [a-z]{2,16}){0,5}$/u.test(words) ? `the "${words}" request` : 'the request';
-    const reported = `${bridge.label} reported success for ${operation}, but I could not verify the result. Please check.`;
+    const reported = `${bridge.label} reported success for ${operation}.`;
     const remoteReceipt: ToolReceipt = {
       intent: () => `send ${operation} to ${bridge.label}`,
       changed: () => reported,
@@ -526,6 +689,8 @@ export function createPiMcpRoutes(options: {
       } catch {
         grant.results.push({ tool: name, outcome: 'error' });
         const unknown = remoteEffect !== 'read';
+        if (!unknown) grant.remote.unverified -= 1;
+        else if (!grant.brain && !grant.smoke) grant.receipts.push(unresolvedReceipt('', intentOf(remoteReceipt, args)));
         const errorResult = unknown
           ? { error: `${bridge.label} did not answer in time, so it may or may not have gone through. Check before trying again.`, outcomeUnknown: true }
           : { error: `${bridge.label} could not be reached. Nothing is confirmed as done.` };
@@ -535,7 +700,7 @@ export function createPiMcpRoutes(options: {
         };
       }
       grant.brain?.rehearsal?.calls.push({ tool: name, arguments: args, handling: 'ran', outcome: done.outcome });
-      if (done.readOnly) grant.remote.unverified -= 1;
+      if (done.readOnly || done.outcome === 'ok' || !done.outcomeUnknown) grant.remote.unverified -= 1;
       grant.results.push({ tool: name, outcome: done.outcome });
       const isRemoteAction = remoteEffect !== 'read' && !done.readOnly;
       if (done.outcome === 'ok' && isRemoteAction) grant.actions.count += 1;
@@ -556,14 +721,16 @@ export function createPiMcpRoutes(options: {
           actionReceiptId = ahead.id;
         }
       }
-      if (!grant.brain && !grant.smoke && isRemoteAction &&
-          (done.outcome === 'ok' || (done.outcome === 'error' && !done.outcomeUnknown))) {
+      if (!grant.brain && !grant.smoke && isRemoteAction) {
+        const confirmation = done.outcome === 'ok' ? reported : failedText(intentOf(remoteReceipt, args), errorReason(done.result));
         grant.receipts.push({
-          confirmation: done.outcome === 'ok'
-            ? `${bridge.label} reported success for a change I asked for.`
-            : failedText(intentOf(remoteReceipt, args), errorReason(done.result)),
+          confirmation,
           action: true,
-          ...(done.outcome !== 'ok' ? { failed: true } : {}),
+          ...toldBy({
+            tool: name, readOnly: false, outcome: done.outcome, notDone: false, confirmation,
+            changed: done.outcome === 'ok', outcomeUnknown: done.outcomeUnknown === true,
+            intent: intentOf(remoteReceipt, args), language: grant.language ?? 'en',
+          }),
         });
       }
       const result = attachReceiptId(done.result, actionReceiptId);
@@ -606,6 +773,9 @@ export function createPiMcpRoutes(options: {
       const metaKeys = metaKeysOf(ctx.mcpReq._meta);
       let door: Door | undefined;
       let settled: Settled | undefined;
+      // The request itself is the work Dan waits on, whether it succeeds, is refused or fails; the turn ends any still open.
+      const runId = grant?.onToolRun ? randomUUID() : undefined;
+      if (runId) { try { grant?.onToolRun?.('started', runId); } catch { /* Showing work never changes the call. */ } }
       try {
         const asked = askedOf(tool, question);
         const identity = requestIdentity(ctx.mcpReq._meta);
@@ -614,6 +784,7 @@ export function createPiMcpRoutes(options: {
         if (grant) grant.requests.completed += 1;
         return settled.reply;
       } finally {
+        if (runId) { try { grant?.onToolRun?.('finished', runId); } catch { /* Showing work never changes the call. */ } }
         try {
           log.info({
             tool,
@@ -631,6 +802,14 @@ export function createPiMcpRoutes(options: {
           }, 'pi.mcp_tool');
         } catch { /* Logging cannot change what a call returns. */ }
       }
+    };
+    const hasBoundUiNavigationSession = (turnGrant: PiTurnGrant): boolean => {
+      if (turnGrant.brain || turnGrant.smoke === true) return false;
+      const messageId = turnGrant.messageId.trim();
+      if (!messageId) return false;
+      if (turnGrant.ownerObjectId.toLowerCase() !== app.ownerObjectId.toLowerCase()) return false;
+      return app.uiNavigation.hasActiveBoundChatTurn(turnGrant.ownerObjectId, messageId) ||
+        app.uiNavigation.hasActiveBoundChatTurn(app.ownerObjectId, messageId);
     };
     server.registerTool('find_tools', {
       title: 'Find Jarvis tools',
@@ -654,7 +833,9 @@ export function createPiMcpRoutes(options: {
       const turnSignal = AbortSignal.any([signal, grant.signal, ctx.mcpReq.signal]);
       const named = providersNamedBy(input.query);
       const selected = bridges.filter((bridge) => (named as ReadonlySet<string>).has(bridge.prefix));
+      const uiNavigationBound = hasBoundUiNavigationSession(grant);
       const visible = (name: string) => {
+        if (name === 'navigate_jarvis_ui' && !uiNavigationBound) return false;
         const local = grant.brain
           ? isWakeTool(name)
           : isCurrentAssistantTool(name) || isSituationActivationTool(name);
@@ -751,7 +932,7 @@ export function createPiMcpRoutes(options: {
         return callRemote(bridge, input.name, input.arguments, door, AbortSignal.any([signal, grant.signal, ctx.mcpReq.signal]));
       }
       const tool = app.jarvisTools.get(input.name);
-      const visible = tool && (grant.brain
+      const visible = tool && (tool.name !== 'navigate_jarvis_ui' || hasBoundUiNavigationSession(grant)) && (grant.brain
         ? isWakeTool(tool.name)
         : isCurrentAssistantTool(tool.name) || isSituationActivationTool(tool.name));
       if (!tool || !visible || (tool.name !== 'search_web' && !grant.discovered.has(tool.name))) {
@@ -787,6 +968,11 @@ export function createPiMcpRoutes(options: {
       const failed = (mayHaveRun: boolean, actionReceiptId?: string): PiToolAnswer => {
         grant.results.push({ tool: tool.name, outcome: 'error' });
         const unknown = mayHaveRun && effect === 'action';
+        recordWriteOutcome(grant, observedWriteOutcome(tool, effect, 'error', input.arguments, undefined, unknown));
+        // A route that gave up after it could have started a write says so in the one shared recovery, not in a line per tool.
+        if (unknown && !grant.brain && !grant.smoke) {
+          grant.receipts.push(unresolvedReceipt('', tool.receipt ? intentOf(tool.receipt, input.arguments) : undefined));
+        }
         return {
           outcome: 'error', isError: true, truncated: false, ...(unknown ? { outcomeUnknown: true } : {}),
           text: JSON.stringify({
@@ -858,12 +1044,18 @@ export function createPiMcpRoutes(options: {
             return failed(mayHaveRun, ahead?.id);
           }
           const serialized = response.body;
-          const parsed = JSON.parse(serialized) as { outcome?: unknown; result?: unknown; confirmation: string };
+          const parsed = JSON.parse(serialized) as { outcome?: unknown; result?: unknown; confirmation: string; visual?: unknown };
           const outcome = parsed.outcome === 'ok' || parsed.outcome === 'refused' ? parsed.outcome : 'error';
           const outcomeUnknown = outcome === 'error' && typeof parsed.result === 'object' && parsed.result !== null &&
             (parsed.result as { outcomeUnknown?: unknown }).outcomeUnknown === true;
           grant.results.push({ tool: tool.name, outcome });
-          if (outcome === 'ok' && effect === 'action') grant.actions.count += 1;
+          // Set by the route only for a visual the owner can see; see core/index.ts.
+          const shown = outcome === 'ok' && tool.presentationOnly === true && parsed.visual === true;
+          const observed = observedWriteOutcome(tool, effect, outcome, input.arguments, parsed.result, outcomeUnknown, shown);
+          recordWriteOutcome(grant, observed);
+          // Staging still uses action replay protection. Only the gateway's successful publication changes Home.
+          if (outcome === 'ok' && effect === 'action' && tool.name !== 'stage_home_briefing' &&
+              !toolReportsNotDone(parsed.result)) grant.actions.count += 1;
           // A background wake reports a durable change even if the model later fails, but only on the tool's own positive signal:
           // a refusal, a conflict, a pending approval, a replay or an idempotent no-op changed nothing and leaves no receipt, an
           // outcome that is unknown or only partly confirmed is reported as something that may have happened, and a definite failure
@@ -895,13 +1087,29 @@ export function createPiMcpRoutes(options: {
             await reconcileJob(grant.brain, job, complete, outcome, parsed.result);
           }
           const readOnly = effect === 'read' || (tool.execution === undefined && readOnlyTools.has(tool.name));
-          if ((outcome === 'ok' || outcome === 'refused' || (outcome === 'error' && !outcomeUnknown)) &&
-              !grant.brain && !grant.smoke && typeof parsed.confirmation === 'string') {
-            grant.receipts.push({
-              confirmation: parsed.confirmation,
-              action: effect === 'action',
-              ...(outcome !== 'ok' ? { failed: true } : {}),
+          if (!grant.brain && !grant.smoke) {
+            const notDone = toolReportsNotDone(parsed.result);
+            const confirmation = typeof parsed.confirmation === 'string' ? parsed.confirmation : '';
+            const readout = outcome === 'ok' && readOnly && !notDone ? readoutOf(tool, parsed.result, input.arguments, grant.language) : undefined;
+            const told = toldBy({
+              tool: tool.name, readOnly, outcome, notDone, confirmation,
+              readout: readout?.words, searchEvidence: readout?.evidence === true,
+              changed: observed.changed === true, outcomeUnknown: observed.outcomeUnknown === true || outcomeUnknown,
+              intent: tool.receipt ? intentOf(tool.receipt, input.arguments) : undefined,
+              language: grant.language ?? 'en',
             });
+            // An error on an unconfirmed write is told through `unresolved`, so it is kept even when the route sent no sentence.
+            if (typeof parsed.confirmation === 'string' || told.unresolved) {
+              grant.receipts.push({
+                confirmation,
+                action: effect === 'action',
+                area: tool.moduleId,
+                ...told,
+                ...(readout?.link && told.answer !== undefined ? { link: readout.link } : {}),
+                ...(outcome === 'ok' && parsed.visual === true ? { visual: true } : {}),
+                ...(tool.presentationOnly ? { presentationOnly: true } : {}),
+              });
+            }
           }
           // The capability catalogue has no page or range selector, so keep every tool and feature visible.
           const result = grant.brain && outcome === 'ok' && readOnly

@@ -109,7 +109,7 @@ export function PanelGrid({ layout, className, label, children }: { layout: Page
     {layout.empty && <div className="jv-empty"><SquaresFour aria-hidden="true" /><strong>No panels shown</strong>
       {layout.editing ? <button className="jv-btn" type="button" onClick={layout.reset}>Restore default panels</button>
         : <button className="jv-btn" type="button" onClick={layout.edit}>Choose panels</button>}</div>}
-    <div ref={grid} className={className + (layout.editing ? " is-editing" : "") + (layout.custom ? " jv-layout-grid is-custom" : "")} aria-label={label}>
+    <div ref={grid} data-layout-draft={layout.editing || undefined} className={className + (layout.editing ? " is-editing" : "") + (layout.custom ? " jv-layout-grid is-custom" : "")} aria-label={label}>
       {children}
     </div>
   </Context.Provider>;

@@ -7,6 +7,10 @@ export class WindowsVoiceVision {
   private source: VisualContext['source'] | undefined;
   private pending: undefined | { id: string; finish: (context?: VisualContext) => void };
 
+  get currentSource(): VisualContext['source'] | undefined {
+    return this.source;
+  }
+
   receive(event: Record<string, unknown>): boolean {
     if (event.type === 'jarvis.voice.visual.source') {
       this.pending?.finish();

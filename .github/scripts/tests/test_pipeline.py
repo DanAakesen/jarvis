@@ -68,11 +68,10 @@ class QualificationTests(unittest.TestCase):
         self.assertEqual({check for check, needed in selected.items() if needed}, {"python"})
 
     def test_pi_skill_copied_into_the_backend_image_selects_backend_deploy(self):
-        skill = "agents/pi/skills/jarvis-brain/SKILL.md"
-        self.assertEqual(deploy_parts(skill), {"backend"})
-        self.assertTrue(selection([skill])["backend"])
-        for other in ("agents/pi/skills/jarvis-workers/SKILL.md", "agents/pi/instructions.md",
-                      "agents/pi/voice-instructions.md"):
+        for bundled in ("agents/pi/skills/jarvis-brain/SKILL.md", "agents/pi/voice-instructions.md"):
+            self.assertEqual(deploy_parts(bundled), {"backend"}, bundled)
+            self.assertTrue(selection([bundled])["backend"], bundled)
+        for other in ("agents/pi/skills/jarvis-workers/SKILL.md", "agents/pi/instructions.md"):
             self.assertEqual(deploy_parts(other), set())
             selected = selection([other])
             self.assertEqual({c for c, on in selected.items() if on}, {"backend", "python"}, other)
@@ -89,6 +88,7 @@ class QualificationTests(unittest.TestCase):
         self.assertTrue(selection([".agents/skills/jarvis-design/SKILL.md"])["python"])
         self.assertFalse(any(selection([".agents/skills/jarvis-design/SKILL.md"])[c] for c in CHECKS if c != "python"))
         self.assertEqual(deploy_parts(".github/scripts/pi_backend_configuration.py"), {"infra"})
+        self.assertEqual(deploy_parts(".github/scripts/live_trial_configuration.py"), {"infra"})
 
     def test_mirror_path_rule_also_runs_the_backend_drift_test(self):
         engine = selection(["apps/vault-mirror/src/engine/normalize.ts"])
@@ -629,6 +629,49 @@ class DeployWorkflowTests(unittest.TestCase):
         self.assertIn("@secure()", bicep)
         self.assertIn("JARVIS_PI_MCP_SECRET", bicep)
         self.assertIn("JARVIS_PI_AZURE_MCP_URL", bicep)
+
+    def test_bicep_carries_the_opt_in_live_pair_from_the_running_app_without_enabling_it(self):
+        script = (ROOT / ".github/scripts/deploy_bicep.sh").read_text()
+        bicep = (ROOT / "infra/main.bicep").read_text()
+        for name in ("JARVIS_LIVE_TRIAL_DEPLOYMENT", "JARVIS_LIVE_TRIAL_BACKEND_DEPLOYMENT"):
+            self.assertIn(f"name=='{name}'", script)
+            self.assertIn(f"name: '{name}'", bicep)
+        self.assertIn("live_trial_configuration.py", script)
+        self.assertIn('liveTrialConfiguration="$live_trial_configuration"', script)
+        self.assertIn("param liveTrialConfiguration object = {}", bicep)
+        self.assertIn("liveTrialConfigured ? [", bicep)
+        self.assertIn(".github/scripts/live_trial_configuration.py", (ROOT / ".github/workflows/deploy.yml").read_text())
+
+    def test_bicep_omits_obsolete_62_deployments_and_keeps_serialized_chain(self):
+        bicep = (ROOT / "infra/main.bicep").read_text()
+        self.assertNotIn("gpt-6.2-astra", bicep)
+        self.assertNotIn("gpt-6.2-sol", bicep)
+        self.assertNotIn("gpt62AstraDeployment", bicep)
+        self.assertNotIn("gpt62SolDeployment", bicep)
+        self.assertNotIn("gpt-live-1", bicep)
+        self.assertNotIn("gpt-6.3-astra-2026-12-11", bicep)
+        deployments = re.findall(
+            r"resource\s+(\w+)\s+'Microsoft\.CognitiveServices/accounts/deployments@2024-10-01'\s*=\s*\{(.*?)\n\}",
+            bicep,
+            re.S,
+        )
+        names = [res_name for res_name, _ in deployments]
+        self.assertEqual(
+            names,
+            [
+                "gptRealtime21Deployment",
+                "maiTranscribe2StreamingDeployment",
+                "memoryEmbeddingDeployment",
+                "memoryEmbeddingLargeDeployment",
+                "gpt6LunaVisionDeployment",
+                "gpt61TerraChatDeployment",
+                "decision1Deployment",
+                "decision11Deployment",
+            ],
+        )
+        blocks = dict(deployments)
+        self.assertRegex(blocks["maiTranscribe2StreamingDeployment"], r"capacity:\s*10\b")
+        self.assertRegex(blocks["gpt61TerraChatDeployment"], r"dependsOn:\s*\[\s*gpt6LunaVisionDeployment\s*\]")
 
 
 if __name__ == "__main__":

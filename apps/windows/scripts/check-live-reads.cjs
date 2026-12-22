@@ -219,7 +219,12 @@ app.whenReady().then(async()=>{
       await press("Settings");
       const mismatch=[];
       for(const [group,fields] of Object.entries(fieldsFor(report))){
-        await press(group,'[aria-label="Settings categories"] button');
+        if(group==="Role models"||group==="Models"){
+          await press("Models",'[aria-label="Settings categories"] button');await press("Assignments",'[aria-label="Model settings"] button');
+          const show=[...document.querySelectorAll("button")].find(b=>b.innerText==="Show"&&b.ariaExpanded==="false");
+          if(show){show.click();await pause();}
+        }
+        else await press(group,'[aria-label="Settings categories"] button');
         const controls=[...document.querySelectorAll(".settings-fields :is(select,input,textarea)")];
         for(const field of fields){
           const el=controls.find(c=>c.closest("label")?.firstChild?.textContent===field.label);

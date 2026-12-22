@@ -7,6 +7,11 @@ export interface XWatch {
   delivery: 'inbox' | 'push';
   enabled: boolean;
 }
+export type SourcePriority = 'critical' | 'high' | 'normal';
+export interface NewsFeedItem { url: string; priority: SourcePriority }
+export interface PrioritizedXWatch extends XWatch { priority: SourcePriority }
+export function isSourcePriority(value: unknown): value is SourcePriority;
+export function normalizePrioritizedXWatches(value: unknown): PrioritizedXWatch[] | null;
 export interface XWatchlist { watches: XWatch[] }
 export const defaultTiboResetWatch: Readonly<XWatch>;
 export function normalizeXWatchHandle(input: string): string | null;
@@ -57,9 +62,27 @@ export declare const appearanceDefaults: Readonly<{
   theme: 'system'; accent: '#FFB45C'; 'accent-secondary': '#5F9FF9'; 'card-glow': 'primary';
   'card-glow-color': '#FFB45C'; gradient: 85; frost: 60; glass: 48;
   'app-icon': 'orange'; 'opening-screen': true; 'background-motion': true;
-  background: 'living-aurora'; glow: 1; motion: 'full'; radius: 24; density: 'cosy';
+  background: 'living-aurora'; backdrop: 'dots'; glow: 1; motion: 'full'; radius: 24; density: 'cosy';
   themes: readonly AppearanceTheme[];
 }>;
+
+export type BackdropMode = 'dots' | 'color' | 'image';
+export declare const backdropModes: readonly BackdropMode[];
+export declare const backdropImageRevisionPattern: string;
+export declare const backdropImageLimits: Readonly<{ uploadBytes: number; storedBytes: number; longestEdge: number; inputPixels: number }>;
+export declare const backdropContrast: Readonly<{ muted: 4.5; faint: 3 }>;
+export declare const backdropPalettes: Readonly<Record<'dark' | 'light', Readonly<{ page: string; muted: string; faint: string; worst: string }>>>;
+export declare function isBackdropRevision(value: unknown): value is string;
+export declare function isBackdropSelection(values: { backdrop?: unknown; 'backdrop-color'?: unknown; 'backdrop-image'?: unknown }): boolean;
+export declare function contrastRatio(first: string | readonly number[], second: string | readonly number[]): number;
+export declare function backdropPageAmount(worst: string, mode: 'dark' | 'light'): number;
+export declare function readableBackdropColor(color: string, mode: 'dark' | 'light'): string;
+export declare function backdropScrimOpacity(mode: 'dark' | 'light'): number;
+export declare const backdropVeilGrid: Readonly<{ longestEdge: 256; cell: 8 }>;
+export interface BackdropToneGrid { columns: number; rows: number; lightest: Uint8Array; darkest: Uint8Array }
+export interface BackdropVeil { columns: number; rows: number; alpha: Uint8Array }
+export declare function backdropToneGrid(rgba: ArrayLike<number>, width: number, height: number): BackdropToneGrid;
+export declare function backdropVeil(grid: BackdropToneGrid, mode: 'dark' | 'light'): BackdropVeil;
 
 export type AppearancePreferences = {
   theme: 'light' | 'dark' | 'system';
@@ -72,6 +95,9 @@ export type AppearancePreferences = {
   'card-glow-color'?: string;
   'surface-tint'?: string;
   background?: 'living-aurora' | 'daylight-studio';
+  backdrop?: BackdropMode;
+  'backdrop-color'?: string;
+  'backdrop-image'?: string;
   glow?: number;
   motion?: 'full' | 'calm' | 'reduced';
   radius?: number;
@@ -102,7 +128,7 @@ export interface AppearanceFieldDefinition {
 }
 export declare const appearanceFieldRegistry: Readonly<Record<keyof AppearancePreferences, AppearanceFieldDefinition>>;
 export declare const appearanceFieldSchemas: Readonly<Record<keyof AppearancePreferences, AppearanceFieldSchema>>;
-export declare const appearanceClearableKeys: readonly (AppearanceSurfaceKey | 'accent' | 'accent-secondary' | 'surface-tint' | 'card-glow-color' | 'theme-id')[];
+export declare const appearanceClearableKeys: readonly (AppearanceSurfaceKey | 'accent' | 'accent-secondary' | 'surface-tint' | 'card-glow-color' | 'theme-id' | 'backdrop-color' | 'backdrop-image')[];
 export declare function isAppearanceThemeId(value: unknown): value is string;
 export declare function isAppearanceTheme(value: unknown): value is AppearanceTheme;
 export declare function isAppearanceThemes(value: unknown): value is AppearanceTheme[];
@@ -110,7 +136,7 @@ export declare function isValidAppearanceThemeId(themeId: unknown, themes?: read
 export declare function isAppearanceFieldValue(key: string, value: unknown): boolean;
 export interface AppearanceSnapshot {
   appearance: AppearancePreferences;
-  effective: Required<Omit<AppearancePreferences, AppearanceSurfaceKey | 'surface-tint' | 'theme-id'>> & Record<AppearanceSurfaceKey | 'surface-tint' | 'theme-id', string | null>;
+  effective: Required<Omit<AppearancePreferences, AppearanceSurfaceKey | 'surface-tint' | 'theme-id' | 'backdrop-color' | 'backdrop-image'>> & Record<AppearanceSurfaceKey | 'surface-tint' | 'theme-id' | 'backdrop-color' | 'backdrop-image', string | null>;
   options: {
     orbPresets: typeof appearanceOrbPresets;
     builtInThemeAccents?: typeof appearanceBuiltInThemeAccents;
@@ -438,15 +464,56 @@ export interface ModelDeployment {
   capabilities: ModelCapability[];
   reasoningEfforts: ReasoningEffort[];
 }
+export interface CodexModelOption {
+  id: string;
+  name?: string;
+  defaultReasoningEffort?: string;
+  reasoningEfforts: string[];
+}
+export interface CodexModelCatalogue {
+  source: 'runner';
+  codexCliVersion: string;
+  codexAcpVersion?: string;
+  generatedAt?: string;
+  publishedAt?: string;
+  runnerDigest?: string;
+  models: CodexModelOption[];
+}
+export function isCodexModelId(value: unknown): value is string;
+export function isCodexReasoningEffort(value: unknown): value is string;
+export function isCodexModelCatalogue(value: unknown): value is CodexModelCatalogue;
 export interface ModelCatalogue {
   source: 'arm' | 'fallback';
   deployments: ModelDeployment[];
   reason?: string;
+  codex?: CodexModelCatalogue;
+  codexReason?: string;
+  codexReasonCode?: CodexSourceUnavailableReason;
+}
+export type CodexSourceUnavailableReason = 'not_configured' | 'not_published' | 'invalid' | 'oversized' | 'unavailable';
+export interface CodexModelSourceStatus {
+  status: 'unavailable';
+  reason: CodexSourceUnavailableReason;
 }
 export function isModelCatalogue(value: unknown): value is ModelCatalogue;
+export interface PiSettings {
+  model: string;
+  reasoningEffort: string;
+  version: string;
+  models: string[];
+  reasoningEffortsByModel: Record<string, string[]>;
+}
+export interface PiSettingsUpdate {
+  model: string;
+  reasoningEffort: string;
+  expectedVersion: string;
+}
+export const piSettingsUpdateSchema: Readonly<Record<string, unknown>>;
+export function isPiSettings(value: unknown): value is PiSettings;
+export function isPiSettingsUpdate(value: unknown): value is PiSettingsUpdate;
 export const generatedViewRenderers: readonly [
   'table', 'list', 'detail', 'text', 'timeline', 'chart', 'task-card', 'status', 'image', 'html-app',
-  'knowledge-graph', 'code', 'map',
+  'knowledge-graph', 'code', 'map', 'calendar-schedule',
 ];
 export const htmlArtifactByteLimit: 524288;
 export const generatedViewActionTypes: readonly ['open-route', 'open-link', 'call-tool', 'window'];
@@ -568,6 +635,7 @@ export function isAppleMapsView(value: unknown): value is AppleMapsViewData;
 
 export type GeneratedView =
   | (GeneratedViewBase & { renderer: 'map'; data: AppleMapsViewData })
+  | (GeneratedViewBase & { renderer: 'calendar-schedule'; data: NativeResultScheduleData & { viewId: string } })
   | (GeneratedViewBase & {
     renderer: 'table';
     data: { columns: string[]; rows: (string | number | boolean | null)[][] };
@@ -613,6 +681,8 @@ export interface HtmlArtifact {
   sources: HtmlArtifactSource[];
   createdAt: string;
   pinned: boolean;
+  /** Revision this read returned (a positive integer); absent from servers that predate versioned reads. */
+  version?: number;
 }
 
 export type WorkspaceItemKind = 'research' | 'html_app' | 'image' | 'knowledge_graph';
@@ -682,6 +752,100 @@ export interface WorkspaceDevice {
 export const workspaceDeviceKinds: readonly WorkspaceDeviceKind[];
 export const workspaceCommandTargets: readonly WorkspaceCommandTarget[];
 
+export type WorkspaceControlV1Action = 'open' | 'select' | 'resume';
+export type WorkspaceControlExtendedAction =
+  | 'activate' | 'enable' | 'disable' | 'append' | 'replace' | 'save' | 'grow' | 'shrink' | 'move-before' | 'move-after';
+export type WorkspaceControlAction = WorkspaceControlV1Action | WorkspaceControlExtendedAction;
+export const workspaceControlV1Actions: readonly WorkspaceControlV1Action[];
+export const workspaceControlExtendedActions: readonly WorkspaceControlExtendedAction[];
+export const workspaceControlActions: readonly WorkspaceControlAction[];
+
+export type WorkspaceShowDataTopic = 'steps' | 'sleep' | 'training' | 'tasks' | 'calendar' | 'usage' | 'note';
+export type WorkspaceShowDataPeriod = 'today' | 'tomorrow' | 'last_month' | 'week' | 'month';
+export type WorkspaceShowDataStepsPeriod = 'today' | 'week' | 'month';
+export type WorkspaceShowDataTrendPeriod = 'week' | 'month' | 'last_month';
+export type WorkspaceShowDataTaskPeriod = 'today' | 'tomorrow';
+export type WorkspaceShowDataCalendarPeriod = WorkspaceShowDataPeriod;
+export type WorkspaceShowDataCalendarFreePeriod = 'today' | 'tomorrow';
+export type WorkspaceShowDataScope = 'work' | 'personal' | 'all';
+export type WorkspaceShowDataFilter = 'overdue' | 'free';
+export const workspaceShowDataTopics: readonly WorkspaceShowDataTopic[];
+export const workspaceShowDataPeriods: readonly WorkspaceShowDataPeriod[];
+export const workspaceShowDataStepsPeriods: readonly WorkspaceShowDataStepsPeriod[];
+export const workspaceShowDataTrendPeriods: readonly WorkspaceShowDataTrendPeriod[];
+export const workspaceShowDataTaskPeriods: readonly WorkspaceShowDataTaskPeriod[];
+export const workspaceShowDataCalendarPeriods: readonly WorkspaceShowDataCalendarPeriod[];
+export const workspaceShowDataCalendarFreePeriods: readonly WorkspaceShowDataCalendarFreePeriod[];
+export const workspaceShowDataTopicPeriods: Readonly<{
+  steps: readonly WorkspaceShowDataStepsPeriod[];
+  sleep: readonly WorkspaceShowDataTrendPeriod[];
+  training: readonly WorkspaceShowDataTrendPeriod[];
+  tasks: readonly WorkspaceShowDataTaskPeriod[];
+  calendar: readonly WorkspaceShowDataCalendarPeriod[];
+  usage: readonly WorkspaceShowDataTrendPeriod[];
+}>;
+export const workspaceShowDataScopes: readonly WorkspaceShowDataScope[];
+export const workspaceShowDataFilters: readonly WorkspaceShowDataFilter[];
+
+export interface WorkspaceCalendarAvailabilitySlot {
+  /** Canonical UTC ISO 8601 timestamp with milliseconds and Z suffix. */
+  start: string;
+  /** Canonical UTC ISO 8601 timestamp with milliseconds and Z suffix. */
+  end: string;
+}
+
+/** Server-populated verified personal-calendar free availability for one owner-local day (#2563). */
+export interface WorkspaceCalendarAvailability {
+  /** Valid IANA time zone identifier for the owner-local day. */
+  timeZone: string;
+  /** Canonical UTC ISO 8601 timestamp with milliseconds and Z marking local day start. */
+  start: string;
+  /** Canonical UTC ISO 8601 timestamp with milliseconds and Z marking next local day start (DST aware). */
+  end: string;
+  /** Integer minimum free-slot duration in minutes (15..480). */
+  minimumMinutes: number;
+  /** Sorted, disjoint, in-range slots each >= minimumMinutes (at most 100; [] means verified none). */
+  slots: readonly WorkspaceCalendarAvailabilitySlot[];
+}
+
+export function isWorkspaceNotePath(value: unknown): value is string;
+export function isWorkspaceControlText(value: unknown): value is string;
+export function isWorkspaceCalendarAvailability(value: unknown): value is WorkspaceCalendarAvailability;
+
+export type WorkspaceControlShowDataCapability =
+  | { topic: 'steps'; periods?: readonly WorkspaceShowDataStepsPeriod[] }
+  | { topic: 'sleep' | 'usage'; periods?: readonly WorkspaceShowDataTrendPeriod[] }
+  | { topic: 'training'; periods?: readonly WorkspaceShowDataTrendPeriod[]; muscle?: true }
+  | { topic: 'tasks'; periods?: readonly WorkspaceShowDataTaskPeriod[]; scopes?: readonly WorkspaceShowDataScope[]; filters?: readonly ['overdue'] }
+  | { topic: 'calendar'; periods?: readonly WorkspaceShowDataCalendarPeriod[]; filters?: readonly ['free'] }
+  | { topic: 'note' };
+
+export interface WorkspaceControlEntry {
+  /** Opaque per-client reference, valid only for the revision it was sent with. */
+  ref: string;
+  /** Compact user-facing label; never a note body, hidden field or history. */
+  label: string;
+  actions: readonly WorkspaceControlAction[];
+  /** Required on v2 toggle entries (which offer both `enable` and `disable`); forbidden otherwise. */
+  checked?: boolean;
+}
+/** What the focused Windows surface offers for context-aware control (#2553, #2563). Ephemeral: never logged or stored. */
+export interface WorkspaceControlContext {
+  /** Omitted on v1; `2` when the backend advertised `windowsControlVersion: 2`. */
+  version?: 2;
+  revision: string;
+  /** The focused Windows surface by its own name, such as tasks, notes or chat. */
+  surface: string;
+  /** Visible targets in display order (at most 40). */
+  targets: readonly WorkspaceControlEntry[];
+  /** Recent items, most recent first (at most 10). */
+  recent: readonly WorkspaceControlEntry[];
+  /** Optional v2 bounded show-data capabilities (at most 7 unique topics). Omitted means no show-data. */
+  showData?: readonly WorkspaceControlShowDataCapability[];
+}
+export const workspaceControlContextSchema: Readonly<Record<string, unknown>>;
+export function isWorkspaceControlContext(value: unknown): value is WorkspaceControlContext;
+
 export interface WorkspaceSnapshot {
   windows: readonly WorkspaceSnapshotWindow[];
   /** The kind of device this tab runs on; older pages omit it. */
@@ -689,6 +853,8 @@ export interface WorkspaceSnapshot {
   contextPanelOpen: boolean;
   frame?: HtmlArtifactFrame;
   view?: WorkspaceView;
+  /** Optional; older clients and other surfaces omit it. */
+  controlContext?: WorkspaceControlContext;
 }
 
 export interface WorkspacePin {
@@ -702,6 +868,121 @@ export interface WorkspacePinsResponse {
 export const workspaceViewIdSchema: Readonly<Record<string, unknown>>;
 export const workspacePinSchema: Readonly<Record<string, unknown>>;
 export const workspacePinPutSchema: Readonly<Record<string, unknown>>;
+
+export type VoiceSettingsScope = 'shared' | 'windows' | 'iphone';
+export type VoiceSupportedVoice =
+  | 'cedar' | 'marin' | 'alloy' | 'ash' | 'ballad' | 'coral' | 'echo' | 'sage' | 'shimmer' | 'verse';
+export type VoiceTurnDetectionEagerness = 'auto' | 'low' | 'medium' | 'high';
+export type VoiceNoiseReduction = 'near_field' | 'far_field' | 'off';
+
+export interface VoiceSpeedOptions {
+  readonly min: number;
+  readonly max: number;
+  readonly step: number;
+}
+
+export interface VoiceSettingsOptions {
+  readonly voices: readonly VoiceSupportedVoice[];
+  readonly turnDetectionEagerness: readonly VoiceTurnDetectionEagerness[];
+  readonly noiseReduction: readonly VoiceNoiseReduction[];
+  readonly speed: VoiceSpeedOptions | null;
+  readonly interruptResponse: boolean;
+}
+
+export interface VoiceSettingsResponse {
+  readonly revision: string;
+  readonly scope: VoiceSettingsScope;
+  readonly voice: VoiceSupportedVoice;
+  readonly turnDetectionEagerness: VoiceTurnDetectionEagerness;
+  readonly startupGreetingEnabled: boolean;
+  readonly noiseReduction: VoiceNoiseReduction;
+  readonly interruptResponse: boolean;
+  readonly speed: number;
+  readonly options: VoiceSettingsOptions;
+  readonly appliesTo: 'next_session';
+}
+
+export interface VoiceSettingsPatch {
+  readonly expectedRevision: string;
+  readonly scope?: VoiceSettingsScope;
+  readonly voice?: VoiceSupportedVoice | null;
+  readonly turnDetectionEagerness?: VoiceTurnDetectionEagerness | null;
+  readonly startupGreetingEnabled?: boolean | null;
+  readonly noiseReduction?: VoiceNoiseReduction | null;
+  readonly interruptResponse?: boolean | null;
+  readonly speed?: number | null;
+}
+
+export type VoiceEnglishStyle = 'natural' | 'british_masculine';
+
+export interface VoiceSettingsResponseV2 extends VoiceSettingsResponse {
+  readonly englishStyle: VoiceEnglishStyle;
+  readonly options: VoiceSettingsOptions & { readonly englishStyle: readonly VoiceEnglishStyle[] };
+}
+
+export interface VoiceSettingsPatchV2 extends VoiceSettingsPatch {
+  readonly englishStyle?: VoiceEnglishStyle | null;
+}
+
+/** `realtime` is GPT-Realtime 2.1 on `/voice`; `live` is GPT-Live 1.2 on `/voice/live`. */
+export type VoiceModel = 'realtime' | 'live';
+
+export interface VoiceModelOption {
+  readonly id: VoiceModel;
+  readonly available: boolean;
+}
+
+/** `?scope=windows|iphone&version=3`: `englishStyle` and `options.englishStyle` appear for `windows` only. */
+export interface VoiceSettingsResponseV3 extends VoiceSettingsResponse {
+  readonly scope: 'windows' | 'iphone';
+  readonly voiceModel: VoiceModel;
+  readonly englishStyle?: VoiceEnglishStyle;
+  readonly options: VoiceSettingsOptions & {
+    readonly voiceModels: readonly VoiceModelOption[];
+    readonly englishStyle?: readonly VoiceEnglishStyle[];
+  };
+}
+
+export interface VoiceSettingsPatchV3 extends VoiceSettingsPatchV2 {
+  readonly voiceModel?: VoiceModel | null;
+}
+
+/** `422` body of a v3 `PATCH` that asks for a model the backend reports unavailable; nothing is saved. */
+export interface VoiceModelUnavailableResponse {
+  readonly error: 'voice_model_unavailable';
+  readonly model: VoiceModel;
+  readonly message: string;
+  readonly current: VoiceSettingsResponseV3;
+}
+
+export const voiceSettingsScopes: readonly VoiceSettingsScope[];
+export const voiceEnglishStyleOptions: readonly VoiceEnglishStyle[];
+export const voiceDefaultWindowsEnglishStyle: VoiceEnglishStyle;
+export const voiceModelOptions: readonly VoiceModel[];
+export const voiceDefaultModel: VoiceModel;
+export function isVoiceEnglishStyle(value: unknown): value is VoiceEnglishStyle;
+export function isVoiceModel(value: unknown): value is VoiceModel;
+export function isVoiceSettingsPatchV2(value: unknown): value is VoiceSettingsPatchV2;
+export function isVoiceSettingsResponseV2(value: unknown): value is VoiceSettingsResponseV2;
+export function isVoiceSettingsPatchV3(value: unknown): value is VoiceSettingsPatchV3;
+export function isVoiceSettingsResponseV3(value: unknown): value is VoiceSettingsResponseV3;
+export const voiceSupportedVoices: readonly VoiceSupportedVoice[];
+export const voiceTurnDetectionEagernessOptions: readonly VoiceTurnDetectionEagerness[];
+export const voiceNoiseReductionOptions: readonly VoiceNoiseReduction[];
+export const voiceSpeedOptions: Readonly<VoiceSpeedOptions>;
+export const voiceDefaultSpeed: number;
+export const voiceInterruptResponseSupported: boolean;
+export const voiceSettingsRevisionPattern: RegExp;
+
+export function isVoiceSettingsScope(value: unknown): value is VoiceSettingsScope;
+export function isVoiceSupportedVoice(value: unknown): value is VoiceSupportedVoice;
+export function isVoiceTurnDetectionEagerness(value: unknown): value is VoiceTurnDetectionEagerness;
+export function isVoiceNoiseReduction(value: unknown): value is VoiceNoiseReduction;
+export function isVoiceSettingsRevision(value: unknown): value is string;
+export function normalizeVoiceSpeed(value: unknown): number | null;
+export function isVoiceSpeed(value: unknown): value is number;
+export function isVoiceSettingsPatch(value: unknown): value is VoiceSettingsPatch;
+export function isVoiceSettingsResponse(value: unknown): value is VoiceSettingsResponse;
 export const workspacePinResponseSchema: Readonly<Record<string, unknown>>;
 export const workspacePinsResponseSchema: Readonly<Record<string, unknown>>;
 export function isWorkspacePin(
@@ -748,6 +1029,37 @@ export type WorkspaceCommand = { target?: WorkspaceCommandTarget } & (
   | { commandId: string; operation: 'navigate'; page: 'factory'; taskId?: string; issueNumber?: number }
   | { commandId: string; operation: 'navigate'; page: Exclude<WorkspaceNavigationPage, 'settings' | 'factory'> }
   | { commandId: string; operation: 'voice-window'; target?: 'phone'; action: 'previous' | 'next' | 'close' }
+  /** Acts on one target the snapshot's controlContext advertised: same revision, a listed ref and one of its actions. */
+  | { commandId: string; operation: 'control'; revision: string; ref: string; action: WorkspaceControlV1Action }
+  | { commandId: string; operation: 'control'; target?: 'desktop'; revision: string; ref: string; action: 'activate' | 'enable' | 'disable' | 'save' | 'grow' | 'shrink' }
+  | { commandId: string; operation: 'control'; target?: 'desktop'; revision: string; ref: string; action: 'append'; text: string }
+  | { commandId: string; operation: 'control'; target?: 'desktop'; revision: string; ref: string; action: 'replace'; match: string; text: string }
+  | { commandId: string; operation: 'control'; target?: 'desktop'; revision: string; ref: string; action: 'move-before' | 'move-after'; relativeRef: string }
+  /** Opens a bounded Windows data surface or note by topic (#2563). */
+  | { commandId: string; operation: 'show-data'; target?: 'desktop'; topic: 'steps'; period?: WorkspaceShowDataStepsPeriod }
+  | { commandId: string; operation: 'show-data'; target?: 'desktop'; topic: 'sleep' | 'usage'; period?: WorkspaceShowDataTrendPeriod }
+  | { commandId: string; operation: 'show-data'; target?: 'desktop'; topic: 'training'; period?: WorkspaceShowDataTrendPeriod; muscle?: string }
+  | { commandId: string; operation: 'show-data'; target?: 'desktop'; topic: 'tasks'; period?: WorkspaceShowDataTaskPeriod; scope?: WorkspaceShowDataScope; filter?: never }
+  | { commandId: string; operation: 'show-data'; target?: 'desktop'; topic: 'tasks'; period?: never; scope?: WorkspaceShowDataScope; filter: 'overdue' }
+  | {
+    commandId: string;
+    operation: 'show-data';
+    target?: 'desktop';
+    topic: 'calendar';
+    period?: WorkspaceShowDataCalendarPeriod;
+    filter?: never;
+    availability?: never;
+  }
+  | {
+    commandId: string;
+    operation: 'show-data';
+    target?: 'desktop';
+    topic: 'calendar';
+    period: WorkspaceShowDataCalendarFreePeriod;
+    filter: 'free';
+    availability: WorkspaceCalendarAvailability;
+  }
+  | { commandId: string; operation: 'show-data'; target?: 'desktop'; topic: 'note'; notePath: string }
   | { commandId: string; operation: 'conversation'; action: 'show' | 'hide' }
   | { commandId: string; operation: 'session'; action: 'voice'; value: 'end' }
   | { commandId: string; operation: 'session'; action: 'camera'; value: 'front' | 'rear' | 'off' }
@@ -762,6 +1074,15 @@ export type WorkspaceCommand = { target?: WorkspaceCommandTarget } & (
   | { commandId: string; operation: 'pin' | 'unpin'; viewId: string }
   | { commandId: string; operation: 'context-panel'; action: 'open'; view?: GeneratedView }
   | { commandId: string; operation: 'context-panel'; action: 'close' | 'toggle' });
+
+/** Commands permitted on the model-facing `workspace_command` tool surface (matches `workspaceCommandSchema`). */
+export type WorkspaceModelCommand = Exclude<
+  WorkspaceCommand,
+  | { operation: 'current-location' }
+  | { operation: 'apple-maps' }
+  | { operation: 'show-data' }
+  | { operation: 'control'; action: WorkspaceControlExtendedAction }
+>;
 
 export type UsageRole = 'chat' | 'smoke' | 'voice' | 'vision' | 'research' | 'embeddings';
 export type UsageVerification = 'measured' | 'estimated' | 'unverified';
@@ -802,13 +1123,65 @@ export interface UsageToolCallCount {
 }
 
 export interface UsageRoleCoverage {
-  role: UsageRole;
+  /** `live` is GPT-Live 1.2, reported in `liveUsage` and never in `entries`, so it is not a `UsageRole`. */
+  role: UsageRole | 'live';
   usageStatus: UsageVerification;
   costStatus: UsageVerification;
   note: string;
 }
 
+/**
+ * `confirmed`: Foundry's own `session.closed` (or a confirmed orphan close) said this call stopped. `unconfirmed`: Jarvis has no such
+ * receipt, so the call may still be open at the provider and, if so, may still be charging; it may equally have ended or expired
+ * without telling us. It is a possibility drawn from the missing receipt alone, never evidence of a charge.
+ */
+export type LiveUsageClosure = 'confirmed' | 'unconfirmed';
+
+/** One GPT-Live 1.2 provider (Foundry) session, recorded once however Jarvis learned of it. */
+export interface LiveUsageCall {
+  jarvisSessionId: string;
+  /** The broker's connection epoch; null for a provider session the broker never made ready (an orphan). */
+  epoch: number | null;
+  startedAt: string;
+  /** When Jarvis saw the call end; null when it never saw an end (still open, or the backend restarted). */
+  endedAt: string | null;
+  /** Wall-clock seconds from connect to end, measured by Jarvis. An estimate for comparison, never billed time and never added to `providerSeconds`. */
+  elapsedSeconds: number | null;
+  /** The provider's own cumulative `usage.seconds` (latest snapshot, never a sum of snapshots): its reported duration, not billed time. Null when it reported none. */
+  providerSeconds: number | null;
+  /** True when `providerSeconds` is the provider's final figure from `session.closed`; false is a mid-call snapshot or none. */
+  providerSecondsFinal: boolean;
+  closure: LiveUsageClosure;
+}
+
+/**
+ * GPT-Live 1.2 voice usage in the report's period (calls that started in it), kept apart from GPT-Realtime 2.1 and never part of
+ * `entries`, `healthCostTotals` or `monthlyCostTotals`. Provider seconds are the provider's reported duration, not billed time, and
+ * no amount is ever derived from them; the only evidence of an actual charge is the Azure bill (`GET /usage/azure`), shown separately.
+ * Absent when no Live call started in the period, and from backends that predate it; older clients ignore it.
+ * When the Live read failed the report is still served without it and carries `liveUsageUnavailable: true` instead (see `UsageReport`).
+ */
+export interface LiveUsage {
+  model: 'gpt-live-1.2';
+  calls: number;
+  /** Sum of each call's latest provider-reported seconds; elapsed time is never added in. Null when no call reported any, so unknown is never shown as 0. A lower bound while `unreportedCalls` is above zero. */
+  providerSeconds: number | null;
+  /** Calls with no provider seconds (nothing was reported before the end): their usage is unknown, not zero. */
+  unreportedCalls: number;
+  /** Sum of the calls' Jarvis-measured elapsed seconds, for comparison only; null when no call has one. */
+  elapsedSeconds: number | null;
+  /** Always `unverified` with null amounts for now: seconds do not make a charge, and the Azure bill is not broken out per call, so it cannot be matched to these calls. Never 0 for unknown. */
+  cost: { status: UsageVerification; usd: number | null; dkk: number | null };
+  /** Calls with no provider closure receipt. */
+  unconfirmedCalls: number;
+  /** True when `unconfirmedCalls` is above zero: Jarvis cannot rule out that a call is still open and charging. A possibility, not a charge. */
+  mayStillBeCharging: boolean;
+  /** Newest first, at most 20. */
+  recent: LiveUsageCall[];
+}
+
 export interface UsageReport {
+  pricing?: { basis: 'estimate'; historicalEstimates: 'may_include_full_rate_cached_input'; unverifiedCosts: 'excluded' };
   period: UsagePeriod;
   from: string | null;
   to: string;
@@ -819,6 +1192,13 @@ export interface UsageReport {
   monthlyCostTotals: UsageCostTotal[];
   toolCalls: UsageToolCallCount[];
   roleCoverage: UsageRoleCoverage[];
+  liveUsage?: LiveUsage;
+  /**
+   * Present, as `true`, only when the backend could not read the Live section for this report. Everything else in the body is intact and
+   * correct. It is not "no Live calls" (`liveUsage` absent, this absent) and not zero: the Live figures are unknown, so show "Live usage
+   * unavailable" and never an empty Live section or a 0. Never present together with `liveUsage`; never `false`. It carries no reason.
+   */
+  liveUsageUnavailable?: true;
   codexToolCallsToday: null;
   truncated: boolean;
 }
@@ -871,6 +1251,86 @@ export interface JarvisVoiceWakeEvent {
   type: 'voice.wake';
   at: string;
 }
+
+export const nativeResultVersion: 1;
+export type NativeResultKind = 'task' | 'calendar' | 'calendar-schedule' | 'training' | 'cost';
+export type NativeResultEligibleBlockType = 'view' | 'chart' | 'voice-window';
+export type NativeResultCostSource = 'usage' | 'azure';
+export type NativeResultCostUsagePeriod = UsagePeriod;
+export type NativeResultCostAzurePeriod = '7d' | '30d' | '90d' | 'current_month' | 'last_month';
+export const nativeResultKinds: readonly NativeResultKind[];
+export const nativeResultEligibleBlockTypes: readonly NativeResultEligibleBlockType[];
+export const nativeResultCostSources: readonly NativeResultCostSource[];
+export const nativeResultCostUsagePeriods: readonly NativeResultCostUsagePeriod[];
+export const nativeResultCostAzurePeriods: readonly NativeResultCostAzurePeriod[];
+export const nativeResultLimits: Readonly<{
+  resultsPerMessage: 8;
+  calendarEventsPerResult: 50;
+  maxTrainingDays: 366;
+  maxEventIdLength: 1024;
+  maxCalendarIdLength: 512;
+  maxScheduleTitleLength: 200;
+  maxScheduleLocationLength: 200;
+  maxScheduleTimeZoneLength: 64;
+}>;
+export interface NativeResultCalendarEvent {
+  eventId: string;
+  calendarId: string;
+  readOnly: boolean;
+}
+export interface NativeResultScheduleEvent extends NativeResultCalendarEvent {
+  title: string;
+  allDay: boolean;
+  /** Timed: UTC instant (YYYY-MM-DDTHH:mm:ss.sssZ). All-day: YYYY-MM-DD. */
+  start: string;
+  /** Timed: UTC instant. All-day: exclusive YYYY-MM-DD end. */
+  end: string;
+  location?: string;
+}
+export interface NativeResultScheduleData {
+  /**
+   * Live link, same as the workspace window's viewId. Required in the live window's data (and equal to the command's
+   * viewId); on an archived entry it is required for a `voice-window` block and forbidden for any other block.
+   */
+  viewId?: string;
+  timeZone: string;
+  /** Half-open UTC window. */
+  range: { start: string; end: string };
+  /** False when the week was cut off or the source was partial. */
+  complete: boolean;
+  /** In tool (chronological) order, 1 to 50, no duplicate identity. */
+  events: NativeResultScheduleEvent[];
+}
+export type NativeResultPayload =
+  | { kind: 'task'; taskId: string; taskVersion: string; done: boolean }
+  | { kind: 'calendar'; events: NativeResultCalendarEvent[] }
+  | ({ kind: 'calendar-schedule' } & NativeResultScheduleData)
+  | { kind: 'training'; startDate: string; endDate: string }
+  | { kind: 'cost'; source: 'usage'; period: NativeResultCostUsagePeriod }
+  | { kind: 'cost'; source: 'azure'; period: NativeResultCostAzurePeriod };
+export type NativeResult = NativeResultPayload & {
+  version: 1;
+  blockId: string;
+};
+export const nativeResultSchema: Readonly<Record<string, unknown>>;
+export const nativeResultScheduleDataSchema: Readonly<Record<string, unknown>>;
+export const nativeResultsSchema: Readonly<Record<string, unknown>>;
+export function isNativeResultCalendarEvent(value: unknown): value is NativeResultCalendarEvent;
+export function isNativeResultScheduleEvent(value: unknown): value is NativeResultScheduleEvent;
+export function isNativeResultScheduleData(value: unknown): value is NativeResultScheduleData;
+export function isNativeResult(value: unknown): value is NativeResult;
+export type NativeResultBlockCandidate = Pick<ChatBlock, 'id' | 'type'> & {
+  readonly data?: ChatBlock['data'];
+  readonly artifactVersion?: number;
+};
+export function isNativeResults(
+  value: unknown,
+  blocks?: readonly NativeResultBlockCandidate[],
+): value is NativeResult[];
+export function filterNativeResultsForBlocks(
+  value: unknown,
+  blocks: readonly NativeResultBlockCandidate[],
+): NativeResult[] | undefined;
 
 export function isJarvisVoiceWakeEvent(value: unknown): value is JarvisVoiceWakeEvent;
 
@@ -981,13 +1441,23 @@ export function isWorkspaceCommand(
   value: unknown,
   options?: { trustedBlobHost?: string; registeredTools?: readonly string[] },
 ): value is WorkspaceCommand;
+/** Validates only commands permitted on the model-facing `workspace_command` tool surface. */
+export function isWorkspaceModelCommand(
+  value: unknown,
+  options?: { trustedBlobHost?: string; registeredTools?: readonly string[] },
+): value is WorkspaceModelCommand;
 /** One concrete reason a workspace command is invalid: a property path and static, value-free text. */
 export interface WorkspaceCommandProblem {
   readonly path: string;
   readonly problem: string;
 }
-/** Explains an invalid workspace command in up to three problems; `[]` when nothing concrete is found. */
+/** Explains an invalid model-facing workspace command in up to three problems; `[]` when nothing concrete is found. */
 export function workspaceCommandProblems(
+  value: unknown,
+  options?: { trustedBlobHost?: string; registeredTools?: readonly string[] },
+): WorkspaceCommandProblem[];
+/** Explains an invalid internal/wire workspace command (including server-only v2 operations and fields). */
+export function workspaceWireCommandProblems(
   value: unknown,
   options?: { trustedBlobHost?: string; registeredTools?: readonly string[] },
 ): WorkspaceCommandProblem[];
@@ -1043,8 +1513,8 @@ export function isBackgroundJobDetails(value: unknown): value is BackgroundJobDe
 export function isBackgroundJobEvent(value: unknown): value is BackgroundJobEvent;
 
 export const nowSseEventNames: readonly [
-  'mode', 'now', 'voice-wake', 'job', 'jarvis-activity', 'workspace-ready', 'workspace-command',
-  'workspace-cancel', 'board',
+  'mode', 'now', 'settings_changed', 'mail_send_receipt', 'voice-wake', 'job', 'jarvis-activity', 'workspace-ready', 'workspace-command',
+  'workspace-cancel', 'board', 'ui-navigation-command', 'ui-navigation-cancel',
 ];
 export interface TaskEventRecord {
   id: string;
@@ -1061,12 +1531,33 @@ export interface TaskEventMessage extends TaskEventRecord {
 export type NowSseEvent =
   | { event: 'mode'; data: Record<string, never> }
   | { event: 'now'; data: Record<string, never> }
+  | { event: 'settings_changed'; data: Record<string, never> }
+  | { event: 'mail_send_receipt'; data: MailSendEvent }
   | { event: 'board'; data: FactoryBoardUpdate }
   | { event: 'voice-wake'; data: JarvisVoiceWakeEvent }
   | { event: 'job'; data: BackgroundJob }
   | { event: 'jarvis-activity'; data: JarvisActivityEvent }
-  | { event: 'workspace-ready'; data: { sessionId: string; trustedBlobHost?: string } }
-  | { event: 'workspace-command'; data: { command: WorkspaceCommand; expiresAt: number } }
+  | {
+    event: 'workspace-ready';
+    data: {
+      sessionId: string;
+      trustedBlobHost?: string;
+      windowsControlVersion?: 2;
+      windowsTurnOrigin?: true;
+      windowsVoiceTab?: boolean;
+      pcHost?: true;
+      htmlDelivery?: true;
+    };
+  }
+  | {
+    event: 'workspace-command';
+    data: {
+      command: WorkspaceCommand;
+      expiresAt: number;
+      /** Sent only to a stream that asked with `x-jarvis-html-delivery: 1`: the saved Chat block id and exact version of this html-app window. */
+      delivery?: { id: string; artifactVersion: number };
+    };
+  }
   | { event: 'workspace-cancel'; data: { commandId: string } };
 export type WorkspaceSseEvent = Extract<NowSseEvent, { event: 'workspace-command' | 'workspace-cancel' }>;
 export type TaskEventStreamEvent =
@@ -1125,8 +1616,61 @@ export interface FactoryBoardUpdate {
   projectId: string;
   version: number;
 }
+export const factoryOverviewTones: readonly ['needs_dan', 'working', 'queued', 'done'];
+export const factoryOverviewStepIds: readonly [
+  'queued', 'coding', 'pull_request', 'checks', 'review', 'merged', 'released',
+];
+export type FactoryOverviewTone = typeof factoryOverviewTones[number];
+export type FactoryOverviewStepId = typeof factoryOverviewStepIds[number];
+export interface FactoryOverviewStep {
+  id: FactoryOverviewStepId;
+  state: 'complete' | 'current' | 'pending' | 'needs_dan' | 'unknown';
+  detail: string | null;
+}
+export interface FactoryOverviewRollout {
+  status: 'verified' | 'pending' | 'failed' | 'unknown' | 'not_required';
+  basis: 'exact' | 'later_release' | 'no_deploy_run' | 'none';
+  sha: string | null;
+  detail: string;
+}
+export interface FactoryOverviewItem {
+  issue: { number: number; url: string; title: string };
+  taskId: string | null;
+  worker: 'Jarvis' | 'Copilot' | 'CopilotLocal' | 'Codex' | 'Dan' | null;
+  priority: 'high' | 'normal' | 'low' | null;
+  area: { name: string; source: 'label' | 'branch' | 'title' } | null;
+  milestone: string | null;
+  phase: string | null;
+  tone: FactoryOverviewTone;
+  headline: string;
+  action: string | null;
+  steps: FactoryOverviewStep[];
+  pr: { number: number; url: string; draft: boolean; checks: 'none' | 'pending' | 'passing' | 'failing' } | null;
+  rollout: FactoryOverviewRollout | null;
+  updatedAt: string;
+  evidenceAt: string;
+  stale: boolean;
+}
+export interface FactoryOverviewDrift {
+  kind: 'task_issue' | 'task_pull_request' | 'missed_event';
+  issue: number | null;
+  detail: string;
+}
+export interface FactoryOverview {
+  project: { id: string; repo: string };
+  generatedAt: string;
+  reconciledAt: string | null;
+  reason: 'request' | 'event' | 'reconcile';
+  stale: boolean;
+  doneWindowHours: number;
+  counts: { needsDan: number; working: number; queued: number; done: number; total: number };
+  items: FactoryOverviewItem[];
+  truncated: boolean;
+  drift: FactoryOverviewDrift[];
+}
 export function isFactoryBoard(value: unknown): value is FactoryBoard;
 export function isFactoryBoardUpdate(value: unknown): value is FactoryBoardUpdate;
+export function isFactoryOverview(value: unknown): value is FactoryOverview;
 export function isTaskEventRecord(value: unknown): value is TaskEventRecord;
 export function isTaskEventMessage(value: unknown): value is TaskEventMessage;
 export function isNowSseEvent(
@@ -1334,7 +1878,13 @@ export interface FactoryCleanupResponse {
 }
 
 export interface WorkStatus {
-  verdict: 'delivered' | 'in_progress' | 'needs_attention' | 'not_started';
+  /**
+   * `needs_attention` is reserved for an explicit decision Dan has to make: an open issue with the `needs-decision` label, whatever else is true
+   * of it (the Factory board's Needs Dan column counts the same issues). A failure, a stopped agent, a missing deployment record or a verified
+   * merge with the issue still open never use it on their own: those are `waiting`, `unconfirmed`, `in_progress` or `delivered`, and the
+   * failure itself stays in `pullRequests`, `deployments` and `warnings`.
+   */
+  verdict: 'delivered' | 'in_progress' | 'waiting' | 'unconfirmed' | 'needs_attention' | 'not_started';
   project: { id: string; name: string; repo: string } | null;
   issue: { number: number; url: string; title: string; state: 'open' | 'closed'; labels: string[] } | null;
   tasks: { id: string; issueNumber: number | null; title: string; state: string; activity: string | null;
@@ -1344,7 +1894,7 @@ export interface WorkStatus {
     checks: 'pending' | 'passed' | 'failed'; mergeSha: string | null;
     checkRuns?: FactoryDeliveryCheck[]; requiredChecks?: string[]; checksRequired?: boolean; deliveryHeadline?: string; flowStep?: FactoryFlowStep;
     flowStages?: FactoryFlowStage[]; baseBranch?: string; rulesVerified?: boolean }[];
-  deployments: { sha: string; status: 'verified' | 'failed' | 'pending' | 'unknown';
+  deployments: { sha: string; status: 'verified' | 'failed' | 'pending' | 'unknown' | 'not_required';
     source: 'release' | 'actions'; url: string | null }[];
   warnings: string[];
   partial: boolean;
@@ -1362,6 +1912,583 @@ export type FailureKind =
   | 'took_too_long' | 'took_too_long_clean' | 'still_answering' | 'cannot_see_frame' | 'no_reply' | 'stopped'
   | 'reply_too_long' | 'did_not_catch';
 export const failureCopy: Readonly<Record<FailureKind, Readonly<{ chat: string; voice: string }>>>;
+/** What Dan reads and hears when a tool ran and no answer was written, or an ordinary turn failure, in his language. See `failure-copy.js`. */
+export type RecoveryKind = 'generic' | 'unsure' | 'done' | 'replyNotWritten' | 'earlier';
+export const recoveryCopy: Readonly<Record<RecoveryKind, Readonly<{ en: string; da: string }>>>;
 /** The words the web client itself uses when it cannot finish a turn; the server never sends these. */
 export type ClientFailureKind = 'lost_connection' | 'lost_track' | 'unreadable_reply' | 'not_sent' | 'not_saved';
 export const clientFailureCopy: Readonly<Record<ClientFailureKind, Readonly<{ chat: string }>>>;
+
+export const piBudgetBounds: Readonly<{ minimumDkk: 10; maximumDkk: 1000; currency: 'DKK' }>;
+export interface PiBudgetUpdate {
+  monthlyCapDkk: number | null;
+  expectedRevision: string;
+}
+export function isPiBudgetUpdate(value: unknown): value is PiBudgetUpdate;
+
+export interface ProactiveBriefingTimes {
+  morning: string;
+  evening: string;
+}
+export interface ProactiveSchedule {
+  timeZone: 'Europe/Copenhagen';
+  briefingTimes: ProactiveBriefingTimes;
+  digestTimes: readonly string[];
+}
+export const proactiveScheduleDefaults: Readonly<{
+  timeZone: 'Europe/Copenhagen';
+  briefingTimes: Readonly<ProactiveBriefingTimes>;
+  digestTimes: readonly ['10:00', '14:00', '20:00'];
+}>;
+export function isLocalTimeHhMm(value: unknown): value is string;
+export function isProactiveBriefingTimes(value: unknown): value is ProactiveBriefingTimes;
+export function isProactiveDigestTimes(value: unknown): value is string[];
+
+export const xDailyPostCapBounds: Readonly<{ minimum: 0; maximum: 1000; resetPeriod: 'utc_day' }>;
+
+export const proactiveDailyLimitBounds: Readonly<{
+  resetTimeZone: 'Europe/Copenhagen';
+  dailyOutreachLimit: Readonly<{ minimum: 0; maximum: 24; defaultValue: 8 }>;
+  dailyXWatchChecksLimit: Readonly<{ minimum: 0; maximum: 24; defaultValue: 6 }>;
+}>;
+
+export type UrgentSpacingBypassReason = 'imminent_owner_event' | 'critical_time_sensitive_development';
+export const urgentSpacingBypassReasons: readonly UrgentSpacingBypassReason[];
+
+export type JarvisQuietReason =
+  | 'intentional_silence'
+  | 'no_new_evidence'
+  | 'delayed'
+  | 'filtered'
+  | 'budget'
+  | 'paused'
+  | 'missing_source'
+  | 'stale_source'
+  | 'failed_source'
+  | 'failed_delivery'
+  | 'unknown';
+export const jarvisQuietReasons: readonly JarvisQuietReason[];
+export function isJarvisQuietReason(value: unknown): value is JarvisQuietReason;
+
+export type ReminderCancelScope = 'single' | 'series';
+export const reminderCancelScopes: readonly ReminderCancelScope[];
+export interface ReminderCancelRequest {
+  expectedRevision: string;
+  scope?: ReminderCancelScope;
+  confirmSeries?: boolean;
+}
+export function isReminderCancelRequest(value: unknown): value is ReminderCancelRequest;
+
+export interface FactoryProjectDefaultChoice<T extends string = string> {
+  readonly value: T;
+  readonly label: string;
+  readonly costImplication: string;
+}
+export const factoryProjectDefaultsOptions: Readonly<{
+  defaultAgents: readonly FactoryProjectDefaultChoice<'codex' | 'copilot'>[];
+  policies: readonly FactoryProjectDefaultChoice<'deliver_pr' | 'complete_without_deployment'>[];
+  sandboxSizes: readonly FactoryProjectDefaultChoice<'1x2' | '2x4'>[];
+  maxParallelTasks: Readonly<{ minimum: number; maximum: number; recommendedMaximum: number; costImplication: string }>;
+  mergeRules: Readonly<{ maxLength: number; nullable: true; costImplication: string }>;
+}>;
+
+export const uiNavigationProtocolVersion: 1;
+export const uiNavigationHeaders: Readonly<{
+  session: 'x-jarvis-ui-session';
+  device: 'x-jarvis-ui-device';
+  binding: 'x-jarvis-ui-binding';
+  draftRevision: 'x-jarvis-ui-draft-revision';
+  targetRef: 'x-jarvis-ui-target-ref';
+}>;
+export function isUiNavigationBindingToken(value: unknown): value is string;
+export type UiNavigationPlatform = 'ios' | 'windows';
+export const uiNavigationPlatforms: readonly UiNavigationPlatform[];
+export type UiNavigationRoute =
+  | 'home' | 'chat' | 'voice' | 'agenda' | 'calendar' | 'notes' | 'tasks' | 'health' | 'inbox' | 'factory' | 'status'
+  | 'settings' | 'settings/voice' | 'settings/calendar' | 'settings/proactive' | 'settings/priority'
+  | 'settings/pi-budget' | 'settings/briefings' | 'settings/x-allowance' | 'settings/factory'
+  | 'pi/watches' | 'pi/spending' | 'pi/quiet' | 'memory/summary' | 'reminders' | 'usage/azure' | 'usage/github' | 'outreach';
+export const uiNavigationRoutes: readonly UiNavigationRoute[];
+export type UiNavigationCommandAction =
+  | 'navigate' | 'back' | 'select_item' | 'open_item' | 'filter' | 'set_range' | 'sort' | 'set_view' | 'fill_draft' | 'undo_draft';
+export const uiNavigationCommands: readonly UiNavigationCommandAction[];
+export type UiNavigationEditableField =
+  | 'priority_text'
+  | 'note_title'
+  | 'note_body'
+  | 'task_title'
+  | 'task_notes'
+  | 'calendar_title'
+  | 'calendar_location'
+  | 'calendar_notes'
+  | 'reminder_title'
+  | 'reminder_notes'
+  | 'outreach_feedback_note'
+  | 'factory_merge_rules'
+  | 'reply_draft';
+export const uiNavigationEditableFields: readonly UiNavigationEditableField[];
+export type UiNavigationDraftStatus = 'draft_filled' | 'draft_undone' | 'unchanged';
+export const uiNavigationDraftStatuses: readonly UiNavigationDraftStatus[];
+export type UiNavigationDraftSaveOutcome =
+  | 'ready_for_pi' | 'stale_revision' | 'target_mismatch' | 'duplicate_write_blocked' | 'no_staged_draft';
+export const uiNavigationDraftSaveOutcomes: readonly UiNavigationDraftSaveOutcome[];
+export type UiNavigationReceiptOutcome = 'applied' | 'stale' | 'ambiguous' | 'unsupported' | 'cancelled' | 'unverified';
+export const uiNavigationReceiptOutcomes: readonly UiNavigationReceiptOutcome[];
+export type UiNavigationCancelReason = 'barge_in' | 'manual_navigation' | 'superseded' | 'expired' | 'disconnected';
+export const uiNavigationCancelReasons: readonly UiNavigationCancelReason[];
+export const uiNavigationLimits: Readonly<{
+  maxRowRefs: 40;
+  maxHintChars: 120;
+  maxDraftChars: 4000;
+  maxTokenChars: 64;
+  maxFilterChars: 120;
+  maxDraftFields: 10;
+  maxCommandTtlMs: 30000;
+}>;
+export interface UiNavigationCapability {
+  version: 1;
+  platform: UiNavigationPlatform;
+  deviceInstanceId: string;
+  supportedRoutes: readonly UiNavigationRoute[];
+  supportedCommands: readonly UiNavigationCommandAction[];
+  /** Required non-empty allowlist when `fill_draft` is advertised; forbidden otherwise. */
+  supportedEditableFields?: readonly UiNavigationEditableField[];
+}
+export interface UiNavigationRowRef {
+  ref: string;
+  ordinal: number;
+  hint: string;
+  kind?: string;
+}
+export interface UiNavigationDraftState {
+  field: UiNavigationEditableField;
+  targetRef?: string;
+  revision: string;
+  hasUnsavedEdits: boolean;
+  canUndo?: boolean;
+  charCount: number;
+}
+export interface UiNavigationContextSnapshot {
+  version: 1;
+  sessionId: string;
+  deviceInstanceId: string;
+  sequence: number;
+  activeRoute: UiNavigationRoute;
+  allowedCommands: readonly UiNavigationCommandAction[];
+  rowRefs: readonly UiNavigationRowRef[];
+  activeSelection?: { ref: string; hint?: string } | null;
+  editableFields?: readonly UiNavigationEditableField[];
+  draftState?: UiNavigationDraftState | null;
+  activeFilters?: readonly string[];
+  activeRange?: string | null;
+  activeSort?: string | null;
+  activeView?: string | null;
+  /** Optional explicit foreground indicator; when false the server withholds UI navigation authority. */
+  foreground?: boolean;
+  capturedAt: string;
+}
+export interface UiNavigationDraftPayload {
+  field: UiNavigationEditableField;
+  targetRef?: string;
+  text: string;
+  mode: 'stage_only';
+  preserveUnsavedEdits: true;
+  undoable: true;
+  expectedDraftRevision?: string;
+}
+export interface UiNavigationUndoDraftPayload {
+  field: UiNavigationEditableField;
+  targetRef?: string;
+  expectedDraftRevision: string;
+}
+interface UiNavigationCommandBase {
+  version: 1;
+  commandId: string;
+  turnId: string;
+  sessionId: string;
+  deviceInstanceId: string;
+  revision: string;
+  expiresAt: number;
+}
+export type UiNavigationCommand =
+  | (UiNavigationCommandBase & { action: 'navigate'; route: UiNavigationRoute })
+  | (UiNavigationCommandBase & { action: 'back' })
+  | (UiNavigationCommandBase & { action: 'select_item' | 'open_item'; targetRef: string; ordinal?: number })
+  | (UiNavigationCommandBase & { action: 'filter'; filter: string })
+  | (UiNavigationCommandBase & { action: 'set_range'; range: string })
+  | (UiNavigationCommandBase & { action: 'sort'; sort: string })
+  | (UiNavigationCommandBase & { action: 'set_view'; view: string })
+  | (UiNavigationCommandBase & { action: 'fill_draft'; draft: UiNavigationDraftPayload })
+  | (UiNavigationCommandBase & { action: 'undo_draft'; draftUndo: UiNavigationUndoDraftPayload });
+export interface UiNavigationCancelFrame {
+  version: 1;
+  commandId: string;
+  sessionId: string;
+  deviceInstanceId: string;
+  reason: UiNavigationCancelReason;
+}
+export interface UiNavigationReceipt {
+  version: 1;
+  commandId: string;
+  sessionId: string;
+  deviceInstanceId: string;
+  outcome: UiNavigationReceiptOutcome;
+  nextRevision?: string;
+  appliedRoute?: UiNavigationRoute;
+  draftStatus?: UiNavigationDraftStatus;
+  draftRevision?: string;
+  canUndo?: boolean;
+  reason?: string;
+  receivedAt: string;
+}
+export interface UiNavigationReviewedDraftRef {
+  version: 1;
+  sessionId: string;
+  deviceInstanceId: string;
+  route: UiNavigationRoute;
+  field: UiNavigationEditableField;
+  targetRef?: string;
+  viewRevision: string;
+  draftRevision: string;
+}
+export function isUiNavigationEditableField(value: unknown): value is UiNavigationEditableField;
+export function isUiNavigationCapability(value: unknown): value is UiNavigationCapability;
+export function isUiNavigationContextSnapshot(value: unknown): value is UiNavigationContextSnapshot;
+export function isUiNavigationCommand(value: unknown): value is UiNavigationCommand;
+export function isUiNavigationCancelFrame(value: unknown): value is UiNavigationCancelFrame;
+export function isUiNavigationReceipt(value: unknown): value is UiNavigationReceipt;
+export function isUiNavigationReviewedDraftRef(value: unknown): value is UiNavigationReviewedDraftRef;
+export const uiNavigationFixtures: Readonly<{
+  capability: Readonly<UiNavigationCapability>;
+  contextSnapshot: Readonly<UiNavigationContextSnapshot>;
+  navigateCommand: Readonly<Extract<UiNavigationCommand, { action: 'navigate' }>>;
+  ordinalOpenCommand: Readonly<Extract<UiNavigationCommand, { action: 'open_item' }>>;
+  filterCommand: Readonly<Extract<UiNavigationCommand, { action: 'filter' }>>;
+  fillDraftCommand: Readonly<Extract<UiNavigationCommand, { action: 'fill_draft' }>>;
+  undoDraftCommand: Readonly<Extract<UiNavigationCommand, { action: 'undo_draft' }>>;
+  reviewedDraftSaveRef: Readonly<UiNavigationReviewedDraftRef>;
+  cancelFrame: Readonly<UiNavigationCancelFrame>;
+  receipts: Readonly<{
+    applied: Readonly<UiNavigationReceipt>;
+    draftFilled: Readonly<UiNavigationReceipt>;
+    draftUndone: Readonly<UiNavigationReceipt>;
+    stale: Readonly<UiNavigationReceipt>;
+    ambiguous: Readonly<UiNavigationReceipt>;
+    unsupported: Readonly<UiNavigationReceipt>;
+    cancelled: Readonly<UiNavigationReceipt>;
+    unverified: Readonly<UiNavigationReceipt>;
+  }>;
+}>;
+
+export interface MailAddress { email: string; name?: string }
+/** A sender without a verified address. Never use it as a recipient; `name` is display text only. */
+export interface MailUnknownSender { email: ''; unknown: true; name?: string }
+export type MailSender = MailAddress | MailUnknownSender;
+export interface MailSelection { accountId: string; threadId: string; messageId: string; revision: string }
+export interface MailStatus {
+  accountId: string | null;
+  state: 'ready' | 'reconnect' | 'unavailable' | 'not_connected';
+  capabilities: Record<'read' | 'modify' | 'labels' | 'drafts' | 'send' | 'attachments' | 'assist', boolean>;
+  undoSeconds: number;
+  syncCursor: string | null;
+}
+export interface MailLabelInput { name: string }
+export interface MailLabel extends MailLabelInput { id: string; type: 'system' | 'user'; unread: number | null; revision: string }
+export interface MailAttachment { id: string; name: string; mimeType: string; size: number }
+export interface MailUpload { name: string; mimeType: string; base64: string }
+interface MailEnvelope extends Omit<MailSelection, 'accountId'> {
+  subject: string; from: MailSender; at: string; labelIds: string[];
+}
+export interface MailThread extends MailEnvelope {
+  snippet: string; unread: boolean; starred: boolean; important: boolean;
+  hasAttachments: boolean; count: number; draftId?: string;
+}
+/** Present only when part of a body could not be proven complete; absent means `text` is whole. */
+export interface MailContentGap {
+  status: 'alternative' | 'partial' | 'unavailable';
+  parts: { part: 'text' | 'html'; reason: 'incomplete' | 'invalid' | 'unsupported_encoding' | 'too_large' | 'missing' }[];
+}
+export interface MailMessage extends MailEnvelope {
+  to: MailAddress[]; cc: MailAddress[]; replyTo: MailAddress[]; text: string; html?: string; attachments: MailAttachment[];
+  contentGap?: MailContentGap;
+}
+export interface MailDetail { thread: MailThread; messages: MailMessage[] }
+export interface MailThreadsQuery {
+  folder: 'inbox'|'starred'|'sent'|'drafts'|'archive'|'spam'|'trash'|'label'|'needs_reply'|'waiting';
+  labelId?: string; q?: string; cursor?: string; limit: number;
+}
+export interface MailHomeQuery { filter: 'needs_reply'|'all'|'unread'|'waiting'; cursor?: string; limit: number }
+export interface MailPage { items: MailThread[]; nextCursor: string | null; syncCursor: string | null; stale: boolean; fetchedAt: string }
+export interface MailChanges { changedThreadIds: string[]; removedThreadIds: string[]; syncCursor: string; resetRequired: boolean }
+interface MailTarget { threadId: string; messageId?: string }
+export interface MailActions {
+  items: (MailTarget & { expectedRevision: string })[];
+  action: 'read'|'unread'|'star'|'unstar'|'important'|'unimportant'|'archive'|'inbox'|'spam'|'unspam'|'trash'|'restore'|'add_label'|'remove_label';
+  labelId?: string;
+}
+export interface MailActionResults {
+  results: (MailTarget & {status: 'applied'|'unchanged'|'conflict'|'failed'|'uncertain'; error?: string; revision?: string})[];
+}
+interface MailSource { mode: 'compose'|'reply'|'reply_all'|'forward'; threadId?: string; messageId?: string }
+export interface MailDraft extends MailSource {
+  /** The saved Gmail draft message. The top-level messageId and threadId identify its source. */
+  mailSelection?: MailSelection;
+  draftId: string; revision: string; to: MailAddress[]; cc: MailAddress[]; bcc: MailAddress[];
+  subject: string; text: string; html?: string; attachments: MailAttachment[]; recipientReviewRequired?: true;
+}
+export type MailAttachmentRef = {uploadId: string} | {attachmentId: string};
+export interface MailDraftPatch {
+  to?: MailAddress[]; cc?: MailAddress[]; bcc?: MailAddress[]; subject?: string;
+  text?: string; html?: string | null; attachments?: MailAttachmentRef[];
+}
+export interface MailDraftCreate extends MailSource, MailDraftPatch { html?: string }
+export interface MailReceipt {
+  sendId: string; status: 'queued'|'cancelled'|'sending'|'sent'|'failed'|'uncertain'; cancelUntil: string; messageId?: string;
+}
+export interface MailDeleted { id: string; deleted: true }
+export interface MailReplySuggestionRequest { threadId: string; messageId: string; expectedRevision: string }
+/** Plain editable body for the normal Reply editor: no recipients, subject, quote or signature. */
+export interface MailReplySuggestion { text: string }
+export interface MailError {
+  error: string; message: string; retryAfterSeconds?: number; outcomeUnknown?: boolean;
+  /** false: the same request fails the same way (damaged or unreadable content). Never retry it. */
+  retryable?: false;
+}
+export const mailIdSchema: ZodType<string>;
+export const mailAddressSchema: ZodType<MailAddress>;
+export const mailUnknownSenderSchema: ZodType<MailUnknownSender>;
+export const mailSenderSchema: ZodType<MailSender>;
+export const mailSelectionSchema: ZodType<MailSelection>;
+export const mailStatusSchema: ZodType<MailStatus>;
+export const mailLabelInputSchema: ZodType<MailLabelInput>;
+export const mailLabelSchema: ZodType<MailLabel>;
+export const mailAttachmentSchema: ZodType<MailAttachment>;
+export const mailContentGapSchema: ZodType<MailContentGap>;
+export const mailUploadSchema: ZodType<MailUpload>;
+export const mailThreadSchema: ZodType<MailThread>;
+export const mailMessageSchema: ZodType<MailMessage>;
+export const mailDetailSchema: ZodType<MailDetail>;
+export const mailThreadsQuerySchema: ZodType<MailThreadsQuery>;
+export const mailHomeQuerySchema: ZodType<MailHomeQuery>;
+export const mailPageSchema: ZodType<MailPage>;
+export const mailChangesSchema: ZodType<MailChanges>;
+export const mailActionsSchema: ZodType<MailActions>;
+export const mailActionResultsSchema: ZodType<MailActionResults>;
+export const mailDraftCreateSchema: ZodType<MailDraftCreate>;
+export const mailDraftPatchSchema: ZodType<MailDraftPatch>;
+export const mailDraftSchema: ZodType<MailDraft>;
+export const mailReceiptSchema: ZodType<MailReceipt>;
+export const mailDeletedSchema: ZodType<MailDeleted>;
+export const mailReplySuggestionRequestSchema: ZodType<MailReplySuggestionRequest>;
+export const mailReplySuggestionSchema: ZodType<MailReplySuggestion>;
+export const mailErrorSchema: ZodType<MailError>;
+export type MailSyncPhase = 'idle'|'recent'|'history'|'recovering'|'paused'|'reconnect'|'error';
+export interface MailSyncState {
+  accountId: string; phase: MailSyncPhase; recentReady: boolean; historyComplete: boolean;
+  counts: Record<'threads'|'messages'|'bodiesPending'|'bodiesUnavailable'|'files', number>;
+  syncCursor: string | null; lastSyncedAt: string | null; nextAttemptAt: string | null;
+  notifications: { state: 'off'|'watching'|'expired'; expiresAt: string | null }; error: string | null;
+}
+export interface MailSyncRefresh { scope: 'changes'|'recent'|'full'|'bodies'; threadId?: string }
+export interface MailSyncBodies { threadId: string; result: 'refreshed'|'still_incomplete'|'deferred'|'complete'; retryAfterSeconds?: number }
+export interface MailSyncRefreshed { state: MailSyncState; bodies?: MailSyncBodies }
+export interface MailSyncPage extends MailPage { source: 'mirror'; complete: boolean; unsupported: string[] }
+export interface MailSyncDetail extends MailDetail {
+  source: 'mirror'; fetchedAt: string; bodyStates: { messageId: string; state: 'ready'|'pending'|'unavailable' }[];
+}
+export interface MailSyncChangesQuery { cursor: string; limit: number }
+export interface MailSyncChanges extends MailChanges { hasMore: boolean; phase: MailSyncPhase }
+export interface MailSyncLabels { labels: MailLabel[]; fetchedAt: string }
+export interface MailSyncNotification { emailAddress: string; historyId: string | number }
+export const mailSyncPhaseSchema: ZodType<MailSyncPhase>;
+export const mailSyncStateSchema: ZodType<MailSyncState>;
+export const mailSyncRefreshSchema: ZodType<MailSyncRefresh>;
+export const mailSyncRefreshedSchema: ZodType<MailSyncRefreshed>;
+export const mailSyncBodiesSchema: ZodType<MailSyncBodies>;
+export const mailSyncThreadsQuerySchema: ZodType<MailThreadsQuery>;
+export const mailSyncPageSchema: ZodType<MailSyncPage>;
+export const mailSyncDetailSchema: ZodType<MailSyncDetail>;
+export const mailSyncChangesQuerySchema: ZodType<MailSyncChangesQuery>;
+export const mailSyncChangesSchema: ZodType<MailSyncChanges>;
+export const mailSyncLabelsSchema: ZodType<MailSyncLabels>;
+export const mailSyncNotificationSchema: ZodType<MailSyncNotification>;
+export interface MailSendEvent { accountId: string; receipt: MailReceipt }
+export const mailSendEventSchema: ZodType<MailSendEvent>;
+export const mailQueuedSchema: ZodType<{receipts: MailReceipt[]}>;
+export const mailSendLookupSchema: ZodType<{receipt: MailReceipt | null}>;
+
+export interface HomeBriefingRef { id: string; revision: string }
+export interface HomeBriefingItem extends HomeBriefingRef {
+  headline: string; body: string; highlights: string[]; expiresAt: string; feedback: 'up' | 'down' | null;
+}
+export interface HomeBriefing {
+  state: 'ready' | 'empty' | 'unavailable'; generatedAt: string | null; items: HomeBriefingItem[];
+}
+export interface HomeBriefingFeedback { expectedRevision: string; action: 'up' | 'down' | 'dismiss' }
+export interface HomeBriefingRefresh {
+  outcome: 'queued' | 'coalesced' | 'cooldown' | 'paused' | 'budget' | 'unavailable';
+  retryAfterSeconds: number | null; current: HomeBriefing;
+}
+export interface HomeBriefingConflict { error: 'stale_briefing'; current: HomeBriefing }
+export interface HomeBriefingVoiceStatus { type: 'jarvis.voice.home_briefing'; status: 'bound' | 'stale' | 'unavailable' }
+export interface HomeBriefingStatus {
+  assessment: 'never' | 'ready' | 'empty' | 'expired' | 'dismissed';
+  run: 'idle' | 'queued' | 'running' | 'failed' | 'paused' | 'budget' | 'unavailable';
+  generatedAt: string | null;
+  retryAfterSeconds: number | null;
+  /** Identifies the saved Home settings only; it never changes when an assessment is generated. */
+  revision: string;
+  monthlyCeilingDkk: number | null;
+  spentDkk: number | null;
+  reservedDkk: number | null;
+}
+export interface HomeBriefingSettingsPatch { expectedRevision: string; monthlyCeilingDkk: number | null }
+export interface HomeBriefingSettingsConflict { error: 'stale_settings'; current: HomeBriefingStatus }
+export declare const homeBriefingStatusSchema: ZodType<HomeBriefingStatus>;
+export declare const homeBriefingSettingsPatchSchema: ZodType<HomeBriefingSettingsPatch>;
+export declare const homeBriefingSettingsConflictSchema: ZodType<HomeBriefingSettingsConflict>;
+export declare const homeBriefingSchema: ZodType<HomeBriefing>;
+export declare const homeBriefingRefSchema: ZodType<HomeBriefingRef>;
+export declare const homeBriefingItemSchema: ZodType<HomeBriefingItem>;
+export declare const homeBriefingFeedbackSchema: ZodType<HomeBriefingFeedback>;
+export declare const homeBriefingRefreshSchema: ZodType<HomeBriefingRefresh>;
+export declare const homeBriefingConflictSchema: ZodType<HomeBriefingConflict>;
+export declare const homeBriefingVoiceStatusSchema: ZodType<HomeBriefingVoiceStatus>;
+
+export declare const voiceInputTextMaxChars: 4000;
+export type VoiceInputTextRejectionReason = 'invalid' | 'not_ready' | 'busy' | 'unavailable' | 'conflict';
+export declare const voiceInputTextRejectionReasons: readonly VoiceInputTextRejectionReason[];
+export interface VoiceInputTextReady {
+  type: 'jarvis.voice.input_text.ready';
+  maxChars: 4000;
+  interruptResponse?: boolean;
+  acceptsMicrophoneSuspended?: boolean;
+}
+export interface VoiceInputText {
+  type: 'jarvis.voice.input_text';
+  clientMessageId: string;
+  text: string;
+  microphoneSuspended?: boolean;
+  windowsOrigin?: Record<string, unknown>;
+  windowsTabGrant?: string;
+  mailSelection?: MailSelection;
+}
+export type VoiceInputTextReceipt =
+  | { type: 'jarvis.voice.input_text.receipt'; clientMessageId: string; status: 'accepted'; messageId: string }
+  | {
+    type: 'jarvis.voice.input_text.receipt';
+    clientMessageId: string;
+    status: 'rejected';
+    reason: VoiceInputTextRejectionReason;
+  };
+export declare const voiceInputTextReadySchema: ZodType<VoiceInputTextReady>;
+export declare const voiceInputTextSchema: ZodType<VoiceInputText>;
+export declare const voiceInputTextIphoneSchema: ZodType<Pick<VoiceInputText, 'type' | 'clientMessageId' | 'text' | 'microphoneSuspended'>>;
+export declare const voiceInputTextReceiptSchema: ZodType<VoiceInputTextReceipt>;
+export type VoiceReplyUnavailableReason = 'timeout' | 'ambiguous';
+export declare const voiceReplyUnavailableReasons: readonly VoiceReplyUnavailableReason[];
+export interface VoiceReplyUnavailable {
+  type: 'jarvis.voice.reply.unavailable';
+  messageId: string;
+  reason: VoiceReplyUnavailableReason;
+}
+export declare const voiceReplyUnavailableSchema: ZodType<VoiceReplyUnavailable>;
+export interface VoiceControlReady {
+  type: 'jarvis.voice.control.ready';
+  workStop: true;
+  joins?: true;
+}
+export declare const voiceControlReadySchema: ZodType<VoiceControlReady>;
+export declare function voiceInputTextSchemaFor(
+  control?: Pick<VoiceControlReady, 'joins'>,
+  options?: { iphone?: boolean },
+): ZodType<VoiceInputText & { joins?: string }>;
+export interface VoiceWorkActive {
+  type: 'jarvis.voice.work.active';
+  work: Array<{ callId: string; responseId: string }>;
+}
+export interface VoiceWorkStop {
+  type: 'jarvis.voice.work.stop';
+  callId: string;
+  responseId?: string;
+}
+export type VoiceWorkStopStatus = 'stopped' | 'not_running' | 'rejected';
+export type VoiceWorkStopRejectionReason = 'invalid' | 'not_ready';
+export declare const voiceWorkStopStatuses: readonly VoiceWorkStopStatus[];
+export declare const voiceWorkStopRejectionReasons: readonly VoiceWorkStopRejectionReason[];
+export type VoiceWorkStopResult =
+  | { type: 'jarvis.voice.work.stop.result'; status: 'stopped' | 'not_running'; callId: string; responseId?: string }
+  | { type: 'jarvis.voice.work.stop.result'; status: 'rejected'; reason: 'not_ready'; callId: string; responseId?: string }
+  | { type: 'jarvis.voice.work.stop.result'; status: 'rejected'; reason: 'invalid' };
+export declare const voiceWorkActiveSchema: ZodType<VoiceWorkActive>;
+export declare const voiceWorkStopSchema: ZodType<VoiceWorkStop>;
+export declare const voiceWorkStopResultSchema: ZodType<VoiceWorkStopResult>;
+
+/** Device receipt evidence for a Windows scroll motion. Field meanings are in `windows-device-receipt.js`. */
+export interface WindowsDocumentSource { documentId: string; revision: string }
+export interface WindowsStoppedPassage {
+  motionId: string;
+  tabId: string;
+  load: string;
+  anchor: { id: string };
+  digest: string;
+  source?: WindowsDocumentSource;
+}
+export interface WindowsScrollStartReceipt {
+  sessionId: string;
+  tabId: string;
+  success: true;
+  result: { acted: true; action: 'scroll'; scrollState: 'running' };
+}
+export interface WindowsScrollStopReceipt {
+  sessionId: string;
+  tabId: string;
+  success: true;
+  result: { acted: true; action: 'scroll'; scrollState: 'stopped'; stoppedPassage?: WindowsStoppedPassage };
+}
+/** What the server hands the original Windows session to read a stopped passage again. No address, no text. */
+export interface WindowsPassageReference {
+  sessionId: string;
+  stopId: string;
+  motionId: string;
+  tabId: string;
+  load: string;
+  anchor: { id: string };
+  digest: string;
+  source?: WindowsDocumentSource;
+}
+export type WindowsPassageResolution = { status: 'resolved'; text: string } | { status: 'unavailable' };
+/** The owner's request to carry a stopped passage out of Windows: a `windows-browser` frame answered by one receipt. */
+export interface WindowsPassageRequest {
+  id: string;
+  kind: 'passage';
+  tabId: string;
+  expiresAt: number;
+  grant: string;
+  reference: Omit<WindowsPassageReference, 'source'>;
+}
+export interface WindowsPassageReceipt {
+  sessionId: string;
+  tabId: string;
+  success: true;
+  result: WindowsPassageResolution;
+}
+export type WindowsSourcePassage = {
+  status: 'resolved';
+  source: WindowsDocumentSource;
+  anchor: { id: string };
+  text: string;
+};
+export declare const WINDOWS_PASSAGE_TEXT_LIMIT: 4000;
+export declare const windowsStoppedPassageSchema: ZodType<WindowsStoppedPassage>;
+export declare const windowsScrollStartReceiptSchema: ZodType<WindowsScrollStartReceipt>;
+export declare const windowsScrollStopReceiptSchema: ZodType<WindowsScrollStopReceipt>;
+export declare const windowsPassageReferenceSchema: ZodType<WindowsPassageReference>;
+export declare const windowsPassageResolutionSchema: ZodType<WindowsPassageResolution>;
+export declare const windowsPassageRequestSchema: ZodType<WindowsPassageRequest>;
+export declare const windowsPassageReceiptSchema: ZodType<WindowsPassageReceipt>;
+export declare const windowsSourcePassageSchema: ZodType<WindowsSourcePassage>;
+export declare function readWindowsStoppedPassage(
+  value: unknown,
+  expected: { sessionId: string; stopId: string; tabId: string; motionId?: string; source?: WindowsDocumentSource },
+): WindowsPassageReference | undefined;

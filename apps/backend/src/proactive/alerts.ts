@@ -3,7 +3,7 @@ import type { PushStore, StoredPushSubscription } from '../database/push-store.j
 import type { ProactiveStore } from './store.js';
 import type { FindingsStoredContext } from './types.js';
 import type { AlertClass, AlertLedgerStore } from './alert-ledger.js';
-import { dayKey, isQuietHour } from './time.js';
+import { dayKey } from './time.js';
 import type { SystemPushOutcome, SystemPushRequest } from './push-delivery.js';
 import { automaticProactiveWorkAllowed, findingAllowed, proactiveEvidenceSourcesAllowed } from './policy.js';
 
@@ -88,11 +88,6 @@ export function createProactiveAlertHook(options: ProactiveAlertHookOptions) {
         log('aborted');
         return;
       }
-      const currentTime = options.now();
-      if (isQuietHour(currentTime)) {
-        log('quiet_hours');
-        return;
-      }
       const candidates: AlertCandidate[] = context.findings.filter((finding) => {
         const evidenceRefs = finding.evidenceRefs ?? [];
         const evidence = context.facts.filter(({ ref }) => evidenceRefs.includes(ref));
@@ -119,10 +114,6 @@ export function createProactiveAlertHook(options: ProactiveAlertHookOptions) {
         return;
       }
       const ledgerTime = options.now();
-      if (isQuietHour(ledgerTime)) {
-        log('quiet_hours', candidates.length);
-        return;
-      }
       if (context.signal.aborted) {
         log('aborted', candidates.length);
         return;

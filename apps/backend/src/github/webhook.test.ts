@@ -179,9 +179,13 @@ describe('GitHub webhook signals for the proactive queue', () => {
     for (const event of events) expect(event.detail.branch).toBe('feat/ sig nals');
     // The line the model reads: no invisible, bidirectional or tag character anywhere in it.
     const lines = formatWake({ runId: 'run-1', now: NOW, timeZone: 'Europe/Copenhagen', events })
-      .split('End of background instructions.')[1]!.split('\n').filter((line) => line.startsWith('- '));
-    expect(lines).toHaveLength(2);
-    for (const line of lines) expect(line).not.toMatch(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u);
+      .split('\n');
+    for (const event of events) {
+      const matches = lines.filter(line => line.startsWith(`- ${event.id} | `));
+      expect(matches).toHaveLength(1);
+      expect(matches[0]).toContain('feat/ sig nals');
+      expect(matches[0]).not.toMatch(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u);
+    }
     await app.close();
   });
 
@@ -193,6 +197,20 @@ describe('GitHub webhook signals for the proactive queue', () => {
     expect(publishBoard).toHaveBeenCalledWith('project-1', 'github_webhook', expect.any(String));
     await post('issues', notQueued['an issue label-only edit']!.payload, 'board-2');
     expect(publishBoard).toHaveBeenCalledTimes(2);
+    await app.close();
+  });
+
+  it('refreshes the Factory board when a production deployment status arrives, so the overview can turn green', async () => {
+    const { app, post, publishBoard } = await build();
+    const payload = {
+      repository,
+      deployment: { id: 7, sha: 'a'.repeat(40), environment: 'production' },
+      deployment_status: { state: 'success', created_at: '2026-05-01T10:00:00Z' },
+    };
+    await post('deployment_status', payload, 'deploy-1');
+    await post('deployment_status', payload, 'deploy-1');
+    expect(publishBoard).toHaveBeenCalledTimes(1);
+    expect(publishBoard).toHaveBeenCalledWith('project-1', 'github_webhook', expect.any(String));
     await app.close();
   });
 

@@ -232,7 +232,8 @@ describe('inbox tools', () => {
     const items = tool('inbox_items');
     const live = await items.execute({}, request({}, null), signal) as { items: Array<Record<string, unknown>>; truncated: boolean };
     expect(live.items.map((item) => item.title)).toEqual(['Older', 'Tax']);
-    expect(live.items[0]).toMatchObject({ id: '11111111', lastNudgedAt: '2026-11-13T07:00:00.000Z', lastFeedback: 'down', excerpt: 'about padel' });
+    expect(live.items[0]).toMatchObject({ id: '11111111', date: '2026-11-12', lastNudgedAt: '2026-11-13T07:00:00.000Z', lastFeedback: 'down', excerpt: 'about padel' });
+    expect(live.items[0]).not.toHaveProperty('createdAt');
     expect(live.items[0]).not.toHaveProperty('content');
     expect((await items.execute({ includeClosed: true, query: 'padel' }, request(), signal) as { count: number }).count).toBe(2);
     const one = await items.execute({ id: '22222222' }, request(), signal) as { item: { content: string; sha: string } };

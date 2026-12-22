@@ -9,7 +9,7 @@ import { SecretClient } from '@azure/keyvault-secrets';
 import { buildApp } from './app.js';
 import { BlobServiceClient } from '@azure/storage-blob';
 import { ConfigurationError, loadConfig } from './config.js';
-import { createLogger, createTelemetry, safeErrorFields } from './logging.js';
+import { createLogger, createTelemetry, errorClassName, safeErrorFields } from './logging.js';
 import { shutdown } from './shutdown.js';
 import { loadDatabaseConfig } from './database/config.js';
 import { createDatabase, registerDatabase } from './database/lifecycle.js';
@@ -60,12 +60,24 @@ import {
   createVoiceRelayModule,
 } from './voice/relay.js';
 import { createVoiceFrameCaptioner } from './voice/iphone-vision.js';
+import { createLiveTrialModule, createLiveTrialPorts } from './voice/live-entry-trial.js';
 import {
-  createFoundryVoiceAgentConnector,
+  createFoundryMaiTranscriptionConnector,
+  createFoundryRealtimeConnector,
   normalizeFoundryProjectEndpoint,
-} from './voice/live-protocol.js';
+} from './voice/realtime-protocol.js';
 import { createArmContainerAppScaler } from './operations/container-app-scale.js';
-import { createArmModelCatalogueReader, fallbackModelCatalogue, routineModel, type ModelCatalogueReader } from './core/model-catalog.js';
+import {
+  createArmModelCatalogueReader,
+  fallbackModelCatalogue,
+  isCompatibleVoiceDeployment,
+  isTranscriptionDeployment,
+  routineModel,
+  type ModelCatalogueReader,
+} from './core/model-catalog.js';
+import {
+  createCodexCatalogueReader, FOUNDRY_CODEX_MODELS_BLOB, RUNNER_METADATA_CONTAINER, SANDBOX_CODEX_MODELS_BLOB,
+} from './core/codex-model-catalog.js';
 import { createFoundryAgentAdmin } from './core/foundry-agents.js';
 import { createArmModelDeploymentClient, createModelDeploymentWorkflow } from './core/model-deployments.js';
 import { createSleepModule } from './operations/sleep.js';
@@ -73,7 +85,10 @@ import { createFoundryInvocationConversationAgent } from './core/chat-agent.js';
 import { createChatAcceptanceProbes } from './core/chat-canary.js';
 import { FOUNDRY_SCOPE, FoundryClient } from './foundry/client.js';
 import { createApprovalInterpreter } from './core/approval-interpreter.js';
-import { chooseApprovalModel, createFoundryApprovalModel, createFoundryJsonCompletion } from './core/approval-interpreter-foundry.js';
+import {
+  chooseApprovalModel, createFoundryApprovalModel, createFoundryJsonCompletion,
+  type FoundryJsonCompletionFailure,
+} from './core/approval-interpreter-foundry.js';
 import { createWatchTaskSubmissionStore } from './database/watch-task-submission-store.js';
 import { createDictateCaptureStore } from './database/dictate-capture-store.js';
 import { createJevPcActPlanner } from './pc/pc-act.js';
@@ -83,6 +98,7 @@ import { TaskDispatcher } from './factory/dispatcher.js';
 import { runCodexRenewalOnce, startHealthCodexRenewalJob } from './credentials/codex-renewal.js';
 import { startHealthCopilotStatusJob } from './credentials/copilot-status.js';
 import { createNowFeedStore } from './database/now-feed-store.js';
+import { createOwnerGreetingContinuity } from './pi/greeting-continuity.js';
 import { createGitHubAppRepositoryCatalog, createGitHubAppTokenIssuer } from './github-app.js';
 import { createRepoAdminRepositoryCreator } from './credentials/repo-admin.js';
 import { createWebhookDeliveryStore } from './database/webhook-delivery-store.js';
@@ -95,10 +111,11 @@ import { createGithubWebhookModule } from './github/webhook.js';
 import { isVaultDefaultBranchPush } from './github/webhook-mapping.js';
 import { vaultChangeEvent } from './proactive/events/digest.js';
 import { alertEvent, githubEvent, workerEvent } from './proactive/events/producers.js';
-import { eventContent as boundedEventContent } from './proactive/events/content.js';
+import { createSourceInputs } from './proactive/source-inputs.js';
 import { createPriorityService } from './proactive/events/priority/service.js';
 import { createFoundryPriorityScorer } from './proactive/events/priority/model-scorer.js';
 import type { ProactiveEventSink } from './proactive/events/types.js';
+import type { OutreachStore } from './proactive/events/outreach-store.js';
 import { createGitHubIssueClient } from './github/issues.js';
 import { createProjectPolicyStore } from './database/project-policy-store.js';
 import { createProjectPolicyEvaluator } from './github/project-policy.js';
@@ -126,10 +143,13 @@ import { createPiAuth } from './auth/pi-credential.js';
 import { createPiStore } from './database/pi-store.js';
 import { createPiActionReceiptStore } from './database/pi-action-receipts.js';
 import { createPiSituationStore } from './database/pi-situation-store.js';
-import { createVaultPiContext } from './pi/vault-context.js';
+import { createVaultPiContext, gateVaultReadOnNotesSource } from './pi/vault-context.js';
 import { hasCredentialMarker, memoryContainsCredential } from './core/memory-policy.js';
-import { buildPiContext, buildPiEnvironment, buildPiOwnerContext, readFusedRecallContext } from './pi/context.js';
+import { buildMailReplyStyleContext, buildPiContext, buildPiEnvironment, buildPiOwnerContext, readFusedRecallContext } from './pi/context.js';
 import { createPiGateway } from './pi/gateway.js';
+import { chatTurnKinds } from './pi/store.js';
+import { createPiBudgetSettings } from './pi/budget-settings.js';
+import { createPiSettingsService, handlePiFoundryActivation } from './pi/settings.js';
 import { createPiRoutes } from './pi/routes.js';
 import { azureToolPrefix, createRemoteMcpBridge, githubToolPrefix } from './pi/remote-mcp.js';
 import { PI_GITHUB_MCP_URL } from './pi/definition.js';
@@ -143,7 +163,7 @@ import { createBrain, type Brain, type BrainOptions } from './pi/brain/runner.js
 import { createProfileReflectionJob, reflectionResponseSchema } from './pi/brain/reflection.js';
 import { reflectionFailureReasons } from './pi/brain/outcomes.js';
 import { createManagedVaultMapStore } from './pi/managed-vault-map.js';
-import { PI_WAKE_PREFLIGHT_DKK } from './pi/pricing.js';
+import { PI_WAKE_PREFLIGHT_DKK, verifiedPiWakePreflightDkk } from './pi/pricing.js';
 import { createDailyCostReport } from './proactive/daily-cost.js';
 import { createXStreamStore } from './database/x-stream-store.js';
 import { createTiboResetStream } from './proactive/tibo-reset-stream.js';
@@ -158,7 +178,7 @@ import { createRehearsalRunner, holdWhileRehearsing, type BrainContextReaders } 
 import { sqlRehearsalSources, startRehearsalListener } from './pi/brain/rehearsal-server.js';
 import { createDecisionLog } from './pi/brain/decision-log.js';
 import { createPicture } from './pi/watch/picture.js';
-import { createWatches } from './pi/watch/store.js';
+import { createWatches, readEventRankingContext } from './pi/watch/store.js';
 import { createWatchTools } from './pi/watch/tools.js';
 import { createStorageQueueTools } from './pi/storage-queue-tools.js';
 import { createInboxStatusRoute } from './inbox/status.js';
@@ -167,7 +187,7 @@ import { NUDGE_STYLE_KEY } from './inbox/ops.js';
 import { createInboxOpsStore } from './database/inbox-ops-store.js';
 import { estimateCost } from './proactive/budget.js';
 import { dayKey, monthKey } from './proactive/time.js';
-import { proactiveSettingsRevision } from './proactive/preferences.js';
+import { effectiveDailyOutreachLimit, proactiveSettingsRevision } from './proactive/preferences.js';
 import { createInboxCapture } from './inbox/capture.js';
 import type { FoundryModelUsage } from './core/usage.js';
 import { createInboxNudgePass } from './inbox/nudge.js';
@@ -178,7 +198,8 @@ import { createSqlOperationalDocuments } from './database/operational-documents.
 import { createInboxIndex } from './inbox/item-index.js';
 import { createInboxIndexStore } from './database/inbox-index-store.js';
 import { BudgetCheckError, createArmBudgetReader, startBudgetAlertMonitor } from './operations/budget-alert.js';
-import { createAzureCostReader } from './operations/azure-cost.js';
+import { createAzureUsageStore } from './database/azure-usage-store.js';
+import { AzureUsageError, createAzureCostReader, createAzureQuotaFetch } from './operations/azure-cost.js';
 import { createGitHubBillingReader } from './operations/github-billing.js';
 import { createUsageBilling } from './core/usage-billing.js';
 import { createGoogleApiClient, type GoogleApiClient } from './google/api-client.js';
@@ -186,6 +207,11 @@ import { createWorkCalendarMirrorRunner, workMirrorNeedsBackfill } from './googl
 import { createGoogleTokenProvider, type GoogleOAuthCredentials } from './google/oauth.js';
 import { vaultCredentials } from './icloud/credentials.js';
 import { ICloudCalendar } from './icloud/calendar.js';
+import { createMailModule } from './google/mail-routes.js';
+import { createMailSyncModule } from './google/mail-sync-routes.js';
+import { sqlMailSyncStore } from './google/mail-sync-store.js';
+import { createCooldown, createQuota } from './google/mail-throttle.js';
+import { sqlMailStore } from './google/mail-store.js';
 import { createGoogleModule } from './google/tools.js';
 import { createGoogleDriveModule } from './google/drive-tools.js';
 import { withCalendarWriteSignal } from './proactive/calendar-event-alerts.js';
@@ -193,6 +219,7 @@ import { createScreenFrameUsageStore } from './database/screen-usage-store.js';
 import { createBackgroundJobStore } from './database/background-job-store.js';
 import { createFoundryScreenVisionModel } from './vision/foundry-model.js';
 import { chooseMealPhotoModel, createMealPhotoEstimator } from './health/nutrition/photo-estimate.js';
+import { createNutritionLabelPhotoReader } from './health/nutrition/photo-label.js';
 import { createScreenVisionModule, ScreenVisionService } from './vision/screen.js';
 import { createVisionWatchModule, VisionWatchService } from './vision/watch.js';
 import { createMemoryWebSearchStore, createTavilyProvider, createWebSearchModule } from './core/web-search.js';
@@ -205,6 +232,7 @@ import { createWatchCredentialStore, WatchCredentials } from './auth/watch-crede
 import { createImageGenerationModule } from './core/image-generation.js';
 import { WorkspaceArtifactStore } from './database/workspace-artifact-store.js';
 import { attachmentRetentionDays, ConversationAttachmentStore } from './database/conversation-attachment-store.js';
+import { AzureAppearanceBackdropStore } from './database/appearance-backdrop-store.js';
 import { WorkspaceHtmlArtifactStore } from './database/workspace-html-artifact-store.js';
 import { createHtmlViewModule } from './core/html-view.js';
 import { createWorkspacesModule } from './core/workspaces.js';
@@ -242,6 +270,7 @@ import { createNativeProactiveDelivery } from './proactive/native-delivery.js';
 import { createSystemPushSender } from './proactive/push-delivery.js';
 import { composeHealth } from './health/composition.js';
 import { registerProactive } from './proactive/composition.js';
+import { readSnoozedIdentities } from './proactive/snoozed-identities.js';
 import { createProactiveConversationContext } from './proactive/conversation-context.js';
 import { createSqlConversationSelectionStore } from './database/proactive-conversation-context.js';
 import { createXSearchTool } from './pi/x-search-tool.js';
@@ -249,8 +278,17 @@ import { createXStreamSource, searchRecentX } from './proactive/sources/x.js';
 import { readLooseEnds, readWakeSources } from './pi/brain/wake-sources.js';
 import { buildSourceRegistry } from './proactive/sources/registry.js';
 import type { ProactiveSource } from './proactive/types.js';
+import { sqlBriefingStore } from './database/home-briefing-store.js';
+import { createHomeBriefing } from './home/briefing.js';
+import {
+  createHomeGenerationStore, createHomeGenerator, type HomeGenerator, type HomeModel,
+} from './home/generation.js';
+import { createFoundryHomeModel } from './home/model.js';
+import { createSqlHomeBackend } from './database/home-generation-store.js';
+import { registerBriefingRoutes } from './home/briefing-routes.js';
 import { registerHomeBriefRoutes } from './home/brief.js';
 import { createProactiveStore } from './database/proactive-store.js';
+import { createProactiveOutreachStore } from './database/proactive-outreach-store.js';
 import { createOwnerReminderStore } from './database/owner-reminder-store.js';
 import { createMemoryProactiveStore } from './proactive/store.js';
 import { createProactiveToolsModule } from './proactive/tools.js';
@@ -337,7 +375,9 @@ try {
     : undefined;
   const conversationStore = database ? createConversationStore(database.pool) : undefined;
   const conversationSummaryStore = database ? createConversationSummaryStore(database.pool) : undefined;
-  const usageStore = database ? createUsageStore(database.pool) : undefined;
+  const usageStore = database ? createUsageStore(database.pool, {
+    onLiveUsageError: (error) => logger.warn({ failure: errorClassName(error) }, 'usage.live_unavailable'),
+  }) : undefined;
   const memoryStore = database ? createMemoryStore(database.pool) : undefined;
   const settingsStore = database ? createSettingsStore(database.pool) : undefined;
   const readXWatchlist = settingsStore ? async () => (await readSettings(settingsStore)).xWatchlist : undefined;
@@ -380,7 +420,7 @@ try {
     alertNotifier,
     onAlert: () => nowEventHub.publish({ type: 'refresh' }),
   }) : undefined;
-  const credential = archiveStorageAccount || config.keyVaultUri || config.foundryVoiceAgentName || config.foundryProjectEndpoint ||
+  const credential = archiveStorageAccount || config.keyVaultUri || config.foundryVoiceDeploymentName || config.foundryProjectEndpoint ||
     config.foundryEndpoints || config.foundryAccountResourceId || config.githubAppId || config.googleTimeZone ||
     config.phone || sleepResourceId || config.backendLogs || config.backendLogProbe
     ? new DefaultAzureCredential(managedIdentityClientId
@@ -524,17 +564,19 @@ try {
       try { return value ? [new URL(value).origin] : []; } catch { return []; }
     })
     .filter((origin, index, all) => all.indexOf(origin) === index);
+  const effectiveDecisionDeployment = config.microsoftDecisionDeploymentName ?? microsoftDecisionDeployment;
+  const microsoftDecisionConfigured = Boolean(credential && decisionHosts.length > 0);
   let decisionUnavailableLoggedAt = 0;
   const decisions = createDecisionResolver({
     getProvider: createCachedDecisionProviderReader(async () =>
       settingsStore ? (await readSettings(settingsStore)).decisions.provider : undefined),
     getJevApiKey,
-    ...(credential && decisionHosts.length > 0 ? {
+    ...(microsoftDecisionConfigured ? {
       microsoft: {
         hosts: decisionHosts,
-        deployment: microsoftDecisionDeployment,
+        deployment: effectiveDecisionDeployment,
         getToken: async (signal?: AbortSignal) => {
-          const token = await credential.getToken(microsoftDecisionScope, signal ? { abortSignal: signal } : {});
+          const token = await credential!.getToken(microsoftDecisionScope, signal ? { abortSignal: signal } : {});
           if (!token) throw new Error('Foundry decision identity unavailable');
           return token.token;
         },
@@ -547,7 +589,12 @@ try {
       logger.warn({ provider }, 'decision.provider_unavailable');
     },
   });
-  const reflexClassifier = createJevReflexClassifier(decisions.resolve, decisions.fetch);
+  const reflexClassifier = createJevReflexClassifier(
+    decisions.resolve,
+    decisions.fetch,
+    undefined,
+    decisions.singleAttemptFetch,
+  );
   const decisionsAvailable = Boolean(jevSecretClient || (credential && decisionHosts.length > 0));
   const pcActPlanner = decisionsAvailable ? createJevPcActPlanner(decisions.resolve, decisions.fetch) : undefined;
   const browserAgent = decisionsAvailable && config.foundryProjectEndpoint && credential
@@ -573,7 +620,7 @@ try {
       .finally(() => { webhookSecretRequest = undefined; });
     return webhookSecretRequest;
   };
-  const modelCatalogue: ModelCatalogueReader = config.foundryAccountResourceId && credential
+  const armModelCatalogue: ModelCatalogueReader = config.foundryAccountResourceId && credential
     ? createArmModelCatalogueReader({
       resourceId: config.foundryAccountResourceId,
       getToken: async (scope, signal) => {
@@ -583,6 +630,20 @@ try {
       },
     })
     : { read: async () => fallbackModelCatalogue() };
+  const codexModelsBlobName = process.env['JARVIS_FACTORY_SANDBOX_ENABLED'] === 'true'
+    ? SANDBOX_CODEX_MODELS_BLOB
+    : FOUNDRY_CODEX_MODELS_BLOB;
+  const codexModelsBlob = archiveStorageAccount && credential
+    ? new BlobServiceClient(`https://${archiveStorageAccount}.blob.core.windows.net`, credential, {
+      retryOptions: { maxTries: 1, tryTimeoutInMs: 5_000 },
+    }).getContainerClient(RUNNER_METADATA_CONTAINER).getBlobClient(codexModelsBlobName)
+    : undefined;
+  const codexModelsLocalPath = process.env['JARVIS_CODEX_MODELS_PATH'];
+  const codexModelCatalogue = createCodexCatalogueReader({
+    ...(codexModelsBlob ? { blob: codexModelsBlob } : {}),
+    ...(codexModelsLocalPath ? { localFilePath: codexModelsLocalPath } : {}),
+  });
+  const modelCatalogue: ModelCatalogueReader = armModelCatalogue;
   const embeddingModel = async (options?: { fresh?: boolean }) => settingsStore
     ? (await readSettings(settingsStore, await modelCatalogue.read(options))).roles.embedding.model
     : config.foundryMemoryEmbeddingDeploymentName ?? 'text-embedding-3-small';
@@ -647,13 +708,22 @@ try {
   // PI is the normal chat and voice engine once the Deploy workflow has provisioned it.
   const piAuth = createPiAuth(config.auth.tenantId, config.pi?.mcpSecret);
   const piRegistry = createPiTurnRegistry();
-  const piStore = database ? createPiStore(database.pool) : undefined;
   let announceSharedMessage: () => void = () => {};
   const proactiveStore = config.proactiveEnabled || config.pi
     ? database
       ? createProactiveStore(database.pool, config.auth.ownerObjectId, () => announceSharedMessage())
       : createMemoryProactiveStore(config.auth.ownerObjectId)
     : undefined;
+  // A vote on a proactive chat message also rates its linked finding, under the same settings the finding tools use.
+  const piStore = database ? createPiStore(database.pool, proactiveStore ? () => proactiveStore.settings.read() : undefined) : undefined;
+  const activeXWatches = proactiveStore && readXWatchlist ? async () => {
+    const settings = await proactiveStore.settings.read();
+    if (settings.paused || !settings.sources.x || !piStore ||
+        !(await piStore.readBrainSwitch(config.auth.ownerObjectId, AbortSignal.timeout(5_000))).enabled) {
+      return { watches: [] };
+    }
+    return readXWatchlist();
+  } : undefined;
   let piSources: readonly ProactiveSource[] = [];
   const piSituationService = database && piStore && proactiveStore
     ? createPiSituationService({
@@ -666,6 +736,19 @@ try {
     : undefined;
   const piActivations = piSituationService
     ? createPiActivationService({ registry: piRegistry, situation: piSituationService })
+    : undefined;
+  // The Notes setting is read live before any Vault read, so a disabled source never reaches retrieval, ranking or a cached copy.
+  const readVaultContextWhenNotesEnabled = vaultPiContext && proactiveStore
+    ? gateVaultReadOnNotesSource(vaultPiContext.read, async () => (await proactiveStore.settings.read()).sources.notes)
+    : vaultPiContext?.read;
+  const ownerGreetingContinuity = piSituationService || conversationStore || nowFeedStore
+    ? createOwnerGreetingContinuity({
+      timeZone: config.googleTimeZone ?? 'Europe/Copenhagen',
+      ...(piSituationService ? { situation: piSituationService } : {}),
+      ...(nowFeedStore ? { nowFeed: nowFeedStore } : {}),
+      ...(readVaultContextWhenNotesEnabled ? { vaultPriorities: (signal) => readVaultContextWhenNotesEnabled(signal, { curatedMap: false }) } : {}),
+      ...(conversationStore ? { conversationStore } : {}),
+    })
     : undefined;
   const piEnvironment = buildPiEnvironment(process.env);
   const piRecall = memoryStore && settingsStore
@@ -683,12 +766,38 @@ try {
         });
       }
     : undefined;
+  const piBudgetSettings = createPiBudgetSettings({
+    settingsStore: settingsStore ?? null,
+    defaultCapDkk: config.pi?.monthlyCapDkk ?? 100,
+    ...(piStore ? { spendSince: (since: Date, signal: AbortSignal) => piStore.spendSince(since, chatTurnKinds, signal) } : {}),
+  });
+  const foundryAgentBusy = new Set<string>();
+  const piSettings = config.pi && config.foundryProjectEndpoint && credential
+    ? createPiSettingsService({
+      projectEndpoint: config.foundryProjectEndpoint,
+      agentName: config.pi.agentName,
+      getToken: async (scope, signal) => {
+        const token = await credential.getToken(scope, { abortSignal: signal });
+        if (!token) throw new Error('PI identity unavailable');
+        return token.token;
+      },
+      modelCatalogue,
+      busy: foundryAgentBusy,
+      onChanged: () => {
+        nowEventHub.publish({ type: 'settings_changed', scope: 'models' });
+      },
+      log: (event, fields) => logger.info({ msg: event, ...fields }, event),
+    })
+    : undefined;
   const piGateway = config.pi && config.foundryProjectEndpoint && credential && piStore && settingsStore && piActivations
     ? createPiGateway({
       environment: piEnvironment,
       projectEndpoint: config.foundryProjectEndpoint, agentName: config.pi.agentName, owner: config.auth.ownerObjectId,
-      monthlyCapDkk: config.pi.monthlyCapDkk, timeZone: config.googleTimeZone ?? 'Europe/Copenhagen',
+      monthlyCapDkk: config.pi.monthlyCapDkk,
+      resolveMonthlyCapDkk: (signal) => piBudgetSettings.read(signal),
+      timeZone: config.googleTimeZone ?? 'Europe/Copenhagen',
       store: piStore, registry: piRegistry, activations: piActivations,
+      ...(piSettings ? { activeSelection: () => piSettings.activeSelection() } : {}),
       getToken: async (scope, signal) => {
         const token = await credential.getToken(scope, { abortSignal: signal });
         if (!token) throw new Error('PI identity unavailable');
@@ -699,7 +808,8 @@ try {
         piEnvironment,
       ),
       ...(piRecall ? { memoryContext: piRecall } : {}),
-      ...(vaultPiContext ? { vaultContext: vaultPiContext.read } : {}),
+      ...(readVaultContextWhenNotesEnabled ? { vaultContext: readVaultContextWhenNotesEnabled } : {}),
+      ...(ownerGreetingContinuity ? { greetingContinuity: ownerGreetingContinuity } : {}),
       recordUsage: usageStore?.recordFoundryUsage
         ? (usage) => usageStore.recordFoundryUsage!({ role: 'chat', ...usage }) : undefined,
       log: (event, fields) => logger.info({ msg: event, ...fields }, event),
@@ -730,6 +840,8 @@ try {
       return url;
     } catch { return undefined; }
   })();
+  const onFoundryJsonFailure = (failure: FoundryJsonCompletionFailure) =>
+    logger.warn(failure, 'foundry.json_completion_failed');
   const vaultClient = githubAppTokenIssuer
     ? createGitHubVaultClient({ tokenIssuer: githubAppTokenIssuer })
     : undefined;
@@ -804,6 +916,7 @@ try {
             return selected ? { ...selected, maxCompletionTokens: 2048 } : undefined;
           },
           recordUsage: usage => usageStore.recordFoundryUsage!(usage),
+          onFailure: onFoundryJsonFailure,
         }),
       } : {}),
       ...(workspaceItemsStore ? { recordWorkspaceGraph: (query: string, highlight: readonly string[], createdAt: string) => {
@@ -862,6 +975,7 @@ try {
       ops: inboxOps,
       routes: [createInboxRoutes({
         store: inboxStore,
+        index: inboxIndex,
         ownerObjectId: config.auth.ownerObjectId,
         credentials: inboxCredentials,
         capture: createInboxCapture({
@@ -882,11 +996,12 @@ try {
               },
               recordUsage: async (usage) => {
                 await usageStore.recordFoundryUsage!(usage);
-                const cost = estimateCost(usage.model, usage.inputTokens, usage.outputTokens);
+                const cost = estimateCost(usage.model, usage.inputTokens, usage.outputTokens, usage.cache);
                 await inboxOps?.addSpend(dayKey(new Date()), 'triage', {
                   calls: 1, inputTokens: usage.inputTokens, outputTokens: usage.outputTokens, estimatedDkk: cost.estimatedDkk,
                 }, AbortSignal.timeout(5_000)).catch(() => undefined);
               },
+              onFailure: onFoundryJsonFailure,
             }),
           } : {}),
           log: (event, fields) => logger.info({ msg: event, ...fields }, event),
@@ -928,6 +1043,9 @@ try {
       artifacts: workspaceArtifacts,
       retentionDays: attachmentRetentionDays(),
     })
+    : undefined;
+  const appearanceBackdrop = workspaceArtifactServiceClient
+    ? new AzureAppearanceBackdropStore(workspaceArtifactServiceClient.getContainerClient('artifacts'))
     : undefined;
   let factoryWorker: FactorySandboxPool | undefined;
   const clientFor = (agentName: string) => {
@@ -1059,6 +1177,7 @@ try {
         onError: (error) => logger.warn(safeErrorFields(error), 'dispatcher.operation_failed'),
         onReconciliation: (decision) => logger.info(decision, 'task_reconciliation.decision'),
         onStartFailure: (failure) => logger.warn(failure, 'dispatcher.start_failed'),
+        codexModelCatalogue,
         recoveryStore: createTaskRecoveryStore(database.pool, eventHub),
         workspaceFor: async (task) => {
           if (!task.branch) return null;
@@ -1126,7 +1245,7 @@ try {
       await usageStore.recordFoundryUsage!({
         role: 'vision',
         model: role.model,
-        inputTokens: result.inputTokens,
+        ...(result.cache ? { cache: result.cache } : {}), inputTokens: result.inputTokens,
         outputTokens: result.outputTokens,
         eventId: randomUUID(),
       });
@@ -1150,6 +1269,7 @@ try {
           return chooseApprovalModel(catalogue, routineModel);
         },
         recordUsage: (usage) => usageStore.recordFoundryUsage!(usage),
+        onFailure: onFoundryJsonFailure,
       }),
     })
     : undefined;
@@ -1274,16 +1394,25 @@ try {
       },
     })
     : undefined;
-  const voiceRelayModule = config.foundryProjectEndpoint && config.foundryVoiceAgentName && credential
+  const voiceRelayModule = config.foundryProjectEndpoint && config.foundryVoiceDeploymentName && credential
     ? createVoiceRelayModule({
       ...(voiceVision ? { vision: voiceVision } : {}),
       ...(visionWatch ? { visionWatch } : {}),
+      ...(ownerGreetingContinuity ? { greetingContinuity: ownerGreetingContinuity } : {}),
+      startupGreetingEnabled: config.voiceStartupGreetingEnabled,
+      ...(config.voiceControlTimingEnabled ? { windowsControlTimingEnabled: true } : {}),
+      ...(config.voiceTranscriptionModel ? {
+        transcriptionModel: config.voiceTranscriptionModel,
+        connectTranscription: createFoundryMaiTranscriptionConnector(config.foundryProjectEndpoint),
+      } : {}),
       getToken: async (scope, signal) => {
         const token = await credential.getToken(scope, { abortSignal: signal });
         if (!token) throw new Error('Voice identity unavailable');
         return token.token;
       },
-      connect: createFoundryVoiceAgentConnector(config.foundryProjectEndpoint, config.foundryVoiceAgentName),
+      connect: createFoundryRealtimeConnector(config.foundryProjectEndpoint, config.foundryVoiceDeploymentName),
+      // Config only accepts gpt-realtime-2.1, whose tag echo was verified live on this endpoint.
+      metadataEchoVerified: true,
     })
     : undefined;
   let scheduleOwnerReminderWake: (fireAt: Date) => void = () => {};
@@ -1291,9 +1420,11 @@ try {
       database && vaultClient
     ? createOwnerReminderStore(database.pool, config.auth.ownerObjectId)
     : undefined;
+  let proactiveOutreach: OutreachStore | undefined;
   const proactiveToolsModule = createProactiveToolsModule({
     enabled: config.proactiveEnabled,
     ownerObjectId: config.auth.ownerObjectId,
+    outreach: () => proactiveOutreach,
     ...(proactiveStore ? { store: proactiveStore } : {}),
     ...(ownerReminderStore && vaultClient ? {
       ownerReminders: ownerReminderStore,
@@ -1315,6 +1446,15 @@ try {
       pushEnabled: notifyReply !== undefined,
       push: (message, signal) => replyNotificationWorker?.deliverMessage?.(message.messageId, signal) ?? notifyReply?.(message),
       announce: () => announceSharedMessage(), now: () => new Date(),
+      ...(proactiveStore ? {
+        dailyOutreachLimit: async () => effectiveDailyOutreachLimit(await proactiveStore.settings.read()),
+      } : {}),
+      ...(database ? {
+        recordOutreachDelivery: (id, delivery, pushedAt) =>
+          createProactiveOutreachStore(database.pool, config.auth.ownerObjectId,
+            async () => { throw new Error('Delivery records never read findings settings.'); })
+            .recordDelivery(id, delivery, pushedAt),
+      } : {}),
     }) : undefined;
   const brainComms = piGateway && piStore && piArea ? chatDelivery : undefined;
   // Standing watches: private free-text operational records, woken by the same ticker, listed and stopped from chat.
@@ -1361,16 +1501,57 @@ try {
     ...(taskStore ? { taskStore } : {}),
     ...(memoryStore ? { memoryStore } : {}),
   });
+  const currentPiWakePreflightDkk = () => verifiedPiWakePreflightDkk(
+    piGateway?.activePricingModel ? piGateway.activePricingModel() : piGateway?.activeModel?.(),
+  );
+  let homeGenerator: HomeGenerator | undefined;
+  const homeUsageRecorder = usageStore?.recordFoundryUsage;
+  const homeModel: HomeModel | undefined = approvalEndpoint && credential && homeUsageRecorder ? createFoundryHomeModel({
+    catalogue: modelCatalogue,
+    configuredModel: routineModel,
+    endpoint: approvalEndpoint,
+    scope: FOUNDRY_SCOPE,
+    getToken: async (scope, abortSignal) => {
+      const token = await credential.getToken(scope, { abortSignal });
+      if (!token) throw new Error('Home identity unavailable');
+      return token.token;
+    },
+    recordUsage: homeUsageRecorder,
+    onFailure: onFoundryJsonFailure,
+  }) : undefined;
+  const briefing = config.proactiveEnabled && database && piGateway && piStore && proactiveStore && piSituationService &&
+    brainComms && piArea && settingsStore ? createHomeBriefing({
+      store: sqlBriefingStore(database.pool, config.auth.ownerObjectId),
+      situation: piSituationService,
+      settings: async signal => (await piStore.readBrainSwitch(config.auth.ownerObjectId, signal)).enabled
+        ? proactiveStore.settings.read() : null,
+      instruction: async () => (await readSettings(settingsStore)).homeBriefing.instruction,
+      now: () => new Date(),
+      // Home has its own admission (sublimit inside the shared cap); it no longer waits on the PI daily allowance.
+      budget: async (_settings, at) => homeGenerator ? homeGenerator.admission(at) : 'unavailable',
+      onRequested: () => homeGenerator?.wake(),
+    }) : undefined;
+  if (briefing && database && homeModel) {
+    homeGenerator = createHomeGenerator({
+      briefing,
+      store: createHomeGenerationStore(createSqlHomeBackend(database.pool, config.auth.ownerObjectId)),
+      model: homeModel,
+      now: () => new Date(),
+      log: { info: (fields, message) => logger.info(fields, message), warn: (fields, message) => logger.warn(fields, message) },
+    });
+  }
   const brainControl = piGateway && piStore && brainComms && proactiveStore && piSituationService
     ? createBrainControl({
       owner: config.auth.ownerObjectId,
       store: piStore,
       proactive: proactiveStore,
       situation: piSituationService,
+      wakePreflightDkk: currentPiWakePreflightDkk,
       ...(picture ? { watchesReadable: picture.readable } : {}),
       ...(reflectionCursor ? { lastReflection: reflectionCursor.lastReview } : {}),
       now: () => new Date(),
       brain: () => brainHandle,
+      onSwitchChanged: () => { void xStream?.refresh(); },
     })
     : undefined;
   const liveXContext = createLiveXContext();
@@ -1396,7 +1577,7 @@ try {
         proactive: proactiveStore,
         area: piArea,
         inbox: inboxStore,
-        ...(inboxStore ? { deliverXFinding: createXFindingDelivery(inboxStore, inboxIndex, readXWatchlist, liveXContext.textUnavailable) } : {}),
+        ...(inboxStore ? { deliverXFinding: createXFindingDelivery(inboxStore, inboxIndex, activeXWatches, liveXContext.textUnavailable) } : {}),
         ...(piSituationService ? { situation: piSituationService } : {}),
         ...(piActionReceipts ? { actionReceipts: piActionReceipts } : {}),
         now: () => new Date(),
@@ -1406,9 +1587,16 @@ try {
       ...(storageQueueClient ? createStorageQueueTools(storageQueueClient) : []),
     ],
     registerRoutes: createPiRoutes({
-      gateway: piGateway, registry: piRegistry, auth: piAuth, monthlyCapDkk: config.pi?.monthlyCapDkk ?? 100, brain: brainControl,
+      gateway: piGateway, registry: piRegistry, auth: piAuth, monthlyCapDkk: config.pi?.monthlyCapDkk ?? 100, budgetSettings: piBudgetSettings, brain: brainControl,
       situation: piSituationService,
       actionReceipts: piActionReceipts,
+      picture,
+      watches,
+      proactive: proactiveStore,
+      piStore,
+      vaultIndex: vaultIndexStore,
+      usageStore,
+      now: () => new Date(),
       bridges: [
         ...(config.pi?.githubToken ? [createRemoteMcpBridge({
           url: PI_GITHUB_MCP_URL, prefix: githubToolPrefix, label: 'GitHub', token: async () => config.pi!.githubToken!,
@@ -1436,7 +1624,7 @@ try {
         return token.token;
       } : undefined,
     }),
-    conversation: createConversationModule(frameStore),
+    conversation: createConversationModule(frameStore, { ...(voiceVision ? { frameCaptioner: voiceVision } : {}) }),
     factory: factoryModule,
     sleep: createSleepModule(containerAppScaler),
     recipes: createRecipeModule(),
@@ -1479,6 +1667,7 @@ try {
             return selected ? { ...selected, maxCompletionTokens: Math.max(selected.maxCompletionTokens, 1024) } : undefined;
           },
           recordUsage: usage => usageStore.recordFoundryUsage!(usage),
+          onFailure: onFoundryJsonFailure,
         }),
       } : {}),
       ...(vaultClient ? { gymVault: { vault: vaultClient } } : {}),
@@ -1491,25 +1680,70 @@ try {
           },
           recordUsage: usage => usageStore.recordFoundryUsage!(usage),
         }),
+        nutritionLabelPhoto: createNutritionLabelPhotoReader({
+          model: screenVisionModel,
+          selectModel: async () => {
+            const catalogue = await modelCatalogue.read();
+            return chooseMealPhotoModel(catalogue, (await readSettings(settingsStore, catalogue)).roles.vision);
+          },
+          recordUsage: usage => usageStore.recordFoundryUsage!(usage),
+        }),
       } : {}),
     }),
     proactive: proactiveToolsModule,
   });
+  const mailAccounts = database ? sqlMailStore(database.pool) : undefined;
+  // One Gmail quota budget and one throttle for the live mail routes and the durable mirror.
+  const mailQuota = createQuota();
+  const mailCooldown = createCooldown(config.auth.ownerObjectId);
+  // Off by default (JARVIS_MAIL_MIRROR_ENABLED): without the module there is no `/mail/sync/*`, no PI port, no resume and no write hook.
+  const mailSync = config.mailMirrorEnabled && database && mailAccounts ? createMailSyncModule({
+    google: rawGoogleApiClient, store: sqlMailSyncStore(database.pool), accounts: mailAccounts, quota: mailQuota, cooldown: mailCooldown,
+  }) : undefined;
+  modules.push(createMailModule(rawGoogleApiClient, mailAccounts, !!piGateway,
+    approvalEndpoint && credential && usageStore?.recordFoundryUsage ? {
+      model: createFoundryJsonCompletion({
+        endpoint: approvalEndpoint, scope: FOUNDRY_SCOPE, maxContentBytes: 16 * 1024,
+        getToken: async (scope, signal) => {
+          const token = await credential.getToken(scope, { abortSignal: signal });
+          if (!token) throw new Error('Mail reply suggestion model unavailable');
+          return token.token;
+        },
+        selectModel: async () => {
+          const selected = chooseApprovalModel(await modelCatalogue.read(), routineModel);
+          return selected ? { ...selected, maxCompletionTokens: 2048 } : undefined;
+        },
+        recordUsage: usage => usageStore.recordFoundryUsage!(usage),
+        onFailure: onFoundryJsonFailure,
+      }),
+      ...(settingsStore ? { ownerContext: async () => buildMailReplyStyleContext(await readSettings(settingsStore)) } : {}),
+    } : undefined, { quota: mailQuota, cooldown: mailCooldown, ...(mailSync ? { afterWrite: account => mailSync.afterWrite(account) } : {}) }));
+  if (mailSync) modules.push(mailSync.module);
+  // Trial only: the Live 1.2 call route exists only when the trial deployments are configured. Realtime's `/voice` is unaffected.
+  if (config.liveTrial && credential && config.foundryProjectEndpoint) {
+    modules.push(createLiveTrialModule({
+      trial: config.liveTrial,
+      ports: createLiveTrialPorts({ projectEndpoint: config.foundryProjectEndpoint, credential }),
+    }));
+  }
   const budgetAlertStore = alertActivityStore;
-  const budgetReader = database && credential && config.monthlyBudgetResourceId
-    ? createArmBudgetReader({
-      resourceId: config.monthlyBudgetResourceId,
-      getToken: async (scope, signal) => {
-        const token = await credential.getToken(scope, { abortSignal: signal });
-        if (!token) throw new Error('Azure budget identity unavailable');
-        return token.token;
-      },
-    })
-    : undefined;
+  const azureUsageStore = database ? createAzureUsageStore(database.pool, config.auth.ownerObjectId) : undefined;
+  const onUsageStorageError = () => logger.warn({
+    kind: 'internal', reason: 'cache_storage', part: 'cache',
+  }, 'usage.billing_refresh_failed');
+  const quotaFetch = createAzureQuotaFetch(fetch, azureUsageStore, onUsageStorageError);
   const modelDeploymentWorkflow = config.foundryAccountResourceId && credential && settingsStore && ownerInteractions
     ? createModelDeploymentWorkflow({
       catalogue: modelCatalogue,
       settings: settingsStore,
+      readRuntimeAssignments: () => ({
+        ...(config.foundryVoiceDeploymentName ? { voice: config.foundryVoiceDeploymentName } : {}),
+        ...(config.voiceTranscriptionModel ? { transcription: config.voiceTranscriptionModel } : {}),
+        ...(microsoftDecisionConfigured ? { decision: effectiveDecisionDeployment, decisionProviderConfigured: true } : {}),
+      }),
+      ...(piSettings ? {
+        readActivePiModel: async (signal?: AbortSignal) => (await piSettings.readLiveServing(signal)).model,
+      } : {}),
       client: createArmModelDeploymentClient({
         resourceId: config.foundryAccountResourceId,
         getToken: async (scope, signal) => {
@@ -1518,9 +1752,14 @@ try {
           return token.token;
         },
       }),
-      confirm: (actionKind, summary, action, signal) =>
-        ownerInteractions.runRequested(actionKind, summary, action, signal),
-      onChanged: () => nowEventHub.publish({ type: 'refresh' }),
+      confirm: async (actionKind, summary, action, signal) => {
+        await ownerInteractions.requestConfirmation(actionKind, summary, signal);
+        return action();
+      },
+      onChanged: () => {
+        nowEventHub.publish({ type: 'refresh' });
+        nowEventHub.publish({ type: 'settings_changed', scope: 'models' });
+      },
     })
     : undefined;
   let activeEmbeddingReindex: { readonly controller: AbortController; readonly pending: Promise<void> } | undefined;
@@ -1623,16 +1862,98 @@ try {
       },
     }),
     'foundry.voice': async () => {
-      const configured = Boolean(piGateway && credential &&
-        config.foundryProjectEndpoint && config.foundryVoiceAgentName);
-      return {
-        status: configured ? 'ok' : 'down',
-        details: {
-          configured,
-          engine: 'pi',
-          ...(configured ? {} : { reason: 'active_engine_unconfigured' }),
-        },
-      };
+      const deployment = config.foundryVoiceDeploymentName;
+      const transcriptionDeployment = config.voiceTranscriptionModel;
+      const configured = Boolean(credential && config.foundryProjectEndpoint && deployment);
+      if (!configured || !deployment) {
+        return {
+          status: 'down' as const,
+          details: {
+            configured: false,
+            engine: 'realtime',
+            piAvailable: Boolean(piGateway),
+            reason: 'active_engine_unconfigured',
+          },
+        };
+      }
+      if (!piGateway) {
+        return {
+          status: 'down' as const,
+          details: {
+            configured: true,
+            engine: 'realtime',
+            deployment,
+            ...(transcriptionDeployment ? { transcriptionDeployment } : {}),
+            piAvailable: false,
+            reason: 'pi_unconfigured',
+          },
+        };
+      }
+      try {
+        const catalogue = await modelCatalogue.read();
+        const deploymentAvailable = catalogue.deployments.some(
+          (item) => item.name.toLowerCase() === deployment.toLowerCase() && isCompatibleVoiceDeployment(item),
+        );
+        const transcriptionDetails: Record<string, string | boolean> = {};
+        let transcriptionMissing = false;
+        if (transcriptionDeployment) {
+          const available = catalogue.deployments.some(
+            (item) => item.name.toLowerCase() === transcriptionDeployment.toLowerCase() && isTranscriptionDeployment(item),
+          );
+          transcriptionDetails.transcriptionDeployment = transcriptionDeployment;
+          transcriptionDetails.transcriptionDeploymentAvailable = available;
+          transcriptionMissing = !available;
+        }
+        if (catalogue.source !== 'arm') {
+          return {
+            status: 'unknown' as const,
+            details: {
+              configured: true,
+              engine: 'realtime',
+              deployment,
+              deploymentAvailable,
+              ...transcriptionDetails,
+              piAvailable: true,
+              catalogue: 'fallback',
+            },
+          };
+        }
+        const status = !deploymentAvailable
+          ? 'down' as const
+          : transcriptionMissing
+            ? 'degraded' as const
+            : 'ok' as const;
+        const reason = !deploymentAvailable
+          ? 'voice_deployment_missing'
+          : transcriptionMissing
+            ? 'voice_transcription_deployment_missing'
+            : undefined;
+        return {
+          status,
+          details: {
+            configured: true,
+            engine: 'realtime',
+            deployment,
+            deploymentAvailable,
+            ...transcriptionDetails,
+            piAvailable: true,
+            catalogue: 'live',
+            ...(reason ? { reason } : {}),
+          },
+        };
+      } catch {
+        return {
+          status: 'degraded' as const,
+          details: {
+            configured: true,
+            engine: 'realtime',
+            deployment,
+            deploymentAvailable: false,
+            ...(transcriptionDeployment ? { transcriptionDeployment } : {}),
+            piAvailable: true,
+          },
+        };
+      }
     },
     'foundry.embeddings': () => foundryCapabilityStatus(
       Boolean(config.foundryProjectEndpoint && credential),
@@ -1717,8 +2038,14 @@ try {
   const usageBillingGroup = process.env['JARVIS_BILLING_RESOURCE_GROUP'];
   const usageTimeZone = config.googleTimeZone ?? 'Europe/Copenhagen';
   const usageBilling = createUsageBilling({
+    ...(azureUsageStore ? { store: azureUsageStore } : {}),
+    onStorageError: onUsageStorageError,
     timeZone: usageTimeZone,
     azure: createAzureCostReader({
+      quotaFetch,
+      onOptionalThrottle: (part, error) => logger.warn({
+        ...safeErrorFields(error), part, reason: error.reason,
+      }, 'usage.billing_refresh_failed'),
       ...(credential && usageBillingSubscription && usageBillingGroup ? {
         billScope: '/subscriptions/' + encodeURIComponent(usageBillingSubscription) +
           '/resourceGroups/' + encodeURIComponent(usageBillingGroup),
@@ -1735,10 +2062,30 @@ try {
       ...(config.githubUsage?.token ? { token: config.githubUsage.token } : {}),
       included: config.githubUsage?.included ?? {},
     }),
-    onRefreshFailed: (key, error) => logger.warn({ ...safeErrorFields(error), part: key.split(':')[0] }, 'usage.billing_refresh_failed'),
+    onRefreshFailed: (key, error, served) => {
+      const [part, period] = key.split(':');
+      logger.warn({
+        ...safeErrorFields(error), part, ...(part === 'bill' ? { period } : {}), served,
+        ...(error instanceof AzureUsageError ? { reason: error.reason } : {}),
+      }, 'usage.billing_refresh_failed');
+    },
   });
+  const budgetReader = database && credential && config.monthlyBudgetResourceId
+    ? createArmBudgetReader({
+      quotaFetch,
+      onAccessDenied: usageBilling.revokeAzureAccess,
+      resourceId: config.monthlyBudgetResourceId,
+      getToken: async (scope, signal) => {
+        const token = await credential.getToken(scope, { abortSignal: signal });
+        if (!token) throw new Error('Azure budget identity unavailable');
+        return token.token;
+      },
+    })
+    : undefined;
   const app = buildApp(config, logger, {
     piAuth,
+    piBudgetSettings,
+    ...(decisionsAvailable ? { uiNavigationDecisionProvider: decisions } : {}),
     ...(appleMapsServer ? { appleMapsServer } : {}),
     ...(piGateway ? { piAgent: piGateway } : {}),
     ...(database ? { watchCredentials: new WatchCredentials(createWatchCredentialStore(database.pool), config.auth.ownerObjectId) } : {}),
@@ -1760,6 +2107,7 @@ try {
     ...(ownerSessions ? { ownerSessions } : {}),
     ...(workspaceHtmlArtifactStore ? { workspaceHtmlArtifacts: workspaceHtmlArtifactStore } : {}),
     ...(conversationAttachments ? { conversationAttachments } : {}),
+    ...(appearanceBackdrop ? { appearanceBackdrop } : {}),
     ...(attachmentVision ? { attachmentVision } : {}),
     modules,
     ...(projectPolicyEvaluator ? {
@@ -1778,15 +2126,34 @@ try {
       },
     }) } : {}),
     modelCatalogue,
+    codexModelCatalogue,
+    runtimeModelAssignments: () => ({
+      ...(config.foundryVoiceDeploymentName ? { voice: config.foundryVoiceDeploymentName } : {}),
+      ...(config.voiceTranscriptionModel ? { transcription: config.voiceTranscriptionModel } : {}),
+      decision: effectiveDecisionDeployment,
+      decisionProviderConfigured: microsoftDecisionConfigured,
+    }),
     ...(config.foundryProjectEndpoint && credential ? { foundryAgentAdmin: createFoundryAgentAdmin({
       projectEndpoint: config.foundryProjectEndpoint,
-      managedAgents: [config.pi?.agentName, config.foundryVoiceAgentName].filter((name): name is string => Boolean(name)),
+      managedAgents: [config.pi?.agentName].filter((name): name is string => Boolean(name)),
+      busy: foundryAgentBusy,
+      ...(piSettings ? {
+        onActivate: (activated) => {
+          void handlePiFoundryActivation(
+            piSettings,
+            config.pi?.agentName,
+            activated,
+            () => nowEventHub.publish({ type: 'settings_changed', scope: 'models' }),
+          );
+        },
+      } : {}),
       getToken: async (scope, signal) => {
         const token = await credential.getToken(scope, { abortSignal: signal });
         if (!token) throw new Error('Foundry identity unavailable');
         return token.token;
       },
     }) } : {}),
+    ...(piSettings ? { piSettings } : {}),
     ...(modelDeploymentWorkflow ? { modelDeploymentWorkflow } : {}),
     ...(approvalInterpreter ? { approvalInterpreter } : {}),
     ...(decisionsAvailable ? { reflexClassifier } : {}),
@@ -1935,6 +2302,7 @@ try {
           return selected ? { ...selected, maxCompletionTokens: 4096 } : undefined;
         },
         recordUsage: async (usage) => { inboxUsage.push(usage); await usageStore.recordFoundryUsage!(usage); },
+        onFailure: onFoundryJsonFailure,
       });
       const audit = conversationStore?.readDanMessagesSince
         ? createMissedCaptureAudit({
@@ -2050,6 +2418,7 @@ try {
               },
               selectModel: async () => ({ ...selected, maxCompletionTokens: 3072 }),
               recordUsage,
+              onFailure: onFoundryJsonFailure,
               fetcher: (input, init) => { attempted = true; return fetch(input, init); },
             });
             const result = await complete({ system: 'Return the requested reflection JSON. No tools are available.', user: prompt }, requestSignal);
@@ -2074,7 +2443,7 @@ try {
       } finally {
         if (admitted) {
           const estimatedDkk = attempted && !usage.length ? PI_WAKE_PREFLIGHT_DKK :
-            usage.reduce((sum, item) => sum + estimateCost(item.model, item.inputTokens, item.outputTokens).estimatedDkk, 0);
+            usage.reduce((sum, item) => sum + estimateCost(item.model, item.inputTokens, item.outputTokens, item.cache).estimatedDkk, 0);
           await proactiveStore.spend.record({
             runId, wake, month: spendMonth, inputTokens: usage.reduce((sum, item) => sum + item.inputTokens, 0),
             outputTokens: usage.reduce((sum, item) => sum + item.outputTokens, 0),
@@ -2106,7 +2475,7 @@ try {
     : undefined;
   let xStatus: ReturnType<typeof createTiboResetStream>['status'] | undefined;
   let xDailyPosts: ReturnType<typeof createTiboResetStream>['dailyPosts'] | undefined;
-  if (config.proactiveEnabled && inboxStore && settingsStore && readXWatchlist && chatDelivery && xPosts && database && proactiveStore) {
+  if (config.proactiveEnabled && inboxStore && settingsStore && activeXWatches && chatDelivery && xPosts && database && proactiveStore) {
     const streamStore = createXStreamStore(database.pool);
     const posts = xPosts;
     const delivery = createXDeliveryWorker(posts, createXWatchDelivery(inboxStore, inboxIndex, async (id, text, signal, title) => {
@@ -2115,9 +2484,11 @@ try {
     }, { enqueue: async event => {
       if (!proactiveEventSink) throw new Error('PI event queue unavailable');
       await proactiveEventSink.enqueue(event);
-    } }), () => logger.warn({ state: 'delivery_retry' }, 'proactive.tibo_stream'));
+    } }, activeXWatches, reason => logger.info({ state: reason }, 'proactive.tibo_stream'),
+    id => conversationStore!.hasProactiveRun!(config.auth.ownerObjectId, 'tibo-reset:' + id)),
+    () => logger.warn({ state: 'delivery_retry' }, 'proactive.tibo_stream'));
     const stream = createTiboResetStream({
-      getWatchlist: readXWatchlist,
+      getWatchlist: activeXWatches,
       receive: async (postId, watchIds, receivedAt, notice, _signal, liveText, quotedText) => {
         if (notice?.semanticReviewCandidate) {
           liveXContext.offer(postId, liveText, quotedText);
@@ -2127,7 +2498,7 @@ try {
           delivery.wake();
           return;
         }
-        if (notice) liveXContext.offer(postId, liveText, quotedText);
+        if (notice && !notice.reset) liveXContext.offer(postId, liveText, quotedText);
         await posts.receive(postId, watchIds, receivedAt, notice);
         if (notice) delivery.wake();
       },
@@ -2151,8 +2522,9 @@ try {
       log: (state, fields) => logger.info({ state, ...fields }, 'proactive.tibo_stream'),
     });
     const unsubscribe = nowEventHub.subscribe(event => { if (event.type === 'settings_changed') void stream.refresh(); });
+    const unsubscribePolicy = proactiveStore.settings.subscribePreferencesChanged(() => { void stream.refresh(); });
     // Shutdown and requested handover both close the reader before releasing the lease.
-    const stopStream = async () => { unsubscribe(); await stream.stop(); };
+    const stopStream = async () => { unsubscribe(); unsubscribePolicy(); await stream.stop(); };
     app.shutdownConnections.add(stopStream);
     if (config.keyVaultUri || process.env['JARVIS_X_TIBO_STREAM_BEARER_TOKEN']) {
       xStatus = stream.status;
@@ -2165,28 +2537,43 @@ try {
     });
     app.addHook('onClose', async () => { await Promise.all([stopStream(), delivery.stop()]); liveXContext.clear(); });
   }
+  if (piSettings) {
+    const startupPiSync = new AbortController();
+    app.addHook('onReady', async () => {
+      void piSettings.syncFromFoundryWithRetry(startupPiSync.signal);
+    });
+    app.addHook('onClose', async () => {
+      startupPiSync.abort();
+    });
+  }
   const billingSubscription = process.env['JARVIS_BILLING_SUBSCRIPTION'];
   const billingGroup = process.env['JARVIS_BILLING_RESOURCE_GROUP'];
   if (credential && chatDelivery && config.proactiveEnabled && billingSubscription && billingGroup) {
     const report = createDailyCostReport({
       subscription: billingSubscription, group: billingGroup,
+      readCost: usageBilling.morning,
       token: async signal => (await credential.getToken('https://management.azure.com/.default', { abortSignal: signal })).token,
-      deliver: async (day, report, signal) => {
+      deliver: async (_day, report, signal) => {
         await chatDelivery.send({
           text: report.text, notificationTitle: 'Azure costs',
+          evidence: report.evidence,
           notificationEvidence: { subscriptionSummary: report.subscriptionSummary },
-        }, { runId: 'azure-cost:' + day, sent: [], wrote: [], looked: [] }, signal);
+        }, { runId: report.runId, sent: [], wrote: [], looked: [] }, signal);
       },
-      warn: () => logger.warn({ reason: 'daily_cost_retry' }, 'proactive.billing'),
+      ...(piStore ? {
+        readReceipts: (since, signal) => piStore.recentAzureCostReceipts(config.auth.ownerObjectId, since, signal),
+      } : {}),
+      warn: (event) => logger.warn(event, 'proactive.billing'),
+      info: (event) => logger.info(event, 'proactive.billing'),
     });
     app.addHook('onReady', async () => { report.start(); });
     app.addHook('onClose', async () => { await report.stop(); });
   }
   // The brain's context readers and scorer, shared by the real brain and the PI rehearsal (#2249), so a rehearsed wake reads what a real one would.
   const brainContext: BrainContextReaders = {
-    readWakeSources: (context, recordPriority) => readWakeSources(piSources, context, vaultClient, recordPriority, googleApiClient, settingsStore),
+    readWakeSources: (context, recordPriority, evidence) => readWakeSources(piSources, context, vaultClient, recordPriority, googleApiClient, settingsStore, evidence),
     takeLiveSourceContext: liveXContext.take,
-    ...(readXWatchlist ? { readXWatchlist } : {}),
+    ...(activeXWatches ? { readXWatchlist: activeXWatches } : {}),
     ...(config.inboxEnabled && inboxIndex ? { readLooseEnds: (signal: AbortSignal) => readLooseEnds(inboxIndex, signal) } : {}),
     // The wake reads p0.md directly (readWakeSources), so the indexed copy keeps only the Vault maps.
     ...(vaultPiContext ? { readIndexedContext: (signal: AbortSignal) => vaultPiContext.read(signal, { priorities: false, curatedMap: false }) } : {}),
@@ -2199,6 +2586,12 @@ try {
       ? buildPiOwnerContext(await readSettings(settingsStore))
       : '',
   };
+  const rankingContext = async (signal: AbortSignal) => readEventRankingContext(
+    (await proactiveStore?.settings.read())?.sources.notes === true, vaultIndexStore, watches, signal,
+  );
+  const sourceInputs = proactiveStore && readXWatchlist
+    ? createSourceInputs(() => proactiveStore.settings.read(), readXWatchlist, liveXContext.scoringText)
+    : undefined;
   const priorityScorer = createFoundryPriorityScorer({
     modelCatalogue,
     getCredentialToken: async (scope, signal) => {
@@ -2215,7 +2608,8 @@ try {
       ...sqlRehearsalSources(database.pool, config.auth.ownerObjectId, proactiveStore),
       owner: config.auth.ownerObjectId, timeZone: config.googleTimeZone ?? 'Europe/Copenhagen',
       // The live X text is peeked, never taken: a rehearsal must not change what the real review of that post records.
-      scorer: priorityScorer, wake: piGateway.rehearseBrain,
+      scorer: priorityScorer, rankingContext, sourceInputs, wake: piGateway.rehearseBrain,
+      wakePreflightDkk: currentPiWakePreflightDkk,
       context: { ...brainContext, takeLiveSourceContext: liveXContext.peek, ...(readMorningProfileSeed ? { readMorningProfileSeed } : {}) },
       brainBusy: () => heldBrain?.busy ?? false,
     })
@@ -2226,9 +2620,15 @@ try {
     app.addHook('onClose', async () => { await listener?.close(); });
   }
   if (config.proactiveEnabled) registerProactive(app, {
+    registerOutreachStore: (outreach) => { proactiveOutreach = outreach; },
+    rankingContext,
     xSource, watchedNotes,
     ...(xStatus ? { xStatus } : {}),
     ...(xDailyPosts ? { xDailyPosts } : {}),
+    ...(xPosts ? { xReadsOnDay: (day: string) => xPosts.readsOnDay(day) } : {}),
+    ...(conversationStore?.countProactiveMessagesSince ? {
+      outreachSentToday: (dayStart: Date) => conversationStore.countProactiveMessagesSince!(config.auth.ownerObjectId, dayStart),
+    } : {}),
     ...(piSituationService ? { situation: piSituationService } : {}),
     ...(brainControl ? { background: brainControl } : {}),
     ...(inboxNudgeHook ? { reviewInbox: inboxNudgeHook } : {}),
@@ -2254,6 +2654,7 @@ try {
     ...(usageStore ? { usageStore } : {}),
     ...(taskStore ? { taskStore } : {}),
     ...(conversationStore ? { conversationStore } : {}),
+    piWakePreflightDkk: currentPiWakePreflightDkk,
     registerVaultPushHandler: (handler: () => void) => { triggerTaskReminderPlanning = handler; },
     eventsEnabled: config.proactiveEventsEnabled,
     ...(alertActivityStore ? { nowCardFeed: alertActivityStore } : {}),
@@ -2263,7 +2664,7 @@ try {
     ...(piGateway && piStore && brainComms && piArea && proactiveStore ? {
       brain: (queue, afterScheduledWake) => {
         brainHandle = createBrain({
-          afterScheduledWake, queue, gateway: piGateway, proactive: proactiveStore, piStore, comms: brainComms,
+          briefing, afterScheduledWake, queue, gateway: piGateway, proactive: proactiveStore, piStore, comms: brainComms,
           ...(piActionReceipts ? { actionReceipts: piActionReceipts } : {}),
           ...(runReflection ? { runReflection } : {}),
           ...(readMorningProfileSeed ? { readMorningProfileSeed } : {}),
@@ -2271,20 +2672,19 @@ try {
           isLiveSourceTextUnavailable: (event) =>
             event.source === 'x' && event.kind === 'watch.matched' &&
             typeof event.detail.postId === 'string' && liveXContext.textUnavailable(event.detail.postId),
+          wasLiveSourceTextPresented: (event) =>
+            event.source === 'x' && event.kind === 'watch.matched' &&
+            typeof event.detail.postId === 'string' && liveXContext.textPresented(event.detail.postId),
           decisionLog: createDecisionLog({ area: piArea }), extras: watches, owner: config.auth.ownerObjectId,
+          // A reminder Dan snoozed, a finding he snoozed that a task reminder created, and their tasks never lift the wake spacing.
+          ...(ownerReminderStore ? {
+            readSnoozedIdentities: (at: Date) => readSnoozedIdentities(at, { reminders: ownerReminderStore, items: proactiveStore.items }),
+          } : {}),
           timeZone: config.googleTimeZone ?? 'Europe/Copenhagen', now: () => new Date(), logger,
           priority: createPriorityService({
             queue, policies: proactiveStore.priorities, spend: proactiveStore.spend,
-            scorer: priorityScorer,
-            context: async signal => {
-              const settings = await proactiveStore.settings.read();
-              if (!settings.sources.notes || !watches) return { text: '', related: () => [] };
-              const hits = await vaultIndexStore?.searchByPath?.('p0.md', 4, signal);
-              const priorities = hits?.map(hit => boundedEventContent(hit.content)).filter(Boolean).join(' ') ?? '';
-              return watches.ranking(priorities, signal);
-            },
-            transientContent: event => event.source === 'x' && typeof event.detail.postId === 'string'
-              ? boundedEventContent(liveXContext.scoringText(event.detail.postId)) : undefined,
+            scorer: priorityScorer, context: rankingContext,
+            sourceInputs,
             log: (level, fields) => logger[level](fields, 'pi.priority'),
           }),
         });
@@ -2305,6 +2705,12 @@ try {
   });
   // Switching event alerts on (Settings or update_settings in Chat) plans them at once instead of at the next interval.
   app.nowEventHub.subscribe((event) => { if (event.type === 'settings_changed') triggerEventAlertPlanning(); });
+  registerBriefingRoutes(app, config.auth.ownerObjectId, briefing, homeGenerator);
+  if (homeGenerator) {
+    const generator = homeGenerator;
+    app.addHook('onReady', async () => { generator.start(); });
+    app.addHook('onClose', async () => { generator.stop(); });
+  }
   if (settingsStore) registerHomeBriefRoutes(app, {
     ownerObjectId: config.auth.ownerObjectId,
     settingsStore,
@@ -2331,6 +2737,7 @@ try {
           return chooseApprovalModel(catalogue, routineModel);
         },
         recordUsage: usage => usageStore.recordFoundryUsage!(usage),
+        onFailure: onFoundryJsonFailure,
       }),
     } : {}),
   });

@@ -13,6 +13,8 @@ export interface PiTurnRecord {
   readonly cachedTokens: number;
   readonly outputTokens: number;
   readonly costDkk: number;
+  /** Explicitly distinguishes verified pricing from turns whose underlying ARM model lacked verified pricing rates. */
+  readonly costStatus?: 'verified' | 'unverified';
   readonly firstTextMs: number | null;
   readonly totalMs: number;
   readonly outcome: 'ok' | 'failed' | 'cancelled' | 'timeout';
@@ -29,6 +31,22 @@ export interface PiTurnRecord {
 }
 
 export interface PiStoredTurn extends PiTurnRecord { readonly at: Date }
+
+export interface PiSpendSummary {
+  readonly costDkk: number;
+  readonly turns: number;
+  readonly unverifiedTurns?: number;
+  readonly unverifiedInputTokens?: number;
+  readonly unverifiedOutputTokens?: number;
+}
+
+export function piTurnCostStatus(
+  turn: Pick<PiTurnRecord, 'costDkk' | 'inputTokens' | 'outputTokens' | 'costStatus'>,
+): 'verified' | 'unverified' {
+  if (turn.costStatus === 'unverified') return 'unverified';
+  if (turn.costStatus === 'verified') return 'verified';
+  return turn.costDkk === 0 && (turn.inputTokens > 0 || turn.outputTokens > 0) ? 'unverified' : 'verified';
+}
 
 export type PiTurnKind = PiTurnRecord['kind'];
 /** The chat engine's own turns. The brain's wakes are a separate budget and never count against the chat cap. */
@@ -61,9 +79,16 @@ export interface PiProactiveEvidence {
   /** Other names the wake prints for this event (its detail's `ref` and `identity`). A citation may use one in place of `ref` or `identity`; the instants must still match. */
   readonly names?: readonly string[];
   /** Delivery already chosen for this matched X post. Set by the provider event only. */
+  readonly xWatchRevision?: string;
   readonly xDelivery?: 'inbox_only' | 'already_notified' | 'inbox' | 'push';
   readonly xPostId?: string;
   readonly xWatchIds?: readonly string[];
+}
+
+export interface PiProactiveReceipt {
+  readonly runId: string;
+  readonly evidence: readonly PiProactiveEvidence[];
+  readonly at: Date;
 }
 
 export interface PiProactiveMessageContext {
@@ -95,7 +120,7 @@ export interface PiStore {
   /** Records pushes delivered for an activation after `recordTurn` ran (e.g. a 07:00 check-in or post-wake action receipt). */
   recordTurnDelivery(activationId: string, addedPushes: number, signal: AbortSignal): Promise<void>;
   /** Spend of the given kinds at or after `from` (UTC month start); failed and cancelled turns count at an estimate when the model had started. */
-  spendSince(from: Date, kinds: readonly PiTurnKind[], signal: AbortSignal): Promise<{ readonly costDkk: number; readonly turns: number }>;
+  spendSince(from: Date, kinds: readonly PiTurnKind[], signal: AbortSignal): Promise<PiSpendSummary>;
   /** The newest turn of the given kinds. */
   lastTurn(kinds: readonly PiTurnKind[], signal: AbortSignal): Promise<PiStoredTurn | null>;
   /** Newest first; used to pause background warm-ups after repeated failures, so the pause survives a restart. */
@@ -110,6 +135,10 @@ export interface PiStore {
     readonly textHashes: readonly string[];
   }>;
   latestProactiveMessage(owner: string, since: Date, signal: AbortSignal): Promise<PiProactiveMessageContext | undefined>;
+  /** Bounded newest-first proactive messages for this owner since `since` (at most 8 rows), so an unrelated summary does not hide an earlier structured task alert. */
+  recentProactiveMessages?(owner: string, since: Date, limit: number, signal: AbortSignal): Promise<readonly PiProactiveMessageContext[]>;
+  /** Recent `azure-cost:*` delivery receipts for this owner, newest first (up to 64 rows), used to deduplicate and recover across restarts. */
+  recentAzureCostReceipts(owner: string, since: Date, signal: AbortSignal): Promise<readonly PiProactiveReceipt[]>;
   recordProactiveMessageFeedback(owner: string, messageId: string, rating: PiProactiveMessageFeedback['rating'], at: Date, signal: AbortSignal): Promise<boolean>;
   latestProactiveMessageFeedback(owner: string, signal: AbortSignal): Promise<PiProactiveMessageFeedback | undefined>;
   recentMorningCheckIns(owner: string, before: Date, signal: AbortSignal): Promise<readonly string[]>;
@@ -145,7 +174,7 @@ export function createMemoryPiStore(now: () => Date = () => new Date()): PiStore
       const row = conversations.get(owner);
       if (row) conversations.set(owner, { ...row, warmedAt: at, contextHash });
     },
-    async recordTurn(turn) { turns.push({ ...turn, at: now() }); },
+    async recordTurn(turn) { turns.push({ ...turn, costStatus: piTurnCostStatus(turn), at: now() }); },
     async recordTurnDelivery(activationId, addedPushes) {
       if (!Number.isInteger(addedPushes) || addedPushes <= 0) return;
       const normalized = activationId.toLowerCase();
@@ -160,7 +189,24 @@ export function createMemoryPiStore(now: () => Date = () => new Date()): PiStore
     },
     async spendSince(from, kinds) {
       const inRange = turns.filter(turn => turn.at >= from && kinds.includes(turn.kind));
-      return { costDkk: inRange.reduce((sum, turn) => sum + turn.costDkk, 0), turns: inRange.length };
+      let costDkk = 0;
+      let unverifiedTurns = 0;
+      let unverifiedInputTokens = 0;
+      let unverifiedOutputTokens = 0;
+      for (const turn of inRange) {
+        if (piTurnCostStatus(turn) === 'unverified') {
+          unverifiedTurns += 1;
+          unverifiedInputTokens += turn.inputTokens;
+          unverifiedOutputTokens += turn.outputTokens;
+        } else {
+          costDkk += turn.costDkk;
+        }
+      }
+      return {
+        costDkk,
+        turns: inRange.length,
+        ...(unverifiedTurns > 0 ? { unverifiedTurns, unverifiedInputTokens, unverifiedOutputTokens } : {}),
+      };
     },
     async lastTurn(kinds) { return [...turns].reverse().find(turn => kinds.includes(turn.kind)) ?? null; },
     async recentTurns(limit, kinds) { return [...turns].reverse().filter(turn => kinds.includes(turn.kind)).slice(0, limit); },
@@ -186,6 +232,35 @@ export function createMemoryPiStore(now: () => Date = () => new Date()): PiStore
         evidence: [...(record.evidence ?? [])],
         followUpIds: [...(record.followUpIds ?? [])],
       } : undefined;
+    },
+    async recentProactiveMessages(owner, since, limit) {
+      const bounded = Math.max(1, Math.min(8, Math.trunc(limit)));
+      return [...messages]
+        .reverse()
+        .filter((message) =>
+          message.ownerObjectId?.toLowerCase() === owner.toLowerCase() && message.at >= since)
+        .slice(0, bounded)
+        .map((record) => ({
+          ...structuredClone(record),
+          ownerObjectId: owner.toLowerCase(),
+          text: record.text ?? '',
+          evidence: [...(record.evidence ?? [])],
+          followUpIds: [...(record.followUpIds ?? [])],
+        }));
+    },
+    async recentAzureCostReceipts(owner, since) {
+      return [...messages]
+        .reverse()
+        .filter((message) =>
+          message.ownerObjectId?.toLowerCase() === owner.toLowerCase() &&
+          message.at >= since &&
+          message.runId.startsWith('azure-cost:'))
+        .slice(0, 64)
+        .map((message) => ({
+          runId: message.runId,
+          evidence: structuredClone([...(message.evidence ?? [])]),
+          at: message.at,
+        }));
     },
     async recordProactiveMessageFeedback(owner, messageId, rating, at) {
       owner = owner.toLowerCase();

@@ -92,6 +92,10 @@ DEFAULT_IMAGE_PROMPT_MODEL = "gpt-6-luna"
 # through its own client (codex-rs login/src/auth/manager.rs).
 CODEX_RENEW_ACCESS_TOKEN_MARKER = "jarvis-renew-required"
 CODEX_CONFIG = 'cli_auth_credentials_store = "file"\n'
+CODEX_MODELS_DEFAULT_PATH = Path("/opt/cli/codex-models.json")
+CODEX_MODELS_MAX_BYTES = 128 * 1024
+CODEX_MODEL_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
+CODEX_REASONING_PATTERN = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
 TASK_ID_PATTERN = re.compile(r"^[1-9][0-9]{0,18}$")
 MAX_SQL_BIGINT = 9_223_372_036_854_775_807
 TASK_DELIVERY_INSTRUCTIONS = (
@@ -734,16 +738,79 @@ def _optional_config(payload: dict[str, Any], key: str, max_length: int) -> str 
     return None if value == "default" else value
 
 
-def _optional_reasoning(payload: dict[str, Any], agent: str) -> str | None:
+def _load_codex_catalogue() -> tuple[dict[str, Any] | None, str | None]:
+    path = Path(os.environ.get("JARVIS_CODEX_MODELS_PATH", str(CODEX_MODELS_DEFAULT_PATH)))
+    if not path.is_file():
+        return None, None
+    raw = path.read_bytes()
+    if len(raw) > CODEX_MODELS_MAX_BYTES:
+        raise ValueError("Codex model catalogue exceeds maximum size")
+    data = json.loads(raw.decode("utf-8"))
+    if (not isinstance(data, dict) or data.get("source") != "runner"
+            or not isinstance(data.get("codexCliVersion"), str) or not data["codexCliVersion"].strip()
+            or not isinstance(data.get("models"), list) or not data["models"]):
+        raise ValueError("Codex model catalogue is invalid")
+    seen_ids: set[str] = set()
+    for entry in data["models"]:
+        if not isinstance(entry, dict):
+            raise ValueError("Codex model catalogue entry must be an object")
+        model_id = entry.get("id")
+        efforts = entry.get("reasoningEfforts")
+        if (not isinstance(model_id, str) or not CODEX_MODEL_ID_PATTERN.fullmatch(model_id)
+                or model_id in seen_ids):
+            raise ValueError("Codex model catalogue contains an invalid or duplicate model id")
+        if (not isinstance(efforts, list) or not efforts
+                or any(not isinstance(effort, str) or effort == "default"
+                       or not CODEX_REASONING_PATTERN.fullmatch(effort) for effort in efforts)):
+            raise ValueError("Codex model catalogue contains invalid reasoning efforts")
+        seen_ids.add(model_id)
+    return data, sha256(raw).hexdigest()
+
+
+def _optional_model(
+    payload: dict[str, Any],
+    agent: str,
+    codex_catalogue: dict[str, Any] | None = None,
+) -> str | None:
+    model = _optional_config(payload, "model", 100)
+    if model is None:
+        return None
+    if agent == "codex":
+        if codex_catalogue is not None:
+            supported_models = {entry["id"] for entry in codex_catalogue["models"]}
+            if model not in supported_models:
+                raise ValueError("'model' is not supported for this agent")
+        elif not CODEX_MODEL_ID_PATTERN.fullmatch(model):
+            raise ValueError("'model' is not supported for this agent")
+    return model
+
+
+def _optional_reasoning(
+    payload: dict[str, Any],
+    agent: str,
+    model: str | None = None,
+    codex_catalogue: dict[str, Any] | None = None,
+) -> str | None:
     reasoning = _optional_config(payload, "reasoning", 32)
     if reasoning is None:
         return None
-    supported = (
-        {"none", "minimal", "low", "medium", "high", "xhigh"}
-        if agent == "codex"
-        else {"none", "low", "medium", "high"}
-    )
-    if reasoning not in supported:
+    if agent == "codex":
+        if codex_catalogue is not None:
+            if model is not None:
+                entry = next((item for item in codex_catalogue["models"] if item["id"] == model), None)
+                supported = set(entry["reasoningEfforts"]) if entry is not None else set()
+            else:
+                supported = {
+                    effort
+                    for item in codex_catalogue["models"]
+                    for effort in item["reasoningEfforts"]
+                }
+            if reasoning not in supported:
+                raise ValueError("'reasoning' is not supported for this agent")
+        elif not CODEX_REASONING_PATTERN.fullmatch(reasoning):
+            raise ValueError("'reasoning' is not supported for this agent")
+        return reasoning
+    if reasoning not in {"none", "low", "medium", "high"}:
         raise ValueError("'reasoning' is not supported for this agent")
     return reasoning
 
@@ -2242,7 +2309,13 @@ async def invoke(request: Request) -> Response:
                 credentials = await _credentials_for(agent, include_github_token=False)
             else:
                 credentials = await _credentials_for(agent)
-            return JSONResponse({"key_vault_access": True, "session_id": session_id})
+            body: dict[str, Any] = {"key_vault_access": True, "session_id": session_id}
+            if agent == "codex":
+                catalogue, digest = _load_codex_catalogue()
+                if catalogue is not None and digest is not None:
+                    body["codex_models_digest"] = digest
+                    body["codex_cli_version"] = catalogue["codexCliVersion"]
+            return JSONResponse(body)
         except Exception:
             # Keep probe responses Boolean-only so an exception cannot expose
             # credential-provider details through the deployment gate.
@@ -2264,8 +2337,9 @@ async def invoke(request: Request) -> Response:
     except ValueError as exc:
         return JSONResponse({"error": str(exc)}, status_code=400)
     try:
-        model = _optional_config(payload, "model", 100)
-        reasoning = _optional_reasoning(payload, agent)
+        codex_catalogue = _load_codex_catalogue()[0] if agent == "codex" else None
+        model = _optional_model(payload, agent, codex_catalogue)
+        reasoning = _optional_reasoning(payload, agent, model, codex_catalogue)
         workspace = _session_workspace(session_id, payload)
     except ValueError as exc:
         return JSONResponse({"error": str(exc)}, status_code=400)

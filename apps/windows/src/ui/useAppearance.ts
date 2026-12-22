@@ -1,5 +1,7 @@
 import { settingsDraft } from "./settingsDraft";
 import type { Scalar } from "./settings-fields";
+import type { PiSettingsDraft } from "./pi-settings";
+import type { VoiceSettingsDraft } from "./voice-settings";
 import { useExitGuard } from "./useExitGuard";
 import { useMemo, useCallback, useEffect, useRef, useState } from "react";
 import { chooseDensity, followShared, readDensity, sharedDensity, watchDensityChoice } from "../design/density.mjs";
@@ -39,6 +41,8 @@ export function useAppearance() {
     training: settingsDraft<Record<string,{base:number|null;text:string}>>({}),
     nutrition: settingsDraft<Record<string,{base:number|null;text:string}>>({}),
     settings: settingsDraft<Record<string,Scalar>>({}),
+    pi: settingsDraft<PiSettingsDraft>({}),
+    voice: settingsDraft<VoiceSettingsDraft>({}),
   }),[account?.name]);
   useExitGuard(()=>Object.values(drafts).some(draft=>Object.keys(draft.get()).length>0)&&"Settings you changed but did not save");
   const [signInPending,setSignInPending]=useState(false);

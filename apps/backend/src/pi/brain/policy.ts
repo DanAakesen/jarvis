@@ -2,13 +2,14 @@
  * The tools that exist only for a background wake: speak to Dan, keep notes, add to an inbox trail and record a look at a
  * watch. Chat and voice never see them. A wake otherwise has the same tools as chat.
  */
-export const brainOnlyTools: ReadonlySet<string> = new Set(['message_dan', 'pi_note', 'inbox_trail', 'watch_look']);
+export const brainOnlyTools: ReadonlySet<string> = new Set(['stage_home_briefing', 'message_dan', 'pi_note', 'inbox_trail', 'watch_look']);
 const interactiveOnlyTools: ReadonlySet<string> = new Set([
   'update_profile', 'vault_write',
   'vault_task_complete', 'vault_task_edit', 'inbox_capture', 'inbox_close',
   // Interactive-only controls: device/desktop/workspace/UI/settings/health-logging/approval-code tools
   // that belong to a live conversation and do not run in background wakes.
   'confirm_create_issue', 'confirm_project_archive',
+  'control_windows', 'add_windows_passage_to_draft', 'navigate_jarvis_ui',
   'pc_act', 'pc_browser_act', 'pc_clipboard_write', 'pc_close', 'pc_media', 'pc_open',
   'workspace_command', 'workspaces_manage', 'folio_manage',
   'create_html_view', 'update_html_view', 'image_generation', 'codex_prompt',

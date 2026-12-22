@@ -1,7 +1,8 @@
 FROM node:22.23.3-bookworm-slim AS tools
 WORKDIR /opt/cli
-COPY tools/package.json tools/package-lock.json ./
-RUN npm ci --omit=dev && npm cache clean --force
+COPY tools/package.json tools/package-lock.json tools/discover-codex-models.mjs ./
+RUN npm ci --omit=dev && npm cache clean --force \
+    && node /opt/cli/discover-codex-models.mjs --tools-dir /opt/cli --output /opt/cli/codex-models.json
 
 FROM python:3.12.14-slim-bookworm AS base
 ENV PYTHONDONTWRITEBYTECODE=1 \

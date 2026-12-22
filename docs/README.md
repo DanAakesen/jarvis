@@ -7,6 +7,7 @@ Index of the documentation folders. The source of truth for which files matter a
 | Doc | What it tells you |
 | --- | --- |
 | [../p0.md](../p0.md) | Dan's current priorities, short. Read first when working on Jarvis. |
+| [Product Constitution](product-constitution.md) | How one Jarvis experience carries across surfaces, teams and releases. |
 | [../PRODUCT.md](../PRODUCT.md) | What Jarvis is for, the daily core, priorities P0/P1/P2, Dan's standing rules. |
 | [../PLAN.md](../PLAN.md) | Current state, what is in flight, next steps, open decisions. Its task tables are read by the plan-status bot. |
 | [architecture.md](architecture.md) | Components, data flows, deployment, invariants and known limits. |

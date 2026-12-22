@@ -4,12 +4,19 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import time
 
 sys.path.insert(0, str(Path('.github/scripts').resolve()))
+sys.path.insert(0, str(Path('runner/scripts').resolve()))
 from release_state import api, artifact, validate_previous, valid_origin, valid_version, UPLOAD  # noqa: E402
+from codex_models import (  # noqa: E402
+    SANDBOX_CODEX_MODELS_BLOB,
+    load_codex_models,
+    publish_codex_models,
+)
 
 
 def az(*args):
@@ -41,6 +48,15 @@ def cutover(root: Path):
             or evidence.get('overlappingWorkers') != 5 or len(evidence.get('sessions', [])) != 5
             or config['source'] != os.environ['GITHUB_SHA']):
         raise RuntimeError('Exact five-worker qualification is required before cutover')
+    expected_digest = config.get('codexModelsDigest')
+    if (not isinstance(expected_digest, str) or not re.fullmatch('[a-f0-9]{64}', expected_digest)
+            or evidence.get('codexModelsDigest') != expected_digest):
+        raise RuntimeError('Qualified worker Codex model catalogue digest is required before cutover')
+    catalogue, digest = load_codex_models(root / 'sandbox-codex-models.json')
+    if digest != expected_digest:
+        raise RuntimeError('Sandbox Codex model catalogue digest does not match qualified workers')
+    bootstrap = json.loads(Path('infra/bootstrap.output.json').read_text())
+    principal = bootstrap['deploy']['servicePrincipalId']
     runs = api('/actions/workflows/deploy.yml/runs?branch=main&per_page=10')['workflow_runs']
     if not runs or runs[0]['status'] != 'completed' or runs[0]['conclusion'] != 'success':
         raise RuntimeError('The latest main deployment must finish successfully before cutover')
@@ -52,6 +68,17 @@ def cutover(root: Path):
     image = backend['version']['image']
     if app['properties']['template']['containers'][0]['image'] != image:
         raise RuntimeError('Backend image does not match the accepted deployment')
+    # Publish the qualified sandbox image's Codex catalogue strictly before switching
+    # JARVIS_FACTORY_SANDBOX_ENABLED=true so the backend reads matching metadata immediately.
+    publish_codex_models(
+        config['subscription'],
+        outputs,
+        principal,
+        catalogue,
+        digest,
+        blob_name=SANDBOX_CODEX_MODELS_BLOB,
+        workflow_name='Factory runtime',
+    )
     settings = {
         'JARVIS_FACTORY_SANDBOX_IMAGE_ID': config['imageId'],
         'JARVIS_FACTORY_SANDBOX_SUBSCRIPTION': config['subscription'],

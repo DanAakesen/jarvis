@@ -92,13 +92,13 @@ describe('the reflex executor, which runs a tool without the route', () => {
     const text = 'The PC did not answer in time; the action may not have happened.';
     const done = await reflex(() => { throw new ToolFailure(text, { outcomeUnknown: true }); });
     expect(done).toMatchObject({ outcome: 'error', result: { failure: text, outcomeUnknown: true } });
-    expect(done!.note).toBe(`Reflex already did probe_write (error): ${text}`);
+    expect(done!.note).toBe(`Reflex tried probe_write but it was not done (error): ${text}`);
   });
 
   it('keeps "Not done." for a failure that claims nothing happened', async () => {
     const done = await reflex(() => { throw new ToolFailure('Nothing was saved.'); });
     expect(done!.result).toEqual({ failure: 'Nothing was saved.' });
-    expect(done!.note).toBe('Reflex already did probe_write (error): Not done. Nothing was saved.');
+    expect(done!.note).toBe('Reflex tried probe_write but it was not done (error): Not done. Nothing was saved.');
   });
 });
 

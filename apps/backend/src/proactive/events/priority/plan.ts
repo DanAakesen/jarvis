@@ -1,11 +1,14 @@
+import { LIVE_X_TEXT_LIFETIME_MS } from '../../x-live-context.js';
+import { MIN_WAKE_GAP_MS, outsideMorningGuard } from '../../../pi/activation-slots.js';
 import { MAX_EVENT_ATTEMPTS } from '../rules.js';
 import { nextSlotAfter } from '../../time.js';
+import type { ProactiveSchedule } from '../../types.js';
 import { compareEventsForClaim, isOwnerEvent, isPromptXWatchEvent, type QueuedEvent } from '../types.js';
 import type { PriorityPolicySettings } from './policy.js';
 import { buildScoreInput, effectiveScore, fallbackScore, pastForMinutes, signatureOf } from './scoring.js';
 import { collapsedOutcome, PRIORITY_FLOOR_OUTCOME } from './types.js';
 
-export type PlanPolicy = Omit<PriorityPolicySettings, 'text' | 'historyDays'>;
+export type PlanPolicy = Omit<PriorityPolicySettings, 'historyDays'>;
 
 const MINUTE_MS = 60_000;
 /**
@@ -52,6 +55,8 @@ export interface PlanOptions {
   readonly allowWait?: boolean | undefined;
   /** True while the bounded daily X-forced prompt wake allowance and daily turn reserve allow waking PI for a live X watch post. */
   readonly allowXWatchPromptWake?: boolean | undefined;
+  /** Owner's proactive schedule for computing the first scheduled look deadline. */
+  readonly schedule?: ProactiveSchedule | undefined;
 }
 
 /** Decayed score first. Equal scores, and events with no signals at the fallback base, keep the claim order: owner class, then arrival. */
@@ -78,7 +83,7 @@ export type CloseBlock =
 
 export type CloseCandidate = Pick<QueuedEvent,
   'id' | 'source' | 'kind' | 'receivedAt' | 'signals' | 'priority' | 'priorityProtected' | 'attempts' | 'collapsedCount'> &
-  Partial<Pick<QueuedEvent, 'detail'>>;
+  Partial<Pick<QueuedEvent, 'detail' | 'occurredAt'>>;
 
 /** It concerns the owner directly, belongs to the owner class or its source marked it critical or high. */
 function concernsOwner(event: CloseCandidate): boolean {
@@ -90,8 +95,8 @@ function concernsOwner(event: CloseCandidate): boolean {
  * Until when an event that waits is safe from losing its place to decay alone: the first scheduled look after it arrived, and
  * the target's length after that. Its own score below the floor still closes it at once.
  */
-function lookDeadline(event: CloseCandidate, policy: Pick<PlanPolicy, 'targetMinutes'>): Date {
-  return new Date(nextSlotAfter(event.receivedAt).at.getTime() + policy.targetMinutes * MINUTE_MS);
+function lookDeadline(event: CloseCandidate, policy: Pick<PlanPolicy, 'targetMinutes'>, schedule?: ProactiveSchedule): Date {
+  return new Date(nextSlotAfter(event.receivedAt, schedule).at.getTime() + policy.targetMinutes * MINUTE_MS);
 }
 
 /**
@@ -106,14 +111,15 @@ export function closeBlock(
   policy: Pick<PlanPolicy, 'floorScore' | 'pastCloseMinutes' | 'targetMinutes'>,
   now: Date,
   unsaved: ReadonlySet<string> = new Set(),
+  schedule?: ProactiveSchedule,
 ): CloseBlock | undefined {
-  if (event.priorityProtected === true || isPromptXWatchEvent(event) || (event.kind === 'watch.changed' && event.attempts > 0)) return 'protected';
+  if (event.priorityProtected === true || (isPromptXWatchEvent(event) && event.signals?.importance !== 'normal') || (event.kind === 'watch.changed' && event.attempts > 0)) return 'protected';
   if (event.priority?.method !== 'model' || unsaved.has(event.id)) return 'no_model_score';
   if (awaitsFirstPresentation(event)) return 'awaiting_presentation';
   const subjectAt = event.signals?.subjectAt;
   if (subjectAt && subjectAt.getTime() <= now.getTime() && pastForMinutes(event, now) < policy.pastCloseMinutes) return 'recent_past';
   if (concernsOwner(event)) return 'owner_or_important';
-  return event.priority.score >= policy.floorScore && now.getTime() < lookDeadline(event, policy).getTime()
+  return event.priority.score >= policy.floorScore && now.getTime() < lookDeadline(event, policy, schedule).getTime()
     ? 'awaiting_look' : undefined;
 }
 
@@ -131,10 +137,24 @@ export function wakeDecision(
   now: Date,
   unsaved: ReadonlySet<string> = new Set(),
   allowXWatchPromptWake = false,
+  allowWait = true,
+  schedule?: ProactiveSchedule,
 ): WakeDecision {
+  // A delivery receipt is context only, however important the original event was.
+  if (event.detail?.delivery === 'already_notified' || event.detail?.delivery === 'inbox_only') return { decision: 'wait' };
   if (event.kind === 'watch.changed' && event.attempts >= MAX_EVENT_ATTEMPTS) return { decision: 'wait' };
-  if (!restsOnStoredModelScore(event, unsaved) || event.priority!.score >= policy.wakeScore ||
-    (allowXWatchPromptWake && isPromptXWatchEvent(event))) {
+  if (!allowWait || !restsOnStoredModelScore(event, unsaved) || event.priority!.score >= policy.wakeScore) return { decision: 'wake' };
+  if (allowXWatchPromptWake && isPromptXWatchEvent(event)) {
+    // Let routine matches share one permitted prompt check. The first arrival owns the deadline, so later
+    // posts never extend it. A more important change can take the whole batch sooner.
+    if (event.signals?.importance === 'normal' && event.attempts === 0) {
+      const forcedAt = new Date(event.receivedAt.getTime() + MIN_WAKE_GAP_MS);
+      // A delayed enqueue has less live time left. Posting time is a conservative lower bound on
+      // receipt by the stream. Take this opportunity if waiting would hit expiry or the morning guard.
+      const earliest = Math.min(event.receivedAt.getTime(), event.occurredAt?.getTime() ?? Infinity);
+      if (forcedAt > now && forcedAt.getTime() < earliest + LIVE_X_TEXT_LIFETIME_MS &&
+          outsideMorningGuard(forcedAt, schedule)) return { decision: 'wait', forcedAt };
+    }
     return { decision: 'wake' };
   }
   if (!concernsOwner(event)) return { decision: 'wait' };
@@ -152,9 +172,10 @@ function shouldClose(
   policy: PlanPolicy,
   now: Date,
   unsaved: ReadonlySet<string>,
+  schedule?: ProactiveSchedule,
 ): boolean {
   // An event given back with a held message (#2263) waits for its next try; neither the floor nor decay closes it in between.
-  return effective < policy.floorScore && !event.heldOutreach && event.kind !== 'action.resume' && closeBlock(event, policy, now, unsaved) === undefined;
+  return effective < policy.floorScore && !event.heldOutreach && event.kind !== 'action.resume' && closeBlock(event, policy, now, unsaved, schedule) === undefined;
 }
 
 /**
@@ -177,7 +198,7 @@ export function planQueue(events: readonly QueuedEvent[], policy: PlanPolicy, no
   const closed: QueueClosure[] = [];
   const survivors: QueuedEvent[] = [];
   for (const event of scored) {
-    if (allowClose && shouldClose(event, effective.get(event.id)!, policy, now, unsaved)) closed.push({ id: event.id, outcome: PRIORITY_FLOOR_OUTCOME });
+    if (allowClose && shouldClose(event, effective.get(event.id)!, policy, now, unsaved, options.schedule)) closed.push({ id: event.id, outcome: PRIORITY_FLOOR_OUTCOME });
     else survivors.push(event);
   }
 
@@ -216,6 +237,6 @@ export function planQueue(events: readonly QueuedEvent[], policy: PlanPolicy, no
   const ordered = survivors.filter(({ id }) => !folded.has(id)).map((event) => leads.get(event.id) ?? event).sort(order);
   const allowXWatchPromptWake = options.allowXWatchPromptWake ?? false;
   const decisions = new Map(ordered.map((event): [string, WakeDecision] =>
-    [event.id, allowWait ? wakeDecision(event, policy, now, unsaved, allowXWatchPromptWake) : { decision: 'wake' }]));
+    [event.id, wakeDecision(event, policy, now, unsaved, allowXWatchPromptWake, allowWait, options.schedule)]));
   return { ordered, closed, collapsed, effective, decisions };
 }

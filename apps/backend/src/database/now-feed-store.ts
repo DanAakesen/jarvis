@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import sql from 'mssql';
+import { deploymentFailureTitle } from '../alerts.js';
 import { pcOfflineAlertTitle } from './pc-status-store.js';
 import { databaseReadRequest } from './wake-retry.js';
 import { admitNotification, notificationExpiryDays, type RecentNotification } from '../core/notification-policy.js';
@@ -16,6 +17,13 @@ interface ActivityRow extends Omit<NowActivityItem, 'at'> {
 function iso(value: Date | string): string {
   return value instanceof Date ? value.toISOString() : new Date(value).toISOString();
 }
+
+// A failed deployment in a hidden environment stays in dbo.activity and the deployment record but never reaches the Now
+// bar on any client, nor a group or all dismissal (#2676). The deployment alert stores no workflow name, only its
+// environment in the title, and only the iOS TestFlight workflows use `ios-testflight`.
+const nowHiddenDeploymentEnvironments = ['ios-testflight'];
+const visibleDeploymentFailure = `NOT (kind = N'deployment_failure' AND title COLLATE Latin1_General_100_CI_AS IN (${
+  nowHiddenDeploymentEnvironments.map((environment) => `N'${deploymentFailureTitle(environment)}'`).join(', ')}))`;
 
 // Only the "not open on the PC" state of the PC alert is shown; apply that on reads too, including rows
 // persisted by older versions.
@@ -34,6 +42,7 @@ const visibleActivityCte = `WITH attention AS (
           FROM dbo.activity
           WHERE dismissed_at IS NULL AND alert_key IS NULL
             AND (kind LIKE N'release%' OR kind LIKE N'deployment%')
+            AND ${visibleDeploymentFailure}
           UNION ALL
           SELECT id, N'credential' AS category, title, link, at
           FROM dbo.activity
@@ -42,6 +51,7 @@ const visibleActivityCte = `WITH attention AS (
           SELECT id, N'alert' AS category, title, link, at
           FROM dbo.activity
           WHERE dismissed_at IS NULL AND alert_key IS NOT NULL
+            AND ${visibleDeploymentFailure}
             AND (alert_key NOT IN (N'pc_status', N'pc_bridge_status') OR title = N'${pcOfflineAlertTitle}')
             AND (alert_key NOT LIKE N'credential:github-app:failed:%' OR recovered_at IS NULL)
             AND (alert_key NOT LIKE N'notification:%' OR

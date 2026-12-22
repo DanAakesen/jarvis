@@ -149,7 +149,7 @@ function WidgetNote({ library, note, existing }: { library: Library; note: Note;
         {problem && <small role="status">{problem}</small>}
       </div>}
       {reading ? <>
-        {note.body.trim() ? <MarkdownText source={note.body} onNote={openLink} /> : <p className="jv-faint">This note has no text yet.</p>}
+        {note.body.trim() ? <MarkdownText notePath={library.remote?anchor?.id:undefined} source={note.body} onNote={openLink} /> : <p className="jv-faint">This note has no text yet.</p>}
         {linkError && <p className="jv-faint" role="status">{linkError}</p>}
       </> : <label className="body-field" style={{ display: "contents" }}><span className="jv-sr">Note body</span>
         <textarea ref={body} className="jv-area" placeholder="Write a note…" value={note.body} onChange={event => notes.change({ ...note, body: event.target.value })} /></label>}

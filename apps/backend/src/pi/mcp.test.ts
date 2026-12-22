@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { Writable } from 'node:stream';
 import pino from 'pino';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { recoveryCopy } from '@jarvis/contracts';
 import { buildApp } from '../app.js';
 import { createPiAuth } from '../auth/pi-credential.js';
 import { loadConfig } from '../config.js';
@@ -9,6 +10,7 @@ import { createBrowserAgent, createBrowserAgentModule } from '../core/browser-ag
 import type { ConversationStore } from '../core/conversation-store.js';
 import type { PiActionReceiptStore } from '../database/pi-action-receipts.js';
 import { coreModule } from '../core/index.js';
+import { listReadout } from '../core/list-readout.js';
 import { createMemoryWebSearchStore, createWebSearchModule } from '../core/web-search.js';
 import { createApprovalInterpreter } from '../core/approval-interpreter.js';
 import { ToolFailure, ToolRefusal, type JarvisTool } from '../core/tool-registry.js';
@@ -18,7 +20,8 @@ import { createLogger } from '../logging.js';
 import { createGoogleModule } from '../google/tools.js';
 import { repositoryTools } from '../factory/repository-tools.js';
 import { createVaultModule } from '../vault/index.js';
-import { requestIdentity } from './mcp.js';
+import { observedWriteOutcome, requestIdentity } from './mcp.js';
+import { recoveryWords } from './tool-telling.js';
 import { createPiRoutes } from './routes.js';
 import { createPiTurnRegistry } from './turns.js';
 import { createRemoteMcpBridge, type RemoteMcpBridge } from './remote-mcp.js';
@@ -253,7 +256,8 @@ describe('PI MCP server', () => {
     await tool('find_tools', { turn: grant.turn, query: 'workspace_command' });
     const create = (commandId: string, target: 'active' | 'all' = 'active') => tool('call_tool', { turn: grant.turn, name: 'workspace_command', arguments: {
       commandId, operation: 'create', target, viewId: 'weather', view: {
-        version: 1, title: 'Forecast', renderer: 'text', source: { id: 'now', status: 'complete' }, data: { format: 'plain', content: 'Rain at noon.' },
+        version: 1, title: 'Forecast', renderer: 'chart', source: { id: 'now', status: 'complete' },
+        data: { kind: 'bar', series: [{ name: 'Rain chance (%)', points: [{ x: '12:00', y: 80 }] }] },
       },
     } });
     saveVoiceWindow.mockResolvedValueOnce(false);
@@ -286,6 +290,81 @@ describe('PI MCP server', () => {
     expect(saveVoiceWindow.mock.calls[5]![2]).not.toBe(key);
   });
 
+  it('shows "the weather for today" on the phone as an hourly chart of the weather result, and refuses prose with nothing shown', async () => {
+    // The weather tool's data-only answer (report false, hourly true), with one missing hour as the provider reports it.
+    const hourly = {
+      times: ['2026-12-13T08:00', '2026-12-13T09:00', '2026-12-13T10:00', '2026-12-13T11:00'],
+      temperatureC: [2.4, 3.1, null, 4.6],
+      precipitationProbabilityPercent: [10, 20, 35, null],
+    };
+    const weather: JarvisTool = {
+      name: 'weather', description: 'Weather forecast fixture. Keyword: weather.',
+      inputSchema: { type: 'object', properties: { report: { type: 'boolean' }, hourly: { type: 'boolean' } }, additionalProperties: false },
+      execute: async () => ({ location: { name: 'Copenhagen' }, hourly, confirmation: 'Forecast returned. No workspace report was opened.' }),
+    };
+    const { app, registry, tool } = setup([], { tools: [weather] });
+    const owner = config.auth.ownerObjectId;
+    const grant = registry.open({ ownerObjectId: owner, sessionId: '7', messageId: '42', signal: live(),
+      activation: { id: '00000000-0000-4000-8000-000000000003', type: 'voice', source: 'voice', slotKey: null,
+        stateRevision: 0, stateHash: null, policyRevision: 'a'.repeat(64), staleSources: 0, disabledSources: [] } });
+    const saveVoiceWindow = vi.fn<NonNullable<ConversationStore['saveVoiceWindow']>>().mockResolvedValue(true);
+    Object.defineProperty(app, 'conversationStore', { configurable: true, value: { saveVoiceWindow } });
+    const broker = app.workspaceCommands;
+    const shown: unknown[] = [];
+    const phone = broker.connect(owner, (event, data) => {
+      if (event === 'workspace-command') {
+        shown.push(data.command);
+        queueMicrotask(() => broker.acknowledge(owner, phone.sessionId, data.command.commandId, true));
+      }
+      return true;
+    });
+    broker.updateSnapshot(owner, phone.sessionId, { windows: [], contextPanelOpen: false, device: { kind: 'phone' } });
+
+    await tool('find_tools', { turn: grant.turn, query: 'weather' });
+    const forecast = await tool('call_tool', { turn: grant.turn, name: 'weather', arguments: { report: false, hourly: true } });
+    expect(forecast.body).toMatchObject({ outcome: 'ok', result: { hourly } });
+    await tool('find_tools', { turn: grant.turn, query: 'workspace_command' });
+    const show = (commandId: string, view: Record<string, unknown>) => tool('call_tool', { turn: grant.turn, name: 'workspace_command',
+      arguments: { commandId, operation: 'create', viewId: 'weather-today', view: { version: 1, source: { id: 'now', status: 'complete' }, ...view } } });
+
+    // The failed test: the forecast written as paragraphs in a window. Nothing reaches the phone or Chat, and PI is told to say it.
+    const prose = await show('weather-prose', { title: 'Weather today', renderer: 'text',
+      data: { format: 'plain', content: 'Today starts cold at about two degrees and warms to nearly five by late morning.' } });
+    expect(prose.body).toMatchObject({ outcome: 'refused', result: { refused: expect.stringContaining('Nothing was shown') } });
+    expect(prose.body?.result.refused).toContain('do not say anything is on screen');
+    // The same summary as "label: value" lines is still a text panel, however structured it looks on a phone.
+    const summary = await show('weather-summary', { title: 'Weather today', renderer: 'text',
+      data: { format: 'plain', content: 'Conditions: Cloudy\nHigh: 4.6°C\nLow: 2.4°C\nRain: 35%' } });
+    expect(summary.body).toMatchObject({ outcome: 'refused', result: { refused: expect.stringContaining('final for these words') } });
+    expect(summary.body?.result.refused).toContain('Do not retry them in another view');
+    // Updating the window or opening a context panel with the same words is refused the same way.
+    const textView = { version: 1, title: 'Weather today', renderer: 'text', source: { id: 'now', status: 'complete' },
+      data: { format: 'plain', content: 'Cloudy, about four degrees.' } };
+    for (const args of [
+      { commandId: 'weather-update', operation: 'update', viewId: 'weather-today', view: textView },
+      { commandId: 'weather-panel', operation: 'context-panel', action: 'open', view: textView },
+    ]) {
+      expect((await tool('call_tool', { turn: grant.turn, name: 'workspace_command', arguments: args })).body)
+        .toMatchObject({ outcome: 'refused', result: { refused: expect.stringContaining('Nothing was shown') } });
+    }
+    expect(shown).toEqual([]);
+    expect(saveVoiceWindow).not.toHaveBeenCalled();
+
+    // The real values as a chart: each hour the forecast has, the missing hour left out rather than filled in.
+    const temperatures = hourly.times.flatMap((time, index) => {
+      const y = hourly.temperatureC[index];
+      return y === null || y === undefined ? [] : [{ x: time.slice(11), y }];
+    });
+    const chart = await show('weather-chart', { title: 'Copenhagen today', renderer: 'chart',
+      data: { kind: 'line', series: [{ name: 'Temperature (°C)', points: temperatures }] } });
+    expect(chart.body).toMatchObject({ outcome: 'ok', result: { type: 'generated-view', view: { renderer: 'chart' } } });
+    expect(shown).toEqual([expect.objectContaining({ operation: 'create', viewId: 'weather-today', view: expect.objectContaining({
+      renderer: 'chart', data: { kind: 'line', series: [{ name: 'Temperature (°C)', points: [{ x: '08:00', y: 2.4 }, { x: '09:00', y: 3.1 }, { x: '11:00', y: 4.6 }] }] },
+    }) })]);
+    expect(saveVoiceWindow).toHaveBeenCalledTimes(1);
+    phone.close();
+  });
+
   it('refuses a live forecast to a background turn even if weather is enabled', async () => {
     const { registry, tool, recorded } = setup([], { tools: [{ ...probe, name: 'weather' }] });
     const grant = registry.open({
@@ -297,20 +376,23 @@ describe('PI MCP server', () => {
     expect(recorded).toEqual([]);
   });
 
-  it('does not let a wake read a disabled source by naming its tool', async () => {
-    const calendar: JarvisTool = { ...probe, name: 'calendar_list_events', execution: { defaultEffect: 'read' } };
-    const { registry, tool, recorded } = setup([], { tools: [calendar] });
+  it.each([
+    ['calendar_list_events', 'calendar'], ['watch_list', 'notes'], ['watch_look', 'notes'],
+    ['watch_create', 'notes'], ['watch_update', 'notes'], ['watch_stop', 'notes'],
+  ] as const)('does not let a wake bypass a disabled source by naming %s', async (name, source) => {
+    const target: JarvisTool = { ...probe, name, execution: { defaultEffect: 'read' } };
+    const { registry, tool, recorded } = setup([], { tools: [target] });
     const grant = registry.open({
       ownerObjectId: config.auth.ownerObjectId, sessionId: '', messageId: '', signal: live(),
       brain: { runId: '00000000-0000-4000-8000-000000000002', sent: [], wrote: [], looked: [] },
       activation: {
         id: '00000000-0000-4000-8000-000000000002', type: 'event', source: 'timer', slotKey: null,
-        stateRevision: 0, stateHash: null, policyRevision: 'a'.repeat(64), staleSources: 0, disabledSources: ['calendar'],
+        stateRevision: 0, stateHash: null, policyRevision: 'a'.repeat(64), staleSources: 0, disabledSources: [source],
       },
     });
-    const result = await tool('call_tool', { turn: grant.turn, name: calendar.name, arguments: { text: 'hej' } });
+    const result = await tool('call_tool', { turn: grant.turn, name, arguments: { text: 'hej' } });
     expect(result.body).toMatchObject({ outcome: 'refused', result: { refused: expect.stringContaining('disabled') } });
-    expect(grant.results).toEqual([{ tool: calendar.name, outcome: 'refused' }]);
+    expect(grant.results).toEqual([{ tool: name, outcome: 'refused' }]);
     expect(recorded).toEqual([]);
   });
 
@@ -363,6 +445,9 @@ describe('PI MCP server', () => {
     };
     const { registry, tool } = setup([], { tools: [slow] });
     const grant = registry.open({ ownerObjectId: config.auth.ownerObjectId, sessionId: '7', messageId: '42', signal: live() });
+    // What the voice orb is told: each request while it runs, paired by an opaque id.
+    const runs: Array<[string, string]> = [];
+    grant.onToolRun = (state, id) => runs.push([state, id]);
     expect(grant.requests.count).toBe(0);
     await tool('find_tools', { turn: grant.turn, query: 'slowprobe' });
     expect(grant.requests.count).toBe(1);
@@ -370,10 +455,16 @@ describe('PI MCP server', () => {
     await started;
     expect(grant.requests).toEqual({ count: 2, completed: 1 });
     expect(grant.results).toEqual([]);
+    expect(runs.map(([state]) => state)).toEqual(['started', 'finished', 'started']);
     release();
     await pending;
     expect(grant.requests.completed).toBe(2);
     expect(grant.results).toEqual([{ tool: 'probe_slow', outcome: 'ok' }]);
+    // A refused call is real work that ended too.
+    await tool('call_tool', { turn: grant.turn, name: 'never_looked_up', arguments: {} });
+    expect(runs.map(([state]) => state)).toEqual(['started', 'finished', 'started', 'finished', 'started', 'finished']);
+    expect(runs[2]![1]).toBe(runs[3]![1]);
+    expect(new Set(runs.map(([, id]) => id)).size).toBe(3);
   });
 
   it('says a remote server is still loading, or could not be reached, instead of leaving the model to call it not attached', async () => {
@@ -620,6 +711,75 @@ describe('PI MCP server', () => {
     expect(blocked.body).toMatchObject({ outcome: 'refused', result: { refused: expect.stringContaining('disabled') } });
   });
 
+  it('routes vault_search kind "tasks" through the todos source switch rather than notes (#2584)', async () => {
+    const vaultSearch: JarvisTool = {
+      name: 'vault_search',
+      description: 'Search Vault notes or open tasks.',
+      inputSchema: {
+        type: 'object',
+        properties: { kind: { type: 'string' }, state: { type: 'string' }, query: { type: 'string' } },
+        additionalProperties: false,
+      },
+      execution: { defaultEffect: 'read' },
+      execute: async () => ({ items: [{ path: 'Personal/Tasks.md', line: 5, text: 'Book dentist checkup', version: 'v1', done: false }] }),
+    };
+    const makeSituation = (disabledSources: string[]) => ({
+      async read() {
+        return {
+          state: null, revision: 0, hash: null, policyRevision: 'a'.repeat(64),
+          staleSources: [], missingSources: [], disabledSources, freshSources: [],
+          asOf: null, updatedAt: null, lastActivation: null,
+        };
+      },
+    } as PiSituationService);
+
+    // Notes disabled, todos enabled -> vault_search(kind: "tasks") is allowed, note search is refused.
+    const allowedSetup = setup([], { tools: [vaultSearch], situation: makeSituation(['notes']) });
+    const allowGrant = allowedSetup.registry.open({
+      ownerObjectId: config.auth.ownerObjectId, sessionId: '', messageId: '',
+      brain: { runId: '00000000-0000-4000-8000-000000000010', sent: [], wrote: [], looked: [] },
+      signal: live(),
+      activation: {
+        id: '00000000-0000-4000-8000-000000000010', type: 'event', source: 'timer', slotKey: null,
+        stateRevision: 0, stateHash: null, policyRevision: 'a'.repeat(64), staleSources: 0,
+        disabledSources: ['notes'],
+      },
+    });
+    allowGrant.discovered.add('vault_search');
+    const taskAllowed = await allowedSetup.tool('call_tool', {
+      turn: allowGrant.turn,
+      name: 'vault_search',
+      arguments: { kind: 'tasks', state: 'open', query: 'dentist' },
+    });
+    expect(taskAllowed.body).toMatchObject({ outcome: 'ok' });
+    const noteBlocked = await allowedSetup.tool('call_tool', {
+      turn: allowGrant.turn,
+      name: 'vault_search',
+      arguments: { kind: 'notes', query: 'dentist' },
+    });
+    expect(noteBlocked.body).toMatchObject({ outcome: 'refused', result: { refused: expect.stringContaining('disabled') } });
+
+    // Todos disabled, notes enabled -> vault_search(kind: "tasks") is refused.
+    const deniedSetup = setup([], { tools: [vaultSearch], situation: makeSituation(['todos']) });
+    const denyGrant = deniedSetup.registry.open({
+      ownerObjectId: config.auth.ownerObjectId, sessionId: '', messageId: '',
+      brain: { runId: '00000000-0000-4000-8000-000000000011', sent: [], wrote: [], looked: [] },
+      signal: live(),
+      activation: {
+        id: '00000000-0000-4000-8000-000000000011', type: 'event', source: 'timer', slotKey: null,
+        stateRevision: 0, stateHash: null, policyRevision: 'a'.repeat(64), staleSources: 0,
+        disabledSources: ['todos'],
+      },
+    });
+    denyGrant.discovered.add('vault_search');
+    const taskBlocked = await deniedSetup.tool('call_tool', {
+      turn: denyGrant.turn,
+      name: 'vault_search',
+      arguments: { kind: 'tasks', state: 'open', query: 'dentist' },
+    });
+    expect(taskBlocked.body).toMatchObject({ outcome: 'refused', result: { refused: expect.stringContaining('disabled') } });
+  });
+
   it('discovers the interactive and background tools appropriate to each turn', async () => {
     // The tools are only listed in this test, never run: the stores behind them stay empty and any turn registry will do.
     const empty = {} as never;
@@ -665,12 +825,190 @@ describe('PI MCP server', () => {
       .toEqual({
         'only in a wake': wakeOnly,
         'only in chat': [
-          'cancel_job', 'get_current_location', 'renew_credential', 'set_jarvis_model',
+          'add_windows_passage_to_draft', 'cancel_job', 'control_windows', 'get_current_location', 'renew_credential', 'set_jarvis_model',
           'set_theme', 'update_profile', 'update_settings', 'workspace_command',
         ],
       });
     // The catalogue is real: chat finds ordinary, situation and remote tools.
     expect(inChat).toEqual(expect.arrayContaining(['get_settings', 'probe_echo', 'situation_read', 'gh_issue_write', 'az_group_list']));
+    // Proactive wake cannot discover or invoke control_windows or navigate_jarvis_ui, and interactive turns must discover before call_tool.
+    const wakeCall = await tool('call_tool', { turn: wake.turn, name: 'control_windows', arguments: { request: 'Open Notes' } });
+    expect(wakeCall.body).toMatchObject({ outcome: 'refused' });
+    const wakeUiNavCall = await tool('call_tool', { turn: wake.turn, name: 'navigate_jarvis_ui', arguments: { request: 'Open Health' } });
+    expect(wakeUiNavCall.body).toMatchObject({ outcome: 'refused' });
+    const freshChat = registry.open({ ownerObjectId: config.auth.ownerObjectId, sessionId: '7', messageId: '43', signal: live() });
+    const undiscoveredCall = await tool('call_tool', { turn: freshChat.turn, name: 'control_windows', arguments: { request: 'Open Notes' } });
+    expect(undiscoveredCall.body).toMatchObject({ outcome: 'refused' });
+    const unboundUiNavCall = await tool('call_tool', { turn: freshChat.turn, name: 'navigate_jarvis_ui', arguments: { request: 'Open Health' } });
+    expect(unboundUiNavCall.body).toMatchObject({ outcome: 'refused' });
+  });
+
+  it('offers navigate_jarvis_ui only to supported bound interactive turns and revokes authority on wake, smoke, unsupported, or disconnected turns', async () => {
+    const { app, registry, tool } = setup();
+    const owner = config.auth.ownerObjectId;
+    const listedNames = async (turn: string, query = 'navigate_jarvis_ui') => {
+      const { result } = (await tool('find_tools', { turn, query })).body!;
+      return [...result.tools, ...result.otherMatches].map((entry: { name: string }) => entry.name);
+    };
+
+    // Generic unbound interactive chat turn receives no UI navigation discovery or call authority.
+    const unboundChat = registry.open({ ownerObjectId: owner, sessionId: '7', messageId: '901', signal: live() });
+    expect(await listedNames(unboundChat.turn)).not.toContain('navigate_jarvis_ui');
+    expect((await tool('call_tool', { turn: unboundChat.turn, name: 'navigate_jarvis_ui', arguments: { request: 'Open Health' } })).body)
+      .toMatchObject({ outcome: 'refused' });
+
+    // Unsupported interactive clients (Watch, Web) are rejected during capability negotiation and cannot bind a turn.
+    for (const [index, unsupportedPlatform] of ['watch', 'web'].entries()) {
+      const msgId = String(902 + index);
+      const detachUnsupported = app.uiNavigation.registerStreamConnection(owner, `sess-${unsupportedPlatform}`, () => true);
+      const rejected = app.uiNavigation.registerSession(owner, `sess-${unsupportedPlatform}`, {
+        version: 1,
+        platform: unsupportedPlatform,
+        deviceInstanceId: `${unsupportedPlatform}-device-01`,
+        supportedRoutes: ['home', 'health'],
+        supportedCommands: ['navigate'],
+      });
+      detachUnsupported();
+      expect(rejected).toMatchObject({ ok: false, reason: 'invalid_capability', statusCode: 400 });
+      expect(app.uiNavigation.bindChatTurn(owner, msgId, `sess-${unsupportedPlatform}`, `${unsupportedPlatform}-device-01`, '')).toBe(false);
+      const unsupportedTurn = registry.open({ ownerObjectId: owner, sessionId: '7', messageId: msgId, signal: live() });
+      expect(await listedNames(unsupportedTurn.turn)).not.toContain('navigate_jarvis_ui');
+      expect((await tool('call_tool', { turn: unsupportedTurn.turn, name: 'navigate_jarvis_ui', arguments: { request: 'Open Health' } })).body)
+        .toMatchObject({ outcome: 'refused' });
+    }
+
+    // Negotiate a supported iOS foreground session bound to a live stream connection with an auto-acknowledging transport.
+    const iosSessionId = 'sess-ios-1';
+    const iosDeviceId = 'ios-device-01';
+    let iosBindingToken = '';
+    const iosTransport = (frame: import('../ui-navigation/broker.js').UiNavigationTransportFrame) => {
+      if (frame.kind === 'command') {
+        queueMicrotask(() => {
+          app.uiNavigation.acknowledgeReceipt(
+            owner,
+            {
+              version: 1,
+              commandId: frame.command.commandId,
+              sessionId: iosSessionId,
+              deviceInstanceId: iosDeviceId,
+              outcome: 'applied',
+              ...(frame.command.route ? { appliedRoute: frame.command.route } : {}),
+              receivedAt: new Date().toISOString(),
+            },
+            iosBindingToken,
+          );
+        });
+      }
+      return true;
+    };
+    const detachIosStream = app.uiNavigation.registerStreamConnection(owner, iosSessionId, iosTransport);
+    const registeredIos = app.uiNavigation.registerSession(
+      owner,
+      iosSessionId,
+      {
+        version: 1,
+        platform: 'ios',
+        deviceInstanceId: iosDeviceId,
+        supportedRoutes: ['home', 'health', 'reminders'],
+        supportedCommands: ['navigate', 'back', 'select_item', 'open_item'],
+      },
+      iosTransport,
+    );
+    expect(registeredIos.ok).toBe(true);
+    if (!registeredIos.ok) throw new Error(registeredIos.reason);
+    iosBindingToken = registeredIos.session.bindingToken;
+    const publishedIos = app.uiNavigation.publishContext(
+      owner,
+      {
+        version: 1,
+        sessionId: iosSessionId,
+        deviceInstanceId: iosDeviceId,
+        sequence: 1,
+        activeRoute: 'home',
+        allowedCommands: ['navigate', 'back', 'select_item', 'open_item'],
+        rowRefs: [{ ref: 'row_1', ordinal: 1, hint: 'Morning review', kind: 'card' }],
+        capturedAt: new Date().toISOString(),
+      },
+      iosBindingToken,
+    );
+    expect(publishedIos.ok).toBe(true);
+
+    // Wrong binding token or wrong device cannot bind a Chat turn.
+    expect(app.uiNavigation.bindChatTurn(owner, '909', iosSessionId, iosDeviceId, 'uibind_wrongtokenwrongtokenwrongtoken')).toBe(false);
+    expect(app.uiNavigation.bindChatTurn(owner, '909', iosSessionId, 'other-device-02', iosBindingToken)).toBe(false);
+
+    // Bind only the supported interactive turn; concurrent unbound chat, wake, and smoke turns stay strictly blocked.
+    expect(app.uiNavigation.bindChatTurn(owner, '910', iosSessionId, iosDeviceId, iosBindingToken)).toBe(true);
+    const iosTurn = registry.open({ ownerObjectId: owner, sessionId: '7', messageId: '910', signal: live() });
+    const siblingUnbound = registry.open({ ownerObjectId: owner, sessionId: '7', messageId: '911', signal: live() });
+    const wakeDuringSession = registry.open({
+      ownerObjectId: owner, sessionId: '', messageId: '910', signal: live(),
+      brain: { runId: '00000000-0000-4000-8000-000000000009', sent: [], wrote: [], looked: [] },
+    });
+    const smokeDuringSession = registry.open({
+      ownerObjectId: owner, sessionId: '7', messageId: '910', signal: live(), smoke: true,
+    });
+
+    expect(await listedNames(siblingUnbound.turn)).not.toContain('navigate_jarvis_ui');
+    expect(await listedNames(wakeDuringSession.turn)).not.toContain('navigate_jarvis_ui');
+    expect(await listedNames(smokeDuringSession.turn)).not.toContain('navigate_jarvis_ui');
+    expect((await tool('call_tool', { turn: wakeDuringSession.turn, name: 'navigate_jarvis_ui', arguments: { request: 'Open Health' } })).body)
+      .toMatchObject({ outcome: 'refused' });
+    expect((await tool('call_tool', { turn: smokeDuringSession.turn, name: 'navigate_jarvis_ui', arguments: { request: 'Open Health' } })).body)
+      .toMatchObject({ outcome: 'refused' });
+
+    // Bound supported iOS turn still enforces find_tools before call_tool, then executes navigation cleanly.
+    expect((await tool('call_tool', { turn: iosTurn.turn, name: 'navigate_jarvis_ui', arguments: { request: 'Open Health' } })).body)
+      .toMatchObject({ outcome: 'refused' });
+    expect(await listedNames(iosTurn.turn)).toContain('navigate_jarvis_ui');
+    const navigated = await tool('call_tool', { turn: iosTurn.turn, name: 'navigate_jarvis_ui', arguments: { request: 'Open Health' } });
+    expect(navigated.body).toMatchObject({
+      outcome: 'ok',
+      result: { ok: true, outcome: 'applied', action: 'navigate', route: 'health', saved: false },
+    });
+
+    // The same owner on another session cannot borrow that turn's binding by quoting its message ID outside a verified PI dispatch.
+    const borrowed = await app.inject({
+      method: 'POST', url: '/tools/navigate_jarvis_ui', payload: { request: 'Open Reminders' },
+      headers: { authorization: bearer(ownerToken), 'x-jarvis-message-id': '910' },
+    });
+    expect(JSON.parse(borrowed.body)).toMatchObject({ outcome: 'refused' });
+    const borrowedWithOtherSession = await app.inject({
+      method: 'POST', url: '/tools/navigate_jarvis_ui', payload: { request: 'Open Reminders' },
+      headers: {
+        authorization: bearer(ownerToken), 'x-jarvis-message-id': '910',
+        'x-jarvis-ui-session': 'sess-other', 'x-jarvis-ui-device': iosDeviceId, 'x-jarvis-ui-binding': iosBindingToken,
+      },
+    });
+    expect(JSON.parse(borrowedWithOtherSession.body)).toMatchObject({ outcome: 'refused' });
+
+    // Disconnecting the live stream revokes both discovery and call authority immediately even without explicit unbind.
+    detachIosStream();
+    expect(await listedNames(iosTurn.turn)).not.toContain('navigate_jarvis_ui');
+    expect((await tool('call_tool', { turn: iosTurn.turn, name: 'navigate_jarvis_ui', arguments: { request: 'Open Reminders' } })).body)
+      .toMatchObject({ outcome: 'refused' });
+    app.uiNavigation.unbindChatTurn(owner, '910');
+
+    // Supported Windows interactive turn discovers navigate_jarvis_ui and loses authority immediately on mid-turn disconnect.
+    const winSessionId = 'sess-win-1';
+    const winDeviceId = 'win-device-01';
+    const detachWinStream = app.uiNavigation.registerStreamConnection(owner, winSessionId, () => true);
+    const registeredWin = app.uiNavigation.registerSession(owner, winSessionId, {
+      version: 1,
+      platform: 'windows',
+      deviceInstanceId: winDeviceId,
+      supportedRoutes: ['home', 'health'],
+      supportedCommands: ['navigate'],
+    });
+    expect(registeredWin.ok).toBe(true);
+    if (!registeredWin.ok) throw new Error(registeredWin.reason);
+    expect(app.uiNavigation.bindChatTurn(owner, '912', winSessionId, winDeviceId, registeredWin.session.bindingToken)).toBe(true);
+    const winTurn = registry.open({ ownerObjectId: owner, sessionId: '8', messageId: '912', signal: live() });
+    expect(await listedNames(winTurn.turn)).toContain('navigate_jarvis_ui');
+    detachWinStream();
+    expect(await listedNames(winTurn.turn)).not.toContain('navigate_jarvis_ui');
+    expect((await tool('call_tool', { turn: winTurn.turn, name: 'navigate_jarvis_ui', arguments: { request: 'Open Health' } })).body)
+      .toMatchObject({ outcome: 'refused' });
   });
 
   it('shows chat the system-health tool without its smoke-only operation selector', async () => {
@@ -965,6 +1303,24 @@ describe('PI MCP door: replayed requests, repeated actions and the call ledger',
     expect(grant.receipts).toHaveLength(1);
   }, 15_000);
 
+  it('records an arbitrary successful write object as unknown, a positive marker as changed, and binds the call to its text (#2611 R1)', async () => {
+    const write = counting('vault_task_create', { defaultEffect: 'action' }, run => (run === 1
+      ? { id: 'task_1', path: 'notes/a.md', text: 'Reviewed text' }
+      : { id: 'task_1', path: 'notes/a.md', text: 'Reviewed text', commit: 'abc123' }));
+    const { registry, tool } = setup([], { tools: [write.tool] });
+    const grant = open(registry);
+    grant.discovered.add('vault_task_create');
+    await tool('call_tool', call(grant.turn, 'vault_task_create', { text: 'Reviewed text', note: 'Reviewed text' }), as('w-1'));
+    await tool('call_tool', call(grant.turn, 'vault_task_create', { text: 'Reviewed text', note: 'other' }), as('w-2'));
+    const digest = createHash('sha256').update('Reviewed text').digest('hex');
+    expect(grant.writeOutcomes).toMatchObject([
+      { tool: 'vault_task_create', outcome: 'ok', changed: false, outcomeUnknown: true, targetIds: ['task_1'] },
+      { tool: 'vault_task_create', outcome: 'ok', changed: true, targetIds: ['task_1'] },
+    ]);
+    // Only the text the tool reports as stored is digested; the same text in another argument (note) is not content.
+    expect(grant.writeOutcomes.every(outcome => outcome.contentDigests?.text === digest && !('note' in (outcome.contentDigests ?? {})))).toBe(true);
+  }, 15_000);
+
   it('reconciles a wake retry with an earlier unconfirmed write-ahead receipt so it is neither lost nor doubled', async () => {
     const actionReceipts = actionReceiptStore();
     let attempt = 0;
@@ -1132,11 +1488,50 @@ describe('PI MCP door: replayed requests, repeated actions and the call ledger',
     const loadCalls = bridge.tools.mock.calls.length;
     const result = await tool('call_tool', call(grant.turn, 'gh_issue_write', {}));
     expect(bridge.tools).toHaveBeenCalledTimes(loadCalls);
+    expect(grant.remote.unverified).toBe(0);
     expect(grant.brain?.actions).toEqual([expect.objectContaining({
       id: expect.stringMatching(/^[0-9a-f-]{36}$/iu), tool: 'gh_issue_write', certainty: 'reported',
-      confirmation: 'GitHub reported success for the "issue write" request, but I could not verify the result. Please check.',
+      confirmation: 'GitHub reported success for the "issue write" request.',
     })]);
     expect(result.body?.result.actionReceiptId).toBe(grant.brain?.actions?.[0]?.id);
+  });
+
+  it('clears remote.unverified after a clean remote success or definite error, and keeps it only when the outcome is unknown', async () => {
+    const write = {
+      name: 'gh_issue_write', description: 'Write an issue', inputSchema: { type: 'object' },
+      execution: { defaultEffect: 'action' as const }, execute: async () => ({}),
+    };
+    const outcomes: Array<() => Promise<{ outcome: 'ok' | 'error'; result: unknown; outcomeUnknown?: boolean }>> = [
+      async () => ({ outcome: 'ok', result: { accepted: true } }),
+      async () => ({ outcome: 'error', result: { error: 'Rejected by GitHub.' } }),
+      async () => ({ outcome: 'error', result: { error: 'Timed out.' }, outcomeUnknown: true }),
+      async () => { throw new Error('socket closed'); },
+    ];
+    const bridge: RemoteMcpBridge = {
+      prefix: 'gh_', label: 'GitHub', status: () => ({ state: 'ready' }), warm: () => {},
+      tools: async () => [write], call: async () => outcomes.shift()!(),
+    };
+    const { registry, tool } = setup([bridge]);
+    const grant = open(registry);
+    await tool('find_tools', { turn: grant.turn, query: 'GitHub issue write' });
+
+    await tool('call_tool', call(grant.turn, 'gh_issue_write', { step: 1 }));
+    expect(grant.remote.unverified).toBe(0);
+    expect(grant.receipts).toEqual([{
+      confirmation: 'GitHub reported success for the "issue write" request.', action: true,
+      answer: 'GitHub reported success for the "issue write" request.', changed: true,
+    }]);
+
+    await tool('call_tool', call(grant.turn, 'gh_issue_write', { step: 2 }));
+    expect(grant.remote.unverified).toBe(0);
+
+    await tool('call_tool', call(grant.turn, 'gh_issue_write', { step: 3 }));
+    expect(grant.remote.unverified).toBe(1);
+
+    await tool('call_tool', call(grant.turn, 'gh_issue_write', { step: 4 }));
+    expect(grant.remote.unverified).toBe(2);
+    // A definite error is plainly "not done"; a call that may have reached GitHub is unresolved, so Dan hears the uncertainty only for it.
+    expect(grant.receipts.slice(1).map(receipt => [receipt.failed, receipt.unresolved !== undefined])).toEqual([[true, false], [true, true], [true, true]]);
   });
 
   it('runs identical actions under different call ids every time, and says on the ledger that they repeat', async () => {
@@ -1863,9 +2258,146 @@ describe('PI MCP door: replayed requests, repeated actions and the call ledger',
     await tool('call_tool', call(grant.turn, 'probe_uncertain_write', {}), as('c-4'));
 
     expect(grant.receipts).toEqual([
-      { confirmation: 'Saved the item.', action: true },
-      { confirmation: 'Not done. The target does not exist.', action: true, failed: true },
-      { confirmation: 'Not done. The downstream service is unavailable.', action: true, failed: true },
+      { confirmation: 'Saved the item.', action: true, area: 'probe', answer: 'Saved the item.', changed: true },
+      { confirmation: 'Not done. The target does not exist.', action: true, area: 'probe', failed: true },
+      { confirmation: 'Not done. The downstream service is unavailable.', action: true, area: 'probe', failed: true },
+      { confirmation: 'The save may have gone through.', action: true, area: 'probe', failed: true, unresolved: {} },
     ]);
+  });
+
+  it('counts a call whose own result reports a refused status as not done, though it answered at the transport level', async () => {
+    const statusWrite: JarvisTool = {
+      name: 'probe_status_write',
+      description: 'Answer ok but report a refusal',
+      inputSchema: { type: 'object' },
+      execution: { defaultEffect: 'action' },
+      execute: async () => ({ ok: false, status: 'refused', dispatched: true }),
+    };
+    const { registry, tool } = setup([], { tools: [statusWrite] });
+    const grant = open(registry);
+    grant.discovered.add('probe_status_write');
+    await tool('call_tool', call(grant.turn, 'probe_status_write', {}), as('c-5'));
+    expect(grant.receipts).toHaveLength(1);
+    expect(grant.receipts[0]).toMatchObject({ action: true, failed: true });
+    // A refusal is no completed action: the activation is not classified as having acted, so Insights stays honest.
+    expect(grant.actions.count).toBe(0);
+  });
+
+  it('records the owner-facing words of a successful read on the receipt only, never in what the model or the log sees', async () => {
+    const words = 'Words only the owner is told, never the model.';
+    const read = counting('probe_readable', { defaultEffect: 'read' }, () => ({ events: [] }));
+    const readable: JarvisTool = { ...read.tool, readout: result => ((result as { events?: unknown[] }).events?.length === 0 ? words : undefined) };
+    const throwing: JarvisTool = { ...counting('probe_throwing', { defaultEffect: 'read' }).tool, readout: () => { throw new Error('boom'); } };
+    const refusedRead: JarvisTool = {
+      ...counting('probe_refused_read', { defaultEffect: 'read' }).tool, readout: () => words,
+      execute: async () => { throw new ToolRefusal('Not allowed.'); },
+    };
+    const { registry, tool, logged } = setup([], { tools: [readable, throwing, refusedRead] });
+    const grant = open(registry);
+    for (const name of ['probe_readable', 'probe_throwing', 'probe_refused_read']) grant.discovered.add(name);
+    const answered = await tool('call_tool', call(grant.turn, 'probe_readable', {}), as('r-1'));
+    await tool('call_tool', call(grant.turn, 'probe_throwing', {}), as('r-2'));
+    await tool('call_tool', call(grant.turn, 'probe_refused_read', {}), as('r-3'));
+    expect(grant.receipts).toEqual([
+      { confirmation: 'Looked it up.', action: false, area: 'probe', answer: words },
+      { confirmation: 'Looked it up.', action: false, area: 'probe' },
+      { confirmation: 'Not done. Not allowed.', action: false, area: 'probe', failed: true },
+    ]);
+    expect(answered.text).not.toContain(words);
+    expect(logged()).not.toContain(words);
+  });
+
+  it('hands the language of the turn to the readout, and English when the turn has none', async () => {
+    const seen: Array<string | undefined> = [];
+    const read = counting('probe_readable', { defaultEffect: 'read' }, () => ({ events: [] }));
+    const readable: JarvisTool = { ...read.tool, readout: (_result, _input, language) => { seen.push(language); return 'Words.'; } };
+    const { registry, tool } = setup([], { tools: [readable] });
+    const danish = open(registry);
+    danish.language = 'da';
+    danish.discovered.add('probe_readable');
+    await tool('call_tool', call(danish.turn, 'probe_readable', {}), as('l-1'));
+    const unknown = open(registry);
+    unknown.discovered.add('probe_readable');
+    await tool('call_tool', call(unknown.turn, 'probe_readable', {}), as('l-2'));
+    expect(seen).toEqual(['da', undefined]);
+  });
+
+  it('tells a tool registered tomorrow with only a declared list, beside a write and a refused read, in both languages', async () => {
+    const listing = listReadout({
+      items: 'rows', noun: { en: { one: 'widget', many: 'widgets' }, da: { one: 'dims', many: 'dimser' } }, describe: row => [row.label],
+    });
+    const lookup: JarvisTool = {
+      ...counting('probe_widgets', { defaultEffect: 'read' }, () => ({ rows: [{ label: 'Blue widget', secret: 'ROW-SECRET' }, { label: 'Red\u200b' }], truncated: false })).tool,
+      readout: listing,
+    };
+    const emptyLookup: JarvisTool = { ...counting('probe_widgets_none', { defaultEffect: 'read' }, () => ({ rows: [], truncated: true })).tool, readout: listing };
+    const bareLookup = counting('probe_bare', { defaultEffect: 'read' }, () => ({ rows: [{ label: 'x' }] })).tool;
+    const refusedLookup: JarvisTool = {
+      ...counting('probe_refused', { defaultEffect: 'read' }).tool, readout: listing,
+      execute: async () => { throw new ToolRefusal('Not allowed.'); },
+    };
+    const write = counting('calendar_update_event', { defaultEffect: 'action' }, () => ({ saved: true }), meetingReceipt);
+    const { registry, tool } = setup([], { tools: [lookup, emptyLookup, bareLookup, refusedLookup, write.tool] });
+    const grant = open(registry);
+    for (const name of ['probe_widgets', 'probe_widgets_none', 'probe_bare', 'probe_refused', 'calendar_update_event']) grant.discovered.add(name);
+    await tool('call_tool', call(grant.turn, 'probe_widgets', {}), as('n-1'));
+    expect(grant.receipts).toHaveLength(1);
+    const found = (language: 'da' | 'en') => recoveryWords({ receipts: grant.receipts, language, unverified: false, effects: false });
+    expect(found('en')).toEqual({
+      words: 'I found 2 widgets. Blue widget. Red.', spoken: 'I found 2 widgets. Blue widget. Red.', told: true, answered: true, readSucceeded: true,
+    });
+    const danish = open(registry);
+    danish.language = 'da';
+    danish.discovered.add('probe_widgets');
+    await tool('call_tool', call(danish.turn, 'probe_widgets', {}), as('n-da'));
+    expect(recoveryWords({ receipts: danish.receipts, language: 'da', unverified: false, effects: false }).words).toBe('Jeg fandt 2 dimser. Blue widget. Red.');
+    await tool('call_tool', call(grant.turn, 'calendar_update_event', { text: 'Weekly sync' }), as('n-4'));
+    await tool('call_tool', call(grant.turn, 'probe_widgets_none', {}), as('n-2'));
+    expect(found('en').words).toContain("I couldn't see all of them, so I can't say there are no widgets.");
+    await tool('call_tool', call(grant.turn, 'probe_bare', {}), as('n-3'));
+    await tool('call_tool', call(grant.turn, 'probe_refused', {}), as('n-5'));
+    expect(grant.receipts).toHaveLength(5);
+    const mixed = found('en');
+    // The write is told first and never stands for the answer. The list read before it shares its module, so it may describe a state
+    // the write changed: it is still told, after a plain mark that it is from before. A read after the write is told as is, and a read
+    // with nothing to tell or a refused read is said once and plainly.
+    expect(mixed.words).toBe([
+      'I renamed the meeting "Weekly sync".',
+      "I couldn't see all of them, so I can't say there are no widgets.",
+      recoveryCopy.earlier.en,
+      'I found 2 widgets. Blue widget. Red.',
+      recoveryCopy.replyNotWritten.en,
+      recoveryCopy.generic.en,
+    ].join(' '));
+    expect(mixed).toMatchObject({ told: true, answered: false, readSucceeded: true });
+    expect(mixed.words).not.toMatch(/ROW-SECRET/u);
+    expect(grant.receipts.filter(receipt => receipt.action)).toHaveLength(1);
+  });
+});
+
+describe('what the door records for an action that only presents something', () => {
+  const presenter = { name: 'probe_present', receipt: undefined };
+  const view = { artifactId: 'a1', version: 1, confirmation: 'Showing it.' };
+  const observe = (over: { result?: unknown; outcome?: 'ok' | 'refused' | 'error'; unknown?: boolean; shown?: boolean; tool?: typeof presenter } = {}) =>
+    observedWriteOutcome(over.tool ?? presenter, 'action', over.outcome ?? 'ok', {}, 'result' in over ? over.result : view, over.unknown ?? false, over.shown);
+
+  it('settles a successful call whose presentation the route confirmed as visible, though its result has no write marker', () => {
+    expect(observe({ shown: true })).toMatchObject({ outcome: 'ok', changed: false });
+    expect(observe({ shown: true })).not.toHaveProperty('outcomeUnknown');
+  });
+
+  it.each([
+    ['a presentation the route did not confirm', {}],
+    ['a result that reports a partial status', { result: { ...view, status: 'partial' }, shown: true }],
+    ['an unverified status', { result: { ...view, status: 'unverified' }, shown: true }],
+    ['an error that says the work may have happened', { outcome: 'error' as const, unknown: true, shown: true }],
+  ])('stays unconfirmed for %s', (_name, over) => {
+    expect(observe(over)).toMatchObject({ outcomeUnknown: true });
+  });
+
+  it('keeps a tool that declares its own receipt to that declaration, shown or not', () => {
+    const declared = { name: 'probe_saved', receipt: meetingReceipt };
+    expect(observe({ tool: declared, result: { saved: true }, shown: true })).toMatchObject({ changed: true });
+    expect(observe({ tool: declared, result: {}, shown: true })).not.toHaveProperty('outcomeUnknown');
   });
 });

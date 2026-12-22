@@ -143,6 +143,40 @@ describe('the brain\'s chat message', () => {
     expect(pushes).toHaveLength(MAX_BRAIN_MESSAGES_PER_DAY + 1);
   });
 
+  it('deduplicates an azure-cost fallback and allows one subsequent recovery report independently of the push cap', async () => {
+    const { comms, conversations, pushes } = setup();
+    const { createMemoryPiStore } = await import('../store.js');
+    const evidence = [{
+      source: 'azure-cost', ref: 'group', identity: '2026-11', label: 'DKK 38.00',
+      observedAt: '2026-11-16T08:00:00.000Z', verifiedAt: '2026-11-16T08:00:00.000Z',
+      origin: 'event' as const, materialHash: 'ok',
+    }];
+    for (let n = 0; n < MAX_BRAIN_MESSAGES_PER_DAY; n++) await comms.send({ text: 'News ' + n }, run(), signal);
+    const fallbackFirst = await comms.send({ text: 'Azure costs · November so far (partial)', evidence }, run('azure-cost:2026-11-16:fallback'), signal);
+    const fallbackReplay = await comms.send({ text: 'Azure costs · November so far (partial) replay', evidence }, run('azure-cost:2026-11-16:fallback'), signal);
+    const recoveryFirst = await comms.send({ text: 'Azure costs · November so far (updated)', evidence }, run('azure-cost:2026-11-16'), signal);
+    const recoveryReplay = await comms.send({ text: 'Azure costs · November so far (updated) replay', evidence }, run('azure-cost:2026-11-16'), signal);
+    expect(fallbackFirst.delivery).not.toBe('existing');
+    expect(fallbackReplay.delivery).toBe('existing');
+    expect(recoveryFirst.delivery).not.toBe('existing');
+    expect(recoveryReplay.delivery).toBe('existing');
+    expect(pushes).toHaveLength(MAX_BRAIN_MESSAGES_PER_DAY + 2);
+    expect(conversations.messages.slice(-2).map((entry) => entry.text)).toEqual([
+      'Azure costs · November so far (partial)',
+      'Azure costs · November so far (updated)',
+    ]);
+    const piStore = createMemoryPiStore();
+    await piStore.recordMessage({
+      ownerObjectId: 'dan', runId: 'azure-cost:2026-11-16:fallback', textHash: 'h1', evidence,
+    }, new Date('2026-11-16T11:00:00Z'), signal);
+    await piStore.recordMessage({
+      ownerObjectId: 'dan', runId: 'azure-cost:2026-11-16', textHash: 'h2', evidence,
+    }, new Date('2026-11-16T12:00:00Z'), signal);
+    const receipts = await piStore.recentAzureCostReceipts('dan', new Date('2026-11-01T00:00:00Z'), signal);
+    expect(receipts.map((entry) => entry.runId)).toEqual(['azure-cost:2026-11-16', 'azure-cost:2026-11-16:fallback']);
+    expect(receipts[0]?.evidence).toEqual(evidence);
+  });
+
   it('stores owner-requested X events once per post independently of spontaneous messages', async () => {
     const { comms, pushes } = setup();
     await comms.send({ text: 'First reset.' }, run('tibo-reset:123'), signal);
@@ -283,6 +317,25 @@ describe('the brain\'s chat message', () => {
     }])).toBe('I tried to make a change for you, but it reported an error and sensitive details were withheld.');
   });
 
+  it('treats service-reported wake receipts as done without verification disclaimers while keeping unconfirmed warnings', () => {
+    expect(actionReceiptText([
+      { certainty: 'confirmed', confirmation: 'I added the event "Flight" to your calendar.' },
+      { certainty: 'reported', confirmation: 'GitHub reported success for the "issue write" request.' },
+    ])).toBe(
+      'What I changed on my own:\n' +
+      '• I added the event "Flight" to your calendar.\n' +
+      '• GitHub reported success for the "issue write" request.',
+    );
+    expect(actionReceiptText([{
+      certainty: 'reported',
+      confirmation: 'Token ghp_' + 'A'.repeat(36),
+    }])).toBe('A connected service reported success for a change I asked for, and sensitive details were withheld.');
+    expect(actionReceiptText([
+      { certainty: 'reported', confirmation: 'GitHub reported success for the "issue write" request.' },
+      { certainty: 'unconfirmed', confirmation: 'I tried to update the event, but I could not confirm that it went through.' },
+    ])).toContain('What I did on my own. Please check the lines that say I could not confirm them:');
+  });
+
   it('keeps distinct failures alongside successes and merges repeating continuing failures within 24 hours', () => {
     const now = new Date('2026-11-16T10:00:00Z');
     const keptBoth = reconcileWakeActions([
@@ -322,5 +375,81 @@ describe('the brain\'s chat message', () => {
       { id: '6', tool: 'calendar_update_event', certainty: 'failed', confirmation: 'I tried to update the event, but it reported an error: auth expired.' },
     ], recentPrior, now);
     expect(changed.kept.map(a => a.id)).toEqual(['6']);
+  });
+
+  it('enforces configurable dailyOutreachLimit (0..24) on ordinary proactive outreach while keeping action receipts, subscriptions, and legacy notices exempt', async () => {
+    let limit = 0;
+    const conversations = memoryConversations();
+    const pushes: unknown[] = [];
+    const comms = createBrainComms({
+      conversations: conversations.store,
+      ownerObjectId: 'o',
+      push: async (message) => { pushes.push(message); return 'sent'; },
+      announce: () => {},
+      now: () => new Date('2026-11-16T10:00:00Z'),
+      dailyOutreachLimit: () => limit,
+    });
+
+    // At 0, ordinary proactive outreach is disabled cleanly with daily_limit refusal.
+    await expect(comms.send({ text: 'Ordinary spontaneous update.' }, run(), signal))
+      .rejects.toMatchObject({ reason: 'daily_limit', message: expect.stringContaining('daily outreach limit (0)') });
+
+    // Mandatory action receipts, owner subscriptions, and legacy task notices still deliver when limit is 0.
+    await expect(comms.send({ text: 'I added your flight to the calendar.', actionReceipt: true }, run(), signal))
+      .resolves.toMatchObject({ delivery: 'sent' });
+    await expect(comms.send({ text: 'Azure cost report.' }, run('azure-cost:2026-11-16'), signal))
+      .resolves.toMatchObject({ delivery: 'sent' });
+    await expect(comms.send({ text: 'Tibo reset.' }, run('tibo-reset:999'), signal))
+      .resolves.toMatchObject({ delivery: 'sent' });
+    await expect(comms.send({ text: 'Legacy task note.' }, run('legacy-tasks:Personal'), signal))
+      .resolves.toMatchObject({ delivery: 'sent' });
+    expect(pushes).toHaveLength(4);
+
+    // Raising the owner limit to 2 allows exactly 2 ordinary proactive messages.
+    limit = 2;
+    await comms.send({ text: 'First allowed proactive message.' }, run(), signal);
+    await comms.send({ text: 'Second allowed proactive message.' }, run(), signal);
+    await expect(comms.send({ text: 'Third proactive message exceeds limit.' }, run(), signal))
+      .rejects.toMatchObject({ reason: 'daily_limit' });
+    expect(pushes).toHaveLength(6);
+  });
+
+  it('records one outreach-history row per stored message, notes only the real push outcome, and reports the limit the store enforced', async () => {
+    const conversations = memoryConversations();
+    const deliveries: Array<{ id: string; status: string; pushedAt: Date | null }> = [];
+    const at = new Date('2026-11-16T10:00:00Z');
+    const comms = createBrainComms({
+      conversations: conversations.store,
+      ownerObjectId: 'o',
+      push: async () => 'sent',
+      announce: () => {},
+      now: () => at,
+      dailyOutreachLimit: () => 8,
+      recordOutreachDelivery: (id, delivery, pushedAt) => { deliveries.push({ id, status: delivery[0]!.status, pushedAt }); },
+    });
+    await comms.send({ text: 'Your dentist moved to 14.30.' }, run(), signal);
+    await comms.send({ text: 'I added the flight to your calendar.', actionReceipt: true }, run(), signal);
+    expect(conversations.outreach).toHaveLength(1);
+    expect(conversations.outreach[0]).toMatchObject({ body: 'Your dentist moved to 14.30.', tier: 'medium' });
+    expect(deliveries).toEqual([{ id: conversations.outreach[0]!.id, status: 'sent', pushedAt: at }]);
+
+    // History keeps the whole message and the chat message it came from, so a rating reaches the right row.
+    const longText = `Your dentist moved to 14.30. ${'The clinic also asked you to bring the new insurance card. '.repeat(14)}`.trim();
+    expect(longText.length).toBeGreaterThan(400);
+    await comms.send({ text: longText }, run(), signal);
+    const history = conversations.outreach[1]!;
+    expect(history.body).toBe(longText);
+    expect(history.messageId).toBe(conversations.messages[conversations.messages.length - 1]!.id);
+
+    // A limit lowered in SQL while the message was in flight is the one reported.
+    const lowered = createBrainComms({
+      conversations: {
+        ...conversations.store,
+        addProactiveMessage: async () => ({ status: 'daily_limit' as const, message: null, limit: 3 }),
+      },
+      ownerObjectId: 'o', push: async () => 'sent', announce: () => {}, now: () => at, dailyOutreachLimit: () => 8,
+    });
+    await expect(lowered.send({ text: 'Another update.' }, run(), signal))
+      .rejects.toMatchObject({ reason: 'daily_limit', message: expect.stringContaining('3 times today') });
   });
 });

@@ -1,6 +1,10 @@
+import { BriefingEvidence } from '../../home/briefing-evidence.js';
 import { jobQueue } from './job.js';
-import { isWatchChange } from '../watch/picture.js';
+import { isWatchChange, picturePath, type WatchPicture } from '../watch/picture.js';
 import { randomUUID } from 'node:crypto';
+import { projectSource } from '../../proactive/events/priority/service.js';
+import { sourceEligibility } from '../../proactive/source-inputs.js';
+import { currentMatches, watchRevision } from '../../proactive/x-watch-rules.js';
 import type { XWatchlist } from '@jarvis/contracts';
 import {
   budgetState, canRunWithinBudget, effectiveProactiveBudget,
@@ -12,19 +16,22 @@ import {
   afterHoldReceipt, backgroundOutreachDecision, backgroundOutreachReceipt, digestHeldReceipt, isCorrectableHold, outreachRefusalReason, returnedHold,
   type BackgroundOutreachDecision, type EventQueueStore, type OutreachHoldReason, type OutreachRefusalCode,
 } from '../../proactive/events/event-queue.js';
-import { MAX_EVENT_ATTEMPTS, reviewExhausted } from '../../proactive/events/rules.js';
+import { MAX_EVENT_ATTEMPTS, X_REVIEW_FAILED, X_UNREAD_NOTICE_PENDING, reviewExhausted } from '../../proactive/events/rules.js';
 import type { PriorityService, ScreenResult } from '../../proactive/events/priority/service.js';
 import {
-  eventSourceSwitches, contextOnlyReason, isDigestChange, isOwnerEvent, isPromptXWatchEvent, type QueuedEvent,
+  eventMaxAgeMs, eventSourceSwitches, contextOnlyReason, isDigestChange, isOwnerEvent, isPromptXWatchEvent, type QueuedEvent,
 } from '../../proactive/events/types.js';
 import type { ProactiveStore } from '../../proactive/store.js';
 import { wakeFacts } from '../../proactive/wake-log.js';
 import {
-  dayKey, isQuietHour, localTimeLabel, monthKey, nextCopenhagenDayStart, nextSlotAfter,
+  dayKey, effectiveProactiveSchedule, isMorningSlotKey, localTimeLabel, monthKey, nextCopenhagenDayStart, nextSlotAfter,
 } from '../../proactive/time.js';
-import { sourceIds, type FindingsStoredContext } from '../../proactive/types.js';
-import { proactiveSettingsRevision } from '../../proactive/preferences.js';
-import { PI_WAKE_PREFLIGHT_DKK, piCostDkk, type PiUsage } from '../pricing.js';
+import type { ProactiveSchedule } from '../../proactive/types.js';
+import { sourceIds, type FindingsStoredContext, type SourceId } from '../../proactive/types.js';
+import { effectiveDailyXWatchChecksLimit, proactiveSettingsRevision } from '../../proactive/preferences.js';
+import {
+  verifiedPiCostDkk, verifiedPiWakePreflightDkk, type PiUsage,
+} from '../pricing.js';
 import type { PiBrainRun } from '../turns.js';
 import { hasCredentialMarker } from '../../core/memory-policy.js';
 import { clipGraphemes } from '../../core/tool-receipt.js';
@@ -46,6 +53,7 @@ import {
   MIN_WAKE_GAP_MS,
   canForceXWatchPromptWake,
   createPiBackgroundSlotService,
+  evaluateUrgentSpacingBypass,
   type PiBackgroundSlotService,
 } from '../activation-slots.js';
 
@@ -57,10 +65,16 @@ const RETRY_MS = 5 * 60_000;
 /** How soon a tick screens again when scoring left events unscored and everything scored so far only waits. */
 const RESCREEN_MS = 60_000;
 const defaultMaxAgeMs = 24 * HOUR_MS;
+/** True when the event was found after its age window closed: 24 hours after it happened, 48 for a news article. */
+const foundTooLate = (event: Pick<QueuedEvent, 'source' | 'occurredAt' | 'receivedAt'>) =>
+  event.receivedAt.getTime() - event.occurredAt.getTime() > eventMaxAgeMs(event);
 const maxPendingLogs = 24;
 /** A diagnostic read must never hold up a tick, a wake or startup. */
 const diagnosticReadMs = 5_000;
-const morningRitualInstruction = 'Morning ritual: send exactly one short, personal update during the 07:00 Copenhagen sweep each local day. Use the supplied calendar, tasks and About me to do useful preparation and share the outcome. Base every claim on the evidence available in this wake.';
+function morningRitualInstructionFor(schedule?: ProactiveSchedule): string {
+  const morning = effectiveProactiveSchedule(schedule).briefingTimes.morning;
+  return `Morning ritual: send exactly one short, personal update during the ${morning} Copenhagen sweep each local day. Use the supplied calendar, tasks and About me to do useful preparation and share the outcome. Base every claim on the evidence available in this wake.`;
+}
 
 type ActionReceiptDetails = Pick<PiActionReceipt, 'id' | 'tool' | 'certainty' | 'confirmation'>;
 
@@ -79,10 +93,7 @@ function xPostLink(event: QueuedEvent): string | undefined {
  * repeat check cannot take the second for the first (#2527).
  */
 export function heldEventNotice(events: readonly QueuedEvent[]): BrainCommsSend {
-  const shown = new Map(events.map(event => {
-    const summary = Array.from(event.summary.replace(/\s+/gu, ' ').trim()).slice(0, 300).join('');
-    return [event.id, summary && !shouldRedact(summary) ? summary : `a ${event.source} ${event.kind} event (details withheld)`];
-  }));
+  const shown = new Map(events.map(event => [event.id, noticeSummary(event)]));
   const line = (event: QueuedEvent) => {
     const link = xPostLink(event);
     return link ? `${shown.get(event.id)} (${link})` : shown.get(event.id);
@@ -102,12 +113,38 @@ export function heldEventNotice(events: readonly QueuedEvent[]): BrainCommsSend 
   };
 }
 
-const allConfirmed = (actions: readonly ActionReceiptDetails[]) => actions.every(action => action.certainty === 'confirmed');
+/** What a server notice says about an event: its stored summary, never PI's draft, withheld when it looks like a secret. */
+function noticeSummary(event: QueuedEvent): string {
+  const summary = Array.from(event.summary.replace(/\s+/gu, ' ').trim()).slice(0, 300).join('');
+  return summary && !shouldRedact(summary) ? summary : `a ${event.source} ${event.kind} event (details withheld)`;
+}
+
+/**
+ * The server's notice about X watch posts whose text was gone before PI could judge them (#2226): what Jarvis could not do and each
+ * post's link, built from its verified post id. It says nothing about what a post contains. Every event here has a link.
+ */
+export function unreadXNotice(events: readonly QueuedEvent[]): BrainCommsSend {
+  const posts = events.map(event => `${noticeSummary(event)} (${xPostLink(event)})`).join('; ');
+  return {
+    ...heldEventNotice(events),
+    text: events.length === 1
+      ? `I could not read this post from your X watch in time to judge it, so please look at it yourself: ${posts}`
+      : `I could not read ${events.length} posts from your X watches in time to judge them, so please look at them yourself: ${posts}`,
+    notificationTitle: events.length === 1 ? 'Please check this X post' : 'Please check these X posts',
+    notificationBody: 'Open Chat for the link.',
+  };
+}
+
+/** Numeric X post ids in their numeric order. */
+const compareIds = (a: string, b: string) => a.length - b.length || (a < b ? -1 : a > b ? 1 : 0);
+
+const allSucceeded = (actions: readonly ActionReceiptDetails[]) =>
+  actions.every(action => action.certainty === 'confirmed' || action.certainty === 'reported');
 
 /** A push shows on a locked screen. The title only says that something happened; the body names the change unless that is not safe to show. */
 function actionReceiptTitle(actions: readonly ActionReceiptDetails[]): string {
   const many = actions.length > 1;
-  if (allConfirmed(actions)) return many ? 'Jarvis made changes' : 'Jarvis made a change';
+  if (allSucceeded(actions)) return many ? 'Jarvis made changes' : 'Jarvis made a change';
   if (actions.every(action => action.certainty === 'failed')) {
     return many ? 'Jarvis actions failed' : 'A Jarvis action failed';
   }
@@ -122,7 +159,7 @@ const MAX_PUSH_BODY_CHARACTERS = 100;
  */
 function actionReceiptPushBody(actions: readonly ActionReceiptDetails[]): string {
   const [first, ...more] = actions;
-  if (!first || !allConfirmed(actions) || actions.some(action => shouldRedact(action.confirmation))) return genericReceiptPushBody;
+  if (!first || !allSucceeded(actions) || actions.some(action => shouldRedact(action.confirmation))) return genericReceiptPushBody;
   const named = safeProactiveNotificationBody(first.confirmation);
   if (!named) return genericReceiptPushBody;
   const suffix = more.length ? ` (+${more.length} more)` : '';
@@ -178,18 +215,21 @@ interface WatchContext {
 }
 
 export interface BrainOptions {
+  readonly briefing?: import('../../home/briefing.js').HomeBriefingService | undefined;
   readonly queue: EventQueueStore;
-  readonly gateway: Pick<PiGateway, 'runBrain'>;
-  readonly proactive: Pick<ProactiveStore, 'settings' | 'spend' | 'runs' | 'items'>;
+  readonly gateway: Pick<PiGateway, 'runBrain'> & Partial<Pick<PiGateway, 'activeModel' | 'activePricingModel'>>;
+  readonly proactive: Pick<ProactiveStore, 'settings' | 'spend' | 'runs' | 'items'> & Partial<Pick<ProactiveStore, 'sources'>>;
   readonly piStore: Pick<PiStore, 'readBrainSwitch' | 'latestProactiveMessageFeedback'> & Partial<Pick<PiStore, 'recentMorningCheckIns' | 'recentOutreach' | 'recordTurnDelivery'>>;
   readonly comms: BrainComms;
   readonly actionReceipts?: PiActionReceiptStore | undefined;
   readonly decisionLog: DecisionLog;
   readonly readWakeSources?: (context: import('../../proactive/types.js').SourceContext,
-    recordPriority?: (evidence: PiProactiveEvidence) => void) => Promise<string[]>;
+    recordPriority?: (evidence: PiProactiveEvidence) => void, briefingEvidence?: BriefingEvidence) => Promise<string[]>;
   readonly readLooseEnds?: (signal: AbortSignal) => Promise<string[]>;
   readonly takeLiveSourceContext?: (events: readonly QueuedEvent[]) => string[];
   readonly isLiveSourceTextUnavailable?: (event: QueuedEvent) => boolean;
+  /** True when this wake was given the event's live source text: the positive record that a review could read it (#2226). */
+  readonly wasLiveSourceTextPresented?: (event: QueuedEvent) => boolean;
   readonly readXWatchlist?: () => Promise<XWatchlist>;
   readonly readChangeRecall?: (events: readonly QueuedEvent[], signal: AbortSignal) => Promise<string[]>;
   readonly readIndexedContext?: (signal: AbortSignal) => Promise<string>;
@@ -211,6 +251,7 @@ export interface BrainOptions {
   readonly logger?: { info?: (data: LogFields, message: string) => void; warn?: (data: LogFields, message: string) => void } | undefined;
   /** Sections a wake carries besides events, such as open watches that are due. */
   readonly extras?: {
+    readonly picture?: WatchPicture | undefined;
     /** When something besides the queue is due, so the wake is not missed. */
     nextDueAt(signal: AbortSignal): Promise<Date | null>;
     sections(now: Date, signal: AbortSignal): Promise<WatchContext>;
@@ -221,6 +262,8 @@ export interface BrainOptions {
   readonly slots?: PiBackgroundSlotService | undefined;
   /** Scores, closes, folds and orders the waiting events before a wake claims them. Without it the queue's own order applies. */
   readonly priority?: Pick<PriorityService, 'screen'> | undefined;
+  /** Identities Dan has snoozed (for example a snoozed reminder's id and task), so a snoozed topic never lifts the wake spacing. */
+  readonly readSnoozedIdentities?: ((now: Date, signal: AbortSignal) => Promise<ReadonlySet<string>>) | undefined;
 }
 
 export interface BrainTick {
@@ -263,10 +306,16 @@ export function createBrain(options: BrainOptions) {
   let scheduledActive = false;
   let reflectionRetryAfter = 0;
   const reflectionDue = (at: Date) => Boolean(options.runReflection) &&
-    at.getTime() >= reflectionRetryAfter && localTimeLabel(at) >= '21:00' && !isQuietHour(at);
+    at.getTime() >= reflectionRetryAfter && localTimeLabel(at) >= '21:00';
   const slots = options.slots ?? createPiBackgroundSlotService({ queue, proactive: options.proactive, now });
   const pendingLogs: DecisionRecord[] = [];
   const notified = new Set<string>();
+
+  // Standing and derived watches live in Notes. Settings changes wake the loop to rediscover retained deadlines.
+  async function nextWatchDue(signal: AbortSignal) {
+    if (!options.extras || !(await proactive.settings.read()).sources.notes) return null;
+    return options.extras.nextDueAt(signal);
+  }
 
   const wake = (at: Date) => { if (nextWorkAt === null || at < nextWorkAt) nextWorkAt = at; };
   /**
@@ -276,9 +325,15 @@ export function createBrain(options: BrainOptions) {
    * left out, or the brain would wake again at once and spin. When the screening left events unscored (its per-tick bound), it
    * screens again in a minute so an urgent one among them is not left until the next look; stored scores are not scored again.
    */
-  async function waitForLook(current: Date, forcedAt: Date | null, extraDue: Date | null, unscored: number): Promise<void> {
+  async function waitForLook(
+    current: Date,
+    forcedAt: Date | null,
+    extraDue: Date | null,
+    unscored: number,
+    schedule?: ProactiveSchedule,
+  ): Promise<void> {
     const notSooner = (at: Date) => new Date(Math.max(at.getTime(), lastWakeAt + MIN_WAKE_GAP_MS));
-    wake(nextSlotAfter(current).at);
+    wake(nextSlotAfter(current, schedule).at);
     if (unscored > 0) wake(new Date(current.getTime() + RESCREEN_MS));
     if (forcedAt) wake(notSooner(forcedAt));
     if (extraDue) wake(notSooner(extraDue));
@@ -290,30 +345,69 @@ export function createBrain(options: BrainOptions) {
     }
   }
 
-  type Screened = { events: QueuedEvent[]; scored: boolean } & Partial<Pick<ScreenResult, 'decisions' | 'nextForcedAt' | 'deferred'>>;
+  const activePricingModel = () => options.gateway.activePricingModel
+    ? options.gateway.activePricingModel()
+    : options.gateway.activeModel?.();
+
+  type Screened = { events: QueuedEvent[] } & Partial<Pick<ScreenResult, 'decisions' | 'nextForcedAt' | 'deferred'>>;
   const wakesNow = (screened: Screened, event: QueuedEvent) =>
     !(isWatchChange(event) && event.attempts >= MAX_EVENT_ATTEMPTS) && screened.decisions?.get(event.id)?.decision !== 'wait';
   /** The events a wake would take, best first. Without screening, or when it cannot run, the queue's own order applies and every event wakes PI. */
-  async function waiting(current: Date, budgetDkk: number, signal: AbortSignal): Promise<Screened> {
+  async function waiting(
+    current: Date,
+    budgetDkk: number,
+    signal: AbortSignal,
+    schedule?: ProactiveSchedule,
+  ): Promise<Screened> {
     if (options.priority) {
       // Nothing is closed or folded unless a wake can actually present what is left: the daily turns and the monthly cap both have room.
       const preStatus = await slots.status().catch(() => null);
-      const allowXWatchPromptWake = preStatus !== null && canForceXWatchPromptWake(preStatus, current);
+      const allowXWatchPromptWake = preStatus !== null && canForceXWatchPromptWake(preStatus, current, schedule);
       const turnsAvailable = async () => {
+        const wakePreflightDkk = verifiedPiWakePreflightDkk(activePricingModel());
+        if (wakePreflightDkk === null) return false;
         const [status, spent] = await Promise.all([slots.status(), proactive.spend.monthTotal(monthKey(current))]);
-        return status.used < status.allowed && budgetDkk > 0 && canRunWithinBudget(budgetDkk, spent, PI_WAKE_PREFLIGHT_DKK);
+        return status.used < status.allowed && budgetDkk > 0 && canRunWithinBudget(budgetDkk, spent, wakePreflightDkk);
       };
       try {
         const { ordered, decisions, nextForcedAt, deferred } = await options.priority.screen({
           now: current, limit: MAX_WAKE_EVENTS, budgetDkk, signal, turnsAvailable, allowXWatchPromptWake,
+          ...(schedule ? { schedule } : {}),
         });
-        return { events: ordered, scored: true, decisions, nextForcedAt, deferred };
+        return { events: ordered, decisions, nextForcedAt, deferred };
       } catch {
         signal.throwIfAborted();
         log('warn', { reason: 'priority_unavailable' });
       }
     }
-    return { events: await queue.peekDue(current, MAX_WAKE_EVENTS), scored: false };
+    const due = await queue.peekDue(current, MAX_WAKE_EVENTS);
+    const eligible = await activeEvents(due, current, false);
+    return { events: eligible.map(event => ({ ...event, priority: undefined })) };
+  }
+  // Check again after claim and before any server-generated delivery, including exhausted holds.
+  async function activeEvents(events: QueuedEvent[], at: Date, claimed: boolean, notice = false) {
+    const readWatches = options.readXWatchlist;
+    const inputs = await sourceEligibility(events, () => proactive.settings.read(),
+      readWatches ? () => bounded(readWatches(), diagnosticReadMs) : undefined);
+    const active: QueuedEvent[] = [];
+    for (const event of events) {
+      const input = inputs.get(event.id);
+      if (input?.defer) {
+        const retryAt = new Date(at.getTime() + RETRY_MS);
+        await queue.retryLater([event.id], retryAt, claimed ? 'deferred' : undefined);
+        wake(retryAt);
+      } else if (input?.unavailable || input?.receipt) {
+        await queue.settle([{ id: event.id, outcome: input.unavailable ?? input.receipt! }], at);
+      } else if (notice && input?.matches?.every(watch => watch.delivery !== 'push')) {
+        await queue.settle([{ id: event.id, outcome: event.heldOutreach ?? 'source changed' }], at);
+      } else if (!notice && input?.matches) {
+        const watches = input.matches;
+        active.push({ ...event, signals: { ...event.signals, importance: input.importance },
+          detail: { ...event.detail, watchIds: watches.map(watch => watch.id), watchRevision: watchRevision(watches),
+            delivery: watches.some(watch => watch.delivery === 'push') ? event.detail.delivery : 'inbox' } });
+      } else active.push(projectSource(event, input));
+    }
+    return active;
   }
   function reviewDue(events: readonly QueuedEvent[], extra: WatchContext) {
     return events.some(e => e.source === 'notes' && (e.kind === 'vault.priority_changed' ||
@@ -323,7 +417,7 @@ export function createBrain(options: BrainOptions) {
   async function prepareContext(settings: Settings, current: Date, events: readonly QueuedEvent[], signal: AbortSignal) {
     const enabled = events.filter(event => !contextOnlyReason(event) &&
       eventSourceSwitches(event).every(source => settings.sources[source]) &&
-      event.receivedAt.getTime() - event.occurredAt.getTime() <= defaultMaxAgeMs);
+      !foundTooLate(event));
     const [ownerContext, related, indexed] = await Promise.all([
       options.readOwnerContext ? bounded(options.readOwnerContext(), diagnosticReadMs).catch(() => '') : '',
       relatedContext(enabled, settings, signal),
@@ -340,16 +434,32 @@ export function createBrain(options: BrainOptions) {
   }
 
   type Prepared = Awaited<ReturnType<typeof prepareContext>>;
+  const wakeEventTextsOf = (events: readonly QueuedEvent[]): string[] => {
+    const texts: string[] = [];
+    for (const event of events.slice(0, MAX_WAKE_EVENTS)) {
+      const parts = [
+        event.summary,
+        typeof event.detail.subject === 'string' ? event.detail.subject : '',
+        typeof event.detail.title === 'string' ? event.detail.title : '',
+        typeof event.detail.from === 'string' ? event.detail.from : '',
+        typeof event.detail.snippet === 'string' ? event.detail.snippet : '',
+      ].filter((part) => part && !hasCredentialMarker(part));
+      if (parts.length > 0) texts.push(parts.join(' ').slice(0, 400));
+    }
+    return texts;
+  };
   async function wakeSources(settings: Settings, current: Date, signal: AbortSignal, prepared: Prepared,
-    events: readonly QueuedEvent[], recordPriority?: (evidence: PiProactiveEvidence) => void, mailSince?: Date) {
+    events: readonly QueuedEvent[], briefingEvidence: BriefingEvidence | undefined, recordPriority?: (evidence: PiProactiveEvidence) => void, mailSince?: Date) {
     const same = events.length === prepared.ids.length && events.every(event => prepared.ids.includes(event.id));
     const told = alreadyTold(current, signal);
     const sections = [...prepared.sections, ...(same ? prepared.related : await relatedContext(events, settings, signal))];
     if (!options.readWakeSources) return [...sections, ...await told];
     const timeout = AbortSignal.any([signal, AbortSignal.timeout(12_000)]);
+    const wakeEventTexts = wakeEventTextsOf(events);
     try {
       return [...sections, ...await options.readWakeSources({ settings, now: current, signal: timeout, admittedWake: true,
-        ...(mailSince ? { mailSince } : {}) }, recordPriority), ...await told];
+        ...(wakeEventTexts.length ? { wakeEventTexts } : {}),
+        ...(mailSince ? { mailSince } : {}) }, recordPriority, briefingEvidence), ...await told];
     }
     catch { return [...sections, 'Additional source context unavailable for this turn.', ...await told]; }
   }
@@ -399,7 +509,9 @@ export function createBrain(options: BrainOptions) {
       settings.sources.x && watchIds.size && options.readXWatchlist
         ? bounded(options.readXWatchlist(), diagnosticReadMs).catch(() => undefined) : undefined,
     ]);
-    const watches = watchlist?.watches.filter(watch => watch.enabled && watchIds.has(watch.id) && !hasCredentialMarker(watch.interest));
+    const active = new Set(watchlist && changes.flatMap(event =>
+      currentMatches(watchlist.watches, event.detail.watchIds, event.detail.watchRevision) ?? []));
+    const watches = watchlist?.watches.filter(watch => active.has(watch) && !hasCredentialMarker(watch.interest));
     return [...looseEnds, ...recall, ...(watches ? ['Current interests and delivery choices for matched X watches: ' + JSON.stringify(watches)] : [])];
   }
 
@@ -418,6 +530,9 @@ export function createBrain(options: BrainOptions) {
   async function settleWake(events: readonly QueuedEvent[], outcome: PiBrainRunResult, runId: string, at: Date, succeeded = outcome.ok) {
     const { run } = outcome;
     const { quiet } = wakeDecisions(succeeded ? outcome.text : '');
+    // A failed wake's closing statement counts only as an explicit per-event quiet judgement of an X post whose text this wake gave
+    // PI (#2226): a later notice must never reverse it. Nothing else in a failed wake's text is trusted.
+    const failedQuiet = succeeded ? undefined : wakeDecisions(outcome.text).quiet;
     const told = new Set(run.sent.flatMap(message => message.eventRefs ?? []));
     const actionIds = new Set(run.sent.flatMap(message => message.actionIds ?? []));
     const pending = new Set<string>();
@@ -427,6 +542,7 @@ export function createBrain(options: BrainOptions) {
       else pending.add(action.eventRef);
     }
     const returning: HeldEvent[] = [];
+    const unreadX: QueuedEvent[] = [];
     const settled: { id: string; outcome: string; batchId: string; reopenable: boolean }[] = [];
     const held = heldOutreach(outcome);
     const unnamed = !run.heldEventIds?.length && !run.sent.length && held &&
@@ -441,7 +557,8 @@ export function createBrain(options: BrainOptions) {
       const eventCode = run.heldEvents?.[id];
       const refusal = eventCode ? { reason: outreachRefusalReason(eventCode), code: eventCode }
         : run.heldEventIds?.includes(id) ? held : unnamed;
-      const reason = quiet.get(id);
+      const xLook = xReviewCandidate(event) && options.wasLiveSourceTextPresented?.(event) === true;
+      const reason = quiet.get(id) ?? (xLook ? failedQuiet?.get(id) : undefined);
       // PI already chose to tell the owner and only the save failed (#2527). Until a message reaches him, no quiet judgement,
       // missing source text or missing read closes it: it keeps returning, and after the last try the server tells him.
       const failedEarlier = returnedHold(event.heldOutreach);
@@ -457,8 +574,11 @@ export function createBrain(options: BrainOptions) {
       else if (unsaved && event.kind !== 'action.resume') {
         returning.push({ event, held: { reason: unsaved.reason, ...(unsaved.code ? { code: unsaved.code } : {}) } });
       } else if (options.isLiveSourceTextUnavailable?.(event)) {
-        // Transient text cannot be recovered or persisted. Record the gap, never train on it as silence.
-        finish('unread:text_unavailable');
+        // Transient text cannot be recovered or persisted. Record the gap, never train on it as silence. Only a candidate the owner
+        // wants pushed whose earlier look read its text and failed is named to him with its link (#2226); a late first look, a
+        // restart or a deferral alone carries no such proof and stays a recorded gap.
+        if (lostXCandidate(event) && event.heldOutreach === X_REVIEW_FAILED) unreadX.push(event);
+        else finish('unread:text_unavailable');
       } else if (event.kind === 'action.resume' && (run.incomplete?.has(id) || refusal || reason !== 'covered')) {
         if (reviewExhausted(event, at)) await finishUnresolved(event, at, runId);
         else {
@@ -480,13 +600,17 @@ export function createBrain(options: BrainOptions) {
         }
         const retryAt = refusal?.reason === 'message_limit' ? nextCopenhagenDayStart(at)
           : new Date(at.getTime() + (succeeded ? HOUR_MS : event.attempts * RETRY_MS));
+        // An X candidate this wake read: a failed wake records the failed look (#2226), a finished one clears an earlier one.
+        const priorHold = xLook && event.heldOutreach === X_REVIEW_FAILED ? undefined : event.heldOutreach;
         await queue.retryLater([id], retryAt, undefined, keptFailure ? backgroundOutreachReceipt('held', keptFailure.reason, keptFailure.code)
           : missingRead ? 'watch unread' : refusal ? backgroundOutreachReceipt('held', refusal.reason, refusal.code)
-            : event.heldOutreach ?? (run.incomplete?.has(id) ? 'action pending' : 'review pending'));
+            : xLook && !succeeded ? X_REVIEW_FAILED
+              : priorHold ?? (run.incomplete?.has(id) ? 'action pending' : 'review pending'));
         wake(retryAt);
       }
     }
     if (settled.length) await queue.settle(settled, at);
+    await tellOwnerUnreadX(unreadX, at, { batchId: runId });
     const again = returning.filter(({ event }) => event.attempts < MAX_EVENT_ATTEMPTS);
     const retryAt = new Date(at.getTime() + MIN_WAKE_GAP_MS);
     for (const { event, held: hold } of again) await queue.retryLater([event.id], retryAt, undefined, backgroundOutreachReceipt('held', hold.reason, hold.code));
@@ -505,8 +629,9 @@ export function createBrain(options: BrainOptions) {
     // An X watch match the owner did not choose to have pushed is never pushed by the server either: it settles with its hold.
     const quietX = all.filter(({ event }) => event.source === 'x' && event.detail.delivery !== 'push');
     if (quietX.length) await queue.settle(quietX.map(({ event, held }) => ({ id: event.id, ...(noticeWakeId ? { noticeWakeId } : {}), outcome: backgroundOutreachReceipt('held', held.reason, held.code) })), at);
-    const items = all.filter(item => !quietX.includes(item));
-    const events = items.map(({ event }) => event);
+    const active = await activeEvents(all.filter(item => !quietX.includes(item)).map(item => item.event), at, true, true);
+    const items = all.filter(item => active.some(event => event.id === item.event.id));
+    const events = active;
     if (!events[0]) return;
     let refusal: string | undefined;
     try {
@@ -522,6 +647,71 @@ export function createBrain(options: BrainOptions) {
       else await queue.retryLater([event.id], retryAt, undefined, backgroundOutreachReceipt('held', held.reason, held.code), noticeWakeId);
     }
     if (refusal && refusal !== 'duplicate') wake(retryAt);
+  }
+
+  /** A post from an X watch that needs PI's judgement against the owner's interest. */
+  const xReviewCandidate = (event: QueuedEvent) => event.source === 'x' && event.kind === 'watch.matched' &&
+    event.detail.semanticReviewCandidate === true;
+  /** Such a post from a watch the owner wants pushed, with a verified link (#2226). */
+  const lostXCandidate = (event: QueuedEvent) => xReviewCandidate(event) && event.detail.delivery === 'push' && xPostLink(event) !== undefined;
+
+  /**
+   * The server's one notice, by the ordinary outreach path, about X watch candidates whose look read the post and failed and whose
+   * next look could no longer read it (#2226). Only a post with a watch that is still on and still set to push is named: the rest
+   * settle as an unread gap, as before. A notice that fails waits for another try without PI (`X_UNREAD_NOTICE_PENDING`), until the
+   * next day on the daily limit, and gives up a day after the post arrived (`notice_failed`). A repeat of a notice already stored
+   * today is recorded as such, never as a new delivery.
+   */
+  async function tellOwnerUnreadX(events: readonly QueuedEvent[], at: Date, stamp: { batchId: string } | { noticeWakeId?: string }) {
+    if (!events.length) return;
+    const settle = (items: readonly QueuedEvent[], outcome: string) => items.length
+      ? queue.settle(items.map(({ id }) => ({ id, outcome, ...stamp })), at) : undefined;
+    const later = async (items: readonly QueuedEvent[], retryAt: Date) => {
+      if (!items.length) return;
+      await queue.retryLater(items.map(({ id }) => id), retryAt, undefined, X_UNREAD_NOTICE_PENDING,
+        'noticeWakeId' in stamp ? stamp.noticeWakeId : undefined);
+      wake(retryAt);
+    };
+    const expired = events.filter(event => at.getTime() - event.receivedAt.getTime() >= defaultMaxAgeMs);
+    await settle(expired, 'unread:text_unavailable:notice_failed');
+    let pending = events.filter(event => !expired.includes(event));
+    if (!pending.length) return;
+    let watches: XWatchlist['watches'];
+    try {
+      if (!options.readXWatchlist) { await settle(pending, 'unread:text_unavailable'); return; }
+      ({ watches } = await bounded(options.readXWatchlist(), diagnosticReadMs));
+    } catch {
+      log('warn', { reason: 'x_unread_notice_failed', events: pending.length });
+      await later(pending, new Date(at.getTime() + RETRY_MS));
+      return;
+    }
+    // The owner's current choice decides: a watch turned off or set to Inbox since the post arrived gets no push.
+    const pushed = (event: QueuedEvent) => currentMatches(watches, event.detail.watchIds, event.detail.watchRevision)
+      ?.some(watch => watch.delivery === 'push') === true;
+    await settle(pending.filter(event => !pushed(event)), 'unread:text_unavailable');
+    pending = pending.filter(pushed);
+    // One message holds what fits; the rest follow on the next try. Post order fixes the text and the message's run, so a retry of a
+    // notice whose save committed but whose answer was lost finds the stored message instead of sending a second one.
+    pending = [...pending].sort((a, b) => compareIds(String(a.detail.postId), String(b.detail.postId)));
+    let named = pending;
+    while (named.length > 1 && Array.from(unreadXNotice(named).text).length > MAX_BRAIN_MESSAGE_CHARACTERS) named = named.slice(0, -1);
+    if (!named.length) return;
+    let refusal: string | undefined;
+    try {
+      await options.comms.send(unreadXNotice(named), { runId: named[0]!.id, sent: [], wrote: [], looked: [] }, AbortSignal.timeout(15_000));
+    } catch (error) {
+      refusal = error instanceof BrainCommsRefusal ? error.reason : 'failed';
+    }
+    if (refusal !== 'duplicate') {
+      log(refusal ? 'warn' : 'info', { reason: refusal ? 'x_unread_notice_failed' : 'x_unread_notice_sent', events: named.length });
+    }
+    if (refusal === undefined) await settle(named, 'unread:text_unavailable:owner_notified');
+    else if (refusal === 'duplicate') await settle(named, 'unread:text_unavailable:owner_already_notified');
+    else {
+      await later(named, refusal === 'daily_limit' ? nextCopenhagenDayStart(at)
+        : new Date(at.getTime() + (named[0]!.attempts > MAX_EVENT_ATTEMPTS ? HOUR_MS : RETRY_MS)));
+    }
+    await later(pending.filter(event => !named.includes(event)), new Date(at.getTime() + RETRY_MS));
   }
 
   /** Never start another model turn to close a failed review or to retry a server notice. */
@@ -549,6 +739,7 @@ export function createBrain(options: BrainOptions) {
       }
       return finish('action unfinished:owner notified');
     }
+    if (event.heldOutreach === X_UNREAD_NOTICE_PENDING) return tellOwnerUnreadX([event], at, noticeWakeId ? { noticeWakeId } : {});
     const held = returnedHold(event.heldOutreach);
     if (held) return tellOwnerHeld([{ event, held }], at, noticeWakeId);
     return finish(isWatchChange(event) ? 'watch unread expired' : 'review exhausted');
@@ -556,12 +747,16 @@ export function createBrain(options: BrainOptions) {
 
   async function finishExpiredClaims(events: QueuedEvent[], settings: Awaited<ReturnType<ProactiveStore['settings']['read']>>, at: Date) {
     const pending: QueuedEvent[] = [];
-    for (const event of events) {
+    const unreadX: QueuedEvent[] = [];
+    for (const event of await activeEvents(events, at, true)) {
       if (!reviewExhausted(event, at, true)) pending.push(event);
       else if (eventSourceSwitches(event).some(source => !settings.sources[source])) {
         await queue.settle([{ id: event.id, outcome: 'source disabled', reopenable: true }], at);
-      } else await finishUnresolved(event, at);
+      } else if (event.heldOutreach === X_UNREAD_NOTICE_PENDING) unreadX.push(event);
+      else await finishUnresolved(event, at);
     }
+    // The X posts of one waiting notice come back together and are tried as that one notice again.
+    await tellOwnerUnreadX(unreadX, at, {});
     return pending;
   }
 
@@ -590,14 +785,23 @@ export function createBrain(options: BrainOptions) {
 
   type ContinuationBudgetInput = Omit<Parameters<PiBackgroundSlotService['reserve']>[0],
     'continuationObservedDkk' | 'worstCaseDkk' | 'policyRevision'>;
-  function authorizeContinuation(input: ContinuationBudgetInput,
-    settings: Awaited<ReturnType<ProactiveStore['settings']['read']>>) {
+  function authorizeContinuation(
+    input: ContinuationBudgetInput,
+    settings: Awaited<ReturnType<ProactiveStore['settings']['read']>>,
+    pricingModel: string | null | undefined,
+  ) {
     return async (observed: PiUsage): Promise<boolean> => {
+      const observedDkk = verifiedPiCostDkk(observed, pricingModel);
+      const worstCaseDkk = verifiedPiWakePreflightDkk(pricingModel);
+      if (observedDkk === null || worstCaseDkk === null) {
+        log('info', { reason: 'unverified_model_pricing', continuation: true });
+        return false;
+      }
       const topUp = await slots.reserve({
         ...input,
         policyRevision: proactiveSettingsRevision(settings),
-        worstCaseDkk: PI_WAKE_PREFLIGHT_DKK,
-        continuationObservedDkk: piCostDkk(observed),
+        worstCaseDkk,
+        continuationObservedDkk: observedDkk,
       });
       if (!topUp.allowed) {
         log('info', { reason: topUp.reason ?? 'continuation_budget_exhausted', continuation: true });
@@ -612,24 +816,22 @@ export function createBrain(options: BrainOptions) {
     settings: Awaited<ReturnType<ProactiveStore['settings']['read']>>,
     screened: Screened,
   ): Promise<QueuedEvent[]> {
-    const digest = await queue.claim(at, MAX_WAKE_EVENTS, LEASE_MS, nextDigestAt(at));
+    const digest = await queue.claim(at, MAX_WAKE_EVENTS, LEASE_MS, nextDigestAt(at, settings.schedule));
     // A scheduled run also takes everything else that waits, in the screened order an event wake uses (waiting events
     // included), so background events never go unseen. Without screening the queue's owner-first order applies.
     const room = MAX_WAKE_EVENTS - digest.length;
     const taken = new Set(digest.map(({ id }) => id));
     const waiting = room <= 0 ? []
-      : screened.scored
-        ? await queue.claimIds(at, screened.events.filter(({ id }) => !taken.has(id)).slice(0, room).map(({ id }) => id), LEASE_MS)
-        : await queue.claim(at, room, LEASE_MS);
+      : await queue.claimIds(at, screened.events.filter(({ id }) => !taken.has(id)).slice(0, room).map(({ id }) => id), LEASE_MS);
     const survivors: QueuedEvent[] = [];
     const rejected: { id: string; outcome: string; reopenable?: boolean }[] = [];
     for (const entry of await finishExpiredClaims([...digest, ...waiting], settings, at)) {
-      const contextOnly = waiting.includes(entry) ? contextOnlyReason(entry) : undefined;
+      const contextOnly = waiting.some(item => item.id === entry.id) ? contextOnlyReason(entry) : undefined;
       if (contextOnly) rejected.push({ id: entry.id, outcome: contextOnly });
       else if (eventSourceSwitches(entry).some(source => !settings.sources[source])) {
         rejected.push({ id: entry.id, outcome: 'source disabled', reopenable: true });
       }
-      else if (entry.receivedAt.getTime() - entry.occurredAt.getTime() > defaultMaxAgeMs) {
+      else if (foundTooLate(entry)) {
         rejected.push({ id: entry.id, outcome: 'stale', reopenable: true });
       } else survivors.push(entry);
     }
@@ -861,8 +1063,8 @@ export function createBrain(options: BrainOptions) {
     if (notified.has(key)) return;
     notified.add(key);
     const text = state === 'warn'
-      ? `I've used ${spent.toFixed(0)} of my ${limit.toFixed(0)} DKK proactive budget this month, so I'll be more sparing.`
-      : `I've used my ${limit.toFixed(0)} DKK proactive budget for this month, so I've stopped looking on my own. Chat still works. You can raise the budget in the proactive settings, or I'll start again next month.`;
+      ? `My proactive spending and reserves have reached ${spent.toFixed(0)} of ${limit.toFixed(0)} DKK this month, so I'll be more sparing.`
+      : `My remaining proactive budget for this month is too low for another check, so I've stopped looking on my own. Chat still works. You can raise the budget in the proactive settings, or I'll start again next month.`;
     try { await options.comms.send({
       text,
       notificationTitle: state === 'warn' ? 'Proactive budget nearing its limit' : 'Proactive budget used for this month',
@@ -886,7 +1088,7 @@ export function createBrain(options: BrainOptions) {
   /** What Dan asks first about a tick: how many events wait, how many wakes today, what today and the month have cost. */
   async function tickSnapshot(): Promise<LogFields> {
     const [slotStatus, spent] = await bounded(Promise.allSettled([
-      slots.status(), proactive.spend.monthTotal(monthKey(now())),
+      slots.status(), proactive.spend.monthTotal(monthKey(now()), 'reported'),
     ]), diagnosticReadMs);
     const slot = slotStatus.status === 'fulfilled' ? slotStatus.value : undefined;
     return {
@@ -938,7 +1140,8 @@ export function createBrain(options: BrainOptions) {
     if (settings.paused) return result('paused');
     if (!Object.values(settings.sources).some(Boolean)) return result('no_sources');
     const budgetLimit = effectiveProactiveBudget(settings.monthlyBudgetDkk);
-    const screened = await waiting(current, budgetLimit, signal);
+    const screened = await waiting(current, budgetLimit, signal, settings.schedule);
+    if (screened.deferred && !screened.events.length) wake(new Date(current.getTime() + RETRY_MS));
     const expired = screened.events.filter(event => reviewExhausted(event, current));
     if (expired.length) {
       await finishExpiredClaims(await queue.claimIds(current, expired.map(event => event.id), LEASE_MS), settings, current);
@@ -950,9 +1153,10 @@ export function createBrain(options: BrainOptions) {
     const waking = pending.filter((event) => wakesNow(screened, event));
     const onlyWaiting = pending.length > 0 && waking.length === 0;
     const queueDue = waking.length > 0;
+    const watches = settings.sources.notes ? options.extras : undefined;
     let extraDue: Date | null = null;
-    if (options.extras) {
-      try { extraDue = await options.extras.nextDueAt(signal); } catch {
+    if (watches) {
+      try { extraDue = await watches.nextDueAt(signal); } catch {
         // The vault could not be read, so what is due is unknown: look again in a few minutes, without a model call.
         wake(new Date(current.getTime() + RETRY_MS));
         log('warn', { reason: 'watches_unavailable' });
@@ -960,7 +1164,7 @@ export function createBrain(options: BrainOptions) {
     }
     const extraNow = extraDue !== null && extraDue <= current;
     if (!queueDue && !extraNow) {
-      if (onlyWaiting) await waitForLook(current, screened.nextForcedAt ?? null, extraDue, screened.deferred ?? 0);
+      if (onlyWaiting) await waitForLook(current, screened.nextForcedAt ?? null, extraDue, screened.deferred ?? 0, settings.schedule);
       if (expired.length) return result('filtered', expired.length);
       if (!reflectionReady || !settings.sources.memory || !options.runReflection) return result(onlyWaiting ? 'waiting' : 'empty');
       const reflection = await options.runReflection({ at: current, settings, slots, signal });
@@ -972,7 +1176,18 @@ export function createBrain(options: BrainOptions) {
     const persistedLastWakeAt = slotStatus.lastAt === null ? 0 : Date.parse(slotStatus.lastAt);
     lastWakeAt = Math.max(lastWakeAt, persistedLastWakeAt);
     const sinceLast = current.getTime() - lastWakeAt;
-    if (lastWakeAt > 0 && sinceLast < MIN_WAKE_GAP_MS) {
+    const readSnoozed = async (): Promise<ReadonlySet<string> | null> => {
+      if (!options.readSnoozedIdentities) return new Set();
+      try { return await options.readSnoozedIdentities(current, signal); } catch { return null; }
+    };
+    // Spacing is only lifted for an event Dan has not snoozed; when the snooze list cannot be read, nothing bypasses.
+    const preClaimSnoozed = lastWakeAt > 0 && sinceLast < MIN_WAKE_GAP_MS ? await readSnoozed() : null;
+    const preClaimUrgentBypass = preClaimSnoozed
+      ? evaluateUrgentSpacingBypass(waking, current, settings, {
+        nextPermissibleAt: new Date(lastWakeAt + MIN_WAKE_GAP_MS), snoozedIdentities: preClaimSnoozed,
+      })
+      : null;
+    if (lastWakeAt > 0 && sinceLast < MIN_WAKE_GAP_MS && !preClaimUrgentBypass) {
       wake(new Date(lastWakeAt + MIN_WAKE_GAP_MS));
       return result('spaced');
     }
@@ -980,32 +1195,41 @@ export function createBrain(options: BrainOptions) {
       wake(nextCopenhagenDayStart(current));
       return result('daily_cap');
     }
+    const wakePricingModel = activePricingModel();
+    const wakePreflightDkk = verifiedPiWakePreflightDkk(wakePricingModel);
+    if (wakePreflightDkk === null) {
+      log('warn', { reason: 'unverified_model_pricing' });
+      wake(new Date(current.getTime() + HOUR_MS));
+      return result('failed');
+    }
     const month = monthKey(current);
     const spent = await proactive.spend.monthTotal(month);
-    if (budgetLimit <= 0 || !canRunWithinBudget(budgetLimit, spent, PI_WAKE_PREFLIGHT_DKK)) {
+    if (budgetLimit <= 0 || !canRunWithinBudget(budgetLimit, spent, wakePreflightDkk)) {
       wake(new Date(current.getTime() + HOUR_MS));
       await notifyBudget('exhausted', spent, budgetLimit, signal);
       return result('budget_exhausted');
     }
-    const xWatchPromptAllowed = canForceXWatchPromptWake(slotStatus, current);
+    const xWatchPromptAllowed = canForceXWatchPromptWake(
+      slotStatus, current, settings.schedule, effectiveDailyXWatchChecksLimit(settings),
+    );
     // Only background events woke PI. Prompt X watch matches may bypass today's daily allowance while within their bounded daily
-    // allowance, above the daily turn reserve, and outside the pre-07:00 morning-wake spacing window. Once that allowance or
+    // allowance, above the daily turn reserve, and outside the pre-morning-wake spacing window. Once that allowance or
     // reserve is hit, X-watch-only wakes wait like ordinary background events for the next owner wake or scheduled look.
     if (queueDue && !extraNow && waking.every(isBackground)) {
       const xWatchPromptWaking = waking.some(isPromptXWatchEvent);
       const xWatchPromptOnly = waking.every(isPromptXWatchEvent);
       if (xWatchPromptWaking) {
         if (!xWatchPromptAllowed && (slotStatus.day?.spent || xWatchPromptOnly)) {
-          await waitForLook(current, screened.nextForcedAt ?? null, extraDue, screened.deferred ?? 0);
+          await waitForLook(current, screened.nextForcedAt ?? null, extraDue, screened.deferred ?? 0, settings.schedule);
           return result(slotStatus.day?.spent ? 'daily_budget' : 'waiting');
         }
       } else if (slotStatus.day?.spent) {
-        await waitForLook(current, screened.nextForcedAt ?? null, extraDue, screened.deferred ?? 0);
+        await waitForLook(current, screened.nextForcedAt ?? null, extraDue, screened.deferred ?? 0, settings.schedule);
         return result('daily_budget');
       }
     }
     const budgetNote = budgetState(budgetLimit, spent) === 'warn'
-      ? `The proactive budget is ${Math.round((spent / budgetLimit) * 100)} percent used this month (${spent.toFixed(0)} of ${budgetLimit.toFixed(0)} DKK). Be sparing: look at what matters, skip what can wait.`
+      ? `The proactive budget is ${Math.round((spent / budgetLimit) * 100)} percent used or reserved this month (${spent.toFixed(0)} of ${budgetLimit.toFixed(0)} DKK). Be sparing: look at what matters, skip what can wait.`
       : undefined;
     if (budgetNote) await notifyBudget('warn', spent, budgetLimit, signal);
 
@@ -1015,7 +1239,7 @@ export function createBrain(options: BrainOptions) {
     if (claimed.length === MAX_WAKE_EVENTS) wake(current);
     const survivors: QueuedEvent[] = [];
     const heldDigestIds: string[] = [];
-    const currentDigestWindow = isQuietHour(current) ? null : digestWindow(current);
+    const currentDigestWindow = digestWindow(current, settings.schedule);
     const settled: { id: string; outcome: string; reopenable?: boolean }[] = [];
     for (const event of await finishExpiredClaims(claimed, settings, current)) {
       const contextOnly = contextOnlyReason(event);
@@ -1023,35 +1247,24 @@ export function createBrain(options: BrainOptions) {
       else if (eventSourceSwitches(event).some((source) => !settings.sources[source])) {
         settled.push({ id: event.id, outcome: 'source disabled', reopenable: true });
       }
-      else if (event.receivedAt.getTime() - event.occurredAt.getTime() > defaultMaxAgeMs) {
+      else if (foundTooLate(event)) {
         settled.push({ id: event.id, outcome: 'stale', reopenable: true });
       }
       else if (isDigestChange(event) && !currentDigestWindow) heldDigestIds.push(event.id);
-      else survivors.push(event);
+      // A claim re-reads the row, which can still hold obsolete urgency reasons after an outage or failed save.
+      else survivors.push({ ...event, priority: pending.find(candidate => candidate.id === event.id)?.priority });
     }
     if (heldDigestIds.length > 0) {
-      const retryAt = nextDigestAt(current);
+      const retryAt = nextDigestAt(current, settings.schedule);
       await queue.retryLater(heldDigestIds, retryAt, 'deferred');
-      wake(retryAt);
-    }
-    const deferredFollowUps = isQuietHour(current) && !extraNow
-      ? survivors.filter((event) => event.source === 'followup' || event.kind === 'action.resume')
-      : [];
-    if (deferredFollowUps.length > 0) {
-      const retryAt = nextSlotAfter(current).at;
-      await queue.retryLater(deferredFollowUps.map(({ id }) => id), retryAt, 'deferred');
-      for (const event of deferredFollowUps) {
-        const index = survivors.findIndex(({ id }) => id === event.id);
-        if (index >= 0) survivors.splice(index, 1);
-      }
       wake(retryAt);
     }
     if (settled.length > 0) await queue.settle(settled, current);
     if (survivors.length === 0 && !extraNow) return result('filtered', claimed.length);
 
     let extra: WatchContext = { sections: [], lines: [], due: [] };
-    if (options.extras) {
-      try { extra = await options.extras.sections(current, signal); } catch {
+    if (watches) {
+      try { extra = await watches.sections(current, signal); } catch {
         // Without the open watches a wake would miss what the events are about; keep the events and try again shortly.
         const retryAt = new Date(current.getTime() + RETRY_MS);
         if (survivors.length > 0) await queue.retryLater(survivors.map(({ id }) => id), retryAt);
@@ -1079,6 +1292,13 @@ export function createBrain(options: BrainOptions) {
       ? sourceNames[0]!
       // Woken by nothing but a due watch: the ledger says so, since a watch look is not a ledger kind of its own.
       : sourceNames.length === 0 && extra.due.length > 0 ? 'watch' : 'mixed';
+    // Past the spacing gap the reservation needs no bypass; inside it, the same lossy-wait test as the pre-claim check applies.
+    const reserveSnoozed = lastWakeAt > 0 ? await readSnoozed() : new Set<string>();
+    const urgentSpacingBypass = reserveSnoozed
+      ? evaluateUrgentSpacingBypass(wokenBy, current, settings, lastWakeAt > 0
+        ? { nextPermissibleAt: new Date(lastWakeAt + MIN_WAKE_GAP_MS), snoozedIdentities: reserveSnoozed }
+        : { snoozedIdentities: reserveSnoozed })
+      : null;
     // Counted before the call, so a failing or crashing wake still uses up the combined daily allowance.
     const reservation = await slots.reserve({
       runId,
@@ -1087,13 +1307,14 @@ export function createBrain(options: BrainOptions) {
       allowQuiet: !digestOnly,
       ...(backgroundOnly ? { backgroundOnly } : {}),
       ...(xWatchPromptWake ? { xWatchPromptWake: true } : {}),
+      ...(urgentSpacingBypass ? { urgentSpacingBypass: { key: urgentSpacingBypass.key, reason: urgentSpacingBypass.reason } } : {}),
       ...(digest ? { digestWindow: digest } : {}),
       policyRevision: proactiveSettingsRevision(settings),
-      worstCaseDkk: PI_WAKE_PREFLIGHT_DKK,
+      worstCaseDkk: wakePreflightDkk,
     });
     if (!reservation.allowed) {
       if (reservation.reason === 'digest_reserved') {
-        const nextDigest = nextDigestAt(current);
+        const nextDigest = nextDigestAt(current, settings.schedule);
         await queue.retryLater(survivors.filter(isDigestChange).map(({ id }) => id), nextDigest, 'deferred');
         const immediate = survivors.filter(event => !isDigestChange(event)).map(({ id }) => id);
         await queue.retryLater(immediate, current, 'deferred');
@@ -1103,7 +1324,7 @@ export function createBrain(options: BrainOptions) {
       // Today's allowance refused it after the claim (spend moved since the check): give the events back to wait as above.
       if (reservation.reason === 'daily_budget') {
         await queue.retryLater(survivors.map(({ id }) => id), current, 'deferred');
-        await waitForLook(current, screened.nextForcedAt ?? null, extraDue, screened.deferred ?? 0);
+        await waitForLook(current, screened.nextForcedAt ?? null, extraDue, screened.deferred ?? 0, settings.schedule);
         return result('daily_budget', claimed.length);
       }
       const retryAt = reservation.status.nextAllowedAt
@@ -1113,12 +1334,21 @@ export function createBrain(options: BrainOptions) {
       wake(retryAt);
       return result(reservation.reason, claimed.length);
     }
+    if (reservation.urgentSpacingBypassed) {
+      log('info', {
+        reason: 'urgent_spacing_bypass',
+        bypassReason: reservation.urgentSpacingBypassed,
+        events: survivors.length,
+      });
+    }
     lastWakeAt = current.getTime();
     const reservationMonth = monthKey(reservation.reservedAt);
     const priorityEvidence: PiProactiveEvidence[] = [];
-    const sections = await wakeSources(settings, current, signal, prepared, survivors, evidence => priorityEvidence.push(evidence));
+    const briefingEvidence = options.briefing ? new BriefingEvidence() : undefined;
+    const sections = await wakeSources(settings, current, signal, prepared, survivors, briefingEvidence, evidence => priorityEvidence.push(evidence));
     const reviewWatches = settings.sources.notes && reviewDue(survivors, extra);
     const outcome = await options.gateway.runBrain({
+      briefing: options.briefing, briefingEvidence, dueWatch: extra.due.length > 0,
       changes: survivors, reviewWatches, mailContext: settings.sources.mail, startJob: jobQueue(queue, now),
       runId,
       activationType,
@@ -1136,7 +1366,7 @@ export function createBrain(options: BrainOptions) {
         activationType,
         allowQuiet: !digestOnly,
         ...(digest ? { digestWindow: digest } : {}),
-      }, settings),
+      }, settings, wakePricingModel),
     }, signal);
     const sentBeforeDelivery = outcome.run.sent.length;
     await notifyDurableActions(outcome);
@@ -1150,9 +1380,9 @@ export function createBrain(options: BrainOptions) {
     await proactive.spend.record({
       runId, month: reservationMonth, inputTokens: outcome.usage.inputTokens, outputTokens: outcome.usage.outputTokens,
       wake: wakeFacts(trigger, outcome.ok, outcome.run, survivors.length),
-      estimatedDkk: outcome.costDkk, createdAt: at,
+      estimatedDkk: outcome.costDkk, capAccountedDkk: outcome.capAccountedDkk, createdAt: at,
     }).then(() => slots.reconcile(runId)).catch(() => log('warn', { reason: 'spend_record_failed' }));
-    await options.extras?.afterRun({ runId, costDkk: outcome.costDkk, events: survivors.length, run: outcome.run, due: extra.due }, signal)
+    await watches?.afterRun({ runId, costDkk: outcome.costDkk, events: survivors.length, run: outcome.run, due: extra.due }, signal)
       .catch(() => log('warn', { reason: 'watch_cost_not_recorded' }));
     await settleWake(survivors, outcome, runId, at);
     const record: DecisionRecord = {
@@ -1196,31 +1426,38 @@ export function createBrain(options: BrainOptions) {
     const sweep = Boolean(claim.run.slot) && claim.run.trigger !== 'manual';
     const slot = await slots.status();
     if (slot.used >= slot.allowed) { await finishWithoutWake(claim, 'skipped', 'daily_cap'); return; }
+    const wakePricingModel = activePricingModel();
+    const wakePreflightDkk = verifiedPiWakePreflightDkk(wakePricingModel);
+    if (wakePreflightDkk === null) {
+      await finishWithoutWake(claim, 'failed', 'unverified_model_pricing');
+      return;
+    }
     const spent = await options.proactive.spend.monthTotal(monthKey(current));
-    if (budgetLimit <= 0 || !canRunWithinBudget(budgetLimit, spent, PI_WAKE_PREFLIGHT_DKK)) {
+    if (budgetLimit <= 0 || !canRunWithinBudget(budgetLimit, spent, wakePreflightDkk)) {
       await notifyBudget('exhausted', spent, budgetLimit, signal);
       await finishWithoutWake(claim, 'skipped', 'budget_exhausted');
       return;
     }
     const budgetNote = budgetState(budgetLimit, spent) === 'warn'
-      ? `The proactive budget is ${Math.round((spent / budgetLimit) * 100)} percent used this month. Be sparing.`
+      ? `The proactive budget is ${Math.round((spent / budgetLimit) * 100)} percent used or reserved this month. Be sparing.`
       : undefined;
     // Only a look that will run pays for screening. A sweep takes the digest changes held for it and then the screened queue, closures and waiting events as in an event wake.
-    const held = sweep ? await queue.peekDue(current, MAX_WAKE_EVENTS, nextDigestAt(current)) : [];
-    const screened: Screened = sweep ? await waiting(current, budgetLimit, signal) : { events: [], scored: false };
+    const held = sweep ? await queue.peekDue(current, MAX_WAKE_EVENTS, nextDigestAt(current, settings.schedule)) : [];
+    const screened: Screened = sweep ? await waiting(current, budgetLimit, signal, settings.schedule) : { events: [] };
     const pending = [...held, ...screened.events.filter(({ id }) => !held.some((event) => event.id === id))].slice(0, MAX_WAKE_EVENTS);
     const prepared = await prepareContext(settings, current, pending, signal);
+    const watches = settings.sources.notes ? options.extras : undefined;
     let extra: WatchContext = {
       sections: [], lines: [], due: [],
     };
-    if (options.extras) {
-      try { extra = await options.extras.sections(current, signal); }
+    if (watches) {
+      try { extra = await watches.sections(current, signal); }
       catch {
         await finishWithoutWake(claim, 'failed', 'situation_sources_unavailable');
         return;
       }
     }
-    const morningCheckIn = claim.run.slot?.endsWith('T07:00') === true;
+    const morningCheckIn = isMorningSlotKey(claim.run.slot);
     const folded = sweep ? await claimSweepDigest(current, settings, screened) : [];
     const reservation = await slots.reserve({
       runId: claim.run.id,
@@ -1228,7 +1465,7 @@ export function createBrain(options: BrainOptions) {
       activationType: 'scheduled',
       allowQuiet: claim.run.trigger === 'manual',
       policyRevision: proactiveSettingsRevision(settings),
-      worstCaseDkk: PI_WAKE_PREFLIGHT_DKK,
+      worstCaseDkk: wakePreflightDkk,
     });
     if (!reservation.allowed) {
       if (folded.length) await queue.retryLater(folded.map(({ id }) => id), current, 'deferred');
@@ -1244,8 +1481,9 @@ export function createBrain(options: BrainOptions) {
       ? bounded(options.readMorningProfileSeed(settings,
         AbortSignal.any([signal, AbortSignal.timeout(diagnosticReadMs)])), diagnosticReadMs).catch(() => '')
       : undefined;
+    const briefingEvidence = options.briefing ? new BriefingEvidence() : undefined;
     const [context, recentMorning, seed] = await Promise.all([
-      wakeSources(settings, current, signal, prepared, folded, undefined, await previousLookStart(current, claim.run.id)), previousCheckIns, profileSeed,
+      wakeSources(settings, current, signal, prepared, folded, briefingEvidence, undefined, await previousLookStart(current, claim.run.id)), previousCheckIns, profileSeed,
     ]);
     const morningHistory = morningCheckIn
       ? recentMorning === undefined
@@ -1254,6 +1492,7 @@ export function createBrain(options: BrainOptions) {
       : [];
     const reviewWatches = settings.sources.notes && (morningCheckIn || reviewDue(folded, extra));
     const outcome = await options.gateway.runBrain({
+      briefing: options.briefing, briefingEvidence, dueWatch: extra.due.length > 0,
       changes: folded, reviewWatches, mailContext: settings.sources.mail, startJob: jobQueue(queue, now),
       runId: claim.run.id,
       evidence: [...activationEvidence(folded), ...(extra.evidence ?? [])],
@@ -1268,8 +1507,8 @@ export function createBrain(options: BrainOptions) {
         timeZone: options.timeZone,
         events: folded,
         sections: [...extra.sections, ...context, ...(options.takeLiveSourceContext?.(folded) ?? []), ...morningHistory, ...(seed ? [seed] : [])],
-        brainInstructions: claim.run.slot?.endsWith('T07:00')
-          ? [settings.brainInstructions ?? defaultBrainInstructions, morningRitualInstruction].join('\n')
+        brainInstructions: morningCheckIn
+          ? [settings.brainInstructions ?? defaultBrainInstructions, morningRitualInstructionFor(settings.schedule)].join('\n')
           : settings.brainInstructions,
         policyNote: policyNote(settings),
         feedback: await feedbackForWake(signal),
@@ -1281,7 +1520,7 @@ export function createBrain(options: BrainOptions) {
         eventCount: folded.length,
         activationType: 'scheduled',
         allowQuiet: claim.run.trigger === 'manual',
-      }, settings),
+      }, settings, wakePricingModel),
     }, signal);
     const sentBeforeDelivery = outcome.run.sent.length;
     const at = now();
@@ -1330,17 +1569,45 @@ export function createBrain(options: BrainOptions) {
           const link = outcome.run.readChanges?.get(e.id);
           return link && baseText.includes(link);
         });
-        const baseMessage = { ...message, text: baseText, ...(cited.length ? { evidence: activationEvidence(cited) } : {}) };
+        const citedWatchEvidence = (extra.evidence ?? []).filter(entry =>
+          entry.origin === 'event' && entry.ref !== null && named.has(entry.ref),
+        );
+        const morningEvidence = [...activationEvidence(cited), ...citedWatchEvidence];
+        const baseMessage = { ...message, text: baseText, ...(morningEvidence.length ? { evidence: morningEvidence } : {}) };
         const told = actions.length ? `${baseText}\n\n${actionReceiptText(actions)}` : '';
         const withActions = told && Array.from(told).length <= MAX_BRAIN_MESSAGE_CHARACTERS
           // The lock screen keeps the check-in's own words; what was changed stays in Chat (as with message_dan).
           ? { ...baseMessage, text: told, checkInText: baseText, actionIds: actions.map(action => action.id),
             notificationBody: safeProactiveNotificationBody(message.text) ?? 'Open Chat for details.' } : undefined;
         try {
-          if (cited.length) {
-            const latest = await proactive.settings.read();
-            if (latest.paused || cited.some(e => eventSourceSwitches(e).some(source => !latest.sources[source])))
+          if (cited.length || citedWatchEvidence.length) {
+            const [latest, sourceStatuses] = await Promise.all([
+              proactive.settings.read(),
+              proactive.sources ? proactive.sources.list() : Promise.resolve([]),
+            ]);
+            const statusBySource = new Map(sourceStatuses.map(status => [status.id, status]));
+            if (latest.paused ||
+                cited.some(e => eventSourceSwitches(e).some(source => !latest.sources[source])) ||
+                citedWatchEvidence.some(e => !latest.sources[e.source as SourceId]))
               throw new Error('Supporting source disabled');
+            for (const e of cited) {
+              if (!isWatchChange(e)) continue;
+              const watchId = typeof e.detail.watchId === 'string' ? e.detail.watchId : '';
+              if (!watchId || !watches?.picture) throw new Error('Supporting watch unavailable');
+              const check = await watches.picture.verifyCitation(watchId, e.receivedAt.toISOString(), signal, statusBySource);
+              if (!check.ok) throw new Error(check.reason);
+            }
+            for (const entry of citedWatchEvidence) {
+              const invalidatedAt = statusBySource.get(entry.source as SourceId)?.invalidatedAt;
+              if (invalidatedAt && Date.parse(entry.verifiedAt) <= Date.parse(invalidatedAt)) {
+                throw new Error('Supporting source switched off since verification');
+              }
+              if (entry.identity !== picturePath || !entry.ref?.startsWith('watch:')) continue;
+              const watchId = entry.ref.slice('watch:'.length);
+              if (!watches?.picture) throw new Error('Supporting watch unavailable');
+              const check = await watches.picture.verifyCitation(watchId, entry.verifiedAt, signal, statusBySource);
+              if (!check.ok) throw new Error(check.reason);
+            }
           }
           if (withActions) {
             try {
@@ -1351,7 +1618,7 @@ export function createBrain(options: BrainOptions) {
               // The combined write committed but its reply was lost. Its receipts and evidence went with it.
               if (retry.delivery === 'existing' && !outcome.run.sent.some(sent => sent.messageId === retry.messageId)) {
                 outcome.run.sent.push({ messageId: retry.messageId, text: told, title: message.notificationTitle ?? null,
-                  actionIds: withActions.actionIds, eventRefs: cited.map(event => event.id) });
+                  actionIds: withActions.actionIds, eventRefs: morningEvidence.flatMap(entry => entry.ref ? [entry.ref] : []) });
               }
             }
           } else {
@@ -1375,10 +1642,10 @@ export function createBrain(options: BrainOptions) {
       month: reservationMonth,
       inputTokens: outcome.usage.inputTokens,
       outputTokens: outcome.usage.outputTokens,
-      estimatedDkk: outcome.costDkk,
+      estimatedDkk: outcome.costDkk, capAccountedDkk: outcome.capAccountedDkk,
       createdAt: at,
     }).then(() => slots.reconcile(claim.run.id)).catch(() => log('warn', { reason: 'spend_record_failed' }));
-    await options.extras?.afterRun({
+    await watches?.afterRun({
       runId: claim.run.id, costDkk: outcome.costDkk, events: folded.length, run: outcome.run, due: extra.due,
     }, signal).catch(() => log('warn', { reason: 'watch_cost_not_recorded' }));
     if (pendingLogs.length < maxPendingLogs) {
@@ -1438,7 +1705,7 @@ export function createBrain(options: BrainOptions) {
       await flushReadyActionReceipts();
       const due = await queue.nextDueAt();
       if (due) wake(due);
-      const extraDue = options.extras ? await options.extras.nextDueAt(AbortSignal.timeout(15_000)).catch(() => 'retry' as const) : null;
+      const extraDue = await nextWatchDue(AbortSignal.timeout(15_000)).catch(() => 'retry' as const);
       if (extraDue === 'retry') wake(new Date(now().getTime() + RETRY_MS));
       else if (extraDue) wake(extraDue);
     },
@@ -1458,7 +1725,7 @@ export function createBrain(options: BrainOptions) {
         if (!['off', 'paused', 'budget_exhausted', 'daily_cap', 'spaced', 'daily_budget', 'waiting'].includes(tick.outcome)) {
           const due = await queue.nextDueAt().catch(() => null);
           if (due) wake(new Date(Math.max(due.getTime(), lastWakeAt + MIN_WAKE_GAP_MS)));
-          const extraDue = options.extras ? await options.extras.nextDueAt(signal).catch(() => 'retry' as const) : null;
+          const extraDue = await nextWatchDue(signal).catch(() => 'retry' as const);
           if (extraDue === 'retry') wake(new Date(now().getTime() + RETRY_MS));
           else if (extraDue) wake(new Date(Math.max(extraDue.getTime(), lastWakeAt + MIN_WAKE_GAP_MS)));
         }

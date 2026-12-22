@@ -1,4 +1,4 @@
-import { normalizeFoundryProjectEndpoint } from '../voice/live-protocol.js';
+import { normalizeFoundryProjectEndpoint } from '../voice/realtime-protocol.js';
 import { FOUNDRY_AGENT_SCOPE } from './chat-agent.js';
 import type { ManagedSessionTarget } from './runtime-session.js';
 

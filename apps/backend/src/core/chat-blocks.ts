@@ -2,10 +2,23 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash, randomUUID } from 'node:crypto';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import {
-  chatBlockInputSchema, chatBlockLimits, isChatBlock, type ChatBlock, type ChatBlockInput, type GeneratedView, type WorkspaceCommand,
+  chatBlockInputSchema,
+  chatBlockLimits,
+  isChatBlock,
+  isNativeResults,
+  nativeResultVersion,
+  type ChatBlock,
+  type ChatBlockInput,
+  type GeneratedView,
+  type NativeResult,
+  type NativeResultPayload,
+  type WorkspaceCommand,
 } from '@jarvis/contracts';
-import { appleMapsGuidance, generatedViewValidationOptions } from './generated-view-validation.js';
+import { appleMapsGuidance, generatedViewValidationOptions, proseViewGuidance } from './generated-view-validation.js';
+import { htmlDeliveryId, isHtmlAppView, voiceWindowSourceItemId } from './html-delivery.js';
+import { markTurnVisual, nativeResultTurn, visualAnswerRule } from './native-results.js';
 import { ToolFailure, ToolRefusal, type JarvisTool } from './tool-registry.js';
+import { isNewerMessage } from './work-context.js';
 
 const pendingTtlMs = 15 * 60 * 1000;
 
@@ -21,8 +34,11 @@ declare module 'fastify' {
  */
 export class ChatBlockBuffer {
   private readonly pending = new Map<string, { blocks: ChatBlock[]; at: number }>();
+  // The owner message each block answers. A steered turn runs one round per owner message and shares this buffer.
+  private readonly answers = new WeakMap<ChatBlock, string>();
 
-  add(sessionId: string, block: ChatBlock, now = Date.now()): boolean {
+  /** `turnId` is the owner message the producing tool call was attributed to; without it the block belongs to whichever reply takes it. */
+  add(sessionId: string, block: ChatBlock, now = Date.now(), turnId?: string): boolean {
     for (const [key, entry] of this.pending) {
       if (now - entry.at > pendingTtlMs) this.pending.delete(key);
     }
@@ -30,13 +46,20 @@ export class ChatBlockBuffer {
     if (block.type === 'view' && block.windowId) {
       const index = entry.blocks.findIndex(existing => existing.type === 'view' && existing.windowId === block.windowId);
       if (index >= 0) {
-        entry.blocks[index] = { ...block, id: entry.blocks[index]!.id };
+        const existing = entry.blocks[index]!;
+        const kept = this.answers.get(existing);
+        // A window of a newer round is never rewritten by an older round that settles after it.
+        if (turnId !== undefined && kept !== undefined && isNewerMessage(kept, turnId)) return false;
+        const replacement = { ...block, id: existing.id };
+        entry.blocks[index] = replacement;
+        if (turnId !== undefined) this.answers.set(replacement, turnId);
         entry.at = now;
         return true;
       }
     }
     if (entry.blocks.length >= chatBlockLimits.blocksPerMessage) return false;
     entry.blocks.push(block);
+    if (turnId !== undefined) this.answers.set(block, turnId);
     entry.at = now;
     this.pending.set(sessionId, entry);
     return true;
@@ -53,6 +76,20 @@ export class ChatBlockBuffer {
     const blocks = this.pending.get(sessionId)?.blocks ?? [];
     this.pending.delete(sessionId);
     return blocks;
+  }
+
+  /**
+   * Takes what the reply for owner message `turnId` may show. A block from an older round of the same turn that settled late
+   * (its round was aborted by a correction, so its answer is obsolete) is left out and counted, never shown under the newer reply.
+   * Blocks without an owner message and blocks of this or a newer round are kept.
+   */
+  takeFor(sessionId: string, turnId: string): { blocks: ChatBlock[]; late: number } {
+    const all = this.take(sessionId);
+    const blocks = all.filter(block => {
+      const answered = this.answers.get(block);
+      return answered === undefined || !isNewerMessage(turnId, answered);
+    });
+    return { blocks, late: all.length - blocks.length };
   }
 
   discard(sessionId: string): void {
@@ -112,11 +149,25 @@ export async function deliverChatWindow(app: FastifyInstance, sessionId: string,
   if (backgroundTurnId) {
     // A background job can finish after the next turn. Keep its updates on one row tied to its source message.
     const sourceItemId = 'chat-window:' + createHash('sha256').update(backgroundTurnId + ':' + windowId).digest('hex');
-    const saved = await app.conversationStore?.saveChatWindow?.(app.ownerObjectId, backgroundTurnId, sourceItemId, block);
+    const payload = app.nativeResults?.syncDeliveredChatWindow(app.ownerObjectId, backgroundTurnId, windowId, view, block);
+    const nativeResult: NativeResult | undefined = payload
+      ? { version: nativeResultVersion, blockId: block.id, ...payload }
+      : undefined;
+    const saved = nativeResult
+      ? await app.conversationStore?.saveChatWindow?.(app.ownerObjectId, backgroundTurnId, sourceItemId, block, nativeResult)
+      : await app.conversationStore?.saveChatWindow?.(app.ownerObjectId, backgroundTurnId, sourceItemId, block);
     if (!saved) throw new ToolFailure('The background window was not saved to Chat.');
     app.nowEventHub.publish({ type: 'refresh' });
-  } else if (!app.chatBlocks.add(sessionId, block)) {
-    throw new ToolRefusal('The window could not be attached to this reply.');
+  } else {
+    const nativeTurn = nativeResultTurn.getStore();
+    // The round that produced the window owns it, so a round that settles after a newer one cannot show it there.
+    if (!app.chatBlocks.add(sessionId, block, Date.now(), nativeTurn?.turnId)) {
+      throw new ToolRefusal('The window could not be attached to this reply.');
+    }
+    if (nativeTurn) {
+      app.nativeResults?.syncDeliveredChatWindow(nativeTurn.ownerId, nativeTurn.turnId, windowId, view, block);
+    }
+    markTurnVisual();
   }
   // Browsers show generated content in the workspace; native Chat renders the saved inline block.
   try {
@@ -127,7 +178,7 @@ export async function deliverChatWindow(app: FastifyInstance, sessionId: string,
         { ...command, commandId: randomUUID(), operation: 'create' }, signal).catch(() => undefined);
     }
   }
-  return { confirmation: 'Window attached to this chat reply. No additional display command is needed.' };
+  return { confirmation: `Window attached to this chat reply. No additional display command is needed. ${visualAnswerRule}` };
 }
 
 export class VoiceWindowArchiveFailure extends ToolFailure {
@@ -135,27 +186,50 @@ export class VoiceWindowArchiveFailure extends ToolFailure {
 }
 
 export async function archiveVoiceWindow(
-  { app, turnId }: { app: FastifyInstance; turnId: string }, viewId: string, view: GeneratedView,
+  { app, turnId }: { app: FastifyInstance; turnId: string },
+  viewId: string,
+  view: GeneratedView,
+  explicitPayload?: NativeResultPayload | null,
+  artifactVersion?: number,
 ): Promise<void> {
   const title = view.title.trim().slice(0, 200) || 'Voice window';
-  const sourceItemId = 'voice-window:' + createHash('sha256').update(viewId).digest('hex');
-  const saved = await app.conversationStore?.saveVoiceWindow?.(app.ownerObjectId, turnId, sourceItemId, {
-    version: 1, type: 'voice-window', id: randomUUID(), title, summary: title,
-    source: { label: 'Voice', issuedAt: new Date().toISOString() }, data: savedWindowData(viewId, view),
-  });
+  const sourceItemId = voiceWindowSourceItemId(turnId, viewId, view, artifactVersion);
+  const data = savedWindowData(viewId, view);
+  const savedView = 'view' in data ? data.view : undefined;
+  const pinned = artifactVersion !== undefined && savedView !== undefined && isHtmlAppView(savedView);
+  const block: ChatBlock = {
+    version: 1, type: 'voice-window',
+    id: pinned ? htmlDeliveryId(app.ownerObjectId, turnId, viewId, savedView.data.artifactId, artifactVersion) : randomUUID(),
+    title, summary: title,
+    source: { label: 'Voice', issuedAt: new Date().toISOString() }, data,
+    ...(pinned ? { artifactVersion } : {}),
+  };
+  if (explicitPayload === null) {
+    app.nativeResults?.clearWindow(app.ownerObjectId, turnId, viewId);
+  }
+  const payload = explicitPayload === null
+    ? undefined
+    : (explicitPayload ?? app.nativeResults?.resolveVoiceWindow(app.ownerObjectId, turnId, viewId, view, block));
+  const candidateResult: NativeResult | undefined = payload
+    ? { version: nativeResultVersion, blockId: block.id, ...payload }
+    : undefined;
+  const nativeResult = candidateResult && isNativeResults([candidateResult], [block]) ? candidateResult : undefined;
+  const saved = nativeResult
+    ? await app.conversationStore?.saveVoiceWindow?.(app.ownerObjectId, turnId, sourceItemId, block, nativeResult)
+    : await app.conversationStore?.saveVoiceWindow?.(app.ownerObjectId, turnId, sourceItemId, block);
   if (!saved) throw new ToolFailure('Saving the visual in Chat could not be confirmed.', { outcomeUnknown: true });
   app.nowEventHub.publish({ type: 'refresh' });
 }
 
 const contractRefusal = 'The block does not match the contract: version 1, a type, title, source.label, summary and data for the type. ' +
   'Forecast: place, YYYY-MM-DD date, conditions, symbol, low not above high. Chart: xLabel and 1-4 panels, one unit each, 1-3 named series, null for a missing y. ' +
-  'View: text, list, table, detail, timeline, task-card, status or image with open-route or open-link actions only. Nothing was shown.';
+  'View: list, table, detail, timeline, task-card, status or image with open-route or open-link actions only. Nothing was shown.';
 
 export const showInChatTool: JarvisTool = {
   name: 'show_in_chat',
   description: 'Show structured content inside this chat reply, below your text, when a sentence is not the best way to present a result: a forecast, a chart, a list, a table, a timeline or a status. ' +
-    'Use it only in typed chat; in a voice conversation show it on the screen with workspace_command instead. Call it in the same turn, then write one short sentence that introduces it and do not repeat its numbers. ' +
-    'You choose the type: forecast (one place and date: conditions, high and low in °C), chart (panels, each with one unit and its own scale, for example temperature in °C and rain probability in %, never mixed; use null for a missing value), or view (a generated view with the text, list, table, detail, timeline, task-card, status or image renderer). ' +
+    'Use it only in typed chat; in a voice conversation show it on the screen with workspace_command instead. An interactive HTML app is created with create_html_view, which Chat shows inline. Call it in the same turn. The block already shows the result. ' +
+    'You choose the type: forecast (one place and date: conditions, high and low in °C), chart (panels, each with one unit and its own scale, for example temperature in °C and rain probability in %, never mixed; use null for a missing value), or view (a generated view with the list, table, detail, timeline, task-card, status or image renderer; prose belongs in the reply, never in a block, and a refused text view is final: write those words in the reply). ' +
     'The block is saved with the reply and never changes later. Use real values from a tool result, never invented ones; say so in source.status partial with a reason when data is incomplete. ' +
     'source.label names where the data came from; source.issuedAt is when it was issued (it defaults to now). summary is the text alternative and must state the key values.',
   inputSchema: chatBlockInputSchema as JarvisTool['inputSchema'],
@@ -163,7 +237,7 @@ export const showInChatTool: JarvisTool = {
   sensitive: true,
   explainInvalidInput: appleMapsGuidance,
   async execute(input, request) {
-    const guidance = appleMapsGuidance(input);
+    const guidance = appleMapsGuidance(input) ?? proseViewGuidance(input);
     if (guidance) throw new ToolRefusal(guidance);
     const app: FastifyInstance = request.server;
     const messageId = request.headers['x-jarvis-message-id'] ?? request.jarvisMemorySourceMessageId;
@@ -180,12 +254,16 @@ export const showInChatTool: JarvisTool = {
       throw new ToolRefusal(contractRefusal);
     }
     const block = finalizeChatBlock(input);
-    if (!app.chatBlocks.add(sessionId, block)) {
+    if (!app.chatBlocks.add(sessionId, block, Date.now(), typeof messageId === 'string' ? messageId : undefined)) {
       throw new ToolRefusal(`A reply holds at most ${chatBlockLimits.blocksPerMessage} blocks. Nothing more was shown.`);
     }
+    const partial = (input as { source?: { status?: unknown } }).source?.status === 'partial';
+    // A partial block needs its caveat in words, so it never makes the turn visual-only.
+    if (!partial) markTurnVisual();
     return {
       blockId: block.id,
-      confirmation: 'The block will appear under your reply. Write a short sentence that introduces it and do not repeat its values.',
+      confirmation: `The block will appear under your reply. ${visualAnswerRule}` +
+        (partial ? ' It is marked partial.' : ''),
     };
   },
 };

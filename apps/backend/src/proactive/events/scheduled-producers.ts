@@ -5,14 +5,17 @@ import type { ProactiveSource, SourceFact, SourceId, SourceResult, SourceStatus 
 import type { ProactiveSettings } from '../types.js';
 import type { EventQueueStore } from './event-queue.js';
 import { contentText, EVENT_CONTENT_KEY, eventContent } from './content.js';
+import { newsDetail } from './news-evidence.js';
 import { digestFact } from './digest.js';
 import { clashEvents, factEvent } from './producers.js';
-import { contextOnlyReason, type ProactiveEventSink } from './types.js';
+import { contextOnlyReason, NEWS_EVENT_MAX_AGE_MS, type ProactiveEventSink } from './types.js';
 
 const SIX_HOURS_MS = 6 * 60 * 60_000;
 const FIFTEEN_MINUTES_MS = 15 * 60_000;
 const SOURCE_TIMEOUT_MS = 20_000;
 const MAX_SEEN = 2_000;
+/** Bounds the burst when a feed is read for the first time or after a long gap; the scorer and the daily limits bound the rest. */
+const MAX_NEWS_PER_POLL = 12;
 const SPIKE_MIN_DKK = 15;
 const SPIKE_FACTOR = 3;
 const digestObservationSources = new Set<SourceId>(['todos', 'health', 'nutrition']);
@@ -149,6 +152,37 @@ export function createSourceChangePoller(options: {
   let polling: Promise<void> | undefined;
   let stopped = false;
 
+  // New articles from the last 48 hours go to PI, newest first and a few per poll, on the first read of a feed, after a gap
+  // and after a restart alike. The queue's identity and material check keeps a story that was already queued or reviewed from
+  // coming back, so a restart replays nothing. After a restart `newsVersions` is empty, so the newest stories are offered to the
+  // queue again; the sink reports a duplicate as not inserted, and only a story the queue took counts toward the cap, so
+  // those do not hold back older ones. A sink that reports nothing counts every offer. An article that is left over waits for
+  // the next poll while it is in the window.
+  const newsVersions = new Map<string, string>();
+  async function collectNews(batch: NonNullable<SourceResult['newsBatch']>, now: Date) {
+    const oldest = now.getTime() - NEWS_EVENT_MAX_AGE_MS;
+    const articles = batch.articles
+      .filter(article => article.publishedAt.getTime() >= oldest)
+      .sort((left, right) => right.publishedAt.getTime() - left.publishedAt.getTime());
+    let queued = 0;
+    for (const article of articles) {
+      const dedupeKey = 'news:article:' + article.key;
+      const detail = newsDetail(article.evidence);
+      const version = [...detail.feedVersions].sort().join(',');
+      if (newsVersions.get(dedupeKey) === version) continue;
+      if (queued >= MAX_NEWS_PER_POLL) break;
+      const result = await options.sink.enqueue({
+        source: 'news', kind: 'observation.changed', dedupeKey, material: article.key,
+        summary: 'News article', occurredAt: article.publishedAt,
+        signals: { importance: article.priority },
+        detail,
+      });
+      if (!result || result.inserted || result.updated) queued += 1;
+      newsVersions.set(dedupeKey, version);
+      if (newsVersions.size > MAX_SEEN) newsVersions.delete(newsVersions.keys().next().value!);
+    }
+  }
+
   async function pollSource(source: ProactiveSource, settings: ProactiveSettings) {
     const timeout = AbortSignal.any([controller.signal, AbortSignal.timeout(SOURCE_TIMEOUT_MS)]);
     const now = options.now();
@@ -166,6 +200,8 @@ export function createSourceChangePoller(options: {
       };
       options.logger?.warn?.({ reason: result.reason ?? 'read_failed', source: source.id }, 'proactive.event_source');
     }
+    const newsBatch = result.newsBatch;
+    if (newsBatch) { result = { ...result }; delete result.newsBatch; }
     let observation: Awaited<ReturnType<NonNullable<typeof options.observe>>> | undefined;
     if (options.observe) {
       try {
@@ -181,6 +217,10 @@ export function createSourceChangePoller(options: {
       }
     }
     if (observation?.admissible === false) return;
+    if (source.id === 'news' && newsBatch && observation) {
+      await collectNews(newsBatch, now);
+      return;
+    }
     if (source.id === 'calendar' && result.state === 'ok' && settings.sources.weather && options.observe) {
       const weather = options.sources.find(entry => entry.id === 'weather');
       if (weather) {
@@ -211,7 +251,7 @@ export function createSourceChangePoller(options: {
         });
       }
       for (const fact of facts) {
-        const event = digestFact(source.id, fact, now, baseline);
+        const event = digestFact(source.id, fact, now, baseline, settings.schedule);
         if (digestSeen.get(event.dedupeKey) === event.material) continue;
         await options.sink.enqueue(event);
         digestSeen.set(event.dedupeKey, event.material);
@@ -301,6 +341,7 @@ export function createSourceChangePoller(options: {
       if (!settings.sources[source.id]) {
         disabled.add(source.id);
       } else if (disabled.delete(source.id)) {
+        if (source.id === 'news') newsVersions.clear();
         for (const key of seen) {
           if (key.startsWith(`${source.id}:`)) seen.delete(key);
         }

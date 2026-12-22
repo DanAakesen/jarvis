@@ -28,6 +28,9 @@ param foundryCopilotPolicyCompatibility string = ''
 @secure()
 param piAgentConfiguration object
 
+@description('The opt-in GPT-Live trial pair captured from the existing app by the deploy workflow: both deployment names, or {} for off. An ordinary revision keeps an enabled pair and never enables an unconfigured environment; Bicep creates neither deployment.')
+param liveTrialConfiguration object = {}
+
 @description('The non-secret GitHub App ID used by the backend to mint installation tokens.')
 param githubAppId string = ''
 
@@ -165,6 +168,7 @@ var deployVaultMirror = vaultMirrorEnabled && !empty(vaultMirrorImage)
 var piAgentConfigured = !empty(piAgentConfiguration.agentName) && !empty(piAgentConfiguration.mcpSecret)
 var piGithubConfigured = !empty(piAgentConfiguration.githubToken) && !empty(piAgentConfiguration.githubFingerprint)
 var piAzureConfigured = !empty(piAgentConfiguration.azureMcpUrl) && !empty(piAgentConfiguration.azureMcpClientId)
+var liveTrialConfigured = !empty(liveTrialConfiguration.?deployment) && !empty(liveTrialConfiguration.?backendDeployment)
 
 resource backendIdentity 'Microsoft.ManagedIdentity/userAssignedIdentities@2023-01-31' existing = {
   name: last(split(backendIdentityResourceId, '/'))
@@ -347,6 +351,14 @@ resource vaultMirrorStatusContainer 'Microsoft.Storage/storageAccounts/blobServi
   }
 }
 
+resource runnerMetadataContainer 'Microsoft.Storage/storageAccounts/blobServices/containers@2023-05-01' = {
+  parent: blobService
+  name: 'runner-metadata'
+  properties: {
+    publicAccess: 'None'
+  }
+}
+
 resource blobDataAssignment 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
   name: guid(storage.id, backendIdentity.id, blobDataContributorRoleId)
   scope: storage
@@ -518,9 +530,9 @@ resource backendFoundryUserAssignment 'Microsoft.Authorization/roleAssignments@2
 
 // Foundry allows one operation at a time per account: create the project first,
 // then each model deployment in turn (the first deploy failed with RequestConflict).
-resource gptLive1Deployment 'Microsoft.CognitiveServices/accounts/deployments@2024-10-01' = {
+resource gptRealtime21Deployment 'Microsoft.CognitiveServices/accounts/deployments@2024-10-01' = {
   parent: foundryAccount
-  name: 'gpt-live-1'
+  name: 'gpt-realtime-2.1'
   dependsOn: [
     foundryProject
   ]
@@ -531,8 +543,27 @@ resource gptLive1Deployment 'Microsoft.CognitiveServices/accounts/deployments@20
   properties: {
     model: {
       format: 'OpenAI'
-      name: 'gpt-live-1'
-      version: '2026-09-10'
+      name: 'gpt-realtime-2.1'
+      version: '2026-07-07'
+    }
+  }
+}
+
+resource maiTranscribe2StreamingDeployment 'Microsoft.CognitiveServices/accounts/deployments@2024-10-01' = {
+  parent: foundryAccount
+  name: 'MAI-Transcribe-2-Streaming'
+  dependsOn: [
+    gptRealtime21Deployment
+  ]
+  sku: {
+    name: 'GlobalStandard'
+    capacity: 10
+  }
+  properties: {
+    model: {
+      format: 'Microsoft'
+      name: 'MAI-Transcribe-2-Streaming'
+      version: '2026-08-06'
     }
   }
 }
@@ -541,7 +572,7 @@ resource memoryEmbeddingDeployment 'Microsoft.CognitiveServices/accounts/deploym
   parent: foundryAccount
   name: 'text-embedding-3-small'
   dependsOn: [
-    gptLive1Deployment
+    maiTranscribe2StreamingDeployment
   ]
   sku: {
     name: 'GlobalStandard'
@@ -596,52 +627,13 @@ resource gpt6LunaVisionDeployment 'Microsoft.CognitiveServices/accounts/deployme
   }
 }
 
-// Serialize the model deployments. Global Standard capacity limits throughput.
-resource gpt62AstraDeployment 'Microsoft.CognitiveServices/accounts/deployments@2024-10-01' = {
-  parent: foundryAccount
-  name: 'gpt-6.2-astra'
-  dependsOn: [
-    gpt6LunaVisionDeployment
-  ]
-  sku: {
-    name: 'GlobalStandard'
-    capacity: 150
-  }
-  properties: {
-    model: {
-      format: 'OpenAI'
-      name: 'gpt-6.2-astra'
-      version: '2026-11-17'
-    }
-  }
-}
-
-resource gpt62SolDeployment 'Microsoft.CognitiveServices/accounts/deployments@2024-10-01' = {
-  parent: foundryAccount
-  name: 'gpt-6.2-sol'
-  dependsOn: [
-    gpt62AstraDeployment
-  ]
-  sku: {
-    name: 'GlobalStandard'
-    capacity: 50
-  }
-  properties: {
-    model: {
-      format: 'OpenAI'
-      name: 'gpt-6.2-sol'
-      version: '2026-11-17'
-    }
-  }
-}
-
 // Main-chat option/default requested 27 October. Request the established chat
 // throughput allocation; normal main-only Deploy validates Azure acceptance.
 resource gpt61TerraChatDeployment 'Microsoft.CognitiveServices/accounts/deployments@2024-10-01' = {
   parent: foundryAccount
   name: 'gpt-6.1-terra'
   dependsOn: [
-    gpt62SolDeployment
+    gpt6LunaVisionDeployment
   ]
   sku: {
     name: 'GlobalStandard'
@@ -658,6 +650,7 @@ resource gpt61TerraChatDeployment 'Microsoft.CognitiveServices/accounts/deployme
 
 // Alternative decision provider (Dan's choice, 10 October): selectable in Settings next to Jev. The deployment
 // name cannot contain "microsoft" (reserved word). Quota for this model is 60 requests per minute.
+// Kept intact for rollback while decision-1.1 serves Microsoft-Decision-1.1.
 resource decision1Deployment 'Microsoft.CognitiveServices/accounts/deployments@2024-10-01' = {
   parent: foundryAccount
   name: 'decision-1'
@@ -672,6 +665,27 @@ resource decision1Deployment 'Microsoft.CognitiveServices/accounts/deployments@2
     model: {
       format: 'Microsoft'
       name: 'Microsoft-Decision-1'
+      version: '1'
+    }
+  }
+}
+
+// Upgraded Microsoft Decision target (replaces deprecating Microsoft-Decision-1; decision-1 remains intact for rollback).
+// Deployment name cannot contain "microsoft" (reserved word). Retains capacity 60 on GlobalStandard.
+resource decision11Deployment 'Microsoft.CognitiveServices/accounts/deployments@2024-10-01' = {
+  parent: foundryAccount
+  name: 'decision-1.1'
+  dependsOn: [
+    decision1Deployment
+  ]
+  sku: {
+    name: 'GlobalStandard'
+    capacity: 60
+  }
+  properties: {
+    model: {
+      format: 'Microsoft'
+      name: 'Microsoft-Decision-1.1'
       version: '1'
     }
   }
@@ -1040,6 +1054,22 @@ resource backendApp 'Microsoft.App/containerApps@2024-03-01' = if (deployBackend
               value: memoryEmbeddingDeployment.name
             }
             {
+              name: 'JARVIS_VOICE_DEPLOYMENT_NAME'
+              value: gptRealtime21Deployment.name
+            }
+            {
+              name: 'JARVIS_VOICE_TRANSCRIPTION_MODEL'
+              value: maiTranscribe2StreamingDeployment.name
+            }
+            {
+              name: 'JARVIS_DECISION_DEPLOYMENT_NAME'
+              value: decision11Deployment.name
+            }
+            {
+              name: 'JARVIS_VOICE_STARTUP_GREETING'
+              value: contains(piAgentConfiguration, 'voiceStartupGreeting') && !empty(piAgentConfiguration.voiceStartupGreeting) ? piAgentConfiguration.voiceStartupGreeting : 'true'
+            }
+            {
               name: 'BACKEND_CONTAINER_APP_RESOURCE_ID'
               value: resourceId('Microsoft.App/containerApps', 'ca-jarvis-backend-${suffix}')
             }
@@ -1097,6 +1127,20 @@ resource backendApp 'Microsoft.App/containerApps@2024-03-01' = if (deployBackend
             {
               name: 'JARVIS_PI_MONTHLY_CAP_DKK'
               value: piAgentConfiguration.monthlyCapDkk
+            }
+          ] : [], contains(piAgentConfiguration, 'voiceAgentName') && !empty(piAgentConfiguration.voiceAgentName) ? [
+            {
+              name: 'JARVIS_VOICE_AGENT_NAME'
+              value: piAgentConfiguration.voiceAgentName
+            }
+          ] : [], liveTrialConfigured ? [
+            {
+              name: 'JARVIS_LIVE_TRIAL_DEPLOYMENT'
+              value: liveTrialConfiguration.deployment
+            }
+            {
+              name: 'JARVIS_LIVE_TRIAL_BACKEND_DEPLOYMENT'
+              value: liveTrialConfiguration.backendDeployment
             }
           ] : [], empty(foundryCopilotAgentName) ? [] : [
             {

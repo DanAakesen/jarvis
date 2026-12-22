@@ -275,6 +275,60 @@ describe('Personal Memory', () => {
     expect(approvalInterpreter).not.toHaveBeenCalled();
   });
 
+  it('respects explicit automaticCapture and captureHealthAndFinance toggles in Danish and never infers consent for secrets', async () => {
+    const daSources = new Map([
+      ['61', 'Min sundhed og medicin plan indeholder fysioterapi tirsdag.'],
+      ['62', 'Jeg vil sætte fast beløb ind på min bankkonto til ferie.'],
+      ['63', 'Husk min adgangskode er sommer-2026.'],
+      ['64', 'Husk mit kodeord til mailen er vinter-99.'],
+      ['65', 'Husk min bekræftelseskode 882190.'],
+    ]);
+
+    // automaticCapture=false blocks automatic capture in Danish.
+    const disabledFixture = memoryStore(daSources);
+    const disabledModule = createMemoryModule({
+      store: disabledFixture.store,
+      captureSettings: async () => ({ automaticCapture: false, captureHealthAndFinance: true }),
+    });
+    await expect(tool(disabledModule, 'memory_remember').execute({
+      category: 'sundhed', key: 'fys.tirsdag', content: daSources.get('61'), sourceIntent: 'automatic',
+    }, ownerRequest('61'), AbortSignal.timeout(1_000))).rejects.toBeInstanceOf(ToolRefusal);
+
+    // automaticCapture=true + captureHealthAndFinance=false blocks Danish health/finance automatic capture.
+    const noSensitiveFixture = memoryStore(daSources);
+    const noSensitiveModule = createMemoryModule({
+      store: noSensitiveFixture.store,
+      captureSettings: async () => ({ automaticCapture: true, captureHealthAndFinance: false }),
+    });
+    await expect(tool(noSensitiveModule, 'memory_remember').execute({
+      category: 'sundhed', key: 'fys.tirsdag', content: daSources.get('61'), sourceIntent: 'automatic',
+    }, ownerRequest('61'), AbortSignal.timeout(1_000))).rejects.toBeInstanceOf(ToolRefusal);
+    await expect(tool(noSensitiveModule, 'memory_remember').execute({
+      category: 'okonomi', key: 'ferie.opsparing', content: daSources.get('62'), sourceIntent: 'automatic',
+    }, ownerRequest('62'), AbortSignal.timeout(1_000))).rejects.toBeInstanceOf(ToolRefusal);
+
+    // automaticCapture=true + captureHealthAndFinance=true allows Danish health/finance facts,
+    // while ALWAYS refusing Danish secrets/OTP even with explicit "Husk..." request.
+    const optInFixture = memoryStore(daSources);
+    const optInModule = createMemoryModule({
+      store: optInFixture.store,
+      captureSettings: async () => ({ automaticCapture: true, captureHealthAndFinance: true }),
+    });
+    await expect(tool(optInModule, 'memory_remember').execute({
+      category: 'sundhed', key: 'fys.tirsdag', content: daSources.get('61'), sourceIntent: 'automatic',
+    }, ownerRequest('61'), AbortSignal.timeout(1_000))).resolves.toMatchObject({ changed: true });
+    await expect(tool(optInModule, 'memory_remember').execute({
+      category: 'okonomi', key: 'ferie.opsparing', content: daSources.get('62'), sourceIntent: 'automatic',
+    }, ownerRequest('62'), AbortSignal.timeout(1_000))).resolves.toMatchObject({ changed: true });
+
+    for (const [id, key] of [['63', 'mail.login'], ['64', 'mail.secret'], ['65', 'mail.code']] as const) {
+      await expect(tool(optInModule, 'memory_remember').execute({
+        category: 'preference', key, content: daSources.get(id), sourceIntent: 'explicit',
+      }, ownerRequest(id), AbortSignal.timeout(1_000))).rejects.toThrow(/Secrets/u);
+    }
+    expect(optInFixture.records.size).toBe(2);
+  });
+
   it('checks category, key, source and content for secrets before embedding remember or correct', async () => {
     const embed = vi.fn(async () => Array.from({ length: 1536 }, () => 0));
     const fixture = memoryStore(new Map([
@@ -394,6 +448,46 @@ describe('Personal Memory', () => {
       expect(serialized).not.toContain('githubApiTokenValue');
       expect(serialized).not.toContain('fixture-secret');
       expect(serialized).not.toContain('Appointment provider value');
+    }
+  });
+
+  it('tells a memory search, list and history by label, never by what a memory says, and marks what it could not see', async () => {
+    const fixture = memoryStore(new Map([['42', 'Remember my details.']]));
+    const source = { kind: 'conversation', messageId: '42' } as const;
+    fixture.records.set('1', record({ category: 'preference', key: 'appointments.time', content: 'Prefers afternoons, MEMORY-BODY-ONE.', source }));
+    fixture.records.set('2', record({ category: 'fact', key: 'home_city', content: 'Lives in Aarhus, MEMORY-BODY-TWO.', source }, '2'));
+    const module = createMemoryModule({ store: fixture.store });
+    const request = ownerRequest('42');
+    const told = async (name: string, input: Record<string, unknown>, language: 'da' | 'en') => {
+      const found = tool(module, name);
+      const result = await found.execute(input, request, AbortSignal.timeout(1_000));
+      expect(found.searchEvidence?.(result, input)).toBe(true);
+      return found.readout?.(result, input, language);
+    };
+
+    expect(await told('memory_list', {}, 'en')).toBe('I found 2 memories. Appointments time. Home city.');
+    expect(await told('memory_list', {}, 'da')).toBe('Jeg fandt 2 erindringer. Appointments time. Home city.');
+    expect(await told('memory_list', { limit: 1 }, 'en'))
+      .toBe('I found 1 memory. Appointments time. The list was cut off at 1 memory, so there may be more.');
+    expect(await told('memory_search', { query: 'appointments' }, 'en')).toBe('I found 1 memory. Appointments time.');
+    expect(await told('memory_search', { query: 'zzzzqqqq' }, 'en'))
+      .toBe("I couldn't see all of them, so I can't say there are no memories.");
+    expect(await told('memory_search', { query: 'zzzzqqqq' }, 'da'))
+      .toBe('Jeg kunne ikke se dem alle, så jeg kan ikke sige, at der ingen erindringer er.');
+    expect(await told('memory_history', { memoryId: '1' }, 'en')).toBe('I found 1 version. Version 1, changed Friday 20 November.');
+    expect(await told('memory_history', { memoryId: '1' }, 'da')).toBe('Jeg fandt 1 version. Version 1, ændret fredag den 20. november.');
+
+    // A record the tool withheld as a credential means the answer is incomplete, and an empty history is then never "none".
+    fixture.records.set('3', record({ category: 'preference', key: 'api_key', content: 'Provider value, MEMORY-BODY-THREE.', source }, '3'));
+    expect(await told('memory_list', {}, 'en'))
+      .toBe('I found 2 memories. Appointments time. Home city. Some of it could not be read, so this may be incomplete.');
+    expect(await told('memory_history', { memoryId: '3' }, 'en'))
+      .toBe("I couldn't see all of them, so I can't say there are no versions.");
+    for (const name of ['memory_list', 'memory_search', 'memory_history']) {
+      const found = tool(module, name);
+      const input = name === 'memory_search' ? { query: 'appointments' } : name === 'memory_history' ? { memoryId: '1' } : {};
+      const said = found.readout?.(await found.execute(input, request, AbortSignal.timeout(1_000)), input, 'en') ?? '';
+      expect(said).not.toMatch(/MEMORY-BODY|api_key/u);
     }
   });
 

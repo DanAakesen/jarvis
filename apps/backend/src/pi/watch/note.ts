@@ -89,6 +89,28 @@ export function appendTrailLine(content: string, line: string, at: Date): string
   return withNextLook(grown, next);
 }
 
+/** Keep owner corrections newest first. A cadence change can supplement a previous
+ * condition. Omit routine looks and never present part of an older correction. */
+export function rankingExcerpt(watch: ParsedWatch): string {
+  let inTrail = false;
+  const corrections: string[] = [];
+  for (const line of watch.body.split(/\r?\n/u)) {
+    if (/^##[ \t]+/u.test(line)) inTrail = /^##[ \t]+trail[ \t]*$/iu.test(line);
+    if (!inTrail) continue;
+    const change = /^- \d{1,2} \S+ \d{2}:\d{2}: changed: (.+)$/u.exec(line);
+    if (change) corrections.push(change[1]!);
+  }
+  if (!corrections.length) return watch.excerpt;
+  const excerpt = Array.from(`Changes (newest first): ${corrections.pop()}`).slice(0, 280);
+  for (const change of corrections.reverse()) {
+    const entry = Array.from(` | ${change}`);
+    if (excerpt.length + entry.length > 280) return excerpt.join('');
+    excerpt.push(...entry);
+  }
+  const original = Array.from(` | Original: ${watch.excerpt}`);
+  return excerpt.concat(original.slice(0, 280 - excerpt.length)).join('');
+}
+
 export function parseWatch(path: string, content: string): ParsedWatch {
   const name = path.split('/').at(-1)!.replace(/\.md$/u, '');
   const title = /^#[ \t]+(.+?)[ \t]*$/mu.exec(content)?.[1] ?? name;

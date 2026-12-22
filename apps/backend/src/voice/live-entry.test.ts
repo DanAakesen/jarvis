@@ -1,0 +1,6067 @@
+import { readdirSync, readFileSync } from 'node:fs';
+import http from 'node:http';
+import { AddressInfo } from 'node:net';
+import { basename, dirname, join } from 'node:path';
+import { Writable } from 'node:stream';
+import { fileURLToPath } from 'node:url';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import WebSocket, { WebSocketServer } from 'ws';
+import { buildApp } from '../app.js';
+import { AuthenticationDenied, type TokenVerifier } from '../auth/verify.js';
+import { OwnerSessionService } from '../auth/session/service.js';
+import { ownerSessionTokenPrefix } from '../auth/session/token.js';
+import { loadConfig } from '../config.js';
+import { registerUsageRoutes, type UsageStore } from '../core/usage.js';
+import { defaultSettings, type SettingsStore } from '../core/settings.js';
+import {
+  ConversationSubmissionConflictError,
+  ConversationSubmissionJoinError,
+  ConversationSubmissionReceivedError,
+  type ConversationMessage,
+  type ConversationSession,
+  type ConversationStore,
+} from '../core/conversation-store.js';
+import { decideSubmission, decideTypedAnswer, decideUndispatched, typedAnswerSourceItemId, type SubmissionReceipt } from '../core/conversation-submissions.js';
+import { saveTypedAnswer, saveVoicePress, voicePressContext } from '../core/voice-press.js';
+import { registerNowRoutes } from '../core/now.js';
+import { createBrowserAgent, createBrowserAgentModule } from '../core/browser-agent.js';
+import type { ReflexClassifier } from '../core/reflex.js';
+import { registerWindowsBrowserReceipt } from '../core/windows-browser.js';
+import type { WindowsTurnOrigin } from '../core/windows-origin.js';
+import { createLogger } from '../logging.js';
+import { PiGatewayError } from '../pi/errors.js';
+import type { BriefingTurn } from '../home/briefing.js';
+import { createLiveEntryModule, LIVE_ENTRY_MAX_SDP_CHARS, type LiveEntryBindContext, type LiveHomeBriefingPort, type LiveWindowsOriginPort } from './live-entry.js';
+import { applyLiveObservation, summarizeLiveUsage, type LiveCallObservation, type LiveCallRow } from '../core/live-usage.js';
+import { connectLiveDevice, type LiveDevice } from './live-entry-client.testkit.js';
+import { speechEvidence, type TypedHistoryMessage } from './live-typed-client.testkit.js';
+import type { LiveDeviceStoppedReport, LiveStopLinkFactory } from './live-device-stop.js';
+import { FAKE_API_KEY, FAKE_API_KEY_HEADER, startFakeFoundry, until, type FakeFoundryService } from './live-foundry-fake.testkit.js';
+import { createLiveFoundryTrialPorts } from './live-foundry-trial.js';
+import { createLiveSpokenReplies, LIVE_SPEECH_QUIET_MS, LIVE_SPEECH_VOICING_MS } from './live-spoken-replies.js';
+import { createLiveSpokenWords } from './live-spoken-words.js';
+import { createLiveTrialModule, liveTrialBaseUrl } from './live-entry-trial.js';
+import { createLiveSharedView, LIVE_TOOL_REPORT_OBSERVATION, LIVE_TOOL_WATCH_FOR_CHANGE, VISUAL_JUDGE_CHOICE } from './live-shared-view.js';
+import { createLiveTrialSessionConfig, type LiveTrialFunctionTool } from './live-trial-config.js';
+import { PROPOSED_LIVE_BOUNDS, type LiveClock, type LiveEffectOutcome, type LiveLifecycleEvent } from './live-webrtc.js';
+import { createPiVoiceTurns, type PiVoiceAgent, type PiVoiceTurns } from './pi-voice.js';
+import { buildRealtimeInstructions, buildRealtimeTools, GPT_REALTIME_DEPLOYMENT } from './realtime-protocol.js';
+import { createVoiceRelayModule, VOICE_SUBPROTOCOL } from './relay.js';
+import { voiceToolIdentity, type VoiceToolExecutor, type VoiceToolIdentity, type VoiceToolRun } from './tool-contract.js';
+import { createVoiceToolExecutor, type VoiceToolHost } from './tool-execution.js';
+
+/*
+ * The authenticated host entry to the GPT-Live trial, through the REAL Fastify app, the real Voice authentication and the real
+ * broker, against the loopback fake service only. Nothing here calls a model, a paid service or a host outside 127.0.0.1; the
+ * Foundry credential is the fake's, the deployment name is made up apart from the trial's own `gpt-live-1.2`, and the clock is a
+ * manual one, so no timer fires unless a test moves it.
+ *
+ * The four kinds of evidence stay apart in what is asserted. DELIVERY is a frame that left or reached a socket. PERSISTENCE is a
+ * typed turn in the conversation store. SPEECH is never asserted: nothing here, or in Live, says anything was spoken or heard.
+ * EFFECT is never asserted either: only a device receipt reported through the broker could, and this entry reports none. What a
+ * test can show about a Foundry session is that the host asked for it to close (`session.close` reached the fake); the fake does
+ * not answer unless the test makes it, and only then does the log say `orphan_closed`.
+ */
+type Frame = Record<string, unknown>;
+
+const config = loadConfig({ STATIC_WEB_APP_ORIGIN: 'https://fixture.azurestaticapps.net', JARVIS_OWNER_SESSION_ENABLED: 'true' });
+const ownerId = config.auth.ownerObjectId;
+const tenantId = config.auth.tenantId;
+const iphoneToken = `${ownerSessionTokenPrefix}iphone.session`;
+const iphoneLaterToken = `${ownerSessionTokenPrefix}laterphone.session`;
+const windowsToken = `${ownerSessionTokenPrefix}windows.session`;
+const ENTRA = 'owner.entra.token';
+const TYPED = 'jarvis.voice.input_text';
+const typedId = (n: number) => `5b0e7a11-3c2d-4f10-9a01-6d2c8b1e${String(n).padStart(4, '0')}`;
+const offerSdp = (version: number, kinds: readonly string[] = ['audio', 'application']) => `${['v=0', `o=- ${version} 1 IN IP4 127.0.0.1`, 's=-', 't=0 0', ...kinds.map(kind => (kind === 'application' ? 'm=application 9 UDP/DTLS/SCTP webrtc-datachannel' : `m=${kind} 9 UDP/TLS/RTP/SAVPF 111`))].join('\r\n')}\r\n`;
+// A short real window for something that should NOT happen: only a real socket makes it necessary.
+const quiet = (ms = 40) => new Promise<void>(resolve => setTimeout(resolve, ms));
+const types = (frames: readonly Frame[]) => frames.map(frame => String(frame.type));
+
+interface ManualClock extends LiveClock { advance(ms: number): void }
+function manualClock(): ManualClock {
+  let now = 0;
+  let next = 0;
+  const timers = new Map<number, { at: number; run: () => void }>();
+  return {
+    now: () => now,
+    after: (ms, run) => {
+      const id = next++;
+      timers.set(id, { at: now + ms, run });
+      return () => { timers.delete(id); };
+    },
+    advance(ms) {
+      const target = now + ms;
+      for (;;) {
+        const due = [...timers.entries()].filter(([, timer]) => timer.at <= target).sort((a, b) => a[1].at - b[1].at || a[0] - b[0])[0];
+        if (!due) break;
+        timers.delete(due[0]);
+        now = due[1].at;
+        due[1].run();
+      }
+      now = target;
+    },
+  };
+}
+
+interface FakeStore {
+  readonly store: ConversationStore;
+  readonly created: Array<{ readonly channel: string; readonly ownerObjectId?: string }>;
+  readonly ended: Array<{ readonly id: string; readonly usage: unknown }>;
+  readonly messages: Array<{
+    readonly id: string;
+    readonly sessionId: string;
+    readonly role: string;
+    readonly text: string;
+    readonly sourceItemId?: string;
+    readonly model?: string;
+    readonly replyToTurnId?: string;
+    readonly interrupted?: boolean;
+    readonly submission?: { readonly owner: string; readonly id: string; readonly kind: string };
+  }>;
+  /** The next `createSession` waits until released. */
+  hold(): { release(): void };
+  /** What the next typed Voice press meets: it commits and its acknowledgement is lost, nothing commits, or its join is refused. */
+  failNextPress(outcome: 'lost_ack' | 'unavailable' | 'join_refused'): void;
+  /** Every press the host asked the store to record as never dispatched, in order, exactly as asked. */
+  readonly marks: Array<{ readonly owner: string; readonly sessionId: string; readonly requestMessageId: string }>;
+  /** The next mark is refused by the store as a failure, as a transaction that rolled back would. */
+  failNextMark(): void;
+  /** The store has no `markPressUndispatched`, as an older server has none. */
+  withoutMarks(): void;
+  /** The next Voice press write waits, before it commits, until released; `reached` settles once it is waiting. */
+  gateNextPress(): { readonly reached: Promise<void>; release(): void };
+  /** The next typed answer write waits, before it commits, until released; `reached` settles once it is waiting. */
+  gateNextAnswer(): { readonly reached: Promise<void>; release(): void };
+  /** The next typed answer commits and its acknowledgement is lost, so the caller sees a failure for a write that landed. */
+  failNextAnswerAfterCommit(): void;
+  /** Every press receipt is gone, so a later answer cannot find the press it belongs to. */
+  forgetReceipts(): void;
+}
+
+// Message ids are plain numbers, as in the SQL store: the work context orders owner messages by them. The receipt rules are the shared
+// ones (`core/conversation-submissions.ts`), applied in the SQL store's order, the way the storage owner's own tests do.
+function createFakeStore(): FakeStore {
+  const created: FakeStore['created'] = [];
+  const ended: FakeStore['ended'] = [];
+  const messages: Array<FakeStore['messages'][number]> = [];
+  const receipts = new Map<string, SubmissionReceipt & { owner: string }>();
+  const marks: FakeStore['marks'] = [];
+  let failMark = false;
+  let sessions = 0;
+  let gate: Promise<void> | undefined;
+  let nextPress: 'lost_ack' | 'unavailable' | 'join_refused' | undefined;
+  let pressGate: { reached(): void; wait: Promise<void> } | undefined;
+  let answerGate: { reached(): void; wait: Promise<void> } | undefined;
+  let lostAnswerAck = false;
+  const asMessage = (row: FakeStore['messages'][number]) => ({ ...row, model: null, at: new Date() }) as unknown as ConversationMessage;
+  const receiptOfMessage = (owner: string, messageId: string) =>
+    [...receipts.values()].find(item => item.owner === owner && item.messageId === messageId);
+  const answerFor = (sessionId: string, requestId: string) =>
+    messages.find(item => item.role === 'jarvis' && item.sessionId === sessionId && item.sourceItemId === typedAnswerSourceItemId(requestId));
+  const store = {
+    createSession: async (input: { channel: string; ownerObjectId?: string }): Promise<ConversationSession> => {
+      created.push(input);
+      const wait = gate;
+      gate = undefined;
+      if (wait) await wait;
+      sessions += 1;
+      return { id: String(sessions), channel: 'voice', language: 'en', startedAt: new Date(), endedAt: null } as unknown as ConversationSession;
+    },
+    endSession: async (id: string, usage?: unknown) => {
+      ended.push({ id, usage });
+      return true;
+    },
+    readSubmission: async (owner: string, id: string) => receipts.get(`${owner}:${id}`) ?? null,
+    addMessage: async (input: Parameters<ConversationStore['addMessage']>[0]) => {
+      const submission = input.submission;
+      if (submission?.kind === 'voice' && pressGate) {
+        const gated = pressGate;
+        pressGate = undefined;
+        gated.reached();
+        await gated.wait;
+      }
+      const press = nextPress !== undefined && submission?.kind === 'voice' ? nextPress : undefined;
+      if (press) nextPress = undefined;
+      if (press === 'unavailable') return undefined;
+      if (press === 'join_refused') throw new ConversationSubmissionJoinError('no_turn');
+      if (submission) {
+        const decision = decideSubmission(
+          receipts.get(`${submission.owner}:${submission.id}`),
+          submission.payloadHash,
+          submission.kind === 'voice' ? { sessionId: input.sessionId } : undefined,
+        );
+        if ('replay' in decision) throw new ConversationSubmissionReceivedError(decision.replay);
+        if ('conflict' in decision) throw new ConversationSubmissionConflictError(decision.reason);
+      }
+      const id = String(messages.length + 1);
+      messages.push({
+        id,
+        sessionId: input.sessionId,
+        role: input.role,
+        text: input.text,
+        ...(input.model ? { model: input.model } : {}),
+        ...(input.replyToTurnId ? { replyToTurnId: input.replyToTurnId } : {}),
+        ...(input.interrupted ? { interrupted: true } : {}),
+        ...(input.sourceItemId ? { sourceItemId: input.sourceItemId } : {}),
+        ...(submission ? { submission: { owner: submission.owner, id: submission.id, kind: submission.kind } } : {}),
+      });
+      if (submission) {
+        receipts.set(`${submission.owner}:${submission.id}`, {
+          owner: submission.owner,
+          kind: submission.kind,
+          payloadHash: submission.payloadHash,
+          sessionId: input.sessionId,
+          messageId: id,
+          turnId: id,
+        });
+      }
+      // The write committed and the answer never arrived: the caller cannot tell it from a write that did not happen.
+      if (press === 'lost_ack') throw new Error('connection lost after the commit');
+      return asMessage(messages.at(-1)!);
+    },
+    addTypedAnswer: async (input: Parameters<NonNullable<ConversationStore['addTypedAnswer']>>[0]) => {
+      if (answerGate) {
+        const gated = answerGate;
+        answerGate = undefined;
+        gated.reached();
+        await gated.wait;
+      }
+      const refusal = decideTypedAnswer(receiptOfMessage(input.owner, input.requestMessageId), input.sessionId);
+      if (refusal) return { status: 'unavailable', reason: refusal } as const;
+      const existing = answerFor(input.sessionId, input.requestMessageId);
+      if (existing) return { status: 'existing', message: asMessage(existing) } as const;
+      const row = {
+        id: String(messages.length + 1),
+        sessionId: input.sessionId,
+        role: 'jarvis',
+        text: input.text,
+        sourceItemId: typedAnswerSourceItemId(input.requestMessageId),
+      };
+      messages.push(row);
+      if (lostAnswerAck) {
+        lostAnswerAck = false;
+        throw new Error('connection lost after the answer committed');
+      }
+      return { status: 'stored', message: asMessage(row) } as const;
+    },
+    // The shared rules (`decideUndispatched`), in the SQL store's order: the owner's receipt decides, and a press that is its own turn
+    // and already has its answer was dispatched, so it is refused and nothing is written.
+    markPressUndispatched: async (input: Parameters<NonNullable<ConversationStore['markPressUndispatched']>>[0]) => {
+      marks.push({ owner: input.owner, sessionId: input.sessionId, requestMessageId: input.requestMessageId });
+      if (failMark) {
+        failMark = false;
+        throw new Error('the mark transaction rolled back');
+      }
+      const receipt = receiptOfMessage(input.owner, input.requestMessageId);
+      const decision = decideUndispatched(receipt, input.sessionId, answerFor(input.sessionId, input.requestMessageId) !== undefined);
+      if (decision === 'record') Object.assign(receipt!, { undispatched: true });
+      return decision === 'record' ? { status: 'stored' } as const
+        : decision === 'already' ? { status: 'existing' } as const : { status: 'unavailable', reason: decision } as const;
+    },
+  } as unknown as ConversationStore;
+  return {
+    store,
+    created,
+    ended,
+    messages,
+    marks,
+    failNextMark() { failMark = true; },
+    withoutMarks() { delete (store as { markPressUndispatched?: unknown }).markPressUndispatched; },
+    hold() {
+      let release: () => void = () => undefined;
+      gate = new Promise<void>(resolve => { release = resolve; });
+      return { release: () => release() };
+    },
+    failNextPress(outcome) { nextPress = outcome; },
+    gateNextPress() {
+      let release: () => void = () => undefined;
+      let reached: () => void = () => undefined;
+      const wait = new Promise<void>(resolve => { release = resolve; });
+      const arrived = new Promise<void>(resolve => { reached = resolve; });
+      pressGate = { reached, wait };
+      return { reached: arrived, release: () => release() };
+    },
+    gateNextAnswer() {
+      let release: () => void = () => undefined;
+      let reached: () => void = () => undefined;
+      const wait = new Promise<void>(resolve => { release = resolve; });
+      const arrived = new Promise<void>(resolve => { reached = resolve; });
+      answerGate = { reached, wait };
+      return { reached: arrived, release: () => release() };
+    },
+    forgetReceipts() { receipts.clear(); },
+    failNextAnswerAfterCommit() { lostAnswerAck = true; },
+  };
+}
+
+function createAuth(): { auth: TokenVerifier; ownerSessions: OwnerSessionService } {
+  const auth: TokenVerifier = async token => {
+    if (token === ENTRA) return { objectId: ownerId, tenantId, displayName: 'Owner' };
+    if (token === 'other.user.token') return { objectId: '00000000-0000-0000-0000-000000000099', tenantId, displayName: 'Other' };
+    throw new AuthenticationDenied(401);
+  };
+  const principal = { objectId: ownerId, tenantId, displayName: 'Owner' };
+  const ownerSessions = {
+    verify: async (token: string) => {
+      if (token === iphoneToken) return { ok: true as const, principal, session: { id: 'session-ios-1', prefix: 'ios1', deviceLabel: 'iPhone' }, refresh: false };
+      if (token === iphoneLaterToken) return { ok: true as const, principal, session: { id: 'session-ios-2', prefix: 'ios2', deviceLabel: 'iPhone' }, refresh: false };
+      if (token === windowsToken) return { ok: true as const, principal, session: { id: 'session-win-1', prefix: 'win1', deviceLabel: 'Jarvis Windows' }, refresh: false };
+      return { ok: false as const, reason: 'unknown_session' as const, prefix: 'unk' };
+    },
+  } as unknown as OwnerSessionService;
+  return { auth, ownerSessions };
+}
+
+interface Started { readonly callId: string; readonly signal: AbortSignal; readonly text: string; readonly request: VoiceToolRun['request'] }
+
+/** One call the join's `stopRunningWork` received from the broker, exactly as it was handed over. */
+interface Cancelled { readonly identity: VoiceToolIdentity; readonly tool: string }
+
+/** One grant's stop link as the injected port built it: its binding, how often it was closed, and the report the host routes to the broker. */
+interface FakeStopLink {
+  readonly binding: { readonly liveGrantId: string };
+  readonly report: (report: LiveDeviceStoppedReport) => LiveEffectOutcome;
+  closes: number;
+}
+
+interface HarnessOptions {
+  readonly enabled?: boolean;
+  /** Give the host an in-memory usage store that folds each observation with the same `applyLiveObservation` the SQL store runs. */
+  readonly usage?: boolean;
+  readonly typed?: 'answered' | 'unsupported';
+  /** Accepts a Windows typed frame's origin, tab grant and Mail selection; the default refuses any of them. */
+  readonly bindContext?: () => string | undefined;
+  /** Also mount the ordinary Realtime relay against a loopback upstream, to show Live leaves it alone. */
+  readonly voice?: boolean;
+  /**
+   * `true` supplies an injected stop-link port that records every link it builds in `stopLinks`; `'throws'` supplies one that cannot
+   * build a link. Left out, the module uses its own default, the real link on the app's Windows channel.
+   */
+  readonly stopLink?: boolean | 'throws';
+  /** The host-built Windows origin the join owner's spoken `resolveOwnerWords` puts on Dan's words. */
+  readonly spokenOrigin?: (call: { readonly grantId: string }) => WindowsTurnOrigin;
+  /** The join owner's spoken `resolveOwnerWords` puts on Dan's words the origin the host verified at the offer, as the trial entry does. */
+  readonly boundOrigin?: boolean;
+  /** The words the join owner's spoken `resolveOwnerWords` hands the host for a call; default 'words of Dan'. */
+  readonly words?: (callId: string) => string;
+  /** A call the join owner finds no spoken request for (`uncorrelated`), as a call the model makes on something it saw. */
+  readonly unspoken?: (callId: string) => boolean;
+  /** Decision for the app's reflex classifier, and the `browser_do` tool its one scoped stop target is built from. */
+  readonly classifier?: ReflexClassifier;
+  /** Replaces the module's own Windows origin verification. Left out, the module verifies on the app's own Windows channel. */
+  readonly windowsOrigin?: LiveWindowsOriginPort;
+  /** The Home briefing the host can resolve a `homeBriefingRef` against; left out, the host has none and its entry does not advertise it. */
+  readonly homeBriefing?: LiveHomeBriefingPort;
+  /** `false`: the join's cancel is recorded in `cancels` but does not end the held run, as a turn that ignores its cancel would. Default: it ends it. */
+  readonly cancelEndsTurn?: boolean;
+  /** Also mount the app's own Windows stream `/now/events` and its receipt route, the two routes a real Windows app uses. */
+  readonly windowsRoutes?: boolean;
+  /**
+   * The real work executor over the real PI turns, with this simulated provider agent behind them, as the join builds them: its
+   * `stopRunningWork` cancels the one turn keyed `delegationId ?? callId`. `started`, `held` and `abandoners` stay unused; the agent's
+   * own record is the evidence.
+   */
+  readonly realTurns?: PiVoiceAgent;
+  /** Offer the trial entry's shared-view tools on the call, over the app's own Decision classifier and Windows channel. */
+  readonly sharedView?: boolean;
+}
+
+interface Harness {
+  /** The real PI turns of `realTurns`; the surface a correction is offered on. */
+  readonly turns: PiVoiceTurns | undefined;
+  readonly service: FakeFoundryService;
+  readonly store: FakeStore;
+  readonly clock: ManualClock;
+  readonly app: ReturnType<typeof buildApp>;
+  readonly started: Started[];
+  readonly held: Map<string, (answer: string) => void>;
+  /** Every cancel the join's `stopRunningWork` received, in order; each also ends that call's held run, as the join's turn cancel does. */
+  readonly cancels: Cancelled[];
+  readonly binds: LiveEntryBindContext[];
+  readonly stopLinks: FakeStopLink[];
+  /** The next spoken message the join owner stores waits, before it commits, until released. */
+  holdSpokenWrite(): { readonly reached: Promise<void>; release(): void };
+  /** The next work run fails before it is dispatched, as an executor that went away between the stored press and its run would. */
+  failNextRun(): void;
+  /** The held run of this call settles with exactly this executor output, as the real executor's recovery would hand it over. */
+  settle(callId: string, output: Readonly<Record<string, unknown>>, visualAnswer?: boolean): void;
+  /** The grant each Foundry session body was authored for, in order. */
+  readonly configGrants: Array<Parameters<ReturnType<typeof createLiveTrialSessionConfig>>[0]>;
+  readonly logs: string[];
+  /** Every observation the host handed the usage store, in order (empty unless `usage`). */
+  readonly observations: LiveCallObservation[];
+  /** The rows those observations leave, one per provider session. */
+  usageRows(): LiveCallRow[];
+  readonly gates: Array<{ release(): void }>;
+  readonly upstreamSessions: WebSocket[];
+  readonly port: number;
+  sessionConfig(): Readonly<Record<string, unknown>>;
+  refusedAttaches(): number;
+  /** The next sideband attach waits until released (the late attach of a session whose attach deadline has passed). */
+  holdNextAttach(): { release(): void };
+  /** The next Foundry create is not cancelled by the broker's create deadline, so it can finish after it. */
+  ignoreNextCreateAbort(): void;
+  device(options?: { readonly token?: string; readonly path?: string; readonly protocols?: readonly string[]; readonly headers?: Record<string, string> }): LiveDevice;
+  logged(message: string): number;
+  sid(index?: number): string;
+  closes(sessionId: string): number;
+  voiceAsk(sessionId: string, delegation: string, callId: string): void;
+}
+
+const cleanups: Array<() => Promise<void> | void> = [];
+afterEach(async () => {
+  while (cleanups.length > 0) await cleanups.pop()!();
+});
+
+/** The phone origin the host stamps on a typed or spoken iPhone turn. A correction must carry this same one to reach the turn. */
+const phoneTurnOrigin = { ownerId, ownerSessionId: 'session-ios-1' };
+
+/** The real Voice work executor over real PI turns; only the provider behind them is simulated, as in the join's own wiring. */
+function createRealWork(agent: PiVoiceAgent, sessionSignal: AbortSignal) {
+  const turns = createPiVoiceTurns({ agent, signal: sessionSignal, speak: () => undefined, busy: () => undefined, log: () => undefined });
+  const owners = new Map<string, string>();
+  const host = {
+    app: {
+      uiNavigation: {
+        claimTurnExecution: (_owner: string, turnId: string, tool: string) => {
+          const existing = owners.get(turnId);
+          if (existing && existing !== tool) return { allowed: false, existingOwner: existing };
+          owners.set(turnId, tool);
+          return { allowed: true };
+        },
+        shouldGateDraftSave: () => false,
+        buildPiUiContextNote: () => undefined,
+        clearPinnedSnapshot: () => undefined,
+      },
+      workspaceCommands: { phoneVoiceOrigin: () => phoneTurnOrigin, windowsScreen: () => undefined },
+    },
+    request: {},
+    log: { info: () => undefined },
+    clock: { now: () => 0 },
+    language: 'en',
+    sessionSignal,
+    ownerId,
+    ownerSessionId: 'session-ios-1',
+    uiNavSessionId: 'voice-session-1',
+    voiceScope: 'iphone',
+    piTurns: turns,
+    windowsControlTiming: { beginAttempt: () => undefined },
+    iphoneVision: undefined,
+    captureWindowsScreen: () => undefined,
+    getActiveUiNavSession: () => undefined,
+    emitToolState: () => undefined,
+    refreshProactiveContext: () => Promise.resolve(undefined),
+    formatVoiceConversationContext: () => undefined,
+  } as unknown as VoiceToolHost;
+  return {
+    turns,
+    executor: createVoiceToolExecutor(host),
+    // The executor keys a turn `delegationId ?? callId`, so the cancel names exactly that key and never every turn in flight.
+    stop: (identity: VoiceToolIdentity, tool: string) => { if (tool === 'ask_jarvis') turns.cancel(identity.delegationId ?? identity.callId); },
+  };
+}
+
+/** A simulated provider behind the real PI turns: it says only what a test makes it say, and records what the turn did to it. */
+function simulatedProvider() {
+  interface ProviderRun {
+    readonly messageId: string;
+    readonly sessionId: string;
+    readonly text: string;
+    /** The two context notes PI was given for this turn, as Voice gives them. */
+    readonly proactiveContext: string | undefined;
+    readonly earlierTurns: string | undefined;
+    readonly aborted: boolean;
+    /** The Home card the turn was handed, if any: reading it asks Home again, as the gateway does just before it uses the text. */
+    readonly homeBriefing: BriefingTurn | undefined;
+    /** The words of every correction this turn's follow-up requests carried. */
+    readonly carried: string[];
+    finish(reply: string): void;
+    /** The provider fails mid-turn, as a dropped connection would; a string is a plain error, an Error is thrown as it is. */
+    fail(error: string | Error): void;
+    /** The provider puts a visual on Dan's screen, which can be the whole answer. */
+    visual(): void;
+    /** The turn's next follow-up request: it carries what is held, and `outcome` is what the provider then did with it. */
+    followUp(outcome: 'accepted' | 'unknown'): string[];
+  }
+  const runs: ProviderRun[] = [];
+  const agent: PiVoiceAgent = {
+    takesCorrections: true,
+    async *stream(input, _authorization, signal) {
+      let finish: (reply: string) => void = () => undefined;
+      let fail: (error: Error) => void = () => undefined;
+      const reply = new Promise<string>((resolve, reject) => {
+        finish = resolve;
+        fail = reject;
+        if (signal.aborted) reject(signal.reason);
+        else signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+      });
+      const run: ProviderRun = {
+        messageId: input.messageId ?? '',
+        sessionId: input.sessionId,
+        text: input.text,
+        proactiveContext: input.proactiveContext,
+        earlierTurns: input.voiceConversationContext,
+        get aborted() { return signal.aborted; },
+        homeBriefing: input.homeBriefing,
+        carried: [],
+        finish: text => finish(text),
+        fail: error => fail(typeof error === 'string' ? new Error(error) : error),
+        visual: () => input.onVisualAnswer?.(),
+        followUp(outcome) {
+          const items = input.continuation?.take(2) ?? [];
+          run.carried.push(...items.map(item => item.text));
+          if (items.length > 0) input.continuation?.settle(items, outcome);
+          return items.map(item => item.text);
+        },
+      };
+      runs.push(run);
+      yield await reply;
+    },
+  };
+  return { agent, runs };
+}
+
+async function startHarness(options: HarnessOptions = {}): Promise<Harness> {
+  const service = await startFakeFoundry();
+  const ports = createLiveFoundryTrialPorts({ baseUrl: service.baseUrl, credential: () => ({ [FAKE_API_KEY_HEADER]: FAKE_API_KEY }) });
+  const clock = manualClock();
+  const store = createFakeStore();
+  const started: Started[] = [];
+  const held = new Map<string, (answer: string) => void>();
+  const cancels: Cancelled[] = [];
+  const abandoners = new Map<string, () => void>();
+  const settlers = new Map<string, (output: Readonly<Record<string, unknown>>, visualAnswer: boolean) => void>();
+  const binds: LiveEntryBindContext[] = [];
+  const configGrants: Array<Parameters<typeof sessionConfig>[0]> = [];
+  const logs: string[] = [];
+  const observations: LiveCallObservation[] = [];
+  const ledger = new Map<string, LiveCallRow>();
+  const gates: Array<{ release(): void }> = [];
+  const devices: LiveDevice[] = [];
+  const upstreamSessions: WebSocket[] = [];
+  let refusedAttaches = 0;
+  let attachGate: Promise<void> | undefined;
+  let deafCreate = false;
+  let typedIds = 0;
+  let failRun = false;
+  let spokenGate: { reached(): void; wait: Promise<void> } | undefined;
+  const stopLinks: FakeStopLink[] = [];
+  const sessionEnd = new AbortController();
+  const real = options.realTurns ? createRealWork(options.realTurns, sessionEnd.signal) : undefined;
+
+  // A turn that finishes only when the test says so: the one place a Jarvis work run is observable.
+  const executor: VoiceToolExecutor = {
+    execute(run: VoiceToolRun) {
+      if (failRun) {
+        failRun = false;
+        throw new Error('the work executor is gone');
+      }
+      run.dispatched();
+      started.push({ callId: run.request.callId, signal: run.signal, text: JSON.stringify(run.request), request: run.request });
+      return new Promise(resolve => {
+        held.set(run.request.callId, answer => {
+          resolve({ kind: 'output', identity: voiceToolIdentity(run.request), output: { ok: true, answer }, visualAnswer: false });
+        });
+        settlers.set(run.request.callId, (output, visualAnswer) => {
+          resolve({ kind: 'output', identity: voiceToolIdentity(run.request), output, visualAnswer });
+        });
+        abandoners.set(run.request.callId, () => resolve({ kind: 'abandoned' }));
+      });
+    },
+  };
+  const stopLink: LiveStopLinkFactory = (binding, report) => {
+    const link: FakeStopLink = { binding, report, closes: 0 };
+    stopLinks.push(link);
+    return { stop: async () => undefined, close: () => { link.closes += 1; } };
+  };
+  const unbuildableStopLink: LiveStopLinkFactory = () => { throw new Error('the stop link cannot be built'); };
+  const instructions = buildRealtimeInstructions({ language: 'en' });
+  const sessionConfig = createLiveTrialSessionConfig({
+    liveDeployment: 'gpt-live-1.2',
+    instructions,
+    backend: { deployment: 'fake-backend-deployment', instructions, tools: buildRealtimeTools({}) as LiveTrialFunctionTool[] },
+  });
+  // A create the broker's deadline cannot cancel: the request that finishes after its deadline, as a slow Foundry would.
+  const session = {
+    create: (request: Parameters<typeof ports.session.create>[0], signal: AbortSignal) => {
+      const deaf = deafCreate;
+      deafCreate = false;
+      return ports.session.create(request, deaf ? new AbortController().signal : signal);
+    },
+  };
+  const sideband = {
+    attach: async (...args: Parameters<typeof ports.sideband.attach>) => {
+      const wait = attachGate;
+      attachGate = undefined;
+      try {
+        if (wait) await wait;
+        return await ports.sideband.attach(...args);
+      } catch (error) { refusedAttaches += 1; throw error; }
+    },
+  };
+
+  const modules = [
+    createLiveEntryModule({
+      enabled: options.enabled ?? true,
+      ports: { session, sideband },
+      sessionConfig: grant => {
+        configGrants.push(grant);
+        return sessionConfig(grant);
+      },
+      clock,
+      bounds: PROPOSED_LIVE_BOUNDS,
+      typed: options.typed ?? 'answered',
+      ...(options.usage
+        ? {
+          usage: {
+            recordLiveCall: async (observation: LiveCallObservation) => {
+              observations.push(observation);
+              ledger.set(observation.providerSessionId, applyLiveObservation(ledger.get(observation.providerSessionId), observation));
+            },
+          },
+        }
+        : {}),
+      ...(options.bindContext ? { bindContext: options.bindContext } : {}),
+      ...(options.windowsOrigin ? { windowsOrigin: options.windowsOrigin } : {}),
+      ...(options.homeBriefing ? { homeBriefing: () => options.homeBriefing } : {}),
+      ...(options.stopLink ? { stopLink: options.stopLink === 'throws' ? unbuildableStopLink : stopLink } : {}),
+      bind: context => {
+        binds.push(context);
+        // The join owner's spoken storage: it takes the request view FIRST, stores Dan's utterance once, pins the stop in view only
+        // where it CREATES the message, and hands the stored id to the broker as the words' message.
+        const spoken = new Map<string, string>();
+        const sharedView = options.sharedView && context.request
+          ? createLiveSharedView({ request: context.request, origin: () => context.windowsOrigin?.(), sharing: context.sharing })
+          : undefined;
+        if (sharedView) context.signal.addEventListener('abort', () => { sharedView.end(); }, { once: true });
+        return {
+          ...(sharedView ? { sideTools: (epoch: number) => sharedView.sideTools(epoch), onLifecycle: (event: LiveLifecycleEvent) => { sharedView.lifecycle(event); } } : {}),
+          executor: real?.executor ?? executor,
+          stopRunningWork: (identity: VoiceToolIdentity, tool: string) => {
+            cancels.push({ identity, tool });
+            if (real) real.stop(identity, tool);
+            else if (options.cancelEndsTurn !== false) abandoners.get(identity.callId)?.();
+          },
+          resolveOwnerWords: async call => {
+            if (options.unspoken?.(call.identity.callId)) return { kind: 'uncorrelated' };
+            const item = `utterance-${call.identity.callId}`;
+            const words = options.words?.(call.identity.callId) ?? 'words of Dan';
+            let messageId = spoken.get(item);
+            if (messageId === undefined) {
+              const view = context.acceptRequest();
+              const wait = spokenGate;
+              spokenGate = undefined;
+              if (wait) {
+                wait.reached();
+                await wait.wait;
+              }
+              const message = await store.store.addMessage({ sessionId: context.grant.jarvisSessionId, role: 'dan', text: words, model: null, sourceItemId: item });
+              messageId = message!.id;
+              spoken.set(item, messageId);
+              context.anchorRequest(messageId, view);
+            }
+            return {
+              kind: 'final',
+              words: {
+                turnId: `turn-${call.identity.callId}`, text: words, messageId, sessionId: context.grant.jarvisSessionId, carPlay: false, typed: false,
+                ...(options.spokenOrigin ? { windowsOrigin: options.spokenOrigin(call) } : {}),
+                ...(options.boundOrigin && context.windowsOrigin?.() ? { windowsOrigin: context.windowsOrigin() } : {}),
+              },
+            };
+          },
+        };
+      },
+    }),
+  ];
+  if (options.windowsRoutes) {
+    modules.push({
+      id: 'windows-stream',
+      tools: [],
+      registerRoutes: async app => {
+        registerNowRoutes(app);
+        registerWindowsBrowserReceipt(app);
+      },
+    });
+  }
+  if (options.classifier) {
+    // Only the reflexSafe `browser_do` tool is used: the one scoped stop target is built from it, and the stop itself is the Windows channel's.
+    modules.push(createBrowserAgentModule(createBrowserAgent(
+      { decide: async () => ({ operation: 'done' as const, confidence: 1 }) },
+      { generateText: async () => null, verifyCompletion: async () => ({ status: 'complete' as const }) },
+    )));
+  }
+  let upstream: WebSocketServer | undefined;
+  if (options.voice) {
+    upstream = new WebSocketServer({ port: 0 });
+    upstream.on('connection', socket => {
+      upstreamSessions.push(socket);
+      socket.on('message', data => {
+        const event = JSON.parse(data.toString()) as Frame;
+        if (event.type === 'session.update') socket.send(JSON.stringify({ type: 'session.updated', event_id: 'updated-1', session: { id: 'rt-session', audio: { input: { format: { type: 'audio/pcm', rate: 24_000 } }, output: { format: { type: 'audio/pcm', rate: 24_000 }, voice: 'marin' } } } }));
+      });
+      socket.send(JSON.stringify({ type: 'session.created', event_id: 'created-1', session: { id: 'rt-session' } }));
+    });
+    await new Promise<void>(resolve => upstream!.once('listening', resolve));
+    const upstreamUrl = `ws://127.0.0.1:${(upstream.address() as AddressInfo).port}`;
+    modules.push(createVoiceRelayModule({ getToken: async () => 'token', connect: () => new WebSocket(upstreamUrl) }));
+  }
+
+  const { auth, ownerSessions } = createAuth();
+  const app = buildApp(config, createLogger({ logLevel: 'info' }, undefined, new Writable({ write(chunk: Buffer, _encoding, done) { logs.push(chunk.toString()); done(); } })), {
+    auth,
+    ownerSessions,
+    conversationStore: store.store,
+    piAgent: { warm: async () => undefined, async *stream() { yield 'unused'; } },
+    modules,
+    ...(options.classifier ? { reflexClassifier: options.classifier } : {}),
+  });
+  await app.listen({ port: 0, host: '127.0.0.1' });
+  const port = (app.server.address() as AddressInfo).port;
+
+  cleanups.push(async () => {
+    sessionEnd.abort();
+    for (const device of devices) device.close();
+    for (const gate of gates) gate.release();
+    await app.close();
+    for (const socket of upstreamSessions) socket.terminate();
+    upstream?.close();
+    await service.stop();
+  });
+
+  const harness: Harness = {
+    turns: real?.turns,
+    service, store, clock, app, started, held, cancels, binds, stopLinks, configGrants, logs, observations, gates, upstreamSessions, port,
+    usageRows: () => [...ledger.values()],
+    holdSpokenWrite() {
+      let release: () => void = () => undefined;
+      let reached: () => void = () => undefined;
+      const wait = new Promise<void>(resolve => { release = resolve; });
+      const arrived = new Promise<void>(resolve => { reached = resolve; });
+      spokenGate = { reached, wait };
+      gates.push({ release: () => release() });
+      return { reached: arrived, release: () => release() };
+    },
+    failNextRun() { failRun = true; },
+    settle: (callId, output, visualAnswer = false) => settlers.get(callId)?.(output, visualAnswer),
+    sessionConfig: () => sessionConfig({ jarvisSessionId: 'x', grantId: 'x', origin: 'iphone', deviceInstanceId: 'x', video: [] }),
+    refusedAttaches: () => refusedAttaches,
+    holdNextAttach() {
+      let release: () => void = () => undefined;
+      attachGate = new Promise<void>(resolve => { release = resolve; });
+      return { release: () => release() };
+    },
+    ignoreNextCreateAbort() { deafCreate = true; },
+    device(device = {}) {
+      const created = connectLiveDevice({
+        port,
+        path: device.path ?? '/voice/live?scope=iphone',
+        protocols: device.protocols ?? [VOICE_SUBPROTOCOL, `jarvis.auth.${device.token ?? ENTRA}`],
+        ...(device.headers ? { headers: device.headers } : {}),
+        newId: () => typedId(++typedIds),
+        owner: ownerId,
+      });
+      devices.push(created);
+      return created;
+    },
+    logged: message => logs.filter(line => line.includes(`"msg":"${message}"`)).length,
+    sid: (index = -1) => service.sessionIds().at(index)!,
+    closes: sessionId => service.received(sessionId).filter(frame => frame.type === 'session.close').length,
+    voiceAsk(sessionId, delegation, callId) {
+      service.emit(sessionId, { type: 'session.delegation.created', delegation: { id: delegation, type: 'delegation', target: 'responses', response_id: `resp_${delegation}` } });
+      service.emit(sessionId, { type: 'response.event', delegation_id: delegation, event: { type: 'response.output_item.done', item: { type: 'function_call', call_id: callId, name: 'ask_jarvis', arguments: '{"request":"synthetic paraphrase"}' } } });
+      service.emit(sessionId, { type: 'response.event', delegation_id: delegation, event: { type: 'response.completed' } });
+    },
+  };
+  return harness;
+}
+
+/** What a client does first: wait for the entry frame, send one offer, wait for the answer and for the sideband to be up. */
+async function enter(harness: Harness, device: LiveDevice, version = 1): Promise<{ jarvisSessionId: string; grantId: string; epoch: number; sessionId: string }> {
+  await device.waitFor(() => device.state() === 'entry', 'the entry frame');
+  device.offer(offerSdp(version));
+  await device.waitFor(() => device.state() === 'live', 'jarvis.live.ready');
+  const sessionId = harness.sid();
+  await until(() => harness.service.attached(sessionId), 'the sideband');
+  return { ...device.binding()!, sessionId };
+}
+
+const closed = (device: LiveDevice) => device.waitFor(() => device.closedWith() !== undefined, 'the socket to close');
+/** How many device stops the host reported to the broker with this outcome (`voice.live_entry.device_stop`). */
+const reported = (harness: Harness, outcome: string) => harness.logs.filter(line => line.includes('"msg":"voice.live_entry.device_stop"') && line.includes(`"outcome":"${outcome}"`)).length;
+
+describe('Live entry: opt-in, experimental and unregistered unless the host asks', () => {
+  it('registers no route unless enabled is exactly true, and creates nothing for a device that reaches it', async () => {
+    const harness = await startHarness({ enabled: false });
+    expect(harness.app.hasRoute({ method: 'GET', url: '/voice/live' })).toBe(false);
+    const device = harness.device();
+    await device.waitFor(() => device.refusedWith() !== undefined, 'the refused upgrade');
+    expect([401, 404]).toContain(device.refusedWith());
+    expect(device.frames).toEqual([]);
+    expect(harness.store.created).toEqual([]);
+    expect(harness.service.creates).toEqual([]);
+  });
+
+  it('is imported by nothing in production code but the trial entry, which only the backend\'s index.ts imports', () => {
+    const here = dirname(fileURLToPath(import.meta.url));
+    const sources = (dir: string): string[] => readdirSync(dir, { withFileTypes: true }).flatMap(entry => (entry.isDirectory() ? sources(join(dir, entry.name)) : [join(dir, entry.name)]));
+    const production = sources(join(here, '..')).filter(file => file.endsWith('.ts') && !/\.test(?:kit)?\.ts$/u.test(file));
+    const importing = (pattern: RegExp) => production.filter(file => pattern.test(readFileSync(file, 'utf8'))).map(file => basename(file));
+    expect(importing(/['"]\.{1,2}\/(?:voice\/)?live-entry(?:\.js)?['"]/u)).toEqual(['live-entry-trial.ts']);
+    expect(importing(/['"]\.{1,2}\/(?:voice\/)?live-entry-trial(?:\.js)?['"]/u)).toEqual(['index.ts']);
+  });
+});
+
+describe('Live entry: a valid entry and End, from an iPhone and from Windows', () => {
+  it.each([
+    { client: 'iPhone', token: iphoneToken, scope: 'iphone' },
+    { client: 'Windows', token: windowsToken, scope: 'windows' },
+  ])('$client: nothing exists until the first offer, then one Live session on the injected deployment, ended once by End', async ({ token, scope }) => {
+    const harness = await startHarness();
+    const device = harness.device({ token, path: '/voice/live' });
+    await device.waitFor(() => device.state() === 'entry', 'the entry frame');
+    // Only a Windows entry says it can verify an origin: the iPhone derives its own and its offer may name none. Both say an offer may declare what Dan shares and keep a video section reserved.
+    expect(device.frames).toEqual([{ type: 'jarvis.live.entry', experimental: true, scope, maxSdpChars: LIVE_ENTRY_MAX_SDP_CHARS, shares: ['camera', 'screen'], reserveVideo: true, ...(scope === 'windows' ? { windowsContext: true } : {}) }]);
+    await quiet();
+    // Delivery of the entry frame minted nothing: no conversation, no grant, no paid session.
+    expect(harness.store.created).toEqual([]);
+    expect(harness.service.creates).toEqual([]);
+    expect(harness.binds).toEqual([]);
+
+    device.offer(offerSdp(1));
+    // The same offer again while it opens is the device retrying: still one Foundry session.
+    device.sendRaw(JSON.stringify({ type: 'jarvis.live.offer', sdp: offerSdp(1) }));
+    await device.waitFor(() => device.state() === 'live', 'jarvis.live.ready');
+    const ready = device.of('jarvis.live.ready')[0]!;
+    expect(ready).toMatchObject({ jarvisSessionId: '1', epoch: 1 });
+    expect(typeof ready.grantId).toBe('string');
+    expect(String(ready.sdpAnswer)).toContain('v=0');
+    expect(harness.service.creates).toHaveLength(1);
+    expect(harness.service.invalidSessions).toEqual([]);
+    expect(harness.service.unauthorized).toEqual([]);
+    // Exactly what the server wrote: the trial deployment, the Responses-capable Jarvis role and its tools, and nothing from the device.
+    const created = harness.service.creates[0]!;
+    expect(created.session).toEqual(harness.sessionConfig());
+    expect(created.session.model).toBe('gpt-live-1.2');
+    expect(Object.keys(created.session)).toEqual(['model', 'instructions', 'delegation']);
+    expect(created.sdp).toBe(offerSdp(1));
+    expect(JSON.stringify(created.session)).toContain('ask_jarvis');
+    // The grant was minted from the authenticated socket: its origin is the device kind and it carries no media.
+    expect(harness.binds).toHaveLength(1);
+    expect(harness.binds[0]!.grant).toEqual({ jarvisSessionId: '1', grantId: ready.grantId, origin: scope, deviceInstanceId: expect.any(String), video: [] });
+    expect(harness.store.created).toEqual([{ channel: 'voice', language: 'en', ownerObjectId: ownerId }]);
+    await device.waitFor(() => device.of(`${TYPED}.ready`).length === 1, 'the typed ready frame');
+    expect(device.of(`${TYPED}.ready`)[0]).toEqual({ type: `${TYPED}.ready`, maxChars: 4000, interruptResponse: false });
+    expect(harness.started).toEqual([]);
+
+    const sessionId = harness.sid();
+    await until(() => harness.service.attached(sessionId), 'the sideband');
+    device.end();
+    await closed(device);
+    // Delivery: the device was told, once. It is the host's word that the call stopped, not Foundry's confirmation.
+    expect(device.of('jarvis.live.ended')).toEqual([{ type: 'jarvis.live.ended', reason: 'end', jarvisSessionId: '1', grantId: ready.grantId }]);
+    expect(device.closedWith()).toEqual({ code: 1000, reason: 'Live ended' });
+    await until(() => harness.closes(sessionId) === 1, 'session.close at Foundry');
+    await until(() => harness.store.ended.length === 1, 'the conversation to end');
+    await quiet();
+    expect(harness.closes(sessionId)).toBe(1);
+    expect(harness.store.ended).toEqual([{ id: '1', usage: { allowWallClockFallback: false } }]);
+    expect(harness.binds[0]!.signal.aborted).toBe(true);
+    expect(harness.logged('voice.live_entry.ended')).toBe(1);
+    expect(harness.service.creates).toHaveLength(1);
+  });
+
+  it('also accepts an Entra bearer header with an explicit scope, the same as /voice', async () => {
+    const harness = await startHarness();
+    const device = harness.device({ path: '/voice/live?scope=windows', protocols: [VOICE_SUBPROTOCOL], headers: { Authorization: `Bearer ${ENTRA}` } });
+    await enter(harness, device);
+    expect(device.of('jarvis.live.entry')[0]).toMatchObject({ scope: 'windows' });
+    expect(harness.binds[0]!.grant.origin).toBe('windows');
+  });
+});
+
+describe('Live entry: refused identity and a client that carries no authority', () => {
+  it('refuses a device that is not the signed-in owner on an iPhone or Windows scope, with no conversation and no Foundry session', async () => {
+    const harness = await startHarness();
+    const cases: Array<{ name: string; options: Parameters<Harness['device']>[0]; status?: number; close?: readonly [number, string] }> = [
+      { name: 'no token', options: { protocols: [VOICE_SUBPROTOCOL] }, status: 401 },
+      { name: 'a token the verifier refuses', options: { token: 'nope.nope.nope' }, status: 401 },
+      { name: 'another signed-in user', options: { token: 'other.user.token' }, close: [1008, 'Forbidden'] },
+      { name: 'a query parameter that is not the scope', options: { path: '/voice/live?scope=iphone&endpoint=https%3A%2F%2Fexample.invalid' }, close: [1008, 'Unsupported voice query parameter'] },
+      { name: 'an unknown scope', options: { path: '/voice/live?scope=bogus' }, close: [1008, 'Invalid voice scope'] },
+      { name: 'the shared scope', options: { path: '/voice/live?scope=shared' }, close: [1008, 'Live needs an iPhone or Windows voice scope'] },
+      { name: 'no scope and nothing to infer it from', options: { path: '/voice/live' }, close: [1008, 'Live needs an iPhone or Windows voice scope'] },
+    ];
+    for (const { name, options, status, close } of cases) {
+      const device = harness.device(options);
+      await device.waitFor(() => device.refusedWith() !== undefined || device.closedWith() !== undefined, `${name} to be refused`);
+      if (status !== undefined) expect(device.refusedWith(), name).toBe(status);
+      if (close) expect(device.closedWith(), name).toEqual({ code: close[0], reason: close[1] });
+      // Not even the entry frame: the device learns nothing about Live.
+      expect(device.frames, name).toEqual([]);
+    }
+    await quiet();
+    expect(harness.store.created).toEqual([]);
+    expect(harness.binds).toEqual([]);
+    expect(harness.service.creates).toEqual([]);
+  });
+
+  it('closes a device that sends a provider endpoint, credential, origin, grant or any frame outside the handshake', async () => {
+    const harness = await startHarness();
+    const frames: Frame[] = [
+      { type: 'jarvis.live.offer', sdp: offerSdp(1), origin: 'windows', grant: { grantId: 'mine', video: ['camera'] }, endpoint: 'https://example.invalid', apiKey: 'secret' },
+      { type: 'jarvis.live.offer', sdp: '' },
+      { type: 'jarvis.live.offer', sdp: 'x'.repeat(LIVE_ENTRY_MAX_SDP_CHARS + 1) },
+      { type: 'jarvis.live.end', grantId: 'mine' },
+      { type: 'jarvis.live.create', baseUrl: 'https://example.invalid', model: 'gpt-realtime-2.1' },
+      { type: 'jarvis.live.state', state: 'live' },
+    ];
+    for (const frame of frames) {
+      const device = harness.device();
+      await device.waitFor(() => device.state() === 'entry', 'the entry frame');
+      device.sendRaw(JSON.stringify(frame));
+      await closed(device);
+      expect(device.closedWith(), JSON.stringify(frame).slice(0, 60)).toEqual({ code: 1008, reason: 'Invalid live event' });
+    }
+    const raw = harness.device();
+    await raw.waitFor(() => raw.state() === 'entry', 'the entry frame');
+    raw.sendRaw('not json');
+    await closed(raw);
+    expect(raw.closedWith()).toEqual({ code: 1008, reason: 'Invalid live event' });
+    await quiet();
+    expect(harness.store.created).toEqual([]);
+    expect(harness.service.creates).toEqual([]);
+    expect(harness.service.unauthorized).toEqual([]);
+  });
+
+  it('answers an offer the broker cannot use with a denial that leaves the entry open, and a corrected offer then enters', async () => {
+    const harness = await startHarness();
+    const device = harness.device();
+    await device.waitFor(() => device.state() === 'entry', 'the entry frame');
+    device.offer('this is not an sdp');
+    await device.waitFor(() => device.of('jarvis.live.refused').length === 1, 'the first refusal');
+    expect(device.of('jarvis.live.refused')[0]).toEqual({ type: 'jarvis.live.refused', status: 'denied', reason: 'invalid_offer' });
+    expect(device.state()).toBe('entry');
+    // Video needs a grant the client cannot give itself: the host mints the grant with no media.
+    device.offer(offerSdp(2, ['audio', 'video', 'application']));
+    await device.waitFor(() => device.of('jarvis.live.refused').length === 2, 'the second refusal');
+    expect(device.of('jarvis.live.refused')[1]).toEqual({ type: 'jarvis.live.refused', status: 'denied', reason: 'video_not_permitted' });
+    expect(harness.service.creates).toEqual([]);
+    device.offer(offerSdp(3));
+    await device.waitFor(() => device.state() === 'live', 'ready after a corrected offer');
+    expect(harness.service.creates).toHaveLength(1);
+    // One conversation for the whole call, however many offers it took.
+    expect(harness.store.created).toHaveLength(1);
+    device.end();
+    await closed(device);
+    await until(() => harness.store.ended.length === 1, 'the conversation to end');
+  });
+});
+
+describe('Live entry: a second device replaces the first and an old or forged grant is dead', () => {
+  it('ends the first call as replaced, closes its session once, and rejects a control that carries the old grant, session or epoch', async () => {
+    const harness = await startHarness();
+    const first = harness.device();
+    const firstCall = await enter(harness, first);
+
+    const second = harness.device();
+    const secondCall = await enter(harness, second, 2);
+    expect(secondCall.grantId).not.toBe(firstCall.grantId);
+    expect(secondCall.jarvisSessionId).toBe('2');
+    expect(first.of('jarvis.live.ended')).toEqual([{ type: 'jarvis.live.ended', reason: 'replaced', jarvisSessionId: '1', grantId: firstCall.grantId }]);
+    await closed(first);
+    expect(first.closedWith()).toEqual({ code: 1000, reason: 'Live replaced' });
+    await until(() => harness.closes(firstCall.sessionId) === 1, 'the first session to be closed');
+    await until(() => harness.store.ended.length === 1, 'the first conversation to end');
+    expect(harness.store.ended).toEqual([{ id: '1', usage: { allowWallClockFallback: false } }]);
+    expect(harness.closes(secondCall.sessionId)).toBe(0);
+
+    // Each of these reaches the real broker through the real entry and is refused there, so nothing is stopped.
+    const stale = second.control('jarvis.live.stop', { target: { kind: 'speech' } }, { grantId: firstCall.grantId });
+    const foreign = second.control('jarvis.live.stop', { target: { kind: 'speech' } }, { jarvisSessionId: firstCall.jarvisSessionId });
+    const old = second.control('jarvis.live.stop', { target: { kind: 'speech' } }, { epoch: 99 });
+    await second.waitFor(() => second.results.size === 3, 'three control results');
+    expect(second.results.get(stale)).toMatchObject({ for: 'jarvis.live.stop', result: { status: 'rejected', reason: 'stale_grant' } });
+    expect(second.results.get(foreign)).toMatchObject({ result: { status: 'rejected', reason: 'session_mismatch' } });
+    expect(second.results.get(old)).toMatchObject({ result: { status: 'rejected', reason: 'stale_epoch' } });
+    const fine = second.control('jarvis.live.stop', { target: { kind: 'speech' } });
+    await second.waitFor(() => second.results.has(fine), 'the valid control result');
+    expect((second.results.get(fine)!.result as Frame).status).not.toBe('rejected');
+    expect(harness.service.creates).toHaveLength(2);
+  });
+
+  it('answers a control before any offer with not_live and never reaches Foundry', async () => {
+    const harness = await startHarness();
+    const device = harness.device();
+    await device.waitFor(() => device.state() === 'entry', 'the entry frame');
+    const request = device.control('jarvis.live.hangup', {});
+    await device.waitFor(() => device.results.has(request), 'the control result');
+    expect(device.results.get(request)).toEqual({ type: 'jarvis.live.control.result', for: 'jarvis.live.hangup', requestId: request, result: { status: 'rejected', reason: 'not_live' } });
+    device.sendTyped('Too early');
+    expect(device.typed.view().phase).toBe('editing');
+    expect(harness.service.creates).toEqual([]);
+    expect(harness.store.created).toEqual([]);
+  });
+});
+
+describe('Live entry: End before ready', () => {
+  it('stops a call whose conversation is still being created: nothing reaches Foundry, no ready is sent, the conversation ends once', async () => {
+    const harness = await startHarness();
+    const gate = harness.store.hold();
+    harness.gates.push(gate);
+    const device = harness.device();
+    await device.waitFor(() => device.state() === 'entry', 'the entry frame');
+    device.offer(offerSdp(1));
+    await until(() => harness.store.created.length === 1, 'the conversation request');
+    device.end();
+    await closed(device);
+    gate.release();
+    await until(() => harness.store.ended.length === 1, 'the conversation to end');
+    await quiet();
+    expect(device.of('jarvis.live.ended')).toEqual([{ type: 'jarvis.live.ended', reason: 'end' }]);
+    expect(device.of('jarvis.live.ready')).toEqual([]);
+    expect(harness.store.ended).toEqual([{ id: '1', usage: { allowWallClockFallback: false } }]);
+    expect(harness.binds).toEqual([]);
+    expect(harness.service.creates).toEqual([]);
+    expect(harness.service.sessionIds()).toEqual([]);
+  });
+
+  it('stops a call whose Foundry session is still being created: the late session is closed exactly once and the device never gets ready', async () => {
+    const harness = await startHarness();
+    const held = harness.service.holdNextCreate();
+    harness.gates.push(held);
+    const device = harness.device();
+    await device.waitFor(() => device.state() === 'entry', 'the entry frame');
+    device.offer(offerSdp(1));
+    await until(() => harness.binds.length === 1, 'the grant to be minted');
+    await quiet(75);
+    expect(harness.service.creates).toEqual([]);
+    device.end();
+    await closed(device);
+    expect(device.of('jarvis.live.ended')).toEqual([expect.objectContaining({ type: 'jarvis.live.ended', reason: 'end' })]);
+
+    held.release();
+    await until(() => harness.service.sessionIds().length === 1, 'the late Foundry session');
+    const sessionId = harness.sid();
+    // The broker saw its call end while the create was in flight, so it hands the late session to the host's orphan close.
+    await until(() => harness.closes(sessionId) === 1, 'the orphan close request');
+    harness.service.closeSession(sessionId, 'close_requested', { input_tokens: 12 });
+    await until(() => harness.logged('voice.live_entry.orphan_closed') === 1, 'the orphan close to be confirmed');
+    await quiet();
+    expect(harness.closes(sessionId)).toBe(1);
+    expect(harness.service.sessionIds()).toEqual([sessionId]);
+    expect(device.of('jarvis.live.ready')).toEqual([]);
+    await until(() => harness.store.ended.length === 1, 'the conversation to end');
+    expect(harness.store.ended).toHaveLength(1);
+  });
+});
+
+describe('Live entry: a dropped sideband, a stale reconnect and the orphan cleanup', () => {
+  async function dropped(harness: Harness, device: LiveDevice, sessionId: string): Promise<void> {
+    harness.service.dropSideband(sessionId);
+    await device.waitFor(() => device.of('jarvis.live.state').some(frame => frame.state === 'degraded'), 'the degraded state');
+  }
+  async function failedReattach(harness: Harness, delay: number): Promise<void> {
+    harness.service.failNextAttach(503);
+    const before = harness.refusedAttaches();
+    // The broker arms the next timer a moment after the previous attach settled, so keep moving the manual clock until this one was refused.
+    await until(() => {
+      if (harness.refusedAttaches() === before + 1) return true;
+      harness.clock.advance(delay);
+      return false;
+    }, 'the refused reattach');
+  }
+
+  it('recovers on the same Foundry session when the sideband comes back, with no second session and no close', async () => {
+    const harness = await startHarness();
+    const device = harness.device();
+    const call = await enter(harness, device);
+    await dropped(harness, device, call.sessionId);
+    expect(device.of('jarvis.live.state')).toEqual([expect.objectContaining({ state: 'degraded', grantId: call.grantId, epoch: 1 })]);
+    await until(() => {
+      if (device.of('jarvis.live.state').some(frame => frame.state === 'live')) return true;
+      harness.clock.advance(PROPOSED_LIVE_BOUNDS.reattachDelaysMs[0]!);
+      return false;
+    }, 'the live state again');
+    expect(device.state()).toBe('live');
+    expect(harness.service.creates).toHaveLength(1);
+    expect(harness.closes(call.sessionId)).toBe(0);
+    expect(harness.store.ended).toEqual([]);
+  });
+
+  it('gives up after three refused reattaches, closes the unreachable session once through the broker cleanup, and a new offer is a new epoch', async () => {
+    const harness = await startHarness();
+    const device = harness.device();
+    const call = await enter(harness, device);
+    await dropped(harness, device, call.sessionId);
+    for (const delay of PROPOSED_LIVE_BOUNDS.reattachDelaysMs) await failedReattach(harness, delay);
+    await device.waitFor(() => device.state() === 'between', 'the epoch to end');
+    expect(device.of('jarvis.live.session.ended')).toEqual([expect.objectContaining({ reason: 'sideband_lost', reconnectable: true, epoch: 1, grantId: call.grantId })]);
+
+    // The broker could not tell Foundry (no sideband), so it reports the session as an orphan and the host closes it, once, bounded.
+    await until(() => harness.closes(call.sessionId) === 1, 'the orphan close request');
+    harness.service.closeSession(call.sessionId, 'close_requested', { input_tokens: 12 });
+    await until(() => harness.logged('voice.live_entry.orphan_closed') === 1, 'the orphan close to be confirmed');
+    expect(harness.logged('voice.live_entry.orphan_unconfirmed')).toBe(0);
+
+    device.offer(offerSdp(2));
+    await device.waitFor(() => device.state() === 'live', 'the second epoch');
+    expect(device.binding()).toMatchObject({ grantId: call.grantId, epoch: 2 });
+    expect(harness.service.creates).toHaveLength(2);
+    const second = harness.sid();
+    expect(second).not.toBe(call.sessionId);
+    await until(() => harness.service.attached(second), 'the second sideband');
+    // The new offer arrived in time: the wait it answered ends nothing.
+    harness.clock.advance(PROPOSED_LIVE_BOUNDS.reofferMs);
+    await quiet();
+    expect(device.of('jarvis.live.ended')).toEqual([]);
+    device.end();
+    await closed(device);
+    await until(() => harness.closes(second) === 1, 'the second session to be closed');
+    await until(() => harness.store.ended.length === 1, 'the conversation to end');
+    await quiet();
+    expect(harness.closes(call.sessionId)).toBe(1);
+    expect(harness.closes(second)).toBe(1);
+    expect(harness.store.ended).toHaveLength(1);
+  });
+
+  it.each(['the sideband cannot be reattached', 'Foundry reports the connection lost'])(
+    'ends the whole call when %s and no new offer follows, so a new call can start',
+    async loss => {
+      const harness = await startHarness();
+      const device = harness.device();
+      const call = await enter(harness, device);
+      if (loss === 'Foundry reports the connection lost') harness.service.closeSession(call.sessionId, 'connection_lost');
+      else {
+        await dropped(harness, device, call.sessionId);
+        for (const delay of PROPOSED_LIVE_BOUNDS.reattachDelaysMs) await failedReattach(harness, delay);
+      }
+      await device.waitFor(() => device.state() === 'between', 'the epoch to end');
+      harness.clock.advance(PROPOSED_LIVE_BOUNDS.reofferMs - 1);
+      await quiet();
+      expect(device.of('jarvis.live.ended')).toEqual([]);
+      expect(device.closedWith()).toBeUndefined();
+
+      harness.clock.advance(1);
+      await closed(device);
+      expect(device.of('jarvis.live.ended')).toEqual([expect.objectContaining({ reason: 'session_lost', grantId: call.grantId })]);
+      await until(() => harness.store.ended.length === 1, 'the conversation to end');
+
+      // Nothing waits for Foundry to confirm the first session: the next call opens at once.
+      const next = harness.device();
+      const second = await enter(harness, next, 2);
+      expect(second.grantId).not.toBe(call.grantId);
+      expect(second.sessionId).not.toBe(call.sessionId);
+
+      // The unreachable session is never confirmed closed. Its cleanup gives up on its own without touching the new call.
+      if (loss === 'the sideband cannot be reattached') {
+        await until(() => {
+          if (harness.logged('voice.live_entry.orphan_unconfirmed') === 1) return true;
+          harness.clock.advance(250);
+          return false;
+        }, 'the unconfirmed orphan');
+        expect(harness.logged('voice.live_entry.orphan_closed')).toBe(0);
+        expect(next.of('jarvis.live.ended')).toEqual([]);
+        expect(next.state()).toBe('live');
+      }
+    },
+  );
+
+  it('waits for work that outlives the lost session before it ends the call, and never stops it', async () => {
+    const harness = await startHarness();
+    const device = harness.device();
+    const call = await enter(harness, device);
+    harness.voiceAsk(call.sessionId, 'delegation-1', 'call-1');
+    await until(() => harness.started.length === 1, 'the provider turn');
+    harness.service.closeSession(call.sessionId, 'connection_lost');
+    await device.waitFor(() => device.state() === 'between', 'the epoch to end');
+
+    for (let window = 0; window < 3; window += 1) harness.clock.advance(PROPOSED_LIVE_BOUNDS.reofferMs);
+    await quiet();
+    expect(device.of('jarvis.live.ended')).toEqual([]);
+    expect(harness.started[0]!.signal.aborted).toBe(false);
+    expect(harness.cancels).toEqual([]);
+
+    harness.held.get('call-1')!('Your next meeting is at ten.');
+    await until(() => {
+      if (device.of('jarvis.live.ended').length === 1) return true;
+      harness.clock.advance(PROPOSED_LIVE_BOUNDS.reofferMs);
+      return false;
+    }, 'the call to end after the work');
+    expect(device.of('jarvis.live.ended')).toEqual([expect.objectContaining({ reason: 'session_lost' })]);
+    expect(harness.cancels).toEqual([]);
+  });
+
+  it('keeps an old epoch out of the new call: its end arrives after the new ready and is stale, and its controls are refused', async () => {
+    const harness = await startHarness();
+    const device = harness.device();
+    const call = await enter(harness, device);
+    device.offer(offerSdp(2));
+    await device.waitFor(() => device.of('jarvis.live.ready').length === 2, 'the second ready');
+    await device.waitFor(() => device.stale.length > 0, 'the old epoch frame');
+    expect(device.binding()).toMatchObject({ grantId: call.grantId, epoch: 2 });
+    // Hold-queue order: nothing about epoch 1 may reach the device before epoch 2's ready, so it cannot end the new call.
+    const order = types(device.frames).filter(type => type === 'jarvis.live.ready' || type === 'jarvis.live.session.ended');
+    expect(order).toEqual(['jarvis.live.ready', 'jarvis.live.ready', 'jarvis.live.session.ended']);
+    expect(device.stale).toEqual([expect.objectContaining({ type: 'jarvis.live.session.ended', reason: 'replaced', epoch: 1 })]);
+    expect(device.state()).toBe('live');
+    await until(() => harness.closes(call.sessionId) === 1, 'the old session to be closed');
+    expect(harness.service.creates).toHaveLength(2);
+
+    const old = device.control('jarvis.live.stop', { target: { kind: 'speech' } }, { epoch: 1 });
+    await device.waitFor(() => device.results.has(old), 'the old-epoch result');
+    expect(device.results.get(old)).toMatchObject({ result: { status: 'rejected', reason: 'stale_epoch' } });
+    await quiet();
+    expect(harness.store.ended).toEqual([]);
+    expect(harness.store.created).toHaveLength(1);
+  });
+});
+
+describe('Live entry: the broker\'s grant on every envelope and one closer per orphan', () => {
+  const unconfirmed = (harness: Harness, why: string) => harness.logs.filter(line => line.includes('"msg":"voice.live_entry.orphan_unconfirmed"') && line.includes(`"why":"${why}"`)).length;
+  const outcomes = (harness: Harness) => harness.logged('voice.live_entry.orphan_closed') + harness.logged('voice.live_entry.orphan_unconfirmed');
+  // Moves the manual clock a step at a time until the check holds: the broker arms its next timer a moment after the last one fired.
+  const advanceUntil = (harness: Harness, ms: number, check: () => boolean, what: string) => until(() => {
+    if (check()) return true;
+    harness.clock.advance(ms);
+    return false;
+  }, what);
+
+  it.each([
+    { client: 'iPhone', token: iphoneToken, scope: 'iphone' },
+    { client: 'Windows', token: windowsToken, scope: 'windows' },
+  ])('$client: ready carries the broker\'s session, grant and epoch on connect and on resume, one grant authors both Foundry bodies, and the control envelope is that binding', async ({ token, scope }) => {
+    const harness = await startHarness();
+    const device = harness.device({ token, path: '/voice/live' });
+    await enter(harness, device);
+    const grant = harness.binds[0]!.grant;
+    expect(grant.origin).toBe(scope);
+    const envelope = (epoch: number) => ({ type: 'jarvis.live.ready', jarvisSessionId: grant.jarvisSessionId, grantId: grant.grantId, epoch, sdpAnswer: expect.stringContaining('v=0'), video: false });
+    expect(device.of('jarvis.live.ready')).toEqual([envelope(1)]);
+
+    device.offer(offerSdp(2));
+    await device.waitFor(() => device.of('jarvis.live.ready').length === 2, 'the resumed ready');
+    expect(device.of('jarvis.live.ready')).toEqual([envelope(1), envelope(2)]);
+    // The same grant on resume: nothing was minted or bound a second time, and the Foundry body is the server's, authored for it twice.
+    expect(harness.binds).toHaveLength(1);
+    expect(harness.configGrants).toEqual([grant, grant]);
+    expect(harness.service.creates.map(created => created.session)).toEqual([harness.sessionConfig(), harness.sessionConfig()]);
+
+    const current = device.control('jarvis.live.stop', { target: { kind: 'speech' } });
+    const previous = device.control('jarvis.live.stop', { target: { kind: 'speech' } }, { epoch: 1 });
+    await device.waitFor(() => device.results.has(current) && device.results.has(previous), 'both control results');
+    expect(device.results.get(current)).toMatchObject({ type: 'jarvis.live.control.result', for: 'jarvis.live.stop', requestId: current });
+    expect((device.results.get(current)!.result as Frame).status).not.toBe('rejected');
+    expect(device.results.get(previous)).toMatchObject({ result: { status: 'rejected', reason: 'stale_epoch' } });
+  });
+
+  it('a create that finishes after its deadline is one orphan with one closer: the device was already sent to the ordinary route, and nothing closes it twice', async () => {
+    const harness = await startHarness();
+    const held = harness.service.holdNextCreate();
+    harness.gates.push(held);
+    harness.ignoreNextCreateAbort();
+    const device = harness.device();
+    await device.waitFor(() => device.state() === 'entry', 'the entry frame');
+    device.offer(offerSdp(1));
+    await until(() => harness.binds.length === 1, 'the grant to be minted');
+    await advanceUntil(harness, PROPOSED_LIVE_BOUNDS.createMs, () => device.of('jarvis.live.refused').length === 1, 'the refusal at the create deadline');
+    expect(device.of('jarvis.live.refused')).toEqual([{ type: 'jarvis.live.refused', status: 'fallback', reason: 'create_failed' }]);
+    await closed(device);
+    expect(harness.logged('voice.live_entry.orphan_reported')).toBe(0);
+
+    held.release();
+    await until(() => harness.service.sessionIds().length === 1, 'the late Foundry session');
+    const sessionId = harness.sid();
+    await until(() => harness.closes(sessionId) === 1, 'the closer\'s session.close');
+    harness.service.closeSession(sessionId, 'close_requested', { input_tokens: 5 });
+    await until(() => harness.logged('voice.live_entry.orphan_closed') === 1, 'the close to be confirmed');
+    await until(() => harness.store.ended.length === 1, 'the conversation to end');
+    await quiet();
+    expect(harness.closes(sessionId)).toBe(1);
+    expect(harness.logged('voice.live_entry.orphan_reported')).toBe(1);
+    expect(outcomes(harness)).toBe(1);
+    expect(device.of('jarvis.live.ready')).toEqual([]);
+  });
+
+  it('a sideband attach that fails, or comes back after its deadline, leaves one orphan and one closer each, never a ready and never a second close', async () => {
+    const harness = await startHarness();
+    harness.service.failNextAttach(503);
+    const first = harness.device();
+    await first.waitFor(() => first.state() === 'entry', 'the entry frame');
+    first.offer(offerSdp(1));
+    await first.waitFor(() => first.of('jarvis.live.refused').length === 1, 'the refusal');
+    expect(first.of('jarvis.live.refused')).toEqual([{ type: 'jarvis.live.refused', status: 'fallback', reason: 'sideband_unavailable' }]);
+    const failed = harness.sid();
+    await until(() => harness.closes(failed) === 1, 'the closer\'s session.close');
+    harness.service.closeSession(failed, 'close_requested');
+    await until(() => harness.logged('voice.live_entry.orphan_closed') === 1, 'the close to be confirmed');
+
+    const gate = harness.holdNextAttach();
+    harness.gates.push(gate);
+    const second = harness.device();
+    await second.waitFor(() => second.state() === 'entry', 'the second entry frame');
+    second.offer(offerSdp(1));
+    await until(() => harness.service.sessionIds().length === 2, 'the second Foundry session');
+    const late = harness.sid();
+    await advanceUntil(harness, PROPOSED_LIVE_BOUNDS.attachMs, () => second.of('jarvis.live.refused').length === 1, 'the refusal at the attach deadline');
+    expect(second.of('jarvis.live.refused')).toEqual([{ type: 'jarvis.live.refused', status: 'fallback', reason: 'sideband_unavailable' }]);
+    await until(() => harness.closes(late) === 1, 'the closer\'s session.close');
+    harness.service.closeSession(late, 'close_requested');
+    await until(() => harness.logged('voice.live_entry.orphan_closed') === 2, 'the close to be confirmed');
+    gate.release();
+    await quiet(75);
+    expect(first.of('jarvis.live.ready')).toEqual([]);
+    expect(second.of('jarvis.live.ready')).toEqual([]);
+    expect(harness.closes(failed)).toBe(1);
+    expect(harness.closes(late)).toBe(1);
+    expect(harness.logged('voice.live_entry.orphan_reported')).toBe(2);
+    expect(outcomes(harness)).toBe(2);
+  });
+
+  it('a close Foundry never confirms is retried on the reattach schedule and then reported unconfirmed once: End did not wait, and nothing says closed', async () => {
+    const harness = await startHarness();
+    const device = harness.device();
+    const call = await enter(harness, device);
+    device.end();
+    await closed(device);
+    // The device was told at once: the cleanup is not on its path.
+    expect(device.of('jarvis.live.ended')).toEqual([{ type: 'jarvis.live.ended', reason: 'end', jarvisSessionId: call.jarvisSessionId, grantId: call.grantId }]);
+    await until(() => harness.closes(call.sessionId) === 1, 'session.close at Foundry');
+    expect(harness.logged('voice.live_entry.orphan_reported')).toBe(0);
+    expect(harness.logged('voice.live_entry.epoch_ended')).toBe(1);
+
+    // Small steps: one jump past an attach deadline would make that attach the failure instead of the missing confirmation.
+    const step = (check: () => boolean, what: string) => advanceUntil(harness, 250, check, what);
+    await step(() => harness.logged('voice.live_entry.orphan_reported') === 1, 'the broker\'s close deadline');
+    // One attempt, then one more after each reattach delay: a close that was sent but never confirmed is asked for again.
+    for (let attempt = 1; attempt <= PROPOSED_LIVE_BOUNDS.reattachDelaysMs.length + 1; attempt += 1) {
+      await step(() => harness.closes(call.sessionId) === 1 + attempt, `the closer's session.close, attempt ${attempt}`);
+      expect(outcomes(harness)).toBe(0);
+      await step(() => harness.logged('voice.live_entry.orphan_attempt') === attempt, `the closer's close deadline, attempt ${attempt}`);
+    }
+    await until(() => outcomes(harness) === 1, 'the unconfirmed outcome');
+    await quiet();
+    expect(harness.logged('voice.live_entry.orphan_reported')).toBe(1);
+    expect(unconfirmed(harness, 'no_confirmation')).toBe(1);
+    expect(harness.logs.some(line => line.includes('"msg":"voice.live_entry.orphan_unconfirmed"') && line.includes('"attempts":4'))).toBe(true);
+    expect(harness.logged('voice.live_entry.orphan_closed')).toBe(0);
+    // The broker's own session.close, then one per closer attempt.
+    expect(harness.closes(call.sessionId)).toBe(1 + PROPOSED_LIVE_BOUNDS.reattachDelaysMs.length + 1);
+    expect(harness.store.ended).toHaveLength(1);
+  });
+
+  it('a hangup that lands after the sideband dropped is closed by a retried orphan close, and the log tells a session Foundry closed from one it did not', async () => {
+    const harness = await startHarness();
+    const device = harness.device();
+    const call = await enter(harness, device);
+    harness.service.dropSideband(call.sessionId);
+    await device.waitFor(() => device.of('jarvis.live.state').some(frame => frame.state === 'degraded'), 'the degraded state');
+    expect(harness.logs.some(line => line.includes('"msg":"voice.live_entry.sideband"') && line.includes('"outcome":"dropped"') && line.includes('"closeCode":1006'))).toBe(true);
+
+    // The first attach to put the close on is refused, the second is let through: the incident's shape.
+    harness.service.failNextAttach(503);
+    device.end();
+    await closed(device);
+    await until(() => harness.logged('voice.live_entry.orphan_reported') === 1, 'the orphan');
+    await until(() => harness.logs.some(line => line.includes('"msg":"voice.live_entry.orphan_attempt"') && line.includes('"why":"attach_rejected"') && line.includes('"httpStatus":503')), 'the refused first attempt');
+    expect(harness.closes(call.sessionId)).toBe(0);
+    expect(outcomes(harness)).toBe(0);
+    await advanceUntil(harness, 250, () => harness.closes(call.sessionId) === 1, 'the retry after the first reattach delay');
+    harness.service.closeSession(call.sessionId, 'close_requested', { seconds: 46 });
+    await until(() => harness.logged('voice.live_entry.orphan_closed') === 1, 'the close to be confirmed');
+    expect(harness.logs.some(line => line.includes('"msg":"voice.live_entry.orphan_closed"') && line.includes('"attempts":2'))).toBe(true);
+    // Foundry's own reason and provider-reported duration are on the line that says the session is closed, as on a sideband close.
+    expect(harness.logs.some(line => line.includes('"msg":"voice.live_entry.orphan_closed"') && line.includes('"reason":"close_requested"') && line.includes('"seconds":46'))).toBe(true);
+    expect(harness.logged('voice.live_entry.orphan_unconfirmed')).toBe(0);
+    expect(harness.logs.some(line => line.includes(call.sessionId))).toBe(false);
+  });
+
+  it('a device lost while the sideband is down still gets its Foundry session closed: one orphan, one confirmed closer, and the conversation kept for its return', async () => {
+    const harness = await startHarness();
+    const device = harness.device();
+    const call = await enter(harness, device);
+    harness.service.dropSideband(call.sessionId);
+    await device.waitFor(() => device.of('jarvis.live.state').some(frame => frame.state === 'degraded'), 'the degraded state');
+    device.close();
+    await until(() => harness.logged('voice.live_entry.orphan_reported') === 1, 'the orphan');
+    await until(() => harness.closes(call.sessionId) === 1, 'the closer\'s session.close');
+    expect(outcomes(harness)).toBe(0);
+    harness.service.closeSession(call.sessionId, 'close_requested', { seconds: 30 });
+    await until(() => harness.logged('voice.live_entry.orphan_closed') === 1, 'the close to be confirmed');
+    await quiet();
+    expect(harness.logged('voice.live_entry.orphan_reported')).toBe(1);
+    expect(harness.closes(call.sessionId)).toBe(1);
+    expect(unconfirmed(harness, 'no_confirmation') + unconfirmed(harness, 'attach_timeout')).toBe(0);
+    expect(harness.logs.some(line => line.includes('"msg":"voice.live_entry.orphan_closed"') && line.includes('"seconds":30'))).toBe(true);
+    expect(harness.store.ended).toEqual([]);
+  });
+
+  it('an End while the sideband attach is still in flight closes the Foundry session once: the device never gets ready, and the late link is dropped', async () => {
+    const harness = await startHarness();
+    const gate = harness.holdNextAttach();
+    harness.gates.push(gate);
+    const device = harness.device();
+    await device.waitFor(() => device.state() === 'entry', 'the entry frame');
+    device.offer(offerSdp(1));
+    await until(() => harness.service.sessionIds().length === 1, 'the Foundry session');
+    const sessionId = harness.sid();
+    device.end();
+    await closed(device);
+    await until(() => harness.closes(sessionId) === 1, 'the closer\'s session.close');
+    harness.service.closeSession(sessionId, 'close_requested', { seconds: 15 });
+    await until(() => harness.logged('voice.live_entry.orphan_closed') === 1, 'the close to be confirmed');
+    gate.release();
+    await quiet(75);
+    expect(device.of('jarvis.live.ready')).toEqual([]);
+    expect(harness.closes(sessionId)).toBe(1);
+    expect(harness.logged('voice.live_entry.orphan_reported')).toBe(1);
+    expect(outcomes(harness)).toBe(1);
+  });
+
+  it('the log sets Foundry\'s own seconds beside the seconds this host measured, and a bare session.closed is still logged as the close it is', async () => {
+    const harness = await startHarness();
+    const device = harness.device();
+    const call = await enter(harness, device);
+    harness.clock.advance(60_000);
+    harness.service.emit(call.sessionId, { type: 'session.usage.updated', usage: { seconds: 60 } });
+    await until(() => harness.logged('voice.live_entry.session_usage') === 1, 'the cumulative usage');
+    harness.clock.advance(156_400);
+    device.end();
+    await closed(device);
+    await until(() => harness.closes(call.sessionId) === 1, 'session.close at Foundry');
+    harness.service.closeSession(call.sessionId, 'close_requested', { seconds: 216 });
+    await until(() => harness.logged('voice.live_entry.session_closed') === 1, 'the confirmed close');
+    const line = (message: string) => harness.logs.find(entry => entry.includes(`"msg":"${message}"`)) ?? '';
+    expect(line('voice.live_entry.session_usage')).toContain('"seconds":60');
+    expect(line('voice.live_entry.epoch_ended')).toContain('"callSeconds":216.4');
+    expect(line('voice.live_entry.session_closed')).toContain('"reason":"close_requested"');
+    expect(line('voice.live_entry.session_closed')).toContain('"seconds":216');
+    expect(line('voice.live_entry.session_closed')).toContain('"callSeconds":216.4');
+    expect(harness.logged('voice.live_entry.orphan_reported')).toBe(0);
+
+    const bare = await startHarness();
+    const other = bare.device();
+    const second = await enter(bare, other);
+    bare.service.emit(second.sessionId, { type: 'session.closed' });
+    await until(() => bare.logged('voice.live_entry.session_closed') === 1, 'the bare close');
+    expect(bare.logs.find(entry => entry.includes('"msg":"voice.live_entry.session_closed"'))).toContain('"reason":"unknown"');
+    expect(bare.logs.find(entry => entry.includes('"msg":"voice.live_entry.session_closed"'))).not.toContain('"seconds"');
+  });
+
+  it('a teardown while a closer is running waits for it, once: the shutdown ends when Foundry confirms and the close is not repeated', async () => {
+    const harness = await startHarness();
+    const device = harness.device();
+    const call = await enter(harness, device);
+    harness.service.dropSideband(call.sessionId);
+    await device.waitFor(() => device.of('jarvis.live.state').some(frame => frame.state === 'degraded'), 'the degraded state');
+    // Every reattach is refused, so the broker gives the session up with no sideband to close it on: an orphan, one closer.
+    for (const delay of PROPOSED_LIVE_BOUNDS.reattachDelaysMs) {
+      harness.service.failNextAttach(503);
+      const before = harness.refusedAttaches();
+      await advanceUntil(harness, delay, () => harness.refusedAttaches() === before + 1, 'the refused reattach');
+    }
+    await device.waitFor(() => device.state() === 'between', 'the epoch to end');
+    await until(() => harness.closes(call.sessionId) === 1, 'the closer\'s session.close');
+    expect(harness.logged('voice.live_entry.orphan_closed')).toBe(0);
+
+    let down = false;
+    const shutdown = harness.app.close().then(() => { down = true; });
+    await quiet(75);
+    expect(down).toBe(false);
+    expect(harness.logged('voice.live_entry.orphan_closed')).toBe(0);
+    harness.service.closeSession(call.sessionId, 'close_requested');
+    await shutdown;
+    expect(harness.logged('voice.live_entry.orphan_closed')).toBe(1);
+    expect(harness.closes(call.sessionId)).toBe(1);
+    expect(harness.logged('voice.live_entry.orphan_reported')).toBe(1);
+    expect(outcomes(harness)).toBe(1);
+  });
+
+  describe('Usage: the host records each provider session once', () => {
+    const sessionsOf = (...calls: ReadonlyArray<{ readonly sessionId: string }>) => calls.map(call => call.sessionId);
+    // The provider session id is the key of the row and is nothing a client or a log may see.
+    const keepsProviderIdsInternal = (harness: Harness, devices: readonly LiveDevice[], ids: readonly string[]) => {
+      const everything = [...harness.logs, ...devices.flatMap(device => device.frames.map(frame => JSON.stringify(frame)))];
+      for (const id of ids) expect(everything.some(text => text.includes(id))).toBe(false);
+    };
+
+    it('records two ended calls with the provider seconds apart from the host\'s elapsed seconds and closure unconfirmed, then each receipt confirms its own row once', async () => {
+      const harness = await startHarness({ usage: true });
+      const ended = async (seconds: number, elapsedMs: number, count: number) => {
+        const device = harness.device();
+        const call = await enter(harness, device);
+        harness.clock.advance(60_000);
+        harness.service.emit(call.sessionId, { type: 'session.usage.updated', usage: { seconds } });
+        await until(() => harness.logged('voice.live_entry.session_usage') === count, 'the cumulative usage');
+        harness.clock.advance(elapsedMs - 60_000);
+        device.end();
+        await closed(device);
+        await until(() => harness.logged('voice.live_entry.epoch_ended') === count, 'the epoch to end');
+        await until(() => harness.closes(call.sessionId) === 1, 'session.close at Foundry');
+        return { call, device };
+      };
+      const a = await ended(216, 291_400, 1);
+      const b = await ended(46, 61_400, 2);
+      await until(() => harness.usageRows().length === 2 && harness.usageRows().every(row => row.endedAt !== null), 'both rows to be recorded');
+
+      // No receipt yet: the provider's seconds are known and the host's elapsed seconds are its own estimate, and nothing is confirmed.
+      expect(harness.usageRows().map(row => row.providerSessionId).sort()).toEqual(sessionsOf(a.call, b.call).sort());
+      expect(summarizeLiveUsage(harness.usageRows())).toMatchObject({
+        calls: 2, providerSeconds: 262, elapsedSeconds: 352.8, unreportedCalls: 0, unconfirmedCalls: 2, mayStillBeCharging: true,
+        cost: { status: 'unverified', usd: null, dkk: null },
+      });
+      expect(harness.usageRows().every(row => !row.providerSecondsFinal && row.closure === 'unconfirmed')).toBe(true);
+
+      // Whether a receipt arrives on the sideband or through the orphan closer depends on the call's teardown; the row is the same.
+      harness.service.closeSession(a.call.sessionId, 'close_requested', { seconds: 216 });
+      await until(() => harness.usageRows().filter(row => row.closure === 'confirmed').length === 1, 'the first row to confirm');
+      expect(summarizeLiveUsage(harness.usageRows())).toMatchObject({ providerSeconds: 262, unconfirmedCalls: 1, mayStillBeCharging: true });
+      harness.service.closeSession(b.call.sessionId, 'close_requested', { seconds: 46 });
+      await until(() => harness.usageRows().every(row => row.closure === 'confirmed'), 'the second row to confirm');
+      expect(summarizeLiveUsage(harness.usageRows())).toMatchObject({ calls: 2, providerSeconds: 262, unconfirmedCalls: 0, mayStillBeCharging: false });
+      expect(harness.usageRows().map(row => [row.providerSeconds, row.providerSecondsFinal]).sort()).toEqual([[216, true], [46, true]].sort());
+      keepsProviderIdsInternal(harness, [a.device, b.device], sessionsOf(a.call, b.call));
+    });
+
+    // UNPROVEN on Foundry: whether an idle video section or a shared track bills. What the host does is fixed here: its row has no video field,
+    // so a call that reserved video and shared it is recorded as the provider reports it, exactly as an audio call is. SIMULATED: the figures.
+    it('records a call that reserved video and switched sources exactly as an audio call: the provider seconds and the closure, with no video line or estimate', async () => {
+      const harness = await startHarness({ usage: true });
+      const reservedDevice = harness.device();
+      await reservedDevice.waitFor(() => reservedDevice.state() === 'entry', 'the entry frame');
+      reservedDevice.offer(offerSdp(1, ['audio', 'video', 'application']), { reserveVideo: true });
+      await reservedDevice.waitFor(() => reservedDevice.state() === 'live', 'jarvis.live.ready');
+      const reserved = { ...reservedDevice.binding()!, sessionId: harness.sid() };
+      await until(() => harness.service.attached(reserved.sessionId), 'the sideband');
+      for (const [source, state] of [['camera', 'started'], ['screen', 'started'], ['screen', 'stopped']] as const) {
+        const id = reservedDevice.control('jarvis.live.share', { source, state });
+        await reservedDevice.waitFor(() => reservedDevice.results.has(id), `the ${source} ${state} result`);
+        expect(reservedDevice.results.get(id)!.result).toMatchObject({ status: 'applied' });
+      }
+      reservedDevice.end();
+      await closed(reservedDevice);
+      await until(() => harness.closes(reserved.sessionId) === 1, 'session.close at Foundry');
+      harness.service.closeSession(reserved.sessionId, 'close_requested', { seconds: 90 });
+
+      const audioDevice = harness.device();
+      const audio = await enter(harness, audioDevice);
+      audioDevice.end();
+      await closed(audioDevice);
+      await until(() => harness.closes(audio.sessionId) === 1, 'session.close at Foundry');
+      harness.service.closeSession(audio.sessionId, 'close_requested', { seconds: 90 });
+
+      await until(() => harness.usageRows().length === 2 && harness.usageRows().every(row => row.closure === 'confirmed'), 'both rows to confirm');
+      const [first, second] = harness.usageRows();
+      expect(Object.keys(first!).sort()).toEqual(Object.keys(second!).sort());
+      expect(harness.usageRows().map(row => [row.providerSeconds, row.providerSecondsFinal, row.closure])).toEqual([[90, true, 'confirmed'], [90, true, 'confirmed']]);
+      expect(summarizeLiveUsage(harness.usageRows())).toMatchObject({ calls: 2, providerSeconds: 180, unconfirmedCalls: 0, cost: { status: 'unverified', usd: null, dkk: null } });
+    });
+
+    it('records a duplicated close signal once and never reads an unknown duration as zero', async () => {
+      const harness = await startHarness({ usage: true });
+      const knownDevice = harness.device();
+      const known = await enter(harness, knownDevice);
+      harness.service.emit(known.sessionId, { type: 'session.usage.updated', usage: { seconds: 60 } });
+      await until(() => harness.logged('voice.live_entry.session_usage') === 1, 'the cumulative usage');
+      knownDevice.end();
+      await closed(knownDevice);
+      await until(() => harness.closes(known.sessionId) === 1, 'session.close at Foundry');
+      // Foundry's receipt twice, the second with another figure: the first final figure stands and nothing is added.
+      harness.service.emit(known.sessionId, { type: 'session.closed', reason: 'close_requested', usage: { seconds: 216 } });
+      harness.service.emit(known.sessionId, { type: 'session.closed', reason: 'close_requested', usage: { seconds: 999 } });
+      await until(() => harness.usageRows().some(row => row.closure === 'confirmed'), 'the receipt to be recorded');
+      await quiet();
+      // Both receipts did reach the recorder, so the single sealed figure below is the row's doing and not the broker's.
+      expect(harness.observations.filter(o => o.providerSessionId === known.sessionId && o.providerSecondsFinal === true).map(o => o.providerSeconds)).toEqual([216, 999]);
+      expect(harness.usageRows()).toHaveLength(1);
+      expect(harness.usageRows()[0]).toMatchObject({ providerSessionId: known.sessionId, epoch: 1, closure: 'confirmed', providerSeconds: 216, providerSecondsFinal: true });
+      expect(summarizeLiveUsage(harness.usageRows())).toMatchObject({ calls: 1, providerSeconds: 216, unreportedCalls: 0, unconfirmedCalls: 0, mayStillBeCharging: false });
+
+      // A call whose provider never reported a duration: confirmed, but its seconds are unknown, not zero.
+      const silentDevice = harness.device();
+      const silent = await enter(harness, silentDevice);
+      silentDevice.end();
+      await closed(silentDevice);
+      await until(() => harness.closes(silent.sessionId) === 1, 'session.close at Foundry');
+      harness.service.closeSession(silent.sessionId, 'close_requested');
+      await until(() => harness.usageRows().find(row => row.providerSessionId === silent.sessionId)?.closure === 'confirmed', 'the receipt without a duration');
+      const silentRow = harness.usageRows().find(row => row.providerSessionId === silent.sessionId)!;
+      expect(silentRow).toMatchObject({ providerSeconds: null, providerSecondsFinal: false, closure: 'confirmed' });
+      expect(summarizeLiveUsage([silentRow])).toMatchObject({ calls: 1, providerSeconds: null, unreportedCalls: 1, mayStillBeCharging: false });
+      expect(summarizeLiveUsage(harness.usageRows())).toMatchObject({ calls: 2, providerSeconds: 216, unreportedCalls: 1 });
+      keepsProviderIdsInternal(harness, [knownDevice, silentDevice], sessionsOf(known, silent));
+    });
+
+    it('a session the broker never made ready has no epoch: a refused first close stays unconfirmed with no seconds, and the retried close confirms the same row', async () => {
+      const harness = await startHarness({ usage: true });
+      harness.service.failNextAttach(503);
+      const device = harness.device();
+      await device.waitFor(() => device.state() === 'entry', 'the entry frame');
+      device.offer(offerSdp(1));
+      await device.waitFor(() => device.of('jarvis.live.refused').length === 1, 'the refusal');
+      const orphan = harness.sid();
+      await until(() => harness.closes(orphan) === 1, 'the closer\'s session.close');
+      await until(() => harness.usageRows().length === 1, 'the orphan row');
+      expect(harness.usageRows()[0]).toMatchObject({ providerSessionId: orphan, epoch: null, closure: 'unconfirmed', providerSeconds: null, providerSecondsFinal: false });
+      expect(summarizeLiveUsage(harness.usageRows())).toMatchObject({ calls: 1, providerSeconds: null, unreportedCalls: 1, unconfirmedCalls: 1, mayStillBeCharging: true });
+
+      harness.service.closeSession(orphan, 'close_requested', { seconds: 12 });
+      await until(() => harness.logged('voice.live_entry.orphan_closed') === 1, 'the close to be confirmed');
+      await until(() => harness.usageRows()[0]?.closure === 'confirmed', 'the row to confirm');
+      expect(harness.usageRows()).toHaveLength(1);
+      expect(harness.usageRows()[0]).toMatchObject({ providerSessionId: orphan, epoch: null, closure: 'confirmed', providerSeconds: 12, providerSecondsFinal: true });
+      keepsProviderIdsInternal(harness, [device], [orphan]);
+    });
+
+    it('a close Foundry never confirms leaves the call unconfirmed after every retry: it may still be charging, and one row says so', async () => {
+      const harness = await startHarness({ usage: true });
+      const device = harness.device();
+      const call = await enter(harness, device);
+      harness.clock.advance(30_000);
+      device.end();
+      await closed(device);
+      await until(() => harness.closes(call.sessionId) === 1, 'session.close at Foundry');
+      const step = (check: () => boolean, what: string) => advanceUntil(harness, 250, check, what);
+      await step(() => outcomes(harness) === 1, 'the unconfirmed outcome');
+      expect(harness.logged('voice.live_entry.orphan_unconfirmed')).toBe(1);
+      await quiet();
+      expect(harness.usageRows()).toHaveLength(1);
+      expect(harness.usageRows()[0]).toMatchObject({ providerSessionId: call.sessionId, epoch: 1, elapsedSeconds: 30, providerSeconds: null, closure: 'unconfirmed' });
+      expect(summarizeLiveUsage(harness.usageRows())).toMatchObject({ calls: 1, providerSeconds: null, elapsedSeconds: 30, unreportedCalls: 1, unconfirmedCalls: 1, mayStillBeCharging: true });
+      keepsProviderIdsInternal(harness, [device], [call.sessionId]);
+    });
+
+    it('records nothing, and still runs the call, when the host has no usage store', async () => {
+      const harness = await startHarness();
+      const device = harness.device();
+      const call = await enter(harness, device);
+      device.end();
+      await closed(device);
+      await until(() => harness.closes(call.sessionId) === 1, 'session.close at Foundry');
+      harness.service.closeSession(call.sessionId, 'close_requested', { seconds: 5 });
+      await until(() => harness.logged('voice.live_entry.session_closed') === 1, 'the confirmed close');
+      expect(harness.observations).toEqual([]);
+    });
+  });
+});
+
+describe('Live entry: typed text, saved once and handed off once', () => {
+  it('a typed Send is saved once under its press id, runs ONE Jarvis work turn, stores its answer before it is spoken, End stops it, and a late answer reaches no session', async () => {
+    const harness = await startHarness();
+    const device = harness.device();
+    // Before any call there is nothing to type into: the host says so, saves nothing and writes nothing.
+    await device.waitFor(() => device.state() === 'entry', 'the entry frame');
+    device.sendRaw(JSON.stringify({ type: TYPED, clientMessageId: typedId(900), text: 'Too early' }));
+    await device.waitFor(() => device.of(`${TYPED}.receipt`).length === 1, 'the early receipt');
+    expect(device.of(`${TYPED}.receipt`)[0]).toEqual({ type: `${TYPED}.receipt`, clientMessageId: typedId(900), status: 'rejected', reason: 'not_ready' });
+    expect(harness.store.messages).toEqual([]);
+
+    const call = await enter(harness, device);
+    await device.waitFor(() => device.typed.view().ready, 'typed ready');
+
+    device.sendTyped('What is next today?');
+    await device.waitFor(() => device.typed.view().saved.length === 1, 'the saved receipt');
+    await until(() => harness.started.length === 1, 'the work turn');
+    // Persistence: Dan's message on the call's own conversation, under his own press id through the shared press API: one receipt, no
+    // transport key of its own, so a repeat of the press finds it.
+    expect(harness.store.messages).toEqual([{
+      id: '1',
+      sessionId: call.jarvisSessionId,
+      role: 'dan',
+      text: 'What is next today?',
+      submission: { owner: ownerId.toLowerCase(), id: typedId(1), kind: 'voice' },
+    }]);
+    expect(device.typed.view().saved).toEqual([{ messageId: '1', text: 'What is next today?' }]);
+    // Saved is not answered: nothing has been stored for Jarvis, spoken or written to Foundry yet.
+    expect(harness.service.received(call.sessionId).some(frame => frame.type === 'session.commentary.append')).toBe(false);
+    harness.held.get(harness.started[0]!.callId)!('Your next meeting is at ten.');
+    await until(() => harness.service.received(call.sessionId).filter(frame => frame.type === 'session.commentary.append').length === 1, 'the answer written to Foundry');
+    // The answer is a second stored message, keyed on Dan's stored message, and the one work turn is the only one.
+    expect(harness.store.messages[1]).toMatchObject({ id: '2', sessionId: call.jarvisSessionId, role: 'jarvis', sourceItemId: 'typed-answer:1' });
+    expect(harness.started).toHaveLength(1);
+
+    device.typed.type('And after that?');
+    device.typed.send();
+    await until(() => harness.started.length === 2, 'the second work turn');
+    device.end();
+    await closed(device);
+    await until(() => harness.closes(call.sessionId) === 1, 'session.close at Foundry');
+    expect(harness.started[1]!.signal.aborted).toBe(true);
+    // The late answer of a stopped turn is dropped: not one more frame reaches the session, and nothing else starts.
+    const before = harness.service.received(call.sessionId).length;
+    harness.held.get(harness.started[1]!.callId)!('Too late.');
+    await quiet();
+    expect(harness.service.received(call.sessionId)).toHaveLength(before);
+    expect(harness.service.received(call.sessionId).filter(frame => frame.type === 'session.commentary.append')).toHaveLength(1);
+    expect(harness.started).toHaveLength(2);
+    expect(harness.service.creates).toHaveLength(1);
+    await until(() => harness.store.ended.length === 1, 'the conversation to end');
+  });
+
+  it('a press already saved in this call\'s conversation is acknowledged with its first message: no second row, no dispatch, no second pin', async () => {
+    const harness = await startHarness();
+    const noted = vi.spyOn(harness.app.workContext, 'noteRequest');
+    const device = harness.device();
+    const call = await enter(harness, device);
+    await device.waitFor(() => device.typed.view().ready, 'typed ready');
+    // The write of this press committed before the connection carrying it was lost; the client sends it again and the call answers
+    // with the receipt that is already stored.
+    const earlier = await saveVoicePress(harness.store.store, { owner: ownerId, id: typedId(1), sessionId: call.jarvisSessionId, text: 'Open the second tab.' });
+    expect(earlier.status).toBe('stored');
+
+    device.sendRaw(JSON.stringify({ type: TYPED, clientMessageId: typedId(1), text: 'Open the second tab.' }));
+    await device.waitFor(() => device.of(`${TYPED}.receipt`).length === 1, 'the receipt of the saved press');
+    await quiet();
+    // Persistence: the first message, not a second one. Delivery of the receipt names it. Nothing was dispatched, pinned or answered.
+    expect(device.of(`${TYPED}.receipt`)[0]).toMatchObject({ clientMessageId: typedId(1), status: 'accepted', messageId: '1' });
+    expect(harness.store.messages.filter(message => message.role === 'dan')).toHaveLength(1);
+    expect(harness.started).toEqual([]);
+    expect(harness.store.messages.filter(message => message.role === 'jarvis')).toEqual([]);
+    expect(harness.service.received(call.sessionId).some(frame => frame.type === 'session.commentary.append')).toBe(false);
+    expect(noted).not.toHaveBeenCalled();
+    expect(harness.logs.filter(line => line.includes('"msg":"voice.live_entry.typed_saved"') && line.includes('"outcome":"replayed"'))).toHaveLength(1);
+    expect(device.closedWith()).toBeUndefined();
+  });
+
+  it('a press id reused for other words, or on another call, is refused with a rejected receipt: the call stays open, nothing is dispatched, pinned or answered, and the first message stays the only one', async () => {
+    const harness = await startHarness();
+    const noted = vi.spyOn(harness.app.workContext, 'noteRequest');
+    const first = harness.device();
+    await enter(harness, first);
+    await first.waitFor(() => first.typed.view().ready, 'typed ready');
+    first.sendTyped('Open the second tab.');
+    await first.waitFor(() => first.typed.view().saved.length === 1, 'the saved receipt');
+    await until(() => harness.started.length === 1, 'the work turn');
+
+    // Another call, a different conversation: the same press id is not that press, whatever the words.
+    const second = harness.device();
+    await enter(harness, second, 2);
+    await second.waitFor(() => second.typed.view().ready, 'typed ready');
+    second.sendRaw(JSON.stringify({ type: TYPED, clientMessageId: typedId(1), text: 'Open the second tab.' }));
+    await second.waitFor(() => second.of(`${TYPED}.receipt`).length === 1, 'the refusal');
+    expect(second.of(`${TYPED}.receipt`)[0]).toEqual({ type: `${TYPED}.receipt`, clientMessageId: typedId(1), status: 'rejected', reason: 'conflict' });
+    expect(second.closedWith()).toBeUndefined();
+    expect(harness.logs.filter(line => line.includes('"msg":"voice.live_entry.typed_refused"') && line.includes('"outcome":"conflict"') && line.includes('"reason":"conversation"'))).toHaveLength(1);
+
+    // Other words under an id this call's conversation already stored: a different payload, refused the same way. The refusal frees
+    // the id, so the words that were saved are then re-acknowledged as the saved press, never rejected.
+    const third = harness.device();
+    const thirdCall = await enter(harness, third, 3);
+    await third.waitFor(() => third.typed.view().ready, 'typed ready');
+    await saveVoicePress(harness.store.store, { owner: ownerId, id: typedId(7), sessionId: thirdCall.jarvisSessionId, text: 'Words that were saved.' });
+    third.sendRaw(JSON.stringify({ type: TYPED, clientMessageId: typedId(7), text: 'Other words.' }));
+    await third.waitFor(() => third.of(`${TYPED}.receipt`).length === 1, 'the refusal');
+    expect(third.of(`${TYPED}.receipt`)[0]).toMatchObject({ clientMessageId: typedId(7), status: 'rejected', reason: 'conflict' });
+    expect(harness.logs.filter(line => line.includes('"msg":"voice.live_entry.typed_refused"') && line.includes('"reason":"payload"'))).toHaveLength(1);
+    third.sendRaw(JSON.stringify({ type: TYPED, clientMessageId: typedId(7), text: 'Words that were saved.' }));
+    await third.waitFor(() => third.of(`${TYPED}.receipt`).length === 2, 'the saved receipt');
+    expect(third.of(`${TYPED}.receipt`)[1]).toMatchObject({ clientMessageId: typedId(7), status: 'accepted', messageId: '2' });
+    expect(third.closedWith()).toBeUndefined();
+
+    await quiet();
+    expect(harness.store.messages.filter(message => message.role === 'dan').map(message => message.text)).toEqual(['Open the second tab.', 'Words that were saved.']);
+    expect(harness.started).toHaveLength(1);
+    expect(noted.mock.calls).toEqual([[ownerId.toLowerCase(), '1', expect.anything()]]);
+  });
+
+  it.each(['unavailable', 'join_refused'] as const)('a press the store cannot commit (%s) is rejected as unavailable on a call that stays open, with no dispatch, no pin and the draft kept', async outcome => {
+    const harness = await startHarness();
+    const noted = vi.spyOn(harness.app.workContext, 'noteRequest');
+    const device = harness.device();
+    await enter(harness, device);
+    await device.waitFor(() => device.typed.view().ready, 'typed ready');
+    harness.store.failNextPress(outcome);
+    device.sendTyped('Read me the first paragraph.');
+    await device.waitFor(() => device.of(`${TYPED}.receipt`).length === 1, 'the refusal');
+    await quiet();
+    expect(device.of(`${TYPED}.receipt`)[0]).toEqual({ type: `${TYPED}.receipt`, clientMessageId: typedId(1), status: 'rejected', reason: 'unavailable' });
+    expect(device.closedWith()).toBeUndefined();
+    expect(device.typed.view().saved).toEqual([]);
+    expect(device.typed.view().composer).toBe('Read me the first paragraph.');
+    expect(harness.store.messages).toEqual([]);
+    expect(harness.started).toEqual([]);
+    expect(noted).not.toHaveBeenCalled();
+    expect(harness.logs.filter(line => line.includes('"msg":"voice.live_entry.typed_refused"') && line.includes(`"outcome":"${outcome}"`))).toHaveLength(1);
+    expect(harness.logged('voice.live_entry.typed_error')).toBe(0);
+    // The call is healthy: the same draft goes through once storage can take it, and runs exactly once.
+    device.typed.send();
+    await device.waitFor(() => device.typed.view().saved.length === 1, 'the saved receipt');
+    await until(() => harness.started.length === 1, 'the work turn');
+    expect(harness.store.messages.filter(message => message.role === 'dan')).toHaveLength(1);
+  });
+
+  it('a write that committed with its acknowledgement lost is unknown, not saved: no receipt, no dispatch, no pin, no retry, and the same press on a new call is refused rather than run', async () => {
+    const harness = await startHarness();
+    const noted = vi.spyOn(harness.app.workContext, 'noteRequest');
+    const first = harness.device();
+    await enter(harness, first);
+    await first.waitFor(() => first.typed.view().ready, 'typed ready');
+    harness.store.failNextPress('lost_ack');
+    first.sendTyped('Open the second tab.');
+    await closed(first);
+    await quiet();
+    expect(first.closedWith()).toMatchObject({ code: 1011 });
+    expect(first.of(`${TYPED}.receipt`)).toEqual([]);
+    // The row is in storage; the call does not know it, so it neither claims it nor writes it again.
+    expect(harness.store.messages.filter(message => message.role === 'dan')).toHaveLength(1);
+    expect(harness.started).toEqual([]);
+    expect(noted).not.toHaveBeenCalled();
+
+    // The client sends the draft again on a new call. The press is found in another conversation, so it is neither replayed as
+    // saved nor dispatched: it is rejected as a conflict on a call that stays open, and the one stored row stays the only one.
+    const second = harness.device();
+    await enter(harness, second, 2);
+    await second.waitFor(() => second.typed.view().ready, 'typed ready');
+    second.sendRaw(JSON.stringify({ type: TYPED, clientMessageId: typedId(1), text: 'Open the second tab.' }));
+    await second.waitFor(() => second.of(`${TYPED}.receipt`).length === 1, 'the refusal');
+    await quiet();
+    expect(second.of(`${TYPED}.receipt`)[0]).toEqual({ type: `${TYPED}.receipt`, clientMessageId: typedId(1), status: 'rejected', reason: 'conflict' });
+    expect(second.closedWith()).toBeUndefined();
+    expect(harness.store.messages.filter(message => message.role === 'dan')).toHaveLength(1);
+    expect(harness.started).toEqual([]);
+    expect(noted).not.toHaveBeenCalled();
+  });
+
+  const windowsOrigin = { sessionId: '7c1f1c4e-0a3b-4f5d-9e2a-3b6d8c0f1a21', surface: 'desktop' };
+  const mailSelection = { accountId: 'acct-1', threadId: 'thread-1', messageId: 'message-1', revision: 'rev-1' };
+
+  it('a Windows press keeps its origin and mail selection in its identity and never the tab grant: the same press with another grant is the saved one, other context is a conflict', async () => {
+    const harness = await startHarness({ bindContext: () => undefined });
+    const noted = vi.spyOn(harness.app.workContext, 'noteRequest');
+    const device = harness.device({ token: windowsToken, path: '/voice/live' });
+    const call = await enter(harness, device);
+    await device.waitFor(() => device.typed.view().ready, 'typed ready');
+    // The other transport stores the press through the same shared API with the same context shape, so this call finds it.
+    const context = voicePressContext({ windowsOrigin, mailSelection })!;
+    await saveVoicePress(harness.store.store, { owner: ownerId, id: typedId(1), sessionId: call.jarvisSessionId, text: 'Summarise this.', context });
+
+    device.sendRaw(JSON.stringify({ type: TYPED, clientMessageId: typedId(1), text: '  Summarise this.  ', windowsOrigin, mailSelection, windowsTabGrant: 'grant-of-this-connection' }));
+    await device.waitFor(() => device.of(`${TYPED}.receipt`).length === 1, 'the receipt of the saved press');
+    expect(device.of(`${TYPED}.receipt`)[0]).toMatchObject({ clientMessageId: typedId(1), status: 'accepted', messageId: '1' });
+
+    await saveVoicePress(harness.store.store, { owner: ownerId, id: typedId(2), sessionId: call.jarvisSessionId, text: 'Summarise that.', context });
+    device.sendRaw(JSON.stringify({ type: TYPED, clientMessageId: typedId(2), text: 'Summarise that.', windowsOrigin: { ...windowsOrigin, surface: 'widget' }, mailSelection }));
+    await device.waitFor(() => device.of(`${TYPED}.receipt`).length === 2, 'the refusal');
+    expect(device.of(`${TYPED}.receipt`)[1]).toEqual({ type: `${TYPED}.receipt`, clientMessageId: typedId(2), status: 'rejected', reason: 'conflict' });
+    expect(device.closedWith()).toBeUndefined();
+    expect(harness.logs.filter(line => line.includes('"msg":"voice.live_entry.typed_refused"') && line.includes('"reason":"payload"'))).toHaveLength(1);
+    expect(harness.started).toEqual([]);
+    expect(noted).not.toHaveBeenCalled();
+  });
+
+  it('a Windows press is stored with the shared context, and a context that is not that shape is refused before anything is written', async () => {
+    const harness = await startHarness({ bindContext: () => undefined });
+    const first = harness.device({ token: windowsToken, path: '/voice/live' });
+    await enter(harness, first);
+    await first.waitFor(() => first.typed.view().ready, 'typed ready');
+    first.sendRaw(JSON.stringify({ type: TYPED, clientMessageId: typedId(1), text: 'Summarise this.', windowsOrigin, mailSelection }));
+    await first.waitFor(() => first.of(`${TYPED}.receipt`).length === 1, 'the receipt');
+    await until(() => harness.started.length === 1, 'the work turn');
+    expect(first.of(`${TYPED}.receipt`)[0]).toMatchObject({ status: 'accepted', messageId: '1' });
+    expect(harness.store.messages).toEqual([expect.objectContaining({ id: '1', role: 'dan', text: 'Summarise this.', submission: { owner: ownerId.toLowerCase(), id: typedId(1), kind: 'voice' } })]);
+
+    // An origin the shared press cannot name (extra key, a tab on a desktop surface) or a half selection is never silently dropped
+    // from the press's identity: it is rejected as a conflict on a call that stays open, and nothing is stored, dispatched or pinned.
+    for (const [index, bad] of [
+      { windowsOrigin: { ...windowsOrigin, tabId: 'web-7c1f1c4e-0a3b-4f5d-9e2a-3b6d8c0f1a21' } },
+      { windowsOrigin: { ...windowsOrigin, extra: true } },
+      { mailSelection: { accountId: 'acct-1' } },
+    ].entries()) {
+      const device = harness.device({ token: windowsToken, path: '/voice/live' });
+      await enter(harness, device, index + 2);
+      await device.waitFor(() => device.typed.view().ready, 'typed ready');
+      device.sendRaw(JSON.stringify({ type: TYPED, clientMessageId: typedId(10 + index), text: 'Summarise that.', ...bad }));
+      await device.waitFor(() => device.of(`${TYPED}.receipt`).length === 1, 'the refusal');
+      expect(device.of(`${TYPED}.receipt`)[0]).toEqual({ type: `${TYPED}.receipt`, clientMessageId: typedId(10 + index), status: 'rejected', reason: 'conflict' });
+      expect(device.closedWith()).toBeUndefined();
+    }
+    expect(harness.logs.filter(line => line.includes('"msg":"voice.live_entry.typed_refused"') && line.includes('"outcome":"context"'))).toHaveLength(3);
+    expect(harness.store.messages.filter(message => message.role === 'dan')).toHaveLength(1);
+    expect(harness.started).toHaveLength(1);
+  });
+
+  it('a press that stored and then failed before it was dispatched stays saved and unrun: a resend is re-acknowledged, nothing retries, and the receipt proves storage only', async () => {
+    const harness = await startHarness();
+    const device = harness.device();
+    const call = await enter(harness, device);
+    await device.waitFor(() => device.typed.view().ready, 'typed ready');
+    harness.failNextRun();
+    device.sendTyped('Open the second tab.');
+    await device.waitFor(() => device.typed.view().saved.length === 1, 'the saved receipt');
+    await quiet();
+    // Persistence: the row is committed and its receipt reached the client. Nothing started, nothing was answered, nothing was
+    // spoken. The saved receipt says none of that, and no later layer says the run failed to the client: that is the evidence gap.
+    expect(harness.store.messages).toEqual([expect.objectContaining({ id: '1', role: 'dan', text: 'Open the second tab.' })]);
+    expect(harness.started).toEqual([]);
+    expect(harness.store.messages.filter(message => message.role === 'jarvis')).toEqual([]);
+    expect(harness.service.received(call.sessionId).some(frame => frame.type === 'session.commentary.append')).toBe(false);
+
+    // The client sends the same press again. It is the press the call already saved: acknowledged with its first message, never run.
+    device.sendRaw(JSON.stringify({ type: TYPED, clientMessageId: typedId(1), text: 'Open the second tab.' }));
+    await device.waitFor(() => device.of(`${TYPED}.receipt`).length === 2, 'the second receipt');
+    await quiet();
+    expect(device.of(`${TYPED}.receipt`)[1]).toMatchObject({ clientMessageId: typedId(1), status: 'accepted', messageId: '1' });
+    expect(harness.store.messages.filter(message => message.role === 'dan')).toHaveLength(1);
+    expect(harness.started).toEqual([]);
+    expect(device.closedWith()).toBeUndefined();
+  });
+});
+
+describe('Live entry: the one Jarvis answer to a typed press', () => {
+  async function answered(harness: Harness) {
+    const device = harness.device();
+    const call = await enter(harness, device);
+    await device.waitFor(() => device.typed.view().ready, 'typed ready');
+    device.sendTyped('What is next today?');
+    await until(() => harness.started.length === 1, 'the work turn');
+    return { device, call, callId: harness.started[0]!.callId };
+  }
+  const commentary = (harness: Harness, sessionId: string) => harness.service.received(sessionId).filter(frame => frame.type === 'session.commentary.append');
+
+  it('an answer already committed for the press stays the answer and is not voiced again: this run\'s different text is dropped, the log says it was already stored, and the device is told nothing', async () => {
+    const harness = await startHarness();
+    const { device, call, callId } = await answered(harness);
+    // Another run of the same press (or a replica) committed its reply first.
+    const earlier = await saveTypedAnswer(harness.store.store, { owner: ownerId, sessionId: call.jarvisSessionId, requestMessageId: '1', text: 'Your next meeting is at ten.', model: null });
+    expect(earlier.status).toBe('stored');
+    harness.held.get(callId)!('A different answer.');
+    await until(() => harness.logged('voice.live_entry.typed_answer') === 1, 'the answer to be recognised as stored');
+    await quiet();
+    expect(harness.store.messages.filter(message => message.role === 'jarvis').map(message => message.text)).toEqual(['Your next meeting is at ten.']);
+    expect(commentary(harness, call.sessionId)).toEqual([]);
+    expect(harness.logs.filter(line => line.includes('"msg":"voice.live_entry.typed_answer"') && line.includes('"outcome":"existing"'))).toHaveLength(1);
+    // Stored is not a failure: no "no reply" notice, a finished lookup, and the call goes on.
+    expect(device.of('jarvis.voice.reply.unavailable')).toEqual([]);
+    expect(device.of('jarvis.live.work.finished')).toEqual([expect.objectContaining({ callId, outcome: 'answered' })]);
+    expect(device.closedWith()).toBeUndefined();
+  });
+
+  it('an answer whose write committed and whose acknowledgement was lost is in History once, is not voiced, and tells the call once that no reply can be confirmed; the next press is an ordinary one', async () => {
+    const harness = await startHarness();
+    const { device, call, callId } = await answered(harness);
+    harness.store.failNextAnswerAfterCommit();
+    harness.held.get(callId)!('Your next meeting is at ten.');
+    await device.waitFor(() => device.of('jarvis.voice.reply.unavailable').length === 1, 'the one notice');
+    await quiet();
+    // The row exists (the commit landed), nothing was voiced, and the notice says unconfirmed, never that the reply is absent.
+    expect(harness.store.messages.filter(message => message.role === 'jarvis')).toEqual([expect.objectContaining({ sourceItemId: 'typed-answer:1', text: 'Your next meeting is at ten.' })]);
+    expect(commentary(harness, call.sessionId)).toEqual([]);
+    expect(device.of('jarvis.voice.reply.unavailable')).toEqual([{ type: 'jarvis.voice.reply.unavailable', messageId: '1', reason: 'ambiguous' }]);
+    expect(device.of('jarvis.live.work.finished')).toEqual([expect.objectContaining({ callId, outcome: 'answered' })]);
+    expect(harness.logs.filter(line => line.includes('"msg":"voice.live_entry.typed_answer"') && line.includes('"outcome":"existing"'))).toHaveLength(0);
+    expect(harness.started).toHaveLength(1);
+
+    // Sent again, the same press is the saved one: acknowledged, never run, never answered a second time. Nothing retries the write.
+    device.sendRaw(JSON.stringify({ type: TYPED, clientMessageId: typedId(1), text: 'What is next today?' }));
+    await device.waitFor(() => device.of(`${TYPED}.receipt`).length === 2, 'the receipt of the repeated press');
+    await quiet();
+    expect(harness.started).toHaveLength(1);
+    expect(device.of('jarvis.voice.reply.unavailable')).toHaveLength(1);
+    expect(harness.store.messages.filter(message => message.role === 'jarvis')).toHaveLength(1);
+
+    // A different press is a new turn and its answer is stored and voiced once.
+    device.sendTyped('And after that?');
+    await until(() => harness.started.length === 2, 'the next turn');
+    harness.held.get(harness.started[1]!.callId)!('Lunch.');
+    await until(() => commentary(harness, call.sessionId).length === 1, 'the next answer written to Foundry');
+    expect(harness.store.messages.filter(message => message.role === 'jarvis').map(message => message.text)).toEqual(['Your next meeting is at ten.', 'Lunch.']);
+  });
+
+  it('a rejection that settles after the call was replaced is withheld: no notice reaches the old or the new call, the committed answer stays in History, and the new call is untouched', async () => {
+    const harness = await startHarness();
+    const { device: first, call, callId } = await answered(harness);
+    const saving = harness.store.gateNextAnswer();
+    harness.gates.push(saving);
+    harness.store.failNextAnswerAfterCommit();
+    harness.held.get(callId)!('Your next meeting is at ten.');
+    await saving.reached;
+
+    const second = harness.device();
+    const secondCall = await enter(harness, second, 2);
+    await closed(first);
+    const toNew = harness.service.received(secondCall.sessionId).length;
+    saving.release();
+    await until(() => harness.store.messages.some(message => message.role === 'jarvis'), 'the answer to commit');
+    await quiet();
+
+    expect(first.of('jarvis.voice.reply.unavailable')).toEqual([]);
+    expect(second.of('jarvis.voice.reply.unavailable')).toEqual([]);
+    expect(commentary(harness, call.sessionId)).toEqual([]);
+    expect(harness.service.received(secondCall.sessionId)).toHaveLength(toNew);
+    expect(harness.store.messages.filter(message => message.role === 'jarvis')).toEqual([expect.objectContaining({ sourceItemId: 'typed-answer:1' })]);
+    expect(second.closedWith()).toBeUndefined();
+  });
+
+  it('an answer whose press the store no longer finds (owner or conversation changed) is not stored and not voiced', async () => {
+    const harness = await startHarness();
+    const { call, callId } = await answered(harness);
+    harness.store.forgetReceipts();
+    harness.held.get(callId)!('Your next meeting is at ten.');
+    await until(() => harness.logged('voice.live_entry.typed_answer') === 1, 'the answer to be refused');
+    await quiet();
+    expect(harness.store.messages.filter(message => message.role === 'jarvis')).toEqual([]);
+    expect(commentary(harness, call.sessionId)).toEqual([]);
+    expect(harness.logs.filter(line => line.includes('"msg":"voice.live_entry.typed_answer"') && line.includes('"outcome":"unavailable"') && line.includes('"reason":"no_press"'))).toHaveLength(1);
+  });
+
+  it('a fresh answer is stored once on the press\'s own message and is voiced after it', async () => {
+    const harness = await startHarness();
+    const { call, callId } = await answered(harness);
+    harness.held.get(callId)!('Your next meeting is at ten.');
+    await until(() => commentary(harness, call.sessionId).length === 1, 'the answer written to Foundry');
+    expect(harness.store.messages.filter(message => message.role === 'jarvis')).toEqual([expect.objectContaining({ sourceItemId: 'typed-answer:1', text: 'Your next meeting is at ten.' })]);
+    expect(harness.logs.filter(line => line.includes('"msg":"voice.live_entry.typed_answer"') && line.includes('"outcome":"stored"'))).toHaveLength(1);
+  });
+
+  it('the log records what Foundry did with the spoken append and whether the model spoke after it, without ever claiming it was heard or logging any text', async () => {
+    const harness = await startHarness();
+    const { call, callId } = await answered(harness);
+    // The model has spoken on this call, so a later silence is evidence rather than a blind spot.
+    harness.service.emit(call.sessionId, { type: 'session.output_transcript.delta', delta: 'Let me check that.', start_ms: 0, end_ms: 900 });
+    harness.held.get(callId)!('Your next meeting is at ten.');
+    await until(() => commentary(harness, call.sessionId).length === 1, 'the answer written to Foundry');
+    expect(commentary(harness, call.sessionId)).toEqual([expect.objectContaining({ delegation_id: null, content: 'Your next meeting is at ten.' })]);
+    expect(harness.logs.filter(line => line.includes('"msg":"voice.live_entry.typed_handoff"') && line.includes('"outcome":"sent"'))).toHaveLength(1);
+    expect(harness.logged('voice.live_entry.typed_speech')).toBe(0);
+
+    harness.service.emit(call.sessionId, { type: 'session.commentary.appended', client_event_id: commentary(harness, call.sessionId)[0]!.event_id });
+    await until(() => harness.logs.some(line => line.includes('"msg":"voice.live_entry.typed_handoff"') && line.includes('"outcome":"acknowledged"')), 'the acknowledgement to be logged');
+    harness.service.emit(call.sessionId, { type: 'session.input_transcript.delta', delta: 'Never mind that.', start_ms: 2_000, end_ms: 2_600 });
+    await until(() => harness.logged('voice.live_entry.typed_speech') === 1, 'the speech evidence to be logged');
+
+    expect(harness.logs.filter(line => line.includes('"msg":"voice.live_entry.typed_speech"') && line.includes('"outcome":"no_model_speech_seen"') && line.includes('"why":"dan_spoke_first"'))).toHaveLength(1);
+    const typedLines = harness.logs.filter(line => /"msg":"voice\.live_entry\.typed_(handoff|speech)"/.test(line)).join('\n');
+    expect(typedLines).not.toMatch(/meeting is at ten|Never mind|Let me check/);
+    expect(typedLines).not.toMatch(/heard/i);
+    // Nothing the host sends changed: the one null-delegation commentary is still the only extra frame for this answer.
+    expect(commentary(harness, call.sessionId)).toHaveLength(1);
+    expect(harness.store.messages.filter(message => message.role === 'jarvis')).toHaveLength(1);
+  });
+});
+
+describe('Live entry: Dan stops just the typed lookup, and only that dispatched turn is cancelled', () => {
+  const commentary = (harness: Harness, sessionId: string) => harness.service.received(sessionId).filter(frame => frame.type === 'session.commentary.append');
+  const typedStarts = (device: LiveDevice) => device.of('jarvis.live.work.started').filter(frame => !('delegationId' in frame));
+  const byName = (callId: string, epoch: unknown = 1): Frame => ({ kind: 'retained_work', epoch, callId });
+  async function stopNamed(device: LiveDevice, target: Frame, envelope: Frame = {}): Promise<Frame> {
+    const id = device.control('jarvis.live.stop', { target }, envelope);
+    await device.waitFor(() => device.results.has(id), 'the stop result');
+    return device.results.get(id)!.result as Frame;
+  }
+  const callsOf = (result: Frame) => (result.receipt as { calls: Frame[] }).calls;
+  const forwarded = (harness: Harness) => harness.logs.filter(line => line.includes('"msg":"voice.live_entry.typed_stop"') && line.includes('"outcome":"forwarded"')).length;
+  async function typedCall(harness: Harness, token?: string) {
+    const device = token ? harness.device({ token, path: '/voice/live' }) : harness.device();
+    const call = await enter(harness, device);
+    await device.waitFor(() => device.typed.view().ready, 'typed ready');
+    return { device, call };
+  }
+  async function typedRunning(harness: Harness, token?: string) {
+    const opened = await typedCall(harness, token);
+    opened.device.sendTyped('What is next today?');
+    await until(() => harness.started.length === 1, 'the typed turn');
+    return { ...opened, callId: harness.started[0]!.callId };
+  }
+
+  it('a typed lookup still queued behind a different provider lookup is stopped as never started: nothing is cancelled, and the provider lookup and its answer go on', async () => {
+    const harness = await startHarness();
+    const { device, call } = await typedCall(harness);
+    harness.voiceAsk(call.sessionId, 'delegation-1', 'call-1');
+    await until(() => harness.started.length === 1, 'the provider turn');
+    device.sendTyped('What is next today?');
+    await device.waitFor(() => typedStarts(device).length === 1, 'the typed work started frame');
+    // Listed under its own host call id with no delegation, but waiting on the lane behind the provider turn: not executed, not dispatched.
+    expect(typedStarts(device)[0]).toMatchObject({ callId: 'typed_2', tool: 'ask_jarvis', grantId: call.grantId, epoch: 1 });
+    expect(harness.started.map(item => item.callId)).toEqual(['call-1']);
+
+    const result = await stopNamed(device, byName('typed_2'));
+    expect(result).toMatchObject({ status: 'applied', stoppedCallIds: ['typed_2'], receipt: { scope: 'work', calls: [{ callId: 'typed_2', tool: 'ask_jarvis', effect: 'never_started' }] } });
+    expect(callsOf(result)[0]).not.toHaveProperty('delegationId');
+    expect(device.of('jarvis.live.work.finished')).toEqual([expect.objectContaining({ callId: 'typed_2', outcome: 'stopped' })]);
+    expect(device.of('jarvis.live.work.finished')[0]).not.toHaveProperty('delegationId');
+    await quiet();
+    expect(harness.cancels).toEqual([]);
+    expect(forwarded(harness)).toBe(0);
+    expect(harness.started[0]!.signal.aborted).toBe(false);
+
+    // The provider lookup's own answer still arrives; the stopped typed turn never executes and stores or voices nothing.
+    harness.held.get('call-1')!('Done.');
+    await device.waitFor(() => device.of('jarvis.live.work.finished').some(frame => frame.callId === 'call-1'), 'the provider lookup to finish');
+    expect(device.of('jarvis.live.work.finished').find(frame => frame.callId === 'call-1')).toMatchObject({ outcome: 'answered', delegationId: 'delegation-1' });
+    await quiet();
+    expect(harness.started.map(item => item.callId)).toEqual(['call-1']);
+    expect(harness.store.messages.filter(message => message.role === 'jarvis')).toEqual([]);
+    expect(commentary(harness, call.sessionId)).toEqual([]);
+    expect(device.closedWith()).toBeUndefined();
+  });
+
+  it('a dispatched typed lookup stopped by name cancels exactly that turn once, by its host call id alone, and the provider lookup queued behind it then runs normally', async () => {
+    const harness = await startHarness();
+    const { device, call, callId } = await typedRunning(harness);
+    expect(callId).toBe('typed_1');
+    harness.voiceAsk(call.sessionId, 'delegation-1', 'call-1');
+    await device.waitFor(() => device.of('jarvis.live.work.started').some(frame => frame.delegationId === 'delegation-1'), 'the provider lookup to start');
+    expect(harness.started).toHaveLength(1);
+
+    const result = await stopNamed(device, byName(callId));
+    expect(result).toMatchObject({ status: 'applied', stoppedCallIds: [callId], receipt: { scope: 'work', calls: [{ callId, tool: 'ask_jarvis', effect: 'unconfirmed' }] } });
+    expect(callsOf(result)[0]).not.toHaveProperty('delegationId');
+    // The join is told which turn, and nothing more: no delegation, no response, no grant or epoch it could mistake for a provider call.
+    expect(harness.cancels).toEqual([{ identity: { callId }, tool: 'ask_jarvis' }]);
+    expect(harness.started[0]!.signal.aborted).toBe(true);
+    expect(forwarded(harness)).toBe(1);
+
+    // A second stop of the same lookup is nothing running and cancels nothing more.
+    expect(await stopNamed(device, byName(callId))).toEqual({ status: 'nothing_running' });
+    expect(harness.cancels).toHaveLength(1);
+
+    // The turn behind it was never touched: it starts once the stopped one has unwound, and its answer is its own.
+    await until(() => harness.started.length === 2, 'the provider turn to start');
+    expect(harness.started[1]!.callId).toBe('call-1');
+    expect(harness.started[1]!.signal.aborted).toBe(false);
+    harness.held.get('call-1')!('Done.');
+    await device.waitFor(() => device.of('jarvis.live.work.finished').some(frame => frame.callId === 'call-1'), 'the provider lookup to finish');
+    expect(device.of('jarvis.live.work.finished').find(frame => frame.callId === 'call-1')).toMatchObject({ outcome: 'answered', delegationId: 'delegation-1' });
+    expect(harness.cancels).toHaveLength(1);
+    expect(harness.store.messages.filter(message => message.role === 'jarvis')).toEqual([]);
+  });
+
+  it('a typed lookup still running is waited for when the session is lost, and its answer is kept before the call ends', async () => {
+    const harness = await startHarness();
+    const { device, call, callId } = await typedRunning(harness);
+    harness.service.closeSession(call.sessionId, 'connection_lost');
+    await device.waitFor(() => device.state() === 'between', 'the epoch to end');
+    harness.clock.advance(PROPOSED_LIVE_BOUNDS.reofferMs);
+    await quiet();
+    expect(device.of('jarvis.live.ended')).toEqual([]);
+
+    harness.held.get(callId)!('Your next meeting is at ten.');
+    await until(() => harness.logged('voice.live_entry.typed_answer') === 1, 'the answer to be stored');
+    await until(() => {
+      if (device.of('jarvis.live.ended').length === 1) return true;
+      harness.clock.advance(PROPOSED_LIVE_BOUNDS.reofferMs);
+      return false;
+    }, 'the call to end after the lookup');
+    expect(harness.store.messages.filter(message => message.role === 'jarvis')).toHaveLength(1);
+    expect(harness.cancels).toEqual([]);
+  });
+
+  it('an answer that arrives after Dan\'s stop is never stored, voiced or announced, even from a turn that ignored its cancel', async () => {
+    const harness = await startHarness({ cancelEndsTurn: false });
+    const { device, call, callId } = await typedRunning(harness);
+    await stopNamed(device, byName(callId));
+    expect(harness.cancels).toEqual([{ identity: { callId }, tool: 'ask_jarvis' }]);
+    const frames = device.frames.length;
+    const toFoundry = harness.service.received(call.sessionId).length;
+
+    harness.held.get(callId)!('Too late.');
+    await quiet();
+    expect(device.frames).toHaveLength(frames);
+    expect(harness.service.received(call.sessionId)).toHaveLength(toFoundry);
+    expect(harness.store.messages.filter(message => message.role === 'jarvis')).toEqual([]);
+    expect(commentary(harness, call.sessionId)).toEqual([]);
+    expect(harness.logged('voice.live_entry.typed_answer')).toBe(0);
+    expect(device.closedWith()).toBeUndefined();
+  });
+
+  it('a stop that names a typed id before anything listed it, or at another epoch, with a malformed name, or as a delegation or speech, never reaches the typed turn', async () => {
+    const harness = await startHarness();
+    const { device } = await typedCall(harness);
+    const press = harness.store.gateNextPress();
+    harness.gates.push(press);
+    device.sendTyped('What is next today?');
+    await press.reached;
+    // The id is predictable, and the prefix is not a turn: nothing of this grant has listed it, so nothing is stopped or cancelled.
+    expect(await stopNamed(device, byName('typed_1'))).toEqual({ status: 'rejected', reason: 'unknown_work' });
+    press.release();
+    await until(() => harness.started.length === 1, 'the typed turn');
+    const callId = harness.started[0]!.callId;
+    expect(callId).toBe('typed_1');
+    expect(harness.started[0]!.signal.aborted).toBe(false);
+
+    expect(await stopNamed(device, byName(callId, 2))).toEqual({ status: 'rejected', reason: 'unknown_work' });
+    expect(await stopNamed(device, byName(callId, '1'))).toEqual({ status: 'rejected', reason: 'malformed' });
+    expect(await stopNamed(device, byName(''))).toEqual({ status: 'rejected', reason: 'malformed' });
+    expect(await stopNamed(device, { kind: 'work', delegationId: callId })).toEqual({ status: 'rejected', reason: 'unknown_work' });
+    expect(await stopNamed(device, { kind: 'speech' })).not.toMatchObject({ stoppedCallIds: [callId] });
+    await quiet();
+    expect(harness.cancels).toEqual([]);
+    expect(harness.started[0]!.signal.aborted).toBe(false);
+    expect(device.of('jarvis.live.work.finished')).toEqual([]);
+
+    // Still Dan's turn: it answers and is stored and voiced once.
+    harness.held.get(callId)!('Your next meeting is at ten.');
+    await until(() => commentary(harness, harness.sid()).length === 1, 'the answer written to Foundry');
+    expect(harness.store.messages.filter(message => message.role === 'jarvis')).toHaveLength(1);
+  });
+
+  it('a name that a typed lookup and a provider call both answer to stops neither and cancels nothing', async () => {
+    const harness = await startHarness();
+    const { device, call, callId } = await typedRunning(harness);
+    harness.voiceAsk(call.sessionId, 'delegation-1', callId);
+    await device.waitFor(() => device.of('jarvis.live.work.started').some(frame => frame.delegationId === 'delegation-1'), 'the provider call to start');
+
+    expect(await stopNamed(device, byName(callId))).toEqual({ status: 'rejected', reason: 'unknown_work' });
+    await quiet();
+    expect(harness.cancels).toEqual([]);
+    expect(harness.started).toHaveLength(1);
+    expect(harness.started[0]!.signal.aborted).toBe(false);
+    expect(device.of('jarvis.live.work.finished')).toEqual([]);
+  });
+
+  it('a typed lookup keeps running through a reconnect, is listed without a delegation and is stopped at the epoch it started in', async () => {
+    const harness = await startHarness();
+    const { device, callId } = await typedRunning(harness);
+    device.offer(offerSdp(2));
+    await device.waitFor(() => device.of('jarvis.live.session.resumed').length === 1, 'the resumed frame');
+    const resumed = device.of('jarvis.live.session.resumed')[0]!;
+    expect(resumed).toMatchObject({ epoch: 2, retained: [{ epoch: 1, callId, tool: 'ask_jarvis', state: 'running' }] });
+    expect((resumed.retained as Frame[])[0]).not.toHaveProperty('delegationId');
+    expect(harness.started).toHaveLength(1);
+
+    // The new epoch's number does not name it; the epoch it started in does, with the session and grant unchanged.
+    const envelope = { epoch: 2 };
+    expect(await stopNamed(device, byName(callId, 2), envelope)).toEqual({ status: 'rejected', reason: 'unknown_work' });
+    expect(harness.cancels).toEqual([]);
+    const result = await stopNamed(device, byName(callId, 1), envelope);
+    expect(result).toMatchObject({ status: 'applied', stoppedCallIds: [callId], receipt: { calls: [{ epoch: 1, callId, tool: 'ask_jarvis', effect: 'unconfirmed' }] } });
+    expect(callsOf(result)[0]).not.toHaveProperty('delegationId');
+    expect(harness.cancels).toEqual([{ identity: { callId }, tool: 'ask_jarvis' }]);
+    expect(device.closedWith()).toBeUndefined();
+    expect(harness.service.creates).toHaveLength(2);
+  });
+
+  it('an explicit all_work stops a provider lookup and the typed lookup queued behind it, once each: only the dispatched one is cancelled, the queued one never runs, and the call and its audio stay up', async () => {
+    const harness = await startHarness();
+    const { device, call } = await typedCall(harness);
+    harness.voiceAsk(call.sessionId, 'delegation-1', 'call-1');
+    await until(() => harness.started.length === 1, 'the provider turn');
+    device.sendTyped('What is next today?');
+    await device.waitFor(() => typedStarts(device).length === 1, 'the typed work started frame');
+    const callId = String(typedStarts(device)[0]!.callId);
+
+    const all = await stopNamed(device, { kind: 'all_work' });
+    expect(all).toMatchObject({ status: 'applied', stoppedCallIds: ['call-1', callId] });
+    expect(callsOf(all)).toEqual([
+      { epoch: 1, callId: 'call-1', delegationId: 'delegation-1', tool: 'ask_jarvis', effect: 'unconfirmed' },
+      { epoch: 1, callId, tool: 'ask_jarvis', effect: 'never_started' },
+    ]);
+    // The join is handed the provider call as the delegation adapter names it. The typed turn was queued, so nothing names it.
+    expect(harness.cancels).toHaveLength(1);
+    expect(harness.cancels[0]).toMatchObject({ identity: { callId: 'call-1', delegationId: 'delegation-1' }, tool: 'ask_jarvis' });
+    expect(forwarded(harness)).toBe(0);
+    await quiet();
+    // The lane frees for the stopped typed turn, which is answered as never started and never executes.
+    expect(harness.started.map(item => item.callId)).toEqual(['call-1']);
+    expect(device.of('jarvis.live.work.finished')).toHaveLength(2);
+    expect(device.of('jarvis.live.work.finished').find(frame => frame.callId === callId)).toMatchObject({ outcome: 'stopped' });
+    expect(await stopNamed(device, { kind: 'all_work' })).toEqual({ status: 'nothing_running' });
+    expect(harness.cancels).toHaveLength(1);
+    expect(harness.store.messages.filter(message => message.role === 'jarvis')).toEqual([]);
+    expect(commentary(harness, call.sessionId)).toEqual([]);
+    expect(device.closedWith()).toBeUndefined();
+    expect(harness.closes(call.sessionId)).toBe(0);
+  });
+
+  it('all_work stops the dispatched typed lookup of an earlier epoch and the provider lookup queued behind it: the host cancel names only the typed turn, once, and its late answer is never stored or voiced', async () => {
+    const harness = await startHarness({ cancelEndsTurn: false });
+    const { device, callId } = await typedRunning(harness);
+    device.offer(offerSdp(2));
+    await device.waitFor(() => device.of('jarvis.live.session.resumed').length === 1, 'the resumed frame');
+    harness.voiceAsk(harness.sid(), 'delegation-2', 'call-2');
+    await device.waitFor(() => device.of('jarvis.live.work.started').some(frame => frame.delegationId === 'delegation-2'), 'the provider lookup to start');
+    expect(harness.started).toHaveLength(1);
+
+    const all = await stopNamed(device, { kind: 'all_work' }, { epoch: 2 });
+    expect(all).toMatchObject({ status: 'applied', stoppedCallIds: ['call-2', callId] });
+    expect(callsOf(all)).toEqual([
+      { epoch: 2, callId: 'call-2', delegationId: 'delegation-2', tool: 'ask_jarvis', effect: 'never_started' },
+      { epoch: 1, callId, tool: 'ask_jarvis', effect: 'unconfirmed' },
+    ]);
+    expect(harness.cancels).toEqual([{ identity: { callId }, tool: 'ask_jarvis' }]);
+    expect(forwarded(harness)).toBe(1);
+    expect(harness.started[0]!.signal.aborted).toBe(true);
+
+    const frames = device.frames.length;
+    const toFoundry = harness.service.received(harness.sid()).length;
+    harness.held.get(callId)!('Too late.');
+    await quiet();
+    expect(device.frames).toHaveLength(frames);
+    expect(harness.service.received(harness.sid())).toHaveLength(toFoundry);
+    expect(harness.store.messages.filter(message => message.role === 'jarvis')).toEqual([]);
+    expect(harness.started).toHaveLength(1);
+    expect(await stopNamed(device, { kind: 'all_work' }, { epoch: 2 })).toEqual({ status: 'nothing_running' });
+    expect(harness.cancels).toHaveLength(1);
+    expect(device.closedWith()).toBeUndefined();
+  });
+
+  it('a provider call and a typed lookup that share a call id are each stopped once by all_work, the host cancel carries only the dispatched one\'s own identity, and a reused id in one epoch is never run', async () => {
+    // The typed lookup is dispatched and the provider call, under the same id, is queued behind it.
+    const typedFirst = await startHarness();
+    const first = await typedRunning(typedFirst);
+    typedFirst.voiceAsk(first.call.sessionId, 'delegation-1', first.callId);
+    await first.device.waitFor(() => first.device.of('jarvis.live.work.started').some(frame => frame.delegationId === 'delegation-1'), 'the provider call to start');
+    expect(await stopNamed(first.device, byName(first.callId))).toEqual({ status: 'rejected', reason: 'unknown_work' });
+    expect(typedFirst.cancels).toEqual([]);
+    const one = await stopNamed(first.device, { kind: 'all_work' });
+    expect(one).toMatchObject({ status: 'applied', stoppedCallIds: [first.callId] });
+    expect(callsOf(one)).toEqual([
+      { epoch: 1, callId: first.callId, delegationId: 'delegation-1', tool: 'ask_jarvis', effect: 'never_started' },
+      { epoch: 1, callId: first.callId, tool: 'ask_jarvis', effect: 'unconfirmed' },
+    ]);
+    expect(typedFirst.cancels).toEqual([{ identity: { callId: first.callId }, tool: 'ask_jarvis' }]);
+    await quiet();
+    expect(typedFirst.started).toHaveLength(1);
+    expect(first.device.of('jarvis.live.work.finished')).toHaveLength(2);
+    expect(await stopNamed(first.device, { kind: 'all_work' })).toEqual({ status: 'nothing_running' });
+    expect(typedFirst.cancels).toHaveLength(1);
+
+    // The provider call is dispatched in epoch 1 and kept past a reconnect, and the typed lookup of epoch 2 is queued behind it under the same id.
+    const providerFirst = await startHarness();
+    const second = await typedCall(providerFirst);
+    providerFirst.voiceAsk(second.call.sessionId, 'delegation-1', 'typed_2');
+    await until(() => providerFirst.started.length === 1, 'the provider turn');
+    second.device.offer(offerSdp(2));
+    await second.device.waitFor(() => second.device.of('jarvis.live.session.resumed').length === 1, 'the resumed frame');
+    second.device.sendTyped('What is next today?');
+    await second.device.waitFor(() => typedStarts(second.device).length === 1, 'the typed work started frame');
+    expect(typedStarts(second.device)[0]).toMatchObject({ callId: 'typed_2', epoch: 2 });
+    expect(providerFirst.cancels).toEqual([]);
+    const two = await stopNamed(second.device, { kind: 'all_work' }, { epoch: 2 });
+    expect(two).toMatchObject({ status: 'applied', stoppedCallIds: ['typed_2'] });
+    expect(callsOf(two)).toEqual([
+      { epoch: 1, callId: 'typed_2', delegationId: 'delegation-1', tool: 'ask_jarvis', effect: 'unconfirmed' },
+      { epoch: 2, callId: 'typed_2', tool: 'ask_jarvis', effect: 'never_started' },
+    ]);
+    // The provider call's cancel is never swallowed for sharing the typed turn's id, and the queued typed turn is never cancelled.
+    expect(providerFirst.cancels).toHaveLength(1);
+    expect(providerFirst.cancels[0]).toMatchObject({ identity: { callId: 'typed_2', delegationId: 'delegation-1' }, tool: 'ask_jarvis' });
+    expect(forwarded(providerFirst)).toBe(0);
+    await quiet();
+    expect(providerFirst.started).toHaveLength(1);
+    expect(second.device.of('jarvis.live.work.finished')).toHaveLength(2);
+    expect(await stopNamed(second.device, { kind: 'all_work' }, { epoch: 2 })).toEqual({ status: 'nothing_running' });
+    expect(providerFirst.cancels).toHaveLength(1);
+    expect(second.device.closedWith()).toBeUndefined();
+
+    // In one epoch a typed lookup under a provider call's id is refused: it is never listed or run, so all_work stops the provider call alone.
+    const reused = await startHarness();
+    const third = await typedCall(reused);
+    reused.voiceAsk(third.call.sessionId, 'delegation-1', 'typed_2');
+    await until(() => reused.started.length === 1, 'the provider turn');
+    third.device.sendTyped('What is next today?');
+    await third.device.waitFor(() => third.device.of(`${TYPED}.receipt`).length === 1, 'the receipt');
+    await quiet();
+    expect(typedStarts(third.device)).toEqual([]);
+    expect(reused.started).toHaveLength(1);
+    const three = await stopNamed(third.device, { kind: 'all_work' });
+    expect(callsOf(three)).toEqual([{ epoch: 1, callId: 'typed_2', delegationId: 'delegation-1', tool: 'ask_jarvis', effect: 'unconfirmed' }]);
+    expect(reused.cancels).toHaveLength(1);
+    expect(reused.cancels[0]).toMatchObject({ identity: { callId: 'typed_2', delegationId: 'delegation-1' } });
+    await quiet();
+    expect(reused.started).toHaveLength(1);
+    expect(reused.store.messages.filter(message => message.role === 'jarvis')).toEqual([]);
+  });
+
+  it('a stop while the answer is being saved finds nothing running, cancels nothing, and the answer is stored and voiced once; a press sent again starts no second turn', async () => {
+    const harness = await startHarness();
+    const { device, call, callId } = await typedRunning(harness);
+    const saving = harness.store.gateNextAnswer();
+    harness.gates.push(saving);
+    harness.held.get(callId)!('Your next meeting is at ten.');
+    await saving.reached;
+
+    expect(await stopNamed(device, byName(callId))).toEqual({ status: 'nothing_running' });
+    expect(await stopNamed(device, { kind: 'all_work' })).toEqual({ status: 'nothing_running' });
+    expect(harness.cancels).toEqual([]);
+    saving.release();
+    await until(() => commentary(harness, call.sessionId).length === 1, 'the answer written to Foundry');
+    await quiet();
+    expect(commentary(harness, call.sessionId)).toHaveLength(1);
+    expect(harness.store.messages.filter(message => message.role === 'jarvis')).toEqual([expect.objectContaining({ sourceItemId: 'typed-answer:1', text: 'Your next meeting is at ten.' })]);
+
+    // The id is used up: a stop finds nothing, and the same press sent again is acknowledged as saved without a second turn or lookup.
+    expect(await stopNamed(device, byName(callId))).toEqual({ status: 'nothing_running' });
+    device.sendRaw(JSON.stringify({ type: TYPED, clientMessageId: typedId(1), text: 'What is next today?' }));
+    await device.waitFor(() => device.of(`${TYPED}.receipt`).length === 2, 'the receipt of the repeated press');
+    await quiet();
+    expect(device.of(`${TYPED}.receipt`)[1]).toMatchObject({ clientMessageId: typedId(1), status: 'accepted', messageId: '1' });
+    expect(harness.started).toHaveLength(1);
+    expect(typedStarts(device)).toHaveLength(1);
+    expect(harness.cancels).toEqual([]);
+    expect(commentary(harness, call.sessionId)).toHaveLength(1);
+  });
+
+  it('a replaced call ends its typed turn without a cancel naming it: a late answer is never stored or voiced, and the new call cannot name the old lookup', async () => {
+    const harness = await startHarness({ cancelEndsTurn: false });
+    const { device: first, call: firstCall, callId } = await typedRunning(harness);
+    const second = harness.device();
+    const secondCall = await enter(harness, second, 2);
+    await closed(first);
+    await until(() => harness.started[0]!.signal.aborted, 'the replaced call\'s turn to be told to stop');
+
+    const toFirst = harness.service.received(firstCall.sessionId).length;
+    harness.held.get(callId)!('Too late.');
+    await quiet();
+    expect(harness.service.received(firstCall.sessionId)).toHaveLength(toFirst);
+    expect(commentary(harness, firstCall.sessionId)).toEqual([]);
+    expect(commentary(harness, secondCall.sessionId)).toEqual([]);
+    expect(harness.store.messages.filter(message => message.role === 'jarvis')).toEqual([]);
+    // The refused write is visible, never silent, and it is the only attempt.
+    expect(harness.logged('voice.live_entry.typed_answer')).toBe(1);
+    // The new grant has no such lookup, whatever its epoch or id: the old turn is not its to stop.
+    expect(await stopNamed(second, byName(callId, 1))).toEqual({ status: 'rejected', reason: 'unknown_work' });
+    expect(harness.cancels).toEqual([]);
+  });
+
+  it('a revoked owner session ends the typed turn the same way: no cancel naming it, no late write or speech', async () => {
+    const harness = await startHarness({ cancelEndsTurn: false });
+    const { device, call, callId } = await typedRunning(harness, iphoneToken);
+    harness.app.ownerSessionConnections!.closeSession('session-ios-1');
+    await closed(device);
+    await until(() => harness.started[0]!.signal.aborted, 'the revoked call\'s turn to be told to stop');
+    await until(() => harness.closes(call.sessionId) === 1, 'session.close at Foundry');
+
+    const toFoundry = harness.service.received(call.sessionId).length;
+    harness.held.get(callId)!('Too late.');
+    await quiet();
+    expect(harness.service.received(call.sessionId)).toHaveLength(toFoundry);
+    expect(harness.store.messages.filter(message => message.role === 'jarvis')).toEqual([]);
+    expect(harness.logged('voice.live_entry.typed_answer')).toBe(1);
+    expect(harness.cancels).toEqual([]);
+  });
+
+  // The real executor over the real PI turns, with only the provider simulated. This entry sends no correction (no Live frame carries
+  // one), so the test offers it on `PiVoiceTurns.correct` the way the platform-neutral caller will: with the host's own origin.
+  async function realTyped(harness: Harness, provider: ReturnType<typeof simulatedProvider>) {
+    const device = harness.device();
+    const call = await enter(harness, device);
+    await device.waitFor(() => device.typed.view().ready, 'typed ready');
+    device.sendTyped('What is next today?');
+    await until(() => provider.runs.length === 1, 'the typed turn on the real PI turns');
+    const run = provider.runs[0]!;
+    expect(run).toMatchObject({ messageId: '1', text: 'What is next today?' });
+    const correct = (messageId: string, text: string) => harness.turns!.correct({ messageId, rootMessageId: run.messageId, sessionId: run.sessionId, text, phoneOrigin: phoneTurnOrigin });
+    return { device, call, run, correct, callId: 'typed_1' };
+  }
+
+  it('on the real work path a held correction is not delivery, and Stop ends it as too late with Dan\'s words kept: the cancel reaches only the typed turn, once, and the provider lookup queued behind it runs untouched', async () => {
+    const provider = simulatedProvider();
+    const harness = await startHarness({ realTurns: provider.agent });
+    const { device, call, run, correct, callId } = await realTyped(harness, provider);
+    harness.voiceAsk(call.sessionId, 'delegation-1', 'call-1');
+    await device.waitFor(() => device.of('jarvis.live.work.started').some(frame => frame.delegationId === 'delegation-1'), 'the provider lookup to be listed');
+    // Listed, but waiting behind the typed turn: it has not reached the PI turns at all.
+    expect(provider.runs).toHaveLength(1);
+
+    const messages = harness.store.messages.length;
+    const ticket = correct('9', 'make it tomorrow');
+    expect(ticket.admission).toBe('admitted');
+    expect(ticket.state()).toBe('held');
+    await quiet();
+    // Admitted is only held: nothing was carried, no turn started, nothing was stored, sent to the call or cancelled for it.
+    expect(run.carried).toEqual([]);
+    expect(provider.runs).toHaveLength(1);
+    expect(harness.store.messages).toHaveLength(messages);
+    expect(harness.cancels).toEqual([]);
+    expect(JSON.stringify(device.frames)).not.toContain('make it tomorrow');
+    expect(JSON.stringify(harness.service.received(call.sessionId))).not.toContain('make it tomorrow');
+
+    const stopped = await stopNamed(device, byName(callId));
+    expect(stopped).toMatchObject({ status: 'applied', stoppedCallIds: [callId], receipt: { scope: 'work', calls: [{ callId, tool: 'ask_jarvis', effect: 'unconfirmed' }] } });
+    expect(harness.cancels).toEqual([{ identity: { callId }, tool: 'ask_jarvis' }]);
+    expect(run.aborted).toBe(true);
+    await expect(ticket.outcome).resolves.toEqual({ status: 'too_late', reason: 'cancelled', messageId: '9', rootMessageId: '1', text: 'make it tomorrow' });
+    // A follow-up request the stopped turn never makes would carry nothing, and the same stop again cancels nothing more.
+    expect(run.followUp('accepted')).toEqual([]);
+    expect(await stopNamed(device, byName(callId))).toEqual({ status: 'nothing_running' });
+    expect(harness.cancels).toHaveLength(1);
+
+    // The lookup behind it starts only now, as its own turn: Dan's correction was never moved onto it, and its answer is its own.
+    await until(() => provider.runs.length === 2, 'the provider turn on the real PI turns');
+    expect(provider.runs[1]).toMatchObject({ text: 'words of Dan', carried: [] });
+    expect(provider.runs[1]!.aborted).toBe(false);
+    provider.runs[1]!.finish('Done.');
+    await device.waitFor(() => device.of('jarvis.live.work.finished').some(frame => frame.callId === 'call-1'), 'the provider lookup to finish');
+    expect(device.of('jarvis.live.work.finished').find(frame => frame.callId === 'call-1')).toMatchObject({ outcome: 'answered', delegationId: 'delegation-1' });
+    expect(harness.cancels).toHaveLength(1);
+    expect(harness.store.messages.filter(message => message.role === 'jarvis')).toEqual([]);
+    expect(device.closedWith()).toBeUndefined();
+  });
+
+  it('on the real work path a correction the typed turn takes ends delivered, unknown or refused by what the provider did, never by admission, and the typed answer stays the one ordinary answer', async () => {
+    const provider = simulatedProvider();
+    const harness = await startHarness({ realTurns: provider.agent });
+    const { device, call, run, correct } = await realTyped(harness, provider);
+    const messages = harness.store.messages.length;
+
+    const first = correct('9', 'make it tomorrow');
+    expect(first.admission).toBe('admitted');
+    expect(correct('9', 'make it tomorrow').admission).toBe('duplicate');
+    expect(correct('9', 'something else')).toMatchObject({ admission: 'refused' });
+    // Taken in a follow-up request whose answer is unconfirmed: it may or may not be in the conversation, so it is never called delivered.
+    expect(run.followUp('unknown')).toEqual(['make it tomorrow']);
+    await expect(first.outcome).resolves.toEqual({ status: 'unknown', reason: 'unconfirmed', messageId: '9', rootMessageId: '1', text: 'make it tomorrow' });
+
+    const second = correct('10', 'and at nine');
+    expect(second.state()).toBe('held');
+    expect(run.followUp('accepted')).toEqual(['and at nine']);
+    await expect(second.outcome).resolves.toMatchObject({ status: 'delivered', round: 2, text: 'and at nine' });
+
+    // A conflicting origin, a missing one and an unknown or foreign turn are refused as they are, each with Dan's words, and nothing is carried.
+    // So is a correction that names this call's own Live grant and epoch, or a stale one: the executor does not carry the host's `live` to the turn
+    // (`VoiceToolRequest` has no such field), so nothing can name the call on an iPhone, and a name that is offered cannot join.
+    const liveName = { liveGrantId: call.grantId, epoch: call.epoch };
+    const refusals = [
+      harness.turns!.correct({ messageId: '11', rootMessageId: run.messageId, sessionId: run.sessionId, text: 'other phone', phoneOrigin: { ownerId, ownerSessionId: 'session-ios-2' } }),
+      harness.turns!.correct({ messageId: '12', rootMessageId: run.messageId, sessionId: run.sessionId, text: 'no origin' }),
+      harness.turns!.correct({ messageId: '13', rootMessageId: run.messageId, sessionId: 'another-session', text: 'other session', phoneOrigin: phoneTurnOrigin }),
+      harness.turns!.correct({ messageId: '14', rootMessageId: '77', sessionId: run.sessionId, text: 'other turn', phoneOrigin: phoneTurnOrigin }),
+      harness.turns!.correct({ messageId: '16', rootMessageId: run.messageId, sessionId: run.sessionId, text: 'this call', phoneOrigin: phoneTurnOrigin, live: liveName }),
+      harness.turns!.correct({ messageId: '17', rootMessageId: run.messageId, sessionId: run.sessionId, text: 'stale epoch', phoneOrigin: phoneTurnOrigin, live: { ...liveName, epoch: call.epoch + 1 } }),
+      harness.turns!.correct({ messageId: '18', rootMessageId: run.messageId, sessionId: run.sessionId, text: 'stale grant', phoneOrigin: phoneTurnOrigin, live: { ...liveName, liveGrantId: 'grant-of-an-earlier-call' } }),
+    ];
+    expect(refusals.map(ticket => ticket.admission)).toEqual(Array(7).fill('refused'));
+    expect(await Promise.all(refusals.map(ticket => ticket.outcome))).toEqual([
+      expect.objectContaining({ status: 'refused', reason: 'origin_mismatch', text: 'other phone' }),
+      expect.objectContaining({ status: 'refused', reason: 'origin_mismatch', text: 'no origin' }),
+      expect.objectContaining({ status: 'refused', reason: 'session_mismatch', text: 'other session' }),
+      expect.objectContaining({ status: 'refused', reason: 'no_running_turn', text: 'other turn' }),
+      expect.objectContaining({ status: 'refused', reason: 'origin_mismatch', text: 'this call' }),
+      expect.objectContaining({ status: 'refused', reason: 'origin_mismatch', text: 'stale epoch' }),
+      expect.objectContaining({ status: 'refused', reason: 'origin_mismatch', text: 'stale grant' }),
+    ]);
+    expect(run.followUp('accepted')).toEqual([]);
+
+    // Ordinary typed Send is unchanged: one turn, one stored answer on the press's own message, voiced once. No correction became a message or a turn.
+    run.finish('Your next meeting is at ten.');
+    await until(() => harness.service.received(call.sessionId).filter(frame => frame.type === 'session.commentary.append').length === 1, 'the answer written to Foundry');
+    expect(provider.runs).toHaveLength(1);
+    expect(harness.store.messages).toHaveLength(messages + 1);
+    expect(harness.store.messages.filter(message => message.role === 'jarvis')).toEqual([expect.objectContaining({ sourceItemId: 'typed-answer:1', text: 'Your next meeting is at ten.' })]);
+    expect(harness.cancels).toEqual([]);
+
+    // Its turn is over: a late correction is refused, and the words are Dan's to keep.
+    const late = correct('15', 'too late');
+    expect(late.admission).toBe('refused');
+    await expect(late.outcome).resolves.toMatchObject({ status: 'refused', reason: 'no_running_turn', text: 'too late' });
+    expect(device.closedWith()).toBeUndefined();
+  });
+
+  it('on the real work path all_work cancels only the dispatched turn under its own executor key, even when a provider call and the typed lookup share a call id: the queued one never starts', async () => {
+    // The typed lookup (key typed_1) is dispatched; the provider call under the same host call id (key delegation-1) is queued behind it.
+    const typedProvider = simulatedProvider();
+    const typedFirst = await startHarness({ realTurns: typedProvider.agent });
+    const first = await realTyped(typedFirst, typedProvider);
+    typedFirst.voiceAsk(first.call.sessionId, 'delegation-1', first.callId);
+    await first.device.waitFor(() => first.device.of('jarvis.live.work.started').some(frame => frame.delegationId === 'delegation-1'), 'the provider call to be listed');
+    // Two answers to one call id: a named stop is ambiguous and reaches nothing.
+    expect(await stopNamed(first.device, byName(first.callId))).toEqual({ status: 'rejected', reason: 'unknown_work' });
+    expect(typedFirst.cancels).toEqual([]);
+    expect(first.run.aborted).toBe(false);
+    const one = await stopNamed(first.device, { kind: 'all_work' });
+    expect(callsOf(one)).toEqual([
+      { epoch: 1, callId: first.callId, delegationId: 'delegation-1', tool: 'ask_jarvis', effect: 'never_started' },
+      { epoch: 1, callId: first.callId, tool: 'ask_jarvis', effect: 'unconfirmed' },
+    ]);
+    expect(typedFirst.cancels).toEqual([{ identity: { callId: first.callId }, tool: 'ask_jarvis' }]);
+    expect(first.run.aborted).toBe(true);
+    await quiet();
+    expect(typedProvider.runs).toHaveLength(1);
+
+    // The provider call (key delegation-1) is dispatched in epoch 1 and kept past a reconnect; the typed lookup of epoch 2 shares its call id and is queued.
+    const providerProvider = simulatedProvider();
+    const providerFirst = await startHarness({ realTurns: providerProvider.agent });
+    const device = providerFirst.device();
+    const call = await enter(providerFirst, device);
+    await device.waitFor(() => device.typed.view().ready, 'typed ready');
+    providerFirst.voiceAsk(call.sessionId, 'delegation-1', 'typed_2');
+    await until(() => providerProvider.runs.length === 1, 'the provider turn on the real PI turns');
+    device.offer(offerSdp(2));
+    await device.waitFor(() => device.of('jarvis.live.session.resumed').length === 1, 'the resumed frame');
+    device.sendTyped('What is next today?');
+    await device.waitFor(() => typedStarts(device).length === 1, 'the typed work started frame');
+    expect(typedStarts(device)[0]).toMatchObject({ callId: 'typed_2', epoch: 2 });
+    const two = await stopNamed(device, { kind: 'all_work' }, { epoch: 2 });
+    expect(callsOf(two)).toEqual([
+      { epoch: 1, callId: 'typed_2', delegationId: 'delegation-1', tool: 'ask_jarvis', effect: 'unconfirmed' },
+      { epoch: 2, callId: 'typed_2', tool: 'ask_jarvis', effect: 'never_started' },
+    ]);
+    // The provider turn is cancelled under its delegation id, not swallowed for sharing the typed turn's call id, and the queued typed turn never starts.
+    expect(providerFirst.cancels).toHaveLength(1);
+    expect(providerFirst.cancels[0]).toMatchObject({ identity: { callId: 'typed_2', delegationId: 'delegation-1' }, tool: 'ask_jarvis' });
+    expect(providerProvider.runs[0]!.aborted).toBe(true);
+    await quiet();
+    expect(providerProvider.runs).toHaveLength(1);
+    expect(providerFirst.logs.filter(line => line.includes('"msg":"voice.live_entry.typed_stop"') && line.includes('"outcome":"forwarded"'))).toHaveLength(0);
+    expect(device.closedWith()).toBeUndefined();
+  });
+
+  it('a typed lookup that fails ends failed once and says nothing else; a timeout adds the one reply.unavailable for its own message; a superseded result is no failure; and the call and the next lookup go on', async () => {
+    const harness = await startHarness();
+    const { device, call, callId } = await typedRunning(harness);
+    const finished = (id: string) => device.of('jarvis.live.work.finished').filter(frame => frame.callId === id);
+    const notices = () => device.of('jarvis.voice.reply.unavailable');
+    const nextCall = async (text: string) => {
+      const before = harness.started.length;
+      device.sendTyped(text);
+      await until(() => harness.started.length === before + 1, 'the next typed turn');
+      return harness.started[before]!.callId;
+    };
+
+    // An ordinary failed read: the executor's own words, whatever they say, reach no one and are never an answer.
+    harness.settle(callId, { ok: false, error: 'raw failure text', answer: 'Nothing changed, try again.' });
+    await device.waitFor(() => finished(callId).length === 1, 'the failed finish');
+    await quiet();
+    expect(finished(callId)).toEqual([expect.objectContaining({ outcome: 'failed' })]);
+    expect(finished(callId)[0]).not.toHaveProperty('delegationId');
+    expect(notices()).toEqual([]);
+    expect(harness.store.messages.filter(message => message.role === 'jarvis')).toEqual([]);
+    expect(commentary(harness, call.sessionId)).toEqual([]);
+    expect(JSON.stringify([device.frames, harness.service.received(call.sessionId)])).not.toMatch(/raw failure text|Nothing changed/);
+
+    // A timeout is a failed lookup and, for the typed message, the one no-reply notice the turn owes: one finish and one notice, never two of either.
+    const second = await nextCall('And then?');
+    harness.settle(second, { ok: false, outcome: 'timeout', error: 'timed out' });
+    await device.waitFor(() => notices().length === 1, 'the one notice');
+    await quiet();
+    expect(finished(second)).toEqual([expect.objectContaining({ outcome: 'failed' })]);
+    expect(notices()).toEqual([{ type: 'jarvis.voice.reply.unavailable', messageId: '2', reason: 'timeout' }]);
+
+    // A result that was cancelled or superseded is the end of abandoned work: no failure, no notice, and nothing is stored or voiced.
+    const third = await nextCall('Anything else?');
+    harness.settle(third, { ok: false, outcome: 'superseded' });
+    await device.waitFor(() => finished(third).length === 1, 'the superseded finish');
+    await quiet();
+    expect(finished(third)).toEqual([expect.objectContaining({ outcome: 'session_ended' })]);
+    expect(notices()).toHaveLength(1);
+    expect(harness.store.messages.filter(message => message.role === 'jarvis')).toEqual([]);
+
+    // The call, its lane and its lookups are all still there: the next press answers, is stored once and is voiced once, and a provider lookup runs.
+    const fourth = await nextCall('Is the room free?');
+    harness.held.get(fourth)!('Yes.');
+    await until(() => commentary(harness, call.sessionId).length === 1, 'the answer written to Foundry');
+    expect(finished(fourth)).toEqual([expect.objectContaining({ outcome: 'answered' })]);
+    expect(harness.store.messages.filter(message => message.role === 'jarvis').map(message => message.text)).toEqual(['Yes.']);
+    harness.voiceAsk(call.sessionId, 'delegation-1', 'call-1');
+    await until(() => harness.started.some(item => item.callId === 'call-1'), 'the provider lookup');
+    expect(notices()).toHaveLength(1);
+    expect(device.closedWith()).toBeUndefined();
+  });
+
+  it('on the real work path a provider that fails ends the typed lookup failed, once, with the raw error shown to no one, and the call takes the next press', async () => {
+    const provider = simulatedProvider();
+    const harness = await startHarness({ realTurns: provider.agent });
+    const { device, call, run, callId } = await realTyped(harness, provider);
+    run.fail('upstream exploded with raw detail');
+    await device.waitFor(() => device.of('jarvis.live.work.finished').some(frame => frame.callId === callId), 'the finish');
+    await quiet();
+    expect(device.of('jarvis.live.work.finished').filter(frame => frame.callId === callId)).toEqual([expect.objectContaining({ outcome: 'failed' })]);
+    expect(device.of('jarvis.live.work.finished')[0]).not.toHaveProperty('delegationId');
+    expect(harness.store.messages.filter(message => message.role === 'jarvis')).toEqual([]);
+    expect(commentary(harness, call.sessionId)).toEqual([]);
+    expect(JSON.stringify([device.frames, harness.service.received(call.sessionId)])).not.toContain('raw detail');
+    expect(harness.cancels).toEqual([]);
+
+    device.sendTyped('Try the calendar.');
+    await until(() => provider.runs.length === 2, 'the next turn on the real PI turns');
+    provider.runs[1]!.finish('Nothing today.');
+    await until(() => commentary(harness, call.sessionId).length === 1, 'the answer written to Foundry');
+    expect(harness.store.messages.filter(message => message.role === 'jarvis').map(message => message.text)).toEqual(['Nothing today.']);
+    expect(device.closedWith()).toBeUndefined();
+  });
+
+  // What the actual shared executor hands the broker for each way a turn can end, and what then survives to History and the device. The
+  // broker reads only `ok`, `outcome`, `visual` and `uncertainEffect` of it, so a verified write the model never wrote up (`ok:false`
+  // with a receipt as its words) is a failed lookup with its words dropped, exactly like a failed read. Nothing here treats it as success.
+  it('on the real work path only a recovered read and a visual-only answer survive a turn that did not end ok: a confirmed write with no closing words is failed and its receipt words reach neither History nor the device', async () => {
+    const provider = simulatedProvider();
+    const harness = await startHarness({ realTurns: provider.agent });
+    const { device, call, run } = await realTyped(harness, provider);
+    const finished = () => device.of('jarvis.live.work.finished');
+    const jarvis = () => harness.store.messages.filter(message => message.role === 'jarvis').map(message => message.text);
+    const press = async (text: string) => {
+      const before = provider.runs.length;
+      device.sendTyped(text);
+      await until(() => provider.runs.length === before + 1, 'the next turn on the real PI turns');
+      return provider.runs[before]!;
+    };
+
+    // A complete, verified read the model never wrote up: the shared executor's recovery makes it an ordinary ok answer, which is stored and voiced once.
+    run.fail(new PiGatewayError('pi_failed', 'no_reply', { detail: 'no_reply', receipt: 'Your next meeting is at ten.', answered: true }));
+    await until(() => commentary(harness, call.sessionId).length === 1, 'the recovered read written to Foundry');
+    expect(finished()).toEqual([expect.objectContaining({ callId: 'typed_1', outcome: 'answered' })]);
+    expect(jarvis()).toEqual(['Your next meeting is at ten.']);
+
+    // A confirmed write whose closing words were never written: the executor's output is `ok:false` with the receipt as its words, so the lookup is failed
+    // and the receipt reaches neither History nor Foundry. This is the evidence the broker's `failed` cannot carry (see the report).
+    const write = await press('Mark rent as paid.');
+    write.fail(new PiGatewayError('pi_failed', 'reply_not_written', { receipt: 'Completed task: Pay rent.' }));
+    await device.waitFor(() => finished().length === 2, 'the finish of the write');
+    await quiet();
+    expect(finished()[1]).toMatchObject({ callId: expect.stringMatching(/^typed_\d+$/), outcome: 'failed' });
+    expect(finished()[1]).not.toHaveProperty('delegationId');
+    expect(jarvis()).toEqual(['Your next meeting is at ten.']);
+    expect(commentary(harness, call.sessionId)).toHaveLength(1);
+    expect(JSON.stringify([device.frames, harness.service.received(call.sessionId)])).not.toContain('Pay rent');
+    expect(device.of('jarvis.voice.reply.unavailable')).toEqual([]);
+
+    // A visual on Dan's screen that is the whole answer is answered, with nothing stored or voiced: there are no words to keep.
+    const shown = await press('Show the map.');
+    shown.visual();
+    shown.finish('');
+    await device.waitFor(() => finished().length === 3, 'the finish of the visual');
+    await quiet();
+    expect(finished()[2]).toMatchObject({ callId: expect.stringMatching(/^typed_\d+$/), outcome: 'answered' });
+    expect(new Set(finished().map(frame => frame.callId)).size).toBe(3);
+    expect(jarvis()).toEqual(['Your next meeting is at ten.']);
+    expect(commentary(harness, call.sessionId)).toHaveLength(1);
+    expect(device.closedWith()).toBeUndefined();
+  });
+
+  it('a lookup whose finish the device never saw is still named by its own epoch and call: a named stop finds nothing running for exactly that lookup, another lookup and a late result are untouched, and a bulk stop or an unknown name never say the same', async () => {
+    const harness = await startHarness({ cancelEndsTurn: false });
+    const { device, call, callId: first } = await typedRunning(harness);
+    const finished = (id: string) => device.of('jarvis.live.work.finished').filter(frame => frame.callId === id);
+    const nextCall = async (text: string) => {
+      const before = harness.started.length;
+      device.sendTyped(text);
+      await until(() => harness.started.length === before + 1, 'the next typed turn');
+      return harness.started[before]!.callId;
+    };
+
+    // The first lookup is answered; the client is taken to have dropped its finish. A second lookup is running when Dan's stop names the first.
+    harness.held.get(first)!('Ten.');
+    await device.waitFor(() => finished(first).length === 1, 'the first finish');
+    await until(() => commentary(harness, call.sessionId).length === 1, 'the first answer written to Foundry');
+    const second = await nextCall('And then?');
+    expect(await stopNamed(device, byName(first))).toEqual({ status: 'nothing_running' });
+    expect(harness.cancels).toEqual([]);
+    expect(harness.started[1]!.signal.aborted).toBe(false);
+    // The same words for a name that was never listed, or listed in another epoch, would be a different answer; it is the host's refusal.
+    expect(await stopNamed(device, byName('typed_99'))).toEqual({ status: 'rejected', reason: 'unknown_work' });
+    expect(await stopNamed(device, byName(first, 2))).toEqual({ status: 'rejected', reason: 'unknown_work' });
+
+    // Dan stops the second; its executor ignores the cancel. A third press waits behind it and is listed, not run.
+    expect(await stopNamed(device, byName(second))).toMatchObject({ status: 'applied', stoppedCallIds: [second], receipt: { calls: [{ callId: second, effect: 'unconfirmed' }] } });
+    expect(harness.cancels).toEqual([{ identity: { callId: second }, tool: 'ask_jarvis' }]);
+    device.sendTyped('Is the room free?');
+    await device.waitFor(() => typedStarts(device).length === 3, 'the third lookup to be listed');
+    expect(harness.started).toHaveLength(2);
+
+    // The second lookup's result arrives late, beside the third: it is dropped, and the third then runs and answers as its own lookup.
+    harness.held.get(second)!('Too late.');
+    await until(() => harness.started.length === 3, 'the third turn');
+    const third = harness.started[2]!.callId;
+    expect(finished(second)).toEqual([expect.objectContaining({ outcome: 'stopped' })]);
+    expect(await stopNamed(device, byName(second))).toEqual({ status: 'nothing_running' });
+    expect(harness.cancels).toHaveLength(1);
+    expect(harness.started[2]!.signal.aborted).toBe(false);
+    expect(harness.store.messages.filter(message => message.role === 'jarvis').map(message => message.text)).toEqual(['Ten.']);
+    harness.held.get(third)!('Yes.');
+    await until(() => commentary(harness, call.sessionId).length === 2, 'the third answer written to Foundry');
+    expect(finished(third)).toEqual([expect.objectContaining({ outcome: 'answered' })]);
+    expect(finished(first)).toHaveLength(1);
+    expect(finished(second)).toHaveLength(1);
+    expect(harness.store.messages.filter(message => message.role === 'jarvis').map(message => message.text)).toEqual(['Ten.', 'Yes.']);
+
+    // With nothing running a bulk stop gives the same bare result: it names no lookup, so only the one the device asked about by name says anything about it.
+    expect(await stopNamed(device, { kind: 'all_work' })).toEqual({ status: 'nothing_running' });
+    expect(device.closedWith()).toBeUndefined();
+  });
+});
+
+describe('Live entry: the stop Dan chose stays pinned to his own message', () => {
+  const owner = ownerId.toLowerCase();
+  const stopAt = (motionId: string) => ({ motion: { workspaceSessionId: 'ws-1', tabId: 'web-1', motionId } });
+  const gated = (harness: Harness) => {
+    const gate = harness.store.gateNextPress();
+    harness.gates.push(gate);
+    return gate;
+  };
+
+  it('typed: M1 is in view when Dan sends, M2 lands while the first write is still storing, and his message still means M1; a later fresh request sees M2', async () => {
+    const harness = await startHarness();
+    const workContext = harness.app.workContext;
+    const noted = vi.spyOn(workContext, 'noteRequest');
+    const device = harness.device();
+    await enter(harness, device);
+    await device.waitFor(() => device.typed.view().ready, 'typed ready');
+
+    workContext.recordScrollStop(owner, stopAt('m1'));
+    const write = gated(harness);
+    device.sendTyped('Read me that passage again.');
+    await write.reached;
+    // The write has not committed: nothing is stored, bound or dispatched while M2 lands.
+    expect(harness.store.messages).toEqual([]);
+    expect(noted).not.toHaveBeenCalled();
+    workContext.recordScrollStop(owner, stopAt('m2'));
+    write.release();
+    await device.waitFor(() => device.typed.view().saved.length === 1, 'the saved receipt');
+
+    const messageId = device.typed.view().saved[0]!.messageId;
+    expect(noted).toHaveBeenCalledTimes(1);
+    expect(noted).toHaveBeenCalledWith(owner, messageId, expect.anything());
+    expect(workContext.stopForRequest(owner, messageId, { mayStopItself: false })).toMatchObject({ kind: 'stop', entry: { motion: { motionId: 'm1' } } });
+    expect(workContext.stopForRequest(owner, messageId, { mayStopItself: true })).toEqual({ kind: 'moved' });
+
+    // A request that arrives after M2 landed has M2 in view, and the first request's pin is untouched by it.
+    await until(() => harness.started.length === 1, 'the first work turn');
+    harness.held.get(harness.started[0]!.callId)!('Done.');
+    device.typed.type('And now this one.');
+    device.typed.send();
+    await device.waitFor(() => device.typed.view().saved.length === 2, 'the second saved receipt');
+    const later = device.typed.view().saved[1]!.messageId;
+    expect(workContext.stopForRequest(owner, later, { mayStopItself: false })).toMatchObject({ kind: 'stop', entry: { motion: { motionId: 'm2' } } });
+    expect(workContext.stopForRequest(owner, messageId, { mayStopItself: false })).toMatchObject({ kind: 'stop', entry: { motion: { motionId: 'm1' } } });
+  });
+
+  it('typed: with nothing in view when Dan sends, an M2 that lands during the first write is never his', async () => {
+    const harness = await startHarness();
+    const workContext = harness.app.workContext;
+    const device = harness.device();
+    await enter(harness, device);
+    await device.waitFor(() => device.typed.view().ready, 'typed ready');
+
+    const write = gated(harness);
+    device.sendTyped('Read me that passage again.');
+    await write.reached;
+    workContext.recordScrollStop(owner, stopAt('m2'));
+    write.release();
+    await device.waitFor(() => device.typed.view().saved.length === 1, 'the saved receipt');
+
+    const messageId = device.typed.view().saved[0]!.messageId;
+    expect(workContext.stopForRequest(owner, messageId, { mayStopItself: false })).toEqual({ kind: 'none' });
+    expect(workContext.stopForRequest(owner, messageId, { mayStopItself: true })).toEqual({ kind: 'none' });
+  });
+
+  it('typed: a retry of a saved press never takes a view or binds one, so a later stop is not claimed for the old message', async () => {
+    const harness = await startHarness();
+    const workContext = harness.app.workContext;
+    const accepted = vi.spyOn(workContext, 'acceptRequest');
+    const noted = vi.spyOn(workContext, 'noteRequest');
+    const device = harness.device();
+    const call = await enter(harness, device);
+    await device.waitFor(() => device.typed.view().ready, 'typed ready');
+    await saveVoicePress(harness.store.store, { owner: ownerId, id: typedId(1), sessionId: call.jarvisSessionId, text: 'Open the second tab.' });
+    workContext.recordScrollStop(owner, stopAt('m1'));
+
+    device.sendRaw(JSON.stringify({ type: TYPED, clientMessageId: typedId(1), text: 'Open the second tab.' }));
+    await device.waitFor(() => device.of(`${TYPED}.receipt`).length === 1, 'the receipt of the saved press');
+    // A view is taken for every authenticated frame, before the first await, but it is spent only where a message was stored.
+    expect(accepted).toHaveBeenCalledTimes(1);
+    expect(noted).not.toHaveBeenCalled();
+    expect(workContext.stopForRequest(owner, '1', { mayStopItself: false })).toEqual({ kind: 'unknown' });
+  });
+
+  it('spoken: the host takes the view first, M2 lands while it stores the words, and the stored message still means M1', async () => {
+    const harness = await startHarness();
+    const workContext = harness.app.workContext;
+    const device = harness.device();
+    const call = await enter(harness, device);
+
+    workContext.recordScrollStop(owner, stopAt('m1'));
+    const write = harness.holdSpokenWrite();
+    harness.voiceAsk(call.sessionId, 'delegation-1', 'call-1');
+    await write.reached;
+    workContext.recordScrollStop(owner, stopAt('m2'));
+    write.release();
+    await until(() => harness.started.length === 1, 'the work turn');
+
+    const spoken = harness.store.messages.find(message => message.role === 'dan')!;
+    expect(workContext.stopForRequest(owner, spoken.id, { mayStopItself: false })).toMatchObject({ kind: 'stop', entry: { motion: { motionId: 'm1' } } });
+  });
+
+  it('spoken: the bind context hands out one opaque view that binds to one message, and a message with no view stays unknown', async () => {
+    const harness = await startHarness();
+    const workContext = harness.app.workContext;
+    const device = harness.device();
+    await enter(harness, device);
+    const context = harness.binds[0]!;
+    workContext.recordScrollStop(owner, stopAt('m1'));
+
+    const view = context.acceptRequest();
+    expect(view).toBeDefined();
+    expect(context.anchorRequest('50', view)).toBe('pinned');
+    // The view is spent by its first message, and a later view cannot be recaptured for it.
+    expect(context.anchorRequest('51', view)).toBe('refused');
+    // Nothing in the broker marks where an utterance began, so a host that took no view leaves the message unknown, never newest.
+    expect(context.anchorRequest('52', undefined)).toBe('no_view');
+    workContext.recordScrollStop(owner, stopAt('m2'));
+    expect(workContext.stopForRequest(owner, '50', { mayStopItself: false })).toMatchObject({ kind: 'stop', entry: { motion: { motionId: 'm1' } } });
+    expect(workContext.stopForRequest(owner, '51', { mayStopItself: false })).toEqual({ kind: 'unknown' });
+    expect(workContext.stopForRequest(owner, '52', { mayStopItself: false })).toEqual({ kind: 'unknown' });
+  });
+});
+
+describe('Live entry: voice work is one execution and stops with the call', () => {
+  it('runs a Jarvis work turn once, keeps it across a reconnect without running it again, and stops it with End', async () => {
+    const harness = await startHarness();
+    const device = harness.device();
+    const call = await enter(harness, device);
+    harness.voiceAsk(call.sessionId, 'delegation-1', 'call-1');
+    await until(() => harness.started.length === 1, 'the work turn');
+    await device.waitFor(() => device.of('jarvis.live.work.started').length === 1, 'the work started frame');
+    expect(device.of('jarvis.live.work.started')[0]).toMatchObject({ callId: 'call-1', tool: 'ask_jarvis', grantId: call.grantId, epoch: 1 });
+
+    // A reconnect keeps the running turn and names it to the device; it does not start it again.
+    device.offer(offerSdp(2));
+    await device.waitFor(() => device.of('jarvis.live.session.resumed').length === 1, 'the resumed frame');
+    expect(device.of('jarvis.live.session.resumed')[0]).toMatchObject({ epoch: 2, retained: [expect.objectContaining({ callId: 'call-1', state: 'running' })] });
+    await quiet();
+    expect(harness.started).toHaveLength(1);
+    expect(harness.started[0]!.signal.aborted).toBe(false);
+
+    device.end();
+    await closed(device);
+    await until(() => harness.started[0]!.signal.aborted, 'the work turn to be stopped');
+    // A late answer reaches no session: the broker already closed both.
+    const second = harness.sid();
+    await until(() => harness.closes(second) === 1, 'the second session to be closed');
+    const before = [harness.service.received(call.sessionId).length, harness.service.received(second).length];
+    harness.held.get('call-1')!('Too late.');
+    await quiet();
+    expect([harness.service.received(call.sessionId).length, harness.service.received(second).length]).toEqual(before);
+    expect(harness.started).toHaveLength(1);
+  });
+
+  it('a socket that disappears ends the call: the session is closed, the work is stopped and the old grant is dead on a new socket', async () => {
+    const harness = await startHarness();
+    const device = harness.device();
+    const call = await enter(harness, device);
+    harness.voiceAsk(call.sessionId, 'delegation-1', 'call-1');
+    await until(() => harness.started.length === 1, 'the work turn');
+
+    device.close();
+    await until(() => harness.closes(call.sessionId) === 1, 'session.close at Foundry');
+    expect(harness.started[0]!.signal.aborted).toBe(true);
+    expect(harness.binds[0]!.signal.aborted).toBe(true);
+    expect(harness.logged('voice.live_entry.ended')).toBe(1);
+    // Only the call ends: its conversation stays open for Dan to return to, until he starts a new call.
+    expect(harness.store.ended).toEqual([]);
+
+    // A client that comes back without naming the conversation has a new socket, so a new entry with a new grant and no call.
+    const again = harness.device();
+    await again.waitFor(() => again.state() === 'entry', 'the entry frame');
+    const stale = again.control('jarvis.live.stop', { target: { kind: 'speech' } }, { grantId: call.grantId, jarvisSessionId: call.jarvisSessionId, epoch: call.epoch });
+    await again.waitFor(() => again.results.has(stale), 'the control result');
+    expect(again.results.get(stale)).toMatchObject({ result: { status: 'rejected', reason: 'not_live' } });
+    again.offer(offerSdp(3));
+    await again.waitFor(() => again.state() === 'live', 'the new call');
+    expect(again.binding()!.grantId).not.toBe(call.grantId);
+    // A new call is Dan's choice of a new conversation, and ends the one the lost socket left open.
+    expect(again.binding()!.jarvisSessionId).not.toBe(call.jarvisSessionId);
+    expect(harness.store.ended).toEqual([{ id: call.jarvisSessionId, usage: { allowWallClockFallback: false } }]);
+    const oldGrant = again.control('jarvis.live.stop', { target: { kind: 'speech' } }, { grantId: call.grantId });
+    await again.waitFor(() => again.results.has(oldGrant), 'the old-grant result');
+    expect(again.results.get(oldGrant)).toMatchObject({ result: { status: 'rejected', reason: 'stale_grant' } });
+    expect(harness.closes(call.sessionId)).toBe(1);
+  });
+});
+
+describe('Live entry: revocation and shutdown end the call and ask Foundry to close it', () => {
+  it('a revoked owner session ends the call as revoked on the spot and a revoked grant cannot connect again', async () => {
+    const harness = await startHarness();
+    const device = harness.device({ token: iphoneToken, path: '/voice/live' });
+    const call = await enter(harness, device);
+    harness.voiceAsk(call.sessionId, 'delegation-1', 'call-1');
+    await until(() => harness.started.length === 1, 'the work turn');
+
+    harness.app.ownerSessionConnections!.closeSession('session-ios-1');
+    await closed(device);
+    expect(device.of('jarvis.live.ended')).toEqual([{ type: 'jarvis.live.ended', reason: 'revoked', jarvisSessionId: call.jarvisSessionId, grantId: call.grantId }]);
+    expect(device.closedWith()).toEqual({ code: 1008, reason: 'Session ended' });
+    await until(() => harness.closes(call.sessionId) === 1, 'session.close at Foundry');
+    await until(() => harness.store.ended.length === 1, 'the conversation to end');
+    expect(harness.started[0]!.signal.aborted).toBe(true);
+    await quiet();
+    expect(harness.closes(call.sessionId)).toBe(1);
+    expect(harness.service.creates).toHaveLength(1);
+  });
+
+  it('a service that is stopping ends the call as shutdown, closes the session and the conversation, and starts nothing', async () => {
+    const harness = await startHarness();
+    const device = harness.device();
+    const call = await enter(harness, device);
+    await harness.app.close();
+    await closed(device);
+    expect(device.of('jarvis.live.ended')).toEqual([{ type: 'jarvis.live.ended', reason: 'shutdown', jarvisSessionId: call.jarvisSessionId, grantId: call.grantId }]);
+    expect(device.closedWith()).toEqual({ code: 1012, reason: 'Service restarting; reconnect' });
+    await until(() => harness.closes(call.sessionId) === 1, 'session.close at Foundry');
+    await until(() => harness.store.ended.length === 1, 'the conversation to end');
+    expect(harness.store.ended).toEqual([{ id: '1', usage: { allowWallClockFallback: false } }]);
+    expect(harness.service.creates).toHaveLength(1);
+  });
+});
+
+describe('Live entry: the grant\'s device-stop link is one port per grant and a device stop is not a cancellation', () => {
+  const clientId = '7c1f1c4e-0a3b-4f5d-9e2a-3b6d8c0f1a21';
+  const origin = (extra: Partial<WindowsTurnOrigin> = {}): WindowsTurnOrigin => ({ clientId, ownerId, surface: 'desktop', ...extra });
+  const windows = (harness: Harness) => harness.device({ token: windowsToken, path: '/voice/live' });
+  const receipt = (callId = 'call-1', receiptId = 'receipt-1'): LiveDeviceStoppedReport => ({ epoch: 1, callId, effect: 'device_stopped', receiptId });
+
+  it('builds one link per grant for the broker\'s exact grant and keeps it across a recovered sideband and a new epoch of that grant', async () => {
+    const harness = await startHarness({ stopLink: true });
+    const device = harness.device();
+    const call = await enter(harness, device);
+    expect(harness.stopLinks.map(link => link.binding)).toEqual([{ liveGrantId: call.grantId }]);
+
+    harness.service.dropSideband(call.sessionId);
+    await device.waitFor(() => device.of('jarvis.live.state').some(frame => frame.state === 'degraded'), 'the degraded state');
+    await until(() => {
+      if (device.of('jarvis.live.state').some(frame => frame.state === 'live')) return true;
+      harness.clock.advance(PROPOSED_LIVE_BOUNDS.reattachDelaysMs[0]!);
+      return false;
+    }, 'the live state again');
+    device.offer(offerSdp(2));
+    await device.waitFor(() => device.of('jarvis.live.ready').length === 2, 'the second epoch');
+    await quiet();
+    expect(device.binding()).toMatchObject({ grantId: call.grantId, epoch: 2 });
+    expect(harness.stopLinks).toHaveLength(1);
+    expect(harness.stopLinks[0]!.closes).toBe(0);
+
+    device.end();
+    await closed(device);
+    await until(() => harness.stopLinks[0]!.closes === 1, 'the link to be closed');
+    await quiet();
+    expect(harness.stopLinks).toHaveLength(1);
+    expect(harness.stopLinks[0]!.closes).toBe(1);
+  });
+
+  it('a second device replaces the first: the old grant\'s link is closed once, and the new grant has its own link that stays open', async () => {
+    const harness = await startHarness({ stopLink: true });
+    const first = harness.device();
+    const firstCall = await enter(harness, first);
+    const second = harness.device();
+    const secondCall = await enter(harness, second, 2);
+    await until(() => harness.stopLinks[0]!.closes === 1, 'the old link to be closed');
+    await quiet();
+    expect(harness.stopLinks.map(link => [link.binding.liveGrantId, link.closes])).toEqual([[firstCall.grantId, 1], [secondCall.grantId, 0]]);
+  });
+
+  it.each([
+    ['a lost socket', async (harness: Harness, device: LiveDevice) => { device.close(); await until(() => harness.logged('voice.live_entry.ended') === 1, 'the call to end'); }],
+    ['a revoked owner session', async (harness: Harness) => { harness.app.ownerSessionConnections!.closeSession('session-ios-1'); await until(() => harness.store.ended.length === 1, 'the conversation to end'); }],
+    ['a service that is stopping', async (harness: Harness) => { await harness.app.close(); }],
+  ])('%s closes the grant\'s link exactly once', async (_name, end) => {
+    const harness = await startHarness({ stopLink: true });
+    const device = harness.device({ token: iphoneToken, path: '/voice/live' });
+    await enter(harness, device);
+    await end(harness, device);
+    await until(() => harness.stopLinks[0]!.closes === 1, 'the link to be closed');
+    await quiet();
+    expect(harness.stopLinks).toHaveLength(1);
+    expect(harness.stopLinks[0]!.closes).toBe(1);
+  });
+
+  it('an End before the Foundry session exists still closes the link made for that grant once, and the late session is closed by the one orphan owner', async () => {
+    const harness = await startHarness({ stopLink: true });
+    const held = harness.service.holdNextCreate();
+    harness.gates.push(held);
+    const device = harness.device();
+    await device.waitFor(() => device.state() === 'entry', 'the entry frame');
+    device.offer(offerSdp(1));
+    await until(() => harness.binds.length === 1, 'the grant to be minted');
+    device.end();
+    await closed(device);
+    held.release();
+    await until(() => harness.service.sessionIds().length === 1, 'the late Foundry session');
+    await until(() => harness.closes(harness.sid()) === 1, 'the orphan close request');
+    harness.service.closeSession(harness.sid(), 'close_requested', { input_tokens: 12 });
+    await until(() => harness.logged('voice.live_entry.orphan_closed') === 1, 'the orphan close to be confirmed');
+    await quiet();
+    expect(harness.stopLinks.map(link => [link.binding.liveGrantId, link.closes])).toEqual([[harness.binds[0]!.grant.grantId, 1]]);
+    expect(harness.closes(harness.sid())).toBe(1);
+  });
+
+  it('a stale link never reaches the next grant: after a replacement its receipt is not_stopped, even for the same epoch and call id, and the new call is untouched', async () => {
+    const harness = await startHarness({ stopLink: true, spokenOrigin: () => origin() });
+    const first = windows(harness);
+    const firstCall = await enter(harness, first);
+    harness.voiceAsk(firstCall.sessionId, 'delegation-1', 'call-1');
+    await until(() => harness.started.length === 1, 'the first work turn');
+
+    const second = windows(harness);
+    const secondCall = await enter(harness, second, 2);
+    await until(() => harness.stopLinks[0]!.closes === 1, 'the old link to be closed');
+    harness.voiceAsk(secondCall.sessionId, 'delegation-1', 'call-1');
+    await until(() => harness.started.length === 2, 'the second work turn');
+
+    // Epoch 1 and call-1 name a call in BOTH grants. The old link was bound to the first grant's transport only.
+    expect(harness.stopLinks[0]!.report(receipt())).toBe('not_stopped');
+    await quiet();
+    expect(second.of('jarvis.live.work.effect')).toEqual([]);
+    expect(harness.started[1]!.signal.aborted).toBe(false);
+    expect(reported(harness, 'recorded')).toBe(0);
+
+    expect(harness.stopLinks[1]!.report(receipt())).toBe('recorded');
+    await second.waitFor(() => second.of('jarvis.live.work.effect').length === 1, 'the effect frame for the new call');
+    expect(first.of('jarvis.live.work.effect')).toEqual([]);
+  });
+
+  describe('the name a call carries on its Windows origin', () => {
+    const forged = { liveGrantId: 'forged-grant', epoch: 9, callId: 'forged-call' };
+    const windowsPath = { token: windowsToken, path: '/voice/live' };
+    const iphonePath = { token: iphoneToken, path: '/voice/live' };
+    const otherOwner = '00000000-0000-0000-0000-000000000099';
+
+    it.each([
+      ['Windows scope, this owner\'s origin', windowsPath, () => origin(), 'stamped'],
+      ['Windows scope, this owner\'s origin carrying a forged name', windowsPath, () => origin({ liveWork: forged }), 'stamped'],
+      ['iPhone scope with an origin', iphonePath, () => origin(), 'bare'],
+      ['iPhone scope with an origin carrying a forged name', iphonePath, () => origin({ liveWork: forged }), 'bare'],
+      ['Windows scope, another owner\'s origin carrying a forged name', windowsPath, () => origin({ ownerId: otherOwner, liveWork: forged }), 'bare'],
+    ] as const)('%s', async (_name, path, spoken, expected) => {
+      const harness = await startHarness({ stopLink: true, spokenOrigin: spoken });
+      const device = harness.device(path);
+      const call = await enter(harness, device);
+      harness.voiceAsk(call.sessionId, 'delegation-1', 'call-1');
+      await until(() => harness.started.length === 1, 'the work turn');
+      const named = harness.started[0]!.request.windowsOrigin!;
+      if (expected === 'stamped') expect(named.liveWork).toEqual({ liveGrantId: call.grantId, epoch: 1, callId: 'call-1' });
+      else expect(named).not.toHaveProperty('liveWork');
+      expect(named).toMatchObject({ clientId, surface: 'desktop' });
+    });
+
+    it('no origin, no name: words that carry none are handed on as they are', async () => {
+      const harness = await startHarness({ stopLink: true });
+      const device = windows(harness);
+      const call = await enter(harness, device);
+      harness.voiceAsk(call.sessionId, 'delegation-1', 'call-1');
+      await until(() => harness.started.length === 1, 'the work turn');
+      expect(harness.started[0]!.request.windowsOrigin).toBeUndefined();
+      expect(harness.stopLinks[0]!.report(receipt())).toBe('not_stopped');
+    });
+  });
+
+  it('a stamped, dispatched call records the device stop once and tells the device; that stop is neither a cancellation of the call nor of anything else', async () => {
+    const harness = await startHarness({ stopLink: true, spokenOrigin: () => origin() });
+    const device = windows(harness);
+    const call = await enter(harness, device);
+    harness.voiceAsk(call.sessionId, 'delegation-1', 'call-1');
+    await until(() => harness.started.length === 1, 'the work turn');
+
+    expect(harness.stopLinks[0]!.report(receipt())).toBe('recorded');
+    await device.waitFor(() => device.of('jarvis.live.work.effect').length === 1, 'the effect frame');
+    expect(device.of('jarvis.live.work.effect')[0]).toEqual({
+      type: 'jarvis.live.work.effect', delegationId: 'delegation-1', callId: 'call-1', effect: 'device_stopped', receiptId: 'receipt-1',
+      jarvisSessionId: call.jarvisSessionId, grantId: call.grantId, epoch: 1,
+    });
+    expect(harness.stopLinks[0]!.report(receipt('call-1', 'receipt-2'))).toBe('duplicate');
+    expect(harness.stopLinks[0]!.report(receipt('call-9'))).toBe('unknown_work');
+    await quiet();
+    expect(device.of('jarvis.live.work.effect')).toHaveLength(1);
+    expect([reported(harness, 'recorded'), reported(harness, 'duplicate'), reported(harness, 'unknown_work')]).toEqual([1, 1, 1]);
+    // The motion stopped; the turn that started it still runs, and nothing else was cancelled or ended.
+    expect(harness.started[0]!.signal.aborted).toBe(false);
+    expect(device.of('jarvis.live.work.finished')).toEqual([]);
+    expect(device.closedWith()).toBeUndefined();
+    expect(harness.closes(call.sessionId)).toBe(0);
+  });
+
+  it.each([
+    ['a hangup', async (_harness: Harness, device: LiveDevice) => { device.control('jarvis.live.hangup', {}); }],
+    ['End', async (_harness: Harness, device: LiveDevice) => { device.end(); }],
+    ['a revoked owner session', async (harness: Harness) => { harness.app.ownerSessionConnections!.closeSession('session-win-1'); }],
+  ])('%s: a report that re-enters while the transport stops the call\'s run records nothing and reaches no device, and neither does the old grant afterwards', async (_name, end) => {
+    const harness = await startHarness({ stopLink: true, spokenOrigin: () => origin() });
+    const device = windows(harness);
+    const call = await enter(harness, device);
+    harness.voiceAsk(call.sessionId, 'delegation-1', 'call-1');
+    await until(() => harness.started.length === 1, 'the work turn');
+    const reentrant: LiveEffectOutcome[] = [];
+    harness.started[0]!.signal.addEventListener('abort', () => { reentrant.push(harness.stopLinks[0]!.report(receipt())); });
+
+    await end(harness, device);
+    await closed(device);
+    expect(reentrant).toEqual(['not_stopped']);
+    expect(harness.stopLinks[0]!.report(receipt('call-1', 'receipt-2'))).toBe('not_stopped');
+    await quiet();
+    expect(device.of('jarvis.live.work.effect')).toEqual([]);
+    expect(reported(harness, 'recorded')).toBe(0);
+    expect(harness.stopLinks[0]!.closes).toBe(1);
+  });
+
+  it('an unstamped call is never confirmed from a device receipt, and its run is left alone', async () => {
+    const harness = await startHarness({ stopLink: true, spokenOrigin: () => origin() });
+    const device = harness.device();
+    const call = await enter(harness, device);
+    harness.voiceAsk(call.sessionId, 'delegation-1', 'call-1');
+    await until(() => harness.started.length === 1, 'the work turn');
+    expect(harness.stopLinks[0]!.report(receipt())).toBe('not_stopped');
+    await quiet();
+    expect(device.of('jarvis.live.work.effect')).toEqual([]);
+    expect(harness.started[0]!.signal.aborted).toBe(false);
+  });
+
+  it('a stop of a finished start is nothing_running and says nothing about the device, whose own receipt is still recorded for that call', async () => {
+    const harness = await startHarness({ stopLink: true, spokenOrigin: () => origin() });
+    const device = windows(harness);
+    const call = await enter(harness, device);
+    harness.voiceAsk(call.sessionId, 'delegation-1', 'call-1');
+    await until(() => harness.started.length === 1, 'the work turn');
+    harness.held.get('call-1')!('Done.');
+    await device.waitFor(() => device.of('jarvis.live.work.finished').length === 1, 'the finished frame');
+
+    const stop = device.control('jarvis.live.stop', { target: { kind: 'work', delegationId: 'delegation-1' } });
+    await device.waitFor(() => device.results.has(stop), 'the stop result');
+    expect(device.results.get(stop)).toMatchObject({ result: { status: 'nothing_running' } });
+    await quiet();
+    expect(device.of('jarvis.live.work.effect')).toEqual([]);
+
+    expect(harness.stopLinks[0]!.report(receipt())).toBe('recorded');
+    await device.waitFor(() => device.of('jarvis.live.work.effect').length === 1, 'the effect frame');
+    expect(device.of('jarvis.live.work.effect')[0]).toMatchObject({ callId: 'call-1', effect: 'device_stopped' });
+  });
+
+  it('a press that could not be saved is rejected on a call that stays open and is never reported as a delivered or stopped effect', async () => {
+    const harness = await startHarness({ stopLink: true, spokenOrigin: () => origin() });
+    const device = windows(harness);
+    await enter(harness, device);
+    await device.waitFor(() => device.typed.view().ready, 'typed ready');
+    harness.store.failNextPress('unavailable');
+    device.sendTyped('Open the second tab.');
+    await device.waitFor(() => device.of(`${TYPED}.receipt`).length === 1, 'the refusal');
+    await quiet();
+    expect(device.of(`${TYPED}.receipt`)[0]).toMatchObject({ status: 'rejected', reason: 'unavailable' });
+    expect(device.closedWith()).toBeUndefined();
+    // The grant is still the call's own: its link stays open, and nothing was started, announced or reported.
+    expect(harness.stopLinks[0]!.closes).toBe(0);
+    expect(harness.started).toEqual([]);
+    expect(device.of('jarvis.live.work.effect')).toEqual([]);
+    expect(reported(harness, 'recorded')).toBe(0);
+    // A lost acknowledgement is unknown and still ends the call, so its grant and link are over.
+    harness.store.failNextPress('lost_ack');
+    device.sendTyped('Open the second tab.');
+    await closed(device);
+    expect(device.closedWith()).toMatchObject({ code: 1011 });
+    await until(() => harness.stopLinks[0]!.closes === 1, 'the link to be closed');
+    expect(harness.stopLinks[0]!.report(receipt())).toBe('not_stopped');
+    expect(device.of('jarvis.live.work.effect')).toEqual([]);
+  });
+});
+
+describe('Live entry: a device stop reaches Live through the app\'s own Windows channel, for the exact call of the grant that started the motion', () => {
+  const windowsClient = '7c1f1c4e-0a3b-4f5d-9e2a-3b6d8c0f1a21';
+  const SHARE = 'share-grant-1';
+  const tab = (n: number) => `web-00000000-0000-4000-8000-${String(n).padStart(12, '0')}`;
+  const running = { acted: true, action: 'scroll', scrollState: 'running' };
+  const stoppedReceipt = { acted: true, action: 'scroll', scrollState: 'stopped' };
+  const spoken = (): WindowsTurnOrigin => ({ clientId: windowsClient, ownerId, surface: 'desktop', grant: SHARE });
+  const windowsDevice = (harness: Harness) => harness.device({ token: windowsToken, path: '/voice/live' });
+  const effects = (device: LiveDevice) => device.of('jarvis.live.work.effect');
+
+  interface WindowsApp {
+    readonly sessionId: string;
+    /** The commands the stream delivered, in order: each is the motion or stop the receipt will name by `id`. */
+    readonly frames: Frame[];
+    readonly cancels: Frame[];
+    disconnect(): void;
+  }
+
+  /** Dan's Windows app as the real stream `/now/events` serves it: the same headers and frames, and receipts posted back over HTTP. */
+  function connectWindowsApp(harness: Harness): Promise<WindowsApp> {
+    return new Promise((resolve, reject) => {
+      const frames: Frame[] = [];
+      const cancels: Frame[] = [];
+      let buffer = '';
+      let ready = false;
+      const request = http.request({
+        host: '127.0.0.1',
+        port: harness.port,
+        path: '/now/events',
+        headers: { authorization: `Bearer ${ENTRA}`, accept: 'text/event-stream', 'x-jarvis-windows-client': windowsClient, 'x-jarvis-panel-browser': '1' },
+      }, response => {
+        if (response.statusCode !== 200) {
+          reject(new Error(`the stream answered ${response.statusCode}`));
+          return;
+        }
+        response.setEncoding('utf8');
+        response.on('data', (chunk: string) => {
+          buffer += chunk;
+          for (let end = buffer.indexOf('\n\n'); end >= 0; end = buffer.indexOf('\n\n')) {
+            const block = buffer.slice(0, end);
+            buffer = buffer.slice(end + 2);
+            const event = /^event: (.+)$/mu.exec(block)?.[1];
+            const data = /^data: (.+)$/mu.exec(block)?.[1];
+            if (!event || !data) continue;
+            const body = JSON.parse(data) as Frame;
+            if (event === 'windows-browser') frames.push(body);
+            else if (event === 'windows-browser-cancel') cancels.push(body);
+            else if (event === 'workspace-ready' && !ready) {
+              ready = true;
+              resolve({ sessionId: String(body.sessionId), frames, cancels, disconnect: () => { request.destroy(); } });
+            }
+          }
+        });
+      });
+      request.on('error', error => { if (!ready) reject(error); });
+      request.end();
+      cleanups.push(() => { request.destroy(); });
+    });
+  }
+
+  const post = async (harness: Harness, app: WindowsApp, id: string, tabId: string, success: boolean, result?: unknown): Promise<number> => {
+    const response = await fetch(`http://127.0.0.1:${harness.port}/now/windows/browser/${id}/receipt`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${ENTRA}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ sessionId: app.sessionId, tabId, success, ...(result === undefined ? {} : { result }) }),
+    });
+    return response.status;
+  };
+
+  /** The real host with its own Windows channel and one real Windows app on it; the entry builds its stop link on that channel. */
+  async function world(options: HarnessOptions = {}) {
+    const harness = await startHarness({ spokenOrigin: spoken, windowsRoutes: true, ...options });
+    const channel = harness.app.workspaceCommands.windowsBrowser;
+    // Every link the entry builds listens to the channel; counting them shows when one is opened and when it is closed.
+    const links = { opened: 0, closed: 0 };
+    const observe = channel.observeMotions.bind(channel);
+    channel.observeMotions = listener => {
+      links.opened += 1;
+      const unobserve = observe(listener);
+      return () => { links.closed += 1; unobserve(); };
+    };
+    const app = await connectWindowsApp(harness);
+
+    /** The model asks Jarvis for one more piece of work in this call; resolves with the run the executor was handed. */
+    const ask = async (live: { readonly sessionId: string }, n: number): Promise<Started> => {
+      const before = harness.started.length;
+      harness.voiceAsk(live.sessionId, `delegation-${n}`, `call-${n}`);
+      await until(() => harness.started.length > before, `the work turn of call-${n}`);
+      return harness.started[before]!;
+    };
+    /** The executor starts a continuous scroll under the share, with the call's own name, and the app confirms it is running. */
+    const scroll = async (run: Started, n: number) => {
+      const origin = run.request.windowsOrigin!;
+      const tabId = tab(n);
+      channel.recordSnapshot(ownerId, app.sessionId, tabId, origin.grant, { supportsContinuousScroll: true, snapshotId: `snap-${tabId}`, url: 'https://example.test/long-page' });
+      const seen = app.frames.length;
+      const start = channel.request(ownerId, app.sessionId, {
+        kind: 'act', tabId, input: { tabId, snapshotId: `snap-${tabId}`, action: 'scroll', direction: 'down', mode: 'continuous' },
+      } as never, new AbortController().signal, origin.grant, origin.liveWork);
+      await until(() => app.frames.length > seen, 'the start command to reach the app');
+      const motionId = String(app.frames[seen]!.id);
+      expect(await post(harness, app, motionId, tabId, true, running)).toBe(204);
+      await start;
+      return { tabId, motionId };
+    };
+    /** Dan's own Stop in the Windows app: a stop command on the tab, under the share and with no Live call named. */
+    const stopping = async (tabId: string) => {
+      const seen = app.frames.length;
+      const controller = new AbortController();
+      const outcome = channel.request(ownerId, app.sessionId, {
+        kind: 'act', tabId, input: { tabId, snapshotId: `snap-${tabId}`, action: 'scroll', mode: 'stop' },
+      } as never, controller.signal, SHARE).then(() => 'resolved' as const, (error: unknown) => error);
+      await until(() => app.frames.length > seen, 'the stop command to reach the app');
+      return { stopId: String(app.frames[seen]!.id), tabId, controller, outcome };
+    };
+    const confirm = (stop: { readonly stopId: string; readonly tabId: string }) => post(harness, app, stop.stopId, stop.tabId, true, stoppedReceipt);
+    /** The start call of a continuous scroll is answered once the motion runs; the motion goes on and the grant's one lane is free for the next lookup. */
+    const answer = (run: Started) => harness.held.get(run.callId)!('The page is scrolling.');
+    return { harness, channel, links, app, ask, scroll, stopping, confirm, answer };
+  }
+  type World = Awaited<ReturnType<typeof world>>;
+  type Stop = Awaited<ReturnType<World['stopping']>>;
+
+  it('one accepted stop is reported once for the exact call that started that motion; another motion, a repeated receipt and an unrelated lookup are untouched', async () => {
+    const w = await world();
+    const device = windowsDevice(w.harness);
+    const live = await enter(w.harness, device);
+    const calls: Started[] = [await w.ask(live, 1)];
+    const m1 = await w.scroll(calls[0]!, 1);
+    w.answer(calls[0]!);
+    calls.push(await w.ask(live, 2));
+    const m2 = await w.scroll(calls[1]!, 2);
+    w.answer(calls[1]!);
+    // The third call is an unrelated lookup that is still running: it moves no device.
+    calls.push(await w.ask(live, 3));
+    expect(calls.map(run => run.request.windowsOrigin?.liveWork)).toEqual([1, 2, 3].map(n => ({ liveGrantId: live.grantId, epoch: 1, callId: `call-${n}` })));
+    await device.waitFor(() => device.of('jarvis.live.work.finished').length === 2, 'the two start calls to finish');
+    const finished = device.of('jarvis.live.work.finished').map(frame => frame.callId);
+    expect(finished).toEqual(['call-1', 'call-2']);
+
+    const first = await w.stopping(m1.tabId);
+    expect(await w.confirm(first)).toBe(204);
+    await device.waitFor(() => effects(device).length === 1, 'the effect frame');
+    expect(effects(device)[0]).toEqual({
+      type: 'jarvis.live.work.effect', delegationId: 'delegation-1', callId: 'call-1', effect: 'device_stopped', receiptId: first.stopId,
+      jarvisSessionId: live.jarvisSessionId, grantId: live.grantId, epoch: 1,
+    });
+    // The proof is the stop command's receipt, never the start of the motion.
+    expect(first.stopId).not.toBe(m1.motionId);
+    expect(await w.confirm(first)).toBe(409);
+    await quiet();
+    expect(effects(device)).toHaveLength(1);
+    expect(reported(w.harness, 'recorded')).toBe(1);
+    // M2 keeps scrolling and the unrelated lookup (call-3) was not cancelled or finished by the stop of M1.
+    expect(w.channel.scrollState(ownerId, w.app.sessionId, m2.tabId, SHARE)?.continuousScrollActive).toBe(true);
+    expect(calls[2]!.signal.aborted).toBe(false);
+    expect(device.of('jarvis.live.work.finished').map(frame => frame.callId)).toEqual(finished);
+    expect(device.closedWith()).toBeUndefined();
+
+    const second = await w.stopping(m2.tabId);
+    expect(await w.confirm(second)).toBe(204);
+    await device.waitFor(() => effects(device).length === 2, 'the second effect frame');
+    expect(effects(device).map(frame => [frame.delegationId, frame.callId, frame.receiptId])).toEqual([
+      ['delegation-1', 'call-1', first.stopId],
+      ['delegation-2', 'call-2', second.stopId],
+    ]);
+    await quiet();
+    expect(effects(device)).toHaveLength(2);
+    expect(reported(w.harness, 'recorded')).toBe(2);
+  });
+
+  it('a second grant of the same owner never hears the first grant\'s motion, even for the same epoch and call id, and the first grant\'s Windows Stop stays available', async () => {
+    const w = await world();
+    const first = windowsDevice(w.harness);
+    const firstLive = await enter(w.harness, first);
+    const m1 = await w.scroll(await w.ask(firstLive, 1), 1);
+
+    const second = windowsDevice(w.harness);
+    const secondLive = await enter(w.harness, second, 2);
+    await until(() => w.links.closed === 1, 'the first grant\'s link to be closed');
+    // Epoch 1 and call-1 name a call in both grants.
+    const m2 = await w.scroll(await w.ask(secondLive, 1), 2);
+    expect(w.links).toEqual({ opened: 2, closed: 1 });
+
+    const loose = await w.stopping(m1.tabId);
+    expect(await w.confirm(loose)).toBe(204);
+    await quiet();
+    expect(effects(first)).toEqual([]);
+    expect(effects(second)).toEqual([]);
+    expect(reported(w.harness, 'recorded')).toBe(0);
+
+    const own = await w.stopping(m2.tabId);
+    expect(await w.confirm(own)).toBe(204);
+    await second.waitFor(() => effects(second).length === 1, 'the second grant\'s effect frame');
+    expect(effects(second)[0]).toMatchObject({ callId: 'call-1', receiptId: own.stopId, grantId: secondLive.grantId, jarvisSessionId: secondLive.jarvisSessionId, epoch: 1 });
+    await quiet();
+    expect(effects(first)).toEqual([]);
+    expect(reported(w.harness, 'recorded')).toBe(1);
+  });
+
+  it('a call without a Live name on its origin is never confirmed by a device stop, and its run is left alone', async () => {
+    const w = await world();
+    const device = w.harness.device();
+    const live = await enter(w.harness, device);
+    const run = await w.ask(live, 1);
+    expect(run.request.windowsOrigin).not.toHaveProperty('liveWork');
+    const motion = await w.scroll(run, 1);
+    const stop = await w.stopping(motion.tabId);
+    expect(await w.confirm(stop)).toBe(204);
+    await quiet();
+    expect(effects(device)).toEqual([]);
+    expect(reported(w.harness, 'recorded')).toBe(0);
+    expect(run.signal.aborted).toBe(false);
+  });
+
+  describe.each([
+    ['cancelled before the app answers', async (w: World, stop: Stop) => {
+      stop.controller.abort();
+      await until(() => w.app.cancels.length === 1, 'the cancel to reach the app');
+      expect(await w.confirm(stop)).toBe(409);
+      return true;
+    }],
+    ['refused by the app', async (w: World, stop: Stop) => {
+      expect(await post(w.harness, w.app, stop.stopId, stop.tabId, false, { acted: false })).toBe(204);
+      return true;
+    }],
+    ['lost when the app disconnects', async (w: World, stop: Stop) => {
+      w.app.disconnect();
+      await until(() => !w.channel.hasSession(ownerId, w.app.sessionId), 'the Windows session to end');
+      expect(await w.confirm(stop)).toBe(409);
+      return false;
+    }],
+  ])('a stop %s', (_name, interrupt) => {
+    it('is no proof the device stopped: nothing is reported and nothing is cancelled, and a stop the app does confirm is then reported once', async () => {
+      const w = await world();
+      const device = windowsDevice(w.harness);
+      const live = await enter(w.harness, device);
+      const run = await w.ask(live, 1);
+      const motion = await w.scroll(run, 1);
+
+      const stop = await w.stopping(motion.tabId);
+      const retryable = await interrupt(w, stop);
+      expect(await stop.outcome).not.toBe('resolved');
+      await quiet();
+      expect(effects(device)).toEqual([]);
+      expect(reported(w.harness, 'recorded')).toBe(0);
+      expect(run.signal.aborted).toBe(false);
+      expect(device.of('jarvis.live.work.finished')).toEqual([]);
+      expect(device.closedWith()).toBeUndefined();
+
+      if (!retryable) return;
+      const retry = await w.stopping(motion.tabId);
+      expect(retry.stopId).not.toBe(stop.stopId);
+      expect(await w.confirm(retry)).toBe(204);
+      await device.waitFor(() => effects(device).length === 1, 'the effect frame of the confirmed stop');
+      expect(effects(device)[0]).toMatchObject({ callId: 'call-1', receiptId: retry.stopId });
+      expect(reported(w.harness, 'recorded')).toBe(1);
+    });
+  });
+
+  it('a lookup kept across an authorized reconnect keeps running, and the device stop of a motion from the first epoch is still reported for that epoch', async () => {
+    const w = await world();
+    const device = windowsDevice(w.harness);
+    const live = await enter(w.harness, device);
+    const first = await w.ask(live, 1);
+    const m1 = await w.scroll(first, 1);
+    w.answer(first);
+    const lookup = await w.ask(live, 2);
+    await device.waitFor(() => device.of('jarvis.live.work.finished').length === 1, 'the start call to finish');
+
+    // The same grant, a new offer: the first epoch is replaced, nothing is revoked, and the link and the unrelated lookup stay.
+    device.offer(offerSdp(2));
+    await device.waitFor(() => device.of('jarvis.live.ready').length === 2, 'the second epoch');
+    await quiet();
+    expect(device.binding()).toMatchObject({ grantId: live.grantId, epoch: 2 });
+    expect(w.links).toEqual({ opened: 1, closed: 0 });
+    expect(lookup.signal.aborted).toBe(false);
+
+    const stop = await w.stopping(m1.tabId);
+    expect(await w.confirm(stop)).toBe(204);
+    await device.waitFor(() => effects(device).length === 1, 'the effect frame');
+    expect(effects(device)[0]).toMatchObject({ delegationId: 'delegation-1', callId: 'call-1', effect: 'device_stopped', receiptId: stop.stopId, grantId: live.grantId, epoch: 1 });
+    await quiet();
+    expect(reported(w.harness, 'recorded')).toBe(1);
+    expect(lookup.signal.aborted).toBe(false);
+    expect(device.of('jarvis.live.work.finished').map(frame => frame.callId)).toEqual(['call-1']);
+    expect(device.closedWith()).toBeUndefined();
+  });
+
+  it('a recovered sideband and a new epoch of the same grant keep the link, and a stop in the new epoch is reported for that epoch', async () => {
+    const w = await world();
+    const device = windowsDevice(w.harness);
+    const live = await enter(w.harness, device);
+    expect(w.links).toEqual({ opened: 1, closed: 0 });
+
+    w.harness.service.dropSideband(live.sessionId);
+    await device.waitFor(() => device.of('jarvis.live.state').some(frame => frame.state === 'degraded'), 'the degraded state');
+    await until(() => {
+      if (device.of('jarvis.live.state').some(frame => frame.state === 'live')) return true;
+      w.harness.clock.advance(PROPOSED_LIVE_BOUNDS.reattachDelaysMs[0]!);
+      return false;
+    }, 'the live state again');
+    device.offer(offerSdp(2));
+    await device.waitFor(() => device.of('jarvis.live.ready').length === 2, 'the second epoch');
+    await quiet();
+    expect(w.links).toEqual({ opened: 1, closed: 0 });
+
+    const run = await w.ask({ sessionId: w.harness.sid() }, 2);
+    expect(run.request.windowsOrigin?.liveWork).toEqual({ liveGrantId: live.grantId, epoch: 2, callId: 'call-2' });
+    const motion = await w.scroll(run, 1);
+    const stop = await w.stopping(motion.tabId);
+    expect(await w.confirm(stop)).toBe(204);
+    await device.waitFor(() => effects(device).length === 1, 'the effect frame');
+    expect(effects(device)[0]).toMatchObject({ callId: 'call-2', epoch: 2, grantId: live.grantId, receiptId: stop.stopId });
+    expect(w.links).toEqual({ opened: 1, closed: 0 });
+  });
+
+  it.each([
+    ['End', async (_w: World, device: LiveDevice) => { device.end(); }],
+    ['a revoked owner session', async (w: World) => { w.harness.app.ownerSessionConnections!.closeSession('session-win-1'); }],
+  ])('%s closes the grant\'s link once, and the app\'s own Stop still reaches the device with nothing reported to Live', async (_name, end) => {
+    const w = await world();
+    const device = windowsDevice(w.harness);
+    const live = await enter(w.harness, device);
+    const motion = await w.scroll(await w.ask(live, 1), 1);
+
+    await end(w, device);
+    await closed(device);
+    await until(() => w.links.closed === 1, 'the link to be closed');
+    await quiet();
+    expect(w.links).toEqual({ opened: 1, closed: 1 });
+
+    const stop = await w.stopping(motion.tabId);
+    expect(await w.confirm(stop)).toBe(204);
+    expect(w.channel.scrollState(ownerId, w.app.sessionId, motion.tabId, SHARE)?.continuousScrollActive).toBe(false);
+    await quiet();
+    expect(effects(device)).toEqual([]);
+    expect(reported(w.harness, 'recorded')).toBe(0);
+    expect(w.links).toEqual({ opened: 1, closed: 1 });
+  });
+
+  it.each([
+    ['End', async (_harness: Harness, device: LiveDevice) => { device.end(); }],
+    ['a revoked owner session', async (harness: Harness) => { harness.app.ownerSessionConnections!.closeSession('session-win-1'); }],
+  ])('%s: the stop link is closed before the transport stops the call\'s runs', async (_name, end) => {
+    const harness = await startHarness({ stopLink: true, spokenOrigin: spoken });
+    const device = windowsDevice(harness);
+    const live = await enter(harness, device);
+    harness.voiceAsk(live.sessionId, 'delegation-1', 'call-1');
+    await until(() => harness.started.length === 1, 'the work turn');
+    let closesWhenStopped: number | undefined;
+    harness.started[0]!.signal.addEventListener('abort', () => { closesWhenStopped = harness.stopLinks[0]!.closes; });
+    await end(harness, device);
+    await closed(device);
+    expect(closesWhenStopped).toBe(1);
+    expect(harness.stopLinks[0]!.closes).toBe(1);
+  });
+
+  it('a stop link that cannot be built ends the call as failed before any Foundry session exists, and says so', async () => {
+    const harness = await startHarness({ stopLink: 'throws' });
+    const device = harness.device();
+    await device.waitFor(() => device.state() === 'entry', 'the entry frame');
+    device.offer(offerSdp(1));
+    await closed(device);
+    expect(device.closedWith()).toMatchObject({ code: 1011 });
+    expect(device.of('jarvis.live.ready')).toEqual([]);
+    expect(harness.service.sessionIds()).toEqual([]);
+    expect(harness.logged('voice.live_entry.failed')).toBe(1);
+    await until(() => harness.store.ended.length === 1, 'the conversation to end');
+  });
+
+  // What Dan shares. REAL here: the entry, the transport's consent and share state, the app's own Windows channel with its stop command and
+  // receipt, and the one executor lane. SIMULATED here: what the model sees in the video and when it calls `ask_jarvis` with no new words
+  // of Dan's (`unspoken`), and Decision, which is a spy that would answer "stop" to ANY words, so a stop that reaches the app can only
+  // mean the host asked it. No frame of video is ever involved, so nothing here shows that a model perceives a cue.
+  describe('what Dan shares: declared on the offer, ended without ending the call, and never a reason to stop by itself', () => {
+    const lookup = 'Who organised yesterday\'s meeting?';
+    const sharedTab = tab(1);
+    const tabGrant = '3a9d2f4e-6b1c-4e7a-8d5f-0c2b7a9e1d44';
+    const video = ['audio', 'video', 'application'] as const;
+
+    /**
+     * `said` replaces the words kept for a call; call 2 is an unrelated lookup and every other call asks to scroll. `shared` offers the two
+     * shared-view tools on the call, and then Decision is a stand-in that meets the condition when `meets` accepts the framed report; with
+     * no `shared`, it is the spy that would answer "stop" to any words.
+     */
+    async function sharing(said: Readonly<Record<string, string>> = {}, shared?: { readonly meets: (frame: string) => boolean }) {
+      const silent = new Set<string>();
+      const asked: string[] = [];
+      const classifier: ReflexClassifier = {
+        classify: async (text, targets) => {
+          asked.push(text);
+          const judged = targets.find(({ choice }) => choice === VISUAL_JUDGE_CHOICE);
+          if (judged) return { addressed: true, intent: 'chat', confidence: 0.99, needsConfirmation: false, wholeRequest: true, target: shared?.meets(text) ? judged : null };
+          return { addressed: true, intent: 'action', confidence: 0.99, needsConfirmation: false, wholeRequest: true, target: targets.find(({ choice }) => choice === 'browser_shared_scroll_stop') ?? null };
+        },
+      };
+      const harness = await startHarness({
+        boundOrigin: true, windowsRoutes: true, classifier, words: id => said[id] ?? (id === 'call-2' ? lookup : 'Scroll down.'), unspoken: id => silent.has(id),
+        ...(shared ? { sharedView: true } : {}),
+      });
+      const app = await connectWindowsApp(harness);
+      expect(harness.app.workspaceCommands.updateSnapshot(
+        ownerId, app.sessionId, { device: { kind: 'desktop' }, windows: [{ viewId: sharedTab, title: 'Pricing' }], contextPanelOpen: false } as never, windowsClient,
+      )).toBe(true);
+      const device = windowsDevice(harness);
+      await device.waitFor(() => device.state() === 'entry', 'the entry frame');
+      return { harness, app, device, silent, asked, channel: harness.app.workspaceCommands.windowsBrowser };
+    }
+    type Sharing = Awaited<ReturnType<typeof sharing>>;
+
+    /** The offer Dan's Windows app sends: the shared tab, `share` only when he is sharing it, and `reserveVideo` when he keeps the video section for a later start. */
+    async function join(w: Sharing, kinds: readonly string[], share?: 'camera' | 'screen', reserveVideo = false) {
+      w.device.offer(offerSdp(1, kinds), {
+        windowsOrigin: { sessionId: w.app.sessionId, surface: 'browser', tabId: sharedTab }, windowsTabGrant: tabGrant, ...(share ? { share } : {}), ...(reserveVideo ? { reserveVideo: true } : {}),
+      });
+      await w.device.waitFor(() => w.device.state() === 'live', 'jarvis.live.ready');
+      const sessionId = w.harness.sid();
+      await until(() => w.harness.service.attached(sessionId), 'the sideband');
+      return { ...w.device.binding()!, sessionId };
+    }
+
+    const ask = async (w: Sharing, live: { readonly sessionId: string }, n: number): Promise<Started> => {
+      const before = w.harness.started.length;
+      w.harness.voiceAsk(live.sessionId, `delegation-${n}`, `call-${n}`);
+      await until(() => w.harness.started.length > before, `the work turn of call-${n}`);
+      return w.harness.started[before]!;
+    };
+    const outputOf = async (w: Pick<Sharing, 'harness'>, live: { readonly sessionId: string }, n: number) => {
+      const find = () => w.harness.service.received(live.sessionId).find(frame => frame.type === 'response.item.create'
+        && (frame.item as { type?: string; call_id?: string }).type === 'function_call_output'
+        && (frame.item as { call_id?: string }).call_id === `call-${n}`);
+      await until(() => find() !== undefined, `the answer to call-${n}`);
+      return String((find()!.item as { output: unknown }).output);
+    };
+    /** A call the model makes with no new words of Dan's, as it would on something it saw; the output it is handed back. */
+    const silentCall = (w: Pick<Sharing, 'harness' | 'silent'>, live: { readonly sessionId: string }, n: number) => {
+      w.silent.add(`call-${n}`);
+      w.harness.voiceAsk(live.sessionId, `delegation-${n}`, `call-${n}`);
+      return outputOf(w, live, n);
+    };
+    /** The executor starts a continuous scroll on the shared tab for the call, and the app confirms it is running. */
+    const startScroll = async (w: Sharing, run: Started) => {
+      const origin = run.request.windowsOrigin!;
+      w.channel.recordSnapshot(ownerId, w.app.sessionId, sharedTab, origin.grant, { supportsContinuousScroll: true, snapshotId: `snap-${sharedTab}`, url: 'https://example.test/pricing' });
+      const seen = w.app.frames.length;
+      const start = w.channel.request(ownerId, w.app.sessionId, {
+        kind: 'act', tabId: sharedTab, input: { tabId: sharedTab, snapshotId: `snap-${sharedTab}`, action: 'scroll', direction: 'down', mode: 'continuous' },
+      } as never, new AbortController().signal, origin.grant, origin.liveWork);
+      await until(() => w.app.frames.length > seen, 'the start command to reach the app');
+      expect(await post(w.harness, w.app, String(w.app.frames[seen]!.id), sharedTab, true, running)).toBe(204);
+      await start;
+    };
+    const stopFrames = (w: Sharing) => w.app.frames.filter(frame => frame.kind === 'act' && (frame.input as { mode?: string }).mode === 'stop');
+    const scrolling = (w: Sharing) => w.channel.scrollState(ownerId, w.app.sessionId, sharedTab, tabGrant)?.continuousScrollActive;
+    /** What Dan's app tells the host: it starts or stops one source, and the host answers once. */
+    const shareControl = async (w: Sharing, source: 'camera' | 'screen', state: 'started' | 'stopped') => {
+      const id = w.device.control('jarvis.live.share', { source, state });
+      await w.device.waitFor(() => w.device.results.has(id), `the ${source} ${state} result`);
+      return w.device.results.get(id)!.result;
+    };
+
+    // The sequence an independent review reproduced on the first version of this change, which kept Dan's earlier words and offered them
+    // to Decision on any later silent call: a scroll, a spoken Stop that is confirmed, a new scroll, then an unrelated call.
+    it('does not bring a confirmed spoken Stop back as a stop when an unrelated call with no new words arrives after a new scroll', async () => {
+      const w = await sharing({ 'call-1': 'Scroll down.', 'call-2': 'Stop.', 'call-3': 'Scroll down again.' });
+      const { harness } = w;
+      const live = await join(w, video, 'screen');
+      await startScroll(w, await ask(w, live, 1));
+      harness.held.get('call-1')!('The page is scrolling.');
+
+      // Dan says Stop, by voice; PI's own tool stops the scroll and the app confirms it.
+      const spoken = await ask(w, live, 2);
+      const seen = w.app.frames.length;
+      const confirmed = w.channel.request(ownerId, w.app.sessionId, {
+        kind: 'act', tabId: sharedTab, input: { tabId: sharedTab, snapshotId: `snap-${sharedTab}`, action: 'scroll', mode: 'stop' },
+      } as never, new AbortController().signal, spoken.request.windowsOrigin!.grant, spoken.request.windowsOrigin!.liveWork);
+      await until(() => w.app.frames.length > seen, 'the spoken stop to reach the app');
+      expect(await post(harness, w.app, String(w.app.frames[seen]!.id), sharedTab, true, stoppedReceipt)).toBe(204);
+      await confirmed;
+      harness.held.get('call-2')!('Stopped.');
+      expect(scrolling(w)).toBe(false);
+
+      // He scrolls again, then a call with no words of his arrives while he is sharing.
+      await startScroll(w, await ask(w, live, 3));
+      harness.held.get('call-3')!('The page is scrolling.');
+      expect(scrolling(w)).toBe(true);
+      const sent = stopFrames(w).length;
+      expect(JSON.parse(await silentCall(w, live, 4))).toMatchObject({ status: 'uncorrelated_turn' });
+      await quiet();
+      expect(stopFrames(w)).toHaveLength(sent);
+      expect(scrolling(w)).toBe(true);
+      expect(w.asked).toEqual([]);
+    });
+
+    it('does not act on a conditional request until Dan says so, whatever calls arrive while its scroll runs or its answer is slow', async () => {
+      const w = await sharing({ 'call-1': 'Scroll down until you reach the Pricing heading, then stop.' });
+      const { harness, device } = w;
+      const live = await join(w, video, 'screen');
+      const conditional = await ask(w, live, 1);
+      expect(conditional.request.text).toBe('Scroll down until you reach the Pricing heading, then stop.');
+      await startScroll(w, conditional);
+      expect(stopFrames(w)).toEqual([]);
+
+      // The request is still being worked on: calls with no new words arrive, one after another, and are each "please repeat".
+      for (const n of [3, 4]) expect(JSON.parse(await silentCall(w, live, n))).toMatchObject({ status: 'uncorrelated_turn' });
+      await quiet();
+      expect(stopFrames(w)).toEqual([]);
+      expect(scrolling(w)).toBe(true);
+      expect(conditional.signal.aborted).toBe(false);
+
+      // Its slow answer then arrives: it is an answer, not a stop, and the scroll runs on.
+      harness.held.get('call-1')!('The page is scrolling.');
+      await device.waitFor(() => device.of('jarvis.live.work.finished').some(frame => frame.callId === 'call-1' && frame.outcome === 'answered'), 'the scroll request to finish');
+      expect(JSON.parse(await silentCall(w, live, 5))).toMatchObject({ status: 'uncorrelated_turn' });
+      await quiet();
+      expect(stopFrames(w)).toEqual([]);
+      expect(scrolling(w)).toBe(true);
+      expect(w.asked).toEqual([]);
+    });
+
+    it('declares a share on the offer, and ending it neither ends the call nor touches the scroll or the other lookup running', async () => {
+      const w = await sharing();
+      const { harness, device } = w;
+      const live = await join(w, video, 'screen');
+      expect(device.of('jarvis.live.entry')[0]).toMatchObject({ shares: ['camera', 'screen'] });
+
+      // Dan asks, by voice, to scroll: his verified words, the shared tab and this call's name. An unrelated lookup then starts.
+      const first = await ask(w, live, 1);
+      expect(first.request).toMatchObject({ text: 'Scroll down.', windowsOrigin: { tabId: sharedTab, grant: tabGrant, liveWork: { callId: 'call-1' } } });
+      await startScroll(w, first);
+      harness.held.get('call-1')!('The page is scrolling.');
+      await device.waitFor(() => device.of('jarvis.live.work.finished').some(frame => frame.callId === 'call-1'), 'the scroll call to finish');
+      const other = await ask(w, live, 2);
+      expect(other.request.text).toBe(lookup);
+
+      // His own app ends the share. The host's record changes and nothing else does: no work depended on it, and the tab's own grant is not
+      // what ended, so the scroll runs and no stop is sent.
+      const ended = device.control('jarvis.live.share', { source: 'screen', state: 'stopped' });
+      await device.waitFor(() => device.results.has(ended), 'the share stop result');
+      expect(device.results.get(ended)!.result).toMatchObject({ status: 'applied', stoppedCallIds: [] });
+      expect(device.state()).toBe('live');
+      expect(device.closedWith()).toBeUndefined();
+      expect(other.signal.aborted).toBe(false);
+      expect(scrolling(w)).toBe(true);
+      expect(stopFrames(w)).toEqual([]);
+
+      // A call with no new words is "please repeat" before and after, and never reaches Decision.
+      expect(JSON.parse(await silentCall(w, live, 3))).toMatchObject({ status: 'uncorrelated_turn' });
+
+      // The same epoch may share again, and the other lookup finishes as the answer it was.
+      const resumed = device.control('jarvis.live.share', { source: 'screen', state: 'started' });
+      await device.waitFor(() => device.results.has(resumed), 'the share start result');
+      expect(device.results.get(resumed)!.result).toMatchObject({ status: 'applied' });
+      harness.held.get('call-2')!('Priya organised it.');
+      await device.waitFor(() => device.of('jarvis.live.work.finished').some(frame => frame.callId === 'call-2' && frame.outcome === 'answered'), 'the other lookup to finish');
+      expect(stopFrames(w)).toEqual([]);
+      expect(w.asked).toEqual([]);
+      expect(device.state()).toBe('live');
+    });
+
+    // Dan starts with audio and keeps the video section for later; the host learns of each start and stop from his app, and nothing here is a
+    // new call, a hidden restart or a new offer. SIMULATED: what the model sees, as above. Not shown: that Foundry accepts the unused video
+    // section or that the device's own capture starts and stops with these frames.
+    it('starts with audio and the video reserved, then camera, screen, camera and Stop sharing on one call while a scroll and a lookup run on, and End releases everything', async () => {
+      const w = await sharing();
+      const { harness, device } = w;
+      const live = await join(w, video, undefined, true);
+      expect(device.of('jarvis.live.ready')).toMatchObject([{ video: true }]);
+
+      const first = await ask(w, live, 1);
+      await startScroll(w, first);
+      harness.held.get('call-1')!('The page is scrolling.');
+      await device.waitFor(() => device.of('jarvis.live.work.finished').some(frame => frame.callId === 'call-1'), 'the scroll call to finish');
+      const other = await ask(w, live, 2);
+      expect(other.request.text).toBe(lookup);
+
+      // Nothing is shared until his app says so: camera, then the screen on the same sender, then the camera again, then Stop sharing.
+      for (const [source, state] of [['camera', 'started'], ['screen', 'started'], ['camera', 'started'], ['camera', 'stopped'], ['camera', 'stopped']] as const) {
+        expect(await shareControl(w, source, state), `${source} ${state}`).toMatchObject({ status: 'applied', stoppedCallIds: [] });
+        expect(device.state()).toBe('live');
+        expect(other.signal.aborted).toBe(false);
+        expect(scrolling(w)).toBe(true);
+        expect(stopFrames(w)).toEqual([]);
+      }
+      expect(device.of('jarvis.live.share.revoke')).toEqual([]);
+
+      // The audio and the lookup went on through all of it: a call with no new words is still "please repeat", and the lookup still answers.
+      expect(JSON.parse(await silentCall(w, live, 3))).toMatchObject({ status: 'uncorrelated_turn' });
+      harness.held.get('call-2')!('Priya organised it.');
+      await device.waitFor(() => device.of('jarvis.live.work.finished').some(frame => frame.callId === 'call-2' && frame.outcome === 'answered'), 'the lookup to finish');
+      expect(harness.service.creates).toHaveLength(1);
+      expect(harness.sid()).toBe(live.sessionId);
+      expect(w.channel.isRevoked(tabGrant)).toBe(false);
+      expect(w.asked).toEqual([]);
+
+      // End releases the call, its Foundry session and the shared tab, and sends nothing else.
+      device.end();
+      await closed(device);
+      await until(() => harness.closes(live.sessionId) === 1, 'session.close at Foundry');
+      await until(() => w.channel.isRevoked(tabGrant), 'the share to be revoked with the call');
+      expect(device.of('jarvis.live.ended')).toMatchObject([{ reason: 'end' }]);
+      expect(harness.service.creates).toHaveLength(1);
+    });
+
+    it('lets a share start with the other declared, never keeps a reservation across a new offer, and tells the device when the call has no video to share', async () => {
+      // Declared screen plus a reservation: the screen shares from ready and the camera may be switched to.
+      const both = await sharing();
+      await join(both, video, 'screen', true);
+      expect(await shareControl(both, 'camera', 'started')).toMatchObject({ status: 'applied' });
+      expect(await shareControl(both, 'screen', 'started')).toMatchObject({ status: 'applied' });
+
+      // A later offer on the same call states its own consent: without the reservation the camera has none.
+      both.device.offer(offerSdp(2, video), { share: 'screen' });
+      await both.device.waitFor(() => both.device.of('jarvis.live.ready').length === 2, 'the second ready');
+      expect(await shareControl(both, 'camera', 'started')).toEqual({ status: 'rejected', reason: 'video_not_permitted' });
+      expect(await shareControl(both, 'screen', 'started')).toMatchObject({ status: 'applied' });
+
+      // A reservation on an offer with no video section gains none: the start is refused, the device is told to drop it, the call goes on.
+      const audio = await sharing();
+      const call = await join(audio, ['audio', 'application'], undefined, true);
+      expect(audio.device.of('jarvis.live.ready')).toMatchObject([{ video: false }]);
+      expect(await shareControl(audio, 'camera', 'started')).toEqual({ status: 'rejected', reason: 'video_not_negotiated' });
+      expect(audio.device.of('jarvis.live.share.revoke')).toMatchObject([{ source: 'camera', reason: 'video_not_negotiated' }]);
+      expect(audio.device.state()).toBe('live');
+      expect(audio.harness.service.creates).toHaveLength(1);
+      expect(JSON.parse(await silentCall(audio, call, 3))).toMatchObject({ status: 'uncorrelated_turn' });
+    });
+
+    it('refuses a reservation that is not a plain boolean as an invalid offer', async () => {
+      const bad = await startHarness();
+      const badDevice = bad.device();
+      await badDevice.waitFor(() => badDevice.state() === 'entry', 'the entry frame');
+      badDevice.offer(offerSdp(1, video), { reserveVideo: 'yes' });
+      await closed(badDevice);
+      expect(bad.service.creates).toEqual([]);
+    });
+
+    it('refuses an unknown share source as an invalid offer, and an offer that names a share and no video shares nothing', async () => {
+      const bad = await startHarness();
+      const badDevice = bad.device();
+      await badDevice.waitFor(() => badDevice.state() === 'entry', 'the entry frame');
+      badDevice.offer(offerSdp(1, video), { share: 'microphone' });
+      await closed(badDevice);
+      expect(bad.service.creates).toEqual([]);
+
+      // Declared, but the answer carries no video: the declaration was never recorded, so a later start has no consent behind it.
+      const audio = await sharing();
+      const audioCall = await join(audio, ['audio', 'application'], 'screen');
+      const started = audio.device.control('jarvis.live.share', { source: 'screen', state: 'started' });
+      await audio.device.waitFor(() => audio.device.results.has(started), 'the share start result');
+      expect(audio.device.results.get(started)!.result).toMatchObject({ status: 'rejected', reason: 'video_not_permitted' });
+      expect(JSON.parse(await silentCall(audio, audioCall, 3))).toMatchObject({ status: 'uncorrelated_turn' });
+      expect(audio.device.state()).toBe('live');
+    });
+
+    // The shared-view tools on the real app. REAL: the entry, the transport and its share state, the app's own Windows channel with its stop command
+    // and receipt, the one executor lane, and both tools. SIMULATED: what the model sees (every report is a frame the test sends) and Decision,
+    // which here meets the condition only for a report that says the heading is at the top. No frame of video is involved.
+    describe('the shared-view tools on the real call', () => {
+      const pricing = 'Scroll down until you reach the Pricing heading, then stop.';
+      const atTop = 'The Pricing heading is now at the top of the shared tab.';
+      const meets = (frame: string) => frame.includes('is now at the top');
+      /** The model calls a side tool with no new words of Dan's; the output it is handed back. */
+      const callTool = (w: Pick<Sharing, 'harness'>, live: { readonly sessionId: string }, n: number, name: string, args: Record<string, unknown>) => {
+        const delegation = `delegation-${n}`;
+        const { service } = w.harness;
+        service.emit(live.sessionId, { type: 'session.delegation.created', delegation: { id: delegation, type: 'delegation', target: 'responses', response_id: `resp_${delegation}` } });
+        service.emit(live.sessionId, { type: 'response.event', delegation_id: delegation, event: { type: 'response.output_item.done', item: { type: 'function_call', call_id: `call-${n}`, name, arguments: JSON.stringify(args) } } });
+        service.emit(live.sessionId, { type: 'response.event', delegation_id: delegation, event: { type: 'response.completed' } });
+        return outputOf(w, live, n).then(output => JSON.parse(output) as Record<string, unknown>);
+      };
+      const report = (w: Sharing, live: { readonly sessionId: string }, n: number, observation: string, watchId?: unknown) => callTool(w, live, n, LIVE_TOOL_REPORT_OBSERVATION, {
+        source: 'screen', observation, ...(typeof watchId === 'string' ? { watch_id: watchId } : {}),
+      });
+
+      it('stops the scroll once when a report shows the Pricing heading, never for an unrelated or repeated report, and leaves the other lookup running', async () => {
+        const w = await sharing({ 'call-3': pricing, 'call-7': pricing }, { meets });
+        const { harness } = w;
+        const live = await join(w, video, 'screen');
+        await startScroll(w, await ask(w, live, 1));
+        harness.held.get('call-1')!('The page is scrolling.');
+        const other = await ask(w, live, 2);
+        expect(other.request.text).toBe(lookup);
+
+        const armed = await callTool(w, live, 3, LIVE_TOOL_WATCH_FOR_CHANGE, { source: 'screen', then: 'stop_scroll' });
+        expect(armed).toMatchObject({ ok: true, status: 'armed', then: 'stop_scroll' });
+        expect(harness.started.map(run => run.callId)).toEqual(['call-1', 'call-2']);
+
+        // A report about something else, and one that is delayed: the scroll runs on and nothing is sent.
+        expect(await report(w, live, 4, 'A table of contact details is on screen.', armed.watch_id)).toMatchObject({ ok: true, status: 'condition_not_met' });
+        expect(stopFrames(w)).toEqual([]);
+        expect(scrolling(w)).toBe(true);
+
+        // The report that shows it: one stop reaches the app, and the answer carries the app's own confirmation.
+        const met = report(w, live, 5, atTop, armed.watch_id);
+        await until(() => stopFrames(w).length === 1, 'the one stop to reach the app');
+        expect(await post(harness, w.app, String(stopFrames(w)[0]!.id), sharedTab, true, stoppedReceipt)).toBe(204);
+        expect(await met).toMatchObject({ ok: true, status: 'condition_met', action: 'stop_scroll', stopped: true });
+        expect(scrolling(w)).toBe(false);
+
+        // The same report again, and the same request again: no second stop, and no question to Decision about either. Exactly the two framed
+        // reports reached Decision; the stop itself asked it nothing.
+        expect(await report(w, live, 6, atTop, armed.watch_id)).toMatchObject({ ok: true, status: 'noted' });
+        expect(await callTool(w, live, 7, LIVE_TOOL_WATCH_FOR_CHANGE, { source: 'screen', then: 'stop_scroll' })).toMatchObject({ ok: false, status: 'not_registered', reason: 'no_scroll_running' });
+        await quiet();
+        expect(stopFrames(w)).toHaveLength(1);
+        expect(w.asked.map(text => text.startsWith('Dan\'s request:'))).toEqual([true, true]);
+
+        // The unrelated lookup was neither stopped nor answered by any of this, and finishes as its own answer.
+        expect(harness.cancels).toEqual([]);
+        expect(other.signal.aborted).toBe(false);
+        expect(harness.started).toHaveLength(2);
+        harness.held.get('call-2')!('Priya organised it.');
+        expect(await outputOf(w, live, 2)).toContain('Priya organised it.');
+        expect(w.device.state()).toBe('live');
+      });
+
+      it('answers an unprompted report with no registration and no new words of Dan\'s, and hands the model a continuation to tell him', async () => {
+        const w = await sharing({}, { meets: () => false });
+        const live = await join(w, video, 'screen');
+        expect(await report(w, live, 1, 'A build error banner just appeared at the top of the page.')).toEqual({ ok: true, status: 'noted' });
+        const frames = w.harness.service.received(live.sessionId);
+        const output = frames.findIndex(frame => frame.type === 'response.item.create' && (frame.item as { call_id?: string }).call_id === 'call-1');
+        expect(output).toBeGreaterThanOrEqual(0);
+        await until(() => w.harness.service.received(live.sessionId).findIndex(frame => frame.type === 'response.create') > output, 'the response that tells Dan');
+        expect(w.harness.started).toEqual([]);
+        expect(w.harness.cancels).toEqual([]);
+        expect(w.asked).toEqual([]);
+        expect(stopFrames(w)).toEqual([]);
+      });
+
+      it('does not record an unprompted report when Dan is not sharing, however meaningful it sounds', async () => {
+        const idle = await sharing({}, { meets: () => false });
+        const alone = await join(idle, ['audio', 'application']);
+        expect(await report(idle, alone, 1, 'A build error banner just appeared.')).toMatchObject({ ok: false, status: 'not_recorded', reason: 'not_sharing' });
+        expect(idle.asked).toEqual([]);
+        expect(idle.harness.started).toEqual([]);
+      });
+
+      it('ends the watch when Dan\'s share ends: a later report of the heading is not recorded, a restarted share has no stale watch, and the scroll is untouched', async () => {
+        const w = await sharing({ 'call-3': pricing }, { meets });
+        const { device } = w;
+        const live = await join(w, video, 'screen');
+        await startScroll(w, await ask(w, live, 1));
+        w.harness.held.get('call-1')!('The page is scrolling.');
+        const armed = await callTool(w, live, 3, LIVE_TOOL_WATCH_FOR_CHANGE, { source: 'screen', then: 'stop_scroll' });
+        expect(armed).toMatchObject({ status: 'armed' });
+
+        const ended = device.control('jarvis.live.share', { source: 'screen', state: 'stopped' });
+        await device.waitFor(() => device.results.has(ended), 'the share stop result');
+        expect(await report(w, live, 4, atTop, armed.watch_id)).toMatchObject({ ok: false, status: 'not_recorded', reason: 'not_sharing' });
+
+        const resumed = device.control('jarvis.live.share', { source: 'screen', state: 'started' });
+        await device.waitFor(() => device.results.has(resumed), 'the share start result');
+        expect(await report(w, live, 5, atTop, armed.watch_id)).toMatchObject({ ok: true, status: 'noted' });
+        await quiet();
+        expect(stopFrames(w)).toEqual([]);
+        expect(scrolling(w)).toBe(true);
+        expect(w.asked).toEqual([]);
+        expect(device.state()).toBe('live');
+      });
+
+      it('follows a switch between camera and screen: the old request ends, the running scroll goes on, and only a new request stops it, once', async () => {
+        const w = await sharing({ 'call-3': pricing, 'call-8': pricing }, { meets });
+        const { device } = w;
+        const live = await join(w, video, 'screen', true);
+        await startScroll(w, await ask(w, live, 1));
+        w.harness.held.get('call-1')!('The page is scrolling.');
+        const armed = await callTool(w, live, 3, LIVE_TOOL_WATCH_FOR_CHANGE, { source: 'screen', then: 'stop_scroll' });
+        expect(armed).toMatchObject({ status: 'armed' });
+
+        // The camera takes the sender: Dan's screen request ends, but a switch is not a stop, so the scroll it was about runs on.
+        expect(await shareControl(w, 'camera', 'started')).toMatchObject({ status: 'applied', stoppedCallIds: [] });
+        expect(await report(w, live, 4, atTop, armed.watch_id)).toMatchObject({ ok: false, status: 'not_recorded', reason: 'not_sharing' });
+        expect(await callTool(w, live, 5, LIVE_TOOL_WATCH_FOR_CHANGE, { source: 'screen', then: 'stop_scroll' })).toMatchObject({ ok: false, status: 'not_registered', reason: 'not_sharing' });
+        expect(scrolling(w)).toBe(true);
+        expect(stopFrames(w)).toEqual([]);
+
+        // Back on the screen the old request is not revived: its report is noted and never judged.
+        expect(await shareControl(w, 'screen', 'started')).toMatchObject({ status: 'applied', stoppedCallIds: [] });
+        expect(await report(w, live, 6, atTop, armed.watch_id)).toMatchObject({ ok: true, status: 'noted' });
+        await quiet();
+        expect(stopFrames(w)).toEqual([]);
+        expect(w.asked).toEqual([]);
+
+        // Dan asks again: that request stops the scroll once, and a repeat of the report sends nothing more.
+        const again = await callTool(w, live, 8, LIVE_TOOL_WATCH_FOR_CHANGE, { source: 'screen', then: 'stop_scroll' });
+        expect(again).toMatchObject({ ok: true, status: 'armed' });
+        expect(again.watch_id).not.toBe(armed.watch_id);
+        const met = report(w, live, 9, atTop, again.watch_id);
+        await until(() => stopFrames(w).length === 1, 'the one stop to reach the app');
+        expect(await post(w.harness, w.app, String(stopFrames(w)[0]!.id), sharedTab, true, stoppedReceipt)).toBe(204);
+        expect(await met).toMatchObject({ ok: true, status: 'condition_met', action: 'stop_scroll', stopped: true });
+        expect(await report(w, live, 10, atTop, again.watch_id)).toMatchObject({ ok: true, status: 'noted' });
+        await quiet();
+        expect(stopFrames(w)).toHaveLength(1);
+        expect(w.asked.map(text => text.startsWith('Dan\'s request:'))).toEqual([true]);
+        expect(device.state()).toBe('live');
+        // The host leaves the transport's share record off, so nothing about what is shared was written to the model.
+        expect(w.harness.service.received(live.sessionId).filter(frame => frame.type === 'session.thinking.append')).toEqual([]);
+      });
+    });
+  });
+});
+
+describe('Live entry: the Windows origin an offer names is verified by the host, and the call carries only what it verified', () => {
+  const windowsClient = '7c1f1c4e-0a3b-4f5d-9e2a-3b6d8c0f1a21';
+  const bareClient = '2e6b0b64-8f1d-4c53-a7e9-4d0a6c1b9e32';
+  const tabOne = 'web-00000000-0000-4000-8000-000000000001';
+  const tabTwo = 'web-00000000-0000-4000-8000-000000000002';
+  const tabGrant = '3a9d2f4e-6b1c-4e7a-8d5f-0c2b7a9e1d44';
+  const otherGrant = '5c1e8a77-2d4b-4a39-9f60-7e3d1b2c4a58';
+  const stranger = '00000000-0000-0000-0000-000000000099';
+  const windowsPath = { token: windowsToken, path: '/voice/live' };
+  const shared = (sessionId: string, tabId = tabOne, grant = tabGrant) => ({ windowsOrigin: { sessionId, surface: 'browser', tabId }, windowsTabGrant: grant });
+  const desktop = (sessionId: string) => ({ windowsOrigin: { sessionId, surface: 'desktop' } });
+  const named = (callId: string, grantId: string) => ({ liveGrantId: grantId, epoch: 1, callId });
+  type Context = { windowsOrigin?: unknown; windowsTabGrant?: unknown };
+  const refusedFor = (device: LiveDevice) => device.of('jarvis.live.refused').filter(frame => frame.reason === 'windows_context_unavailable');
+  const nothingMade = (harness: Harness) => [harness.store.created.length, harness.binds.length, harness.service.creates.length];
+
+  /** Dan's Windows app as the broker holds it: connected under its own client id, with a snapshot that lists one open tab. */
+  async function world(options: HarnessOptions = {}) {
+    const harness = await startHarness({ boundOrigin: true, ...options });
+    const workspace = harness.app.workspaceCommands;
+    const link = (owner: string, client: string) => {
+      const connection = workspace.connect(owner, () => true, false, client);
+      cleanups.push(() => { connection.close(); });
+      return connection;
+    };
+    const app = link(ownerId, windowsClient);
+    const show = (windows: ReadonlyArray<{ viewId: string; title: string; state?: string }>) =>
+      workspace.updateSnapshot(ownerId, app.sessionId, { device: { kind: 'desktop' }, windows, contextPanelOpen: false } as never, windowsClient);
+    expect(show([{ viewId: tabOne, title: 'Tab one' }])).toBe(true);
+    return { harness, workspace, app, show, link, channel: workspace.windowsBrowser };
+  }
+
+  async function enterWith(harness: Harness, device: LiveDevice, context: Context, version = 1) {
+    await device.waitFor(() => device.state() === 'entry', 'the entry frame');
+    device.offer(offerSdp(version), context);
+    await device.waitFor(() => device.state() === 'live', 'jarvis.live.ready');
+    const sessionId = harness.sid();
+    await until(() => harness.service.attached(sessionId), 'the sideband');
+    return { ...device.binding()!, sessionId };
+  }
+
+  /** One more spoken ask in the call; resolves with the origin the executor was handed for it. */
+  async function ask(harness: Harness, live: { readonly sessionId: string }, n: number) {
+    harness.voiceAsk(live.sessionId, `delegation-${n}`, `call-${n}`);
+    await until(() => harness.started.length === n, `the work turn of call-${n}`);
+    return harness.started[n - 1]!.request.windowsOrigin;
+  }
+
+  it('a desktop origin the app really holds is bound to the call and named for it on Dan\'s spoken words, with no tab and no share', async () => {
+    const { harness, app } = await world();
+    const device = harness.device(windowsPath);
+    const call = await enterWith(harness, device, desktop(app.sessionId));
+    expect(await ask(harness, call, 1)).toEqual({ clientId: windowsClient, ownerId, surface: 'desktop', liveWork: named('call-1', call.grantId) });
+    expect(harness.logs.filter(line => line.includes('"msg":"voice.live_entry.windows_context"') && line.includes('"why":"origin_only"'))).toHaveLength(1);
+    // The session and the share are Dan's own: neither is ever written to the log.
+    expect(harness.logs.join('\n')).not.toContain(app.sessionId);
+  });
+
+  it('a shared tab carries its grant and its tab, the grant is Dan\'s only while the call lasts, and the end of the call revokes it', async () => {
+    const { harness, app, channel } = await world();
+    const device = harness.device(windowsPath);
+    const call = await enterWith(harness, device, shared(app.sessionId));
+    expect(channel.isRevoked(tabGrant)).toBe(false);
+    expect(await ask(harness, call, 1)).toEqual({ clientId: windowsClient, ownerId, surface: 'browser', tabId: tabOne, grant: tabGrant, liveWork: named('call-1', call.grantId) });
+    expect(harness.logs.filter(line => line.includes('"msg":"voice.live_entry.windows_context"') && line.includes('"why":"shared_tab"'))).toHaveLength(1);
+    expect(harness.logs.join('\n')).not.toContain(tabGrant);
+
+    device.end();
+    await closed(device);
+    await until(() => channel.isRevoked(tabGrant), 'the share to be revoked with the call');
+  });
+
+  it('a share revoked in mid-call is gone from the next ask while the call keeps its tab and its name', async () => {
+    const { harness, app, channel } = await world();
+    const device = harness.device(windowsPath);
+    const call = await enterWith(harness, device, shared(app.sessionId));
+    expect((await ask(harness, call, 1))?.grant).toBe(tabGrant);
+    harness.held.get('call-1')!('Done.');
+    await device.waitFor(() => device.of('jarvis.live.work.finished').length === 1, 'the first ask to finish');
+
+    channel.revokeGrant(tabGrant);
+    expect(await ask(harness, call, 2)).toEqual({ clientId: windowsClient, ownerId, surface: 'browser', tabId: tabOne, liveWork: named('call-2', call.grantId) });
+  });
+
+  it('an offer that names no origin binds none: the words reach the executor as they are, as before', async () => {
+    const { harness } = await world();
+    const device = harness.device(windowsPath);
+    const call = await enterWith(harness, device, {});
+    expect(await ask(harness, call, 1)).toBeUndefined();
+    expect(harness.logs.some(line => line.includes('"msg":"voice.live_entry.windows_context"'))).toBe(false);
+  });
+
+  it.each([
+    ['an app session the broker does not hold', (): Context => shared(stranger)],
+    ['a tab the app\'s snapshot does not list', (w: Awaited<ReturnType<typeof world>>): Context => shared(w.app.sessionId, tabTwo)],
+    ['a tab the app has minimised', (w: Awaited<ReturnType<typeof world>>): Context => {
+      w.show([{ viewId: tabOne, title: 'Tab one', state: 'minimised' }]);
+      return shared(w.app.sessionId);
+    }],
+    ['an app that has reported no snapshot yet', (w: Awaited<ReturnType<typeof world>>): Context => desktop(w.link(ownerId, bareClient).sessionId)],
+    ['another owner\'s app, which lists the very tab', (w: Awaited<ReturnType<typeof world>>): Context => {
+      const theirs = w.link(stranger, windowsClient);
+      w.workspace.updateSnapshot(stranger, theirs.sessionId, { device: { kind: 'desktop' }, windows: [{ viewId: tabOne, title: 'Tab one' }], contextPanelOpen: false } as never, windowsClient);
+      return shared(theirs.sessionId);
+    }],
+  ])('%s: the offer is denied, nothing is created, bound or replaced, and a corrected offer then enters on the same socket', async (_name, context) => {
+    const w = await world();
+    const { harness, app } = w;
+    const device = harness.device(windowsPath);
+    await device.waitFor(() => device.state() === 'entry', 'the entry frame');
+    device.offer(offerSdp(1), context(w));
+    await device.waitFor(() => refusedFor(device).length === 1, 'the refusal');
+    expect(refusedFor(device)[0]).toEqual({ type: 'jarvis.live.refused', status: 'denied', reason: 'windows_context_unavailable' });
+    expect(device.state()).toBe('entry');
+    await quiet();
+    expect(nothingMade(harness)).toEqual([0, 0, 0]);
+    expect(harness.logs.filter(line => line.includes('"msg":"voice.live_entry.offer"') && line.includes('"reason":"windows_context_unavailable"'))).toHaveLength(1);
+
+    w.show([{ viewId: tabOne, title: 'Tab one' }]);
+    device.offer(offerSdp(2), desktop(app.sessionId));
+    await device.waitFor(() => device.state() === 'live', 'ready after a corrected offer');
+    expect(nothingMade(harness)).toEqual([1, 1, 1]);
+  });
+
+  it('a refused offer from a second socket leaves the call the first one holds exactly as it was', async () => {
+    const { harness, app } = await world();
+    const first = harness.device(windowsPath);
+    const call = await enterWith(harness, first, desktop(app.sessionId));
+    const second = harness.device(windowsPath);
+    await second.waitFor(() => second.state() === 'entry', 'the entry frame');
+    second.offer(offerSdp(1), desktop(stranger));
+    await second.waitFor(() => refusedFor(second).length === 1, 'the refusal');
+    await quiet();
+    expect(first.state()).toBe('live');
+    expect(first.closedWith()).toBeUndefined();
+    expect(nothingMade(harness)).toEqual([1, 1, 1]);
+    expect(harness.closes(call.sessionId)).toBe(0);
+    expect(harness.store.ended).toEqual([]);
+    expect((await ask(harness, call, 1))?.liveWork).toEqual(named('call-1', call.grantId));
+  });
+
+  it.each([
+    ['an iPhone call that names an origin', iphoneToken, (app: string): Context => desktop(app)],
+    ['an origin that is not an origin', windowsToken, (): Context => ({ windowsOrigin: { sessionId: 'not-a-uuid', surface: 'desktop' } })],
+    ['an origin that says who it belongs to', windowsToken, (app: string): Context => ({ windowsOrigin: { sessionId: app, surface: 'desktop', ownerId } })],
+    ['a browser origin with no tab', windowsToken, (app: string): Context => ({ windowsOrigin: { sessionId: app, surface: 'browser' } })],
+    ['a share with no origin', windowsToken, (): Context => ({ windowsTabGrant: tabGrant })],
+    ['a share on a desktop origin', windowsToken, (app: string): Context => ({ ...desktop(app), windowsTabGrant: tabGrant })],
+    ['a share that is not a grant', windowsToken, (app: string): Context => ({ ...shared(app), windowsTabGrant: 'share-grant-1' })],
+  ])('%s: the entry is ended as invalid, and nothing is asked of the broker', async (_name, token, context) => {
+    const { harness, app } = await world();
+    const device = harness.device({ token, path: '/voice/live' });
+    await device.waitFor(() => device.state() === 'entry', 'the entry frame');
+    device.offer(offerSdp(1), context(app.sessionId));
+    await closed(device);
+    expect(device.closedWith()).toEqual({ code: 1008, reason: 'Invalid live event' });
+    await quiet();
+    expect(nothingMade(harness)).toEqual([0, 0, 0]);
+  });
+
+  it('a reconnect may repeat the context, or say nothing, and the call keeps the origin it was bound with', async () => {
+    const { harness, app } = await world();
+    const device = harness.device(windowsPath);
+    const call = await enterWith(harness, device, shared(app.sessionId));
+    device.offer(offerSdp(2), shared(app.sessionId));
+    await device.waitFor(() => device.of('jarvis.live.ready').length === 2, 'the reconnect');
+    device.offer(offerSdp(3));
+    await device.waitFor(() => device.of('jarvis.live.ready').length === 3, 'the reconnect that says nothing');
+    expect(harness.binds).toHaveLength(1);
+    expect(device.closedWith()).toBeUndefined();
+    expect((await ask(harness, { sessionId: harness.sid() }, 1))).toMatchObject({ surface: 'browser', tabId: tabOne, grant: tabGrant, liveWork: { liveGrantId: call.grantId, epoch: 3 } });
+  });
+
+  it.each([
+    ['another share', (app: string): Context => shared(app, tabOne, otherGrant), (app: string): Context => shared(app)],
+    ['another tab', (app: string): Context => shared(app, tabTwo), (app: string): Context => shared(app)],
+    ['a context added to a call that had none', (app: string): Context => desktop(app), (): Context => ({})],
+    ['a different origin on a call that had one', (app: string): Context => desktop(app), (app: string): Context => shared(app)],
+  ])('a reconnect that names %s ends the entry as invalid and binds nothing new', async (_name, again, first) => {
+    const { harness, app, show } = await world();
+    show([{ viewId: tabOne, title: 'Tab one' }, { viewId: tabTwo, title: 'Tab two' }]);
+    const device = harness.device(windowsPath);
+    await enterWith(harness, device, first(app.sessionId));
+    device.offer(offerSdp(2), again(app.sessionId));
+    await closed(device);
+    expect(device.closedWith()).toEqual({ code: 1008, reason: 'Invalid live event' });
+    expect(harness.binds).toHaveLength(1);
+    expect(harness.service.creates).toHaveLength(1);
+  });
+
+  it.each([
+    ['throws', (): WindowsTurnOrigin | undefined => { throw new Error('the port failed'); }],
+    ['answers nothing', (): WindowsTurnOrigin | undefined => undefined],
+    ['answers another owner\'s origin', (): WindowsTurnOrigin | undefined => ({ clientId: windowsClient, ownerId: stranger, surface: 'desktop' })],
+    ['answers an origin whose share is already revoked', (): WindowsTurnOrigin | undefined => ({ clientId: windowsClient, ownerId, surface: 'browser', tabId: tabOne, grant: tabGrant })],
+  ])('a verification port that %s denies the offer, and never binds what it returned', async (_name, resolve) => {
+    const port: LiveWindowsOriginPort = { resolve, isRevoked: () => true, revoke: () => undefined };
+    const harness = await startHarness({ boundOrigin: true, windowsOrigin: port });
+    const device = harness.device(windowsPath);
+    await device.waitFor(() => device.state() === 'entry', 'the entry frame');
+    device.offer(offerSdp(1), shared(bareClient));
+    await device.waitFor(() => refusedFor(device).length === 1, 'the refusal');
+    await quiet();
+    expect(device.state()).toBe('entry');
+    expect(nothingMade(harness)).toEqual([0, 0, 0]);
+  });
+});
+
+const homeCard = { id: 'briefing-1', revision: 'rev-1' };
+
+/** Home as a host reads it: one card at one revision, and every ref the host asked about. */
+function fakeHome() {
+  const home = {
+    revision: homeCard.revision,
+    mode: 'ok' as 'ok' | 'unavailable' | 'throws' | 'held',
+    reads: [] as Array<{ id: string; revision: string }>,
+    release: (() => undefined) as () => void,
+  };
+  let held: Promise<void> | undefined;
+  const port: LiveHomeBriefingPort = {
+    resolve: async ref => {
+      home.reads.push({ id: ref.id, revision: ref.revision });
+      if (home.mode === 'throws') throw new Error('home failed');
+      if (home.mode === 'unavailable') return 'unavailable';
+      if (home.mode === 'held') await (held ??= new Promise<void>(resolve => { home.release = resolve; }));
+      return ref.id === homeCard.id && ref.revision === home.revision ? { headline: 'Dentist', body: 'The dentist moved to ten.' } : 'stale';
+    },
+  };
+  return { home, port };
+}
+
+describe('Live entry: the Home briefing an offer names is found current before the call begins, and is never replaced by another', () => {
+  const card = homeCard;
+  const iphonePath = { token: iphoneToken, path: '/voice/live' };
+  const windowsPath = { token: windowsToken, path: '/voice/live' };
+  const nothingMade = (harness: Harness) => [harness.store.created.length, harness.binds.length, harness.service.creates.length];
+  const refusedFor = (device: LiveDevice, reason: string) => device.of('jarvis.live.refused').filter(frame => frame.reason === reason);
+
+  async function offered(device: LiveDevice, context: { homeBriefingRef?: unknown } | undefined) {
+    await device.waitFor(() => device.state() === 'entry', 'the entry frame');
+    device.offer(offerSdp(1), context);
+  }
+
+  it.each([
+    { client: 'iPhone', device: iphonePath },
+    { client: 'Windows', device: windowsPath },
+  ])('$client: a host that can read Home says so on the entry, and a current card is read once and handed to the call with no origin needed', async ({ device: path }) => {
+    const { home, port } = fakeHome();
+    const harness = await startHarness({ homeBriefing: port });
+    const device = harness.device(path);
+    await offered(device, { homeBriefingRef: card });
+    expect(device.frames[0]).toMatchObject({ type: 'jarvis.live.entry', homeBriefingVersion: 1 });
+    await device.waitFor(() => device.state() === 'live', 'jarvis.live.ready');
+    expect(home.reads).toEqual([card]);
+    expect(harness.binds).toHaveLength(1);
+    expect(harness.binds[0]!.homeBriefing).toMatchObject({ ref: card, port });
+    // The log says only the fixed words, never the card or its ids.
+    expect(harness.logs.join('\n')).not.toContain(card.id);
+  });
+
+  it('a call whose offer names no briefing never reads Home and binds none', async () => {
+    const { home, port } = fakeHome();
+    const harness = await startHarness({ homeBriefing: port });
+    const device = harness.device(iphonePath);
+    await offered(device, undefined);
+    await device.waitFor(() => device.state() === 'live', 'jarvis.live.ready');
+    expect(home.reads).toEqual([]);
+    expect(harness.binds[0]!.homeBriefing).toBeUndefined();
+  });
+
+  it.each([
+    ['stale_briefing', 'a card Home replaced or dismissed', (home: ReturnType<typeof fakeHome>['home']) => { home.revision = 'rev-2'; }],
+    ['briefing_unavailable', 'a Home that cannot answer', (home: ReturnType<typeof fakeHome>['home']) => { home.mode = 'unavailable'; }],
+    ['briefing_unavailable', 'a Home that throws', (home: ReturnType<typeof fakeHome>['home']) => { home.mode = 'throws'; }],
+  ])('%s: %s denies the offer, nothing is created, bound or replaced, and a corrected offer then enters on the same socket', async (reason, _name, change) => {
+    const { home, port } = fakeHome();
+    const harness = await startHarness({ homeBriefing: port });
+    const device = harness.device(iphonePath);
+    change(home);
+    await offered(device, { homeBriefingRef: card });
+    await device.waitFor(() => refusedFor(device, reason).length === 1, 'the refusal');
+    expect(refusedFor(device, reason)[0]).toEqual({ type: 'jarvis.live.refused', status: 'denied', reason });
+    expect(device.state()).toBe('entry');
+    await quiet();
+    expect(nothingMade(harness)).toEqual([0, 0, 0]);
+    // The exact ref was the only thing asked about: a newer card never stands in for it.
+    expect(home.reads).toEqual([card]);
+    expect(harness.logs.filter(line => line.includes('"msg":"voice.live_entry.offer"') && line.includes(`"reason":"${reason}"`))).toHaveLength(1);
+
+    device.offer(offerSdp(2));
+    await device.waitFor(() => device.state() === 'live', 'ready after a corrected offer');
+    expect(nothingMade(harness)).toEqual([1, 1, 1]);
+    expect(harness.binds[0]!.homeBriefing).toBeUndefined();
+    expect(home.reads).toEqual([card]);
+  });
+
+  it('a host with no Home refuses an offer that names a briefing, and does not advertise it, rather than ignoring it', async () => {
+    const harness = await startHarness();
+    const device = harness.device(iphonePath);
+    await offered(device, { homeBriefingRef: card });
+    expect(device.frames[0]).not.toHaveProperty('homeBriefingVersion');
+    await device.waitFor(() => refusedFor(device, 'briefing_unavailable').length === 1, 'the refusal');
+    expect(device.state()).toBe('entry');
+    await quiet();
+    expect(nothingMade(harness)).toEqual([0, 0, 0]);
+  });
+
+  it.each([
+    ['an unknown key', { ...card, extra: true }],
+    ['an empty id', { ...card, id: '' }],
+    ['a revision that is not a string', { ...card, revision: 7 }],
+    ['a token over 128 characters', { ...card, id: 'x'.repeat(129) }],
+    ['no revision', { id: card.id }],
+    ['a string, not a ref', 'briefing-1'],
+    ['null', null],
+  ])('%s is not a briefing ref: the entry is ended as invalid and Home is never asked', async (_name, ref) => {
+    const { home, port } = fakeHome();
+    const harness = await startHarness({ homeBriefing: port });
+    const device = harness.device(iphonePath);
+    await offered(device, { homeBriefingRef: ref });
+    await closed(device);
+    expect(device.closedWith()).toEqual({ code: 1008, reason: 'Invalid live event' });
+    await quiet();
+    expect(nothingMade(harness)).toEqual([0, 0, 0]);
+    expect(home.reads).toEqual([]);
+  });
+
+  it('a refused offer from a second socket leaves the call the first one holds exactly as it was', async () => {
+    const { home, port } = fakeHome();
+    const harness = await startHarness({ homeBriefing: port });
+    const first = harness.device(iphonePath);
+    await offered(first, { homeBriefingRef: card });
+    await first.waitFor(() => first.state() === 'live', 'the first call');
+    const sessionId = harness.sid();
+    home.revision = 'rev-2';
+    const second = harness.device(iphonePath);
+    await offered(second, { homeBriefingRef: card });
+    await second.waitFor(() => refusedFor(second, 'stale_briefing').length === 1, 'the refusal');
+    await quiet();
+    expect(first.state()).toBe('live');
+    expect(first.closedWith()).toBeUndefined();
+    expect(nothingMade(harness)).toEqual([1, 1, 1]);
+    expect(harness.closes(sessionId)).toBe(0);
+    expect(harness.store.ended).toEqual([]);
+  });
+
+  it('a reconnect may repeat the ref or say nothing, and neither reads Home again nor changes what the call was bound with', async () => {
+    const { home, port } = fakeHome();
+    const harness = await startHarness({ homeBriefing: port });
+    const device = harness.device(iphonePath);
+    await offered(device, { homeBriefingRef: card });
+    await device.waitFor(() => device.state() === 'live', 'jarvis.live.ready');
+    home.revision = 'rev-2';
+    device.offer(offerSdp(2), { homeBriefingRef: card });
+    await device.waitFor(() => device.of('jarvis.live.ready').length === 2, 'the reconnect');
+    device.offer(offerSdp(3));
+    await device.waitFor(() => device.of('jarvis.live.ready').length === 3, 'the reconnect that says nothing');
+    expect(home.reads).toEqual([card]);
+    expect(harness.binds).toHaveLength(1);
+    expect(device.closedWith()).toBeUndefined();
+  });
+
+  it.each([
+    ['another card', { id: card.id, revision: 'rev-2' }, card],
+    ['a card added to a call that had none', card, undefined],
+  ])('a reconnect that names %s ends the entry as invalid and binds nothing new', async (_name, again, first) => {
+    const { home, port } = fakeHome();
+    const harness = await startHarness({ homeBriefing: port });
+    const device = harness.device(iphonePath);
+    await offered(device, first ? { homeBriefingRef: first } : undefined);
+    await device.waitFor(() => device.state() === 'live', 'jarvis.live.ready');
+    const reads = home.reads.length;
+    device.offer(offerSdp(2), { homeBriefingRef: again });
+    await closed(device);
+    expect(device.closedWith()).toEqual({ code: 1008, reason: 'Invalid live event' });
+    expect(harness.binds).toHaveLength(1);
+    expect(harness.service.creates).toHaveLength(1);
+    expect(home.reads).toHaveLength(reads);
+  });
+
+  it.each([
+    ['drops the ref', undefined],
+    ['changes the ref', { ...card, revision: 'rev-2' }],
+  ])('while the call opens, a retry that %s is invalid and creates nothing', async (_name, changed) => {
+    const { home, port } = fakeHome();
+    home.mode = 'held';
+    const harness = await startHarness({ homeBriefing: port });
+    const device = harness.device(iphonePath);
+    await offered(device, { homeBriefingRef: card });
+    await until(() => home.reads.length === 1, 'Home to be asked');
+    device.sendRaw(JSON.stringify({ type: 'jarvis.live.offer', sdp: offerSdp(1), ...(changed ? { homeBriefingRef: changed } : {}) }));
+    await closed(device);
+    expect(device.closedWith()).toEqual({ code: 1008, reason: 'Invalid live event' });
+    expect(nothingMade(harness)).toEqual([0, 0, 0]);
+  });
+
+  it('while the call opens, the same offer again is a retry: Home is read once and one session is created', async () => {
+    const { home, port } = fakeHome();
+    home.mode = 'held';
+    const harness = await startHarness({ homeBriefing: port });
+    const device = harness.device(iphonePath);
+    await offered(device, { homeBriefingRef: card });
+    device.sendRaw(JSON.stringify({ type: 'jarvis.live.offer', sdp: offerSdp(1), homeBriefingRef: card }));
+    await until(() => home.reads.length === 1, 'Home to be asked');
+    await quiet();
+    home.release();
+    await device.waitFor(() => device.state() === 'live', 'jarvis.live.ready');
+    expect(home.reads).toEqual([card]);
+    expect(harness.service.creates).toHaveLength(1);
+    expect(device.closedWith()).toBeUndefined();
+  });
+});
+
+describe('Live entry: History settles a typed press only by its full storage binding, and a saved press says nothing of an answer or of speech', () => {
+  const words = 'Book the 9:30 train.';
+  const otherPress = '5b0e7a11-3c2d-4f10-9a01-6d2c8b1e0599';
+
+  /** The client's Send whose receipt it never saw (the link dropped, as in the fixture's h3), while the host stored the press. */
+  async function uncertain() {
+    const harness = await startHarness();
+    const device = harness.device();
+    const live = await enter(harness, device);
+    await device.waitFor(() => device.typed.view().ready, 'typed ready');
+    device.typed.type(words);
+    expect(device.typed.send()).toBe('sent');
+    device.typed.connectionLost();
+    await until(() => harness.store.messages.some(message => message.submission !== undefined), 'the press to be stored');
+    await until(() => harness.started.length === 1, 'the work turn');
+    expect(device.typed.view()).toMatchObject({ phase: 'uncertain', composer: words, saved: [] });
+
+    const stored = harness.store.messages.find(message => message.submission !== undefined)!;
+    const receipt = (await harness.store.store.readSubmission(stored.submission!.owner, stored.submission!.id))!;
+    // What History reports for that message: its own conversation, the press's id and kind, and the turn the receipt names.
+    const full: TypedHistoryMessage = {
+      messageId: stored.id,
+      conversationId: stored.sessionId,
+      text: stored.text,
+      submissionId: stored.submission!.id,
+      submissionKind: stored.submission!.kind,
+      sourceTurnId: receipt.turnId,
+    };
+    const page = (...messages: TypedHistoryMessage[]) => ({ owner: ownerId, messages });
+    return { harness, device, live, stored, full, page };
+  }
+
+  it('every other reading leaves the message uncertain and sends nothing again; the full binding read as the owner settles it as stored, and nothing more', async () => {
+    const { harness, device, live, stored, full, page } = await uncertain();
+    const withoutSource: TypedHistoryMessage = {
+      messageId: full.messageId, conversationId: full.conversationId, text: full.text, submissionId: full.submissionId, submissionKind: full.submissionKind,
+    };
+    const misses: ReadonlyArray<readonly [string, ReturnType<typeof page>]> = [
+      ['an empty page', page()],
+      ['the same words and no submission fields', page({ messageId: '99', conversationId: live.jarvisSessionId, text: words })],
+      ['kind turn', page({ ...full, submissionKind: 'turn' })],
+      ['another conversation', page({ ...full, conversationId: 'conversation-2' })],
+      ['no sourceTurnId', page(withoutSource)],
+      ['a kind this client does not know', page({ ...full, submissionKind: 'dictation' })],
+      ['another press with the same words', page({ ...full, submissionId: otherPress })],
+      ['the full binding read as another account', { owner: 'owner-2', messages: [full] }],
+    ];
+    for (const [name, miss] of misses) {
+      expect(device.typed.reconcile(miss), name).toBe('not_found');
+      expect(device.typed.view(), name).toMatchObject({ phase: 'uncertain', composer: words, saved: [] });
+    }
+    // A miss is no reason to send again: one Send left this client, and the host stored one press and started one run.
+    expect(device.typed.resend()).toBe('not_resendable');
+    expect(harness.store.messages.filter(message => message.role === 'dan')).toHaveLength(1);
+    expect(harness.started).toHaveLength(1);
+
+    expect(device.typed.reconcile(page(full))).toBe('saved');
+    expect(device.typed.view()).toMatchObject({ phase: 'editing', composer: '', saved: [{ messageId: stored.id, text: words }], unanswered: [] });
+    // Storage says nothing about speech: no frame reported it, so it is unknown, and nothing was answered, stored as an answer or sent again.
+    expect(speechEvidence(undefined)).toBe('unknown');
+    expect(harness.store.messages.some(message => message.role === 'jarvis')).toBe(false);
+    expect(harness.store.messages.filter(message => message.role === 'dan')).toHaveLength(1);
+    expect(harness.started).toHaveLength(1);
+  });
+
+  it('the press id on the page matches the client\'s own id in either letter case', async () => {
+    const { device, full, page } = await uncertain();
+    expect(device.typed.reconcile(page({ ...full, submissionId: full.submissionId!.toUpperCase() }))).toBe('saved');
+    expect(device.typed.view().saved).toEqual([{ messageId: full.messageId, text: words }]);
+  });
+});
+
+describe('Live entry: a typed press saved after its call ended is recorded as never dispatched, and no other press is', () => {
+  const words = 'Read me that passage again.';
+  const owner = ownerId.toLowerCase();
+  const clients = [
+    { client: 'iPhone', token: iphoneToken },
+    { client: 'Windows', token: windowsToken },
+  ];
+  const at = (harness: Harness, token: string) => harness.device({ token, path: '/voice/live' });
+  const ends = [
+    { end: 'an End', run: (device: LiveDevice) => { device.end(); } },
+    { end: 'a hangup', run: (device: LiveDevice) => { device.control('jarvis.live.hangup', {}); } },
+    { end: 'a lost socket', run: (device: LiveDevice) => { device.close(); } },
+  ];
+  const cases = clients.flatMap(({ client, token }) => ends.map(({ end, run }) => ({ client, token, end, run })));
+  const gated = (harness: Harness) => {
+    const gate = harness.store.gateNextPress();
+    harness.gates.push(gate);
+    return gate;
+  };
+  const typedReady = (device: LiveDevice) => device.waitFor(() => device.typed.view().ready, 'typed ready');
+  /** The press's own receipt in the store: whether the first writer recorded that it was never handed to the model. */
+  const undispatched = async (harness: Harness) => {
+    const press = harness.store.messages.find(message => message.submission !== undefined);
+    return press ? (await harness.store.store.readSubmission(press.submission!.owner, press.submission!.id))?.undispatched : undefined;
+  };
+  /** Dan sends while the write is still storing and the call ends before it commits. */
+  async function endedWhileSaving(token: string, run: (device: LiveDevice) => void, options: HarnessOptions = {}) {
+    const harness = await startHarness(options);
+    const device = at(harness, token);
+    const call = await enter(harness, device);
+    await typedReady(device);
+    const write = gated(harness);
+    device.sendTyped(words);
+    await write.reached;
+    run(device);
+    await until(() => harness.logged('voice.live_entry.ended') === 1, 'the call to end');
+    return { harness, device, call, write };
+  }
+
+  it.each(cases)('$client: $end while the press is still saving ends the call at once, and the press is then recorded as never dispatched, once, with nothing run', async ({ token, run }) => {
+    const { harness, device, call, write } = await endedWhileSaving(token, run);
+    // The call ended without waiting for the write, and nothing is recorded before the press is stored.
+    expect(harness.store.marks).toEqual([]);
+    write.release();
+    await until(() => harness.logged('voice.live_entry.typed_undispatched') === 1, 'the record');
+    expect(harness.store.marks).toEqual([{ owner, sessionId: call.jarvisSessionId, requestMessageId: '1' }]);
+    expect(harness.store.messages.map(message => [message.id, message.role, message.text])).toEqual([['1', 'dan', words]]);
+    expect(await undispatched(harness)).toBe(true);
+    // Evidence only: no work turn, no answer, no receipt, nothing written to Foundry for it, and no second record.
+    await quiet();
+    expect(harness.started).toEqual([]);
+    expect(device.of(`${TYPED}.receipt`)).toEqual([]);
+    expect(harness.service.received(call.sessionId).some(frame => frame.type === 'session.commentary.append')).toBe(false);
+    expect(harness.logs.filter(line => line.includes('"msg":"voice.live_entry.typed_undispatched"') && line.includes('"outcome":"stored"'))).toHaveLength(1);
+    expect(harness.store.marks).toHaveLength(1);
+  });
+
+  it.each(clients)('$client: a press that was handed to the model is never recorded as undispatched, whatever ends the call after it', async ({ token }) => {
+    const harness = await startHarness();
+    const device = at(harness, token);
+    await enter(harness, device);
+    await typedReady(device);
+    device.sendTyped(words);
+    await device.waitFor(() => device.typed.view().saved.length === 1, 'the saved receipt');
+    await until(() => harness.started.length === 1, 'the work turn');
+    device.end();
+    await closed(device);
+    await until(() => harness.logged('voice.live_entry.ended') === 1, 'the call to end');
+    await quiet();
+    expect(harness.store.marks).toEqual([]);
+    expect(harness.logged('voice.live_entry.typed_undispatched')).toBe(0);
+    expect(await undispatched(harness)).toBeUndefined();
+  });
+
+  it.each(['unavailable', 'join_refused', 'lost_ack'] as const)('a press whose save failed (%s) as the call ended stays unknown: nothing is recorded, nothing is retried', async outcome => {
+    const harness = await startHarness();
+    const device = at(harness, iphoneToken);
+    await enter(harness, device);
+    await typedReady(device);
+    const write = gated(harness);
+    harness.store.failNextPress(outcome);
+    device.sendTyped(words);
+    await write.reached;
+    device.end();
+    await until(() => harness.logged('voice.live_entry.ended') === 1, 'the call to end');
+    write.release();
+    await until(() => harness.logged('voice.live_entry.typed_refused') + harness.logged('voice.live_entry.typed_error') >= 1, 'the refusal');
+    await quiet();
+    expect(harness.store.marks).toEqual([]);
+    expect(harness.started).toEqual([]);
+    // A lost acknowledgement leaves a stored message and an unknown outcome; an unavailable write leaves nothing.
+    expect(harness.store.messages).toHaveLength(outcome === 'lost_ack' ? 1 : 0);
+    expect(await undispatched(harness)).toBeUndefined();
+  });
+
+  it.each(clients)('$client: a press that is a conflict in this conversation as the call ends is refused and never recorded as undispatched: it is another press\'s message, not this call\'s', async ({ token }) => {
+    const harness = await startHarness();
+    const first = at(harness, token);
+    await enter(harness, first);
+    await typedReady(first);
+    first.sendTyped(words);
+    await first.waitFor(() => first.typed.view().saved.length === 1, 'the saved receipt');
+    await until(() => harness.started.length === 1, 'the work turn');
+
+    // Another call is another conversation: the id is the first one's, so this save is a conflict, whatever ends the call meanwhile.
+    const second = at(harness, token);
+    await enter(harness, second, 2);
+    await typedReady(second);
+    const write = gated(harness);
+    second.sendRaw(JSON.stringify({ type: TYPED, clientMessageId: typedId(1), text: words }));
+    await write.reached;
+    second.end();
+    await until(() => harness.logged('voice.live_entry.ended') === 2, 'the call to end');
+    write.release();
+    await until(() => harness.logged('voice.live_entry.typed_refused') === 1, 'the refusal');
+    await quiet();
+    expect(harness.store.marks).toEqual([]);
+    expect(harness.logged('voice.live_entry.typed_undispatched')).toBe(0);
+    expect(harness.store.messages.filter(message => message.role === 'dan')).toHaveLength(1);
+    expect(harness.started).toHaveLength(1);
+  });
+
+  it('a save still in flight when the service shuts down completes and is recorded as never dispatched, once', async () => {
+    const harness = await startHarness();
+    const device = at(harness, iphoneToken);
+    const call = await enter(harness, device);
+    await typedReady(device);
+    const write = gated(harness);
+    device.sendTyped(words);
+    await write.reached;
+    const closing = harness.app.close();
+    await until(() => harness.logged('voice.live_entry.ended') === 1, 'the call to end');
+    write.release();
+    await closing;
+    await until(() => harness.logged('voice.live_entry.typed_undispatched') === 1, 'the record');
+    expect(harness.store.marks).toEqual([{ owner, sessionId: call.jarvisSessionId, requestMessageId: '1' }]);
+    expect(harness.store.messages.map(message => [message.id, message.role, message.text])).toEqual([['1', 'dan', words]]);
+    expect(harness.started).toEqual([]);
+  });
+
+  it('a record the store refuses or cannot make is only logged: the ended call, its conversation and the stored message are unchanged and the press stays unknown', async () => {
+    const failed = await endedWhileSaving(iphoneToken, device => { device.end(); });
+    failed.harness.store.failNextMark();
+    failed.write.release();
+    await until(() => failed.harness.logged('voice.live_entry.typed_undispatched_failed') === 1, 'the failed record');
+    await quiet();
+    expect(failed.harness.store.marks).toHaveLength(1);
+    expect(await undispatched(failed.harness)).toBeUndefined();
+    expect(failed.harness.store.messages).toHaveLength(1);
+    expect(failed.harness.started).toEqual([]);
+    expect(failed.harness.logged('voice.live_entry.failed')).toBe(0);
+
+    // A server whose store has no such record leaves the press unknown the same way.
+    const older = await endedWhileSaving(windowsToken, device => { device.end(); });
+    older.harness.store.withoutMarks();
+    older.write.release();
+    await until(() => older.harness.logged('voice.live_entry.typed_undispatched') === 1, 'the refusal');
+    expect(older.harness.logs.filter(line => line.includes('"msg":"voice.live_entry.typed_undispatched"') && line.includes('"outcome":"unavailable"') && line.includes('"reason":"no_store"'))).toHaveLength(1);
+    expect(older.harness.store.marks).toEqual([]);
+    expect(await undispatched(older.harness)).toBeUndefined();
+    expect(older.harness.store.messages).toHaveLength(1);
+  });
+
+  it.each(clients)('$client: a new call from another device that replaces the call while its press saves does not change what is recorded: the old conversation is marked, the new call stays live and is not', async ({ token }) => {
+    const harness = await startHarness();
+    const first = at(harness, token);
+    const call = await enter(harness, first);
+    await typedReady(first);
+    const write = gated(harness);
+    first.sendTyped(words);
+    await write.reached;
+
+    const second = at(harness, token);
+    const next = await enter(harness, second, 2);
+    await until(() => harness.logged('voice.live_entry.ended') === 1, 'the first call to end');
+    expect(next.jarvisSessionId).not.toBe(call.jarvisSessionId);
+    write.release();
+    await until(() => harness.logged('voice.live_entry.typed_undispatched') === 1, 'the record');
+    expect(harness.store.marks).toEqual([{ owner, sessionId: call.jarvisSessionId, requestMessageId: '1' }]);
+    await quiet();
+    expect(second.state()).toBe('live');
+    expect(second.closedWith()).toBeUndefined();
+    expect(harness.started).toEqual([]);
+    expect(harness.store.marks).toHaveLength(1);
+  });
+
+  it.each(clients)('$client: the held press that was recorded as never dispatched is acknowledged as saved when the client returns with it, and is never run or recorded again', async ({ token }) => {
+    const harness = await startHarness();
+    const first = at(harness, token);
+    const call = await enter(harness, first);
+    await typedReady(first);
+    const write = gated(harness);
+    first.sendTyped(words);
+    await write.reached;
+    first.close();
+    await until(() => harness.logged('voice.live_entry.ended') === 1, 'the call to end');
+    write.release();
+    await until(() => harness.logged('voice.live_entry.typed_undispatched') === 1, 'the record');
+
+    const second = at(harness, token);
+    await second.waitFor(() => second.state() === 'entry', 'the entry frame');
+    second.offer(offerSdp(2), { resume: call.jarvisSessionId });
+    await second.waitFor(() => second.state() === 'live', 'jarvis.live.ready');
+    await typedReady(second);
+    second.sendRaw(JSON.stringify({ type: TYPED, clientMessageId: typedId(1), text: words }));
+    await second.waitFor(() => second.of(`${TYPED}.receipt`).length === 1, 'the receipt');
+    await quiet();
+    // The same message, acknowledged as stored: nothing is asked, stored as an answer or recorded again, and the log says why.
+    expect(second.of(`${TYPED}.receipt`)[0]).toMatchObject({ clientMessageId: typedId(1), status: 'accepted', messageId: '1' });
+    expect(harness.store.messages.filter(message => message.role === 'dan')).toHaveLength(1);
+    expect(harness.started).toEqual([]);
+    expect(harness.store.marks).toHaveLength(1);
+    expect(harness.logs.filter(line => line.includes('"msg":"voice.live_entry.typed_saved"') && line.includes('"outcome":"replayed"') && line.includes('"dispatch":"undispatched"'))).toHaveLength(1);
+    expect(second.closedWith()).toBeUndefined();
+  });
+});
+
+describe('Live entry: a lost socket is a lost call, not a lost conversation', () => {
+  const words = 'Open the second tab.';
+  const refusal = { type: 'jarvis.live.refused', status: 'denied', reason: 'conversation_unavailable' };
+  const clients = [
+    { client: 'iPhone', token: iphoneToken },
+    { client: 'Windows', token: windowsToken },
+  ];
+  const at = (harness: Harness, token: string) => harness.device({ token, path: '/voice/live' });
+  /** The socket goes without an End, as a phone does when it loses coverage; resolves once the host has seen the call end. */
+  const lose = async (harness: Harness, device: LiveDevice) => {
+    const before = harness.logged('voice.live_entry.ended');
+    device.close();
+    await until(() => harness.logged('voice.live_entry.ended') === before + 1, 'the call to end');
+  };
+  const entered = async (device: LiveDevice) => { await device.waitFor(() => device.state() === 'entry', 'the entry frame'); };
+  const returned = async (device: LiveDevice, conversation: string, version = 2) => {
+    await entered(device);
+    device.offer(offerSdp(version), { resume: conversation });
+    await device.waitFor(() => device.state() === 'live', 'jarvis.live.ready');
+  };
+  const counts = (harness: Harness) => [harness.store.created.length, harness.store.ended.length, harness.service.creates.length, harness.started.length];
+  const typedReady = (device: LiveDevice) => device.waitFor(() => device.typed.view().ready, 'typed ready');
+
+  it.each(clients)('$client: returns to the conversation a lost socket left open, with a grant and media consent of its own, and the held press is acknowledged and never run again', async ({ token }) => {
+    const harness = await startHarness({ stopLink: true });
+    const noted = vi.spyOn(harness.app.workContext, 'noteRequest');
+    const first = at(harness, token);
+    const call = await enter(harness, first);
+    await typedReady(first);
+    first.sendTyped(words);
+    await first.waitFor(() => first.typed.view().saved.length === 1, 'the saved receipt');
+    await until(() => harness.started.length === 1, 'the work turn');
+    const pinned = noted.mock.calls.length;
+
+    await lose(harness, first);
+    await until(() => harness.stopLinks[0]!.closes === 1, 'the old link to be closed');
+    expect(harness.started[0]!.signal.aborted).toBe(true);
+    expect(harness.store.ended).toEqual([]);
+
+    const second = at(harness, token);
+    await returned(second, call.jarvisSessionId);
+    const secondSession = harness.sid();
+    await until(() => harness.service.attached(secondSession), 'the sideband');
+    // The same conversation, and a grant, a Foundry session, a link and a consent of the new connection's own: nothing created, copied or ended.
+    expect(second.binding()).toMatchObject({ jarvisSessionId: call.jarvisSessionId, epoch: 1 });
+    expect(second.binding()!.grantId).not.toBe(call.grantId);
+    expect(second.of('jarvis.live.ready')[0]).toMatchObject({ video: false });
+    expect(harness.binds[1]!.grant).toMatchObject({ jarvisSessionId: call.jarvisSessionId, video: [] });
+    expect(harness.binds[1]!.grant.grantId).not.toBe(harness.binds[0]!.grant.grantId);
+    expect(secondSession).not.toBe(call.sessionId);
+    expect(harness.store.created).toHaveLength(1);
+    expect(harness.store.ended).toEqual([]);
+    expect(harness.service.creates).toHaveLength(2);
+    expect(harness.stopLinks.map(link => [link.binding.liveGrantId, link.closes])).toEqual([[call.grantId, 1], [second.binding()!.grantId, 0]]);
+
+    // The old call's authority does not carry over: its grant is stale here and its stop link reaches nothing.
+    const old = second.control('jarvis.live.stop', { target: { kind: 'speech' } }, { grantId: call.grantId });
+    await second.waitFor(() => second.results.has(old), 'the old-grant result');
+    expect(second.results.get(old)).toMatchObject({ result: { status: 'rejected', reason: 'stale_grant' } });
+    expect(harness.stopLinks[0]!.report({ epoch: 1, callId: 'call-1', effect: 'device_stopped', receiptId: 'receipt-1' })).toBe('not_stopped');
+
+    // The press the client still holds goes out again as it was: the stored message is acknowledged, and nothing runs, pins or speaks.
+    await typedReady(second);
+    second.sendRaw(JSON.stringify({ type: TYPED, clientMessageId: typedId(1), text: words }));
+    await second.waitFor(() => second.of(`${TYPED}.receipt`).length === 1, 'the receipt');
+    await quiet();
+    expect(second.of(`${TYPED}.receipt`)[0]).toMatchObject({ clientMessageId: typedId(1), status: 'accepted', messageId: '1' });
+    expect(harness.store.messages.filter(message => message.role === 'dan')).toHaveLength(1);
+    expect(harness.started).toHaveLength(1);
+    expect(noted.mock.calls).toHaveLength(pinned);
+    expect(harness.service.received(secondSession).some(frame => frame.type === 'session.commentary.append')).toBe(false);
+
+    second.end();
+    await closed(second);
+    await until(() => harness.store.ended.length === 1, 'the conversation to end');
+    expect(harness.store.ended).toEqual([{ id: call.jarvisSessionId, usage: { allowWallClockFallback: false } }]);
+  });
+
+  it('Windows: after the host replaced the typed input, the durable press decides a retry: other origin or Mail selection or a malformed target under the reused id is a rejected conflict, the same context in any key order is the saved press, and nothing runs twice', async () => {
+    const origin = { sessionId: '7c1f1c4e-0a3b-4f5d-9e2a-3b6d8c0f1a21', surface: 'desktop' };
+    const mail = { accountId: 'acct-1', threadId: 'thread-1', messageId: 'message-1', revision: 'rev-1' };
+    const harness = await startHarness({ bindContext: () => undefined });
+    const noted = vi.spyOn(harness.app.workContext, 'noteRequest');
+    const first = at(harness, windowsToken);
+    const call = await enter(harness, first);
+    await typedReady(first);
+    first.sendRaw(JSON.stringify({ type: TYPED, clientMessageId: typedId(1), text: words, windowsOrigin: origin, mailSelection: mail }));
+    await first.waitFor(() => first.of(`${TYPED}.receipt`).length === 1, 'the saved receipt');
+    await until(() => harness.started.length === 1, 'the work turn');
+    const pinned = noted.mock.calls.length;
+    await lose(harness, first);
+
+    // The new connection's typed input remembers nothing of the press: only the stored message and its payload hash can answer.
+    const second = at(harness, windowsToken);
+    await returned(second, call.jarvisSessionId);
+    await typedReady(second);
+    const retry = (extra: Record<string, unknown>) => second.sendRaw(JSON.stringify({ type: TYPED, clientMessageId: typedId(1), text: words, ...extra }));
+    const receipts = () => second.of(`${TYPED}.receipt`);
+    const conflict = { type: `${TYPED}.receipt`, clientMessageId: typedId(1), status: 'rejected', reason: 'conflict' };
+    const refused = async (extra: Record<string, unknown>) => {
+      const before = receipts().length;
+      retry(extra);
+      await second.waitFor(() => receipts().length === before + 1, 'the refusal');
+      expect(receipts()[before]).toEqual(conflict);
+    };
+    await refused({ windowsOrigin: { ...origin, surface: 'widget' }, mailSelection: mail });
+    await refused({ windowsOrigin: origin, mailSelection: { ...mail, revision: 'rev-2' } });
+    await refused({ windowsOrigin: origin, mailSelection: { ...mail, messageId: 'message-2' } });
+    // A target the shared press cannot name never reaches the store, whatever id it reuses.
+    await refused({ windowsOrigin: { ...origin, surface: 'desktop', tabId: 'web-7c1f1c4e-0a3b-4f5d-9e2a-3b6d8c0f1a21' }, mailSelection: mail });
+    await refused({ windowsOrigin: origin, mailSelection: { accountId: 'acct-1' } });
+    // A retry that names nothing hashes as another press on a typed input that never saw the original: the store keeps only the
+    // hash, so it is a conflict and never a second run. The client's held press carries its context, so a resend is not rejected.
+    await refused({});
+    expect(second.closedWith()).toBeUndefined();
+    expect(harness.logs.filter(line => line.includes('"msg":"voice.live_entry.typed_refused"') && line.includes('"reason":"payload"'))).toHaveLength(4);
+    expect(harness.logs.filter(line => line.includes('"msg":"voice.live_entry.typed_refused"') && line.includes('"outcome":"context"'))).toHaveLength(2);
+
+    // The same press by its shared representation: another key order and this connection's own tab grant do not change it, and the
+    // retry is acknowledged as the stored message, never run or pinned again.
+    retry({
+      windowsOrigin: { surface: 'desktop', sessionId: origin.sessionId },
+      mailSelection: { revision: mail.revision, messageId: mail.messageId, threadId: mail.threadId, accountId: mail.accountId },
+      windowsTabGrant: 'grant-of-the-new-connection',
+    });
+    await second.waitFor(() => receipts().length === 7, 'the saved receipt');
+    expect(receipts()[6]).toMatchObject({ clientMessageId: typedId(1), status: 'accepted', messageId: '1' });
+    // This input has now seen the press's context, so a later retry that omits it keeps the original binding.
+    retry({});
+    await second.waitFor(() => receipts().length === 8, 'the second saved receipt');
+    expect(receipts()[7]).toMatchObject({ clientMessageId: typedId(1), status: 'accepted', messageId: '1' });
+    await quiet();
+    expect(second.closedWith()).toBeUndefined();
+    expect(harness.store.messages.filter(message => message.role === 'dan')).toHaveLength(1);
+    expect(harness.started).toHaveLength(1);
+    expect(noted.mock.calls).toHaveLength(pinned);
+    expect(harness.store.marks).toEqual([]);
+
+    // The id is free again, and an ordinary press on another id still runs exactly once.
+    second.sendRaw(JSON.stringify({ type: TYPED, clientMessageId: typedId(2), text: 'Read the next line.', windowsOrigin: origin, mailSelection: mail }));
+    await second.waitFor(() => receipts().length === 9, 'the second press receipt');
+    await until(() => harness.started.length === 2, 'the second work turn');
+    await quiet();
+    expect(receipts()[8]).toMatchObject({ clientMessageId: typedId(2), status: 'accepted', messageId: '2' });
+    expect(harness.started).toHaveLength(2);
+    expect(harness.store.messages.filter(message => message.role === 'dan').map(message => message.id)).toEqual(['1', '2']);
+  });
+
+  it.each(clients)('$client: a return while a refused press is held leaves the call healthy: the draft is kept, the same id can be sent again once storage takes it, and it runs once', async ({ token }) => {
+    const harness = await startHarness();
+    const first = at(harness, token);
+    const call = await enter(harness, first);
+    await typedReady(first);
+    harness.store.failNextPress('unavailable');
+    first.sendTyped(words);
+    await first.waitFor(() => first.of(`${TYPED}.receipt`).length === 1, 'the refusal');
+    expect(first.of(`${TYPED}.receipt`)[0]).toEqual({ type: `${TYPED}.receipt`, clientMessageId: typedId(1), status: 'rejected', reason: 'unavailable' });
+    expect(first.closedWith()).toBeUndefined();
+    await lose(harness, first);
+
+    const second = at(harness, token);
+    await returned(second, call.jarvisSessionId);
+    await typedReady(second);
+    second.sendRaw(JSON.stringify({ type: TYPED, clientMessageId: typedId(1), text: words }));
+    await second.waitFor(() => second.of(`${TYPED}.receipt`).length === 1, 'the saved receipt');
+    await until(() => harness.started.length === 1, 'the work turn');
+    await quiet();
+    expect(second.of(`${TYPED}.receipt`)[0]).toMatchObject({ clientMessageId: typedId(1), status: 'accepted', messageId: '1' });
+    expect(harness.store.messages.filter(message => message.role === 'dan')).toHaveLength(1);
+    expect(harness.started).toHaveLength(1);
+  });
+
+  it.each(clients)('$client: a return while the old socket still looks open takes the call over: its grant, link and work end, and the conversation does not', async ({ token }) => {
+    const harness = await startHarness({ stopLink: true });
+    const first = at(harness, token);
+    const call = await enter(harness, first);
+    harness.voiceAsk(call.sessionId, 'delegation-1', 'call-1');
+    await until(() => harness.started.length === 1, 'the work turn');
+
+    const second = at(harness, token);
+    await returned(second, call.jarvisSessionId);
+    expect(second.binding()).toMatchObject({ jarvisSessionId: call.jarvisSessionId });
+    expect(second.binding()!.grantId).not.toBe(call.grantId);
+    expect(first.of('jarvis.live.ended')).toEqual([{ type: 'jarvis.live.ended', reason: 'replaced', jarvisSessionId: call.jarvisSessionId, grantId: call.grantId }]);
+    await closed(first);
+    await until(() => harness.closes(call.sessionId) === 1, 'session.close at Foundry');
+    await until(() => harness.stopLinks[0]!.closes === 1, 'the old link to be closed');
+    expect(harness.started[0]!.signal.aborted).toBe(true);
+    await quiet();
+    expect(harness.started).toHaveLength(1);
+    expect(harness.store.created).toHaveLength(1);
+    expect(harness.store.ended).toEqual([]);
+    expect(harness.stopLinks[1]!.closes).toBe(0);
+
+    // The replaced socket closing later leaves nothing to return to: the live call holds the conversation.
+    second.end();
+    await closed(second);
+    await until(() => harness.store.ended.length === 1, 'the conversation to end');
+    await quiet();
+    expect(harness.store.ended).toHaveLength(1);
+  });
+
+  describe('a return that cannot be handed back is refused, and nothing is created, replaced, ended or started', () => {
+    interface Scenario {
+      /** The conversation the client names and the login it names it as. */
+      readonly wanted: string;
+      readonly as: string;
+      readonly path?: string;
+      /** Another call that must stay live and untouched. */
+      readonly live?: LiveDevice;
+      /** A conversation the lost socket left open that the real owner can still return to. */
+      readonly kept?: { readonly conversation: string; readonly as: string };
+    }
+    const lost = async (harness: Harness, token = iphoneToken): Promise<{ call: Awaited<ReturnType<typeof enter>>; conversation: string }> => {
+      const device = at(harness, token);
+      const call = await enter(harness, device);
+      await lose(harness, device);
+      return { call, conversation: call.jarvisSessionId };
+    };
+    const scenarios: ReadonlyArray<readonly [string, (harness: Harness) => Promise<Scenario>]> = [
+      ['a conversation this host never held', async harness => {
+        const { conversation } = await lost(harness);
+        return { wanted: '99', as: iphoneToken, kept: { conversation, as: iphoneToken } };
+      }],
+      ['another login of the same owner (a later iPhone session)', async harness => {
+        const { conversation } = await lost(harness);
+        return { wanted: conversation, as: iphoneLaterToken, kept: { conversation, as: iphoneToken } };
+      }],
+      ['the owner\'s Entra token, which is no owner session', async harness => {
+        const { conversation } = await lost(harness);
+        return { wanted: conversation, as: ENTRA, path: '/voice/live?scope=iphone', kept: { conversation, as: iphoneToken } };
+      }],
+      ['the other device kind', async harness => {
+        const { conversation } = await lost(harness);
+        return { wanted: conversation, as: windowsToken, kept: { conversation, as: iphoneToken } };
+      }],
+      ['a conversation that ended with End', async harness => {
+        const device = at(harness, iphoneToken);
+        const call = await enter(harness, device);
+        device.end();
+        await closed(device);
+        await until(() => harness.store.ended.length === 1, 'the conversation to end');
+        return { wanted: call.jarvisSessionId, as: iphoneToken };
+      }],
+      ['a conversation that ended with a hangup', async harness => {
+        const device = at(harness, iphoneToken);
+        const call = await enter(harness, device);
+        device.control('jarvis.live.hangup', {});
+        await closed(device);
+        await until(() => harness.store.ended.length === 1, 'the conversation to end');
+        return { wanted: call.jarvisSessionId, as: iphoneToken };
+      }],
+      ['a conversation whose owner session was revoked', async harness => {
+        const device = at(harness, iphoneToken);
+        const call = await enter(harness, device);
+        harness.app.ownerSessionConnections!.closeSession('session-ios-1');
+        await closed(device);
+        await until(() => harness.store.ended.length === 1, 'the conversation to end');
+        return { wanted: call.jarvisSessionId, as: iphoneToken };
+      }],
+      ['a conversation another device replaced', async harness => {
+        const first = at(harness, iphoneToken);
+        const call = await enter(harness, first);
+        const live = at(harness, iphoneToken);
+        await enter(harness, live, 2);
+        await until(() => harness.store.ended.length === 1, 'the first conversation to end');
+        return { wanted: call.jarvisSessionId, as: iphoneToken, live };
+      }],
+      ['a conversation a new call ended', async harness => {
+        const { conversation } = await lost(harness);
+        const live = at(harness, iphoneToken);
+        await enter(harness, live, 2);
+        expect(harness.store.ended).toEqual([{ id: conversation, usage: { allowWallClockFallback: false } }]);
+        return { wanted: conversation, as: iphoneToken, live };
+      }],
+      ['the active call of another login', async harness => {
+        const live = at(harness, iphoneToken);
+        const call = await enter(harness, live);
+        return { wanted: call.jarvisSessionId, as: iphoneLaterToken, live };
+      }],
+      ['the active call of the other device kind', async harness => {
+        const live = at(harness, iphoneToken);
+        const call = await enter(harness, live);
+        return { wanted: call.jarvisSessionId, as: windowsToken, live };
+      }],
+    ];
+
+    it.each(scenarios)('%s', async (_name, arrange) => {
+      const harness = await startHarness({ stopLink: true });
+      const scenario = await arrange(harness);
+      const before = counts(harness);
+      const linksBefore = harness.stopLinks.map(link => link.closes);
+      const asked = harness.device({ token: scenario.as, path: scenario.path ?? '/voice/live' });
+      await entered(asked);
+      asked.offer(offerSdp(9), { resume: scenario.wanted });
+      await asked.waitFor(() => asked.of('jarvis.live.refused').length === 1, 'the refusal');
+      await quiet();
+      expect(asked.of('jarvis.live.refused')).toEqual([refusal]);
+      expect(asked.of('jarvis.live.ready')).toEqual([]);
+      expect(asked.closedWith()).toBeUndefined();
+      expect(asked.state()).toBe('entry');
+      expect(counts(harness)).toEqual(before);
+      expect(harness.stopLinks.map(link => link.closes)).toEqual(linksBefore);
+      if (scenario.live) {
+        expect(scenario.live.of('jarvis.live.ended')).toEqual([]);
+        expect(scenario.live.closedWith()).toBeUndefined();
+        expect(scenario.live.state()).toBe('live');
+      }
+      if (scenario.kept) {
+        // The refusal took nothing from the real owner: the conversation is still there to return to.
+        const owner = harness.device({ token: scenario.kept.as, path: '/voice/live' });
+        await returned(owner, scenario.kept.conversation, 3);
+        expect(owner.binding()).toMatchObject({ jarvisSessionId: scenario.kept.conversation });
+        expect(harness.store.created).toHaveLength(1);
+        expect(harness.store.ended).toEqual([]);
+      }
+    });
+  });
+
+  it.each(['0', '01', '1.5', 'abc', ' 1', '-1', '', '12345678901234567890', 7, null, { id: '1' }])('an offer that names %j as its conversation is invalid and ends the entry with nothing created', async value => {
+    const harness = await startHarness();
+    const device = harness.device();
+    await entered(device);
+    device.sendRaw(JSON.stringify({ type: 'jarvis.live.offer', sdp: offerSdp(1), jarvisSessionId: value }));
+    await closed(device);
+    expect(device.closedWith()).toEqual({ code: 1008, reason: 'Invalid live event' });
+    expect(device.of('jarvis.live.ready')).toEqual([]);
+    expect(counts(harness)).toEqual([0, 0, 0, 0]);
+  });
+
+  it('a later offer on a live call may name only that call\'s own conversation', async () => {
+    const harness = await startHarness();
+    const device = harness.device();
+    const call = await enter(harness, device);
+    device.offer(offerSdp(2), { resume: call.jarvisSessionId });
+    await device.waitFor(() => device.of('jarvis.live.ready').length === 2, 'the second epoch of the same grant');
+    expect(device.binding()).toMatchObject({ jarvisSessionId: call.jarvisSessionId, grantId: call.grantId, epoch: 2 });
+
+    device.offer(offerSdp(3), { resume: '99' });
+    await closed(device);
+    expect(device.closedWith()).toEqual({ code: 1008, reason: 'Invalid live event' });
+    expect(harness.store.created).toHaveLength(1);
+    await until(() => harness.store.ended.length === 1, 'the conversation to end');
+  });
+
+  it('a return offer is judged like any other: video is refused, nothing is created, and a corrected offer returns to the same conversation', async () => {
+    const harness = await startHarness();
+    const first = harness.device();
+    const call = await enter(harness, first);
+    await lose(harness, first);
+
+    const second = harness.device();
+    await entered(second);
+    second.offer(offerSdp(2, ['audio', 'video', 'application']), { resume: call.jarvisSessionId });
+    await second.waitFor(() => second.of('jarvis.live.refused').length === 1, 'the refusal');
+    expect(second.of('jarvis.live.refused')[0]).toEqual({ type: 'jarvis.live.refused', status: 'denied', reason: 'video_not_permitted' });
+    expect(harness.service.creates).toHaveLength(1);
+    expect(harness.store.ended).toEqual([]);
+
+    second.offer(offerSdp(3), { resume: call.jarvisSessionId });
+    await second.waitFor(() => second.state() === 'live', 'ready after a corrected offer');
+    expect(second.binding()).toMatchObject({ jarvisSessionId: call.jarvisSessionId });
+    expect(second.of('jarvis.live.ready')[0]).toMatchObject({ video: false });
+    expect(harness.store.created).toHaveLength(1);
+    expect(harness.service.creates).toHaveLength(2);
+  });
+
+  it('a socket lost again, even before the return was answered, leaves the conversation to return to, still created once', async () => {
+    const harness = await startHarness();
+    const first = harness.device();
+    const call = await enter(harness, first);
+    await lose(harness, first);
+
+    const held = harness.service.holdNextCreate();
+    harness.gates.push(held);
+    const second = harness.device();
+    await entered(second);
+    second.offer(offerSdp(2), { resume: call.jarvisSessionId });
+    await until(() => harness.binds.length === 2, 'the grant of the return to be minted');
+    await lose(harness, second);
+    held.release();
+    await until(() => harness.service.sessionIds().length === 2, 'the late Foundry session');
+    const late = harness.sid();
+    await until(() => harness.closes(late) === 1, 'the closer\'s session.close');
+    harness.service.closeSession(late, 'close_requested');
+    await until(() => harness.logged('voice.live_entry.orphan_closed') === 1, 'the orphan close to be confirmed');
+    await quiet();
+    expect(harness.store.ended).toEqual([]);
+
+    const third = harness.device();
+    await returned(third, call.jarvisSessionId, 3);
+    expect(third.binding()).toMatchObject({ jarvisSessionId: call.jarvisSessionId });
+    await lose(harness, third);
+    const fourth = harness.device();
+    await returned(fourth, call.jarvisSessionId, 4);
+    expect(fourth.binding()).toMatchObject({ jarvisSessionId: call.jarvisSessionId });
+    expect(harness.store.created).toHaveLength(1);
+    expect(harness.store.ended).toEqual([]);
+    fourth.end();
+    await closed(fourth);
+    await until(() => harness.store.ended.length === 1, 'the conversation to end');
+    expect(harness.store.ended).toEqual([{ id: call.jarvisSessionId, usage: { allowWallClockFallback: false } }]);
+  });
+
+  it('a socket lost before the client learned the conversation ends it: there was nothing to return to', async () => {
+    const harness = await startHarness();
+    const held = harness.service.holdNextCreate();
+    harness.gates.push(held);
+    const device = harness.device();
+    await entered(device);
+    device.offer(offerSdp(1));
+    await until(() => harness.binds.length === 1, 'the grant to be minted');
+    await lose(harness, device);
+    held.release();
+    await until(() => harness.service.sessionIds().length === 1, 'the late Foundry session');
+    const late = harness.sid();
+    await until(() => harness.closes(late) === 1, 'the closer\'s session.close');
+    harness.service.closeSession(late, 'close_requested');
+    await until(() => harness.logged('voice.live_entry.orphan_closed') === 1, 'the orphan close to be confirmed');
+    await until(() => harness.store.ended.length === 1, 'the conversation to end');
+    expect(harness.store.ended).toEqual([{ id: '1', usage: { allowWallClockFallback: false } }]);
+
+    const again = harness.device();
+    await entered(again);
+    again.offer(offerSdp(2), { resume: '1' });
+    await again.waitFor(() => again.of('jarvis.live.refused').length === 1, 'the refusal');
+    expect(again.of('jarvis.live.refused')).toEqual([refusal]);
+    expect(harness.store.created).toHaveLength(1);
+  });
+
+  it('a new call is Dan\'s choice of a new conversation, not a return: the held press sent on it is rejected as a conflict and the first message stays the only one', async () => {
+    const harness = await startHarness();
+    const first = harness.device();
+    await enter(harness, first);
+    await typedReady(first);
+    first.sendTyped(words);
+    await first.waitFor(() => first.typed.view().saved.length === 1, 'the saved receipt');
+    await until(() => harness.started.length === 1, 'the work turn');
+    await lose(harness, first);
+
+    const second = harness.device();
+    const secondCall = await enter(harness, second, 2);
+    expect(secondCall.jarvisSessionId).toBe('2');
+    expect(harness.store.ended).toEqual([{ id: '1', usage: { allowWallClockFallback: false } }]);
+    await typedReady(second);
+    second.sendRaw(JSON.stringify({ type: TYPED, clientMessageId: typedId(1), text: words }));
+    await second.waitFor(() => second.of(`${TYPED}.receipt`).length === 1, 'the refusal');
+    expect(second.of(`${TYPED}.receipt`)[0]).toEqual({ type: `${TYPED}.receipt`, clientMessageId: typedId(1), status: 'rejected', reason: 'conflict' });
+    expect(second.closedWith()).toBeUndefined();
+    expect(harness.logs.filter(line => line.includes('"msg":"voice.live_entry.typed_refused"') && line.includes('"reason":"conversation"'))).toHaveLength(1);
+    expect(harness.store.messages.filter(message => message.role === 'dan')).toHaveLength(1);
+    expect(harness.started).toHaveLength(1);
+  });
+
+  it('a conversation left open by a lost socket is ended when the service stops: it is no connection\'s to keep', async () => {
+    const harness = await startHarness();
+    const device = harness.device();
+    const call = await enter(harness, device);
+    await lose(harness, device);
+    expect(harness.store.ended).toEqual([]);
+    await harness.app.close();
+    expect(harness.store.ended).toEqual([{ id: call.jarvisSessionId, usage: { allowWallClockFallback: false } }]);
+  });
+});
+
+describe('Live entry: the ordinary Realtime route is neither read nor changed', () => {
+  it('keeps /voice open and quiet while Live is entered and ended, and Live never ends the Realtime conversation', async () => {
+    const harness = await startHarness({ voice: true });
+    const realtime = new WebSocket(`ws://127.0.0.1:${harness.port}/voice`, [VOICE_SUBPROTOCOL, `jarvis.auth.${ENTRA}`]);
+    const received: Frame[] = [];
+    realtime.on('message', data => { received.push(JSON.parse(data.toString()) as Frame); });
+    cleanups.push(() => { realtime.terminate(); });
+    await until(() => received.some(frame => frame.type === 'jarvis.session.ready'), 'the Realtime session to be ready');
+    expect(harness.store.created).toHaveLength(1);
+    const realtimeConversation = '1';
+
+    const device = harness.device();
+    const call = await enter(harness, device);
+    expect(call.jarvisSessionId).toBe('2');
+    device.end();
+    await closed(device);
+    await until(() => harness.store.ended.length === 1, 'the Live conversation to end');
+    await quiet();
+
+    expect(realtime.readyState).toBe(WebSocket.OPEN);
+    expect(harness.store.ended).toEqual([{ id: '2', usage: { allowWallClockFallback: false } }]);
+    expect(harness.store.ended.map(ended => ended.id)).not.toContain(realtimeConversation);
+    expect(received.filter(frame => String(frame.type).startsWith('jarvis.live.'))).toEqual([]);
+    // Live reached only the fake Foundry; the ordinary Realtime upstream saw no Live session or deployment.
+    expect(harness.upstreamSessions).toHaveLength(1);
+    expect(harness.service.creates).toHaveLength(1);
+    expect(harness.service.creates[0]!.session.model).toBe('gpt-live-1.2');
+  });
+});
+
+describe('Live entry: ONE authenticated call through the trial entry, the app\'s own wiring and the real shared executor', () => {
+  it('is configured only by both deployments together, with a project, and never as the production Realtime deployment', () => {
+    const base = { STATIC_WEB_APP_ORIGIN: 'https://fixture.azurestaticapps.net', FOUNDRY_PROJECT_ENDPOINT: 'https://acct.services.ai.azure.com/api/projects/jarvis' };
+    expect(loadConfig(base).liveTrial).toBeUndefined();
+    expect(loadConfig({ ...base, JARVIS_LIVE_TRIAL_DEPLOYMENT: 'gpt-live-1.2', JARVIS_LIVE_TRIAL_BACKEND_DEPLOYMENT: 'backend-1' }).liveTrial).toEqual({ deployment: 'gpt-live-1.2', backendDeployment: 'backend-1' });
+    expect(() => loadConfig({ ...base, JARVIS_LIVE_TRIAL_DEPLOYMENT: 'gpt-live-1.2' })).toThrow(/together/u);
+    expect(() => loadConfig({ ...base, JARVIS_LIVE_TRIAL_DEPLOYMENT: GPT_REALTIME_DEPLOYMENT, JARVIS_LIVE_TRIAL_BACKEND_DEPLOYMENT: 'backend-1' })).toThrow(/deployment name/u);
+    expect(() => loadConfig({ STATIC_WEB_APP_ORIGIN: base.STATIC_WEB_APP_ORIGIN, JARVIS_LIVE_TRIAL_DEPLOYMENT: 'gpt-live-1.2', JARVIS_LIVE_TRIAL_BACKEND_DEPLOYMENT: 'backend-1' })).toThrow(/FOUNDRY_PROJECT_ENDPOINT/u);
+  });
+
+  it('derives the Foundry account host from the project endpoint the Realtime connector already validates, and refuses any other', () => {
+    expect(liveTrialBaseUrl('https://acct.services.ai.azure.com/api/projects/jarvis')).toBe('https://acct.openai.azure.com');
+    expect(() => liveTrialBaseUrl('https://example.com/api/projects/jarvis')).toThrow(TypeError);
+  });
+
+  it('adds no route when PI is not set up, so a client stays on /voice', async () => {
+    const { auth, ownerSessions } = createAuth();
+    const app = buildApp(config, createLogger({ logLevel: 'silent' }), {
+      auth,
+      ownerSessions,
+      conversationStore: createFakeStore().store,
+      modules: [createLiveTrialModule({
+        trial: { deployment: 'gpt-live-1.2', backendDeployment: 'fake-backend-deployment' },
+        ports: createLiveFoundryTrialPorts({ baseUrl: 'http://127.0.0.1:1', credential: () => ({ [FAKE_API_KEY_HEADER]: FAKE_API_KEY }) }),
+      })],
+    });
+    cleanups.push(() => app.close());
+    expect((await app.inject({ method: 'GET', url: '/voice/live?scope=iphone', headers: { authorization: `Bearer ${iphoneToken}` } })).statusCode).toBe(404);
+  });
+
+  /** The app's own wiring for one authenticated iPhone call: the real executor over the real PI turns, a simulated provider and a fake Foundry. */
+  async function startTrialCall(options: {
+    readonly proactiveRead?: (owner: string) => Promise<string | undefined>;
+    readonly usageStore?: UsageStore;
+    /** What the app's Settings store holds, read at each offer; left out, the app has no store. */
+    readonly settingsStore?: SettingsStore;
+    /** Collects the app's own log lines (otherwise the log is silent). */
+    readonly logs?: string[];
+    /** The iPhone offers a video section and starts sharing its camera on the offer. */
+    readonly shareCamera?: boolean;
+    /** Home as the app has it, and the card the iPhone's offer names. */
+    readonly briefing?: { readonly port: LiveHomeBriefingPort; readonly ref: unknown };
+  } = {}) {
+    const service = await startFakeFoundry();
+    const store = createFakeStore();
+    const provider = simulatedProvider();
+    const { auth, ownerSessions } = createAuth();
+    const { logs } = options;
+    const clock = manualClock();
+    const app = buildApp(config, logs
+      ? createLogger({ logLevel: 'info' }, undefined, new Writable({ write(chunk: Buffer, _encoding, done) { logs.push(chunk.toString()); done(); } }))
+      : createLogger({ logLevel: 'silent' }), {
+      auth,
+      ownerSessions,
+      conversationStore: store.store,
+      piAgent: provider.agent as never,
+      ...(options.proactiveRead ? { proactiveConversationContext: { read: options.proactiveRead } as never } : {}),
+      ...(options.usageStore ? { usageStore: options.usageStore } : {}),
+      ...(options.settingsStore ? { settingsStore: options.settingsStore } : {}),
+      modules: [
+        createLiveTrialModule({
+          trial: { deployment: 'gpt-live-1.2', backendDeployment: 'fake-backend-deployment' },
+          ports: createLiveFoundryTrialPorts({ baseUrl: service.baseUrl, credential: () => ({ [FAKE_API_KEY_HEADER]: FAKE_API_KEY }) }),
+          clock,
+        }),
+        // The real Usage route, so a recorded call is read back the way a client reads it.
+        ...(options.usageStore ? [{ id: 'usage', tools: [], registerRoutes: registerUsageRoutes }] : []),
+      ],
+    });
+    if (options.briefing) app.homeBriefing = options.briefing.port;
+    await app.listen({ port: 0, host: '127.0.0.1' });
+    const device = connectLiveDevice({
+      port: (app.server.address() as AddressInfo).port,
+      path: '/voice/live?scope=iphone',
+      protocols: [VOICE_SUBPROTOCOL, `jarvis.auth.${iphoneToken}`],
+      newId: (() => { let n = 0; return () => typedId(++n); })(),
+      owner: ownerId,
+    });
+    cleanups.push(async () => {
+      device.close();
+      await app.close();
+      await service.stop();
+    });
+
+    // The authenticated device enters and the call is up: the real app minted the grant from the owner-session socket.
+    await device.waitFor(() => device.state() === 'entry', 'the entry frame');
+    const offerContext = { ...(options.shareCamera ? { share: 'camera' } : {}), ...(options.briefing ? { homeBriefingRef: options.briefing.ref } : {}) };
+    device.offer(options.shareCamera ? offerSdp(1, ['audio', 'video', 'application']) : offerSdp(1), Object.keys(offerContext).length > 0 ? offerContext : undefined);
+    await device.waitFor(() => device.state() === 'live', 'jarvis.live.ready');
+    const sessionId = service.sessionIds().at(-1)!;
+    await until(() => service.attached(sessionId), 'the sideband');
+    return { app, service, store, provider, device, sessionId, clock, commentary: () => service.received(sessionId).filter(frame => frame.type === 'session.commentary.append') };
+  }
+
+  it('a call through the app\'s own wiring reaches GET /usage as one unconfirmed row with no provider id, then the provider\'s receipt confirms it', async () => {
+    const rows = new Map<string, LiveCallRow>();
+    const usageStore: UsageStore = {
+      // The period filter of the SQL read: the host clock here starts at 0, as `performance.now()` does, and a row dated by it is outside every period.
+      list: async (from, to) => {
+        const liveUsage = summarizeLiveUsage([...rows.values()].filter(row => row.startedAt < to && (from === null || row.startedAt >= from)));
+        return { entries: [], totalEntries: '0', ...(liveUsage ? { liveUsage } : {}) };
+      },
+      recordLiveCall: async observation => { rows.set(observation.providerSessionId, applyLiveObservation(rows.get(observation.providerSessionId), observation)); },
+    };
+    const before = Date.now();
+    const { app, service, device, sessionId } = await startTrialCall({ usageStore });
+    const report = async () => (await app.inject({ method: 'GET', url: '/usage?period=7d', headers: { authorization: `Bearer ${iphoneToken}` } })).json() as {
+      liveUsage?: { calls: number; providerSeconds: number | null; unreportedCalls: number; unconfirmedCalls: number; mayStillBeCharging: boolean; cost: unknown; recent: Array<Record<string, unknown>> };
+    };
+
+    service.emit(sessionId, { type: 'session.usage.updated', usage: { seconds: 21 } });
+    await until(() => rows.get(sessionId)?.providerSeconds === 21, 'the provider\'s seconds in the ledger');
+    device.end();
+    await until(() => rows.get(sessionId)?.endedAt != null, 'the ended call in the ledger');
+    const open = await report();
+    expect(open.liveUsage).toMatchObject({ calls: 1, providerSeconds: 21, unreportedCalls: 0, unconfirmedCalls: 1, mayStillBeCharging: true, cost: { status: 'unverified', usd: null, dkk: null } });
+    expect(open.liveUsage!.recent).toHaveLength(1);
+    expect(Date.parse(String(open.liveUsage!.recent[0]!.startedAt))).toBeGreaterThanOrEqual(before);
+
+    service.closeSession(sessionId, 'close_requested', { seconds: 23 });
+    await until(() => rows.get(sessionId)?.closure === 'confirmed', 'the receipt in the ledger');
+    const confirmed = await report();
+    expect(confirmed.liveUsage).toMatchObject({ calls: 1, providerSeconds: 23, unconfirmedCalls: 0, mayStillBeCharging: false });
+    expect(JSON.stringify(confirmed)).not.toContain(sessionId);
+  });
+
+  it('a typed Send is answered once through the real executor, a second lookup is stopped by name and cancels only its own turn, and a spoken call without verified words is refused', async () => {
+    const { service, store, provider, device, sessionId, commentary } = await startTrialCall();
+    // Typed Send: stored by the app's store, run by the app's real executor over the real PI turns, answered once and found in History.
+    await device.waitFor(() => device.typed.view().ready, 'typed ready');
+    device.sendTyped('What is next today?');
+    await until(() => provider.runs.length === 1, 'the typed turn on the real executor');
+    expect(provider.runs[0]).toMatchObject({ messageId: '1', text: 'What is next today?' });
+    provider.runs[0]!.finish('Your next meeting is at ten.');
+    await until(() => commentary().length === 1, 'the answer written to Foundry');
+    expect(store.messages.filter(message => message.role === 'jarvis')).toEqual([expect.objectContaining({ sourceItemId: 'typed-answer:1', text: 'Your next meeting is at ten.' })]);
+    expect(device.of('jarvis.live.work.finished')).toEqual([expect.objectContaining({ callId: 'typed_1', outcome: 'answered' })]);
+
+    // A second lookup is held, then stopped by name: the executor's own cancel, keyed as the executor keys it, reaches only that turn.
+    device.sendTyped('And after that?');
+    await until(() => provider.runs.length === 2, 'the second typed turn');
+    const secondCallId = String(device.of('jarvis.live.work.started').at(-1)!.callId);
+    expect(secondCallId).not.toBe('typed_1');
+    const id = device.control('jarvis.live.stop', { target: { kind: 'retained_work', epoch: 1, callId: secondCallId } }, {});
+    await device.waitFor(() => device.results.has(id), 'the stop result');
+    expect(device.results.get(id)!.result).toMatchObject({ status: 'applied', stoppedCallIds: [secondCallId] });
+    expect(provider.runs[1]!.aborted).toBe(true);
+    expect(provider.runs[0]!.aborted).toBe(false);
+
+    // A spoken `ask_jarvis` with no input transcript on the session has no verified words of Dan (G1): it is refused, nothing runs, and the model is told so.
+    service.emit(sessionId, { type: 'session.delegation.created', delegation: { id: 'delegation-1', type: 'delegation', target: 'responses', response_id: 'resp_1' } });
+    service.emit(sessionId, { type: 'response.event', delegation_id: 'delegation-1', event: { type: 'response.output_item.done', item: { type: 'function_call', call_id: 'call-1', name: 'ask_jarvis', arguments: '{"request":"synthetic paraphrase"}' } } });
+    service.emit(sessionId, { type: 'response.event', delegation_id: 'delegation-1', event: { type: 'response.completed' } });
+    await until(() => JSON.stringify(service.received(sessionId)).includes('transcription_unavailable'), 'the refusal handed back to the model');
+    expect(provider.runs).toHaveLength(2);
+    expect(device.closedWith()).toBeUndefined();
+  });
+
+  it('a spoken calendar question is answered from the provider\'s transcript of Dan, never the model\'s paraphrase, stored once and spoken once', async () => {
+    const { service, store, provider, device, sessionId } = await startTrialCall();
+    const outputs = () => service.received(sessionId).filter(frame => frame.type === 'response.item.create'
+      && (frame.item as { type?: string }).type === 'function_call_output');
+
+    // The model's own earlier speech, then Dan's words in fragments, then the delegation Foundry made for them (one session timeline, in ms).
+    service.emit(sessionId, { type: 'session.output_transcript.delta', delta: 'Hello Dan.', start_ms: 0, end_ms: 1_500 });
+    service.emit(sessionId, { type: 'session.input_transcript.delta', delta: 'What is on my ', start_ms: 2_000, end_ms: 2_600 });
+    service.emit(sessionId, { type: 'session.input_transcript.delta', delta: 'calendar today?', start_ms: 2_600, end_ms: 3_400 });
+    service.emit(sessionId, { type: 'session.delegation.created', offset_ms: 3_500, delegation: { id: 'delegation-1', type: 'delegation', target: 'responses', response_id: 'resp_1' } });
+    service.emit(sessionId, { type: 'response.event', delegation_id: 'delegation-1', event: { type: 'response.output_item.done', item: { type: 'function_call', call_id: 'call-1', name: 'ask_jarvis', arguments: '{"request":"the model\'s paraphrase"}' } } });
+    service.emit(sessionId, { type: 'response.event', delegation_id: 'delegation-1', event: { type: 'response.completed' } });
+
+    await until(() => provider.runs.length === 1, 'the spoken turn on the real executor');
+    expect(provider.runs[0]).toMatchObject({ messageId: '2', text: 'What is on my calendar today?' });
+    expect(JSON.stringify(provider.runs)).not.toContain('paraphrase');
+    // What the model had said before he asked is in History as its own speech, ahead of his question.
+    expect(store.messages).toEqual([
+      expect.objectContaining({ role: 'jarvis', text: 'Hello Dan.', model: 'gpt-live-1.2' }),
+      expect.objectContaining({ role: 'dan', text: 'What is on my calendar today?', sourceItemId: expect.stringMatching(/^live-spoken:[0-9a-f]{64}$/u) }),
+    ]);
+
+    provider.runs[0]!.finish('You have two meetings today, the first at ten.');
+    await until(() => outputs().length === 1, 'the answer handed back to the model');
+    expect(outputs()[0]!.item).toMatchObject({ call_id: 'call-1' });
+    expect(String((outputs()[0]!.item as { output: string }).output)).toContain('two meetings');
+    expect(provider.runs).toHaveLength(1);
+    expect(store.messages.filter(message => message.role === 'dan')).toHaveLength(1);
+    // PI's answer is stored once, after Dan's words, as PI's own result, never marked interrupted.
+    await until(() => store.messages.length === 3, 'PI\'s answer stored');
+    expect(store.messages[2]).toEqual({
+      id: '3',
+      sessionId: store.messages[0]!.sessionId,
+      role: 'jarvis',
+      text: 'You have two meetings today, the first at ten.',
+      model: 'pi',
+      replyToTurnId: '2',
+      sourceItemId: expect.stringMatching(/^live-answer:[0-9a-f]{64}$/u),
+    });
+    expect(device.closedWith()).toBeUndefined();
+  });
+
+  it('stores what Jarvis said about what Dan shares once, when it ends: partial and repeated fragments add nothing and no PI turn runs', async () => {
+    const { service, store, provider, sessionId, clock } = await startTrialCall({ shareCamera: true });
+    const say = (delta: string, start_ms: number, end_ms: number) =>
+      service.emit(sessionId, { type: 'session.output_transcript.delta', delta, start_ms, end_ms });
+    say('I can see a ', 1_000, 1_600);
+    say('red mug ', 1_600, 2_200);
+    say('red mug ', 1_600, 2_200);
+    say('on the desk.', 2_200, 3_000);
+    await quiet(200);
+    // Still being said: there is no partial message.
+    expect(store.messages).toEqual([]);
+    clock.advance(LIVE_SPEECH_QUIET_MS);
+    await until(() => store.messages.length === 1, 'the description stored');
+    expect(store.messages[0]).toEqual({
+      id: '1', sessionId: '1', role: 'jarvis', text: 'I can see a red mug on the desk.', model: 'gpt-live-1.2',
+      sourceItemId: expect.stringMatching(/^live-speech:[0-9a-f]{64}$/u),
+    });
+    expect(provider.runs).toEqual([]);
+  });
+
+  it('stores a PI answer once: only speech that repeats it word for word is skipped, and filler, descriptions and a file row stay', async () => {
+    const { service, store, provider, device, sessionId, clock, commentary } = await startTrialCall();
+    const say = (delta: string, at: number) =>
+      service.emit(sessionId, { type: 'session.output_transcript.delta', delta, start_ms: at, end_ms: at + 800 });
+    const hear = (delta: string, at: number) =>
+      service.emit(sessionId, { type: 'session.input_transcript.delta', delta, start_ms: at, end_ms: at + 800 });
+    const lines = () => store.messages.map(message => `${message.role}/${message.model ?? '-'}: ${message.text}`);
+    const settle = async () => { await quiet(200); clock.advance(LIVE_SPEECH_QUIET_MS); await quiet(200); };
+
+    hear('What is on my calendar?', 1_000);
+    service.emit(sessionId, { type: 'session.delegation.created', offset_ms: 1_900, delegation: { id: 'delegation-1', type: 'delegation', target: 'responses', response_id: 'resp_1' } });
+    service.emit(sessionId, { type: 'response.event', delegation_id: 'delegation-1', event: { type: 'response.output_item.done', item: { type: 'function_call', call_id: 'call-1', name: 'ask_jarvis', arguments: '{"request":"x"}' } } });
+    service.emit(sessionId, { type: 'response.event', delegation_id: 'delegation-1', event: { type: 'response.completed' } });
+    await until(() => provider.runs.length === 1, 'the spoken turn');
+    say('Let me check.', 2_000);
+    await quiet(200);
+    provider.runs[0]!.finish('Two meetings today. The first is the standup at nine.');
+    await until(() => store.messages.length === 3, 'the filler and the answer stored');
+    say('Right, here it is.', 3_000);
+    await settle();
+    say('I can see a red mug.', 8_000);
+    await settle();
+    say('Two meetings today.', 12_000);
+    await settle();
+    // A file he sends while the answer is being said: a row of his with no text.
+    await store.store.addMessage({ sessionId: '1', role: 'dan', text: '', model: null, sourceItemId: 'file-row' });
+    say('The first is the standup', 16_000);
+    await settle();
+    say('at nine.', 20_000);
+    await settle();
+    expect(lines()).toEqual([
+      'dan/-: What is on my calendar?',
+      'jarvis/gpt-live-1.2: Let me check.',
+      'jarvis/pi: Two meetings today. The first is the standup at nine.',
+      'jarvis/gpt-live-1.2: Right, here it is.',
+      'jarvis/gpt-live-1.2: I can see a red mug.',
+      'dan/-: ',
+    ]);
+
+    await device.waitFor(() => device.typed.view().ready, 'typed ready');
+    device.sendTyped('And tomorrow?');
+    await until(() => provider.runs.length === 2, 'the typed turn');
+    provider.runs[1]!.finish('Nothing tomorrow.');
+    await until(() => commentary().length === 1, 'the answer written to Foundry');
+    say('Nothing tomorrow.', 24_000);
+    await settle();
+    // The typed turn stores its own answer, so what Jarvis says of it adds nothing.
+    expect(lines().slice(6)).toEqual(['dan/-: And tomorrow?', 'jarvis/-: Nothing tomorrow.']);
+
+    hear('What is this?', 27_000);
+    say('That is a mug.', 28_000);
+    await settle();
+    expect(lines().slice(8)).toEqual(['jarvis/gpt-live-1.2: That is a mug.']);
+    expect(provider.runs).toHaveLength(2);
+  });
+
+  it('keeps a short reply to Dan\'s new question even where it matches a PI answer just given, and stores nothing of those words', async () => {
+    const { service, store, provider, sessionId, clock } = await startTrialCall({ shareCamera: true });
+    const say = (delta: string, at: number) =>
+      service.emit(sessionId, { type: 'session.output_transcript.delta', delta, start_ms: at, end_ms: at + 800 });
+    const hear = (delta: string, at: number) =>
+      service.emit(sessionId, { type: 'session.input_transcript.delta', delta, start_ms: at, end_ms: at + 800 });
+    const settle = async () => { await quiet(200); clock.advance(LIVE_SPEECH_QUIET_MS); await quiet(200); };
+    const ask = async (turn: number, words: string, answer: string, at: number) => {
+      const delegation = `delegation-${turn}`;
+      hear(words, at);
+      service.emit(sessionId, { type: 'session.delegation.created', offset_ms: at + 900, delegation: { id: delegation, type: 'delegation', target: 'responses', response_id: `resp_${turn}` } });
+      service.emit(sessionId, { type: 'response.event', delegation_id: delegation, event: { type: 'response.output_item.done', item: { type: 'function_call', call_id: `call-${turn}`, name: 'ask_jarvis', arguments: '{"request":"x"}' } } });
+      service.emit(sessionId, { type: 'response.event', delegation_id: delegation, event: { type: 'response.completed' } });
+      await until(() => provider.runs.length === turn, 'the spoken turn');
+      provider.runs[turn - 1]!.finish(answer);
+      await until(() => store.messages.some(message => message.model === 'pi' && message.text === answer), 'the answer stored');
+    };
+
+    await ask(1, 'Is the dentist booked?', 'Yes, it is on your calendar.', 1_000);
+    say('The dentist is all set.', 4_000);
+    await settle();
+    hear('Is the door closed?', 9_000);
+    say('Yes.', 10_000);
+    await settle();
+    await ask(2, 'And the light bill?', 'Your light bill reminder is on for Friday.', 20_000);
+    say('Your light bill reminder is', 22_000);
+    await settle();
+    hear('Is the lamp on or off?', 27_000);
+    say('On.', 28_000);
+    await settle();
+    expect(store.messages.map(message => `${message.role}/${message.model ?? '-'}: ${message.text}`)).toEqual([
+      'dan/-: Is the dentist booked?',
+      'jarvis/pi: Yes, it is on your calendar.',
+      'jarvis/gpt-live-1.2: The dentist is all set.',
+      'jarvis/gpt-live-1.2: Yes.',
+      'dan/-: And the light bill?',
+      'jarvis/pi: Your light bill reminder is on for Friday.',
+      'jarvis/gpt-live-1.2: On.',
+    ]);
+    expect(provider.runs).toHaveLength(2);
+  });
+
+  it('keeps what Jarvis was saying when the call ends, and takes nothing that arrives after', async () => {
+    const { service, store, device, sessionId } = await startTrialCall();
+    const addMessage = store.store.addMessage.bind(store.store);
+    const inputs: Array<Parameters<typeof addMessage>[0]> = [];
+    (store.store as { addMessage: typeof addMessage }).addMessage = async input => { inputs.push(input); return addMessage(input); };
+    service.emit(sessionId, { type: 'session.output_transcript.delta', delta: 'The screen shows a build error', start_ms: 0, end_ms: 900 });
+    await quiet(200);
+    device.end();
+    await until(() => store.messages.length === 1, 'the open speech stored');
+    service.emit(sessionId, { type: 'session.output_transcript.delta', delta: ' on line ten.', start_ms: 900, end_ms: 1_500 });
+    await quiet();
+    expect(store.messages.map(message => message.text)).toEqual(['The screen shows a build error']);
+    // The conversation may already be closed by then; the real store refuses the write without this.
+    expect(inputs[0]).toMatchObject({ role: 'jarvis', allowEndedSession: true });
+  });
+
+  it.each(['connection_lost', 'sideband_lost'])('keeps each spoken reply exactly once, a short Yes still being said included, when %s ends in session_lost', async loss => {
+    const logs: string[] = [];
+    const { service, store, provider, device, sessionId, clock, commentary } = await startTrialCall({ logs });
+    const addMessage = store.store.addMessage.bind(store.store);
+    const inputs: Array<Parameters<typeof addMessage>[0]> = [];
+    (store.store as { addMessage: typeof addMessage }).addMessage = async input => { inputs.push(input); return addMessage(input); };
+    const lines = () => store.messages.map(message => `${message.role}/${message.model ?? '-'}: ${message.text}`);
+
+    await device.waitFor(() => device.typed.view().ready, 'typed ready');
+    device.sendTyped('Is the dentist booked?');
+    await until(() => provider.runs.length === 1, 'the typed turn');
+    provider.runs[0]!.finish('Yes, it is on your calendar.');
+    await until(() => commentary().length === 1, 'the answer written to Foundry');
+    service.emit(sessionId, { type: 'session.output_transcript.delta', delta: 'The dentist is all set.', start_ms: 1_000, end_ms: 1_800 });
+    service.emit(sessionId, { type: 'session.input_transcript.delta', delta: 'Is the door closed?', start_ms: 5_000, end_ms: 5_800 });
+    await until(() => store.messages.length === 3, 'the first reply stored when Dan takes over');
+    service.emit(sessionId, { type: 'session.output_transcript.delta', delta: 'Yes.', start_ms: 6_000, end_ms: 6_800 });
+    await quiet(200);
+    expect(store.messages).toHaveLength(3);
+
+    if (loss === 'connection_lost') {
+      service.closeSession(sessionId, 'connection_lost');
+    } else {
+      service.dropSideband(sessionId);
+      await device.waitFor(() => device.of('jarvis.live.state').some(frame => frame.state === 'degraded'), 'degraded');
+    }
+    // Stored at the loss itself: the manual clock has not moved, so no quiet timer fired and the host has not given up yet.
+    await until(() => store.messages.length === 4, 'the open reply stored at the loss');
+    expect(device.of('jarvis.live.ended')).toEqual([]);
+    if (loss === 'sideband_lost') {
+      for (let i = 0; i < 3; i += 1) service.failNextAttach(503);
+      await until(() => {
+        if (device.state() === 'between') return true;
+        clock.advance(250);
+        return false;
+      }, 'the epoch to end');
+    } else await device.waitFor(() => device.state() === 'between', 'the epoch to end');
+    await until(() => {
+      if (device.of('jarvis.live.ended').length === 1) return true;
+      clock.advance(PROPOSED_LIVE_BOUNDS.reofferMs);
+      return false;
+    }, 'session_lost');
+    expect(device.of('jarvis.live.ended')).toEqual([expect.objectContaining({ reason: 'session_lost' })]);
+    await until(() => store.ended.length === 1, 'the conversation to end');
+    await quiet(200);
+    expect(lines()).toEqual([
+      'dan/-: Is the dentist booked?',
+      'jarvis/-: Yes, it is on your calendar.',
+      'jarvis/gpt-live-1.2: The dentist is all set.',
+      'jarvis/gpt-live-1.2: Yes.',
+    ]);
+    const replies = inputs.filter(input => input.sourceItemId?.startsWith('live-speech:'));
+    expect(replies.map(input => input.text)).toEqual(['The dentist is all set.', 'Yes.']);
+    expect(replies[1]).toMatchObject({ role: 'jarvis', allowEndedSession: true });
+    expect(logs.join('')).toContain('"msg":"voice.live_entry.speech_stored"');
+    expect(logs.join('')).not.toContain('all set');
+    expect(logs.join('')).not.toContain('door');
+    if (loss === 'sideband_lost') {
+      // The unreachable session's bounded cleanup runs on the manual clock; let it finish before the app closes.
+      await until(() => {
+        if (logs.join('').includes('voice.live_entry.orphan_unconfirmed') || logs.join('').includes('voice.live_entry.orphan_closed')) return true;
+        clock.advance(250);
+        return false;
+      }, 'the orphan cleanup');
+    }
+  });
+
+  it('stores PI\'s answer to a spoken question only while Dan\'s job is current, and keeps his next question after it in History', async () => {
+    const { service, store, provider, device, sessionId } = await startTrialCall();
+    const speak = (n: number, words: string, at: number) => {
+      service.emit(sessionId, { type: 'session.input_transcript.delta', delta: words, start_ms: at, end_ms: at + 800 });
+      service.emit(sessionId, { type: 'session.delegation.created', offset_ms: at + 900, delegation: { id: `delegation-${n}`, type: 'delegation', target: 'responses', response_id: `resp_${n}` } });
+      service.emit(sessionId, { type: 'response.event', delegation_id: `delegation-${n}`, event: { type: 'response.output_item.done', item: { type: 'function_call', call_id: `call-${n}`, name: 'ask_jarvis', arguments: '{"request":"x"}' } } });
+      service.emit(sessionId, { type: 'response.event', delegation_id: `delegation-${n}`, event: { type: 'response.completed' } });
+    };
+    const roles = () => store.messages.map(message => message.role);
+
+    // The answer's write is held: Dan's next question is not stored before it, so History keeps the order he spoke and PI answered in.
+    const addMessage = store.store.addMessage.bind(store.store);
+    let releaseAnswer: () => void = () => undefined;
+    const answerHeld = new Promise<void>(resolve => { releaseAnswer = resolve; });
+    let held = false;
+    (store.store as { addMessage: typeof addMessage }).addMessage = async input => {
+      if (input.role === 'jarvis' && !held) { held = true; await answerHeld; }
+      return addMessage(input);
+    };
+    speak(1, 'What is on my calendar?', 100);
+    await until(() => provider.runs.length === 1, 'the first spoken turn');
+    provider.runs[0]!.finish('Two meetings today.');
+    await until(() => held, 'the answer write to start');
+    speak(2, 'And tomorrow?', 2_000);
+    await quiet();
+    expect(provider.runs).toHaveLength(1);
+    expect(roles()).toEqual(['dan']);
+    releaseAnswer();
+    await until(() => provider.runs.length === 2, 'the second spoken turn');
+    expect(roles()).toEqual(['dan', 'jarvis', 'dan']);
+
+    // A failure is no answer, and neither is a result that arrives after Dan stopped the lookup by name: only his words are kept.
+    provider.runs[1]!.fail('provider unavailable');
+    speak(3, 'Anything after that?', 4_000);
+    await until(() => provider.runs.length === 3, 'the third spoken turn');
+    const stop = device.control('jarvis.live.stop', { target: { kind: 'work', delegationId: 'delegation-3' } });
+    await device.waitFor(() => device.results.has(stop), 'the stop result');
+    expect(device.results.get(stop)!.result).toMatchObject({ status: 'applied' });
+    provider.runs[2]!.finish('Nothing after that.');
+    await quiet();
+    expect(roles()).toEqual(['dan', 'jarvis', 'dan', 'dan']);
+    expect(store.messages.filter(message => message.role === 'jarvis')).toEqual([expect.objectContaining({ text: 'Two meetings today.', model: 'pi', replyToTurnId: '1' })]);
+    expect(device.closedWith()).toBeUndefined();
+  });
+
+  it('gives each PI turn the owner\'s proactive context and the verified earlier turns, never the model\'s speech or a turn that did not answer', async () => {
+    const proactiveRead = vi.fn(async (owner: string) => (owner === ownerId ? 'Jarvis told Dan: the ten o\'clock moved to eleven.' : undefined));
+    const { provider, device, commentary } = await startTrialCall({ proactiveRead });
+    await device.waitFor(() => device.typed.view().ready, 'typed ready');
+
+    // The first turn has the proactive note for this owner and nothing earlier.
+    device.sendTyped('What is next today?');
+    await until(() => provider.runs.length === 1, 'the first turn');
+    expect(provider.runs[0]).toMatchObject({ proactiveContext: 'Jarvis told Dan: the ten o\'clock moved to eleven.', earlierTurns: undefined });
+    expect(proactiveRead.mock.calls.every(([owner]) => owner === ownerId)).toBe(true);
+    provider.runs[0]!.finish('Your next meeting is at eleven.');
+    await until(() => commentary().length === 1, 'the first answer');
+
+    // The second turn sees Dan's words and PI's answer to the first, in order, and not its own words.
+    device.sendTyped('And after that?');
+    await until(() => provider.runs.length === 2, 'the second turn');
+    expect(provider.runs[1]!.earlierTurns).toBe('Dan: What is next today?\nJarvis: Your next meeting is at eleven.');
+    provider.runs[1]!.fail('provider unavailable');
+    await until(() => device.of('jarvis.live.work.finished').length === 2, 'the failed turn reported');
+
+    // A turn that did not answer leaves Dan's question, and no Jarvis line for it.
+    device.sendTyped('Anything else?');
+    await until(() => provider.runs.length === 3, 'the third turn');
+    expect(provider.runs[2]!.earlierTurns).toBe('Dan: What is next today?\nJarvis: Your next meeting is at eleven.\nDan: And after that?');
+  });
+
+  it('goes on without the proactive context when it cannot be read', async () => {
+    const { provider, device } = await startTrialCall({ proactiveRead: () => Promise.reject(new Error('private detail')) });
+    await device.waitFor(() => device.typed.view().ready, 'typed ready');
+    device.sendTyped('What is next today?');
+    await until(() => provider.runs.length === 1, 'the turn runs without it');
+    expect(provider.runs[0]!.proactiveContext).toBeUndefined();
+    expect(device.closedWith()).toBeUndefined();
+  });
+
+  // What Dan shares, as the app wires it. REAL: the trial module, the app's Settings read, the session body the fake Foundry receives and the
+  // two tools running on the Live host. SIMULATED: Foundry, and every frame the model would send; no model looks at any video here.
+  describe('the shared-view tools and the visible Instructions text', () => {
+    const settingsWith = (stored: Record<string, string>): SettingsStore => ({ read: async () => stored, write: async () => undefined }) as SettingsStore;
+    const toolNames = (session: Record<string, unknown>) => ((session.delegation as { responses: { tools: Array<{ name: string }> } }).responses.tools).map(tool => tool.name);
+    const instructionsOf = (session: Record<string, unknown>) => ({
+      live: String(session.instructions),
+      responses: String((session.delegation as { responses: { instructions: string } }).responses.instructions),
+    });
+    const baseline = buildRealtimeInstructions({ language: 'en' });
+
+    it('offers both tools beside the three Voice tools and the default Instructions text in both places, with no Settings stored', async () => {
+      const { service } = await startTrialCall({ settingsStore: settingsWith({}) });
+      const [{ session }] = service.creates as [{ session: Record<string, unknown> }];
+      expect(toolNames(session)).toEqual(expect.arrayContaining([LIVE_TOOL_WATCH_FOR_CHANGE, LIVE_TOOL_REPORT_OBSERVATION]));
+      expect(toolNames(session)).toHaveLength(buildRealtimeTools({}).length + 2);
+      const { live, responses } = instructionsOf(session);
+      expect(live).toBe(`${baseline}\n\n${defaultSettings.voice.sharedViewInstruction}`);
+      expect(responses).toBe(live);
+      expect(defaultSettings.voice.sharedViewInstruction).toContain('even when he hasn\'t asked you to watch for anything');
+    });
+
+    it('offers the same text when the app has no Settings store, and falls back to it, with a log, when the store cannot be read', async () => {
+      const none = await startTrialCall();
+      expect(instructionsOf(none.service.creates[0]!.session).live).toBe(`${baseline}\n\n${defaultSettings.voice.sharedViewInstruction}`);
+
+      const broken = await startTrialCall({ settingsStore: { read: async () => { throw new Error('private detail'); }, write: async () => undefined } as SettingsStore });
+      const { live } = instructionsOf(broken.service.creates[0]!.session);
+      expect(live).toBe(`${baseline}\n\n${defaultSettings.voice.sharedViewInstruction}`);
+      expect(live).not.toContain('private detail');
+      expect(toolNames(broken.service.creates[0]!.session)).toContain(LIVE_TOOL_REPORT_OBSERVATION);
+    });
+
+    it('reads Dan\'s edit at the next offer, and a blank text drops only the text: both tools stay', async () => {
+      const stored: Record<string, string> = { 'voice.shared_view_instruction': JSON.stringify('Say nothing about my screen unless I ask.') };
+      const { service, device } = await startTrialCall({ settingsStore: settingsWith(stored) });
+      expect(instructionsOf(service.creates[0]!.session).live).toBe(`${baseline}\n\nSay nothing about my screen unless I ask.`);
+
+      stored['voice.shared_view_instruction'] = JSON.stringify('   ');
+      device.offer(offerSdp(2));
+      await device.waitFor(() => device.of('jarvis.live.ready').length === 2, 'the second offer');
+      expect(service.creates).toHaveLength(2);
+      const blank = service.creates[1]!.session;
+      expect(instructionsOf(blank).live).toBe(baseline);
+      expect(instructionsOf(blank).responses).toBe(baseline);
+      expect(toolNames(blank)).toEqual(expect.arrayContaining([LIVE_TOOL_WATCH_FOR_CHANGE, LIVE_TOOL_REPORT_OBSERVATION]));
+    });
+
+    it('answers a report with no share, and no registration of any kind, as not recorded, through the app\'s own tools, and runs no Voice work', async () => {
+      const { service, provider, sessionId } = await startTrialCall();
+      service.emit(sessionId, { type: 'session.delegation.created', delegation: { id: 'delegation-1', type: 'delegation', target: 'responses', response_id: 'resp_1' } });
+      service.emit(sessionId, {
+        type: 'response.event', delegation_id: 'delegation-1',
+        event: { type: 'response.output_item.done', item: { type: 'function_call', call_id: 'call-1', name: LIVE_TOOL_REPORT_OBSERVATION, arguments: JSON.stringify({ source: 'screen', observation: 'A build error banner is showing.' }) } },
+      });
+      service.emit(sessionId, { type: 'response.event', delegation_id: 'delegation-1', event: { type: 'response.completed' } });
+      await until(() => JSON.stringify(service.received(sessionId)).includes('not_sharing'), 'the answer to the report');
+      const frames = service.received(sessionId);
+      const output = frames.find(frame => frame.type === 'response.item.create' && (frame.item as { type?: string }).type === 'function_call_output');
+      expect(JSON.parse(String((output!.item as { output: unknown }).output))).toMatchObject({ ok: false, status: 'not_recorded', reason: 'not_sharing' });
+      expect(frames.some(frame => frame.type === 'response.create')).toBe(true);
+      expect(provider.runs).toEqual([]);
+    });
+
+    // The next live test of "Jarvis notices what I share while I stay silent" reads these rows. REAL: the trial wiring, the transport's share lifecycle
+    // and the tools. SIMULATED: every provider frame. The log carries stages and counts, never a word of Dan's, an observation or the model's text.
+    it('logs the share, an unprompted delegation, the observation, the model\'s speech and a refused stale report as stages, with no content', async () => {
+      const logs: string[] = [];
+      const { service, device, sessionId } = await startTrialCall({ logs, shareCamera: true });
+      const stages = () => logs.filter(line => line.includes('"msg":"voice.live_entry.shared_view"')).map(line => JSON.parse(line) as Record<string, unknown>);
+      const delegate = (n: number, name: string, args: Record<string, unknown>, offset_ms: number) => {
+        service.emit(sessionId, { type: 'session.delegation.created', offset_ms, delegation: { id: `delegation-${n}`, type: 'delegation', target: 'responses', response_id: `resp_${n}` } });
+        service.emit(sessionId, { type: 'response.event', delegation_id: `delegation-${n}`, event: { type: 'response.output_item.done', item: { type: 'function_call', call_id: `call-${n}`, name, arguments: JSON.stringify(args) } } });
+        service.emit(sessionId, { type: 'response.event', delegation_id: `delegation-${n}`, event: { type: 'response.completed' } });
+        return until(() => service.received(sessionId).some(frame => frame.type === 'response.item.create' && (frame.item as { call_id?: string }).call_id === `call-${n}`), `the answer to call-${n}`);
+      };
+      const report = (n: number, offset_ms: number) => delegate(n, LIVE_TOOL_REPORT_OBSERVATION, { source: 'camera', observation: `PRIVATE-OBSERVATION-${n}` }, offset_ms);
+      expect(stages()).toEqual([expect.objectContaining({ stage: 'share', source: 'camera', state: 'started', epoch: 1 })]);
+
+      // The model delegates with nothing from Dan, reports what it sees, and then speaks.
+      await report(1, 4_000);
+      service.emit(sessionId, { type: 'session.output_transcript.delta', delta: 'PRIVATE-SPEECH', start_ms: 4_500, end_ms: 5_000 });
+      await until(() => stages().some(row => row.stage === 'spoke'), 'the model speech to be seen');
+      expect(stages().slice(1)).toEqual([
+        expect.objectContaining({ stage: 'delegation', target: 'responses', sharing: 'camera', inputFragments: 0 }),
+        expect.objectContaining({ stage: 'call', tool: LIVE_TOOL_REPORT_OBSERVATION, sharing: 'camera', inputFragments: 0 }),
+        expect.objectContaining({ stage: 'result', tool: LIVE_TOOL_REPORT_OBSERVATION, source: 'camera', status: 'noted', epoch: 1 }),
+        expect.objectContaining({ stage: 'spoke', after: LIVE_TOOL_REPORT_OBSERVATION }),
+      ]);
+      expect(stages().find(row => row.stage === 'delegation')).not.toHaveProperty('sinceInputMs');
+
+      // A delegation after Dan spoke says so in numbers; the words themselves are not logged.
+      service.emit(sessionId, { type: 'session.input_transcript.delta', delta: 'PRIVATE-WORDS', start_ms: 6_000, end_ms: 6_400 });
+      service.emit(sessionId, { type: 'session.delegation.created', offset_ms: 6_900, delegation: { id: 'delegation-2', type: 'delegation', target: 'responses', response_id: 'resp_2' } });
+      await until(() => stages().filter(row => row.stage === 'delegation').length === 2, 'the second delegation');
+      expect(stages().filter(row => row.stage === 'delegation')[1]).toMatchObject({ inputFragments: 1, sinceInputMs: 500 });
+
+      // Dan stops sharing: the old source is over, and a report about it afterwards is refused as such.
+      const stop = device.control('jarvis.live.share', { source: 'camera', state: 'stopped' });
+      await device.waitFor(() => device.results.has(stop), 'the share stop result');
+      await report(3, 8_000);
+      const rows = stages();
+      expect(rows).toContainEqual(expect.objectContaining({ stage: 'share', source: 'camera', state: 'stopped', epoch: 1 }));
+      expect(rows.filter(row => row.stage === 'call').at(-1)).toMatchObject({ sharing: 'none' });
+      expect(rows.filter(row => row.stage === 'result').at(-1)).toMatchObject({ status: 'not_recorded', reason: 'not_sharing', source: 'camera' });
+
+      const everything = logs.join('\n');
+      for (const secret of ['PRIVATE-OBSERVATION', 'PRIVATE-SPEECH', 'PRIVATE-WORDS', 'delegation-1', 'call-1', 'resp_1', sessionId]) expect(everything).not.toContain(secret);
+    });
+  });
+
+  describe('the Home briefing Dan opened Live from', () => {
+    const speakAsk = (service: FakeFoundryService, sessionId: string, n: number, words: string, at: number) => {
+      service.emit(sessionId, { type: 'session.input_transcript.delta', delta: words, start_ms: at, end_ms: at + 800 });
+      service.emit(sessionId, { type: 'session.delegation.created', offset_ms: at + 900, delegation: { id: `delegation-${n}`, type: 'delegation', target: 'responses', response_id: `resp_${n}` } });
+      service.emit(sessionId, { type: 'response.event', delegation_id: `delegation-${n}`, event: { type: 'response.output_item.done', item: { type: 'function_call', call_id: `call-${n}`, name: 'ask_jarvis', arguments: '{"request":"x"}' } } });
+      service.emit(sessionId, { type: 'response.event', delegation_id: `delegation-${n}`, event: { type: 'response.completed' } });
+    };
+    const notices = (device: LiveDevice) => device.of('jarvis.voice.home_briefing');
+    const toModel = (service: FakeFoundryService, sessionId: string) => service.received(sessionId).filter(frame => frame.type === 'response.item.create'
+      && (frame.item as { type?: string }).type === 'function_call_output').map(frame => frame.item as { call_id: string; output: string });
+    const named = (read: { id: string; revision: string }) => read.id === homeCard.id && read.revision === homeCard.revision;
+    const signal = () => new AbortController().signal;
+
+    it('the first spoken ask carries exactly the card Dan opened Live from, the client is told once, and a later ask carries nothing', async () => {
+      const { home, port } = fakeHome();
+      const { service, store, provider, device, sessionId } = await startTrialCall({ briefing: { port, ref: homeCard } });
+      speakAsk(service, sessionId, 1, 'What does that say?', 100);
+      await until(() => provider.runs.length === 1, 'the first spoken turn');
+      expect(await provider.runs[0]!.homeBriefing!.resolve(signal())).toEqual({ headline: 'Dentist', body: 'The dentist moved to ten.' });
+      expect(notices(device)).toEqual([{ type: 'jarvis.voice.home_briefing', status: 'bound' }]);
+      // Home was only ever asked about the one ref, and the card's text is in no frame, no stored line and no log: only PI's turn holds it.
+      expect(home.reads.every(named)).toBe(true);
+      expect(JSON.stringify([device.frames, store.messages, service.received(sessionId)])).not.toContain('The dentist moved');
+
+      provider.runs[0]!.finish('Done.');
+      await until(() => toModel(service, sessionId).length === 1, 'the answer handed back to the model');
+      speakAsk(service, sessionId, 2, 'And after that?', 2_000);
+      await until(() => provider.runs.length === 2, 'the second spoken turn');
+      expect(provider.runs[1]!.homeBriefing).toBeUndefined();
+      expect(notices(device)).toHaveLength(1);
+      expect(device.closedWith()).toBeUndefined();
+    });
+
+    it.each([
+      ['stale', 'a newer briefing replaced it since the tap', (home: ReturnType<typeof fakeHome>['home']) => { home.revision = 'rev-2'; }],
+      ['unavailable', 'Home cannot answer', (home: ReturnType<typeof fakeHome>['home']) => { home.mode = 'unavailable'; }],
+      ['unavailable', 'Home throws', (home: ReturnType<typeof fakeHome>['home']) => { home.mode = 'throws'; }],
+    ])('%s: when %s, the ask is withheld before PI is called, the client is told, nothing stands in for the card and the call stays open', async (status, _name, change) => {
+      const { home, port } = fakeHome();
+      const { service, store, provider, device, sessionId } = await startTrialCall({ briefing: { port, ref: homeCard } });
+      const stored = store.messages.length;
+      change(home);
+      speakAsk(service, sessionId, 1, 'What does that say?', 100);
+      await device.waitFor(() => notices(device).length === 1, 'the notice');
+      expect(notices(device)).toEqual([{ type: 'jarvis.voice.home_briefing', status }]);
+      await until(() => toModel(service, sessionId).length === 1, 'the withheld ask handed back to the model');
+      expect(JSON.parse(toModel(service, sessionId)[0]!.output)).toMatchObject({ ok: false, status: 'cancelled_before_dispatch' });
+      expect(provider.runs).toHaveLength(0);
+      expect(home.reads.every(named)).toBe(true);
+      expect(device.state()).toBe('live');
+      expect(device.closedWith()).toBeUndefined();
+      // Dan's words are his own and stay; the briefing is not asked about again, and the next ask runs without it and without a second notice.
+      expect(store.messages.slice(stored).map(message => message.role)).toEqual(['dan']);
+      home.mode = 'ok';
+      speakAsk(service, sessionId, 2, 'Never mind, what is next?', 2_000);
+      await until(() => provider.runs.length === 1, 'the next spoken turn');
+      // The withheld question is not asked again behind Dan's back: the only turn PI ever got is the one he asked next, unbound.
+      expect(provider.runs[0]!.text).toBe('Never mind, what is next?');
+      expect(provider.runs[0]!.homeBriefing).toBeUndefined();
+      expect(notices(device)).toHaveLength(1);
+    });
+
+    it('a card replaced between the ask\'s own check and the gateway\'s read ends that turn, tells the client after "bound", and stays silent', async () => {
+      const { home, port } = fakeHome();
+      const { service, provider, device, sessionId } = await startTrialCall({ briefing: { port, ref: homeCard } });
+      speakAsk(service, sessionId, 1, 'What does that say?', 100);
+      await until(() => provider.runs.length === 1, 'the spoken turn');
+      home.revision = 'rev-2';
+      const late = await provider.runs[0]!.homeBriefing!.resolve(signal()).catch((error: unknown) => error);
+      expect(late).toMatchObject({ status: 'stale' });
+      provider.runs[0]!.fail(late as Error);
+      await device.waitFor(() => notices(device).length === 2, 'the second notice');
+      expect(notices(device).map(frame => frame.status)).toEqual(['bound', 'stale']);
+      await until(() => toModel(service, sessionId).length === 1, 'the turn handed back to the model');
+      expect(JSON.parse(toModel(service, sessionId)[0]!.output)).toMatchObject({ ok: false, status: 'interrupted_after_dispatch' });
+      expect(device.closedWith()).toBeUndefined();
+    });
+
+    it('a typed press is the first ask too: it carries the card and the client is told', async () => {
+      const { port } = fakeHome();
+      const { provider, device } = await startTrialCall({ briefing: { port, ref: homeCard } });
+      await device.waitFor(() => device.typed.view().ready, 'typed ready');
+      device.sendTyped('What does that say?');
+      await until(() => provider.runs.length === 1, 'the typed turn');
+      expect(await provider.runs[0]!.homeBriefing!.resolve(signal())).toMatchObject({ headline: 'Dentist' });
+      expect(notices(device)).toEqual([{ type: 'jarvis.voice.home_briefing', status: 'bound' }]);
+    });
+
+    it('a typed press that meets a newer briefing is saved and told stale, is never run unbound, not even when the same press is sent again, and the call stays open', async () => {
+      const { home, port } = fakeHome();
+      const { provider, device } = await startTrialCall({ briefing: { port, ref: homeCard } });
+      await device.waitFor(() => device.typed.view().ready, 'typed ready');
+      home.revision = 'rev-2';
+      device.sendTyped('What does that say?');
+      await device.waitFor(() => notices(device).length === 1 && device.typed.view().saved.length === 1, 'the notice and the saved receipt');
+      expect(notices(device)).toEqual([{ type: 'jarvis.voice.home_briefing', status: 'stale' }]);
+      device.sendRaw(JSON.stringify({ type: 'jarvis.voice.input_text', clientMessageId: typedId(1), text: 'What does that say?' }));
+      await quiet();
+      expect(provider.runs).toHaveLength(0);
+      expect(notices(device)).toHaveLength(1);
+      expect(device.closedWith()).toBeUndefined();
+
+      // Dan's own next press is a new question: it runs, without the briefing and without a second notice.
+      device.sendTyped('What is next today?');
+      await until(() => provider.runs.length === 1, 'the next typed turn');
+      expect(provider.runs[0]).toMatchObject({ text: 'What is next today?', homeBriefing: undefined });
+      expect(notices(device)).toHaveLength(1);
+    });
+
+    it('a call that named no briefing hands PI none and sends no notice, even where Home is available', async () => {
+      const { home, port } = fakeHome();
+      const { service, provider, device, sessionId } = await startTrialCall({ briefing: { port, ref: undefined } });
+      speakAsk(service, sessionId, 1, 'What is next?', 100);
+      await until(() => provider.runs.length === 1, 'the spoken turn');
+      expect(provider.runs[0]!.homeBriefing).toBeUndefined();
+      expect(notices(device)).toEqual([]);
+      expect(home.reads).toEqual([]);
+    });
+  });
+
+  it('takes for each delegation only the words Dan said after the last turn boundary and before it, and nothing it cannot place', () => {
+    const words = createLiveSpokenWords();
+    const say = (delta: string, start_ms: number, end_ms: number) => words.observe({ type: 'session.input_transcript.delta', delta, start_ms, end_ms });
+    const delegate = (id: string, offset_ms: number) => words.observe({ type: 'session.delegation.created', offset_ms, delegation: { id } });
+    expect(words.read('d1')).toEqual({ status: 'no_transcript' });
+    say('Check my calendar.', 100, 900);
+    expect(words.read('d1')).toEqual({ status: 'uncorrelated' });
+    delegate('d1', 1_000);
+    delegate('d1', 9_999);
+    words.observe({ type: 'session.output_transcript.delta', delta: 'Sure.', start_ms: 1_100, end_ms: 1_800 });
+    say('And tomorrow?', 2_000, 2_500);
+    say(' Please.', 2_500, 2_900);
+    words.observe({ type: 'session.input_transcript.delta', delta: 'unplaceable', start_ms: 'x', end_ms: 1 });
+    delegate('d2', 3_000);
+    say('Later words.', 3_100, 3_600);
+    expect(words.read('d1')).toEqual({ status: 'words', text: 'Check my calendar.' });
+    expect(words.read('d2')).toEqual({ status: 'words', text: 'And tomorrow? Please.' });
+    expect(words.read('d3')).toEqual({ status: 'uncorrelated' });
+  });
+
+  it('cuts Jarvis\'s speech into messages where Dan took over or time passed, and takes one as a PI answer only where it repeats it', async () => {
+    const clock = manualClock();
+    const said: Array<{ text: string; voicesAnswer: boolean }> = [];
+    const replies = createLiveSpokenReplies({ clock, emit: speech => said.push({ text: speech.text, voicesAnswer: speech.voices !== undefined }) });
+    const jarvis = (delta: string, start_ms: number) => replies.observe({ type: 'session.output_transcript.delta', delta, start_ms, end_ms: start_ms + 500 });
+    const dan = (delta: string, start_ms: number) => replies.observe({ type: 'session.input_transcript.delta', delta, start_ms, end_ms: start_ms + 500 });
+    const answer = () => replies.answered('Rain after noon. Take the blue umbrella.', async () => true);
+
+    jarvis('First ', 0);
+    dan('mm-hmm', 200); // over Jarvis: the sentence goes on
+    jarvis('thought.', 500);
+    jarvis('After a pause.', 3_000);
+    dan('Stop.', 4_000); // after Jarvis: his words end the message
+    jarvis('Okay,', 4_600);
+    replies.observe({ type: 'session.delegation.created', offset_ms: 5_200 }); // his request came before this speech: it stays open
+    expect(said).toHaveLength(2);
+    dan('What about Friday?', 4_700);
+    jarvis(' sure.', 5_100);
+    replies.observe({ type: 'session.delegation.created', offset_ms: 5_800 }); // his request came over it
+    expect(said.map(entry => entry.text)).toEqual(['First thought.', 'After a pause.', 'Okay, sure.']);
+
+    answer();
+    clock.advance(LIVE_SPEECH_VOICING_MS + 1);
+    jarvis('Rain after noon.', 7_500); // too long after the answer
+    clock.advance(LIVE_SPEECH_QUIET_MS);
+    answer();
+    jarvis('Blue umbrella.', 11_000); // two words, and not where the reading starts
+    dan('mm-hmm', 12_000); // does not end the reading
+    jarvis('the blue umbrella', 14_000); // three words from anywhere
+    answer();
+    jarvis('Rain after', 17_000); // as the answer begins
+    jarvis('NOON.', 20_000); // and goes on
+    jarvis('It will rain after noon.', 23_000); // not word for word
+    replies.lifecycle({ kind: 'ended' } as LiveLifecycleEvent);
+    jarvis('Rain after noon.', 23_000); // a new provider session: its own timeline, and no earlier answer
+    replies.end();
+    expect(said.slice(3)).toEqual([
+      { text: 'Rain after noon.', voicesAnswer: false },
+      { text: 'Blue umbrella.', voicesAnswer: false },
+      { text: 'the blue umbrella', voicesAnswer: true },
+      { text: 'Rain after', voicesAnswer: true },
+      { text: 'NOON.', voicesAnswer: true },
+      { text: 'It will rain after noon.', voicesAnswer: false },
+      { text: 'Rain after noon.', voicesAnswer: false },
+    ]);
+  });
+
+  it('takes speech after new words from Dan as a reply to him: after one word only three still repeat PI, after more none do', async () => {
+    const clock = manualClock();
+    const said: Array<[string, boolean]> = [];
+    const replies = createLiveSpokenReplies({ clock, emit: speech => said.push([speech.text, speech.voices !== undefined]) });
+    const fragment = (side: 'input' | 'output', delta: string, start_ms: number) =>
+      replies.observe({ type: `session.${side}_transcript.delta`, delta, start_ms, end_ms: start_ms + 500 });
+    const jarvis = (delta: string, start_ms: number) => fragment('output', delta, start_ms);
+    const dan = (delta: string, start_ms: number) => fragment('input', delta, start_ms);
+    const settle = () => clock.advance(LIVE_SPEECH_QUIET_MS);
+    const answer = () => replies.answered('Yes, it is on your calendar.', async () => true);
+
+    answer();
+    jarvis('Yes, it is', 1_000);
+    settle();
+    dan('mm-hmm', 3_000);
+    jarvis('on', 4_000);
+    settle();
+    jarvis('on your calendar.', 8_000);
+    settle();
+
+    answer();
+    jarvis('Yes,', 12_000);
+    dan('Is the door open?', 12_100); // over a piece that had already begun
+    settle();
+    jarvis('It is.', 16_000);
+    settle();
+
+    answer();
+    jarvis('Yes.', 22_000);
+    dan('Is the window open?', 21_000); // said before it, delivered after it
+    settle();
+
+    expect(said).toEqual([
+      ['Yes, it is', true],
+      ['on', false],
+      ['on your calendar.', true],
+      ['Yes,', true],
+      ['It is.', false],
+      ['Yes.', false],
+    ]);
+  });
+});

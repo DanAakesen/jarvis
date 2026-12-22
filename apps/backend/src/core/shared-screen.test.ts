@@ -1,3 +1,4 @@
+import { windowsOriginForMessage } from './windows-origin.js';
 import { randomUUID } from 'node:crypto';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { buildApp } from '../app.js';
@@ -109,7 +110,7 @@ describe('the tool dispatcher hands the shared page only to the PI agent\'s own 
 });
 
 describe('the chat route keeps the page Dan shares for the turn of that message', () => {
-  async function chatTurn(body: Record<string, unknown>) {
+  async function chatTurn(body: Record<string, unknown>, expected = 200) {
     const messages: ConversationMessage[] = [];
     const store = {
       getSession: async (id: string) => ({ id, channel: 'chat', language: 'en', startedAt: new Date(), endedAt: null }),
@@ -123,10 +124,10 @@ describe('the chat route keeps the page Dan shares for the turn of that message'
       getDanMessageIdBySourceItemId: async () => null,
       readRecentUserMessages: async () => [],
     } as unknown as ConversationStore;
-    const seen: { messageId: string; page: SharedScreenContext | undefined; agentInput: ConversationAgentInput }[] = [];
+    const seen: { mail?:unknown; messageId: string; page: SharedScreenContext | undefined; agentInput: ConversationAgentInput }[] = [];
     const agent: ConversationAgent = {
       stream: async function* (input) {
-        seen.push({ messageId: input.messageId, page: sharedScreenForMessage(input.messageId), agentInput: input });
+        seen.push({ mail:windowsOriginForMessage(config.auth.ownerObjectId,input.messageId)?.mail?.selection, messageId: input.messageId, page: sharedScreenForMessage(input.messageId), agentInput: input });
         yield 'Done.';
       },
     };
@@ -145,6 +146,9 @@ describe('the chat route keeps the page Dan shares for the turn of that message'
       conversationStore: store, piAgent: agent, workspaceCommands: broker,
     });
     apps.push(app);
+    if (body.homeBriefingRef) app.homeBriefing = { resolve: async ref => ref.revision === 'r1'
+      ? { headline: 'A new trail', body: 'It opens tomorrow.' } : 'stale' };
+    if (body.mailSelection) app.mailService = {google:{} as never};
     const resolvedBody = body.withWindowsBrowserOrigin
       ? {
           ...body,
@@ -165,13 +169,37 @@ describe('the chat route keeps the page Dan shares for the turn of that message'
       method: 'POST', url: '/conversation/sessions/7/turns', payload: { text: 'Can you see the browser window?', ...resolvedBody },
       headers: { authorization: bearer(ownerToken), 'content-type': 'application/json' },
     });
-    expect(response.statusCode).toBe(200);
+    expect(response.statusCode).toBe(expected);
+    if (expected !== 200) expect(messages).toEqual([]);
+    if (expected === 409) expect(response.json()).toEqual({ error: 'stale_briefing' });
     return seen;
   }
 
   it('has the page ready for the agent\'s tool calls while the turn runs, and forgets it when the turn ends', async () => {
     expect(await chatTurn({ sharedScreenContext: page })).toMatchObject([{ messageId: '41', page }]);
     expect(sharedScreenForMessage('41')).toBeUndefined();
+  });
+
+  it('accepts a current Home item on one Windows turn and rejects stale or mixed references before storing a turn', async () => {
+    const homeBriefingRef = { id: 'opaque', revision: 'r1' };
+    const body = { withWindowsBrowserOrigin: true, homeBriefingRef };
+    const seen = await chatTurn(body);
+    expect(JSON.stringify(seen)).not.toContain('A new trail');
+    expect(await seen[0]?.agentInput.homeBriefing?.resolve(AbortSignal.timeout(1000))).toEqual({ headline: 'A new trail', body: 'It opens tomorrow.' });
+    expect(JSON.stringify(seen)).not.toContain('opaque');
+    await chatTurn({ homeBriefingRef }, 400);
+    await chatTurn({ ...body, mailSelection: {} }, 400);
+    await chatTurn({ ...body, homeBriefingRef: { ...homeBriefingRef, extra: true } }, 400);
+    await chatTurn({ ...body, homeBriefingRef: { ...homeBriefingRef, revision: 'stale' } }, 409);
+  });
+
+  it('binds only the authenticated Chat message to the selected mail and releases it after response', async () => {
+    const mailSelection = {accountId:'account',threadId:'thread',messageId:'syntheticPrivateMailId',revision:'r1'};
+    const seen = await chatTurn({withWindowsBrowserOrigin:true,mailSelection});
+    expect(seen[0]?.mail).toEqual(mailSelection);
+    expect(seen[0]?.agentInput.windowsScreen).toContain('mail_search');
+    expect(JSON.stringify(seen[0]?.agentInput)).not.toContain(mailSelection.messageId);
+    expect(windowsOriginForMessage(config.auth.ownerObjectId,'41')).toBeUndefined();
   });
 
   it('keeps nothing for a turn that shared no page', async () => {

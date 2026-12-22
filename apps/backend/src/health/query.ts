@@ -31,6 +31,7 @@ import { SqlDeviceSyncStore, type DeviceSyncAccess } from './sync/device-sync-st
 import { runGymNoteImport, type ReadOnlyGymVault } from './gym/gym-import.js';
 import type { GymNoteImportRunner } from './routes/training-import.js';
 import type { EstimateMealPhoto } from './nutrition/photo-estimate.js';
+import type { ReadNutritionLabelPhoto } from './nutrition/photo-label.js';
 import { name as healthName } from './health/value.js';
 export { projectNutritionRecord, healthResultByteLimit } from './records.js';
 
@@ -315,6 +316,8 @@ export interface HealthData {
   healthTextModel?: ApprovalModelPort;
   /** Scan meal: one photo in, a structured estimate out. Nothing is stored. */
   mealPhotoEstimate?: EstimateMealPhoto;
+  /** Structured packaged-product nutrition label reader for chat/voice photo grounding. */
+  nutritionLabelPhoto?: ReadNutritionLabelPhoto;
   query: Pick<HealthQueryService, 'query'>;
   changes: HealthChanges;
   trainingTargets?: TrainingTargetsAccess;

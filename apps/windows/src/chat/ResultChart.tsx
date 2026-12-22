@@ -22,6 +22,8 @@ function segments(points:Point[]){
 }
 
 export function ResultChart({data,unit="",xLabel="Point"}:{data:Chart;unit?:string;xLabel?:string}){
+  const [style,choose]=useState<Chart["kind"]>();
+  data={...data,kind:style??data.kind};
   const [cursor,setCursor]=useState<number|null>(null);
   const values=data.series.flatMap(s=>s.points.flatMap(p=>p.y===null?[]:[p.y]));
   const keys=[...new Set(data.series.flatMap(s=>s.points.map(p=>p.x)))];
@@ -38,6 +40,7 @@ export function ResultChart({data,unit="",xLabel="Point"}:{data:Chart;unit?:stri
   const key=keys[cursor??-1];
   const reading=(v?:number|null)=>v==null?"—":format.format(v)+(unit?" "+unit:"");
   return <div className="inline-chart">
+    <div className="jv-seg chart-kind" role="group" aria-label="Chart type" data-control="choice">{(["line","bar","area"] as const).map(kind=><button type="button" key={kind} aria-pressed={kind===data.kind} onClick={()=>choose(kind)}>{kind}</button>)}</div>
     <div className="chart-legend">{data.series.map((s,i)=><span key={i}><i style={{background:color(i)}}/>{s.name}</span>)}</div>
     <div className="inline-chart-plot">
       <div><span>{format.format(high)}</span><span>{format.format(low)}</span></div>

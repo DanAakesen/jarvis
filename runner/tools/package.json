@@ -5,6 +5,15 @@
   "dependencies": {
     "@agentclientprotocol/codex-acp": "2.12.1",
     "@github/copilot": "1.0.91",
-    "@openai/codex": "0.172.0"
+    "@openai/codex": "https://github.com/openai/codex/releases/download/rust-v0.177.3/codex-npm-0.177.3.tgz"
+  },
+  "overrides": {
+    "@openai/codex": "https://github.com/openai/codex/releases/download/rust-v0.177.3/codex-npm-0.177.3.tgz",
+    "@openai/codex-darwin-arm64": "https://github.com/openai/codex/releases/download/rust-v0.177.3/codex-npm-darwin-arm64-0.177.3.tgz",
+    "@openai/codex-darwin-x64": "https://github.com/openai/codex/releases/download/rust-v0.177.3/codex-npm-darwin-x64-0.177.3.tgz",
+    "@openai/codex-linux-arm64": "https://github.com/openai/codex/releases/download/rust-v0.177.3/codex-npm-linux-arm64-0.177.3.tgz",
+    "@openai/codex-linux-x64": "https://github.com/openai/codex/releases/download/rust-v0.177.3/codex-npm-linux-x64-0.177.3.tgz",
+    "@openai/codex-win32-arm64": "https://github.com/openai/codex/releases/download/rust-v0.177.3/codex-npm-win32-arm64-0.177.3.tgz",
+    "@openai/codex-win32-x64": "https://github.com/openai/codex/releases/download/rust-v0.177.3/codex-npm-win32-x64-0.177.3.tgz"
   }
 }

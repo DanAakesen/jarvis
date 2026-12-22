@@ -10,7 +10,7 @@ function savedSize(){
   return {width:percent(stored.width,40,28,65),stack:percent(stored.stack,50,20,80),columns:percent(stored.columns,50,20,80)};
 }
 
-type WebTab={id:string;favicon?:string;draft?:string;operation?:"Reading"|"Interacting"|"Opening"|"";title:string;url:string;back:boolean;forward:boolean;loading:boolean;shared?:boolean;error?:string};
+type WebTab={id:string;favicon?:string;draft?:string;reveal?:string;operation?:"Reading"|"Interacting"|"Opening"|"";title:string;url:string;back:boolean;forward:boolean;loading:boolean;shared?:boolean;error?:string};
 type Selection={first:string|null;second:string|null;active:0|1;split:boolean};
 const single=():Selection=>({first:null,second:null,active:0,split:false});
 const key=(id:string)=>"result:"+id;
@@ -30,6 +30,9 @@ export function usePanelTabs(workspace:WorkspaceDisplay,account:string|null) {
   const [web,setWeb]=useState<WebTab[]>([]);
   const [selection,setSelection]=useState<Selection>(single);
   const own=useRef(new Set<string>());
+  // Web tabs most recently selected first, so a link can go to the tab the owner last used even while a result is selected.
+  const recentWeb=useRef<string[]>([]);
+  const preferredWeb=()=>recentWeb.current.find(id=>own.current.has(id))??null;
   const api=window.jarvisWindow;
   function select(id:string){
     setSelection(s=>{
@@ -48,6 +51,14 @@ export function usePanelTabs(workspace:WorkspaceDisplay,account:string|null) {
     setWeb(v=>[...v,item]);select(id);
     if(url)void navigate(id,url);
     else void api?.panelBrowser(id,"register").catch(()=>{});
+    return id;
+  }
+  /** A link opens in the active web tab or the one last selected, which keeps its history and sharing, else in a new tab. */
+  function openWeb(url:string){
+    const id=preferredWeb();
+    if(!id)return newTab(url);
+    if(focusAddress.current===id)focusAddress.current=null;
+    select(id);void navigate(id,url);
     return id;
   }
   async function navigate(id:string,raw:string){
@@ -72,6 +83,14 @@ export function usePanelTabs(workspace:WorkspaceDisplay,account:string|null) {
       // No room for the tab Jarvis asked for: say so at once, so the command does not wait for a pane that never comes.
       if(event.openUrl && !ids.has(event.id)){void api.panelBrowser(event.id,"close").catch(()=>{});return;}
       if(!ids.has(event.id))return;
+      // Jarvis opens an address in this existing tab: show it in the pane from any page, in place of a result, and drop
+      // a draft or an old error. Main navigates once the pane has placed the tab, so nothing is loaded from here.
+      if(event.reveal && event.revealUrl && externalWebUrl(event.revealUrl)){
+        const {reveal,revealUrl}=event;
+        if(focusAddress.current===event.id)focusAddress.current=null;
+        setWeb(rows=>rows.map(r=>r.id===event.id?{...r,reveal,url:revealUrl,title:r.url?r.title:"Opening page",draft:undefined,error:"",loading:true}:r));
+        select(event.id);workspace.showBrowser();return;
+      }
       if(event.closed){ids.delete(event.id);setWeb(rows=>rows.filter(r=>r.id!==event.id));return;}
       if(event.operation!==undefined){setWeb(rows=>rows.map(r=>r.id===event.id?{...r,operation:event.operation}:r));return;}
       if(event.focused){select(event.id);return;}
@@ -103,7 +122,10 @@ export function usePanelTabs(workspace:WorkspaceDisplay,account:string|null) {
   const lastSignature=useRef("");
   const active=selection.active===1?second:first;
   useLayoutEffect(()=>{
+    if(active&&own.current.has(active))recentWeb.current=[active,...recentWeb.current.filter(id=>id!==active&&own.current.has(id))];
+    const preferredWebId=preferredWeb();
     const controller={
+      preferredWebId,
       windows:web.map(t=>({viewId:t.id,title:t.title.slice(0,200),placement:"auto" as const,state:"open" as const})),
       active:active?.replace(/^result:/,"")??null,
       focus:(id:string)=>{if(!own.current.has(id))return false;select(id);return true;},
@@ -116,11 +138,11 @@ export function usePanelTabs(workspace:WorkspaceDisplay,account:string|null) {
       }
     };
     workspace.panel.current=controller;
-    const signature=JSON.stringify([controller.windows,controller.active,first,second]);
+    const signature=JSON.stringify([controller.windows,controller.active,preferredWebId,first,second]);
     if(lastSignature.current!==signature){lastSignature.current=signature;workspace.publishPanel();}
     return ()=>{workspace.panel.current=null;};
   });
-  return {items,first,second,selection,width,setWidth,proportions,setProportions,orientation,setOrientation,newTab,select,close,split,navigate,editAddress,focusAddress,setActive:(active:0|1)=>setSelection(s=>s.active===active?s:{...s,active})};
+  return {items,first,second,selection,width,setWidth,proportions,setProportions,orientation,setOrientation,newTab,openWeb,select,close,split,navigate,editAddress,focusAddress,setActive:(active:0|1)=>setSelection(s=>s.active===active?s:{...s,active})};
 }
 export type PanelTabs=ReturnType<typeof usePanelTabs>;
 export type BrowserTab=WebTab;

@@ -12,6 +12,7 @@ import {
 } from '../core/desktop-pc.js';
 import { defaultSettings, readSettings } from '../core/settings.js';
 import { ToolFailure, ToolRefusal } from '../core/tool-registry.js';
+import { listReadout } from '../core/list-readout.js';
 import type { BackendModule } from '../modules.js';
 import {
   isIrreversibleKeySequence,
@@ -502,6 +503,13 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
           additionalProperties: false,
         },
         sensitive: true,
+        // Tabs are told by title only, never by their address; a next page is told as cut off.
+        readout: listReadout({
+          items: 'tabs',
+          noun: { en: { one: 'open browser tab', many: 'open browser tabs' }, da: { one: 'åben browserfane', many: 'åbne browserfaner' } },
+          describe: item => [item.title],
+          more: ['nextOffset'],
+        }),
         execute: async (input, request, signal) => {
           const offset = isRecord(input) && Object.keys(input).length === 1 &&
             Number.isInteger(input.offset) && (input.offset as number) >= 0 && (input.offset as number) <= 5000

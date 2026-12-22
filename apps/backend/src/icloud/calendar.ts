@@ -14,6 +14,8 @@ export function calendarFailure(error: unknown, reply: FastifyReply) {
 }
 
 const discoveryTtl = 15 * 60_000;
+// Floating DATE/DATE-TIME filters depend on the CalDAV server's timezone (up to 26h from any IANA zone).
+const personalOverfetchMs = 26 * 3_600_000;
 
 type Session = { client: CalDav; calendars: Collection[] };
 type Rejection = { client: CalDav; error: CalendarError };
@@ -206,14 +208,17 @@ export class ICloudCalendar implements CalendarProvider {
   }
 
   private async query(client: CalDav, calendar: Collection, window: Window, signal: AbortSignal, personal = false) {
-    const resources = await client.query(calendar, window.from, window.to, signal);
+    const queryFrom = personal ? new Date(window.from.getTime() - personalOverfetchMs) : window.from;
+    const queryTo = personal ? new Date(window.to.getTime() + personalOverfetchMs) : window.to;
+    const resources = await client.query(calendar, queryFrom, queryTo, signal);
     const events: Record<string, unknown>[] = [];
     let incomplete = false;
     for (const resource of resources) {
-      if (signal.aborted || events.length > 2000) { incomplete = true; break; }
+      if (signal.aborted) { incomplete = true; break; }
       if (!resource) { incomplete = true; continue; }
       try { events.push(...readEvents(resource, calendar, this.timeZone, window, undefined, personal ? client : undefined)); }
       catch { incomplete = true; }
+      if (events.length > 2000) { incomplete = true; break; }
     }
     if (personal) return { events, truncated: incomplete, incomplete };
     if (incomplete) this.logger?.warn({ stage: 'query', appleStatus: 207 }, 'calendar.icloud_incomplete');

@@ -1,4 +1,5 @@
 import type { GoogleApiClient, GoogleReadSession } from '../../google/api-client.js';
+import { subjectFingerprint } from '../evidence-policy.js';
 import { gmailHeaders } from '../../google/tools.js';
 import type { ProactiveSource, SourceContext, SourceFact, SourceResult } from '../types.js';
 import { cleanSourceText, observedAtOrEpoch, sourceFailureReason, sourceSignal } from './shared.js';
@@ -126,6 +127,7 @@ export function createMailSource(google?: GoogleApiClient): ProactiveSource {
               identity,
               kind: 'mail',
               label: 'Mail',
+              mailSubjectFingerprint: subjectFingerprint(fact.subject),
               text: cleanSourceText(`From ${fact.sender} | ${fact.subject}`),
               observedAt: fact.observedAt,
             });

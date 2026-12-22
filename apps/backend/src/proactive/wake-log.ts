@@ -51,6 +51,9 @@ const labels = {
   follow_up: 'Queued a follow-up.',
   report_pending: 'The report is waiting for delivery.',
   unread: 'Could not read the change before it expired.',
+  unread_told: 'Could not read an X post in time and told you in Chat with its link.',
+  unread_told_before: 'Could not read an X post in time; the same notice was already in Chat today.',
+  unread_notice_failed: 'Could not read an X post in time, and the message telling you could not be delivered.',
   held: 'Held a message back.',
   failed: 'The wake did not finish successfully.',
   write_failed: 'A change failed.',
@@ -104,12 +107,15 @@ export function wakeLogEntry(row: WakeEvidence): WakeLogEntry {
   for (const { outcome } of row.events) {
     const quiet = outreachQuietReasons.find(code => outcome === 'background_outreach:quiet:' + code || outcome === 'digest chose silence:' + code);
     if (quiet === 'inbox_only') add('inbox');
+    else if (outcome === 'unread:text_unavailable:owner_notified') add('unread_told');
+    else if (outcome === 'unread:text_unavailable:owner_already_notified') add('unread_told_before');
+    else if (outcome === 'unread:text_unavailable:notice_failed') add('unread_notice_failed');
     else if (quiet === 'text_unavailable' || outcome === 'unread:text_unavailable' || outcome === 'watch unread expired') add('unread');
     else if (quiet || outcome === 'background_outreach:quiet' || outcome === 'digest chose silence') add('quiet', 1, quiet);
     else if (outcome === 'watch stopped') add('stopped');
     else if (outcome === 'review exhausted') add('exhausted');
     else if (outcome === 'action unfinished:owner notified') add('unfinished');
-    else if (outcome === 'action notice pending') add('notice_pending');
+    else if (outcome === 'action notice pending' || outcome === 'x unread notice pending') add('notice_pending');
     else if (outcome === 'follow-up queued') add('follow_up');
     else if (outcome === 'report pending') add('report_pending');
     else if (outcome.startsWith('held_notice_sent:') || outcome.startsWith('digest outreach held:') || backgroundOutreachDecision(row.at, outcome)?.outcome === 'held') add('held');

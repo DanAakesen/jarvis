@@ -1,5 +1,5 @@
 // Uses the same 24 kHz PCM capture and queued playback as the Jarvis web client.
-import { devicePreferences } from "../ui/device-preferences";
+import { devicePreferences, subscribeDevicePreferences } from "../ui/device-preferences";
 const SAMPLE_RATE = 24000;
 export interface VoiceAudio {
   /** Creates or resumes browser audio; call synchronously from the user's start gesture. */
@@ -10,16 +10,29 @@ export interface VoiceAudio {
   open(sendAudio: (audio: string) => void): Promise<void>;
   /** Stops sending but keeps the granted stream for a transport reconnect in the same session. */
   detachInput(): void;
-  play(audio: string): void;
+  /** Queues PCM for playback. `tag` names the response it belongs to, so `drop` can remove just that response's audio. */
+  play(audio: string, tag?: string): void;
   stopPlayback(): void;
+  /** Removes the queued and playing audio of these responses and closes the gap, so later audio follows at once. */
+  drop(tags: ReadonlySet<string>): void;
+  /** The responses that have audio queued or playing right now; an entry leaves with its last chunk, so it never outgrows the queue. */
+  tags(): ReadonlySet<string>;
   hasPlayback(): boolean;
   setPlaybackStartedHandler(handler: () => void): void;
   setPlaybackEndedHandler(handler: () => void): void;
+  /** Called once when the last queued chunk of a reply has ended on its own, even while a later reply's audio is still queued behind it.
+   *  Never for audio that was dropped or stopped, so it means that reply's own sound was heard to its end. */
+  setReplyEndedHandler(handler: (tag: string) => void): void;
   setInputEndedHandler(handler: () => void): void;
   /** RMS level of decoded audio that is audible right now (0 when nothing is playing). */
   playbackLevel(): number;
   /** RMS level of the live, unmuted microphone input (0 when detached or muted). */
   inputLevel(): number;
+  /** Whether the active capture is suspended by the system or the source right now, read live from the audio track's own `muted` state
+   *  (never Dan's manual mute, which turns the track off instead). `true` only while the input is attached and every live audio track
+   *  reports it; `false` on positive evidence that capture is running; `undefined` when there is no attached input, no live track or
+   *  the track gives no such signal. Silence, an ended track and elapsed time never count. */
+  captureSuspended(): boolean | undefined;
   setMuted(muted: boolean): void;
   closeInput(): void;
   dispose(): void;
@@ -35,7 +48,9 @@ function rms(samples: Float32Array): number {
 export function browserAudio(): VoiceAudio {
   let context: AudioContext | undefined;
   let playbackOutput: AnalyserNode | undefined;
+  let playbackGain: GainNode | undefined;
   let playbackSamples: Float32Array<ArrayBuffer> | undefined;
+  let unsubscribeVolume: (() => void) | undefined;
   let stream: MediaStream | undefined;
   let source: MediaStreamAudioSourceNode | undefined;
   let processor: ScriptProcessorNode | undefined;
@@ -47,19 +62,86 @@ export function browserAudio(): VoiceAudio {
   let playbackGeneration = 0;
   let playbackStarted = () => {};
   let playbackEnded = () => {};
+  let replyEnded: (tag: string) => void = () => {};
   let inputEnded = () => {};
-  const playing = new Set<AudioBufferSourceNode>();
+  interface Chunk { tag: string | undefined; buffer: AudioBuffer; node: AudioBufferSourceNode; start: number }
+  const queue: Chunk[] = [];
   const startTimers = new Set<ReturnType<typeof setTimeout>>();
 
   const stopPlayback = () => {
     playbackGeneration += 1;
     for (const timer of startTimers) clearTimeout(timer);
     startTimers.clear();
-    for (const sourceNode of playing) {
-      try { sourceNode.stop(); } catch { /* Playback may have ended already. */ }
+    for (const chunk of queue) {
+      try { chunk.node.stop(); } catch { /* Playback may have ended already. */ }
     }
-    playing.clear();
+    queue.length = 0;
     scheduledUntil = context?.currentTime ?? 0;
+  };
+
+  const ensureOutput = (audioContext: AudioContext) => {
+    if (playbackOutput) return playbackOutput;
+    const output = audioContext.createAnalyser();
+    output.fftSize = 1024;
+    const gain = audioContext.createGain();
+    const applyVolume = () => {
+      gain.gain.value = Math.max(0, Math.min(1, devicePreferences().voiceVolume / 100));
+    };
+    applyVolume();
+    unsubscribeVolume = subscribeDevicePreferences(applyVolume);
+    output.connect(gain);
+    gain.connect(audioContext.destination);
+    playbackOutput = output;
+    playbackGain = gain;
+    playbackSamples = new Float32Array(output.fftSize);
+    return output;
+  };
+
+  // Chunks are scheduled back to back; each one is a node that ends on its own.
+  const schedule = (audioContext: AudioContext, buffer: AudioBuffer, tag: string | undefined): Chunk => {
+    const node = audioContext.createBufferSource();
+    node.buffer = buffer;
+    node.connect(ensureOutput(audioContext));
+    const chunk: Chunk = { tag, buffer, node, start: Math.max(audioContext.currentTime, scheduledUntil) };
+    node.onended = () => {
+      const index = queue.indexOf(chunk);
+      if (index < 0) return;
+      queue.splice(index, 1);
+      if (chunk.tag !== undefined && !queue.some(other => other.tag === chunk.tag)) replyEnded(chunk.tag);
+      if (queue.length === 0) playbackEnded();
+    };
+    node.start(chunk.start);
+    scheduledUntil = chunk.start + buffer.duration;
+    queue.push(chunk);
+    return chunk;
+  };
+
+  // A received chunk is not audible yet: report speaking when its scheduled start arrives.
+  const armStarted = (audioContext: AudioContext, chunk: Chunk) => {
+    const generation = playbackGeneration;
+    const timer = setTimeout(() => {
+      startTimers.delete(timer);
+      if (generation === playbackGeneration && queue.includes(chunk)) playbackStarted();
+    }, Math.max(0, (chunk.start - audioContext.currentTime) * 1000));
+    startTimers.add(timer);
+  };
+
+  const drop = (tags: ReadonlySet<string>) => {
+    const audioContext = context;
+    const doomed = (chunk: Chunk) => chunk.tag !== undefined && tags.has(chunk.tag);
+    if (!audioContext || !queue.some(doomed)) return;
+    const now = audioContext.currentTime;
+    const keep = queue.filter(chunk => !doomed(chunk) && chunk.start <= now);
+    const later = queue.filter(chunk => !doomed(chunk) && chunk.start > now);
+    for (const chunk of queue) {
+      if (keep.includes(chunk)) continue;
+      try { chunk.node.stop(); } catch { /* Playback may have ended already. */ }
+    }
+    queue.length = 0;
+    queue.push(...keep);
+    scheduledUntil = keep.reduce((end, chunk) => Math.max(end, chunk.start + chunk.buffer.duration), now);
+    const rescheduled = later.map(chunk => schedule(audioContext, chunk.buffer, chunk.tag));
+    if (keep.length === 0 && rescheduled[0]) armStarted(audioContext, rescheduled[0]);
   };
 
   const detachInput = () => {
@@ -159,7 +241,7 @@ export function browserAudio(): VoiceAudio {
       mute.connect(audioContext.destination);
     },
     detachInput,
-    play(encoded) {
+    play(encoded, tag) {
       if (!context) return;
       let binary: string;
       try { binary = atob(encoded); } catch { return; }
@@ -174,52 +256,38 @@ export function browserAudio(): VoiceAudio {
       for (let index = 0; index < samples.length; index += 1) {
         samples[index] = pcm.getInt16(index * 2, true) / 0x8000;
       }
-      if (!playbackOutput) {
-        playbackOutput = context.createAnalyser();
-        playbackOutput.fftSize = 1024;
-        playbackOutput.connect(context.destination);
-        playbackSamples = new Float32Array(playbackOutput.fftSize);
-      }
-      const sourceNode = context.createBufferSource();
-      sourceNode.buffer = buffer;
-      sourceNode.connect(playbackOutput);
-      const generation = playbackGeneration;
-      sourceNode.onended = () => {
-        if (generation !== playbackGeneration) return;
-        playing.delete(sourceNode);
-        if (playing.size === 0) playbackEnded();
-      };
-      const wasIdle = playing.size === 0;
-      const startAt = Math.max(context.currentTime, scheduledUntil);
-      sourceNode.start(startAt);
-      scheduledUntil = startAt + buffer.duration;
-      playing.add(sourceNode);
-      if (wasIdle) {
-        // A received chunk is not audible yet: report speaking when its scheduled start arrives.
-        const timer = setTimeout(() => {
-          startTimers.delete(timer);
-          if (generation === playbackGeneration && playing.has(sourceNode)) playbackStarted();
-        }, Math.max(0, (startAt - context.currentTime) * 1000));
-        startTimers.add(timer);
-      }
+      const wasIdle = queue.length === 0;
+      const chunk = schedule(context, buffer, tag);
+      if (wasIdle) armStarted(context, chunk);
     },
     stopPlayback,
-    hasPlayback: () => playing.size > 0,
+    drop,
+    tags: () => new Set(queue.flatMap(chunk => (chunk.tag === undefined ? [] : [chunk.tag]))),
+    hasPlayback: () => queue.length > 0,
     setPlaybackStartedHandler(handler) {
       playbackStarted = handler;
     },
     setPlaybackEndedHandler(handler) {
       playbackEnded = handler;
     },
+    setReplyEndedHandler(handler) {
+      replyEnded = handler;
+    },
     setInputEndedHandler(handler) {
       inputEnded = handler;
     },
     playbackLevel() {
-      if (!playbackOutput || !playbackSamples || playing.size === 0) return 0;
+      if (!playbackOutput || !playbackSamples || queue.length === 0) return 0;
       playbackOutput.getFloatTimeDomainData(playbackSamples);
       return rms(playbackSamples);
     },
     inputLevel: () => (processor && !muted ? currentInputLevel : 0),
+    captureSuspended() {
+      if (!processor || muted) return undefined;
+      const live = (stream?.getAudioTracks() ?? []).filter(track => track.readyState === 'live');
+      if (live.length === 0 || live.some(track => typeof track.muted !== 'boolean')) return undefined;
+      return live.every(track => track.muted);
+    },
     setMuted(value) {
       muted = value;
       stream?.getAudioTracks().forEach(track=>{track.enabled=!muted&&!!processor;});
@@ -229,8 +297,12 @@ export function browserAudio(): VoiceAudio {
     dispose() {
       closeInput();
       stopPlayback();
+      unsubscribeVolume?.();
+      unsubscribeVolume = undefined;
       playbackOutput?.disconnect();
+      playbackGain?.disconnect();
       playbackOutput = undefined;
+      playbackGain = undefined;
       playbackSamples = undefined;
       if (context) void context.close();
       context = undefined;

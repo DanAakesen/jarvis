@@ -10,6 +10,10 @@ export type CalendarEntry = {
   recurringEventId?: string;
   /** The calendar the event is in, when the read covers several; absent or "primary" is the main calendar. */
   calendarId?: string;
+  /** Provider source returned by the server ("google" or "icloud"). */
+  source?: string;
+  /** Whether the event blocks time ("busy") or shows as free ("free"). */
+  transparency?: "busy" | "free";
   /** A calendar the owner can only read: its events cannot be moved or edited. */
   readOnly?: boolean;
   /** Whether the event goes to the owner's work calendar: true when it is (or will be) copied there, false when he kept it out

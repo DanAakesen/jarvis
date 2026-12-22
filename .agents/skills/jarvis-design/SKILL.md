@@ -5,6 +5,8 @@ description: The approved Jarvis design system for the Windows desktop app, the 
 
 # Jarvis design
 
+Apply the [Product Constitution](../../../docs/product-constitution.md) across the complete interaction. Choose the medium that serves the intent. Check that speech, chat and visuals complement each other, that actions stay attached to the right object and that returning preserves context. Preserve accessible alternatives. If an approved screen breaks the wider journey, flag the conflict and recommend a correction before changing the design.
+
 The owner, Dan, approved this design screen by screen in December 2026. Your job is to build what is drawn, not to design. Where the design is silent, follow the nearest drawn pattern and say in your report what you chose.
 
 This skill replaces `docs/ui/style-guide.md` and the look described in `.agents/skills/product-ui/SKILL.md` wherever they differ (glass, neural background, the old orb and navy and amber are gone). The working method in `product-ui` (complete interactions, states, accessibility, checks) still applies.

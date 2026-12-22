@@ -40,11 +40,12 @@ export function createVoiceStatusAnnouncer(options: {
   let timer: NodeJS.Timeout | undefined;
   let closed = false;
 
-  const flush = () => {
-    if (closed || timer || pending.size === 0 || !options.canSpeak()) return;
+  const flush = (): boolean => {
+    if (closed || timer || pending.size === 0 || !options.canSpeak()) return false;
     const kinds = [...pending];
     pending.clear();
     options.speak(announcement(kinds));
+    return true;
   };
 
   const enqueue = (update: string) => {
@@ -74,6 +75,7 @@ export function createVoiceStatusAnnouncer(options: {
 
   return {
     flush,
+    hasPending: (): boolean => !closed && pending.size > 0,
     announce(text: string): boolean {
       if (closed || timer || pending.size > 0 || !options.canSpeak()) return false;
       options.speak(text);

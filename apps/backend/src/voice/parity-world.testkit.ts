@@ -3,6 +3,8 @@ import { Writable } from 'node:stream';
 import WebSocket, { WebSocketServer } from 'ws';
 import { buildApp } from '../app.js';
 import { createPiAuth, piMcpPath } from '../auth/pi-credential.js';
+import type { OwnerSessionService } from '../auth/session/service.js';
+import { ownerSessionTokenPrefix } from '../auth/session/token.js';
 import { loadConfig } from '../config.js';
 import type { ConversationAgentChunk } from '../core/chat-agent.js';
 import type { ConversationMessage } from '../core/conversation-store.js';
@@ -30,10 +32,19 @@ import {
 } from './parity-foundry.testkit.js';
 import type { PiVoiceAgent } from './pi-voice.js';
 import { createDailyCore, type DailyCore } from './parity-tools.testkit.js';
+import { connectLiveDevice } from './live-entry-client.testkit.js';
+import { createLiveTrialModule } from './live-entry-trial.js';
+import { FAKE_API_KEY, FAKE_API_KEY_HEADER, manualClock, startFakeFoundry, type FakeFoundryService } from './live-foundry-fake.testkit.js';
+import { createLiveFoundryTrialPorts } from './live-foundry-trial.js';
 import { createVoiceRelayModule, VOICE_SUBPROTOCOL } from './relay.js';
 
 const config = loadConfig({ STATIC_WEB_APP_ORIGIN: 'https://fixture.azurestaticapps.net' });
+// Only a world that opens the Live trial entry needs owner-session sign-in, so Chat and Voice worlds stay exactly as they were.
+const liveConfig = loadConfig({ STATIC_WEB_APP_ORIGIN: 'https://fixture.azurestaticapps.net', JARVIS_OWNER_SESSION_ENABLED: 'true' });
 export const parityOwner = config.auth.ownerObjectId;
+const liveIphoneToken = `${ownerSessionTokenPrefix}iphone.session`;
+const liveTypedId = (n: number) => `5b0e7a11-3c2d-4f10-9a01-6d2c8b1e${String(n).padStart(4, '0')}`;
+const liveOffer = `${['v=0', 'o=- 1 1 IN IP4 127.0.0.1', 's=-', 't=0 0', 'm=audio 9 UDP/TLS/RTP/SAVPF 111', 'm=application 9 UDP/DTLS/SCTP webrtc-datachannel'].join('\r\n')}\r\n`;
 const mcpSecret = 'P'.repeat(43);
 const fixedNow = new Date('2026-11-21T22:00:00Z');
 export const sleep = (milliseconds: number) => new Promise<void>(resolve => setTimeout(resolve, milliseconds));
@@ -54,9 +65,14 @@ export interface WorldOptions {
   readonly google?: (api: string, path: string, method: string, body: unknown) => Promise<Record<string, unknown>>;
   /** Make the PI spend read fail, as a SQL outage would. */
   readonly spendUnreadable?: boolean;
-  /** How long GPT-Live takes to speak a commentary once the relay has sent it (default none); the stub echoes it as the output transcript that much later. */
+  /** How long GPT-Realtime 2.1 takes to speak a tool output once the relay has sent it (default none); the stub echoes it as the output transcript that much later. */
   readonly speechLagMs?: (text: string) => number;
   readonly onGatewayTurn?: (channel: 'chat' | 'voice') => void;
+  /**
+   * Also mount the opt-in Live trial entry (`/voice/live?scope=iphone`) over the same PI gateway, tool door and registry, so `openLive()` can
+   * speak to it. Provider and Foundry are loopback fakes; nothing is paid or reached on a network.
+   */
+  readonly live?: boolean;
 }
 
 export interface ChatTurn {
@@ -68,19 +84,36 @@ export interface ChatTurn {
 export interface VoiceCall {
   readonly sessionId: string;
   readonly received: Array<Record<string, unknown>>;
-  /** What the relay told GPT-Live to say, one entry per `session.commentary.append`. */
+  /** What the relay returned to GPT-Realtime 2.1 for each completed `ask_jarvis` tool call. */
   commentary(): Array<{ delegationId: unknown; content: string }>;
-  /** Dan speaks: transcript deltas, then the client delegation GPT-Live creates for it. */
+  /** Dan speaks: transcription deltas, completion, and (by default) an `ask_jarvis` tool call. */
   say(text: string, options?: { readonly id?: string; readonly delegate?: boolean }): { readonly replay: () => void };
-  /** The delegation ids of the utterances Dan has spoken, in order. */
+  /** The tool call ids of the utterances Dan has spoken, in order. */
   delegations(): string[];
-  /** When GPT-Live last received commentary (epoch ms). */
+  /** When GPT-Realtime 2.1 last received tool output (epoch ms). */
   lastCommentaryAt(): number;
   /**
-   * Resolves once the relay has taken in everything GPT-Live has sent it so far. Events arrive in order and are handled as they arrive, so a
+   * Resolves once the relay has taken in everything GPT-Realtime 2.1 has sent it so far. Events arrive in order and are handled as they arrive, so a
    * blank word sent last and echoed back to the client proves it; the blank word changes nothing Dan said.
    */
   settle(): Promise<void>;
+  end(): Promise<void>;
+}
+
+/** One Live trial call as the phone sees it: Dan speaks, Foundry's provider hands the model's `ask_jarvis` call to the backend, the answer goes back to the model. */
+export interface LiveCall {
+  /** The Jarvis conversation the call opened. */
+  readonly sessionId: string;
+  /** Dan speaks: the provider's input transcript, the delegation it made for it and the model's `ask_jarvis` call. Returns the delegation id. */
+  say(text: string): string;
+  /** The delegation ids of the utterances Dan has spoken, in order. */
+  delegations(): string[];
+  /** The `session.commentary.append` frames the backend wrote: the progress notes Live speaks, which are none while the Live host's `speak` is a no-op. */
+  commentary(): Array<{ delegationId: unknown; content: string }>;
+  /** The `ask_jarvis` results handed back to the model, by delegation, exactly as it received them: the answer Live speaks. */
+  outputs(): Array<{ delegationId: string; output: Record<string, unknown> }>;
+  /** Every frame the backend wrote to the provider's sideband. */
+  sideband(): Array<Record<string, unknown>>;
   end(): Promise<void>;
 }
 
@@ -101,6 +134,8 @@ export interface ParityWorld {
   readonly store: MemoryConversationStore;
   readonly piStore: ReturnType<typeof createMemoryPiStore>;
   readonly gateway: PiGateway;
+  /** The agent the Voice relay was given: the real gateway's stream, tapped. It claims a correction only when the gateway does. */
+  readonly voiceAgent: PiVoiceAgent;
   readonly foundry: ScriptedFoundry<ParityWorld>;
   /** Every structured log record the backend wrote, after the real logger's allowlist. */
   readonly logs: Array<Record<string, unknown>>;
@@ -136,6 +171,8 @@ export interface ParityWorld {
     reattach(sessionId: string, messageId: string): Promise<ChatTurn>;
   };
   openVoice(): Promise<VoiceCall>;
+  /** Needs `live: true`. */
+  openLive(): Promise<LiveCall>;
   grantFacts(): GrantFacts[];
   piTurnLogs(): Array<Record<string, unknown>>;
   close(): Promise<void>;
@@ -201,7 +238,26 @@ export async function closeParityWorlds(): Promise<void> {
   await Promise.all(cleanups.splice(0).map(cleanup => cleanup()));
 }
 
-export async function createParityWorld(options: WorldOptions = {}): Promise<ParityWorld> {
+/**
+ * One world starts at a time. A world is a full Fastify app plus three loopback servers, and avvio gives every plugin 10 s of wall time to start.
+ * Concurrent drives used to start up to nine worlds together on one event loop; on a CI worker with a few slow cores that stretched a single
+ * plugin past 10 s ("Plugin did not start in time") and the Live entry frame past its wait, with nothing wrong in the app. Starting in line costs
+ * no throughput, because the work is CPU-bound on that one loop either way, and each start is then timed against its own work only.
+ */
+const startInLine = (() => {
+  let tail: Promise<unknown> = Promise.resolve();
+  return <T>(start: () => Promise<T>): Promise<T> => {
+    const started = tail.then(start);
+    tail = started.catch(() => undefined);
+    return started;
+  };
+})();
+
+export function createParityWorld(options: WorldOptions = {}): Promise<ParityWorld> {
+  return startInLine(() => buildParityWorld(options));
+}
+
+async function buildParityWorld(options: WorldOptions): Promise<ParityWorld> {
   const store = createMemoryConversationStore();
   const piStore = createMemoryPiStore(() => fixedNow);
   if (options.spendUnreadable) piStore.spendSince = async () => { throw new Error('SQL unavailable'); };
@@ -275,6 +331,8 @@ export async function createParityWorld(options: WorldOptions = {}): Promise<Par
 
   const tapped: PiVoiceAgent = {
     warm: (signal) => gateway.warm(signal),
+    // Only what the real gateway says: a correction is never claimed to be taken here when the gateway does not take one.
+    ...(gateway.takesCorrections === true ? { takesCorrections: true as const } : {}),
     async *stream(input, authorization, signal) {
       const tap = { messageId: input.messageId, channel: input.channel ?? 'chat', chunks: [] as ConversationAgentChunk[] };
       taps.push(tap);
@@ -304,15 +362,17 @@ export async function createParityWorld(options: WorldOptions = {}): Promise<Par
   upstream.on('connection', (socket) => {
     upstreamSockets.push(socket);
     eventsBySocket.set(socket, []);
-    let previous: { readonly delegation: unknown } | undefined;
-    const queuedSpeech: Array<{ readonly at: number; readonly speech: string }> = [];
+    let pendingToolOutput: { readonly callId: string; readonly content: string } | undefined;
+    const queuedSpeech: Array<{ readonly at: number; readonly frames: string[] }> = [];
     let speechTimer: NodeJS.Timeout | undefined;
     const speakQueued = () => {
       if (speechTimer) speechTimers.delete(speechTimer);
       speechTimer = undefined;
       while (queuedSpeech.length > 0 && queuedSpeech[0]!.at <= Date.now()) {
         const next = queuedSpeech.shift()!;
-        if (socket.readyState === WebSocket.OPEN) socket.send(next.speech);
+        if (socket.readyState === WebSocket.OPEN) {
+          for (const frame of next.frames) socket.send(frame);
+        }
       }
       if (queuedSpeech.length > 0) {
         speechTimer = setTimeout(speakQueued, Math.max(1, queuedSpeech[0]!.at - Date.now()));
@@ -324,37 +384,148 @@ export async function createParityWorld(options: WorldOptions = {}): Promise<Par
       const event = JSON.parse(data.toString()) as Record<string, unknown>;
       upstreamEvents.push(event);
       eventsBySocket.get(socket)!.push(event);
-      if (event.type === 'session.commentary.append' && typeof event.content === 'string') {
-        // GPT-Live speaks the commentary as written, and the parts of one delegation read as one continuous speech. Whether the relay
-        // stores that as one message or two depends on its 0.6 s quiet window, so the join must carry its own space and no timing decides it.
-        const lead = previous?.delegation === event.delegation_id ? ' ' : '';
-        previous = { delegation: event.delegation_id };
+      if (event.type === 'session.update') {
+        socket.send(JSON.stringify({
+          type: 'session.updated',
+          session: {
+            audio: {
+              input: { format: { type: 'audio/pcm', rate: 24_000 } },
+              output: { format: { type: 'audio/pcm', rate: 24_000 } },
+            },
+          },
+        }));
+      } else if (event.type === 'conversation.item.create') {
+        const item = event.item as Record<string, unknown> | undefined;
+        if (item?.type === 'function_call_output' && typeof item.call_id === 'string' && typeof item.output === 'string') {
+          const parsed = JSON.parse(item.output) as { answer?: unknown; message?: unknown };
+          const content = typeof parsed.answer === 'string'
+            ? parsed.answer
+            : typeof parsed.message === 'string'
+              ? parsed.message
+              : '';
+          if (content) {
+            pendingToolOutput = { callId: item.call_id, content };
+            commentaryAt = Date.now();
+          }
+        }
+      } else if (event.type === 'response.create' && pendingToolOutput) {
+        const { content } = pendingToolOutput;
+        pendingToolOutput = undefined;
         commentaryAt = Date.now();
         spoken += 1;
-        const speech = JSON.stringify({ type: 'session.output_transcript.delta', event_id: `spoken-${spoken}`, delta: lead + event.content });
-        const lag = options.speechLagMs?.(event.content) ?? 0;
-        // GPT-Live speaks one thing after another: a slow start delays everything queued behind it, and nothing is spoken out of order.
-        if (lag <= 0 && queuedSpeech.length === 0) socket.send(speech);
-        else {
-          queuedSpeech.push({ at: Math.max(Date.now() + lag, queuedSpeech.at(-1)?.at ?? 0), speech });
+        const responseId = `resp-${spoken}`;
+        const frames = [
+          JSON.stringify({ type: 'response.created', event_id: `created-${spoken}`, response: { id: responseId } }),
+          JSON.stringify({ type: 'response.output_audio_transcript.delta', event_id: `spoken-${spoken}`, response_id: responseId, delta: content }),
+          JSON.stringify({ type: 'response.done', event_id: `done-${spoken}`, response: { id: responseId, status: 'completed', output: [] } }),
+        ];
+        const lag = options.speechLagMs?.(content) ?? 0;
+        if (lag <= 0 && queuedSpeech.length === 0) {
+          for (const frame of frames) socket.send(frame);
+        } else {
+          queuedSpeech.push({ at: Math.max(Date.now() + lag, queuedSpeech.at(-1)?.at ?? 0), frames });
           if (!speechTimer) speakQueued();
         }
-      } else if (event.type === 'session.close') {
-        socket.send(JSON.stringify({ type: 'session.closed', event_id: 'closed-1', usage: { seconds: 12 } }));
       }
     });
     socket.send(JSON.stringify({
-      type: 'session.started', session: { id: 'live-session', audio: { format: { type: 'audio/pcm', rate: 24_000 } } },
+      type: 'session.created',
+      session: { id: 'realtime-session' },
     }));
   });
   await new Promise<void>(resolve => upstream.once('listening', resolve));
   const upstreamUrl = `ws://127.0.0.1:${(upstream.address() as AddressInfo).port}`;
 
+  interface PendingUtterance {
+    readonly trimmedText: string;
+    readonly sendAudio: () => void;
+    readonly sendSpeechBoundary: () => void;
+    readonly sendMai: () => void;
+    readonly sendToolCall?: () => void;
+  }
+  interface MaiSocketState {
+    sessionUpdated: boolean;
+    inFlight: {
+      stage: 'awaiting_append' | 'awaiting_commit' | 'awaiting_transcript_completed';
+      readonly utterance: PendingUtterance;
+    } | undefined;
+    readonly queued: PendingUtterance[];
+  }
+  const maiUpstream = new WebSocketServer({ port: 0 });
+  const maiSockets: WebSocket[] = [];
+  const maiStateBySocket = new WeakMap<WebSocket, MaiSocketState>();
+  const startNextUtterance = (state: MaiSocketState) => {
+    if (state.inFlight || state.queued.length === 0) return;
+    const utterance = state.queued.shift()!;
+    state.inFlight = { stage: 'awaiting_append', utterance };
+    utterance.sendAudio();
+  };
+  const completeTranscriptWait = (state: MaiSocketState) => {
+    if (state.inFlight?.stage !== 'awaiting_transcript_completed') return;
+    const { utterance } = state.inFlight;
+    state.inFlight = undefined;
+    utterance.sendToolCall?.();
+    startNextUtterance(state);
+  };
+  maiUpstream.on('connection', (socket) => {
+    maiSockets.push(socket);
+    const state: MaiSocketState = { sessionUpdated: false, inFlight: undefined, queued: [] };
+    maiStateBySocket.set(socket, state);
+    socket.on('close', () => {
+      state.inFlight = undefined;
+      state.queued.length = 0;
+    });
+    socket.on('message', (data) => {
+      const event = JSON.parse(data.toString()) as Record<string, unknown>;
+      if (event.type === 'session.update') {
+        socket.send(JSON.stringify({ type: 'session.updated', session: event.session }));
+        state.sessionUpdated = true;
+      } else if (event.type === 'input_audio_buffer.append') {
+        // On the real wire, GPT-Realtime cannot commit speech before the relay has received and forwarded audio to MAI.
+        if (state.inFlight?.stage === 'awaiting_append') {
+          state.inFlight.stage = 'awaiting_commit';
+          state.inFlight.utterance.sendSpeechBoundary();
+        }
+      } else if (event.type === 'input_audio_buffer.commit') {
+        // With turn_detection: null, MAI only emits committed + transcript completion after receiving input_audio_buffer.commit.
+        if (state.inFlight?.stage === 'awaiting_commit') {
+          const { utterance } = state.inFlight;
+          const waitForCompletion = Boolean(utterance.sendToolCall && utterance.trimmedText);
+          if (waitForCompletion) {
+            state.inFlight.stage = 'awaiting_transcript_completed';
+          } else {
+            state.inFlight = undefined;
+          }
+          if (socket.readyState === WebSocket.OPEN) {
+            socket.send(JSON.stringify({ type: 'input_audio_buffer.committed' }));
+            utterance.sendMai();
+          }
+          if (!waitForCompletion) {
+            utterance.sendToolCall?.();
+            startNextUtterance(state);
+          }
+        }
+      }
+    });
+    socket.send(JSON.stringify({ type: 'session.created', session: { id: 'mai-parity-session' } }));
+  });
+  await new Promise<void>(resolve => maiUpstream.once('listening', resolve));
+  const maiUpstreamUrl = `ws://127.0.0.1:${(maiUpstream.address() as AddressInfo).port}`;
+
   const toolCallStore = { record: async (call: ToolCallRecord) => { store.toolCalls.push(call); } };
-  const app = buildApp(config, logger, {
+  const liveService: FakeFoundryService | undefined = options.live ? await startFakeFoundry() : undefined;
+  const ownerPrincipal = { objectId: parityOwner, tenantId: config.auth.tenantId, displayName: 'Dan' };
+  // The signed-in phone is the owner's own session, as in the Live host's tests; any other token is refused.
+  const ownerSessions = {
+    verify: async (token: string) => token === liveIphoneToken
+      ? { ok: true as const, principal: ownerPrincipal, session: { id: 'session-ios-1', prefix: 'ios1', deviceLabel: 'iPhone' }, refresh: false }
+      : { ok: false as const, reason: 'unknown_session' as const, prefix: 'unk' },
+  } as unknown as OwnerSessionService;
+  const app = buildApp(liveService ? liveConfig : config, logger, {
     approvalInterpreter: createApprovalInterpreter({ model: async () =>
       JSON.stringify({ verdict: 'approve', confidence: 1 }) }),
     auth: async () => ({ objectId: parityOwner, tenantId: config.auth.tenantId, displayName: 'Dan' }),
+    ...(liveService ? { ownerSessions } : {}),
     conversationStore: store, piAgent: tapped, piAuth: secretAuth, toolCallStore,
     proactiveConversationContext: createProactiveConversationContext(
       parityOwner, { get: async () => undefined },
@@ -364,11 +535,20 @@ export async function createParityWorld(options: WorldOptions = {}): Promise<Par
     awaitReplyNotificationApproval: async () => {},
     modules: [
       coreModule, createConversationModule(),
-      createVoiceRelayModule({ getToken: async () => 'token', connect: () => new WebSocket(upstreamUrl) }),
+      createVoiceRelayModule({
+        getToken: async () => 'token',
+        connect: () => new WebSocket(upstreamUrl),
+        connectTranscription: () => new WebSocket(maiUpstreamUrl),
+      }),
       { id: 'parity', tools: fixtureTools(), registerRoutes: async () => {} },
       ...daily.modules,
       createGoogleModule(google, { timeZone: 'Europe/Copenhagen', now: () => fixedNow }),
       { id: 'pi', tools: [], registerRoutes: createPiRoutes({ gateway, registry, auth: secretAuth, monthlyCapDkk: options.monthlyCapDkk ?? 250 }) },
+      ...(liveService ? [createLiveTrialModule({
+        trial: { deployment: 'gpt-live-1.2', backendDeployment: 'fake-backend-deployment' },
+        ports: createLiveFoundryTrialPorts({ baseUrl: liveService.baseUrl, credential: () => ({ [FAKE_API_KEY_HEADER]: FAKE_API_KEY }) }),
+        clock: manualClock(),
+      })] : []),
     ],
   });
   app.jarvisActivityHub.subscribe((event) => { activity.push({ ...event }); });
@@ -420,45 +600,136 @@ export async function createParityWorld(options: WorldOptions = {}): Promise<Par
 
   async function openVoice(): Promise<VoiceCall> {
     const before = upstreamSockets.length;
+    const beforeMai = maiSockets.length;
     const browser = new WebSocket(`ws://127.0.0.1:${port}/voice`, [VOICE_SUBPROTOCOL, 'jarvis.auth.aaa.bbb.ccc']);
     const received: Array<Record<string, unknown>> = [];
     browser.on('message', (data) => { received.push(JSON.parse(data.toString()) as Record<string, unknown>); });
     cleanups.push(async () => { browser.terminate(); });
-    await until(() => received.some(event => event.type === 'jarvis.session.ready') && upstreamSockets.length === before + 1, 'GPT-Live relay readiness');
+    await until(
+      () => received.some(event => event.type === 'jarvis.session.ready') &&
+        upstreamSockets.length === before + 1 &&
+        maiSockets.length === beforeMai + 1 &&
+        maiStateBySocket.get(maiSockets[beforeMai]!)?.sessionUpdated === true,
+      'GPT-Realtime 2.1 + MAI relay readiness',
+    );
     browser.send(JSON.stringify({ type: 'jarvis.microphone.active' }));
     const socket = upstreamSockets[before]!;
+    const maiSocket = maiSockets[beforeMai]!;
+    const maiState = maiStateBySocket.get(maiSocket)!;
+    browser.on('message', (data) => {
+      if (maiState.inFlight?.stage !== 'awaiting_transcript_completed') return;
+      const event = JSON.parse(data.toString()) as Record<string, unknown>;
+      if (event.type === 'jarvis.voice.input_transcript.completed' && event.transcript === maiState.inFlight.utterance.trimmedText) {
+        completeTranscriptWait(maiState);
+      }
+    });
+    browser.on('close', () => {
+      maiState.inFlight = undefined;
+      maiState.queued.length = 0;
+    });
     const ready = received.find(event => event.type === 'jarvis.session.ready')!;
     const delegationIds: string[] = [];
     return {
       sessionId: String(ready.sessionId),
       received,
-      commentary: () => eventsBySocket.get(socket)!.filter(event => event.type === 'session.commentary.append' && event.delegation_id !== undefined)
-        .map(event => ({ delegationId: event.delegation_id, content: String(event.content) })),
+      commentary: () => eventsBySocket.get(socket)!
+        .filter(event => event.type === 'conversation.item.create')
+        .flatMap((event) => {
+          const item = event.item as Record<string, unknown> | undefined;
+          if (item?.type !== 'function_call_output' || typeof item.call_id !== 'string' || typeof item.output !== 'string') return [];
+          const parsed = JSON.parse(item.output) as { answer?: unknown; message?: unknown };
+          const content = typeof parsed.answer === 'string'
+            ? parsed.answer
+            : typeof parsed.message === 'string'
+              ? parsed.message
+              : '';
+          return content ? [{ delegationId: item.call_id, content }] : [];
+        }),
       say(text, sayOptions = {}) {
         utterances += 1;
         const id = sayOptions.id ?? `u${utterances}`;
+        const itemId = `${id}-item`;
         if (sayOptions.delegate !== false) delegationIds.push(`${id}-d`);
         const words = text.split(/(?<= )/u);
         const size = Math.max(1, Math.ceil(words.length / 3));
-        const events: Array<Record<string, unknown>> = [];
+        const audio = Buffer.alloc(320, 7).toString('base64');
+        const speechBoundaryEvents: Array<Record<string, unknown>> = [
+          { type: 'input_audio_buffer.speech_started', event_id: `${id}-start`, item_id: itemId },
+          { type: 'input_audio_buffer.committed', event_id: `${id}-commit`, item_id: itemId },
+        ];
+        const maiEvents: Array<Record<string, unknown>> = [];
         for (let index = 0; index * size < words.length; index += 1) {
-          events.push({
-            type: 'session.input_transcript.delta', event_id: `${id}-in-${index}`, delta: words.slice(index * size, (index + 1) * size).join(''),
-            start_ms: index * 100, end_ms: (index + 1) * 100,
+          maiEvents.push({
+            type: 'conversation.item.input_audio_transcription.delta',
+            event_id: `${id}-in-${index}`,
+            item_id: itemId,
+            delta: words.slice(index * size, (index + 1) * size).join(''),
           });
         }
-        // Without a delegation the words are only heard: GPT-Live has not handed anything to Jarvis.
-        if (sayOptions.delegate !== false) events.push({ type: 'session.delegation.created', event_id: `${id}-delegation`, offset_ms: events.length * 100, delegation: { id: `${id}-d`, target: 'client' } });
-        for (const event of events) socket.send(JSON.stringify(event));
-        return { replay: () => { for (const event of events) socket.send(JSON.stringify(event)); } };
+        maiEvents.push({
+          type: 'conversation.item.input_audio_transcription.completed',
+          event_id: `${id}-in-done`,
+          item_id: itemId,
+          transcript: text,
+        });
+        // Without a tool call the words are only heard: GPT-Realtime 2.1 did not invoke `ask_jarvis`.
+        const toolCallEvent: Record<string, unknown> | undefined = sayOptions.delegate === false
+          ? undefined
+          : {
+              type: 'response.done',
+              event_id: `${id}-call`,
+              response: {
+                id: `${id}-resp`,
+                status: 'completed',
+                output: [{
+                  type: 'function_call',
+                  call_id: `${id}-d`,
+                  name: 'ask_jarvis',
+                  arguments: JSON.stringify({ request: text }),
+                }],
+              },
+            };
+        const sendSpeechBoundary = () => {
+          if (socket.readyState !== WebSocket.OPEN) return;
+          for (const event of speechBoundaryEvents) socket.send(JSON.stringify(event));
+        };
+        const sendToolCall = toolCallEvent
+          ? () => {
+              if (socket.readyState !== WebSocket.OPEN) return;
+              socket.send(JSON.stringify({ type: 'response.created', event_id: `${id}-created`, response: { id: `${id}-resp` } }));
+              socket.send(JSON.stringify(toolCallEvent));
+            }
+          : undefined;
+        const sendMai = () => {
+          if (maiSocket.readyState !== WebSocket.OPEN) return;
+          for (const event of maiEvents) maiSocket.send(JSON.stringify(event));
+        };
+        maiState.queued.push({
+          trimmedText: text.trim(),
+          sendAudio: () => {
+            if (browser.readyState !== WebSocket.OPEN) return;
+            browser.send(JSON.stringify({ type: 'jarvis.voice.input_audio.append', audio }));
+          },
+          sendSpeechBoundary,
+          sendMai,
+          ...(sendToolCall ? { sendToolCall } : {}),
+        });
+        startNextUtterance(maiState);
+        return {
+          replay() {
+            sendSpeechBoundary();
+            sendToolCall?.();
+            sendMai();
+          },
+        };
       },
       delegations: () => [...delegationIds],
       lastCommentaryAt: () => commentaryAt,
       async settle() {
         settles += 1;
         const eventId = `settle-${settles}`;
-        socket.send(JSON.stringify({ type: 'session.input_transcript.delta', event_id: eventId, delta: ' ' }));
-        await until(() => received.some(event => event.type === 'jarvis.voice.input_transcript.delta' && event.eventId === eventId), 'the relay to take in what GPT-Live sent');
+        maiSocket.send(JSON.stringify({ type: 'conversation.item.input_audio_transcription.delta', event_id: eventId, delta: ' ' }));
+        await until(() => received.some(event => event.type === 'jarvis.voice.input_transcript.delta' && event.eventId === eventId), 'the relay to take in what MAI sent');
       },
       async end() {
         if (browser.readyState !== WebSocket.OPEN) return;
@@ -468,9 +739,64 @@ export async function createParityWorld(options: WorldOptions = {}): Promise<Par
     };
   }
 
+  async function openLive(): Promise<LiveCall> {
+    if (!liveService) throw new Error('openLive needs a world created with live: true');
+    let typedIds = 0;
+    const device = connectLiveDevice({
+      port, path: '/voice/live?scope=iphone', protocols: [VOICE_SUBPROTOCOL, `jarvis.auth.${liveIphoneToken}`],
+      newId: () => liveTypedId(++typedIds), owner: parityOwner,
+    });
+    cleanups.push(async () => { device.close(); });
+    await until(() => device.state() === 'entry', 'the Live entry frame');
+    device.offer(liveOffer);
+    await until(() => device.state() === 'live', 'jarvis.live.ready');
+    const providerSession = liveService.sessionIds().at(-1)!;
+    await until(() => liveService.attached(providerSession), 'the Live sideband');
+    const delegationIds: string[] = [];
+    // The provider's session timeline in ms: each utterance starts after the delegation that ended the one before it.
+    let timeline = 0;
+    const outputs: LiveCall['outputs'] = () => liveService.received(providerSession).flatMap(frame => {
+      const item = frame.type === 'response.item.create' ? frame.item as Record<string, unknown> | undefined : undefined;
+      if (item?.type !== 'function_call_output' || typeof item.call_id !== 'string' || typeof item.output !== 'string') return [];
+      return [{ delegationId: item.call_id.replace(/-call$/u, ''), output: JSON.parse(item.output) as Record<string, unknown> }];
+    });
+    return {
+      sessionId: device.binding()!.jarvisSessionId,
+      say(text) {
+        const id = `live-d${delegationIds.length + 1}`;
+        delegationIds.push(id);
+        const middle = Math.max(1, Math.floor(text.length / 2));
+        const start = timeline + 100;
+        const end = start + 1_000;
+        liveService.emit(providerSession, { type: 'session.input_transcript.delta', delta: text.slice(0, middle), start_ms: start, end_ms: start + 500 });
+        liveService.emit(providerSession, { type: 'session.input_transcript.delta', delta: text.slice(middle), start_ms: start + 500, end_ms: end });
+        liveService.emit(providerSession, { type: 'session.delegation.created', offset_ms: end + 100, delegation: { id, type: 'delegation', target: 'responses', response_id: `${id}-response` } });
+        // The model's own paraphrase is never what runs; only the provider's transcript of Dan is.
+        liveService.emit(providerSession, {
+          type: 'response.event', delegation_id: id,
+          event: { type: 'response.output_item.done', item: { type: 'function_call', call_id: `${id}-call`, name: 'ask_jarvis', arguments: JSON.stringify({ request: 'the model paraphrase' }) } },
+        });
+        liveService.emit(providerSession, { type: 'response.event', delegation_id: id, event: { type: 'response.completed' } });
+        timeline = end + 200;
+        return id;
+      },
+      delegations: () => [...delegationIds],
+      outputs,
+      commentary: () => liveService.received(providerSession)
+        .filter(frame => frame.type === 'session.commentary.append')
+        .map(frame => ({ delegationId: frame.delegation_id, content: String(frame.content) })),
+      sideband: () => liveService.received(providerSession),
+      async end() {
+        if (device.state() !== 'live') return;
+        device.end();
+        await until(() => device.state() === 'ended' || device.closedWith() !== undefined, 'the Live call to end');
+      },
+    };
+  }
+
   Object.assign(world, {
-    app, store, piStore, gateway, foundry, logs, activity, begun, grants, usage, googleCalls, replyPushes, taps, persona, daily, today, tomorrow,
-    registrySize: () => registry.size, mcp, chat, openVoice,
+    app, store, piStore, gateway, voiceAgent: tapped, foundry, logs, activity, begun, grants, usage, googleCalls, replyPushes, taps, persona, daily, today, tomorrow,
+    registrySize: () => registry.size, mcp, chat, openVoice, openLive,
     grantFacts: (): GrantFacts[] => grants.map(grant => ({
       ownerObjectId: grant.ownerObjectId, sessionId: grant.sessionId, messageId: grant.messageId,
       activation: grant.activation ? { type: grant.activation.type, source: grant.activation.source } : null,
@@ -481,8 +807,11 @@ export async function createParityWorld(options: WorldOptions = {}): Promise<Par
     async close() {
       for (const timer of speechTimers) clearTimeout(timer);
       for (const socket of upstreamSockets) socket.terminate();
+      for (const socket of maiSockets) socket.terminate();
       await app.close();
+      await liveService?.stop();
       upstream.close();
+      maiUpstream.close();
     },
   });
   cleanups.push(() => world.close());

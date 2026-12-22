@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
+import { evidencePolicy, type EvidencePolicy } from '../proactive/evidence-policy.js';
 import { proactiveSettingsRevision } from '../proactive/preferences.js';
 import type { ProactiveStore } from '../proactive/store.js';
 import type { EventQueueStore } from '../proactive/events/event-queue.js';
@@ -97,6 +98,7 @@ export type PiSituationState = z.infer<typeof schema>;
 export type PiSituationAuthorityRef = PiSituationState['refs'][number] & {
   readonly verifiedAt: string;
   readonly receiptId?: string;
+  readonly evidence?: EvidencePolicy;
   readonly activatedAt: string | null;
   readonly invalidatedAt: string | null;
   readonly staleReason: string | null;
@@ -218,7 +220,27 @@ export interface PiSituationStore {
   ): Promise<void>;
 }
 
+/** What a source reported for one ref. `text` is null when it was withheld, so a withheld ref is not mistaken for an unread one. */
+export interface PiObservedText {
+  readonly materialHash: string;
+  readonly text: string | null;
+}
+
+/** Mail stays a label and location is private, so neither keeps text beyond the observation itself. */
+export function retainsObservedText(source: SourceId): boolean {
+  return source !== 'mail' && source !== 'location';
+}
+
+const observedTextMax = 500;
+
 export interface PiSituationView {
+  /** Kept outside model-editable state and the compact prompt. */
+  readonly evidence?: ReadonlyMap<string, EvidencePolicy>;
+  /**
+   * The latest observed text per ref, held in this process only. It is never stored, never part of `context()` and
+   * empty until a source has been polled since the process started.
+   */
+  readonly observed?: ReadonlyMap<string, PiObservedText>;
   readonly state: PiSituationState | null;
   readonly revision: number;
   readonly hash: string | null;
@@ -604,6 +626,18 @@ export function createPiSituationService(options: {
   let events: EventQueueStore | undefined;
   let wakeEvents: (() => void) | undefined;
   let memoryFollowUpSnapshot: PiSituationState | null = null;
+  const observedText = new Map<SourceId, Map<string, PiObservedText>>();
+
+  function retainObservedText(
+    source: SourceId,
+    pairs: readonly { readonly fact: SourceResult['facts'][number]; readonly ref: PiSituationAuthorityRef }[],
+  ) {
+    if (!retainsObservedText(source)) return;
+    observedText.set(source, new Map(pairs.map(({ fact, ref }) => [ref.id, {
+      materialHash: ref.materialHash!,
+      text: hasCredentialMarkerDeep(fact.text) ? null : Array.from(fact.text).slice(0, observedTextMax).join(''),
+    }])));
+  }
 
   async function updateMemoryObservations(
     observations: readonly PiSituationSourceObservation[],
@@ -758,8 +792,19 @@ export function createPiSituationService(options: {
     const missingSources = states.filter(({ state: value }) => value === 'missing').map(({ id: value }) => value);
     const disabledSources = states.filter(({ state: value }) => value === 'disabled').map(({ id: value }) => value);
     const freshSources = states.filter(({ state: value }) => value === 'fresh').map(({ id: value }) => value);
+    const visibleReceipts = new Set(state.refs.map(authorityKey));
+    const evidence = new Map<string, EvidencePolicy>();
+    for (const receipt of record?.authoritativeRefs ?? []) {
+      if (receipt.evidence && receipt.activatedAt && !receipt.invalidatedAt &&
+          visibleReceipts.has(authorityKey(receipt))) evidence.set(receipt.id, receipt.evidence);
+    }
+    const observed = new Map<string, PiObservedText>();
+    for (const [source, entries] of observedText) {
+      if (!available.has(source)) continue;
+      for (const [id, entry] of entries) observed.set(id, entry);
+    }
     return {
-      state,
+      state, evidence, observed,
       revision: record?.revision ?? 1,
       hash: record?.hash ?? null,
       policyRevision: proactiveSettingsRevision(settings),
@@ -1132,6 +1177,7 @@ export function createPiSituationService(options: {
       source,
       identity,
       label: fact.label.slice(0, 160),
+      evidence: evidencePolicy(source, fact),
       observedAt: fact.observedAt,
       expiresAt: null,
       materialHash,
@@ -1153,6 +1199,7 @@ export function createPiSituationService(options: {
   ): Promise<{ readonly changed: boolean; readonly baseline: boolean; readonly admissible: boolean }> {
     const settings = await options.proactive.settings.read();
     if (!settings.sources[source]) {
+      observedText.delete(source);
       return { changed: false, baseline: false, admissible: false };
     }
     const observedAt = Number.isFinite(Date.parse(result.observedAt))
@@ -1190,10 +1237,11 @@ export function createPiSituationService(options: {
         current.authoritativeRefs.some((ref) => ref.source === source && ref.activatedAt !== null) ||
         status?.state === 'ok';
       const baseline = !observedBefore;
-      const observedAuthorityRefs = result.state === 'ok' && !observationInvalidated
-        ? result.facts.slice(0, 8).map((fact) => sourceRef(source, fact, verifiedAt))
-          .filter((entry, index, values) => values.findIndex(({ id }) => id === entry.id) === index)
+      const observedPairs = result.state === 'ok' && !observationInvalidated
+        ? result.facts.slice(0, 8).map((fact) => ({ fact, ref: sourceRef(source, fact, verifiedAt) }))
+          .filter((entry, index, values) => values.findIndex(({ ref }) => ref.id === entry.ref.id) === index)
         : [];
+      const observedAuthorityRefs = observedPairs.map(({ ref }) => ref);
       const observedRefs = result.state === 'ok' && !observationInvalidated
         ? observedAuthorityRefs.map(stateRef)
         : oldRefs;
@@ -1451,6 +1499,7 @@ export function createPiSituationService(options: {
           observations,
         }, signal);
         await updateMemoryObservations(observations);
+        if (result.state === 'ok' && !observationInvalidated) retainObservedText(source, observedPairs);
         wakeEvents?.();
         return {
           changed: authorityChanged || stateChanged && (affectedRefs.size > 0 || freshnessChanged),
