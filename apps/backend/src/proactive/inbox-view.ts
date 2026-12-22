@@ -268,7 +268,8 @@ export function registerProactiveInboxRoutes<Logger extends FastifyBaseLogger>(
       return reply.code(400).send({ error: 'invalid_request' });
     }
     try {
-      return await view.list(state, limit, AbortSignal.timeout(20_000));
+      // `chatSubject` tells a client that this server binds a card's subject to a Chat message.
+      return { ...await view.list(state, limit, AbortSignal.timeout(20_000)), chatSubject: true };
     } catch {
       return unavailable(request, reply);
     }
@@ -278,7 +279,7 @@ export function registerProactiveInboxRoutes<Logger extends FastifyBaseLogger>(
     if (!ownerOnly(request, reply)) return reply;
     try {
       const card = await view.get(request.params.id, AbortSignal.timeout(20_000));
-      return card ? { card } : reply.code(404).send({ error: 'not_found' });
+      return card ? { card, chatSubject: true } : reply.code(404).send({ error: 'not_found' });
     } catch {
       return unavailable(request, reply);
     }

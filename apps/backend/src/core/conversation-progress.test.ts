@@ -4,6 +4,7 @@ import { loadConfig } from '../config.js';
 import type { ConversationAgent, ConversationAgentChunk, ConversationAgentInput } from './chat-agent.js';
 import { createConversationModule } from './conversation.js';
 import type { ConversationMessage, ConversationStore } from './conversation-store.js';
+import type { SubmissionReceipt } from './conversation-submissions.js';
 
 const config = loadConfig({ STATIC_WEB_APP_ORIGIN: 'https://fixture.azurestaticapps.net' });
 const apps: ReturnType<typeof buildApp>[] = [];
@@ -170,12 +171,18 @@ describe('chat progress events', () => {
 
   it('binds exactly the attached Inbox item, refuses a changed one before storing, and releases it on cancel', async () => {
     const messages: ConversationMessage[] = [];
+    const receipts = new Map<string, SubmissionReceipt>();
     const store = {
       getSession: async (id: string) => ({ id, channel: 'chat', language: 'en', startedAt: new Date(), endedAt: null }),
       getMessageSessionId: async () => '7',
-      addMessage: async (input: { sessionId: string; role: 'dan' | 'jarvis'; text: string; model: string | null }) => {
+      readSubmission: async (_owner: string, id: string) => receipts.get(id) ?? null,
+      addMessage: async (input: Parameters<ConversationStore['addMessage']>[0]) => {
         const message = { id: String(messages.length + 1), sessionId: input.sessionId, role: input.role, text: input.text, model: input.model, at: new Date() };
-        messages.push(message);
+        messages.push(message as ConversationMessage);
+        if (input.submission) {
+          const { id, kind, payloadHash } = input.submission;
+          receipts.set(id, { kind, payloadHash, sessionId: input.sessionId, messageId: message.id, turnId: message.id });
+        }
         return message;
       },
       getDanMessagesAfter: async () => [],
@@ -202,11 +209,14 @@ describe('chat progress events', () => {
       method: 'POST', url, ...(payload ? { payload } : {}),
       headers: { authorization: 'Bearer a.b.c', ...(payload ? { 'content-type': 'application/json' } : {}) },
     });
+    // As a client sends it: the words travel in `subjectText` while an item is attached.
+    const words = (text: string, extra: { inboxSubject?: object | null }) =>
+      extra.inboxSubject ? { subjectText: text, ...extra } : { text, ...extra };
     const agent: ConversationAgent = {
       stream: async function* () {
         if (cancel) await post(`/conversation/sessions/7/turns/${messages.at(-1)!.id}/cancel`);
         if (steer) {
-          const payload = { text: 'And this?', ...steer };
+          const payload = words('And this?', steer);
           steer = undefined;
           steerStatus = (await post('/conversation/sessions/7/steer', payload)).statusCode;
         }
@@ -222,7 +232,8 @@ describe('chat progress events', () => {
     });
     appRef.current = app;
     apps.push(app);
-    const send = (extra: object) => post('/conversation/sessions/7/turns', { text: 'Why this?', ...extra });
+    const send = (extra: { inboxSubject?: object | null; submissionId?: string }) =>
+      post('/conversation/sessions/7/turns', words('Why this?', extra));
     const owner = config.auth.ownerObjectId;
 
     // An older client sends no field and keeps the earlier behaviour.
@@ -231,6 +242,18 @@ describe('chat progress events', () => {
     expect(bindTurn).not.toHaveBeenCalled();
 
     expect((await send({ inboxSubject: { ...ref('a'), title: 'x' } })).statusCode).toBe(400);
+    // The two shapes never mix, on a message or a steer: `text` beside an item is what an older server would silently accept.
+    for (const route of ['turns', 'steer']) {
+      for (const payload of [{ text: 'Why this?', inboxSubject: ref('a') }, { subjectText: 'Why this?' },
+        { subjectText: 'Why this?', inboxSubject: null }, { text: 'x', subjectText: 'Why this?', inboxSubject: ref('a') }]) {
+        const refused = await post(`/conversation/sessions/7/${route}`, payload);
+        expect([refused.statusCode, refused.json()]).toEqual([400, { error: 'invalid_request' }]);
+      }
+    }
+    // No item sits beside a mail or Home request; saying there is none does.
+    const mailSelection = { accountId: 'a', threadId: 't', messageId: 'm', revision: 'r' };
+    expect((await send({ inboxSubject: ref('a'), mailSelection } as never)).json()).toEqual({ error: 'invalid_request' });
+    expect((await send({ inboxSubject: null, mailSelection } as never)).json()).toMatchObject({ code: 'mail_selection_unavailable' });
     const stored = messages.length;
     const stale = await send({ inboxSubject: ref('b') });
     expect(stale.statusCode).toBe(409);
@@ -242,10 +265,19 @@ describe('chat progress events', () => {
     expect(bindTurn).not.toHaveBeenCalled();
 
     // Retry with the current revision.
-    expect((await send({ inboxSubject: ref('a') })).statusCode).toBe(200);
+    const submissionId = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
+    expect((await send({ inboxSubject: ref('a'), submissionId })).statusCode).toBe(200);
     expect(read).toHaveBeenLastCalledWith(owner, { subject: attached });
     expect(bindTurn).toHaveBeenLastCalledWith(String(stored + 1), attached);
     expect(release).toHaveBeenCalledTimes(1);
+
+    // The same press again, after its item moved on: the receipt answers before the item is checked.
+    resolveSubject.mockClear();
+    const count = messages.length;
+    const replay = await send({ inboxSubject: ref('b'), submissionId });
+    expect([replay.statusCode, replay.json().code]).toEqual([409, 'submission_received']);
+    expect(resolveSubject).not.toHaveBeenCalled();
+    expect(messages).toHaveLength(count);
 
     expect((await send({ inboxSubject: null })).statusCode).toBe(200);
     expect(read).toHaveBeenLastCalledWith(owner, { subject: null });

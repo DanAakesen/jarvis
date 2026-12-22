@@ -256,6 +256,20 @@ function startedByCaller(turn: ActiveChatTurn, caller: { ownerSession: { id: str
   return caller.ownerSession ? { own: turn.ownerSessionId === caller.ownerSession.id } : undefined;
 }
 
+// With an attached Inbox item the words travel in `subjectText`, so a server too old to know `inboxSubject` refuses the message
+// for having no `text` instead of stripping the field and answering about something else.
+function acceptInboxSubject(body: unknown, incompatible: readonly string[] = []): boolean {
+  if (!body || typeof body !== 'object') return true;
+  const fields = body as Record<string, unknown>;
+  if (Object.hasOwn(fields, 'inboxSubject') && !inboxSubjectSchema.nullable().safeParse(fields.inboxSubject).success) return false;
+  if (!fields.inboxSubject) return !Object.hasOwn(fields, 'subjectText');
+  if (Object.hasOwn(fields, 'text') || typeof fields.subjectText !== 'string' ||
+      incompatible.some(key => Object.hasOwn(fields, key))) return false;
+  fields.text = fields.subjectText;
+  delete fields.subjectText;
+  return true;
+}
+
 // A refused steer says which of four different reasons applied; none of them is replayable as a new turn. A refused draft says
 // the draft was already accepted, which is the one refusal that also tells the sender its text is stored.
 const steerConflictResponse = {
@@ -692,13 +706,7 @@ return {
           (!homeBriefingRefSchema.safeParse(body.homeBriefingRef).success || 'mailSelection' in body || !('windowsOrigin' in body))) {
           return reply.code(400).send({ error: 'invalid_briefing_request' });
         }
-        if (body && typeof body === 'object' && Object.hasOwn(body, 'inboxSubject')) {
-          const { inboxSubject } = body as Record<string, unknown>;
-          if (!inboxSubjectSchema.nullable().safeParse(inboxSubject).success ||
-              (inboxSubject !== null && ('homeBriefingRef' in body || 'mailSelection' in body))) {
-            return reply.code(400).send({ error: 'invalid_request' });
-          }
-        }
+        if (!acceptInboxSubject(body, ['homeBriefingRef', 'mailSelection'])) return reply.code(400).send({ error: 'invalid_request' });
         if (typeof body !== 'object' || body === null || !Object.hasOwn(body, 'visualContext')) return;
         if (!normalizeVisualContext((body as Record<string, unknown>).visualContext)) {
           return reply.code(400).send({ error: 'Invalid visual context' });
@@ -1555,11 +1563,7 @@ return {
     }>('/conversation/sessions/:sessionId/steer', {
       preValidation: async (request, reply) => {
         if (rejectCoercedDraftRevision(request, reply)) return reply;
-        const body: unknown = request.body;
-        if (body && typeof body === 'object' && Object.hasOwn(body, 'inboxSubject') &&
-            !inboxSubjectSchema.nullable().safeParse((body as Record<string, unknown>).inboxSubject).success) {
-          return reply.code(400).send({ error: 'invalid_request' });
-        }
+        if (!acceptInboxSubject(request.body)) return reply.code(400).send({ error: 'invalid_request' });
       },
       schema: {
         params: { type: 'object', properties: { sessionId: idSchema }, required: ['sessionId'], additionalProperties: false },

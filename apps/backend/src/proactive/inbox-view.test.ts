@@ -33,6 +33,8 @@ describe('proactive inbox view', () => {
     expect(JSON.stringify(cards)).not.toContain('<!--');
     expect(await view.get(nudge.id, signal)).toEqual(capture);
     expect(await view.get(`capture:${noteId}`, signal)).toEqual(capture);
+    // Each card's raw subject.id opens that card.
+    for (const card of cards) expect(await view.get(card.subject.id, signal)).toEqual(card);
   });
 
   it('keeps the attached item when a newer finding arrives and reports a changed one as stale', async () => {
@@ -70,7 +72,10 @@ describe('proactive inbox view', () => {
     registerProactiveInboxRoutes(app, view, owner);
     const get = (url: string, caller = owner) => app.inject({ url, headers: { 'x-test-owner': caller } });
     try {
-      expect((await get('/proactive/inbox')).json().cards).toHaveLength(2);
+      const list = (await get('/proactive/inbox')).json();
+      expect(list).toMatchObject({ chatSubject: true, truncated: false });
+      expect(list.cards).toHaveLength(2);
+      expect((await get(`/proactive/inbox/${list.cards[0].subject.id}`)).json()).toEqual({ card: list.cards[0], chatSubject: true });
       expect((await get('/proactive/inbox', '22222222-2222-4222-8222-222222222222')).statusCode).toBe(403);
       expect((await get('/proactive/inbox?limit=0')).statusCode).toBe(400);
       expect((await get('/proactive/inbox?state=open')).statusCode).toBe(400);
