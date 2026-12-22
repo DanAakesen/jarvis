@@ -90,8 +90,8 @@ export interface VoiceCall {
   /** What the relay returned to GPT-Realtime 2.1 for each completed `ask_jarvis` tool call. */
   commentary(): Array<{ delegationId: unknown; content: string }>;
   /** Dan speaks: transcription deltas, completion, and (by default) an `ask_jarvis` tool call. */
-  say(text: string, options?: { readonly id?: string; readonly delegate?: boolean }): { readonly replay: () => void };
-  /** Dan types into an iPhone-scoped call and GPT-Realtime 2.1 answers with an `ask_jarvis` tool call. */
+  say(text: string, options?: { readonly id?: string; readonly delegate?: boolean; readonly preamble?: string }): { readonly replay: () => void };
+  /** Dan types into an iPhone- or Windows-scoped call and GPT-Realtime 2.1 answers with an `ask_jarvis` tool call. */
   type(text: string): void;
   /** The tool call ids of the utterances Dan has spoken, in order. */
   delegations(): string[];
@@ -175,7 +175,7 @@ export interface ParityWorld {
     steer(sessionId: string, text: string): Promise<number>;
     reattach(sessionId: string, messageId: string): Promise<ChatTurn>;
   };
-  openVoice(options?: { readonly scope: 'iphone' }): Promise<VoiceCall>;
+  openVoice(options?: { readonly scope: 'iphone' | 'windows' }): Promise<VoiceCall>;
   /** Needs `live: true`. */
   openLive(): Promise<LiveCall>;
   grantFacts(): GrantFacts[];
@@ -626,7 +626,7 @@ async function buildParityWorld(options: WorldOptions): Promise<ParityWorld> {
     },
   };
 
-  async function openVoice(voiceOptions?: { readonly scope: 'iphone' }): Promise<VoiceCall> {
+  async function openVoice(voiceOptions?: { readonly scope: 'iphone' | 'windows' }): Promise<VoiceCall> {
     const before = upstreamSockets.length;
     const beforeMai = maiSockets.length;
     const query = voiceOptions ? `?scope=${voiceOptions.scope}` : '';
@@ -726,6 +726,9 @@ async function buildParityWorld(options: WorldOptions): Promise<ParityWorld> {
           ? () => {
               if (socket.readyState !== WebSocket.OPEN) return;
               socket.send(JSON.stringify({ type: 'response.created', event_id: `${id}-created`, response: { id: `${id}-resp` } }));
+              if (sayOptions.preamble) {
+                socket.send(JSON.stringify({ type: 'response.output_audio_transcript.done', event_id: `${id}-pre`, response_id: `${id}-resp`, transcript: sayOptions.preamble }));
+              }
               socket.send(JSON.stringify(toolCallEvent));
             }
           : undefined;

@@ -12,7 +12,7 @@ import {
   type FacetRow, type IntentionalRule, type Observation, type Rules,
 } from './parity-report.testkit.js';
 import {
-  closeParityWorlds, createParityWorld, parityOwner, until, type ChatTurn, type LiveCall, type ParityWorld, type VoiceCall, type WorldOptions,
+  closeParityWorlds, createParityWorld, parityOwner, sleep, until, type ChatTurn, type LiveCall, type ParityWorld, type VoiceCall, type WorldOptions,
 } from './parity-world.testkit.js';
 
 /**
@@ -1311,7 +1311,7 @@ describe.concurrent('Chat and Voice behave the same for the same owner request',
       ]);
     }, 120_000);
 
-    it('S28 a call that switches language hands the next typed turn each spoken turn once, a repeated phrase included', async () => {
+    it.each(['iphone', 'windows'] as const)('S28 a %s call that switches language hands the next typed turn each spoken turn once, a repeated phrase included', async scope => {
       const world = await createParityWorld({ continuity: true, google: agendaGoogle });
       const again = 'Hvad med den anden?';
       const english = 'And when does it end?';
@@ -1327,7 +1327,7 @@ describe.concurrent('Chat and Voice behave the same for the same owner request',
         { steps: [find('calendar list events'), call('calendar_list_events', { start: '2026-11-21', end: '2026-11-21' }), { say: spoken[2]![1] }] },
         { steps: [{ say: typedAnswer }] },
       );
-      const voice = await world.openVoice({ scope: 'iphone' });
+      const voice = await world.openVoice({ scope });
       const answered = (text: string) => until(
         () => world.store.messages.some(message => message.role === 'jarvis' && message.text === text),
         `${text} to be stored`, 60_000,
@@ -1348,6 +1348,39 @@ describe.concurrent('Chat and Voice behave the same for the same owner request',
       // The tools behind a turn the continuity note leaves out are still named.
       expect(input).toContain('- Dan (voice), quoted in the spoken turns note [tools already run: calendar_list_events:ok]');
       expect(world.store.messages.map(message => message.text)).toEqual([...spoken.flat(), typed, typedAnswer]);
+    }, 120_000);
+
+    it('S29 a spoken preamble still being saved when PI is asked is given to PI once', async () => {
+      const world = await createParityWorld({ continuity: true });
+      const preamble = 'Let me check that.';
+      const { addMessage, getHistory } = world.store;
+      let writing = false;
+      let saved!: () => void;
+      const preambleSaved = new Promise<void>(resolve => { saved = resolve; });
+      world.store.addMessage = async input => {
+        if (input.text !== preamble) return addMessage(input);
+        writing = true;
+        await sleep(500);
+        const message = await addMessage(input);
+        saved();
+        return message;
+      };
+      // PI's History read answers after the save, as a database that commits it in between does.
+      world.store.getHistory = async query => {
+        if (writing) await preambleSaved;
+        return getHistory!(query);
+      };
+      world.foundry.enqueue({ steps: [{ say: 'Nothing before noon.' }] });
+      const voice = await world.openVoice({ scope: 'iphone' });
+      voice.say('What is on today?', { preamble });
+      await until(
+        () => world.store.messages.some(message => message.text === 'Nothing before noon.'),
+        'the answer to be stored', 60_000,
+      );
+      await voice.end();
+
+      const input = world.foundry.requests.find(request => request.kind === 'turn')!.text ?? '';
+      expect(input.split(preamble)).toHaveLength(2);
     }, 120_000);
   });
 });

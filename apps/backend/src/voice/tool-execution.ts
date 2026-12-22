@@ -45,7 +45,7 @@ export interface VoiceToolHost {
   refreshProactiveContext(): Promise<string | undefined>;
   formatVoiceConversationContext(turnId: string): string | undefined;
   /** The History messages that context quotes, so PI is not given them a second time. A host that does not know them leaves it out. */
-  voiceConversationMessageIds?(turnId: string): readonly string[];
+  voiceConversationMessageIds?(turnId: string): Promise<readonly string[]>;
 }
 
 /**
@@ -298,11 +298,13 @@ export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor 
         if (resolved === 'abandon') return abandoned;
         homeBriefing = resolved;
       }
+      // Called together, so both name the same turns; the second may wait for those turns to be saved.
+      const voiceConversationContext = host.formatVoiceConversationContext(request.turnId);
+      const voiceConversationMessageIds = await host.voiceConversationMessageIds?.(request.turnId);
+      if (!run.isCurrent()) return abandoned;
       iphoneCapture?.commit();
       const earlierAnswer = takeFastPathAnswer(ownerId, 'voice', request.sessionId);
       const screenNote = dispatchOrigin ? app.workspaceCommands.windowsScreen(dispatchOrigin) : undefined;
-      const voiceConversationContext = host.formatVoiceConversationContext(request.turnId);
-      const voiceConversationMessageIds = host.voiceConversationMessageIds?.(request.turnId);
       const turnOrigin = voiceTurnOrigin(host, { windowsOrigin: dispatchOrigin, carPlay: request.carPlay });
       run.dispatched();
       piRunStarted = true;

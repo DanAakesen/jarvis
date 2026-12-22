@@ -632,7 +632,7 @@ function registerVoiceRoute(
       record: recordVoiceHistory,
       stored: recordStoredVoiceTurn,
       format: formatVoiceConversationContext,
-      storedMessageIds: voiceConversationMessageIds,
+      quotedMessageIds: quotedVoiceMessageIds,
     } = createVoiceHistory();
     let activeOutput: OutputGroup | undefined;
     const playbackSpans: PlaybackSpan[] = [];
@@ -2748,6 +2748,13 @@ function registerVoiceRoute(
     // Whether the answer may be spoken is a separate question, answered by the audio epoch when the resume is requested.
     const toolBatchIsCurrent = (batch: ActiveToolBatch, signal: AbortSignal): boolean =>
       !signal.aborted && !batch.controller.signal.aborted && !controller.signal.aborted && termination.isActive;
+
+    // A quoted reply can still be saving when PI is asked, so it is named only after the saves already under way.
+    const voiceConversationMessageIds = async (turnId: string): Promise<readonly string[]> => {
+      const saved = quotedVoiceMessageIds(turnId);
+      await Promise.allSettled([...pendingOutputWrites, persistenceQueue]);
+      return saved();
+    };
 
     const toolExecutor = createVoiceToolExecutor({
       app,

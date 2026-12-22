@@ -27,8 +27,11 @@ export interface VoiceHistory {
   stored(role: 'dan' | 'jarvis', id: string, messageId: string): void;
   /** The newest turns that fit the bound, oldest first, without the turn `excludeOwnerId` names (the one being answered). */
   format(excludeOwnerId?: string): string | undefined;
-  /** The History messages of exactly the turns `format` quotes, so another note does not quote them again. */
-  storedMessageIds(excludeOwnerId?: string): readonly string[];
+  /**
+   * Names the History messages of exactly the turns `format` quotes now, so another note does not quote them again. Call the result
+   * once their saves are done: a turn is named only from then on.
+   */
+  quotedMessageIds(excludeOwnerId?: string): () => readonly string[];
 }
 
 export function createVoiceHistory(): VoiceHistory {
@@ -69,8 +72,9 @@ export function createVoiceHistory(): VoiceHistory {
       const turns = quoted(excludeOwnerId);
       return turns.length > 0 ? turns.map(turn => turn.line).join('\n') : undefined;
     },
-    storedMessageIds(excludeOwnerId) {
-      return quoted(excludeOwnerId).flatMap(turn => turn.entry.messageId ?? []);
+    quotedMessageIds(excludeOwnerId) {
+      const turns = quoted(excludeOwnerId);
+      return () => turns.flatMap(turn => turn.entry.messageId ?? []);
     },
   };
 }
